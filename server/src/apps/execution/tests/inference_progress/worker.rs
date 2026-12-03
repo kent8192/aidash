@@ -230,22 +230,32 @@ async fn a_streamed_reply_is_shown_live_and_accepted_once(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
 	let mut provider = provider;
-	let (policy, token, task_id) = bootstrap(&f, &app, &provider.endpoint).await;
+	let (policy, token) = bootstrap_subject(&f, &app, &provider.endpoint).await;
 	admit_streaming_agent(&f, &app, &token, policy).await;
-	let (status, claimed) = request(
-		&app,
+	let handoff = common::start_conducted_handoff(
+		&f,
 		&token,
-		"POST",
-		&format!("/api/tasks/{task_id}/claim"),
-		json!({"revision":0,"agent":{"id":"research","version":"1.0.1"}}),
+		&aidash_server::registry::EntityRef {
+			id: "research".into(),
+			version: "1.0.1".into(),
+		},
+		Some(aidash_server::domain::TaskModel {
+			model: aidash_server::registry::EntityRef {
+				id: "model".into(),
+				version: "1.0.1".into(),
+			},
+			reasoning_effort: None,
+		}),
+		"Streaming reply",
+		"Reply",
+		"Reply",
 	)
 	.await;
-	assert_eq!(status, 200, "{claimed}");
+	let run = handoff.agent_run;
 	let harness = Harness {
 		federation: f.clone(),
 	};
 	assert!(harness.worker_once().await.unwrap());
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
 	assert_eq!(run.phase().as_str(), "THINKING");
 	let mut workers = JoinSet::new();
 	let worker = harness.clone();
