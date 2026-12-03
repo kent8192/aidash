@@ -7,7 +7,7 @@ use super::{
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::{domain::qualified_agent, federation::Federation, harness::Harness, sse};
 use common::upstream_fixtures::{reply, upstream};
-use common::{bootstrap, cleanup, request};
+use common::{bootstrap_subject, cleanup, request};
 use futures_util::FutureExt;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
