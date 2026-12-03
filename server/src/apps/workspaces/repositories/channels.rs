@@ -774,20 +774,3 @@ pub(crate) async fn root_execution(
 	.await?;
 	Ok(Some((run, task)))
 }
-
-pub(crate) async fn conversation_target(
-	lease: &mut Lease,
-	thread: Uuid,
-) -> crate::Result<Option<(String, String)>> {
-	crate::database::native::query_as(
-		&Query::select()
-			.columns([Alias::new("target"), Alias::new("target_kind")])
-			.from(Alias::new("conversations"))
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.columns(&["target", "target_kind"])
-	.fetch_optional(&mut **lease.tx())
-	.await
-}
