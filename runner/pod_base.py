@@ -128,6 +128,11 @@ def enter_user_root(root, cwd, docker_enabled, *, probe_ceiling=None):
     process_limit = guest_process_limit()
     if probe_ceiling is not None:
         process_limit = min(process_limit, probe_ceiling)
+    # A root without CAP_SYS_RESOURCE cannot raise the container's hard ceiling;
+    # the probe uses the ceiling the Pod actually has.
+    _, hard = resource.getrlimit(resource.RLIMIT_NPROC)
+    if hard != resource.RLIM_INFINITY:
+        process_limit = min(process_limit, hard)
     resource.setrlimit(resource.RLIMIT_NPROC, (process_limit, process_limit))
     lock_process_limit()
     os.chroot(root)
@@ -300,6 +305,9 @@ def bootstrap():
         raise ValueError('invalid Execution Pod UID')
     Path(BOOTSTRAP_READY_PATH).unlink(missing_ok=True)
     process_limit = guest_process_limit()
+    _, hard = resource.getrlimit(resource.RLIMIT_NPROC)
+    if hard != resource.RLIM_INFINITY:
+        process_limit = min(process_limit, hard)
     resource.setrlimit(resource.RLIMIT_NPROC, (process_limit, process_limit))
     import shutil
     output = Path(OUTPUT_DIRECTORY)
