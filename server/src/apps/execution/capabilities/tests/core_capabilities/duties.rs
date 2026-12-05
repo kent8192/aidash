@@ -3638,3 +3638,92 @@ async fn revoked_requester_prevents_completed_router_and_watcher_scripts_from_st
 	assert!(ticks(&c, id).await.is_empty());
 	c.close().await;
 }
+
+// #1274, #724: a Duty's named Scratch Space is checked when it is set, every
+// Task the Duty starts works there, and "default" returns it to the Node's space.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_duty_starts_its_tasks_in_its_named_scratch_space(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange
+	let c = capability_fixture.await;
+	let pool = c.f.store.pool.fixture_driver();
+	let host = thread(&c).await;
+	let node: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")
+		.bind(host)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	let (status, space) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/scratch-spaces",
+		json!({"node":node,"name":"Duty work"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{space}");
+	let space: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
+	let card_space = |card: Uuid| async move {
+		sqlx::query_scalar::<_, Uuid>("SELECT scratch_space_id FROM threads WHERE id = $1")
+			.bind(card)
+			.fetch_one(pool)
+			.await
+			.unwrap()
+	};
+
+	// Act / Assert: a space the Requester may not pick is refused.
+	let mut input = definition("Named space", 3600);
+	input["scratch_space_id"] = json!(Uuid::new_v4());
+	let (status, refused) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/threads/{host}/duties"),
+		input.clone(),
+	)
+	.await;
+	assert_ne!(status, 200, "{refused}");
+
+	// Act / Assert: "Run now" opens its Card in the named space.
+	input["scratch_space_id"] = json!(space);
+	let registered = register(&c, host, input).await;
+	assert_eq!(registered["scratch_space_id"], json!(space));
+	let duty: Uuid = serde_json::from_value(registered["id"].clone()).unwrap();
+	let run_now = || async {
+		let (status, started) = request(
+			&c.app,
+			&c.token,
+			"POST",
+			&format!("/api/duties/{duty}/run-now"),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, 200, "{started}");
+		let card: Uuid = serde_json::from_value(started["thread_id"].clone()).unwrap();
+		let task: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
+		(card, task)
+	};
+	let (card, task) = run_now().await;
+	assert_eq!(card_space(card).await, space);
+	finish_task(&c, task).await;
+
+	// Act / Assert: "default" moves later Tasks back to the Node's space.
+	let (status, changed) = request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&format!("/api/duties/{duty}"),
+		json!({"scratch_space_id":"default"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{changed}");
+	assert!(changed["scratch_space_id"].is_null(), "{changed}");
+	let (card, _) = run_now().await;
+	assert_eq!(
+		card_space(card).await,
+		card_space(duty_thread(&c, duty).await).await
+	);
+	c.close().await;
+}

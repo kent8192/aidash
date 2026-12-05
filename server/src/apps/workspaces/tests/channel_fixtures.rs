@@ -80,6 +80,7 @@ pub async fn request(
 		"GET" => client.get(path).await,
 		"POST" => client.post(path, &body, "json").await,
 		"PUT" => client.put(path, &body, "json").await,
+		"DELETE" => client.request(http::Method::DELETE, path).send().await,
 		_ => panic!("unsupported channel test method: {method}"),
 	}
 	.unwrap();

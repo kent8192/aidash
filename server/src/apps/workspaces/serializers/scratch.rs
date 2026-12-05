@@ -39,6 +39,50 @@ pub(crate) struct ScratchClearResult {
 	pub running_tasks: Vec<uuid::Uuid>,
 }
 
+/// Deleting a named space whose Threads have running Tasks names those
+/// Tasks, as `running_tasks` of its Thread list shows them (#724).
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub(crate) struct ScratchDeleteQuery {
+	/// Comma-separated Task ids, in the order `running_tasks` lists them.
+	#[serde(default)]
+	pub confirmed_tasks: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub(crate) struct ScratchThreadsQuery {
+	/// The `next_cursor` of the previous page.
+	#[serde(default)]
+	pub before: Option<i64>,
+}
+
+/// The Duty a Card belongs to.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct ScratchCardDuty {
+	pub id: Uuid,
+	pub title: String,
+}
+
+/// A Card that works in the Scratch Space.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct ScratchThreadCard {
+	#[serde(flatten)]
+	pub card: aidash_domain::threads::kanban::Card,
+	pub duty: Option<ScratchCardDuty>,
+}
+
+/// The Cards that work in a named Scratch Space and that the caller may read,
+/// newest first. Every Thread of a Node may use its default space, so for the
+/// default space the list is empty and `node_default` is set: the Node's
+/// Kanban is that list.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct ScratchThreads {
+	pub node_default: bool,
+	pub cards: Vec<ScratchThreadCard>,
+	pub next_cursor: Option<i64>,
+	/// Running Tasks in Threads the caller may read.
+	pub running_tasks: Vec<Uuid>,
+}
+
 #[derive(Deserialize, Serialize, JsonSchema)]
 pub(crate) struct ScratchList {
 	pub node: NodeName,

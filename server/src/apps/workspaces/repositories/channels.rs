@@ -162,6 +162,9 @@ impl ChannelScope for NativeChannels<'_> {
 			)
 			.await?);
 		}
+		if self.run_id.is_none() {
+			super::scratch::require_thread_space(self.lease.tx().as_mut(), thread).await?;
+		}
 		if let Some(run) = self.run_id {
 			let message = MessageRecord::append_in(
 				self.lease.tx().as_mut(),

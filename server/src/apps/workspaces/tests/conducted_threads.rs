@@ -347,6 +347,191 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 		.unwrap();
 }
 
+// #724: a named space lists the Cards each member may read, a Card the member
+// may not read leaves no trace, and a closed Card cannot reopen once its
+// space is deleted.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_named_space_lists_readable_cards_and_a_deleted_space_refuses_reopening(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let store = &app.runtime.store;
+	let token = node_owner(&app).await;
+	replace_policy(
+		store,
+		"acme",
+		json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},
+			"policies":[{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}),
+	)
+	.await;
+	let bob = subject_credential(store, "acme", "bob").await;
+	let alice = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let (private, root) = alice
+		.open_conducted("Private", "Secret request", None, policy)
+		.await
+		.unwrap();
+	let (status, body) = request(
+		&app,
+		&token,
+		"PUT",
+		&format!("/api/nodes/{}/thread-visibility", private.node),
+		json!({"node_readable":true}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let (shared, _) = alice
+		.open_conducted("Shared", "Shared request", None, policy)
+		.await
+		.unwrap();
+	let (status, space) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/scratch-spaces",
+		json!({"node":private.node,"name":"Apart"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{space}");
+	let space: uuid::Uuid = serde_json::from_value(space["id"].clone()).unwrap();
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/scratch-spaces/{space}/members"),
+		json!({"subject":"bob"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	// Both Cards were opened on the Node's space; move them to the named one.
+	let pool = store.pool.fixture_driver();
+	let mut tx = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	for thread in [private.id, shared.id] {
+		sqlx::query("UPDATE threads SET scratch_space_id = $1 WHERE id = $2")
+			.bind(space)
+			.bind(thread)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	let path = format!("/api/scratch-spaces/{space}/threads");
+	let (status, own) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{own}");
+	assert_eq!(own["node_default"], false);
+	let ids: Vec<_> = own["cards"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|card| card["thread_id"].clone())
+		.collect();
+	assert_eq!(ids, vec![json!(shared.id), json!(private.id)]);
+	assert_eq!(own["cards"][0]["column"], "planning");
+	let (status, seen) = request(&app, &bob, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{seen}");
+	assert_eq!(seen["cards"].as_array().unwrap().len(), 1, "{seen}");
+	assert_eq!(seen["cards"][0]["thread_id"], json!(shared.id));
+	assert!(!seen.to_string().contains(&private.id.to_string()));
+
+	let (_, spaces) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/scratch-spaces?node={}", private.node),
+		Value::Null,
+	)
+	.await;
+	let default = spaces
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|space| space["is_default"] == true)
+		.unwrap()["id"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let (status, listed) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/scratch-spaces/{default}/threads"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{listed}");
+	assert_eq!(listed["node_default"], true);
+	assert_eq!(listed["cards"], json!([]));
+
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	store
+		.abandon_task(&scope, root.id, root.revision, "Done")
+		.await
+		.unwrap();
+	// Deleting names the running Tasks the person can see, as clearing does:
+	// an unconfirmed or stale list is refused.
+	let (_, listed) = request(&app, &token, "GET", &path, Value::Null).await;
+	let running: Vec<String> = listed["running_tasks"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|task| task.as_str().unwrap().to_owned())
+		.collect();
+	if !running.is_empty() {
+		let (status, body) = request(
+			&app,
+			&token,
+			"DELETE",
+			&format!("/api/scratch-spaces/{space}"),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, 409, "{body}");
+	}
+	let (status, body) = request(
+		&app,
+		&token,
+		"DELETE",
+		&format!(
+			"/api/scratch-spaces/{space}?confirmed_tasks={}",
+			uuid::Uuid::nil()
+		),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+	let (status, body) = request(
+		&app,
+		&token,
+		"DELETE",
+		&format!(
+			"/api/scratch-spaces/{space}?confirmed_tasks={}",
+			running.join(",")
+		),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let (status, refused) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/threads/{}/channel-messages", private.id),
+		json!({"content":"Continue","idempotency_key":uuid::Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 409, "{refused}");
+	assert!(
+		refused.to_string().contains("Scratch Space was deleted"),
+		"{refused}"
+	);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn archive_keeps_references_until_the_current_tenant_retention_expires(

@@ -455,6 +455,7 @@ impl Template {
 			pause_after_failures: DEFAULT_PAUSE_AFTER_FAILURES,
 			router: self.router.clone(),
 			watcher: self.watcher.clone(),
+			scratch_space_id: None,
 		}
 	}
 

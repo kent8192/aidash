@@ -1055,7 +1055,7 @@ One Agent's unbroken stretch of work on one Task, from waking until it goes to s
 _Avoid_: Run (its former name), session, shift, activation
 
 **Duty**:
-A standing responsibility in a Node that one Agent carries out for the person who set it up, with its mission, procedure, triggers, routing, budget, memory and its own Thread. It never completes and has no authority of its own: every Task it starts acts for its requester, and it stops when that person leaves until its named successor takes it over, becoming its requester while it stays stopped. Deleting its Thread stops it too; its requester's next edit or resume opens a new Thread for it, without the old Thread's memory. A Node may hold any number of Duties.
+A standing responsibility in a Node that one Agent carries out for the person who set it up, with its mission, procedure, triggers, routing, budget, memory and its own Thread. It never completes and has no authority of its own: every Task it starts acts for its requester, and it stops when that person leaves until its named successor takes it over, becoming its requester while it stays stopped. Deleting its Thread stops it too; its requester's next edit or resume opens a new Thread for it, without the old Thread's memory. Its Tasks work in the Node's Scratch Space unless it names one of the Node's named spaces its requester may use. A Node may hold any number of Duties.
 _Avoid_: post, role, standing task, routine, watcher (one of its parts)
 
 **Root Task**:

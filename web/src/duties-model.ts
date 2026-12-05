@@ -81,6 +81,9 @@ export type Duty = {
   router?: Script | null;
   /** Polls an outside service on its own interval and reports events. */
   watcher?: Watcher | null;
+  /** The named Scratch Space its Tasks work in; null for the Node's own
+   *  space (#1274, #724). */
+  scratch_space_id?: string | null;
   watcher_next_at?: string | null;
   status: "active" | "paused" | "stopped";
   halt: Halt | null;
@@ -167,6 +170,8 @@ export type DutyForm = {
   watcherLanguage: ScriptLanguage;
   watcherSource: string;
   watcherEveryMinutes: string;
+  /** A named Scratch Space id; "" for the Node's own space. */
+  scratchSpace: string;
 };
 export type FormProblem =
   | "router"
@@ -204,6 +209,7 @@ export function emptyForm(timeZone: string): DutyForm {
     watcherLanguage: "python",
     watcherSource: "",
     watcherEveryMinutes: "5",
+    scratchSpace: "",
   };
 }
 
@@ -234,6 +240,7 @@ export function formOf(duty: Duty): DutyForm {
     watcherEveryMinutes: duty.watcher
       ? String(Math.round(duty.watcher.every_seconds / 60))
       : "5",
+    scratchSpace: duty.scratch_space_id ?? "",
   };
 }
 
@@ -319,6 +326,7 @@ export function definitionOf(form: DutyForm) {
     pause_after_failures: Number(form.pauseAfterFailures),
     ...(routerOf(form) ? { router: routerOf(form) } : {}),
     ...(watcherOf(form) ? { watcher: watcherOf(form) } : {}),
+    ...(form.scratchSpace ? { scratch_space_id: form.scratchSpace } : {}),
   };
 }
 
@@ -379,6 +387,7 @@ export function patchOf(form: DutyForm, original?: Duty) {
           }
         : watcher
       : { kind: "none" as const },
+    scratch_space_id: form.scratchSpace || ("default" as const),
   };
 }
 

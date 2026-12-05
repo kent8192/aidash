@@ -35,6 +35,7 @@ ADDITIONS = {
     ("PUT", "/api/tenants/{tenant}/conductor-model"): ("tenant-conductor-model-update", "execution_settings"),
     ("GET", "/api/nodes/{node}/kanban"): ("node-kanban", "workspaces/management"),
     ("PUT", "/api/nodes/{node}/thread-visibility"): ("node-thread-visibility-update", "workspaces/management"),
+    ("GET", "/api/scratch-spaces/{id}/threads"): ("scratch-threads", "server/src/apps/workspaces/views/scratch.rs"),
     ("GET", "/api/scratch-spaces/{id}/layers"): ("scratch-layers", "server/src/apps/workspaces/views/scratch.rs"),
     ("GET", "/api/scratch-spaces/{id}/layers/{task}/system-changes"): ("scratch-layer-system-changes", "server/src/apps/workspaces/views/scratch.rs"),
     ("DELETE", "/api/scratch-spaces/{id}/layers/{task}"): ("scratch-layer-clear", "server/src/apps/workspaces/views/scratch.rs"),

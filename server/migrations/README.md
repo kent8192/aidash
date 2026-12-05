@@ -34,6 +34,9 @@ enum. `workspaces/0078_saved_topology` pins the choice on a conducted Thread.
 `workspaces/0080_duty_team_choice` allows a Duty with a saved Topology to omit
 the legacy Agent columns. Existing Duty rows keep their pinned Agent version,
 which the host uses to build their one-Agent team on each invocation.
+`workspaces/0083_duty_scratch_space` adds the named Scratch Space a Duty's
+Tasks work in (#1274, #724). Null, as on every existing row, keeps them in the
+Node's default space. No foreign key: a deleted named space keeps its row.
 
 `knowledge/0062_thread_index_fallback` (after `knowledge/0061_keyless_openai_compatible`)
 adds `thread_index_fallback` to `memory_model_attempts` (#1132). The first

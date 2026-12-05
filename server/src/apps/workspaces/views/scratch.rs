@@ -1,7 +1,8 @@
 //! Scratch Space HTTP endpoints.
 use super::super::{
 	serializers::scratch::{
-		ScratchClear, ScratchCreate, ScratchList, ScratchMember, ScratchSettingsUpdate,
+		ScratchClear, ScratchCreate, ScratchDeleteQuery, ScratchList, ScratchMember,
+		ScratchSettingsUpdate, ScratchThreadsQuery,
 	},
 	services::scratch::{Operation, execute},
 };
@@ -45,6 +46,20 @@ pub async fn read(
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
 	crate::http::json(execute(&runtime, actor, Operation::Read(id)).await)
+}
+/// The Cards that work in a named Scratch Space and that the caller may read (#724).
+#[get(
+	"/api/scratch-spaces/{id}/threads",
+	name = "scratch-threads",
+	auth = "protected"
+)]
+pub async fn threads(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	Query(input): Query<ScratchThreadsQuery>,
+) -> ViewResult<Response> {
+	crate::http::json(execute(&runtime, actor, Operation::Threads(id, input)).await)
 }
 #[get(
 	"/api/scratch-spaces/{id}/system-changes",
@@ -163,8 +178,9 @@ pub async fn remove(
 	#[inject] runtime: Federation,
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
+	Query(input): Query<ScratchDeleteQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Delete(id)).await)
+	crate::http::json(execute(&runtime, actor, Operation::Delete(id, input)).await)
 }
 
 #[get(

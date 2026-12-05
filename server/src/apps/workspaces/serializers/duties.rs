@@ -49,6 +49,9 @@ pub(crate) struct DutyView {
 	pub router: Option<Script>,
 	/// The script that polls an outside service on its own interval.
 	pub watcher: Option<Watcher>,
+	/// The named Scratch Space its Tasks work in; None for the Node's default
+	/// space (#1274, #724).
+	pub scratch_space_id: Option<Uuid>,
 	/// When the Watcher runs next.
 	pub watcher_next_at: Option<DateTime<Utc>>,
 	/// `active`, `paused` or `stopped`.
@@ -111,6 +114,7 @@ impl DutyView {
 			pause_after_failures: definition.pause_after_failures,
 			router: definition.router,
 			watcher: definition.watcher,
+			scratch_space_id: definition.scratch_space_id,
 			watcher_next_at: duty.watcher_next_at,
 			status,
 			halt: duty.halt,

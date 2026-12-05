@@ -194,6 +194,9 @@ pub(crate) async fn request_reopen(
 	content: &str,
 	key: &str,
 ) -> Result<Message> {
+	// A request cannot continue without the files it worked on. Refuse before
+	// any Conductor call instead of asking it to decide (#724 decision 6).
+	super::scratch::require_thread_space(&mut **tx, thread).await?;
 	let (message, inserted) = crate::apps::workspaces::models::Message::append_keyed(
 		&mut **tx, thread, sender, content, key, None,
 	)

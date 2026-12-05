@@ -58,6 +58,7 @@ async fn scratch_membership_controls_discovery_and_thread_selection(
 		"target_kind":"node","target":{"id":node,"version":"1"},"scratch_space_id":id
 	});
 
+	let mut used_by = None;
 	for (membership_change, expected_status) in [
 		(None, 403),
 		(Some(members.clone()), 200),
@@ -90,6 +91,11 @@ async fn scratch_membership_controls_discovery_and_thread_selection(
 			"{listed}"
 		);
 		assert_json(guest.get(&path).await.unwrap(), expected_status);
+		// Only someone who may use the space learns which Threads use it (#724).
+		assert_json(
+			guest.get(&format!("{path}/threads")).await.unwrap(),
+			expected_status,
+		);
 		let created = assert_json(
 			guest
 				.post("/api/threads", &selection, "json")
@@ -99,6 +105,10 @@ async fn scratch_membership_controls_discovery_and_thread_selection(
 		);
 		if expected_status == 200 {
 			assert_eq!(&created["scratch_space_id"], id);
+			used_by = created["id"].as_str().map(str::to_owned);
+			let listed = assert_json(owner.get(&format!("{path}/threads")).await.unwrap(), 200);
+			assert_eq!(listed["node_default"], false);
+			assert_eq!(listed["cards"][0]["thread_id"], created["id"], "{listed}");
 			assert_json(
 				guest.request(Method::DELETE, &path).send().await.unwrap(),
 				403,
@@ -153,6 +163,27 @@ async fn scratch_membership_controls_discovery_and_thread_selection(
 		200,
 	);
 	assert_json(owner.get(&path).await.unwrap(), 403);
+	// A Thread in the deleted space refuses a person's message at once
+	// instead of starting a Task that cannot run (#724 decision 6).
+	let used_by = used_by.expect("a Thread in the named space");
+	let refused = assert_json(
+		guest
+			.post(
+				&format!("/api/threads/{used_by}/messages"),
+				&json!({"content":"Continue"}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		409,
+	);
+	assert!(
+		refused["error"]
+			.as_str()
+			.unwrap_or_default()
+			.contains("Scratch Space was deleted"),
+		"{refused}"
+	);
 }
 
 #[rstest]

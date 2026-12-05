@@ -132,6 +132,52 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 	Ok(board)
 }
 
+/// One page of the Cards that work in a named Scratch Space (#724), newest
+/// first. It applies the Kanban's own visibility: a Card the caller may not
+/// read is skipped without a trace. Closed Cards stay until they are archived,
+/// because writing in them can reopen them.
+pub(crate) async fn space_cards(
+	access: &mut Access,
+	node: &NodeName,
+	space: Uuid,
+	before: Option<i64>,
+) -> Result<(Vec<(Card, Option<Uuid>)>, Option<i64>)> {
+	access.use_node(node.clone()).await?;
+	let mut cards = Vec::new();
+	let mut before = before;
+	loop {
+		let mut q = candidates(access, node);
+		q.and_where(Expr::col("archived_at").is_null())
+			.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.order_by(Alias::new("card_number"), Order::Desc)
+			.limit(CARD_WINDOW as u64 + 1);
+		if let Some(n) = before {
+			q.and_where(Expr::col("card_number").lt(Expr::value(n)));
+		}
+		let rows: Vec<Candidate> = native::query_as(&q.to_string(PostgresQueryBuilder))
+			.fetch_all(&mut **access.tx)
+			.await?;
+		let more = rows.len() > CARD_WINDOW;
+		for row in rows {
+			before = Some(row.card_number);
+			if !access.allowed(row.id, "thread.read").await? {
+				continue;
+			}
+			let duty = row.duty_id;
+			if let Some(card) = card(access, row, DateTime::<Utc>::MIN_UTC).await? {
+				if cards.len() == CARD_WINDOW {
+					let next = cards.last().map(|(card, _): &(Card, _)| card.number);
+					return Ok((cards, next));
+				}
+				cards.push((card, duty));
+			}
+		}
+		if !more {
+			return Ok((cards, None));
+		}
+	}
+}
+
 async fn push_duty_card(access: &mut Access, board: &mut Board, row: Candidate) -> Result<bool> {
 	let Some(duty) = row.duty_id else {
 		return Ok(false);

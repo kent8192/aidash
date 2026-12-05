@@ -105,6 +105,28 @@ impl Adapter<'_> {
 		.await
 	}
 
+	/// A Duty's named Scratch Space must be one its Requester may pick for a
+	/// new Thread on the Duty's Node, as the Thread start form checks it
+	/// (#1274, #724).
+	async fn validate_scratch(&mut self, duty: &Duty) -> Result<()> {
+		let Some(space) = duty.definition.scratch_space_id else {
+			return Ok(());
+		};
+		let place = self.thread_place(duty.thread_id).await?;
+		let node = aidash_domain::nodes::NodeName::parse(&place.node)?;
+		let mut services = NativeScratchServices {
+			policy: self.scratch_policy,
+		};
+		let mut scope = ScratchAdapter {
+			access: self.access,
+			services: &mut services,
+			person_override: None,
+		};
+		aidash_application::scratch::select_for_thread(&mut scope, &node, Some(space), self.now)
+			.await?;
+		Ok(())
+	}
+
 	/// Opens a Duty's own Thread at `place`, created by the Requester, with
 	/// the Duty's title and its mission as the first message, as a person's
 	/// request is in a Thread a person opens, followed by `note`.
@@ -463,6 +485,7 @@ impl DutyScope for Adapter<'_> {
 	}
 	async fn insert(&mut self, duty: &Duty) -> aidash_application::Result<()> {
 		self.validate_goal(&duty.definition).await?;
+		self.validate_scratch(duty).await?;
 		let tenant = tenant(self.access);
 		repository::insert(&mut *self.access.tx, &tenant, duty).await?;
 		// Every script version is kept with its author and time (#1011).
@@ -498,6 +521,11 @@ impl DutyScope for Adapter<'_> {
 				|| before.definition.agent != duty.definition.agent
 		}) {
 			self.validate_goal(&duty.definition).await?;
+		}
+		if before.as_ref().is_none_or(|before| {
+			before.definition.scratch_space_id != duty.definition.scratch_space_id
+		}) {
+			self.validate_scratch(duty).await?;
 		}
 		repository::save(&mut *self.access.tx, &tenant, duty).await?;
 		let author = self.subject().to_owned();
@@ -825,7 +853,13 @@ pub(crate) async fn start_with(
 	let node = aidash_domain::nodes::NodeName::parse(&place.node)?;
 	let mut scope = crate::bootstrap::thread_mutations(access, &f.store);
 	scope.scratch_policy = Some(&f.config.scratch_policy);
-	scope.requested_scratch = Some(place.scratch_space_id);
+	// Its Tasks work in the Duty's named space, or where its own Thread
+	// works: the Node's default space (#1274, #724).
+	scope.requested_scratch = Some(
+		duty.definition
+			.scratch_space_id
+			.unwrap_or(place.scratch_space_id),
+	);
 	let card = mutations::create(
 		&mut scope,
 		tick_key(duty.id, key.0, key.1),
@@ -1848,6 +1882,7 @@ pub async fn agent_tool(
 					// them in the Duty's editor (#1011).
 					router: None,
 					watcher: None,
+					scratch_space_id: None,
 				};
 				let duty = app::register(
 					&mut scope,
@@ -1886,6 +1921,7 @@ pub async fn agent_tool(
 					pause_after_failures: input.pause_after_failures,
 					router: None,
 					watcher: None,
+					scratch_space_id: None,
 				};
 				summary(&app::update(&mut scope, input.duty_id, patch).await?)
 			}

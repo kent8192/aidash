@@ -202,6 +202,10 @@ pub struct Definition {
 	/// reports events.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub watcher: Option<scripts::Watcher>,
+	/// The named Scratch Space every Task it starts works in; None works in
+	/// its Node's default space (#1274, #724).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub scratch_space_id: Option<Uuid>,
 }
 
 fn default_lateness() -> i64 {
@@ -475,6 +479,24 @@ pub struct Patch {
 	/// A new Watcher, or `{"kind": "none"}` to remove it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub watcher: Option<scripts::WatcherChoice>,
+	/// A named Scratch Space, or `"default"` for the Node's own space.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub scratch_space_id: Option<ScratchChoice>,
+}
+
+/// A named Scratch Space for a Duty's Tasks, or the Node's default space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ScratchChoice {
+	Space(Uuid),
+	Default(NodeDefault),
+}
+
+/// `"default"`: the Node's own Scratch Space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeDefault {
+	Default,
 }
 
 /// A new time trigger, or none: the Duty then wakes only by its other Duty
@@ -568,6 +590,11 @@ impl Patch {
 		match &self.watcher {
 			Some(scripts::WatcherChoice::Set(watcher)) => next.watcher = Some(watcher.clone()),
 			Some(scripts::WatcherChoice::Remove(_)) => next.watcher = None,
+			None => {}
+		}
+		match self.scratch_space_id {
+			Some(ScratchChoice::Space(id)) => next.scratch_space_id = Some(id),
+			Some(ScratchChoice::Default(_)) => next.scratch_space_id = None,
 			None => {}
 		}
 		let retimed = next.trigger != definition.trigger;
