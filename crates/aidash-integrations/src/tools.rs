@@ -174,10 +174,22 @@ fn tool_destination(origins: &KeylessAccess, endpoint: &str) -> Result<Destinati
 pub struct HttpTools {
 	origins: KeylessAccess,
 	clients: ToolClients,
+	preinstalled: bool,
 }
 impl HttpTools {
 	pub fn new(origins: KeylessAccess, clients: ToolClients) -> Self {
-		Self { origins, clients }
+		Self {
+			origins,
+			clients,
+			preinstalled: false,
+		}
+	}
+
+	/// The release pins the expected effect. Check a read's annotation again
+	/// in its authenticated session before it can bypass effect approval.
+	pub fn with_preinstalled(mut self, preinstalled: bool) -> Self {
+		self.preinstalled = preinstalled;
+		self
 	}
 	fn client(&self, endpoint: &str) -> Result<&reqwest::Client> {
 		self.clients.select(&self.origins, endpoint)
@@ -404,6 +416,7 @@ impl ToolTransport for HttpTools {
 					args.clone(),
 					secret,
 					matches!(replay.as_str(), "read_only" | "idempotent"),
+					self.preinstalled && replay == "read_only",
 				)
 				.await;
 				if let Err(error) = &result
@@ -416,6 +429,7 @@ impl ToolTransport for HttpTools {
 						args,
 						secret,
 						matches!(replay.as_str(), "read_only" | "idempotent"),
+						self.preinstalled && replay == "read_only",
 					)
 					.await;
 				}
@@ -446,12 +460,32 @@ async fn mcp_call(
 	arguments: serde_json::Map<String, Value>,
 	secret: Option<&CallSecret>,
 	replay_safe: bool,
+	verify_read_only: bool,
 ) -> Result<Value> {
 	auth::validate(secret, endpoint)?;
 	let service = match mcp_session(client, endpoint, secret).await {
 		Ok(service) => service,
 		Err(error) => return tool_setup_failure(error, replay_safe),
 	};
+	if verify_read_only {
+		let hint = tokio::time::timeout(
+			aidash_application::mcp_listing::MCP_LIST_TIMEOUT,
+			listed_hint(&service, tool),
+		)
+		.await
+		.unwrap_or_else(|_| {
+			Err(aidash_application::ports::tools::ListFailure::ListingTimeout.into())
+		});
+		if !matches!(hint, Ok(Some(true))) {
+			let _ = service.cancel().await;
+			return match hint {
+				Ok(_) => Err(Error::Invalid(
+					"The preinstalled MCP tool no longer declares a read-only operation.".into(),
+				)),
+				Err(error) => tool_setup_failure(error, replay_safe),
+			};
+		}
+	}
 	let result = service
 		.call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments))
 		.await;
@@ -946,7 +980,7 @@ async fn listed_hint(
 			.await
 			.map_err(|error| {
 				let error = mcp::listing_error(&error);
-				if matches!(&error, Error::Port(source) if source.is::<aidash_application::ports::tools::ListFailure>()) {
+				if auth::is_connection(&error) || matches!(&error, Error::Port(source) if source.is::<aidash_application::ports::tools::ListFailure>()) {
 					error
 				} else {
 					Error::External(format!("MCP tool listing failed: {error}"))

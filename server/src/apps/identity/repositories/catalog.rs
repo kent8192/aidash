@@ -22,6 +22,21 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 	if aidash_application::registry::system::builtin_reference(reference) {
 		return system_document(access, reference).await.map(Some);
 	}
+	if (reference.id.starts_with("aidash.") || reference.id.starts_with("provider.openrouter."))
+		&& let Some(expected) =
+			crate::bootstrap::pinned_system_declaration(&access.node_id, reference)?
+	{
+		if aidash_application::registry::system::is_preinstalled(&expected) {
+			let settings =
+				super::execution_settings::get(&mut **access.tx, &access.identity.tenant).await?;
+			if settings.disabled_preinstalled_tools.contains(&reference.id) {
+				return Ok(None);
+			}
+		}
+		if aidash_application::registry::system::can_admit_without_catalog_approval(&expected) {
+			return system_document(access, reference).await.map(Some);
+		}
+	}
 	let node = access.catalog_node().await?;
 	let query = if access.inherited_lease {
 		Query::select()
@@ -275,10 +290,18 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 		.scalar_all(&mut **access.tx)
 		.await?;
 
-	for entry in aidash_application::registry::system::declarations(
-		&crate::bootstrap::registry_validation(),
-		&access.node_id,
-	)? {
+	let validation = crate::bootstrap::registry_validation();
+	let mut declared =
+		aidash_application::registry::system::declarations(&validation, &access.node_id)?;
+	declared.extend(
+		aidash_application::registry::system::preinstalled_entries(&validation, &access.node_id)?
+			.into_iter()
+			.filter(aidash_application::registry::system::can_admit_without_catalog_approval),
+	);
+	for entry in declared.into_iter().filter(|entry| {
+		!aidash_application::registry::system::is_preinstalled(entry)
+			|| aidash_application::registry::system::can_admit_without_catalog_approval(entry)
+	}) {
 		let reference = EntityRef {
 			id: entry.id,
 			version: entry.version,
@@ -290,6 +313,14 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 			documents.push(document);
 		}
 	}
+	let disabled = super::execution_settings::get(&mut **access.tx, &access.identity.tenant)
+		.await?
+		.disabled_preinstalled_tools;
+	documents.retain(|document| {
+		document["id"]
+			.as_str()
+			.is_none_or(|id| !disabled.iter().any(|disabled| disabled == id))
+	});
 	Ok(documents)
 }
 
@@ -447,7 +478,8 @@ impl CatalogScope for NativeCatalog<'_> {
 		reference: &EntityRef,
 	) -> aidash_application::Result<Option<Value>> {
 		if self.0.has_state_preload()
-			&& !aidash_application::registry::system::builtin_reference(reference)
+			&& !reference.id.starts_with("aidash.")
+			&& !reference.id.starts_with("provider.openrouter.")
 		{
 			let node = self.0.catalog_node().await?;
 			if let Some(document) = self.0.state_catalog_document(node.as_str(), reference) {

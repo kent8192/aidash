@@ -89,6 +89,7 @@ pub mod generation;
 
 pub mod harness_contract;
 
+pub mod role_prompts;
 pub mod standing_instructions;
 
 pub mod invocation;

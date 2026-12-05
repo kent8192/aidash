@@ -58,6 +58,8 @@ pub mod nats;
 
 #[cfg(feature = "cloud-adapters")]
 pub mod tools;
+#[cfg(feature = "cloud-adapters")]
+pub mod web_request;
 
 #[cfg(feature = "cloud-adapters")]
 pub mod plugin_sessions;

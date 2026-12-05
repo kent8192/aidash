@@ -91,17 +91,26 @@ impl Traffic {
 		scope: &ScopeId,
 		run: Option<Uuid>,
 	) -> Result<Posted> {
-		let bytes = self.cumulative.saturating_sub(self.previous);
-		if bytes <= 0 {
-			let stop = match run {
-				Some(run) => refused(tx, scope, run).await?,
-				None => false,
-			};
+		if self.cumulative <= self.previous {
 			return Ok(Posted {
-				stop,
+				stop: match run {
+					Some(run) => refused(tx, scope, run).await?,
+					None => false,
+				},
 				paused: false,
 			});
 		}
+		self.post_for_tenant(store, tx, &scope.tenant, run).await
+	}
+
+	pub(super) async fn post_for_tenant(
+		&self,
+		store: &Store,
+		tx: &mut Transaction,
+		tenant: &str,
+		run: Option<Uuid>,
+	) -> Result<Posted> {
+		let bytes = self.cumulative.saturating_sub(self.previous);
 		let (sent, received, price) = match self.direction {
 			Direction::Sent => (bytes, 0, self.prices.sent),
 			Direction::Received => (0, bytes, self.prices.received),
@@ -126,7 +135,7 @@ impl Traffic {
 				)
 				.values_panic([
 					Uuid::new_v4().into_value(),
-					scope.tenant.clone().into_value(),
+					tenant.to_owned().into_value(),
 					day.clone().into_value(),
 					0_i64.into_value(),
 					0_i64.into_value(),
@@ -156,7 +165,7 @@ impl Traffic {
 					Alias::new("cost_nanocredits"),
 					Expr::col("cost_nanocredits").add(Expr::value(cost)),
 				)
-				.and_where(Expr::col("tenant").eq(Expr::value(scope.tenant.clone())))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 				.and_where(Expr::col("day").eq(Expr::value(day)))
 				.to_string(PostgresQueryBuilder),
 		)
@@ -170,7 +179,7 @@ impl Traffic {
 				.column(Alias::new("control"))
 				.from(Alias::new("task_executions"))
 				.and_where(Expr::col("id").eq(Expr::value(run)))
-				.and_where(Expr::col("tenant").eq(Expr::value(scope.tenant.clone())))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 				.and_where(
 					Expr::col("phase")
 						.is_not_in(["COMPLETED", "FAILED", "CANCELLED"].map(Expr::value)),
@@ -184,7 +193,7 @@ impl Traffic {
 		let Some(charge) = budgets::charge_of(tx.as_mut(), run).await? else {
 			return Ok(Posted::default());
 		};
-		if charge.tenant != scope.tenant {
+		if charge.tenant != tenant {
 			return Err(Error::Forbidden);
 		}
 		let spent_at = self

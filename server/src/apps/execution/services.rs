@@ -32,6 +32,7 @@ pub mod provider;
 pub mod runtime;
 
 pub mod research;
+pub(crate) mod web_request;
 
 pub mod context;
 

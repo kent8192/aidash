@@ -39,6 +39,7 @@ pub mod site_signins;
 pub mod tenancy;
 pub mod tenant_secrets;
 pub mod usage;
+pub mod web_request;
 
 pub type Result<T> = std::result::Result<T, Error>;
 

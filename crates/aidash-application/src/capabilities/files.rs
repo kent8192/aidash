@@ -1,4 +1,6 @@
 //! File tools share current authority, immutable content and generation-bound search cursors.
+pub mod documents;
+
 use super::pod::files as pod_files;
 use crate::{
 	Error, Result,
@@ -462,11 +464,14 @@ async fn dispatch(
 	key: &str,
 ) -> Result<Value> {
 	Ok(match name {
-		"code_interpreter" | "shell" => {
-			let kind = if name == "shell" {
-				super::pod::SHELL
-			} else {
-				super::pod::PYTHON
+		"code_interpreter" | "shell" | "document_read" | "document_create" => {
+			let (kind, input) = match name {
+				"shell" => (super::pod::SHELL, input),
+				"code_interpreter" => (super::pod::PYTHON, input),
+				_ => {
+					let command = parse::<documents::Convert>(input)?.command(name)?;
+					("document", serde_json::to_value(command)?)
+				}
 			};
 			// Commands run only in the Execution Pod of the Run's Scratch Space (#745).
 			let pod = scope.pod(run).await?.ok_or_else(|| {
@@ -482,16 +487,17 @@ async fn dispatch(
 		"skill_list" | "skill_load" | "skill_read" => {
 			scope.execute(Action::Skill(name), area, input, key).await?
 		}
-		"shell_poll" | "shell_cancel" | "python_poll" | "python_cancel" => {
+		"shell_poll" | "shell_cancel" | "python_poll" | "python_cancel" | "document_poll"
+		| "document_cancel" => {
 			scope
 				.execute(
 					Action::Control {
-						kind: if name.starts_with("python_") {
-							"code_interpreter"
-						} else {
-							"shell"
+						kind: match name {
+							"python_poll" | "python_cancel" => super::pod::PYTHON,
+							"document_poll" | "document_cancel" => "document",
+							_ => super::pod::SHELL,
 						},
-						cancel: matches!(name, "shell_cancel" | "python_cancel"),
+						cancel: name.ends_with("_cancel"),
 					},
 					area,
 					input,

@@ -452,3 +452,155 @@ async fn cancelling_the_run_stops_its_commands_in_the_pod(#[future] pod: Pod) {
 	assert_eq!(result["termination_confirmed"], true);
 	p.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_narrow_allowance(
+	#[future] pod: Pod,
+) {
+	use aidash_domain::{context::ContextEvent, registry::EntityRef};
+	use aidash_server::authorization::{
+		Authorization, identity::Actor, services::execution::testing::start_conducted_handoff,
+	};
+
+	let p = pod.await;
+	let agent = EntityRef {
+		id: "research".into(),
+		version: "1.1.0".into(),
+	};
+	let topology =
+		common::fixture_topology_with_tools(&p.f, &agent, &["shell", "file_read", "file_search"])
+			.await;
+	let Actor::Subject(identity) = (Authorization {
+		pool: p.f.store.pool.clone(),
+	})
+	.authenticate(&p.token)
+	.await
+	.unwrap() else {
+		panic!("fixture subject credential");
+	};
+	let handoff = start_conducted_handoff(
+		&p.f,
+		&identity,
+		"Author a Skill",
+		"Check the authoring workflow.",
+		"Load the authoring Skill and read its validator.",
+		&topology,
+		Some(aidash_domain::TaskModel {
+			model: EntityRef {
+				id: "model".into(),
+				version: "1.0.0".into(),
+			},
+			reasoning_effort: None,
+		}),
+		None,
+	)
+	.await
+	.unwrap();
+	let worker = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+
+	async fn tool_result(
+		p: &Pod,
+		worker: &aidash_server::harness::Harness,
+		run: Uuid,
+		name: &str,
+		args: Value,
+	) -> Value {
+		let id = Uuid::new_v4().to_string();
+		p.runner.state.lock().unwrap().script.push_back(json!({
+			"role":"assistant", "content":null, "tool_calls":[{
+				"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}
+			}]
+		}));
+		for _ in 0..80 {
+			let run = p.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+			if let Some(result) = run
+				.context
+				.history
+				.iter()
+				.find_map(|entry| match &entry.event {
+					ContextEvent::Tool { call, result } if call.name == name => {
+						Some(result.clone())
+					}
+					_ => None,
+				}) {
+				return result;
+			}
+			assert!(!run.phase().is_terminal(), "{:?}", run.error);
+			if !worker.worker_once().await.unwrap() {
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			}
+		}
+		panic!("Participant did not record the {name} result");
+	}
+
+	let run = handoff.agent_run.id;
+	let listed = tool_result(&p, &worker, run, "skill_list", json!({})).await;
+	let skill = listed["result"]["skills"]
+		.as_array()
+		.unwrap_or_else(|| panic!("{listed}"))
+		.iter()
+		.find(|skill| skill["name"] == "Skill authoring")
+		.expect("the default authoring Skill is discoverable");
+	let loaded = tool_result(
+		&p,
+		&worker,
+		run,
+		"skill_load",
+		json!({
+			"skill_id":skill["skill_id"], "expected_digest":skill["digest"]
+		}),
+	)
+	.await;
+	assert_eq!(loaded["result"]["loaded"], true, "{loaded}");
+	let script = tool_result(
+		&p,
+		&worker,
+		run,
+		"skill_read",
+		json!({
+			"skill":{"id":"aidash.skill-creator","version":"1.0.0"},
+			"path":"scripts/quick_validate.py"
+		}),
+	)
+	.await;
+	assert!(
+		script["text"]
+			.as_str()
+			.is_some_and(|text| text.contains("def validate_skill")),
+		"{script}"
+	);
+
+	let requests = std::mem::take(&mut p.runner.state.lock().unwrap().model_requests);
+	let tools = requests[0]["tools"].as_array().unwrap();
+	for name in [
+		"shell",
+		"file_read",
+		"skill_list",
+		"skill_load",
+		"skill_read",
+	] {
+		assert!(
+			tools.iter().any(|tool| tool["function"]["name"] == name),
+			"missing {name}"
+		);
+	}
+	assert!(
+		!tools
+			.iter()
+			.any(|tool| tool["function"]["name"] == "code_interpreter")
+	);
+	assert!(
+		!requests[0]["messages"]
+			.to_string()
+			.contains("# Skill Creator")
+	);
+	assert!(
+		requests.last().unwrap()["messages"]
+			.to_string()
+			.contains("# Skill Creator")
+	);
+	p.close().await;
+}

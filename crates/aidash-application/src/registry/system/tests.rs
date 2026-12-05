@@ -370,6 +370,33 @@ async fn seeding_a_develop_registry_preserves_every_existing_declaration() {
 		writer.insert_definition(entry).await.unwrap();
 	}
 	seed(&mut writer, &validation, NODE).await.unwrap();
+	let mut fresh = Writer::default();
+	seed(&mut fresh, &validation, NODE).await.unwrap();
+	for id in aidash_domain::registry::bindings::builtin_skills::IDS {
+		let upgraded = writer.definition(id, "1.0.0").await.unwrap();
+		assert_eq!(upgraded, fresh.definition(id, "1.0.0").await.unwrap());
+		assert!(is_builtin(&upgraded));
+	}
+	let authoring = writer
+		.definition("aidash.skill-creator", "1.0.0")
+		.await
+		.unwrap();
+	assert_eq!(
+		authoring.config["upstream_revision"],
+		"b9e19e6f44773509fbdd7001d77ff41a49a486c1"
+	);
+	let files = aidash_domain::registry::rules::skill_files(&authoring).unwrap();
+	assert!(
+		files
+			.iter()
+			.any(|file| file.path == "LICENSE.txt" && file.content.contains("Apache License"))
+	);
+	assert!(
+		files
+			.iter()
+			.any(|file| file.path == "scripts/quick_validate.py"
+				&& file.content.contains("def validate_skill"))
+	);
 	for entry in original {
 		assert_eq!(
 			writer.definition(&entry.id, &entry.version).await.unwrap(),
@@ -387,6 +414,65 @@ async fn seeding_a_develop_registry_preserves_every_existing_declaration() {
 		}
 	}
 }
+#[tokio::test]
+async fn a_deferred_agent_can_load_the_release_authoring_skill_and_remove_a_default() {
+	use crate::registry::bindings::{catalog::LookupCatalog, resolve};
+	use aidash_domain::exposure::{self, DeferredBudgets, ExposureState};
+	use aidash_domain::registry::bindings::QualifiedRef;
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut writer = Writer::default();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	let agent: Entry = serde_json::from_value(json!({
+		"id":"author", "version":"1.0.0", "kind":"agent",
+		"name":{"en":"Author"}, "description":{"en":"Write Skills"},
+		"config":{"instructions":"Use Skills when needed.", "exposure":{"version":"deferred@1"},
+			"remove_default":["aidash.excel"]}
+	}))
+	.unwrap();
+	let identity = QualifiedRef {
+		registry_deployment: NODE.into(),
+		id: agent.id.clone(),
+		version: agent.version.clone(),
+	};
+	let snapshot = resolve(
+		&mut LookupCatalog {
+			definitions: &mut writer,
+			node: NODE,
+		},
+		&validation,
+		identity,
+		&agent,
+		false,
+	)
+	.await
+	.unwrap();
+	let catalog = exposure::catalog(&snapshot, &BTreeMap::new(), &[], None).unwrap();
+	assert!(!catalog.iter().any(|capability| capability.name == "Excel"));
+	let authoring = catalog
+		.iter()
+		.find(|capability| capability.name == "Skill authoring")
+		.unwrap();
+	assert!(!authoring.eager);
+	let loaded = exposure::load(
+		&DeferredBudgets::default(),
+		&catalog,
+		&ExposureState::default(),
+		&authoring.alias,
+		&authoring.digest,
+		1,
+	)
+	.unwrap();
+	assert!(loaded["exposure_update"].is_object(), "{loaded}");
+	assert!(
+		authoring.detail["files"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|file| file["path"] == "SKILL.md")
+	);
+}
+
 #[async_trait::async_trait]
 impl DefinitionLookup for Writer {
 	async fn definition(&mut self, id: &str, version: &str) -> Result<Entry> {
@@ -753,5 +839,48 @@ fn configurator_sandbox_metadata_is_limited_to_pinned_local_operations() {
 		},
 	] {
 		assert!(sandbox_operation(&agent, &target).is_none());
+	}
+}
+
+#[tokio::test]
+async fn each_builtin_agent_is_seeded_and_canonical() {
+	use aidash_domain::registry::bindings::AgentBindings;
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut writer = Writer::default();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	for id in agents::IDS {
+		let entry = writer.definition(id, agents::VERSION).await.unwrap();
+		assert!(is_builtin(&entry), "{id}");
+		assert!(builtin_reference(&EntityRef {
+			id: id.into(),
+			version: agents::VERSION.into(),
+		}));
+		let config: AgentBindings = serde_json::from_value(entry.config.clone()).unwrap();
+		assert!(config.model.is_none(), "{id}");
+		assert!(config.exposure_policy().is_deferred(), "{id}");
+		let mut changed = entry;
+		changed.config["instructions"] = json!("Different instructions");
+		assert!(!is_builtin(&changed), "{id}");
+	}
+	let reviewer = writer
+		.definition("aidash.code-reviewer", agents::VERSION)
+		.await
+		.unwrap();
+	let aliases = reviewer.normalized_bindings(NODE).unwrap();
+	for binding in aliases {
+		assert!(
+			!matches!(
+				binding.binding.target.id.as_str(),
+				"aidash.shell"
+					| "aidash.apply_patch"
+					| "aidash.code_interpreter"
+					| "aidash.attachment_copy"
+					| "aidash.task_delegate"
+			),
+			"{:?}",
+			binding.binding.target
+		);
 	}
 }

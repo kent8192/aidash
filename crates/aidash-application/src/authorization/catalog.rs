@@ -95,12 +95,6 @@ async fn admit(
 	tool: Option<&str>,
 	users: &[EntityRef],
 ) -> Result<Entry> {
-	if scope.inherited_lease()
-		&& !scope.approved(reference)
-		&& !crate::registry::system::builtin_reference(reference)
-	{
-		return Err(catalog_refusal(action));
-	}
 	// A cache hit already holds the distribution lock taken by its first
 	// admission in this transaction; a new admission takes it before reading
 	// the restriction so a concurrent change cannot slip in between.
@@ -156,6 +150,12 @@ async fn current_definition(
 		None => return Err(catalog_refusal(action)),
 	};
 	let entry: Entry = serde_json::from_value(document)?;
+	if scope.inherited_lease()
+		&& !scope.approved(reference)
+		&& !crate::registry::system::can_admit_without_catalog_approval(&entry)
+	{
+		return Err(catalog_refusal(action));
+	}
 	if let Some(projection) = &entry.installation
 		&& (projection.contract != 1 || projection.tenant != scope.tenant())
 	{
@@ -197,7 +197,7 @@ pub async fn list(scope: &mut dyn CatalogScope, search: &Search) -> Result<Vec<E
 		let direct_user = scope.direct_user(&reference);
 		if (!scope.inherited_lease()
 			|| scope.approved(&reference)
-			|| crate::registry::system::is_builtin(&entry))
+			|| crate::registry::system::can_admit_without_catalog_approval(&entry))
 			&& scope.permits_restriction(&reference, &direct_user).await?
 			&& scope.active(&entry).await?
 			&& search.matches(&entry)

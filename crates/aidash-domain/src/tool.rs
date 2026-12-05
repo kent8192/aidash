@@ -8,6 +8,7 @@ pub mod configurator;
 pub use concurrency::Concurrency;
 pub mod contract;
 pub use contract::*;
+pub mod preinstalled;
 pub mod provider_tools;
 pub mod providers;
 pub mod refusal;

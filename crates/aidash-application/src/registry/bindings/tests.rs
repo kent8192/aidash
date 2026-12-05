@@ -2745,6 +2745,18 @@ async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
 	let [guide, agent] = conductor::definitions(NODE).unwrap();
 	let mut catalog = Catalog::new();
 	catalog.insert(guide);
+	let page = aidash_domain::registry::bindings::builtin_agents::page_target(NODE);
+	let mut reader = entry(
+		&page.id,
+		"tool",
+		serde_json::to_value(
+			aidash_domain::tool::providers::research_descriptor(NODE, "research.page@1", "fetch")
+				.unwrap(),
+		)
+		.unwrap(),
+	);
+	reader.version = page.version.clone();
+	catalog.insert(reader);
 	for &operation in aidash_domain::tool::conductor::TOOLS {
 		catalog.core(operation);
 	}
@@ -2763,13 +2775,23 @@ async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
 	.await
 	.unwrap();
 	snapshot.validate().unwrap();
+	assert!(
+		snapshot
+			.bindings
+			.iter()
+			.any(|binding| binding.identity == page && binding.excluded_reason.is_none())
+	);
 	for binding in snapshot.bindings {
 		assert_ne!(binding.definition.kind, "memory");
 		if binding.definition.kind == "tool" {
 			let descriptor: ToolDescriptor =
 				serde_json::from_value(binding.definition.config).unwrap();
-			assert!(aidash_domain::tool::conductor::allows(
-				&descriptor.operation
+			let contract = descriptor.declared_contract(binding.identity).unwrap();
+			assert!(aidash_domain::tool::conductor::permits_tool(
+				conductor::ID,
+				conductor::VERSION,
+				&descriptor,
+				&contract,
 			));
 		}
 	}

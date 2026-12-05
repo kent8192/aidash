@@ -1993,7 +1993,17 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 			}
 		}
 		if run.agent_id == aidash_domain::tool::conductor::ID {
-			tools.retain(|name, _| aidash_domain::tool::conductor::allows(name));
+			// The snapshot has already checked each operation against the
+			// Conductor's role. Drop intrinsic tools added after that check.
+			let snapshot = run.context.binding_snapshot.as_deref().ok_or_else(|| {
+				aidash_application::Error::Invalid("Conductor has no Binding snapshot".into())
+			})?;
+			tools.retain(|name, _| {
+				snapshot.bindings.iter().any(|binding| {
+					binding.excluded_reason.is_none()
+						&& binding.alias.as_deref() == Some(name.as_str())
+				})
+			});
 		}
 		// Last, so the coordination and journal tools added above are filtered too.
 		self.authority

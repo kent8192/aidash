@@ -459,7 +459,7 @@ A definition the Deployment provides to every Tenant, one Aidash itself defines 
 _Avoid_: system entry, core definition, host package
 
 **Preinstalled tool**:
-A tool Aidash provides in every Tenant's Registry whose work is to reach something outside the Deployment, such as a Web page, a model provider's own tool or a service like GitHub. It is not a Built-in definition. It is listed from the start but does nothing until the Tenant gives it a Catalog Approval, and, where the outside service needs a sign-in, until the person whose Run uses it connects their own account. A Tenant cannot delete one, only hide it.
+A tool Aidash provides in every Tenant's Registry whose work is to reach something outside the Deployment, such as a Web page, a search service, a model provider's own tool or a service like GitHub. It is not a Built-in definition. Its operations that only read need no approval; an operation with effects needs a Catalog Approval and a Tool call approval. It calls its service without a sign-in first and asks the person to connect only when the service refuses. A Tenant Administrator can switch one off; no Tenant can delete one.
 _Avoid_: built-in tool (works inside Aidash), default tool (bound implicitly), bundled tool, stock tool, Marketplace Listing
 
 **Tenant Configurator**:
@@ -953,8 +953,12 @@ _Avoid_: model override, default model, Tenant default model
 
 ### Web pages
 
+**Web request**:
+A Preinstalled tool that sends one HTTP request with any method to a public address and gives the Run the response. GET and HEAD only read; other methods have effects and need approval. It carries no credentials and has no fixed size or time limit.
+_Avoid_: HTTP tool (a Tenant's own HTTP definition), outbound_get, fetch
+
 **Page reading**:
-A Preinstalled tool that fetches one public Web page, or one part of a long one, and gives the Run its text; a PDF page that carries no text comes back as an image. Each call needs a Tool call approval and fetches the page again, and what it returned is kept only in the Run's Context Journal, like any tool result. Aidash does not check that text a Run publishes cites only pages it read. The Data Protection Level does not govern it.
+A Preinstalled tool that fetches one public Web page, or one part of a long one, and gives the Run its text; a PDF page that carries no text comes back as an image. It only reads, so it needs no approval. Each call fetches the page again, and what it returned is kept only in the Run's Context Journal, like any tool result. Aidash does not check that text a Run publishes cites only pages it read. The Data Protection Level does not govern it.
 _Avoid_: Research (former category), Research operation, Web disclosure approval (former name of its Tool call approval), Document snapshot, Source citation, Evidence Revocation, web open
 
 **URL intent**:

@@ -48,13 +48,31 @@ pub(crate) async fn prepare(
 ) -> Result<Value> {
 	let mut scope = crate::bootstrap::approval_scope(Some(store), access);
 	scope.run = Some(Box::new(run.clone()));
-	aidash_application::capabilities::approvals::prepare(
-		&mut scope,
-		&run.metadata(),
-		area.id,
-		input.into(),
-	)
-	.await
+	let metadata = run.metadata();
+	let read = run
+		.context
+		.binding_snapshot
+		.as_deref()
+		.map(aidash_domain::exposure::ExposurePolicy::of_snapshot)
+		.transpose()?
+		.is_some_and(|policy| policy.is_deferred());
+	if read {
+		aidash_application::capabilities::approvals::prepare_read(
+			&mut scope,
+			&metadata,
+			area.id,
+			input.into(),
+		)
+		.await
+	} else {
+		aidash_application::capabilities::approvals::prepare(
+			&mut scope,
+			&metadata,
+			area.id,
+			input.into(),
+		)
+		.await
+	}
 	.map_err(Into::into)
 }
 pub(crate) async fn view(

@@ -322,6 +322,7 @@ impl Plugin {
 			}
 			ToolConfig::Native { .. } => Err(Error::Invalid("unknown native tool".into())),
 			ToolConfig::Http { secret_owner, .. } | ToolConfig::Mcp { secret_owner, .. } => {
+				let preinstalled = crate::registry::system::is_preinstalled(&self.entry);
 				let (endpoint, tool_name, kind, secret) = match &self.config {
 					ToolConfig::Mcp {
 						endpoint,
@@ -357,6 +358,12 @@ impl Plugin {
 						aidash_domain::identity::commands::connections::Kind::PersonalSecret,
 						Some(secret.clone()),
 					),
+					ToolConfig::Http { endpoint, .. } if preinstalled => (
+						endpoint,
+						"",
+						aidash_domain::identity::commands::connections::Kind::Connection,
+						None,
+					),
 					_ => return transport.invoke(&self.config, input, key, None).await,
 				};
 				use aidash_domain::identity::commands::connections::Kind;
@@ -373,7 +380,7 @@ impl Plugin {
 					(Kind::Connection, None) => (kind, None),
 					(Kind::PersonalSecret, _) => (kind, Some(endpoint.clone())),
 				};
-				if let Some(resource) = resource {
+				if let Some(resource) = resource.as_ref() {
 					let call = aidash_domain::identity::commands::connections::ConnectionCall {
 						tool_key:
 							aidash_domain::identity::commands::connections::ToolKey::Registry {
@@ -391,7 +398,7 @@ impl Plugin {
 								id: self.entry.id.clone(),
 								version: self.entry.version.clone(),
 							},
-						resource,
+						resource: resource.clone(),
 						tool_name: tool_name.into(),
 						arguments: input.clone(),
 						idempotency_key: key.into(),
@@ -425,7 +432,7 @@ impl Plugin {
 								))
 							})?,
 					)
-				} else if let ToolConfig::Mcp { endpoint, .. } = &self.config {
+				} else if matches!(self.config, ToolConfig::Mcp { .. }) || preinstalled {
 					let call = tenant_secret_call(&self.config, ctx.run, endpoint)?;
 					connection_for(ctx.operations, endpoint, call, key).await?
 				} else {
@@ -438,20 +445,38 @@ impl Plugin {
 					(Some(connection), _) => Some(connection),
 					(None, Some((name, endpoint))) => {
 						let call = tenant_secret_call(&self.config, ctx.run, endpoint)?;
-						match ctx
-							.operations
-							.tenant_secret_for(name, endpoint, *secret_owner, call, key)
-							.await
-						{
-							Ok(secret) => Some(secret),
-							Err(error) => {
-								return crate::tenant_secrets::personal_error_value(&error)
-									.ok_or(error);
+						if preinstalled {
+							ctx.operations
+								.preinstalled_secret(name, endpoint, *secret_owner, call, key)
+								.await?
+						} else {
+							match ctx
+								.operations
+								.tenant_secret_for(name, endpoint, *secret_owner, call, key)
+								.await
+							{
+								Ok(secret) => Some(secret),
+								Err(error) => {
+									return crate::tenant_secrets::personal_error_value(&error)
+										.ok_or(error);
+								}
 							}
 						}
 					}
 					(None, None) => None,
 				};
+				if preinstalled
+					&& secret.is_none()
+					&& !ctx.operations.allows_anonymous_preinstalled_calls()
+				{
+					let resource = resource.ok_or(Error::Forbidden)?;
+					let resource = aidash_domain::oauth_connections::canonical_resource(&resource)?;
+					return Err(Error::Connection(
+						aidash_domain::agent_plugin::ConnectionCause::ConnectionRequired {
+							resource,
+						},
+					));
+				}
 				transport
 					.invoke(&self.config, input, key, secret.as_ref())
 					.await

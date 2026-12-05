@@ -113,6 +113,7 @@ pub struct Store {
 	/// Deployments are signed and gated by, for callers that hold a Store and
 	/// no Federation runtime (ADR 0064).
 	pub egress: aidash_integrations::federation::Egress,
+	pub(crate) egress_prices: aidash_domain::egress::price::EgressPrices,
 	pub data_protection_floor: aidash_domain::data_protection::Level,
 	/// The Deployment's ceilings on Tenants' Test Limits from
 	/// `[workbench_test_limits]` (#361).
@@ -633,6 +634,7 @@ impl Store {
 			schedule_tier: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
 			preview_limits: aidash_domain::preview::live::Limits::default(),
 			capacity: Default::default(),
+			egress_prices: Default::default(),
 			preview_domain: None,
 			preview_pod_port: None,
 			recovery_cursors: Default::default(),
@@ -801,6 +803,7 @@ impl Store {
 			stdio_sessions: self.stdio_sessions.clone(),
 			browser_sessions: self.browser_sessions.clone(),
 			egress: self.egress.clone(),
+			egress_prices: self.egress_prices,
 			data_protection_floor: self.data_protection_floor,
 			test_limit_ceilings: self.test_limit_ceilings,
 			duty_poll: self.duty_poll,
@@ -881,6 +884,7 @@ impl Store {
 			stdio_sessions: self.stdio_sessions.clone(),
 			browser_sessions: self.browser_sessions.clone(),
 			egress: self.egress.clone(),
+			egress_prices: self.egress_prices,
 			data_protection_floor: self.data_protection_floor,
 			test_limit_ceilings: self.test_limit_ceilings,
 			duty_poll: self.duty_poll,
@@ -1671,7 +1675,17 @@ impl Store {
 			{
 				standing.duty = duty;
 			}
+			use aidash_domain::role_prompts::{Pinned, Position, Requester};
+			let requester = if claimed.started_by_duty.is_some() {
+				Requester::Duty
+			} else if agent.id == aidash_domain::tool::conductor::ID {
+				Requester::PersonThroughConductor
+			} else {
+				Requester::PersonDirect
+			};
 			let context = crate::context::Context {
+				role_prompt: role_prompts_enabled()
+					.then(|| Pinned::new(requester, Position::for_agent(&agent.id))),
 				binding_snapshot: Some(Box::new(snapshot)),
 				standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
 				..Default::default()
@@ -6109,3 +6123,8 @@ mod declined_calls;
 
 #[cfg(test)]
 mod gateway_pool_tests;
+
+/// Deployment opt-in for the role-prompt evaluation. Read only at Run admission.
+pub(crate) fn role_prompts_enabled() -> bool {
+	std::env::var("AIDASH_ROLE_PROMPTS").as_deref() == Ok("true")
+}

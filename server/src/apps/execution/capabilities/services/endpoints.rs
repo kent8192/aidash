@@ -963,8 +963,10 @@ pub(crate) async fn command_output_download(
 				.await?;
 		if operation.run_id != run.id
 			|| operation.principal != access.identity.subject
-			|| !matches!(operation.kind.as_str(), "shell" | "code_interpreter")
-		{
+			|| !matches!(
+				operation.kind.as_str(),
+				"shell" | "code_interpreter" | "document"
+			) {
 			return Err(Error::NotFound("command output unavailable".into()));
 		}
 		let mut files = serde_json::from_value::<Vec<FileEntry>>(

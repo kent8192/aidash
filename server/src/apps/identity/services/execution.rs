@@ -510,6 +510,42 @@ impl WorkerAuthority {
 		let mut access = self.access.write().await;
 		crate::apps::workspaces::repositories::conducted::request_context(&mut access, thread).await
 	}
+	pub(crate) async fn filter_exposure_specifications(
+		&self,
+		run: &Run,
+		specs: &mut std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec>,
+	) -> Result<()> {
+		use aidash_application::authorization::tools::filter_subnode;
+		use aidash_domain::tool::providers::ToolDescriptor;
+		let snapshot = run
+			.context
+			.binding_snapshot
+			.as_ref()
+			.ok_or(Error::Forbidden)?;
+		let mut contracts = std::collections::BTreeMap::new();
+		for binding in &snapshot.bindings {
+			if let Some(alias) = &binding.alias
+				&& binding.excluded_reason.is_none()
+				&& specs.contains_key(alias)
+			{
+				let descriptor: ToolDescriptor =
+					serde_json::from_value(binding.definition.config.clone())?;
+				contracts.insert(
+					alias.clone(),
+					descriptor.declared_contract(binding.identity.clone())?,
+				);
+			}
+		}
+		let repository = crate::bootstrap::agent_tool_repository(None, &self.access, run);
+		if filter_subnode(&repository, &mut contracts, Clone::clone)
+			.await?
+			.is_some()
+		{
+			specs.retain(|alias, _| contracts.contains_key(alias));
+		}
+		Ok(())
+	}
+
 	pub(crate) async fn subnode_coordination(
 		&self,
 		run: &Run,
@@ -791,7 +827,23 @@ impl WorkerAuthority {
 						.map_err(|error| aidash_application::Error::Invalid(error.to_string()))?;
 				let mut scope = crate::bootstrap::approval_scope(Some(store), &mut access);
 				scope.run = Some(Box::new(run.clone()));
-				let begun = home_begin(&mut scope, &metadata, area.id, outbound).await?;
+				let read = run
+					.context
+					.binding_snapshot
+					.as_deref()
+					.map(aidash_domain::exposure::ExposurePolicy::of_snapshot)
+					.transpose()?
+					.is_some_and(|policy| policy.is_deferred());
+				let begun = if read {
+					HomeOutbound::Settled(
+						aidash_application::capabilities::approvals::prepare_read(
+							&mut scope, &metadata, area.id, outbound,
+						)
+						.await?,
+					)
+				} else {
+					home_begin(&mut scope, &metadata, area.id, outbound).await?
+				};
 				Ok((area, begun))
 			}
 			.await;
@@ -1120,6 +1172,18 @@ impl WorkerAuthority {
 		key: &str,
 		shared_read: bool,
 	) -> Result<Value> {
+		if matches!(name, "skill_list" | "skill_load") {
+			let outer = self.access.write().await;
+			let mut access = Access::under_lease(&outer).await?;
+			let result =
+				Self::release_skill_tool(store, &mut access, run, name, input.clone()).await;
+			match access.finish(result).await {
+				Ok(Some(result)) => return Ok(json!({"status":"completed","result":result})),
+				Ok(None) => {}
+				Err(error) => return blocked(key, error),
+			}
+		}
+
 		if matches!(name, "live_preview_start" | "live_preview_stop") {
 			return self.live_preview_tool(store, run, name, input).await;
 		}
@@ -1138,6 +1202,209 @@ impl WorkerAuthority {
 			)),
 			Err(error) => blocked(key, error),
 		}
+	}
+
+	fn release_skill_tool<'a>(
+		store: &'a Store,
+		access: &'a mut Access,
+		run: &'a Run,
+		name: &'a str,
+		input: Value,
+	) -> futures_util::future::BoxFuture<'a, Result<Option<Value>>> {
+		Box::pin(async move {
+			crate::apps::execution::repositories::subnodes::require_writable(
+				access.tx.native_mut(),
+				run.thread_id,
+			)
+			.await?;
+			crate::capabilities::skills::release_tool(store, access, run, name, input).await
+		})
+	}
+
+	async fn admit_web_request(
+		store: &Store,
+		access: &mut Access,
+		run: &Run,
+		input: Value,
+	) -> Result<aidash_domain::capabilities::sessions::Area> {
+		use aidash_application::ports::capabilities::files::FileScopePort as _;
+		use aidash_domain::tool::preinstalled::WEB_REQUEST_OPERATION;
+
+		let metadata = run.metadata();
+		let mut scope = crate::bootstrap::file_scope(Some(store), access, Some(run));
+		aidash_application::capabilities::files::admit_tool(
+			&mut scope,
+			&metadata,
+			WEB_REQUEST_OPERATION,
+			input,
+		)
+		.await?;
+		Ok(scope.for_run(&metadata).await?)
+	}
+
+	pub(crate) async fn web_request(
+		&self,
+		store: &Store,
+		run: &Run,
+		input: Value,
+	) -> Result<Value> {
+		use crate::apps::execution::repositories::scope_egress::post_web_traffic;
+		use crate::apps::identity::repositories::{budgets, catalog_approvals};
+		use aidash_application::egress::Direction;
+		use aidash_domain::tool::preinstalled::{WEB_REQUEST_OPERATION, web_request_effect};
+		use futures_util::TryFutureExt as _;
+		use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+		if !run.is_local(store.deployment.as_str()) {
+			return Err(Error::Forbidden);
+		}
+		let arguments: aidash_application::web_request::Input =
+			serde_json::from_value(input.clone())?;
+		let mut outer = self.access.write().await;
+		let tenant = outer.identity.tenant.clone();
+		outer.suspend().await?;
+		drop(outer);
+		let budget_scope = aidash_domain::egress::ScopeId {
+			tenant: tenant.clone(),
+			node: run.node.as_str().into(),
+			scratch_space: run.id,
+		};
+		let memory = store
+			.capabilities
+			.0
+			.egress
+			.as_ref()
+			.and_then(|settings| settings.memory_limit_bytes);
+		let slot = aidash_integrations::egress::web_request_slot(&budget_scope, memory).await?;
+		let mut outer = self.access.write().await;
+		self.refresh_pod_file_authority(&mut outer, store, run)
+			.await?;
+		Self::remember_file_catalog(&mut outer, run, Some(WEB_REQUEST_OPERATION)).await?;
+		let mut access = Access::under_lease(&outer).await?;
+		let admitted = async {
+			let area = Self::admit_web_request(store, &mut access, run, input.clone()).await?;
+			let snapshot = run
+				.context
+				.binding_snapshot
+				.as_ref()
+				.ok_or(Error::Forbidden)?;
+			if web_request_effect(&arguments.method) != aidash_domain::tool::ToolEffect::ReadOnly {
+				let binding = snapshot.operation(WEB_REQUEST_OPERATION)?;
+				let node = access.catalog_node().await?;
+				catalog_approvals::require_current(
+					&mut access.tx,
+					&access.identity.tenant,
+					&node,
+					&binding.identity.local(),
+				)
+				.await?;
+			}
+			let (gate, _) = budgets::gate(access.tx.as_mut(), run.id, chrono::Utc::now()).await?;
+			budgets::admit(gate)?;
+			let free_bytes = store.capabilities.free_bytes(&mut access).await?;
+			Ok((area, free_bytes))
+		}
+		.await;
+		let (area, free_bytes) = access.finish(admitted).await?;
+		outer.suspend().await?;
+		drop(outer);
+		let tenant_name = tenant.as_str();
+		let run_id = run.id;
+		let mut response = aidash_integrations::web_request::send(
+			&arguments.method,
+			&arguments.url,
+			arguments.body,
+			|previous, total| {
+				post_web_traffic(store, tenant_name, run_id, Direction::Sent, previous, total)
+					.err_into()
+			},
+		)
+		.await?;
+		let status = response.status().as_u16();
+		let final_origin = response.url().origin().ascii_serialization();
+		let media_type = response
+			.headers()
+			.get(reqwest::header::CONTENT_TYPE)
+			.and_then(|value| value.to_str().ok())
+			.map(str::to_owned);
+		tokio::fs::create_dir_all(&store.capabilities.0.storage).await?;
+		let path = store.capabilities.0.storage.clone();
+		let temp = tokio::task::spawn_blocking(move || tempfile::tempfile_in(path))
+			.await
+			.map_err(|error| Error::External(error.to_string()))??;
+		let mut body = tokio::fs::File::from_std(temp);
+		let mut bytes = 0u64;
+		let mut charged = 0u64;
+		let download: Result<()> = async {
+			while let Some(chunk) = response
+				.chunk()
+				.await
+				.map_err(aidash_integrations::http_error)?
+			{
+				bytes = bytes
+					.checked_add(chunk.len() as u64)
+					.ok_or(Error::Forbidden)?;
+				if bytes - charged >= aidash_integrations::egress::BATCH_BYTES {
+					let previous = std::mem::replace(&mut charged, bytes);
+					post_web_traffic(store, &tenant, run.id, Direction::Received, previous, bytes)
+						.await?;
+				}
+				if let Some(free) = free_bytes
+					&& bytes > free
+				{
+					return Err(Error::Conflict(
+						"Web request response exceeds the Tenant's remaining storage".into(),
+					));
+				}
+				body.write_all(&chunk).await?;
+			}
+			Ok(())
+		}
+		.await;
+		if bytes > charged {
+			post_web_traffic(store, &tenant, run.id, Direction::Received, charged, bytes).await?;
+		}
+		download?;
+		drop(slot);
+		body.rewind().await?;
+		let preview_bytes = crate::apps::execution::repositories::files::run_read_bytes(Some(run));
+		let mut preview = Vec::new();
+		(&mut body)
+			.take(preview_bytes as u64)
+			.read_to_end(&mut preview)
+			.await?;
+		let text = String::from_utf8(preview).ok();
+		body.rewind().await?;
+		let mut outer = self.access.write().await;
+		self.refresh_pod_file_authority(&mut outer, store, run)
+			.await?;
+		Self::remember_file_catalog(&mut outer, run, Some(WEB_REQUEST_OPERATION)).await?;
+		let mut access = Access::under_lease(&outer).await?;
+		let published = async {
+			let current = Self::admit_web_request(store, &mut access, run, input).await?;
+			if current.id != area.id {
+				return Err(Error::Conflict("Web request output area changed".into()));
+			}
+			let mut pending = store
+				.capabilities
+				.begin_object(&mut access, Some(area.id), "network_output", bytes)
+				.await?;
+			let mut buffer = vec![0; 64 * 1024];
+			loop {
+				let read = body.read(&mut buffer).await?;
+				if read == 0 {
+					break;
+				}
+				pending.write_block(&buffer[..read]).await?;
+			}
+			let (file_id, digest) = pending.finish(&mut access, None).await?;
+			Ok(
+				json!({"http_status":status,"origin":final_origin,"content_type":media_type,
+				"text":text,"body_in_file":bytes > preview_bytes as u64 || text.is_none(),
+				"body":{"area_id":area.id,"file_id":file_id,"digest":digest,"bytes":bytes}}),
+			)
+		}
+		.await;
+		access.finish(published).await
 	}
 
 	pub(crate) fn drive_tool<'a>(
@@ -2425,6 +2692,18 @@ impl WorkerAuthority {
 			.await;
 		access.lists = lists;
 		result
+	}
+
+	pub(crate) async fn release_skill_loaded(
+		&self,
+		run: &Run,
+		binding: &aidash_domain::registry::bindings::ResolvedBinding,
+	) -> Result<bool> {
+		let outer = self.access.read().await;
+		let mut access = Access::under_lease(&outer).await?;
+		access.shared_area = true;
+		let result = crate::capabilities::skills::release_loaded(&mut access, run, binding).await;
+		access.finish(result).await
 	}
 
 	pub async fn skill_context(&self, store: &Store, run: &Run) -> Result<String> {

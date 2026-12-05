@@ -156,6 +156,18 @@ pub async fn resolve_with_model(
 	if conductor {
 		normalized.retain(|item| item.binding.kind != BindingKind::Memory);
 	}
+	let mut builtin_skills = BTreeMap::new();
+	for binding in builtin_skills::bindings(&config, &agent.registry_deployment) {
+		let target = &binding.binding.target;
+		match catalog.definition(target).await {
+			Ok(entry) => {
+				builtin_skills.insert(target.clone(), entry);
+				normalized.push(binding);
+			}
+			Err(crate::Error::NotFound(_)) => {}
+			Err(error) => return Err(error),
+		}
+	}
 	let overrides = NormalizedBinding::member_overrides(&normalized);
 	let mut pending: Vec<_> = normalized
 		.into_iter()
@@ -165,7 +177,7 @@ pub async fn resolve_with_model(
 			lifecycle: None,
 		})
 		.collect();
-	let mut definitions: BTreeMap<QualifiedRef, Entry> = BTreeMap::new();
+	let mut definitions: BTreeMap<QualifiedRef, Entry> = builtin_skills;
 	// Pin the stored entry, not the normalized copy: the receiving Node
 	// compares this digest with its own Registry row.
 	definitions.insert(agent.clone(), stored_agent_definition);
@@ -238,7 +250,13 @@ pub async fn resolve_with_model(
 				.is_some_and(|source| source.requires_skill_support());
 		}
 	}
-	let remote_without_mounted_skills = remote && !source_skill_support;
+	let remote_without_mounted_skills = remote
+		&& !source_skill_support
+		&& !pending.iter().any(|item| {
+			let binding = &item.normalized.binding;
+			binding.kind == BindingKind::Skill
+				&& builtin_skills::contains(&binding.target.id, &binding.target.version)
+		});
 	if !memory_provider && !conductor {
 		pending.push(Pending {
 			normalized: aidash_domain::registry::bindings::memory_defaults::binding(
@@ -272,11 +290,28 @@ pub async fn resolve_with_model(
 			continue;
 		}
 		target.validate()?;
-		// Sandboxed operations are offered by this Deployment. The Configurator
-		// can still configure the Tenant on a Deployment without a runner.
-		if let Some(op) = super::system::configurator::sandbox_operation(&agent, &target) {
-			let descriptor =
-				aidash_domain::tool::providers::core_descriptor(&target.registry_deployment, op)?;
+		use aidash_domain::registry::bindings::builtin_agents::{optional_page, optional_tool};
+		if remote && optional_page(&agent, &target) {
+			// The local page reader does not accept federated Runs.
+			continue;
+		}
+		let optional = optional_tool(&agent, &target);
+		let entry = if let Some(entry) = definitions.get(&target) {
+			entry.clone()
+		} else {
+			match catalog.definition(&target).await {
+				Err(Error::NotFound(_)) if optional => continue,
+				result => result?,
+			}
+		};
+		if entry.id != target.id || entry.version != target.version {
+			return Err(Error::Invalid(
+				"qualified definition lookup returned a different identity".into(),
+			));
+		}
+		// These release-owned Agents also run without the corresponding provider.
+		if optional {
+			let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone())?;
 			match providers.implementation(&descriptor) {
 				Err(Error::Invalid(message)) if message.starts_with("PROVIDER_UNAVAILABLE:") => {
 					continue;
@@ -285,16 +320,6 @@ pub async fn resolve_with_model(
 					result?;
 				}
 			}
-		}
-		let entry = if let Some(entry) = definitions.get(&target) {
-			entry.clone()
-		} else {
-			catalog.definition(&target).await?
-		};
-		if entry.id != target.id || entry.version != target.version {
-			return Err(Error::Invalid(
-				"qualified definition lookup returned a different identity".into(),
-			));
 		}
 		if let Some(projection) = &entry.installation {
 			catalog.installation(projection).await?;
@@ -381,6 +406,10 @@ pub async fn resolve_with_model(
 			}
 			config.exposure_policy().admit_tool(&descriptor)?;
 			let mut contract = providers.contract(&descriptor, &target)?;
+			if optional && remote && contract.reach == aidash_domain::tool::ToolReach::Never {
+				definitions.remove(&target);
+				continue;
+			}
 			if remote_without_mounted_skills
 				&& origin == BindingOrigin::Default
 				&& let Some(previous) = contract.legacy_skill_reach()
@@ -435,10 +464,11 @@ pub async fn resolve_with_model(
 					"mandatory tools retain their canonical aliases".into(),
 				));
 			}
-			if !aidash_domain::tool::conductor::permits(
+			if !aidash_domain::tool::conductor::permits_tool(
 				&agent.id,
 				&agent.version,
-				&descriptor.operation,
+				&descriptor,
+				&contract,
 			) {
 				return Err(Error::Forbidden);
 			}
@@ -486,11 +516,10 @@ pub async fn resolve_with_model(
 				for (companion, suffix) in
 					[(companions.poll, "poll"), (companions.cancel, "cancel")]
 				{
-					let operation = if descriptor.operation == "shell" {
-						format!("shell_{suffix}")
-					} else {
-						format!("python_{suffix}")
-					};
+					let operation = format!(
+						"{}_{suffix}",
+						aidash_domain::tool::providers::lifecycle_stem(&descriptor.operation)
+					);
 					pending.push(Pending {
 						normalized: NormalizedBinding {
 							binding: Binding::tool(companion),
@@ -646,8 +675,9 @@ pub async fn resolve_with_model(
 		}
 		for (reference, kind) in definition_references(&identity, &entry)? {
 			if identity == agent
-				&& super::system::configurator::sandbox_operation(&agent, &reference).is_some()
-				&& !resolved.contains_key(&reference)
+				&& aidash_domain::registry::bindings::builtin_agents::optional_tool(
+					&agent, &reference,
+				) && !resolved.contains_key(&reference)
 			{
 				continue;
 			}

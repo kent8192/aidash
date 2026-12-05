@@ -30,6 +30,36 @@ pub use authority::ScratchAuthority;
 
 const INITIALIZED_KEPT: usize = 4096;
 
+/// Debit Web request message bodies using the Run's ordinary Egress prices and Budget scopes.
+pub(crate) async fn post_web_traffic(
+	store: &Store,
+	tenant: &str,
+	run: Uuid,
+	direction: Direction,
+	previous: u64,
+	cumulative: u64,
+) -> Result<()> {
+	let mut tx = begin_timed(&store.pool, tenant).await?;
+	let now = Utc::now();
+	let traffic = Traffic {
+		prices: store.egress_prices,
+		direction,
+		previous: i64::try_from(previous).map_err(|_| Error::Forbidden)?,
+		cumulative: i64::try_from(cumulative).map_err(|_| Error::Forbidden)?,
+		day: now.date_naive(),
+	};
+	let stopped = traffic
+		.post_for_tenant(store, &mut tx, tenant, Some(run))
+		.await?
+		.stop;
+	tx.commit().await?;
+	traffic.observe(Some(run), now);
+	if stopped {
+		return Err(Error::Refused("egress_budget_exhausted".into()));
+	}
+	Ok(())
+}
+
 /// Durable counters composed with live Scratch Space authority.
 #[derive(Clone)]
 pub struct DurableScopes {

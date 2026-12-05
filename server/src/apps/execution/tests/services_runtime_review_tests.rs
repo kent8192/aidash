@@ -96,6 +96,7 @@ async fn interruption_store(
 		browser_sessions: Default::default(),
 		keyless,
 		egress: Default::default(),
+		egress_prices: Default::default(),
 		data_protection_floor: aidash_domain::data_protection::Level::LOWEST,
 		test_limit_ceilings: Default::default(),
 		duty_poll: std::time::Duration::from_secs(15),

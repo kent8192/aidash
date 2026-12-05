@@ -105,6 +105,82 @@ async fn upstream_auth(
 }
 
 #[rstest::rstest]
+#[case::read("read_only", Some(true), true)]
+#[case::changed_hint("read_only", Some(false), false)]
+#[case::missing_hint("read_only", None, false)]
+#[case::approved_effect("unsafe", None, true)]
+#[tokio::test]
+async fn preinstalled_reads_require_a_positive_hint_before_dispatch(
+	#[case] replay: &str,
+	#[case] hint: Option<bool>,
+	#[case] dispatched: bool,
+) {
+	let server = MockServiceWorker::new();
+	server.handle(
+		rest::post(UrlMatcher::regex("^/mcp$")).respond_with(move |request| {
+			let message: Value = request.body_json().unwrap();
+			let result = match message["method"].as_str().unwrap() {
+				"server/discover" => {
+					return MockResponse::json(json!({
+						"jsonrpc":"2.0","id":message["id"],
+						"error":{"code":-32601,"message":"legacy server"}
+					}))
+					.with_status(400);
+				}
+				"initialize" => json!({
+					"protocolVersion": message["params"]["protocolVersion"],
+					"capabilities": {"tools":{}},
+					"serverInfo": {"name":"fixture","version":"1"},
+				}),
+				"tools/list" => {
+					let mut tool = json!({"name":"lookup","inputSchema":{"type":"object"}});
+					if let Some(read_only) = hint {
+						tool["annotations"] = json!({"readOnlyHint":read_only});
+					}
+					json!({"tools":[tool]})
+				}
+				"tools/call" => json!({"content":[{"type":"text","text":"remote result"}]}),
+				_ => return MockResponse::empty().with_status(202),
+			};
+			MockResponse::json(json!({"jsonrpc":"2.0","id":message["id"],"result":result}))
+		}),
+	);
+	server.start().await;
+	let endpoint = format!("{}/mcp", server.url());
+	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap())
+		.with_preinstalled(true);
+	let mut config = config(endpoint);
+	if let ToolConfig::Mcp {
+		replay: policy,
+		idempotency_argument,
+		..
+	} = &mut config
+	{
+		*policy = replay.into();
+		*idempotency_argument = None;
+	}
+
+	let result = tools.invoke(&config, json!({}), "call-key", None).await;
+
+	let calls = server
+		.all_calls()
+		.iter()
+		.filter(|call| {
+			call.body_json::<Value>()
+				.is_ok_and(|body| body["method"] == "tools/call")
+		})
+		.count();
+	assert_eq!(calls, usize::from(dispatched));
+	if dispatched {
+		assert_eq!(result.unwrap()["content"][0]["text"], "remote result");
+	} else {
+		assert!(
+			matches!(result, Err(Error::Invalid(message)) if message.contains("no longer declares"))
+		);
+	}
+}
+
+#[rstest::rstest]
 #[case::initialize("initialize", 401, "connection_required")]
 #[case::call("tools/call", 401, "connection_required")]
 #[case::scope("tools/call", 403, "connection_scope_insufficient")]

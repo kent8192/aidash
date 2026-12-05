@@ -11,6 +11,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const BINDING_SCHEMA: u8 = 1;
+pub mod builtin_agents;
+pub mod builtin_skills;
 pub mod memory_defaults;
 mod snapshot;
 pub mod source_defaults;
@@ -283,15 +285,14 @@ impl AgentBindings {
 			return Err(Error::Invalid("Provide nonempty Agent instructions, an Agent Plugin Skill, or a Skill or Source Binding".into()));
 		}
 		// Saved definitions name the Workspace tools the Thread tools replace.
-		if self
-			.remove_default
-			.iter()
-			.any(|name| !defaults.contains(&crate::tool::thread_tools::current(name)))
-			|| self.remove_default.iter().collect::<BTreeSet<_>>().len()
-				!= self.remove_default.len()
+		if self.remove_default.iter().any(|name| {
+			!defaults.contains(&crate::tool::thread_tools::current(name))
+				&& !builtin_skills::IDS.contains(&name.as_str())
+		}) || self.remove_default.iter().collect::<BTreeSet<_>>().len()
+			!= self.remove_default.len()
 		{
 			return Err(Error::Invalid(format!(
-				"remove_default accepts unique names from the exposure policy defaults: {}",
+				"remove_default accepts unique built-in Skill IDs or Tool names from the exposure policy defaults: {}",
 				defaults.join(", ")
 			)));
 		}
@@ -1255,11 +1256,11 @@ impl BindingSnapshot {
 			for (reference, kind) in
 				definition_references(&definition.identity, &definition.definition)?
 			{
-				// An unavailable Configurator sandbox operation has no snapshot
+				// An unavailable optional tool has no snapshot
 				// definition or dispatch. All retained edges must match their type.
 				if definition.identity == self.agent
-					&& crate::tool::configurator::sandbox_operation(&self.agent, &reference)
-						.is_some() && !definitions.contains_key(&reference)
+					&& builtin_agents::optional_tool(&self.agent, &reference)
+					&& !definitions.contains_key(&reference)
 				{
 					continue;
 				}

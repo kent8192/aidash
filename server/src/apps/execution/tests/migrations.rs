@@ -298,6 +298,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_preinstalled_integrations"),
+	("registry", "0110_web_request_descriptor"),
 ];
 
 /// Exclude the content-store cutover to seed legacy data for its migration test.
@@ -456,6 +458,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_preinstalled_integrations"),
+	("registry", "0110_web_request_descriptor"),
 ];
 
 /// Goal and Completion Message migrations depend on the Thread and Model Call
@@ -470,6 +474,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0130_goal_judge_model"),
 	("identity", "0131_thread_card_defaults"),
 	("identity", "0132_conductor_model"),
+	("identity", "0133_disabled_preinstalled_tools"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -499,6 +504,8 @@ const REGISTRY_PRUNING_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_preinstalled_integrations"),
+	("registry", "0110_web_request_descriptor"),
 ];
 
 const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
@@ -709,8 +716,8 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0108_agent_resource_kind_state"]);
-	assert_eq!(head("identity"), ["0132_conductor_model"]);
+	assert_eq!(head("registry"), ["0110_web_request_descriptor"]);
+	assert_eq!(head("identity"), ["0133_disabled_preinstalled_tools"]);
 	assert_eq!(head("execution"), ["0242_merge_topology_and_actual_usage"]);
 	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
 	assert_eq!(head("workspaces"), ["0082_nested_threads_state"]);
@@ -3209,6 +3216,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("registry", "0106_saved_topologies"),
 			("registry", "0107_saved_topology_state"),
 			("registry", "0108_agent_resource_kind_state"),
+			("registry", "0109_preinstalled_integrations"),
+			("registry", "0110_web_request_descriptor"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -5963,6 +5972,8 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_saved_topologies"),
 	("registry", "0107_saved_topology_state"),
 	("registry", "0108_agent_resource_kind_state"),
+	("registry", "0109_preinstalled_integrations"),
+	("registry", "0110_web_request_descriptor"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),

@@ -649,7 +649,11 @@ impl DefinitionValidation {
 						"\nSkill {}@{}:\n{}",
 						binding.identity.id,
 						binding.identity.version,
-						skill_instructions(&binding.definition)?
+						if aidash_domain::registry::rules::is_release_skill(&binding.definition) {
+							crate::capabilities::skills::release_summary(&binding.definition)
+						} else {
+							skill_instructions(&binding.definition)?
+						}
 					),
 				));
 			} else if binding.definition.kind == "tool" {

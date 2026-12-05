@@ -320,7 +320,9 @@ fn approval_for(
 		};
 	if let Some(binding) = binding {
 		let descriptor: ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?;
-		if (descriptor.provider == "core.egress@1" && descriptor.operation == "outbound_get")
+		let outbound =
+			descriptor.provider == "core.egress@1" && descriptor.operation == "outbound_get";
+		if outbound
 			|| matches!(descriptor.transport.as_ref(), Some(ToolConfig::Native { operation, .. }) if operation == "http_get")
 		{
 			let url = call.arguments["url"].as_str().ok_or(Error::Forbidden)?;
@@ -335,10 +337,9 @@ fn approval_for(
 				origin.clone(),
 				json!({"origin":origin,"action":"network.get"}),
 				"network.get",
-				true,
+				!outbound,
 			)));
 		}
-		// Page reading waits for a Tool call approval like a Tenant's tool (#987).
 		if aidash_domain::tool::providers::research_operation(
 			&descriptor.provider,
 			&descriptor.operation,
@@ -352,7 +353,7 @@ fn approval_for(
 				page.id,
 				json!({"version":page.version,"operation":"invoke","action":"tool.call_unapproved"}),
 				"tool.call_unapproved",
-				true,
+				false,
 			)));
 		}
 		if let Some(config @ (ToolConfig::Http { .. } | ToolConfig::Mcp { .. })) =

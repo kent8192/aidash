@@ -1954,13 +1954,14 @@ async fn execution_settings_set_the_lease_recovery_limit(
 	assert_eq!(status, 200, "{defaults}");
 	assert_eq!(defaults["lease_recovery_limit"], 5);
 	assert_eq!(defaults["revision"], 0);
+	assert_eq!(defaults["disabled_preinstalled_tools"], json!([]));
 	let (status, denied) =
 		t.d.as_person(
 			&t.bob,
 			"PUT",
 			&path,
 			Some(&t.bob_context),
-			json!({"lease_recovery_limit":2,"expected_revision":0}),
+			json!({"lease_recovery_limit":2,"expected_revision":0,"disabled_preinstalled_tools":["aidash.web_request"]}),
 		)
 		.await;
 	assert_eq!(status, 403, "{denied}");
@@ -1982,12 +1983,16 @@ async fn execution_settings_set_the_lease_recovery_limit(
 			"PUT",
 			&path,
 			Some(&t.alice_context),
-			json!({"lease_recovery_limit":2,"expected_revision":0}),
+			json!({"lease_recovery_limit":2,"expected_revision":0,"disabled_preinstalled_tools":["aidash.web_request"]}),
 		)
 		.await;
 	assert_eq!(status, 200, "{saved}");
 	assert_eq!(saved["lease_recovery_limit"], 2);
 	assert_eq!(saved["revision"], 1);
+	assert_eq!(
+		saved["disabled_preinstalled_tools"],
+		json!(["aidash.web_request"])
+	);
 	let (status, stale) =
 		t.d.as_person(
 			&t.alice,
@@ -1998,11 +2003,20 @@ async fn execution_settings_set_the_lease_recovery_limit(
 		)
 		.await;
 	assert_eq!(status, 409, "{stale}");
+	t.d.federation
+		.registry
+		.seed(&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap())
+		.await
+		.unwrap();
 	let (status, read) =
 		t.d.as_person(&t.bob, "GET", &path, Some(&t.bob_context), Value::Null)
 			.await;
 	assert_eq!(status, 200, "{read}");
 	assert_eq!(read["lease_recovery_limit"], 2);
+	assert_eq!(
+		read["disabled_preinstalled_tools"],
+		json!(["aidash.web_request"])
+	);
 }
 
 /// Budgets (#1012): a person sets their own, `budget.manage` sets any, only

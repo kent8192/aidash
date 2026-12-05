@@ -118,7 +118,7 @@ impl Executor<'_> {
 			.human_request(
 				run,
 				aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND,
-				&need.prompt(),
+				&need.prompt_for(run),
 				&format!("{key}:connection"),
 			)
 			.await?;

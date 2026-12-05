@@ -6,6 +6,7 @@ use crate::apps::execution::models::subnodes::SubnodeOperationReceipt;
 use crate::apps::workspaces::models::Message;
 use aidash_domain::{
 	Task,
+	role_prompts::{Participant as RoleSeat, Pinned as RolePrompt, Position},
 	topology::team::{Notice, Work},
 };
 use reinhardt::query::LockType;
@@ -37,6 +38,8 @@ pub(crate) struct Member {
 	pub(super) agent: EntityRef,
 	#[serde(default)]
 	model: Option<TaskModel>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	role_prompt: Option<RolePrompt>,
 }
 
 async fn record_work(
@@ -416,8 +419,13 @@ pub(super) async fn conduct(
 		)
 		.scalar_optional(&mut **management.access.tx)
 		.await?;
+		let role_prompt = run
+			.context
+			.role_prompt
+			.as_ref()
+			.map(|prompt| RolePrompt::new(prompt.requester(), participant_position(&doc, &id)));
 		if let Some(run) = receiver {
-			park(management.access, f, run).await?;
+			park(management.access, f, run, role_prompt.clone()).await?;
 		} else if management.draft.is_none() {
 			return Err(Error::Forbidden);
 		}
@@ -430,6 +438,7 @@ pub(super) async fn conduct(
 				agent,
 				model: t.model,
 				allowance: t.allowance,
+				role_prompt,
 			},
 		);
 	}
@@ -506,7 +515,22 @@ fn content<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
 		.ok_or_else(|| Error::Invalid(format!("A nonempty {key} is required.")))
 }
 
-async fn park(access: &mut Access, f: &Federation, id: Uuid) -> Result<()> {
+fn participant_position(doc: &Topology, id: &str) -> Position {
+	Position::Participant(RoleSeat {
+		entry: doc.entry_points.iter().any(|member| member == id),
+		exit: doc.exit_points.iter().any(|member| member == id),
+		moderator: doc.threads.iter().any(
+			|thread| matches!(&thread.wake, Some(topology::Wake::Moderator(member)) if member == id),
+		),
+	})
+}
+
+async fn park(
+	access: &mut Access,
+	f: &Federation,
+	id: Uuid,
+	role_prompt: Option<RolePrompt>,
+) -> Result<()> {
 	use aidash_domain::run_state::{ReadyState, ResumeState, RunState, WaitingState};
 	let waiting = RunState::Waiting(Box::new(WaitingState::TaskWait {
 		wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
@@ -516,6 +540,7 @@ async fn park(access: &mut Access, f: &Federation, id: Uuid) -> Result<()> {
 	let mut run = RunInput::locked_run(&mut **access.tx, id).await?;
 	run.state = waiting;
 	run.recovery.team_wait = true;
+	run.context.role_prompt = role_prompt;
 	let observed = RunInput::for_run(&mut **access.tx, id)
 		.await?
 		.last()
@@ -526,6 +551,7 @@ async fn park(access: &mut Access, f: &Federation, id: Uuid) -> Result<()> {
 			.value(Alias::new("phase"), "WAITING")
 			.value(Alias::new("observed_input_seq"), observed)
 			.value(Alias::new("pending"), run.stored_pending()?)
+			.value(Alias::new("context"), serde_json::to_value(&run.context)?)
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -1265,7 +1291,7 @@ pub(crate) async fn generated(
 			Err(Error::Forbidden)
 		};
 	}
-	park(access, f, id).await?;
+	park(access, f, id, member.role_prompt.clone()).await?;
 	member.run = Some(id);
 	for (message, key) in std::mem::take(&mut member.pending) {
 		let message: aidash_domain::Message = crate::database::query_as(

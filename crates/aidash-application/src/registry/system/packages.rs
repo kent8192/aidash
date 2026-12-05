@@ -10,6 +10,7 @@ use aidash_domain::{
 use std::collections::BTreeMap;
 
 pub const SANDBOXED_GROUPS: &[(&str, &[&str])] = &[
+	("documents", aidash_domain::tool::providers::DOCUMENT_TOOLS),
 	("shell", &["shell", "shell_poll", "shell_cancel"]),
 	(
 		"python",

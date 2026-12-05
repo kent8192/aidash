@@ -1033,3 +1033,24 @@ async fn pinned_standing_instructions_reach_the_system_text(mut canonical: Fixtu
 		.unwrap();
 	assert!(tenant < agent);
 }
+
+#[rstest]
+#[tokio::test]
+async fn a_pinned_role_precedes_agent_instructions_in_the_provider_request(mut canonical: Fixture) {
+	use aidash_domain::role_prompts::{Participant, Pinned, Position, Requester};
+
+	let role = Pinned::new(
+		Requester::Duty,
+		Position::Participant(Participant {
+			entry: true,
+			exit: true,
+			moderator: true,
+		}),
+	);
+	canonical.run.context.role_prompt = Some(role.clone());
+	let _ = advance_sources(&mut canonical).await;
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	let instructions = &requests[0].instructions;
+	assert!(instructions.starts_with(&role.text()));
+	assert!(instructions[role.text().len()..].contains("# Agent instructions\n\nDo the task"));
+}

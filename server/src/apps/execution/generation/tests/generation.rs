@@ -2539,6 +2539,82 @@ fn provider_2(
 }
 
 #[rstest::fixture]
+fn provider_3_calls() -> Arc<AtomicUsize> {
+	Arc::new(AtomicUsize::new(0))
+}
+
+#[rstest::fixture]
+fn provider_3_router(
+	#[from(provider_3_calls)] calls: Arc<AtomicUsize>,
+) -> upstream_fixtures::RouterFuture {
+	async move {
+		let router = reinhardt::test::stub::StubRouter::new()
+			.route(
+				"/v1/chat/completions",
+				http::Method::POST,
+				reply(move |_request: reinhardt::Request| {
+					let calls = calls.clone();
+					async move {
+						calls.fetch_add(1, Ordering::SeqCst);
+						reinhardt::Response::ok()
+							.with_json(&json!({
+								"choices": [{
+									"index": 0,
+									"finish_reason": "tool_calls",
+									"message": {
+										"role": "assistant",
+										"content": null,
+										"tool_calls": [{
+											"id": "observe",
+											"type": "function",
+											"function": {"name": "workspace_observe", "arguments": "{}"}
+										}]
+									}
+								}],
+								"usage": {"completion_tokens": 1}
+							}))
+							.unwrap()
+					}
+				}),
+			)
+			.into_server_router();
+		Arc::new(router)
+	}
+	.boxed()
+	.shared()
+}
+
+struct Provider3Fixture {
+	application: common::ApplicationFixture,
+	server: Arc<reinhardt::test::fixtures::server::TestServerGuard>,
+	calls: Arc<AtomicUsize>,
+}
+
+#[rstest::fixture]
+fn provider_3(
+	#[from(provider_3_calls)] calls: Arc<AtomicUsize>,
+	#[from(common::runtime)] _runtime: common::RuntimeFuture,
+	#[from(provider_3_router)]
+	#[with(calls.clone())]
+	_router: upstream_fixtures::RouterFuture,
+	#[from(async_upstream)]
+	#[with(_router.clone())]
+	server: upstream_fixtures::UpstreamFuture,
+	#[from(common::native_application)]
+	#[with(Default::default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), _runtime.clone())]
+	application: common::ApplicationFuture,
+) -> BoxFuture<'static, Provider3Fixture> {
+	async move {
+		Provider3Fixture {
+			application: application.await,
+			server: server.await,
+			calls,
+		}
+	}
+	.boxed()
+}
+
+#[rstest::fixture]
 fn provider_4_router() -> upstream_fixtures::RouterFuture {
 	async move {
 

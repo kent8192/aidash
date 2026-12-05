@@ -54,7 +54,7 @@ impl UseRecheckScope for UseGuard<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn sandbox_metadata(&mut self, reference: &EntityRef) -> Result<Entry> {
+	async fn optional_tool_metadata(&mut self, reference: &EntityRef) -> Result<Entry> {
 		catalog::readable(self.access, reference)
 			.await
 			.map_err(Into::into)
@@ -195,7 +195,7 @@ impl UseRecheckScope for RunGuard<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn sandbox_metadata(&mut self, reference: &EntityRef) -> Result<Entry> {
+	async fn optional_tool_metadata(&mut self, reference: &EntityRef) -> Result<Entry> {
 		catalog::readable(self.access, reference)
 			.await
 			.map_err(Into::into)

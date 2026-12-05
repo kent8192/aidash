@@ -3,9 +3,12 @@ export type ConnectionAction = {
   tenant: string;
   resource: string;
   scopes: string[];
+  key?: { name: string; requestId: string };
 };
 export function connectionAction(
-  request: { kind: string; prompt: string; response: unknown } | undefined,
+  request:
+    | { id?: string; kind: string; prompt: string; response: unknown }
+    | undefined,
   tenant: string | undefined,
 ): ConnectionAction | null {
   if (
@@ -17,9 +20,10 @@ export function connectionAction(
   try {
     const payload: unknown = JSON.parse(request.prompt);
     if (!payload || typeof payload !== "object") return null;
-    const { resource, scopes } = payload as {
+    const { resource, scopes, key } = payload as {
       resource?: unknown;
       scopes?: unknown;
+      key?: unknown;
     };
     if (typeof resource !== "string" || !resource) return null;
     if (
@@ -28,7 +32,14 @@ export function connectionAction(
         !scopes.every((scope) => typeof scope === "string"))
     )
       return null;
-    return { tenant, resource, scopes: (scopes as string[] | undefined) ?? [] };
+    const action: ConnectionAction = {
+      tenant,
+      resource,
+      scopes: (scopes as string[] | undefined) ?? [],
+    };
+    if (typeof key === "string" && key && request.id)
+      action.key = { name: key, requestId: request.id };
+    return action;
   } catch {
     return null;
   }

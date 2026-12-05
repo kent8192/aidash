@@ -245,6 +245,26 @@ pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 			schema::<pod::ProcessStop>(),
 		),
 		(
+			"document_read",
+			"Extract the text of a DOCX, XLSX, PPTX or PDF in Scratch Space to a new .txt file. Copy a Thread attachment with attachment_copy first. Paths are relative to the Scratch Space root. Read the result with file_read in Scratch scope. Use the current area revision (a new area starts at 1).",
+			schema::<aidash_application::capabilities::files::documents::Convert>(),
+		),
+		(
+			"document_create",
+			"Create a new DOCX, XLSX, PPTX or PDF in Scratch Space. Source is UTF-8 plain text, or CSV for XLSX. For PPTX use blank lines to separate slides and the first line of each slide as its title. Paths are relative to the Scratch Space root. Use the current area revision (a new area starts at 1).",
+			schema::<aidash_application::capabilities::files::documents::Convert>(),
+		),
+		(
+			"document_poll",
+			"Wait for an existing document_read or document_create operation and see its result.",
+			schema::<OperationInput>(),
+		),
+		(
+			"document_cancel",
+			"Cancel a document_read or document_create operation. A file already written remains in Scratch Space.",
+			schema::<OperationInput>(),
+		),
+		(
 			"shell",
 			"Start a Shell operation. Set background to true and provide timeout_seconds to keep it running without waiting. Set notify_on_exit to receive a Task input when it ends. wait_seconds defaults to 300 for foreground commands and zero for Background processes, and is capped at 3600. Commands start in the Thread or Duty directory in the Scratch Space. Cancellation cannot undo earlier effects.",
 			schema::<Shell>(),

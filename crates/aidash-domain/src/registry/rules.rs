@@ -4,6 +4,10 @@ use crate::{Error, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+pub fn is_release_skill(entry: &Entry) -> bool {
+	entry.kind == "skill" && super::bindings::builtin_skills::contains(&entry.id, &entry.version)
+}
+
 pub fn skill_files(entry: &Entry) -> Result<Vec<SkillFile>> {
 	let files: Vec<SkillFile> = serde_json::from_value(
 		entry

@@ -288,6 +288,11 @@ pub trait ToolOperations: Send + Sync {
 		Ok(None)
 	}
 
+	/// Cloud shares an anonymous allowance across unrelated Tenants.
+	fn allows_anonymous_preinstalled_calls(&self) -> bool {
+		true
+	}
+
 	/// Only locally owned Runs whose chain root is a person can request a connection.
 	async fn connection_person(&self) -> Result<bool> {
 		Ok(false)
@@ -432,6 +437,13 @@ pub trait ToolOperations: Send + Sync {
 	/// Model-visible specifications of the Run's aliased tool Bindings, by alias,
 	/// exactly as dispatch advertises them (`bound_specification`).
 	async fn binding_specifications(&self) -> Result<BTreeMap<String, ToolSpec>>;
+	/// Constrain discovery to the same Run authority as dispatch.
+	async fn filter_exposure_specifications(
+		&self,
+		_specs: &mut BTreeMap<String, ToolSpec>,
+	) -> Result<()> {
+		Ok(())
+	}
 	/// Intrinsic tools present in this Run: Subnode coordination tools, and
 	/// Journal retrieval tools once the Run has offloaded material or a
 	/// handed Journal range.
@@ -462,6 +474,21 @@ pub trait ToolOperations: Send + Sync {
 		Err(crate::Error::Invalid(
 			aidash_domain::oauth_connections::CONNECTION_REQUIRED.into(),
 		))
+	}
+
+	/// Resolve a Preinstalled service key, with absence distinct from a
+	/// registered key that cannot be used.
+	async fn preinstalled_secret(
+		&self,
+		name: &str,
+		endpoint: &str,
+		owner: aidash_domain::tool::SecretOwner,
+		call: SecretCall,
+		key: &str,
+	) -> Result<Option<CallSecret>> {
+		self.tenant_secret_for(name, endpoint, owner, call, key)
+			.await
+			.map(Some)
 	}
 
 	/// The Run's Tenant's Tenant Secret `name` for one call to `endpoint`.

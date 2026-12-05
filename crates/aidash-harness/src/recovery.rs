@@ -621,7 +621,7 @@ pub async fn recover(
 			aidash_domain::registry::rules::digest(&serde_json::json!(need.resource))
 		);
 		let request = store
-			.connection_request(&current, &need.prompt(), &key)
+			.connection_request(&current, &need.prompt_for(&current), &key)
 			.await?;
 		let deadline = policy.deadline(request.created_at, 0);
 		current

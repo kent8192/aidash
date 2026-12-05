@@ -32,12 +32,15 @@ import {
   SheetTitle,
 } from "./components/ui/sheet";
 import type { TenantState } from "./types";
-import { apiFetch } from "./transport";
+import { apiFetch, ApiError } from "./transport";
 import {
   useTenantAdministration,
   type TenantAdministration,
 } from "./tenant-administration";
 import type { ApprovalCard } from "./generated/models";
+import { humanAnswer } from "./generated/aidash";
+import { Input } from "./components/ui/input";
+import { NativeSelect } from "./components/ui/native-select";
 import { approvalNotice } from "./approval-notice";
 import { connect } from "./connections/connect";
 import { connectionError, outcomeMessage } from "./connections/install";
@@ -628,6 +631,14 @@ export function NotificationProvider({
                           <ConnectNotification
                             action={action}
                             locale={locale}
+                            canSaveTenantKey={
+                              administration.data?.actions.includes(
+                                "tenant.update",
+                              ) === true &&
+                              administration.data.actions.includes(
+                                "secret.manage",
+                              )
+                            }
                           />
                         )}
                       </div>
@@ -645,30 +656,130 @@ export function NotificationProvider({
 function ConnectNotification({
   action,
   locale,
+  canSaveTenantKey,
 }: {
   action: ConnectionAction;
   locale: Locale;
+  canSaveTenantKey: boolean;
 }) {
   const [busy, setBusy] = useState(false);
+  const [showKey, setShowKey] = useState(false);
+  const [value, setValue] = useState("");
+  const [owner, setOwner] = useState<"me" | "tenant">("me");
+  const ja = locale === "ja-JP";
+  async function saveKey() {
+    if (!action.key || !value || busy) return;
+    setBusy(true);
+    const key = value;
+    setValue("");
+    try {
+      const url = `/api/tenants/${encodeURIComponent(action.tenant)}/secrets/${encodeURIComponent(action.key.name)}`;
+      const selected = canSaveTenantKey ? owner : "me";
+      const revision = await apiFetch<{ revision: number }>(
+        `${url}?owner=${selected}`,
+      ).then(
+        (metadata) => metadata.revision,
+        (error: unknown) => {
+          if (error instanceof ApiError && error.status === 404) return 0;
+          throw error;
+        },
+      );
+      await apiFetch(url, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          owner: selected,
+          expected_revision: revision,
+          hosts: [new URL(action.resource).hostname],
+          value: key,
+        }),
+      });
+      await humanAnswer(action.key.requestId, { connected: true });
+      setShowKey(false);
+    } catch (error) {
+      toast.error(connectionError(error, ja));
+    } finally {
+      setBusy(false);
+    }
+  }
+  if (showKey) {
+    return (
+      <form
+        className="grid shrink-0 gap-1 py-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void saveKey();
+        }}
+      >
+        <Input
+          type="password"
+          autoComplete="off"
+          aria-label={ja ? "API キー" : "API key"}
+          value={value}
+          onChange={(event) => setValue(event.target.value)}
+          required
+        />
+        {canSaveTenantKey && (
+          <NativeSelect
+            aria-label={ja ? "キーの所有者" : "Key owner"}
+            value={owner}
+            onChange={(event) =>
+              setOwner(event.target.value === "tenant" ? "tenant" : "me")
+            }
+          >
+            <option value="me">{ja ? "個人" : "Personal"}</option>
+            <option value="tenant">{ja ? "Tenant 共有" : "Tenant"}</option>
+          </NativeSelect>
+        )}
+        <Button type="submit" size="sm" disabled={busy}>
+          {ja ? "保存して再開" : "Save and resume"}
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={busy}
+          onClick={() => {
+            setValue("");
+            setShowKey(false);
+          }}
+        >
+          {ja ? "戻る" : "Back"}
+        </Button>
+      </form>
+    );
+  }
   return (
-    <Button
-      variant="outline"
-      size="sm"
-      disabled={busy}
-      onClick={() => {
-        setBusy(true);
-        void connect(action)
-          .then((outcome) => {
-            const message = outcomeMessage(outcome, locale === "ja-JP");
-            if (message) toast(message);
-          })
-          .catch((reason: unknown) =>
-            toast.error(connectionError(reason, locale === "ja-JP")),
-          )
-          .finally(() => setBusy(false));
-      }}
-    >
-      {copy[locale].connect}
-    </Button>
+    <div className="flex shrink-0 flex-col gap-1">
+      <Button
+        variant="outline"
+        size="sm"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true);
+          void connect(action)
+            .then((outcome) => {
+              const message = outcomeMessage(outcome, locale === "ja-JP");
+              if (message) toast(message);
+            })
+            .catch((reason: unknown) =>
+              toast.error(connectionError(reason, locale === "ja-JP")),
+            )
+            .finally(() => setBusy(false));
+        }}
+      >
+        {copy[locale].connect}
+      </Button>
+      {action.key && (
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => setShowKey(true)}
+          disabled={busy}
+        >
+          {ja ? "API キーを入力" : "Enter API key"}
+        </Button>
+      )}
+    </div>
   );
 }

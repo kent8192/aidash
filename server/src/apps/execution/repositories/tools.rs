@@ -155,6 +155,9 @@ impl ToolOperations for Operations {
 			.await?;
 		aidash_application::tools::connection_outcome(value, false)
 	}
+	fn allows_anonymous_preinstalled_calls(&self) -> bool {
+		crate::bootstrap::build::offering() != aidash_domain::offering::Offering::Cloud
+	}
 
 	async fn book_trigger(&self, trigger: Uuid) -> Result<Value> {
 		crate::apps::workspaces::services::duty_events::book(&self.0.store, &self.0.run, trigger)
@@ -662,6 +665,20 @@ impl ToolOperations for Operations {
 		}
 		.specifications(&self.0.run)
 	}
+	async fn filter_exposure_specifications(
+		&self,
+		specs: &mut BTreeMap<String, ToolSpec>,
+	) -> Result<()> {
+		let authority = self
+			.0
+			.home
+			.tool_authority()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		authority
+			.filter_exposure_specifications(&self.0.run, specs)
+			.await
+			.map_err(Into::into)
+	}
 	async fn intrinsic_subnode_specifications(&self) -> Result<BTreeMap<String, ToolSpec>> {
 		let providers = super::bindings::Providers {
 			federation: self.0.home.federation.clone(),
@@ -777,6 +794,53 @@ impl ToolOperations for Operations {
 				secret.record().expect("Tenant Secret record"),
 			)
 			.await?;
+		Ok(secret)
+	}
+	async fn preinstalled_secret(
+		&self,
+		name: &str,
+		endpoint: &str,
+		owner: aidash_domain::tool::SecretOwner,
+		call: aidash_application::tenant_secrets::SecretCall,
+		key: &str,
+	) -> Result<Option<aidash_application::tenant_secrets::CallSecret>> {
+		let Some(tenant) = self.0.scope.tenant_name() else {
+			return Err(aidash_application::Error::Forbidden);
+		};
+		let Some(service) = &self.0.store.tenant_secrets else {
+			return Ok(None);
+		};
+		let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(
+			&self.0.store,
+			&self.0.run,
+		)
+		.await?;
+		if person
+			.as_ref()
+			.is_some_and(|person| person.tenant != tenant.as_str())
+		{
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let secret = service
+			.call_secret_if_registered(
+				tenant.as_str(),
+				person.as_ref().map(|person| person.subject.as_str()),
+				name,
+				owner,
+				endpoint,
+				call,
+			)
+			.await?;
+		if let Some(secret) = &secret {
+			self.0
+				.store
+				.invocation_secret(
+					&self.0.scope,
+					key,
+					secret.record().expect("Tenant Secret record"),
+				)
+				.await?;
+		}
 		Ok(secret)
 	}
 }

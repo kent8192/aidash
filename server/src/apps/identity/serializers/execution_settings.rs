@@ -11,6 +11,9 @@ pub struct TenantExecutionSettings {
 	/// default.
 	pub lease_recovery_limit: u32,
 	pub archived_thread_retention_days: u32,
+	/// Preinstalled tool IDs disabled across this Tenant, including pinned versions.
+	#[serde(default)]
+	pub disabled_preinstalled_tools: Vec<String>,
 	/// Effective maximum files per Completion Message.
 	pub completion_attachment_files: u64,
 	/// Effective maximum total bytes per Completion Message.
@@ -27,6 +30,8 @@ pub struct TenantExecutionSettings {
 pub struct TenantExecutionSettingsUpdate {
 	pub lease_recovery_limit: u32,
 	pub archived_thread_retention_days: Option<u32>,
+	/// Omit to retain the current list. Supply an empty list to enable all tools.
+	pub disabled_preinstalled_tools: Option<Vec<String>>,
 	pub expected_revision: i64,
 }
 
@@ -46,6 +51,7 @@ impl TenantExecutionSettings {
 				.unwrap_or(file.completion_attachment_bytes),
 			revision: stored.revision,
 			archived_thread_retention_days: stored.archived_thread_retention_days,
+			disabled_preinstalled_tools: stored.disabled_preinstalled_tools,
 			updated_at: stored.updated_at,
 			updated_by: stored.updated_by,
 		}

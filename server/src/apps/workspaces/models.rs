@@ -12,7 +12,6 @@ mod conversations;
 pub use conversations::Conversation;
 mod messages;
 pub use messages::Message;
-pub(crate) use messages::StoredCompletion;
 mod message_file_versions;
 pub use message_file_versions::MessageFileVersion;
 mod task_dependencies;

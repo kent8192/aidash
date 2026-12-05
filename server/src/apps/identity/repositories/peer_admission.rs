@@ -811,7 +811,15 @@ impl PeerAdmissionScope for Owned {
 				self.receiver.as_str(),
 			)
 			.await?;
+			use aidash_domain::role_prompts::{Pinned, Position, Requester};
 			let context = crate::context::Context {
+				role_prompt: crate::apps::execution::repositories::store::role_prompts_enabled()
+					.then(|| {
+						Pinned::new(
+							Requester::AnotherNode,
+							Position::for_agent(&snapshot.agent.id),
+						)
+					}),
 				binding_snapshot: Some(Box::new(snapshot)),
 				standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
 				..Default::default()

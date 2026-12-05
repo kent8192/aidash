@@ -165,6 +165,8 @@ pub struct Context {
 	/// Run already under way.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub standing_instructions: Option<crate::standing_instructions::StandingInstructions>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub role_prompt: Option<crate::role_prompts::Pinned>,
 }
 
 /// Stored contexts written before the Context Journal carry bare history
@@ -236,6 +238,8 @@ struct StoredContext {
 	plugin_tools: Option<crate::agent_plugin::PluginTools>,
 	#[serde(default)]
 	standing_instructions: Option<crate::standing_instructions::StandingInstructions>,
+	#[serde(default)]
+	role_prompt: Option<crate::role_prompts::Pinned>,
 }
 
 #[derive(Deserialize)]
@@ -339,6 +343,7 @@ impl<'de> Deserialize<'de> for Context {
 			goal_resume_message: stored.goal_resume_message,
 			plugin_tools: stored.plugin_tools,
 			standing_instructions: stored.standing_instructions,
+			role_prompt: stored.role_prompt,
 		})
 	}
 }
@@ -443,6 +448,8 @@ pub struct InspectionContext<'a> {
 	/// The Tenant and Node Instructions the Run pinned at claim (#1010).
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub standing_instructions: Option<&'a crate::standing_instructions::StandingInstructions>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub role_prompt: Option<&'a crate::role_prompts::Pinned>,
 }
 impl Context {
 	pub fn inspection(&self) -> InspectionContext<'_> {
@@ -463,6 +470,7 @@ impl Context {
 			goal_judging: Some(&self.goal_judging).filter(|progress| !progress.is_empty()),
 			plugin_tools: self.plugin_tools.as_ref(),
 			standing_instructions: self.standing_instructions.as_ref(),
+			role_prompt: self.role_prompt.as_ref(),
 		}
 	}
 }
@@ -567,10 +575,14 @@ impl RequestBudget<'_> {
 					.and_then(crate::tool::provider_tools::declaration)
 					&& let Some(parameters) = &binding.narrow.provider_tool
 				{
-					provider_tools.push(crate::tool::provider_tools::PinnedTool {
-						tool_type: tool.tool_type.into(),
-						binding: parameters.clone(),
-					});
+					// OpenRouter runs these calls inside inference and cannot
+					// pause for approval of a particular effect.
+					if tool.is_read_only() {
+						provider_tools.push(crate::tool::provider_tools::PinnedTool {
+							tool_type: tool.tool_type.into(),
+							binding: parameters.clone(),
+						});
+					}
 					tools.retain(|spec| Some(spec.name.as_str()) != binding.alias.as_deref());
 				}
 			}

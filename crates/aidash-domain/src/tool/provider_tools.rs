@@ -116,6 +116,18 @@ pub struct PinnedTool {
 }
 
 impl Declaration {
+	/// Operations whose published behavior reads data or discovers definitions.
+	/// https://openrouter.ai/docs/guides/features/server-tools/overview
+	pub fn is_read_only(&self) -> bool {
+		matches!(
+			self.tool_type,
+			"openrouter:web_search"
+				| "openrouter:web_fetch"
+				| "openrouter:datetime"
+				| "openrouter:tool_search"
+		)
+	}
+
 	pub fn defaults(&self) -> Parameters {
 		Parameters {
 			max_tool_calls: 3,

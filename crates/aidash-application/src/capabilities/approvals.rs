@@ -502,6 +502,27 @@ pub async fn prepare(
 	area: Uuid,
 	input: Outbound,
 ) -> Result<Value> {
+	prepare_outbound(scope, run, area, input, false).await
+}
+
+/// An admitted Preinstalled outbound_get call needs the same destination and
+/// policy checks, without asking for permission to perform the read.
+pub async fn prepare_read(
+	scope: &mut dyn ApprovalScope,
+	run: &Run,
+	area: Uuid,
+	input: Outbound,
+) -> Result<Value> {
+	prepare_outbound(scope, run, area, input, true).await
+}
+
+async fn prepare_outbound(
+	scope: &mut dyn ApprovalScope,
+	run: &Run,
+	area: Uuid,
+	input: Outbound,
+	preinstalled_read: bool,
+) -> Result<Value> {
 	let limits = scope.limits()?;
 	let (_, origin) = permitted_origin(&input.url, &limits.origins)?;
 	let digest = aidash_domain::registry::rules::digest(&json!(["outbound_get", run.id, input]));
@@ -518,8 +539,12 @@ pub async fn prepare(
 	}
 	let target = resource(scope, &origin, run.id);
 	scope.require(&target, "capability.request").await?;
-	let direct = ordinary(scope, &target, "network.get")?;
-	let grants = scope.grants(run.id).await?;
+	let direct = ordinary(scope, &target, "network.get")? || preinstalled_read;
+	let grants = if preinstalled_read {
+		vec![]
+	} else {
+		scope.grants(run.id).await?
+	};
 	let grant = grants.into_iter().find(|g| {
 		g.data["targets"]
 			.as_array()
@@ -551,6 +576,9 @@ pub async fn prepare(
 	let state = approvals::requested_state(direct, grant.is_some(), approvable);
 	let state = advice.state("approved").unwrap_or(state);
 	let mut data = json!({"run_id":run.id,"agent_id":run.agent_id,"agent_version":run.agent_version,"requester":scope.principal(),"credential_id":scope.credential(),"subjects":scope.subjects(),"url":input.url,"targets":[origin],"action":"network.get","digest":digest,"policy_revision":scope.policy_revision(),"approver":given,"grant_id":grant.map(|g|g.id),"ordinary":direct});
+	if preinstalled_read {
+		data["preinstalled_read"] = json!(true);
+	}
 	advice.record(&mut data);
 	let record = scope
 		.insert(Creation {
@@ -1082,7 +1110,7 @@ pub async fn authorize(scope: &mut dyn ApprovalScope, record: &Record) -> Result
 	// judged above: its origins, `capability.request` and any explicit deny of `network.get`.
 	let home_approved =
 		record.data["approval_mode"] == aidash_domain::capabilities::approvals::HOME_APPROVAL_MODE;
-	if !direct && !home_approved {
+	if !direct && !home_approved && record.data["preinstalled_read"] != true {
 		if !eligible(
 			scope,
 			record.data["approver"].as_str().ok_or(Error::Forbidden)?,

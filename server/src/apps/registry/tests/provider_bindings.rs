@@ -287,6 +287,10 @@ async fn system_seed_is_discoverable_idempotent_and_rejects_owner_mutation(
 			expected.insert((entry.id, entry.version));
 		}
 	}
+	expected.remove(&(
+		"provider.openrouter.experimental__search_models".into(),
+		"1.0.0".into(),
+	));
 	assert_eq!(listed.len(), expected.len());
 	for operation in operations {
 		let identity = QualifiedRef::builtin("aidash://node", operation);
@@ -525,6 +529,85 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 			version
 		);
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn tenant_seed_lists_mail_reads_and_drafts_without_any_send_operation(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_domain::tool::{ToolConfig, ToolEffect};
+	use std::collections::{BTreeMap, BTreeSet};
+
+	let database = database.await;
+	let registry = registry(&database).await;
+	registry.seed_system().await.unwrap();
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let entries = registry
+		.list(
+			&tenant,
+			&Search {
+				kind: Some("tool".into()),
+				tag: Some("preinstalled".into()),
+				..Search::default()
+			},
+		)
+		.await
+		.unwrap();
+
+	let mut endpoints = BTreeSet::new();
+	let mut mail = BTreeMap::new();
+	for entry in entries {
+		let descriptor: ToolDescriptor = serde_json::from_value(entry.config).unwrap();
+		assert!(descriptor.is_preinstalled());
+		let contract = descriptor
+			.declared_contract(QualifiedRef {
+				registry_deployment: descriptor.registry_deployment.clone(),
+				id: entry.id,
+				version: entry.version,
+			})
+			.unwrap();
+		let Some(ToolConfig::Mcp {
+			endpoint,
+			tool_name,
+			..
+		}) = descriptor.transport
+		else {
+			panic!("expected a fixed remote MCP operation");
+		};
+		if endpoint == "https://gmailmcp.googleapis.com/mcp/v1" {
+			assert!(mail.insert(tool_name, contract.behavior.effect).is_none());
+		}
+		endpoints.insert(endpoint);
+	}
+	assert_eq!(
+		endpoints,
+		[
+			"https://api.githubcopilot.com/mcp/",
+			"https://api.perplexity.ai/mcp",
+			"https://calendarmcp.googleapis.com/mcp/v1",
+			"https://drivemcp.googleapis.com/mcp/v1",
+			"https://gmailmcp.googleapis.com/mcp/v1",
+			"https://mcp.exa.ai/mcp",
+			"https://mcp.notion.com/mcp",
+			"https://mcp.parallel.ai/mcp",
+			"https://mcp.slack.com/mcp",
+		]
+		.map(str::to_owned)
+		.into_iter()
+		.collect()
+	);
+	assert_eq!(
+		mail,
+		BTreeMap::from([
+			("create_draft".into(), ToolEffect::Unsafe),
+			("get_draft".into(), ToolEffect::ReadOnly),
+			("get_message".into(), ToolEffect::ReadOnly),
+			("get_thread".into(), ToolEffect::ReadOnly),
+			("list_drafts".into(), ToolEffect::ReadOnly),
+			("search_threads".into(), ToolEffect::ReadOnly),
+		])
+	);
 }
 
 #[rstest]

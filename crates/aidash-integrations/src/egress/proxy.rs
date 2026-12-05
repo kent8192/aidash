@@ -406,16 +406,16 @@ impl TunnelManager {
 	#[cfg(test)]
 	fn try_acquire(&self, scope: &ScopeSettings) -> Option<TunnelPermit> {
 		let mut counts = self.capacity.counts.lock().unwrap();
-		self.try_admit(&mut counts, scope, None).unwrap()
+		self.try_admit(&mut counts, &scope.id, None).unwrap()
 	}
 
 	fn try_admit(
 		&self,
 		counts: &mut CapacityCounts,
-		scope: &ScopeSettings,
+		scope: &aidash_domain::egress::ScopeId,
 		ticket: Option<uuid::Uuid>,
 	) -> Result<Option<TunnelPermit>, Stopped> {
-		let tenant = &scope.id.tenant;
+		let tenant = &scope.tenant;
 		let open = counts.open.get(tenant).copied().unwrap_or(0);
 		// Comparing to the floored mean is exact for integer connection counts.
 		let over_share = open > counts.total / counts.open.len().max(1);
@@ -452,6 +452,14 @@ impl TunnelManager {
 		scope: &ScopeSettings,
 		watch: impl FnOnce() -> Option<tokio::sync::watch::Receiver<Option<Stopped>>>,
 	) -> Result<(TunnelPermit, std::time::Duration), Stopped> {
+		self.acquire_watched_for(&scope.id, watch).await
+	}
+
+	pub(super) async fn acquire_watched_for(
+		&self,
+		scope: &aidash_domain::egress::ScopeId,
+		watch: impl FnOnce() -> Option<tokio::sync::watch::Receiver<Option<Stopped>>>,
+	) -> Result<(TunnelPermit, std::time::Duration), Stopped> {
 		let mut stopping = self.stopping.clone();
 		let shutdown = (hyper::StatusCode::SERVICE_UNAVAILABLE, "egress_stopping");
 		if is_stopping(&stopping) {
@@ -464,17 +472,17 @@ impl TunnelManager {
 				return Ok((permit, std::time::Duration::ZERO));
 			}
 			let ticket = uuid::Uuid::new_v4();
-			*counts.waiting.entry(scope.id.clone()).or_default() += 1;
+			*counts.waiting.entry(scope.clone()).or_default() += 1;
 			counts
 				.queue
-				.entry(scope.id.tenant.clone())
+				.entry(scope.tenant.clone())
 				.or_default()
 				.push_back(ticket);
 			counts.waiting_total += 1;
 			metrics::gauge!("aidash_egress_waiting_connections").set(counts.waiting_total as f64);
 			WaitTurn {
 				capacity: self.capacity.clone(),
-				scope: scope.id.clone(),
+				scope: scope.clone(),
 				ticket,
 			}
 		};

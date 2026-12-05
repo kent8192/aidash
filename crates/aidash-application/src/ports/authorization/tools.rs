@@ -64,6 +64,10 @@ pub trait AgentToolScope: Send {
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
 	/// Admit a Registry entry for the call of `tool`; a policy denial names that tool.
 	async fn catalog(&mut self, reference: &EntityRef, action: &str, tool: &str) -> Result<Entry>;
+	/// An effect of a mixed-effect Preinstalled tool needs an explicit approval.
+	async fn require_effect_approval(&mut self, _reference: &EntityRef) -> Result<()> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
 	/// Whether the policy explicitly denies `action` on `resource` for any
 	/// subject of the current authority. A missing allow is not a denial.

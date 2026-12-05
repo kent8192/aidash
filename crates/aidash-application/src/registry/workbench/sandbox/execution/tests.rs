@@ -224,6 +224,7 @@ fn workbench_disclosure_approvals_name_the_actual_destination_without_a_run() {
 		("outbound", "https://example.com", "network.get")
 	);
 	assert!(result.resource.attributes.get("run_id").is_none());
+	assert!(!result.requires_approval);
 	let page = make(
 		aidash_domain::tool::providers::research_descriptor(
 			"aidash://local",
@@ -249,6 +250,7 @@ fn workbench_disclosure_approvals_name_the_actual_destination_without_a_run() {
 		("tool", "aidash.research.page.fetch", "tool.call_unapproved")
 	);
 	assert!(result.resource.attributes.get("thread_id").is_none());
+	assert!(!result.requires_approval);
 }
 #[async_trait]
 impl SandboxScope for Scope<'_> {

@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::authorization::guard::{RunGuardScope, UseRecheckScope},
 };
+use aidash_domain::registry::bindings::builtin_agents::optional_tool;
 use aidash_domain::{
 	RunMetadata,
 	registry::{AgentConfig, EntityRef, Entry, bindings::BindingSnapshot},
@@ -129,13 +130,8 @@ async fn check_binding(
 		{
 			return Ok(UseRecheck::EmbeddingUnavailable(saved.identity.local()));
 		}
-		let current = if crate::registry::system::configurator::sandbox_operation(
-			&snapshot.agent,
-			&saved.identity,
-		)
-		.is_some()
-		{
-			scope.sandbox_metadata(&saved.identity.local()).await
+		let current = if optional_tool(&snapshot.agent, &saved.identity) {
+			scope.optional_tool_metadata(&saved.identity.local()).await
 		} else if aidash_domain::registry::bindings::sources::is_selection_decider(
 			&saved.definition,
 		) {

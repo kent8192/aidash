@@ -17,6 +17,7 @@ struct Operations {
 	calls: Mutex<Vec<&'static str>>,
 	inputs: Mutex<Vec<(String, Value)>>,
 	connection: bool,
+	anonymous_preinstalled: bool,
 	person: bool,
 }
 impl Operations {
@@ -92,6 +93,10 @@ impl ToolOperations for Operations {
 
 	async fn connection_person(&self) -> Result<bool> {
 		Ok(self.person)
+	}
+
+	fn allows_anonymous_preinstalled_calls(&self) -> bool {
+		self.anonymous_preinstalled
 	}
 
 	async fn registered_skills(&self) -> Result<Vec<EntityRef>> {
@@ -620,6 +625,7 @@ fn fixture() -> Fixture {
 			proxy: None,
 			skill_text: "界ab".into(),
 			connection: false,
+			anonymous_preinstalled: true,
 			person: false,
 			task,
 			skills: vec![],
@@ -1340,6 +1346,70 @@ async fn mcp_authentication_resolution_order(
 		.await
 		.is_ok()
 	);
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), expected);
+}
+
+#[rstest]
+#[case::self_hosted_without_auth(true, false, Some("transport.invoke"))]
+#[case::cloud_without_auth(false, false, None)]
+#[case::cloud_after_connecting(false, true, Some("transport.invoke.with_secret"))]
+#[tokio::test]
+async fn preinstalled_mcp_asks_before_cloud_sends_an_anonymous_call(
+	mut fixture: Fixture,
+	#[case] anonymous: bool,
+	#[case] connected: bool,
+	#[case] expected_send: Option<&str>,
+) {
+	use aidash_domain::tool::providers::{ToolDescriptor, ToolTier};
+	fixture.operations.anonymous_preinstalled = anonymous;
+	fixture.operations.connection = connected;
+	let config = ToolConfig::Mcp {
+		endpoint: "https://api.example.com/mcp/".into(),
+		tool_name: "lookup".into(),
+		replay: "read_only".into(),
+		secret: None,
+		idempotency_argument: None,
+		scopes: None,
+		secret_owner: Default::default(),
+	};
+	let mut tool = plugin(config.clone(), json!({"type":"object"}));
+	tool.entry.id = "aidash.preinstalled.lookup".into();
+	tool.entry.config = serde_json::to_value(ToolDescriptor {
+		registry_deployment: "aidash://example".into(),
+		provider: "integration.mcp@1".into(),
+		operation: "invoke".into(),
+		default_alias: "lookup".into(),
+		tier: ToolTier::Preinstalled,
+		narrow: Default::default(),
+		transport: Some(config),
+		lifecycle: None,
+	})
+	.unwrap();
+	let result = tool
+		.invoke(
+			&ToolContext {
+				operations: &fixture.operations,
+				run: &fixture.run,
+			},
+			&fixture.operations,
+			json!({}),
+			"same-call",
+		)
+		.await;
+	let mut expected = vec!["connection.resolve"];
+	if let Some(send) = expected_send {
+		assert_eq!(result.unwrap(), json!({}));
+		expected.push(send);
+	} else {
+		let Err(Error::Connection(cause)) = result else {
+			panic!("missing connection request")
+		};
+		assert_eq!(cause.resource(), "https://api.example.com/mcp");
+		assert_eq!(
+			cause.code(),
+			aidash_domain::oauth_connections::CONNECTION_REQUIRED
+		);
+	}
 	assert_eq!(*fixture.operations.calls.lock().unwrap(), expected);
 }
 

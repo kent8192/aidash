@@ -1008,6 +1008,26 @@ impl Service {
 		endpoint: &str,
 		call: SecretCall,
 	) -> Result<CallSecret> {
+		self.call_secret_if_registered(tenant, subject, name, owner, endpoint, call)
+			.await?
+			.ok_or_else(|| {
+				if owner == aidash_domain::tool::SecretOwner::Personal {
+					personal_required(name)
+				} else {
+					unavailable()
+				}
+			})
+	}
+
+	pub async fn call_secret_if_registered(
+		self: &Arc<Self>,
+		tenant: &str,
+		subject: Option<&str>,
+		name: &str,
+		owner: aidash_domain::tool::SecretOwner,
+		endpoint: &str,
+		call: SecretCall,
+	) -> Result<Option<CallSecret>> {
 		let personal = match subject {
 			Some(subject) => self.personal(tenant, subject, name).await?,
 			None => None,
@@ -1017,15 +1037,10 @@ impl Service {
 		} else {
 			None
 		};
-		let row = tenant_secrets::pick_secret(personal.as_ref(), shared.as_ref(), owner)
-			.ok_or_else(|| {
-				if owner == aidash_domain::tool::SecretOwner::Personal {
-					personal_required(name)
-				} else {
-					unavailable()
-				}
-			})?;
-		self.call_secret_row(row, endpoint, call).await
+		match tenant_secrets::pick_secret(personal.as_ref(), shared.as_ref(), owner) {
+			Some(row) => self.call_secret_row(row, endpoint, call).await.map(Some),
+			None => Ok(None),
+		}
 	}
 
 	/// Resolves a repository row already selected by the caller's ownership policy.

@@ -110,6 +110,35 @@ pub(crate) async fn approved(
 		.is_empty())
 }
 
+pub(crate) async fn require_current(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	node: &aidash_domain::nodes::NodeName,
+	reference: &EntityRef,
+) -> crate::Result<()> {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let query = Query::select()
+		.column(Alias::new("entry_id"))
+		.from(Alias::new(AuthorizationCatalog::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("node").eq(node.as_str()))
+		.and_where(Expr::col("entry_id").eq(reference.id.as_str()))
+		.and_where(Expr::col("entry_version").eq(reference.version.as_str()))
+		.and_where(Expr::col("enabled").eq(true))
+		.lock(LockType::Share)
+		.to_string(PostgresQueryBuilder);
+	if crate::database::native::query(&query)
+		.fetch_optional(&mut **tx)
+		.await?
+		.is_none()
+	{
+		return Err(crate::Error::Forbidden);
+	}
+	Ok(())
+}
+
 #[async_trait]
 impl CatalogApprovalScope for TenantCatalog<'_> {
 	fn tenant(&self) -> &str {
@@ -139,6 +168,14 @@ impl CatalogApprovalScope for TenantCatalog<'_> {
 		definition(&mut self.access.tx, reference).await
 	}
 	async fn approved(&mut self, reference: &EntityRef) -> Result<bool> {
+		if (reference.id.starts_with("aidash.") || reference.id.starts_with("provider.openrouter."))
+			&& let Some(expected) = crate::bootstrap::pinned_system_declaration(
+				self.node.deployment.as_str(),
+				reference,
+			)? && aidash_application::registry::system::can_admit_without_catalog_approval(&expected)
+		{
+			return Ok(definition(&mut self.access.tx, reference).await? == expected);
+		}
 		let tenant = self.access.identity.tenant.clone();
 		approved(&mut self.access.tx, &tenant, &self.node.node, reference).await
 	}
