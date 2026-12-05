@@ -1,6 +1,93 @@
 use super::*;
 use aidash_domain::projection::native::NativeContext;
 
+#[test]
+fn closing_replay_preserves_duty_reasoning_settings() {
+	use aidash_domain::{
+		memory::closing::ReplayRequest, model::WireApi, provider::progress::InferenceProgress,
+	};
+
+	struct RetainedRequest(Value);
+
+	impl InferenceProgressSink for RetainedRequest {
+		fn offer(&self, _: InferenceProgress) {}
+
+		fn replay_request(
+			&self,
+			_: WireApi,
+			_: &str,
+			_: &str,
+		) -> aidash_application::Result<Option<ReplayRequest>> {
+			Ok(Some(ReplayRequest {
+				body: self.0.clone(),
+				session: Some("run-session".into()),
+			}))
+		}
+	}
+
+	let config: ModelConfig = serde_json::from_value(json!({
+		"provider": "openrouter",
+		"model_id": "fixture",
+		"endpoint": "https://openrouter.ai/api/v1",
+		"context_window": 62000,
+		"provider_max_output_tokens": 1024,
+		"modalities": ["text"],
+		"cost": {},
+		"reasoning_effort": "low"
+	}))
+	.unwrap();
+	for (wire, field, low, high) in [
+		(
+			WireApi::Chat,
+			"reasoning_effort",
+			json!("low"),
+			json!("high"),
+		),
+		(
+			WireApi::Chat,
+			"reasoning",
+			json!({"effort":"low"}),
+			json!({"effort":"high"}),
+		),
+		(
+			WireApi::Responses,
+			"reasoning",
+			json!({"effort":"low"}),
+			json!({"effort":"high"}),
+		),
+	] {
+		let mut fallback = json!({"model": "fixture"});
+		fallback[field] = low.clone();
+		let mut retained = json!({"model": "fixture", "tools": [{"type":"function"}]});
+		retained[field] = high;
+
+		let actual = closing_replay(
+			&config,
+			wire,
+			fallback.clone(),
+			None,
+			&RetainedRequest(retained.clone()),
+		)
+		.unwrap();
+		assert_eq!(actual, (fallback.clone(), None), "{wire:?} {field}");
+
+		retained[field] = low;
+		let actual = closing_replay(
+			&config,
+			wire,
+			fallback,
+			None,
+			&RetainedRequest(retained.clone()),
+		)
+		.unwrap();
+		assert_eq!(
+			actual,
+			(retained, Some("run-session".into())),
+			"{wire:?} {field}"
+		);
+	}
+}
+
 #[rstest::rstest]
 #[case("none", json!({"enabled": false}))]
 #[case("medium", json!({"effort": "medium"}))]

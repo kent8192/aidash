@@ -37,6 +37,52 @@ pub struct ToolContext<'a> {
 	pub run: &'a Run,
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MemoryReplInput {
+	code: String,
+	node: Option<aidash_domain::nodes::NodeName>,
+
+	#[serde(default)]
+	source: aidash_domain::memory::SourceFilter,
+	max_tokens: usize,
+}
+
+impl MemoryReplInput {
+	fn query(self) -> Result<aidash_domain::memory::SourceQuery> {
+		let invalid = || {
+			Error::Invalid(
+				"memory_repl accepts list(), keyword(\"text\"), or inspect(\"unit UUID\")".into(),
+			)
+		};
+		if self.code.len() > aidash_domain::capabilities::operations::COMMAND_BYTES {
+			return Err(invalid());
+		}
+		let (call, argument) = self.code.trim().split_once('(').ok_or_else(invalid)?;
+		let argument = argument.strip_suffix(')').ok_or_else(invalid)?.trim();
+		let (text, id) = match call.trim() {
+			"list" if argument.is_empty() => (None, None),
+			"keyword" => (
+				Some(serde_json::from_str(argument).map_err(|_| invalid())?),
+				None,
+			),
+			"inspect" => (
+				None,
+				Some(serde_json::from_str(argument).map_err(|_| invalid())?),
+			),
+			_ => return Err(invalid()),
+		};
+		self.source.validate()?;
+		Ok(aidash_domain::memory::SourceQuery {
+			node: self.node,
+			text,
+			id,
+			source: self.source,
+			max_tokens: self.max_tokens,
+		})
+	}
+}
+
 fn builtin_memory(run: &Run) -> bool {
 	run.context
 		.binding_snapshot
@@ -975,6 +1021,20 @@ impl Builtin {
 					.await;
 				memory_tool_result(ctx.run, result)
 			}
+			"memory_repl" | "memory_semantic_search" => {
+				use crate::memory::SourceQueryMode;
+				let (query, mode) = if self.name == "memory_repl" {
+					let input: MemoryReplInput = parse_memory_arguments(&self.schema, &input)?;
+					(input.query()?, SourceQueryMode::Lookup)
+				} else {
+					(
+						parse_memory_arguments(&self.schema, &input)?,
+						SourceQueryMode::Semantic,
+					)
+				};
+				let result = ctx.operations.memory_query(key, &query, mode).await;
+				memory_tool_result(ctx.run, result)
+			}
 			"connection_request" => {
 				if !ctx.operations.connection_person().await? {
 					return Err(Error::Invalid(
@@ -1271,6 +1331,20 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 				.expect("declared builtin"),
 			description: "Explicitly reflect over currently admitted memory with bounded exact-citation reads. This operation does not admit new learning.",
 			schema: json!(schemars::schema_for!(aidash_domain::memory::RecallQuery)),
+		},
+		Builtin {
+			name: "memory_repl",
+			contract: aidash_domain::tool::builtin_contract("memory_repl")
+				.expect("declared builtin"),
+			description: r#"List or inspect authorized Built-in Memory. Evaluate one read-only expression: list(), keyword("words"), or inspect("unit UUID"). Source filters apply to each expression. Defaults to your current Node. You can name another Node you are authorized to use in the same Tenant."#,
+			schema: json!(schemars::schema_for!(MemoryReplInput)),
+		},
+		Builtin {
+			name: "memory_semantic_search",
+			contract: aidash_domain::tool::builtin_contract("memory_semantic_search")
+				.expect("declared builtin"),
+			description: "Find authorized Built-in Memory facts by meaning. Supply text and optional source filters. Defaults to your current Node. You can name another Node you are authorized to use in the same Tenant. This tool requires an available semantic index.",
+			schema: json!(schemars::schema_for!(aidash_domain::memory::SourceQuery)),
 		},
 		Builtin {
 			name: "duty_create",

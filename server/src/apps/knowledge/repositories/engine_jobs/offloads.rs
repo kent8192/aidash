@@ -1,8 +1,15 @@
 //! Durable background extraction adapter for compaction's offloaded ranges.
-use super::*;
+use super::{super::external_memory, *};
 use aidash_application::ports::memory::offloads::{BackgroundExtraction, JournalRange};
+use aidash_domain::{
+	Run,
+	context::ContextEvent,
+	memory::journal_coverage::{CompletedPart, Coverage},
+	semantic::indexing::content_digest,
+};
 use async_trait::async_trait;
-use std::sync::Arc;
+use reinhardt::query::{BinOper, types::PgBinOper};
+use std::{ops::RangeInclusive, sync::Arc};
 
 /// Queue a persisted batch outside the foreground Run step.
 pub(crate) fn schedule(
@@ -24,14 +31,167 @@ pub(crate) fn schedule(
 	})
 }
 
+/// Pins the source payload and partition for each part of a queued range.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OffloadVersion {
+	digest: String,
+	max_part_bytes: usize,
+	part_count: usize,
+}
+
+impl OffloadVersion {
+	pub(super) fn from_text(text: &str, max_part_bytes: usize) -> Option<Self> {
+		let part_count = super::super::learning::offload_parts(text, max_part_bytes).len();
+		(part_count != 0).then(|| Self {
+			digest: content_digest(text),
+			max_part_bytes,
+			part_count,
+		})
+	}
+
+	pub(super) fn part_count(&self) -> usize {
+		self.part_count
+	}
+
+	pub(super) fn parts<'a>(&self, text: &'a str) -> Result<Vec<&'a str>> {
+		if content_digest(text) != self.digest {
+			return Err(Error::Conflict("offloaded Journal source changed".into()));
+		}
+		let parts = super::super::learning::offload_parts(text, self.max_part_bytes);
+		if parts.len() != self.part_count {
+			return Err(Error::Conflict(
+				"offloaded Journal partition changed".into(),
+			));
+		}
+		Ok(parts)
+	}
+}
+
+/// Only clean, fully processed versions cover a range. This includes a
+/// successful empty extraction. Legacy receipts cannot prove the final part.
+pub(super) async fn completed(
+	lease: &mut Lease<'_>,
+	bank: Uuid,
+	provider: &EntityRef,
+	run: Uuid,
+) -> Result<Coverage> {
+	let inputs: Vec<serde_json::Value> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("input"))
+			.from(Alias::new("memory_engine_jobs"))
+			.and_where(Expr::col("bank_id").eq(Expr::value(bank)))
+			.and_where(Expr::col("provider_id").eq(provider.id.as_str()))
+			.and_where(Expr::col("provider_version").eq(provider.version.as_str()))
+			.and_where(Expr::col("kind").eq("learn"))
+			.and_where(Expr::col("state").eq("complete"))
+			.and_where(Expr::col("dropped_facts").eq(0))
+			.and_where(
+				Expr::col("input")
+					.binary(
+						BinOper::PgOperator(PgBinOper::JsonGetAsText),
+						Expr::value("run"),
+					)
+					.eq(run.to_string()),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **lease.tx())
+	.await?;
+	let inputs = inputs
+		.into_iter()
+		.map(serde_json::from_value::<Input>)
+		.collect::<std::result::Result<Vec<_>, _>>()?;
+	Ok(Coverage::from_parts(inputs.iter().filter_map(|input| {
+		let Input::OffloadedRange {
+			from,
+			through,
+			part,
+			version: Some(version),
+			..
+		} = input
+		else {
+			return None;
+		};
+		Some(CompletedPart {
+			from: *from,
+			through: *through,
+			digest: &version.digest,
+			max_part_bytes: version.max_part_bytes,
+			part_count: version.part_count,
+			part: *part,
+		})
+	})))
+}
+
 pub(crate) struct OffloadQueue {
 	pub(crate) store: Store,
+}
+
+/// An earlier external result can also be quoted by later assistant turns.
+/// Preserve every independent offload range and leave external results to
+/// their Connection-scoped intake.
+pub(super) async fn eligible(
+	lease: &mut Lease<'_>,
+	run: &Run,
+	from: u64,
+	through: u64,
+) -> Result<Vec<RangeInclusive<u64>>> {
+	let rows = native::query(
+		&Query::select()
+			.columns(["seq", "event"].map(Alias::new))
+			.from(Alias::new(
+				crate::apps::execution::repositories::context_journal::EVENTS,
+			))
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("seq").lte(through as i64))
+			.and_where(
+				Expr::col("event")
+					.binary(
+						BinOper::PgOperator(PgBinOper::JsonGetAsText),
+						Expr::value("kind"),
+					)
+					.is_in(["tool", "assistant"]),
+			)
+			.order_by(Alias::new("seq"), Order::Asc)
+			.limit(10_001)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **lease.tx())
+	.await?;
+	if rows.len() > 10_000 {
+		return Err(Error::Invalid(
+			"offload Journal exceeds its event bound".into(),
+		));
+	}
+	let sources = external_memory::RunSources::load(lease, run).await?;
+	let mut external = sources.has_external_invocation;
+	let mut eligible = Vec::new();
+	let mut start = from;
+	for row in rows {
+		let seq = row.try_get::<i64>("seq")? as u64;
+		let event: ContextEvent = row.try_get("event")?;
+		let connected_tool = sources.is_external(&event);
+		external |= connected_tool;
+		if seq >= from
+			&& (connected_tool || (external && matches!(event, ContextEvent::Assistant { .. })))
+		{
+			if start < seq {
+				eligible.push(start..=seq - 1);
+			}
+			start = seq + 1;
+		}
+	}
+	if start <= through {
+		eligible.push(start..=through);
+	}
+	Ok(eligible)
 }
 
 #[async_trait]
 impl BackgroundExtraction for OffloadQueue {
 	async fn enqueue(&self, range: JournalRange) -> aidash_application::Result<()> {
-		let proof = range.evidence()?;
+		range.evidence()?;
 		let store = &self.store;
 		let result: Result<()> = async {
 			let run: aidash_domain::Run = crate::database::query_as(
@@ -73,38 +233,25 @@ impl BackgroundExtraction for OffloadQueue {
 					&binding.provider,
 				)
 				.await?;
-				// Loading the range also checks it under the Run's authority.
-				let text = super::super::learning::offloaded_range(
-					&mut lease,
-					&binding.bank,
-					&proof,
-					&policy.bounds,
-				)
-				.await?;
-				let parts = super::super::learning::offload_parts(&text, &policy.bounds).len();
-				// One job per part, so each extraction has its own model allowance.
-				for part in 0..parts {
-					let key = if part == 0 {
-						format!("offloaded:{}:{}", range.from, range.through)
-					} else {
-						format!("offloaded:{}:{}:{part}", range.from, range.through)
-					};
-					super::enqueue(
-						&mut lease,
-						&binding.bank,
-						&binding.provider,
-						&policy,
-						crate::semantic::native_memory::request_id(range.run, &key)?,
-						Input::OffloadedRange {
-							run: range.run,
-							from: range.from,
-							through: range.through,
-							part,
-						},
-						"pending",
-						None,
-					)
-					.await?;
+				let bank = repository::bank_id(&mut lease, &binding.bank, false)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				let covered = completed(&mut lease, bank, &binding.provider, range.run).await?;
+				for eligible in eligible(&mut lease, &run, range.from, range.through).await? {
+					for uncovered in covered.uncovered(eligible) {
+						enqueue_range(
+							&mut lease,
+							&binding.bank,
+							&binding.provider,
+							&policy,
+							JournalRange {
+								run: range.run,
+								from: *uncovered.start(),
+								through: *uncovered.end(),
+							},
+						)
+						.await?;
+					}
 				}
 				Ok(())
 			}
@@ -116,9 +263,49 @@ impl BackgroundExtraction for OffloadQueue {
 	}
 }
 
+async fn enqueue_range(
+	lease: &mut Lease<'_>,
+	bank: &Bank,
+	provider: &EntityRef,
+	policy: &Policy,
+	range: JournalRange,
+) -> Result<()> {
+	let text =
+		super::super::learning::offloaded_range(lease, bank, &range.evidence()?, &policy.bounds)
+			.await?;
+	let Some(version) = OffloadVersion::from_text(&text, policy.bounds.max_input_bytes) else {
+		return Ok(());
+	};
+	for part in 0..version.part_count() {
+		let key = if part == 0 {
+			format!("offloaded:{}:{}", range.from, range.through)
+		} else {
+			format!("offloaded:{}:{}:{part}", range.from, range.through)
+		};
+		super::enqueue(
+			lease,
+			bank,
+			provider,
+			policy,
+			crate::semantic::native_memory::request_id(range.run, &key)?,
+			Input::OffloadedRange {
+				run: range.run,
+				from: range.from,
+				through: range.through,
+				part,
+				version: Some(version.clone()),
+			},
+			"pending",
+			None,
+		)
+		.await?;
+	}
+	Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-	use super::*;
+	use super::{super::external_memory, *};
 	use std::sync::Mutex;
 
 	#[derive(Default)]

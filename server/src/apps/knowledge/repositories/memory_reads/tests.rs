@@ -183,6 +183,65 @@ async fn cause(store: &Store, actor: &Actor, thread: Uuid, run: Uuid) -> Option<
 	lease.finish(result).await.unwrap()
 }
 
+#[rstest]
+#[tokio::test]
+async fn exact_run_filter_checks_only_the_selected_source_association(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let (store, _, thread) = setup(&database.await, bounds).await;
+	let bank = memory::create_participant(
+		&store,
+		&administrator(&store).await,
+		thread,
+		memory::CreateParticipant {
+			agent: reference("a"),
+		},
+	)
+	.await
+	.unwrap()
+	.bank;
+	let actor = subject(&store).await;
+	let provider = aidash_domain::registry::bindings::memory_defaults::MEMORY_ID;
+	let selected = bound_run(&store, &bank, provider, None).await;
+	let other = bound_run(&store, &bank, provider, None).await;
+	let unassociated = bound_run(&store, &bank, provider, None).await;
+	let message = Uuid::now_v7();
+	sqlx::query(
+		"INSERT INTO run_inputs (run_id, tenant, sender, content, idempotency_key, message_id)
+		 VALUES ($1, 'acme', 'alice', 'Shared source', 'input-shared', $3),
+		        ($2, 'acme', 'alice', 'Shared source', 'input-shared', $3)",
+	)
+	.bind(selected)
+	.bind(other)
+	.bind(message)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+
+	let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
+	let matched = has_associated_run(
+		&mut lease,
+		thread,
+		message,
+		1,
+		RunAssociation::Exact(selected),
+	)
+	.await;
+	assert!(lease.finish(matched).await.unwrap());
+
+	let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
+	let absent = has_associated_run(
+		&mut lease,
+		thread,
+		message,
+		1,
+		RunAssociation::Exact(unassociated),
+	)
+	.await;
+	assert!(!lease.finish(absent).await.unwrap());
+}
+
 /// #852 decision 8: Built-in Memory evicts, corrects, deletes and reconciles its
 /// Units by itself, so a Unit a Run already read changing is not a reason to stop
 /// that Run. Losing the authority to read memory still is.

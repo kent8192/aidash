@@ -36,6 +36,11 @@ impl Models {
 		&self,
 		units: impl Iterator<Item = &'a Unit> + Send,
 	) -> Result<()> {
+		if self.managed_pin().is_some() {
+			// The managed Requester already holds current read authority on the
+			// selected Units and pays for the consolidation with their Duty.
+			return Ok(());
+		}
 		let mut lease = Lease::within(
 			&self.store,
 			&aidash_application::tenancy::TenancyScope::tenant(&self.bank.tenant)?,
@@ -106,7 +111,8 @@ impl Models {
 				.in_scope(&self.store.run_tenancy(run).await?),
 		)
 		.await?;
-		if record.home_node != self.bank.home || record.thread_id != self.bank.thread {
+		let foreign = record.home_node != self.bank.home || record.thread_id != self.bank.thread;
+		if foreign && !self.node_query {
 			return Err(Error::Forbidden);
 		}
 		if let Some(mut parent) =
@@ -114,6 +120,17 @@ impl Models {
 				.await?
 		{
 			let result = async {
+				if foreign
+					&& !crate::apps::knowledge::repositories::sharing::can_read_published_node(
+						&mut Lease::Inherited(&mut parent),
+						&self.bank,
+						&record.home_node,
+						&self.bank.tenant,
+					)
+					.await?
+				{
+					return Err(Error::Forbidden);
+				}
 				let mut dependencies = Vec::with_capacity(self.roles.len() + 1);
 				for role in &self.roles {
 					dependencies.push(

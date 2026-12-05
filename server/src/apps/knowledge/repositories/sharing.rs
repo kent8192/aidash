@@ -1,6 +1,6 @@
 //! Tenant-controlled reach of built-in cross-Run memory.
 use crate::{Error, Result, database::native};
-use aidash_domain::memory::SharingScope;
+use aidash_domain::memory::{Bank, SharingScope};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, LockType, OnConflict, PostgresQueryBuilder, Query,
@@ -103,6 +103,45 @@ pub(crate) async fn set(
 	Ok(revision)
 }
 
+/// A published bank can be discovered within the Node where its Thread lives.
+pub(crate) fn node_published(bank: &Bank, home: &str, tenant: &str) -> bool {
+	bank.home == home && bank.tenant == tenant && bank.participant.is_none()
+}
+
+/// Published banks from a different Node still require the Run's current
+/// Tenant and NODE_USE authority. Thread and source ACLs are checked separately.
+pub(crate) async fn can_read_published_node(
+	lease: &mut super::access::Lease<'_>,
+	bank: &Bank,
+	from_home: &str,
+	tenant: &str,
+) -> Result<bool> {
+	if bank.tenant != tenant || bank.participant.is_some() {
+		return Ok(false);
+	}
+	if bank.home == from_home {
+		return Ok(true);
+	}
+	let target = aidash_domain::nodes::NodeAddress::parse(&bank.home)?;
+	let Some(access) = lease.access() else {
+		return Ok(false);
+	};
+	if access.identity.tenant != tenant || target.deployment.as_str() != access.node_id {
+		return Ok(false);
+	}
+	let resource = match access.node_resource(&target.node).await {
+		Ok(resource) => resource,
+		Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
+		Err(error) => return Err(error),
+	};
+	access
+		.decide(
+			&resource,
+			aidash_domain::identity::tenant_administration::NODE_USE,
+		)
+		.await
+}
+
 /// A cross-Thread Unit belongs to an Agent only if every provenance leaf
 /// names one of its Runs. Derived observations inherit all source leaves.
 pub(crate) async fn agent_unit(
@@ -171,6 +210,94 @@ mod tests {
 	use aidash_domain::memory::*;
 	use rstest::rstest;
 	use uuid::Uuid;
+
+	#[rstest]
+	#[tokio::test]
+	async fn cross_node_publication_requires_current_node_use_and_never_includes_private_banks(
+		#[future] database: DatabaseFixture,
+		bounds: Bounds,
+	) {
+		use crate::apps::identity::repositories::{nodes, tenants::Creator};
+		use crate::apps::knowledge::repositories::fixture::administrator;
+		use crate::authorization::Authorization;
+
+		let database = database.await;
+		let (store, _, thread) = setup(&database, bounds).await;
+		let actor = administrator(&store).await;
+		let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let node = nodes::create(
+			&mut *tx,
+			"acme",
+			"Published Memory",
+			false,
+			Creator::HostAccess,
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		let origin = store
+			.deployment
+			.node(aidash_domain::nodes::NodeName::derived("acme"));
+		let target = store.deployment.node(node.name);
+		let bank = Bank {
+			home: target.to_string(),
+			tenant: "acme".into(),
+			thread,
+			participant: None,
+		};
+
+		{
+			let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
+			assert!(
+				can_read_published_node(&mut lease, &bank, &origin.to_string(), "acme")
+					.await
+					.unwrap()
+			);
+			let private = Bank {
+				participant: Some(Uuid::now_v7()),
+				..bank.clone()
+			};
+			assert!(
+				!can_read_published_node(&mut lease, &private, &origin.to_string(), "acme")
+					.await
+					.unwrap()
+			);
+			assert!(
+				!can_read_published_node(&mut lease, &bank, &origin.to_string(), "other")
+					.await
+					.unwrap()
+			);
+			lease.finish(Ok(())).await.unwrap();
+		}
+
+		let policy = serde_json::json!({
+			"tenant": "acme",
+			"subjects": {"alice": {"kind": "user"}},
+			"policies": [
+				{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},
+				{"id":"revoke-target","effect":"deny","subjects":{"any":true},"actions":["node.use"],
+				 "resources":{"kinds":["node"],"ids":[target.node]}}
+			],
+		});
+		Authorization {
+			pool: store.pool.clone(),
+		}
+		.replace(
+			"acme",
+			1,
+			serde_json::from_value(policy).unwrap(),
+			"fixture",
+		)
+		.await
+		.unwrap();
+		let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
+		assert!(
+			!can_read_published_node(&mut lease, &bank, &origin.to_string(), "acme")
+				.await
+				.unwrap()
+		);
+		lease.finish(Ok(())).await.unwrap();
+	}
 
 	#[rstest]
 	#[tokio::test]

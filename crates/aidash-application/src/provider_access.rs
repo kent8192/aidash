@@ -353,6 +353,13 @@ impl TenantAccess {
 				.and_then(|binding| binding.provider_credential_id)
 				.ok_or_else(|| Error::Invalid("Provider Credential binding is missing".into()))?
 		};
+		if context.maintenance.is_some()
+			&& context
+				.provider_credential_id
+				.is_some_and(|pinned| pinned != id)
+		{
+			return Err(Error::Forbidden);
+		}
 		let row = scope.get(id).await?;
 		if row.tenant != context.tenant
 			|| row.provider != provider

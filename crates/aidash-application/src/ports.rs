@@ -52,6 +52,25 @@ pub trait ModelCatalog: Send + Sync {
 /// never blocks inference; implementations coalesce or drop under pressure.
 pub trait InferenceProgressSink: Send + Sync {
 	fn offer(&self, progress: aidash_domain::provider::progress::InferenceProgress);
+
+	/// Optional capture of the body sent by the provider adapter. No transport
+	/// headers other than the provider session identifier are included.
+	fn offer_request(
+		&self,
+		_wire: aidash_domain::model::WireApi,
+		_provider: &str,
+		_body: &serde_json::Value,
+		_session: Option<&str>,
+	) {
+	}
+	fn replay_request(
+		&self,
+		_wire: aidash_domain::model::WireApi,
+		_provider: &str,
+		_model: &str,
+	) -> Result<Option<aidash_domain::memory::closing::ReplayRequest>> {
+		Ok(None)
+	}
 }
 
 /// Sink for callers that do not display progress.

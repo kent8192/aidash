@@ -139,6 +139,19 @@ pub trait ExecutionStore: Send + Sync {
 	/// accepted, in the same transaction. When the stale-input check rejects the
 	/// save, the pending attempt is closed as discarded instead.
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()>;
+	/// Closing Extraction keeps a prefix only for Runs whose Requester opted in.
+	async fn closing_prefix_enabled(&self, _run: &Run) -> Result<bool> {
+		Ok(false)
+	}
+	/// Retain the prefix of an accepted response until its closing job settles.
+	async fn retain_closing_prefix(
+		&self,
+		_run: &Run,
+		_attempt: InferenceAttemptId,
+		_request: aidash_domain::memory::closing::WireRequest,
+	) -> Result<()> {
+		Ok(())
+	}
 	/// Record a pending Inference Attempt and its `inference.started` marker under
 	/// the lease. Attempts still pending for this Run belong to a lost lease and are
 	/// first closed as interrupted with reason `lease_lost`.

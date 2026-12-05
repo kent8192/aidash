@@ -1597,6 +1597,27 @@ def render():
                     headers=SUBJECT, body=json.dumps({"area_id": MISSING, "file_id": MISSING, "unexpected": True}))
                 add(endpoint, "Ticket input is required", 422, headers=SUBJECT, body="{}")
             continue
+        if route["name"] == "memory-learning-update":
+            enrollment = "/api/threads/{{thread_id}}/memory/learning"
+            add(endpoint, "A stale enrollment revision cannot change learning", 409,
+                path=enrollment, headers=SUBJECT,
+                body=json.dumps({"expected_revision": -1, "selection": None}), immutable=True)
+            add(endpoint, "Enrollment updates require an expected revision", 422,
+                path=enrollment, headers=SUBJECT, body='{"selection":null}', immutable=True)
+            add(endpoint, "A Deployment Administrator cannot enroll for a requester", 403,
+                path=enrollment, headers=DEPLOYMENT_ADMINISTRATOR,
+                body=json.dumps({"expected_revision": 0, "selection": None}), immutable=True)
+            continue
+        if route["name"] == "memory-learning-read":
+            enrollment = "/api/threads/{{thread_id}}/memory/learning"
+            add(endpoint, "New memory learning enrollment is opt-in", 200,
+                path=enrollment, headers=SUBJECT,
+                checks='expect(res.getBody().revision).to.equal(0);expect(res.getBody().selection).to.equal(null);expect(res.getBody().duty_id).to.equal(null);expect(res.getBody().awaiting).to.eql([]);')
+            add(endpoint, "A Deployment Administrator cannot read a requester enrollment", 403,
+                path=enrollment, headers=DEPLOYMENT_ADMINISTRATOR)
+            add(endpoint, "Invalid Thread IDs cannot reach the enrollment reader", 400,
+                path="/api/threads/not-a-uuid/memory/learning", headers=SUBJECT)
+            continue
         if route["json"]:
             add(
                 endpoint,

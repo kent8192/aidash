@@ -1,9 +1,81 @@
 //! Credential-free, bounded access to the public OpenRouter catalog.
-use aidash_application::{Result, ports::ModelCatalog};
+use aidash_application::{
+	Result,
+	ports::ModelCatalog,
+	provider_access::{Context, Inference, Operation, ProviderAccess, Source},
+};
 use aidash_domain::catalog::{CatalogModel, ZdrRoutes, eligible};
 use async_trait::async_trait;
+use secrecy::ExposeSecret as _;
 use serde::Deserialize;
 use std::time::Duration;
+
+/// Discover the model under the bound credential's current OpenRouter
+/// guardrails. The request has no inference body and consumes no model tokens.
+pub async fn structured_output_available(
+	clients: &crate::keyless::Clients,
+	access: &dyn ProviderAccess,
+	context: &Context,
+	model: &str,
+) -> Result<bool> {
+	let provider = aidash_domain::provider_credentials::Provider::Openrouter;
+	let mut discovery = context.clone();
+	discovery.inference = Some(Inference {
+		model: model.to_owned(),
+		operations: vec![Operation::Discovery],
+		max_output_tokens: 1,
+		cache_breakpoints: false,
+		provider_tools: Vec::new(),
+		call: None,
+		hosts: Vec::new(),
+	});
+	let access = access
+		.resolve(
+			&discovery,
+			provider.base_url(),
+			&Source::Tenant {
+				provider: provider.id().to_owned(),
+			},
+		)
+		.await?;
+	let response = clients
+		.select(&access)?
+		.get(format!(
+			"{}/models/user",
+			access.endpoint.trim_end_matches('/')
+		))
+		.bearer_auth(access.bearer.expose_secret())
+		.timeout(Duration::from_secs(8))
+		.send()
+		.await
+		.map_err(crate::keyless::send_error)?;
+	if !response.status().is_success() {
+		return Ok(false);
+	}
+	let catalog: CredentialCatalog = crate::response::json(response, 8 * 1024 * 1024).await?;
+	Ok(catalog.data.iter().any(|entry| {
+		entry.id == model
+			&& entry
+				.supported_parameters
+				.as_ref()
+				.is_some_and(|parameters| {
+					parameters
+						.iter()
+						.any(|parameter| parameter == "structured_outputs")
+				})
+	}))
+}
+
+#[derive(Deserialize)]
+struct CredentialCatalog {
+	data: Vec<CredentialModel>,
+}
+
+#[derive(Deserialize)]
+struct CredentialModel {
+	id: String,
+	supported_parameters: Option<Vec<String>>,
+}
 
 pub struct OpenRouterCatalog {
 	client: reqwest::Client,

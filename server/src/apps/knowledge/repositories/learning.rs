@@ -80,12 +80,12 @@ pub(crate) async fn offloaded_range(
 	Ok(serde_json::to_string(&values)?)
 }
 
-/// Split offloaded text at UTF-8 boundaries within the input-byte and call limits.
-pub(crate) fn offload_parts<'a>(text: &'a str, bounds: &Bounds) -> Vec<&'a str> {
+/// Split offloaded text at UTF-8 boundaries within one extraction's input-byte limit.
+pub(crate) fn offload_parts(text: &str, max_part_bytes: usize) -> Vec<&str> {
 	let mut parts = Vec::new();
 	let (mut start, mut raw) = (0, 0);
 	for (index, c) in text.char_indices() {
-		if index > start && raw + c.len_utf8() > bounds.max_input_bytes {
+		if index > start && raw + c.len_utf8() > max_part_bytes {
 			parts.push(&text[start..index]);
 			(start, raw) = (index, 0);
 		}
@@ -93,7 +93,6 @@ pub(crate) fn offload_parts<'a>(text: &'a str, bounds: &Bounds) -> Vec<&'a str> 
 	}
 	parts.push(&text[start..]);
 	parts.retain(|part| !part.trim().is_empty());
-	parts.truncate(bounds.max_model_calls);
 	parts
 }
 
@@ -299,6 +298,7 @@ mod offload_part_tests {
 	#[rstest::rstest]
 	#[case::ascii(serde_json::to_string(&serde_json::json!([{"result": "row ".repeat(12_000)}])).unwrap())]
 	#[case::escaped(serde_json::to_string(&serde_json::json!([{"result": "\u{1}\"".repeat(9_000)}])).unwrap())]
+	#[case::longer_than_one_job_allowance(serde_json::to_string(&serde_json::json!([{"result": "末尾の情報".repeat(6_000)}])).unwrap())]
 	#[case::multibyte(serde_json::to_string(&serde_json::json!([{"result": "記録".repeat(8_000)}])).unwrap())]
 	fn intake_offload_splits_into_parts_that_each_fit_one_extraction(#[case] text: String) {
 		// Arrange
@@ -306,11 +306,10 @@ mod offload_part_tests {
 		assert!(text.len() > bounds.max_input_bytes);
 
 		// Act
-		let parts = offload_parts(&text, &bounds);
+		let parts = offload_parts(&text, bounds.max_input_bytes);
 
 		// Assert
 		assert!(parts.len() > 1, "{} parts", parts.len());
-		assert!(parts.len() <= bounds.max_model_calls);
 		let mut offset = 0;
 		for part in &parts {
 			assert!(part.len() <= bounds.max_input_bytes);
@@ -318,11 +317,263 @@ mod offload_part_tests {
 			assert_eq!(&text[offset..offset + part.len()], *part);
 			offset += part.len();
 		}
+		assert_eq!(offset, text.len());
 	}
 
 	#[test]
 	fn a_range_within_one_extraction_stays_whole() {
 		let text = serde_json::to_string(&serde_json::json!([{"result": "short"}])).unwrap();
-		assert_eq!(offload_parts(&text, &builtin_bounds()), vec![text.as_str()]);
+		assert_eq!(
+			offload_parts(&text, builtin_bounds().max_input_bytes),
+			vec![text.as_str()]
+		);
+	}
+}
+
+/// The stable text of a Completion Message.
+pub(super) fn deliverable_text(message: &aidash_domain::Message) -> Result<String> {
+	let completion = message
+		.completion
+		.as_ref()
+		.ok_or_else(|| Error::Conflict("memory Deliverable source removed".into()))?;
+	if completion.outcome == Some(aidash_domain::goal::TaskOutcome::CouldNot) {
+		return Err(Error::Conflict(
+			"memory Deliverable has a failed outcome".into(),
+		));
+	}
+	Ok(serde_json::to_string(&json!({
+		"task_id": completion.task_id,
+		"outcome": completion.outcome,
+		"text": message.content,
+	}))?)
+}
+
+pub(super) async fn require_deliverable_source(
+	lease: &mut Lease<'_>,
+	message: &aidash_domain::Message,
+) -> Result<()> {
+	let Some(run) = message.run_id else {
+		// Human Task completions are independent publications. A remote
+		// agent's completion without a local Run lacks verifiable provenance.
+		if let Some(access) = lease.access()
+			&& !crate::apps::identity::repositories::approval_preferences::is_person(
+				&access.snapshot.bundle,
+				&message.sender,
+			) {
+			return Err(Error::Forbidden);
+		}
+		return Ok(());
+	};
+	let record: Run = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(message.thread_id)))
+			.lock(LockType::KeyShare)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **lease.tx())
+	.await?
+	.ok_or(Error::Forbidden)?;
+	if let Some(access) = lease.access()
+		&& !Box::pin(access.run_visible(&record)).await?
+	{
+		return Err(Error::Forbidden);
+	}
+	// Completions cannot attribute individual statements to the external
+	// result and its scope. The exact invocation has its own intake path.
+	if super::external_memory::RunSources::load(lease, &record)
+		.await?
+		.has_external_invocation
+	{
+		return Err(Error::Forbidden);
+	}
+	Ok(())
+}
+
+pub(super) async fn human_response(
+	lease: &mut Lease<'_>,
+	thread: uuid::Uuid,
+	id: uuid::Uuid,
+) -> Result<(aidash_domain::HumanRequest, String)> {
+	let record: aidash_domain::HumanRequest = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("human_requests"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.lock(LockType::Share)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **lease.tx())
+	.await?
+	.ok_or_else(|| Error::Conflict("memory response source removed".into()))?;
+	let person = record.answered_by.as_deref().ok_or(Error::Forbidden)?;
+	let run: Run = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(record.run_id)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut **lease.tx())
+	.await?;
+	let access = lease.access().ok_or(Error::Forbidden)?;
+	if !crate::apps::identity::repositories::approval_preferences::is_person(
+		&access.snapshot.bundle,
+		person,
+	) || !access.human_visible(&record).await?
+		|| !Box::pin(access.run_visible(&run)).await?
+	{
+		return Err(Error::Forbidden);
+	}
+	let response = record.response.as_ref().ok_or(Error::Forbidden)?;
+	let input = match record.kind.as_str() {
+		"APPROVAL_REQUIRED" => {
+			let approved = response
+				.get("approved")
+				.and_then(Value::as_bool)
+				.ok_or(Error::Forbidden)?;
+			let prompt: Value = serde_json::from_str(&record.prompt).unwrap_or_default();
+			let tool = prompt.get("tool").and_then(Value::as_str);
+			json!({
+				"kind": "historical_approval_decision",
+				"tool": tool,
+				"approved": approved,
+				"created_at": record.created_at,
+				"instruction": "Record this as a past decision. Current authorization is evaluated separately."
+			})
+		}
+		"QUESTION" | "CONFIRMATION" | "INFORMATION_REQUEST" => {
+			let answer = response
+				.as_str()
+				.or_else(|| response.get("text").and_then(Value::as_str))
+				.or_else(|| response.get("answer").and_then(Value::as_str))
+				.ok_or(Error::Forbidden)?;
+			json!({"kind":"human_feedback","question":record.prompt,"answer":answer})
+		}
+		_ => return Err(Error::Forbidden),
+	};
+	Ok((record, serde_json::to_string(&input)?))
+}
+
+/// Resolve the same revision the job selected. Preserve successful empty
+/// sources without sending an empty request to a provider.
+pub(crate) async fn versioned_text(
+	store: &crate::store::Store,
+	lease: &mut Lease<'_>,
+	bank: &Bank,
+	source: &Evidence,
+	max_bytes: usize,
+) -> Result<Option<String>> {
+	match source {
+		Evidence::Message {
+			id,
+			revision,
+			digest,
+		} => {
+			let mut disclosure = super::disclosure::Disclosure { lease };
+			let message = disclosure
+				.message(*id, bank.thread)
+				.await?
+				.ok_or_else(|| Error::Conflict("memory message source removed".into()))?;
+			if !disclosure.message_visible(&message).await? {
+				return Err(Error::Forbidden);
+			}
+			if *revision != 1
+				|| aidash_domain::semantic::indexing::content_digest(&message.content) != *digest
+			{
+				return Err(Error::Conflict("memory message source changed".into()));
+			}
+			let access = disclosure.lease.access().ok_or(Error::Forbidden)?;
+			if message.run_id.is_some()
+				|| message.idempotency_key.as_deref()
+					== Some(format!("duty-mission:{}", message.thread_id).as_str())
+				|| !crate::apps::identity::repositories::approval_preferences::is_person(
+					&access.snapshot.bundle,
+					&message.sender,
+				) {
+				return Ok(None);
+			}
+			if message.content.len() > max_bytes {
+				return Err(Error::Invalid(
+					"memory message exceeds its byte bound".into(),
+				));
+			}
+			Ok(Some(message.content))
+		}
+		Evidence::Deliverable {
+			id,
+			revision,
+			digest,
+		} => {
+			let mut disclosure = super::disclosure::Disclosure { lease };
+			let message = disclosure
+				.message(*id, bank.thread)
+				.await?
+				.ok_or_else(|| Error::Conflict("memory Deliverable source removed".into()))?;
+			if !disclosure.message_visible(&message).await? {
+				return Err(Error::Forbidden);
+			}
+			require_deliverable_source(lease, &message).await?;
+			let text = deliverable_text(&message)?;
+			if *revision != 1 || aidash_domain::semantic::indexing::content_digest(&text) != *digest
+			{
+				return Err(Error::Conflict("memory Deliverable source changed".into()));
+			}
+			if text.len() > max_bytes {
+				return Err(Error::Invalid(
+					"memory Deliverable exceeds its byte bound".into(),
+				));
+			}
+			Ok(Some(text))
+		}
+
+		Evidence::HumanResponse {
+			id,
+			run_id,
+			revision,
+			digest,
+		} => {
+			let (record, text) = human_response(lease, bank.thread, *id).await?;
+			if record.run_id != *run_id
+				|| *revision != 1
+				|| aidash_domain::semantic::indexing::content_digest(&text) != *digest
+			{
+				return Err(Error::Conflict("memory response source changed".into()));
+			}
+			if text.len() > max_bytes {
+				return Err(Error::Invalid(
+					"memory response exceeds its byte bound".into(),
+				));
+			}
+			Ok(Some(text))
+		}
+
+		Evidence::ExternalCall { key, .. } => {
+			let (current, text) = super::external_memory::source(lease, bank.thread, key).await?;
+			if &current != source {
+				return Err(Error::Conflict("memory external source changed".into()));
+			}
+			if text.len() > max_bytes {
+				return Err(Error::Invalid(
+					"memory external source exceeds its byte bound".into(),
+				));
+			}
+			Ok(Some(text))
+		}
+
+		Evidence::DriveFile { file } => {
+			let access = lease.access().ok_or(Error::Forbidden)?;
+			let node = access.thread_node(bank.thread).await?;
+			let (_, file) =
+				crate::apps::drives::repository::memory_file(access, &node, file).await?;
+			crate::apps::drives::index::memory_text(store, &bank.tenant, &file, max_bytes).await
+		}
+		_ => Err(Error::Invalid(
+			"memory input needs a versioned source".into(),
+		)),
 	}
 }

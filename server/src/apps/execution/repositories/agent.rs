@@ -328,6 +328,22 @@ impl ExecutionStore for RunStore {
 			.map(|_| ())
 			.map_err(Into::into)
 	}
+	async fn closing_prefix_enabled(&self, run: &Run) -> Result<bool> {
+		Ok(crate::apps::knowledge::repositories::closing_prefixes::enabled(self, run.id).await?)
+	}
+	async fn retain_closing_prefix(
+		&self,
+		run: &Run,
+		attempt: InferenceAttemptId,
+		request: aidash_domain::memory::closing::WireRequest,
+	) -> Result<()> {
+		Ok(
+			crate::apps::knowledge::repositories::closing_prefixes::retain(
+				self, run.id, attempt, request,
+			)
+			.await?,
+		)
+	}
 	async fn start_inference(
 		&self,
 		run: &Run,

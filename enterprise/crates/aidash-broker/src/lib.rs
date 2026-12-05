@@ -39,6 +39,8 @@ const CHAT_REQUEST_LIMIT: usize = 16 * 1024 * 1024;
 // request ceiling (ADR 0041).
 const DECISION_LIMIT: usize = CHAT_REQUEST_LIMIT;
 const ERROR_LIMIT: usize = 16 * 1024;
+const MODEL_ACCESS_CATALOG_LIMIT: usize = 8 * 1024 * 1024;
+const MODEL_ACCESS_CATALOG_PATH: &str = "v1/models/user";
 const CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
@@ -353,6 +355,19 @@ fn route(request: &Request, claims: &Claims) -> Result<(Operation, String, usize
 		// System One answers carry only probabilities and usage (ADR 0041).
 		("POST", "systemone") => (Operation::Decision, DECISION_LIMIT),
 		("GET", "endpoints/zdr") => (Operation::Discovery, 8 * 1024 * 1024),
+		("GET", "models/user")
+			if claims.ops == [Operation::Discovery]
+				&& claims.max_output_tokens == 1
+				&& matches!(
+					claims.sub,
+					aidash_capability::TokenSubject::Maintenance {
+						maintenance: aidash_capability::Maintenance::MemoryRetention,
+						..
+					}
+				) =>
+		{
+			(Operation::Discovery, MODEL_ACCESS_CATALOG_LIMIT)
+		}
 		("GET", p) if p.starts_with("models/") && p.ends_with("/endpoints") => {
 			let model = p
 				.strip_prefix("models/")
@@ -636,6 +651,34 @@ impl AuditGuard {
 		safe_error(status, reason)
 	}
 }
+
+async fn selected_catalog_model(
+	mut response: reqwest::Response,
+	model: &str,
+	deadline: Instant,
+) -> Option<Value> {
+	let mut body = Vec::new();
+	while let Some(chunk) = tokio::time::timeout_at(deadline, response.chunk())
+		.await
+		.ok()?
+		.ok()?
+	{
+		if body.len().saturating_add(chunk.len()) > MODEL_ACCESS_CATALOG_LIMIT {
+			return None;
+		}
+		body.extend_from_slice(&chunk);
+	}
+	let catalog: Value = serde_json::from_slice(&body).ok()?;
+	let selected: Vec<_> = catalog["data"]
+		.as_array()?
+		.iter()
+		.find(|entry| entry["id"].as_str() == Some(model))
+		.map(|entry| json!({"id":model,"supported_parameters":entry["supported_parameters"]}))
+		.into_iter()
+		.collect();
+	Some(json!({"data":selected}))
+}
+
 async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response {
 	let now = SystemTime::now()
 		.duration_since(UNIX_EPOCH)
@@ -763,6 +806,21 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 				"upstream rejected the request"
 			},
 		);
+	}
+	if path == MODEL_ACCESS_CATALOG_PATH {
+		let Some(catalog) = selected_catalog_model(upstream, &claims.model, deadline).await else {
+			return guard.error(
+				StatusCode::BAD_GATEWAY,
+				"provider model catalog unavailable",
+			);
+		};
+		guard.status(status);
+		return (
+			status,
+			[(header::CACHE_CONTROL, "no-store")],
+			axum::Json(catalog),
+		)
+			.into_response();
 	}
 	let sse = upstream
 		.headers()

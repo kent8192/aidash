@@ -12,7 +12,7 @@ use reinhardt::db::{
 	orm::{QueryRow, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, IntoValue, Order, PostgresQueryBuilder, Query,
+	Alias, Condition, Expr, ExprTrait, IntoValue, LockType, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, SelectStatement, SimpleExpr, Value,
 };
 use schemars::JsonSchema;
@@ -760,6 +760,82 @@ pub(super) fn producer_readable<'a>(
 			None => Ok(true),
 		}
 	})
+}
+
+/// Provenance of the publication that introduced this exact file, independently of
+/// the snapshot that was selected to read it.
+#[derive(Deserialize)]
+pub(crate) struct MemoryFileOrigin {
+	pub author: String,
+	pub run_id: Option<Uuid>,
+}
+
+/// Resolve a retained snapshot member and recheck the original producer's sources.
+pub(crate) async fn memory_file(
+	access: &mut Access,
+	node: &NodeName,
+	proof: &drive::FileEvidence,
+) -> Result<(MemoryFileOrigin, File)> {
+	let gone = || Error::Conflict("memory Drive file source removed or changed".into());
+	let (drive, grant) = match drive(access, node, false).await {
+		Err(Error::NotFound(_)) => return Err(gone()),
+		result => result?,
+	};
+	if proof.drive_id != drive.id || !proof.valid() || proof.version > drive.head {
+		return Err(Error::Forbidden);
+	}
+	let version = |number: i64| {
+		select("drive_versions", &grant.tenant)
+			.and_where(col("drive_id").eq(Expr::value(drive.id)))
+			.and_where(col("version").eq(Expr::value(number)))
+			.lock(LockType::KeyShare)
+			.to_owned()
+	};
+	let selected = rows::<MemoryFileOrigin>(access.tx.as_mut(), &version(proof.version))
+		.await?
+		.pop()
+		.ok_or_else(gone)?;
+	let mut query = snapshot(&drive, &grant.tenant, proof.version)?;
+	query
+		.and_where(col("id").eq(Expr::value(proof.entry_id)))
+		.and_where(col("digest").eq(Expr::value(proof.digest.as_str())))
+		.lock(LockType::Share);
+	let entry = rows::<Entry>(access.tx.as_mut(), &query)
+		.await?
+		.pop()
+		.ok_or_else(gone)?;
+	if !grant.authority().reads(drive.closed, &entry.file.path) {
+		return Err(Error::Forbidden);
+	}
+	if let Some(removed) = entry.removed_in_version {
+		// Replacing a file keeps its earlier revisions. A deletion closes the
+		// path without adding a replacement, even if the trash row later expires.
+		let replacement = entries_query(&drive, &grant.tenant)
+			.and_where(col("path").eq(Expr::value(entry.file.path.as_str())))
+			.and_where(col("added_in_version").eq(Expr::value(removed)))
+			.limit(1)
+			.to_owned();
+		if rows::<Entry>(access.tx.as_mut(), &replacement)
+			.await?
+			.is_empty()
+		{
+			return Err(gone());
+		}
+	}
+	let origin = if entry.file.added_in_version == proof.version {
+		selected
+	} else {
+		rows::<MemoryFileOrigin>(access.tx.as_mut(), &version(entry.file.added_in_version))
+			.await?
+			.pop()
+			.ok_or_else(gone)?
+	};
+	if let Some(run) = origin.run_id
+		&& !Box::pin(access.run_reads_visible(run)).await?
+	{
+		return Err(Error::Forbidden);
+	}
+	Ok((origin, entry.file))
 }
 
 /// The current reader's authority is checked again for every recorded entry.

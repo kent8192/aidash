@@ -7,13 +7,30 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod closing;
 pub mod consolidation;
 pub mod decay;
+pub mod enrollment;
 pub mod extraction;
 pub mod graph;
 pub mod impact;
+pub mod journal_coverage;
+pub mod learning_roles;
 pub mod recall;
 pub mod recovery;
+
+/// Only an available, successful Tool result can support a memory fact.
+pub fn citable_tool_result(result: &serde_json::Value) -> bool {
+	use crate::context::ContextEvent;
+	use serde_json::Value;
+	!result.is_null()
+		&& result.get("error").is_none_or(Value::is_null)
+		// MCP exposes failures as data, so the invocation itself can be completed.
+		&& result.get("is_error").and_then(Value::as_bool) != Some(true)
+		&& result.get("isError").and_then(Value::as_bool) != Some(true)
+		&& !ContextEvent::is_elided_result(result)
+		&& !ContextEvent::is_withheld_result(result)
+}
 
 /// Where built-in memory may be recalled across Runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -217,6 +234,29 @@ pub enum Evidence {
 		revision: i64,
 		digest: String,
 	},
+	/// A Task's published Completion Message and its canonical outcome.
+	Deliverable {
+		id: Uuid,
+		revision: i64,
+		digest: String,
+	},
+	/// A person's response to a Run's approval, confirmation or feedback request.
+	HumanResponse {
+		id: Uuid,
+		run_id: Uuid,
+		revision: i64,
+		digest: String,
+	},
+	/// A completed read-only invocation through an explicitly selected OAuth scope.
+	ExternalCall {
+		run_id: Uuid,
+		key: String,
+		scope: enrollment::ExternalScope,
+		digest: String,
+	},
+	DriveFile {
+		file: crate::drive::FileEvidence,
+	},
 	Run {
 		id: Uuid,
 		revision: i64,
@@ -228,6 +268,19 @@ pub enum Evidence {
 		from_seq: u64,
 		through_seq: u64,
 	},
+}
+
+impl Evidence {
+	pub fn is_versioned_learning_source(&self) -> bool {
+		matches!(
+			self,
+			Self::Message { .. }
+				| Self::Deliverable { .. }
+				| Self::HumanResponse { .. }
+				| Self::ExternalCall { .. }
+				| Self::DriveFile { .. }
+		)
+	}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -368,7 +421,31 @@ impl Content {
 					id,
 					revision,
 					digest,
+				}
+				| Evidence::Deliverable {
+					id,
+					revision,
+					digest,
 				} => !id.is_nil() && *revision > 0 && !digest.is_empty(),
+
+				Evidence::HumanResponse {
+					id,
+					run_id,
+					revision,
+					digest,
+				} => !id.is_nil() && !run_id.is_nil() && *revision > 0 && !digest.is_empty(),
+				Evidence::ExternalCall {
+					run_id,
+					key,
+					scope,
+					digest,
+				} => {
+					!run_id.is_nil()
+						&& !key.is_empty() && key.len() <= 512
+						&& !scope.connection.is_nil()
+						&& !digest.is_empty()
+				}
+				Evidence::DriveFile { file } => file.valid(),
 				Evidence::Run {
 					id,
 					revision,
@@ -891,6 +968,71 @@ pub struct RecallQuery {
 	pub time: Option<TimeRange>,
 	pub kinds: Vec<Kind>,
 	pub max_tokens: usize,
+}
+
+/// Exact source associations narrow an already authorized set of facts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SourceFilter {
+	pub thread: Option<Uuid>,
+	pub run: Option<Uuid>,
+	pub user: Option<String>,
+	pub role: Option<UserRole>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UserRole {
+	Author,
+	Requester,
+	Mentioned,
+}
+
+impl SourceFilter {
+	pub fn validate(&self) -> Result<()> {
+		if self.thread.is_some_and(|id| id.is_nil())
+			|| self.run.is_some_and(|id| id.is_nil())
+			|| self
+				.user
+				.as_ref()
+				.is_some_and(|user| user.trim().is_empty() || user.len() > 256)
+			|| (self.user.is_none() && self.role.is_some())
+		{
+			return Err(Error::Invalid("invalid memory source filter".into()));
+		}
+		Ok(())
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SourceQuery {
+	/// The current Node when omitted. A named Node requires current access.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub node: Option<crate::nodes::NodeName>,
+	/// Omit for listing or inspecting an exact Unit.
+	pub text: Option<String>,
+	pub id: Option<Uuid>,
+	#[serde(default)]
+	pub source: SourceFilter,
+	pub max_tokens: usize,
+}
+
+impl SourceQuery {
+	pub fn validate(&self, bounds: &Bounds, semantic: bool) -> Result<()> {
+		self.source.validate()?;
+		if self.max_tokens > bounds.max_context_tokens
+			|| self.id.is_some_and(|id| id.is_nil())
+			|| self
+				.text
+				.as_ref()
+				.is_some_and(|text| text.trim().is_empty() || text.len() > bounds.max_input_bytes)
+			|| (semantic && self.text.is_none())
+		{
+			return Err(Error::Invalid("invalid bounded memory source query".into()));
+		}
+		Ok(())
+	}
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
