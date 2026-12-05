@@ -2,14 +2,9 @@
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 use aidash_application::tenancy::TEST_FIXTURE;
-use aidash_server::domain::{Run, qualified_agent};
 use common::*;
 use serde_json::{Value, json};
 use uuid::Uuid;
-
-fn conversation() -> Value {
-	json!({"title":"Scoped conversation","request":"Complete approved work","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"})
-}
 
 #[rstest::rstest]
 #[tokio::test]
@@ -20,30 +15,24 @@ async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", conversation()).await;
-	assert_eq!(status, 200, "{created}");
-	let thread = created["id"].as_str().unwrap();
-	let run: Run = {
-		let query_bind_1 = thread.parse::<Uuid>().unwrap();
-		aidash_server::database::query_as(
-			&reinhardt::query::Query::select()
-				.expr(reinhardt::query::SimpleExpr::from(
-					reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-				))
-				.from(reinhardt::query::Alias::new("task_executions"))
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(thread_id = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.fetch_one(f.store.pool.in_scope(&TEST_FIXTURE))
-		.await
-	}
-	.unwrap();
-	assert_eq!(created["task"]["status"], "CLAIMED");
-	assert_eq!(created["delegation"]["task_id"], created["task"]["id"]);
+	let (mut policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created = start_research_handoff(
+		&f,
+		&token,
+		"Scoped conversation",
+		"Complete approved work",
+		"Complete approved work",
+	)
+	.await;
+	let run = created.conductor_run;
+	assert_eq!(created.root.status, aidash_domain::TaskStatus::Claimed);
+	assert_eq!(
+		created
+			.delegation
+			.as_ref()
+			.map(|delegation| delegation.task_id),
+		Some(created.root.id)
+	);
 	let chain: Vec<String> = {
 		let query_bind_1 = run.id;
 		sqlx::query_scalar(
@@ -62,17 +51,10 @@ async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
 		.await
 	}
 	.unwrap();
-	assert_eq!(
-		chain,
-		vec![
-			"alice".to_owned(),
-			qualified_agent(
-				&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
-				"research",
-				"1.0.0"
-			)
-		]
-	);
+	// The Conductor executes the Root Task with the requester's authority.
+	assert_eq!(chain, ["alice"]);
+	assert_eq!(run.agent_id, aidash_domain::tool::conductor::ID);
+	assert_eq!(run.agent_version, aidash_domain::tool::conductor::VERSION);
 	let sender: String = {
 		let query_bind_1 = run.thread_id;
 		sqlx::query_scalar(
@@ -105,11 +87,17 @@ async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
 		.0,
 		200
 	);
-	assert_eq!(
-		common::post(&app, &token, "/api/threads", conversation())
-			.await
-			.0,
-		403
+	assert!(
+		try_start_research_handoff(
+			&f,
+			&token,
+			"Scoped conversation",
+			"Complete approved work",
+			"Complete approved work",
+		)
+		.await
+		.is_err(),
+		"a refused task.execute must roll back the conducted Thread"
 	);
 	let after:Value=sqlx::query_scalar(&reinhardt::query::Query::select().expr(reinhardt::query::Expr::cust("JSONB_BUILD_ARRAY((SELECT COUNT(*) FROM threads), (SELECT COUNT(*) FROM authorization_threads), (SELECT COUNT(*) FROM tasks), (SELECT COUNT(*) FROM conversations), (SELECT COUNT(*) FROM task_executions), (SELECT COUNT(*) FROM messages), (SELECT COUNT(*) FROM events))")).to_string(reinhardt::query::PostgresQueryBuilder)).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
 	assert_eq!(
@@ -128,9 +116,9 @@ async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
 	.fetch_one(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert_eq!(
-		denied, 2,
-		"root and agent rejection decisions must survive the rollback"
+	assert!(
+		denied >= 1,
+		"the refused task.execute decision must survive the rollback"
 	);
 	cleanup(f, &url, &schema).await;
 }
@@ -145,27 +133,42 @@ async fn a_request_opens_a_thread_whose_root_task_carries_it(
 	// Arrange
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 
-	// Act: a person asks an Agent for something (#1008, ADR 0140).
-	let (status, opened) = common::post(&app, &token, "/api/threads", conversation()).await;
+	// Act: a person asks, and the host starts the conducted Thread from the
+	// fixture's saved one-Agent Topology.
+	let created = start_research_handoff(
+		&f,
+		&token,
+		"Scoped conversation",
+		"Complete approved work",
+		"Complete approved work",
+	)
+	.await;
 
-	// Assert: the Thread has no goal of its own; its Root Task carries the
-	// request, and the request is the Thread's first message.
-	assert_eq!(status, 200, "{opened}");
-	let thread = opened["id"].as_str().unwrap();
-	assert_eq!(opened["title"], "Scoped conversation");
-	assert!(opened.get("goal").is_none(), "{opened}");
-	assert_eq!(opened["task"]["thread_id"], thread);
-	assert_eq!(opened["task"]["description"], "Complete approved work");
-	assert!(opened["task"]["parent_id"].is_null(), "{opened}");
-	assert_eq!(opened["conversation"]["thread_id"], thread);
-	assert_eq!(opened["delegation"]["task_id"], opened["task"]["id"]);
+	// Assert: the Root Task carries the request, and the request is the
+	// Thread's first message.
+	let thread = created.thread.id;
+	assert_eq!(created.thread.title, "Scoped conversation");
+	assert_eq!(created.root.thread_id, thread);
+	assert_eq!(created.root.description, "Complete approved work");
+	assert!(created.root.parent_id.is_none());
+	assert_eq!(
+		created
+			.delegation
+			.as_ref()
+			.map(|delegation| delegation.task_id),
+		Some(created.root.id)
+	);
 	let (status, snapshot) = common::get(&app, &token, &format!("/api/threads/{thread}")).await;
 	assert_eq!(status, 200, "{snapshot}");
 	let tasks = snapshot["tasks"].as_array().unwrap();
-	assert_eq!(tasks.len(), 1, "{snapshot}");
-	assert_eq!(tasks[0]["id"], opened["task"]["id"]);
+	assert!(
+		tasks
+			.iter()
+			.any(|task| task["id"] == json!(created.root.id)),
+		"{snapshot}"
+	);
 	assert!(
 		snapshot["messages"]
 			.as_array()
@@ -182,10 +185,9 @@ async fn a_request_opens_a_thread_whose_root_task_carries_it(
 		json!({"title":"Just a Thread"}),
 	)
 	.await;
-	assert_eq!(status, 200, "{empty}");
 	assert!(
-		empty["task"].is_null() && empty["conversation"].is_null(),
-		"{empty}"
+		(400..500).contains(&status),
+		"a Thread without a request or a target is refused: {empty}"
 	);
 	cleanup(f, &url, &schema).await;
 }
@@ -200,28 +202,17 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	use aidash_server::harness::Harness;
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", conversation()).await;
-	assert_eq!(status, 200);
-	let thread = created["id"].as_str().unwrap().parse::<Uuid>().unwrap();
-	let run: Run = {
-		let query_bind_1 = thread;
-		aidash_server::database::query_as(
-			&reinhardt::query::Query::select()
-				.expr(reinhardt::query::SimpleExpr::from(
-					reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-				))
-				.from(reinhardt::query::Alias::new("task_executions"))
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(thread_id = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.fetch_one(f.store.pool.in_scope(&TEST_FIXTURE))
-		.await
-	}
-	.unwrap();
+	let (mut policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created = start_research_handoff(
+		&f,
+		&token,
+		"Scoped conversation",
+		"Complete approved work",
+		"Complete approved work",
+	)
+	.await;
+	let thread = created.thread.id;
+	let run = created.conductor_run;
 	let human = f
 		.store
 		.human_request(
@@ -609,49 +600,3 @@ use reinhardt::query::QueryStatementBuilder as _;
 use reinhardt::query::SimpleExpr;
 
 use reinhardt::query::Expr;
-
-/// A conversation creates its new Thread, so it also creates the index its
-/// target's Built-in Memory requires, from the Tenant's embedding (#647, #1022).
-#[rstest::rstest]
-#[tokio::test]
-async fn a_conversation_creates_the_thread_index_for_built_in_memory(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
-	// Arrange: the fixture Agent binds no memory, so it uses Built-in Memory.
-	let (f, url, schema) = fixture.runtime.parts();
-	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	// Act
-	let (status, created) = common::post(&app, &token, "/api/threads", conversation()).await;
-	// Assert: the agent was delegated, and the event names Built-in Memory.
-	assert_eq!(status, 200, "{created}");
-	let thread = created["id"].as_str().unwrap();
-	let (status, index) = common::get(
-		&app,
-		&token,
-		&format!("/api/threads/{thread}/semantic/index"),
-	)
-	.await;
-	assert_eq!(status, 200, "{index}");
-	assert_eq!(index["revision"], 1);
-	assert_eq!(index["spec"]["enabled"], true);
-	let event: Value = sqlx::query_scalar(
-		"SELECT data FROM events WHERE thread_id = $1 AND kind = 'conversation.index_created'",
-	)
-	.bind(thread.parse::<Uuid>().unwrap())
-	.fetch_one(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(event["id"], created["conversation"]["id"]);
-	assert_eq!(event["agent"], json!({"id":"research","version":"1.0.0"}));
-	assert_eq!(
-		event["memory_provider"],
-		json!({
-			"id": aidash_domain::registry::bindings::memory_defaults::MEMORY_ID,
-			"version": aidash_domain::registry::bindings::memory_defaults::VERSION,
-		})
-	);
-	cleanup(f, &url, &schema).await;
-}

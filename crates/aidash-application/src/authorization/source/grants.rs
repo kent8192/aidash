@@ -274,7 +274,13 @@ pub async fn prepare<R: GrantRepository>(
 	let result=async {
   scope.inherit_task_origin(task_id).await?;
   let task=scope.task_read(task_id).await?;
-  require_remote_delegation(&mut scope, task.thread_id, &input.node_id).await?;
+  let node_handoff = scope.node_handoff(task.id).await?;
+  aidash_domain::federation::execution::node_handoff::require_target(
+      node_handoff.as_ref(), &input.agent, &scope.home_address(), &input.node_id, task.goal.as_deref(),
+  )?;
+  if node_handoff.is_none() {
+      require_remote_delegation(&mut scope, task.thread_id, &input.node_id).await?;
+  }
   if task.status!=TaskStatus::Open {return Err(Error::Conflict("task is already assigned".into()));}
   let executor=aidash_domain::agent_subject(&input.node_id,&input.agent.id,&input.agent.version);
   if scope.source_bundle().subjects.get(&executor).is_some_and(|subject|subject.kind!=SubjectKind::Agent) {let resource=scope.source_resource("node",&input.node_id,json!({"remote_node":input.node_id}));scope.record_refusal(&resource,"invalid_executor_subject").await?;return Err(Error::RemoteExecutionRefused(aidash_domain::federation::execution::Refusal::InvalidExecutor));}
@@ -547,16 +553,19 @@ async fn description_pass<R: GrantRepository>(
 				version: inspection.agent.version.clone(),
 			};
 			let requirements = serde_json::from_value(task.requirements.clone())?;
+			let mut input =
+				inspection_input(task.id, inspection.task_model.clone(), &agent, requirements);
+			if agent.id == aidash_domain::tool::conductor::ID {
+				input.tool_request = scope
+					.registered_tool_request(node)
+					.await?
+					.map(|request| request.tools);
+			}
 			return Ok(Pass::Inspect(Box::new(InspectionRequest {
 				revision,
 				home,
 				identity: scope.identity(),
-				input: inspection_input(
-					task.id,
-					inspection.task_model.clone(),
-					&agent,
-					requirements,
-				),
+				input,
 			})));
 		};
 		if !fresh.current() {
@@ -595,6 +604,7 @@ async fn description_pass<R: GrantRepository>(
 		Ok(Pass::Ready(
 			(),
 			Box::new(Description {
+				node_handoff: scope.node_handoff(task.id).await?,
 				grant_id: current.id,
 				source_node: scope.home_address(),
 				target_node: current.node_id,

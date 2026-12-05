@@ -1,0 +1,387 @@
+import { test, expect, type Page } from "@playwright/test";
+import type { Snapshot } from "../src/topology/api";
+import type { Topology } from "../src/topology/document";
+import { setup } from "./collaboration-fixture";
+const member = (id: string) => ({
+  id,
+  agent: id + "@1",
+  role: id + " role",
+  tools: ["read"],
+  why: "Expertise",
+});
+const doc = {
+  participants: [member("writer"), member("reviewer")],
+  threads: [
+    {
+      id: "handover",
+      participants: ["writer", "reviewer"],
+      writers: ["writer", "reviewer"],
+      ask: [],
+      pass: [["writer", "reviewer"]],
+      why: "Independent review",
+    },
+  ],
+  shape: { chain: ["writer", "reviewer"], why: "Serial review" },
+  entry_points: ["writer"],
+  exit_points: ["reviewer"],
+  why_entry_exit: "Publish after review",
+} satisfies Topology;
+const snapshot = {
+  conducted: true,
+  conductor: {
+    state: "awake",
+    model: null,
+    cost_nanocredits: 0,
+    goal: { goal: "Publish findings" },
+  },
+  participants: [
+    {
+      id: "writer",
+      state: "awake",
+      current_work: { id: "t", title: "Draft report", status: "RUNNING" },
+      cost_nanocredits: 12,
+      open_questions: 1,
+    },
+  ],
+  topology: { revision: 1, document: doc },
+  can_write: true,
+  thread_ids: { handover: "nested" },
+} satisfies Snapshot;
+async function open(page: Page, initial: Snapshot = snapshot) {
+  await setup(page, {
+    subject: true,
+    locale: "en-US",
+    threadCard: { card_number: 17, conducted: true },
+  });
+  await page.route("**/api/threads/thread-one/topology", (r) =>
+    r.fulfill({ json: initial }),
+  );
+  await page.goto("/collaboration?channel=thread-one");
+  await page.getByRole("tab", { name: "Graph View" }).click();
+}
+test("Thread URL opens its Card, regions, work, reasons and linked Thread", async ({
+  page,
+}) => {
+  await open(page);
+  await expect(page.getByText("T-17", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText("Publish findings", { exact: false }),
+  ).toBeVisible();
+  await page
+    .getByRole("list", { name: "Participant lanes" })
+    .getByRole("button", { name: "writer" })
+    .click();
+  await expect(page.getByText("writer role", { exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Open Thread" })).toHaveAttribute(
+    "href",
+    "/collaboration?channel=nested",
+  );
+});
+test("two Graph Views wait for Retry-After and recover in place", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const other = await browser.newPage({ baseURL });
+  try {
+    await Promise.all(
+      [page, other].map(async (view) => {
+        await setup(view, {
+          subject: true,
+          locale: "en-US",
+          threadCard: { card_number: 17, conducted: true },
+        });
+        let refusedAt: number | undefined;
+        let recovered = false;
+        await view.route("**/api/threads/thread-one/topology", (route) => {
+          if (refusedAt === undefined) {
+            refusedAt = Date.now();
+            return route.fulfill({
+              status: 429,
+              headers: { "Retry-After": "3" },
+              json: { error: "rate limited" },
+            });
+          }
+          if (!recovered)
+            expect(Date.now() - refusedAt).toBeGreaterThanOrEqual(2900);
+          recovered = true;
+          return route.fulfill({ json: snapshot });
+        });
+        await view.goto("/collaboration?channel=thread-one");
+        await view.getByRole("tab", { name: "Graph View" }).click();
+        await expect(
+          view.getByRole("list", { name: "Participant lanes" }),
+        ).toBeVisible();
+        expect(recovered).toBe(true);
+      }),
+    );
+  } finally {
+    await other.close();
+  }
+});
+test("replay steps from before the team and drops frames when access changes", async ({
+  page,
+}) => {
+  await open(page);
+  let denied = false;
+  await page.route("**/api/threads/thread-one/topology/history", (r) =>
+    denied
+      ? r.fulfill({ status: 403, json: { error: "forbidden" } })
+      : r.fulfill({
+          json: {
+            started_at: "2026-01-01T00:00:00Z",
+            initial: { ...snapshot, topology: null },
+            events: [
+              {
+                id: "e",
+                kind: "topology_update",
+                at: "2026-01-01T00:00:10Z",
+                summary: "Team assembled",
+                request: "Bring in a reviewer",
+                reasons: ["Review before delivery"],
+                snapshot,
+              },
+            ],
+            next_cursor: null,
+          },
+        }),
+  );
+  await page.getByRole("button", { name: "Replay", exact: true }).click();
+  await expect(page.getByRole("slider")).toBeVisible();
+  await expect(
+    page.getByRole("list", { name: "Participant lanes" }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "Next event" }).click();
+  await expect(page.getByText("Bring in a reviewer")).toBeVisible();
+  await expect(page.getByText("Review before delivery")).toBeVisible();
+  denied = true;
+  await expect(page.getByText("Bring in a reviewer")).toHaveCount(0);
+});
+test("editor reapplies onto a newer revision before sending one reasoned message", async ({
+  page,
+}) => {
+  await open(page);
+  await page.getByRole("button", { name: "Edit topology" }).click();
+  const field = page.getByLabel("Topology document");
+  await page.getByText("Participants and Threads", { exact: true }).click();
+  await page.getByLabel("Edit item").selectOption("p/writer");
+  const role = page.getByLabel("Participant role");
+  await role.fill("Coordinate delivery");
+  await role.press("Tab");
+  expect(JSON.parse(await field.inputValue()).participants[0].role).toBe(
+    "Coordinate delivery",
+  );
+  const send = page.getByRole("button", { name: "Send Topology Request" });
+  await expect(send).toBeDisabled();
+  await page
+    .getByLabel("Reason for the request")
+    .fill("Coordinate the deadline");
+  const latest = structuredClone(snapshot);
+  latest.topology.revision = 2;
+  latest.topology.document.participants[1].why = "New review requirement";
+  await page.route("**/api/threads/thread-one/topology", (r) =>
+    r.fulfill({ json: latest }),
+  );
+  const posts: Record<string, unknown>[] = [];
+  await page.route("**/api/threads/thread-one/topology/requests", (r) => {
+    expect(r.request().headers()["content-type"]).toBe("application/json");
+    posts.push(r.request().postDataJSON());
+    return r.fulfill({ json: {} });
+  });
+  await send.click();
+  await expect(
+    page.getByRole("alert").filter({ hasText: "latest revision" }),
+  ).toBeVisible();
+  expect(posts).toHaveLength(0);
+  expect(JSON.parse(await field.inputValue()).participants[1].why).toBe(
+    "New review requirement",
+  );
+  await send.click();
+  await expect(field).toHaveCount(0);
+  expect(posts).toHaveLength(1);
+  expect(posts[0]).toMatchObject({
+    expected_revision: 2,
+    reason: "Coordinate the deadline",
+  });
+});
+test("save the current revision as a Registry draft", async ({ page }) => {
+  await open(page);
+  let payload: unknown;
+  await page.route("**/api/threads/thread-one/topology/drafts", (r) => {
+    payload = r.request().postDataJSON();
+    return r.fulfill({ json: { id: "independent-review", version: "1.0.0" } });
+  });
+  await page
+    .getByText("Save topology as draft", { exact: true })
+    .first()
+    .click();
+  const form = page.locator("form").filter({
+    has: page.getByRole("button", { name: "Save topology as draft" }),
+  });
+  await form.getByLabel("Name", { exact: true }).fill("Independent review");
+  await form.getByLabel("Description").fill("For reports");
+  await form.getByRole("button").click();
+  await expect(form.getByRole("status")).toContainText(
+    "independent-review@1.0.0",
+  );
+  expect(payload).toEqual({
+    revision: 1,
+    name: "Independent review",
+    description: "For reports",
+  });
+});
+test("an empty conducted Thread allows a writer to design the first team", async ({
+  page,
+}) => {
+  await open(page, { ...snapshot, topology: null, participants: [] });
+  await expect(
+    page.getByRole("list", { name: "Participant lanes" }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "Edit topology" }).click();
+  await page.getByLabel("Topology document").fill(JSON.stringify(doc));
+  await page
+    .getByLabel("Reason for the request")
+    .fill("Two reviewers requested");
+  let request: unknown;
+  await page.route("**/api/threads/thread-one/topology/requests", (r) => {
+    request = r.request().postDataJSON();
+    return r.fulfill({ json: {} });
+  });
+  await page.getByRole("button", { name: "Send Topology Request" }).click();
+  await expect
+    .poll(() => request)
+    .toMatchObject({ expected_revision: 0, document: doc });
+});
+test("a missing Conductor model links to the editable Tenant default", async ({
+  page,
+}) => {
+  await setup(page, {
+    subject: true,
+    locale: "en-US",
+    tenantActions: ["tenant.update"],
+  });
+  await page.route("**/api/threads", (r) =>
+    r.request().method() === "POST"
+      ? r.fulfill({ status: 422, json: { code: "task_model_required" } })
+      : r.fallback(),
+  );
+  let stored: unknown = null;
+  await page.route("**/api/tenants/*/conductor-model", (r) => {
+    if (r.request().method() === "PUT")
+      stored = r.request().postDataJSON().task_model;
+    return r.fulfill({ json: { task_model: stored } });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "New request", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByRole("textbox", { name: "Request", exact: true })
+    .fill("Review this report");
+  await dialog
+    .getByRole("button", { name: "Send request", exact: true })
+    .click();
+  await dialog
+    .getByRole("link", { name: "Default Conductor model in Tenant settings" })
+    .click();
+  await page.getByLabel("Conductor model ID", { exact: true }).fill("analyst");
+  await page.getByLabel("Conductor model version").fill("1.0.0");
+  await page
+    .locator("#conductor-model")
+    .getByRole("button", { name: "Save", exact: true })
+    .click();
+  await expect
+    .poll(() => stored)
+    .toEqual({
+      model: { id: "analyst", version: "1.0.0" },
+      reasoning_effort: null,
+    });
+});
+test("Registry authoring previews a saved topology and registers the document for approval", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  await page.goto("/settings?view=registry");
+  await page
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("topology");
+  await dialog.getByLabel("Topology document").fill(JSON.stringify(doc));
+  await expect(
+    dialog.getByRole("list", { name: "Participant lanes" }),
+  ).toContainText("reviewer");
+  await dialog
+    .getByLabel("Description", { exact: true })
+    .fill("Review reports");
+  let body: unknown;
+  await page.route("**/api/registry", (r) => {
+    if (r.request().method() !== "POST") return r.fallback();
+    body = r.request().postDataJSON();
+    return r.fulfill({ json: { id: "review", version: "1.0.0" } });
+  });
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  await expect
+    .poll(() => body)
+    .toMatchObject({ kind: "topology", config: doc });
+});
+test("the Duty history previews its pinned Registry topology", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  const duty = {
+    id: "daily",
+    title: "Daily report",
+    thread_id: "thread-one",
+    mission: "Check reports",
+    procedure: "Review",
+    agent: { id: "researcher", version: "1.0.0" },
+    status: "active",
+    requester: "alice",
+    mine: true,
+    trigger: null,
+    saved_topology: { id: "review", version: "1.0.0" },
+  };
+  await page.route("**/api/duties?scope=mine", (r) =>
+    r.fulfill({ json: [duty] }),
+  );
+  await page.route("**/api/duties/daily", (r) =>
+    r.fulfill({ json: { duty, ticks: [] } }),
+  );
+  await page.route("**/api/registry/review/1.0.0", (r) =>
+    r.fulfill({ json: { kind: "topology", config: doc } }),
+  );
+  await page.goto("/settings?view=schedules");
+  await page.getByRole("button", { name: "Daily report", exact: true }).click();
+  await expect(
+    page.getByRole("list", { name: "Participant lanes" }),
+  ).toContainText("reviewer");
+});
+test("large parallel teams stack equivalent shapes and keep every Participant lane", async ({
+  page,
+}) => {
+  const members = Array.from({ length: 81 }, (_, i) => ({
+    ...member("reviewer"),
+    id: "slot" + i,
+  }));
+  const parallel = {
+    ...doc,
+    participants: members,
+    threads: [],
+    entry_points: members.map((p) => p.id),
+    exit_points: members.map((p) => p.id),
+    shape: {
+      parallel: members.map((p) => ({ one: p.id, why: "Independent review" })),
+      why: "Compare all batches",
+    },
+  };
+  await open(page, {
+    ...snapshot,
+    topology: { revision: 2, document: parallel },
+  });
+  await expect(page.getByText("one ×81", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("list", { name: "Participant lanes" }).getByRole("listitem"),
+  ).toHaveCount(81);
+});

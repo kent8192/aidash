@@ -1,4 +1,9 @@
-# Graph View design QA
+# Archived Node Graph View design QA
+
+This report records the September 2026 review of the retired Node-wide graph.
+Its routes, commands and checklists below describe that build. The dashboard
+now opens the Node Kanban at `/kanban`. For the current Thread view and Agent
+relationship dialog, see [Graph View and agent relationships](docs/agent-relationship-graph.md).
 
 final result: passed
 

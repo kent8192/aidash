@@ -687,7 +687,7 @@ async fn remote_runs_can_start_concurrently_on_the_receiving_node(
 		&p.token,
 		"POST",
 		&format!("/api/threads/{}/tasks", first.thread_id),
-		json!({"title":"Follow-up research","description":"Use the same Node Scratch Space"}),
+		json!({"title":"Follow-up research","description":"Use the same Node Scratch Space","parent_id":p.task}),
 	)
 	.await;
 	assert_eq!(status, 200, "{task}");
@@ -4923,7 +4923,7 @@ async fn home_tool_asks_find_a_waiting_run_beyond_the_first_25_live_grants(
 			&p.token,
 			"POST",
 			&format!("/api/threads/{}/tasks", task.thread_id),
-			json!({"title": format!("Other remote task {index}"), "description": "Unrelated work"}),
+			json!({"title": format!("Other remote task {index}"), "description": "Unrelated work","parent_id":task.id}),
 		)
 		.await;
 		assert_eq!(status, 200, "{created}");
@@ -6385,7 +6385,7 @@ async fn prepare_generated_pair(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (status,parent)=request(aa,token,"POST",&format!("/api/threads/{thread}/tasks"),json!({"title":"Generated origin","description":"Delegate scoped memory research","requirements":{"capability":"unique-parent-specialist"}})).await;
+	let (status,parent)=request(aa,token,"POST",&format!("/api/threads/{thread}/tasks"),json!({"title":"Generated origin","description":"Delegate scoped memory research","parent_id":task,"requirements":{"capability":"unique-parent-specialist"}})).await;
 	assert_eq!(status, 200, "{parent}");
 	let parent_id: Uuid = serde_json::from_value(parent["id"].clone()).unwrap();
 	let (status, parent) = request(
@@ -7391,7 +7391,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		&p.a.config.api_token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Independent Deployment Administrator work"}),
+		json!({"title":"Independent Deployment Administrator work","request":"Must be refused","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 403, "{independent}");
@@ -11283,19 +11283,11 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 		&beta_token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Local Home"}),
+		json!({"title":"Local Home","request":"Never activate","target_kind":"node","target":{"id":source.node,"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{thread}");
-	let (status, task) = request(
-		&app,
-		&beta_token,
-		"POST",
-		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-		json!({"title":"Local delegated task","description":"Never activate"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{task}");
+	let task = &thread["task"];
 	let grant = Uuid::new_v4();
 	let (status, prepared) = request(&app, &beta_token, "POST", &format!("/api/tasks/{}/remote-grants",task["id"].as_str().unwrap()), json!({"id":grant,"node_id":receiver,"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300,"semantic":{"mode":"disabled"}})).await;
 	assert_eq!(status, 200, "{prepared}");
@@ -11811,16 +11803,16 @@ async fn flow_root_of_the_delegated_task(p: &Pair) -> Uuid {
 			.await
 			.unwrap()
 			.thread_id;
-	let (status, root) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/threads/{thread}/tasks"),
-		json!({"title": "Flow root", "description": "Hands work on"}),
+	let root = common::seed_thread_root(
+		&p.a.store,
+		"acme",
+		thread,
+		"alice",
+		"Flow root",
+		"Hands work on",
 	)
-	.await;
-	assert_eq!(status, 200, "{root}");
-	let root: Uuid = serde_json::from_value(root["id"].clone()).unwrap();
+	.await
+	.id;
 	sqlx::query("UPDATE tasks SET parent_id = $1 WHERE id = $2")
 		.bind(root)
 		.bind(p.task)

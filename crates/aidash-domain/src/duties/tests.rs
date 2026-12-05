@@ -16,15 +16,16 @@ fn cron(expression: &str, zone: &str) -> Trigger {
 
 fn definition(trigger: Trigger) -> Definition {
 	Definition {
+		saved_topology: None,
 		task_model: None,
 		title: "Daily report".into(),
 		mission: "Summarize yesterday's merged pull requests.".into(),
 		procedure: String::new(),
 		goal: None,
-		agent: EntityRef {
+		agent: Some(EntityRef {
 			id: "reporter".into(),
 			version: "1.0.0".into(),
-		},
+		}),
 		trigger: Some(trigger),
 		approval_mode: None,
 		max_lateness_seconds: DEFAULT_MAX_LATENESS_SECONDS,
@@ -327,7 +328,7 @@ fn a_definition_is_checked_whole() {
 	let mut late = definition(cron("0 9 * * *", "UTC"));
 	late.max_lateness_seconds = 10;
 	let mut agentless = definition(cron("0 9 * * *", "UTC"));
-	agentless.agent.version = String::new();
+	agentless.agent.as_mut().unwrap().version = String::new();
 	let mut negative = definition(cron("0 9 * * *", "UTC"));
 	negative.pause_after_failures = -1;
 	let mut nul = definition(cron("0 9 * * *", "UTC"));
@@ -338,7 +339,16 @@ fn a_definition_is_checked_whole() {
 			.validate(Utc::now())
 			.is_ok()
 	);
-	for invalid in [long, late, agentless, negative, nul] {
+	let mut saved = definition(cron("0 9 * * *", "UTC"));
+	saved.saved_topology = Some(EntityRef {
+		id: "team".into(),
+		version: "1".into(),
+	});
+	let both = saved.clone();
+	saved.agent = None;
+	assert!(saved.validate(Utc::now()).is_ok());
+	saved.saved_topology = None;
+	for invalid in [long, late, agentless, negative, nul, both, saved] {
 		assert!(matches!(
 			invalid.validate(Utc::now()),
 			Err(Error::Invalid(_))
@@ -640,4 +650,45 @@ fn deleting_a_duty_never_lifts_a_budget_someone_else_set(
 			"{judged:?}"
 		),
 	}
+}
+
+#[test]
+fn a_saved_topology_replaces_the_agent_and_ambiguous_edits_fail_validation() {
+	let now = at("2026-11-13T00:00:00Z");
+	let old = definition(cron("0 9 * * *", "UTC"));
+	let topology = EntityRef {
+		id: "report-team".into(),
+		version: "1.0.0".into(),
+	};
+	let mut edit = Patch {
+		saved_topology: Some(topology.clone()),
+		..Default::default()
+	};
+	let (updated, _) = edit.apply(&old);
+	assert_eq!(updated.saved_topology, Some(topology));
+	assert!(updated.agent.is_none());
+	updated.validate(now).unwrap();
+	edit.agent = old.agent.clone();
+	assert!(edit.apply(&old).0.validate(now).is_err());
+}
+
+#[test]
+fn the_procedure_supplies_a_unicode_bounded_duty_goal() {
+	let mut duty = definition(cron("0 9 * * *", "UTC"));
+	assert_eq!(duty.invocation_goal(), duty.mission);
+	duty.goal = Some("Previously configured goal".into());
+	assert_eq!(duty.invocation_goal(), "Previously configured goal");
+	let explicit = format!(
+		"{} Keep this final requirement.",
+		"調".repeat(DUTY_INVOCATION_GOAL_CHARACTERS)
+	);
+	duty.goal = Some(explicit.clone());
+	assert_eq!(duty.invocation_goal(), explicit);
+	duty.procedure = "Find yesterday's merged requests.".into();
+	assert_eq!(duty.invocation_goal(), duty.procedure);
+	duty.procedure = "調".repeat(DUTY_INVOCATION_GOAL_CHARACTERS + 1);
+	let goal = duty.invocation_goal();
+	assert!(goal.starts_with("調調"));
+	assert_eq!(goal.chars().count(), DUTY_INVOCATION_GOAL_CHARACTERS);
+	crate::goal::validate_goal(Some(&goal)).unwrap();
 }

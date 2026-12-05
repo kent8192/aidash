@@ -18,8 +18,8 @@ docker exec "$node" ctr -n k8s.io images tag "$image" "$helper"
 docker exec "$node" sh -eu -c '
   apt-get install -y --no-install-recommends lvm2
   echo "activation { udev_sync = 0 udev_rules = 0 }" > /etc/lvm/lvmlocal.conf
-  # Sparse: only the image copies actually write, but the volume group must
-  # hold every 5 GiB test volume at once, so the loop is sized for nine.
+  # Sparse backing leaves room for two 20 GiB Task Pod volumes and
+  # TopoLVM overhead while test teardown catches up.
   truncate -s 48G /var/lib/aidash-test-volumes.img
   loop=$(losetup --find --show /var/lib/aidash-test-volumes.img)
   echo "$loop" > /var/lib/aidash-test-loop
@@ -57,7 +57,9 @@ kubectl -n aidash-ci-egress expose pod gateway --port=8080
 kubectl -n aidash-ci-egress wait --for=condition=Ready pod/gateway --timeout=120s
 address=$(kubectl -n aidash-ci-egress get svc gateway -o jsonpath='{.spec.clusterIP}')
 kubectl label namespace aidash-sandbox pod-security.kubernetes.io/enforce=privileged --overwrite
-jq -n --arg helper "$helper" --arg endpoint "http://$address:8080" --argjson absent "${AIDASH_KIND_METADATA_SERVER_ABSENT:-false}" \
-  '{enabled:true,helper_image:$helper,storage_class:"aidash-ci-scratch",proxy_endpoint:$endpoint,
+jq -e --arg node "$node" --arg helper "$helper" --arg endpoint "http://$address:8080" \
+  --argjson absent "${AIDASH_KIND_METADATA_SERVER_ABSENT:-false}" \
+  'select(.cache_node == $node and (.cache_command | type == "array" and length > 0))
+  | . + {enabled:true,helper_image:$helper,storage_class:"aidash-ci-scratch",proxy_endpoint:$endpoint,
     proxy_namespace:"aidash-ci-egress",proxy_selector:{app:"gateway"},metadata_server_absent:$absent,
-    allow_docker:false}' > "$state/private/execution-pods.json"
+    allow_docker:false}' "$state/private/execution-pod-cache.json" > "$state/private/execution-pods.json"

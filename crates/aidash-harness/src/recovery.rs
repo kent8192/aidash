@@ -364,35 +364,48 @@ pub async fn recover(
 		if wait.service == DECIDER {
 			current.recovery.decider_retry = current.recovery.decider_retry.saturating_add(1);
 		}
+		// The dependency coordinates the retry across Runs. Keep the plan-specific
+		// wait and notification even when that retry came from the shared gate.
+		let (service, cadence, message, pause_event) = if wait.reason == "plan_allowance" {
+			(
+				PLAN_ALLOWANCE,
+				OutageCadence::PlanAllowance,
+				aidash_domain::plan_connections::Failure::UsageLimit.to_string(),
+				"execution.plan_allowance_exhausted",
+			)
+		} else {
+			(
+				wait.service.as_str(),
+				OutageCadence::Service,
+				wait.to_string(),
+				"execution.service_unavailable",
+			)
+		};
 		let deadline = wait.started_at + aidash_domain::run_state::OUTAGE_BOUND;
 		if now >= deadline {
 			store
-				.pause(
-					&current,
-					token,
-					&wait.to_string(),
-					"execution.service_unavailable",
-					None,
-				)
+				.pause(&current, token, &message, pause_event, None)
 				.await?;
 			return Ok(false);
 		}
 		let at = wait.next_try.min(deadline);
-		current.error = Some(wait.to_string());
+		current.error = Some(message);
 		current.recovery.retry = None;
 		if let RunState::Waiting(existing) = &mut current.state {
 			if let WaitingState::Outage {
-				service,
+				service: waiting_for,
 				started_at,
 				wake_at,
+				cadence: current_cadence,
 				cause,
 				asked,
 				..
 			} = existing.as_mut()
 			{
-				service.clone_from(&wait.service);
+				*waiting_for = service.into();
 				*started_at = wait.started_at;
 				*wake_at = at;
+				*current_cadence = cadence;
 				*cause = Some(wait.reason.clone());
 				*asked = wait.asked.clone();
 			} else {
@@ -400,11 +413,11 @@ pub async fn recover(
 			}
 		} else {
 			current.suspend(|resume| WaitingState::Outage {
-				service: wait.service.clone(),
+				service: service.into(),
 				started_at: wait.started_at,
 				wake_at: at,
 				resume,
-				cadence: OutageCadence::Service,
+				cadence,
 				cause: Some(wait.reason.clone()),
 				asked: wait.asked.clone(),
 			})?;

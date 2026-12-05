@@ -14,6 +14,7 @@ const TABLE: &str = "tenant_execution_settings";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Stored {
 	pub lease_recovery_limit: u32,
+	pub archived_thread_retention_days: u32,
 	pub revision: i64,
 	pub updated_at: Option<DateTime<Utc>>,
 	pub updated_by: Option<String>,
@@ -23,6 +24,7 @@ impl Default for Stored {
 	fn default() -> Self {
 		Self {
 			lease_recovery_limit: LEASE_RECOVERY_LIMIT,
+			archived_thread_retention_days: 365,
 			revision: 0,
 			updated_at: None,
 			updated_by: None,
@@ -52,6 +54,7 @@ async fn read(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> 
 		.columns(
 			[
 				"lease_recovery_limit",
+				"archived_thread_retention_days",
 				"revision",
 				"updated_at",
 				"updated_by",
@@ -63,6 +66,8 @@ async fn read(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> 
 		.to_string(PostgresQueryBuilder);
 	Ok(match native::query(&query).fetch_optional(tx).await? {
 		Some(row) => Stored {
+			archived_thread_retention_days: row.try_get::<i32>("archived_thread_retention_days")?
+				as u32,
 			lease_recovery_limit: u32::try_from(row.try_get::<i32>("lease_recovery_limit")?)
 				.unwrap_or(LEASE_RECOVERY_LIMIT),
 			revision: row.try_get("revision")?,
@@ -83,6 +88,7 @@ pub(crate) async fn set(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	lease_recovery_limit: u32,
+	retention_days: Option<u32>,
 	expected: i64,
 	by: &str,
 ) -> Result<i64> {
@@ -94,7 +100,14 @@ pub(crate) async fn set(
 		)));
 	}
 	lock_tenant(tx, tenant, LockType::Update).await?;
-	let current = read(tx, tenant).await?.revision;
+	let stored = read(tx, tenant).await?;
+	let current = stored.revision;
+	let retention_days = retention_days.unwrap_or(stored.archived_thread_retention_days);
+	if !(1..=365).contains(&retention_days) {
+		return Err(Error::Invalid(
+			"archived_thread_retention_days must be from 1 to 365".into(),
+		));
+	}
 	if current != expected || current == i64::MAX {
 		return Err(Error::Conflict(
 			"execution settings revision changed".into(),
@@ -108,6 +121,7 @@ pub(crate) async fn set(
 				[
 					"tenant",
 					"lease_recovery_limit",
+					"archived_thread_retention_days",
 					"revision",
 					"updated_at",
 					"updated_by",
@@ -117,6 +131,7 @@ pub(crate) async fn set(
 			.values_panic([
 				Expr::value(tenant),
 				Expr::value(lease_recovery_limit as i32),
+				Expr::value(retention_days as i32),
 				Expr::value(revision),
 				Expr::value(Utc::now()),
 				Expr::value(by),
@@ -126,6 +141,7 @@ pub(crate) async fn set(
 					.update_columns(
 						[
 							"lease_recovery_limit",
+							"archived_thread_retention_days",
 							"revision",
 							"updated_at",
 							"updated_by",

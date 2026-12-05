@@ -1,5 +1,5 @@
 //! Channel scenarios compose the production endpoint fixture and native HTTP client.
-use crate::endpoint::{EndpointFixture, assert_json, endpoint, thread};
+use crate::endpoint::{EndpointFixture, assert_json, endpoint};
 use reinhardt::test::fixtures::api_client_from_url;
 use reinhardt::test::{APIClient, TestResponse};
 use rstest::fixture;
@@ -38,13 +38,18 @@ pub fn scoped_channel(#[future] endpoint: EndpointFixture) -> impl Future<Output
 			200,
 		);
 		let token = crate::endpoint::subject_credential(&app.runtime.store, "acme", "alice").await;
-		let client = client_for(&app.server.url, &token).await;
-		let created = thread(&client, "Channel access fixture").await;
+		let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+		let created = app
+			.runtime
+			.store
+			.create_thread(&scope, "alice", "Channel access fixture")
+			.await
+			.unwrap();
 		ScopedChannel {
 			app,
 			policy,
 			token,
-			thread: created["id"].as_str().unwrap().to_owned(),
+			thread: created.id.to_string(),
 		}
 	})
 }

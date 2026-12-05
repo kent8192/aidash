@@ -6,7 +6,6 @@ import {
   parseQuery,
   stringifyQuery,
   chooseChannel,
-  relatedChannels,
   taskProgress,
   senderLabel,
   primaryDestinations,
@@ -51,8 +50,8 @@ const data = {
     },
   ],
 };
-test("default navigation has exactly collaboration and graph", () => {
-  assert.deepEqual(primaryDestinations, ["collaboration", "graph"]);
+test("default navigation has exactly collaboration and Kanban", () => {
+  assert.deepEqual(primaryDestinations, ["collaboration", "kanban"]);
   assert.equal(resolveLocation("/").section, "collaboration");
 });
 test("management deep links resolve under settings", () => {
@@ -118,8 +117,8 @@ test("legacy conversation and threads routes lead to collaboration", () => {
     assert.equal(resolveLocation(route).section, "collaboration");
   }
 });
-test("legacy mesh opens the primary graph", () =>
-  assert.equal(resolveLocation("/mesh").section, "graph"));
+test("legacy mesh opens the Kanban", () =>
+  assert.equal(resolveLocation("/mesh").section, "kanban"));
 test("URL navigation preserves channel and exact entity identity", () => {
   const focus = JSON.stringify([
     "entity",
@@ -128,7 +127,7 @@ test("URL navigation preserves channel and exact entity identity", () => {
     "a/a",
     "1",
   ]);
-  const url = destination("graph", { channel: "one", focus });
+  const url = destination("creator", { channel: "one", focus });
   const [p, q] = url.split("?");
   assert.equal(resolveLocation(p, `?${q}`).focus, focus);
   assert.equal(resolveLocation(p, `?${q}`).channel, "one");
@@ -144,7 +143,7 @@ test("router query round trip keeps JSON shaped agent keys as plain strings", ()
   const search = stringifyQuery({ channel: "one", focus });
   assert.equal(new URLSearchParams(search).get("focus"), focus);
   assert.deepEqual(parseQuery(search), { channel: "one", focus });
-  assert.equal(resolveLocation("/graph", search).focus, focus);
+  assert.equal(resolveLocation("/creator", search).focus, focus);
 });
 test("unrecognized settings section cannot become an arbitrary route", () =>
   assert.equal(
@@ -155,57 +154,6 @@ test("explicit inaccessible channel does not silently fall back", () =>
   assert.equal(chooseChannel(threads, "private"), undefined));
 test("empty channel selection can choose first available channel", () =>
   assert.equal(chooseChannel(threads, "")?.id, "one"));
-test("task node resolves its authorized channel", () =>
-  assert.deepEqual(
-    relatedChannels({ kind: "task", available: true, resourceId: "t2" }, data),
-    [threads[1]],
-  ));
-test("run node resolves its authorized channel", () =>
-  assert.deepEqual(
-    relatedChannels({ kind: "run", available: true, resourceId: "r1" }, data),
-    [threads[0]],
-  ));
-test("reused exact-version agent offers all related channels, current first", () =>
-  assert.deepEqual(
-    relatedChannels(
-      { kind: "agent", available: true, entity: { id: "a", version: "1" } },
-      data,
-      "two",
-    ),
-    [threads[1], threads[0]],
-  ));
-test("a different agent version is not a relationship match", () =>
-  assert.deepEqual(
-    relatedChannels(
-      { kind: "agent", available: true, entity: { id: "a", version: "2" } },
-      data,
-    ),
-    [],
-  ));
-test("configured tool follows explicit versioned agent references", () =>
-  assert.deepEqual(
-    relatedChannels(
-      { kind: "tool", available: true, entity: { id: "tool", version: "1" } },
-      data,
-    ),
-    threads,
-  ));
-test("missing nodes never expose channel associations", () =>
-  assert.deepEqual(
-    relatedChannels(
-      { kind: "agent", available: false, entity: { id: "a", version: "1" } },
-      data,
-    ),
-    [],
-  ));
-test("channel association never returns inaccessible threads", () =>
-  assert.deepEqual(
-    relatedChannels(
-      { kind: "agent", available: true, entity: { id: "a", version: "1" } },
-      { ...data, threads: [threads[1]] },
-    ),
-    [threads[1]],
-  ));
 test("task progress counts work but does not declare goal completion", () =>
   assert.deepEqual(taskProgress(data.tasks, "one"), {
     total: 1,
@@ -219,48 +167,6 @@ test("versioned agent IDs and scoped humans get distinct sender labels", () => {
     name: "a@1",
   });
   assert.deepEqual(senderLabel("alice"), { kind: "human", name: "alice" });
-});
-test("remote thread UUID collisions do not link a local channel", () => {
-  const foreign = {
-    ...data,
-    runs: data.runs.map((run) => ({ ...run, home_node: "aidash://other" })),
-  };
-  assert.deepEqual(
-    relatedChannels(
-      { kind: "agent", available: true, entity: { id: "a", version: "1" } },
-      foreign,
-    ),
-    [],
-  );
-  assert.deepEqual(
-    relatedChannels(
-      { kind: "run", available: true, resourceId: "r1" },
-      foreign,
-    ),
-    [],
-  );
-});
-test("cluster coordinator contributes related channels even without a member reference", () => {
-  const registry = [
-    ...data.registry,
-    {
-      id: "cluster",
-      version: "1",
-      kind: "cluster",
-      config: { coordinator: { id: "a", version: "1" } },
-    },
-  ];
-  assert.deepEqual(
-    relatedChannels(
-      {
-        kind: "cluster",
-        available: true,
-        entity: { id: "cluster", version: "1" },
-      },
-      { ...data, registry },
-    ),
-    threads,
-  );
 });
 test("a human display identifier containing an agents path is not an agent identity", () => {
   assert.deepEqual(senderLabel("alice/agents/not-an-agent"), {

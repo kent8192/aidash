@@ -31,6 +31,9 @@ pub enum DefinitionKind {
 	#[model_enum(value = "external_service")]
 	#[serde(rename = "external_service")]
 	ExternalService,
+	#[model_enum(value = "topology")]
+	#[serde(rename = "topology")]
+	Topology,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ModelEnum)]
@@ -43,16 +46,13 @@ pub enum RegistryAgentResourceRefRequiredKind {
 	#[model_enum(value = "skill")]
 	#[serde(rename = "skill")]
 	Skill,
-	#[model_enum(value = "cluster")]
-	#[serde(rename = "cluster")]
-	Cluster,
 }
 
 // Reinhardt #6456: use the declared storage codec for composite identity metadata.
 // Remove these implementations when ModelEnum composite identities are generated
 // by the framework from DatabaseField without separate PkValue/Display bounds.
 impl DefinitionKind {
-	pub const ALL: [Self; 8] = [
+	pub const ALL: [Self; 9] = [
 		Self::Agent,
 		Self::Model,
 		Self::Tool,
@@ -61,6 +61,7 @@ impl DefinitionKind {
 		Self::Embedding,
 		Self::Source,
 		Self::ExternalService,
+		Self::Topology,
 	];
 }
 

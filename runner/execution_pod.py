@@ -1507,6 +1507,15 @@ print(json.dumps(r))'''
                 prior_spec['containers'][0]['env'].insert(1, entry)
             prior_digest = hashlib.sha256(json.dumps(prior_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
             if old_digest != prior_digest:
+                # Builds with explicit scheduling requests used the same
+                # limits and a fixed request for each container.
+                for container in prior_spec['initContainers'] + prior_spec['containers']:
+                    container['resources']['requests'] = {
+                        'cpu': '100m', 'memory': '128Mi', 'ephemeral-storage': '100Mi',
+                    }
+                prior_digest = hashlib.sha256(
+                    json.dumps(prior_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            if old_digest != prior_digest:
                 raise ExecutionPodError('settings_mismatch', 'Existing Execution Pod has different settings')
         uid = existing_pod.get('metadata', {}).get('uid') if existing_pod else None
         if uid and uid == self._admitted_uid(settings['scratch_space_id']):
@@ -1858,7 +1867,14 @@ print(json.dumps(r))'''
                                 for item in statuses.get('initContainerStatuses', []) if item.get('name') == 'image-root')
             execution_started = any('running' in item.get('state', {}) or 'terminated' in item.get('state', {})
                                     for item in statuses.get('containerStatuses', []))
-            if statuses.get('phase') != 'Pending' or image_started or execution_started:
+            execution_started = execution_started or any(
+                item.get('restartCount', 0) or 'terminated' in item.get('lastState', {})
+                for item in statuses.get('containerStatuses', []))
+            first_init_failed = statuses.get('phase') == 'Failed' and any(
+                item.get('name') == 'helpers'
+                and item.get('state', {}).get('terminated', {}).get('exitCode', 0) != 0
+                for item in statuses.get('initContainerStatuses', []))
+            if (statuses.get('phase') != 'Pending' and not first_init_failed) or image_started or execution_started:
                 raise ExecutionPodError('termination_unconfirmed', 'No node guard binding exists for the running Pod')
         if state.get('termination_unconfirmed') and not guard and not current:
             raise ExecutionPodError('termination_unconfirmed', 'The previous Pod termination cannot be proven')

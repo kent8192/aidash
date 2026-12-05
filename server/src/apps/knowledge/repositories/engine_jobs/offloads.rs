@@ -43,6 +43,9 @@ impl BackgroundExtraction for OffloadQueue {
 			)
 			.fetch_one(store.pool.in_scope(&store.run_tenancy(range.run).await?))
 			.await?;
+			if run.agent_id == aidash_domain::tool::conductor::ID {
+				return Ok(());
+			}
 			if !run.is_local(store.deployment.as_str()) {
 				return Err(Error::Forbidden);
 			}

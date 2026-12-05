@@ -326,7 +326,7 @@ impl AuthorizationCredential {
 		actor: &str,
 		mapping: Option<Uuid>,
 	) -> Result<Credential> {
-		if aidash_domain::identity::tenant_administration::is_configurator_subject(subject) {
+		if aidash_domain::identity::tenant_administration::is_builtin_agent_subject(subject) {
 			return Err(Error::Forbidden);
 		}
 		authority_control(tx).await?;
@@ -485,7 +485,9 @@ impl AuthorizationCredential {
 				.columns(["issuer", "last_valid_at", "disabled_at"].map(Alias::new))
 				.from(Alias::new(DashboardIdentity::table_name()))
 				.and_where(Expr::col("id").eq(Expr::value(identity)))
-				.lock(LockType::Share)
+				// Serialize Identity Disablement with the authorized operation, while
+				// letting a sign-in refresh Display Attributes or session freshness.
+				.lock(LockType::KeyShare)
 				.build(PostgresQueryBuilder);
 			let identity = tx
 				.fetch_optional(&sql, convert_values(values))

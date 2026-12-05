@@ -93,7 +93,9 @@ impl BindingSnapshot {
 			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?
 			.definition
 			.normalized_bindings(&self.agent.registry_deployment)?;
-		if !normalized.iter().any(|binding| {
+		if self.agent.id == crate::tool::conductor::ID {
+			normalized.retain(|item| item.binding.kind != BindingKind::Memory);
+		} else if !normalized.iter().any(|binding| {
 			binding.binding.kind == BindingKind::Memory
 				&& definitions
 					.get(&binding.binding.target)
@@ -364,15 +366,17 @@ impl BindingSnapshot {
 				.ok_or_else(|| {
 					Error::Invalid("Tool snapshot differs from its Provider contract".into())
 				})?;
-				let mut excluded_reason = match memory_exclusion(
-					expected.origin,
-					&descriptor.operation,
-					memory_provider,
-				)? {
-					Some(reason) => Some(reason),
-					None if self.remote => remote_exclusion(expected.origin, &pinned)?,
-					None => None,
-				};
+				let mut excluded_reason =
+					memory_exclusion(expected.origin, &descriptor.operation, memory_provider)?;
+				if self.remote && excluded_reason.is_none() {
+					let conductor = (self.agent.id == crate::tool::conductor::ID)
+						.then(|| crate::tool::conductor::remote_exclusion(&descriptor.operation))
+						.flatten();
+					excluded_reason = match conductor {
+						Some(reason) => Some(reason.into()),
+						None => remote_exclusion(expected.origin, &pinned)?,
+					};
+				}
 				// A Workbench test may also exclude a Schedule tool
 				// (`for_workbench_test`); excluding only takes a tool away.
 				if excluded_reason.is_none()

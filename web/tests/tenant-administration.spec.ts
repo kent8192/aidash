@@ -1380,17 +1380,20 @@ for (const role of ["administrator", "member", "node administrator"] as const) {
       name: "Ask an agent to configure this Tenant",
     });
     if (role === "administrator") {
+      let payload: unknown;
+      await page.route("**/api/tenants/*/configurator/threads", (r) => {
+        payload = r.request().postDataJSON();
+        return r.fulfill({ json: { id: "thread-one" } });
+      });
       await configure.click();
-      await expect(
-        page
-          .getByRole("dialog")
-          .locator("select")
-          .filter({
-            has: page.locator(
-              'option[value="aidash.tenant-configurator@0.1.0"]',
-            ),
-          }),
-      ).toHaveValue("aidash.tenant-configurator@0.1.0");
+      const dialog = page.getByRole("dialog");
+      await dialog
+        .getByRole("textbox", { name: "Request", exact: true })
+        .fill("Set the retention policy");
+      await dialog.getByRole("button", { name: "Send request" }).click();
+      await expect
+        .poll(() => payload)
+        .toMatchObject({ request: "Set the retention policy" });
     } else {
       await expect(
         page.getByRole("button", { name: "New request", exact: true }),
@@ -1401,7 +1404,7 @@ for (const role of ["administrator", "member", "node administrator"] as const) {
         .click();
       await expect(
         page.getByRole("dialog").locator('option[value="researcher@1.0.0"]'),
-      ).toHaveCount(1);
+      ).toHaveCount(0);
       await expect(
         page
           .getByRole("dialog")

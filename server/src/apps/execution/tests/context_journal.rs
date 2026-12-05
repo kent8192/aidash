@@ -12,7 +12,7 @@ use aidash_domain::context::{
 };
 use aidash_server::{domain::Run, federation::Federation, store::Store};
 use common::{
-	ApplicationFixture, TestApplication, bootstrap, cleanup, native_application, request,
+	ApplicationFixture, TestApplication, bootstrap_subject, cleanup, native_application, request,
 };
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -31,12 +31,8 @@ fn event(n: u64) -> ContextEvent {
 
 /// A leased Run whose projection holds `1..=head`, with `1..=imported` recovered
 /// from a pre-journal projection.
-async fn leased(f: &Federation, app: &TestApplication, token: &str) -> (Run, Uuid) {
-	let (status, created) = request(app, token, "POST", "/api/threads", json!({
-		"title":"Journal", "request":"Reply", "target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-	}))
-	.await;
-	assert_eq!(status, 200, "{created}");
+async fn leased(f: &Federation, _app: &TestApplication, token: &str) -> (Run, Uuid) {
+	common::start_research_handoff(f, token, "Journal", "Reply", "Reply").await;
 	let worker = Uuid::new_v4();
 	let run = f
 		.store
@@ -45,6 +41,14 @@ async fn leased(f: &Federation, app: &TestApplication, token: &str) -> (Run, Uui
 		.unwrap()
 		.expect("leased Run");
 	(run, worker)
+}
+
+/// A conducted Thread's Conductor Run: a top-level Run with a plain
+/// requester grant, so the export check sees the Thread it expects.
+async fn conducted_root(f: &Federation, token: &str) -> Run {
+	common::start_research_handoff(f, token, "Journal", "Reply", "Reply")
+		.await
+		.conductor_run
 }
 
 fn project(run: &mut Run, head: u64, imported: u64) {
@@ -145,7 +149,7 @@ async fn saves_journal_original_events_with_their_origin(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	// Arrange: two events recovered from a legacy projection, one new event.
 	project(&mut run, 3, 2);
@@ -247,11 +251,11 @@ async fn export_tracks_cross_run_reads_and_refuses_them_without_run_read(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (mut policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (reader, reader_worker) = leased(&f, &app, &token).await;
-	let (target, target_worker) = leased(&f, &app, &token).await;
-	let (other, other_worker) = leased(&f, &app, &token).await;
-	let (denied_reader, denied_worker) = leased(&f, &app, &token).await;
+	let (mut policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let reader = conducted_root(&f, &token).await;
+	let target = conducted_root(&f, &token).await;
+	let other = conducted_root(&f, &token).await;
+	let denied_reader = conducted_root(&f, &token).await;
 	// A model may send its Task ID as the optional Journal Run ID. The
 	// reader exists, but the named target does not; this is a correctable
 	// input error, not a missing reader or a lost execution lease.
@@ -300,22 +304,6 @@ async fn export_tracks_cross_run_reads_and_refuses_them_without_run_read(
 	let count: i64 = sqlx::query_scalar("SELECT count(*) FROM authorization_run_reads WHERE run_id=$1 AND resource_kind='run' AND resource_id=$2")
 		.bind(denied_reader.id).bind(other.id).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
 	assert_eq!(count, 0);
-	f.store
-		.release_lease(&TEST_FIXTURE, reader.id, reader_worker)
-		.await
-		.unwrap();
-	f.store
-		.release_lease(&TEST_FIXTURE, target.id, target_worker)
-		.await
-		.unwrap();
-	f.store
-		.release_lease(&TEST_FIXTURE, other.id, other_worker)
-		.await
-		.unwrap();
-	f.store
-		.release_lease(&TEST_FIXTURE, denied_reader.id, denied_worker)
-		.await
-		.unwrap();
 	cleanup(f, &url, &schema).await;
 }
 
@@ -331,7 +319,7 @@ async fn a_remote_run_reads_only_its_own_journal(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (remote, remote_worker) = leased(&f, &app, &token).await;
 	let (other, other_worker) = leased(&f, &app, &token).await;
 	sqlx::query("UPDATE task_executions SET home_node=$1 WHERE id=$2")
@@ -380,7 +368,7 @@ async fn begin_compaction_abandons_open_attempts_and_enforces_the_call_budget(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	project(&mut run, 3, 0);
 	f.store
@@ -450,7 +438,7 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	project(&mut run, 3, 0);
 	f.store
@@ -614,7 +602,7 @@ async fn a_source_checkpoint_is_durable_and_keeps_the_lease(
 	// Arrange
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	run.recovery.degraded.outage = true;
 	run = f
@@ -671,7 +659,7 @@ async fn provider_tools_activity_remains_inspectable_after_projection_compaction
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	project(&mut run, 0, 0);
 	let activity = json!({"type":"web_search_call","action":{"query":"test"},"result":{"url":"https://example.com"}});
@@ -753,7 +741,7 @@ async fn provider_container_pin_survives_recovery_and_terminal_state(
 	use reinhardt::db::orm::Model;
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (run, worker) = leased(&f, &app, &token).await;
 	// Provider tools need Data Protection Level No Restriction, and a new
 	// Tenant starts at No Training (#961).
@@ -879,7 +867,7 @@ async fn provider_warning_approval_persists_its_exact_disclosure(
 	use reinhardt::db::orm::Model;
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (run, worker) = leased(&f, &app, &token).await;
 	let mut input = json!({"node":run.node,"entry":{"id":"provider.openrouter.shell","version":"1.0.0"},"enabled":true,"expected_revision":0});
 	let path = "/api/authorization/acme/catalog".to_owned();

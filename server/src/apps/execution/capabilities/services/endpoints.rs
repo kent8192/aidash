@@ -243,7 +243,7 @@ pub(crate) async fn session(f: Federation, actor: Actor, id: Uuid) -> Result<Ses
 	access.finish(result).await
 }
 /// The Run just admitted for `task` in this transaction.
-async fn run_of_task(access: &mut Access, task: Uuid) -> Result<Run> {
+pub(crate) async fn run_of_task(access: &mut Access, task: Uuid) -> Result<Run> {
 	aidash_server::database::query_as(
 		&sessions::select("task_executions")
 			.and_where(Expr::col(Alias::new("task_id")).eq(Expr::value(task)))

@@ -108,7 +108,7 @@ impl Registry {
 						use crate::apps::identity::{
 							models::AuthorizationBundle, repositories::nodes,
 						};
-						use aidash_application::registry::system::configurator;
+						use aidash_application::registry::system::{conductor, configurator};
 						let snapshot =
 							match AuthorizationBundle::lock_snapshot(tx, tenant.as_str(), false)
 								.await
@@ -123,13 +123,20 @@ impl Registry {
 							.await?
 							.iter()
 							.any(|n| {
-								!snapshot.bundle.subjects.contains_key(
-									&aidash_domain::qualified_agent(
-										&self.deployment.node(n.name.clone()),
-										configurator::ID,
-										configurator::VERSION,
-									),
-								)
+								[
+									(configurator::ID, configurator::VERSION),
+									(conductor::ID, conductor::VERSION),
+								]
+								.into_iter()
+								.any(|(id, version)| {
+									!snapshot.bundle.subjects.contains_key(
+										&aidash_domain::qualified_agent(
+											&self.deployment.node(n.name.clone()),
+											id,
+											version,
+										),
+									)
+								})
 							}))
 					})
 					.await?;
@@ -139,7 +146,7 @@ impl Registry {
 						use crate::apps::identity::{
 							models::AuthorizationBundle, repositories::nodes,
 						};
-						use aidash_application::registry::system::configurator;
+						use aidash_application::registry::system::install_subjects;
 						if crate::apps::identity::repositories::tenant_deletions::is_deleted(
 							tx,
 							tenant.as_str(),
@@ -161,7 +168,7 @@ impl Registry {
 							};
 						let mut changed = false;
 						for node in nodes::list_live(tx, tenant.as_str()).await? {
-							changed |= configurator::install_subject(
+							changed |= install_subjects(
 								&mut snapshot.bundle,
 								&self.deployment.node(node.name),
 							);

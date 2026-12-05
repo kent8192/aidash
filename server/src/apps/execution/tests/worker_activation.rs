@@ -383,32 +383,7 @@ async fn separate_process_notifications_and_negative_control(
 		while samples.len() < 100 && window_start.elapsed() < Duration::from_secs(30) {
 			// Keep the activation workload constant: historical thread
 			// observation growth is a different performance dimension.
-			let thread: Value = f
-				.client
-				.clone()
-				.post(format!("{}/api/threads", f.config.endpoint))
-				.bearer_auth(&token)
-				.json(&json!({"title":"Activation sample"}))
-				.send()
-				.await
-				.unwrap()
-				.error_for_status()
-				.unwrap()
-				.json()
-				.await
-				.unwrap();
-			let thread = thread["id"].as_str().unwrap();
-			let response = f
-				.client
-				.clone()
-				.post(format!("{}/api/threads/{thread}/tasks", f.config.endpoint))
-				.bearer_auth(&token)
-				.json(&json!({"title":"Activation sample","description":"Complete"}))
-				.send()
-				.await
-				.unwrap();
-			let task: Value = response.error_for_status().unwrap().json().await.unwrap();
-			let task = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+			let task = fresh_task(&f, &token).await;
 			let start = Instant::now();
 			let (admission, (first_claim, observed_at, wake)) = tokio::join!(
 				async {
@@ -567,17 +542,10 @@ async fn fresh_task(f: &Federation, token: &str) -> Uuid {
 		f,
 		token,
 		"/api/threads",
-		json!({"title":"Isolated activation"}),
+		json!({"title":"Isolated activation","request":"Complete","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
-	let task = post_json(
-		f,
-		token,
-		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-		json!({"title":"Fixture","description":"Complete"}),
-	)
-	.await;
-	Uuid::parse_str(task["id"].as_str().unwrap()).unwrap()
+	serde_json::from_value(thread["task"]["id"].clone()).unwrap()
 }
 async fn wait_count(f: &Federation, predicate: &str, minimum: i64) {
 	let start = Instant::now();
@@ -1921,11 +1889,14 @@ fn prepared_activation(
 		let application = application.await.application;
 		let provider = provider.await;
 		let directory = directory.await;
-		let (_, token, task) = if label == "ordering" || label == "area" {
-			common::bootstrap_with_area(&runtime.federation, &application, &provider.url).await
-		} else {
-			bootstrap(&runtime.federation, &application, &provider.url).await
-		};
+		let (_, token, task) = common::bootstrap_unassigned(
+			&runtime.federation,
+			&application,
+			&provider.url,
+			false,
+			label == "ordering" || label == "area",
+		)
+		.await;
 		let settings = Settings {
 			namespace: runtime.schema.clone(),
 			..Default::default()

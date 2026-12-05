@@ -54,6 +54,7 @@ export type Halt =
   | "thread_deleted"
   | "tenant_deleted";
 export type Duty = {
+  saved_topology?: { id: string; version: string } | null;
   task_model?: TaskModel | null;
   id: string;
   /** The Duty's own Thread, where its Tasks belong (#1008). */

@@ -15,7 +15,34 @@ use aidash_domain::{
 	tool::providers::core_descriptor,
 };
 use serde_json::json;
+pub mod conductor;
 pub mod configurator;
+
+/// Install each release-owned Agent as a Run-only subject. The Conductor borrows
+/// the requester's subject chain and has no roles or groups of its own.
+pub fn install_subjects(
+	bundle: &mut aidash_domain::policy::PolicyBundle,
+	node: &aidash_domain::nodes::NodeAddress,
+) -> bool {
+	let changed = configurator::install_subject(bundle, node);
+	let id = aidash_domain::qualified_agent(node, conductor::ID, conductor::VERSION);
+	if bundle.subjects.contains_key(&id) {
+		return changed;
+	}
+	bundle.subjects.insert(
+		id,
+		aidash_domain::policy::Subject {
+			kind: aidash_domain::policy::SubjectKind::Agent,
+			node: Some(node.node.clone()),
+			groups: Default::default(),
+			roles: Default::default(),
+			enabled: true,
+			delegated_by: None,
+			attributes: json!({}),
+		},
+	);
+	true
+}
 
 /// The Decider that judges pending Tool calls in the Auto Approval Mode (ADR 0077).
 pub const APPROVAL_DECIDER_ID: &str = "aidash.approval-decider";
@@ -34,6 +61,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.chain(NODE_TOOLS.iter().copied())
 		.chain(NOTIFY_TOOLS.iter().copied())
 		.chain(aidash_domain::tool::configurator::TOOLS.iter().copied())
+		.chain(aidash_domain::tool::conductor::TOOLS.iter().copied())
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
 		// versions pin them, so they stay declared with their original bytes.
 		.chain(aidash_domain::tool::thread_tools::WORKSPACE_TOOLS)
@@ -232,6 +260,14 @@ pub fn legacy_file_entries(validation: &DefinitionValidation, node: &str) -> Res
 				.insert("en".into(), spec.description.clone());
 			entry.schema = spec.parameters.clone();
 		}
+		if operation == "file_search"
+			&& let Some(scopes) = entry
+				.schema
+				.pointer_mut("/properties/scope/enum")
+				.and_then(serde_json::Value::as_array_mut)
+		{
+			scopes.retain(|scope| scope != "reference_documents");
+		}
 	}
 	Ok(old)
 }
@@ -354,6 +390,17 @@ pub fn legacy_task_model_entries(
 			| "aidash.duty_update" => "1.0.0",
 			_ => continue,
 		};
+		if matches!(
+			entry.id.as_str(),
+			"aidash.duty_create" | "aidash.duty_update"
+		) {
+			if let Some(properties) = entry.schema["properties"].as_object_mut() {
+				properties.remove("saved_topology");
+			}
+			let mut before_topologies = entry.clone();
+			before_topologies.version = "1.1.0".into();
+			legacy.push(before_topologies);
+		}
 		strip_goal(&mut entry);
 		if entry.id == "aidash.task_create" {
 			entry.description.insert("en".into(),"Decompose a goal or task. Create a subtask in this workspace; returns its ID. Delegate it next. A subtask nobody is given is abandoned when this Run finishes.".into());
@@ -375,6 +422,64 @@ pub fn legacy_task_model_entries(
 		legacy.push(entry);
 	}
 	Ok(legacy)
+}
+
+fn legacy_memory_and_skill_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
+	let mut legacy = Vec::new();
+	for mut entry in entries(validation, node)? {
+		let (version, schema) = match entry.id.as_str() {
+			"aidash.memory_mutate" => (
+				"1.1.0",
+				include_str!("system/legacy/memory_mutate_1_1_0.json"),
+			),
+			"aidash.skill_read" => ("1.0.0", include_str!("system/legacy/skill_read_1_0_0.json")),
+			_ => continue,
+		};
+		entry.version = version.into();
+		entry.schema = serde_json::from_str(schema)?;
+		legacy.push(entry);
+	}
+	Ok(legacy)
+}
+
+/// The human request before a Topology could address a person Participant
+/// (stage 3 of #1271). Its schema had no `participant` field.
+pub fn legacy_human_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
+	let mut old = entries(validation, node)?
+		.into_iter()
+		.filter(|entry| entry.id == "aidash.human_request")
+		.collect::<Vec<_>>();
+	for entry in &mut old {
+		entry.version = "1.0.0".into();
+		if let Some(properties) = entry.schema["properties"].as_object_mut() {
+			properties.remove("participant");
+		}
+	}
+	Ok(old)
+}
+
+fn legacy_conducted_tool_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
+	let specs: std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> =
+		serde_json::from_str(include_str!("system/legacy/conducted_tool_specs.json"))?;
+	let mut entries = entries(validation, node)?;
+	entries.retain_mut(|entry| {
+		let Some(spec) = specs.get(entry.id.trim_start_matches("aidash.")) else {
+			return false;
+		};
+		entry.version = "1.0.0".into();
+		entry
+			.description
+			.insert("en".into(), spec.description.clone());
+		entry.schema = spec.parameters.clone();
+		true
+	});
+	Ok(entries)
 }
 
 /// Keep the original fixed-length Goal tool schemas available to pinned
@@ -402,6 +507,7 @@ pub fn legacy_fixed_goal_entries(
 pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
 	let mut declared = entries(validation, node)?;
 	declared.extend(configurator::definitions(node)?);
+	declared.extend(conductor::definitions(node)?);
 	declared.push(tenant_default_embedding()?);
 	declared.push(aidash_domain::registry::bindings::source_defaults::workspace_observation()?);
 	declared.extend(aidash_domain::registry::bindings::memory_defaults::definitions()?);
@@ -420,6 +526,9 @@ pub fn pinned_declarations(
 		.chain(legacy_fixed_goal_entries(validation, node)?)
 		.chain(legacy_journal_entries(validation, node)?)
 		.chain(legacy_task_model_entries(validation, node)?)
+		.chain(legacy_memory_and_skill_entries(validation, node)?)
+		.chain(legacy_conducted_tool_entries(validation, node)?)
+		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?))
 }
@@ -528,9 +637,12 @@ pub async fn seed(
 	validation: &DefinitionValidation,
 	node: &str,
 ) -> Result<()> {
-	let offered = packages::offered(validation, validation, node)?
-		.into_iter()
-		.flat_map(|group| group.operations.into_iter().chain([group.bundle]));
+	let mut offered = Vec::new();
+	for group in packages::offered(validation, validation, node)? {
+		offered.extend(packages::legacy_entries(node, &group)?);
+		offered.extend(group.operations);
+		offered.push(group.bundle);
+	}
 	let entries: Vec<_> = entries(validation, node)?
 		.into_iter()
 		.chain(legacy_workspace_entries(validation, node)?)
@@ -538,11 +650,15 @@ pub async fn seed(
 		.chain(legacy_fixed_goal_entries(validation, node)?)
 		.chain(legacy_journal_entries(validation, node)?)
 		.chain(legacy_task_model_entries(validation, node)?)
+		.chain(legacy_memory_and_skill_entries(validation, node)?)
+		.chain(legacy_conducted_tool_entries(validation, node)?)
+		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?)
 		.chain(offered)
 		.chain([tenant_default_embedding()?])
 		.chain(configurator::definitions(node)?)
+		.chain(conductor::definitions(node)?)
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
 		.collect();
 	for entry in dependencies_first(entries, node) {
@@ -552,9 +668,10 @@ pub async fn seed(
 		match scope.definition(&entry.id, &entry.version).await {
 			Ok(saved) if saved == entry => continue,
 			Ok(_) => {
-				return Err(crate::Error::Conflict(
-					"system declaration bytes changed".into(),
-				));
+				return Err(crate::Error::Conflict(format!(
+					"system declaration bytes changed for {}@{}",
+					entry.id, entry.version
+				)));
 			}
 			Err(crate::Error::NotFound(_)) => {}
 			Err(error) => return Err(error),
@@ -593,15 +710,22 @@ fn dependencies_first(entries: Vec<Entry>, node: &str) -> Vec<Entry> {
 }
 
 pub fn is_builtin(entry: &Entry) -> bool {
-	if entry.version == configurator::VERSION
-		&& matches!(entry.id.as_str(), configurator::ID | configurator::GUIDE)
-	{
+	let conductor = matches!(entry.id.as_str(), conductor::ID | conductor::GUIDE)
+		&& aidash_domain::tool::conductor::supports_version(&entry.version);
+	let configurator = matches!(entry.id.as_str(), configurator::ID | configurator::GUIDE)
+		&& entry.version == configurator::VERSION;
+	if conductor || configurator {
 		let node = entry
 			.config
 			.pointer("/bindings/0/target/registry_deployment")
 			.and_then(|v| v.as_str())
 			.unwrap_or("");
-		return configurator::definitions(node).is_ok_and(|canonical| canonical.contains(entry));
+		let definitions = if conductor {
+			conductor::definitions_for_version(node, &entry.version)
+		} else {
+			configurator::definitions(node)
+		};
+		return definitions.is_ok_and(|canonical| canonical.contains(entry));
 	}
 	if aidash_domain::registry::bindings::memory_defaults::definitions()
 		.is_ok_and(|entries| entries.contains(entry))
@@ -623,11 +747,13 @@ pub fn is_builtin(entry: &Entry) -> bool {
 
 pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool {
 	use aidash_domain::registry::bindings::memory_defaults;
-	if reference.version == configurator::VERSION
-		&& matches!(
-			reference.id.as_str(),
-			configurator::ID | configurator::GUIDE
-		) {
+	if (matches!(
+		reference.id.as_str(),
+		configurator::ID | configurator::GUIDE
+	) && reference.version == configurator::VERSION)
+		|| (matches!(reference.id.as_str(), conductor::ID | conductor::GUIDE)
+			&& aidash_domain::tool::conductor::supports_version(&reference.version))
+	{
 		return true;
 	}
 	if reference.version == memory_defaults::VERSION

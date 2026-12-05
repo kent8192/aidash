@@ -78,7 +78,8 @@ def host_issuer_env(manage, env):
     return {"AIDASH_E2E_MANAGE": str(manage), "AIDASH_E2E_HOST_ENV": json.dumps({key: value for key, value in env.items() if os.environ.get(key) != value})}
 
 
-def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", extra_subjects=None):
+def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", extra_subjects=None,
+                   *, preserve_seeded_subjects=False):
     """Create a Tenant whose policy lets its subjects do anything, and issue `subject` a credential.
 
     Only Tenant subjects register definitions and run work (#371). The
@@ -90,12 +91,22 @@ def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", 
     default Node, even when its subject name identifies a remote Agent. The
     default Node is read with the credential, so Agent subjects join the policy
     in a second replacement.
+    Fixtures using the Conductor preserve the subjects and their groups and
+    roles installed when the Tenant was created.
     """
     tenant = api_request(base, "/api/tenants", {"label": label})["name"]
+    policy_path = f"/api/authorization/{tenant}"
+    initial = api_request(base, policy_path)["bundle"] if preserve_seeded_subjects else {}
 
     def replace(subjects, revision):
-        bundle = {"tenant": tenant, "subjects": subjects, "policies": [{"id": "fixture-work", "effect": "allow", "subjects": {"any": True}, "actions": ["*"], "resources": {"kinds": ["*"]}}]}
-        api_request(base, f"/api/authorization/{tenant}", {"expected_revision": revision, "bundle": bundle})
+        bundle = {
+            **initial,
+            "tenant": tenant,
+            "subjects": subjects,
+            "policies": [{"id": "fixture-work", "effect": "allow", "subjects": {"any": True},
+                          "actions": ["*"], "resources": {"kinds": ["*"]}}],
+        }
+        api_request(base, policy_path, {"expected_revision": revision, "bundle": bundle})
 
     # A non-user subject names its owning Node. Before any credential exists the
     # Deployment Administrator reads it from the deleted-Node view purge uses.
@@ -103,13 +114,17 @@ def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", 
     if subject_kind != "user":
         owner = next(row for row in api_request(base, f"/api/tenants/{tenant}/nodes?include_deleted=true")
                      if row["default"])["name"]
-    subjects = {subject: {"kind": subject_kind, "node": owner}, **(extra_subjects or {})}
+    subjects = {
+        **initial.get("subjects", {}),
+        subject: {"kind": subject_kind, "node": owner},
+        **(extra_subjects or {}),
+    }
     replace(subjects, 1)
     credential = issue(tenant, subject)
     if agents:
         node, address = default_node(base, tenant, token=credential["token"])
         subjects.update({(agent if "/agents/" in agent else f"{address}/agents/{agent}"): {"kind": "agent", "node": node} for agent in agents})
-        replace(subjects, api_request(base, f"/api/authorization/{tenant}")["revision"])
+        replace(subjects, api_request(base, policy_path)["revision"])
     return tenant, credential
 
 
@@ -458,6 +473,8 @@ class Fixture:
                 if not calls:
                     assert results.keys() == children, "Every child Task must have a readable Completion Message"
                     text = "Axum・Actix・Rocketの調査が完了しました。各エージェントの成果物を統合しました。\n\n" + "\n".join(results.values())
+        elif current["identity"]["agent_id"] == "aidash.conductor":
+            text = "The default Node received the request."
         elif not any(name == "research_lookup" for name, _ in tools):
             call("research_lookup", {"topic": task["title"]})
         else:
@@ -850,12 +867,16 @@ def main():
             # (ADR 0102): a Tenant Administrator acts through its browser Mapping.
             lifecycle_tenant, lifecycle_subject = tenant_subject(
                 base_a, f"Node lifecycle {run_id}", "lifecycle-member", issue_a,
-                extra_subjects={"lifecycle-administrator": {"kind": "user", "node": None}})
+                extra_subjects={"lifecycle-administrator": {"kind": "user", "node": None}},
+                preserve_seeded_subjects=True)
             lifecycle_administrator = administrator(base_a, lifecycle_tenant, "lifecycle-administrator")
             sibling, _ = default_node(base_a, lifecycle_tenant, lifecycle_subject["token"])
             target = lifecycle_administrator.api(f"/api/tenants/{lifecycle_tenant}/nodes", {"label": "Lifecycle target"})["name"]
+            api_request(base_a, "/api/registry", model, token=lifecycle_subject["token"])
+            approve(base_a, lifecycle_tenant, lifecycle_subject["token"], [model])
             context_path = lifecycle_dir / "context.json"
             context_path.write_text(json.dumps({"tenant": lifecycle_tenant, "target": target, "sibling": sibling,
+                                                "model": {"id": model["id"], "version": model["version"]},
                                                 "subject": {"name": "lifecycle-member", "token": lifecycle_subject["token"]},
                                                 "administrator": lifecycle_administrator.headers()}))
             context_path.chmod(0o600)
@@ -1000,6 +1021,21 @@ def main():
             entity("agent", "researcher", {"model": {"id": "fixture-model", "version": "1.0.0"}, "instructions": "Research one framework and publish your findings.", "bindings": [tool_binding(node_a, "research-http")], "remove_default": []}),
         ])
         register(base_b, [model])
+        def start_agent(base, title, request, agent):
+            node, _ = default_node(base, tenants[base], tokens[base])
+            opened = api_request(
+                base, "/api/threads",
+                {"title": title, "request": request, "target_kind": "node", "target": {"id": node, "version": "1"}},
+                token=tokens[base],
+            )
+            task = opened["task"]
+            api_request(
+                base, f"/api/tasks/{task['id']}/claim",
+                {"revision": task["revision"], "agent": {"id": agent, "version": "1.0.0"}},
+                token=tokens[base],
+            )
+            return opened
+
         discovered = api_request(base_a, "/api/discover", {"capability": "web.search", "language": "ja"}, token=tokens[base_a])
         assert {a["node_id"] for a in discovered["agents"]} == {address_a}
         threading.Thread(target=sse, daemon=True).start()
@@ -1020,7 +1056,7 @@ def main():
         if args.dashboard:
             created = json.loads(subprocess.check_output(["node", "web/scripts/start-goal.mjs"], cwd=ROOT, text=True, env={**os.environ, "AIDASH_E2E_URL": base_a, "AIDASH_E2E_TOKEN": tokens[base_a], "AIDASH_E2E_TENANT": tenant_a, "AIDASH_E2E_SUBJECT": "alice"}))
         else:
-            created = api_request(base_a, "/api/threads", {"title": "Rustフレームワークの競合調査", "request": "Rust製Webフレームワークについて競合調査して", "target": {"id": "coordinator", "version": "1.0.0"}, "target_kind": "agent"}, token=tokens[base_a])
+            created = start_agent(base_a, "Rustフレームワークの競合調査", "Rust製Webフレームワークについて競合調査して", "coordinator")
         thread = created["id"]
         # Reaching Actix takes the coordinator's delegation and the Axum
         # researcher's whole Run first, each step authorized for a Tenant
@@ -1086,7 +1122,7 @@ def main():
                 entity("tool", tool_id, tool_descriptor(node, tool_config)),
                 entity("agent", agent_id, {"model": {"id": "fixture-model", "version": "1.0.0"}, "instructions": "Verify the registered plugin, then return its result.", "bindings": [tool_binding(node, tool_id)], "remove_default": []}),
             ])
-            plugin_conversation = api_request(base, "/api/threads", {"title": agent_id, "request": "Execute the configured plugin", "target": {"id": agent_id, "version": "1.0.0"}, "target_kind": "agent"}, token=tokens[base])
+            plugin_conversation = start_agent(base, agent_id, "Execute the configured plugin", agent_id)
             plugin_thread = plugin_conversation["id"]
             result = wait_for(lambda base=base, plugin_thread=plugin_thread, task_id=plugin_conversation["task"]["id"]: next((t for t in api_request(base, f"/api/threads/{plugin_thread}", token=tokens[base])["tasks"] if t["id"] == task_id and t["status"] == "COMPLETED"), None), label=agent_id)
             assert result["status"] == "COMPLETED"

@@ -41,10 +41,17 @@ impl AuthorizationThread {
 		thread: Uuid,
 		tenant: &str,
 		lock: bool,
+		subject: Option<&str>,
 	) -> Result<Option<aidash_application::ports::authorization::threads::ThreadOwner>> {
 		let mut query = Query::select();
 		query
 			.column(Alias::new("owner_subject"))
+			.expr_as(
+				crate::apps::identity::repositories::nodes::conducted_thread(
+					Expr::value(thread).into(),
+				),
+				Alias::new("conducted"),
+			)
 			.expr_as(
 				crate::apps::workspaces::repositories::duties::own_duty(
 					Expr::col((Alias::new(Self::table_name()), Alias::new("thread_id"))).into(),
@@ -57,6 +64,7 @@ impl AuthorizationThread {
 				crate::apps::identity::repositories::nodes::live_thread_condition(
 					Expr::value(thread).into(),
 					Expr::value(tenant).into(),
+					subject,
 				),
 			)
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
@@ -70,9 +78,14 @@ impl AuthorizationThread {
 		};
 		let owner: String = row.get("owner_subject").map_err(FrameworkError::from)?;
 		// A Thread that is no Duty's own selects NULL here.
+		let conducted = row.get("conducted").map_err(FrameworkError::from)?;
 		let duty_id = QueryRow::from_backend_row(row).get::<Uuid>("duty_id");
 		Ok(Some(
-			aidash_application::ports::authorization::threads::ThreadOwner { owner, duty_id },
+			aidash_application::ports::authorization::threads::ThreadOwner {
+				owner,
+				duty_id,
+				conducted,
+			},
 		))
 	}
 }

@@ -237,6 +237,10 @@ class Tree:
                 if mask & DIRECTORY and mask & REMOVE:
                     for descendant, directory in list(self.directories.items()):
                         if directory == path or directory.startswith(path + '/'):
+                            if self.libc.inotify_rm_watch(self.fd, descendant) < 0:
+                                error = ctypes.get_errno()
+                                if error != errno.EINVAL:  # Kernel already removed the watch on deletion.
+                                    raise OSError(error, 'inotify_rm_watch')
                             del self.directories[descendant]
             if any(changes.values()):
                 runs = sorted({run for _, run in active.values()})

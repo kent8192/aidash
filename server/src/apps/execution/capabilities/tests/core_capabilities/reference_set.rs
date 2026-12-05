@@ -323,7 +323,7 @@ async fn another_person_can_run_the_agent_but_cannot_download_its_files(
 		&bob,
 		"POST",
 		&format!("/api/threads/{}/tasks", run.thread_id),
-		json!({"title":"Bob's work","description":"Read the plan"}),
+		json!({"title":"Bob's work","description":"Read the plan","parent_id":run.task_id}),
 	)
 	.await;
 	assert_eq!(status, 200, "{task}");

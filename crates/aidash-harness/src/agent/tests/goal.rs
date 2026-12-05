@@ -175,6 +175,58 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 }
 
 #[test]
+fn successful_required_commands_fit_a_small_judge_window() {
+	use aidash_domain::goal::evidence::{CommandResult, Evidence};
+
+	let config = aidash_domain::model::ModelConfig::from_stored(json!({
+		"provider":"openrouter","model_id":"judge","endpoint":"http://fixture.invalid/v1",
+		"context_window":8192,"provider_max_output_tokens":2048,"modalities":["text"],"cost":{}
+	}))
+	.unwrap();
+	let output = "日本語".repeat(4000);
+	let commands: Vec<_> = (0..8).map(|index| format!("check-{index}")).collect();
+	let goal = commands
+		.iter()
+		.map(|command| format!("`{command}`"))
+		.collect::<Vec<_>>()
+		.join(" ");
+	let evidence = Evidence {
+		commands: commands
+			.iter()
+			.map(|command| {
+				(
+					command.clone(),
+					Some(CommandResult::new(command.clone(), Some(0), &output)),
+				)
+			})
+			.collect(),
+		..Default::default()
+	};
+	let request = crate::agent::completion::judge_request(
+		&goal,
+		&ModelContext::native_data(&json!({})),
+		"All checks passed.",
+		&config,
+		&evidence,
+	)
+	.unwrap();
+	request.ensure_fits(config.context_window).unwrap();
+	let ModelContext::Native(context) = &request.context else {
+		panic!("native judge context")
+	};
+	let data: Value = serde_json::from_str(&context.volatile).unwrap();
+	let results = data["aidash_captured_shell_results"].as_array().unwrap();
+	assert_eq!(results.len(), commands.len());
+	for (result, command) in results.iter().zip(commands) {
+		assert_eq!(result["command"], command);
+		assert_eq!(result["exit_code"], 0);
+		assert_eq!(result["output_truncated_for_judge"], true);
+		assert!(result["output"].as_str().unwrap().len() < output.len());
+	}
+	assert_eq!(data["transcript"]["answer"], "All checks passed.");
+}
+
+#[test]
 fn goal_judge_uses_the_remaining_window_when_mandatory_input_needs_reply_room() {
 	let mut config = aidash_domain::model::ModelConfig::from_stored(json!({
 		"provider":"openrouter","model_id":"judge","endpoint":"http://fixture.invalid/v1",

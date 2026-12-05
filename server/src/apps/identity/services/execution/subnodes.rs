@@ -147,6 +147,7 @@ pub(crate) async fn dissolve(
 		)
 		.await?;
 		let mut scope = Management {
+			draft: None,
 			access: &mut access,
 			federation: f,
 			creator_authority: Allowance::default(),

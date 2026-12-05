@@ -28,6 +28,8 @@ pub struct State {
 	pub files: BTreeMap<String, Vec<u8>>,
 	/// Commands the Runner accepted, by operation id.
 	pub commands: BTreeMap<String, Command>,
+	/// Task Pods accepted by ensure, keyed by Pod id.
+	pub pods: BTreeMap<String, Value>,
 	/// An error `/v2/pods/ensure` answers instead of a receipt.
 	pub ensure_error: Option<(u16, Value)>,
 	/// An error `/v2/commands/submit` answers instead of accepting.
@@ -291,10 +293,34 @@ impl FakeRunner {
 				"usage":{"prompt_tokens":1,"completion_tokens":1},
 			}))
 		});
-		self.route("/v2/pods/ensure", |state, _| match &state.ensure_error {
-			Some(answer) => error(answer.clone()),
-			None => reply(json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":"claim-1"})),
+		self.get_route("/v3/task-pods/leases", |state| {
+			let pods: Vec<_> = state.pods.values().cloned().collect();
+			reply(json!({"observed_at":chrono::Utc::now().timestamp(),"pods":pods}))
 		});
+		self.route("/v3/task-pods/leases/confirm", |_, _| {
+			reply(json!({"confirmed":true}))
+		});
+		self.route("/v2/pods/ensure", |state, body| {
+			if let Some(answer) = &state.ensure_error {
+				return error(answer.clone());
+			}
+			let placement = &body["placement"];
+			let id = placement["pod_id"].as_str().unwrap().to_owned();
+			state.pods.insert(
+				id,
+				json!({
+					"pod_id":placement["pod_id"],"generation":placement["pod_generation"],"ready":true
+				}),
+			);
+			reply(json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":"claim-1"}))
+		});
+		self.route("/v2/layer/checkpoint", |_, body| {
+			reply(json!({"local":body["snapshot"] == true}))
+		});
+		self.route("/v2/layer/manifest", |_, _| {
+			reply(json!({"entries":[],"next":null}))
+		});
+		self.route("/v2/layer/release", |_, _| reply(json!({"released":true})));
 		self.route("/v2/commands/submit", |state, body| {
 			if let Some(answer) = &state.submit_error {
 				return error(answer.clone());

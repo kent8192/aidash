@@ -103,7 +103,7 @@ pub fn validate_override_keys(kind: &str, overrides: &Value) -> Result<()> {
 			"streaming",
 			"stream_stall_timeout_secs",
 		],
-		"bundle" | "source" | "external_service" => &[],
+		"bundle" | "source" | "external_service" | "topology" => &[],
 		"skill" => &["instructions"],
 		// ToolConfig uses a tagged, deny_unknown_fields contract. The merged
 		// effective configuration is validated by Registry before any write.
@@ -128,6 +128,7 @@ pub const REGISTRY_KINDS: &[&str] = &[
 	"bundle",
 	"source",
 	"external_service",
+	"topology",
 ];
 
 pub fn registry_kind(kind: &str) -> bool {

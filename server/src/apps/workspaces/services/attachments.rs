@@ -86,6 +86,7 @@ pub(crate) async fn from_upload(
 	use aidash_application::threads::channels::{
 		AttachmentUpload, MediaMeasurements, replayed, upload_stored,
 	};
+	crate::apps::workspaces::repositories::conducted::require_open(lease.tx(), thread).await?;
 	let file =
 		crate::apps::uploads::service::uploaded(store, lease.access_mut(), input.upload_id).await?;
 	let claim = serde_json::json!({"thread_id": thread});
@@ -286,6 +287,7 @@ pub(crate) async fn describe(
 	attachment: Uuid,
 	description: &str,
 ) -> Result<ChannelAttachment> {
+	crate::apps::workspaces::repositories::conducted::require_open(lease.tx(), thread).await?;
 	aidash_application::threads::channels::describe(
 		&mut crate::bootstrap::channel_scope(store, lease),
 		thread,

@@ -11,6 +11,25 @@ use async_trait::async_trait;
 use serde_json::Value;
 use uuid::Uuid;
 
+/// Authority supplied by the Subnode that owns the executing Task.
+pub struct MemberAuthority {
+	pub allowance: aidash_domain::subnodes::Allowance,
+	pub conducted: bool,
+	pub routed: Option<Vec<&'static str>>,
+}
+
+impl MemberAuthority {
+	pub fn coordination(&self) -> &[&'static str] {
+		if let Some(tools) = &self.routed {
+			tools
+		} else if self.conducted {
+			&["topology_request"]
+		} else {
+			aidash_domain::subnodes::COORDINATION_TOOLS
+		}
+	}
+}
+
 #[async_trait]
 pub trait AgentToolRepository: Send + Sync {
 	fn is_remote(&self) -> bool;
@@ -27,7 +46,7 @@ pub trait AgentToolRepository: Send + Sync {
 #[async_trait]
 pub trait AgentToolScope: Send {
 	/// None outside a Subnode; a dissolved Subnode or removed member is refused.
-	async fn subnode_allowance(&mut self) -> Result<Option<aidash_domain::subnodes::Allowance>>;
+	async fn subnode_allowance(&mut self) -> Result<Option<MemberAuthority>>;
 	fn transaction_active(&self) -> bool;
 	async fn suspend(&mut self) -> Result<()>;
 	/// Replace the retained authority without releasing this scope's lease.

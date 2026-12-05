@@ -179,29 +179,24 @@ fn request<'a>(reference: &'a EntityRef, kind: &'a str) -> ConversationRequest<'
 }
 
 #[rstest::rstest]
-#[case("agent", "target", "1")]
 #[tokio::test]
-async fn authorized_admission_binds_the_session_and_returns_the_delegated_revision(
-	#[case] kind: &str,
-	#[case] executor: &str,
-	#[case] version: &str,
-) {
+async fn authorized_admission_binds_the_session_and_returns_the_root_task() {
 	// Arrange / Act: the same borrowed scope receives all policy and write operations.
 	let reference = EntityRef {
-		id: "target".into(),
-		version: "1".into(),
+		id: "brave-otter-k3m9q2xa".into(),
+		version: String::new(),
 	};
-	let mut scope = Fixture::new(kind);
-	let result = conversation(&mut scope, request(&reference, kind))
+	let mut scope = Fixture::new("node");
+	let result = conversation(&mut scope, request(&reference, "node"))
 		.await
 		.unwrap();
-	// Assert: the conversation and its delegation retain the selected Agent identity.
-	assert_eq!(result.conversation.target, "target@1");
+	// Assert: admission retains the selected Node and leaves its Root Task open.
+	assert_eq!(result.conversation.target, "brave-otter-k3m9q2xa@");
 	assert_eq!(result.conversation.created_by, "subject:fixture");
-	assert_eq!(result.task.revision, 7);
-	assert_eq!(result.task.status, TaskStatus::Claimed);
-	assert_eq!(result.delegation.as_ref().unwrap().agent_id, executor);
-	assert_eq!(result.delegation.unwrap().agent_version, version);
+	assert_eq!(result.task.revision, 0);
+	assert_eq!(result.task.status, TaskStatus::Open);
+	assert!(result.delegation.is_none());
+	assert!(scope.delegated_agent.is_none());
 	let before = |a: &str, b: &str| {
 		scope.operations.iter().position(|op| op == a).unwrap()
 			< scope.operations.iter().position(|op| op == b).unwrap()
@@ -209,8 +204,8 @@ async fn authorized_admission_binds_the_session_and_returns_the_delegated_revisi
 	assert!(before("conversation.read", "event.conversation"));
 	assert!(before("message.create", "insert.message"));
 	assert!(before("task.create", "insert.task"));
-	assert!(before("task.read", "delegate"));
-	assert!(before("delegate", "reload.task"));
+	assert!(before("task.read", "reload.task"));
+	assert!(!scope.operations.iter().any(|op| op == "delegate"));
 	assert_eq!(
 		scope
 			.operations
@@ -224,11 +219,11 @@ async fn authorized_admission_binds_the_session_and_returns_the_delegated_revisi
 #[tokio::test]
 async fn conversation_retains_the_selected_scratch_space() {
 	let reference = EntityRef {
-		id: "target".into(),
-		version: "1".into(),
+		id: "brave-otter-k3m9q2xa".into(),
+		version: String::new(),
 	};
-	let mut scope = Fixture::new("agent");
-	let mut input = request(&reference, "agent");
+	let mut scope = Fixture::new("node");
+	let mut input = request(&reference, "node");
 	let selected = Uuid::new_v4();
 	input.scratch_space_id = Some(selected);
 	let result = conversation(&mut scope, input).await.unwrap();
@@ -239,19 +234,19 @@ async fn conversation_retains_the_selected_scratch_space() {
 #[rstest::rstest]
 #[case("conversation.read", "event.conversation")]
 #[case("message.create", "insert.message")]
-#[case("task.read", "delegate")]
+#[case("task.read", "reload.task")]
 #[tokio::test]
 async fn denial_stops_before_the_protected_effect_and_delegation(
 	#[case] denied: &'static str,
 	#[case] effect: &str,
 ) {
 	let reference = EntityRef {
-		id: "target".into(),
-		version: "1".into(),
+		id: "brave-otter-k3m9q2xa".into(),
+		version: String::new(),
 	};
-	let mut scope = Fixture::new("agent");
+	let mut scope = Fixture::new("node");
 	scope.denied = Some(denied);
-	let result = conversation(&mut scope, request(&reference, "agent")).await;
+	let result = conversation(&mut scope, request(&reference, "node")).await;
 	assert!(matches!(result, Err(Error::Forbidden)));
 	assert!(!scope.operations.iter().any(|op| op == effect));
 	assert!(!scope.operations.iter().any(|op| op == "delegate"));
@@ -268,7 +263,7 @@ async fn cluster_target_cannot_publish_a_conversation_or_task() {
 	scope.target.config = json!({});
 	let result = conversation(&mut scope, request(&reference, "cluster")).await;
 	assert!(
-		matches!(result, Err(Error::Invalid(ref message)) if message=="Thread target must be an Agent or Node")
+		matches!(result, Err(Error::Invalid(ref message)) if message=="Thread target must be a Node")
 	);
 	assert!(scope.operations.is_empty());
 	assert!(
@@ -300,57 +295,32 @@ fn memory() -> MemoryEmbedding {
 }
 
 #[rstest::rstest]
-#[case("agent", "target")]
 #[tokio::test]
-async fn a_target_that_binds_memory_gets_its_index_before_delegation(
-	#[case] kind: &str,
-	#[case] executor: &str,
-) {
-	// Arrange: the executing agent binds a memory provider.
+async fn an_agent_target_with_memory_is_rejected_before_any_effect() {
 	let reference = EntityRef {
 		id: "target".into(),
 		version: "1".into(),
 	};
-	let mut scope = Fixture::new(kind);
+	let mut scope = Fixture::new("agent");
 	scope.memory = Some(memory());
-	// Act
-	conversation(&mut scope, request(&reference, kind))
-		.await
-		.unwrap();
-	// Assert: the executing agent's policy embedding, with only what memory needs.
-	let (agent, provider, spec) = scope.index.clone().unwrap();
-	assert_eq!(agent.id, executor);
-	assert_eq!(provider, memory().provider);
-	assert_eq!(spec.embedding, memory().embedding);
-	assert!(spec.enabled);
-	assert!(!spec.auto_context);
-	assert_eq!(
-		(
-			spec.max_sources,
-			spec.max_results,
-			spec.max_result_tokens,
-			spec.max_input_bytes
-		),
-		(256, 10, 4096, 8192)
+	let result = conversation(&mut scope, request(&reference, "agent")).await;
+	assert!(
+		matches!(result, Err(Error::Invalid(ref message)) if message == "Thread target must be a Node")
 	);
-	assert_eq!(
-		(spec.vector.provider.as_str(), spec.vector.endpoint.as_str()),
-		("postgres", "local")
-	);
-	let at = |op: &str| scope.operations.iter().position(|o| o == op).unwrap();
-	assert!(at("semantic.index.manage") < at("insert.index"));
-	assert!(at("insert.index") < at("delegate"));
+	assert!(scope.index.is_none());
+	assert!(scope.delegated_agent.is_none());
+	assert!(scope.operations.is_empty());
 }
 
 #[rstest::rstest]
 #[tokio::test]
 async fn a_target_without_memory_gets_no_index() {
 	let reference = EntityRef {
-		id: "target".into(),
-		version: "1".into(),
+		id: "brave-otter-k3m9q2xa".into(),
+		version: String::new(),
 	};
-	let mut scope = Fixture::new("agent");
-	conversation(&mut scope, request(&reference, "agent"))
+	let mut scope = Fixture::new("node");
+	conversation(&mut scope, request(&reference, "node"))
 		.await
 		.unwrap();
 	assert!(scope.index.is_none());
@@ -360,25 +330,31 @@ async fn a_target_without_memory_gets_no_index() {
 			.iter()
 			.any(|op| op == "semantic.index.manage")
 	);
-	assert!(scope.operations.iter().any(|op| op == "delegate"));
+	assert!(!scope.operations.iter().any(|op| op == "delegate"));
 }
 
 #[rstest::rstest]
 #[tokio::test]
-async fn starting_a_memory_target_without_index_authority_is_forbidden() {
-	// Arrange: the person may create the conversation but not configure an index.
+async fn a_node_target_does_not_require_agent_index_authority() {
 	let reference = EntityRef {
-		id: "target".into(),
-		version: "1".into(),
+		id: "brave-otter-k3m9q2xa".into(),
+		version: String::new(),
 	};
-	let mut scope = Fixture::new("agent");
+	let mut scope = Fixture::new("node");
 	scope.memory = Some(memory());
 	scope.denied = Some("semantic.index.manage");
-	// Act
-	let result = conversation(&mut scope, request(&reference, "agent")).await;
-	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)));
+	let result = conversation(&mut scope, request(&reference, "node"))
+		.await
+		.unwrap();
+	assert_eq!(result.task.status, TaskStatus::Open);
+	assert!(result.delegation.is_none());
 	assert!(scope.index.is_none());
+	assert!(
+		!scope
+			.operations
+			.iter()
+			.any(|op| op == "semantic.index.manage")
+	);
 	assert!(!scope.operations.iter().any(|op| op == "delegate"));
 }
 

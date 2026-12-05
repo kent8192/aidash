@@ -1,5 +1,40 @@
 # Aidash native migration history
 
+For #1273, `workspaces/0077_nested_threads` links a nested Thread to its Card.
+A Reinhardt Query backfill attaches existing Conductor-created Subnodes to the
+Card of their creator Task. PostgreSQL triggers copy the owner and visibility
+at creation and propagate later visibility, archive and deletion changes.
+The `execution/0210_conducted_members` check permits a missing leader only for
+a Conductor-created team. Membership identifies an exact Agent version.
+
+For #1272, `identity/0131_thread_card_defaults` stores the Node counter and
+readership default, and the Tenant's archive retention. In
+`workspaces/0074_conducted_threads`, Reinhardt Query ranks historical Threads
+by creation time and UUID within each Node. A temporary table with a primary
+key holds these ranks during the backfill. PostgreSQL's temporary
+`CREATE TABLE AS ... ON COMMIT DROP` and row triggers require SQL assets.
+The insert trigger allocates a Card number under the Node row lock. Task
+triggers serialize conducted writes and close the Thread when its Root Task
+ends. `workspaces/0075_thread_card_number_index` enforces uniqueness.
+
+`identity/0132_conductor_model` stores the Tenant's default Task Model and
+permits a requester-only subject chain on a conducted Root Task and its work
+origins. `workspaces/0076_thread_topology` stores the team's document and
+revision. `execution/0209_reopen_judge` admits the continuation judgment as a
+Model Call. `registry/0105_conductor_tools` extends the PostgreSQL descriptor
+validator with the four Conductor operations. Defining a validation function
+requires SQL DDL. Reversal is refused while their descriptors are in use.
+
+For #1274, `registry/0106_saved_topologies` admits approved Topology versions
+and the Conductor's search operation. PostgreSQL requires SQL DDL to replace
+the descriptor function and the active-kind check with its historical rows
+exempt from validation. `registry/0107_saved_topology_state` records the ORM
+enum. `workspaces/0078_saved_topology` pins the choice on a conducted Thread.
+`workspaces/0079_duty_topology` adds the Duty's version reference and
+`workspaces/0080_duty_team_choice` allows a Duty with a saved Topology to omit
+the legacy Agent columns. Existing Duty rows keep their pinned Agent version,
+which the host uses to build their one-Agent team on each invocation.
+
 `knowledge/0062_thread_index_fallback` (after `knowledge/0061_keyless_openai_compatible`)
 adds `thread_index_fallback` to `memory_model_attempts` (#1132). The first
 required model attempt at each ordinal records whether optional Thread index
@@ -1281,3 +1316,8 @@ Issue #1240 adds `execution/0237_completion_fold_leftovers` and its model state 
 The PostgreSQL function update requires raw DDL.
 
 Issue #1210 adds `execution/0240_generation_actual_usage` and `0241_generation_actual_usage_state`, `knowledge/0069_actual_model_usage`, and `registry/0106_reply_room` and `0107_reply_room_state`. These migrations remove token reservation columns, require each registered model’s provider output maximum, and update the stored native memory policy validator. 0240/0241 and 0106/0107 split each physical change from its ORM state as 0185/0186 do for Browser Handover: the new `generation_budgets_used_tokens_check` and `registry_model_output_spec` checks stay database-only. `registry/0106_reply_room` rewrites each existing model’s `config.max_output_tokens` into `config.provider_max_output_tokens` before it adds `registry_model_output_spec`; Registry rows store no digest over `metadata`, so the rewrite needs no digest update.
+
+`execution/0242_merge_topology_and_actual_usage` joins the conducted-execution
+and actual-usage histories. The develop attachment-limit migration is shared.
+The Topology migrations extend the registry and workspaces histories after
+the shared Task outcome migrations.

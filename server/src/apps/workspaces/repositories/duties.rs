@@ -41,15 +41,16 @@ pub(crate) fn domain(row: DutyRecord) -> Result<Duty> {
 		requester: row.requester,
 		credential_id: row.credential_id,
 		definition: Definition {
+			saved_topology: row.saved_topology.map(|value| value.0),
 			task_model: row.task_model.map(|value| value.0),
 			title: row.title,
 			mission: row.mission,
 			procedure: row.procedure,
 			goal: row.goal,
-			agent: EntityRef {
-				id: row.agent_id,
-				version: row.agent_version,
-			},
+			agent: row
+				.agent_id
+				.zip(row.agent_version)
+				.map(|(id, version)| EntityRef { id, version }),
 			trigger: row
 				.trigger
 				.map(|trigger| serde_json::from_value(trigger.0))
@@ -100,9 +101,13 @@ fn write(row: &mut DutyRecord, duty: &Duty) -> Result<()> {
 	row.mission = definition.mission.clone();
 	row.procedure = definition.procedure.clone();
 	row.goal = definition.goal.clone();
+	row.saved_topology = definition
+		.saved_topology
+		.clone()
+		.map(reinhardt::db::orm::Json);
 	row.task_model = definition.task_model.clone().map(reinhardt::db::orm::Json);
-	row.agent_id = definition.agent.id.clone();
-	row.agent_version = definition.agent.version.clone();
+	row.agent_id = definition.agent.as_ref().map(|agent| agent.id.clone());
+	row.agent_version = definition.agent.as_ref().map(|agent| agent.version.clone());
 	row.trigger = definition
 		.trigger
 		.as_ref()
@@ -158,9 +163,10 @@ pub(crate) async fn insert(
 		.mission(String::new())
 		.procedure(String::new())
 		.goal(None)
-		.agent_id(String::new())
-		.agent_version(String::new())
+		.agent_id(None)
+		.agent_version(None)
 		.task_model(None)
+		.saved_topology(None)
 		.trigger(None)
 		.approval_mode(None)
 		.max_lateness_seconds(0)
@@ -191,31 +197,47 @@ pub(crate) async fn insert(
 	creating_task(tx, tenant, duty).await
 }
 
-/// The Duty whose own Thread `thread` is, as a scalar subquery (#1008, ADR
-/// 0140). Every owner lookup of a Thread selects it beside `owner_subject`,
-/// in the same statement, so the `thread` resource's `duty_id` costs no
-/// statement and agrees on reads, lists and `/api/state`.
-///
-/// Only a Duty that opened its Thread counts (`origin_thread_id` is set at
-/// registration). A Duty registered before #1008 kept the former Workspace it
-/// was registered in, which people and other Duties share, so that Thread
-/// names no Duty. A registration always opens a new Thread, so at most one
-/// row matches; the order and limit only keep the expression scalar.
+/// Resolve the registration Thread, an invocation Card, or its participant Thread
+/// in the owner query so policy sees the same Duty on a read, list, stream or state preload.
+/// A legacy shared Workspace never acquires a Duty from an unrelated Task.
 pub(crate) fn own_duty(
 	thread: reinhardt::query::SimpleExpr,
 	tenant: reinhardt::query::SimpleExpr,
 ) -> reinhardt::query::SimpleExpr {
-	let duty = || Alias::new("own_duty");
-	let mut query = Query::select();
-	query
-		.column((duty(), Alias::new("id")))
-		.from_as(Alias::new("duties"), duty())
-		.and_where(Expr::col((duty(), Alias::new("thread_id"))).eq(thread))
-		.and_where(Expr::col((duty(), Alias::new("tenant"))).eq(tenant))
-		.and_where(Expr::col((duty(), Alias::new("origin_thread_id"))).is_not_null())
-		.order_by((duty(), Alias::new("id")), Order::Asc)
-		.limit(1);
-	reinhardt::query::SimpleExpr::SubQuery(None, Box::new(query.to_owned()))
+	let registered = Query::select()
+		.column(("own_duty", "id"))
+		.from_as(Alias::new("duties"), Alias::new("own_duty"))
+		.and_where(Expr::col(("own_duty", "thread_id")).eq(thread.clone()))
+		.and_where(Expr::col(("own_duty", "tenant")).eq(tenant.clone()))
+		.and_where(Expr::col(("own_duty", "origin_thread_id")).is_not_null())
+		.order_by(("own_duty", "id"), Order::Asc)
+		.limit(1)
+		.to_owned();
+	let parent = Query::select()
+		.column(("nested", "card_thread_id"))
+		.from_as(Alias::new("threads"), Alias::new("nested"))
+		.and_where(Expr::col(("nested", "id")).eq(thread.clone()))
+		.and_where(Expr::col(("nested", "tenant")).eq(tenant.clone()))
+		.to_owned();
+	let card = Func::coalesce(vec![Expr::subquery(parent).into(), thread]);
+	let invocation = Query::select()
+		.column(("root", "duty_id"))
+		.from_as(Alias::new("tasks"), Alias::new("root"))
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("threads"), Alias::new("card")),
+			Expr::col(("root", "thread_id")).equals(("card", "id")),
+		)
+		.and_where(Expr::col(("root", "thread_id")).eq(card))
+		.and_where(Expr::col(("root", "tenant")).eq(tenant))
+		.and_where(Expr::col(("root", "parent_id")).is_null())
+		.and_where(Expr::col(("card", "conducted")).eq(true))
+		.limit(1)
+		.to_owned();
+	Func::coalesce(vec![
+		Expr::subquery(registered).into(),
+		Expr::subquery(invocation).into(),
+	])
 }
 
 /// Records, or clears, the Task whose Run set the Duty up (#1012; see
@@ -559,7 +581,7 @@ pub(crate) async fn deleted_threads(
 
 /// Which Duties a list reads.
 pub(crate) enum Filter<'a> {
-	Thread(Uuid),
+	Thread(Uuid, Option<Uuid>),
 	/// The person's own Duties, and those waiting for them to take over
 	/// as the named successor.
 	Mine(&'a str),
@@ -573,11 +595,16 @@ pub(crate) async fn list(
 ) -> Result<Vec<Duty>> {
 	let query = DutyRecord::objects().filter(DutyRecord::field_tenant().eq(tenant.to_owned()));
 	let query = match filter {
-		Filter::Thread(thread) => query.filter(
-			DutyRecord::field_thread_id()
+		Filter::Thread(thread, owner) => {
+			let related = DutyRecord::field_thread_id()
 				.eq(thread)
-				.or(DutyRecord::field_origin_thread_id().eq(Some(thread))),
-		),
+				.or(DutyRecord::field_origin_thread_id().eq(Some(thread)));
+			let related = match owner {
+				Some(id) => DutyRecord::field_id().eq(id).or(related),
+				None => related,
+			};
+			query.filter(related)
+		}
 		Filter::Mine(subject) => query.filter(
 			DutyRecord::field_requester()
 				.eq(subject.to_owned())
@@ -664,11 +691,8 @@ pub(crate) async fn installed(
 	}
 }
 
-/// The mission and procedure of the Duty that started `task`, if one did;
-/// its Run works under them (#1011). The Task records its Duty before its Run
-/// is claimed. Tasks its Runs create record the Duty too, for Budgets, but
-/// only the Task the Duty started itself, at the root of the Duty's own
-/// Thread and created by no Run, works under its brief.
+/// Only the invocation root receives the Duty's standing brief. Its participants
+/// receive the procedure with their handoff and inherit the Duty's budget.
 pub(crate) async fn brief_of_task(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -688,12 +712,8 @@ pub(crate) async fn brief_of_task(
 							.equals((tasks.clone(), Alias::new("duty_id"))),
 					)
 					.add(
-						Expr::col((duties.clone(), Alias::new("tenant")))
+						Expr::col((duties, Alias::new("tenant")))
 							.equals((tasks.clone(), Alias::new("tenant"))),
-					)
-					.add(
-						Expr::col((duties, Alias::new("thread_id")))
-							.equals((tasks.clone(), Alias::new("thread_id"))),
 					),
 			)
 			.and_where(Expr::col((tasks.clone(), Alias::new("tenant"))).eq(tenant.to_owned()))

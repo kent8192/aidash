@@ -107,8 +107,9 @@ impl ToolOperations for Operations {
 			encoding: None,
 		}])
 	}
-	async fn discover(&self, _search: &Search) -> Result<Value> {
-		panic!("unexpected tool effect: discover")
+	async fn discover(&self, search: &Search) -> Result<Value> {
+		self.record("agent.discover");
+		Ok(json!(search))
 	}
 	async fn create_task(&self, key: &str, input: &NewTask) -> Result<Task> {
 		self.record("task.create");
@@ -655,6 +656,70 @@ async fn strict_task_wait_with_no_trigger_waits_for_own_tasks(
 		wait.invoke(&ctx, input, "wait").await.unwrap(),
 		json!({"wait_seconds":300})
 	);
+}
+
+#[rstest]
+#[case("", None)]
+#[case("review", Some("review"))]
+#[tokio::test]
+async fn agent_discovery_ignores_blank_filters(
+	fixture: Fixture,
+	#[case] query: &str,
+	#[case] expected_query: Option<&str>,
+) {
+	let tool = builtins().remove("agent_discover").unwrap();
+	let input = json!({"query":query,"capability":"","language":"","tag":" ","model":""});
+	let context = ToolContext {
+		run: &fixture.run,
+		operations: &fixture.operations,
+	};
+	let search: Search =
+		serde_json::from_value(tool.invoke(&context, input, "discover").await.unwrap()).unwrap();
+	assert_eq!(search.query.as_deref(), expected_query);
+	assert!(search.capability.is_none());
+	assert!(search.language.is_none());
+	assert!(search.tag.is_none());
+	assert!(search.model.is_none());
+	assert_eq!(
+		*fixture.operations.calls.lock().unwrap(),
+		["agent.discover"]
+	);
+}
+
+#[test]
+fn conducted_discovery_offers_filters_that_registry_search_accepts() {
+	let tool = builtins().remove("agent_discover").unwrap();
+	let spec = tool.declaration();
+	let filters = spec.parameters["properties"].as_object().unwrap();
+	assert!(!filters.is_empty());
+	assert!(!filters.contains_key("skill"));
+	for field in filters.keys() {
+		let input = json!({(field):"example"});
+		super::check_call_arguments(&spec.parameters, &input).unwrap();
+		serde_json::from_value::<aidash_domain::registry::Search>(input).unwrap();
+	}
+}
+
+#[test]
+fn conducted_goal_can_omit_the_topology_but_cannot_name_an_empty_one() {
+	let tool = builtins().remove("goal_propose").unwrap();
+	let schema = tool.declaration().parameters;
+	for input in [
+		json!({"goal":"Publish the report"}),
+		json!({"goal":"Publish the report","saved_topology":null}),
+		json!({"goal":"Publish the report","saved_topology":{"id":"report-team","version":"1.0.0"}}),
+	] {
+		super::check_call_arguments(&schema, &input).unwrap();
+	}
+	for input in [
+		json!({"goal":"Publish the report","saved_topology":{"id":"","version":""}}),
+		json!({"goal":"Publish the report","saved_topology":{"id":"report-team"}}),
+	] {
+		assert!(matches!(
+			super::check_call_arguments(&schema, &input),
+			Err(Error::Invalid(_))
+		));
+	}
 }
 
 #[test]

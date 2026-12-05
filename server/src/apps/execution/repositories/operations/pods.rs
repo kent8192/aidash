@@ -470,11 +470,22 @@ impl PodOperationRepository for Repository<'_> {
 			tx.commit().await?;
 			return Ok(false);
 		};
-		if result["dispatch_pending"] == true && prior["runner_acknowledged"] == true {
-			tx.commit().await?;
-			return Ok(false);
-		}
 		let mut result = result.clone();
+		if result["dispatch_pending"] == true && prior["runner_acknowledged"] == true {
+			// The dispatch intent already exists. Update only pre-dispatch
+			// metadata while the row is still pending, preserving any receipt.
+			if expected != "submitted" || state != expected || prior["dispatch_pending"] != true {
+				tx.commit().await?;
+				return Ok(false);
+			}
+			let proposed = result;
+			result = prior.clone();
+			for field in ["admission_wait_since", "pod_admission_pending"] {
+				if let Some(value) = proposed.get(field) {
+					result[field] = value.clone();
+				}
+			}
+		}
 		if let Some(since) = prior["admission_wait_since"].as_f64() {
 			result["admission_wait_since"] = serde_json::json!(since);
 		}

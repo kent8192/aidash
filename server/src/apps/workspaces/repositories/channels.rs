@@ -146,6 +146,22 @@ impl ChannelScope for NativeChannels<'_> {
 		content: &str,
 		key: &str,
 	) -> Result<Message> {
+		if super::conducted::closed(self.lease.tx(), thread).await? {
+			if self.run_id.is_some() {
+				return Err(aidash_application::Error::Conflict(
+					"thread is closed".into(),
+				));
+			}
+			return Ok(super::conducted::request_reopen(
+				self.store,
+				self.lease.tx(),
+				thread,
+				sender,
+				content,
+				key,
+			)
+			.await?);
+		}
 		if let Some(run) = self.run_id {
 			let message = MessageRecord::append_in(
 				self.lease.tx().as_mut(),
@@ -757,21 +773,4 @@ pub(crate) async fn root_execution(
 	.fetch_one(&mut **lease.tx())
 	.await?;
 	Ok(Some((run, task)))
-}
-
-pub(crate) async fn conversation_target(
-	lease: &mut Lease,
-	thread: Uuid,
-) -> crate::Result<Option<(String, String)>> {
-	crate::database::native::query_as(
-		&Query::select()
-			.columns([Alias::new("target"), Alias::new("target_kind")])
-			.from(Alias::new("conversations"))
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.columns(&["target", "target_kind"])
-	.fetch_optional(&mut **lease.tx())
-	.await
 }

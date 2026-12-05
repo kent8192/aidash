@@ -182,7 +182,6 @@ async fn a_command_stopped_at_its_time_limit_fails_with_the_limit(#[future] pod:
 #[derive(Debug, Clone, Copy)]
 enum Refusal {
 	PodAdmission,
-	QueueFull,
 	RefusedId,
 	NotStarted,
 }
@@ -191,7 +190,6 @@ enum Refusal {
 /// no effects, and the command is not sent again.
 #[rstest::rstest]
 #[case::pod_admission_refused(Refusal::PodAdmission, "failed", "ADMISSION_FAILED", 0)]
-#[case::queue_full(Refusal::QueueFull, "failed", "QUEUE_FULL", 1)]
 #[case::id_already_refused(Refusal::RefusedId, "cancelled", "CANCELLED", 1)]
 #[case::helper_never_started(Refusal::NotStarted, "failed", "COMMAND_FAILED", 1)]
 #[tokio::test]
@@ -209,7 +207,6 @@ async fn a_runner_refusal_ends_the_command_without_effects(
 		let mut runner = p.runner.lock();
 		match refusal_kind {
 			Refusal::PodAdmission => runner.ensure_error = Some(refusal(409, "admission_failed")),
-			Refusal::QueueFull => runner.submit_error = Some(refusal(429, "queue_full")),
 			Refusal::RefusedId => runner.submit_error = Some(refusal(409, "command_refused")),
 			Refusal::NotStarted => command = "unknown-binary",
 		}
@@ -232,6 +229,47 @@ async fn a_runner_refusal_ends_the_command_without_effects(
 		p.runner.calls("/v2/commands/submit"),
 		submits,
 		"a refused command is never sent again"
+	);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_full_queue_retains_the_first_refusal_until_the_same_operation_runs(#[future] pod: Pod) {
+	let p = pod.await;
+	let run = p.admit().await;
+	p.runner.lock().submit_error = Some(refusal(429, "queue_full"));
+	let _worker = CapabilityWorker::start(&p);
+	let (status, admitted) = p.shell(run.id, shell_input("echo queued")).await;
+	assert_eq!(status, 200, "{admitted}");
+	let operation = &admitted["operation_id"];
+
+	let (first, fence) = tokio::time::timeout(Duration::from_secs(10), async {
+		loop {
+			let (state, result) = p.operation(operation).await;
+			if let Some(since) = result["admission_wait_since"].as_f64() {
+				assert_eq!(state, "submitted");
+				assert_eq!(result["dispatch_pending"], true);
+				break (since, result["execution_fence"].clone());
+			}
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("expected a persisted admission wait");
+
+	p.runner.lock().submit_error = None;
+	p.poll_until(run.id, operation, &["completed"]).await;
+	let (_, result) = p.operation(operation).await;
+	assert_eq!(result["admission_wait_since"], json!(first));
+	assert_eq!(result["execution_fence"], fence);
+	assert!(result.get("dispatch_pending").is_none());
+	let submits = p.runner.bodies("/v2/commands/submit");
+	assert!(submits.len() >= 2, "{submits:?}");
+	assert!(
+		submits
+			.iter()
+			.all(|request| &request["operation_id"] == operation)
 	);
 	p.close().await;
 }

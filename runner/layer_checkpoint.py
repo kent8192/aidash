@@ -17,7 +17,7 @@ import time
 from uuid import UUID, uuid5
 
 
-def archive(root, output):
+def archive(root, output, *, allow_uninitialized=False):
     """PAX keeps file metadata and xattrs; overlay whiteouts are device entries."""
     links = {}
     observed = {}
@@ -116,6 +116,14 @@ def archive(root, output):
     root = Path(root)
     parent = os.open(root.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        if allow_uninitialized:
+            entries = set(os.listdir(parent))
+            if root.name not in entries and entries <= {'lost+found', '.space-reserve'}:
+                # A failed first startup can stop before the upper exists. An
+                # initialized layer has other state and must still have an upper.
+                with tarfile.open(fileobj=output, mode='w|', format=tarfile.PAX_FORMAT):
+                    pass
+                return
         with tarfile.open(fileobj=output, mode='w|', format=tarfile.PAX_FORMAT) as tar:
             visit(tar, parent, root.name, '.')
         # Every recorded inode version must span the instant between the two walks.
@@ -183,7 +191,7 @@ def archive_command(controller, name, stint, action="read-layer"):
             'nodeSelector': config.get('node_selector', {}),
             'tolerations': config.get('tolerations', []),
             'volumes': [
-                {'name': 'layer', 'persistentVolumeClaim': {'claimName': claim, 'readOnly': not writable}}
+                {'name': 'layer', 'persistentVolumeClaim': {'claimName': claim}}
             ],
             'containers': [
                 {
@@ -211,9 +219,13 @@ def archive_command(controller, name, stint, action="read-layer"):
     if old:
         if old['metadata'].get('labels', {}).get('aidash.run/checkpoint') != stint:
             raise ValueError('checkpoint reader identity differs')
+        legacy_claim_mount = any(
+            volume.get('persistentVolumeClaim', {}).get('readOnly') is True
+            for volume in old.get('spec', {}).get('volumes', []) if volume.get('name') == 'layer'
+        )
         if old['metadata'].get('annotations', {}).get(
             'aidash.run/task-placement'
-        ) != manifest or old.get('status', {}).get('phase') in ('Failed', 'Succeeded'):
+        ) != manifest or old.get('status', {}).get('phase') in ('Failed', 'Succeeded') or legacy_claim_mount:
             backend.kube(['delete', 'pod', reader, '--wait=true'])
             old = None
     if not old:
@@ -461,7 +473,7 @@ if __name__ == '__main__':
         ) or time.time() >= int(sys.argv[3]):
             raise SystemExit('stale checkpoint reader generation')
         if sys.argv[1] == 'read-layer':
-            archive('/task-layer/upper', sys.stdout.buffer)
+            archive('/task-layer/upper', sys.stdout.buffer, allow_uninitialized=True)
         else:
             if sys.argv[1] == 'prune-layer':
                 lease = os.open('/task-layer', os.O_DIRECTORY | os.O_NOFOLLOW)

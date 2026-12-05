@@ -814,6 +814,59 @@ class ExecutionPodHttpTest(unittest.TestCase):
             server.server_close()
             thread.join()
 
+    def test_admitted_pod_can_defer_upgrade_from_legacy_manifests(self):
+        import hashlib
+        import json
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController, ExecutionPodError, execution_manifests
+        from task_pod_fixtures import settings_for_task
+
+        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
+                  'namespace': 'sandbox', 'resolved_image_source': 'imageVolume'}
+        settings = settings_for_task(
+            {'scratch_space_id': 'id', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
+             'memory_bytes': 1 << 30, 'capacity_bytes': 1 << 30, 'docker_enabled': False})
+        for requests in (False, True):
+            with self.subTest(requests=requests), tempfile.TemporaryDirectory() as directory:
+                claim, pod = execution_manifests(settings, config)
+                pod['metadata'].update(uid='admitted')
+                pod['status'] = {'phase': 'Running', 'containerStatuses': [
+                    {'name': 'execution', 'ready': True, 'state': {'running': {}}}]}
+                spec = pod['spec']
+                helpers, image_root = spec['initContainers']
+                execution, = spec['containers']
+                legacy_limit = {'name': 'AIDASH_PROCESS_LIMIT', 'value': '4096'}
+                helpers['env'] = [legacy_limit]
+                helpers['command'] = ['python3', '-I', '/opt/aidash/prepare_helpers.py']
+                execution['env'].insert(1, legacy_limit)
+                for container in (execution, image_root):
+                    container.pop('terminationMessagePolicy', None)
+                if requests:
+                    for container in (helpers, image_root, execution):
+                        container['resources']['requests'] = {
+                            'cpu': '100m', 'memory': '128Mi', 'ephemeral-storage': '100Mi',
+                        }
+                digest = hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+                pod['metadata']['annotations'] = {
+                    'aidash.run/helper-protocol': 'old', 'aidash.run/spec-digest': digest,
+                }
+                backend = SimpleNamespace(
+                    root=Path(directory), kube=Mock(return_value=SimpleNamespace(stdout='{"image_changed":false}')))
+                controller = ExecutionPodController(backend, config, admitted=True)
+                objects = {'pod': pod, 'pvc': claim}
+                controller._get = Mock(side_effect=lambda kind, name, objects=objects: objects[kind])
+                controller._admitted_uid = Mock(return_value='admitted')
+                controller._pod_update_due = Mock(return_value=False)
+                controller._crash_capacity = Mock(return_value={})
+                self.assertEqual(controller.ensure(settings)['pod'], pod['metadata']['name'])
+                with self.assertRaisesRegex(ExecutionPodError, 'different settings'):
+                    controller.ensure(dict(settings, cpu=3))
+                backend.kube.assert_called_once()
+                self.assertEqual(backend.kube.call_args.args[0][:4], ['exec', pod['metadata']['name'], '-c', 'execution'])
+
     def test_startup_failure_contains_typed_reason(self):
         import json
         import tempfile
@@ -3969,6 +4022,8 @@ class PythonSessionMappingTest(unittest.TestCase):
 
 
 class BootstrapReadinessRegressionTest(unittest.TestCase):
+    # The test process can be PID 1 in a container. Its subprocess tests
+    # still require normal SIGCHLD handling, unlike the production bootstrap.
     def test_bootstrap_reports_ready_only_after_mounts_and_initialization(self):
         import tempfile
         from pathlib import Path
@@ -3988,6 +4043,7 @@ class BootstrapReadinessRegressionTest(unittest.TestCase):
                  patch.object(pod_base, 'BOOTSTRAP_TRACKER_PATH', tracker, create=True), \
                  patch.object(pod_base, 'OUTPUT_DIRECTORY', str(Path(directory) / 'output')), \
                  patch.dict('os.environ', {'AIDASH_POD_UID': 'pod-uid', 'AIDASH_PROCESS_LIMIT': '128'}), \
+                 patch('os.getpid', return_value=2), \
                  patch('resource.setrlimit'), patch.object(pod_base, 'mount_rootfs', side_effect=mount), \
                  patch('signal.pause', side_effect=InterruptedError):
                 with self.assertRaises(InterruptedError):
@@ -4015,6 +4071,7 @@ class BootstrapReadinessRegressionTest(unittest.TestCase):
                  patch.object(pod_base, 'BOOTSTRAP_TRACKER_PATH', str(Path(directory) / 'tracker')), \
                  patch.object(pod_base, 'OUTPUT_DIRECTORY', str(output)), \
                  patch.dict('os.environ', {'AIDASH_POD_UID': 'uid', 'AIDASH_PROCESS_LIMIT': '128'}), \
+                 patch('os.getpid', return_value=2), \
                  patch('resource.setrlimit'), patch.object(pod_base, 'mount_rootfs'), \
                  patch.object(Path, 'mkdir', mkdir), patch('signal.pause', side_effect=InterruptedError):
                 with self.assertRaises(InterruptedError):
@@ -4238,22 +4295,24 @@ class RootAdmissionTest(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import Mock
         from execution_pod import ExecutionPodController, ExecutionPodError
-        from user_probe import FORK_PROBE_LIMIT
 
         pod = {'metadata': {'uid': 'uid', 'annotations': {'aidash.run/epoch': '1'}},
                'status': {'containerStatuses': [
                    {'name': 'execution', 'state': {'running': {}}, 'containerID': 'a' * 64}]}}
+        from user_probe import FORK_PROBE_LIMIT
+
+        fork_limit = FORK_PROBE_LIMIT
         user = {'uid': 0, 'kernel': 'gvisor', 'no_new_privs': 1,
                 'caps': {name: 0 for name in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')},
                 'process_limit_locked': True, 'process_limit_unraiseable': True,
                 'system_absent': True, 'user_namespace_blocked': True, 'proc_root_blocked': True,
                 'service_account_absent': True, 'raw_socket': False,
                 'root_writable': True, 'helpers_read_only': True}
-        for ceiling in (FORK_PROBE_LIMIT, 4096, 4903):
+        for ceiling in (fork_limit, 4096, 4903):
             with self.subTest(ceiling=ceiling):
                 actual = dict(user, process_limit=[ceiling, ceiling],
-                              fork_denied=True if ceiling == FORK_PROBE_LIMIT else None)
-                fork = dict(user, process_limit=[FORK_PROBE_LIMIT, FORK_PROBE_LIMIT], fork_denied=True)
+                              fork_denied=True if ceiling == fork_limit else None)
+                fork = dict(user, process_limit=[fork_limit, fork_limit], fork_denied=True)
                 backend = Mock()
                 backend.guard_execution_pod.return_value = {'host_tasks': 64 + ceiling * 3, 'guest_processes': ceiling, 'swap_bytes': 0}
                 backend.kube.side_effect = [
@@ -4264,7 +4323,11 @@ class RootAdmissionTest(unittest.TestCase):
                 controller._verify_network_pod = Mock()
                 self.assertEqual(controller._verify_running_pod('pod', {'docker_enabled': False}), 'uid')
                 self.assertEqual([call.args[0][-1] for call in backend.kube.call_args_list],
-                                 ['user'] if ceiling == FORK_PROBE_LIMIT else ['user', 'user-fork'])
+                                 ['user'] if ceiling == fork_limit else ['user', 'user-fork'])
+                backend.kube.side_effect = [SimpleNamespace(stdout=json.dumps(
+                    dict(actual, process_limit=[ceiling - 1, ceiling - 1])))]
+                with self.assertRaisesRegex(ExecutionPodError, 'process ceiling is not enforced'):
+                    controller._verify_running_pod('pod', {'docker_enabled': False})
                 backend.kube.side_effect = [
                     SimpleNamespace(stdout=json.dumps(report))
                     for report in (dict(actual, fork_denied=False), dict(fork, fork_denied=False))]
@@ -4302,12 +4365,41 @@ class RootAdmissionTest(unittest.TestCase):
                  patch.object(node_guard, 'binding', return_value={}), \
                  patch.object(node_guard, 'scratch_capacity', return_value=99 << 30):
                 self.assertEqual(node_guard.handle(request)['host_tasks'], 512)
+                (cgroups / 'pids.max').write_text('512')
+                read_text = Path.read_text
+
+                def limits_file(path):
+                    if path in (Path('/proc/sys/kernel/threads-max'), Path('/proc/sys/kernel/pid_max')):
+                        return '4552'
+                    return read_text(path)
+
+                with patch.object(Path, 'read_text', limits_file):
+                    limits = node_guard.handle(dict(request, node_allocatable_bytes=8 << 30))
+                self.assertEqual(limits['host_tasks'], 512)
+                self.assertEqual(limits['guest_processes'], 149)
+                self.assertEqual((sentry / 'pids.max').read_text(), '512')
                 (guard / (area + '.json')).write_text(json.dumps(dict(previous, sentry_pid=99)))
                 with self.assertRaisesRegex(ValueError, 'stale'):
                     node_guard.handle(request)
 
 
 class TrustedProbeRegressionTest(unittest.TestCase):
+    def test_probe_enforces_the_lower_process_ceiling(self):
+        import resource
+        from unittest.mock import patch
+        from pod_base import enter_user_root
+
+        for probe, hard, expected in ((None, 16, 16), (8, 16, 8), (None, resource.RLIM_INFINITY, 128)):
+            with self.subTest(probe=probe, hard=hard), \
+                    patch('pod_base.guest_process_limit', return_value=128), \
+                    patch('pod_base.validate_system_root'), patch('os.chroot'), \
+                    patch('pod_base.enter_working_directory'), patch('pod_base.drop_user_capabilities'), \
+                    patch('pod_base.lock_process_limit') as lock, \
+                    patch('resource.getrlimit', return_value=(hard, hard)), patch('resource.setrlimit') as set_limit:
+                enter_user_root('/rootfs', '.', False, probe_ceiling=probe)
+                set_limit.assert_called_once_with(resource.RLIMIT_NPROC, (expected, expected))
+                lock.assert_called_once_with()
+
     def test_probe_cannot_be_traced_by_live_user_processes(self):
         from unittest.mock import MagicMock, patch
         import sandbox_v2
@@ -4499,6 +4591,8 @@ class V2NetworkPolicyTest(unittest.TestCase):
         result = subprocess.run([sys.executable, '-I', '-c', code, str(helper)],
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'OSError: [Errno 0] prctl', result.stderr)
+        self.assertEqual(result.stdout, b'')
 
     def test_negative_probe_requires_reachable_positive_controls(self):
         from execution_pod import verify_positive_controls
@@ -4637,6 +4731,31 @@ class StartupAdmissionTest(unittest.TestCase):
         self.assertIsNone(runner.execution_pods.admission_error)
         self.assertEqual(runner.execution_pods.ensure.call_count, 2)
         self.assertEqual(runner.execution_pods.delete.call_count, 2)
+
+    def test_startup_wait_retries_the_same_probe_before_cleanup(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from control import Runner
+        from execution_pod import PodStartupWait
+
+        runner = object.__new__(Runner)
+        runner.config = {'image': 'image@sha256:' + 'a' * 64}
+        runner.execution_pods = SimpleNamespace(
+            config={'enabled': True, 'image_source': 'nodeCache'}, admitted=False, sweep_canaries=Mock(),
+            ensure=Mock(side_effect=[PodStartupWait('startup_timeout', 'image root pending'), None]),
+            delete=Mock(),
+        )
+        runner.task_pods = Mock()
+        runner.task_pods.deadlines = {}
+        probe = SimpleNamespace(ensure=runner.execution_pods.ensure, delete=runner.execution_pods.delete)
+        runner.task_pods.controller.return_value = probe
+        with patch('control.time.sleep'):
+            runner.activate_execution_pods()
+        probes = [call.args[0]['scratch_space_id'] for call in runner.execution_pods.ensure.call_args_list]
+        self.assertTrue(runner.execution_pods.admitted)
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(probes[0], probes[1])
+        runner.execution_pods.delete.assert_called_once_with(probes[0])
 
     def test_failed_admission_with_unconfirmed_cleanup_stops_retries(self):
         from types import SimpleNamespace
@@ -4812,6 +4931,31 @@ class ReviewRegressionTest(unittest.TestCase):
             finally:
                 os.close(tree.fd)
 
+    @unittest.skipUnless(__import__('sys').platform == 'linux', 'requires inotify')
+    def test_moving_a_tree_outside_the_root_releases_its_kernel_watches(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from system_changes import Tree
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            root = state / 'root'
+            root.mkdir()
+            tree = Tree(root)
+            try:
+                for i in range(5):
+                    branch = root / f'tree-{i}'
+                    (branch / 'child').mkdir(parents=True)
+                    tree.drain(state, {})
+                    branch.rename(state / branch.name)
+                    tree.drain(state, {})
+                    fdinfo = Path(f'/proc/self/fdinfo/{tree.fd}').read_text()
+                    self.assertEqual(list(tree.directories.values()), [''])
+                    self.assertEqual(fdinfo.count('inotify wd:'), 1)
+            finally:
+                os.close(tree.fd)
+
     def test_system_change_offset_survives_rotation_and_retention(self):
         import base64
         import json
@@ -4936,6 +5080,31 @@ class ReviewRegressionTest(unittest.TestCase):
             (root / 'image-root').symlink_to('operations')
             with self.assertRaisesRegex(ValueError, 'symlink'):
                 prepare_image_subpath(root / 'image-root')
+
+    def test_failed_first_init_requires_no_guard_only_before_execution(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController, ExecutionPodError
+
+        with tempfile.TemporaryDirectory() as directory:
+            controller = ExecutionPodController(
+                SimpleNamespace(root=Path(directory)), {}, admitted=True,
+            )
+            status = {
+                'phase': 'Failed',
+                'initContainerStatuses': [
+                    {'name': 'helpers', 'state': {'terminated': {'exitCode': 1}}},
+                    {'name': 'image-root', 'state': {'waiting': {}}},
+                ],
+                'containerStatuses': [{'name': 'execution', 'state': {'waiting': {}}}],
+            }
+            controller._get = Mock(return_value={'metadata': {'uid': 'first-pod'}, 'status': status})
+            controller._terminate_recorded_pod('space')
+            status['containerStatuses'][0]['lastState'] = {'terminated': {'exitCode': 1}}
+            with self.assertRaisesRegex(ExecutionPodError, 'No node guard binding'):
+                controller._terminate_recorded_pod('space')
 
     def test_old_terminated_guard_does_not_quarantine_new_pod(self):
         import json

@@ -43,10 +43,10 @@ import {
 } from "./transport";
 import { ConnectionGate } from "./connection-gate";
 import { LocaleContext, useI18n, type Locale } from "./ui";
-import { TENANT_CONFIGURATOR } from "./tenant-administration";
+import type { KanbanCard } from "./collaboration/kanban-api";
+import { Kanban } from "./collaboration/kanban";
 import { Channel } from "./collaboration/channel";
 import { ThreadDashboard } from "./collaboration/request/dashboard";
-import { Graph } from "./collaboration/graph";
 import { Workbench } from "./workbench";
 const Configuration = lazy(() =>
   import("./collaboration/settings").then((module) => ({
@@ -54,12 +54,11 @@ const Configuration = lazy(() =>
   })),
 );
 
-import type { TenantState, HumanRequest, MeshEvent, Thread } from "./types";
-import { mergeEventWindow, mergeWindow } from "./window-pages";
+import type { TenantState, HumanRequest, Thread } from "./types";
+import { mergeWindow } from "./window-pages";
 import { useWindowPages } from "./use-window-pages";
 
 const noThreads: Thread[] = [];
-const noEvents: MeshEvent[] = [];
 
 /** One page of a Node's Threads beyond the `/api/state` window. */
 async function readThreadPage(
@@ -532,25 +531,6 @@ function Dashboard({
     readPage: (cursor, signal) => readHumanPage(selectedNode, cursor, signal),
     none: noHumanRequests,
   });
-  const eventPages = useWindowPages<MeshEvent>({
-    key: pagesKey,
-    windowCursor: state.data?.next_cursors.events ?? null,
-    freshAt: state.dataUpdatedAt,
-    readPage: async (cursor, signal) => {
-      const params = new URLSearchParams({ events_before: cursor });
-      if (selectedNode) params.set("node", selectedNode);
-      const response = await apiFetch<TenantState>(`/api/state?${params}`, {
-        signal,
-      });
-      return {
-        items: response.events,
-        next_cursor: response.next_cursors.events,
-      };
-    },
-    none: noEvents,
-  });
-  const olderEvents = eventPages.older;
-  const eventCursor = eventPages.cursor;
   const olderHumans = humanPages.older;
   const humanCursor = humanPages.cursor;
   // State is scoped to the selected Node.
@@ -560,23 +540,13 @@ function Dashboard({
     return {
       ...fresh,
       threads: mergeWindow(fresh.threads, olderThreads),
-      events: mergeEventWindow(fresh.events, olderEvents),
       next_cursors: {
         ...fresh.next_cursors,
         threads: threadCursor,
-        events: eventCursor,
         human_requests: humanCursor,
       },
     };
-  }, [
-    state.isError,
-    state.data,
-    olderThreads,
-    threadCursor,
-    humanCursor,
-    olderEvents,
-    eventCursor,
-  ]);
+  }, [state.isError, state.data, olderThreads, threadCursor, humanCursor]);
   const selectedThread = useQuery({
     queryKey: ["thread", route.channel],
     queryFn: () => threadGet(route.channel),
@@ -672,7 +642,8 @@ function Dashboard({
       to: "/$section",
       params: { section },
       search: {
-        channel: context.channel ?? route.channel,
+        channel:
+          section === "kanban" ? undefined : (context.channel ?? route.channel),
         focus:
           section !== "settings" ? (context.focus ?? route.focus) : undefined,
         view:
@@ -884,6 +855,7 @@ function Dashboard({
               "human-request",
               "thread",
               "channel-history",
+              "kanban",
               "run",
               "marketplace",
               "generation",
@@ -1160,9 +1132,6 @@ function Dashboard({
     : undefined;
   const thread =
     selectedRef && data?.threads.find((value) => value.id === selectedRef.id);
-  const configurator = data?.registry.find(
-    (entry) => entry.id === TENANT_CONFIGURATOR,
-  );
   const currentChannel = thread?.id ?? route.channel;
   const runs = data
     ? data.runs.map((run) => ({ run, node: data.node.id }))
@@ -1346,7 +1315,7 @@ function Dashboard({
             chooseNode: (name) => {
               nodes.select(name);
               // The open Thread belongs to the Node being left.
-              if (thread && thread.node !== name)
+              if (route.section !== "kanban" && thread && thread.node !== name)
                 go("collaboration", { channel: "" });
             },
             setLocale,
@@ -1412,7 +1381,7 @@ function Dashboard({
             <div className="relative flex min-h-0 flex-1 flex-col">
               {administratorContext &&
                 (route.section === "collaboration" ||
-                  route.section === "graph" ||
+                  route.section === "kanban" ||
                   route.section === "creator") && <AdministratorTenantNotice />}
               {!administratorContext &&
                 route.section === "collaboration" &&
@@ -1420,6 +1389,11 @@ function Dashboard({
                   <Channel
                     key={thread.id}
                     thread={thread}
+                    card={
+                      location.state.kanbanCard?.thread_id === thread.id
+                        ? location.state.kanbanCard
+                        : undefined
+                    }
                     data={data}
                     discovery={discovery.isError ? undefined : discovery.data}
                     tools={(view) => {
@@ -1432,12 +1406,6 @@ function Dashboard({
                     runs={runs}
                     requests={requests}
                     open={open}
-                    graph={(focus) =>
-                      go("graph", {
-                        channel: thread.id,
-                        focus: focus ?? "",
-                      })
-                    }
                   />
                 ) : (
                   <ThreadDashboard
@@ -1453,20 +1421,23 @@ function Dashboard({
                     }}
                   />
                 ))}
-              {!administratorContext && route.section === "graph" && (
-                <Graph
-                  key={`${context}:${currentChannel}`}
-                  data={data}
-                  discovery={discovery.isError ? undefined : discovery.data}
-                  runs={runs}
-                  channel={currentChannel}
-                  focus={route.focus}
-                  loadOlderEvents={() => void eventPages.loadMore()}
-                  loadingOlderEvents={eventPages.loading}
-                  olderEventsError={eventPages.error}
-                  setFocus={(focus) => go("graph", { focus })}
-                  visitChannel={(channel) => go("collaboration", { channel })}
-                  open={open}
+              {!administratorContext && route.section === "kanban" && (
+                <Kanban
+                  node={current?.name ?? ""}
+                  open={(card) =>
+                    void navigate({
+                      to: "/$section",
+                      params: { section: "collaboration" },
+                      search: { channel: card.thread_id },
+                      state: {
+                        kanbanCard: {
+                          thread_id: card.thread_id,
+                          number: card.number,
+                          conducted: card.conducted,
+                        },
+                      },
+                    })
+                  }
                 />
               )}
               {!administratorContext &&
@@ -1486,11 +1457,8 @@ function Dashboard({
                         />
                       ) : (
                         <TrustTools
-                          configure={
-                            configurator
-                              ? () =>
-                                  open({ kind: "goal", entity: configurator })
-                              : undefined
+                          configure={() =>
+                            open({ kind: "goal", configurator: true })
                           }
                           offering={data.offering}
                           deploymentAdministrator={deploymentAdministrator}
@@ -1636,6 +1604,9 @@ const router = createRouter({
   stringifySearch: stringifyQuery,
 });
 declare module "@tanstack/react-router" {
+  interface HistoryState {
+    kanbanCard?: Pick<KanbanCard, "thread_id" | "number" | "conducted">;
+  }
   interface Register {
     router: typeof router;
   }

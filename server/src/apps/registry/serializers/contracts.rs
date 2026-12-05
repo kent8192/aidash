@@ -8,7 +8,7 @@ pub use aidash_domain::registry::{Search, SkillFile};
 
 pub use aidash_domain::registry::{AgentConfig, AgentPage};
 
-pub use aidash_domain::registry::{ClusterConfig, Package};
+pub use aidash_domain::registry::Package;
 
 /// The registered definition and the result of carrying each Node's approval.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]

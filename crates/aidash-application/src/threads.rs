@@ -1,10 +1,7 @@
 //! A person's request opens a Thread with its Root Task: authorized
 //! admission, the Root Task, and its delegation (#1008, ADR 0140).
 use crate::{Error, Result, ports::threads::ConversationScope};
-use aidash_domain::{
-	NewTask, nodes::NodeName, registry::EntityRef, semantic::indexing::IndexingSpec,
-	threads::ConversationResponse,
-};
+use aidash_domain::{NewTask, nodes::NodeName, registry::EntityRef, threads::ConversationResponse};
 use serde_json::json;
 
 pub struct ConversationRequest<'a> {
@@ -25,12 +22,9 @@ pub async fn conversation(
 	input: ConversationRequest<'_>,
 ) -> Result<ConversationResponse> {
 	let target_node = match input.target_kind {
-		"agent" => None,
 		"node" => Some(NodeName::parse(&input.target.id)?),
 		_ => {
-			return Err(Error::Invalid(
-				"Thread target must be an Agent or Node".into(),
-			));
+			return Err(Error::Invalid("Thread target must be a Node".into()));
 		}
 	};
 	if let (Some(target), Some(node)) = (&target_node, input.node)
@@ -49,12 +43,6 @@ pub async fn conversation(
 		.await?;
 	scope.thread_context(thread.id).await?;
 	scope.require_thread("thread.read").await?;
-	let agent = if target_node.is_none() {
-		Some(authorized_conversation_agent(scope, input.target, input.target_kind).await?)
-	} else {
-		None
-	};
-	let agent = agent.as_ref();
 	let scratch_space_id = scope
 		.select_scratch_space(&thread, input.title, input.scratch_space_id)
 		.await?;
@@ -86,50 +74,13 @@ pub async fn conversation(
 		)
 		.await?;
 	scope.require_task(&task, "task.read").await?;
-	// The Thread exists only from this request on, so nothing else could
-	// give it the index the agent's memory bank requires (#647).
-	if let Some(agent) = agent
-		&& let Some(memory) = scope.memory_embedding(agent).await?
-	{
-		scope.require_thread("semantic.index.manage").await?;
-		scope
-			.create_memory_index(
-				&conversation,
-				agent,
-				&memory.provider,
-				&IndexingSpec::for_memory(memory.embedding),
-			)
-			.await?;
-	}
-	let delegation = if let Some(agent) = agent {
-		Some(scope.delegate(task.id, agent).await?)
-	} else {
-		None
-	};
 	let task = scope.task(task.id).await?;
 	Ok(ConversationResponse {
 		conversation,
 		thread,
 		task,
-		delegation,
+		delegation: None,
 	})
-}
-
-/// Resolve a pinned Agent conversation target using the same catalog checks for
-/// the initial request and a later Root Task in that Thread.
-pub async fn authorized_conversation_agent(
-	scope: &mut dyn ConversationScope,
-	target: &EntityRef,
-	kind: &str,
-) -> Result<EntityRef> {
-	if kind != "agent" {
-		return Err(Error::Invalid("Thread target must be an Agent".into()));
-	}
-	let entry = scope.registry_entry(target, "registry.read").await?;
-	if entry.kind != "agent" {
-		return Err(Error::Invalid("Thread target must be an Agent".into()));
-	}
-	Ok(target.clone())
 }
 
 #[cfg(test)]

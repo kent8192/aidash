@@ -7689,6 +7689,81 @@ async fn arguments_outside_the_schema_are_a_rejected_call(
 }
 
 #[rstest]
+#[case::explicit_handoff("work_handoff", json!({"instruction":"prepare the report"}))]
+#[case::approved_goal("goal_propose", json!({"goal":"prepare the report"}))]
+#[tokio::test]
+async fn handoff_waits_for_its_entry_point_without_inference(
+	mut fixture: Fixture,
+	#[case] operation: &str,
+	#[case] arguments: Value,
+) {
+	let child = Uuid::new_v4();
+	let handoff = Scripted::core_descriptor(operation);
+	*handoff.outputs.lock().unwrap() = [json!({"task_id":child,"wait_seconds":3600})].into();
+	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	backend.custom.insert(operation.into(), handoff);
+	if operation == "goal_propose" {
+		backend.scoped = true;
+		backend.permit_tools = true;
+		backend
+			.tool_call_approvals
+			.get_mut()
+			.unwrap()
+			.push_back(ToolCallApproval::Approved { approval_id: None });
+	}
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	respond(
+		&mut fixture.run,
+		vec![call("handoff", operation, arguments)],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.recovery.handoff_task, Some(child));
+	assert_eq!(
+		fixture.backend.0.tool_call_requests.lock().unwrap().len(),
+		usize::from(operation == "goal_propose")
+	);
+	fixture
+		.backend
+		.0
+		.workspace_events
+		.lock()
+		.unwrap()
+		.push(ThreadEvent {
+			generation: 1,
+			task_id: Uuid::new_v4(),
+			status: "COMPLETED".into(),
+			outcome: None,
+			outcome_reason: None,
+			duty_event: None,
+		});
+	if let RunState::Waiting(wait) = &mut fixture.run.state
+		&& let WaitingState::TaskWait { wake_at, .. } = wait.as_mut()
+	{
+		*wake_at = chrono::Utc::now();
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(matches!(&fixture.run.state, RunState::Waiting(_)));
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+	fixture
+		.backend
+		.0
+		.workspace_events
+		.lock()
+		.unwrap()
+		.push(ThreadEvent {
+			generation: 2,
+			task_id: child,
+			status: "COMPLETED".into(),
+			outcome: None,
+			outcome_reason: None,
+			duty_event: None,
+		});
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.recovery.handoff_task, None);
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+#[rstest]
 fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fixture) {
 	let run = &mut fixture.run;
 	let call = ToolCall {

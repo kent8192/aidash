@@ -1058,9 +1058,6 @@ test("conversation is the landing view, with contextual progress and account set
   await expect(
     page.getByRole("button", { name: "New request", exact: true }),
   ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "View in graph", exact: true }),
-  ).toBeVisible();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Prepare a channel", exact: true }),
@@ -1073,9 +1070,6 @@ test("new request opens a Thread with the Japanese request contract", async ({
 }) => {
   const { errors } = await setup(page, { subject: true, locale: "ja-JP" });
   let payload: unknown;
-  await page.route("**/api/scratch-spaces**", (route) =>
-    route.fulfill({ json: [{ id: "scratch-one", name: "共有領域" }] }),
-  );
   await page.route("**/api/threads", (route) => {
     if (route.request().method() !== "POST") return route.fallback();
     payload = route.request().postDataJSON();
@@ -1084,26 +1078,16 @@ test("new request opens a Thread with the Japanese request contract", async ({
   await page.goto("/");
   await page.getByRole("button", { name: "新しい依頼", exact: true }).click();
   const dialog = page.getByRole("dialog");
-  await dialog.getByLabel("タイトル", { exact: true }).fill("競合調査");
   await dialog
     .getByLabel("依頼", { exact: true })
     .fill("Rustフレームワークを比較して");
-  await dialog
-    .getByRole("combobox", { name: "コーディネーター" })
-    .selectOption("researcher@1.0.0");
-  await dialog
-    .getByRole("combobox", { name: "スクラッチスペース" })
-    .selectOption("scratch-one");
+  await expect(dialog.getByLabel("コーディネーター")).toHaveCount(0);
   await dialog.getByRole("button", { name: "依頼する", exact: true }).click();
   await expect(dialog).toHaveCount(0);
   await expect(page).toHaveURL(/channel=thread-two/);
   expect(payload).toEqual({
     node: defaultNode.name,
-    title: "競合調査",
     request: "Rustフレームワークを比較して",
-    target: { id: "researcher", version: "1.0.0" },
-    target_kind: "agent",
-    scratch_space_id: "scratch-one",
   });
   expect(errors).toEqual([]);
 });
@@ -1157,9 +1141,8 @@ test("a requester sends a model approval request and keeps the new Thread pendin
   await page.goto("/");
   await page.getByRole("button", { name: "新しい依頼", exact: true }).click();
   const form = page.getByRole("dialog");
-  await form.getByLabel("タイトル", { exact: true }).fill("調査");
   await form.getByLabel("依頼", { exact: true }).fill("見積もりを比較");
-  await form.getByLabel("コーディネーター").selectOption("researcher@1.0.0");
+  await form.getByText("コンダクターのモデル（任意）").click();
   await form
     .getByRole("combobox", { name: "プロバイダーのモデルID" })
     .fill("Evidence");
@@ -1245,9 +1228,9 @@ test("preparing a channel does not invoke agent execution", async ({
   await dialog
     .getByRole("textbox", { name: "Title", exact: true })
     .fill("Draft research");
-  // A Thread has no goal and the form sends no request (#1008), so no Root
-  // Task or Run starts.
-  await expect(dialog.getByRole("textbox")).toHaveCount(1);
+  await dialog
+    .getByRole("textbox", { name: "Request", exact: true })
+    .fill("Prepare research for manual assignment");
   await dialog.getByRole("button", { name: "Create", exact: true }).click();
   await expect(page).toHaveURL(/channel=prepared/);
   await expect(
@@ -1256,93 +1239,14 @@ test("preparing a channel does not invoke agent execution", async ({
   expect(submissions).toEqual([
     {
       path: "/api/threads",
-      body: { title: "Draft research", node: defaultNode.name },
+      body: {
+        title: "Draft research",
+        request: "Prepare research for manual assignment",
+        target_kind: "node",
+        target: { id: defaultNode.name, version: "1" },
+      },
     },
   ]);
-  expect(errors).toEqual([]);
-});
-
-test("graph renders with Cytoscape and offers current related channel first", async ({
-  page,
-}) => {
-  const { errors } = await setup(page);
-  await page.goto("/collaboration?channel=thread-two");
-  await page
-    .getByRole("button", { name: "View in graph", exact: true })
-    .click();
-  await expect(page).toHaveURL(/\/graph\?channel=thread-two/);
-  await expect(page.locator(".collab-cytoscape canvas").first()).toBeVisible();
-  const related = page.locator(".collab-selection .collab-channel-link");
-  await expect(related).toHaveCount(2);
-  await expect(related.first()).toHaveText("# Planning");
-  await related.filter({ hasText: "Research" }).click();
-  await expect(page).toHaveURL(/\/collaboration\?channel=thread-one/);
-  await expect(
-    page.getByText("Evidence is ready to review.", { exact: true }),
-  ).toBeVisible();
-  expect(errors).toEqual([]);
-});
-
-test("graph focus survives contextual selection, reload, and history", async ({
-  page,
-}) => {
-  const { errors } = await setup(page, {
-    extraGraphAgent: true,
-    subject: true,
-  });
-  const node = `aidash://home/${defaultNode.name}`;
-  await page.goto("/collaboration?channel=thread-one");
-  await page.getByRole("button", { name: "Tasks and results" }).click();
-  await page
-    .getByRole("dialog")
-    .getByRole("list", { name: "Agents working here" })
-    .getByRole("button")
-    .filter({ hasText: "Researcher" })
-    .click();
-  const selector = page.getByLabel("Focus agent");
-  const original = JSON.stringify([
-    "entity",
-    node,
-    "agent",
-    "researcher",
-    "1.0.0",
-  ]);
-  const focused = JSON.stringify([
-    "entity",
-    node,
-    "agent",
-    'review/"[special]:/agent',
-    "1.0.0",
-  ]);
-  await expect(selector).toHaveValue(original);
-  expect(new URL(page.url()).searchParams.get("focus")).toBe(original);
-
-  await selector.selectOption(focused);
-  await expect(selector).toHaveValue(focused);
-  await expect(page.locator(".collab-cytoscape canvas").first()).toBeVisible();
-  expect(new URL(page.url()).searchParams.get("focus")).toBe(focused);
-
-  await page.reload();
-  await expect(selector).toHaveValue(focused);
-  await page.goBack();
-  await expect(selector).toHaveValue(original);
-  await page.goForward();
-  await expect(selector).toHaveValue(focused);
-
-  const unavailable = JSON.stringify([
-    "entity",
-    node,
-    "agent",
-    "unavailable",
-    "1.0.0",
-  ]);
-  await page.goto(`/graph?focus=${encodeURIComponent(unavailable)}`);
-  await expect(selector).toHaveValue("");
-  await expect(
-    page.getByRole("status").filter({
-      hasText: "This resource is unavailable under your current access.",
-    }),
-  ).toBeVisible();
   expect(errors).toEqual([]);
 });
 
@@ -2015,12 +1919,12 @@ test("run media picker follows the effective model route before uploads", async 
   expect(errors).toEqual([]);
 });
 
-test("mobile history remains reachable from graph and settings", async ({
+test("mobile history remains reachable from Kanban and settings", async ({
   page,
 }) => {
   await setup(page);
   await page.setViewportSize({ width: 390, height: 844 });
-  for (const url of ["/graph", "/settings?view=agents"]) {
+  for (const url of ["/kanban", "/settings?view=agents"]) {
     await page.goto(url);
     await page.getByRole("button", { name: "Channels", exact: true }).click();
     await expect(
@@ -3016,47 +2920,6 @@ for (const collision of [false, true]) {
     expect(errors).toEqual([]);
   });
 }
-
-test("topology renders each discovered Node once with its agents and cross-Node communication", async ({
-  page,
-}) => {
-  const { errors } = await setup(page);
-  const data = fixture();
-  const local = data.deployment.id;
-  const remote = "aidash://remote/remote-node";
-  const entity = data.registry.find((entry) => entry.kind === "agent")!;
-  data.tasks[0].created_by = `${local}/agents/${entity.id}@${entity.version}`;
-  data.tasks[0].owner = `${remote}/agents/${entity.id}@${entity.version}`;
-  await page.route("**/api/state**", (route) => route.fulfill({ json: data }));
-  await page.route("**/api/discover**", (route) =>
-    route.fulfill({
-      json: {
-        agents: [
-          { node_id: local, entity },
-          { node_id: remote, entity },
-        ],
-        failures: [],
-      },
-    }),
-  );
-  await page.goto("/graph?channel=thread-one");
-  await page.getByLabel("Graph perspective").selectOption("neighborhood");
-  await page
-    .getByRole("button", {
-      name: "Node topology and communication",
-      exact: true,
-    })
-    .click();
-  const topology = page.getByRole("img", {
-    name: "Mesh topology",
-  });
-  await expect(topology).toBeVisible();
-  await expect(
-    topology.locator("text").filter({ hasText: "1 Agents" }),
-  ).toHaveCount(2);
-  await expect(topology.locator("path[marker-end]")).toHaveCount(1);
-  expect(errors).toEqual([]);
-});
 
 const boundSpaceId = "11111111-1111-4111-8111-111111111111";
 const boundSpace = `/api/scratch-spaces/${boundSpaceId}`;
@@ -4324,38 +4187,6 @@ test("channel activity keeps its fresh events while paging through an empty cand
   ]);
   await expect(older).toHaveCount(0);
   expect(seen.filter((cursor) => cursor !== null)).toEqual(["10", "5"]);
-});
-
-test("the graph follows State event cursors through empty pages", async ({
-  page,
-}) => {
-  await setup(page, { subject: true, locale: "en-US" });
-  const data = fixture();
-  const requests: string[] = [];
-  await page.route("**/api/state**", (route) => {
-    const cursor = new URL(route.request().url()).searchParams.get(
-      "events_before",
-    );
-    if (cursor !== null) requests.push(cursor);
-    return route.fulfill({
-      json: {
-        ...data,
-        access: { kind: "subject", tenant: "acme", subject: "alice" },
-        next_cursors: {
-          ...data.next_cursors,
-          events: cursor === null ? "10" : cursor === "10" ? "5" : null,
-        },
-      },
-    });
-  });
-
-  await page.goto("/graph");
-  const older = page.getByRole("button", { name: "Show older events" });
-  await older.click();
-  await expect.poll(() => requests).toEqual(["10"]);
-  await older.click();
-  await expect(older).toHaveCount(0);
-  expect(requests).toEqual(["10", "5"]);
 });
 
 test("Setting Request shows destination hosts and sends a secret only to its answer endpoint", async ({

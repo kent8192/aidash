@@ -646,7 +646,8 @@ async fn apply(
 			let description =
 				events::task_description(&duty.definition.mission, kind, &event.payload);
 			let title = duty.definition.title.clone();
-			let task = start_with(f, &mut lease, &duty, (now, ""), (title, description)).await?;
+			let task =
+				start_with(f, &mut lease, &duty, (now, ""), (title, description), None).await?;
 			event.outcome = EventOutcome::Started;
 			event.task_id = Some(task);
 			duty_repository::insert_tick(

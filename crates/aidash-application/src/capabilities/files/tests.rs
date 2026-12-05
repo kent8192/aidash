@@ -3,6 +3,27 @@ use crate::capabilities::pod::tests::{Runtime, context};
 use crate::ports::capabilities::files::Limits;
 use aidash_domain::{policy::Resource, registry::Entry};
 use std::sync::Arc;
+#[test]
+fn stale_read_finishes_with_an_actionable_refusal() {
+	use crate::ports::capabilities::execution_pod::{ExecutionPodErrorCode, PodOutage};
+	let outage = |code| {
+		Error::Port(Box::new(PodOutage {
+			code,
+			message: "Runner cannot use the placement".into(),
+			may_have_run: true,
+		}))
+	};
+	assert!(matches!(
+		stale_read(outage(ExecutionPodErrorCode::StaleGeneration)),
+		Error::Conflict(message) if message.contains("STALE_TASK_POD_READ")
+			&& message.contains("published attachment")
+	));
+	assert!(matches!(
+		stale_read(outage(ExecutionPodErrorCode::PodUnavailable)),
+		Error::Port(_)
+	));
+}
+
 async fn invoke(
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,

@@ -42,7 +42,7 @@ fn agent() -> EntityRef {
 }
 fn input() -> Create {
 	Create {
-		leader: agent(),
+		leader: Some(agent()),
 		members: vec![agent()],
 		allowance: Allowance::default(),
 		title: None,
@@ -191,6 +191,71 @@ async fn a_member_agent_creates_a_subnode_without_a_named_grant() {
 }
 
 #[tokio::test]
+async fn receiving_conductor_needs_both_the_mapped_person_and_its_own_creation_authority() {
+	let mut scope = scope();
+	let mut run = run();
+	run.agent_id = aidash_domain::tool::conductor::ID.into();
+	run.agent_version = aidash_domain::tool::conductor::VERSION.into();
+	let executor = run.executor_subject("aidash://local");
+	scope.subjects = vec![tenancy::OWNER.into(), executor.clone()];
+	assert!(
+		create(&mut scope, &run, "local-extra-subject", &input())
+			.await
+			.is_err()
+	);
+	run.home_node = "aidash://other/brave-otter-k3m9q2xa".into();
+	assert!(
+		create(&mut scope, &run, "missing-authority", &input())
+			.await
+			.is_err()
+	);
+	assert_eq!(scope.inserted, 0);
+	admin::add_agent_subject(
+		&mut scope.snapshot.bundle,
+		&executor,
+		&run.node,
+		&[tenancy::MEMBERS.to_string()].into(),
+	)
+	.unwrap();
+	scope.grant();
+	create(&mut scope, &run, "consenting", &input())
+		.await
+		.unwrap();
+	assert_eq!(scope.inserted, 1);
+	assert_eq!(scope.decisions.last().unwrap().0.subject, executor);
+}
+
+#[tokio::test]
+async fn conductor_creates_a_team_only_while_the_requester_may_create_a_subnode() {
+	let mut run = run();
+	run.agent_id = aidash_domain::tool::conductor::ID.into();
+	run.agent_version = aidash_domain::tool::conductor::VERSION.into();
+	let mut scope = scope();
+	scope.subjects.truncate(1);
+	create(&mut scope, &run, "first", &input()).await.unwrap();
+	assert_eq!(scope.decisions[0].0.subject, tenancy::OWNER);
+	scope.snapshot.bundle.policies.push(Policy {
+		id: "refuse-team".into(),
+		effect: Effect::Deny,
+		subjects: SubjectSelector {
+			ids: [tenancy::OWNER.to_owned()].into(),
+			..Default::default()
+		},
+		actions: [admin::SUBNODE_CREATE.into()].into(),
+		resources: ResourceSelector {
+			kinds: ["node".into()].into(),
+			ids: Default::default(),
+		},
+		condition: None,
+	});
+	assert!(matches!(
+		create(&mut scope, &run, "next", &input()).await,
+		Err(Error::Forbidden)
+	));
+	assert_eq!(scope.inserted, 1);
+}
+
+#[tokio::test]
 async fn creation_refuses_uncovered_members_but_admits_the_creator_agent() {
 	// Nesting and the number of Subnodes are not limited (#1012, ADR 0143), and a
 	// remote Run's consent comes from the Federation tool lists (ADR 0139).
@@ -316,7 +381,7 @@ impl Management {
 					id: run.agent_id,
 					version: run.agent_version,
 				},
-				leader: agent(),
+				leader: Some(agent()),
 				members: vec![Member {
 					agent_id: "leader".into(),
 					agent_version: "1".into(),

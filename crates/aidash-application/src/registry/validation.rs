@@ -287,6 +287,13 @@ impl DefinitionValidation {
 	fn validate_definition(&self, e: &Entry, local: bool, stored: bool) -> Result<()> {
 		aidash_domain::registry::rules::validate_metadata(e, local)?;
 		match e.kind.as_str() {
+			"topology" => {
+				aidash_domain::topology::parse(
+					&e.config.to_string(),
+					&aidash_domain::topology::STAGE_THREE,
+				)
+				.map_err(|errors| Error::Invalid(serde_json::json!(errors).to_string()))?;
+			}
 			"external_service" => {
 				let service = aidash_domain::egress::definition(e)?;
 				if let Some(limits) = service.limits {

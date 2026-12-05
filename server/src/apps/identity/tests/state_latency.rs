@@ -132,7 +132,8 @@ async fn state_latency_with_665_threads_and_670_runs(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let db = f.store.pool.fixture_driver();
-	let (_, token, first_task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token, first_task) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let seeding = Instant::now();
 	let claim = |task: String| {
 		let (app, token) = (&app, &token);
@@ -151,15 +152,14 @@ async fn state_latency_with_665_threads_and_670_runs(
 	claim(first_task.to_string()).await;
 	// A few Conversations first; they may add Threads or Runs of their own.
 	for index in 0..3 {
-		let (status, body) = common::request(
-			&app,
+		common::start_research_handoff(
+			&f,
 			&token,
-			"POST",
-			"/api/threads",
-			json!({"title":format!("Conversation {index}"),"request":"Measure","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}),
+			&format!("Conversation {index}"),
+			"Measure",
+			"Measure",
 		)
 		.await;
-		assert_eq!(status, 200, "{body}");
 	}
 	let count = |table: &'static str| async move {
 		sqlx::query_scalar::<_, i64>(&format!(
@@ -169,28 +169,27 @@ async fn state_latency_with_665_threads_and_670_runs(
 		.await
 		.unwrap()
 	};
-	let mut last_thread = String::new();
+	let mut last_thread = f
+		.store
+		.task(&aidash_application::tenancy::TEST_FIXTURE, first_task)
+		.await
+		.unwrap()
+		.thread_id
+		.to_string();
+	let mut last_root = first_task;
 	while count("threads").await < THREADS {
 		let (status, thread) = common::request(
 			&app,
 			&token,
 			"POST",
 			"/api/threads",
-			json!({"title":"Measured"}),
+			json!({"title":"Measured","request":"Create a run","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 		)
 		.await;
 		assert_eq!(status, 200, "{thread}");
 		last_thread = thread["id"].as_str().unwrap().to_owned();
-		let (status, task) = common::request(
-			&app,
-			&token,
-			"POST",
-			&format!("/api/threads/{last_thread}/tasks"),
-			json!({"title":"Measured task", "description":"Create a run"}),
-		)
-		.await;
-		assert_eq!(status, 200, "{task}");
-		claim(task["id"].as_str().unwrap().to_owned()).await;
+		last_root = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
+		claim(last_root.to_string()).await;
 	}
 	while count("task_executions").await < RUNS {
 		let (status, task) = common::request(
@@ -198,7 +197,7 @@ async fn state_latency_with_665_threads_and_670_runs(
 			&token,
 			"POST",
 			&format!("/api/threads/{last_thread}/tasks"),
-			json!({"title":"Extra task", "description":"Create a run"}),
+			json!({"title":"Extra task","description":"Create a run","parent_id":last_root}),
 		)
 		.await;
 		assert_eq!(status, 200, "{task}");

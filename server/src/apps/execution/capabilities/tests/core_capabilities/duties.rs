@@ -186,6 +186,19 @@ async fn a_tick_starts_one_run_as_its_requester_across_two_schedulers(
 	.await;
 	assert_eq!(status, 200, "{detail}");
 	assert_eq!(detail["ticks"].as_array().unwrap().len(), 2);
+	// Settle the handoff and clear the Goal before publishing directly through
+	// the Store. This test exercises the dashboard projection without a model.
+	finish_task(&c, entry_run(&c, task.id).await.task_id).await;
+	let (status, goal) = request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&format!("/api/tasks/{}/goal", task.id),
+		json!({"goal":null,"expected_revision":task.revision,"resume":false}),
+	)
+	.await;
+	assert_eq!(status, 200, "{goal}");
+	let task = c.f.store.task(&TEST_FIXTURE, task.id).await.unwrap();
 	// The dashboard can learn about completion from State before polling notices.
 	let owner = task.owner.as_deref().unwrap();
 	c.f.store
@@ -311,6 +324,18 @@ async fn duty_thread(c: &CoreFixture, duty: Uuid) -> Uuid {
 		.unwrap()
 }
 
+async fn entry_run(c: &CoreFixture, root: Uuid) -> aidash_domain::Run {
+	let runs = c.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let entry = runs
+		.iter()
+		.find(|run| run.task_id == root)
+		.unwrap()
+		.recovery
+		.handoff_task
+		.unwrap();
+	runs.into_iter().find(|run| run.task_id == entry).unwrap()
+}
+
 /// Ends a Duty's open Task so its next tick is not skipped as an overlap.
 async fn finish_task(c: &CoreFixture, task: Uuid) {
 	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
@@ -341,9 +366,11 @@ async fn a_duty_works_in_its_own_thread_and_stops_when_it_is_deleted(
 	let second = pass(&c.f, next_fire_at(&c, id).await).await.unwrap();
 	assert_eq!(second.started.len(), 1, "{second:?}");
 	// Every Task the Duty started lives in its own Thread.
+	let mut cards = std::collections::BTreeSet::new();
 	for task in [first.started[0], second.started[0]] {
 		let task = c.f.store.task(&TEST_FIXTURE, task).await.unwrap();
-		assert_eq!(task.thread_id, own, "{task:?}");
+		assert_ne!(task.thread_id, own, "{task:?}");
+		assert!(cards.insert(task.thread_id));
 	}
 	let threads: Vec<Uuid> =
 		sqlx::query_scalar("SELECT thread_id FROM duty_ticks WHERE duty_id = $1")
@@ -457,6 +484,36 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 	let shown: Uuid = serde_json::from_value(shown["id"].clone()).unwrap();
 	let (hidden_thread, shown_thread) =
 		(duty_thread(&c, hidden).await, duty_thread(&c, shown).await);
+	let (status, started) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{hidden}/run-now"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{started}");
+	let hidden_card: Uuid = serde_json::from_value(started["thread_id"].clone()).unwrap();
+	let hidden_root: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
+	let participant_thread = entry_run(&c, hidden_root).await.thread_id;
+	for thread in [hidden_card, participant_thread] {
+		let (status, rows) = request(
+			&c.app,
+			&c.token,
+			"GET",
+			&format!("/api/threads/{thread}/duties"),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, 200, "{rows}");
+		assert!(
+			rows.as_array()
+				.unwrap()
+				.iter()
+				.any(|row| row["id"] == json!(hidden)),
+			"{rows}"
+		);
+	}
 	let mut policy = c.policy.clone();
 	policy["policies"].as_array_mut().unwrap().push(json!({
 		"id": "hide-one-duty",
@@ -471,8 +528,10 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 	common::replace_policy(&c.f.store, "acme", policy).await;
 	let get = async |path: String| request(&c.app, &c.token, "GET", &path, Value::Null).await;
 	// Act + Assert: a single read.
-	let (status, refused) = get(format!("/api/threads/{hidden_thread}")).await;
-	assert!(status == 403 || status == 404, "{status} {refused}");
+	for denied in [hidden_thread, hidden_card, participant_thread] {
+		let (status, refused) = get(format!("/api/threads/{denied}")).await;
+		assert!(status == 403 || status == 404, "{status} {refused}");
+	}
 	for visible in [origin, shown_thread] {
 		let (status, snapshot) = get(format!("/api/threads/{visible}")).await;
 		assert_eq!(status, 200, "{snapshot}");
@@ -487,6 +546,7 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 		.map(|thread| thread["id"].clone())
 		.collect();
 	assert!(!listed.contains(&json!(hidden_thread)), "{page}");
+	assert!(!listed.contains(&json!(hidden_card)), "{page}");
 	assert!(listed.contains(&json!(shown_thread)), "{page}");
 	assert!(listed.contains(&json!(origin)), "{page}");
 	// `/api/state`, whose owner preload reads the Duty in the same statement.
@@ -499,6 +559,7 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 		.map(|thread| thread["id"].clone())
 		.collect();
 	assert!(!threads.contains(&json!(hidden_thread)), "{state}");
+	assert!(!threads.contains(&json!(hidden_card)), "{state}");
 	assert!(threads.contains(&json!(shown_thread)), "{state}");
 	// The events of the hidden Thread.
 	let (status, events) = get(format!("/api/events?thread_id={hidden_thread}&after=0")).await;
@@ -532,7 +593,13 @@ async fn a_duty_set_back_to_the_default_mode_clears_its_threads_mode(
 	make_due(&c, id).await;
 	let first = pass(&c.f, Utc::now()).await.unwrap();
 	assert_eq!(first.started.len(), 1, "{first:?}");
-	let thread = json!({"id": duty_thread(&c, id).await});
+	let first_card =
+		c.f.store
+			.task(&TEST_FIXTURE, first.started[0])
+			.await
+			.unwrap()
+			.thread_id;
+	let thread = json!({"id":first_card});
 	assert_eq!(thread_mode(&c, &thread).await.as_deref(), Some("dont_ask"));
 	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
 		.bind(first.started[0])
@@ -560,7 +627,14 @@ async fn a_duty_set_back_to_the_default_mode_clears_its_threads_mode(
 	let second = pass(&c.f, Utc::now()).await.unwrap();
 	// Assert: the next tick runs in the person's default, not the old mode.
 	assert_eq!(second.started.len(), 1, "{second:?}");
-	assert_eq!(thread_mode(&c, &thread).await, None);
+	let next_card =
+		c.f.store
+			.task(&TEST_FIXTURE, second.started[0])
+			.await
+			.unwrap()
+			.thread_id;
+	assert_ne!(first_card, next_card);
+	assert_eq!(thread_mode(&c, &json!({"id":next_card})).await, None);
 	c.close().await;
 }
 
@@ -602,7 +676,7 @@ async fn an_agent_registers_for_its_person_and_so_may_a_run_a_duty_started(
 		&c.token,
 		"POST",
 		"/api/threads",
-		json!({"title": "Elsewhere"}),
+		json!({"title":"Elsewhere","request":"A separate Duty","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{other}");
@@ -631,14 +705,7 @@ async fn an_agent_registers_for_its_person_and_so_may_a_run_a_duty_started(
 	// A Run a Duty started may set up Duties too (#1012).
 	let report = pass(&c.f, next_fire_at(&c, id).await).await.unwrap();
 	assert_eq!(report.started.len(), 1, "{report:?}");
-	let scheduled =
-		c.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|candidate| candidate.task_id == report.started[0])
-			.unwrap();
+	let scheduled = entry_run(&c, report.started[0]).await;
 	let mut again = input;
 	again["title"] = json!("Set up by a Duty");
 	let created = agent_tool(&c.f, &scheduled, "call-4", "duty_create", again).await;
@@ -702,10 +769,12 @@ async fn a_refused_start_is_a_failed_tick_with_its_reason_and_is_not_retried(
 	assert_eq!(recorded.len(), 1, "{recorded:?}");
 	assert_eq!(recorded[0].0, "failed");
 	assert!(
-		recorded[0]
-			.1
-			.as_deref()
-			.is_some_and(|reason| reason == aidash_server::Error::Forbidden.to_string()),
+		recorded[0].1.as_deref().is_some_and(|reason| reason
+			== aidash_domain::TaskModelRefusal::TaskModelNotApproved {
+				model: serde_json::from_value(model.clone()).unwrap(),
+				can_approve: true,
+			}
+			.to_string()),
 		"{recorded:?}"
 	);
 	let (next, failures): (chrono::DateTime<Utc>, i32) =
@@ -751,7 +820,7 @@ async fn three_failed_runs_in_a_row_pause_a_duty_and_the_bell_says_so(
 		if round == 0 {
 			// The Duty's mode is its Thread's mode for the Requester.
 			let mode: String = sqlx::query_scalar(
-				"SELECT m.mode FROM identity_thread_approval_modes m JOIN duty_ticks k ON k.thread_id = m.thread_id WHERE k.task_id = $1",
+				"SELECT m.mode FROM identity_thread_approval_modes m JOIN tasks t ON t.thread_id = m.thread_id WHERE t.id = $1",
 			)
 			.bind(task)
 			.fetch_one(c.f.store.pool.fixture_driver())
@@ -1503,10 +1572,44 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		ScriptReply::TimedOut => Some("COMMAND_TIMED_OUT"),
 		ScriptReply::NeverRan => Some("the script did not run: base64: command not found"),
 	};
+	// Only Pod allocations accepted by this mock can be renewed.
+	let pod = Arc::new(std::sync::Mutex::new(None::<Value>));
+	let observed_pod = Arc::clone(&pod);
+	runner.handle(rest::get("/v3/task-pods/leases").respond_with(move |_| {
+		let pods: Vec<_> = observed_pod.lock().unwrap().iter().cloned().collect();
+		MockResponse::json(json!({"observed_at":chrono::Utc::now().timestamp(),"pods":pods}))
+	}));
 	runner.handle(
-		rest::post("/v3/tasks/:task/pods/ensure").respond(MockResponse::json(
-			json!({"protocol":"aidash-runner/3","pod":"duty-pod","claim":"duty-claim"}),
-		)),
+		rest::post("/v3/task-pods/leases/confirm")
+			.respond(MockResponse::json(json!({"confirmed":true}))),
+	);
+	runner.handle(
+		rest::post("/v3/tasks/:task/pods/ensure").respond_with(move |request| {
+			let body: Value = request.body_json().unwrap();
+			let placement = &body["placement"];
+			*pod.lock().unwrap() = Some(json!({
+				"pod_id":placement["pod_id"],"generation":placement["pod_generation"],"ready":true
+			}));
+			MockResponse::json(
+				json!({"protocol":"aidash-runner/3","pod":"duty-pod","claim":"duty-claim"}),
+			)
+		}),
+	);
+	// Stint checkpoints need no local archive on network storage. Completion
+	// requests a snapshot so it can inspect and release the mock's empty upper.
+	runner.handle(
+		rest::post("/v3/tasks/:task/layer/checkpoint").respond_with(|request| {
+			let body: Value = request.body_json().unwrap();
+			MockResponse::json(json!({"local":body["snapshot"] == true}))
+		}),
+	);
+	runner.handle(
+		rest::post("/v3/tasks/:task/layer/manifest")
+			.respond(MockResponse::json(json!({"entries":[],"next":null}))),
+	);
+	runner.handle(
+		rest::post("/v3/tasks/:task/layer/release")
+			.respond(MockResponse::json(json!({"released":true}))),
 	);
 	runner.handle(
 		rest::post("/v3/tasks/:task/commands/submit")
@@ -1628,6 +1731,8 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 			assert_eq!(finished.phase(), RunPhase::Completed, "{finished:?}");
 			// Paged output is read whole: only the stdout after the mark remains.
 			assert_eq!(results, [stdout]);
+			assert!(runner.calls_to("/v3/tasks/:task/layer/manifest").count() > 0);
+			assert!(runner.calls_to("/v3/tasks/:task/layer/release").count() > 0);
 		}
 		Some(reason) => {
 			assert_eq!(finished.phase(), RunPhase::Failed, "{finished:?}");
@@ -2240,13 +2345,20 @@ async fn a_duty_task_works_under_its_procedure_however_it_starts(
 		pinned_brief(&c, manual).await.as_deref(),
 		Some(expected.as_str())
 	);
-	// Every one records its Duty, for Budgets.
-	let marked: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE duty_id = $1")
-		.bind(id)
-		.fetch_one(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	assert_eq!(marked, 3);
+	// The three invocation roots and all three participants share the Duty budget.
+	let mut expected_tasks = Vec::new();
+	for root in [ticked.started[0], event_task, manual] {
+		expected_tasks.push(root);
+		expected_tasks.push(entry_run(&c, root).await.task_id);
+	}
+	expected_tasks.sort();
+	let marked: Vec<Uuid> =
+		sqlx::query_scalar("SELECT id FROM tasks WHERE duty_id = $1 ORDER BY id")
+			.bind(id)
+			.fetch_all(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(marked, expected_tasks);
 	c.close().await;
 }
 
@@ -3172,14 +3284,7 @@ async fn a_hard_limit_on_a_duty_stops_the_duty_its_agent_set_up(
 	make_due(&c, parent).await;
 	let report = pass(&c.f, Utc::now()).await.unwrap();
 	assert_eq!(report.started.len(), 1, "{report:?}");
-	let run =
-		c.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|candidate| candidate.task_id == report.started[0])
-			.unwrap();
+	let run = entry_run(&c, report.started[0]).await;
 	let created = agent_tool(
 		&c.f,
 		&run,
@@ -3266,7 +3371,7 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let start = |selection: Value| json!({"title":"Task Model test","request":"Summarize.","target_kind":"agent","target":target,"task_model":selection});
+	let start = |selection: Value| json!({"request":"Summarize.","task_model":selection});
 	let pending = json!({"id":"task-model-awaiting-approval","version":model.version});
 	for (selection, code) in [
 		(Value::Null, "task_model_required"),
@@ -3292,12 +3397,9 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 			assert!(!body["reasons"].as_array().unwrap().is_empty());
 		}
 	}
-	// An agent with its own model runs that model, so a selection it inherits
-	// or receives is not checked, even one that is not approved.
-	let fixed = json!({"title":"Fixed model","request":"Summarize.","target_kind":"agent",
-		"target":{"id":"research","version":"1.1.0"},"task_model":{"model":pending}});
-	let (status, body) = request(&c.app, &c.token, "POST", "/api/threads", fixed).await;
-	assert_eq!(status, 200, "{body}");
+	// The direct start's fixed-Agent case moved to the saved-Topology path:
+	// a team's Agent runs its own pinned model, while the Thread's Task Model
+	// chooses only the Conductor's model and is always checked.
 	c.policy["policies"].as_array_mut().unwrap().push(json!({
 		"id":"cannot-approve-this-model", "effect":"deny", "subjects":{"ids":["alice"]},
 		"actions":["catalog.approve"], "resources":{"kinds":["registry"],"ids":[
@@ -3377,6 +3479,9 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 			.await
 			.unwrap();
 	assert_eq!(json!(task.task_model), selected);
+	let participant = entry_run(&c, task.id).await.task_id;
+	let assigned = c.f.store.task(&TEST_FIXTURE, participant).await.unwrap();
+	assert_eq!(json!(assigned.task_model), selected);
 	finish_task(&c, task.id).await;
 	let edited = json!({"model":original,"reasoning_effort":"low"});
 	let (status, changed) = request(
@@ -3409,6 +3514,9 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 		),
 		edited
 	);
+	let participant = entry_run(&c, manual).await.task_id;
+	let assigned = c.f.store.task(&TEST_FIXTURE, participant).await.unwrap();
+	assert_eq!(json!(assigned.task_model), edited);
 	c.close().await;
 }
 

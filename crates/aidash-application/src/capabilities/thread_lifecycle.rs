@@ -53,6 +53,14 @@ pub async fn delete(
 	}
 	scope.lock_for_deletion(thread).await?;
 	scope.visible_thread(thread).await?;
+	erase(scope, thread).await?;
+	let result = json!({"thread_id":thread,"state":"deleted"});
+	scope.cache(input.idempotency_key, &digest, &result).await?;
+	Ok(result)
+}
+
+/// Apply deletion after the caller has locked and authorized the live Thread or verified archive expiry.
+pub async fn erase(scope: &mut dyn ThreadScope, thread: Uuid) -> Result<()> {
 	scope.delete_attachments(thread).await?;
 	scope.stop_schedules(thread).await?;
 	scope.mark_deleted(thread).await?;
@@ -62,12 +70,10 @@ pub async fn delete(
 	scope.stop_work(thread).await?;
 	// The tombstone hides the Thread everywhere (#1008, ADR 0140).
 	scope.record_tombstone(thread).await?;
-	let result = json!({"thread_id":thread,"state":"deleted"});
-	scope.cache(input.idempotency_key, &digest, &result).await?;
 	scope
 		.event(thread, "thread.deleted", json!({"thread_id":thread}))
 		.await?;
-	Ok(result)
+	Ok(())
 }
 
 #[cfg(test)]

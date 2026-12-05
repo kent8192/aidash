@@ -1,11 +1,14 @@
 //! Tenant-controlled reach of built-in cross-Run memory.
+mod requester;
 use crate::{Error, Result, database::native};
-use aidash_domain::memory::SharingScope;
+use aidash_domain::memory::{RecallAudience, SharingScope};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, LockType, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
+pub(crate) use requester::may_read;
+use uuid::Uuid;
 
 pub(crate) async fn get(
 	tx: &mut dyn TransactionExecutor,
@@ -36,7 +39,7 @@ pub(crate) async fn get(
 			from_stored(&row.try_get::<String>("scope")?)?,
 			row.try_get("revision")?,
 		)),
-		None => Ok((SharingScope::Thread, 0)),
+		None => Ok((SharingScope::default(), 0)),
 	}
 }
 
@@ -103,63 +106,238 @@ pub(crate) async fn set(
 	Ok(revision)
 }
 
-/// A cross-Thread Unit belongs to an Agent only if every provenance leaf
-/// names one of its Runs. Derived observations inherit all source leaves.
-pub(crate) async fn agent_unit(
+/// Ownership of a foreign bank is proven from all leaves; a derived Unit
+/// inherits both its sources' audience and its own admission boundary.
+pub(crate) struct Reader<'a> {
+	agent: &'a str,
+	audience: RecallAudience,
+}
+
+impl<'a> Reader<'a> {
+	pub(crate) async fn for_bank(
+		lease: &mut super::access::Lease<'_>,
+		bank: &aidash_domain::memory::Bank,
+		run: &'a aidash_domain::RunMetadata,
+	) -> Result<Self> {
+		if !may_read(lease, run.thread_id, bank).await? {
+			return Err(Error::Forbidden);
+		}
+		let local = bank.thread == run.thread_id;
+		// A local Unit needs neither the Tenant scope nor the requester's
+		// Duty: `permits` admits it on the proven Thread read alone.
+		let (scope, revision) = if local {
+			(SharingScope::default(), 0)
+		} else {
+			get(&mut **lease.tx(), &bank.tenant).await?
+		};
+		let duty: Option<Uuid> = if local {
+			None
+		} else {
+			run_duty(lease, run, &bank.tenant).await?
+		};
+		Ok(Self {
+			agent: &run.agent_id,
+			audience: RecallAudience {
+				scope,
+				same_thread: local,
+				duty,
+				legacy_agent_sharing: revision > 0 && run.home_node == bank.home,
+			},
+		})
+	}
+	pub(crate) async fn permits(
+		&self,
+		lease: &mut super::access::Lease<'_>,
+		unit: &aidash_domain::memory::Unit,
+		bound: usize,
+	) -> Result<bool> {
+		// `for_bank` already proved the requester may read the source Thread.
+		// A Unit in that same Thread then needs no provenance walk.
+		if self.audience.same_thread {
+			return Ok(true);
+		}
+		let scoped = request_scoped(lease, unit.id).await?;
+		if !scoped && !self.audience.admits_legacy() {
+			return Ok(false);
+		}
+		self.provenance(lease, unit, bound, scoped).await
+	}
+	async fn provenance(
+		&self,
+		lease: &mut super::access::Lease<'_>,
+		unit: &aidash_domain::memory::Unit,
+		bound: usize,
+		scoped: bool,
+	) -> Result<bool> {
+		use aidash_domain::memory::Evidence;
+		use std::collections::{BTreeSet, VecDeque};
+		let mut pending: VecDeque<_> = unit
+			.content
+			.evidence
+			.iter()
+			.cloned()
+			.map(|source| (source, scoped))
+			.collect();
+		let mut seen = BTreeSet::new();
+		let mut visits = 0usize;
+		let mut has_run = false;
+		while let Some((source, scoped)) = pending.pop_front() {
+			visits += 1;
+			if visits > bound {
+				return Err(Error::Invalid(
+					"memory sharing provenance exceeds its bound".into(),
+				));
+			}
+			match source {
+				Evidence::JournalRange { run_id, .. } => {
+					has_run = true;
+					let owner = native::query(
+						&Query::select()
+							.column(("task_executions", "agent_id"))
+							.column(("task_executions", "task_id"))
+							.from(Alias::new("task_executions"))
+							.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run_id)))
+							.and_where(
+								Expr::col(("task_executions", "thread_id"))
+									.eq(Expr::value(unit.bank.thread)),
+							)
+							.and_where(
+								Expr::col(("task_executions", "tenant"))
+									.eq(unit.bank.tenant.as_str()),
+							)
+							.to_string(PostgresQueryBuilder),
+					)
+					.fetch_optional(&mut **lease.tx())
+					.await?;
+					let Some(owner) = owner else { return Ok(false) };
+					let source_duty = task_duty(
+						lease,
+						owner.try_get("task_id")?,
+						unit.bank.thread,
+						&unit.bank.tenant,
+					)
+					.await?;
+					let allowed = self.audience.permits(
+						scoped,
+						owner.try_get::<String>("agent_id")? == self.agent,
+						source_duty,
+					);
+					if !allowed {
+						return Ok(false);
+					}
+				}
+				Evidence::Unit { bank, id, revision } => {
+					if bank != unit.bank {
+						return Ok(false);
+					}
+					if !seen.insert((id, revision, scoped)) {
+						continue;
+					}
+					let Some(source) = super::units::load(lease, id, false).await? else {
+						return Ok(false);
+					};
+					if source.bank != bank || source.revision != revision || !source.visible() {
+						return Ok(false);
+					}
+					let child_scoped = request_scoped(lease, id).await?;
+					if !child_scoped && !self.audience.admits_legacy() {
+						return Ok(false);
+					}
+					// A new observation of a legacy source must satisfy both audiences.
+					for item in source.content.evidence {
+						pending.push_back((item.clone(), child_scoped));
+						if scoped != child_scoped {
+							pending.push_back((item, scoped));
+						}
+					}
+				}
+				_ if self.audience.same_thread => {}
+				_ => return Ok(false),
+			}
+		}
+		Ok(has_run || self.audience.same_thread)
+	}
+}
+pub(crate) async fn require_unit(
 	lease: &mut super::access::Lease<'_>,
 	unit: &aidash_domain::memory::Unit,
-	agent: &str,
+	run: &aidash_domain::RunMetadata,
 	bound: usize,
-) -> Result<bool> {
-	use aidash_domain::memory::Evidence;
-	use std::collections::{BTreeSet, VecDeque};
-	let mut pending: VecDeque<_> = unit.content.evidence.iter().cloned().collect();
-	let mut seen = BTreeSet::new();
-	let mut visits = 0usize;
-	let mut has_run = false;
-	while let Some(source) = pending.pop_front() {
-		visits += 1;
-		if visits > bound {
-			return Err(Error::Invalid(
-				"memory sharing provenance exceeds its bound".into(),
-			));
-		}
-		match source {
-			Evidence::JournalRange { run_id, .. } => {
-				has_run = true;
-				let owner: Option<String> = native::query_scalar(
-					&Query::select()
-						.column(Alias::new("agent_id"))
-						.from(Alias::new("task_executions"))
-						.and_where(Expr::col("id").eq(Expr::value(run_id)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **lease.tx())
-				.await?;
-				if !SharingScope::TenantAgent.permits(true, false, owner.as_deref() == Some(agent))
-				{
-					return Ok(false);
-				}
-			}
-			Evidence::Unit { bank, id, revision } => {
-				if bank != unit.bank {
-					return Ok(false);
-				}
-				if !seen.insert((id, revision)) {
-					continue;
-				}
-				let Some(source) = super::units::load(lease, id, false).await? else {
-					return Ok(false);
-				};
-				if source.bank != bank || source.revision != revision || !source.visible() {
-					return Ok(false);
-				}
-				pending.extend(source.content.evidence);
-			}
-			_ => return Ok(false),
-		}
+) -> Result<()> {
+	let reader = Reader::for_bank(lease, &unit.bank, run).await?;
+	if !reader.permits(lease, unit, bound).await? {
+		return Err(Error::Forbidden);
 	}
-	Ok(has_run)
+	Ok(())
+}
+
+/// The Duty that owns the requesting Run's Task, if any. A Duty's facts cross
+/// every Thread of that Duty even where the Tenant keeps memory per Thread.
+pub(crate) async fn run_duty(
+	lease: &mut super::access::Lease<'_>,
+	run: &aidash_domain::RunMetadata,
+	tenant: &str,
+) -> Result<Option<Uuid>> {
+	task_duty(lease, run.task_id, run.thread_id, tenant).await
+}
+
+async fn task_duty(
+	lease: &mut super::access::Lease<'_>,
+	task: Uuid,
+	thread: Uuid,
+	tenant: &str,
+) -> Result<Option<Uuid>> {
+	let card_duty = crate::apps::workspaces::repositories::duties::own_duty(
+		Expr::col(("tasks", "thread_id")).into(),
+		Expr::col(("tasks", "tenant")).into(),
+	);
+	Ok(native::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::Func::coalesce(vec![
+				Expr::col(("tasks", "duty_id")).into(),
+				card_duty,
+			]))
+			.from("tasks")
+			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
+			.and_where(Expr::col(("tasks", "thread_id")).eq(Expr::value(thread)))
+			.and_where(Expr::col(("tasks", "tenant")).eq(tenant))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **lease.tx())
+	.await?
+	.flatten())
+}
+
+pub(crate) fn duty_threads(tenant: &str, duty: Uuid) -> reinhardt::query::SelectStatement {
+	let cards = Query::select()
+		.distinct()
+		.column("thread_id")
+		.from("tasks")
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+		.to_owned();
+	Query::select()
+		.column("id")
+		.from("threads")
+		.and_where(Expr::col("tenant").eq(tenant))
+		.cond_where(
+			reinhardt::query::Condition::any()
+				.add(Expr::col("id").in_subquery(cards.clone()))
+				.add(Expr::col("card_thread_id").in_subquery(cards)),
+		)
+		.to_owned()
+}
+
+async fn request_scoped(lease: &mut super::access::Lease<'_>, id: Uuid) -> Result<bool> {
+	native::query_scalar(
+		&Query::select()
+			.column(Alias::new("request_scoped"))
+			.from(Alias::new("memory_units"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **lease.tx())
+	.await
 }
 
 #[cfg(test)]
@@ -296,7 +474,7 @@ mod tests {
 			.unwrap();
 		assert_eq!(
 			get(&mut **lease.tx(), "acme").await.unwrap().0,
-			SharingScope::Thread
+			SharingScope::TenantAgent
 		);
 		assert_eq!(
 			set(&mut **lease.tx(), "acme", SharingScope::TenantAgent, 0)
@@ -304,9 +482,29 @@ mod tests {
 				.unwrap(),
 			1
 		);
-		assert!(agent_unit(&mut lease, &unit, "a", 16).await.unwrap());
+		let audience = RecallAudience {
+			scope: SharingScope::TenantAgent,
+			same_thread: false,
+			legacy_agent_sharing: true,
+			duty: None,
+		};
+		let reader = Reader {
+			agent: "a",
+			audience,
+		};
+		let other = Reader {
+			agent: "other-agent",
+			audience,
+		};
 		assert!(
-			!agent_unit(&mut lease, &unit, "other-agent", 16)
+			reader
+				.provenance(&mut lease, &unit, 16, false)
+				.await
+				.unwrap()
+		);
+		assert!(
+			!other
+				.provenance(&mut lease, &unit, 16, false)
 				.await
 				.unwrap()
 		);
@@ -315,7 +513,184 @@ mod tests {
 			from_seq: 1,
 			through_seq: 1,
 		});
-		assert!(!agent_unit(&mut lease, &unit, "a", 16).await.unwrap());
+		assert!(
+			!reader
+				.provenance(&mut lease, &unit, 16, false)
+				.await
+				.unwrap()
+		);
+		lease.finish(Ok(())).await.unwrap();
+	}
+
+	/// A bank with no `memory_bank_settings` row is the initial Built-in
+	/// Memory bank. Rechecking a recalled Unit must still prove that the
+	/// requesting Thread's owner may read the source Thread.
+	#[rstest]
+	#[tokio::test]
+	async fn a_bank_without_settings_still_requires_the_requester_thread_read(
+		#[future] database: DatabaseFixture,
+		bounds: Bounds,
+	) {
+		use chrono::SubsecRound;
+		let database = database.await;
+		let (store, _, source_thread) = setup(&database, bounds).await;
+		let home = aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
+			.to_string();
+		let bank = Bank {
+			home: home.clone(),
+			tenant: "acme".into(),
+			thread: source_thread,
+			participant: None,
+		};
+		// The reader is a different, live Thread owned by alice. A deny on the
+		// source Thread makes her read the case the fix must catch. The
+		// deployment lease keeps `scope` (the worker's own authority) out of the
+		// way, so only `require_unit` can refuse.
+		let reader = store
+			.create_thread(
+				&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+				"alice",
+				"Reader",
+			)
+			.await
+			.unwrap()
+			.id;
+		let authorization = crate::authorization::Authorization {
+			pool: store.pool.clone(),
+		};
+		let current = authorization.snapshot("acme").await.unwrap();
+		let mut bundle: serde_json::Value = serde_json::to_value(&current.bundle).unwrap();
+		bundle["policies"]
+			.as_array_mut()
+			.unwrap()
+			.push(serde_json::json!({
+				"id": "hide-source",
+				"effect": "deny",
+				"subjects": {"ids": ["alice"]},
+				"actions": ["thread.read"],
+				"resources": {"kinds": ["thread"], "ids": [source_thread]},
+			}));
+		authorization
+			.replace(
+				"acme",
+				current.revision,
+				serde_json::from_value(bundle).unwrap(),
+				"fixture",
+			)
+			.await
+			.unwrap();
+		let mut lease = super::super::access::Lease::deployment(
+			&store,
+			aidash_application::tenancy::DeploymentScopeReason::MemoryRecovery,
+		)
+		.await
+		.unwrap();
+		let bank_id = super::super::native_memory::bank_id(&mut lease, &bank, true)
+			.await
+			.unwrap()
+			.unwrap();
+		let mut unit = Unit {
+			id: Uuid::now_v7(),
+			bank: bank.clone(),
+			revision: 1,
+			content: Content {
+				mental_model: None,
+				text: "fact".into(),
+				kind: Kind::World,
+				learning: Learning::Fact,
+				verification: Verification::Recorded,
+				occurred: None,
+				entities: vec![],
+				evidence: vec![Evidence::JournalRange {
+					run_id: Uuid::now_v7(),
+					from_seq: 1,
+					through_seq: 1,
+				}],
+				links: vec![],
+			},
+			learned_at: chrono::Utc::now(),
+			updated_at: chrono::Utc::now(),
+			deleted: false,
+			stale: false,
+			deletion_marks: vec![],
+		};
+		unit.learned_at = unit.learned_at.trunc_subsecs(6);
+		unit.updated_at = unit.updated_at.trunc_subsecs(6);
+		// A bank without settings is not "built-in" to `units::load`, so the
+		// unit also has to be current in this transaction's recovery fence.
+		lease.tx().observe_memory(&unit).unwrap();
+		let mut columns = ["id", "bank_id", "revision"].map(Alias::new).to_vec();
+		columns.extend(super::super::native_memory::content_columns());
+		columns.extend(
+			[
+				"learned_at",
+				"updated_at",
+				"deleted",
+				"stale",
+				"tenant",
+				"request_scoped",
+			]
+			.map(Alias::new),
+		);
+		let mut select = Query::select();
+		select
+			.expr(Expr::value(unit.id))
+			.expr(Expr::value(bank_id))
+			.expr(Expr::value(unit.revision));
+		for value in super::super::native_memory::content_values(&unit.content).unwrap() {
+			select.expr(value);
+		}
+		select
+			.expr(Expr::value(unit.learned_at.trunc_subsecs(6)))
+			.expr(Expr::value(unit.updated_at.trunc_subsecs(6)))
+			.expr(Expr::value(unit.deleted))
+			.expr(Expr::value(unit.stale))
+			.expr(Expr::value(unit.bank.tenant.clone()))
+			.expr(Expr::value(false));
+		native::query(
+			&Query::insert()
+				.into_table(Alias::new("memory_units"))
+				.columns(columns)
+				.from_subquery(select)
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **lease.tx())
+		.await
+		.unwrap();
+		let run = aidash_domain::Run {
+			id: Uuid::now_v7(),
+			task_id: Uuid::now_v7(),
+			thread_id: reader,
+			node: aidash_domain::nodes::NodeName::derived("acme"),
+			home_node: home,
+			agent_id: "a".into(),
+			agent_version: "1.0.0".into(),
+			state_version: Default::default(),
+			state: aidash_domain::run_state::RunState::Completed(
+				aidash_domain::run_state::TerminalState {},
+			),
+			recovery: Default::default(),
+			control: aidash_domain::entities::RunControl::Active,
+			control_revision: 0,
+			control_source: Default::default(),
+			context: Default::default(),
+			step: 0,
+			revision: 1,
+			observed_input_seq: 0,
+			ledger_worker_ready: true,
+			error: None,
+			lease_owner: None,
+			lease_until: None,
+			updated_at: chrono::Utc::now(),
+		};
+		let result = crate::apps::knowledge::services::memory_context::current_unit(
+			&store, &mut lease, &run, &unit,
+		)
+		.await;
+		assert!(
+			matches!(&result, Err(Error::Forbidden)),
+			"an initial built-in bank must still require the requester read: {result:?}"
+		);
 		lease.finish(Ok(())).await.unwrap();
 	}
 }

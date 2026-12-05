@@ -291,10 +291,21 @@ async fn a_tenant_cannot_reach_another_tenants_nodes(
 
 impl Deployment {
 	async fn thread_on(&self, person: &Person, context: &str, node: Option<&str>) -> (u16, Value) {
-		let mut body = json!({"title":"Work"});
-		if let Some(node) = node {
-			body["node"] = json!(node);
-		}
+		let default_node;
+		let node = match node {
+			Some(node) => node,
+			None => {
+				let tenant = context.split(':').nth(1).unwrap();
+				default_node = common::default_node(&self.federation.store, tenant)
+					.await
+					.node;
+				default_node.as_str()
+			}
+		};
+		let body = json!({
+			"title":"Work","request":"Keep the work on this Node",
+			"target_kind":"node","target":{"id":node,"version":"1"}
+		});
 		self.as_person(person, "POST", "/api/threads", Some(context), body)
 			.await
 	}

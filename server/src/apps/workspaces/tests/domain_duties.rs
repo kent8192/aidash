@@ -48,13 +48,7 @@ async fn fixture(app: &EndpointFixture) -> (Arc<APIClient>, String) {
 	for id in ["domain-duty-model", "domain-duty-agent"] {
 		approve(app, "endpoint", id, "1.0.0").await;
 	}
-	let thread = assert_json(
-		client
-			.post("/api/threads", &json!({"title": "Duty host"}), "json")
-			.await
-			.unwrap(),
-		200,
-	);
+	let thread = support::thread(&client, "Duty host").await;
 	(
 		client,
 		thread["id"].as_str().expect("a Thread id").to_owned(),
@@ -140,11 +134,11 @@ async fn duty_edits_are_validated_whole_and_state_changes_follow_the_requester(
 		),
 		(
 			json!({"agent": {"id": "", "version": "1.0.0"}}),
-			"a Duty names one Agent and its version",
+			"a Duty names one version of an Agent or a saved Topology",
 		),
 		(
 			json!({"agent": {"id": "domain-duty-agent", "version": ""}}),
-			"a Duty names one Agent and its version",
+			"a Duty names one version of an Agent or a saved Topology",
 		),
 		(
 			json!({"trigger": {"kind": "interval", "every_seconds": 0}}),
@@ -178,7 +172,7 @@ async fn duty_edits_are_validated_whole_and_state_changes_follow_the_requester(
 			json!({"watcher": {"script": {"language": "python", "source": "print('[]')"}, "every_seconds": 30}}),
 			"a Watcher runs every 60 seconds to one year",
 		),
-		(json!({"goal": "  "}), "Goal must contain 1"),
+		(json!({"goal": "  "}), "Goal must contain text"),
 	] {
 		refused(&client, &path, &with(&base, overrides), reason).await;
 	}

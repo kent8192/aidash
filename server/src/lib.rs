@@ -10,7 +10,6 @@ pub mod apps;
 pub mod config;
 pub mod error;
 pub mod http;
-pub(crate) mod response;
 pub use apps::execution::context;
 pub use apps::execution::repositories::store;
 pub use apps::execution::{activation, capabilities, generation};

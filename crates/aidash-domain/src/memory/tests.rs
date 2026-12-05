@@ -12,6 +12,53 @@ fn tenant_memory_scope_widens_only_for_the_same_agent_and_tenant() {
 }
 
 #[test]
+fn foreign_facts_keep_their_admission_audience_and_duty() {
+	let default = RecallAudience {
+		scope: SharingScope::default(),
+		same_thread: false,
+		legacy_agent_sharing: false,
+		duty: None,
+	};
+	assert_eq!(default.scope, SharingScope::TenantAgent);
+	assert!(!default.permits(false, true, None));
+	let opted_in = RecallAudience {
+		legacy_agent_sharing: true,
+		..default
+	};
+	assert!(opted_in.permits(false, true, None));
+	assert!(!opted_in.permits(false, false, None));
+	assert!(default.permits(true, true, None));
+	assert!(!default.permits(true, false, None));
+	let duty = Some(Uuid::new_v4());
+	let peer = RecallAudience { duty, ..default };
+	assert!(peer.permits(true, false, duty));
+	assert!(!default.permits(true, true, duty));
+	assert!(!peer.permits(true, true, Some(Uuid::new_v4())));
+	// A Duty's facts cross its Threads even where the Tenant stays within one.
+	assert!(
+		RecallAudience {
+			scope: SharingScope::Thread,
+			..peer
+		}
+		.permits(true, true, duty)
+	);
+	let local = RecallAudience {
+		same_thread: true,
+		..default
+	};
+	assert!(local.permits(false, false, duty));
+	assert!(local.permits(true, false, None));
+	assert!(local.permits(true, true, duty));
+	assert!(
+		RecallAudience {
+			scope: SharingScope::Thread,
+			..local
+		}
+		.permits(true, false, None)
+	);
+}
+
+#[test]
 fn policy_accepts_agent_roles_without_embedding() {
 	let mut value: serde_json::Value = serde_json::from_str(include_str!(
 		"../../../../tests/fixtures/native_memory_policy_baseline.json"

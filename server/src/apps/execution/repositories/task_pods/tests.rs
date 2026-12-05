@@ -50,6 +50,27 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		docker_enabled: false,
 		tenant_id: Some("acme".into()),
 	};
+	{
+		let mut tx = store.control_pool.begin(&scope).await.unwrap();
+		let below_minimum = ExecutionPodSettings {
+			capacity_bytes: 8 << 30,
+			..settings.clone()
+		};
+		let result = place(
+			&store,
+			&mut tx,
+			"acme",
+			space,
+			Uuid::new_v4(),
+			&below_minimum,
+		)
+		.await;
+		assert!(matches!(result, Err(Error::Invalid(ref message))
+			if message.contains("cannot fit one Task Pod")
+				&& message.contains(&(20_u64 << 30).to_string())
+				&& message.contains(&(8_u64 << 30).to_string())));
+		tx.commit().await.unwrap();
+	}
 	let first_task = Uuid::new_v4();
 	let allocate = async |task| {
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();

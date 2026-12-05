@@ -66,7 +66,7 @@ mod controlled_context_composition {
 
 		let endpoint = model_server.url.clone();
 		let (mut policy, token, task) =
-			common::bootstrap_with_context(&f, &app, &endpoint, true).await;
+			common::bootstrap_unassigned(&f, &app, &endpoint, true, false).await;
 		let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 		let mut agent = f.registry.get(&acme, "research", "1.0.0").await.unwrap();
 		agent.version = "1.0.1".into();
@@ -1692,7 +1692,8 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 	let embedding_server = embeddings;
 
 	let endpoint = server.url.clone();
-	let (mut policy, token, task) = common::bootstrap_with_context(&f, &app, &endpoint, true).await;
+	let (mut policy, token, task) =
+		common::bootstrap_unassigned(&f, &app, &endpoint, true, false).await;
 	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 	configure(&f, &token, thread, &spec(&embedding_endpoint), 0).await;
 	put(&app, &token, thread, "cars", "A car carries passengers.", 0).await;
@@ -1852,7 +1853,8 @@ async fn linked_sources_and_agent_metadata_filters_respect_original_authority(
 	let app = application_fixture.application.clone();
 	let endpoint = embeddings.url.clone();
 	let server = embeddings;
-	let (mut policy, token, task) = common::bootstrap(&f, &app, &endpoint).await;
+	let (mut policy, token, task) =
+		common::bootstrap_unassigned(&f, &app, &endpoint, false, false).await;
 	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 	configure(&f, &token, thread, &spec(&endpoint), 0).await;
 	assert_eq!(

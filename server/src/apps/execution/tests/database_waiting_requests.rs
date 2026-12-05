@@ -4,6 +4,7 @@ use aidash_server::apps::execution::models::{
 	HumanRequest, Run,
 	states::{HumanRequestKind, RunControl, RunPhase},
 };
+use aidash_server::store::Store;
 use reinhardt::db::orm::Model;
 use rstest::rstest;
 use uuid::Uuid;
@@ -147,11 +148,22 @@ async fn remote_approval_waits_keep_home_identity_and_capability_waits_name_no_r
 #[tokio::test]
 async fn waiting_requests_enforce_identity_ownership_and_reverse_references(
 	#[future] database: DatabaseFixture,
-	run: Run,
+	mut run: Run,
 ) {
-	// Arrange: two independent runs each own one request.
+	// Arrange: two independent runs share a Thread and each own one request.
 	let database = database.await;
-	database.tenant("acme").await;
+	let store = Store::from_pool(
+		database.connection.into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://waiting-test").unwrap(),
+	)
+	.await
+	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	run.thread_id = store
+		.create_thread(&scope, "alice", "Waiting ownership fixture")
+		.await
+		.unwrap()
+		.id;
 	let mut db = database.lease.handle();
 	let mut waiting = Run::objects()
 		.create_with_conn(&mut db, &run)
@@ -180,6 +192,7 @@ async fn waiting_requests_enforce_identity_ownership_and_reverse_references(
 			.response(None)
 			.request_key(format!("waiting-relation-{}", owner.id))
 			.answered_by(None)
+			.participant_recipient(None)
 			.finish();
 		requests.push(
 			HumanRequest::objects()

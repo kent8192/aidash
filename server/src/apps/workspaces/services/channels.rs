@@ -25,14 +25,28 @@ impl Channels {
 		let mut lease =
 			Lease::begin_message_create(&self.runtime.store, self.actor.clone(), thread).await?;
 		let result = async {
+			let card = crate::authorization::execution::conductor::teams::link_root(
+				lease.access_mut(),
+				thread,
+			)
+			.await?;
 			// Serialize Root Task selection with concurrent starts and sends.
-			crate::apps::workspaces::models::Thread::lock_existing(&mut **lease.tx(), thread)
-				.await?;
-			// Like direct execution input, lock the execution before appending
-			// any events so finalization can keep the same lock order.
 			let root =
-				crate::apps::workspaces::repositories::channels::root_execution(&mut lease, thread)
+				if crate::apps::workspaces::repositories::conducted::closed(lease.tx(), thread)
+					.await?
+				{
+					None
+				} else {
+					crate::apps::workspaces::models::Thread::lock_existing(
+						&mut **lease.tx(),
+						thread,
+					)
 					.await?;
+					crate::apps::workspaces::repositories::channels::root_execution(
+						&mut lease, thread,
+					)
+					.await?
+				};
 			let (mut message, inserted) = posting::post(
 				&self.runtime.store,
 				Some(&self.runtime),
@@ -49,7 +63,15 @@ impl Channels {
 				&mut attachments,
 			)
 			.await?;
-			let delivered = if let Some(root) = root.filter(|_| inserted) {
+			let delivered = if let Some(card) = card.filter(|_| inserted) {
+				crate::authorization::execution::conductor::teams::requester_note(
+					lease.access_mut(),
+					&self.runtime,
+					card,
+					&message.message,
+				)
+				.await?
+			} else if let Some(root) = root.filter(|_| inserted) {
 				posting::deliver(&self.runtime, &mut lease, root, &message).await?
 			} else {
 				false

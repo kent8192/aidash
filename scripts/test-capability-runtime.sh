@@ -39,12 +39,15 @@ def health_check():
 if not enterprise:
     print(json.dumps(health_check(), sort_keys=True), flush=True)
     if sys.argv[1:] == ['--core-capabilities']:
-        request = urllib.request.Request(runner['endpoint'].rstrip('/') + '/v2/health',
+        request = urllib.request.Request(runner['endpoint'].rstrip('/') + '/v3/health',
                                          headers={'Authorization': 'Bearer ' + token})
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10) as reply:
             health = json.load(reply)
-        if health.get('protocol') != 'aidash-runner/2' or health.get('verified') is not True:
-            raise SystemExit('Execution Pod admission failed: ' + str(health.get('error')))
+        if health.get('protocol') != 'aidash-runner/3':
+            raise SystemExit(f"Unexpected Task Pod health protocol {health.get('protocol')!r}")
+        if health.get('verified') is not True:
+            detail = health.get('error') or 'verification is pending'
+            raise SystemExit(f'Task Pod admission failed ({detail})')
         os.execvp('cargo', ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'core_capabilities'])
     os.execvp('cargo', ['cargo','test','--locked','--features','capability-runtime-tests','--lib','--test','core_capabilities','--test','scoped_remote_execution','--test','migrations',*sys.argv[1:]])
 

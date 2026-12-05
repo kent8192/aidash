@@ -230,8 +230,11 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 		)
 		.await
 		.unwrap();
-	assert_eq!(refused.status_code(), 403);
-	let invalid_conversation = member.post("/api/threads", &json!({"title":" ", "request":" ", "target":{"id":"missing", "version":"1.0.0"}, "target_kind":"agent"}), "json").await.unwrap();
+	assert_eq!(refused.status_code(), 400);
+	let invalid_conversation = member
+		.post("/api/threads", &json!({"title":" ", "request":" "}), "json")
+		.await
+		.unwrap();
 	assert_eq!(invalid_conversation.status_code(), 400);
 	assert_eq!(
 		invalid_conversation.json_value().unwrap()["error"],

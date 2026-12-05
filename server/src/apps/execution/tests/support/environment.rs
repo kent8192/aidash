@@ -195,7 +195,7 @@ pub fn nats_container(
 
 #[rstest::fixture]
 pub fn isolated_test_environment(
-	postgres_container: PostgresFuture,
+	#[with(true)] postgres_container: PostgresFuture,
 	nats_container: NatsFuture,
 ) -> EnvironmentFuture {
 	async move {

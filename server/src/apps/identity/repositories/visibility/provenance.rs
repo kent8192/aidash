@@ -9,14 +9,37 @@ use aidash_application::{
 	},
 };
 use aidash_domain::{
-	Conversation, Message, RunMetadata, Task, generation::requests::Request, registry::EntityRef,
+	Conversation, Message, RunMetadata, Task,
+	generation::requests::Request,
+	registry::{EntityRef, bindings::BindingSnapshot},
 };
 use async_trait::async_trait;
 use reinhardt::query::{
 	Alias, ColumnRef, Condition, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
+use serde_json::Value;
 use uuid::Uuid;
+/// Historical pins can still supply the Registry ids required by a read
+/// check. The execution decoder keeps rejecting the old shape and Run details
+/// report its state error. The stored snapshot and its digests stay intact.
+fn inspection_snapshot(mut snapshot: Value) -> serde_json::Result<BindingSnapshot> {
+	for collection in ["bindings", "definitions"] {
+		if let Some(entries) = snapshot.get_mut(collection).and_then(Value::as_array_mut) {
+			for entry in entries {
+				if let Some(definition) = entry.get_mut("definition").and_then(Value::as_object_mut)
+					&& definition
+						.get("skills")
+						.and_then(Value::as_array)
+						.is_some_and(|skills| skills.iter().all(Value::is_string))
+				{
+					definition.remove("skills");
+				}
+			}
+		}
+	}
+	serde_json::from_value(snapshot)
+}
 #[async_trait]
 impl ReadProvenanceScope for Reads<'_> {
 	async fn output_producers(
@@ -187,8 +210,7 @@ impl ReadProvenanceScope for Reads<'_> {
 					.await?
 				};
 			if let Some(snapshot) = snapshot.filter(|snapshot| !snapshot.is_null()) {
-				let snapshot: aidash_domain::registry::bindings::BindingSnapshot =
-					serde_json::from_value(snapshot)?;
+				let snapshot = inspection_snapshot(snapshot)?;
 				for definition in snapshot.definitions {
 					if definition.identity.registry_deployment != this.node_id {
 						continue;

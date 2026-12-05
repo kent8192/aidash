@@ -12,37 +12,36 @@ pub type PostgresFuture = std::pin::Pin<
 	>,
 >;
 
-#[fixture]
-fn postgres_config() -> (PostgresContainerConfig, std::net::TcpListener) {
+fn restart_port() -> std::net::TcpListener {
 	// Preserve the restart mapping outside the ephemeral outbound connection range.
-	let reservation = (0..128)
+	(0..128)
 		.find_map(|_| {
 			let port = 10_000 + (uuid::Uuid::new_v4().as_u128() % 20_000) as u16;
 			std::net::TcpListener::bind(("0.0.0.0", port)).ok()
 		})
-		.expect("reserve an available PostgreSQL fixture listener port");
-	let host_port = reservation.local_addr().unwrap().port();
-	let config = PostgresContainerConfig::default()
+		.expect("reserve an available PostgreSQL fixture listener port")
+}
+
+#[fixture]
+pub fn postgres_container(#[default(false)] keep_port: bool) -> PostgresFuture {
+	Box::pin(async move {
+		let config = PostgresContainerConfig::default()
         .image("aidash-orm-test-postgres", "17-pg-jsonschema-0.3.4")
         .user(ADMIN.0)
         .password(ADMIN.1)
         .database("aidash")
-        .host_port(host_port)
         // Ignore the temporary Unix-only initialization server.
         .wait_for(WaitFor::message_on_stderr(
             "listening on IPv4 address \"0.0.0.0\", port 5432",
         ))
         .args(["postgres", "-c", "max_connections=400", "-c", "max_worker_processes=256"])
         .startup_timeout(Duration::from_secs(120));
-	(config, reservation)
-}
-
-#[fixture]
-pub fn postgres_container(
-	postgres_config: (PostgresContainerConfig, std::net::TcpListener),
-) -> PostgresFuture {
-	Box::pin(async move {
-		let (config, reservation) = postgres_config;
+		// Docker assigns and claims a free port in one step for ordinary tests.
+		let reservation = keep_port.then(restart_port);
+		let config = match &reservation {
+			Some(port) => config.host_port(port.local_addr().unwrap().port()),
+			None => config,
+		};
 		drop(reservation);
 		// The native configurable fixture retains the custom PostgreSQL 17 image.
 		let (container, pool, port, url) = postgres_container_with(config).await;

@@ -301,8 +301,9 @@ async fn attachments_cannot_be_rebound_or_linked_from_another_channel(
 ) {
 	let app = endpoint.await;
 	let token = crate::endpoint::tenant_token(&app.runtime.store, "acme").await;
-	let (_, a) = request(&app, &token, "POST", "/api/threads", json!({"title":"A"})).await;
-	let (_, b) = request(&app, &token, "POST", "/api/threads", json!({"title":"B"})).await;
+	let client = client_for(&app.server.url, &token).await;
+	let a = crate::endpoint::node_thread(&client, "acme", "A").await;
+	let b = crate::endpoint::node_thread(&client, "acme", "B").await;
 	let a = a["id"].as_str().unwrap();
 	let b = b["id"].as_str().unwrap();
 	let (status, file) = upload(&app, &token, a, b"one").await;
@@ -344,15 +345,15 @@ async fn media_only_channel_message_preserves_attachment_order_and_retry_identit
 	let f = app.runtime.clone();
 	let token = crate::endpoint::tenant_token(&f.store, "acme").await;
 
-	let (_, thread) = request(
-		&app,
-		&token,
-		"POST",
-		"/api/threads",
-		json!({"title":"Media"}),
-	)
-	.await;
-	let thread = thread["id"].as_str().unwrap();
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let thread = f
+		.store
+		.create_thread(&scope, "alice", "Media")
+		.await
+		.unwrap()
+		.id
+		.to_string();
+	let thread = thread.as_str();
 	let (_, first) = upload(&app, &token, thread, b"first").await;
 	let (_, second) = upload(&app, &token, thread, b"second").await;
 	let mut ids = [

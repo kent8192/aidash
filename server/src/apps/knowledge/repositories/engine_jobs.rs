@@ -324,6 +324,9 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 	)
 	.fetch_one(store.pool.in_scope(&store.run_tenancy(run_id).await?))
 	.await?;
+	if run.agent_id == aidash_domain::tool::conductor::ID {
+		return Ok(None);
+	}
 	let access =
 		crate::authorization::execution::access_for_run(store, &run.metadata(), true).await;
 	let mut lease = match access {

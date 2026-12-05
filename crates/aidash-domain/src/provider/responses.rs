@@ -123,7 +123,25 @@ fn build(
 	let mut body = json!({"instructions":request.instructions,"input":input});
 	if !request.tools.is_empty() {
 		let tools = request.tools.iter().map(|tool| {
-			json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters})
+			let mut definition = json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters});
+			let optional = match tool.name.as_str() {
+				"goal_propose" => "saved_topology",
+				"work_handoff" => "question",
+				_ => return definition,
+			};
+			if namespaced {
+				let nullable = tool.parameters["properties"][optional]["anyOf"]
+					.as_array()
+					.is_some_and(|alternatives| alternatives.iter().any(|schema| schema["type"] == "null"));
+				if nullable && let Some(required) = definition["parameters"]["required"].as_array_mut() {
+					required.push(json!(optional));
+					definition["strict"] = json!(true);
+				} else {
+					// The deployed 1.0.0 schemas did not accept explicit null.
+					definition["strict"] = json!(false);
+				}
+			}
+			definition
 		}).collect::<Vec<_>>();
 		body["tools"] = if namespaced {
 			json!([{
@@ -221,6 +239,45 @@ mod tests {
 		assert_eq!(body["tools"][0]["type"], "namespace");
 		assert_eq!(body["tools"][0]["name"], TOOL_NAMESPACE);
 		assert_eq!(body["input"][1]["namespace"], TOOL_NAMESPACE);
+	}
+
+	#[test]
+	fn plan_tool_parameters_distinguish_nullable_options_from_legacy_options() {
+		let mut request = request();
+		let optional = json!({"anyOf":[{"type":"object"},{"type":"null"}]});
+		request.tools.extend([
+			ToolSpec {
+				name: "work_handoff".into(),
+				description: "Hand work to the Entry Point".into(),
+				parameters: json!({
+					"type":"object",
+					"required":["instruction"],
+					"properties":{"instruction":{"type":"string"},"question":optional},
+					"additionalProperties":false
+				}),
+			},
+			ToolSpec {
+				name: "goal_propose".into(),
+				description: "Propose a Goal".into(),
+				parameters: json!({
+					"type":"object",
+					"required":["goal"],
+					"properties":{"goal":{"type":"string"},"saved_topology":{"type":"object"}},
+					"additionalProperties":false
+				}),
+			},
+		]);
+		let body = input_body(&request, std::iter::empty()).unwrap();
+		let tools = body["tools"][0]["tools"].as_array().unwrap();
+		assert!(tools[0].get("strict").is_none());
+		assert_eq!(tools[1]["strict"], true);
+		assert_eq!(
+			tools[1]["parameters"]["required"],
+			json!(["instruction", "question"])
+		);
+		assert_eq!(tools[1]["parameters"]["properties"]["question"], optional);
+		assert_eq!(tools[2]["strict"], false);
+		assert_eq!(tools[2]["parameters"], request.tools[2].parameters);
 	}
 
 	#[test]

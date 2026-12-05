@@ -31,9 +31,7 @@ use aidash_server::{
 };
 use async_trait::async_trait;
 use chrono::Utc;
-use common::{
-	ApplicationFixture, TestApplication, bootstrap, cleanup, native_application, request,
-};
+use common::{ApplicationFixture, TestApplication, bootstrap_subject, cleanup, native_application};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
@@ -246,12 +244,8 @@ impl DecisionAuthority for Authority<'_> {
 }
 
 /// A leased Run whose journaled context holds ten large tool results.
-async fn leased(f: &Federation, app: &TestApplication, token: &str) -> (Run, Uuid) {
-	let (status, created) = request(app, token, "POST", "/api/threads", json!({
-		"title":"Decisions", "request":"Reply", "target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-	}))
-	.await;
-	assert_eq!(status, 200, "{created}");
+async fn leased(f: &Federation, _app: &TestApplication, token: &str) -> (Run, Uuid) {
+	common::start_research_handoff(f, token, "Decisions", "Reply", "Reply").await;
 	let worker = Uuid::new_v4();
 	let mut run = f
 		.store
@@ -345,7 +339,7 @@ async fn a_charged_attempt_is_recovered_and_never_charged_twice(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (run, worker) = leased(&f, &app, &token).await;
 	let decider = bound(f.store.deployment.as_str(), Mode::Enforce);
 	let policy = Policy::new(allowance(&decider, 2));
@@ -550,7 +544,7 @@ async fn every_charge_rechecks_the_current_allowance(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (run, worker) = leased(&f, &app, &token).await;
 	let decider = bound(f.store.deployment.as_str(), Mode::Enforce);
 	let policy = Policy::new(allowance(&decider, 10));
@@ -615,7 +609,7 @@ async fn a_lost_lease_or_stale_revision_is_a_conflict_and_recovery_keeps_the_ori
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (run, worker) = leased(&f, &app, &token).await;
 	let decider = bound(f.store.deployment.as_str(), Mode::Enforce);
 	let policy = Policy::new(allowance(&decider, 10));
@@ -875,7 +869,7 @@ async fn an_approval_decision_is_recorded_once_and_judging_again_reuses_its_char
 	// Arrange
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (run, worker) = leased(&f, &app, &token).await;
 	let provider = Provider::approving(mode, answer);
 
@@ -909,7 +903,7 @@ async fn an_unavailable_decider_leaves_the_call_to_an_outage_wait_without_a_verd
 	// Arrange
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (run, worker) = leased(&f, &app, &token).await;
 	let provider = Provider::approving(Mode::Enforce, 0.0);
 	provider.outage.store(true, Ordering::SeqCst);
@@ -943,7 +937,7 @@ async fn a_spent_call_allowance_records_no_decision_and_leaves_the_call_to_a_per
 	// Arrange
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (run, worker) = leased(&f, &app, &token).await;
 	let provider = Provider::approving(Mode::Enforce, 0.0);
 
@@ -974,7 +968,7 @@ async fn approval_evidence_that_is_not_the_decision_it_names_is_refused(
 	// Arrange
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (run, worker) = leased(&f, &app, &token).await;
 	let provider = Provider::approving(Mode::Enforce, 0.0);
 	let saved = decided(&f.store, &run, worker, Mode::Enforce, &provider).await;

@@ -1,7 +1,7 @@
 //! Duty runs use the Node Scratch Space even while another Run is waiting.
 use super::*;
+use aidash_domain::{RunPhase, nodes::NodeAddress};
 use aidash_server::apps::workspaces::services::duties::pass;
-use aidash_server::domain::{ReadyState, RecoveryState, ResumeState, RunState, WaitingState};
 use chrono::{Duration as Span, Utc};
 
 /// The execution of `task`.
@@ -22,6 +22,7 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 	// Arrange: a Duty's tick started a Task, whose execution sleeps in
 	// `task_wait` (as the harness leaves it).
 	let c = capability_fixture.await;
+	let node = NodeAddress::derived(c.f.config.deployment.as_str(), "acme");
 	let origin =
 		c.f.store
 			.task(&TEST_FIXTURE, c.task)
@@ -36,6 +37,8 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 		json!({
 			"title": "CI watcher",
 			"mission": "Report what CI says.",
+			"procedure":"Read the latest CI result.",
+			"goal":"Legacy instruction.",
 			"agent": {"id": "research", "version": "1.1.0"},
 			"trigger": {"kind": "interval", "every_seconds": 3600},
 		}),
@@ -55,19 +58,63 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 	let first = pass(&c.f, Utc::now()).await.unwrap();
 	assert_eq!(first.started.len(), 1, "{first:?}");
 	let asleep = execution(&c, first.started[0]).await;
-	let state = json!(RunState::Waiting(Box::new(WaitingState::TaskWait {
-		wake_at: Utc::now() + Span::days(7),
-		cursor: 0,
-		resume: ResumeState::Ready(ReadyState {}),
-	})));
-	sqlx::query("UPDATE task_executions SET phase = 'WAITING', pending = $2 WHERE id = $1")
-		.bind(asleep)
-		.bind(
-			json!({"state_version": 1, "data": state["data"], "recovery": RecoveryState::default()}),
-		)
-		.execute(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let root = c.f.store.run(&TEST_FIXTURE, asleep).await.unwrap();
+	assert_eq!(root.agent_id, aidash_domain::tool::conductor::ID);
+	assert_eq!(root.phase(), RunPhase::Waiting);
+	assert_eq!(root.step, 0);
+	assert_ne!(root.thread_id, origin);
+	let task =
+		c.f.store
+			.task(&TEST_FIXTURE, first.started[0])
+			.await
+			.unwrap();
+	assert_eq!(task.goal.as_deref(), Some("Read the latest CI result."));
+	let child = root
+		.recovery
+		.handoff_task
+		.expect("host handed the procedure to the Entry Point");
+	let child_run =
+		c.f.store
+			.run(&TEST_FIXTURE, execution(&c, child).await)
+			.await
+			.unwrap();
+	assert_eq!(child_run.agent_id, "research");
+	let delegated = c.f.store.task(&TEST_FIXTURE, child).await.unwrap();
+	assert!(
+		delegated
+			.description
+			.contains("Goal: Read the latest CI result.")
+	);
+	// The next invocation can use a registered version while the first keeps its team.
+	let reference = json!({"id":"ci-team","version":"1.0.0"});
+	let entries = ["reviewer", "checker"];
+	let document = json!({
+		"participants":entries.map(|id| json!({"id":id,"agent":"research@1.1.0","role":"Review CI","why":"Read CI results"})),
+		"shape":{"parallel":entries.map(|id| json!({"one":id,"why":"Independent check"})),"why":"Compare independent results"},
+		"threads":[],"entry_points":entries,"exit_points":entries,"why_entry_exit":"Review CI changes"
+	});
+	let (status,registered) = request(&c.app,&c.token,"POST","/api/registry",json!({"id":"ci-team","version":"1.0.0","kind":"topology","name":{"en":"CI team"},"description":{"en":"Review CI"},"config":document})).await;
+	assert_eq!(status, 200, "{registered}");
+	let (status, approved) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/authorization/acme/catalog",
+		json!({"node":node.node,"entry":reference,"expected_revision":0,"enabled":true,"scope":"node"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	let (status, updated) = request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&format!("/api/duties/{id}"),
+		json!({"saved_topology":reference,"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{updated}");
+	assert!(updated["agent"].is_null());
+	assert_eq!(updated["saved_topology"], reference);
 	// Act: the Duty is run again while its Task sleeps.
 	let (status, second) = request(
 		&c.app,
@@ -105,7 +152,101 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 		};
 		leased.push(run.id);
 	}
-	assert!(leased.contains(&next), "{leased:?}");
-	assert!(!leased.contains(&asleep), "{leased:?}");
+	let second_root = c.f.store.run(&TEST_FIXTURE, next).await.unwrap();
+	assert_ne!(second_root.thread_id, root.thread_id);
+	let (status, team) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/threads/{}/topology", second_root.thread_id),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{team}");
+	assert_eq!(
+		team["topology"]["document"]["entry_points"],
+		document["entry_points"]
+	);
+	assert_eq!(second_root.phase(), RunPhase::Waiting);
+	assert_eq!(second_root.step, 0);
+	assert!(second_root.recovery.team_wait);
+	assert_eq!(second_root.recovery.team_tasks.len(), 2);
+	let mut copies = Vec::new();
+	for task in &second_root.recovery.team_tasks {
+		let participant = execution(&c, *task).await;
+		assert!(leased.contains(&participant), "{leased:?}");
+		let inputs =
+			c.f.store
+				.run_inputs(&TEST_FIXTURE, participant)
+				.await
+				.unwrap();
+		let notices: Vec<_> = inputs
+			.iter()
+			.filter(|input| input.idempotency_key.starts_with("team-notice:"))
+			.collect();
+		assert_eq!(notices.len(), 1);
+		copies.push(notices[0].content.clone());
+	}
+	assert_eq!(copies[0], copies[1]);
+	assert!(copies[0].contains("Report what CI says."));
+	assert!(copies[0].contains("Goal: Read the latest CI result."));
+	let (status, board) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/nodes/{}/kanban", node.node),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	let stack = board["duty_stacks"][id.to_string()].as_array().unwrap();
+	assert_eq!(stack.len(), 2);
+	assert!(
+		stack
+			.iter()
+			.all(|c| c["conducted"] == true && c["column"] == "doing")
+	);
+	assert!(leased.contains(&child_run.id), "{leased:?}");
+
+	// Every open Card remains visible alongside the five most recently closed Cards.
+	let mut closed = Vec::new();
+	for _ in 0..6 {
+		let (status, started) = request(
+			&c.app,
+			&c.token,
+			"POST",
+			&format!("/api/duties/{id}/run-now"),
+			json!({}),
+		)
+		.await;
+		assert_eq!(status, 200, "{started}");
+		let task: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
+		sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
+			.bind(task)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		closed.push(started["thread_id"].clone());
+	}
+	let (status, board) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/nodes/{}/kanban", node.node),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	let stack = board["duty_stacks"][id.to_string()].as_array().unwrap();
+	assert_eq!(stack.len(), 7, "{stack:?}");
+	let visible_closed: Vec<_> = stack
+		.iter()
+		.filter(|card| card["column"] == "ended")
+		.map(|card| card["thread_id"].clone())
+		.collect();
+	assert_eq!(
+		visible_closed,
+		closed.into_iter().rev().take(5).collect::<Vec<_>>()
+	);
 	c.close().await;
 }

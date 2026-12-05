@@ -207,7 +207,7 @@ pub(crate) async fn create(
 			matches!(creator, Creator::Identity(_) | Creator::HostAccess),
 		)?
 	};
-	aidash_application::registry::system::configurator::install_subject(
+	aidash_application::registry::system::install_subjects(
 		&mut bundle,
 		&aidash_domain::nodes::DeploymentId::parse(node)?.node(default_node.name),
 	);

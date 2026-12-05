@@ -8,6 +8,7 @@ use uuid::Uuid;
 pub(crate) struct NativeMutations<'a> {
 	pub(crate) access: &'a mut Access,
 	pub(crate) store: &'a Store,
+	pub(crate) federation: Option<&'a crate::federation::Federation>,
 	pub(crate) scratch_policy: Option<&'a crate::config::ScratchOperatorPolicy>,
 	pub(crate) requested_scratch: Option<Uuid>,
 }
@@ -81,6 +82,7 @@ impl ThreadMutations for NativeMutations<'_> {
 			.create_thread_in(
 				&mut self.access.tx,
 				crate::store::ThreadInsert {
+					card_thread_id: None,
 					id,
 					tenant: &self.access.identity.tenant,
 					node,
@@ -126,6 +128,46 @@ impl ThreadMutations for NativeMutations<'_> {
 		content: &str,
 		key: &str,
 	) -> Result<()> {
+		if let Some(f) = self.federation
+			&& let Some(root) =
+				crate::authorization::execution::conductor::teams::link_root(self.access, thread)
+					.await?
+		{
+			super::conducted::require_open(&mut self.access.tx, thread).await?;
+			let (message, inserted) = self
+				.store
+				.message_in_with_attachments(
+					&mut self.access.tx,
+					thread,
+					sender,
+					content,
+					Some(key),
+				)
+				.await?;
+			if inserted {
+				crate::authorization::execution::conductor::teams::requester_note(
+					self.access,
+					f,
+					root,
+					&message,
+				)
+				.await?;
+			}
+			return Ok(());
+		}
+		if super::conducted::closed(&mut self.access.tx, thread).await? {
+			aidash_domain::nonempty(content, "message")?;
+			super::conducted::request_reopen(
+				self.store,
+				&mut self.access.tx,
+				thread,
+				sender,
+				content,
+				key,
+			)
+			.await?;
+			return Ok(());
+		}
 		self.store
 			.message_in(&mut self.access.tx, thread, sender, content, Some(key))
 			.await

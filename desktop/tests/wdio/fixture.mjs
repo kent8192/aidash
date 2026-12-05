@@ -1,22 +1,12 @@
 import { createServer } from "node:http";
 import { randomBytes, randomUUID, createHash } from "node:crypto";
-import { meshScene } from "../../../web/tests/mesh-scene.mjs";
+import { desktopScene } from "../scene.mjs";
 
 const secret = () => randomBytes(32).toString("base64url");
 
 /** Synthetic broker/API only. No Google account or deployment secrets are used. */
 export async function startFixture() {
-  const scene = meshScene();
-  const subject = { kind: "subject", tenant: "acme", subject: "alice" };
-  scene.data.access = subject;
-  const node = {
-    name: "default",
-    label: "Default",
-    default: true,
-    address: `${scene.data.deployment.id}/default`,
-  };
-  scene.data.threads[0].node = node.name;
-  for (const run of scene.data.runs) run.home_node = node.address;
+  const scene = desktopScene();
   const pending = new Map();
   const codes = new Map();
   const refresh = new Set();
@@ -141,15 +131,17 @@ export async function startFixture() {
           return reply(200, null);
         case "/api/session":
           return reply(200, {
-            access: subject,
+            access: scene.data.access,
             node_id: scene.data.deployment.id,
           });
         case "/api/state":
           return reply(200, scene.data);
         case "/api/tenants/acme/nodes":
-          return reply(200, [node]);
-        case "/api/mesh":
-          return reply(200, { nodes: [], errors: [] });
+          return reply(200, [scene.node]);
+        case `/api/nodes/${scene.node.name}/kanban`:
+          return reply(200, scene.kanban);
+        case "/api/capabilities/approvals":
+          return reply(200, { items: [], next_cursor: null });
         case "/api/discover":
           return reply(200, scene.discovery);
         case "/api/events/stream": {

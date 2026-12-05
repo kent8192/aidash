@@ -289,7 +289,8 @@ async fn task_claim_returns_a_retired_projection_conflict_without_claiming(
 
 	let (federation, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, task) = common::bootstrap(&federation, &app, "http://localhost:1").await;
+	let (_, token, task) =
+		common::bootstrap_unassigned(&federation, &app, "http://localhost:1", false, false).await;
 	let store = &federation.store;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let mut agent = federation
@@ -2203,7 +2204,7 @@ async fn registry_event_and_conversation_creation_roll_back_as_units(
 	);
 	// SeaQuery cannot add a CHECK constraint to an existing table.
 	sqlx::query(
-		"ALTER TABLE events ADD CONSTRAINT reject_conversation CHECK(kind <> 'conversation.created')",
+		"ALTER TABLE events ADD CONSTRAINT reject_conducted CHECK(kind <> 'thread.created')",
 	)
 	.execute(&owner)
 	.await
@@ -2211,7 +2212,7 @@ async fn registry_event_and_conversation_creation_roll_back_as_units(
 	let response=http_client.request(Method::POST, app.url("/api/threads"))
 		.header("authorization", format!("Bearer {token}"))
 		.header("content-type","application/json")
-		.body(json!({"title":"Atomic","request":"Must roll back","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}).to_string())
+		.body(json!({"request":"Must roll back","task_model":{"model":{"id":"model","version":"1.0.0"}}}).to_string())
 		.send().await.unwrap();
 	assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 	assert!(store.threads(&ACME).await.unwrap().is_empty());

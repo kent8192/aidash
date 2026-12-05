@@ -147,6 +147,90 @@ impl Access {
 	}
 }
 
+pub(crate) enum StartTopology<'a> {
+	Design,
+	Saved(&'a aidash_domain::registry::EntityRef),
+	Configurator,
+}
+
+/// Start the Conductor and persist the requester, snapshots and Task Model in
+/// the same transaction. A refused model cannot leave an empty Card.
+pub(crate) async fn conducted(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	title: &str,
+	request: &str,
+	node: Option<&aidash_domain::nodes::NodeName>,
+	explicit: Option<aidash_domain::TaskModel>,
+	topology: StartTopology<'_>,
+	scratch_space_id: Option<Uuid>,
+) -> Result<aidash_domain::threads::ThreadOpened> {
+	use aidash_application::registry::system::conductor;
+	let mut access = Access::begin(&f.store, identity).await?;
+	let result = async {
+		if matches!(topology, StartTopology::Configurator)
+			&& !aidash_domain::identity::tenant_administration::configurator_administrator(
+				&access.snapshot.bundle,
+				&identity.subject,
+				f.config.deployment.as_str(),
+			) {
+			return Err(Error::Invalid(
+				"tenant_configurator_administrator_required".into(),
+			));
+		}
+		let selection = match explicit {
+			Some(model) => model,
+			None => crate::apps::identity::repositories::conductor_model::read(
+				&mut **access.tx,
+				&identity.tenant,
+			)
+			.await?
+			.ok_or(aidash_domain::TaskModelRefusal::TaskModelRequired)?,
+		};
+		selection.validate().map_err(|error| {
+			aidash_domain::TaskModelRefusal::TaskModelUnusable {
+				reasons: vec![error.to_string()],
+			}
+		})?;
+		let mut mutations = crate::bootstrap::thread_mutations(&mut access, &f.store);
+		mutations.scratch_policy = Some(&f.config.scratch_policy);
+		// A named space passes the same use and same-Node checks as for a
+		// direct Thread; without one the Card works in the Node's space.
+		mutations.requested_scratch = scratch_space_id;
+		let (thread, task) = aidash_application::threads::mutations::open_conducted(
+			&mut mutations,
+			title,
+			request,
+			node,
+		)
+		.await?;
+		access.set_node(thread.node.clone());
+		if let StartTopology::Saved(reference) = topology {
+			super::execution::conductor::pin(&mut access, f, thread.id, reference).await?;
+		}
+		super::execution::set_task_model(&mut access, task.id, Some(&selection)).await?;
+		let agent = aidash_domain::registry::EntityRef {
+			id: conductor::ID.into(),
+			version: conductor::VERSION.into(),
+		};
+		let delegation = super::execution::delegate_in(f, &mut access, task.id, &agent).await?;
+		let task = access.task_read(task.id).await?;
+		if matches!(topology, StartTopology::Configurator) {
+			super::execution::conductor::install_configurator(&mut access, f, &task).await?;
+		}
+		Ok(aidash_domain::threads::ThreadOpened {
+			thread,
+			task: Some(task),
+			conversation: None,
+			delegation: Some(delegation),
+		})
+	}
+	.await;
+	let response = access.finish(result).await?;
+	f.notify.notify_waiters();
+	Ok(response)
+}
+
 pub async fn conversation(
 	f: &Federation,
 	identity: &SubjectIdentity,
@@ -413,6 +497,30 @@ async fn answer_request(
 		let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 			.await?
 			.ok_or(Error::Forbidden)?;
+		// Addressed questions are published on the shared Card by its Conductor or a
+		// linked member. A reply grants no access to the originating member's Run.
+		if let Some(recipient) = HumanRequestRecord::recipient(access.tx.as_mut(), id).await? {
+			if recipient != identity.subject
+				|| !matches!(
+					request.kind.as_str(),
+					"QUESTION" | "INFORMATION_REQUEST" | "CONFIRMATION" | "APPROVAL_REQUIRED"
+				) {
+				return Err(Error::Forbidden);
+			}
+			access
+				.require_thread(request.thread_id, "thread.read")
+				.await?;
+			let resource = access.human_resource(&request).await?;
+			access.require(&resource, "human.read").await?;
+			access.require(&resource, "human.answer").await?;
+			let AnswerInput::Human(response) = input else {
+				return Err(Error::Forbidden);
+			};
+			return f
+				.store
+				.answer_in(access.tx.as_mut(), id, response, &identity.subject)
+				.await;
+		}
 		let run = access.run_for_interaction(request.run_id).await?;
 		if request.thread_id != run.thread_id {
 			return Err(Error::Forbidden);

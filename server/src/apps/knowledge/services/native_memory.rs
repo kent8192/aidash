@@ -717,13 +717,27 @@ pub(crate) async fn run_recall(
 	let binding = super::super::repositories::bindings::for_run(store, lease, run)
 		.await?
 		.ok_or(Error::Forbidden)?;
-	if !reflect
-		&& binding.provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-		&& binding.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
-		&& super::super::repositories::sharing::get(&mut **lease.tx(), &binding.bank.tenant)
+	let builtin = binding.provider.id
+		== aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+		&& binding.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION;
+	let scope = if builtin {
+		Some(
+			super::super::repositories::sharing::get(&mut **lease.tx(), &binding.bank.tenant)
+				.await?
+				.0,
+		)
+	} else {
+		None
+	};
+	// A Duty's facts cross its Threads even under an explicit per-Thread Tenant
+	// scope; every other cross-Thread recall still requires `tenant_agent`.
+	let duty = if builtin && scope != Some(SharingScope::TenantAgent) {
+		super::super::repositories::sharing::run_duty(lease, &run.metadata(), &binding.bank.tenant)
 			.await?
-			.0 == SharingScope::TenantAgent
-	{
+	} else {
+		None
+	};
+	if !reflect && builtin && (scope == Some(SharingScope::TenantAgent) || duty.is_some()) {
 		return run_shared_recall(store, lease, run, &query, key, None).await;
 	}
 	operate_in(
@@ -800,6 +814,23 @@ async fn run_shared_recall(
 	let scope = super::super::repositories::sharing::get(&mut **lease.tx(), &binding.bank.tenant)
 		.await?
 		.0;
+	let duty =
+		super::super::repositories::sharing::run_duty(lease, &run.metadata(), &binding.bank.tenant)
+			.await?;
+	// Under an explicit per-Thread Tenant scope only the requesting Duty's own
+	// Threads join the recall; under `tenant_agent` every foreign bank does.
+	let duty_threads: Vec<Uuid> = if scope == SharingScope::TenantAgent {
+		Vec::new()
+	} else if let Some(duty) = duty {
+		native::query_scalar(
+			&super::super::repositories::sharing::duty_threads(&binding.bank.tenant, duty)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut **lease.tx())
+		.await?
+	} else {
+		Vec::new()
+	};
 	let start_result_limit = if start_keywords.is_some() {
 		policy(lease, &binding.bank.tenant, &binding.provider)
 			.await?
@@ -810,7 +841,7 @@ async fn run_shared_recall(
 		0
 	};
 	let mut banks = vec![binding.bank.clone()];
-	if scope == SharingScope::TenantAgent {
+	if scope == SharingScope::TenantAgent || duty.is_some() {
 		let rows = native::query(
 			&Query::select()
 				.columns(
@@ -847,18 +878,26 @@ async fn run_shared_recall(
 			));
 		}
 		for row in rows {
-			banks.push(Bank {
+			let bank = Bank {
 				home: row.try_get("home")?,
 				tenant: row.try_get("tenant")?,
 				thread: row.try_get("thread_id")?,
 				participant: row.try_get("participant_id")?,
-			});
+			};
+			if scope == SharingScope::TenantAgent || duty_threads.contains(&bank.thread) {
+				banks.push(bank);
+			}
 		}
 	}
 	let mut selected = Vec::new();
 	let mut candidates = Vec::new();
 	for bank in banks {
 		let foreign = bank.thread != run.thread_id;
+		if foreign
+			&& !super::super::repositories::sharing::may_read(lease, run.thread_id, &bank).await?
+		{
+			continue;
+		}
 		let mut delivered = Vec::new();
 		let mut scores = HashMap::new();
 		let operation = Operation {
@@ -1014,17 +1053,13 @@ async fn hydrate_unit(
 	if unit.bank != *bank || unit.revision != *revision || !unit.visible() {
 		return Err(Error::Conflict("initial memory changed".into()));
 	}
-	if foreign
-		&& !super::super::repositories::sharing::agent_unit(
-			lease,
-			&unit,
-			&run.agent_id,
-			policy.bounds.max_graph_visits,
-		)
-		.await?
-	{
-		return Err(Error::Forbidden);
-	}
+	super::super::repositories::sharing::require_unit(
+		lease,
+		&unit,
+		&run.metadata(),
+		policy.bounds.max_graph_visits,
+	)
+	.await?;
 	units::unexpired(lease, &unit).await?;
 	super::super::repositories::deletion_marks::require_read(lease, &unit).await?;
 	units::current_for_run(
@@ -1129,6 +1164,7 @@ async fn scope_inner(
 				Expr::col(("authorization_threads", "thread_id")).equals(("threads", "id")),
 			)
 			.and_where(Expr::col(("threads", "id")).eq(Expr::value(bank.thread)))
+			.and_where(Expr::col(("threads", "deleted_at")).is_null())
 			.and_where(
 				Expr::col(("authorization_threads", "tenant")).eq(Expr::value(bank.tenant.clone())),
 			)

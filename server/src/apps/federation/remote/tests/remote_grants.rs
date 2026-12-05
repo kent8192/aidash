@@ -192,15 +192,17 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 		.await
 	}
 	.unwrap();
-	let (status, sibling) = common::post(
-		&aa,
-		&token,
-		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Sibling secret","description":"Scoped snapshot fixture"}),
+	let sibling = common::seed_thread_root(
+		&a.store,
+		"acme",
+		thread,
+		"alice",
+		"Sibling secret",
+		"Scoped snapshot fixture",
 	)
 	.await;
-	assert_eq!(status, 200);
-	let sibling_id = sibling["id"].as_str().unwrap();
+	let sibling_id = sibling.id.to_string();
+	let sibling_id = sibling_id.as_str();
 	// Registration and restart fixtures may seed built-in Agent subjects.
 	// Preserve the current bundle before testing policy changes on the grant.
 	let (status, current_policy) =

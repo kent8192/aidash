@@ -11,7 +11,6 @@ import {
 import { createServer } from "node:http";
 import { KeylessFixture, serveKeyless } from "./keyless-ports";
 import { randomUUID } from "node:crypto";
-import { nativeUserData } from "./native-request";
 
 test("subject dashboard completes a conversation and clears expired access", async ({
   page,
@@ -20,39 +19,44 @@ test("subject dashboard completes a conversation and clears expired access", asy
   // The dashboard session's credential expires on its own (below), so the
   // test waits for that after its last step.
   test.setTimeout(150000);
+  const call = (name: string, args: Record<string, string>) => ({
+    role: "assistant",
+    content: null,
+    tool_calls: [
+      {
+        id: name,
+        type: "function",
+        function: { name, arguments: JSON.stringify(args) },
+      },
+    ],
+  });
+  const responses = [
+    call("human_request", { kind: "QUESTION", prompt: "Scoped confirmation" }),
+    call("goal_propose", { goal: "Deliver the confirmed answer." }),
+    { role: "assistant", content: "Scoped task completed" },
+    {
+      role: "assistant",
+      content: JSON.stringify({
+        verdict: "met",
+        reason: "The confirmed answer was delivered.",
+      }),
+    },
+  ];
   const provider = createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(Buffer.from(chunk));
-    const body = JSON.parse(Buffer.concat(chunks).toString());
-    const answered = nativeUserData(body.messages).some(
-      (entry) => entry.in_reply_to?.source === "human_request",
-    );
-    const message = answered
-      ? { role: "assistant", content: "Scoped task completed" }
-      : {
-          role: "assistant",
-          content: null,
-          tool_calls: [
-            {
-              id: "ask",
-              type: "function",
-              function: {
-                name: "human_request",
-                arguments: JSON.stringify({
-                  kind: "QUESTION",
-                  prompt: "Scoped confirmation",
-                }),
-              },
-            },
-          ],
-        };
+    for await (const chunk of req) void chunk;
+    const message = responses.shift();
+    if (!message) {
+      res.writeHead(500);
+      res.end("Unexpected model call");
+      return;
+    }
     res.writeHead(200, { "content-type": "application/json" });
     res.end(
       JSON.stringify({
         choices: [
           {
             index: 0,
-            finish_reason: answered ? "stop" : "tool_calls",
+            finish_reason: "tool_calls" in message ? "tool_calls" : "stop",
             message,
           },
         ],
@@ -84,14 +88,15 @@ test("subject dashboard completes a conversation and clears expired access", asy
       "acceptance-access-token",
       `tenant-${id}`,
     );
+    const initial = await api(`/api/authorization/${tenant}`);
     const policy = (
       subjects: Record<string, { kind: string; node?: string }>,
       revision: number,
     ) => ({
       expected_revision: revision,
       bundle: {
-        tenant,
-        subjects,
+        ...initial.bundle,
+        subjects: { ...initial.bundle.subjects, ...subjects },
         policies: [
           {
             id: "approved-work",
@@ -205,12 +210,25 @@ test("subject dashboard completes a conversation and clears expired access", asy
     await page.getByRole("button", { name: "新しい依頼", exact: true }).click();
     const dialog = page.getByRole("dialog");
     // The request becomes the description of the Thread's Root Task (#1008).
-    await dialog.getByLabel("タイトル", { exact: true }).fill(id);
     await dialog
       .getByLabel("依頼", { exact: true })
-      .fill("Complete a tenant conversation");
-    await dialog.getByLabel("コーディネーター").selectOption(`${id}@1.0.0`);
+      .fill(id + "\nComplete a tenant conversation");
+    await dialog.getByText("コンダクターのモデル（任意）").click();
+    await dialog
+      .getByRole("combobox", { name: "プロバイダーのモデルID" })
+      .fill(`${id}-model`);
+    await dialog
+      .getByRole("option", { name: new RegExp(id + "-model") })
+      .click();
+    const opening = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === "/api/threads" &&
+        response.request().method() === "POST",
+    );
     await dialog.getByRole("button", { name: "依頼する", exact: true }).click();
+    const opened = await opening;
+    // The dashboard navigates to the new Thread after the response.
+    expect(opened.status(), "Open the Thread").toBe(200);
     await expect(dialog).toHaveCount(0);
     await page
       .locator(".request-card")
@@ -219,6 +237,22 @@ test("subject dashboard completes a conversation and clears expired access", asy
     await dialog.getByLabel("回答", { exact: true }).fill("Confirmed");
     await dialog.getByRole("button", { name: "送信", exact: true }).click();
     await expect(dialog).toHaveCount(0);
+    await page.getByRole("button", { name: "判断待ち 1", exact: true }).click();
+    const goalApproval = page
+      .getByRole("region", { name: "あなたの承認待ち" })
+      .getByRole("article", { name: "ツール呼び出しの承認" })
+      .filter({ hasText: "Deliver the confirmed answer." });
+    const decision = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        /^\/api\/capabilities\/approvals\/[^/]+\/decide$/.test(
+          new URL(response.url()).pathname,
+        ),
+    );
+    await goalApproval.getByRole("button", { name: "今回だけ許可" }).click();
+    const decided = await decision;
+    // Completing the approval can navigate away and discard the response body.
+    expect(decided.status(), "Approve the proposed Goal").toBe(200);
     await expect
       .poll(
         async () => {
@@ -243,7 +277,10 @@ test("subject dashboard completes a conversation and clears expired access", asy
       tenant,
       subject: "alice",
     });
-    expect(scoped.conversations[0].created_by).toBe("alice");
+    expect(
+      scoped.threads.find((thread: { title: string }) => thread.title === id)
+        ?.created_by,
+    ).toBe("alice");
     // /api/state lists only pending Human Requests (#664); answered ones are paged.
     const answeredRequests = await (
       await request.get("/api/human-requests?state=answered", {

@@ -91,7 +91,7 @@ impl Scope<'_, '_> {
 		limit: usize,
 		mode: repository::ListMode,
 	) -> aidash_application::Result<Snapshot> {
-		let mut units = repository::list_mode(
+		let units = repository::list_mode(
 			self.lease,
 			bank,
 			limit,
@@ -99,64 +99,7 @@ impl Scope<'_, '_> {
 			mode,
 		)
 		.await?;
-		// Credentialless workers still have a Run identity. Do not let their
-		// unrestricted lease expose another active Run's memory.
-		if let Some(reader) = self.models.run {
-			let mut visible = Vec::new();
-			for unit in units {
-				match units::current_for_run(
-					self.lease,
-					bank.thread,
-					&unit.content.evidence,
-					self.models.policy.bounds.max_graph_visits,
-					Some(reader),
-				)
-				.await
-				{
-					Ok(()) => visible.push(unit),
-					Err(Error::Forbidden | Error::Conflict(_)) => continue,
-					Err(error) => return Err(error.into()),
-				}
-			}
-			units = visible;
-		}
-		if self.models.provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-			&& self.models.provider.version
-				== aidash_domain::registry::bindings::memory_defaults::VERSION
-			&& let Some(run_id) = self.models.run
-		{
-			let reader: aidash_domain::RunMetadata = crate::database::query_as(
-				&Query::select()
-					.column(reinhardt::query::ColumnRef::Asterisk)
-					.from(Alias::new("task_executions"))
-					.and_where(Expr::col("id").eq(Expr::value(run_id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_one(&mut **self.lease.tx())
-			.await?;
-			if reader.thread_id != bank.thread {
-				if super::sharing::get(&mut **self.lease.tx(), &bank.tenant)
-					.await?
-					.0 != SharingScope::TenantAgent
-				{
-					return Err(aidash_application::Error::Forbidden);
-				}
-				let mut allowed = Vec::new();
-				for unit in units {
-					if super::sharing::agent_unit(
-						self.lease,
-						&unit,
-						&reader.agent_id,
-						self.models.policy.bounds.max_graph_visits,
-					)
-					.await?
-					{
-						allowed.push(unit);
-					}
-				}
-				units = allowed;
-			}
-		}
+		let units = self.visible_units(bank, units, false).await?;
 		let graph = if let Some(role) = &self.models.policy.embedding {
 			let embedding: EmbeddingConfig =
 				serde_json::from_value(self.models.role(role, "embedding")?.config.clone())?;
@@ -170,6 +113,56 @@ impl Scope<'_, '_> {
 			graph,
 			authority_revision: self.stamp(bank).await?,
 		})
+	}
+	async fn visible_units(
+		&mut self,
+		bank: &Bank,
+		units: Vec<Unit>,
+		delivery: bool,
+	) -> aidash_application::Result<Vec<Unit>> {
+		if units.is_empty() || (self.models.run.is_none() && !delivery) {
+			return Ok(units);
+		}
+		let builtin = self.models.provider.id
+			== aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+			&& self.models.provider.version
+				== aidash_domain::registry::bindings::memory_defaults::VERSION;
+		let reader;
+		let audience = if builtin && let Some(id) = self.models.run {
+			reader = super::memory_impact::run(self.lease, id)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			match super::sharing::Reader::for_bank(self.lease, bank, &reader).await {
+				Ok(audience) => Some(audience),
+				Err(Error::Forbidden) => return Ok(Vec::new()),
+				Err(error) => return Err(error.into()),
+			}
+		} else {
+			None
+		};
+		let bound = self.models.policy.bounds.max_graph_visits;
+		let mut visible = Vec::new();
+		for unit in units {
+			if let Some(audience) = &audience
+				&& !audience.permits(self.lease, &unit, bound).await?
+			{
+				continue;
+			}
+			match units::current_for_run(
+				self.lease,
+				bank.thread,
+				&unit.content.evidence,
+				bound,
+				self.models.run,
+			)
+			.await
+			{
+				Ok(()) => visible.push(unit),
+				Err(Error::Forbidden | Error::Conflict(_)) if !delivery => {}
+				Err(error) => return Err(error.into()),
+			}
+		}
+		Ok(visible)
 	}
 	async fn search(
 		&mut self,
@@ -437,6 +430,7 @@ impl MemoryScope for Scope<'_, '_> {
 		)
 		.await?;
 		units.extend(dormant);
+		let units = self.visible_units(bank, units, false).await?;
 		// Each inclusive partition has its own source bound. Validate graph
 		// scalar work against the actual combined authorized snapshot.
 		let mut graph_policy = self.models.policy.clone();
@@ -664,15 +658,12 @@ impl MemoryScope for Scope<'_, '_> {
 			}
 			units::unexpired(self.lease, &unit).await?;
 			super::deletion_marks::require_read(self.lease, &unit).await?;
-			units::current_for_run(
-				self.lease,
-				bank.thread,
-				&unit.content.evidence,
-				self.models.policy.bounds.max_graph_visits,
-				self.models.run,
-			)
-			.await?;
 			selected.push(unit);
+		}
+		let count = selected.len();
+		let selected = self.visible_units(bank, selected, true).await?;
+		if selected.len() != count {
+			return Err(aidash_application::Error::Forbidden);
 		}
 		self.delivered.extend(selected);
 		Ok(())

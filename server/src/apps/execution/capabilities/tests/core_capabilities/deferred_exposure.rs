@@ -302,18 +302,6 @@ impl Deferred {
 			.find(|run| run.task_id == task)
 			.unwrap()
 	}
-	async fn task(&self, thread: Uuid) -> Uuid {
-		let (status, task) = request(
-			&self.c.app,
-			&self.c.token,
-			"POST",
-			&format!("/api/threads/{thread}/tasks"),
-			json!({"title":"Second research","description":"Use approved tools"}),
-		)
-		.await;
-		assert_eq!(status, 200, "{task}");
-		serde_json::from_value(task["id"].clone()).unwrap()
-	}
 	/// One durable step on a fresh Harness: nothing survives in memory between steps.
 	pub(super) async fn step(&self) {
 		Harness {
@@ -750,13 +738,11 @@ async fn deferred_revoked_binding_pauses_the_step_like_legacy(
 		&d.c.token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Legacy research"}),
+		json!({"title":"Legacy research","request":"Use approved tools","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{thread}");
-	let second = d
-		.task(serde_json::from_value(thread["id"].clone()).unwrap())
-		.await;
+	let second = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
 	let mut outcomes = vec![];
 	for (revision, (task, version)) in [(d.c.task, DEFERRED), (second, LEGACY)]
 		.into_iter()

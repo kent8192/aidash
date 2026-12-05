@@ -188,9 +188,20 @@ pub fn assert_json_rejection(response: TestResponse, status: u16) {
 
 #[allow(dead_code)] // Used by thread-oriented endpoint suites.
 pub async fn thread(client: &APIClient, title: &str) -> Value {
+	node_thread(client, "endpoint", title).await
+}
+
+#[allow(dead_code)]
+pub async fn node_thread(client: &APIClient, tenant: &str, title: &str) -> Value {
+	let node = aidash_domain::nodes::NodeName::derived(tenant);
 	assert_json(
 		client
-			.post("/api/threads", &json!({"title": title}), "json")
+			.post(
+				"/api/threads",
+				&json!({"title":title,"request":title,"target_kind":"node",
+				"target":{"id":node,"version":"1"}}),
+				"json",
+			)
 			.await
 			.unwrap(),
 		200,

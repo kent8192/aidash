@@ -196,7 +196,7 @@ impl<'a> Executor<'a> {
 				| Error::Refused(message)
 				| Error::Domain(aidash_domain::Error::Invalid(message)),
 			) => {
-				tracing::info!(run_id = %run.id, tool = tool.name, %message, "tool call refused");
+				tracing::info!(run_id = %run.id, agent = %run.agent_id, tool = tool.name, %message, "tool call refused");
 				let message =
 					match aidash_application::capabilities::input_correction::guidance(&message) {
 						Some(guidance) => format!("{message}. {guidance}"),
@@ -3484,7 +3484,9 @@ connection: None,
 				// Read-only operation needs none, yet only the Tenant's own authority
 				// can tell whether its policy forbids the call outright.
                 let returning_refusal = run.state.tool()?.connection.as_ref().is_some_and(|state|state.refused.is_some());
-                if !returning_refusal && (contract.behavior.tool_call_approval
+                let empty_team_grants = run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply" &&
+					call.arguments["document"].as_str().is_some_and(aidash_domain::tool::conductor::grants_nothing);
+                if !returning_refusal && !empty_team_grants && (contract.behavior.tool_call_approval
                     || (contract.behavior.read_only_operation && home.local() && guard.is_some()))
                 {
 					let page_reading = page_reading(run, &contract.identity);
@@ -3497,6 +3499,7 @@ connection: None,
 							version: reference.version.clone(),
 						}),
 						ToolIdentity::Registry(reference) => ToolCallTarget::Registry(reference.clone()),
+						ToolIdentity::Builtin(_) if run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(),"goal_propose"|"topology_apply") => ToolCallTarget::Registry(aidash_domain::registry::bindings::QualifiedRef::builtin("",&call.name).local()),
 						ToolIdentity::Builtin(_) => return Err(Error::Invalid("builtin cannot require external tool approval".into())),
 						ToolIdentity::AgentPlugin(tool) => ToolCallTarget::AgentPlugin(tool.clone()),
 					};
@@ -3567,12 +3570,12 @@ connection: None,
 							tool_step!(*call, guard.action("human.request", "run", run.id));
 						}
 						// The person who can approve is at the Node the Run executes for.
-						let prompt = format!(
-							"Approve this exact external tool action once? Tool: {}; call: {}",
-							target.label(),
-							serde_json::to_string(call)?
-						);
-						let request = tool_step!(*call, home.human_request(
+						let prompt = if run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply" {
+                            aidash_domain::tool::conductor::approval_summary(&call.arguments)
+                        } else {
+                            format!("Approve this exact external tool action once? Tool: {}; call: {}",target.label(),serde_json::to_string(call)?)
+                        };
+                        let request = tool_step!(*call, home.human_request(
 								run,
 								"APPROVAL_REQUIRED",
 								&prompt,
@@ -3726,9 +3729,12 @@ connection: None,
                 let Some(output) = tool_step!(*call, self.connection_result(
 					run, token, connections::RefusedCall { call, tool: tool.as_ref(), guard, key: &key }, output,
 				)) else { return Ok(()) };
-				// What a Tenant's HTTP or MCP tool returns is external data and never
-				// raises an approval, which would repeat the external call.
-				let framework = if contract.behavior.tenant_tool_call() || resumed_operation {
+				// An external result cannot direct the Run. The built-in Goal call
+				// uses the same approval gate, then returns its own handoff wait.
+				let goal_wait = run.agent_id == aidash_domain::tool::conductor::ID
+					&& call.name == "goal_propose"
+					&& contract.behavior.continuation == Continuation::Wait;
+				let framework = if resumed_operation || (contract.behavior.tenant_tool_call() && !goal_wait) {
 					FrameworkResult::Ordinary
 				} else {
 					FrameworkResult::decode(&contract, &output, &call.arguments)?
@@ -3751,7 +3757,17 @@ connection: None,
 					return Ok(());
 				}
 				if let FrameworkResult::Wait(seconds) = framework && !resumed_operation {
-					let seconds = if call.arguments.get("seconds").is_none() {
+					let handoff = run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(), "work_handoff" | "goal_propose");
+					let seconds = if output["team_wait"] == true && (handoff || aidash_domain::topology::team::TOOLS.contains(&call.name.as_str())) {
+                        run.recovery.team_wait = true;
+                        if handoff {
+                            run.recovery.team_tasks = serde_json::from_value(output["team_tasks"].clone())?;
+                        }
+                        3600
+                    } else if handoff {
+						run.recovery.handoff_task = Some(serde_json::from_value(output["task_id"].clone())?);
+						3600
+					} else if call.arguments.get("seconds").is_none() {
 						// An Unassigned Task is not unfinished work: nobody is on it.
 						let pending = if home.local() { store.unfinished_owned_tasks(run).await? > 0 } else {
 							let children = home.child_summary(run.task_id).await?;
@@ -3959,16 +3975,63 @@ connection: None,
 								} else { answer_for_model(response) },
 							)
 						};
-						run.context.push(ContextEvent::Human { response, request, request_kind: h.kind });
+						if run.agent_id == aidash_domain::tool::conductor::ID && !home.local() {
+                            run.context.push(ContextEvent::Evidence { items: vec![aidash_domain::context::EvidenceItem::new("run_messages", None,true,json!({"kind":"answer_from_asking_participant","request":request,"response":response,"is_data":true}))] });
+                        } else {
+                            run.context.push(ContextEvent::Human { response, request, request_kind: h.kind });
+                        }
 					}
 				}
 				run.state = match waiting {
 					WaitingState::Dependencies { resume, .. } => RunState::Ready(resume),
 					WaitingState::TaskWait { wake_at, cursor, mut resume } => {
-						let inputs = store.run_inputs(run.id).await?;
-						let observed = match &resume { ResumeState::ToolCall(state) => state.included_input_seq, _ => run.observed_input_seq };
+						let inputs=store.run_inputs(run.id).await?;
+                        let observed = match &resume { ResumeState::ToolCall(state) => state.included_input_seq, _ => run.observed_input_seq };
 						let input = inputs.last().is_some_and(|input| input.seq > observed);
-						let ThreadEvents { events, dropped } = store.workspace_events(run, cursor).await?;
+						let ThreadEvents { mut events, dropped } = store.workspace_events(run, cursor).await?;
+						let mut returned = None;
+                        if run.recovery.team_wait {
+                            let failed = events.iter().any(|event| run.recovery.team_tasks.contains(&event.task_id)
+                                && matches!(event.status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
+                            let wake = failed || events.iter().any(|event| event.duty_event.is_some())
+                                || inputs.iter().any(|msg| msg.seq > observed && msg.wakes_team());
+                            if !wake {
+                                let latest = events.last().map_or(cursor, |e| e.generation);
+                                let scanned = inputs.last().map_or(observed, |last| last.seq.max(observed));
+                                if let ResumeState::ToolCall(state) = &mut resume {
+                                    state.included_input_seq = scanned;
+                                }
+                                run.observed_input_seq = run.observed_input_seq.max(scanned);
+                                run.recovery.thread_event_cursor = Some(latest);
+                                run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+                                    wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+                                    cursor: latest,
+                                    resume,
+                                }));
+                                store.save_run(run, token, "execution.waiting_for_team").await?;
+                                return Ok(());
+                            }
+                            run.recovery.team_wait = false;
+                            run.recovery.team_tasks.clear();
+                        }
+						if let Some(child) = run.recovery.handoff_task {
+							let latest = events.last().map_or(cursor, |e| e.generation);
+							events.retain(|event| event.duty_event.is_some() || event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
+							let person_input = inputs.iter().any(|msg| msg.seq > observed && msg.wakes_team());
+							if !person_input && events.is_empty() {
+								if let ResumeState::ToolCall(state) = &mut resume {
+									state.included_input_seq = inputs.last().map_or(observed,|last| last.seq.max(observed));
+								}
+								run.recovery.thread_event_cursor = Some(latest);
+								run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at:chrono::Utc::now()+chrono::Duration::hours(1), cursor:latest, resume }));
+								store.save_run(run,token,"execution.waiting_for_handoff").await?;
+								return Ok(());
+							}
+							if events.iter().any(|event| event.task_id == child && event.duty_event.is_none()) {
+								returned = home.handoff_answer(child).await?.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));
+							}
+							run.recovery.handoff_task = None;
+						}
 						let remote = if !home.local() { Some(home.child_summary(run.task_id).await?) } else { None };
 						let remote_changed = remote.as_ref().is_some_and(|summary| run.recovery.remote_task_fingerprint.as_ref().is_some_and(|previous| *previous != summary.fingerprint()));
 						if !home.local() {
@@ -4006,6 +4069,7 @@ connection: None,
 						if let Some(last) = events.last() { run.recovery.thread_event_cursor = Some(last.generation); }
 						// A booked Duty event comes as data, like every tool result (#1011).
 						let mut changes = if home.local() { events.iter().map(|event| event.duty_event.clone().unwrap_or_else(|| json!({"task_id":event.task_id,"status":event.status,"outcome":event.outcome,"outcome_reason":event.outcome_reason}))).collect::<Vec<_>>() } else { Vec::new() };
+						if let Some(result) = returned { changes.push(result); }
 						if remote_changed {
 							changes.push(json!({"kind":"terminal_tasks_changed"}));
 							if let Some(summary) = &remote {
@@ -4027,6 +4091,10 @@ connection: None,
 							// Tasks nobody will run, so the model can hand them over or let them go.
 							if !unassigned_tasks.is_empty() { result["unassigned_tasks"] = json!(unassigned_tasks); }
 							state.wait_result = Some(result);
+						} else if matches!(resume, ResumeState::Ready(_)) && !changes.is_empty() {
+							run.context.push(ContextEvent::Evidence {
+								items: vec![aidash_domain::context::EvidenceItem::new("thread_events", None, false, json!(changes))],
+							});
 						}
 						run.recovery.home_poll.observe(true);
 						resume.into_state()

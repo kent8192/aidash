@@ -209,6 +209,12 @@ where
 			.node(self.receiver.clone())
 			.to_string()
 	}
+	async fn conductor_model(&mut self) -> Result<Option<aidash_domain::TaskModel>> {
+		let tenant = self.access.identity.tenant.clone();
+		super::conductor_model::read(&mut **self.access.tx, &tenant)
+			.await
+			.map_err(Into::into)
+	}
 	async fn receiver_resource(&mut self) -> Result<Resource> {
 		self.access
 			.node_resource(&self.receiver)
@@ -774,6 +780,14 @@ impl PeerAdmissionScope for Owned {
 		let result: NativeResult<()> = async {
 			let access = &mut *self.access;
 			let d = description;
+			crate::apps::workspaces::repositories::conducted::receive(
+				access,
+				&self.runtime,
+				&self.receiver,
+				id,
+				d,
+			)
+			.await?;
 			let node = access.node_id.clone();
 			let snapshot = d.inspection.binding_snapshot.clone();
 			snapshot.validate()?;

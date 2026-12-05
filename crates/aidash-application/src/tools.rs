@@ -538,6 +538,13 @@ impl Builtin {
 		mut input: Value,
 		key: &str,
 	) -> Result<Value> {
+		if !aidash_domain::tool::conductor::permits(
+			&ctx.run.agent_id,
+			&ctx.run.agent_version,
+			self.name,
+		) {
+			return Err(Error::Forbidden);
+		}
 		arguments::omit_optional_placeholders(&self.schema, &mut input);
 		validate_arguments(&self.schema, &input)?;
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
@@ -648,7 +655,7 @@ impl Builtin {
 				let allowance = serde_json::from_value(input["allowance"].clone())
 					.map_err(|error| Error::Invalid(error.to_string()))?;
 				let create = crate::subnodes::Create {
-					leader,
+					leader: Some(leader),
 					members,
 					allowance,
 					title: input["title"].as_str().map(str::to_owned),
@@ -685,9 +692,19 @@ impl Builtin {
 					json!({"path":path,"text":text,"encoding":file.encoding.as_deref().unwrap_or("utf8"),"offset":start,"total_chars":total,"next_offset":if end < total { Some(end) } else { None }}),
 				)
 			}
-			"agent_discover" => Ok(json!(
-				ctx.operations.discover(&parse::<Search>(input)?).await?
-			)),
+			"agent_discover" => {
+				let mut search: Search = parse(input)?;
+				for filter in [
+					&mut search.query,
+					&mut search.capability,
+					&mut search.language,
+					&mut search.tag,
+					&mut search.model,
+				] {
+					*filter = filter.take().filter(|value| !value.trim().is_empty());
+				}
+				Ok(json!(ctx.operations.discover(&search).await?))
+			}
 			"task_create" => {
 				let assignee = input.get("assignee").cloned();
 				let delegate = if assignee.is_some() {
@@ -1021,10 +1038,21 @@ impl Builtin {
 						"use browser_handover to hand the browser to a person".into(),
 					));
 				}
-				let request = ctx
-					.operations
-					.human_request(kind, required(&input, "prompt")?, key)
-					.await?;
+				let prompt = required(&input, "prompt")?;
+				let request = if let Some(participant) = input.get("participant") {
+					ctx.operations
+						.ask_participant(
+							participant.as_str().ok_or_else(|| {
+								Error::Invalid("Name a person Participant.".into())
+							})?,
+							kind,
+							prompt,
+							key,
+						)
+						.await?
+				} else {
+					ctx.operations.human_request(kind, prompt, key).await?
+				};
 				Ok(json!({"human_request_id":request.id}))
 			}
 			"capability_search"
@@ -1034,6 +1062,11 @@ impl Builtin {
 			| "skill_asset_read" => exposure::invoke(self.name, ctx, input).await,
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
 				ctx.operations.duty(key, self.name, input).await
+			}
+			op if aidash_domain::tool::conductor::TOOLS.contains(&op)
+				|| aidash_domain::topology::team::TOOLS.contains(&op) =>
+			{
+				ctx.operations.conduct(op, input, key).await
 			}
 			op if aidash_domain::tool::configurator::TOOLS.contains(&op) => {
 				ctx.operations.configure(op, input).await
@@ -1133,8 +1166,8 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "agent_discover",
 			contract: aidash_domain::tool::builtin_contract("agent_discover")
 				.expect("declared builtin"),
-			description: "Find local and federated agents by capability, skill, tag, language or model. Choose an exact node_id, entity id and version from these results.",
-			schema: json!({"type":"object","properties":{"capability":string,"language":string,"skill":string,"tag":string,"model":string,"query":string},"additionalProperties":false}),
+			description: "Find local and federated agents by query, capability, tag, language or model. Choose an exact node_id, entity id and version from these results.",
+			schema: json!({"type":"object","properties":{"capability":string,"language":string,"tag":string,"model":string,"query":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "task_create",
@@ -1344,7 +1377,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			contract: aidash_domain::tool::builtin_contract("human_request")
 				.expect("declared builtin"),
 			description: "Ask the human for input and wait for a response. Approval requests do not grant permission until answered.",
-			schema: json!({"type":"object","required":["kind","prompt"],"properties":{"kind":{"enum":["QUESTION","APPROVAL_REQUIRED","CONFIRMATION","INFORMATION_REQUEST"]},"prompt":string},"additionalProperties":false}),
+			schema: json!({"type":"object","required":["kind","prompt"],"properties":{"kind":{"enum":["QUESTION","APPROVAL_REQUIRED","CONFIRMATION","INFORMATION_REQUEST"]},"prompt":string,"participant":{"type":"string","description":"The id of a person Participant in this Topology."}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "capability_search",
@@ -1385,12 +1418,15 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 	entries
 		.into_iter()
 		.chain(configurator::builtins())
+		.chain(conductor::builtins())
+		.chain(conductor::team_tools())
 		.map(|t| (t.name.to_owned(), t))
 		.collect()
 }
 
 pub mod agent_plugin;
 mod arguments;
+mod conductor;
 pub mod configurator;
 pub mod exposure;
 #[cfg(test)]

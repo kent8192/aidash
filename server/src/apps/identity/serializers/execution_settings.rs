@@ -10,6 +10,7 @@ pub struct TenantExecutionSettings {
 	/// Consecutive Lease Recoveries before a Crash Loop Failure: 1 to 20, 5 by
 	/// default.
 	pub lease_recovery_limit: u32,
+	pub archived_thread_retention_days: u32,
 	/// Effective maximum files per Completion Message.
 	pub completion_attachment_files: u64,
 	/// Effective maximum total bytes per Completion Message.
@@ -25,6 +26,7 @@ pub struct TenantExecutionSettings {
 #[serde(deny_unknown_fields)]
 pub struct TenantExecutionSettingsUpdate {
 	pub lease_recovery_limit: u32,
+	pub archived_thread_retention_days: Option<u32>,
 	pub expected_revision: i64,
 }
 
@@ -43,6 +45,7 @@ impl TenantExecutionSettings {
 				.completion_attachment_bytes
 				.unwrap_or(file.completion_attachment_bytes),
 			revision: stored.revision,
+			archived_thread_retention_days: stored.archived_thread_retention_days,
 			updated_at: stored.updated_at,
 			updated_by: stored.updated_by,
 		}
@@ -53,4 +56,19 @@ impl TenantExecutionSettings {
 #[serde(deny_unknown_fields)]
 pub struct GoalJudgeModel {
 	pub model: Option<aidash_domain::registry::EntityRef>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConductorModel {
+	pub task_model: Option<aidash_domain::TaskModel>,
+}
+
+/// The settings page picks the model and Node. The host owns the team.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfiguratorThread {
+	pub request: String,
+	pub task_model: Option<aidash_domain::TaskModel>,
+	pub node: Option<aidash_domain::nodes::NodeName>,
 }

@@ -89,16 +89,21 @@ impl ExecutionStore for RunStore {
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
-		let (sql, values) = Query::select()
+		let task_events = match run.recovery.handoff_task {
+			Some(task) => format!("thread_task:{task}:%"),
+			None => "thread_task:%".to_owned(),
+		};
+		let reasons = reinhardt::query::Condition::any()
+			.add(Expr::col("reason").like(task_events))
+			.add(Expr::col("reason").like("duty_event:%"));
+		let mut query = Query::select();
+		query
 			.columns([Alias::new("generation"), Alias::new("reason")])
 			.from(Alias::new("run_activations"))
 			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 			.and_where(Expr::col("generation").gt(Expr::value(after)))
-			.cond_where(
-				reinhardt::query::Condition::any()
-					.add(Expr::col("reason").like("thread_task:%"))
-					.add(Expr::col("reason").like("duty_event:%")),
-			)
+			.cond_where(reasons.clone());
+		let (sql, values) = query
 			.order_by(Alias::new("generation"), Order::Desc)
 			.limit(THREAD_EVENT_WINDOW)
 			.build(PostgresQueryBuilder);
@@ -200,11 +205,7 @@ impl ExecutionStore for RunStore {
 				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 				.and_where(Expr::col("generation").gt(Expr::value(after)))
 				.and_where(Expr::col("generation").lt(Expr::value(oldest.generation)))
-				.cond_where(
-					reinhardt::query::Condition::any()
-						.add(Expr::col("reason").like("thread_task:%"))
-						.add(Expr::col("reason").like("duty_event:%")),
-				)
+				.cond_where(reasons)
 				.build(PostgresQueryBuilder);
 			let row = tx
 				.fetch_one(&sql, convert_values(values))
@@ -707,7 +708,22 @@ impl ExecutionHome for NativeHome {
 	}
 
 	async fn task(&self) -> Result<Task> {
-		Home::task(&self.0).await.map_err(Into::into)
+		let mut task = Home::task(&self.0).await?;
+		if self.0.run.agent_id == aidash_domain::tool::conductor::ID && self.0.local() {
+			let authority = self
+				.0
+				.authority
+				.as_ref()
+				.ok_or(aidash_application::Error::Forbidden)?;
+			let context = authority.conductor_context(task.thread_id).await?;
+			if !context.references.is_empty() {
+				task.requirements["referenced_threads"] = serde_json::to_value(context.references)?;
+			}
+			if let Some(choice) = context.saved_topology {
+				task.requirements["saved_topology"] = choice;
+			}
+		}
+		Ok(task)
 	}
 	async fn claim(&self, task: &Task, agent: &Entry) -> Result<Task> {
 		Home::claim(&self.0, task, agent).await.map_err(Into::into)
@@ -772,6 +788,16 @@ impl ExecutionHome for NativeHome {
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		self.0
 			.record_goal_verdict(verdict)
+			.await
+			.map_err(Into::into)
+	}
+	async fn handoff_answer(&self, task: Uuid) -> Result<Option<String>> {
+		self.0
+			.authority
+			.as_ref()
+			.or(self.0.receiver.as_ref())
+			.ok_or(aidash_application::Error::Forbidden)?
+			.handoff_answer(&self.0.run, task)
 			.await
 			.map_err(Into::into)
 	}
@@ -1911,7 +1937,7 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 			run,
 		)
 		.await?;
-		if self
+		if let Some(coordination) = self
 			.authority
 			.as_ref()
 			.expect("checked above")
@@ -1919,7 +1945,7 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 			.subnode_tool_filter(&mut tools)
 			.await?
 		{
-			for name in aidash_domain::subnodes::COORDINATION_TOOLS {
+			for name in &coordination {
 				if let Some(existing) = tools.get(*name) {
 					// Only the matching builtin may occupy a mandatory alias.
 					let is_matching = match existing.contract().identity {
@@ -1965,6 +1991,9 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 				let note = handed.map(|(creator, range)| format!(" The creating Run handed this Task journal range {} through {}. Set run_id to {} and request only this range to inspect it. Omit run_id to inspect your own Journal.", range.from_seq, range.through_seq, creator));
 				tools.insert((*name).to_owned(), providers.intrinsic_tool(name, note)?);
 			}
+		}
+		if run.agent_id == aidash_domain::tool::conductor::ID {
+			tools.retain(|name, _| aidash_domain::tool::conductor::allows(name));
 		}
 		// Last, so the coordination and journal tools added above are filtered too.
 		self.authority

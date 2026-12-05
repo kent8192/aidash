@@ -1,0 +1,185 @@
+//! A Card represents the latest Root Task of a direct Thread or the sole
+//! Root Task of a conducted Thread.
+use crate::TaskStatus;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "ThreadEnding")]
+pub enum Ending {
+	Completed,
+	Cancelled,
+	Abandoned,
+}
+
+impl Ending {
+	pub fn from_root(status: TaskStatus) -> Option<Self> {
+		match status {
+			TaskStatus::Completed => Some(Self::Completed),
+			TaskStatus::Cancelled => Some(Self::Cancelled),
+			TaskStatus::Abandoned => Some(Self::Abandoned),
+			_ => None,
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "KanbanColumn")]
+pub enum Column {
+	Planning,
+	YourTurn,
+	Doing,
+	Stuck,
+	Ended,
+}
+
+pub struct CardState {
+	pub conducted: bool,
+	pub closed: bool,
+	pub root: TaskStatus,
+	pub root_paused: bool,
+	pub waiting_for_person: bool,
+	pub has_team: bool,
+}
+
+impl CardState {
+	pub fn column(&self) -> Column {
+		if self.closed || (!self.conducted && Ending::from_root(self.root).is_some()) {
+			Column::Ended
+		} else if self.waiting_for_person {
+			Column::YourTurn
+		} else if self.root_paused || matches!(self.root, TaskStatus::Blocked | TaskStatus::Failed)
+		{
+			Column::Stuck
+		} else if self.conducted && !self.has_team {
+			Column::Planning
+		} else {
+			Column::Doing
+		}
+	}
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "KanbanCard")]
+pub struct Card {
+	pub thread_id: uuid::Uuid,
+	/// Node-local Card number, displayed as T-<number>.
+	pub number: i64,
+	#[serde(default)]
+	pub from_another_node: bool,
+	pub title: String,
+	pub conducted: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub shape: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub why: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub participant_count: Option<u32>,
+	pub requester: String,
+	pub column: Column,
+	pub ending: Option<Ending>,
+	pub open_questions: u64,
+	pub open_approvals: u64,
+	pub tasks_by_status: std::collections::BTreeMap<String, u64>,
+	pub last_changed_at: chrono::DateTime<chrono::Utc>,
+	pub closed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "KanbanPage")]
+pub struct Page {
+	pub cards: Vec<Card>,
+	pub next_cursor: Option<i64>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "Kanban")]
+pub struct Board {
+	#[serde(default)]
+	pub duty_stacks: std::collections::BTreeMap<uuid::Uuid, Vec<Card>>,
+	pub planning: Page,
+	pub your_turn: Page,
+	pub doing: Page,
+	pub stuck: Page,
+	pub ended: Page,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Cursors {
+	pub planning: Option<i64>,
+	pub your_turn: Option<i64>,
+	pub doing: Option<i64>,
+	pub stuck: Option<i64>,
+	pub ended: Option<i64>,
+}
+
+pub const CARD_WINDOW: usize = 50;
+
+impl Column {
+	pub const ALL: [Self; 5] = [
+		Self::Planning,
+		Self::YourTurn,
+		Self::Doing,
+		Self::Stuck,
+		Self::Ended,
+	];
+
+	pub fn cursor(self, cursors: &Cursors) -> Option<i64> {
+		match self {
+			Self::Planning => cursors.planning,
+			Self::YourTurn => cursors.your_turn,
+			Self::Doing => cursors.doing,
+			Self::Stuck => cursors.stuck,
+			Self::Ended => cursors.ended,
+		}
+	}
+}
+
+impl Board {
+	pub fn page_mut(&mut self, column: Column) -> &mut Page {
+		match column {
+			Column::Planning => &mut self.planning,
+			Column::YourTurn => &mut self.your_turn,
+			Column::Doing => &mut self.doing,
+			Column::Stuck => &mut self.stuck,
+			Column::Ended => &mut self.ended,
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn card_column_follows_root_lifecycle_and_human_work() {
+		let mut card = CardState {
+			conducted: true,
+			closed: false,
+			root: TaskStatus::Open,
+			root_paused: false,
+			waiting_for_person: false,
+			has_team: false,
+		};
+		assert_eq!(card.column(), Column::Planning);
+		card.conducted = false;
+		assert_eq!(card.column(), Column::Doing);
+		card.root = TaskStatus::Failed;
+		assert_eq!(card.column(), Column::Stuck);
+		card.waiting_for_person = true;
+		assert_eq!(card.column(), Column::YourTurn);
+		for status in [
+			TaskStatus::Completed,
+			TaskStatus::Cancelled,
+			TaskStatus::Abandoned,
+		] {
+			card.root = status;
+			assert_eq!(card.column(), Column::Ended);
+		}
+		card.conducted = true;
+		card.closed = true;
+		assert_eq!(card.column(), Column::Ended);
+	}
+}

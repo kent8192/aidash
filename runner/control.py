@@ -29,7 +29,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from allocation_usage import AllocationJournal, FINALIZER
 from runner_journal import Rejected, identity, save, sync_directory
-from execution_pod import (ExecutionPodController, ExecutionPodError, preview_ingress_from_legacy,
+from execution_pod import (ExecutionPodController, ExecutionPodError, PodStartupWait, preview_ingress_from_legacy,
                            v2_network_policy, v2_preview_ingress, quantity_bytes)
 
 TERMINAL = {"completed", "cancelled", "failed", "uncertain"}
@@ -513,7 +513,16 @@ class Runner(AllocationJournal):
                 self.task_pods.deadlines[(allocation, 1)] = int(time.time()) + 1900
                 controller = self.task_pods.controller(binding)
                 controller.admitted = True  # Only the disposable probe may run before admission.
-                controller.ensure(dict(settings, placement=binding, _admission=True))
+                deadline = time.monotonic() + 300
+                while True:
+                    try:
+                        controller.ensure(dict(settings, placement=binding, _admission=True))
+                        break
+                    except PodStartupWait as wait:
+                        if wait.code != 'startup_timeout' or time.monotonic() >= deadline:
+                            raise
+                        # Retain a healthy probe's Pod while the image-root copy finishes.
+                        time.sleep(1)
             except Exception as failure:
                 error = str(failure) or type(failure).__name__
                 cache_full = isinstance(failure, ExecutionPodError) and failure.code == 'node_cache_full'

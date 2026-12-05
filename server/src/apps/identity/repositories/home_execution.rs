@@ -159,6 +159,10 @@ impl HomeScope for Scope {
 			return Err(aidash_application::Error::Forbidden);
 		}
 		let task = self.access.task_read(binding.task_id).await?;
+		let routed = super::remote_commands::humans::asking_run(&mut **self.access.tx, task.id)
+			.await?
+			.is_some();
+		let requester = !routed || self.requester_grant(task.id, grant).await?.is_some();
 		let resource = self.access.task_resource(&task).await?;
 		let mut visible = vec![];
 		for request in
@@ -166,6 +170,9 @@ impl HomeScope for Scope {
 		{
 			if request.run_id != admission || request.thread_id != task.thread_id {
 				return Err(aidash_application::Error::Forbidden);
+			}
+			if routed && (request.kind != "APPROVAL_REQUIRED" || !requester) {
+				continue;
 			}
 			let human = self.access.resource(
 				"human_request",

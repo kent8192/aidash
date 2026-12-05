@@ -124,6 +124,17 @@ impl CatalogApprovalScope for TenantCatalog<'_> {
 	fn actor(&self) -> &str {
 		&self.access.identity.subject
 	}
+	fn direct_person(&self) -> bool {
+		let subject = &self.access.identity.subject;
+		self.access.subjects.as_slice() == std::slice::from_ref(subject)
+			&& self
+				.access
+				.snapshot
+				.bundle
+				.subjects
+				.get(subject)
+				.is_some_and(|s| s.kind == aidash_domain::policy::SubjectKind::User)
+	}
 	async fn definition(&mut self, reference: &EntityRef) -> Result<Entry> {
 		definition(&mut self.access.tx, reference).await
 	}

@@ -32,6 +32,7 @@ impl TenantAdministrations {
 						tx,
 						&tenant,
 						update.lease_recovery_limit,
+						update.archived_thread_retention_days,
 						update.expected_revision,
 						&by.decision_actor(),
 					)
@@ -99,6 +100,49 @@ impl TenantAdministrations {
 				Ok(
 					super::super::serializers::execution_settings::GoalJudgeModel {
 						model: goal_judge::read(tx, &tenant).await?,
+					},
+				)
+			})
+			.await;
+		self.finish(&administrator, result).await
+	}
+}
+impl TenantAdministrations {
+	pub(crate) async fn conductor_model(
+		&self,
+		actor: Actor,
+		origin: Option<BrowserOrigin>,
+		tenant: String,
+		update: Option<super::super::serializers::execution_settings::ConductorModel>,
+	) -> Result<super::super::serializers::execution_settings::ConductorModel> {
+		use super::super::repositories::conductor_model;
+		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let result = self
+			.runtime
+			.store
+			.pool
+			.atomic(&administrator.scope()?, async |tx| {
+				if let Some(update) = update {
+					administrator.locked_for(tx, TENANT_UPDATE, true).await?;
+					conductor_model::set(tx, &tenant, update.task_model.as_ref()).await?;
+					let by = AdministrationActor::TenantAdministrator(administrator.clone());
+					by.record(
+						tx,
+						AdministrationEvent {
+							action: TENANT_UPDATE,
+							identity: None,
+							registration: None,
+							mapping: None,
+							tenant: Some(&tenant),
+							subject: None,
+							invitation: None,
+						},
+					)
+					.await?;
+				}
+				Ok(
+					super::super::serializers::execution_settings::ConductorModel {
+						task_model: conductor_model::read(tx, &tenant).await?,
 					},
 				)
 			})

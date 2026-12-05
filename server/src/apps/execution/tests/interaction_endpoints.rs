@@ -618,17 +618,17 @@ async fn a_worker_leaves_future_run_state_intact_until_the_person_cancels(
 	};
 	assert!(!harness.worker_once().await.unwrap());
 	let path = format!("/api/executions/{}", run.id);
-	// A detail read derives the Run's media input routes from its state, so a
-	// state a newer worker wrote is reported as the capability gap instead of
-	// being rendered. The Run itself stays untouched.
-	let refused = execution.subject.get(&path).await.unwrap();
-	let refused = assert_json(refused, 409);
+	let detail = assert_json(execution.subject.get(&path).await.unwrap(), 200);
+	assert_eq!(detail["run"]["control"], "ACTIVE");
+	assert_eq!(detail["run"]["phase"], "READY");
+	assert!(detail["run"]["state"].is_null(), "{detail}");
+	assert_eq!(detail["media_input_routes"], json!([]));
 	assert!(
-		refused["error"]
+		detail["run"]["state_error"]
 			.as_str()
 			.unwrap()
 			.contains("run state version 2"),
-		"{refused}"
+		"{detail}"
 	);
 	let still_pending = app
 		.database

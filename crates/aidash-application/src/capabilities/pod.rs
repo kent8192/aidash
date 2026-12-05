@@ -180,6 +180,7 @@ pub fn observe(operation: &PodOperation, reply: &CommandResult, now: f64) -> (St
 	let status = reply.status.as_str();
 	let object = result.as_object_mut().expect("object result");
 	object.remove("dispatch_pending");
+	object.remove("pod_admission_pending");
 	// The Runner's journal holds the output; there is no `/v1` receipt to ACK.
 	object.insert("runner_acknowledged".into(), json!(true));
 	object.insert("pod_status".into(), json!(status));
@@ -359,6 +360,7 @@ fn refused(operation: &PodOperation, code: &str, message: &str) -> Value {
 	}
 	let object = result.as_object_mut().expect("object result");
 	object.remove("dispatch_pending");
+	object.remove("pod_admission_pending");
 	object.insert("runner_acknowledged".into(), json!(true));
 	object.insert("termination_confirmed".into(), json!(true));
 	object.insert("effects_may_have_occurred".into(), json!(false));
@@ -480,35 +482,46 @@ async fn submit(
 					| ExecutionPodErrorCode::AdmissionUnverified
 					| ExecutionPodErrorCode::PodUpdating
 			);
-			if code == ExecutionPodErrorCode::QueueFull
-				&& current.result["admission_wait_since"].is_null()
-			{
+			if code == ExecutionPodErrorCode::QueueFull {
+				// Command Admission has its own deadline, starting at the first refusal.
+				let now = chrono::Utc::now();
+				let mut current = current;
+				if current.result["admission_wait_since"].is_null() {
+					let mut result = current.result.clone();
+					result["admission_wait_since"] = json!(now.timestamp_millis() as f64 / 1000.0);
+					repository
+						.save(operation.id, &current.state, &current.state, &result)
+						.await?;
+					current = repository.load(operation.id).await?;
+				}
+				let started_at = current.result["admission_wait_since"]
+					.as_f64()
+					.and_then(|seconds| {
+						chrono::DateTime::from_timestamp_millis((seconds * 1000.0).round() as i64)
+					})
+					.unwrap_or(now);
+				return Err(Error::Port(Box::new(crate::recovery::DependencyWait {
+					service: "Scratch Space".into(),
+					reason: message,
+					asked: None,
+					started_at,
+					next_try: now + chrono::Duration::seconds(10),
+				})));
+			}
+			if code == ExecutionPodErrorCode::PodUnavailable {
 				let mut result = current.result.clone();
-				result["admission_wait_since"] = json!(now());
+				result["pod_admission_pending"] = json!(true);
 				repository
 					.save(operation.id, &current.state, &current.state, &result)
 					.await?;
 			} else if !unsent {
 				let mut result = current.result.clone();
-				result
-					.as_object_mut()
-					.expect("submitted operation")
-					.remove("dispatch_pending");
+				let object = result.as_object_mut().expect("submitted operation");
+				object.remove("dispatch_pending");
+				object.remove("pod_admission_pending");
 				repository
 					.save(operation.id, &operation.state, "submitted", &result)
 					.await?;
-			}
-			if code == ExecutionPodErrorCode::QueueFull {
-				// Waiting for room in the Scratch Space is a Command Admission wait,
-				// not a dependency Outage: wake at most every ten seconds.
-				let now = chrono::Utc::now();
-				return Err(Error::Port(Box::new(crate::recovery::DependencyWait {
-					service: "Scratch Space".into(),
-					reason: message,
-					asked: None,
-					started_at: now,
-					next_try: now + chrono::Duration::seconds(10),
-				})));
 			}
 			if let Some(wait) = context.refused(&code, &message).await {
 				return Err(Error::Port(Box::new(wait)));
@@ -713,6 +726,28 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			submit(repository, &submitted, &context).await
 		}
 		"submitted" if dispatch_pending && !operation.run_finished && !operation.run_cancelled => {
+			// A confirmed pre-dispatch refusal can restart admission on the same
+			// fenced placement. A lost dispatch reply still follows Runner idempotency.
+			if operation.result["pod_admission_pending"] == true
+				&& let Err(error) = context.runtime.try_ensure(&context.settings).await
+			{
+				return match error {
+					ExecutionPodError::Remote {
+						code: ExecutionPodErrorCode::StaleGeneration,
+						..
+					} => Ok(()),
+					ExecutionPodError::Remote { code, message }
+						if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
+					{
+						Err(Error::Port(Box::new(PodOutage {
+							code,
+							message,
+							may_have_run: false,
+						})))
+					}
+					other => Err(tool_error(other)),
+				};
+			}
 			submit(repository, &operation, &context).await
 		}
 		"cancelling" | "submitted" | "running" => {

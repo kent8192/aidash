@@ -93,6 +93,34 @@ impl ChannelAttachment {
 			.map_err(FrameworkError::from)?
 			.is_empty())
 	}
+	/// Attach the existing content objects (or legacy bytes) to a new
+	/// same-Tenant message. Both the message and its references commit together.
+	pub(crate) async fn copy_message(
+		tx: &mut dyn TransactionExecutor,
+		source: &aidash_domain::Message,
+		destination: &aidash_domain::Message,
+	) -> Result<()> {
+		let attachments = Self::objects()
+			.filter(Self::field_thread_id().eq(source.thread_id))
+			.filter(Self::field_message_key().eq(Some(source.id)))
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(FrameworkError::from)?;
+		for mut attachment in attachments {
+			attachment.id = Uuid::new_v4();
+			attachment.idempotency_key = attachment.id;
+			attachment.thread_id = destination.thread_id;
+			attachment.thread = ForeignKeyField::new();
+			attachment.message_key = Some(destination.id);
+			attachment.planned_completion = None;
+			Self::objects()
+				.insert_with_executor(&mut *tx, &attachment)
+				.await
+				.map_err(FrameworkError::from)?;
+		}
+		Ok(())
+	}
+
 	pub(crate) async fn stage_completion(
 		tx: &mut dyn TransactionExecutor,
 		input: CompletionAttachment<'_>,

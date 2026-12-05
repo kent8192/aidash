@@ -22,6 +22,11 @@ pub struct ExecutionGrant {
 }
 impl ExecutionGrant {
 	fn agent_matches(&self, node: &str, run: &RunMetadata) -> bool {
+		if run.agent_id == crate::tool::conductor::ID {
+			return crate::tool::conductor::supports_version(&run.agent_version)
+				&& self.run_id == run.id
+				&& self.subject_chain.as_slice() == std::slice::from_ref(&self.root_subject);
+		}
 		self.subject_chain.first() == Some(&self.root_subject)
 			&& self.subject_chain.last()
 				== Some(&agent_subject(node, &run.agent_id, &run.agent_version))

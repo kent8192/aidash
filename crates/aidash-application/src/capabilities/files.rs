@@ -366,13 +366,17 @@ impl DeferredPodFile {
 		} = self;
 		let pod = &access.pod;
 		let result = match operation {
-			PodFile::Read(read, bytes) => {
-				PodFileResult::Read(pod_files::read(pod, read, bytes).await?)
-			}
+			PodFile::Read(read, bytes) => PodFileResult::Read(
+				pod_files::read(pod, read, bytes)
+					.await
+					.map_err(stale_read)?,
+			),
 			// The Runner stops at the slice and answers with a cursor; it never refuses for time.
-			PodFile::Search(search, limits) => {
-				PodFileResult::Read(pod_files::search(pod, search, limits).await?)
-			}
+			PodFile::Search(search, limits) => PodFileResult::Read(
+				pod_files::search(pod, search, limits)
+					.await
+					.map_err(stale_read)?,
+			),
 			PodFile::Patch {
 				patch,
 				key,
@@ -392,6 +396,24 @@ impl DeferredPodFile {
 			input,
 		})
 	}
+}
+
+/// A stale fenced read has no effects to recover. Finish this invocation
+/// with a recoverable tool result so the Run can use a current placement or
+/// verify an already published attachment.
+fn stale_read(error: Error) -> Error {
+	use crate::ports::capabilities::execution_pod::{ExecutionPodErrorCode, PodOutage};
+	if let Error::Port(source) = &error
+		&& source
+			.downcast_ref::<PodOutage>()
+			.is_some_and(|outage| outage.code == ExecutionPodErrorCode::StaleGeneration)
+	{
+		return Error::Conflict(
+			"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
+				.into(),
+		);
+	}
+	error
 }
 
 impl CompletedPodFile {

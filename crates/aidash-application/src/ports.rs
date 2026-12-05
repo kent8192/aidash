@@ -215,8 +215,6 @@ pub mod semantic;
 
 pub mod authorization;
 
-pub mod graph;
-
 pub mod capabilities;
 
 pub mod transactions;

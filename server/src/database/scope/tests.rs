@@ -137,6 +137,11 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/workspaces/sql/forward/0033_duty_halts.sql",
 			"migrations/workspaces/sql/forward/0067_task_duty_start.sql",
 			"migrations/workspaces/sql/forward/0071_node_scratch_spaces.sql",
+			// The Card-number backfill ranks and writes every Tenant's Threads
+			// and Nodes; it opens Deployment Scope in one atomic migration.
+			"migrations/workspaces/sql/forward/0074_card_number_backfill.sql",
+			// Nested Threads take their parent Card's owner and state in one pass.
+			"migrations/workspaces/sql/forward/0077_existing_card_links.sql",
 		]
 	);
 	for path in migration_openers {

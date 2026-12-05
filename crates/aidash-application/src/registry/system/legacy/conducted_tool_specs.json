@@ -1,0 +1,93 @@
+{
+  "agent_discover": {
+    "name": "agent_discover",
+    "description": "Find local and federated agents by capability, skill, tag, language or model. Choose an exact node_id, entity id and version from these results.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "capability": {
+          "type": "string"
+        },
+        "language": {
+          "type": "string"
+        },
+        "skill": {
+          "type": "string"
+        },
+        "tag": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "goal_propose": {
+    "name": "goal_propose",
+    "description": "Propose the completion conditions for this Root Task.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "goal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "saved_topology": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": ["id", "version"]
+        }
+      },
+      "additionalProperties": false,
+      "required": ["goal"]
+    }
+  },
+  "work_handoff": {
+    "name": "work_handoff",
+    "description": "Hand work to the Entry Point. To answer a receiving Node, copy the question identifiers it supplied and put the answer in instruction.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "instruction": {
+          "type": "string",
+          "minLength": 1
+        },
+        "question": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "grant": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "request": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "additionalProperties": false,
+          "required": ["task", "grant", "request"]
+        }
+      },
+      "additionalProperties": false,
+      "required": ["instruction"]
+    }
+  }
+}

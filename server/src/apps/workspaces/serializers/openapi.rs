@@ -1,6 +1,7 @@
 //! OpenAPI payload contracts for native endpoints.
 use super::super::views;
 use crate::apps::federation::remote::serializers::actions::SentResponse;
+use crate::apps::workspaces::repositories::topology::{CardTopology, ThreadDetail};
 use crate::apps::workspaces::serializers::channels::ChannelAttachment;
 use crate::apps::workspaces::serializers::channels::ChannelAttachmentDescription;
 use crate::apps::workspaces::serializers::channels::ChannelAttachmentFromUpload;
@@ -11,7 +12,6 @@ use crate::apps::workspaces::serializers::channels::ChannelMessagePage;
 use crate::apps::workspaces::serializers::entities::NewTask;
 use crate::apps::workspaces::serializers::entities::Task;
 use crate::apps::workspaces::serializers::entities::Thread;
-use crate::apps::workspaces::serializers::entities::ThreadSnapshot;
 use crate::apps::workspaces::serializers::management::AbandonInput;
 use crate::apps::workspaces::serializers::management::MessageInput;
 use crate::apps::workspaces::serializers::management::ThreadInput;
@@ -25,6 +25,30 @@ use crate::{Result, config::openapi::Contracts};
 use reinhardt::rest::openapi::OpenApiSchema;
 
 pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) -> Result<()> {
+	contracts.response::<_, aidash_domain::threads::kanban::Board>(
+		document,
+		views::management::kanban,
+		200,
+		"application/json",
+	)?;
+	contracts
+		.query::<_, aidash_domain::threads::kanban::Cursors>(document, views::management::kanban)?;
+	contracts.path(document, views::management::kanban, &["String"])?;
+	contracts.response::<_, super::management::ThreadVisibility>(
+		document,
+		views::management::set_thread_visibility,
+		200,
+		"application/json",
+	)?;
+	contracts.request::<_, super::management::ThreadVisibility>(
+		document,
+		views::management::set_thread_visibility,
+	)?;
+	contracts.path(
+		document,
+		views::management::set_thread_visibility,
+		&["String"],
+	)?;
 	// Duties (#1011, from the Schedules of #557).
 	{
 		use super::duties::{
@@ -246,7 +270,53 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.request::<_, ThreadInput>(document, views::management::thread_create)?;
-	contracts.response::<_, ThreadSnapshot>(
+	contracts.path(document, views::management::save_topology, &["Uuid"])?;
+	contracts.request::<_, super::management::SaveTopology>(
+		document,
+		views::management::save_topology,
+	)?;
+	contracts.response::<_, crate::apps::registry::serializers::contracts::RegistryCreateResult>(
+		document,
+		views::management::save_topology,
+		200,
+		"application/json",
+	)?;
+	use super::super::repositories::{
+		topology_history::{HistoryPage, HistoryQuery},
+		topology_requests::{EditRequest, PostedRequest},
+	};
+	contracts.path(document, views::management::topology_history, &["Uuid"])?;
+	contracts.query::<_, HistoryQuery>(document, views::management::topology_history)?;
+	contracts.response::<_, HistoryPage>(
+		document,
+		views::management::topology_history,
+		200,
+		"application/json",
+	)?;
+	contracts.path(document, views::management::topology_request, &["Uuid"])?;
+	contracts.request::<_, EditRequest>(document, views::management::topology_request)?;
+	contracts.response::<_, PostedRequest>(
+		document,
+		views::management::topology_request,
+		200,
+		"application/json",
+	)?;
+	contracts.request_header::<_, uuid::Uuid>(
+		document,
+		views::management::topology_request,
+		"Idempotency-Key",
+	)?;
+	for status in [400, 403, 404, 409] {
+		contracts.empty(document, views::management::topology_request, status)?;
+	}
+	contracts.path(document, views::management::topology, &["Uuid"])?;
+	contracts.response::<_, CardTopology>(
+		document,
+		views::management::topology,
+		200,
+		"application/json",
+	)?;
+	contracts.response::<_, ThreadDetail>(
 		document,
 		views::management::thread_get,
 		200,

@@ -31,6 +31,9 @@ pub(crate) async fn has_source(
 	tenant: &str,
 	entry: &Entry,
 ) -> Result<bool> {
+	if entry.kind == "topology" {
+		return Ok(false);
+	}
 	let rows = AuthorizationCatalog::objects()
 		.filter(AuthorizationCatalog::field_tenant().eq(tenant.to_owned()))
 		.filter(AuthorizationCatalog::field_entry_key().eq(entry.id.clone()))

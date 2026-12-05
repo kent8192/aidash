@@ -1,0 +1,462 @@
+//! Project the caller's readable top-level Threads into independently paged columns.
+use crate::{Result, authorization::access::Access, database::native};
+use aidash_domain::{HumanRequest, Task, nodes::NodeName, threads::kanban::*};
+use chrono::{DateTime, Duration, Utc};
+use reinhardt::query::{
+	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use std::collections::{BTreeMap, HashSet};
+use uuid::Uuid;
+
+struct Candidate {
+	duty_id: Option<Uuid>,
+	id: Uuid,
+	title: String,
+	created_by: String,
+	card_number: i64,
+	created_at: DateTime<Utc>,
+	closed_at: Option<DateTime<Utc>>,
+	conducted: bool,
+	has_team: bool,
+	from_another_node: bool,
+}
+crate::native_record!(Candidate {
+	duty_id,
+	id,
+	title,
+	created_by,
+	card_number,
+	created_at,
+	closed_at,
+	conducted,
+	from_another_node,
+	has_team
+});
+
+pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors) -> Result<Board> {
+	access.use_node(node.clone()).await?;
+	let mut board = Board::default();
+	let cutoff = Utc::now() - Duration::days(30);
+	for column in Column::ALL {
+		let page = board.page_mut(column);
+		let mut before = column.cursor(cursors);
+		'scan: loop {
+			let mut q = candidates(access, &node);
+			q.and_where(Expr::col("archived_at").is_null())
+				.and_where(card_duty().is_null())
+				.and_where(column_candidates(column))
+				.order_by(Alias::new("card_number"), Order::Desc)
+				.limit(CARD_WINDOW as u64 + 1);
+			if let Some(n) = before {
+				q.and_where(Expr::col("card_number").lt(Expr::value(n)));
+			}
+			let rows: Vec<Candidate> = native::query_as(&q.to_string(PostgresQueryBuilder))
+				.fetch_all(&mut **access.tx)
+				.await?;
+			let more = rows.len() > CARD_WINDOW;
+			for row in rows {
+				before = Some(row.card_number);
+				if !access.allowed(row.id, "thread.read").await? {
+					continue;
+				}
+				if let Some(card) = card(access, row, cutoff).await?
+					&& card.column == column
+				{
+					if page.cards.len() == CARD_WINDOW {
+						page.next_cursor = page.cards.last().map(|card| card.number);
+						break 'scan;
+					}
+					page.cards.push(card);
+				}
+			}
+			if !more {
+				break;
+			}
+		}
+	}
+	let mut open = candidates(access, &node);
+	open.and_where(card_duty().is_not_null())
+		.and_where(Expr::col("closed_at").is_null())
+		.order_by(Alias::new("card_number"), Order::Desc);
+	let rows: Vec<Candidate> = native::query_as(&open.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut **access.tx)
+		.await?;
+	for row in rows {
+		push_duty_card(access, &mut board, row).await?;
+	}
+
+	let mut ended = BTreeMap::<Uuid, usize>::new();
+	let mut cursor = None;
+	loop {
+		let mut closed = candidates(access, &node);
+		closed
+			.and_where(card_duty().is_not_null())
+			.and_where(Expr::col("closed_at").is_not_null())
+			.order_by(Alias::new("closed_at"), Order::Desc)
+			.order_by(Alias::new("card_number"), Order::Desc)
+			.limit(CARD_WINDOW as u64);
+		if let Some((at, number)) = cursor {
+			closed.and_where(
+				Expr::col("closed_at")
+					.lt(Expr::value(at))
+					.or(Expr::col("closed_at")
+						.eq(Expr::value(at))
+						.and(Expr::col("card_number").lt(Expr::value(number)))),
+			);
+		}
+		let full: Vec<_> = ended
+			.iter()
+			.filter(|(_, n)| **n >= 5)
+			.map(|(id, _)| Expr::value(*id))
+			.collect();
+		if !full.is_empty() {
+			closed.and_where(card_duty().is_not_in(full));
+		}
+		let rows: Vec<Candidate> = native::query_as(&closed.to_string(PostgresQueryBuilder))
+			.fetch_all(&mut **access.tx)
+			.await?;
+		let more = rows.len() == CARD_WINDOW;
+		for row in rows {
+			cursor = row.closed_at.map(|at| (at, row.card_number));
+			let Some(duty) = row.duty_id else { continue };
+			if ended.get(&duty).copied().unwrap_or_default() < 5
+				&& push_duty_card(access, &mut board, row).await?
+			{
+				*ended.entry(duty).or_default() += 1;
+			}
+		}
+		if !more {
+			break;
+		}
+	}
+	Ok(board)
+}
+
+async fn push_duty_card(access: &mut Access, board: &mut Board, row: Candidate) -> Result<bool> {
+	let Some(duty) = row.duty_id else {
+		return Ok(false);
+	};
+	if access.allowed(row.id, "thread.read").await?
+		&& let Some(card) = card(access, row, DateTime::<Utc>::MIN_UTC).await?
+	{
+		board.duty_stacks.entry(duty).or_default().push(card);
+		return Ok(true);
+	}
+	Ok(false)
+}
+
+fn card_duty() -> Expr {
+	Expr::subquery(
+		Query::select()
+			.column(Alias::new("duty_id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("thread_id").equals((Alias::new("threads"), Alias::new("id"))))
+			.and_where(Expr::col("parent_id").is_null())
+			.and_where(Expr::col((Alias::new("threads"), Alias::new("conducted"))).eq(true))
+			.order_by(Alias::new("created_at"), Order::Desc)
+			.order_by(Alias::new("id"), Order::Desc)
+			.limit(1)
+			.to_owned(),
+	)
+}
+
+fn candidates(access: &Access, node: &NodeName) -> reinhardt::query::SelectStatement {
+	let mut q = Query::select();
+	q.columns(
+		[
+			"id",
+			"title",
+			"created_by",
+			"card_number",
+			"created_at",
+			"closed_at",
+			"conducted",
+		]
+		.map(Alias::new),
+	)
+	.expr_as(
+		Expr::col("incoming_admission").is_not_null(),
+		Alias::new("from_another_node"),
+	)
+	.expr_as(root_has_team(), Alias::new("has_team"))
+	.expr_as(card_duty(), Alias::new("duty_id"))
+	.from(Alias::new("threads"))
+	.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+	.and_where(Expr::col("node").eq(node.as_str()))
+	.and_where(Expr::col("card_thread_id").is_null())
+	.and_where(Expr::col("deleted_at").is_null())
+	.and_where(
+		Expr::col("conducted")
+			.eq(false)
+			.or(Expr::col("node_readable").eq(true))
+			.or(Expr::col("created_by").eq(access.identity.subject.as_str())),
+	)
+	.and_where(
+		Expr::col("id").not_in_subquery(
+			Query::select()
+				.column(Alias::new("thread_id"))
+				.from(Alias::new("subnodes"))
+				.to_owned(),
+		),
+	);
+	q
+}
+
+// The Conductor stage supplies the team for the latest Root Task here.
+fn root_has_team() -> reinhardt::query::SimpleExpr {
+	Expr::col("topology").is_not_null()
+}
+
+pub(super) fn approval_wait() -> reinhardt::query::SimpleExpr {
+	Expr::col("phase")
+		.eq("WAITING")
+		.and(Expr::cust("COALESCE(pending #>> '{data,reason}', '')").eq("approval"))
+}
+
+// Narrow each independent cursor to possible matches before applying the
+// caller's Task, Run and human-request visibility to each Card.
+fn column_candidates(column: Column) -> reinhardt::query::SimpleExpr {
+	let thread_id = (Alias::new("threads"), Alias::new("id"));
+	let root_status = Query::select()
+		.column(Alias::new("status"))
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("thread_id").equals(thread_id.clone()))
+		.and_where(Expr::col("parent_id").is_null())
+		.order_by(Alias::new("created_at"), Order::Desc)
+		.order_by(Alias::new("id"), Order::Desc)
+		.limit(1)
+		.to_owned();
+	let ended = Expr::subquery(root_status.clone()).is_in(["COMPLETED", "CANCELLED", "ABANDONED"]);
+	match column {
+		Column::Ended => Expr::col("closed_at")
+			.is_not_null()
+			.or(Expr::col("conducted").eq(false).and(ended)),
+		Column::Planning => Expr::col("conducted")
+			.eq(true)
+			.and(Expr::col("closed_at").is_null()),
+		Column::Doing => Expr::col("conducted")
+			.eq(false)
+			.or(root_has_team())
+			.and(ended.not()),
+		Column::YourTurn => root_has_team()
+			.or(Expr::exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from(Alias::new("human_requests"))
+					.and_where(Expr::col("thread_id").equals(thread_id.clone()))
+					.and_where(Expr::col("response").is_null())
+					.to_owned(),
+			))
+			.or(Expr::exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("thread_id").equals(thread_id))
+					.and_where(approval_wait())
+					.to_owned(),
+			)),
+		Column::Stuck => Expr::subquery(root_status)
+			.is_in(["BLOCKED", "FAILED"])
+			.or(Expr::exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("thread_id").equals(thread_id))
+					.and_where(Expr::col("control").eq("PAUSED"))
+					.to_owned(),
+			)),
+	}
+}
+
+async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Result<Option<Card>> {
+	let Some(root) = super::conducted::latest_root(access, row.id).await? else {
+		return Ok(None);
+	};
+	if !access.task_visible(&root).await? {
+		return Ok(None);
+	}
+	let ending = Ending::from_root(root.status);
+	let at = if !row.conducted && ending.is_some() {
+		let sql = Query::select()
+			.column(Alias::new("created_at"))
+			.from(Alias::new("events"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(row.id)))
+			.and_where(Expr::col("kind").is_in([
+				"task.completed",
+				"task.updated",
+				"task.abandoned",
+			]))
+			.and_where(
+				Expr::cust("COALESCE(data->'task'->>'id',data->>'id')").eq(root.id.to_string()),
+			)
+			.and_where(
+				Expr::cust("COALESCE(data->'task'->>'status',data->>'status')")
+					.eq(root.status.as_str()),
+			)
+			.order_by(Alias::new("sequence"), Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder);
+		native::query_scalar(&sql)
+			.scalar_optional(&mut **access.tx)
+			.await?
+	} else {
+		row.closed_at
+	};
+	if ending.is_some() && at.is_none_or(|at| at < cutoff) {
+		return Ok(None);
+	}
+	let sql = Query::select()
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(row.id)))
+		.to_string(PostgresQueryBuilder);
+	let tasks: Vec<Task> = crate::database::query_as(&sql)
+		.fetch_all(&mut **access.tx)
+		.await?;
+	let mut children = BTreeMap::<_, Vec<_>>::new();
+	for task in tasks {
+		children.entry(task.parent_id).or_default().push(task);
+	}
+	let mut work = vec![root.clone()];
+	let team = if row.has_team {
+		crate::authorization::execution::conductor::saved(access, row.id).await?
+	} else {
+		None
+	};
+	if let Some(team) = &team {
+		let sql = Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("tasks"))
+			.and_where(
+				Expr::col("thread_id").in_subquery(
+					Query::select()
+						.column(Alias::new("thread_id"))
+						.from(Alias::new("subnodes"))
+						.and_where(Expr::col("id").eq(Expr::value(team.subnode.map(|s| s.0))))
+						.to_owned(),
+				),
+			)
+			.to_string(PostgresQueryBuilder);
+		let tasks: Vec<Task> = crate::database::query_as(&sql)
+			.fetch_all(&mut **access.tx)
+			.await?;
+		work.extend(tasks);
+	}
+	let mut ids = HashSet::new();
+	let mut counts = BTreeMap::new();
+	while let Some(task) = work.pop() {
+		if let Some(children) = children.remove(&Some(task.id)) {
+			work.extend(children);
+		}
+		if task.id == root.id || access.task_visible(&task).await? {
+			ids.insert(task.id);
+			*counts.entry(task.status.as_str().to_owned()).or_default() += 1;
+		}
+	}
+	let runs = Query::select()
+		.column(Alias::new("pending_human_request_id"))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("task_id").is_in(ids.iter().copied().map(Expr::value)))
+		.to_owned();
+	let sql = Query::select()
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("human_requests"))
+		.and_where(
+			Expr::col("id").in_subquery(runs).or(Expr::col("thread_id")
+				.eq(Expr::value(root.thread_id))
+				.and(Expr::col("participant_recipient").eq(access.identity.subject.as_str()))),
+		)
+		.and_where(
+			Expr::col("participant_recipient")
+				.is_null()
+				.or(Expr::col("participant_recipient").eq(access.identity.subject.as_str())),
+		)
+		.and_where(Expr::col("response").is_null())
+		.to_string(PostgresQueryBuilder);
+	let requests: Vec<HumanRequest> = crate::database::query_as(&sql)
+		.fetch_all(&mut **access.tx)
+		.await?;
+	let (mut questions, mut approvals) = (0, 0);
+	let sql = Query::select()
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("task_id").is_in(ids.into_iter().map(Expr::value)))
+		.and_where(approval_wait())
+		.and_where(Expr::col("pending_human_request_id").is_null())
+		.to_string(PostgresQueryBuilder);
+	let waiting: Vec<crate::domain::RunMetadata> = crate::database::query_as(&sql)
+		.fetch_all(&mut **access.tx)
+		.await?;
+	for run in waiting {
+		if access.run_visible(&run).await? {
+			approvals += 1;
+		}
+	}
+	for req in requests {
+		if access.human_visible(&req).await? {
+			if req.kind == "APPROVAL_REQUIRED" || req.kind == "CONFIRMATION" {
+				approvals += 1;
+			} else {
+				questions += 1;
+			}
+		}
+	}
+	let sql = Query::select()
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("task_executions"))
+		.and_where(super::topology::root_execution(root.id))
+		.order_by(Alias::new("created_at"), Order::Desc)
+		.order_by(Alias::new("id"), Order::Desc)
+		.limit(1)
+		.to_string(PostgresQueryBuilder);
+	let latest: Option<crate::domain::RunMetadata> = crate::database::query_as(&sql)
+		.fetch_optional(&mut **access.tx)
+		.await?;
+	let root_paused = if let Some(run) = latest {
+		run.control == aidash_domain::RunControl::Paused && access.run_visible(&run).await?
+	} else {
+		false
+	};
+	let column = CardState {
+		conducted: row.conducted,
+		closed: row.closed_at.is_some(),
+		root: root.status,
+		root_paused,
+		waiting_for_person: questions + approvals > 0,
+		has_team: row.has_team,
+	}
+	.column();
+	let sql = Query::select()
+		.column(Alias::new("created_at"))
+		.from(Alias::new("events"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(row.id)))
+		.order_by(Alias::new("sequence"), Order::Desc)
+		.limit(1)
+		.to_string(PostgresQueryBuilder);
+	let last = native::query_scalar(&sql)
+		.scalar_optional(&mut **access.tx)
+		.await?
+		.unwrap_or(row.created_at);
+	Ok(Some(Card {
+		thread_id: row.id,
+		number: row.card_number,
+		title: row.title,
+		conducted: row.conducted,
+		from_another_node: row.from_another_node,
+		shape: team
+			.as_ref()
+			.map(|t| t.document.shape.operator().name().to_owned()),
+		why: team.as_ref().map(|t| t.document.shape.why().to_owned()),
+		participant_count: team
+			.as_ref()
+			.map(|t| u32::try_from(t.document.participants.len()).unwrap_or(u32::MAX)),
+		requester: row.created_by,
+		column,
+		ending,
+		open_questions: questions,
+		open_approvals: approvals,
+		tasks_by_status: counts,
+		last_changed_at: last,
+		closed_at: at,
+	}))
+}

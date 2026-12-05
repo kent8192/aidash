@@ -1181,9 +1181,18 @@ impl Access {
 	/// dissolution takes the exclusive lock. A Run's writes are not checked here
 	/// (see `decide`): each path that writes for a Run must call
 	/// `subnodes::require_writable` first in its own transaction.
-	pub(crate) async fn ensure_subnode_writable(&mut self, thread: Uuid) -> Result<()> {
+	pub(crate) async fn ensure_thread_writable(
+		&mut self,
+		thread: Uuid,
+		action: &str,
+	) -> Result<()> {
 		use reinhardt::db::orm::{QueryRow, execution::convert_values};
 		use reinhardt::query::LockType;
+		if crate::apps::workspaces::repositories::conducted::closed(&mut self.tx, thread).await?
+			&& (action != "message.create" || self.read_run.is_some() || self.inherited_lease)
+		{
+			return Err(crate::Error::Conflict("thread is closed".into()));
+		}
 		let (sql, values) = Query::select()
 			.column(Alias::new("state"))
 			.from(Alias::new("subnodes"))
@@ -1263,17 +1272,6 @@ impl Access {
 				return Ok(Verdict::SubnodeReadOnly);
 			}
 		}
-		if self.read_run.is_none() && subnode_thread_write(action) {
-			let thread = resource
-				.attributes
-				.get("thread_id")
-				.and_then(Value::as_str)
-				.or_else(|| (resource.kind == "thread").then_some(resource.id.as_str()))
-				.and_then(|id| Uuid::parse_str(id).ok());
-			if let Some(thread) = thread {
-				self.ensure_subnode_writable(thread).await?;
-			}
-		}
 		let mut allowed = aidash_application::authorization::lease::decide(
 			&mut crate::bootstrap::run_visibility_scope(self),
 			resource,
@@ -1283,12 +1281,16 @@ impl Access {
 		// A Node administrator reads every Thread of their Node and its events
 		// (#1008, ADR 0140), unless a policy denies them the Thread by name. It
 		// is a person's view: a Run's chain stays confined to its own Thread.
-		if !allowed
-			&& !self.inherited_lease
+		let member_readable = resource.attributes.get("conducted") == Some(&Value::Bool(true));
+		let member_only = member_readable
+			&& resource.attributes.get("owner").and_then(Value::as_str)
+				!= Some(self.identity.subject.as_str());
+		let person_read = !self.inherited_lease
 			&& self.read_run.is_none()
-			&& resource.kind == "thread"
-			&& matches!(action, "thread.read" | "thread.events")
-			&& !self.last_policy_explicit_deny
+			&& matches!(action, "thread.read" | "thread.events");
+		if resource.kind == "thread"
+			&& ((allowed && member_only)
+				|| (!allowed && person_read && !self.last_policy_explicit_deny))
 			&& let Ok(thread) = Uuid::parse_str(&resource.id)
 		{
 			let node = self.thread_node(thread).await?;
@@ -1296,9 +1298,24 @@ impl Access {
 			allowed = aidash_application::authorization::lease::decide(
 				&mut crate::bootstrap::run_visibility_scope(self),
 				&node,
-				aidash_domain::identity::tenant_administration::NODE_ADMINISTER,
+				if member_readable {
+					"node.use"
+				} else {
+					"node.administer"
+				},
 			)
 			.await?;
+		}
+		if allowed && self.read_run.is_none() && subnode_thread_write(action) {
+			let thread = resource
+				.attributes
+				.get("thread_id")
+				.and_then(Value::as_str)
+				.or_else(|| (resource.kind == "thread").then_some(resource.id.as_str()))
+				.and_then(|id| Uuid::parse_str(id).ok());
+			if let Some(thread) = thread {
+				self.ensure_thread_writable(thread, action).await?;
+			}
 		}
 		if allowed && let Some(key) = repeat {
 			self.read_lookups.allowed.insert(key);

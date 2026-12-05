@@ -322,6 +322,7 @@ struct StateThread {
 }
 #[derive(Deserialize)]
 struct StateOwner {
+	conducted: bool,
 	thread_id: Uuid,
 	owner_subject: String,
 	/// The Duty whose own Thread this is, selected in the same statement.
@@ -890,6 +891,13 @@ impl Access {
 		let (sql, values) = Query::select()
 			.columns(["thread_id", "owner_subject"].map(Alias::new))
 			.expr_as(
+				crate::apps::identity::repositories::nodes::conducted_thread(
+					Expr::col((Alias::new("authorization_threads"), Alias::new("thread_id")))
+						.into(),
+				),
+				Alias::new("conducted"),
+			)
+			.expr_as(
 				crate::apps::workspaces::repositories::duties::own_duty(
 					Expr::col((Alias::new("authorization_threads"), Alias::new("thread_id")))
 						.into(),
@@ -903,6 +911,7 @@ impl Access {
 					Expr::col((Alias::new("authorization_threads"), Alias::new("thread_id")))
 						.into(),
 					Expr::col((Alias::new("authorization_threads"), Alias::new("tenant"))).into(),
+					Some(&self.identity.subject),
 				),
 			)
 			.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
@@ -919,6 +928,7 @@ impl Access {
 				true,
 				&aidash_application::ports::authorization::threads::ThreadOwner {
 					owner: owner.owner_subject,
+					conducted: owner.conducted,
 					duty_id: owner.duty_id,
 				},
 			);

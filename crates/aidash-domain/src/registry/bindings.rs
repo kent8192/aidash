@@ -68,7 +68,6 @@ pub fn memory_provider(kind: &str, config: &serde_json::Value) -> bool {
 	kind == "memory" && config.get("schema_version").is_none()
 }
 pub const SKILL_TOOLS: &[&str] = &["skill_list", "skill_load", "skill_read"];
-pub const COORDINATOR_TOOLS: &[&str] = &["task_create", "task_delegate", "agent_discover"];
 /// Required under `deferred@1` only, with canonical aliases.
 pub const EXPOSURE_TOOLS: &[&str] = &[
 	"capability_search",
@@ -446,6 +445,8 @@ impl AgentBindings {
 				"workspace_message" if matches!(mode, 0 | 5) => &["1.0.0", "1.0.1", "1.1.0"],
 				"workspace_search" if matches!(mode, 0 | 5) => &["1.0.0", "1.1.0"],
 				"file_read" | "file_search" | "attachment_copy" => &["1.0.0", "1.0.1"],
+				"memory_mutate" => &["1.0.0", "1.1.0"],
+				"skill_read" => &["1.0.0"],
 				"thread_read" | "thread_search" | "thread_message" => &["1.0.0"],
 				_ => &[],
 			};
@@ -580,6 +581,8 @@ impl Entry {
 /// rule that a pinned tool does not change. `workspace_wait` 1.0.0 binds as
 /// 1.1.0 on the same grounds: 1.1.0 only adds the optional `on_trigger` and a
 /// longer maximum wait (#1011, lead's call recorded in PR #1014).
+/// `human_request` 1.0.0 binds as 1.1.0 for the same reason: 1.1.0 only adds
+/// the optional person Participant, so an earlier call behaves the same.
 /// `workspace_read` keeps its pins: its versions decide whether an Agent can
 /// select a Thread Attachment at all.
 fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
@@ -591,6 +594,7 @@ fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedB
 				("aidash.workspace_message", "1.0.1")
 					| ("aidash.workspace_search", "1.0.0")
 					| ("aidash.workspace_wait", "1.0.0")
+					| ("aidash.human_request", "1.0.0")
 			) {
 			target.version = "1.1.0".into();
 		}
@@ -692,10 +696,10 @@ impl QualifiedRef {
 				"subnode_task" => "1.4.0",
 				"workspace_read" | "task_create" | "task_delegate" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_read"
-				| "file_search" => "1.2.0",
+				| "file_search" | "memory_mutate" | "duty_create" | "duty_update" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
-				| "attachment_copy" | "memory_mutate" | "task_assign" | "workspace_wait"
-				| "duty_create" | "duty_update" => "1.1.0",
+				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
+				| "skill_read" | "agent_discover" | "goal_propose" | "work_handoff" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),
@@ -1406,7 +1410,18 @@ impl BindingSnapshot {
 					"context Bindings cannot declare Tool dispatch fields".into(),
 				));
 			}
-			if binding.excluded_reason.is_some() && binding.origin != BindingOrigin::Default {
+			let receiving_conductor_tool = self.remote
+				&& self.agent.id == crate::tool::conductor::ID
+				&& binding
+					.identity
+					.id
+					.strip_prefix("aidash.")
+					.and_then(crate::tool::conductor::remote_exclusion)
+					.is_some();
+			if binding.excluded_reason.is_some()
+				&& binding.origin != BindingOrigin::Default
+				&& !receiving_conductor_tool
+			{
 				return Err(Error::Invalid(
 					"only implicit defaults may be excluded".into(),
 				));

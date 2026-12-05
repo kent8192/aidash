@@ -70,7 +70,8 @@ pub struct DutyRow {
 	pub successor: Option<String>,
 	pub title: String,
 	pub requester: String,
-	pub agent: EntityRef,
+	pub agent: Option<EntityRef>,
+	pub saved_topology: Option<EntityRef>,
 	pub state: String,
 	/// The Task whose Run set it up, if an Agent did.
 	pub created_by_task: Option<Uuid>,
@@ -115,7 +116,8 @@ pub struct ChartDuty {
 	pub id: Uuid,
 	pub title: String,
 	pub requester: String,
-	pub agent: EntityRef,
+	pub agent: Option<EntityRef>,
+	pub saved_topology: Option<EntityRef>,
 	/// `active`, `paused` or `stopped`.
 	pub state: String,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -252,6 +254,7 @@ pub fn shape(viewer: &Viewer, rows: Rows, since: chrono::DateTime<chrono::Utc>) 
 				title: duty.title.clone(),
 				requester: duty.requester.clone(),
 				agent: duty.agent.clone(),
+				saved_topology: duty.saved_topology.clone(),
 				state: duty.state.clone(),
 				created_by_task: duty.created_by_task,
 				flow: root(duty.created_by_task),

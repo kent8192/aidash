@@ -91,6 +91,7 @@ import {
 } from "./conversation-model";
 
 export type Selection = {
+  configurator?: boolean;
   kind: string;
   task?: Task;
   entity?: Entry;
@@ -279,9 +280,7 @@ export function OperationsDialog({
               <RequestForm
                 data={data}
                 submit={submit}
-                initialAgent={
-                  d.entity ? `${d.entity.id}@${d.entity.version}` : undefined
-                }
+                configurator={d.configurator}
               />
             )}
             {d.kind === "task" && (

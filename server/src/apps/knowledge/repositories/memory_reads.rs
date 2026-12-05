@@ -240,7 +240,8 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 	for read in reads {
 		let revision: i64 = read.try_get("revision")?;
 		let references: Option<ReadSources> = read.try_get("source_references")?;
-		let Some(unit) = units::load(lease, read.try_get("unit_id")?, false).await? else {
+		let id = read.try_get("unit_id")?;
+		let Some(unit) = units::load(lease, id, false).await? else {
 			if builtin {
 				if let Some(references) = references {
 					check_retained_bank(lease, &binding.bank, &references.bank).await?;
@@ -248,26 +249,26 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 						.entry(references.bank.thread)
 						.or_default()
 						.extend(references.evidence);
+				} else {
+					check_historical_bank(lease, &binding.bank, id, revision).await?;
 				}
 				continue;
 			}
 			return Err(Error::Forbidden);
 		};
-		if builtin && (!unit.visible() || unit.revision != revision) {
-			// A changed Unit is not revalidated, but authority over another
-			// Thread's Unit still is.
+		if builtin {
+			if !read_allowed(
+				lease,
+				&unit,
+				&metadata,
+				&binding.bank.tenant,
+				policy.bounds.max_graph_visits,
+			)
+			.await?
+			{
+				return Err(Error::Forbidden);
+			}
 			if unit.bank.thread != metadata.thread_id {
-				if !foreign_read_allowed(
-					lease,
-					&unit,
-					&metadata,
-					&binding.bank.tenant,
-					policy.bounds.max_graph_visits,
-				)
-				.await?
-				{
-					return Err(Error::Forbidden);
-				}
 				units::authorize(lease, &unit.bank, "memory.read").await?;
 			}
 		}
@@ -321,8 +322,44 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 	Ok(())
 }
 
+/// Read journals predating source snapshots may have outlived the current
+/// Unit. Recover only the original bank identity from its recorded revision.
+async fn check_historical_bank(
+	lease: &mut Lease<'_>,
+	bound: &Bank,
+	id: Uuid,
+	revision: i64,
+) -> Result<()> {
+	let row = native::query(
+		&Query::select()
+			.columns(
+				["home", "tenant", "thread_id", "participant_id"]
+					.map(|name| (Alias::new("memory_banks"), Alias::new(name))),
+			)
+			.from(Alias::new("memory_history"))
+			.inner_join(
+				Alias::new("memory_banks"),
+				Expr::col(("memory_history", "bank_id")).equals(("memory_banks", "id")),
+			)
+			.and_where(Expr::col(("memory_history", "unit_id")).eq(Expr::value(id)))
+			.and_where(Expr::col(("memory_history", "revision")).eq(revision))
+			.and_where(Expr::col(("memory_banks", "tenant")).eq(bound.tenant.as_str()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **lease.tx())
+	.await?
+	.ok_or(Error::Forbidden)?;
+	let bank = Bank {
+		home: row.try_get("home")?,
+		tenant: row.try_get("tenant")?,
+		thread: row.try_get("thread_id")?,
+		participant: row.try_get("participant_id")?,
+	};
+	check_retained_bank(lease, bound, &bank).await
+}
 async fn check_retained_bank(lease: &mut Lease<'_>, bound: &Bank, source: &Bank) -> Result<()> {
 	if bound.tenant != source.tenant
+		|| !super::sharing::may_read(lease, bound.thread, source).await?
 		|| (source.thread != bound.thread
 			&& super::sharing::get(&mut **lease.tx(), &source.tenant)
 				.await?
@@ -333,21 +370,23 @@ async fn check_retained_bank(lease: &mut Lease<'_>, bound: &Bank, source: &Bank)
 	units::authorize(lease, source, "memory.read").await
 }
 
-/// Whether a built-in Run may still read a Unit from another Thread: the
-/// Tenant shares memory per Agent and the Unit came from this Run's Agent
-/// (#852 decision 6). The caller also checks `memory.read` on its bank.
-async fn foreign_read_allowed(
+/// Recheck the requester and the recorded ownership boundary on replay,
+/// including Runs that execute without a credential.
+async fn read_allowed(
 	lease: &mut Lease<'_>,
 	unit: &Unit,
 	run: &RunMetadata,
 	tenant: &str,
 	max_visits: usize,
 ) -> Result<bool> {
-	Ok(unit.bank.tenant == tenant
-		&& super::sharing::get(&mut **lease.tx(), &unit.bank.tenant)
-			.await?
-			.0 == aidash_domain::memory::SharingScope::TenantAgent
-		&& super::sharing::agent_unit(lease, unit, &run.agent_id, max_visits).await?)
+	if unit.bank.tenant != tenant {
+		return Ok(false);
+	}
+	match super::sharing::require_unit(lease, unit, run, max_visits).await {
+		Ok(()) => Ok(true),
+		Err(Error::Forbidden) => Ok(false),
+		Err(error) => Err(error),
+	}
 }
 
 pub(crate) async fn visible(lease: &mut Lease<'_>, run_id: Uuid) -> Result<bool> {
@@ -514,6 +553,10 @@ pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Op
 						{
 							return source(error);
 						}
+					} else if let Err(error) =
+						check_historical_bank(lease, &binding.bank, id, revision).await
+					{
+						return source(error);
 					}
 					continue;
 				}
@@ -521,17 +564,20 @@ pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Op
 			};
 			// Authority over another Thread's Unit is checked before any change
 			// to it is forgiven: losing it fails the Run even then.
+			if builtin
+				&& !read_allowed(
+					lease,
+					&unit,
+					&run,
+					&binding.bank.tenant,
+					policy.bounds.max_graph_visits,
+				)
+				.await?
+			{
+				return Ok(Some(Failure::Authority));
+			}
 			if unit.bank.thread != run.thread_id {
-				if !builtin
-					|| !foreign_read_allowed(
-						lease,
-						&unit,
-						&run,
-						&binding.bank.tenant,
-						policy.bounds.max_graph_visits,
-					)
-					.await?
-				{
+				if !builtin {
 					return Ok(Some(Failure::Authority));
 				}
 				if let Err(error) = units::authorize(lease, &unit.bank, "memory.read").await {

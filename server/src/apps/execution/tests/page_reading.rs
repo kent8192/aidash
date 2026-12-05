@@ -201,7 +201,10 @@ async fn world(fixture: ApplicationFixture, approval: bool) -> World {
 		&token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Reading"}),
+		json!({
+			"title":"Reading","request":"Reading","target_kind":"node",
+			"target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}
+		}),
 	)
 	.await;
 	assert_eq!(status, 200, "{thread}");

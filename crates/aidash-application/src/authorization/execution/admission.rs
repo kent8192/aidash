@@ -55,9 +55,27 @@ pub async fn admit(
 	let node = scope.thread_node(task.thread_id).await?;
 	let subject = qualified_agent(&node, &agent.id, &agent.version);
 	super::require_agent(scope.bundle(), &subject)?;
-	let mut subjects = scope.subjects().to_vec();
-	subjects.push(subject.clone());
-	scope.set_subjects(subjects);
+	if agent.id == crate::registry::system::conductor::ID {
+		let identity = scope.identity();
+		if agent.version != crate::registry::system::conductor::VERSION
+			|| task.parent_id.is_some()
+			|| inherited != super::Inherited::None
+			|| scope.subjects() != [identity.subject.clone()]
+			|| thread.attributes["conducted"] != true
+			|| thread.attributes["owner"].as_str() != Some(&identity.subject)
+			|| scope
+				.bundle()
+				.subjects
+				.get(&identity.subject)
+				.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
+		{
+			return Err(Error::Forbidden);
+		}
+	} else {
+		let mut subjects = scope.subjects().to_vec();
+		subjects.push(subject.clone());
+		scope.set_subjects(subjects);
+	}
 	scope.require(&thread, "thread.read").await?;
 	let entry = scope.executable_entry(agent).await?;
 	if !scope.active_installation(&entry).await? {

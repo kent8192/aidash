@@ -100,7 +100,9 @@ impl Scope<'_> {
 }
 #[async_trait]
 impl AgentToolScope for Scope<'_> {
-	async fn subnode_allowance(&mut self) -> Result<Option<aidash_domain::subnodes::Allowance>> {
+	async fn subnode_allowance(
+		&mut self,
+	) -> Result<Option<aidash_application::ports::authorization::tools::MemberAuthority>> {
 		use crate::apps::execution::models::subnodes::{SubnodeMemberRecord, SubnodeRecord};
 		use reinhardt::db::orm::Model;
 		let tenant = self.access.identity.tenant.clone();
@@ -114,6 +116,14 @@ impl AgentToolScope for Scope<'_> {
 		let Some(row) = rows.into_iter().next() else {
 			return Ok(None);
 		};
+		// The Conductor owns the Subnode but is not one of its members. It keeps
+		// the root authority it had before the team existed, so the member
+		// lookup below is skipped for it.
+		if self.run.agent_id == aidash_domain::tool::conductor::ID
+			&& row.creator_run_id == self.run.id
+		{
+			return Ok(None);
+		}
 		if row.state != "active" {
 			return Err(aidash_application::Error::Forbidden);
 		}
@@ -129,7 +139,39 @@ impl AgentToolScope for Scope<'_> {
 		if members.is_empty() {
 			return Err(aidash_application::Error::Forbidden);
 		}
-		Ok(Some(serde_json::from_value(row.allowance.0)?))
+		let mut allowance = serde_json::from_value(row.allowance.0)?;
+		let mut routed = None;
+		if row.creator_agent_id == aidash_domain::tool::conductor::ID {
+			let root: Option<Uuid> = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("card_thread_id"))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("id").eq(Expr::value(self.run.thread_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut **self.access.tx)
+			.await?;
+			if let Some(root) = root
+				&& let Some(saved) =
+					crate::authorization::execution::conductor::saved(&mut self.access, root)
+						.await? && !saved.runtime.members.is_empty()
+				&& let Some((id, member)) = saved
+					.runtime
+					.members
+					.iter()
+					.find(|(_, m)| m.run == Some(self.run.id) && m.task == self.run.task_id)
+			{
+				allowance = member.allowance.clone();
+				routed = Some(aidash_domain::topology::team::tools(&saved.document, id));
+			}
+		}
+		Ok(Some(
+			aidash_application::ports::authorization::tools::MemberAuthority {
+				allowance,
+				routed,
+				conducted: row.creator_agent_id == aidash_domain::tool::conductor::ID,
+			},
+		))
 	}
 	fn transaction_active(&self) -> bool {
 		self.access.tx.is_active()
@@ -236,51 +278,24 @@ impl AgentToolScope for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn human_request(&mut self, run: &RunMetadata, id: Uuid) -> Result<Option<HumanRequest>> {
-		let result: NativeResult<Option<HumanRequest>> = async {
-			Ok({
-				let query_bind_1 = id;
-				let query_bind_2 = run.id;
-				let query_bind_3 = run.thread_id;
-				aidash_server::database::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("human_requests"))
-						.and_where(
-							Condition::all()
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id")))
-										.eq(SimpleExpr::CustomWithExpr(
-											"(?)".to_owned(),
-											vec![Expr::value(query_bind_1.to_owned()).into()],
-										)),
-								)
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(
-										"run_id",
-									)))
-									.eq(SimpleExpr::CustomWithExpr(
-										"(?)".to_owned(),
-										vec![Expr::value(query_bind_2.to_owned()).into()],
-									)),
-								)
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(
-										"thread_id",
-									)))
-									.eq(SimpleExpr::CustomWithExpr(
-										"(?)".to_owned(),
-										vec![Expr::value(query_bind_3.to_owned()).into()],
-									)),
-								),
-						)
-						.to_string(PostgresQueryBuilder),
+		// A member's addressed question is stored on its top-level Card. The
+		// immutable Run id binds the question even across that Thread boundary.
+		let result: Option<HumanRequest> = crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("human_requests"))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.and_where(
+					Expr::col("thread_id")
+						.eq(Expr::value(run.thread_id))
+						.or(Expr::col("participant_recipient").is_not_null()),
 				)
-				.fetch_optional(&mut **self.access.tx)
-				.await?
-			})
-		}
-		.await;
-		result.map_err(Into::into)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **self.access.tx)
+		.await?;
+		Ok(result)
 	}
 	async fn human_resource(&mut self, request: &HumanRequest) -> Result<Resource> {
 		self.access
@@ -291,6 +306,5 @@ impl AgentToolScope for Scope<'_> {
 }
 
 use reinhardt::query::{
-	Alias, ColumnRef, Condition, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _, SimpleExpr,
+	Alias, ColumnRef, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };

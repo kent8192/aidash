@@ -362,21 +362,27 @@ pub(crate) async fn changes(
 	}
 	authorize_generation(f, &identity, id, page.generation).await?;
 	// Resolve names after the page is fixed, so the cursor stays stable.
-	let mut resolved: BTreeMap<Uuid, Option<String>> = BTreeMap::new();
-	for run in names {
-		if let Ok(scope) = f.store.run_tenancy(run).await
-			&& let Ok(record) = f.store.run(&scope, run).await
-		{
-			let name = match f.store.task(&scope, record.task_id).await {
-				Ok(task) if !task.title.trim().is_empty() => Some(task.title),
-				_ => Some(format!("{}@{}", record.agent_id, record.agent_version)),
-			};
-			resolved.insert(run, name);
+	let mut resolved = BTreeMap::new();
+	if !names.is_empty() {
+		let tenancy = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
+		let mut access = Access::begin(&f.store, &identity).await?;
+		for run in names {
+			if let Ok(record) = f.store.run(&tenancy, run).await
+				&& let Ok(task) = access.task_read(record.task_id).await
+			{
+				let name = if task.title.trim().is_empty() {
+					format!("{}@{}", record.agent_id, record.agent_version)
+				} else {
+					task.title
+				};
+				resolved.insert(run, name);
+			}
 		}
+		access.finish(Ok(())).await?;
 	}
 	for row in &mut rows {
 		for run in &mut row.runs {
-			run.name = resolved.get(&run.id).cloned().flatten();
+			run.name = resolved.get(&run.id).cloned();
 		}
 	}
 	Ok(SystemChangesPage {

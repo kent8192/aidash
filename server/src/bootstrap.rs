@@ -676,26 +676,32 @@ impl RuntimeTasks {
 				},
 			)),
 		);
-		if recovery_runtime.store.capabilities.0.runner.is_some() {
-			let store = recovery_runtime.store.clone();
-			tasks.spawn_service(
-				"Task Pod leases",
-				runtime_task(watched_loop::run(
-					"task-pod-leases",
-					Duration::from_secs(5),
-					move |_| {
-						let store = store.clone();
-						async move {
-							if let Err(error) =
-								crate::apps::execution::repositories::task_pods::maintain(&store)
-									.await
-							{
-								tracing::warn!(%error,"Task Pod lease reconciliation failed");
-							}
+		let reopening = recovery_runtime.clone();
+		tasks.spawn_service(
+			"thread-reopening",
+			runtime_task(watched_loop::run(
+				"thread-reopening",
+				Duration::from_secs(10),
+				move |_| {
+					let runtime = reopening.clone();
+					async move {
+						if let Err(error) =
+							crate::apps::workspaces::services::reopening::sweep(&runtime).await
+						{
+							tracing::warn!(%error, "Thread reopening sweep failed");
 						}
-					},
-				)),
-			);
+					}
+				},
+			)),
+		);
+		if recovery_runtime.store.capabilities.0.runner.is_some() {
+			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
+			tasks.spawn_service("Task Pod leases", async move {
+				crate::apps::execution::capabilities::services::operations::task_pod_leases(
+					&store, stopping,
+				)
+				.await
+			});
 			let store = recovery_runtime.store.clone();
 			tasks.spawn_service(
 				"Task Pod warm pool",
@@ -717,35 +723,13 @@ impl RuntimeTasks {
 					},
 				)),
 			);
-			let store = recovery_runtime.store.clone();
-			tasks.spawn_service(
-				"Task Layer checkpoints",
-				runtime_task(watched_loop::run(
-					"task-layer-checkpoints",
-					Duration::from_secs(2),
-					move |_| {
-						let store = store.clone();
-						async move {
-							if let Err(error) =
-								crate::apps::execution::repositories::task_pods::checkpoints::deliver(
-									&store,
-								)
-								.await
-							{
-								tracing::warn!(%error,"Task Layer checkpoints reconciliation failed");
-                            }
-							if let Err(error) =
-								crate::apps::execution::repositories::task_pods::cleanup::deliver(
-									&store,
-								)
-								.await
-							{
-								tracing::warn!(%error,"Ended Task Layer cleanup failed");
-							}
-						}
-					},
-				)),
-			);
+			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
+			tasks.spawn_service("Task Layer checkpoints", async move {
+				crate::apps::execution::capabilities::services::operations::task_layer_checkpoints(
+					&store, stopping,
+				)
+				.await
+			});
 		}
 		let retention = recovery_runtime.store.clone();
 		let audit_retention_days = federation.config.tenancy.audit_retention_days;
@@ -772,6 +756,14 @@ impl RuntimeTasks {
 								.await
 							{
 								tracing::warn!(%error, "Tenant purge sweep failed");
+							}
+							if let Err(error) =
+								crate::apps::workspaces::services::thread_retention::sweep(
+									&retention,
+								)
+								.await
+							{
+								tracing::warn!(%error,"Thread retention sweep failed");
 							}
 							if let Err(error) = crate::apps::identity::services::node_purge::sweep(
 								&retention,
@@ -1489,6 +1481,7 @@ pub(crate) fn generation_assignment_scope<'a>(
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::execution::generation::repositories::assignment::NativeAssignment<'a> {
 	crate::apps::execution::generation::repositories::assignment::NativeAssignment {
+		reserved_id: None,
 		runtime,
 		access,
 	}
@@ -1769,22 +1762,6 @@ pub(crate) fn execution_grant_scope(
 	crate::apps::identity::repositories::execution::GrantScope { access }
 }
 
-pub(crate) fn graph_projection_scope<'a, 'scope>(
-	f: &'a Federation,
-	authority: &'a mut crate::apps::identity::services::peer::graph::GraphAuthority<'scope>,
-	source_node: &'a str,
-	node: &'a str,
-	revision: &'a str,
-) -> crate::apps::identity::repositories::graph::Projection<'a, 'scope> {
-	crate::apps::identity::repositories::graph::Projection {
-		f,
-		authority,
-		source_node,
-		node,
-		revision,
-	}
-}
-
 pub(crate) fn execution_admission_scope<'a>(
 	f: &'a Federation,
 	access: &'a mut crate::authorization::access::Access,
@@ -1846,6 +1823,7 @@ pub(crate) fn thread_mutations<'a>(
 	store: &'a Store,
 ) -> crate::apps::workspaces::repositories::mutations::NativeMutations<'a> {
 	crate::apps::workspaces::repositories::mutations::NativeMutations {
+		federation: None,
 		access,
 		store,
 		scratch_policy: None,
@@ -2843,14 +2821,6 @@ pub(crate) fn dashboard_login(
 	policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
 ) -> crate::apps::identity::repositories::dashboard::Login {
 	crate::apps::identity::repositories::dashboard::Login(pool, node.into(), policy)
-}
-
-pub(crate) fn graph_visibility<'a, 'scope>(
-	authority: &'a mut crate::apps::identity::repositories::graph::persistence::GraphAuthority<
-		'scope,
-	>,
-) -> crate::apps::identity::repositories::graph::Visibility<'a, 'scope> {
-	crate::apps::identity::repositories::graph::Visibility(authority)
 }
 
 /// Assemble the desktop broker's native persistence behind its application port.

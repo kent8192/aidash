@@ -794,22 +794,12 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 			"POST",
 			"/api/threads",
 			Some(&context),
-			json!({"title":"Work"}),
+			json!({"title":"Work","request":"keep working","target_kind":"node","target":{"id":common::default_node(&d.federation.store, &tenant).await.node,"version":"1"}}),
 		)
 		.await;
 	assert_eq!(status, 200, "{thread}");
-	let thread: Uuid = thread["id"].as_str().unwrap().parse().unwrap();
-	let (status, task) = d
-		.as_person(
-			&alice,
-			"POST",
-			&format!("/api/threads/{thread}/tasks"),
-			Some(&context),
-			json!({"title":"work","description":"keep working"}),
-		)
-		.await;
-	assert_eq!(status, 200, "{task}");
-	let task: Uuid = task["id"].as_str().unwrap().parse().unwrap();
+	let task: Uuid = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
+	let thread: Uuid = serde_json::from_value(thread["id"].clone()).unwrap();
 	// A Run of the Tenant as a worker would hold it, recorded directly.
 	let pool = d.federation.store.pool.fixture_driver();
 	let run = Uuid::new_v4();
@@ -1190,7 +1180,7 @@ async fn a_schedule_runs_on_the_registrants_mapping_and_outlives_the_token_it_wa
 			None,
 			None,
 			Some(&token),
-			json!({"title":"Reports"}),
+			json!({"title":"Reports","request":"Prepare reports","target_kind":"node","target":{"id":common::default_node(&d.federation.store, &tenant).await.node,"version":"1"}}),
 		)
 		.await;
 	assert_eq!(status, 200, "{thread}");

@@ -180,9 +180,12 @@ pub(crate) async fn discover_from(
 
 /// Discovery offers delegation targets. The Tenant Configurator is never one:
 /// only a Tenant Administrator starts it, from the dashboard, and no other Run
-/// or Remote Grant can (ADR 0151), so no Node lists it.
+/// or Remote Grant can (ADR 0151), so no Node lists it. The Conductor is the
+/// caller's own role rather than a delegation target, so it is not listed
+/// either.
 pub(crate) fn discoverable(entity: &Entry) -> bool {
 	entity.id != aidash_application::registry::system::configurator::ID
+		&& entity.id != aidash_application::registry::system::conductor::ID
 }
 
 fn peer_responses<T, F: Future<Output = T>>(

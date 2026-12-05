@@ -3447,436 +3447,6 @@
   {
     "json": false,
     "method": "GET",
-    "name": "federated_graph_peers",
-    "path": "/api/federation/graph/peers",
-    "query_parameters": ["node"],
-    "responses": {
-      "200": {
-        "definitions": {
-          "GraphPeer": {
-            "properties": {
-              "node_id": {
-                "type": "string"
-              }
-            },
-            "required": ["node_id"],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "items": {
-            "$ref": "#/components/schemas/GraphPeer"
-          },
-          "type": "array"
-        }
-      }
-    },
-    "source": "server/src/apps/identity/views/graph.rs",
-    "uuid_parameters": []
-  },
-  {
-    "json": true,
-    "method": "POST",
-    "name": "federated_graph_expand",
-    "path": "/api/federation/graph",
-    "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "GraphActivity": {
-            "properties": {
-              "at": {
-                "format": "date-time",
-                "type": "string"
-              },
-              "kind": {
-                "type": "string"
-              },
-              "reference": {
-                "type": "string"
-              }
-            },
-            "required": ["kind", "at", "reference"],
-            "type": "object"
-          },
-          "GraphEdge": {
-            "properties": {
-              "layer": {
-                "type": "string"
-              },
-              "relation": {
-                "type": "string"
-              },
-              "source": {
-                "type": "string"
-              },
-              "target": {
-                "type": "string"
-              }
-            },
-            "required": ["source", "target", "relation", "layer"],
-            "type": "object"
-          },
-          "GraphNode": {
-            "properties": {
-              "at": {
-                "format": "date-time",
-                "type": ["string", "null"]
-              },
-              "id": {
-                "type": "string"
-              },
-              "kind": {
-                "type": "string"
-              },
-              "name": {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "type": "object"
-              },
-              "node_id": {
-                "type": "string"
-              },
-              "resource_id": {
-                "type": ["string", "null"]
-              },
-              "status": {
-                "type": ["string", "null"]
-              },
-              "thread_id": {
-                "format": "uuid",
-                "type": ["string", "null"]
-              },
-              "version": {
-                "type": ["string", "null"]
-              }
-            },
-            "required": [
-              "id",
-              "node_id",
-              "kind",
-              "name",
-              "resource_id",
-              "version",
-              "thread_id",
-              "status",
-              "at"
-            ],
-            "type": "object"
-          },
-          "GraphPage": {
-            "properties": {
-              "activity": {
-                "items": {
-                  "$ref": "#/components/schemas/GraphActivity"
-                },
-                "type": "array"
-              },
-              "activity_cursor": {
-                "type": ["string", "null"]
-              },
-              "activity_more": {
-                "default": false,
-                "type": "boolean"
-              },
-              "checked_at": {
-                "format": "date-time",
-                "type": "string"
-              },
-              "edges": {
-                "items": {
-                  "$ref": "#/components/schemas/GraphEdge"
-                },
-                "type": "array"
-              },
-              "generation": {
-                "type": "string"
-              },
-              "next_cursor": {
-                "type": ["string", "null"]
-              },
-              "node_id": {
-                "type": "string"
-              },
-              "nodes": {
-                "items": {
-                  "$ref": "#/components/schemas/GraphNode"
-                },
-                "type": "array"
-              },
-              "unconfirmed": {
-                "default": [],
-                "description": "Rows the answering Node could not confirm; node identifies the answering Node.",
-                "items": {
-                  "$ref": "#/components/schemas/Unconfirmed"
-                },
-                "type": "array"
-              }
-            },
-            "required": [
-              "node_id",
-              "generation",
-              "checked_at",
-              "nodes",
-              "edges",
-              "activity",
-              "activity_cursor",
-              "activity_more",
-              "unconfirmed",
-              "next_cursor"
-            ],
-            "type": "object"
-          },
-          "Unconfirmed": {
-            "description": "How many rows one response scanned and could not confirm because `node` did\nnot answer. It is not a total, and it is not \"you should see these\": some\nof the rows can still be refused once the Node answers.",
-            "properties": {
-              "count": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "kind": {
-                "$ref": "#/components/schemas/UnconfirmedKind"
-              },
-              "node": {
-                "description": "The silent Node, except in graph responses where this is the answering Node.",
-                "type": "string"
-              },
-              "thread_id": {
-                "description": "Stored remote receipts say `workspace_id` before #1008.",
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": ["node", "kind", "thread_id", "count"],
-            "type": "object"
-          },
-          "UnconfirmedKind": {
-            "description": "What kind of item was left out, so a view that mixes kinds (`/api/state`)\ncan narrow the entry to the list it sits above.",
-            "enum": [
-              "task",
-              "run",
-              "event",
-              "message",
-              "human_request",
-              "semantic_entry",
-              "memory_unit"
-            ],
-            "type": "string"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/GraphPage"
-        }
-      }
-    },
-    "source": "server/src/apps/identity/views/graph.rs",
-    "uuid_parameters": []
-  },
-  {
-    "json": true,
-    "method": "POST",
-    "name": "graphmanagement-project",
-    "path": "/federation/v0.1/scoped/graph",
-    "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "GraphActivity": {
-            "properties": {
-              "at": {
-                "format": "date-time",
-                "type": "string"
-              },
-              "kind": {
-                "type": "string"
-              },
-              "reference": {
-                "type": "string"
-              }
-            },
-            "required": ["kind", "at", "reference"],
-            "type": "object"
-          },
-          "GraphEdge": {
-            "properties": {
-              "layer": {
-                "type": "string"
-              },
-              "relation": {
-                "type": "string"
-              },
-              "source": {
-                "type": "string"
-              },
-              "target": {
-                "type": "string"
-              }
-            },
-            "required": ["source", "target", "relation", "layer"],
-            "type": "object"
-          },
-          "GraphNode": {
-            "properties": {
-              "at": {
-                "format": "date-time",
-                "type": ["string", "null"]
-              },
-              "id": {
-                "type": "string"
-              },
-              "kind": {
-                "type": "string"
-              },
-              "name": {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "type": "object"
-              },
-              "node_id": {
-                "type": "string"
-              },
-              "resource_id": {
-                "type": ["string", "null"]
-              },
-              "status": {
-                "type": ["string", "null"]
-              },
-              "thread_id": {
-                "format": "uuid",
-                "type": ["string", "null"]
-              },
-              "version": {
-                "type": ["string", "null"]
-              }
-            },
-            "required": [
-              "id",
-              "node_id",
-              "kind",
-              "name",
-              "resource_id",
-              "version",
-              "thread_id",
-              "status",
-              "at"
-            ],
-            "type": "object"
-          },
-          "GraphPage": {
-            "properties": {
-              "activity": {
-                "items": {
-                  "$ref": "#/components/schemas/GraphActivity"
-                },
-                "type": "array"
-              },
-              "activity_cursor": {
-                "type": ["string", "null"]
-              },
-              "activity_more": {
-                "default": false,
-                "type": "boolean"
-              },
-              "checked_at": {
-                "format": "date-time",
-                "type": "string"
-              },
-              "edges": {
-                "items": {
-                  "$ref": "#/components/schemas/GraphEdge"
-                },
-                "type": "array"
-              },
-              "generation": {
-                "type": "string"
-              },
-              "next_cursor": {
-                "type": ["string", "null"]
-              },
-              "node_id": {
-                "type": "string"
-              },
-              "nodes": {
-                "items": {
-                  "$ref": "#/components/schemas/GraphNode"
-                },
-                "type": "array"
-              },
-              "unconfirmed": {
-                "default": [],
-                "description": "Rows the answering Node could not confirm; node identifies the answering Node.",
-                "items": {
-                  "$ref": "#/components/schemas/Unconfirmed"
-                },
-                "type": "array"
-              }
-            },
-            "required": [
-              "node_id",
-              "generation",
-              "checked_at",
-              "nodes",
-              "edges",
-              "activity",
-              "activity_cursor",
-              "activity_more",
-              "unconfirmed",
-              "next_cursor"
-            ],
-            "type": "object"
-          },
-          "Unconfirmed": {
-            "description": "How many rows one response scanned and could not confirm because `node` did\nnot answer. It is not a total, and it is not \"you should see these\": some\nof the rows can still be refused once the Node answers.",
-            "properties": {
-              "count": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "kind": {
-                "$ref": "#/components/schemas/UnconfirmedKind"
-              },
-              "node": {
-                "description": "The silent Node, except in graph responses where this is the answering Node.",
-                "type": "string"
-              },
-              "thread_id": {
-                "description": "Stored remote receipts say `workspace_id` before #1008.",
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": ["node", "kind", "thread_id", "count"],
-            "type": "object"
-          },
-          "UnconfirmedKind": {
-            "description": "What kind of item was left out, so a view that mixes kinds (`/api/state`)\ncan narrow the entry to the list it sits above.",
-            "enum": [
-              "task",
-              "run",
-              "event",
-              "message",
-              "human_request",
-              "semantic_entry",
-              "memory_unit"
-            ],
-            "type": "string"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/GraphPage"
-        }
-      }
-    },
-    "source": "server/src/apps/identity/views/graph.rs",
-    "uuid_parameters": []
-  },
-  {
-    "json": false,
-    "method": "GET",
     "name": "authorization-catalog",
     "path": "/api/authorization/{tenant}/catalog",
     "query_parameters": ["node"],
@@ -10826,7 +10396,7 @@
             "type": "object"
           },
           "ThreadTargetKind": {
-            "enum": ["agent", "node"],
+            "enum": ["node"],
             "type": "string"
           }
         },
@@ -11238,13 +10808,23 @@
             ],
             "type": "object"
           },
-          "ThreadSnapshot": {
+          "ThreadDetail": {
             "properties": {
+              "card_number": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "conducted": {
+                "type": "boolean"
+              },
               "events": {
                 "items": {
                   "$ref": "#/components/schemas/Event"
                 },
                 "type": "array"
+              },
+              "from_another_node": {
+                "type": "boolean"
               },
               "messages": {
                 "items": {
@@ -11285,7 +10865,10 @@
               "next_event_cursor",
               "partial",
               "messages",
-              "unconfirmed"
+              "unconfirmed",
+              "card_number",
+              "from_another_node",
+              "conducted"
             ],
             "type": "object"
           },
@@ -11332,7 +10915,7 @@
           }
         },
         "schema": {
-          "$ref": "#/components/schemas/ThreadSnapshot"
+          "$ref": "#/components/schemas/ThreadDetail"
         }
       }
     },
@@ -30491,6 +30074,11 @@
                 },
                 "type": "array"
               },
+              "handoff_task": {
+                "description": "The single Entry Point Task whose return may wake this Conductor.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "home_poll": {
                 "$ref": "#/components/schemas/HomePollBackoff"
               },
@@ -30573,6 +30161,17 @@
                 "description": "The Stint whose layer reconciliation and notices were saved with this Run.",
                 "format": "uuid",
                 "type": ["string", "null"]
+              },
+              "team_tasks": {
+                "description": "The active team's Task failures also wake its Conductor.",
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "team_wait": {
+                "type": "boolean"
               },
               "thread_event_cursor": {
                 "description": "Last thread event delivered to this Run; `workspace_event_cursor`\nbefore #1008.",
@@ -31485,7 +31084,7 @@
             "type": "object"
           },
           "ThreadTargetKind": {
-            "enum": ["agent", "node"],
+            "enum": ["node"],
             "type": "string"
           },
           "ToolAsk": {
@@ -34446,6 +34045,7 @@
             "enum": [
               "compaction_summary",
               "goal_judge",
+              "reopen_judge",
               "memory_role",
               "workbench_test",
               "mcp_sampling"
@@ -35185,6 +34785,11 @@
                 },
                 "type": "array"
               },
+              "handoff_task": {
+                "description": "The single Entry Point Task whose return may wake this Conductor.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "home_poll": {
                 "$ref": "#/components/schemas/HomePollBackoff"
               },
@@ -35267,6 +34872,17 @@
                 "description": "The Stint whose layer reconciliation and notices were saved with this Run.",
                 "format": "uuid",
                 "type": ["string", "null"]
+              },
+              "team_tasks": {
+                "description": "The active team's Task failures also wake its Conductor.",
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "team_wait": {
+                "type": "boolean"
               },
               "thread_event_cursor": {
                 "description": "Last thread event delivered to this Run; `workspace_event_cursor`\nbefore #1008.",
@@ -41110,6 +40726,7 @@
             "enum": [
               "compaction_summary",
               "goal_judge",
+              "reopen_judge",
               "memory_role",
               "workbench_test",
               "mcp_sampling"
@@ -49761,6 +49378,11 @@
                 },
                 "type": "array"
               },
+              "handoff_task": {
+                "description": "The single Entry Point Task whose return may wake this Conductor.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "home_poll": {
                 "$ref": "#/components/schemas/HomePollBackoff"
               },
@@ -49843,6 +49465,17 @@
                 "description": "The Stint whose layer reconciliation and notices were saved with this Run.",
                 "format": "uuid",
                 "type": ["string", "null"]
+              },
+              "team_tasks": {
+                "description": "The active team's Task failures also wake its Conductor.",
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "team_wait": {
+                "type": "boolean"
               },
               "thread_event_cursor": {
                 "description": "Last thread event delivered to this Run; `workspace_event_cursor`\nbefore #1008.",
@@ -52514,7 +52147,14 @@
                 "type": "string"
               },
               "leader": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "member_runs": {
                 "items": {
@@ -54477,6 +54117,11 @@
                 },
                 "type": "array"
               },
+              "handoff_task": {
+                "description": "The single Entry Point Task whose return may wake this Conductor.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "home_poll": {
                 "$ref": "#/components/schemas/HomePollBackoff"
               },
@@ -54559,6 +54204,17 @@
                 "description": "The Stint whose layer reconciliation and notices were saved with this Run.",
                 "format": "uuid",
                 "type": ["string", "null"]
+              },
+              "team_tasks": {
+                "description": "The active team's Task failures also wake its Conductor.",
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "team_wait": {
+                "type": "boolean"
               },
               "thread_event_cursor": {
                 "description": "Last thread event delivered to this Run; `workspace_event_cursor`\nbefore #1008.",
@@ -56284,7 +55940,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -56401,6 +56064,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -56485,6 +56158,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -56730,7 +56404,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -56847,6 +56528,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -56931,6 +56622,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -57173,7 +56865,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -57290,6 +56989,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -57374,6 +57083,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -57788,7 +57498,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -57905,6 +57622,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -57989,6 +57716,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -58359,7 +58087,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -58476,6 +58211,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -58560,6 +58305,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -58802,7 +58548,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -58919,6 +58672,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -59003,6 +58766,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -59245,7 +59009,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -59362,6 +59133,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -59446,6 +59227,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -59688,7 +59470,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -59805,6 +59594,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -59889,6 +59688,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -60295,6 +60095,11 @@
             "additionalProperties": false,
             "description": "A Tenant that never stored settings reads the defaults at revision 0.",
             "properties": {
+              "archived_thread_retention_days": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "completion_attachment_bytes": {
                 "description": "Effective maximum total bytes per Completion Message.",
                 "format": "uint64",
@@ -60327,6 +60132,7 @@
             },
             "required": [
               "lease_recovery_limit",
+              "archived_thread_retention_days",
               "completion_attachment_files",
               "completion_attachment_bytes",
               "revision",
@@ -60357,6 +60163,11 @@
             "additionalProperties": false,
             "description": "A Tenant that never stored settings reads the defaults at revision 0.",
             "properties": {
+              "archived_thread_retention_days": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "completion_attachment_bytes": {
                 "description": "Effective maximum total bytes per Completion Message.",
                 "format": "uint64",
@@ -60389,6 +60200,7 @@
             },
             "required": [
               "lease_recovery_limit",
+              "archived_thread_retention_days",
               "completion_attachment_files",
               "completion_attachment_bytes",
               "revision",
@@ -61483,7 +61295,14 @@
           "ChartDuty": {
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "created_by_task": {
                 "format": "uuid",
@@ -61500,6 +61319,16 @@
               },
               "requester": {
                 "type": "string"
+              },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "spend": {
                 "anyOf": [
@@ -61520,7 +61349,14 @@
                 "type": "string"
               }
             },
-            "required": ["id", "title", "requester", "agent", "state"],
+            "required": [
+              "id",
+              "title",
+              "requester",
+              "agent",
+              "saved_topology",
+              "state"
+            ],
             "type": "object"
           },
           "ChartNode": {
@@ -62263,7 +62099,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -62380,6 +62223,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -62464,6 +62317,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -62813,7 +62667,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -62930,6 +62791,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -63014,6 +62885,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -63298,7 +63170,14 @@
             "description": "A Duty as its list and page show it.",
             "properties": {
               "agent": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "approval_mode": {
                 "anyOf": [
@@ -63415,6 +63294,16 @@
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
               },
+              "saved_topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "description": "`active`, `paused` or `stopped`.",
                 "type": "string"
@@ -63499,6 +63388,7 @@
               "procedure",
               "goal",
               "agent",
+              "saved_topology",
               "task_model",
               "trigger",
               "approval_mode",
@@ -66458,173 +66348,3094 @@
   },
   {
     "json": false,
-    "method": "DELETE",
-    "name": "scratch-layer-clear",
-    "path": "/api/scratch-spaces/{id}/layers/{task}",
+    "method": "GET",
+    "name": "node-kanban",
+    "path": "/api/nodes/{node}/kanban",
+    "query_parameters": ["doing", "ended", "planning", "stuck", "your_turn"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "Kanban": {
+            "properties": {
+              "doing": {
+                "$ref": "#/components/schemas/KanbanPage"
+              },
+              "duty_stacks": {
+                "additionalProperties": {
+                  "items": {
+                    "$ref": "#/components/schemas/KanbanCard"
+                  },
+                  "type": "array"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "ended": {
+                "$ref": "#/components/schemas/KanbanPage"
+              },
+              "planning": {
+                "$ref": "#/components/schemas/KanbanPage"
+              },
+              "stuck": {
+                "$ref": "#/components/schemas/KanbanPage"
+              },
+              "your_turn": {
+                "$ref": "#/components/schemas/KanbanPage"
+              }
+            },
+            "required": [
+              "duty_stacks",
+              "planning",
+              "your_turn",
+              "doing",
+              "stuck",
+              "ended"
+            ],
+            "type": "object"
+          },
+          "KanbanCard": {
+            "properties": {
+              "closed_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "column": {
+                "$ref": "#/components/schemas/KanbanColumn"
+              },
+              "conducted": {
+                "type": "boolean"
+              },
+              "ending": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ThreadEnding"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "from_another_node": {
+                "default": false,
+                "type": "boolean"
+              },
+              "last_changed_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "number": {
+                "description": "Node-local Card number, displayed as T-<number>.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "open_approvals": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "open_questions": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "participant_count": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "requester": {
+                "type": "string"
+              },
+              "shape": {
+                "type": ["string", "null"]
+              },
+              "tasks_by_status": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "why": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "thread_id",
+              "number",
+              "from_another_node",
+              "title",
+              "conducted",
+              "requester",
+              "column",
+              "ending",
+              "open_questions",
+              "open_approvals",
+              "tasks_by_status",
+              "last_changed_at",
+              "closed_at"
+            ],
+            "type": "object"
+          },
+          "KanbanColumn": {
+            "enum": ["planning", "your_turn", "doing", "stuck", "ended"],
+            "type": "string"
+          },
+          "KanbanPage": {
+            "properties": {
+              "cards": {
+                "items": {
+                  "$ref": "#/components/schemas/KanbanCard"
+                },
+                "type": "array"
+              },
+              "next_cursor": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              }
+            },
+            "required": ["cards", "next_cursor"],
+            "type": "object"
+          },
+          "ThreadEnding": {
+            "enum": ["completed", "cancelled", "abandoned"],
+            "type": "string"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/Kanban"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/management.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "PUT",
+    "name": "node-thread-visibility-update",
+    "path": "/api/nodes/{node}/thread-visibility",
     "query_parameters": [],
     "responses": {
       "200": {
         "definitions": {
-          "SentResponse": {
+          "ThreadVisibility": {
+            "additionalProperties": false,
             "properties": {
-              "sent": {
+              "node_readable": {
                 "type": "boolean"
               }
             },
-            "required": ["sent"],
+            "required": ["node_readable"],
             "type": "object"
           }
         },
         "schema": {
-          "$ref": "#/components/schemas/SentResponse"
+          "$ref": "#/components/schemas/ThreadVisibility"
         }
       }
     },
-    "source": "server/src/apps/workspaces/views/scratch.rs",
-    "uuid_parameters": ["id", "task"]
+    "source": "server/src/apps/workspaces/views/management.rs",
+    "uuid_parameters": []
   },
   {
     "json": false,
     "method": "GET",
-    "name": "scratch-layers",
-    "path": "/api/scratch-spaces/{id}/layers",
+    "name": "tenant-conductor-model",
+    "path": "/api/tenants/{tenant}/conductor-model",
     "query_parameters": [],
     "responses": {
       "200": {
         "definitions": {
-          "LayerUsage": {
+          "ConductorModel": {
+            "additionalProperties": false,
             "properties": {
-              "may_clear": {
-                "type": "boolean"
-              },
-              "task_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "used_bytes": {
-                "description": "Allocated PVC bytes, absent if the measurement could not be obtained.",
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
-            "required": ["task_id", "used_bytes", "may_clear"],
+            "required": ["task_model"],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           }
         },
         "schema": {
-          "items": {
-            "$ref": "#/components/schemas/LayerUsage"
-          },
-          "type": "array"
+          "$ref": "#/components/schemas/ConductorModel"
         }
       }
     },
-    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "source": "server/src/apps/identity/views/execution_settings.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "PUT",
+    "name": "tenant-conductor-model-update",
+    "path": "/api/tenants/{tenant}/conductor-model",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ConductorModel": {
+            "additionalProperties": false,
+            "properties": {
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": ["task_model"],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ConductorModel"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/execution_settings.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "thread-topology",
+    "path": "/api/threads/{id}/topology",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "Board": {
+            "additionalProperties": false,
+            "properties": {
+              "entry_points": {
+                "description": "Local interfaces when composition hides the points from the root.",
+                "items": {
+                  "type": "string"
+                },
+                "type": ["array", "null"]
+              },
+              "exit_points": {
+                "items": {
+                  "type": "string"
+                },
+                "type": ["array", "null"]
+              },
+              "members": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "wake": {
+                "$ref": "#/components/schemas/Wake"
+              }
+            },
+            "required": ["members", "wake"],
+            "type": "object"
+          },
+          "CardParticipantActivity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThreadParticipant"
+              },
+              {
+                "description": "Only the state and returned answer cross the boundary of another Node.",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "result": {
+                    "type": ["string", "null"]
+                  },
+                  "state": {
+                    "$ref": "#/components/schemas/ThreadParticipantState"
+                  }
+                },
+                "required": ["id", "state", "result"],
+                "type": "object"
+              }
+            ]
+          },
+          "Edit": {
+            "properties": {
+              "edited_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "edited_by": {
+                "type": "string"
+              },
+              "goal": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["goal", "edited_by", "edited_at"],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "Judgment": {
+            "additionalProperties": false,
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "verdict": {
+                "$ref": "#/components/schemas/Verdict"
+              }
+            },
+            "required": ["verdict", "reason"],
+            "type": "object"
+          },
+          "Loop": {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/components/schemas/Shape"
+              },
+              "rounds": {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": ["body", "rounds"],
+            "type": "object"
+          },
+          "Mesh": {
+            "additionalProperties": false,
+            "properties": {
+              "entry_points": {
+                "description": "Local interfaces when composition hides the points from the root.",
+                "items": {
+                  "type": "string"
+                },
+                "type": ["array", "null"]
+              },
+              "exit_points": {
+                "items": {
+                  "type": "string"
+                },
+                "type": ["array", "null"]
+              },
+              "members": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "pairs": {
+                "items": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "type": ["array", "null"]
+              }
+            },
+            "required": ["members", "pairs"],
+            "type": "object"
+          },
+          "ParticipantWork": {
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/components/schemas/TaskStatus"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "title", "status"],
+            "type": "object"
+          },
+          "Ring": {
+            "additionalProperties": false,
+            "properties": {
+              "order": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rounds": {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": ["order", "rounds"],
+            "type": "object"
+          },
+          "Shape": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "one": {
+                    "type": "string"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["one", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "chain": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["chain", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "star": {
+                    "$ref": "#/components/schemas/Star"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["star", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "tree": {
+                    "$ref": "#/components/schemas/Tree"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["tree", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "ring": {
+                    "$ref": "#/components/schemas/Ring"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["ring", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "mesh": {
+                    "$ref": "#/components/schemas/Mesh"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["mesh", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "board": {
+                    "$ref": "#/components/schemas/Board"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["board", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "series": {
+                    "items": {
+                      "$ref": "#/components/schemas/Shape"
+                    },
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["series", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "parallel": {
+                    "items": {
+                      "$ref": "#/components/schemas/Shape"
+                    },
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["parallel", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "substitute": {
+                    "$ref": "#/components/schemas/Substitute"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["substitute", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "loop": {
+                    "$ref": "#/components/schemas/Loop"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["loop", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "overlay": {
+                    "items": {
+                      "$ref": "#/components/schemas/Shape"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["overlay", "why"],
+                "type": "object"
+              }
+            ]
+          },
+          "Star": {
+            "additionalProperties": false,
+            "properties": {
+              "hub": {
+                "type": "string"
+              },
+              "spokes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["hub", "spokes"],
+            "type": "object"
+          },
+          "Substitute": {
+            "additionalProperties": false,
+            "properties": {
+              "in": {
+                "$ref": "#/components/schemas/Shape"
+              },
+              "replace": {
+                "type": "string"
+              },
+              "with": {
+                "$ref": "#/components/schemas/Shape"
+              }
+            },
+            "required": ["in", "replace", "with"],
+            "type": "object"
+          },
+          "TaskGoalDetail": {
+            "properties": {
+              "edits": {
+                "items": {
+                  "$ref": "#/components/schemas/Edit"
+                },
+                "type": "array"
+              },
+              "goal": {
+                "type": ["string", "null"]
+              },
+              "verdicts": {
+                "items": {
+                  "$ref": "#/components/schemas/VerdictRecord"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["goal", "edits", "verdicts"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
+            "type": "object"
+          },
+          "TaskStatus": {
+            "enum": [
+              "OPEN",
+              "CLAIMED",
+              "RUNNING",
+              "COMPLETED",
+              "FAILED",
+              "BLOCKED",
+              "CANCELLED",
+              "ABANDONED"
+            ],
+            "type": "string"
+          },
+          "ThreadCardTopology": {
+            "properties": {
+              "can_write": {
+                "type": "boolean"
+              },
+              "conducted": {
+                "type": "boolean"
+              },
+              "conductor": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ThreadConductor"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "participants": {
+                "items": {
+                  "$ref": "#/components/schemas/CardParticipantActivity"
+                },
+                "type": "array"
+              },
+              "thread_ids": {
+                "additionalProperties": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": ["object", "null"]
+              },
+              "topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ThreadTopologyRevision"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "conducted",
+              "conductor",
+              "topology",
+              "can_write",
+              "participants"
+            ],
+            "type": "object"
+          },
+          "ThreadConductor": {
+            "properties": {
+              "cost_nanocredits": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
+              "goal": {
+                "$ref": "#/components/schemas/TaskGoalDetail"
+              },
+              "model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "$ref": "#/components/schemas/ThreadParticipantState"
+              }
+            },
+            "required": ["model", "state", "cost_nanocredits", "goal"],
+            "type": "object"
+          },
+          "ThreadParticipant": {
+            "properties": {
+              "cost_nanocredits": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
+              "current_work": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ParticipantWork"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "open_questions": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "state": {
+                "$ref": "#/components/schemas/ThreadParticipantState"
+              }
+            },
+            "required": [
+              "id",
+              "state",
+              "current_work",
+              "open_questions",
+              "cost_nanocredits"
+            ],
+            "type": "object"
+          },
+          "ThreadParticipantState": {
+            "enum": ["awake", "asleep", "waiting_on_person", "failed"],
+            "type": "string"
+          },
+          "ThreadTopologyRevision": {
+            "properties": {
+              "document": {
+                "$ref": "#/components/schemas/Topology"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": ["revision", "document"],
+            "type": "object"
+          },
+          "Topology": {
+            "additionalProperties": false,
+            "properties": {
+              "entry_points": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "exit_points": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "participants": {
+                "items": {
+                  "$ref": "#/components/schemas/TopologyParticipant"
+                },
+                "type": "array"
+              },
+              "shape": {
+                "$ref": "#/components/schemas/Shape"
+              },
+              "threads": {
+                "items": {
+                  "$ref": "#/components/schemas/TopologyThread"
+                },
+                "type": "array"
+              },
+              "why_entry_exit": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "participants",
+              "shape",
+              "threads",
+              "entry_points",
+              "exit_points",
+              "why_entry_exit"
+            ],
+            "type": "object"
+          },
+          "TopologyDraft": {
+            "additionalProperties": false,
+            "properties": {
+              "instructions": {
+                "type": "string"
+              },
+              "policy": {
+                "type": "string"
+              }
+            },
+            "required": ["policy", "instructions"],
+            "type": "object"
+          },
+          "TopologyParticipant": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "agent": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": ["string", "null"]
+                  },
+                  "role": {
+                    "maxLength": 2000,
+                    "type": "string"
+                  },
+                  "secrets": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "tools": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["agent", "id", "role", "why", "tools", "secrets"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "draft": {
+                    "$ref": "#/components/schemas/TopologyDraft"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": ["string", "null"]
+                  },
+                  "role": {
+                    "maxLength": 2000,
+                    "type": "string"
+                  },
+                  "secrets": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "tools": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["draft", "id", "role", "why", "tools", "secrets"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": ["string", "null"]
+                  },
+                  "person": {
+                    "type": "string"
+                  },
+                  "role": {
+                    "maxLength": 2000,
+                    "type": "string"
+                  },
+                  "secrets": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "tools": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["person", "id", "role", "why", "tools", "secrets"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": ["string", "null"]
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "role": {
+                    "maxLength": 2000,
+                    "type": "string"
+                  },
+                  "secrets": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "tools": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["node", "id", "role", "why", "tools", "secrets"],
+                "type": "object"
+              }
+            ]
+          },
+          "TopologyThread": {
+            "additionalProperties": false,
+            "properties": {
+              "ask": {
+                "items": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "participants": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "pass": {
+                "items": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "wake": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Wake"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "why": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              },
+              "writers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["id", "participants", "writers", "ask", "pass", "why"],
+            "type": "object"
+          },
+          "Tree": {
+            "additionalProperties": false,
+            "properties": {
+              "children": {
+                "additionalProperties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": "object"
+              },
+              "root": {
+                "type": "string"
+              }
+            },
+            "required": ["root", "children"],
+            "type": "object"
+          },
+          "Verdict": {
+            "enum": ["met", "not_yet", "impossible"],
+            "type": "string"
+          },
+          "VerdictRecord": {
+            "properties": {
+              "cost_nanocredits": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
+              "goal": {
+                "type": "string"
+              },
+              "judged_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "judgment": {
+                "$ref": "#/components/schemas/Judgment"
+              },
+              "model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "response_epoch": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "run_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "response_epoch",
+              "goal",
+              "judgment",
+              "model",
+              "cost_nanocredits",
+              "judged_at"
+            ],
+            "type": "object"
+          },
+          "Wake": {
+            "oneOf": [
+              {
+                "enum": ["named", "all"],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "moderator": {
+                    "type": "string"
+                  }
+                },
+                "required": ["moderator"],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ThreadCardTopology"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/management.rs",
     "uuid_parameters": ["id"]
   },
   {
     "json": false,
     "method": "GET",
-    "name": "scratch-layer-system-changes",
-    "path": "/api/scratch-spaces/{id}/layers/{task}/system-changes",
-    "query_parameters": [],
+    "name": "thread-topology-history",
+    "path": "/api/threads/{id}/topology/history",
+    "query_parameters": ["cursor", "limit"],
     "responses": {
       "200": {
         "definitions": {
-          "SystemChange": {
+          "Board": {
+            "additionalProperties": false,
             "properties": {
-              "path": {
-                "type": "string"
+              "entry_points": {
+                "description": "Local interfaces when composition hides the points from the root.",
+                "items": {
+                  "type": "string"
+                },
+                "type": ["array", "null"]
               },
-              "removed": {
-                "type": "boolean"
+              "exit_points": {
+                "items": {
+                  "type": "string"
+                },
+                "type": ["array", "null"]
+              },
+              "members": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "wake": {
+                "$ref": "#/components/schemas/Wake"
               }
             },
-            "required": ["path", "removed"],
+            "required": ["members", "wake"],
             "type": "object"
-          }
-        },
-        "schema": {
-          "items": {
-            "$ref": "#/components/schemas/SystemChange"
           },
-          "type": "array"
-        }
-      }
-    },
-    "source": "server/src/apps/workspaces/views/scratch.rs",
-    "uuid_parameters": ["id", "task"]
-  },
-  {
-    "json": false,
-    "method": "GET",
-    "name": "deployment-outages",
-    "path": "/api/deployment/outages",
-    "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "OutageRow": {
-            "description": "A Deployment Administrator's view of one open dependency outage.",
+          "CardParticipantActivity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThreadParticipant"
+              },
+              {
+                "description": "Only the state and returned answer cross the boundary of another Node.",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "result": {
+                    "type": ["string", "null"]
+                  },
+                  "state": {
+                    "$ref": "#/components/schemas/ThreadParticipantState"
+                  }
+                },
+                "required": ["id", "state", "result"],
+                "type": "object"
+              }
+            ]
+          },
+          "Edit": {
             "properties": {
-              "asked": {
-                "description": "Who the representative asked for help, when it did.",
+              "edited_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "edited_by": {
+                "type": "string"
+              },
+              "goal": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["goal", "edited_by", "edited_at"],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "HistoryPage": {
+            "properties": {
+              "events": {
+                "items": {
+                  "$ref": "#/components/schemas/Mark"
+                },
+                "type": "array"
+              },
+              "initial": {
+                "$ref": "#/components/schemas/ThreadCardTopology"
+              },
+              "next_cursor": {
                 "type": ["string", "null"]
               },
+              "started_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": ["started_at", "initial", "events", "next_cursor"],
+            "type": "object"
+          },
+          "Judgment": {
+            "additionalProperties": false,
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "verdict": {
+                "$ref": "#/components/schemas/Verdict"
+              }
+            },
+            "required": ["verdict", "reason"],
+            "type": "object"
+          },
+          "Loop": {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/components/schemas/Shape"
+              },
+              "rounds": {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": ["body", "rounds"],
+            "type": "object"
+          },
+          "Mark": {
+            "properties": {
+              "at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "changes": {},
               "id": {
+                "format": "uuid",
                 "type": "string"
               },
               "kind": {
                 "type": "string"
               },
-              "next_try": {
-                "format": "date-time",
-                "type": "string"
+              "proposed_document": {},
+              "reasons": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
-              "reason": {
-                "type": "string"
+              "request": {
+                "type": ["string", "null"]
               },
-              "representative": {
-                "format": "uuid",
-                "type": "string"
+              "snapshot": {
+                "$ref": "#/components/schemas/ThreadCardTopology"
               },
-              "since": {
-                "format": "date-time",
+              "summary": {
                 "type": "string"
-              },
-              "tenant": {
-                "type": "string"
-              },
-              "waiting": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
               }
             },
             "required": [
               "id",
-              "tenant",
+              "at",
               "kind",
-              "reason",
-              "since",
-              "next_try",
-              "representative",
-              "waiting"
+              "summary",
+              "request",
+              "reasons",
+              "snapshot"
+            ],
+            "type": "object"
+          },
+          "Mesh": {
+            "additionalProperties": false,
+            "properties": {
+              "entry_points": {
+                "description": "Local interfaces when composition hides the points from the root.",
+                "items": {
+                  "type": "string"
+                },
+                "type": ["array", "null"]
+              },
+              "exit_points": {
+                "items": {
+                  "type": "string"
+                },
+                "type": ["array", "null"]
+              },
+              "members": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "pairs": {
+                "items": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "type": ["array", "null"]
+              }
+            },
+            "required": ["members", "pairs"],
+            "type": "object"
+          },
+          "ParticipantWork": {
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/components/schemas/TaskStatus"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "title", "status"],
+            "type": "object"
+          },
+          "Ring": {
+            "additionalProperties": false,
+            "properties": {
+              "order": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rounds": {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": ["order", "rounds"],
+            "type": "object"
+          },
+          "Shape": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "one": {
+                    "type": "string"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["one", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "chain": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["chain", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "star": {
+                    "$ref": "#/components/schemas/Star"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["star", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "tree": {
+                    "$ref": "#/components/schemas/Tree"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["tree", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "ring": {
+                    "$ref": "#/components/schemas/Ring"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["ring", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "mesh": {
+                    "$ref": "#/components/schemas/Mesh"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["mesh", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "board": {
+                    "$ref": "#/components/schemas/Board"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["board", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "series": {
+                    "items": {
+                      "$ref": "#/components/schemas/Shape"
+                    },
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["series", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "parallel": {
+                    "items": {
+                      "$ref": "#/components/schemas/Shape"
+                    },
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["parallel", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "substitute": {
+                    "$ref": "#/components/schemas/Substitute"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["substitute", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "loop": {
+                    "$ref": "#/components/schemas/Loop"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["loop", "why"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "overlay": {
+                    "items": {
+                      "$ref": "#/components/schemas/Shape"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["overlay", "why"],
+                "type": "object"
+              }
+            ]
+          },
+          "Star": {
+            "additionalProperties": false,
+            "properties": {
+              "hub": {
+                "type": "string"
+              },
+              "spokes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["hub", "spokes"],
+            "type": "object"
+          },
+          "Substitute": {
+            "additionalProperties": false,
+            "properties": {
+              "in": {
+                "$ref": "#/components/schemas/Shape"
+              },
+              "replace": {
+                "type": "string"
+              },
+              "with": {
+                "$ref": "#/components/schemas/Shape"
+              }
+            },
+            "required": ["in", "replace", "with"],
+            "type": "object"
+          },
+          "TaskGoalDetail": {
+            "properties": {
+              "edits": {
+                "items": {
+                  "$ref": "#/components/schemas/Edit"
+                },
+                "type": "array"
+              },
+              "goal": {
+                "type": ["string", "null"]
+              },
+              "verdicts": {
+                "items": {
+                  "$ref": "#/components/schemas/VerdictRecord"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["goal", "edits", "verdicts"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
+            "type": "object"
+          },
+          "TaskStatus": {
+            "enum": [
+              "OPEN",
+              "CLAIMED",
+              "RUNNING",
+              "COMPLETED",
+              "FAILED",
+              "BLOCKED",
+              "CANCELLED",
+              "ABANDONED"
+            ],
+            "type": "string"
+          },
+          "ThreadCardTopology": {
+            "properties": {
+              "can_write": {
+                "type": "boolean"
+              },
+              "conducted": {
+                "type": "boolean"
+              },
+              "conductor": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ThreadConductor"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "participants": {
+                "items": {
+                  "$ref": "#/components/schemas/CardParticipantActivity"
+                },
+                "type": "array"
+              },
+              "thread_ids": {
+                "additionalProperties": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": ["object", "null"]
+              },
+              "topology": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ThreadTopologyRevision"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "conducted",
+              "conductor",
+              "topology",
+              "can_write",
+              "participants"
+            ],
+            "type": "object"
+          },
+          "ThreadConductor": {
+            "properties": {
+              "cost_nanocredits": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
+              "goal": {
+                "$ref": "#/components/schemas/TaskGoalDetail"
+              },
+              "model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "$ref": "#/components/schemas/ThreadParticipantState"
+              }
+            },
+            "required": ["model", "state", "cost_nanocredits", "goal"],
+            "type": "object"
+          },
+          "ThreadParticipant": {
+            "properties": {
+              "cost_nanocredits": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
+              "current_work": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ParticipantWork"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "open_questions": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "state": {
+                "$ref": "#/components/schemas/ThreadParticipantState"
+              }
+            },
+            "required": [
+              "id",
+              "state",
+              "current_work",
+              "open_questions",
+              "cost_nanocredits"
+            ],
+            "type": "object"
+          },
+          "ThreadParticipantState": {
+            "enum": ["awake", "asleep", "waiting_on_person", "failed"],
+            "type": "string"
+          },
+          "ThreadTopologyRevision": {
+            "properties": {
+              "document": {
+                "$ref": "#/components/schemas/Topology"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": ["revision", "document"],
+            "type": "object"
+          },
+          "Topology": {
+            "additionalProperties": false,
+            "properties": {
+              "entry_points": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "exit_points": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "participants": {
+                "items": {
+                  "$ref": "#/components/schemas/TopologyParticipant"
+                },
+                "type": "array"
+              },
+              "shape": {
+                "$ref": "#/components/schemas/Shape"
+              },
+              "threads": {
+                "items": {
+                  "$ref": "#/components/schemas/TopologyThread"
+                },
+                "type": "array"
+              },
+              "why_entry_exit": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "participants",
+              "shape",
+              "threads",
+              "entry_points",
+              "exit_points",
+              "why_entry_exit"
+            ],
+            "type": "object"
+          },
+          "TopologyDraft": {
+            "additionalProperties": false,
+            "properties": {
+              "instructions": {
+                "type": "string"
+              },
+              "policy": {
+                "type": "string"
+              }
+            },
+            "required": ["policy", "instructions"],
+            "type": "object"
+          },
+          "TopologyParticipant": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "agent": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": ["string", "null"]
+                  },
+                  "role": {
+                    "maxLength": 2000,
+                    "type": "string"
+                  },
+                  "secrets": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "tools": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["agent", "id", "role", "why", "tools", "secrets"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "draft": {
+                    "$ref": "#/components/schemas/TopologyDraft"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": ["string", "null"]
+                  },
+                  "role": {
+                    "maxLength": 2000,
+                    "type": "string"
+                  },
+                  "secrets": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "tools": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["draft", "id", "role", "why", "tools", "secrets"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": ["string", "null"]
+                  },
+                  "person": {
+                    "type": "string"
+                  },
+                  "role": {
+                    "maxLength": 2000,
+                    "type": "string"
+                  },
+                  "secrets": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "tools": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["person", "id", "role", "why", "tools", "secrets"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": ["string", "null"]
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "role": {
+                    "maxLength": 2000,
+                    "type": "string"
+                  },
+                  "secrets": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "tools": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "why": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["node", "id", "role", "why", "tools", "secrets"],
+                "type": "object"
+              }
+            ]
+          },
+          "TopologyThread": {
+            "additionalProperties": false,
+            "properties": {
+              "ask": {
+                "items": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "participants": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "pass": {
+                "items": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "wake": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Wake"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "why": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              },
+              "writers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["id", "participants", "writers", "ask", "pass", "why"],
+            "type": "object"
+          },
+          "Tree": {
+            "additionalProperties": false,
+            "properties": {
+              "children": {
+                "additionalProperties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": "object"
+              },
+              "root": {
+                "type": "string"
+              }
+            },
+            "required": ["root", "children"],
+            "type": "object"
+          },
+          "Verdict": {
+            "enum": ["met", "not_yet", "impossible"],
+            "type": "string"
+          },
+          "VerdictRecord": {
+            "properties": {
+              "cost_nanocredits": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
+              "goal": {
+                "type": "string"
+              },
+              "judged_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "judgment": {
+                "$ref": "#/components/schemas/Judgment"
+              },
+              "model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "response_epoch": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "run_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "response_epoch",
+              "goal",
+              "judgment",
+              "model",
+              "cost_nanocredits",
+              "judged_at"
+            ],
+            "type": "object"
+          },
+          "Wake": {
+            "oneOf": [
+              {
+                "enum": ["named", "all"],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "moderator": {
+                    "type": "string"
+                  }
+                },
+                "required": ["moderator"],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/HistoryPage"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/management.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "thread-topology-request",
+    "path": "/api/threads/{id}/topology/requests",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "PostedRequest": {
+            "properties": {
+              "message_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": ["message_id"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/PostedRequest"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/management.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "tenant-configurator-thread",
+    "path": "/api/tenants/{tenant}/configurator/threads",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "Conversation": {
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "created_by": {
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scratch_space_id": {
+                "description": "Fixed when the conversation starts.",
+                "format": "uuid",
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              },
+              "target_kind": {
+                "$ref": "#/components/schemas/ThreadTargetKind"
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "scratch_space_id",
+              "created_by",
+              "id",
+              "thread_id",
+              "target",
+              "target_kind",
+              "created_at"
+            ],
+            "type": "object"
+          },
+          "Delegation": {
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "agent_version": {
+                "type": "string"
+              },
+              "node_id": {
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": ["task_id", "node_id", "agent_id", "agent_version"],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "NodeName": {
+            "description": "The identifier Aidash assigns to a Node, in the same form as a Tenant name:\n`<adjective>-<noun>-<8 random characters>`. Unique within its Deployment,\nnever changed and never reused.",
+            "type": "string"
+          },
+          "Task": {
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "created_by": {
+                "type": "string"
+              },
+              "dependencies": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "description": {
+                "type": "string"
+              },
+              "goal": {
+                "description": "Write commands that must run as inline code spans in backticks.",
+                "type": ["string", "null"]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
+              },
+              "owner": {
+                "type": ["string", "null"]
+              },
+              "parent_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "requirements": {},
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "started_by_duty": {
+                "description": "The Duty that started this Task automatically, if any.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "status": {
+                "$ref": "#/components/schemas/TaskStatus"
+              },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "thread_id",
+              "title",
+              "description",
+              "status",
+              "requirements",
+              "owner",
+              "created_by",
+              "dependencies",
+              "parent_id",
+              "revision",
+              "created_at"
+            ],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
+            "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
+          },
+          "TaskStatus": {
+            "enum": [
+              "OPEN",
+              "CLAIMED",
+              "RUNNING",
+              "COMPLETED",
+              "FAILED",
+              "BLOCKED",
+              "CANCELLED",
+              "ABANDONED"
+            ],
+            "type": "string"
+          },
+          "ThreadOpened": {
+            "description": "What opening a Thread returns (#1008, ADR 0140): the Thread's own fields\nand, when a person asked an Agent or Node for something, the\nconversation record, the Root Task whose description is the request, and\nits delegation when an Agent was selected.",
+            "properties": {
+              "conversation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Conversation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "created_by": {
+                "description": "The person (or the Duty's requester) who opened it.",
+                "type": "string"
+              },
+              "delegation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Delegation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "node": {
+                "$ref": "#/components/schemas/NodeName",
+                "description": "The Node of its Tenant that the Thread, its Tasks and its Runs belong to."
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scratch_space_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Task"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "scratch_space_id",
+              "node",
+              "title",
+              "created_by",
+              "revision",
+              "created_at",
+              "conversation",
+              "task",
+              "delegation"
+            ],
+            "type": "object"
+          },
+          "ThreadTargetKind": {
+            "enum": ["node"],
+            "type": "string"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ThreadOpened"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/execution_settings.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "thread-topology-save",
+    "path": "/api/threads/{id}/topology/drafts",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AgentNormalization": {
+            "additionalProperties": false,
+            "description": "Read-only registration metadata is compiled by the Node before publication.",
+            "properties": {
+              "bindings": {
+                "items": {
+                  "$ref": "#/components/schemas/NormalizedBinding"
+                },
+                "type": "array"
+              },
+              "registry_deployment": {
+                "type": "string"
+              },
+              "schema_version": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["schema_version", "registry_deployment", "bindings"],
+            "type": "object"
+          },
+          "Binding3": {
+            "additionalProperties": false,
+            "properties": {
+              "alias": {
+                "type": ["string", "null"]
+              },
+              "exposure": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BindingExposure"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Only valid for Tools, bundles and Skills under the `deferred@1` policy."
+              },
+              "kind": {
+                "$ref": "#/components/schemas/BindingKind"
+              },
+              "members": {
+                "description": "An empty member list binds the entire bundle. IDs are unique within a bundle.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "narrow": {
+                "$ref": "#/components/schemas/Narrowing"
+              },
+              "target": {
+                "$ref": "#/components/schemas/QualifiedRef"
+              }
+            },
+            "required": ["kind", "target", "narrow"],
+            "type": "object"
+          },
+          "BindingExposure": {
+            "description": "Per-Binding exposure under `deferred@1`. Absent means Deferred.",
+            "enum": ["eager", "deferred"],
+            "type": "string"
+          },
+          "BindingKind": {
+            "enum": [
+              "tool",
+              "bundle",
+              "skill",
+              "memory",
+              "source",
+              "decider",
+              "external_service"
+            ],
+            "type": "string"
+          },
+          "BindingOrigin": {
+            "description": "Only the registration resolver creates provenance; it is absent from writable Bindings.",
+            "enum": [
+              "required",
+              "default",
+              "explicit",
+              "skill_support",
+              "companion"
+            ],
+            "type": "string"
+          },
+          "Concurrency": {
+            "description": "Whether a tool's calls may share a Tool Batch. Registry configuration can\nonly lower a provider's declaration, never raise it.",
+            "oneOf": [
+              {
+                "description": "Every call runs alone, in the model's order.",
+                "enum": ["sequential"],
+                "type": "string"
+              },
+              {
+                "description": "Read-only calls whose provider derives Resource Claims and an output bound.",
+                "enum": ["shared_read"],
+                "type": "string"
+              }
+            ]
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "MarketplaceProjection": {
+            "additionalProperties": false,
+            "properties": {
+              "contract": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "installation": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "tenant": {
+                "type": "string"
+              }
+            },
+            "required": ["contract", "tenant", "installation", "revision"],
+            "type": "object"
+          },
+          "Narrowing": {
+            "additionalProperties": false,
+            "description": "No effect, replay, approval or disclosure field is accepted here. Concurrency\nsafety may only be lowered; a claim above the provider's is rejected.",
+            "properties": {
+              "allowed_hosts": {
+                "items": {
+                  "type": "string"
+                },
+                "type": ["array", "null"],
+                "uniqueItems": true
+              },
+              "concurrency": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Concurrency"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "decision": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Restrictions"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "limits": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "provider_tool": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Parameters"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Provider-owned tools take immutable Binding parameters, never model arguments."
+              },
+              "scope": {
+                "additionalProperties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": true
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "NormalizedBinding": {
+            "additionalProperties": false,
+            "properties": {
+              "binding": {
+                "$ref": "#/components/schemas/Binding3"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/BindingOrigin"
+              }
+            },
+            "required": ["binding", "origin"],
+            "type": "object"
+          },
+          "Parameters": {
+            "additionalProperties": false,
+            "description": "Binding-owned configuration, copied into the immutable Binding snapshot.\nNo default is deserialized: an author must explicitly pin every spending cap.",
+            "properties": {
+              "max_tool_calls": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "parameters": {}
+            },
+            "required": ["max_tool_calls", "parameters"],
+            "type": "object"
+          },
+          "QualifiedRef": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "registry_deployment": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["registry_deployment", "id", "version"],
+            "type": "object"
+          },
+          "RegistrationCarryResult": {
+            "properties": {
+              "carried": {
+                "type": "boolean"
+              },
+              "changed": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "node": {
+                "type": "string"
+              },
+              "source_version": {
+                "type": ["string", "null"]
+              },
+              "unapproved_dependencies": {
+                "items": {
+                  "$ref": "#/components/schemas/EntityRef"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "node",
+              "source_version",
+              "changed",
+              "unapproved_dependencies",
+              "carried"
+            ],
+            "type": "object"
+          },
+          "RegistryCreateResult": {
+            "description": "The registered definition and the result of carrying each Node's approval.",
+            "properties": {
+              "binding_normalization": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AgentNormalization"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "capabilities": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "carry_results": {
+                "items": {
+                  "$ref": "#/components/schemas/RegistrationCarryResult"
+                },
+                "type": "array"
+              },
+              "config": {
+                "additionalProperties": true,
+                "default": {},
+                "type": "object"
+              },
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "type": "string"
+              },
+              "installation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MarketplaceProjection"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "languages": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "schema": {
+                "default": {}
+              },
+              "tags": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "version",
+              "kind",
+              "name",
+              "description",
+              "capabilities",
+              "tags",
+              "languages",
+              "schema",
+              "config",
+              "carry_results"
+            ],
+            "type": "object"
+          },
+          "Restrictions": {
+            "additionalProperties": false,
+            "description": "What a Binding may tighten. A lower threshold takes the conservative action\nat a lower probability. Approval reads `threshold` and `max_calls_per_run`;\nsource selection also uses `forbid_apply`.",
+            "properties": {
+              "forbid_apply": {
+                "default": false,
+                "type": "boolean"
+              },
+              "max_calls_per_run": {
+                "description": "A lower per-Run call limit than the Decider version declares.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "preserve_recent": {
+                "default": 6,
+                "description": "Events, or on the Native Projection Version Model Turns, never classified.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "threshold": {
+                "default": "3fe0000000000000",
+                "description": "The probability at which an answer takes the conservative action; lower\nis stricter. A Route's own threshold is intersected in when it is asked.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "threshold",
+              "preserve_recent",
+              "forbid_apply",
+              "max_calls_per_run"
             ],
             "type": "object"
           }
         },
         "schema": {
-          "items": {
-            "$ref": "#/components/schemas/OutageRow"
-          },
-          "type": "array"
+          "$ref": "#/components/schemas/RegistryCreateResult"
         }
       }
     },
-    "source": "server/src/apps/execution/capabilities/views/capacity.rs",
-    "uuid_parameters": []
+    "source": "server/src/apps/workspaces/views/management.rs",
+    "uuid_parameters": ["id"]
   },
   {
     "json": false,
@@ -66703,6 +69514,251 @@
     },
     "source": "server/src/apps/execution/capabilities/views/capacity.rs",
     "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "deployment-outages",
+    "path": "/api/deployment/outages",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "OutageRow": {
+            "description": "A Deployment Administrator's view of one open dependency outage.",
+            "properties": {
+              "asked": {
+                "description": "Who the representative asked for help, when it did.",
+                "type": ["string", "null"]
+              },
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "next_try": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "representative": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "since": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              },
+              "waiting": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "tenant",
+              "kind",
+              "reason",
+              "since",
+              "next_try",
+              "representative",
+              "waiting"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/OutageRow"
+          },
+          "type": "array"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/capabilities/views/capacity.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "scratch-allocation",
+    "path": "/api/scratch-spaces/{id}/allocation",
+    "query_parameters": ["generation"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AllocationHealth": {
+            "properties": {
+              "asked": {
+                "type": ["string", "null"]
+              },
+              "cause": {
+                "type": ["string", "null"]
+              },
+              "commands": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "detail": {
+                "type": ["string", "null"]
+              },
+              "memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "memory_limit": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "pod_uid": {
+                "type": ["string", "null"]
+              },
+              "process_limit": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "scratch_space_id": {
+                "type": "string"
+              },
+              "threads": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              }
+            },
+            "required": [
+              "scratch_space_id",
+              "pod_uid",
+              "cause",
+              "asked",
+              "detail",
+              "memory_bytes",
+              "memory_limit",
+              "threads",
+              "process_limit",
+              "commands"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/AllocationHealth"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "scratch-layers",
+    "path": "/api/scratch-spaces/{id}/layers",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "LayerUsage": {
+            "properties": {
+              "may_clear": {
+                "type": "boolean"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "used_bytes": {
+                "description": "Allocated PVC bytes, absent if the measurement could not be obtained.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              }
+            },
+            "required": ["task_id", "used_bytes", "may_clear"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/LayerUsage"
+          },
+          "type": "array"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "DELETE",
+    "name": "scratch-layer-clear",
+    "path": "/api/scratch-spaces/{id}/layers/{task}",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SentResponse": {
+            "properties": {
+              "sent": {
+                "type": "boolean"
+              }
+            },
+            "required": ["sent"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/SentResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id", "task"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "scratch-layer-system-changes",
+    "path": "/api/scratch-spaces/{id}/layers/{task}/system-changes",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SystemChange": {
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "removed": {
+                "type": "boolean"
+              }
+            },
+            "required": ["path", "removed"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/SystemChange"
+          },
+          "type": "array"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id", "task"]
   },
   {
     "json": false,
@@ -66808,81 +69864,6 @@
         },
         "schema": {
           "$ref": "#/components/schemas/SystemChangesPage"
-        }
-      }
-    },
-    "source": "server/src/apps/workspaces/views/scratch.rs",
-    "uuid_parameters": ["id"]
-  },
-  {
-    "json": false,
-    "method": "GET",
-    "name": "scratch-allocation",
-    "path": "/api/scratch-spaces/{id}/allocation",
-    "query_parameters": ["generation"],
-    "responses": {
-      "200": {
-        "definitions": {
-          "AllocationHealth": {
-            "properties": {
-              "asked": {
-                "type": ["string", "null"]
-              },
-              "cause": {
-                "type": ["string", "null"]
-              },
-              "commands": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "detail": {
-                "type": ["string", "null"]
-              },
-              "memory_bytes": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "memory_limit": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "pod_uid": {
-                "type": ["string", "null"]
-              },
-              "process_limit": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "scratch_space_id": {
-                "type": "string"
-              },
-              "threads": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              }
-            },
-            "required": [
-              "scratch_space_id",
-              "pod_uid",
-              "cause",
-              "asked",
-              "detail",
-              "memory_bytes",
-              "memory_limit",
-              "threads",
-              "process_limit",
-              "commands"
-            ],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/AllocationHealth"
         }
       }
     },

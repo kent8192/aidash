@@ -457,6 +457,7 @@ async fn draft_conflict_register_and_factual_inspection(
 	let (status, versions) = common::get(&app, alice_token, &format!("{path}/versions")).await;
 	assert_eq!(status, 200, "versions: {versions}");
 	assert_eq!(versions[0]["entry"]["id"], agent_id);
+	assert_eq!(versions[0]["entry"], registration["entry"]);
 	assert_eq!(versions[0]["draft_revision"], 2);
 	assert_eq!(versions[0]["release_notes"], "First version");
 	assert_eq!(versions[0]["behavioral_tested"], false);

@@ -177,7 +177,7 @@ fn named<T>(
 fn allowed_in_subnode(
 	repository: &dyn AgentToolRepository,
 	contract: &ToolContract,
-	allowance: &aidash_domain::subnodes::Allowance,
+	member: &crate::ports::authorization::tools::MemberAuthority,
 ) -> Result<bool> {
 	let journal = matches!(&contract.identity, ToolIdentity::Builtin(name)
 		if ["builtin:journal_query", "builtin:journal_search", "builtin:journal_read"].contains(&name.as_str()));
@@ -228,10 +228,10 @@ fn allowed_in_subnode(
 		}
 		ToolIdentity::AgentPlugin(_) => return Ok(false),
 	};
-	Ok((journal
-		|| aidash_domain::subnodes::COORDINATION_TOOLS.contains(&name.as_str())
-		|| allowance.tools.contains(&name))
-		&& secret.is_none_or(|secret| allowance.secrets.contains(&secret)))
+	Ok(((journal && !member.conducted)
+		|| member.coordination().contains(&name.as_str())
+		|| member.allowance.tools.contains(&name))
+		&& secret.is_none_or(|secret| member.allowance.secrets.contains(&secret)))
 }
 
 pub async fn authorize(
@@ -681,17 +681,17 @@ pub async fn filter_subnode<T: Send>(
 	repository: &dyn AgentToolRepository,
 	tools: &mut BTreeMap<String, T>,
 	contract: impl Fn(&T) -> ToolContract,
-) -> Result<bool> {
+) -> Result<Option<Vec<&'static str>>> {
 	let mut scope = repository.lease().await?;
 	let Some(allowance) = scope.subnode_allowance().await? else {
-		return Ok(false);
+		return Ok(None);
 	};
 	for name in tools.keys().cloned().collect::<Vec<_>>() {
 		if !allowed_in_subnode(repository, &contract(&tools[&name]), &allowance)? {
 			tools.remove(&name);
 		}
 	}
-	Ok(true)
+	Ok(Some(allowance.coordination().to_vec()))
 }
 
 /// The operation `list_key` needs for a tool, read from the Run's pinned Binding snapshot the

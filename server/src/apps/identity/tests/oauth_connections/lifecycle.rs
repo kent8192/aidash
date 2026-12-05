@@ -611,9 +611,16 @@ async fn dispatch_refreshes_expired_tokens_and_types_scope_and_grant_refusals(
 	fixture: common::ApplicationFixture,
 ) {
 	let t = Lifecycle::new(fixture, None).await;
-	let (status, created) = common::post(&t.browser.app, &t.token, "/api/threads",
-		json!({"title":"Connected MCP","request":"Use the connected server","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"})).await;
-	assert_eq!(status, 200, "{created}");
+	common::start_agent_on_node(
+		&t.browser.app,
+		&t.token,
+		"acme",
+		"Connected MCP",
+		"Use the connected server",
+		None,
+		"research",
+	)
+	.await;
 	let run = t.f.store.runs(&TEST_FIXTURE).await.unwrap().pop().unwrap();
 	let entry = json!({"id":"personal-mcp","version":"1.0.0","kind":"tool","name":{"en":"personal MCP"},"description":{"en":"owner connection"},"schema":{"type":"object"},"config":{"registry_deployment":t.f.config.deployment,"provider":"integration.mcp@1","operation":"invoke","default_alias":"personal_mcp","tier":"integration","transport":{"transport":"mcp","endpoint":t.resource,"tool_name":"lookup","replay":"idempotent","idempotency_argument":"request_id"}}});
 	let context = ToolContext {
@@ -799,9 +806,16 @@ async fn a_run_handles_missing_consent_according_to_its_approval_mode(
 	t.f.registry.register(&tenant, tool).await.unwrap();
 	t.f.registry.register(&tenant, agent.clone()).await.unwrap();
 	common::approve_agent(&t.f, "acme", &agent).await;
-	let (status, created) = common::post(&t.browser.app, &t.token, "/api/threads",
-		json!({"title":"Consent","request":"Look it up","target":{"id":"research-mcp","version":"1.0.0"},"target_kind":"agent"})).await;
-	assert_eq!(status, 200, "{created}");
+	common::start_agent_on_node(
+		&t.browser.app,
+		&t.token,
+		"acme",
+		"Consent",
+		"Look it up",
+		None,
+		"research-mcp",
+	)
+	.await;
 	let worker = aidash_server::harness::Harness {
 		federation: t.f.for_workers().await.unwrap(),
 	};

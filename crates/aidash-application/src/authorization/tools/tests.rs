@@ -353,6 +353,7 @@ struct Repository {
 	snapshot: Option<BindingSnapshot>,
 	plugin_tools: Option<aidash_domain::agent_plugin::PluginTools>,
 	subnode_allowance: Option<aidash_domain::subnodes::Allowance>,
+	conducted: bool,
 	/// The Tasks the Home records as outputs of the Run's Remote Grant.
 	outputs: Vec<Uuid>,
 	/// What a remote Run's lists are; `None` is a Home of the receiver's own Tenant.
@@ -377,6 +378,7 @@ fn repository() -> Repository {
 		snapshot: None,
 		plugin_tools: None,
 		subnode_allowance: None,
+		conducted: false,
 		outputs: vec![],
 		lists: None,
 	}
@@ -430,8 +432,16 @@ impl AgentToolRepository for Repository {
 }
 #[async_trait]
 impl AgentToolScope for Scope<'_> {
-	async fn subnode_allowance(&mut self) -> Result<Option<aidash_domain::subnodes::Allowance>> {
-		Ok(self.0.subnode_allowance.clone())
+	async fn subnode_allowance(
+		&mut self,
+	) -> Result<Option<crate::ports::authorization::tools::MemberAuthority>> {
+		Ok(self.0.subnode_allowance.clone().map(|allowance| {
+			crate::ports::authorization::tools::MemberAuthority {
+				allowance,
+				conducted: self.0.conducted,
+				routed: None,
+			}
+		}))
 	}
 	fn transaction_active(&self) -> bool {
 		self.0.record("active");
@@ -2363,6 +2373,23 @@ async fn subnode_tool_allowance_is_enforced_for_advertising_and_calls(
 		.unwrap();
 	assert!(tools.contains_key("coordinate"));
 	assert!(!tools.contains_key("restricted"));
+	repository.conducted = true;
+	let create = aidash_domain::tool::builtin_contract("task_create").unwrap();
+	assert!(matches!(
+		super::authorize(
+			&repository,
+			&run,
+			&agent,
+			&call("task_create", json!({})),
+			&create
+		)
+		.await,
+		Err(Error::AuthorityRefused(_))
+	));
+	super::filter(&repository, &agent, &mut tools, Clone::clone)
+		.await
+		.unwrap();
+	assert!(tools.is_empty());
 }
 
 #[rstest]

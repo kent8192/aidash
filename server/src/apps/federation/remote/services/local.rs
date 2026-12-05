@@ -344,10 +344,6 @@ async fn dispatch(
 		("POST", ["scoped", "tools", "discover"]) => {
 			respond(boxed(|| identity_peer::tools_discover_for(f, admitted)).await)
 		}
-		("POST", ["scoped", "graph"]) => {
-			let input = checked!(body, identity_peer::graph::GraphRequest);
-			respond(boxed(|| identity_peer::graph::project(f, admitted, input)).await)
-		}
 		("POST", ["scoped", "semantic", "query"]) => {
 			let input = input!(body, crate::semantic::remote::Operation);
 			respond(

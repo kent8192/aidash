@@ -961,6 +961,7 @@ async fn thread_owner_cache_respects_lock_strength_and_savepoint_rollback() {
 	use aidash_application::ports::authorization::threads::ThreadOwner;
 	// A Duty's own Thread keeps its Duty beside its owner in the cache (#1008).
 	let alice = ThreadOwner {
+		conducted: false,
 		owner: "alice".into(),
 		duty_id: Some(Uuid::new_v4()),
 	};

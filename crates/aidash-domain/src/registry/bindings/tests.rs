@@ -211,10 +211,13 @@ fn normalization_records_trusted_origins_and_keeps_required_tools() {
 	assert!(agent.normalize("aidash://node-a").is_err());
 }
 
-/// A saved `workspace_wait` 1.0.0 resolves as 1.1.0, which only adds inputs.
-fn with_current_wait(mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
+/// Saved 1.0.0 pins that resolve as 1.1.0 because that version only adds inputs.
+fn with_current_versions(mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
 	for item in &mut bindings {
-		if item.binding.target.id == "aidash.workspace_wait" {
+		if matches!(
+			item.binding.target.id.as_str(),
+			"aidash.workspace_wait" | "aidash.human_request"
+		) {
 			item.binding.target.version = "1.1.0".into();
 		}
 	}
@@ -233,7 +236,7 @@ fn existing_agent_normalization_keeps_its_original_system_bindings() {
 	});
 	assert_eq!(
 		entry.normalized_bindings("aidash://node-a").unwrap(),
-		with_current_wait(old)
+		with_current_versions(old)
 	);
 	entry.version = "1.1.0".into();
 	entry.normalize_agent("aidash://node-a").unwrap();
@@ -267,7 +270,7 @@ fn historical_agent_normalization_remains_valid_and_tampering_is_rejected() {
 	assert!(current.supports_thread_attachment_selection(node).unwrap());
 	assert_eq!(
 		entry.normalized_bindings(node).unwrap(),
-		with_current_wait(old.clone())
+		with_current_versions(old.clone())
 	);
 	assert!(
 		!old.iter()

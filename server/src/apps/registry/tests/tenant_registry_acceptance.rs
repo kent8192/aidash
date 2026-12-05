@@ -65,6 +65,13 @@ async fn tenant(fixture: &EndpointFixture, name: &str) {
 		},
 		condition: None,
 	});
+	aidash_application::registry::system::install_subjects(
+		&mut bundle,
+		&aidash_domain::nodes::NodeAddress::derived(
+			fixture.runtime.config.deployment.as_str(),
+			name,
+		),
+	);
 	bundle.validate().unwrap();
 	assert_json(
 		fixture
@@ -92,6 +99,14 @@ async fn credential(fixture: &EndpointFixture, tenant: &str, subject: &str) -> A
 	Arc::new(client)
 }
 
+fn topology(agent: &str) -> Value {
+	json!({"id":"fixture-team","version":"1.0.0","kind":"topology","name":{"en":"Fixture team"},
+	"description":{"en":"Acceptance"},"schema":{},"config":{
+		"participants":[{"id":"worker","agent":agent,"role":"Use my agent","why":"the acceptance test","tools":[],"secrets":[]}],
+		"shape":{"one":"worker","why":"the acceptance test"},"threads":[],
+		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"the acceptance test"
+	}})
+}
 fn model(id: &str) -> Value {
 	json!({"id":id,"version":"1.0.0","kind":"model","name":{"en":id},"description":{"en":"Acceptance"},"schema":{},
 		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}})
@@ -268,6 +283,7 @@ async fn a_tenant_registers_approves_and_runs_its_own_agent_without_a_deployment
 		model("model"),
 		with_default_compaction(agent("helper", "1.0.0", "model")),
 		with_default_compaction(agent("helper", "1.1.0", "model")),
+		topology("helper@1.1.0"),
 	] {
 		let (status, body) = register(&owner, &entry).await;
 		assert_eq!(status, 200, "{body}");
@@ -279,14 +295,19 @@ async fn a_tenant_registers_approves_and_runs_its_own_agent_without_a_deployment
 		"acme",
 		json!([
 			approval("helper", "1.1.0", true),
-			approval("model", "1.0.0", true)
+			approval("model", "1.0.0", true),
+			approval("fixture-team", "1.0.0", true)
 		]),
 	)
 	.await;
 	let response = owner
 		.post(
 			"/api/threads",
-			&json!({"title":"Mine","request":"Use my agent","target":{"id":"helper","version":"1.1.0"},"target_kind":"agent"}),
+			&json!({
+				"request":"Use my agent",
+				"saved_topology":{"id":"fixture-team","version":"1.0.0"},
+				"task_model":{"model":{"id":"model","version":"1.0.0"}}
+			}),
 			"json",
 		)
 		.await

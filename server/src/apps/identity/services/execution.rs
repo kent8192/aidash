@@ -1,3 +1,8 @@
+#[path = "execution/conductor.rs"]
+pub(crate) mod conductor;
+#[doc(hidden)]
+#[path = "execution/testing.rs"]
+pub mod testing;
 use super::{access::Access, catalog, identity::SubjectIdentity};
 use crate::apps::identity::repositories::execution::Grant;
 use crate::{
@@ -498,7 +503,17 @@ mod attachment_copy_arguments {
 }
 
 impl WorkerAuthority {
-	pub(crate) async fn is_subnode_member(&self, run: &Run) -> Result<bool> {
+	pub(crate) async fn conductor_context(
+		&self,
+		thread: Uuid,
+	) -> Result<crate::apps::workspaces::repositories::conducted::RequestContext> {
+		let mut access = self.access.write().await;
+		crate::apps::workspaces::repositories::conducted::request_context(&mut access, thread).await
+	}
+	pub(crate) async fn subnode_coordination(
+		&self,
+		run: &Run,
+	) -> Result<Option<Vec<&'static str>>> {
 		let mut none = std::collections::BTreeMap::<String, ()>::new();
 		aidash_application::authorization::tools::filter_subnode(
 			&crate::bootstrap::agent_tool_repository(None, &self.access, run),
@@ -518,7 +533,17 @@ impl WorkerAuthority {
 		// A search leaves a Node that did not answer alone for a while, like the
 		// lists a person reads; the Run's other reads still ask it (#770, Q16).
 		let lists = std::mem::replace(&mut access.lists, true);
-		let result = Self::thread_search_in(&mut access, store, run, input).await;
+		let result = async {
+			let mut result = Self::thread_search_in(&mut access, store, run, input.clone()).await?;
+			if let Some(matches) =
+				crate::apps::workspaces::repositories::team_search::search(&mut access, run, &input)
+					.await?
+			{
+				result["card_matches"] = json!(matches);
+			}
+			Ok(result)
+		}
+		.await;
 		access.lists = lists;
 		result
 	}
@@ -2073,15 +2098,6 @@ impl WorkerAuthority {
 				f.store.provider_credentials.is_some(),
 			)
 			.await?;
-			if snapshot
-				.definitions
-				.iter()
-				.any(|definition| definition.definition.kind == "cluster")
-			{
-				return Err(Error::Refused(
-					"Subnode members cannot bind a Cluster".into(),
-				));
-			}
 			if !snapshot.agent_plugins.is_empty() {
 				return Err(Error::Refused(
 					"Agent Plugin tools cannot be constrained by a Subnode allowance".into(),
@@ -2177,7 +2193,7 @@ impl WorkerAuthority {
 		}
 		let candidate = match command {
 			Command::Add { agent, .. } => Some((agent, Some("subnode_add_member"))),
-			Command::Task { .. } => Some((&subnode.leader, None)),
+			Command::Task { .. } => Some((subnode.leader.as_ref().ok_or(Error::Forbidden)?, None)),
 			_ => None,
 		};
 		if let Some((candidate, tool)) = candidate {
@@ -2199,15 +2215,6 @@ impl WorkerAuthority {
 				f.store.provider_credentials.is_some(),
 			)
 			.await?;
-			if snapshot
-				.definitions
-				.iter()
-				.any(|definition| definition.definition.kind == "cluster")
-			{
-				return Err(Error::Refused(
-					"Subnode members cannot bind a Cluster".into(),
-				));
-			}
 			if !snapshot.agent_plugins.is_empty() {
 				return Err(Error::Refused(
 					"Agent Plugin tools cannot be constrained by a Subnode allowance".into(),
@@ -2236,6 +2243,7 @@ impl WorkerAuthority {
 		};
 		let mut access = Access::under_lease(&lease).await?;
 		let mut scope = Management {
+			draft: None,
 			access: &mut access,
 			federation: f,
 			creator_authority,
@@ -2484,7 +2492,11 @@ impl WorkerAuthority {
 			.all_with_executor(lease.tx.native_mut())
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?;
-		if matching.is_empty() {
+		if matching.is_empty()
+			&& !crate::apps::workspaces::repositories::team_search::scope(&mut lease, run)
+				.await?
+				.contains(&thread)
+		{
 			use crate::apps::identity::repositories::visibility::records;
 			if records::in_creator_thread(&mut lease, run.thread_id, kind, id).await? {
 				return Err(records::creator_thread_boundary());
@@ -3250,7 +3262,7 @@ impl Guard {
 	pub(crate) async fn subnode_tool_filter(
 		&self,
 		tools: &mut aidash_application::ports::execution::Tools,
-	) -> Result<bool> {
+	) -> Result<Option<Vec<&'static str>>> {
 		aidash_application::authorization::tools::filter_subnode(
 			&crate::bootstrap::agent_tool_repository(self.remote.as_ref(), &self.access, &self.run),
 			tools,

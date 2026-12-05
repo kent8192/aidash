@@ -1,0 +1,450 @@
+[
+  {
+    "name": "tree",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        },
+        {
+          "id": "c",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        }
+      ],
+      "shape": {
+        "tree": { "root": "a", "children": { "a": ["b"], "b": ["c"] } },
+        "why": "standard"
+      },
+      "threads": [
+        {
+          "id": "link-ab",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [["a", "b"]],
+          "pass": [],
+          "why": "standard"
+        },
+        {
+          "id": "link-bc",
+          "participants": ["b", "c"],
+          "writers": ["b", "c"],
+          "ask": [["b", "c"]],
+          "pass": [],
+          "why": "standard"
+        }
+      ],
+      "entry_points": ["a"],
+      "exit_points": ["a"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["ask:ab:b", "ask:bc:c", "return", "return", "return"]
+  },
+  {
+    "name": "ring",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        }
+      ],
+      "shape": {
+        "ring": { "order": ["a", "b"], "rounds": 2 },
+        "why": "standard"
+      },
+      "threads": [
+        {
+          "id": "link-ab",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [],
+          "pass": [["a", "b"]],
+          "why": "standard"
+        },
+        {
+          "id": "link-ba",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [],
+          "pass": [["b", "a"]],
+          "why": "standard"
+        }
+      ],
+      "entry_points": ["a"],
+      "exit_points": ["a"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["pass", "pass", "pass", "pass", "return"]
+  },
+  {
+    "name": "mesh",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        }
+      ],
+      "shape": { "mesh": { "members": ["a", "b"] }, "why": "standard" },
+      "threads": [
+        {
+          "id": "link-ab",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [
+            ["a", "b"],
+            ["b", "a"]
+          ],
+          "pass": [],
+          "why": "standard"
+        }
+      ],
+      "entry_points": ["a"],
+      "exit_points": ["a"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["ask:ab:b", "return", "return"]
+  },
+  {
+    "name": "board",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        },
+        {
+          "id": "c",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        }
+      ],
+      "shape": {
+        "board": { "members": ["a", "b", "c"], "wake": "named" },
+        "why": "standard"
+      },
+      "threads": [
+        {
+          "id": "link-abc",
+          "participants": ["a", "b", "c"],
+          "writers": ["a", "b", "c"],
+          "ask": [
+            ["a", "b"],
+            ["a", "c"],
+            ["b", "a"],
+            ["b", "c"],
+            ["c", "a"],
+            ["c", "b"]
+          ],
+          "pass": [],
+          "why": "standard",
+          "wake": "named"
+        }
+      ],
+      "entry_points": ["a"],
+      "exit_points": ["a"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["ask:abc:c", "return", "return"]
+  },
+  {
+    "name": "parallel",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        }
+      ],
+      "shape": {
+        "parallel": [
+          { "one": "a", "why": "standard" },
+          { "one": "b", "why": "standard" }
+        ],
+        "why": "standard"
+      },
+      "threads": [],
+      "entry_points": ["a", "b"],
+      "exit_points": ["a", "b"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["return", "return"]
+  },
+  {
+    "name": "series",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        },
+        {
+          "id": "c",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        }
+      ],
+      "shape": {
+        "series": [
+          {
+            "parallel": [
+              { "one": "a", "why": "standard" },
+              { "one": "b", "why": "standard" }
+            ],
+            "why": "standard"
+          },
+          { "one": "c", "why": "standard" }
+        ],
+        "why": "standard"
+      },
+      "threads": [
+        {
+          "id": "link-ac",
+          "participants": ["a", "c"],
+          "writers": ["a", "c"],
+          "ask": [],
+          "pass": [["a", "c"]],
+          "why": "standard"
+        },
+        {
+          "id": "link-bc",
+          "participants": ["b", "c"],
+          "writers": ["b", "c"],
+          "ask": [],
+          "pass": [["b", "c"]],
+          "why": "standard"
+        }
+      ],
+      "entry_points": ["a", "b"],
+      "exit_points": ["c"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["pass", "pass", "return"]
+  },
+  {
+    "name": "substitute",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        },
+        {
+          "id": "c",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        }
+      ],
+      "shape": {
+        "substitute": {
+          "in": { "star": { "hub": "a", "spokes": ["b"] }, "why": "standard" },
+          "replace": "b",
+          "with": { "chain": ["b", "c"], "why": "standard" }
+        },
+        "why": "standard"
+      },
+      "threads": [
+        {
+          "id": "link-ab",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [["a", "b"]],
+          "pass": [],
+          "why": "standard"
+        },
+        {
+          "id": "link-bc",
+          "participants": ["b", "c"],
+          "writers": ["b", "c"],
+          "ask": [],
+          "pass": [["b", "c"]],
+          "why": "standard"
+        }
+      ],
+      "entry_points": ["a"],
+      "exit_points": ["a"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["ask:ab:b", "pass", "return", "return"]
+  },
+  {
+    "name": "loop",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        }
+      ],
+      "shape": {
+        "loop": {
+          "body": { "chain": ["a", "b"], "why": "standard" },
+          "rounds": 1
+        },
+        "why": "standard"
+      },
+      "threads": [
+        {
+          "id": "link-ab",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [],
+          "pass": [["a", "b"]],
+          "why": "standard"
+        },
+        {
+          "id": "link-ba",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [],
+          "pass": [["b", "a"]],
+          "why": "standard"
+        }
+      ],
+      "entry_points": ["a"],
+      "exit_points": ["b"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["pass", "pass", "pass", "return"]
+  },
+  {
+    "name": "overlay",
+    "document": {
+      "participants": [
+        {
+          "id": "a",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        },
+        {
+          "id": "b",
+          "agent": "research@1.0.0",
+          "role": "Check the report",
+          "tools": [],
+          "why": "standard"
+        }
+      ],
+      "shape": {
+        "overlay": [
+          { "chain": ["a", "b"], "why": "standard" },
+          { "star": { "hub": "a", "spokes": ["b"] }, "why": "standard" }
+        ],
+        "why": "standard"
+      },
+      "threads": [
+        {
+          "id": "link-ab",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [["a", "b"]],
+          "pass": [],
+          "why": "standard"
+        },
+        {
+          "id": "link-ab-pass",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [],
+          "pass": [["a", "b"]],
+          "why": "standard"
+        }
+      ],
+      "entry_points": ["a"],
+      "exit_points": ["b"],
+      "why_entry_exit": "standard"
+    },
+    "steps": ["ask:ab:b", "return", "pass", "return"]
+  }
+]

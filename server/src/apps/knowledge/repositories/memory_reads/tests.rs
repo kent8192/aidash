@@ -201,7 +201,15 @@ async fn builtin_memory_read_journal_fails_only_on_lost_authority(
 ) {
 	// Arrange
 	let database = database.await;
-	let (store, _, thread) = setup(&database, bounds).await;
+	// Read replay rechecks the Thread requester's Tenant authority.
+	let (store, _, thread) = setup_endpoint_flags_with_window(
+		&database,
+		bounds,
+		"http://127.0.0.1:9/v1",
+		(false, false, false),
+		65_536,
+	)
+	.await;
 	let bank = memory::create_participant(
 		&store,
 		&administrator(&store).await,

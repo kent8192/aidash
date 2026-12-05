@@ -337,6 +337,13 @@ impl GenerationActivationScope for Activation {
 	}
 	async fn delegate(&mut self, task: Uuid, agent: &EntityRef) -> aidash_application::Result<()> {
 		execution::delegate_in(&self.runtime, &mut self.access, task, agent).await?;
+		crate::authorization::execution::conductor::teams::generated(
+			&mut self.access,
+			&self.runtime,
+			task,
+			agent,
+		)
+		.await?;
 		Ok(())
 	}
 }

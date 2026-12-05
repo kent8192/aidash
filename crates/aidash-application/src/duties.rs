@@ -52,6 +52,7 @@ pub trait DutyScope: Send {
 	/// Whether the Tenant's policy lets the person use the mode.
 	async fn mode_allowed(&mut self, mode: ApprovalMode) -> Result<bool>;
 	/// Refuses an Agent version of the Tenant this person could not start.
+	async fn require_topology(&mut self, reference: &EntityRef) -> Result<()>;
 	async fn require_agent(
 		&mut self,
 		agent: &EntityRef,
@@ -156,15 +157,20 @@ async fn check_definition(
 	// Every way in (person, Agent tool, template, resume) meets this rule.
 	if let Some(reason) = aidash_domain::identity::tenant_administration::duty_agent_refusal(
 		"",
-		Some(definition.agent.id.as_str()),
+		definition.agent.as_ref().map(|a| a.id.as_str()),
 	) {
 		return Err(Error::Invalid(reason.into()));
 	}
 	// Its Runs start Tasks here, so the Requester must be able to.
 	scope.require_thread(thread, "task.create").await?;
-	scope
-		.require_agent(&definition.agent, definition.task_model.as_ref())
-		.await?;
+	if let Some(agent) = &definition.agent {
+		scope
+			.require_agent(agent, definition.task_model.as_ref())
+			.await?;
+	}
+	if let Some(reference) = &definition.saved_topology {
+		scope.require_topology(reference).await?;
+	}
 	if let Some(mode) = definition.approval_mode
 		&& !scope.mode_allowed(mode).await?
 	{
@@ -542,7 +548,10 @@ pub async fn list(scope: &mut dyn DutyScope, listing: Listing) -> Result<Vec<Dut
 pub async fn detail(scope: &mut dyn DutyScope, id: Uuid) -> Result<Detail> {
 	let duty = visible(scope, id, false).await?;
 	let ticks = scope.ticks(id, HISTORY_LIMIT).await?;
-	let newer_agent_version = scope.newer_agent_version(&duty.definition.agent).await?;
+	let newer_agent_version = match &duty.definition.agent {
+		Some(agent) => scope.newer_agent_version(agent).await?,
+		None => None,
+	};
 	let (subject, administers) = actor(scope).await?;
 	let may_edit = duties::permit(
 		Actor {
@@ -577,6 +586,8 @@ pub mod tool {
 	#[derive(Debug, Clone, Deserialize, JsonSchema)]
 	#[serde(deny_unknown_fields)]
 	pub struct Create {
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub saved_topology: Option<EntityRef>,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub task_model: Option<aidash_domain::TaskModel>,
 		/// A short name people see in the Duty list.
@@ -618,6 +629,8 @@ pub mod tool {
 	#[derive(Debug, Clone, Deserialize, JsonSchema)]
 	#[serde(deny_unknown_fields)]
 	pub struct Update {
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub saved_topology: Option<EntityRef>,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub task_model: Option<aidash_domain::TaskModel>,
 		pub duty_id: Uuid,

@@ -30,6 +30,32 @@ pub async fn provide(#[inject] runtime: Federation) -> TenantAdministrations {
 }
 
 impl TenantAdministrations {
+	pub(crate) async fn configurator_thread(
+		&self,
+		actor: Actor,
+		origin: Option<BrowserOrigin>,
+		tenant: String,
+		input: super::super::serializers::execution_settings::ConfiguratorThread,
+	) -> Result<aidash_domain::threads::ThreadOpened> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		if identity.tenant != tenant || origin.and_then(|o| o.mapping_id).is_none() {
+			return Err(Error::Forbidden);
+		}
+		super::interaction::conducted(
+			&self.runtime,
+			&identity,
+			"Tenant configuration",
+			&input.request,
+			input.node.as_ref(),
+			input.task_model,
+			super::interaction::StartTopology::Configurator,
+			None,
+		)
+		.await
+	}
+
 	pub(crate) async fn credential_maximum(
 		&self,
 		actor: Actor,

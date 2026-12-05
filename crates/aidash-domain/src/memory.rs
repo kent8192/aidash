@@ -19,13 +19,52 @@ pub mod recovery;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SharingScope {
-	#[default]
 	Thread,
+	#[default]
 	TenantAgent,
 }
 impl SharingScope {
 	pub fn permits(self, same_tenant: bool, same_thread: bool, same_agent: bool) -> bool {
 		same_tenant && (same_thread || self == Self::TenantAgent && same_agent)
+	}
+}
+
+/// Audience of a Built-in Memory fact after proving live access to its Thread.
+#[derive(Debug, Clone, Copy)]
+pub struct RecallAudience {
+	pub scope: SharingScope,
+	pub same_thread: bool,
+	/// The Tenant explicitly selected Agent sharing and the Run is at the
+	/// same Home as the source, the boundary in force before decision 38.
+	pub legacy_agent_sharing: bool,
+	pub duty: Option<Uuid>,
+}
+impl RecallAudience {
+	pub fn admits_legacy(self) -> bool {
+		self.same_thread || (self.scope == SharingScope::TenantAgent && self.legacy_agent_sharing)
+	}
+	pub fn permits(
+		self,
+		request_scoped: bool,
+		same_agent: bool,
+		source_duty: Option<Uuid>,
+	) -> bool {
+		// A fact in the requester's own Thread is one the requester may read,
+		// whatever the Tenant's sharing scope says.
+		if self.same_thread {
+			return true;
+		}
+		// A Duty's facts belong to the Duty across all of its Threads.
+		if let Some(duty) = source_duty {
+			return self.duty == Some(duty);
+		}
+		if self.scope == SharingScope::Thread {
+			return false;
+		}
+		if !request_scoped {
+			return self.legacy_agent_sharing && same_agent;
+		}
+		self.scope.permits(true, false, same_agent)
 	}
 }
 

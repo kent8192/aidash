@@ -1828,7 +1828,7 @@ async fn google_session_provisions_private_access_without_registration(
 		true,
 		Some(&context),
 		false,
-		json!({"title":"Personal work"}),
+		json!({"title":"Personal work","request":"Organize personal work","target_kind":"node","target":{"id":common::default_node(&fixture.federation.store, personal["tenant"].as_str().unwrap()).await.node,"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{own_thread}");
@@ -1876,7 +1876,7 @@ async fn google_session_provisions_private_access_without_registration(
 		true,
 		Some(&shared_context),
 		false,
-		json!({"title":"Shared work"}),
+		json!({"title":"Shared work","request":"Organize shared work","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{shared_thread}");

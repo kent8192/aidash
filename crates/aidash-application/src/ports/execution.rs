@@ -508,6 +508,10 @@ pub trait ExecutionHome: Send + Sync {
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		Ok(verdict.clone())
 	}
+	/// The visible completion message from an Entry Point the Conductor started.
+	async fn handoff_answer(&self, _task: Uuid) -> Result<Option<String>> {
+		Ok(None)
+	}
 	async fn child_summary(&self, parent: Uuid) -> Result<ChildTaskSummary>;
 	/// Complete the Task, abandoning `abandon` in the same transaction: the
 	/// Unassigned children the Run created that nobody has been given.

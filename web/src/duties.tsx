@@ -1,3 +1,4 @@
+import { SavedPreview } from "./topology/saved";
 import { useTaskModel } from "./task-model-fields";
 import type { State } from "./types";
 import type { TaskModelFields, TaskModel } from "./task-model";
@@ -472,6 +473,7 @@ function DutyHistory({
   return (
     <div className="grid gap-2 rounded-md border border-border p-3">
       <p className="whitespace-pre-wrap text-sm">{duty.mission}</p>
+      {duty.saved_topology && <SavedPreview reference={duty.saved_topology} />}
       {duty.procedure && (
         <p className="whitespace-pre-wrap text-xs text-faint">
           {duty.procedure}

@@ -1407,22 +1407,25 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		&old_ref.version,
 	)] = json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("a"),"roles":["manager"]});
 	policy(&f, "a", 1, authority.clone()).await;
-	let thread = request(&app, &a, "POST", "/api/threads", json!({"title":"Pinned"})).await;
-	assert_eq!(thread.0, 200, "{thread:?}");
-	let task_path = format!("/api/threads/{}/tasks", thread.1["id"].as_str().unwrap());
-	let task = request(
+	let thread = request(
 		&app,
 		&a,
 		"POST",
-		&task_path,
-		json!({"title":"First","description":"Pinned old run"}),
+		"/api/threads",
+		json!({
+			"title":"Pinned","request":"Pinned old run","target_kind":"node",
+			"target":{"id":aidash_domain::nodes::NodeName::derived("a"),"version":"1"}
+		}),
 	)
 	.await;
+	assert_eq!(thread.0, 200, "{thread:?}");
+	let task_path = format!("/api/threads/{}/tasks", thread.1["id"].as_str().unwrap());
+	let task = &thread.1["task"];
 	let claimed = request(
 		&app,
 		&a,
 		"POST",
-		&format!("/api/tasks/{}/claim", task.1["id"].as_str().unwrap()),
+		&format!("/api/tasks/{}/claim", task["id"].as_str().unwrap()),
 		json!({"revision":0,"agent":old_ref}),
 	)
 	.await;
@@ -1451,7 +1454,7 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		&a,
 		"POST",
 		&task_path,
-		json!({"title":"Second","description":"Select active revision"}),
+		json!({"title":"Second","description":"Select active revision","parent_id":task["id"]}),
 	)
 	.await;
 	let claim_path = format!("/api/tasks/{}/claim", task2.1["id"].as_str().unwrap());
@@ -3293,7 +3296,17 @@ async fn global_event_cursors_bound_thread_and_marketplace_candidates(
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
-	let thread = request(&app, &a, "POST", "/api/threads", json!({"title":"Cursor"})).await;
+	let thread = request(
+		&app,
+		&a,
+		"POST",
+		"/api/threads",
+		json!({
+			"title":"Cursor","request":"Track event cursors","target_kind":"node",
+			"target":{"id":aidash_domain::nodes::NodeName::derived("a"),"version":"1"}
+		}),
+	)
+	.await;
 	assert_eq!(thread.0, 200);
 	let ws = thread.1["id"].as_str().unwrap().parse().unwrap();
 	let mut after = 0;

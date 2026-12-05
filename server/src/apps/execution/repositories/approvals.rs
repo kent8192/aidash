@@ -113,6 +113,11 @@ impl ApprovalScope for Scope<'_> {
 			grant_seconds: profile.grant_seconds,
 		})
 	}
+	async fn confirmed_team_edit(&mut self, run: &RunMetadata, input: &Value) -> Result<bool> {
+		crate::apps::workspaces::repositories::topology_requests::confirmed(self.access, run, input)
+			.await
+			.map_err(Into::into)
+	}
 	async fn run_context(&mut self, id: Uuid) -> Result<RunMetadata> {
 		let result: NativeResult<Run> = async {
 			let run: Run = {

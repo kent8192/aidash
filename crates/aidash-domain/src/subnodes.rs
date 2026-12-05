@@ -82,7 +82,7 @@ pub struct Subnode {
 	pub creator_run_id: Uuid,
 	pub creator_task_id: Uuid,
 	pub creator_agent: EntityRef,
-	pub leader: EntityRef,
+	pub leader: Option<EntityRef>,
 	pub members: Vec<Member>,
 	pub allowance: Allowance,
 	pub thread_id: Uuid,
@@ -108,7 +108,7 @@ impl Subnode {
 		if !self.members.iter().any(|member| member.is_agent(agent)) {
 			return Err(Refusal::NotMember);
 		}
-		if &self.leader == agent {
+		if self.leader.as_ref() == Some(agent) {
 			return Err(Refusal::LeaderRemoval);
 		}
 		if has_active_run {
@@ -312,7 +312,7 @@ mod tests {
 			creator_run_id: Uuid::nil(),
 			creator_task_id: Uuid::nil(),
 			creator_agent: outsider.clone(),
-			leader: leader.clone(),
+			leader: Some(leader.clone()),
 			members,
 			allowance: Allowance::default(),
 			thread_id: Uuid::nil(),

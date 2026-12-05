@@ -1,20 +1,22 @@
-//! Read the executing Task and Run's own durable evidence under worker authority.
+//! Read durable Goal evidence under the executing Run's authority.
 
 use crate::{
 	Error, Result,
-	apps::drives,
+	apps::{drives, identity::models::AuthorizationRunRead},
 	authorization::{access::Access, execution::access_for_run},
 	store::Store,
 };
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
-	Run,
+	Run, RunMetadata,
 	goal::evidence::{self, CommandResult, Evidence},
 };
 use reinhardt::query::{
 	Alias, BinOper, ColumnRef, Expr, ExprTrait, IntoIden, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, SimpleExpr, types::PgBinOper,
 };
+use std::collections::BTreeMap;
+use uuid::Uuid;
 
 use super::operations::Operation;
 
@@ -55,8 +57,14 @@ pub(super) async fn collect(
 			.await?
 			.ok_or(Error::Forbidden)?;
 		let result = async {
+			let evidence_runs = if named.is_empty() {
+				BTreeMap::new()
+			} else {
+				command_runs(store, &mut access, run).await?
+			};
 			for (index, span) in named.into_iter().enumerate() {
-				let result = shell_result(store, &mut access, run, &span, index < 8).await?;
+				let result =
+					shell_result(store, &mut access, run, &evidence_runs, &span, index < 8).await?;
 				evidence.commands.push((span, result));
 			}
 			if !attachments.is_empty() && evidence.veto().is_none() {
@@ -82,10 +90,50 @@ pub(super) async fn collect(
 	Ok(evidence)
 }
 
+async fn command_runs(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+) -> Result<BTreeMap<Uuid, Uuid>> {
+	let mut runs = BTreeMap::from([(run.id, run.thread_id)]);
+	if run.agent_id != aidash_domain::tool::conductor::ID
+		|| !run.is_local(store.deployment.as_str())
+	{
+		return Ok(runs);
+	}
+
+	// Subnode Tasks live on their own Threads. The durable Task origin ties
+	// them to the specific Conductor Run that delegated the work.
+	let tasks = Query::select()
+		.column("task_id")
+		.from("authorization_task_origins")
+		.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+		.and_where(Expr::col("source_run_id").eq(Expr::value(run.id)))
+		.and_where(Expr::col("federated").eq(false))
+		.to_owned();
+	let delegated: Vec<RunMetadata> = crate::database::query_as(
+		&Query::select()
+			.expr(Expr::col(ColumnRef::Asterisk))
+			.from("task_executions")
+			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+			.and_where(Expr::col("task_id").in_subquery(tasks))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await?;
+	for child in delegated {
+		if child.is_local(store.deployment.as_str()) && access.run_visible(&child).await? {
+			runs.insert(child.id, child.thread_id);
+		}
+	}
+	Ok(runs)
+}
+
 async fn shell_result(
 	store: &Store,
 	access: &mut Access,
 	run: &Run,
+	evidence_runs: &BTreeMap<Uuid, Uuid>,
 	span: &str,
 	include_output: bool,
 ) -> Result<Option<CommandResult>> {
@@ -105,7 +153,7 @@ async fn shell_result(
 			.expr(Expr::col(ColumnRef::Asterisk))
 			.from(Alias::new("core_operations"))
 			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
-			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("run_id").is_in(evidence_runs.keys().copied().map(Expr::value)))
 			.and_where(Expr::col("kind").eq(aidash_application::capabilities::pod::SHELL))
 			.and_where(matches_command)
 			.order_by(Alias::new("created_at"), Order::Desc)
@@ -118,6 +166,15 @@ async fn shell_result(
 	let Some(operation) = operation else {
 		return Ok(None);
 	};
+	if operation.run_id != run.id {
+		AuthorizationRunRead::record_sources(
+			&mut **access.tx,
+			run.id,
+			evidence_runs[&operation.run_id],
+			&[("run".into(), operation.run_id)],
+		)
+		.await?;
+	}
 	let command = operation.input["command"]
 		.as_str()
 		.unwrap_or_default()

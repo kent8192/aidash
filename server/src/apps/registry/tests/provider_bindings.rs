@@ -271,52 +271,23 @@ async fn system_seed_is_discoverable_idempotent_and_rejects_owner_mutation(
 		.unwrap();
 	let operations = aidash_application::registry::system::operations().collect::<Vec<_>>();
 	let validation = aidash_server::bootstrap::registry_validation();
-	let offered: usize = aidash_application::registry::system::packages::offered(
-		&validation,
-		&validation,
-		"aidash://node",
-	)
-	.unwrap()
-	.iter()
-	.map(|group| group.operations.len())
-	.sum();
-	let legacy = aidash_application::registry::system::legacy_workspace_entries(
-		&validation,
-		"aidash://node",
-	)
-	.unwrap()
-	.len() + aidash_application::registry::system::legacy_journal_entries(
-		&validation,
-		"aidash://node",
-	)
-	.unwrap()
-	.len() + aidash_application::registry::system::legacy_task_model_entries(
-		&validation,
-		"aidash://node",
-	)
-	.unwrap()
-	.len() + aidash_application::registry::system::legacy_file_entries(
-		&validation,
-		"aidash://node",
-	)
-	.unwrap()
-	.len() + aidash_application::registry::system::legacy_goal_entries(
-		&validation,
-		"aidash://node",
-	)
-	.unwrap()
-	.len() + aidash_application::registry::system::legacy_fixed_goal_entries(
-		&validation,
-		"aidash://node",
-	)
-	.unwrap()
-	.len() + aidash_application::registry::system::pre_scratch_entries(
-		&validation,
-		"aidash://node",
-	)
-	.unwrap()
-	.len();
-	assert_eq!(listed.len(), operations.len() + offered + legacy);
+	use aidash_application::registry::system::{packages, pinned_declarations};
+	let mut expected = pinned_declarations(&validation, "aidash://node")
+		.unwrap()
+		.filter(|entry| entry.kind == "tool")
+		.map(|entry| (entry.id, entry.version))
+		.collect::<std::collections::BTreeSet<_>>();
+	for group in packages::offered(&validation, &validation, "aidash://node").unwrap() {
+		for entry in packages::legacy_entries("aidash://node", &group)
+			.unwrap()
+			.into_iter()
+			.chain(group.operations)
+			.filter(|entry| entry.kind == "tool")
+		{
+			expected.insert((entry.id, entry.version));
+		}
+	}
+	assert_eq!(listed.len(), expected.len());
 	for operation in operations {
 		let identity = QualifiedRef::builtin("aidash://node", operation);
 		let entry = registry

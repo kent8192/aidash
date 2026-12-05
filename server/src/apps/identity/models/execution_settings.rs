@@ -11,6 +11,8 @@ pub struct TenantExecutionSettings {
 	/// Consecutive Lease Recoveries before a Crash Loop Failure, 1 to 20.
 	#[field]
 	pub lease_recovery_limit: i32,
+	#[field(default = 365)]
+	pub archived_thread_retention_days: i32,
 	#[field]
 	pub revision: i64,
 	#[field]

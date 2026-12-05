@@ -2,7 +2,7 @@
 
 Every Node has a persistent default Scratch Space. Threads, Duties and Subnodes share it. Runs executing for another Home use the receiving Node's default space. Anyone who may give work to the Node, and its administrators, may use the default space. Deployment Administrators have no Tenant authority to read spaces.
 
-A person can create a named Scratch Space in the same Node and select it when opening a Thread. Members and the creator can use it. The creator may clear or delete it. The Thread keeps its selection and shows the space to people with access.
+A person can create a named Scratch Space in the same Node and select it when opening a Thread, including a conducted request. Members and the creator can use it. The creator may clear or delete it. The Thread keeps its selection and shows the space to people with access. The Conductor cannot change the selection. The Threads of its team and any Subnode a Run creates use the same space as the Thread that started the work.
 
 The default space starts with 8 CPU, 32 GiB memory and 500 GiB capacity. Named spaces start with 4 CPU, 16 GiB memory and 100 GiB capacity. Sent and received daily traffic allowances are optional and start unset. The allowed hosts start with common package, source, and container registries, narrowed by any configured Tenant allowlist. A person who can manage the space, including through the Tenant Configurator, can add hosts or select all hosts without Deployment configuration. When a Deployment Administrator sets a Tenant allowlist, the space can use only hosts that list permits. Set an allowance in GiB to limit that direction, or clear it to remove the daily check. At use time, resource ceilings cap those settings, and the Tenant's current host allowlist narrows the space's allowed hosts.
 
@@ -11,6 +11,12 @@ A space may choose a digest-pinned execution image approved for the Tenant and s
 Files persist while the Execution Pod is idle or stopped. A Node administrator may clear the default space after confirming the list of affected running Tasks. Clearing records a new wipe generation. The space remains active. Node and Tenant purge remove their spaces. Thread participants may clear their own Thread directory. Deleting a Thread also schedules its directory for removal.
 
 If a plain HTTP proxy request already has a Host connection record when the gateway returns a proxy error, the record includes that error code. The `egress_client_closed` refusal tally counts clients that disconnect while waiting for a connection limit. Waits cancelled by gateway shutdown are excluded from that tally.
+
+## Shell commands
+
+Task Pods invoke Shell commands with `/bin/sh -c`. Use POSIX shell syntax, for example
+`mkdir -p skills/a/references skills/b/references`. Select an installed interpreter
+explicitly if your command needs its extensions.
 
 ## Network access
 

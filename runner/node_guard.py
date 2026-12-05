@@ -599,6 +599,18 @@ def handle(request):
                     request['memory_bytes'], request['node_allocatable_bytes'],
                     int(Path('/proc/sys/kernel/threads-max').read_text()),
                     int(Path('/proc/sys/kernel/pid_max').read_text()))
+                # A tighter ancestor bound still applies outside the Sentry.
+                for parent in current.parents:
+                    if not parent.is_relative_to(root):
+                        break
+                    maximum = parent / 'pids.max'
+                    if maximum.exists():
+                        limit = maximum.read_text().strip()
+                        if limit != 'max':
+                            host_tasks = min(host_tasks, int(limit))
+                guest = (host_tasks - 64) // 3
+                if guest < 1:
+                    raise ValueError('insufficient host tasks for an Execution Pod')
             else:
                 host_tasks = request['host_tasks']
             if type(host_tasks) is not int or host_tasks <= 0:

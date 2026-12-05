@@ -4,7 +4,7 @@ mod common;
 
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::{domain::NewTask, harness::Harness};
-use common::{bootstrap, cleanup, request};
+use common::{bootstrap_conducted, cleanup};
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use serde_json::json;
 use uuid::Uuid;
@@ -18,17 +18,9 @@ async fn committed_fence_survives_delayed_release_and_terminal_transition_is_ato
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = request(
-		&app,
-		&token,
-		"POST",
-		"/api/threads",
-		json!({"title":"Atomic terminal transition","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, _token, handoff) =
+		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let run = handoff.agent_run;
 	assert!(
 		(Harness {
 			federation: f.clone()
@@ -221,17 +213,9 @@ async fn remote_history_references_can_span_multiple_inference_pages(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = request(
-		&app,
-		&token,
-		"POST",
-		"/api/threads",
-		json!({"title":"Paged remote history","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, _token, handoff) =
+		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let run = handoff.agent_run;
 	let mut history = Vec::new();
 	for index in 0..20 {
 		let key = format!("human:{}:{}", run.id, Uuid::new_v4());

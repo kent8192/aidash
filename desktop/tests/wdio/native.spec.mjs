@@ -65,7 +65,7 @@ async function authorize() {
   await button("Sign in with Google");
   await button("acme / alice");
   // The navigation rail names its destinations through aria-label only.
-  await $('button[aria-label="Graph View"]').waitForExist();
+  await $('button[aria-label="Kanban"]').waitForExist();
 }
 async function invoke(command, args = {}) {
   return browser.executeAsync(
@@ -90,7 +90,7 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
     await browser.tauri.switchWindow("main");
     await browser.execute(() => {
       localStorage.setItem("aidash-locale", "en-US");
-      history.replaceState({}, "", "/graph?channel=product-lab");
+      history.replaceState({}, "", "/kanban");
     });
     await browser.refresh();
   });
@@ -115,17 +115,35 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
       assert.equal((await status(0)).streams[0], "-1");
     });
 
-    it("renders the real Graph canvas and labels and fits inside the desktop window", async () => {
-      await $(".mesh-canvas canvas").waitForExist();
-      await $(".mesh-node-label").waitForExist();
-      await button("Fit entire graph");
+    it("renders the five Kanban columns and the completed Product Lab Card inside the window", async () => {
+      await $('button[aria-label="Kanban"]').click();
+      await $("#column-ended").waitForDisplayed();
+      const headings = await browser.execute(() =>
+        [
+          ...document.querySelectorAll(
+            "section[aria-labelledby^='column-'] h2",
+          ),
+        ].map((heading) => heading.textContent),
+      );
+      assert.deepEqual(headings, [
+        "Planning",
+        "Your turn",
+        "Doing",
+        "Stuck",
+        "Ended",
+      ]);
+      const card = await $("section[aria-labelledby='column-ended'] li");
+      await card.waitForDisplayed();
+      const facts = await card.getText();
+      for (const label of [
+        "T-1",
+        "Product Lab",
+        "Completed",
+        "Requester · Ryota",
+      ])
+        assert(facts.includes(label), facts);
       const geometry = await browser.execute(
         (bar) => ({
-          canvases: [...document.querySelectorAll(".mesh-canvas canvas")].map(
-            (canvas) => ({ width: canvas.width, height: canvas.height }),
-          ),
-          labels: document.querySelectorAll(".mesh-node-label").length,
-          // The connection bar's parent is the desktop shell around the app.
           bottom: document
             .querySelector(bar)
             .parentElement.getBoundingClientRect().bottom,
@@ -134,18 +152,11 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
         connections,
       );
       assert(
-        geometry.canvases.length > 0 &&
-          geometry.canvases.every(
-            (canvas) => canvas.width > 0 && canvas.height > 0,
-          ),
-      );
-      assert(geometry.labels > 0);
-      assert(
         geometry.bottom <= geometry.viewport + 1,
         JSON.stringify(geometry),
       );
       await browser.saveScreenshot(
-        resolve("artifacts/wdio", process.platform, "graph.png"),
+        resolve("artifacts/wdio", process.platform, "kanban.png"),
       );
     });
 

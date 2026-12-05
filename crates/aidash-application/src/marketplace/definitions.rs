@@ -4,7 +4,7 @@ use aidash_domain::{
 	marketplace::definitions::{content, installation_id, manifest, reference, rewrite},
 	marketplace::{Dependency, DependencyBinding, Version},
 	registry::rules::overlay_config,
-	registry::{AgentConfig, ClusterConfig, EntityRef, Entry},
+	registry::{AgentConfig, EntityRef, Entry},
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -113,10 +113,6 @@ pub fn refs(entry: &Entry, node: &str) -> Result<Vec<(EntityRef, String)>> {
 				}
 				refs.push((reference.local(), kind));
 			}
-		}
-		"cluster" => {
-			let c: ClusterConfig = serde_json::from_value(entry.config.clone())?;
-			refs.push((c.coordinator, "agent".into()));
 		}
 		_ => {}
 	}
@@ -276,7 +272,6 @@ pub async fn resolve(
 			"lifecycle",
 		],
 		"bundle" => &["members"],
-		"cluster" => &["coordinator"],
 		"memory" if entry.config.get("schema_version").is_none() => &["engine", "policy"],
 		"source" if entry.config.get("schema_version").is_none() => &["memory"],
 		// The adapter decides which files a Source binds, so an installer cannot swap it.

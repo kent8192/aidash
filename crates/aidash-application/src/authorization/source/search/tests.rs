@@ -214,6 +214,7 @@ fn description() -> Description {
 		semantic_memory: 0,
 	};
 	Description {
+		node_handoff: None,
 		authorization_details: Vec::new(),
 		grant_id: operation().grant_id,
 		source_node: "aidash://home".into(),

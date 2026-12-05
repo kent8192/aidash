@@ -15,7 +15,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-ARTIFACTS = Path("/workspace/desktop/artifacts")
+ARTIFACTS = Path(__file__).resolve().parents[1] / "artifacts"
 SCENE = json.loads((ARTIFACTS / "scene.json").read_text())
 SERVERS = []
 
@@ -141,7 +141,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 value={
                     "id": f"session-{self.server.server_port}",
                     "deployment_administrator": True,
-                    "mappings": [],
+                    "mappings": [{"id": "alice", "tenant": "acme", "subject": "alice"}],
                 }
             )
         elif path.path == "/auth/registration":
@@ -149,14 +149,18 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         elif path.path == "/api/session":
             self.reply(
                 value={
-                    "access": {"kind": "deployment_administrator"},
+                    "access": SCENE["data"]["access"],
                     "node_id": SCENE["data"]["deployment"]["id"],
                 }
             )
         elif path.path == "/api/state":
             self.reply(value=SCENE["data"])
-        elif path.path == "/api/mesh":
-            self.reply(value={"nodes": [], "errors": []})
+        elif path.path == "/api/tenants/acme/nodes":
+            self.reply(value=[SCENE["node"]])
+        elif path.path == f"/api/nodes/{SCENE['node']['name']}/kanban":
+            self.reply(value=SCENE["kanban"])
+        elif path.path == "/api/capabilities/approvals":
+            self.reply(value={"items": [], "next_cursor": None})
         elif path.path == "/api/discover":
             self.reply(value=SCENE["discovery"])
         elif path.path.endswith("/message-history"):
@@ -167,13 +171,12 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 body=f"id: {self.server.server_port}\ndata: {{}}\n\n".encode(),
                 extra={"Content-Type": "text/event-stream"},
             )
-        elif path.path == "/api/workspaces/product-lab":
+        elif path.path == "/api/threads/product-lab":
             data = SCENE["data"]
             self.reply(
                 value={
-                    "workspace": data["workspaces"][0],
+                    "thread": data["threads"][0],
                     "tasks": data["tasks"],
-                    "artifacts": data["artifacts"],
                     "events": data["events"],
                     "messages": [],
                 }
@@ -286,7 +289,7 @@ class Browser:
 
 def select(browser, id):
     browser.js(
-        'const s=document.querySelector(".desktop-connections select"); s.value=arguments[0];s.dispatchEvent(new Event("change",{bubbles:true}));',
+        'const s=document.querySelector("select[aria-label=Connection]"); s.value=arguments[0];s.dispatchEvent(new Event("change",{bubbles:true}));',
         id,
     )
 
@@ -298,7 +301,7 @@ def run():
     try:
         wait(lambda: "Aidash" in browser.text(), "bundled startup")
         browser.js(
-            'localStorage.setItem("aidash-locale","en-US"); history.replaceState({},"","/graph?channel=product-lab"); location.reload()'
+            'localStorage.setItem("aidash-locale","en-US"); history.replaceState({},"","/kanban"); location.reload()'
         )
         wait(lambda: "Connect to Aidash" in browser.text(), "connections UI")
         # Invoke the restricted profile command; all subsequent lifecycle UI uses
@@ -309,7 +312,7 @@ def run():
         browser.js("location.reload()")
         wait(
             lambda: browser.js(
-                'return document.querySelectorAll(".desktop-connections option").length'
+                'return document.querySelectorAll("select[aria-label=Connection] option").length'
             )
             == 2,
             "saved connection",
@@ -317,40 +320,35 @@ def run():
         select(browser, first["id"])
         print("First profile selected", flush=True)
         browser.button("Sign in with Google")
-        browser.button("Deployment Administrator")
+        browser.button("acme / alice")
         wait(
             lambda: one.streams and str(one.server_port) in one.streams,
             "SSE reconnect cursor",
         )
         assert one.streams[0] == "-1", one.streams
-        # Exercise Graph View, the actual Cytoscape renderer and DOM labels.
-        browser.js(
-            'history.pushState({},"","/graph?channel=product-lab"); window.dispatchEvent(new PopStateEvent("popstate"))'
-        )
         wait(
             lambda: browser.js(
-                'return document.querySelectorAll(".mesh-canvas canvas").length'
-            )
-            > 0,
-            "Graph canvas",
-        )
-        wait(
-            lambda: browser.js(
-                'return document.querySelectorAll(".mesh-node-label").length'
-            )
-            > 0,
-            "Graph labels",
-        )
-        browser.button("Fit entire graph")
-        geometry = wait(
-            lambda: browser.js(
-                'return [...document.querySelectorAll(".mesh-canvas canvas")].map(c=>({width:c.width,height:c.height,left:c.getBoundingClientRect().left,top:c.getBoundingClientRect().top}))'
+                """const b=document.querySelector('button[aria-label="Kanban"]'); if (b) { b.click(); return true; }"""
             ),
-            "Graph geometry",
+            "Kanban navigation",
         )
-        assert all(c["width"] > 0 and c["height"] > 0 for c in geometry)
-        browser.screenshot("linux-webkitgtk-graph.png")
-        print("Graph and SSE verified", flush=True)
+        columns = wait(
+            lambda: browser.js(
+                """return [...document.querySelectorAll("section[aria-labelledby^='column-'] h2")].map(h=>h.textContent)"""
+            ),
+            "Kanban columns",
+        )
+        assert columns == ["Planning", "Your turn", "Doing", "Stuck", "Ended"], columns
+        card = wait(
+            lambda: browser.js(
+                """return document.querySelector("section[aria-labelledby='column-ended'] li")?.innerText"""
+            ),
+            "ended Card",
+        )
+        for fact in ("T-1", "Product Lab", "Completed", "Requester · Ryota"):
+            assert fact in card, card
+        browser.screenshot("linux-webkitgtk-kanban.png")
+        print("Kanban and SSE verified", flush=True)
         # Loopback HTTP sessions are intentionally not restored across a process
         # restart: the broker only issues Bearer credentials, never cookies.
         browser.close()
@@ -369,7 +367,7 @@ def run():
         browser.js("location.reload()")
         wait(
             lambda: browser.js(
-                'return document.querySelectorAll(".desktop-connections option").length'
+                'return document.querySelectorAll("select[aria-label=Connection] option").length'
             )
             == 3,
             "second profile",
@@ -377,7 +375,7 @@ def run():
         print("Second profile ready", flush=True)
         select(browser, second["id"])
         browser.button("Sign in with Google")
-        browser.button("Deployment Administrator")
+        browser.button("acme / alice")
         wait(lambda: len(two.streams) >= 2, "second SSE")
         assert two.streams[0] == "-1", two.streams
         assert str(one.server_port) not in two.streams, two.streams
@@ -387,7 +385,7 @@ def run():
         select(browser, first["id"])
         wait(lambda: "Sign in with Google" in browser.text(), "profile-change login")
         browser.button("Sign in with Google")
-        browser.button("Deployment Administrator")
+        browser.button("acme / alice")
         assert one.logins == 2, "switching HTTP connections must require login"
         # The native window cannot navigate to a remote document.
         before = browser.js("return location.href")
@@ -400,7 +398,12 @@ def run():
             pass
         else:
             raise AssertionError("generic opener IPC was permitted")
-        browser.js('document.querySelector(".account-popover").open = true')
+        wait(
+            lambda: browser.js(
+                """const b=document.querySelector('button[aria-label="Account settings"]'); if (b) { b.click(); return true; }"""
+            ),
+            "account settings",
+        )
         browser.button("Log out on this device")
         wait(lambda: "Sign in with Google" in browser.text(), "current-device logout")
         browser.close()
@@ -416,7 +419,7 @@ def run():
             "connection_switch": True,
             "current_device_logout_persists": True,
             "sse_last_event_id": [one.streams, two.streams],
-            "graph": geometry,
+            "kanban": {"columns": columns, "card": card},
             "remote_navigation_blocked": True,
             "generic_native_opener_denied": True,
             "google_live": False,

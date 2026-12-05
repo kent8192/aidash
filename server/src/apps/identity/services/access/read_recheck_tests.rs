@@ -672,6 +672,7 @@ fn admission_description(
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	let now = chrono::Utc::now();
 	Description {
+		node_handoff: None,
 		authorization_details: Vec::new(),
 		grant_id: Uuid::new_v4(),
 		source_node: home_node(),
@@ -1570,6 +1571,90 @@ async fn bind_common_account(fixture: &mut Fixture, suspended: bool) -> Uuid {
 			demo_data: false,
 		}));
 	source
+}
+
+#[rstest]
+#[tokio::test]
+async fn sign_in_refreshes_identity_and_starts_session_during_run_authority_lease(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::identity::models::{DashboardIdentity, DashboardSession};
+	use aidash_domain::identity::dashboard::SignIn;
+
+	let mut fixture = fixture(database.await, 1).await;
+	let identity = bind_common_account(&mut fixture, false).await;
+	let mut access = fixture.access().await;
+	let run: Uuid = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(fixture.run)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await
+	.unwrap();
+	assert_eq!(run, fixture.run);
+
+	let now = chrono::Utc::now();
+	let sign_in = SignIn {
+		issuer: "https://upstream.example.test".into(),
+		subject: "reader".into(),
+		auth_time: now,
+		verified_email: Some("reader@example.test".into()),
+		display_name: Some("Current reader".into()),
+	};
+	let pool = &fixture.store.pool;
+	let registered = tokio::time::timeout(Duration::from_secs(5), async {
+		let registered = DashboardIdentity::register(pool, &sign_in).await?;
+		DashboardIdentity::record_valid(pool, registered.id, now, Some(now)).await?;
+		DashboardSession::start(
+			pool,
+			registered.id,
+			(vec![1; 32], vec![2; 32]),
+			None,
+			now,
+			3_600,
+			None,
+		)
+		.await?;
+		Ok::<_, crate::Error>(registered)
+	})
+	.await
+	.expect("sign-in must complete while the Run's authority lease is open")
+	.unwrap();
+	assert_eq!(registered.id, identity);
+	assert_eq!(registered.display_name.as_deref(), Some("Current reader"));
+
+	let mut disabling = fixture.driver().begin().await.unwrap();
+	let blocked =
+		sqlx::query("SELECT id FROM dashboard_identities WHERE id = $1 FOR UPDATE NOWAIT")
+			.bind(identity)
+			.execute(&mut *disabling)
+			.await
+			.unwrap_err();
+	assert_eq!(
+		blocked
+			.as_database_error()
+			.and_then(|error| error.code())
+			.as_deref(),
+		Some("55P03"),
+	);
+	disabling.rollback().await.unwrap();
+	access.finish(Ok(())).await.unwrap();
+	assert!(
+		DashboardIdentity::disable_if_current(pool, identity, None)
+			.await
+			.unwrap()
+	);
+	let revoked: bool = sqlx::query_scalar(
+		"SELECT revoked_at IS NOT NULL FROM dashboard_sessions WHERE identity_id = $1",
+	)
+	.bind(identity)
+	.fetch_one(fixture.driver())
+	.await
+	.unwrap();
+	assert!(revoked);
 }
 
 #[rstest]

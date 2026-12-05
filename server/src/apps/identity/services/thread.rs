@@ -54,16 +54,16 @@ impl Access {
 	}
 
 	pub(crate) async fn require_thread(&mut self, id: Uuid, action: &str) -> Result<()> {
-		if super::access::subnode_thread_write(action) {
-			self.ensure_subnode_writable(id).await?;
-		}
 		aidash_application::authorization::threads::require(
 			&mut crate::bootstrap::run_visibility_scope(self),
 			id,
 			action,
 		)
-		.await
-		.map_err(Into::into)
+		.await?;
+		if super::access::subnode_thread_write(action) {
+			self.ensure_thread_writable(id, action).await?;
+		}
+		Ok(())
 	}
 
 	pub(crate) async fn visible(&mut self, action: &str) -> Result<Vec<Uuid>> {
@@ -398,16 +398,24 @@ impl Threads {
 	}
 
 	pub async fn message_keyed(&self, id: Uuid, content: &str, key: Option<Uuid>) -> Result<()> {
+		self.message_with_team(id, content, key, None).await
+	}
+
+	pub(crate) async fn message_with_team(
+		&self,
+		id: Uuid,
+		content: &str,
+		key: Option<Uuid>,
+		runtime: Option<&crate::federation::Federation>,
+	) -> Result<()> {
 		let nonce = key.unwrap_or_else(Uuid::new_v4);
 		let mut access = Access::begin(&self.store, &self.identity).await?;
-		let result = aidash_application::threads::mutations::message(
-			&mut crate::bootstrap::thread_mutations(&mut access, &self.store),
-			id,
-			content,
-			nonce,
-		)
-		.await
-		.map_err(Into::into);
+		let mut scope = crate::bootstrap::thread_mutations(&mut access, &self.store);
+		scope.federation = runtime;
+		let result =
+			aidash_application::threads::mutations::message(&mut scope, id, content, nonce)
+				.await
+				.map_err(Into::into);
 		access.finish(result).await
 	}
 
@@ -598,5 +606,95 @@ fn read_block_reason(
 		ReadBlock::RemoteRead => RunReadsBlock::RemoteRead,
 		ReadBlock::SemanticRead => RunReadsBlock::SemanticRead,
 		ReadBlock::Source { kind, .. } => RunReadsBlock::Source { source: kind },
+	}
+}
+
+impl Threads {
+	/// Service admission for the Conductor. The HTTP target contract still
+	/// routes all existing callers through direct admission.
+	pub async fn open_conducted(
+		&self,
+		title: &str,
+		request: &str,
+		node: Option<&aidash_domain::nodes::NodeName>,
+		policy: &crate::config::ScratchOperatorPolicy,
+	) -> Result<(Thread, Task)> {
+		let mut access = Access::begin(&self.store, &self.identity).await?;
+		if access
+			.snapshot
+			.bundle
+			.subjects
+			.get(&self.identity.subject)
+			.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
+		{
+			return access.finish(Err(crate::Error::Forbidden)).await;
+		}
+		let mut scope = crate::bootstrap::thread_mutations(&mut access, &self.store);
+		scope.scratch_policy = Some(policy);
+		let result = aidash_application::threads::mutations::open_conducted(
+			&mut scope, title, request, node,
+		)
+		.await
+		.map_err(Into::into);
+		access.finish(result).await
+	}
+}
+
+impl Threads {
+	pub async fn decide_reopen(
+		&self,
+		thread: Uuid,
+		message: Uuid,
+		decline_reason: Option<&str>,
+	) -> Result<()> {
+		let mut access = Access::begin(&self.store, &self.identity).await?;
+		let result = crate::apps::workspaces::repositories::conducted::decide_reopen(
+			&self.store,
+			&mut access,
+			thread,
+			message,
+			decline_reason,
+		)
+		.await;
+		access.finish(result).await
+	}
+}
+
+impl Threads {
+	pub async fn request_references(
+		&self,
+		id: Uuid,
+	) -> Result<Vec<aidash_domain::threads::references::Reference>> {
+		let mut access = Access::begin(&self.store, &self.identity).await?;
+		let result =
+			crate::apps::workspaces::repositories::conducted::request_context(&mut access, id)
+				.await
+				.map(|context| context.references);
+		access.finish(result).await
+	}
+}
+
+impl Threads {
+	pub(crate) async fn topology(
+		&self,
+		id: Uuid,
+	) -> Result<crate::apps::workspaces::repositories::topology::CardTopology> {
+		let mut access = Access::begin(&self.store, &self.identity).await?;
+		let result = crate::apps::workspaces::repositories::topology::read(&mut access, id).await;
+		access.finish(result).await
+	}
+	pub(crate) async fn card_detail(
+		&self,
+		id: Uuid,
+		events_before: Option<i64>,
+	) -> Result<crate::apps::workspaces::repositories::topology::ThreadDetail> {
+		let mut access = Access::begin(&self.store, &self.identity).await?;
+		access.lists = true;
+		let result = async {
+			let snapshot = access.thread_snapshot_before(id, events_before).await?;
+			crate::apps::workspaces::repositories::topology::detail(&mut access, snapshot).await
+		}
+		.await;
+		access.finish(result).await
 	}
 }

@@ -6,14 +6,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadTargetKind {
-	Agent,
 	Node,
 }
 
 impl ThreadTargetKind {
 	pub fn as_str(self) -> &'static str {
 		match self {
-			Self::Agent => "agent",
 			Self::Node => "node",
 		}
 	}
@@ -65,3 +63,5 @@ pub struct TaskPage {
 	/// Tasks this page scanned and could not confirm because a Node did not answer.
 	pub unconfirmed: Vec<crate::unconfirmed::Unconfirmed>,
 }
+pub mod kanban;
+pub mod references;

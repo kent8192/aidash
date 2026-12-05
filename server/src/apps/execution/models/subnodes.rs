@@ -22,10 +22,10 @@ pub struct SubnodeRecord {
 	pub creator_agent_id: String,
 	#[field(field_type = "text")]
 	pub creator_agent_version: String,
-	#[field(field_type = "text")]
-	pub leader_agent_id: String,
-	#[field(field_type = "text")]
-	pub leader_agent_version: String,
+	#[field(field_type = "text", null = true)]
+	pub leader_agent_id: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub leader_agent_version: Option<String>,
 	#[field]
 	pub allowance: Json<Value>,
 	#[field]
@@ -102,7 +102,7 @@ pub struct SubnodeMemberRecord {
 	pub agent_id: String,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field(field_type = "text")]
+	#[field(primary_key = true, field_type = "text")]
 	pub agent_version: String,
 	#[field]
 	pub added_by_run_id: Uuid,
@@ -178,10 +178,10 @@ impl SubnodeRecord {
 				id: self.creator_agent_id,
 				version: self.creator_agent_version,
 			},
-			leader: EntityRef {
-				id: self.leader_agent_id,
-				version: self.leader_agent_version,
-			},
+			leader: self
+				.leader_agent_id
+				.zip(self.leader_agent_version)
+				.map(|(id, version)| EntityRef { id, version }),
 			members,
 			allowance: serde_json::from_value(self.allowance.0)?,
 			thread_id: self.thread_id,
@@ -227,8 +227,8 @@ impl SubnodeRecord {
 			creator_task_id: value.creator_task_id,
 			creator_agent_id: value.creator_agent.id.clone(),
 			creator_agent_version: value.creator_agent.version.clone(),
-			leader_agent_id: value.leader.id.clone(),
-			leader_agent_version: value.leader.version.clone(),
+			leader_agent_id: value.leader.as_ref().map(|agent| agent.id.clone()),
+			leader_agent_version: value.leader.as_ref().map(|agent| agent.version.clone()),
 			allowance: Json(serde_json::to_value(&value.allowance)?),
 			thread_id: value.thread_id,
 			title: value.title.clone(),

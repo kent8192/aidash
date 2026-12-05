@@ -289,9 +289,12 @@ def verify(base_a, base_b, node_a, node_b, worker, provider_socket, launch_worke
             catalog({"id": entry["id"], "version": entry["version"]}, True, 0)
 
         def create_task(title):
-            thread = api_request(base_a, "/api/threads", {"title": title}, token=token)
-            task = api_request(base_a, f"/api/threads/{thread['id']}/tasks", {"title": title, "description": "Use the admitted remote Agent"}, token=token)
-            return thread, task
+            thread = api_request(
+                base_a, "/api/threads",
+                {"title": title, "request": "Use the admitted remote Agent", "target_kind": "node", "target": {"id": source_node, "version": "1"}},
+                token=token,
+            )
+            return thread, thread["task"]
 
         threading.Thread(target=approve_fixture_calls, daemon=True).start()
 

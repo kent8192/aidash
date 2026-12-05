@@ -477,9 +477,10 @@ pub(crate) async fn system_definition(
 	.await?;
 	let entry: aidash_domain::registry::Entry = serde_json::from_value(saved.metadata.0)?;
 	if entry != expected {
-		return Err(crate::Error::Conflict(
-			"system declaration bytes changed".into(),
-		));
+		return Err(crate::Error::Conflict(format!(
+			"system declaration bytes changed for {}@{}",
+			reference.id, reference.version
+		)));
 	}
 	Ok(entry)
 }

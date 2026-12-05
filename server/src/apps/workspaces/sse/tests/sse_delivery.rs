@@ -634,18 +634,15 @@ fn sse_fixture(
 			.unwrap()
 			.parse()
 			.unwrap();
+		let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 		let mut threads = Vec::new();
 		for n in 0..10 {
-			let (status, thread) = request(
-				&app,
-				&token,
-				"POST",
-				"/api/threads",
-				json!({"title":format!("SSE fixture {n}")}),
-			)
-			.await;
-			assert_eq!(status, 200, "{thread}");
-			threads.push(thread["id"].as_str().unwrap().parse().unwrap());
+			let thread = f
+				.store
+				.create_thread(&scope, "alice", &format!("SSE fixture {n}"))
+				.await
+				.unwrap();
+			threads.push(thread.id);
 		}
 		Fixture {
 			_owner: application_fixture,

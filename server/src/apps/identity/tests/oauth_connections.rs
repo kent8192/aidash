@@ -25,11 +25,10 @@ async fn oauth_connections_answer_only_unanswered_requests_of_the_resource_and_c
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status,created)=common::post(&app, &token, "/api/threads", json!({"title":"Connect MCP","request":"Use the connected server","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"})).await;
-	assert_eq!(status, 200, "{created}");
+	let (_, token, handoff) =
+		common::bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let run = f.store.runs(&scope).await.unwrap().pop().unwrap();
+	let run = handoff.agent_run;
 	let ids: [Uuid; 6] = std::array::from_fn(|_| Uuid::now_v7());
 	let resource = "https://mcp.example/mcp";
 	let prompts = [
@@ -627,9 +626,8 @@ async fn oauth_connections_refusal_checkpoint_is_lease_fenced_and_preserves_othe
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status,created)=common::post(&app, &token, "/api/threads", json!({"title":"Connect MCP","request":"Use the connected server","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"})).await;
-	assert_eq!(status, 200, "{created}");
+	let (_, _token, _) =
+		common::bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let worker = Uuid::now_v7();
 	let mut run = f.store.lease_run(worker, 600).await.unwrap().unwrap();

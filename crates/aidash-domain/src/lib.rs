@@ -81,6 +81,7 @@ pub mod federation;
 pub mod configuration;
 
 pub mod threads;
+pub mod topology;
 
 pub mod marketplace;
 

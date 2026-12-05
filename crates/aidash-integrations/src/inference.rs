@@ -659,9 +659,7 @@ impl ModelProvider for OpenRouterProvider {
 			metrics::histogram!("aidash_model_response_headers_seconds")
 				.record(started.elapsed().as_secs_f64());
 			if !response.status().is_success() {
-				let status = response.status().as_u16();
-				let body = crate::response::json::<Value>(response, 16_384).await.ok();
-				return Err(rejection(status, body.as_ref(), &self.config));
+				return Err(model_rejection(response, &self.config).await);
 			}
 			let result = if streaming {
 				read_stream(response, progress, stall).await
@@ -806,6 +804,15 @@ fn mark_previous_step(messages: &mut [Value]) {
 	if let Some(part) = content.as_array_mut().and_then(|parts| parts.last_mut()) {
 		part["cache_control"] = aidash_domain::provider::cache_control();
 	}
+}
+
+async fn model_rejection(response: reqwest::Response, config: &ModelConfig) -> Error {
+	if let Some(backoff) = crate::response::provider_backoff(&response) {
+		return backoff;
+	}
+	let status = response.status().as_u16();
+	let body = crate::response::json::<Value>(response, 16_384).await.ok();
+	rejection(status, body.as_ref(), config)
 }
 
 /// Classifies a non-2xx chat reply. The upstream body is never exposed.

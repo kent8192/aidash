@@ -239,6 +239,39 @@ class FileRuleTests(unittest.TestCase):
         self.assertEqual(static_checks.check_markers(tree.root), [])
 
 
+class RouteGuardTests(unittest.TestCase):
+    def tree(self, routes):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(static_checks.ROUTE_FILE, routes)
+        return tree
+
+    def test_every_route_guarded_passes(self):
+        tree = self.tree(
+            "server\n"
+            "\t.endpoint(first)\n"
+            "\t.with_route_middleware(boundary)\n"
+            "\t.endpoint(second)\n"
+            "\t.with_route_middleware(boundary)\n"
+        )
+        self.assertEqual(static_checks.check_route_middleware(tree.root), [])
+
+    def test_a_guard_after_two_endpoints_leaves_the_first_unguarded(self):
+        tree = self.tree(
+            "server\n"
+            "\t.endpoint(first)\n"
+            "\t.endpoint(second)\n"
+            "\t.with_route_middleware(boundary)\n"
+        )
+        [error] = static_checks.check_route_middleware(tree.root)
+        self.assertIn("first has no .with_route_middleware before second", error)
+
+    def test_the_last_route_needs_a_guard_too(self):
+        tree = self.tree("server\n\t.endpoint(first)\n")
+        [error] = static_checks.check_route_middleware(tree.root)
+        self.assertIn("first has no .with_route_middleware", error)
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

@@ -160,6 +160,10 @@ capability-runtime-tests = []
 # not independent test binaries. Cargo still provides CARGO_BIN_EXE_manage.
 
 [[test]]
+name = "receiving_keys"
+path = "src/apps/identity/tests/receiving_keys.rs"
+
+[[test]]
 name = "agent_plugin_runs"
 path = "src/apps/execution/tests/agent_plugin_runs.rs"
 
@@ -246,6 +250,10 @@ path = "src/apps/identity/tests/plan_connections.rs"
 [[test]]
 name = "approval_preferences"
 path = "src/apps/identity/tests/approval_preferences.rs"
+
+[[test]]
+name = "conducted_scenarios"
+path = "src/apps/workspaces/tests/conductor_scenarios_suite.rs"
 
 [[test]]
 name = "endpoints"
@@ -418,18 +426,6 @@ path = "src/apps/execution/tests/multimodal_run.rs"
 [[test]]
 name = "other_node_reads"
 path = "src/apps/identity/tests/other_node_reads.rs"
-
-[[test]]
-name = "peer_graph"
-path = "src/apps/identity/tests/peer_graph.rs"
-
-[[test]]
-name = "peer_graph_nodes"
-path = "src/apps/identity/tests/peer_graph_nodes.rs"
-
-[[test]]
-name = "peer_graph_review"
-path = "src/apps/identity/tests/peer_graph_review.rs"
 
 [[test]]
 name = "scoped_remote_execution"

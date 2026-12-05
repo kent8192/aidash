@@ -473,7 +473,8 @@ pub async fn reader(scope: &mut dyn ApprovalScope, record: &Record) -> Result<Re
 		// Run grant (ADR 0135).
 		eligible_for_all(scope, &principal, &record.owner, &targets)
 	} else if record.state == "pending" {
-		decides(scope, &principal, &record.owner, &targets)
+		(record.data["requester_only"] != true || principal == record.owner)
+			&& decides(scope, &principal, &record.owner, &targets)
 	} else {
 		// A decided approval leaves the lists of the approvers who did not
 		// decide it (ADR 0135); only who decided or gave it keeps it, while
@@ -870,7 +871,9 @@ pub async fn decide(
 	let targets = targets_of(scope, &record)
 		.await?
 		.ok_or_else(|| Error::NotFound("approval unavailable".into()))?;
-	if !decides(scope, &principal, &record.owner, &targets) {
+	if (record.data["requester_only"] == true && principal != record.owner)
+		|| !decides(scope, &principal, &record.owner, &targets)
+	{
 		return Err(Error::NotFound("approval unavailable".into()));
 	}
 	// Every Eligible approver is offered it and the first decision counts
@@ -955,6 +958,11 @@ pub async fn decide(
 			record.data["rule_id"] = json!(scope.create_rule(&owner, rule).await?);
 			record.state = "approved".into();
 			record.data["approval_mode"] = json!("allow_once");
+		}
+		ApprovalChoice::AllowRun if record.data["requester_only"] == true => {
+			return Err(Error::Invalid(
+				"Approve this Topology revision with allow_once".into(),
+			));
 		}
 		ApprovalChoice::AllowRun => {
 			let targets = input
@@ -1186,22 +1194,36 @@ pub async fn tool_call(
 		let record = scope.load(id, TOOL_CALL).await?;
 		return recorded_tool_call(scope, run, record).await;
 	}
+	let requester_only = run.agent_id == aidash_domain::tool::conductor::ID
+		&& request.tool.id() == "aidash.topology_apply";
 	let destination = tool_target(&request.tool, &request.operation, request.host.as_deref());
 	let target = tool_resource(scope, &request.tool, &request.operation, run.id);
 	let direct = match ordinary(scope, &target, CALL_UNAPPROVED) {
+		// The Conductor's whole-team replacement is decided by the requester's
+		// confirmation or by an approval, so a structural request that adds no
+		// authority is not refused here.
+		Err(Error::Forbidden) if requester_only => false,
 		Err(Error::Forbidden) => return Ok(ToolCallApproval::Refused(Refusal::Forbidden)),
 		other => other?,
 	};
 	// A Read-only operation needs no approval and leaves no record; only the
 	// Tenant's policy can still forbid the call.
-	if request.read_only {
+	if (request.read_only && !requester_only)
+		|| (requester_only
+			&& eligible(scope, scope.principal(), scope.principal(), &target)
+			&& scope
+				.confirmed_team_edit(run, &request.call.arguments)
+				.await?)
+	{
 		return Ok(ToolCallApproval::Approved { approval_id: None });
 	}
 	// A tool grant outlives new user input: the tool's destination is fixed by
 	// the Tenant, not chosen from the conversation. Page reading's host is
 	// chosen from it, so its grant ends at the next user input (#987).
+	let direct = direct && !requester_only;
 	let grant = scope.grants(run.id).await?.into_iter().find(|g| {
-		grants(g, CALL_UNAPPROVED)
+		!requester_only
+			&& grants(g, CALL_UNAPPROVED)
 			&& g.data["targets"]
 				.as_array()
 				.is_some_and(|a| a.contains(&json!(destination)))
@@ -1220,8 +1242,12 @@ pub async fn tool_call(
 	let given = grant
 		.as_ref()
 		.and_then(|g| g.data["approver"].as_str().map(str::to_owned));
-	let approvable = given.is_some() || any_approver(scope, &target);
-	let advice = if direct || grant.is_some() {
+	let approvable = if requester_only {
+		eligible(scope, scope.principal(), scope.principal(), &target)
+	} else {
+		given.is_some() || any_approver(scope, &target)
+	};
+	let advice = if requester_only || direct || grant.is_some() {
 		Advice::Ask
 	} else {
 		let name = tool_rule_target(&request.tool.id(), &request.operation);
@@ -1235,6 +1261,9 @@ pub async fn tool_call(
 		"digest":digest,"policy_revision":scope.policy_revision(),"approver":given,"grant_id":grant.map(|g|g.id),"ordinary":direct});
 	if let (Some(data), Some(target)) = (data.as_object_mut(), request.tool.record().as_object()) {
 		data.extend(target.clone());
+	}
+	if requester_only {
+		data["requester_only"] = json!(true);
 	}
 	advice.record(&mut data);
 	let record = scope

@@ -367,6 +367,28 @@ class TaskPodTests(TestCase):
         request['wipe_ticket'] = '124'
         self.assertFalse(send('clear-status', None))
 
+    def test_checkpoint_before_the_first_ensure_has_no_local_archive(self):
+        from unittest.mock import Mock
+
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        row = binding()
+        request = dict(
+            placement=row, stint_id=str(uuid4()), lease_expires_at=int(time.time()) + 25
+        )
+        controller = Mock(config={'claim_name': 'task-layer-' + row['layer_id']})
+        controller._get.return_value = None
+        dispatch = Mock(return_value={'local': True})
+        with patch.object(manager, 'controller', return_value=controller):
+            reply = manager.request(row['task_id'], '/v2/layer/checkpoint', request, dispatch)
+            self.assertEqual(reply, {'local': False})
+            dispatch.assert_not_called()
+            self.assertFalse((manager.root / row['pod_id'] / 'placement.json').exists())
+
+            controller._get.return_value = {'spec': {'volumeName': 'local-volume'}}
+            reply = manager.request(row['task_id'], '/v2/layer/checkpoint', request, dispatch)
+            self.assertEqual(reply, {'local': True})
+            dispatch.assert_called_once()
+
     def test_stopped_layer_checkpoint_uses_a_fenced_read_only_reader(self):
         from layer_checkpoint import archive_command
 
@@ -382,6 +404,15 @@ class TaskPodTests(TestCase):
             ),
             kube=lambda args, data=None, **_: calls.append((args, data)),
         )
+        stint = str(uuid4())
+        reader_name = 'layer-read-' + stint
+        old = {
+            'metadata': {
+                'labels': {'aidash.run/checkpoint': stint},
+                'annotations': {'aidash.run/task-placement': json.dumps(row, sort_keys=True)},
+            },
+            'spec': {'volumes': [{'name': 'layer', 'persistentVolumeClaim': {'readOnly': True}}]},
+        }
         controller = SimpleNamespace(
             backend=backend,
             config={
@@ -389,12 +420,12 @@ class TaskPodTests(TestCase):
                 'helper_image': 'trusted',
                 'runtime_class': 'runsc',
             },
-            _get=lambda *_: None,
+            _get=lambda _, name: old if name == reader_name else None,
         )
-        stint = str(uuid4())
         with archive_command(controller, 'absent', stint) as (command, _):
-            spec = json.loads(calls[0][1])['spec']
-            self.assertTrue(spec['volumes'][0]['persistentVolumeClaim']['readOnly'])
+            self.assertEqual(calls[0][0][:3], ['delete', 'pod', reader_name])
+            spec = json.loads(calls[1][1])['spec']
+            self.assertFalse(spec['volumes'][0]['persistentVolumeClaim'].get('readOnly', False))
             self.assertEqual(
                 spec['volumes'][0]['persistentVolumeClaim']['claimName'],
                 controller.config['claim_name'],
@@ -405,6 +436,22 @@ class TaskPodTests(TestCase):
             self.assertEqual(json.loads(command[-2]), row)
             self.assertEqual(int(command[-1]), deadline)
         self.assertEqual(calls[-1][0][:3], ['delete', 'pod', 'layer-read-' + stint])
+
+    def test_uninitialized_checkpoint_is_empty_but_missing_existing_upper_is_an_error(self):
+        import tarfile
+        from layer_checkpoint import archive
+
+        (self.root / 'lost+found').mkdir()
+        (self.root / '.space-reserve').touch()
+        upper = self.root / 'upper'
+        data = io.BytesIO()
+        archive(upper, data, allow_uninitialized=True)
+        data.seek(0)
+        with tarfile.open(fileobj=data) as tar:
+            self.assertEqual(tar.getmembers(), [])
+        (self.root / 'work').mkdir()
+        with self.assertRaises(FileNotFoundError):
+            archive(upper, io.BytesIO(), allow_uninitialized=True)
 
     def test_delta_preserves_file_modes_links_and_extended_attributes(self):
         import os

@@ -41,6 +41,7 @@ pub struct RunStore {
 }
 
 pub(crate) struct ThreadInsert<'a> {
+	pub card_thread_id: Option<Uuid>,
 	pub id: Uuid,
 	pub tenant: &'a str,
 	pub node: &'a aidash_domain::nodes::NodeName,
@@ -1049,6 +1050,7 @@ impl Store {
 			.create_thread_in(
 				&mut tx,
 				ThreadInsert {
+					card_thread_id: None,
 					id: Uuid::new_v4(),
 					tenant,
 					node: &node,
@@ -1091,6 +1093,7 @@ impl Store {
 		input: ThreadInsert<'_>,
 	) -> Result<Thread> {
 		let ThreadInsert {
+			card_thread_id,
 			id,
 			tenant,
 			node,
@@ -1112,6 +1115,7 @@ impl Store {
 						Alias::new("tenant"),
 						Alias::new("scratch_space_id"),
 						Alias::new("created_by"),
+						Alias::new("card_thread_id"),
 					])
 					.from_subquery(
 						Query::select()
@@ -1127,6 +1131,7 @@ impl Store {
 							.expr(Expr::value(tenant.to_owned()))
 							.expr(Expr::value(scratch_space_id))
 							.expr(Expr::value(created_by.to_owned()))
+							.expr(Expr::value(card_thread_id))
 							.to_owned(),
 					)
 					.returning_all()
@@ -1197,6 +1202,7 @@ impl Store {
 							Expr::value(query_bind_2.to_owned()).into(),
 						],
 					))
+					.and_where(Expr::col("closed_at").is_null())
 					// Rechecked on the row a concurrent deletion wrote, so a
 					// deleted Thread is never renamed (#1008).
 					.and_where(Expr::col(Alias::new("deleted_at")).is_null())
@@ -1277,8 +1283,14 @@ impl Store {
 		}
 		let _: Search = serde_json::from_value(input.requirements.clone())
 			.map_err(|e| Error::Invalid(e.to_string()))?;
-		// No Task commits into a Thread being deleted (#1008).
-		crate::apps::workspaces::models::Thread::lock_live(&mut **tx, thread).await?;
+		// Conducted admission seals the Thread after inserting its sole Root Task.
+		if crate::apps::workspaces::models::Thread::lock_for_task(&mut **tx, thread).await?
+			&& input.parent_id.is_none()
+		{
+			return Err(Error::Conflict(
+				"a conducted Thread already has its Root Task".into(),
+			));
+		}
 		if input.goal.is_some() {
 			let tenant: String = crate::database::native::query_scalar(
 				&Query::select()
@@ -2295,7 +2307,9 @@ impl Store {
 				.await?;
 				if terminal_key.as_deref() == Some(key) {
 					replay.harness_failure =
-						Some("The Harness recorded this completion as failed.".into());
+						Some(completion.harness_failure.clone().unwrap_or_else(|| {
+							"The Harness recorded this completion as failed.".into()
+						}));
 				}
 			}
 			return Ok((t, replay));
@@ -3124,9 +3138,19 @@ impl Store {
 			.and_where(Expr::col("creator_run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.to_owned();
+		let receiving_card = Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.and_where(Expr::col("incoming_admission").eq(Expr::value(run)))
+			.to_owned();
 		let valid: bool = crate::database::native::query_scalar(
 			&Query::select()
-				.expr(Expr::exists(own).or(Expr::exists(subnode)))
+				.expr(
+					Expr::exists(own)
+						.or(Expr::exists(subnode))
+						.or(Expr::exists(receiving_card)),
+				)
 				.to_string(PostgresQueryBuilder),
 		)
 		.scalar_one(&mut **tx)
@@ -3194,7 +3218,7 @@ impl Store {
 		}
 		Self::insert_output_in(tx, member, thread, "message", message).await
 	}
-	async fn insert_output_in(
+	pub(crate) async fn insert_output_in(
 		tx: &mut crate::database::native::Transaction,
 		run: Uuid,
 		thread: Uuid,
@@ -3567,6 +3591,13 @@ impl Store {
 			// Closing an open attempt appends an event, so lock first; see `lock_end`.
 			super::subnodes::lock_for_end(tx, saved.id).await?;
 			HumanRequestRecord::close_for_run(tx.as_mut(), saved.id).await?;
+			crate::apps::workspaces::repositories::conducted::stop_received(
+				tx.as_mut(),
+				self,
+				&saved.metadata(),
+				saved.phase(),
+			)
+			.await?;
 			super::outages::detach(tx.as_mut(), saved.id).await?;
 		}
 		if kind == "model.completed" {
@@ -4050,6 +4081,13 @@ impl Store {
 		}
 		if action == RunControlAction::Cancel {
 			HumanRequestRecord::close_for_run(tx, id).await?;
+			crate::apps::workspaces::repositories::conducted::stop_received(
+				tx,
+				self,
+				&r.metadata,
+				RunPhase::Cancelled,
+			)
+			.await?;
 			crate::apps::execution::repositories::live_previews::mark_stopped_for_run(
 				tx,
 				id,
@@ -4189,7 +4227,7 @@ impl Store {
 			human_interaction::validate_request(kind, prompt, run.id)?;
 		}
 		let (request, created) =
-			HumanRequestRecord::admit(tx, run.thread_id, run.id, kind, prompt, key).await?;
+			HumanRequestRecord::admit(tx, run.thread_id, run.id, kind, prompt, key, None).await?;
 		human_interaction::validate_replay(&request, run, kind, prompt)?;
 		if created {
 			event_records::append_run(

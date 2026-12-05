@@ -101,6 +101,9 @@ impl DutyScope for Fake {
 	async fn mode_allowed(&mut self, mode: ApprovalMode) -> Result<bool> {
 		Ok(mode != ApprovalMode::Bypass || self.bypass)
 	}
+	async fn require_topology(&mut self, _: &EntityRef) -> Result<()> {
+		Err(Error::Forbidden)
+	}
 	async fn require_agent(
 		&mut self,
 		agent: &EntityRef,
@@ -233,15 +236,16 @@ impl DutyScope for Fake {
 
 fn definition() -> Definition {
 	Definition {
+		saved_topology: None,
 		task_model: None,
 		title: "Weekly dependency check".into(),
 		mission: "List outdated dependencies.".into(),
 		procedure: "1. Check every manifest.".into(),
 		goal: None,
-		agent: EntityRef {
+		agent: Some(EntityRef {
 			id: "reporter".into(),
 			version: "1.0.0".into(),
-		},
+		}),
 		trigger: Some(Trigger::Cron {
 			expression: "0 9 * * mon".into(),
 			time_zone: "Asia/Tokyo".into(),
@@ -267,7 +271,7 @@ async fn no_duty_is_staffed_by_the_tenant_configurator() {
 	let thread = Uuid::new_v4();
 	let mut scope = alice_in(thread);
 	let mut on_configurator = definition();
-	on_configurator.agent.id =
+	on_configurator.agent.as_mut().unwrap().id =
 		aidash_domain::identity::tenant_administration::CONFIGURATOR_ID.into();
 	// Act
 	let refused = register(&mut scope, thread, on_configurator, Origin::Person).await;
@@ -351,7 +355,7 @@ async fn only_a_person_registers_a_duty() {
 async fn a_duty_names_only_what_its_requester_may_use() {
 	let thread = Uuid::new_v4();
 	let mut unknown_agent = definition();
-	unknown_agent.agent.version = "9.9.9".into();
+	unknown_agent.agent.as_mut().unwrap().version = "9.9.9".into();
 	let mut bypass = definition();
 	bypass.approval_mode = Some(ApprovalMode::Bypass);
 	let mut negative = definition();
@@ -720,7 +724,7 @@ mod templates {
 		)
 		.await
 		.unwrap();
-		assert_eq!(duty.definition.agent, chosen);
+		assert_eq!(duty.definition.agent, Some(chosen));
 		// A suggested Agent this Node never approved is refused, as any is.
 		let mut foreign = template();
 		foreign.agent.as_mut().unwrap().id = "unknown".into();

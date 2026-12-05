@@ -9,7 +9,7 @@ mod common;
 
 use aidash_server::{domain::qualified_agent, federation::Home, harness::Harness};
 
-use common::{bootstrap, cleanup};
+use common::{bootstrap_conducted, bootstrap_subject, cleanup};
 use serde_json::{Value, json};
 use std::sync::{
 	Arc,
@@ -27,11 +27,9 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Worker rollout fence","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, _token, handoff) =
+		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let run = handoff.agent_run;
 	let old_worker = Uuid::new_v4();
 	let old_lease = reinhardt::query::Query::update()
 		.table(reinhardt::query::Alias::new("task_executions"))
@@ -283,11 +281,9 @@ async fn upgraded_control_updates_remain_available_while_a_legacy_worker_is_fenc
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Control rollout fence","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, _token, handoff) =
+		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let run = handoff.agent_run;
 	let old_worker = Uuid::new_v4();
 	{
 		let query_bind_1 = run.id;
@@ -355,11 +351,9 @@ async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Invocation rollout fence","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, _token, handoff) =
+		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let run = handoff.agent_run;
 	let pending = common::tool_pending(json!({
 		"included_input_seq":1,
 		"response":{"text":"","tool_calls":[{"id":"stale-call","name":"unsafe","arguments":{"action":"write"}}],"input_tokens":0,"output_tokens":0},
@@ -519,11 +513,11 @@ async fn upgraded_worker_reclaims_an_expired_legacy_lease_after_input_backfill(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Reclaim a legacy lease","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Reclaim a legacy lease", "Reply", "Reply")
+			.await;
+	let run = created.agent_run;
 	assert!(!run.ledger_worker_ready);
 	let old_worker = Uuid::new_v4();
 	sqlx::query(
@@ -595,11 +589,16 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 	let endpoint = server.url.clone();
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (policy, token, _) = bootstrap(&f, &app, &endpoint).await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Finalization race","request":"Give a short answer","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
+	let (policy, token) = bootstrap_subject(&f, &app, &endpoint).await;
+	let created = common::start_research_handoff(
+		&f,
+		&token,
+		"Finalization race",
+		"Give a short answer",
+		"Give a short answer",
+	)
 	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = created.agent_run;
 	let first_key = Uuid::new_v4();
 	let path = format!("/api/executions/{}/message", run.id);
 	let composer = format!("/api/threads/{}/channel-messages", run.thread_id);
@@ -862,11 +861,10 @@ async fn included_reference_can_reach_tool_calls_without_becoming_finalizable(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Read reference","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Read reference", "Reply", "Reply").await;
+	let run = created.agent_run;
 	assert!(
 		Harness {
 			federation: f.clone()
@@ -931,11 +929,10 @@ async fn the_commit_fence_persists_the_completion_basis(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Verified answer","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Verified answer", "Reply", "Reply").await;
+	let run = created.agent_run;
 	assert!(
 		Harness {
 			federation: f.clone()
@@ -1095,19 +1092,22 @@ async fn the_commit_fence_persists_the_completion_basis(
 /// (#772): without the saved list the completion would fail on the unresolved
 /// child and the cancel would retry forever.
 #[rstest::rstest]
+#[case::before_task_commit(false, "COMPLETED")]
+#[case::after_failed_task_commit(true, "FAILED")]
 #[tokio::test]
 async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
+	#[case] task_already_failed: bool,
+	#[case] terminal_status: &str,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Unassigned child","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Unassigned child", "Reply", "Reply").await;
+	let run = created.agent_run;
 	assert!(
 		Harness {
 			federation: f.clone()
@@ -1161,12 +1161,19 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 		.unwrap();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
 	leased.state.tool_mut().unwrap().abandoning = abandoning.clone();
-	leased.context.final_completion = Some(Box::new(aidash_domain::deliverable::Completion::new(
-		run.task_id,
-		&leased.completion_key(),
-		aidash_domain::unassigned::answer_with_abandoned("Done.", &abandoning),
-		None,
-	)));
+	let answer = aidash_domain::unassigned::answer_with_abandoned("Done.", &abandoning);
+	let key = leased.completion_key();
+	let mut completion =
+		aidash_domain::deliverable::Completion::new(run.task_id, &key, answer, None);
+	if task_already_failed {
+		let reason = "Report publication failed.";
+		completion.harness_failure = Some(reason.into());
+		completion.text = format!(
+			"Aidash ended the Task as failed: {reason}\n\n{}",
+			completion.text
+		);
+	}
+	leased.context.final_completion = Some(Box::new(completion.clone()));
 	assert!(
 		f.store
 			.begin_final_completion(&TEST_FIXTURE, &leased, worker)
@@ -1175,6 +1182,23 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	);
 	let saved = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(saved.state.tool().unwrap().abandoning, abandoning);
+	if task_already_failed {
+		// Simulate the worker stopping after committing the Task's message.
+		let result = Home::new(f.clone(), leased)
+			.complete(&key, &completion, &[child.id])
+			.await
+			.unwrap();
+		assert!(result.failed());
+		assert_eq!(
+			f.store
+				.task(&TEST_FIXTURE, run.task_id)
+				.await
+				.unwrap()
+				.status
+				.as_str(),
+			"FAILED"
+		);
+	}
 
 	// The Node is deleted and restored: its Runs are cancelled and the saved
 	// completion is settled.
@@ -1222,7 +1246,7 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.unwrap()
 			.phase()
 			.as_str(),
-		"COMPLETED"
+		terminal_status
 	);
 	assert_eq!(
 		f.store
@@ -1231,7 +1255,7 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.unwrap()
 			.status
 			.as_str(),
-		"COMPLETED"
+		terminal_status
 	);
 	assert_eq!(
 		f.store
@@ -1242,7 +1266,6 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.as_str(),
 		"ABANDONED"
 	);
-	let sentence = aidash_domain::unassigned::answer_with_abandoned("Done.", &abandoning);
 	let snapshot = f
 		.store
 		.snapshot(&TEST_FIXTURE, run.thread_id)
@@ -1255,10 +1278,20 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.filter(|message| message.completion.is_some())
 			.collect::<Vec<_>>()
 			.iter()
-			.filter(|artifact| artifact.content == sentence)
+			.filter(|artifact| artifact.content == completion.text)
 			.count(),
 		1
 	);
+	if task_already_failed {
+		let mut retry = completion.clone();
+		retry.harness_failure = None;
+		let settled = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let replay = Home::new(f.clone(), settled)
+			.complete(&key, &retry, &[])
+			.await
+			.unwrap();
+		assert_eq!(replay.harness_failure, completion.harness_failure);
+	}
 	cleanup(f, &url, &schema).await;
 }
 
@@ -1271,12 +1304,10 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({
-		"title":"Stale tool response","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-	})).await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Stale tool response", "Reply", "Reply").await;
+	let run = created.agent_run;
 	let harness = Harness {
 		federation: f.clone(),
 	};
@@ -1396,11 +1427,10 @@ async fn rejected_catchup_summary_consumes_one_step(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Summary retry","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Summary retry", "Reply", "Reply").await;
+	let run = created.agent_run;
 	assert!(
 		(Harness {
 			federation: f.clone()
@@ -1475,11 +1505,11 @@ async fn empty_media_observation_consumes_a_step(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Media observation retry", "request":"Inspect", "target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Media observation retry", "Inspect", "Inspect")
+			.await;
+	let run = created.agent_run;
 	assert!(
 		Harness {
 			federation: f.clone()
@@ -1529,11 +1559,11 @@ async fn reference_only_inputs_suppress_uninformed_tool_calls(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Referenced correction","request":"Respond","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Referenced correction", "Respond", "Respond")
+			.await;
+	let run = created.agent_run;
 	let key = format!("human:{}:{}", run.id, Uuid::new_v4());
 	f.store
 		.accept_run_message(
@@ -1633,11 +1663,10 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Effect fence","request":"Respond","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Effect fence", "Respond", "Respond").await;
+	let run = created.agent_run;
 	let previously_observed = f
 		.store
 		.run_inputs(&TEST_FIXTURE, run.id)
@@ -1759,11 +1788,11 @@ async fn channel_messages_a_local_run_publishes_record_that_run(
 	// Arrange
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Channel provenance","request":"Publish","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Channel provenance", "Publish", "Publish")
+			.await;
+	let run = created.agent_run;
 
 	// Act: the agent publishes through the channel, not as its response.
 	Home::new(f.clone(), run.clone())
@@ -1799,16 +1828,13 @@ async fn a_message_key_replayed_for_another_run_is_rejected(
 	// Arrange: a Run has published a message under a key.
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Replay provenance","request":"Publish","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let (status, second) = common::post(&app, &token, "/api/threads", json!({"title":"Other Run","request":"Publish","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{second}");
-	let mut runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
-	let run = runs.remove(0);
-	let other = runs.remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Replay provenance", "Publish", "Publish").await;
+	let run = created.agent_run;
+	let second =
+		common::start_research_handoff(&f, &token, "Other Run", "Publish", "Publish").await;
+	let other = second.agent_run;
 	let key = format!("{}:channel-message", run.id);
 	Home::new(f.clone(), run.clone())
 		.message(&key, "published once")
@@ -1850,12 +1876,11 @@ async fn run_message_limit_rejects_oversized_input_before_recording_it(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({
-		"title":"Run message budget","request":"Respond","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-	})).await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Run message budget", "Respond", "Respond")
+			.await;
+	let run = created.agent_run;
 	let path = format!("/api/executions/{}/message", run.id);
 	let large = "x".repeat(32_768);
 	let (status, body) = common::post(
@@ -1900,12 +1925,11 @@ async fn scoped_run_never_infers_from_an_unreadable_message(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({
-		"title":"Private correction","request":"Respond","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-	})).await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (mut policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Private correction", "Respond", "Respond")
+			.await;
+	let run = created.agent_run;
 	let worker = Harness {
 		federation: f.clone(),
 	};
@@ -1958,20 +1982,17 @@ async fn queued_terminal_transitions_reject_new_run_messages(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	for (index, terminal) in ["cancel", "failure_pending"].iter().enumerate() {
-		let (status, created) = common::post(&app, &token, "/api/threads", json!({
-			"title":format!("Terminal {index}"),"request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-		})).await;
-		assert_eq!(status, 200, "{created}");
-		let run = f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.thread_id.to_string() == created["id"].as_str().unwrap())
-			.unwrap();
+		let created = common::start_research_handoff(
+			&f,
+			&token,
+			&format!("Terminal {index}"),
+			"Reply",
+			"Reply",
+		)
+		.await;
+		let run = created.agent_run;
 		if *terminal == "cancel" {
 			f.store
 				.control(
@@ -2051,12 +2072,9 @@ async fn composer_message_to_a_cancelled_unended_root_task_is_kept_undelivered(
 	// Arrange: the Root Task's Run is cancelled but the Task has not ended yet.
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({
-		"title":"Cancelling","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-	})).await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created = common::start_research_handoff(&f, &token, "Cancelling", "Reply", "Reply").await;
+	let run = created.agent_run;
 	f.store
 		.control(
 			&TEST_FIXTURE,
@@ -2109,12 +2127,10 @@ async fn expired_worker_lease_cannot_begin_final_completion(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({
-		"title":"Expired lease", "request":"Reply", "target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-	})).await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Expired lease", "Reply", "Reply").await;
+	let run = created.agent_run;
 	let worker = Uuid::new_v4();
 	{ let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = common::tool_pending(json!({"response":{"text":"answer","tool_calls":[],"input_tokens":1,"output_tokens":1},"cursor":0})); sqlx::query(&reinhardt::query::Query::update()
 			.table(reinhardt::query::Alias::new("task_executions"))

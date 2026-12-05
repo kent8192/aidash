@@ -221,6 +221,7 @@ fn scope(run: RunMetadata) -> Scope {
 	)
 	.unwrap();
 	let description = Description {
+		node_handoff: None,
 		authorization_details: Vec::new(),
 		grant_id: Uuid::from_u128(4),
 		source_node: run.home_node.clone(),

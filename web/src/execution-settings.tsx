@@ -1,3 +1,4 @@
+import { DefaultConductorModel } from "./topology/default-model";
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "./components/ui/button";
@@ -97,6 +98,7 @@ export function ExecutionSettings({
           )}
         </form>
       )}
+      <DefaultConductorModel tenant={tenant} canUpdate={canUpdate} />
       {current && (
         <dl className="grid gap-1 text-sm sm:grid-cols-2">
           <div>

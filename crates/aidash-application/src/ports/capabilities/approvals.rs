@@ -227,6 +227,10 @@ pub trait ApprovalScope: Send {
 	fn evaluation(&self, subject: &str, target: &Resource, action: &str) -> Evaluation;
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
 	fn limits(&self) -> Result<Limits>;
+	/// The person confirmed this exact revision and document when sending a Graph View edit.
+	async fn confirmed_team_edit(&mut self, _run: &RunMetadata, _input: &Value) -> Result<bool> {
+		Ok(false)
+	}
 	async fn run_context(&mut self, id: Uuid) -> Result<RunMetadata>;
 	async fn interaction_run(&mut self, id: Uuid) -> Result<RunMetadata>;
 	async fn context_authority(&mut self) -> Result<()>;

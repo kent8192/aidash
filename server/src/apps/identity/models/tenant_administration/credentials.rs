@@ -109,7 +109,7 @@ impl TenantAdministrator {
 			json!({"kind": kind}),
 		)
 		.await?;
-		if aidash_domain::identity::tenant_administration::is_configurator_subject(subject) {
+		if aidash_domain::identity::tenant_administration::is_builtin_agent_subject(subject) {
 			return Err(Error::Forbidden);
 		}
 		if !matches!(kind, Some(SubjectKind::Service | SubjectKind::Agent)) {

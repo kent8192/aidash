@@ -27,7 +27,11 @@ pub fn describe_scratch_paths(
 				}
 				.into();
 			}
-			"In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
+			if reference.id == "aidash.shell" {
+				"Task Pod commands run with /bin/sh -c. Use POSIX shell syntax, for example: mkdir -p skills/a/references skills/b/references. Explicitly select an installed interpreter when you need its extensions. In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
+			} else {
+				"In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
+			}
 		}
 		("aidash.file_read", "1.0.1" | "1.1.0" | "1.2.0") => {
 			"For Scratch Space text, give a path relative to /scratch (also mounted at /work)."
@@ -577,7 +581,10 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "subnode_remove_member"
 		| "subnode_dissolve"
 		| "delete_subnode"
-		| "subnode_message" => ToolReach::ReceiverAgents,
+		| "subnode_message"
+		| "topology_check"
+		| "topology_apply"
+		| "work_handoff" => ToolReach::ReceiverAgents,
 		"human_request" | "connection_request" => ToolReach::People,
 		"outbound_get" => ToolReach::ExternalServices,
 		"shell" | "shell_poll" | "shell_cancel" | "code_interpreter" | "python_poll"
@@ -603,6 +610,8 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		// The Agent Browser's screen is shown by this Node to the person asked, and a Saved
 		// Site Sign-in is never loaded for a Federation-delegated Run (ADR 0163, 0164).
 		op if crate::browser::is_browser_tool(op) => ToolReach::Never,
+		op if crate::topology::team::TOOLS.contains(&op) => ToolReach::ReceiverAgents,
+		"goal_propose" | "topology_search" => ToolReach::Never,
 		op if super::configurator::TOOLS.contains(&op) => ToolReach::Never,
 		_ => return None,
 	})
@@ -897,6 +906,19 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::ReadOnly;
 			behavior.authority_change = true;
 		}
+		"topology_search" | "topology_check" => behavior.effect = ToolEffect::ReadOnly,
+		"goal_propose" | "topology_apply" => {
+			if name == "goal_propose" {
+				behavior.continuation = Continuation::Wait;
+			}
+			behavior.effect = ToolEffect::Unsafe;
+			behavior.tool_call_approval = true;
+		}
+		"write_note" => {}
+		"ask" | "pass" | "work_return" | "work_handoff" | "topology_request" => {
+			behavior.effect = ToolEffect::Idempotent;
+			behavior.continuation = Continuation::Wait;
+		}
 		op if super::configurator::TOOLS.contains(&op) => {
 			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
@@ -992,6 +1014,16 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"node_create",
 	"node_delete",
 	"aidash_api",
+	"goal_propose",
+	"topology_search",
+	"topology_check",
+	"topology_apply",
+	"ask",
+	"pass",
+	"work_return",
+	"write_note",
+	"topology_request",
+	"work_handoff",
 	"aidash_api_catalog",
 	"tenant_overview",
 	"scratch_space_configure",
@@ -1269,7 +1301,15 @@ mod tests {
 				"subnode_remove_member",
 				"subnode_dissolve",
 				"delete_subnode",
-				"subnode_message"
+				"subnode_message",
+				"topology_check",
+				"topology_apply",
+				"work_handoff",
+				"ask",
+				"pass",
+				"write_note",
+				"work_return",
+				"topology_request"
 			])
 		);
 		assert_eq!(
@@ -1322,6 +1362,7 @@ mod tests {
 				.chain(crate::browser::FORWARDED_TOOLS.iter().copied())
 				.chain([crate::browser::HANDOVER_TOOL])
 				.chain(crate::tool::configurator::TOOLS.iter().copied())
+				.chain(["goal_propose", "topology_search"])
 				.collect()
 			)
 		);

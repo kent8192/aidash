@@ -1,0 +1,157 @@
+//! Test seams for the conducted-Thread retirement (stage 3 of #1271).
+//!
+//! These functions exist so that the server test targets can start the
+//! retirement path without driving the Conductor through a model call. They
+//! are not production entry points: no route calls them.
+use super::{Access, Error, Federation, Result, conductor};
+use crate::apps::identity::services::{identity::SubjectIdentity, interaction};
+use crate::apps::workspaces::repositories::goals;
+use aidash_domain::{
+	Run, Task, TaskModel, Thread, nodes::NodeName, registry::EntityRef, run_state::WaitingState,
+};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use uuid::Uuid;
+
+/// What [`start_conducted_handoff`] leaves behind.
+pub struct ConductedHandoff {
+	/// The conducted Thread that now holds the request and the Goal.
+	pub thread: Thread,
+	/// Its one Root Task, the Conductor's.
+	pub root: Task,
+	/// The Conductor's delegation of the Root Task.
+	pub delegation: Option<aidash_domain::federation::Delegation>,
+	/// The Conductor Run, already waiting for the hand-over to return.
+	pub conductor_run: Run,
+	/// The Agent Task the host handed the request and the Goal to.
+	pub agent_task: Uuid,
+	/// The Agent's Run, ready for the worker to lease.
+	pub agent_run: Run,
+}
+
+/// Start a conducted Thread from an approved saved Topology, write its Goal
+/// without a model call, and hand the request and the Goal to the Entry Point,
+/// exactly as the host does when the Conductor's `goal_propose` returns.
+///
+/// The caller approves `reference` through the ordinary Catalog Approval path
+/// first. This is the seam the retirement uses to replace `target_kind: agent`
+/// in the server tests.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)] // a test seam that mirrors the start request's fields one to one
+pub async fn start_conducted_handoff(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	title: &str,
+	request: &str,
+	goal: &str,
+	reference: &EntityRef,
+	task_model: Option<TaskModel>,
+	node: Option<&NodeName>,
+) -> Result<ConductedHandoff> {
+	let opened = interaction::conducted(
+		f,
+		identity,
+		title,
+		request,
+		node,
+		task_model,
+		interaction::StartTopology::Saved(reference),
+		None,
+	)
+	.await
+	.map_err(|error| Error::Invalid(format!("conducted start: {error:?}")))?;
+	let thread = opened.thread;
+	let delegation = opened.delegation;
+	let root = opened
+		.task
+		.ok_or_else(|| Error::NotFound("Conducted Root Task".into()))?;
+	let mut access = Access::begin(&f.store, identity).await?;
+	let result = async {
+		let task = access.task_read(root.id).await?;
+		let scope = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
+		let mut run = f
+			.store
+			.runs(&scope)
+			.await?
+			.into_iter()
+			.find(|run| run.task_id == task.id && run.thread_id == thread.id)
+			.ok_or_else(|| Error::NotFound("Conductor Run".into()))?;
+		goals::change(
+			&mut **access.tx,
+			&task,
+			&identity.subject,
+			goals::Change {
+				goal: Some(goal.into()),
+				expected_revision: task.revision,
+				resume: false,
+			},
+		)
+		.await
+		.map_err(|error| Error::Invalid(format!("goal: {error:?}")))?;
+		let document = conductor::approved_document(&mut access, reference).await?;
+		let handoff = conductor::handoff_document(
+			&mut access,
+			f,
+			&run,
+			&task,
+			&document,
+			conductor::Handoff::Work(goal),
+			&format!("test-handoff:{}", thread.id),
+		)
+		.await
+		.map_err(|error| Error::Invalid(format!("handoff: {error:?}")))?;
+		let agent_task = handoff["task_id"]
+			.as_str()
+			.and_then(|id| Uuid::parse_str(id).ok())
+			.or_else(|| {
+				handoff["team_tasks"]
+					.as_array()
+					.and_then(|tasks| tasks.first())
+					.and_then(|task| task.as_str())
+					.and_then(|id| Uuid::parse_str(id).ok())
+			})
+			.ok_or_else(|| Error::Refused("The hand-over created no Agent Task.".into()))?;
+		// The worker would park the Conductor after a hand-over; do it here so
+		// the test's `worker_once` leases the Agent, never the Conductor.
+		run.recovery.handoff_task = Some(agent_task);
+		run.suspend(|resume| WaitingState::TaskWait {
+			wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+			cursor: 0,
+			resume,
+		})?;
+		crate::database::native::query(
+			&Query::update()
+				.table(Alias::new("task_executions"))
+				.value(Alias::new("phase"), "WAITING")
+				.value(Alias::new("pending"), run.stored_pending()?)
+				.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("revision").eq(Expr::value(run.revision)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **access.tx)
+		.await?;
+		Ok((thread, task, run, agent_task))
+	}
+	.await;
+	let (thread, task, run, agent_task) = access.finish(result).await?;
+	// The delegation ran inside the transaction just committed, so read the
+	// Agent's Run in a fresh transaction.
+	let scope = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
+	let agent_run = f
+		.store
+		.runs(&scope)
+		.await?
+		.into_iter()
+		.find(|candidate| candidate.task_id == agent_task)
+		.ok_or_else(|| Error::NotFound("Agent Run".into()))?;
+	Ok(ConductedHandoff {
+		thread,
+		root: task,
+		delegation,
+		conductor_run: run,
+		agent_task,
+		agent_run,
+	})
+}

@@ -172,7 +172,7 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 async fn a_finished_run_stops_foreground_commands_and_keeps_background_ones(#[future] pod: Pod) {
 	let p = pod.await;
 	let run = p.admit().await;
-	let worker = CapabilityWorker::start(&p);
+	let _worker = CapabilityWorker::start(&p);
 	let (_, foreground) = p
 		.shell(
 			run.id,
@@ -184,12 +184,10 @@ async fn a_finished_run_stops_foreground_commands_and_keeps_background_ones(#[fu
 	let kept = kept["operation_id"].clone();
 	p.poll_until(run.id, &foreground, &["running"]).await;
 	p.poll_until(run.id, &kept, &["running"]).await;
-	drop(worker);
 
 	// Act: the model answers, so the Run completes.
 	let current = p.drive(run.id).await;
 	assert!(current.phase().is_terminal(), "{:?}", current.state);
-	let _worker = CapabilityWorker::start(&p);
 	let result = p.operation_until(&foreground, "cancelled").await;
 
 	// Assert

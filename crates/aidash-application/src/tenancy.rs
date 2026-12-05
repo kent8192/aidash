@@ -76,6 +76,8 @@ pub enum DeploymentScopeReason {
 	/// Pruning inference progress, purging workbench and incident evidence,
 	/// and display retention.
 	Retention,
+	/// Discover closed Threads with pending continuation judgments.
+	ThreadReopening,
 	/// Listing atomic transactions that need recovery.
 	TransactionRecovery,
 	/// Preparing, committing and rolling back an atomic transaction's
@@ -174,6 +176,7 @@ impl DeploymentScopeReason {
 			Self::SemanticIndexing => "semantic-indexing",
 			Self::SemanticMaintenance => "semantic-maintenance",
 			Self::Retention => "retention",
+			Self::ThreadReopening => "thread-reopening",
 			Self::TransactionRecovery => "transaction-recovery",
 			Self::AtomicParticipant => "atomic-participant",
 			Self::CapabilityMaintenance => "capability-maintenance",
@@ -234,6 +237,7 @@ impl DeploymentScopeReason {
 			| Self::AtomicParticipant
 			| Self::OAuthAuthorization => true,
 			Self::SemanticIndexing
+			| Self::ThreadReopening
 			| Self::TransactionRecovery
 			| Self::CredentialReconcile
 			| Self::DeploymentAdministratorList
@@ -279,6 +283,7 @@ mod tests {
 			DeploymentScopeReason::SemanticIndexing,
 			DeploymentScopeReason::SemanticMaintenance,
 			DeploymentScopeReason::Retention,
+			DeploymentScopeReason::ThreadReopening,
 			DeploymentScopeReason::TransactionRecovery,
 			DeploymentScopeReason::AtomicParticipant,
 			DeploymentScopeReason::CapabilityMaintenance,

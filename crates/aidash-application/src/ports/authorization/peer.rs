@@ -24,6 +24,9 @@ pub trait PeerInspectionScope: Send {
 	fn node_id(&self) -> &str;
 	/// The address of the receiving Node, which an inspection reports.
 	fn receiver_address(&self) -> String;
+	async fn conductor_model(&mut self) -> Result<Option<aidash_domain::TaskModel>> {
+		Ok(None)
+	}
 	/// The receiving Node's name and current label/default policy attributes.
 	async fn receiver_resource(&mut self) -> Result<Resource>;
 	fn identity(&self) -> ExecutionPrincipal;

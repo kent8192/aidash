@@ -297,7 +297,7 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 		&token,
 		"POST",
 		&format!("/api/threads/{}/tasks", parent.thread_id),
-		json!({"title":"Dependent","description":"Wait"}),
+		json!({"title":"Dependent","description":"Wait","parent_id":dependency}),
 	)
 	.await;
 	assert_eq!(status, 200, "{task}");

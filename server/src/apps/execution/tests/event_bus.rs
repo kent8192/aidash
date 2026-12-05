@@ -36,8 +36,11 @@ async fn oversized_payload_uses_an_http_replay_reference_without_blocking_later_
 	// the events are Thread events of the Tenant. Creating the Thread
 	// emits a first event of its own.
 	let (member, _) = endpoint::tenant_member(&fixture.app).await;
-	let selected = endpoint::thread(&member, "Event bus replay").await;
-	let thread = uuid::Uuid::parse_str(selected["id"].as_str().unwrap()).unwrap();
+	let thread = store
+		.create_thread(&scope, "alice", "Event bus replay")
+		.await
+		.unwrap()
+		.id;
 	let large = store
 		.emit(
 			&scope,

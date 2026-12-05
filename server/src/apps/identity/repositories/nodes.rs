@@ -463,8 +463,31 @@ pub(crate) fn live_node_condition(tenant: SimpleExpr, node: SimpleExpr) -> Simpl
 	Expr::exists(live).into()
 }
 
+pub(crate) fn conducted_thread(thread: SimpleExpr) -> SimpleExpr {
+	Expr::exists(
+		Query::select()
+			.expr(Expr::value(1))
+			.from_as(Alias::new("threads"), Alias::new("member_thread"))
+			.and_where(Expr::col((Alias::new("member_thread"), Alias::new("id"))).eq(thread))
+			.and_where(
+				Expr::col((Alias::new("member_thread"), Alias::new("conducted")))
+					.eq(true)
+					.or(
+						Expr::col((Alias::new("member_thread"), Alias::new("card_thread_id")))
+							.is_not_null(),
+					),
+			)
+			.to_owned(),
+	)
+	.into()
+}
+
 /// A Thread's durable identity does not retain authority after its Node closes.
-pub(crate) fn live_thread_condition(thread: SimpleExpr, tenant: SimpleExpr) -> SimpleExpr {
+pub(crate) fn live_thread_condition(
+	thread: SimpleExpr,
+	tenant: SimpleExpr,
+	subject: Option<&str>,
+) -> SimpleExpr {
 	let mut live = Query::select();
 	live.expr(Expr::value(1_i32))
 		.from_as(Alias::new("threads"), Alias::new("live_thread"))
@@ -476,6 +499,16 @@ pub(crate) fn live_thread_condition(thread: SimpleExpr, tenant: SimpleExpr) -> S
 			Expr::col((Alias::new("live_thread"), Alias::new("tenant"))).into(),
 			Expr::col((Alias::new("live_thread"), Alias::new("node"))).into(),
 		));
+	if let Some(subject) = subject {
+		let col = |name| Expr::col((Alias::new("live_thread"), Alias::new(name)));
+		live.and_where(
+			col("conducted")
+				.eq(false)
+				.and(col("card_thread_id").is_null())
+				.or(col("created_by").eq(subject))
+				.or(col("node_readable").eq(true)),
+		);
+	}
 	Expr::exists(live).into()
 }
 
