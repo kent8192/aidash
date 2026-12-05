@@ -1,13 +1,11 @@
 //! Model provider failures as a Run meets them: the worker calls a fake
 //! OpenRouter-compatible endpoint, and the Run's recovery is read back from
-//! PostgreSQL. Retryable answers (408, 429, 5xx, a connection that breaks)
-//! retry the same step after 2, 4, 8, 16 and 32 seconds and then fail the
-//! Run; a provider rejection fails it at once (ADR 0129 leaves inference out
-//! of the Outage Wait).
+//! PostgreSQL. Provider unavailability and rate limits wait on a shared
+//! retry; other transient failures keep the Run's bounded local retry.
 use crate::common;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::{
-	domain::{Run, RunPhase},
+	domain::{Run, RunPhase, RunState, WaitingState},
 	federation::Federation,
 	harness::Harness,
 };
@@ -167,14 +165,11 @@ impl Scenario {
 	}
 }
 
-/// Every retryable failure is retried on the same step after 2, 4, 8, 16 and
-/// 32 seconds, whatever `Retry-After` the provider sent, and the sixth
-/// failure fails the Run with the provider's safe reason.
+/// Failures outside a shared Provider outage retry the same step five times,
+/// then fail the Run with the provider's safe reason.
 #[rstest::rstest]
-#[case::overloaded(Answer::Status(503))]
 #[case::server_error(Answer::Status(500))]
 #[case::timeout(Answer::Status(408))]
-#[case::rate_limited(Answer::Limited)]
 #[case::broken_connection(Answer::Broken)]
 #[tokio::test]
 async fn retryable_provider_failures_back_off_five_times_then_fail_the_run(
@@ -188,7 +183,11 @@ async fn retryable_provider_failures_back_off_five_times_then_fail_the_run(
 		let before = chrono::Utc::now();
 		let run = s.step_to(attempt as usize).await;
 		let after = chrono::Utc::now();
-		assert_eq!(s.sent(), attempt as usize, "{failure:?} attempt {attempt}");
+		assert_eq!(
+			s.sent(),
+			attempt as usize,
+			"{failure:?} attempt {attempt}: {run:?}"
+		);
 		let retry = run
 			.recovery
 			.retry
@@ -232,6 +231,72 @@ async fn retryable_provider_failures_back_off_five_times_then_fail_the_run(
 	s.cleanup().await;
 }
 
+/// The elected Run retries a shared Provider outage with the published
+/// backoff. Retry-After is a lower bound, and the outage pauses at 24 hours.
+#[rstest::rstest]
+#[case::overloaded(Answer::Status(503), "unavailable", 0)]
+#[case::rate_limited(Answer::Limited, "rate_limit", 600)]
+#[tokio::test]
+async fn a_shared_provider_outage_retries_until_the_bound(
+	#[case] failure: Answer,
+	#[case] reason: &str,
+	#[case] minimum_seconds: i64,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let s = Scenario::new(fixture, failure).await;
+	for attempt in 1..=6_u32 {
+		let before = chrono::Utc::now();
+		let mut run = s.step_to(attempt as usize).await;
+		let after = chrono::Utc::now();
+		assert_eq!(
+			s.sent(),
+			attempt as usize,
+			"{failure:?} attempt {attempt}: {run:?}"
+		);
+		let RunState::Waiting(wait) = &run.state else {
+			panic!("the provider retry must wait: {run:?}");
+		};
+		let WaitingState::Outage {
+			service,
+			wake_at,
+			cause,
+			..
+		} = wait.as_ref()
+		else {
+			panic!("expected a Provider Outage Wait: {wait:?}");
+		};
+		assert_eq!(service, "Provider");
+		assert_eq!(cause.as_deref(), Some(reason));
+		assert_eq!(run.control.as_str(), "ACTIVE");
+		assert!(run.lease_owner.is_none());
+		assert!(run.recovery.retry.is_none());
+		let seconds = if attempt <= 5 {
+			2_i64.pow(attempt)
+		} else {
+			300
+		};
+		let minimum = chrono::Duration::seconds(minimum_seconds);
+		let lower = minimum.max(chrono::Duration::milliseconds(seconds * 800));
+		let upper = minimum.max(chrono::Duration::milliseconds(seconds * 1200));
+		assert!(
+			(before + lower..=after + upper).contains(wake_at),
+			"{run:?}"
+		);
+		if minimum_seconds > 0 {
+			s.step().await;
+			assert_eq!(s.sent(), attempt as usize, "no probe before Retry-After");
+		}
+		common::advance_provider_retry(&s.f.store, &mut run, attempt == 6).await;
+	}
+	let run = s.step_to(7).await;
+	assert_eq!(s.sent(), 7);
+	assert_eq!(run.control.as_str(), "PAUSED", "{run:?}");
+	assert!(run.lease_owner.is_none());
+	s.cleanup().await;
+}
+
 /// A provider that answers again within the retries lets the same step go on:
 /// the Run completes and its retry state is cleared.
 #[rstest::rstest]
@@ -243,9 +308,10 @@ async fn a_provider_that_recovers_within_the_retries_completes_the_run(
 ) {
 	let s = Scenario::new(fixture, Answer::Status(502)).await;
 	for attempt in 1..=2 {
-		let run = s.step_to(attempt as usize).await;
-		assert_eq!(run.recovery.retry.as_ref().unwrap().count, attempt);
-		s.due(&run).await;
+		let mut run = s.step_to(attempt).await;
+		assert_eq!(s.sent(), attempt, "{run:?}");
+		assert!(matches!(&run.state, RunState::Waiting(_)), "{run:?}");
+		common::advance_provider_retry(&s.f.store, &mut run, false).await;
 	}
 	s.answer(Answer::Complete);
 	let mut run = s.step().await;

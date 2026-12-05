@@ -831,6 +831,9 @@ async fn cleanup_runner_with_discard(
 			}
 			let response = if path == "/v1/health" {
 				json!({"instance":*health_instance.lock().unwrap()})
+			} else if path == "/v3/task-pods/leases" {
+				assert_eq!(request.method.as_str(), "GET");
+				json!({"observed_at":chrono::Utc::now().timestamp(),"pods":[]})
 			} else if path == "/v2/runs/stop" {
 				// A refused Run's work in its Execution Pod is stopped too (ADR 0136).
 				json!({"stopped":[]})
@@ -968,12 +971,16 @@ async fn withdrawn_dispatched_receipt_is_durably_acknowledged_after_retry(
 	worker.await.unwrap().unwrap();
 	if !dispatched {
 		let requests = requests.lock().unwrap();
-		// Independent allocation housekeeping does not dispatch an operation, and
-		// the refused Run's Pod stop starts nothing.
+		// Allocation and Task Pod lease discovery do not dispatch an operation,
+		// and the refused Run's Pod stop starts nothing.
 		assert!(
 			requests.iter().all(|request| matches!(
 				request["path"].as_str(),
-				Some("/v1/health" | "/v1/allocations/receipts" | "/v2/runs/stop")
+				Some(
+					"/v1/health"
+						| "/v1/allocations/receipts"
+						| "/v2/runs/stop" | "/v3/task-pods/leases"
+				)
 			)),
 			"never-dispatched cleanup must only perform housekeeping: {requests:?}"
 		);

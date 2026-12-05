@@ -367,6 +367,28 @@ class TaskPodTests(TestCase):
         request['wipe_ticket'] = '124'
         self.assertFalse(send('clear-status', None))
 
+    def test_checkpoint_before_the_first_ensure_has_no_local_archive(self):
+        from unittest.mock import Mock
+
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        row = binding()
+        request = dict(
+            placement=row, stint_id=str(uuid4()), lease_expires_at=int(time.time()) + 25
+        )
+        controller = Mock(config={'claim_name': 'task-layer-' + row['layer_id']})
+        controller._get.return_value = None
+        dispatch = Mock(return_value={'local': True})
+        with patch.object(manager, 'controller', return_value=controller):
+            reply = manager.request(row['task_id'], '/v2/layer/checkpoint', request, dispatch)
+            self.assertEqual(reply, {'local': False})
+            dispatch.assert_not_called()
+            self.assertFalse((manager.root / row['pod_id'] / 'placement.json').exists())
+
+            controller._get.return_value = {'spec': {'volumeName': 'local-volume'}}
+            reply = manager.request(row['task_id'], '/v2/layer/checkpoint', request, dispatch)
+            self.assertEqual(reply, {'local': True})
+            dispatch.assert_called_once()
+
     def test_stopped_layer_checkpoint_uses_a_fenced_read_only_reader(self):
         from layer_checkpoint import archive_command
 

@@ -572,9 +572,7 @@ impl ResponsesProvider {
 		metrics::histogram!("aidash_model_response_headers_seconds")
 			.record(started.elapsed().as_secs_f64());
 		if !response.status().is_success() {
-			let status = response.status().as_u16();
-			let body = crate::response::json::<Value>(response, 16_384).await.ok();
-			return Err(super::rejection(status, body.as_ref(), &self.config));
+			return Err(super::model_rejection(response, &self.config).await);
 		}
 		let result = if streaming {
 			read_stream(response, progress, stall, true).await

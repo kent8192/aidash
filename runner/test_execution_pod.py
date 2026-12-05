@@ -4308,6 +4308,22 @@ class RootAdmissionTest(unittest.TestCase):
 
 
 class TrustedProbeRegressionTest(unittest.TestCase):
+    def test_probe_enforces_the_lower_process_ceiling(self):
+        import resource
+        from unittest.mock import patch
+        from pod_base import enter_user_root
+
+        for probe, hard, expected in ((None, 16, 16), (8, 16, 8), (None, resource.RLIM_INFINITY, 128)):
+            with self.subTest(probe=probe, hard=hard), \
+                    patch('pod_base.guest_process_limit', return_value=128), \
+                    patch('pod_base.validate_system_root'), patch('os.chroot'), \
+                    patch('pod_base.enter_working_directory'), patch('pod_base.drop_user_capabilities'), \
+                    patch('pod_base.lock_process_limit') as lock, \
+                    patch('resource.getrlimit', return_value=(hard, hard)), patch('resource.setrlimit') as set_limit:
+                enter_user_root('/rootfs', '.', False, probe_ceiling=probe)
+                set_limit.assert_called_once_with(resource.RLIMIT_NPROC, (expected, expected))
+                lock.assert_called_once_with()
+
     def test_probe_cannot_be_traced_by_live_user_processes(self):
         from unittest.mock import MagicMock, patch
         import sandbox_v2

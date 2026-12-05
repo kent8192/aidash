@@ -715,13 +715,13 @@ async fn a_run_continues_without_the_tools_of_a_server_that_is_down_and_the_even
 	cleanup(f, &url, &schema).await;
 }
 
-/// A 429 schedules a retry of the same lookup. The model receives one answer,
-/// whether the server recovers on retry or exhausts the delivery allowance.
+/// A 429 leaves the lookup pending. It delivers one result on recovery and
+/// pauses the Run if the outage reaches its deadline.
 #[rstest::rstest]
 #[case::recovers(true)]
 #[case::exhausted(false)]
 #[tokio::test]
-async fn a_rate_limited_plugin_call_delivers_one_result_to_the_run(
+async fn a_rate_limited_plugin_call_recovers_or_pauses_after_the_outage(
 	#[case] recovers: bool,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -735,8 +735,10 @@ async fn a_rate_limited_plugin_call_delivers_one_result_to_the_run(
 	};
 
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let short_retries = aidash_domain::semantic::OUTAGE_RETRIES;
 	let mut retries = Vec::new();
 	let finished = loop {
+		let step_started = chrono::Utc::now();
 		harness.worker_once().await.unwrap();
 		let current = world
 			.f
@@ -744,7 +746,7 @@ async fn a_rate_limited_plugin_call_delivers_one_result_to_the_run(
 			.run(&TEST_FIXTURE, world.run.id)
 			.await
 			.unwrap();
-		if current.phase().as_str() == "COMPLETED" {
+		if current.phase().as_str() == "COMPLETED" || current.control.as_str() == "PAUSED" {
 			break current;
 		}
 		assert!(
@@ -753,42 +755,61 @@ async fn a_rate_limited_plugin_call_delivers_one_result_to_the_run(
 			current.error,
 			current.state
 		);
-		if let Some(retry) = &current.recovery.retry {
-			if retries.last() != Some(&retry.count) {
-				retries.push(retry.count);
-			}
+		if let Some(retry) = &current.recovery.retry
+			&& retries.last() != Some(&retry.count)
+		{
+			assert!(retry.at > step_started);
+			retries.push(retry.count);
 			if recovers {
 				world.mcp.set_rate_limited(false);
 			}
-			if let Ok(delay) = (retry.at - chrono::Utc::now()).to_std() {
-				tokio::time::sleep(delay).await;
+			let expire_outage = !recovers && retry.count > short_retries;
+			if expire_outage {
+				assert!(retry.at >= step_started + chrono::Duration::minutes(4));
 			}
+			// Advance the persisted clocks after observing the real schedule.
+			// The next worker pass still owns delivery and outage settlement.
+			let moved = sqlx::query(
+				"UPDATE task_executions SET pending = jsonb_set(
+					CASE WHEN $2 THEN jsonb_set(pending, '{recovery,outage,started_at}',
+						to_jsonb($3::timestamptz)) ELSE pending END,
+					'{recovery,retry,at}', to_jsonb(clock_timestamp()))
+				 WHERE id = $1 AND set_config('aidash.input_ledger_worker', 'true', true) = 'true'",
+			)
+			.bind(current.id)
+			.bind(expire_outage)
+			.bind(step_started - aidash_domain::run_state::OUTAGE_BOUND)
+			.execute(world.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+			assert_eq!(moved.rows_affected(), 1);
 		}
 		assert!(tokio::time::Instant::now() < deadline, "{current:?}");
 	};
 
 	let attempts = world.mcp.requests("tools/call");
-	let allowance = if recovers {
-		1
-	} else {
-		aidash_domain::semantic::OUTAGE_RETRIES
-	};
-	assert_eq!(attempts.len(), allowance as usize + 1, "{attempts:?}");
+	let retry_count = if recovers { 1 } else { short_retries + 1 };
+	assert_eq!(attempts.len(), retry_count as usize + 1, "{attempts:?}");
 	assert!(attempts.iter().all(|params| params["name"] == "lookup"));
-	assert_eq!(retries, (1..=allowance).collect::<Vec<_>>());
+	assert_eq!(retries, (1..=retry_count).collect::<Vec<_>>());
 	let recorded = results(&finished);
-	assert_eq!(recorded.len(), 1, "{recorded:?}");
-	assert_eq!(recorded[0].0, alias("lookup"));
 	if recovers {
+		assert_eq!(finished.phase().as_str(), "COMPLETED");
+		assert_eq!(recorded.len(), 1, "{recorded:?}");
+		assert_eq!(recorded[0].0, alias("lookup"));
 		assert_eq!(recorded[0].1["isError"], false, "{recorded:?}");
 		assert_eq!(recorded[0].1["content"][0]["text"], r#"{"q":"call 0"}"#);
+		assert!(finished.error.is_none(), "{:?}", finished.error);
 	} else {
-		assert_eq!(
-			recorded[0].1["error"]["kind"], "not_delivered",
-			"{recorded:?}"
+		assert_eq!(finished.control.as_str(), "PAUSED");
+		assert!(recorded.is_empty(), "{recorded:?}");
+		assert!(
+			finished
+				.error
+				.as_deref()
+				.is_some_and(|error| error.contains("HTTP 429"))
 		);
 	}
-	assert!(finished.error.is_none(), "{:?}", finished.error);
 	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
 	drop(world);
 	cleanup(f, &url, &schema).await;
@@ -1793,7 +1814,7 @@ async fn a_failed_modern_sample_ends_the_call_without_a_continuation(
 	.unwrap();
 	assert_eq!(persisted.len(), sample_requests);
 	for (outcome, ended) in persisted {
-		assert_eq!(outcome, "refused");
+		assert_eq!(outcome, "failed");
 		assert!(ended);
 	}
 	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());

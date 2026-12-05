@@ -302,6 +302,14 @@ class TaskPods:
                 )
                 if not same_layer or not (next_generation or pool_claim):
                     raise ExecutionPodError('stale_generation', 'Task Pod placement has changed')
+            if path == '/v2/layer/checkpoint' and previous is None and body.get('snapshot') is not True:
+                self.confirm(key, body['lease_expires_at'])
+                controller = self.controller(binding)
+                if controller._get('pvc', controller.config['claim_name']) is None:
+                    # The Stint can end before the first Pod ensure. Without a
+                    # mounted Layer or an existing claim, there are no bytes to upload.
+                    UUID(body['stint_id'])
+                    return {'local': False}
             if path in ('/v2/base/has', '/v2/base/chunk', '/v2/layer/prune-chunk'):
                 from base_transfer import receive
 

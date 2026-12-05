@@ -50,10 +50,9 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 	let (status,op)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"code":"private_value=91\nfrom pathlib import Path\nPath('kept.txt').write_text('kept')"})).await;
 	assert_eq!(status, 200, "{op}");
 	let first = operation_until(&c, run.id, "python", &op["operation_id"], &["completed"]).await;
-	// Advance the v2 Runner's own idle clock, without sleeping for the
-	// production 30 minutes. The monitor scans every 30 seconds and stops a
-	// space whose last command is older than 30 minutes; the next Python call
-	// observes the stopped heap through the Runner's session reset.
+	// Age only this Run's Task Pod journal so the real idle monitor stops the
+	// Pod. The next Python call observes the stopped heap as a session reset.
+	use aidash_application::scratch::space_base::TaskPodDirectory;
 	let runner =
 		c.f.store
 			.capabilities
@@ -62,8 +61,22 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 			.as_ref()
 			.expect("runner profile");
 	let journal = runner.journal.as_ref().expect("runner journal");
-	let spaces = journal.join("execution-v2-spaces");
 	let space = c.runtime_space.expect("runtime space");
+	let placements =
+		c.f.store
+			.placements(Some(space), Some(run.id), None)
+			.await
+			.unwrap();
+	let [placement] = placements.as_slice() else {
+		panic!("the Run must have exactly one assigned Task Pod");
+	};
+	let pod_id = placement.fence.pod_id.to_string();
+	let allocation = format!("task-{pod_id}-{}", placement.fence.pod_generation);
+	let spaces = journal
+		.join("task-pods")
+		.join(&pod_id)
+		.join(&allocation)
+		.join("execution-v2-spaces");
 	let mut found = None;
 	for entry in std::fs::read_dir(&spaces).expect("space journal directory") {
 		let entry = entry.expect("space journal entry");
@@ -72,13 +85,13 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 		}
 		let mut value: Value =
 			serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
-		if value["scratch_space_id"] == json!(space) {
-			value["last_command_at"] = json!(chrono::Utc::now().timestamp() - 1900);
+		if value["scratch_space_id"] == json!(allocation) {
+			value["last_command_at"] = json!(chrono::Utc::now().timestamp() - 600);
 			found = Some((entry.path(), value));
 			break;
 		}
 	}
-	let (path_on_disk, value) = found.expect("space journal for the runtime space");
+	let (path_on_disk, value) = found.expect("Task Pod journal for the assigned generation");
 	let pod_uid = value["admitted_pod_uid"]
 		.as_str()
 		.expect("admitted Pod UID");
@@ -93,13 +106,23 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 				.as_array()
 				.is_some_and(|pods| pods.iter().any(|pod| pod.as_str() == Some(pod_uid)))
 			{
-				break;
+				let current =
+					c.f.store
+						.placements(Some(space), Some(run.id), None)
+						.await
+						.unwrap();
+				if current.iter().any(|pod| {
+					pod.fence.pod_id == placement.fence.pod_id
+						&& pod.fence.pod_generation > placement.fence.pod_generation
+				}) {
+					break;
+				}
 			}
 			tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 		}
 	})
 	.await
-	.expect("idle monitor must confirm physical termination of the admitted Pod");
+	.expect("idle monitor and lease reconciliation must retire the admitted Pod generation");
 	let (status,reset)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":first["session_id"],"code":"raise RuntimeError('stale code executed')"})).await;
 	assert_eq!(status, 200, "{reset}");
 	let reset = operation_until(&c, run.id, "python", &reset["operation_id"], &["failed"]).await;
@@ -272,23 +295,8 @@ async fn disabled_admission_refuses_new_work_and_draining_preserves_saved_files(
 	assert_eq!(status, 409, "{denied}");
 	assert_eq!(denied["error"], "CAPABILITIES_DISABLED");
 	// The operational rollback drains existing work through the Runner.
-	use aidash_application::ports::{
-		Credentials, capabilities::execution_pod::ExecutionPodRuntime,
-	};
-	struct EnvironmentCredentials;
-	impl Credentials for EnvironmentCredentials {
-		fn resolve(&self, reference: &str) -> aidash_application::Result<String> {
-			std::env::var(reference)
-				.map_err(|error| aidash_application::Error::Invalid(error.to_string()))
-		}
-	}
-	let profile = enabled.runner.as_ref().expect("isolated Runner profile");
-	let runner = aidash_integrations::runner::RunnerHttp {
-		endpoint: profile.endpoint.clone(),
-		credential_env: profile.token_env.clone(),
-		credentials: Arc::new(EnvironmentCredentials),
-	};
-	runner
+	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
+	c.task_pod_runner()
 		.stop(&c.runtime_space.expect("runtime space").to_string())
 		.await
 		.unwrap();

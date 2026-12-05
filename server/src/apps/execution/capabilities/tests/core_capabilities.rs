@@ -145,22 +145,40 @@ struct CoreFixture {
 	runtime_space: Option<Uuid>,
 }
 impl CoreFixture {
+	#[cfg(feature = "capability-runtime-tests")]
+	fn task_pod_runner(&self) -> aidash_integrations::runner::RunnerHttp {
+		struct EnvironmentCredentials;
+		impl aidash_application::ports::Credentials for EnvironmentCredentials {
+			fn resolve(&self, reference: &str) -> aidash_application::Result<String> {
+				std::env::var(reference)
+					.map_err(|error| aidash_application::Error::Invalid(error.to_string()))
+			}
+		}
+		let store = &self.f.store;
+		let profile = store
+			.capabilities
+			.0
+			.runner
+			.as_ref()
+			.expect("Runner profile");
+		aidash_integrations::runner::RunnerHttp {
+			directory: Some(Arc::new(store.clone())),
+			placement: None,
+			endpoint: profile.endpoint.clone(),
+			credential_env: profile.token_env.clone(),
+			credentials: Arc::new(EnvironmentCredentials),
+		}
+	}
+
 	async fn close(self) {
 		if let Some(runner) = &self.f.store.capabilities.0.runner {
 			use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 			#[cfg(feature = "capability-runtime-tests")]
 			if let Some(id) = self.runtime_space {
-				self.http_client
-					.post(format!(
-						"{}/v2/pods/delete",
-						runner.endpoint.trim_end_matches('/')
-					))
-					.bearer_auth(std::env::var(&runner.token_env).unwrap())
-					.json(&json!({"scratch_space_id":id}))
-					.send()
+				use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
+				self.task_pod_runner()
+					.delete(&id.to_string())
 					.await
-					.unwrap()
-					.error_for_status()
 					.unwrap();
 			}
 			// Tear down only this fixture's persisted interpreter identities. The
@@ -351,32 +369,28 @@ let (mut policy, token, task) = bootstrap(&f, &app, &endpoint).await;
 	entry.binding_normalization = None;
 	entry.config["bindings"] = json!([]);
 	entry.config["remove_default"] = json!([]);
-	let offered: Vec<aidash_server::registry::Entry> = f
-		.registry
-		.list(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			&aidash_server::registry::Search {
-				kind: Some("bundle".into()),
-				..Default::default()
-			},
-		)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|bundle| bundle.tags.iter().any(|tag| tag == "sandboxed"))
-		.collect();
+	// The Registry also retains old bundle versions. Bind the declarations
+	// offered by the current runtime so a batch never mixes both versions.
+	let validation = aidash_server::bootstrap::registry_validation_for(&f.store);
+	let has_runner = f.store.capabilities.0.runner.is_some();
+	let offered: Vec<_> = aidash_application::registry::system::packages::offered(
+		&validation,
+		&validation,
+		f.config.deployment.as_str(),
+	)
+	.unwrap()
+	.into_iter()
+	.filter(|group| group.bundle.tags.iter().any(|tag| tag == "sandboxed"))
+	// Provider discovery reads the process profile. Keep the bindings within
+	// the capabilities of this fixture's own Store.
+	.filter(|group| has_runner || !group.operations.iter().any(|entry| {
+		entry.capabilities.iter().any(|operation| aidash_domain::tool::providers::requires_runner(operation))
+	}))
+	.collect();
 	let approvals: Vec<Value> = offered
 		.iter()
-		.flat_map(|bundle| {
-			std::iter::once(json!({"id":bundle.id,"version":bundle.version})).chain(
-				bundle.config["members"]
-					.as_array()
-					.unwrap()
-					.iter()
-					.map(|member| json!({"id":member["id"],"version":member["version"]})),
-			)
-		})
-		.map(|entry| json!({"entry":entry,"enabled":true,"expected_revision":0,"scope":"node"}))
+		.flat_map(|group| std::iter::once(&group.bundle).chain(&group.operations))
+		.map(|entry| json!({"entry":{"id":entry.id,"version":entry.version},"enabled":true,"expected_revision":0,"scope":"node"}))
 		.collect();
 	let (status, approved) = request(
 		&app,
@@ -387,7 +401,7 @@ let (mut policy, token, task) = bootstrap(&f, &app, &endpoint).await;
 	)
 	.await;
 	assert_eq!(status, 200, "{approved}");
-	entry.config["bindings"] = json!(offered.iter().map(|bundle| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":bundle.id,"version":bundle.version},"narrow":{}})).collect::<Vec<_>>());
+	entry.config["bindings"] = json!(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{}})).collect::<Vec<_>>());
 	let instructions = "---\nname: analysis\ndescription: Analyze the selected CSV\nlicense: MIT\n---\nLoad this only when selected. Scripts are data.";
 	let files = json!([{"path":"references/guide.md","content":"東京\n"},{"path":"scripts/analyze.py","content":"raise RuntimeError('must never run on activation')"}]);
 	let digest =
@@ -502,10 +516,10 @@ async fn runtime_fixture(
 		.unwrap();
 	let id: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
 	let mut settings = space["settings"].clone();
-	let profile = &c.f.store.capabilities.0;
-	settings["cpu_millis"] = json!(profile.cpu * 1000);
-	settings["memory_bytes"] = json!(profile.memory_bytes);
-	settings["capacity_bytes"] = json!(5_u64 << 30);
+	let capacity = aidash_domain::scratch::execution_pod::PodCapacity::default();
+	settings["cpu_millis"] = json!(capacity.cpu_millis);
+	settings["memory_bytes"] = json!(capacity.memory_bytes);
+	settings["capacity_bytes"] = json!(capacity.storage_bytes);
 	let (status, result) = request(
 		&c.app,
 		&c.token,

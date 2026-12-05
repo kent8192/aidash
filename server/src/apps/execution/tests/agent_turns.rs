@@ -151,8 +151,8 @@ impl Scenario {
 			.count()
 	}
 
-	/// Worker passes until the Run is terminal or waits for a person. A pass
-	/// runs first, so a stored answer is taken up before the state is read.
+	/// Worker passes until the Run is terminal, waits for a person, or parks at
+	/// an outage. A pass runs first so it can take up a stored answer.
 	async fn drive(&self) -> Run {
 		for _ in 0..40 {
 			self.worker.worker_once().await.unwrap();
@@ -161,7 +161,7 @@ impl Scenario {
 				run.phase(),
 				RunPhase::Completed | RunPhase::Failed | RunPhase::Cancelled
 			) || matches!(&run.state, RunState::Waiting(wait)
-				if matches!(wait.as_ref(), WaitingState::Human { .. }))
+				if matches!(wait.as_ref(), WaitingState::Human { .. } | WaitingState::Outage { .. }))
 			{
 				return run;
 			}
@@ -335,25 +335,23 @@ async fn three_not_yet_verdicts_ask_a_person_and_the_answer_lets_the_run_finish(
 }
 
 /// A judge that cannot answer twice asks a person with the retry detail; the
-/// Run does not complete on the working model's claim. Answering the person
-/// lets the next judgment finish the Task.
+/// Run does not complete on the working model's claim. The judge tries again
+/// after the person answers.
 #[rstest::rstest]
-#[case::unavailable("unavailable")]
-#[case::invalid_json("invalid")]
+#[case::server_error(true)]
+#[case::invalid_json(false)]
 #[tokio::test]
 async fn a_judge_that_fails_twice_asks_a_person(
-	#[case] failure: &str,
+	#[case] server_error: bool,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let failure = failure.to_owned();
 	let provider = provider(
 		|_| answer("Everything is done."),
 		move |_| {
-			if failure == "unavailable" {
-				MockResponse::json(json!({"error":{"message":"judge unavailable"}}))
-					.with_status(503)
+			if server_error {
+				MockResponse::json(json!({"error":{"message":"judge failed"}})).with_status(500)
 			} else {
 				answer("not a judgment")
 			}
@@ -385,6 +383,45 @@ async fn a_judge_that_fails_twice_asks_a_person(
 	);
 	assert_eq!(s.judge_calls(), 4, "{again:?}");
 	assert_eq!(again.phase(), RunPhase::Waiting);
+	s.cleanup().await;
+}
+
+/// An unavailable Goal judge waits for the shared Provider probe, then resumes
+/// judgment with the working model's existing answer.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_goal_judge_waits_for_a_shared_provider_outage_to_recover(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let provider = provider(
+		|_| answer("The report is published."),
+		|attempt| {
+			if attempt == 0 {
+				MockResponse::json(json!({"error":{"message":"judge unavailable"}}))
+					.with_status(503)
+			} else {
+				verdict("met", "the transcript shows the published report")
+			}
+		},
+	);
+	let s = Scenario::new(fixture, provider, Some("Publish the report")).await;
+	let mut waiting = s.drive().await;
+	assert!(
+		matches!(&waiting.state, RunState::Waiting(wait)
+			if matches!(wait.as_ref(), WaitingState::Outage { service, cause, .. }
+				if service == "Provider" && cause.as_deref() == Some("unavailable"))),
+		"{waiting:?}"
+	);
+	assert_eq!(s.judge_calls(), 1);
+	assert_eq!(s.working_calls(), 1);
+	common::advance_provider_retry(&s.f.store, &mut waiting, false).await;
+
+	let run = s.drive().await;
+	assert_eq!(run.phase(), RunPhase::Completed, "{run:?}");
+	assert_eq!(s.judge_calls(), 2);
+	assert_eq!(s.working_calls(), 1);
 	s.cleanup().await;
 }
 
