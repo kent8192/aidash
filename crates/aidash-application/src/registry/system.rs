@@ -24,24 +24,23 @@ pub fn install_subjects(
 	bundle: &mut aidash_domain::policy::PolicyBundle,
 	node: &aidash_domain::nodes::NodeAddress,
 ) -> bool {
-	let changed = configurator::install_subject(bundle, node);
-	let id = aidash_domain::qualified_agent(node, conductor::ID, conductor::VERSION);
-	if bundle.subjects.contains_key(&id) {
-		return changed;
+	let mut changed = configurator::install_subject(bundle, node);
+	for version in [conductor::VERSION, conductor::TOPOLOGY_VERSION] {
+		let id = aidash_domain::qualified_agent(node, conductor::ID, version);
+		if let std::collections::btree_map::Entry::Vacant(entry) = bundle.subjects.entry(id) {
+			entry.insert(aidash_domain::policy::Subject {
+				kind: aidash_domain::policy::SubjectKind::Agent,
+				node: Some(node.node.clone()),
+				groups: Default::default(),
+				roles: Default::default(),
+				enabled: true,
+				delegated_by: None,
+				attributes: json!({}),
+			});
+			changed = true;
+		}
 	}
-	bundle.subjects.insert(
-		id,
-		aidash_domain::policy::Subject {
-			kind: aidash_domain::policy::SubjectKind::Agent,
-			node: Some(node.node.clone()),
-			groups: Default::default(),
-			roles: Default::default(),
-			enabled: true,
-			delegated_by: None,
-			attributes: json!({}),
-		},
-	);
-	true
+	changed
 }
 
 /// The Decider that judges pending Tool calls in the Auto Approval Mode (ADR 0077).
@@ -62,6 +61,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.chain(NOTIFY_TOOLS.iter().copied())
 		.chain(aidash_domain::tool::configurator::TOOLS.iter().copied())
 		.chain(aidash_domain::tool::conductor::TOOLS.iter().copied())
+		.chain(aidash_domain::tool::conductor::TASK_PLAN_TOOLS.iter().copied())
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
 		// versions pin them, so they stay declared with their original bytes.
 		.chain(aidash_domain::tool::thread_tools::WORKSPACE_TOOLS)
@@ -482,6 +482,24 @@ fn legacy_conducted_tool_entries(
 	Ok(entries)
 }
 
+fn legacy_agent_discovery_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
+	let mut old = entries(validation, node)?;
+	old.retain_mut(|entry| {
+		if entry.id != "aidash.agent_discover" {
+			return false;
+		}
+		entry.version = "1.1.0".into();
+		if let Some(properties) = entry.schema["properties"].as_object_mut() {
+			properties.remove("node");
+		}
+		true
+	});
+	Ok(old)
+}
+
 /// Keep the original fixed-length Goal tool schemas available to pinned
 /// Bindings: historical Task tools whose Goal field had a 4,000-character limit.
 pub fn legacy_fixed_goal_entries(
@@ -508,6 +526,10 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 	let mut declared = entries(validation, node)?;
 	declared.extend(configurator::definitions(node)?);
 	declared.extend(conductor::definitions(node)?);
+	declared.extend(conductor::definitions_for_version(
+		node,
+		conductor::TOPOLOGY_VERSION,
+	)?);
 	declared.push(tenant_default_embedding()?);
 	declared.push(aidash_domain::registry::bindings::source_defaults::workspace_observation()?);
 	declared.extend(aidash_domain::registry::bindings::memory_defaults::definitions()?);
@@ -528,6 +550,7 @@ pub fn pinned_declarations(
 		.chain(legacy_task_model_entries(validation, node)?)
 		.chain(legacy_memory_and_skill_entries(validation, node)?)
 		.chain(legacy_conducted_tool_entries(validation, node)?)
+		.chain(legacy_agent_discovery_entries(validation, node)?)
 		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?))
@@ -659,6 +682,10 @@ pub async fn seed(
 		.chain([tenant_default_embedding()?])
 		.chain(configurator::definitions(node)?)
 		.chain(conductor::definitions(node)?)
+		.chain(conductor::definitions_for_version(
+			node,
+			conductor::TOPOLOGY_VERSION,
+		)?)
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
 		.collect();
 	for entry in dependencies_first(entries, node) {

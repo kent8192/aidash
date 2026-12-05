@@ -312,6 +312,8 @@ pub(crate) fn context(runtime: Arc<Runtime>) -> PodContext {
 			scratch_space_id: "space".into(),
 			image: "image".into(),
 			cpu: 1,
+			cpu_millis: None,
+			task_capacity: None,
 			memory_bytes: 1,
 			capacity_bytes: 1,
 			docker_enabled: false,

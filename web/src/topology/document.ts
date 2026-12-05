@@ -5,8 +5,6 @@ export type Member = {
   role: string;
   why: string;
   model?: string;
-  tools?: string[];
-  secrets?: string[];
 } & (
   | { agent: string }
   | { draft: { policy: string; instructions: string } }

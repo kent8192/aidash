@@ -693,6 +693,17 @@ impl Builtin {
 				)
 			}
 			"agent_discover" => {
+				let mut input = input;
+				let target = input
+					.as_object_mut()
+					.and_then(|fields| fields.remove("node"))
+					.map(|node| {
+						let node = node
+							.as_str()
+							.ok_or_else(|| Error::Invalid("node must be a Node address".into()))?;
+						Ok::<_, Error>(aidash_domain::nodes::NodeAddress::parse(node)?)
+					})
+					.transpose()?;
 				let mut search: Search = parse(input)?;
 				for filter in [
 					&mut search.query,
@@ -703,7 +714,7 @@ impl Builtin {
 				] {
 					*filter = filter.take().filter(|value| !value.trim().is_empty());
 				}
-				Ok(json!(ctx.operations.discover(&search).await?))
+				ctx.operations.discover(&search, target.as_ref()).await
 			}
 			"task_create" => {
 				let assignee = input.get("assignee").cloned();
@@ -1064,6 +1075,7 @@ impl Builtin {
 				ctx.operations.duty(key, self.name, input).await
 			}
 			op if aidash_domain::tool::conductor::TOOLS.contains(&op)
+				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)
 				|| aidash_domain::topology::team::TOOLS.contains(&op) =>
 			{
 				ctx.operations.conduct(op, input, key).await
@@ -1167,7 +1179,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			contract: aidash_domain::tool::builtin_contract("agent_discover")
 				.expect("declared builtin"),
 			description: "Find local and federated agents by query, capability, tag, language or model. Choose an exact node_id, entity id and version from these results.",
-			schema: json!({"type":"object","properties":{"capability":string,"language":string,"tag":string,"model":string,"query":string},"additionalProperties":false}),
+			schema: json!({"type":"object","properties":{"capability":string,"language":string,"tag":string,"model":string,"query":string,"node":{"type":"string","description":"For a Conductor, scope this lookup to a full Node address. Omit to search the current Node."}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "task_create",

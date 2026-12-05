@@ -391,12 +391,41 @@ pub struct ExecutionPodSettings {
 	pub scratch_space_id: String,
 	pub image: String,
 	pub cpu: u32,
+	/// Exact CPU quantity. Older Runner clients may send whole cores in `cpu`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cpu_millis: Option<u32>,
+	/// Size of a new Task Pod, resolved independently of this Space's limits.
+	#[serde(skip)]
+	pub task_capacity: Option<aidash_domain::scratch::execution_pod::PodCapacity>,
 	pub memory_bytes: u64,
 	pub capacity_bytes: u64,
 	pub docker_enabled: bool,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub tenant_id: Option<String>,
 }
+
+impl ExecutionPodSettings {
+	pub fn capacity(&self) -> aidash_domain::scratch::execution_pod::PodCapacity {
+		aidash_domain::scratch::execution_pod::PodCapacity {
+			cpu_millis: self
+				.cpu_millis
+				.unwrap_or_else(|| self.cpu.saturating_mul(1000)),
+			memory_bytes: self.memory_bytes,
+			storage_bytes: self.capacity_bytes,
+		}
+	}
+
+	pub fn use_task_capacity(
+		&mut self,
+		capacity: aidash_domain::scratch::execution_pod::PodCapacity,
+	) {
+		self.cpu = capacity.cpu_millis.div_ceil(1000);
+		self.cpu_millis = Some(capacity.cpu_millis);
+		self.memory_bytes = capacity.memory_bytes;
+		self.capacity_bytes = capacity.storage_bytes;
+	}
+}
+
 /// Serializes to the Runner as is, and never appears in `Debug` output.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]

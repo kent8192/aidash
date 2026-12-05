@@ -36,6 +36,21 @@ export function ExecutionSettings({
     retry: false,
   });
   const current = !query.isError ? query.data : undefined;
+  const resources = [
+    { field: "cpu_millis", source: "cpu_source", unit: 1, label: "taskPodCpu" },
+    {
+      field: "memory_bytes",
+      source: "memory_source",
+      unit: 1 << 20,
+      label: "taskPodMemory",
+    },
+    {
+      field: "storage_bytes",
+      source: "storage_source",
+      unit: 1 << 20,
+      label: "taskPodStorage",
+    },
+  ] as const;
   return (
     <Panel title={t("executionSettings")}>
       <Hint>{t("leaseRecoveryLimitHelp")}</Hint>
@@ -52,14 +67,29 @@ export function ExecutionSettings({
           onSubmit={(event) => {
             event.preventDefault();
             if (busy || !canUpdate) return;
-            const limit = Number(
-              new FormData(event.currentTarget).get("lease_recovery_limit"),
+            const data = new FormData(event.currentTarget);
+            const limit = Number(data.get("lease_recovery_limit"));
+            const taskPod = Object.fromEntries(
+              resources.flatMap(({ field, unit }) => {
+                const value = String(data.get(field) ?? "").trim();
+                return value ? [[field, Math.round(Number(value) * unit)]] : [];
+              }),
             );
             setBusy(true);
             setError("");
             setSaved(false);
+            if (
+              Object.values(taskPod).some(
+                (value) => !Number.isSafeInteger(value) || value <= 0,
+              )
+            ) {
+              setError(t("taskPodInvalidSize"));
+              setBusy(false);
+              return;
+            }
             void tenantExecutionSettingsUpdate(encodeURIComponent(tenant), {
               lease_recovery_limit: limit,
+              task_pod: taskPod,
               expected_revision: current.revision,
             })
               .then(() => setSaved(true))
@@ -91,6 +121,40 @@ export function ExecutionSettings({
               disabled={busy}
             />
           </Field>
+          <fieldset className="grid min-w-0 gap-3 sm:col-span-2 sm:grid-cols-3">
+            <legend className="mb-2 text-sm font-medium">
+              {t("taskPodSize")}
+            </legend>
+            {resources.map(({ field, source, unit, label }) => {
+              const configured = current.task_pod_override[field];
+              const effective = current.task_pod.capacity[field] / unit;
+              return (
+                <div key={field} className="space-y-1">
+                  {canUpdate ? (
+                    <Field label={t(label)}>
+                      <Input
+                        type="number"
+                        name={field}
+                        min={unit === 1 ? 1 : 0.001}
+                        step={unit === 1 ? 1 : "any"}
+                        defaultValue={
+                          configured == null ? "" : configured / unit
+                        }
+                        placeholder={number.format(effective)}
+                        disabled={busy}
+                      />
+                    </Field>
+                  ) : (
+                    <p className="text-sm font-medium">{t(label)}</p>
+                  )}
+                  <Hint>
+                    {number.format(effective)} ·{" "}
+                    {t("taskPodSource_" + current.task_pod[source])}
+                  </Hint>
+                </div>
+              );
+            })}
+          </fieldset>
           {canUpdate && (
             <div className="flex justify-end">
               <Button disabled={busy}>{t("save")}</Button>

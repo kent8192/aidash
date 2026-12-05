@@ -352,7 +352,7 @@ pub(crate) struct Access {
 	/// The Subnode Threads a Read Recheck in progress has opened, one entry per
 	/// Run it is checking, and what each Run opens.
 	pub(crate) recheck_threads: Vec<Vec<Uuid>>,
-	pub(crate) subnode_threads: std::collections::BTreeMap<Uuid, Vec<Uuid>>,
+	pub(crate) subnode_threads: std::collections::BTreeMap<Uuid, Vec<(Uuid, bool)>>,
 	/// Which Run created the Subnode that owns a Thread, if any.
 	pub(crate) subnode_creators: std::collections::BTreeMap<Uuid, Option<Uuid>>,
 	pub tx: AccessTransaction,

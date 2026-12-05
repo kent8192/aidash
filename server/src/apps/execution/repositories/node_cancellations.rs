@@ -172,13 +172,27 @@ pub(in crate::apps::execution) async fn record(
 /// Assignment admission retains this fence even after Node restoration. Reads
 /// and stop/control operations deliberately do not call this method.
 pub(crate) async fn require_task_open(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<()> {
-	require_work_open(tx, "task", task).await
+	require_work_open(tx, "task", task).await?;
+	if crate::authorization::execution::conductor::plan::node_stops::requested(tx, task).await? {
+		return Err(Error::Conflict(
+			"The Task Plan has requested a stop for this Task.".into(),
+		));
+	}
+	Ok(())
 }
 pub(crate) async fn require_grant_open(
 	tx: &mut dyn TransactionExecutor,
 	grant: Uuid,
 ) -> Result<()> {
-	require_work_open(tx, "grant", grant).await
+	require_work_open(tx, "grant", grant).await?;
+	if crate::authorization::execution::conductor::plan::node_stops::requested_for_grant(tx, grant)
+		.await?
+	{
+		return Err(Error::Conflict(
+			"The Task Plan has requested a stop for this Task.".into(),
+		));
+	}
+	Ok(())
 }
 pub(crate) async fn require_admission_open(
 	tx: &mut dyn TransactionExecutor,

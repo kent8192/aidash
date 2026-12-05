@@ -185,6 +185,7 @@ pub(crate) struct Creation<'a> {
 	pub access: &'a mut Access,
 	pub federation: &'a Federation,
 	pub node_address: String,
+	pub card_thread_id: Option<Uuid>,
 	pub creator_authority: Allowance,
 	pub members: BTreeMap<String, Allowance>,
 }
@@ -301,8 +302,10 @@ impl CreateScope for Creation<'_> {
 			.create_thread_in(
 				&mut self.access.tx,
 				crate::apps::execution::repositories::store::ThreadInsert {
-					card_thread_id: (run.agent_id == aidash_domain::tool::conductor::ID)
-						.then_some(run.thread_id),
+					card_thread_id: self.card_thread_id.or_else(|| {
+						(run.agent_id == aidash_domain::tool::conductor::ID)
+							.then_some(run.thread_id)
+					}),
 					id: thread_id,
 					tenant: &tenant,
 					node: &run.node,
@@ -931,6 +934,16 @@ impl Management<'_> {
 				Some(key),
 			)
 			.await?;
+		if run.agent_id == aidash_domain::tool::conductor::ID && self.draft.is_none() {
+			crate::authorization::execution::conductor::require_handoff_reads(
+				self.access,
+				run,
+				agent,
+				&subnode.node,
+				&task,
+			)
+			.await?;
+		}
 		if let Some(range) = journal_range {
 			let (sql, values) = Query::update()
 				.table(Alias::new("tasks"))

@@ -107,7 +107,11 @@ impl ToolOperations for Operations {
 			encoding: None,
 		}])
 	}
-	async fn discover(&self, search: &Search) -> Result<Value> {
+	async fn discover(
+		&self,
+		search: &Search,
+		_: Option<&aidash_domain::nodes::NodeAddress>,
+	) -> Result<Value> {
 		self.record("agent.discover");
 		Ok(json!(search))
 	}

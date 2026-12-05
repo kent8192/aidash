@@ -584,6 +584,11 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "subnode_message"
 		| "topology_check"
 		| "topology_apply"
+		| "task_plan_read"
+		| "task_plan_apply"
+		| "task_plan_confirm"
+		| "task_plan_reject"
+		| "task_plan_observe"
 		| "work_handoff" => ToolReach::ReceiverAgents,
 		"human_request" | "connection_request" => ToolReach::People,
 		"outbound_get" => ToolReach::ExternalServices,
@@ -906,7 +911,14 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::ReadOnly;
 			behavior.authority_change = true;
 		}
-		"topology_search" | "topology_check" => behavior.effect = ToolEffect::ReadOnly,
+		"topology_search" | "topology_check" | "task_plan_read" => {
+			behavior.effect = ToolEffect::ReadOnly
+		}
+		"task_plan_apply" | "task_plan_observe" => {
+			behavior.effect = ToolEffect::Idempotent;
+			behavior.continuation = Continuation::Wait;
+		}
+		"task_plan_confirm" | "task_plan_reject" => behavior.effect = ToolEffect::Idempotent,
 		"goal_propose" | "topology_apply" => {
 			if name == "goal_propose" {
 				behavior.continuation = Continuation::Wait;
@@ -1018,6 +1030,11 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"topology_search",
 	"topology_check",
 	"topology_apply",
+	"task_plan_read",
+	"task_plan_apply",
+	"task_plan_confirm",
+	"task_plan_reject",
+	"task_plan_observe",
 	"ask",
 	"pass",
 	"work_return",
@@ -1304,6 +1321,11 @@ mod tests {
 				"subnode_message",
 				"topology_check",
 				"topology_apply",
+				"task_plan_read",
+				"task_plan_apply",
+				"task_plan_confirm",
+				"task_plan_reject",
+				"task_plan_observe",
 				"work_handoff",
 				"ask",
 				"pass",

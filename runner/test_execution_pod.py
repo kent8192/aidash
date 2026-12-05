@@ -161,6 +161,17 @@ class ScratchMountTest(unittest.TestCase):
 
 
 class FullDiskRegressionTest(unittest.TestCase):
+    def test_task_pod_requests_fractional_cpu_and_an_eight_gib_claim(self):
+        from task_pod_fixtures import execution_manifests
+        settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64,
+                    'cpu': 1, 'cpu_millis': 750, 'memory_bytes': 2 << 30,
+                    'capacity_bytes': 8 << 30, 'docker_enabled': False}
+        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
+        claim, pod = execution_manifests(settings, config)
+        self.assertEqual(pod['spec']['containers'][0]['resources']['requests']['cpu'], '750m')
+        self.assertEqual(pod['spec']['containers'][0]['resources']['limits']['cpu'], '750m')
+        self.assertEqual(claim['spec']['resources']['requests']['storage'], str(8 << 30))
+
     def test_operations_journal_has_independent_bounded_storage(self):
         from task_pod_fixtures import execution_manifests
         settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
@@ -4238,6 +4249,12 @@ class GuardV2CapacityTest(unittest.TestCase):
                 self.assertEqual(result['scratch_capacity_bytes'], 99 << 30)
                 self.assertEqual((sentry / 'pids.max').read_text(), '512')
                 self.assertEqual((sentry / 'memory.swap.max').read_text(), '0')
+                (sentry / 'cpu.max').write_text('75000 100000')
+                fractional = dict(request, cpu=1, cpu_millis=750)
+                self.assertEqual(node_guard.handle(fractional)['cpu'], 0.75)
+                with self.assertRaisesRegex(ValueError, 'cgroup limits'):
+                    node_guard.handle(dict(fractional, cpu_millis=751))
+                (sentry / 'cpu.max').write_text('200000 100000')
                 (cgroups / 'pids.max').write_text('128')
                 with self.assertRaisesRegex(ValueError, 'cgroup limits'):
                     node_guard.handle(request)

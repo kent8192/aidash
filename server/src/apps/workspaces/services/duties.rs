@@ -696,7 +696,21 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				serde_json::to_value(shown)?
 			}
 			Operation::Update(id, patch) => {
+				let setup = if patch.watcher.is_some() {
+					crate::authorization::execution::conductor::plan::DutySetup::lock(
+						scope.access,
+						id,
+					)
+					.await?
+				} else {
+					None
+				};
 				let duty = app::update(&mut scope, id, patch).await?;
+				if let Some(setup) = setup
+					&& duty.definition.watcher.is_some()
+				{
+					setup.register(scope.access, duty.id, duty.id).await?;
+				}
 				one(&mut scope, duty, &mine, administers).await?
 			}
 			Operation::Pause(id) => {
@@ -1212,6 +1226,9 @@ async fn forget(f: &Federation, now: DateTime<Utc>) {
 	let before = now - Duration::days(duty_events::DELIVERY_RETENTION_DAYS);
 	if let Err(error) = duty_events::forget_deliveries(&f.store.pool, before, FORGET).await {
 		tracing::warn!(%error, "old Duty webhook deliveries could not be forgotten");
+	}
+	if let Err(error) = duty_events::finish_plan_observations(&f.store.pool).await {
+		tracing::warn!(%error, "ended Task Plan observations could not be settled");
 	}
 	if let Err(error) = duty_events::forget_ended_bookings(&f.store.pool, FORGET).await {
 		tracing::warn!(%error, "bookings of ended Runs could not be dropped");

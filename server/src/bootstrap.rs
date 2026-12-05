@@ -149,7 +149,18 @@ async fn initialize_as(
 	let store = match database {
 		DatabaseSource::Process => {
 			let pools = ProcessPools::connect(&config.database_url).await?;
-			Store::from_process_pools(pools, config.deployment.clone()).await?
+			let store = Store::from_process_pools(pools, config.deployment.clone()).await?;
+			let scope = aidash_application::tenancy::TenancyScope::Deployment(
+				aidash_application::tenancy::DeploymentScopeReason::DeploymentAdministratorList,
+			);
+			let mut tx = store.pool.begin(&scope).await?;
+			crate::apps::identity::repositories::execution_settings::validate_task_pods(
+				&mut *tx,
+				&config.scratch_policy.task_pods,
+			)
+			.await?;
+			tx.commit().await?;
+			store
 		}
 		DatabaseSource::Preview => {
 			let pool = crate::database::runtime::connect_preview(&config.database_url).await?;
@@ -2160,6 +2171,7 @@ pub(crate) fn remote_command_scope<'a>(
 		access,
 		runtime,
 		bindings: None,
+		confirmed_input: None,
 	}
 }
 

@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { layout, roundLabels } from "../src/topology/layout.ts";
+import {
+  DEPENDENCY_LABEL_WIDTH,
+  dependencyEdges,
+  routeDependencies,
+} from "../src/topology/task-plan-edges.ts";
 test("nested regions contain each Participant once, including shared overlay members", () => {
   const ring = {
     ring: { order: ["a", "b", "c"], rounds: 3 },
@@ -119,4 +124,67 @@ test("a substituted ring returns at the replacement's local exit", () => {
   });
   assert.equal(rounds("checker", "a"), 3);
   assert.equal(rounds("writer", "a"), undefined);
+});
+
+test("collapsed tasks group external dependencies and expand to exact endpoints", () => {
+  const input = (producer, result, version) => ({
+    producer,
+    result,
+    version,
+    confirmed_by: "conductor",
+  });
+  const task = (id, parent, dependencies = []) => ({
+    task: { id, parent, dependencies },
+  });
+  const plan = {
+    collection: task("collection"),
+    logs: task("logs", "collection"),
+    counters: task("counters", "collection"),
+    analysis: task("analysis", undefined, [
+      input("logs", "Incident timeline", "message-logs"),
+      input("counters", "Traffic capture", "message-counters"),
+    ]),
+  };
+  const collapsed = dependencyEdges(plan, new Set());
+  assert.equal(collapsed.length, 1);
+  assert.equal(collapsed[0].from, "collection");
+  assert.equal(collapsed[0].to, "analysis");
+  assert.deepEqual(
+    collapsed[0].requirements.map(({ dependency }) => dependency.version),
+    ["message-logs", "message-counters"],
+  );
+  const expanded = dependencyEdges(plan, new Set(["collection"]));
+  assert.deepEqual(
+    expanded.map(({ from, to }) => [from, to]),
+    [
+      ["logs", "analysis"],
+      ["counters", "analysis"],
+    ],
+  );
+});
+
+test("Task Plan dependencies reserve label space and reuse a clear gutter lane", () => {
+  const endpoints = [
+    ["parent", { x: 300, y: 40 }],
+    ["nested", { x: 330, y: 100 }],
+    ["consumer", { x: 300, y: 170 }],
+    ["later", { x: 300, y: 250 }],
+    ["exit", { x: 300, y: 360 }],
+  ];
+  const edges = [
+    ["nested", "consumer"],
+    ["parent", "consumer"],
+    ["later", "exit"],
+    ["parent", "hidden"],
+  ].map(([from, to]) => ({ from, to, requirements: [] }));
+  const { gutter, routes } = routeDependencies(edges, new Map(endpoints));
+  assert.equal(routes.length, 3);
+  const [nested, root, independent] = routes;
+  assert.equal(nested.x, independent.x);
+  assert.ok(root.x - nested.x > DEPENDENCY_LABEL_WIDTH);
+  for (const route of routes) {
+    assert.ok(route.x - DEPENDENCY_LABEL_WIDTH / 2 > 0);
+    assert.ok(route.x + DEPENDENCY_LABEL_WIDTH / 2 < gutter);
+  }
+  assert.equal(nested.line, `M330,100 H${nested.x} V170 H300`);
 });

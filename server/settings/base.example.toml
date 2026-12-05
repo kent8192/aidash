@@ -89,6 +89,17 @@ federation = true
 # [deployment.scratch_tenant_hosts]
 # example-tenant = ["pypi.org", "files.pythonhosted.org", "api.x.com"]
 
+# Per-Task Pod allocation. CPU is in millicores, memory and storage in bytes.
+# Scratch Space settings independently limit the sum of its allocations.
+# [deployment.task_pods.defaults]
+# cpu_millis = 1000
+# memory_bytes = 2147483648
+# storage_bytes = 21474836480
+# [deployment.task_pods.minimum]
+# memory_bytes = 67108864
+# [deployment.task_pods.maximum]
+# cpu_millis = 8000
+
 # The Deployment Key signs Federation tokens, and /.well-known/aidash publishes
 # its public key. Without it this Deployment cannot federate with others. Name
 # one of `file` and `kms`. Create the file with `manage deployment-key generate`

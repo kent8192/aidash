@@ -117,6 +117,8 @@ pub(crate) struct CardTopology {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub thread_ids: Option<BTreeMap<String, Uuid>>,
 	pub participants: Vec<ParticipantActivity>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub task_plan: Option<serde_json::Value>,
 }
 
 pub(super) fn root_execution(task: Uuid) -> reinhardt::query::SimpleExpr {
@@ -506,6 +508,7 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		conductor: None,
 		topology: None,
 		participants: vec![],
+		task_plan: None,
 	};
 	if !conducted {
 		return Ok(card);
@@ -516,6 +519,8 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 	if !access.task_visible(&task).await? {
 		return Err(missing());
 	}
+	card.task_plan =
+		Some(crate::authorization::execution::conductor::plan::view(access, id).await?);
 	let root_runs = runs(access, task.id).await?;
 	card.conductor = Some(Conductor {
 		model: task.task_model.clone(),

@@ -294,7 +294,11 @@ pub trait ToolOperations: Send + Sync {
 	}
 	async fn registered_skills(&self) -> Result<Vec<EntityRef>>;
 	async fn skill_files(&self, reference: &EntityRef) -> Result<Vec<SkillFile>>;
-	async fn discover(&self, search: &Search) -> Result<Value>;
+	async fn discover(
+		&self,
+		search: &Search,
+		target: Option<&aidash_domain::nodes::NodeAddress>,
+	) -> Result<Value>;
 	async fn create_task(&self, key: &str, input: &NewTask) -> Result<Task>;
 	async fn assign(
 		&self,

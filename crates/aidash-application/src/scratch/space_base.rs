@@ -55,6 +55,7 @@ pub struct TaskPlacement {
 	pub fence: aidash_domain::scratch::execution_pod::ExecutionFence,
 	pub scratch_space_id: uuid::Uuid,
 	pub layer_id: uuid::Uuid,
+	pub capacity: aidash_domain::scratch::execution_pod::PodCapacity,
 	pub base_manifest: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub patch: Option<LayerPatch>,

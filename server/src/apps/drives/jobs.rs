@@ -18,7 +18,7 @@ use aidash_domain::{
 	Run, RunMetadata,
 	capabilities::files::FileSelector,
 	drive::{self, IndexSelection, Publish, PublishBase},
-	nodes::NodeName,
+	nodes::{NodeAddress, NodeName},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -33,6 +33,8 @@ use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Plan {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	exchange: Option<Exchange>,
 	#[serde(default)]
 	destination: String,
 	/// Captured from the runtime that supplied the source manifest.
@@ -52,6 +54,14 @@ struct Plan {
 	changes: Vec<Change>,
 	files: Vec<ManifestFile>,
 	requester: String,
+}
+
+/// The published source retains the verified blob after the originating Pod stops.
+#[derive(Debug, Serialize, Deserialize)]
+struct Exchange {
+	root: Uuid,
+	thread: Uuid,
+	attachments: Vec<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,6 +104,11 @@ pub(super) async fn publish(
 		return access.finish(value).await;
 	}
 	let requester = requester(access.tx.as_mut(), &tenant, run.task_id, &grant.person).await?;
+	let default_destination = if input.destination.trim_matches('/').is_empty() {
+		byproducts_destination(&mut access, run, &grant.person).await?
+	} else {
+		None
+	};
 	let context = pod(store, &mut access, &run.metadata()).await?;
 	access.finish(Ok(())).await?;
 
@@ -104,7 +119,9 @@ pub(super) async fn publish(
 		}
 		IndexSelection::None(_) => BTreeSet::new(),
 	};
-	let destination = input.destination.trim_matches('/');
+	let destination = default_destination
+		.as_deref()
+		.unwrap_or_else(|| input.destination.trim_matches('/'));
 	if !destination.is_empty() {
 		aidash_domain::registry::rules::validate_path(destination)?;
 	}
@@ -182,6 +199,7 @@ pub(super) async fn publish(
 		.filter(|fence| fence.task_id == run.task_id)
 		.ok_or_else(|| Error::Conflict("Drive source has no Task generation".into()))?;
 	let plan = Plan {
+		exchange: None,
 		destination: destination.to_owned(),
 		fence: Some(fence),
 		control_revision: run.control_revision,
@@ -292,6 +310,75 @@ fn under(path: &str, root: &str) -> bool {
 			.is_some_and(|suffix| suffix.starts_with('/'))
 }
 
+async fn byproducts_destination(
+	access: &mut Access,
+	run: &Run,
+	requester: &str,
+) -> Result<Option<String>> {
+	use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder as _};
+	let mut thread = run.thread_id;
+	// A conducted run uses its own Card, or a Participant has a team Thread
+	// whose Card can be a planned Task under the Root Card.
+	for _ in 0..3 {
+		let row = crate::database::native::query(
+			&Query::select()
+				.columns(["card_thread_id", "conducted"].map(Alias::new))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").eq(Expr::value(thread)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&mut **access.tx)
+		.await?;
+		if let Some(parent) = row.try_get::<Option<Uuid>>("card_thread_id")? {
+			thread = parent;
+		} else if row.try_get::<bool>("conducted")? {
+			let root =
+				crate::apps::workspaces::repositories::conducted::latest_root(access, thread)
+					.await?
+					.ok_or(Error::Forbidden)?;
+			return Ok(Some(format!(
+				"private/{requester}/tasks/{}/byproducts",
+				root.id
+			)));
+		} else {
+			break;
+		}
+	}
+	Ok(None)
+}
+
+pub(crate) async fn require_byproducts(
+	tx: &mut dyn TransactionExecutor,
+	folder: &str,
+	task: &str,
+	required: &[String],
+	producers: &[Uuid],
+) -> Result<()> {
+	use reinhardt::query::{JoinType, PostgresQueryBuilder, QueryStatementBuilder as _};
+	for name in required {
+		let path = format!("{folder}/{name}");
+		let present = crate::database::native::query(
+			&Query::select()
+				.column((Alias::new("drive_entries"), Alias::new("id")))
+				.from(Alias::new("drive_entries"))
+				.join(JoinType::InnerJoin, Alias::new("drive_versions"), Expr::cust(
+					"drive_versions.drive_id = drive_entries.drive_id AND drive_versions.version = drive_entries.added_in_version",
+				))
+				.and_where(Expr::col((Alias::new("drive_versions"), Alias::new("task_id"))).is_in(producers.iter().copied().map(Expr::value)))
+				.and_where(Expr::col((Alias::new("drive_entries"), Alias::new("path"))).eq(Expr::value(path)))
+				.and_where(Expr::col((Alias::new("drive_entries"), Alias::new("removed_in_version"))).is_null())
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		).fetch_optional(&mut *tx).await?;
+		if present.is_none() {
+			return Err(Error::Refused(format!(
+				"Task {task} requires {name} in Node Drive."
+			)));
+		}
+	}
+	Ok(())
+}
+
 async fn publishing_node(access: &mut Access, run: &RunMetadata) -> Result<NodeName> {
 	#[derive(Deserialize)]
 	struct Subnode {
@@ -321,7 +408,11 @@ async fn publishing_node(access: &mut Access, run: &RunMetadata) -> Result<NodeN
 	if row.state != "active" || creator.root_subject != access.identity.subject {
 		return Err(Error::Forbidden);
 	}
-	Ok(NodeName::parse(&row.node)?)
+	let node = NodeAddress::parse(&row.node)?;
+	if node.deployment.as_str() != access.node_id || node.node != run.node {
+		return Err(Error::Forbidden);
+	}
+	Ok(node.node)
 }
 
 async fn requester(
@@ -356,6 +447,270 @@ async fn requester(
 		.pop()
 		.map(|row| row.requester)
 		.unwrap_or_else(|| person.to_owned()))
+}
+
+pub(crate) async fn archive_exchange(
+	access: &mut Access,
+	run: &Run,
+	root: Uuid,
+	id: Uuid,
+	source: &aidash_domain::Message,
+	files: &[crate::apps::workspaces::models::ChannelAttachment],
+) -> Result<()> {
+	use aidash_domain::drive::NewFile;
+
+	let tenant = access.identity.tenant.clone();
+	let node = publishing_node(access, &run.metadata()).await?;
+	let (drive, grant) = db::drive(access, &node, false).await?;
+	let destination = format!("private/{}/tasks/{root}/exchanges", grant.person);
+	let mut changes = Vec::with_capacity(files.len());
+	for file in files {
+		let path = format!("{destination}/{}/{}", file.id, file.filename);
+		let path = drive::path(&path)?.to_owned();
+		if !grant.authority().writes(&path) {
+			return Err(Error::Forbidden);
+		}
+		changes.push(Change::Put {
+			path,
+			digest: file.sha256.clone(),
+			size: file.size_bytes,
+			media_type: file.media_type.clone(),
+			index: false,
+		});
+	}
+	let plan = Plan {
+		exchange: Some(Exchange {
+			root,
+			thread: source.thread_id,
+			attachments: files.iter().map(|file| file.id).collect(),
+		}),
+		destination,
+		fence: None,
+		control_revision: run.control_revision,
+		dependencies: dependencies::observations(access.tx.as_mut(), &tenant, run.id).await?,
+		csv_keys: BTreeMap::new(),
+		node: node.to_string(),
+		base: PublishBase::New(NewFile::New),
+		changes,
+		files: vec![],
+		requester: grant.person.clone(),
+	};
+	db::insert(
+		access.tx.as_mut(),
+		"drive_jobs",
+		[
+			"id",
+			"tenant",
+			"drive_id",
+			"run_id",
+			"task_id",
+			"author",
+			"plan",
+			"state",
+			"created_at",
+		],
+		[
+			id.into(),
+			tenant.into(),
+			drive.id.into(),
+			run.id.into(),
+			run.task_id.into(),
+			grant.person.into(),
+			serde_json::to_value(plan)?.into(),
+			"pending".into(),
+			chrono::Utc::now().into(),
+		],
+	)
+	.await
+}
+
+pub(crate) async fn require_exchange_archives(
+	tx: &mut dyn TransactionExecutor,
+	root: Uuid,
+) -> Result<()> {
+	use reinhardt::query::{JoinType, PostgresQueryBuilder, QueryStatementBuilder as _};
+	let query = Query::select()
+		.columns(["id", "state", "run_id", "plan"].map(Alias::new))
+		.from(Alias::new("drive_jobs"))
+		.and_where(Expr::cust("plan -> 'exchange' ->> 'root'").eq(Expr::value(root.to_string())))
+		.to_string(PostgresQueryBuilder);
+	for job in crate::database::native::query(&query)
+		.fetch_all(&mut *tx)
+		.await?
+	{
+		let id: Uuid = job.try_get("id")?;
+		let state: String = job.try_get("state")?;
+		let sender: Uuid = job.try_get("run_id")?;
+		let plan: Plan = serde_json::from_value(job.try_get("plan")?)?;
+		for change in &plan.changes {
+			let Change::Put { digest, size, .. } = change else {
+				return Err(Error::Conflict("Unexpected archived file change.".into()));
+			};
+			// A later authorized publication by the original publisher can
+			// replace an unavailable destination while proving the exact bytes.
+			let present = crate::database::native::query(
+				&Query::select()
+					.column((Alias::new("drive_entries"), Alias::new("id")))
+					.from(Alias::new("drive_entries"))
+					.join(
+						JoinType::InnerJoin,
+						Alias::new("drive_versions"),
+						drive_version_join(),
+					)
+					.and_where(
+						Expr::col((Alias::new("drive_versions"), Alias::new("run_id")))
+							.eq(Expr::value(sender)),
+					)
+					.and_where(
+						Expr::col((Alias::new("drive_entries"), Alias::new("digest")))
+							.eq(Expr::value(digest)),
+					)
+					.and_where(
+						Expr::col((Alias::new("drive_entries"), Alias::new("size")))
+							.eq(Expr::value(*size)),
+					)
+					.and_where(
+						Expr::col((
+							Alias::new("drive_entries"),
+							Alias::new("removed_in_version"),
+						))
+						.is_null(),
+					)
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut *tx)
+			.await?;
+			if present.is_none() {
+				return Err(Error::Refused(format!(
+					"File exchange Drive archive {id} has no retained copy of {}; its job state is {state}.",
+					change.path(),
+				)));
+			}
+		}
+	}
+	Ok(())
+}
+
+fn drive_version_join() -> SimpleExpr {
+	Expr::col((Alias::new("drive_versions"), Alias::new("drive_id")))
+		.eq(Expr::col((
+			Alias::new("drive_entries"),
+			Alias::new("drive_id"),
+		)))
+		.and(
+			Expr::col((Alias::new("drive_versions"), Alias::new("version"))).eq(Expr::col((
+				Alias::new("drive_entries"),
+				Alias::new("added_in_version"),
+			))),
+		)
+}
+
+async fn report_exchange_issue(
+	store: &Store,
+	tx: &mut dyn TransactionExecutor,
+	job: &Job,
+) -> Result<()> {
+	use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder as _};
+
+	let Some(exchange) = &job.plan.exchange else {
+		return Ok(());
+	};
+	let run: Option<Uuid> = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("task_id").eq(Expr::value(exchange.root)))
+			.and_where(Expr::col("agent_id").eq(Expr::value(aidash_domain::tool::conductor::ID)))
+			.and_where(Expr::col("control").eq("ACTIVE"))
+			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+			.order_by(Alias::new("created_at"), Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	if let Some(run) = run {
+		let key = format!(
+			"{}archive:{}",
+			aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+			job.id
+		);
+		let text = format!(
+			"Node Drive archive {} needs attention. The original Thread Attachments remain available.",
+			job.id
+		);
+		crate::apps::execution::models::RunInput::admit(
+			tx,
+			store.deployment.as_str(),
+			run,
+			"system",
+			&text,
+			&key,
+			usize::MAX,
+		)
+		.await?;
+	}
+	Ok(())
+}
+
+async fn publish_exchange(
+	access: &mut Access,
+	run: &Run,
+	job: &Job,
+	exchange: &Exchange,
+	node: &NodeName,
+) -> Result<db::Publication> {
+	if exchange.thread != run.thread_id || exchange.attachments.len() != job.plan.changes.len() {
+		return Err(Error::Forbidden);
+	}
+	check_run_fence(access.tx.as_mut(), job).await?;
+	for (&attachment, change) in exchange.attachments.iter().zip(&job.plan.changes) {
+		let record = access
+			.tool_thread_record(run.thread_id, exchange.thread, "attachment", attachment)
+			.await?;
+		if record["sha256"].as_str() != change.digest() {
+			return Err(Error::Conflict(
+				"The immutable exchange source is unavailable.".into(),
+			));
+		}
+	}
+	let (drive, grant, evidence) =
+		dependencies::lock_and_validate(access, node, &job.plan.dependencies).await?;
+	if drive.id != job.drive_id || grant.person != job.author || !grant.may_request_work {
+		return Err(Error::Forbidden);
+	}
+	let result = db::publish_checked(
+		access.tx.as_mut(),
+		&drive,
+		&grant,
+		&job.plan.base,
+		job.plan.changes.clone(),
+		db::Provenance {
+			author: &job.author,
+			requester: &job.plan.requester,
+			task_id: Some(job.task_id),
+			run_id: Some(job.run_id),
+			operation_id: Some(job.id),
+		},
+		evidence,
+	)
+	.await?;
+	db::update(
+		access.tx.as_mut(),
+		"drive_jobs",
+		&job.tenant,
+		job.id,
+		[
+			("state", Expr::value("finished").into()),
+			(
+				"result",
+				Expr::value(serde_json::to_string(&result)?).into(),
+			),
+		],
+	)
+	.await?;
+	Ok(result)
 }
 
 async fn recheck(store: &Store, run: &Run) -> Result<Access> {
@@ -534,9 +889,10 @@ async fn mark_failed(store: &Store, tenant: &str, id: Uuid, error: &Error) -> Re
 		.and_where(db::col("state").eq(Expr::value("pending")))
 		.lock(LockType::Update)
 		.to_owned();
-	if db::rows::<Job>(tx.as_mut(), &query).await?.is_empty() {
+	let Some(job) = db::rows::<Job>(tx.as_mut(), &query).await?.pop() else {
 		return Ok(());
-	}
+	};
+	report_exchange_issue(store, tx.as_mut(), &job).await?;
 	let result = failed_publication(id, error).to_string();
 	db::update(
 		tx.as_mut(),
@@ -627,6 +983,20 @@ fn process(
 		let (drive, grant) = db::drive(&mut access, &node, false).await?;
 		if drive.id != job.drive_id || !grant.may_request_work {
 			return access.finish(Err(Error::Forbidden)).await;
+		}
+		if let Some(exchange) = &job.plan.exchange {
+			let result = publish_exchange(&mut access, &run, &job, exchange, &node).await;
+			let result = match result {
+				Ok(publication @ db::Publication::Conflict { .. }) => {
+					report_exchange_issue(store, access.tx.as_mut(), &job)
+						.await
+						.map(|()| publication)
+				}
+				other => other,
+			};
+			let result = access.finish(result).await?;
+			lock.commit().await?;
+			return Ok(Some(result));
 		}
 		let context = pod(store, &mut access, &run.metadata()).await?;
 		access.finish(Ok(())).await?;

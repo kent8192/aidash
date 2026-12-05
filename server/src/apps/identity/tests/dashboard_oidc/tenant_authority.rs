@@ -1954,13 +1954,15 @@ async fn execution_settings_set_the_lease_recovery_limit(
 	assert_eq!(status, 200, "{defaults}");
 	assert_eq!(defaults["lease_recovery_limit"], 5);
 	assert_eq!(defaults["revision"], 0);
+	assert_eq!(defaults["task_pod"]["capacity"]["cpu_millis"], 1000);
+	assert_eq!(defaults["task_pod"]["cpu_source"], "built_in");
 	let (status, denied) =
 		t.d.as_person(
 			&t.bob,
 			"PUT",
 			&path,
 			Some(&t.bob_context),
-			json!({"lease_recovery_limit":2,"expected_revision":0}),
+			json!({"lease_recovery_limit":2,"expected_revision":0,"task_pod":{"storage_bytes":8_u64 << 30}}),
 		)
 		.await;
 	assert_eq!(status, 403, "{denied}");
@@ -1982,12 +1984,15 @@ async fn execution_settings_set_the_lease_recovery_limit(
 			"PUT",
 			&path,
 			Some(&t.alice_context),
-			json!({"lease_recovery_limit":2,"expected_revision":0}),
+			json!({"lease_recovery_limit":2,"expected_revision":0,"task_pod":{"storage_bytes":8_u64 << 30}}),
 		)
 		.await;
 	assert_eq!(status, 200, "{saved}");
 	assert_eq!(saved["lease_recovery_limit"], 2);
 	assert_eq!(saved["revision"], 1);
+	assert_eq!(saved["task_pod"]["capacity"]["storage_bytes"], 8_u64 << 30);
+	assert_eq!(saved["task_pod"]["storage_source"], "tenant");
+	assert_eq!(saved["task_pod"]["memory_source"], "built_in");
 	let (status, stale) =
 		t.d.as_person(
 			&t.alice,

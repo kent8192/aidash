@@ -100,6 +100,105 @@ async fn a_command_ensures_the_pod_and_records_what_the_runner_ran(#[future] pod
 	p.close().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_tenant_sized_task_pod_fits_an_eight_gib_scratch_space(#[future] pod: Pod) {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+
+	let p = pod.await;
+	let admin = common::BrowserMapping::new(&p.f, "acme", "alice").await;
+	let path = "/api/tenants/acme/execution-settings";
+	let (status, configured) = admin
+		.send(
+			"PUT",
+			path,
+			json!({
+				"expected_revision": 0,
+				"lease_recovery_limit": 5,
+				"task_pod": {"storage_bytes": 8_u64 << 30, "cpu_millis": 750},
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{configured}");
+	assert_eq!(configured["task_pod"]["memory_source"], "built_in");
+
+	let run = p.admit().await;
+	let space = p.scratch_space(&run).await;
+	let (status, scratch) = request(
+		&p.app,
+		&p.token,
+		"GET",
+		&format!("/api/scratch-spaces/{space}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{scratch}");
+	let mut settings = scratch["settings"].clone();
+	settings["capacity_bytes"] = json!(8_u64 << 30);
+	settings["cpu_millis"] = json!(1000);
+	settings["memory_bytes"] = json!(2_u64 << 30);
+	let (status, saved) = request(
+		&p.app,
+		&p.token,
+		"PUT",
+		&format!("/api/scratch-spaces/{space}/settings"),
+		json!({"revision":scratch["revision"],"settings":settings}),
+	)
+	.await;
+	assert_eq!(status, 200, "{saved}");
+
+	let _worker = CapabilityWorker::start(&p);
+	let (status, started) = p.shell(run.id, shell_input("echo sized pod")).await;
+	assert_eq!(status, 200, "{started}");
+	let done = p
+		.poll_until(run.id, &started["operation_id"], &["completed"])
+		.await;
+	assert_eq!(done["exit_code"], 0);
+	let ensured = p.runner.bodies("/v2/pods/ensure");
+	assert_eq!(ensured[0]["cpu_millis"], 750);
+	assert_eq!(ensured[0]["capacity_bytes"], 8_u64 << 30);
+	assert_eq!(ensured[0]["memory_bytes"], 2_u64 << 30);
+
+	let (status, changed) = admin
+		.send(
+			"PUT",
+			path,
+			json!({
+				"expected_revision": configured["revision"],
+				"lease_recovery_limit": 5,
+				"task_pod": {"storage_bytes": 4_u64 << 30, "cpu_millis": 500},
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{changed}");
+	assert_eq!(
+		changed["task_pod"]["capacity"]["storage_bytes"],
+		4_u64 << 30
+	);
+
+	let (status, started) = p.shell(run.id, shell_input("echo retained pod")).await;
+	assert_eq!(status, 200, "{started}");
+	let done = p
+		.poll_until(run.id, &started["operation_id"], &["completed"])
+		.await;
+	assert_eq!(done["exit_code"], 0);
+	let (cpu, memory, storage): (i32, i64, i64) = aidash_server::database::native::query_as(
+		&Query::select()
+			.columns(["cpu_millis", "memory_bytes", "storage_bytes"].map(Alias::new))
+			.from(Alias::new("execution_task_pods"))
+			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["cpu_millis", "memory_bytes", "storage_bytes"])
+	.fetch_one(p.f.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	assert_eq!((cpu, memory, storage), (750, 2_i64 << 30, 8_i64 << 30));
+	p.close().await;
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Limit {
 	AboveMaximum,

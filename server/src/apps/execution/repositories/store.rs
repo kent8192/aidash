@@ -2307,6 +2307,17 @@ impl Store {
 			return Ok((t, replay));
 		}
 		let impossible = completion.failed();
+		if t.parent_id.is_none()
+			&& !impossible
+			&& completion.outcome != Some(aidash_domain::goal::TaskOutcome::CouldNot)
+		{
+			crate::apps::drives::jobs::require_exchange_archives(&mut **tx, t.id).await?;
+			crate::authorization::execution::conductor::plan::require_finished(
+				&mut **tx,
+				t.thread_id,
+			)
+			.await?;
+		}
 		if let Some(outcome) = completion.outcome {
 			aidash_domain::goal::OutcomeDeclaration {
 				outcome,
@@ -2337,6 +2348,10 @@ impl Store {
 			}
 		} else if completion.verdict.is_some() {
 			return Err(Error::Conflict("Goal changed before completion".into()));
+		}
+		if t.parent_id.is_none() {
+			crate::authorization::execution::conductor::plan::release_waits(&mut **tx, t.id)
+				.await?;
 		}
 		if t.status != crate::domain::TaskStatus::Running {
 			return Err(Error::Conflict("only a running task can complete".into()));

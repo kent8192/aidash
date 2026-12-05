@@ -881,6 +881,15 @@ pub(crate) async fn cancel_deleted_node_grant(
 	cancel_grant(f, tenant, Some(node), id, false).await
 }
 
+/// A planned replacement waits for the receiver's terminal proof.
+pub(crate) async fn stop_planned_grant(
+	f: &Federation,
+	tenant: &str,
+	id: Uuid,
+) -> NativeResult<bool> {
+	cancel_grant(f, tenant, None, id, false).await
+}
+
 /// A flow's stop (#1012, ADR 0143) cancels work the flow handed to another
 /// Deployment as the system, like the Node cancellation queue: the person who
 /// stops a flow need not be the grant's root person. The grant is revoked

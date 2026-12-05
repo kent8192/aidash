@@ -9,11 +9,6 @@ import {
   type Wake,
 } from "./document";
 const inputStyle = "w-full rounded border bg-surface px-2 py-1 text-sm";
-const split = (value: string) =>
-  value
-    .split(",")
-    .map((v) => v.trim())
-    .filter(Boolean);
 function TextField({
   label,
   value,
@@ -170,7 +165,7 @@ export function StructureFields({
         ...doc,
         participants: [
           ...doc.participants,
-          { id, agent: "", role: "", tools: [], why: "" },
+          { id, agent: "", role: "", why: "" },
         ],
       });
     else
@@ -193,7 +188,7 @@ export function StructureFields({
   };
   const replace = (kind: string) => {
     if (!p) return;
-    const { id, role, why, model, tools, secrets } = p;
+    const { id, role, why, model } = p;
     const reference =
       kind === "draft"
         ? { draft: { policy: "", instructions: "" } }
@@ -202,9 +197,7 @@ export function StructureFields({
       id,
       role,
       why,
-      model,
-      tools,
-      secrets,
+      model: kind === "agent" || kind === "draft" ? model : undefined,
       ...reference,
     } as Member);
   };
@@ -275,16 +268,13 @@ export function StructureFields({
               value={p.role}
               save={(v) => saveMember({ ...p, role: v })}
             />
-            <TextField
-              label={t("model")}
-              value={p.model ?? ""}
-              save={(v) => saveMember({ ...p, model: v || undefined })}
-            />
-            <TextField
-              label={t("tools")}
-              value={p.tools?.join(", ") ?? ""}
-              save={(v) => saveMember({ ...p, tools: split(v) })}
-            />
+            {("agent" in p || "draft" in p) && (
+              <TextField
+                label={t("topFallbackModel")}
+                value={p.model ?? ""}
+                save={(v) => saveMember({ ...p, model: v || undefined })}
+              />
+            )}
           </>
         )}
         {l && (

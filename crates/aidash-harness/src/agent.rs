@@ -3486,7 +3486,9 @@ connection: None,
                 let returning_refusal = run.state.tool()?.connection.as_ref().is_some_and(|state|state.refused.is_some());
                 let empty_team_grants = run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply" &&
 					call.arguments["document"].as_str().is_some_and(aidash_domain::tool::conductor::grants_nothing);
-                if !returning_refusal && !empty_team_grants && (contract.behavior.tool_call_approval
+                let planned_node_grants = run.agent_id == aidash_domain::tool::conductor::ID && call.name == "task_plan_apply" &&
+					call.arguments["document"].as_str().is_some_and(aidash_domain::tool::conductor::plan_names_nodes);
+                if !returning_refusal && !empty_team_grants && (contract.behavior.tool_call_approval || planned_node_grants
                     || (contract.behavior.read_only_operation && home.local() && guard.is_some()))
                 {
 					let page_reading = page_reading(run, &contract.identity);
@@ -3499,7 +3501,7 @@ connection: None,
 							version: reference.version.clone(),
 						}),
 						ToolIdentity::Registry(reference) => ToolCallTarget::Registry(reference.clone()),
-						ToolIdentity::Builtin(_) if run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(),"goal_propose"|"topology_apply") => ToolCallTarget::Registry(aidash_domain::registry::bindings::QualifiedRef::builtin("",&call.name).local()),
+						ToolIdentity::Builtin(_) if run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(),"goal_propose"|"topology_apply"|"task_plan_apply") => ToolCallTarget::Registry(aidash_domain::registry::bindings::QualifiedRef::builtin("",&call.name).local()),
 						ToolIdentity::Builtin(_) => return Err(Error::Invalid("builtin cannot require external tool approval".into())),
 						ToolIdentity::AgentPlugin(tool) => ToolCallTarget::AgentPlugin(tool.clone()),
 					};
@@ -3570,7 +3572,7 @@ connection: None,
 							tool_step!(*call, guard.action("human.request", "run", run.id));
 						}
 						// The person who can approve is at the Node the Run executes for.
-						let prompt = if run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply" {
+						let prompt = if planned_node_grants || (run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply") {
                             aidash_domain::tool::conductor::approval_summary(&call.arguments)
                         } else {
                             format!("Approve this exact external tool action once? Tool: {}; call: {}",target.label(),serde_json::to_string(call)?)
@@ -3757,7 +3759,7 @@ connection: None,
 					return Ok(());
 				}
 				if let FrameworkResult::Wait(seconds) = framework && !resumed_operation {
-					let handoff = run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(), "work_handoff" | "goal_propose");
+					let handoff = run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(), "work_handoff" | "goal_propose" | "task_plan_apply" | "task_plan_observe");
 					let seconds = if output["team_wait"] == true && (handoff || aidash_domain::topology::team::TOOLS.contains(&call.name.as_str())) {
                         run.recovery.team_wait = true;
                         if handoff {

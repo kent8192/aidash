@@ -8,8 +8,8 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, IntoIden, IntoValue, JoinType, LockBehavior, LockType,
-	Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Condition, Expr, ExprTrait, IntoValue, JoinType, LockBehavior, LockType, Order,
+	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -363,13 +363,28 @@ pub(crate) async fn event(
 	run: Uuid,
 	id: Uuid,
 ) -> Result<Option<(DutyEvent, String)>> {
-	let rows = DutyEventRecord::objects()
-		.filter(DutyEventRecord::field_id().eq(id))
-		.filter(DutyEventRecord::field_run_id().eq(Some(run)))
+	let observed = native::query(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("duty_plan_waits"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("event_id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut *tx)
+	.await?
+	.is_some();
+	let mut query = DutyEventRecord::objects().filter(DutyEventRecord::field_id().eq(id));
+	if !observed {
+		query = query.filter(DutyEventRecord::field_run_id().eq(Some(run)));
+	}
+	let Some(row) = query
 		.all_with_executor(&mut *tx)
 		.await
-		.map_err(framework)?;
-	let Some(row) = rows.into_iter().next() else {
+		.map_err(framework)?
+		.into_iter()
+		.next()
+	else {
 		return Ok(None);
 	};
 	let kind: Option<String> = native::query_scalar(
@@ -551,38 +566,8 @@ pub(crate) async fn take_booking(
 /// Wakes the Run an event was delivered to, as a finished child Task wakes
 /// its parent: the activation is the Run's Thread event.
 pub(crate) async fn wake(tx: &mut dyn TransactionExecutor, run: Uuid, event: Uuid) -> Result<()> {
-	// The lock orders this producer as the Thread wait triggers order
-	// theirs (`aidash_thread_task_activation`).
-	native::query(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![
-						Expr::value(format!("aidash:thread-wait:{run}")).into(),
-						Expr::value(71_500_644_i64).into(),
-					],
-				)],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	native::query(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"aidash_request_activation".into_iden(),
-				vec![
-					Expr::value(run).into(),
-					Expr::value(format!("duty_event:{event}")).into(),
-				],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	Ok(())
+	crate::apps::execution::models::RunInput::request_wake(tx, run, &format!("duty_event:{event}"))
+		.await
 }
 
 /// What a Thread wait's activation names for a delivered event.
@@ -797,5 +782,186 @@ pub(crate) async fn drop_bookings(
 	)
 	.execute(&mut *tx)
 	.await?;
+	native::query(
+		&Query::update()
+			.table(Alias::new("duty_plan_waits"))
+			.value(Alias::new("released_at"), Utc::now())
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+			.and_where(Expr::col("event_id").is_null())
+			.and_where(Expr::col("released_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
+	Ok(())
+}
+
+/// Independent of the work-delivery booking. One matching event can resolve
+/// several Root Tasks' observations in the same transaction.
+pub(crate) async fn fanout_observation(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	event: &DutyEvent,
+) -> Result<()> {
+	if matches!(event.outcome, EventOutcome::Failed) {
+		return Ok(());
+	}
+	let requester: Option<String> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("requester"))
+			.from(Alias::new("duties"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("id").eq(Expr::value(event.duty_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	let Some(requester) = requester else {
+		return Ok(());
+	};
+	let waits = native::query(
+		&Query::select()
+			.columns(["id", "run_id", "matches"].map(Alias::new))
+			.from(Alias::new("duty_plan_waits"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("requester").eq(Expr::value(&requester)))
+			.and_where(Expr::col("duty_id").eq(Expr::value(event.duty_id)))
+			.and_where(Expr::col("trigger_id").eq(Expr::value(event.trigger_id)))
+			.and_where(Expr::col("event_id").is_null())
+			.and_where(Expr::col("released_at").is_null())
+			.and_where(
+				Expr::col("root_task_id").in_subquery(
+					Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("tasks"))
+						.and_where(Expr::col("status").eq(Expr::value("RUNNING")))
+						.to_owned(),
+				),
+			)
+			.order_by(Alias::new("run_id"), Order::Asc)
+			.lock(LockType::Update)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut *tx)
+	.await?;
+	let mut woken = std::collections::BTreeSet::<Uuid>::new();
+	for wait in waits {
+		let pattern: serde_json::Value = wait.try_get("matches")?;
+		if !pattern.as_object().is_some_and(|requested| {
+			requested
+				.iter()
+				.all(|(key, expected)| event.payload.get(key) == Some(expected))
+		}) {
+			continue;
+		}
+		let id: Uuid = wait.try_get("id")?;
+		native::query(
+			&Query::update()
+				.table(Alias::new("duty_plan_waits"))
+				.value(Alias::new("event_id"), event.id)
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?;
+		woken.insert(wait.try_get("run_id")?);
+	}
+	for run in woken {
+		wake(&mut *tx, run, event.id).await?;
+	}
+	Ok(())
+}
+
+/// Remove ended waits from delivery and stop only a Duty created for plan observations.
+pub(crate) async fn finish_plan_observations(pool: &Pool) -> Result<()> {
+	use crate::apps::workspaces::models::duty_plan_waits::DutyPlanWait;
+
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
+	let mut tx = pool.begin(&scope).await?;
+	let active = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("status").is_not_in(["COMPLETED", "FAILED", "CANCELLED", "ABANDONED"]))
+		.to_owned();
+	native::query(
+		&Query::update()
+			.table(Alias::new("duty_plan_waits"))
+			.value(Alias::new("released_at"), Utc::now())
+			.and_where(Expr::col("released_at").is_null())
+			.and_where(Expr::col("event_id").is_null())
+			.and_where(Expr::col("root_task_id").not_in_subquery(active))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
+	let rows = native::query(
+		&Query::select()
+			.distinct()
+			.columns(["tenant", "duty_id"].map(Alias::new))
+			.from_as(Alias::new("duty_plan_waits"), Alias::new("candidate"))
+			.and_where(Expr::col("observation_only").eq(true))
+			.and_where(
+				Expr::exists(
+					Query::select()
+						.expr(Expr::value(1))
+						.from_as(Alias::new("duty_plan_waits"), Alias::new("pending"))
+						.and_where(
+							Expr::col(("pending", "duty_id")).equals(("candidate", "duty_id")),
+						)
+						.and_where(Expr::col(("pending", "event_id")).is_null())
+						.and_where(Expr::col(("pending", "released_at")).is_null())
+						.to_owned(),
+				)
+				.not(),
+			)
+			.limit(100)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut *tx)
+	.await?;
+	tx.commit().await?;
+	for row in rows {
+		let tenant: String = row.try_get("tenant")?;
+		let duty_id: Uuid = row.try_get("duty_id")?;
+		let scope = TenancyScope::tenant(&tenant)?;
+		pool.atomic(&scope, async |tx| {
+			let duty = super::duties::load(tx, &tenant, duty_id, true).await?;
+			let waits = DutyPlanWait::objects()
+				.filter(DutyPlanWait::field_duty_id().eq(duty_id))
+				.all_with_executor(tx)
+				.await
+				.map_err(framework)?;
+			if waits
+				.iter()
+				.any(|wait| wait.event_id.is_none() && wait.released_at.is_none())
+			{
+				return Ok(());
+			}
+			if let Some(mut duty) = duty
+				&& duty.halt.is_none()
+				&& waits
+					.iter()
+					.any(|wait| wait.observation_only && wait.requester == duty.requester)
+			{
+				let now = Utc::now();
+				duty.stop(aidash_domain::duties::Halt::Paused, now);
+				duty.halt_reason = Some("The last Task Plan observation ended.".into());
+				duty.updated_at = now;
+				super::duties::save(tx, &tenant, &duty).await?;
+			}
+			native::query(
+				&Query::update()
+					.table(Alias::new("duty_plan_waits"))
+					.value(Alias::new("observation_only"), false)
+					.and_where(Expr::col("duty_id").eq(Expr::value(duty_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(tx)
+			.await?;
+			Ok(())
+		})
+		.await?;
+	}
 	Ok(())
 }

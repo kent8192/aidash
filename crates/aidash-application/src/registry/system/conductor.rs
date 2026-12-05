@@ -3,8 +3,8 @@ use aidash_domain::registry::{
 	Entry,
 	bindings::{DEFAULT_TOOLS, QualifiedRef},
 };
-use aidash_domain::tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION};
-pub use aidash_domain::tool::conductor::{ID, VERSION};
+use aidash_domain::tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, TOOLS};
+pub use aidash_domain::tool::conductor::{ID, TOPOLOGY_VERSION, VERSION};
 use serde_json::json;
 pub const GUIDE: &str = "aidash.conducting-guide";
 
@@ -14,7 +14,12 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
 	let guide_text = include_str!("conducting-guide.md");
-	let instructions = if matches!(version, VERSION | HANDOFF_VERSION | PLANNING_VERSION) {
+	let instructions = if version == VERSION {
+		include_str!("conducting-guide-0.1.4.txt").to_owned()
+	} else if matches!(
+		version,
+		TOPOLOGY_VERSION | HANDOFF_VERSION | PLANNING_VERSION
+	) {
 		let (intro, choices) = guide_text
 			.split_once("## Choose the structure\n")
 			.expect("the Conducting guide has a selection section");
@@ -22,7 +27,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 			.split_once("## Write the Topology document\n")
 			.expect("the Conducting guide has a Topology format section");
 		let mut plan = include_str!("conducting-plan.txt").to_owned();
-		if version == VERSION {
+		if version == TOPOLOGY_VERSION {
 			let (_, examples) = plan
 				.split_once("## Recommended Topologies for concrete tasks")
 				.expect("the planning guide has Topology examples");
@@ -31,7 +36,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 				include_str!("conducting-task-planning.md"),
 			);
 		}
-		if matches!(version, VERSION | HANDOFF_VERSION) {
+		if matches!(version, TOPOLOGY_VERSION | HANDOFF_VERSION) {
 			let (format_intro, format_rest) = remainder
 				.split_once("## People, draft Agents and other Nodes")
 				.expect("the Conducting guide explains addressed questions");
@@ -53,7 +58,12 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	let mut bindings = vec![
 		json!({"kind":"skill","target":{"registry_deployment":node,"id":GUIDE,"version":version}}),
 	];
-	for &name in aidash_domain::tool::conductor::TOOLS {
+	let plan_tools = if version == VERSION {
+		TASK_PLAN_TOOLS
+	} else {
+		&[]
+	};
+	for &name in TOOLS.iter().chain(plan_tools) {
 		bindings
 			.push(json!({"kind":"tool","target":QualifiedRef::builtin(node,name),"alias":name}));
 	}
@@ -98,7 +108,8 @@ mod tests {
 		let [previous, previous_agent] = definitions_for_version(node, PREVIOUS_VERSION).unwrap();
 		let [planning, planning_agent] = definitions_for_version(node, PLANNING_VERSION).unwrap();
 		let [handoff, handoff_agent] = definitions_for_version(node, HANDOFF_VERSION).unwrap();
-		let [revised, revised_agent] = definitions(node).unwrap();
+		let [revised, revised_agent] = definitions_for_version(node, TOPOLOGY_VERSION).unwrap();
+		let [current, current_agent] = definitions(node).unwrap();
 		assert_eq!(
 			previous.config["instructions"],
 			include_str!("conducting-guide.md")
@@ -119,11 +130,16 @@ mod tests {
 		assert!(text.contains("## Recommended Topologies for concrete tasks"));
 		assert!(!text.contains("Start from one Agent"));
 		assert!(text.contains("## Write the Topology document"));
+		assert_eq!(
+			current.config["instructions"],
+			include_str!("conducting-guide-0.1.4.txt")
+		);
 		for (guide, agent) in [
 			(previous, previous_agent),
 			(planning, planning_agent),
 			(handoff, handoff_agent),
 			(revised, revised_agent),
+			(current, current_agent),
 		] {
 			assert_eq!(
 				agent.config["bindings"][0]["target"]["version"],

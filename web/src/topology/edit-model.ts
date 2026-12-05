@@ -177,7 +177,6 @@ export function editableDocument(text: string): Topology | null {
           typeof p.id === "string" &&
           typeof p.role === "string" &&
           typeof p.why === "string" &&
-          (!p.tools || strings(p.tools)) &&
           (!p.model || typeof p.model === "string") &&
           (["agent", "person", "node"].some((k) => typeof p[k] === "string") ||
             (record(p.draft) &&
@@ -258,8 +257,6 @@ export function checkDocument(text: string): string[] {
       reason(p.why, p.id);
       if ([...p.role].length > 2000)
         errors.push(p.id + ": Role exceeds 2,000 characters.");
-      if ((p.tools && !strings(p.tools)) || (p.secrets && !strings(p.secrets)))
-        errors.push(p.id + ": Expected a list of names.");
     }
     reason(d.why_entry_exit, "why_entry_exit");
     for (const [key, values] of [

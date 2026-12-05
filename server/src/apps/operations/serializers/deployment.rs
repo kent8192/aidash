@@ -111,6 +111,9 @@ pub struct DeploymentSettings {
 	/// Execution image references approved for each Tenant.
 	#[setting(default = "BTreeMap::new()", leaf)]
 	pub scratch_tenant_images: BTreeMap<String, Vec<String>>,
+	/// Task Pod capacity policy, independent of the Scratch Space ceilings.
+	#[setting(default = "Default::default()", leaf)]
+	pub task_pods: aidash_domain::scratch::execution_pod::PodCapacityPolicy,
 	/// Optional outgoing mail for Catalog Approval Requests.
 	#[setting(optional, node)]
 	pub smtp: Option<SmtpSettings>,
@@ -226,6 +229,9 @@ impl SettingsValidation for DeploymentSettings {
 		ValidateRules::validate(self)
 			.map_err(|error| ValidationError::Constraint(error.to_string()))?;
 		self.capacity()
+			.map_err(|error| ValidationError::Constraint(error.to_string()))?;
+		self.task_pods
+			.validate()
 			.map_err(|error| ValidationError::Constraint(error.to_string()))?;
 		if self.scratch_cpu_millis < 8000
 			|| self.scratch_memory_bytes < 34359738368

@@ -13,6 +13,8 @@ pub struct TenantExecutionSettings {
 	pub lease_recovery_limit: i32,
 	#[field(default = 365)]
 	pub archived_thread_retention_days: i32,
+	#[field(null = true)]
+	pub task_pod: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 	#[field]
 	pub revision: i64,
 	#[field]

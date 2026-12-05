@@ -272,9 +272,13 @@ impl ToolOperations for Operations {
 			.ok_or(aidash_application::Error::Forbidden)?;
 		crate::registry::skill_files(&entry.definition).map_err(Into::into)
 	}
-	async fn discover(&self, input: &Search) -> Result<Value> {
+	async fn discover(
+		&self,
+		input: &Search,
+		target: Option<&aidash_domain::nodes::NodeAddress>,
+	) -> Result<Value> {
 		// A model chooses an Agent by its card; the whole definition stays with people.
-		Ok(json!(self.0.home.discover_cards(input).await?))
+		Ok(json!(self.0.home.discover_cards_on(input, target).await?))
 	}
 	async fn create_task(&self, key: &str, input: &NewTask) -> Result<Task> {
 		self.0
@@ -469,7 +473,7 @@ impl ToolOperations for Operations {
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
 		authority
-			.copy_thread_attachment(&self.0.store, &self.0.run, input)
+			.copy_thread_attachment(&self.0.store, &self.0.run, &self.0.home, input)
 			.await
 			.map_err(|error| match error {
 				crate::Error::Forbidden => error.into(),

@@ -19,6 +19,19 @@ impl TenantAdministrations {
 		tenant: String,
 		update: Option<TenantExecutionSettingsUpdate>,
 	) -> Result<TenantExecutionSettings> {
+		let policy = &self.runtime.config.scratch_policy.task_pods;
+		let store = &self.runtime.store;
+		if matches!(actor, Actor::DeploymentAdministrator) && update.is_none() {
+			use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+			let scope =
+				TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministratorList);
+			return store
+				.pool
+				.atomic(&scope, async |tx| {
+					read_execution_settings(tx, &tenant, &store.capacity, policy).await
+				})
+				.await;
+		}
 		let administrator = self.administrator(actor, origin, &tenant).await?;
 		let result = self
 			.runtime
@@ -28,15 +41,7 @@ impl TenantAdministrations {
 				if let Some(update) = update {
 					administrator.locked_for(tx, TENANT_UPDATE, true).await?;
 					let by = AdministrationActor::TenantAdministrator(administrator.clone());
-					repository::set(
-						tx,
-						&tenant,
-						update.lease_recovery_limit,
-						update.archived_thread_retention_days,
-						update.expected_revision,
-						&by.decision_actor(),
-					)
-					.await?;
+					repository::set(tx, &tenant, update, policy, &by.decision_actor()).await?;
 					by.record(
 						tx,
 						AdministrationEvent {
@@ -51,17 +56,25 @@ impl TenantAdministrations {
 					)
 					.await?;
 				}
-				let settings = repository::get(tx, &tenant).await?;
-				let file = &self.runtime.store.capacity;
-				let limits = crate::apps::execution::repositories::capacity_limits::effective(
-					tx, &tenant, file,
-				)
-				.await?;
-				Ok(TenantExecutionSettings::from_stored(settings, limits, file))
+				read_execution_settings(tx, &tenant, &store.capacity, policy).await
 			})
 			.await;
 		self.finish(&administrator, result).await
 	}
+}
+
+async fn read_execution_settings(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	file: &aidash_domain::capacity::DeploymentCapacity,
+	policy: &aidash_domain::scratch::execution_pod::PodCapacityPolicy,
+) -> Result<TenantExecutionSettings> {
+	let settings = repository::get(tx, tenant).await?;
+	let limits =
+		crate::apps::execution::repositories::capacity_limits::effective(tx, tenant, file).await?;
+	Ok(TenantExecutionSettings::from_stored(
+		settings, limits, file, policy,
+	))
 }
 
 impl TenantAdministrations {

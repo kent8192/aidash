@@ -45,6 +45,8 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		scratch_space_id: space.to_string(),
 		image: format!("host/image@sha256:{}", "a".repeat(64)),
 		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
 		memory_bytes: 2 << 30,
 		capacity_bytes: 40 << 30,
 		docker_enabled: false,
@@ -69,7 +71,21 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 			if message.contains("cannot fit one Task Pod")
 				&& message.contains(&(20_u64 << 30).to_string())
 				&& message.contains(&(8_u64 << 30).to_string())));
-		tx.commit().await.unwrap();
+		let task_capacity = PodCapacity {
+			cpu_millis: 750,
+			memory_bytes: 2 << 30,
+			storage_bytes: 8 << 30,
+		};
+		let sized = ExecutionPodSettings {
+			task_capacity: Some(task_capacity),
+			..below_minimum
+		};
+		let placed = place(&store, &mut tx, "acme", space, Uuid::new_v4(), &sized)
+			.await
+			.unwrap()
+			.expect("an eight GiB Space fits this configured Task Pod");
+		assert_eq!(placed.capacity, task_capacity);
+		tx.rollback().await.unwrap();
 	}
 	let first_task = Uuid::new_v4();
 	let allocate = async |task| {
@@ -220,6 +236,8 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let bigger = ExecutionPodSettings {
 		cpu: 2,
+		cpu_millis: None,
+		task_capacity: None,
 		memory_bytes: 4 << 30,
 		..settings.clone()
 	};
@@ -245,7 +263,11 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.await
 		.unwrap();
 	assert_eq!(
-		layer_bytes(&mut *tx, second.layer_id).await.unwrap(),
+		existing(&mut *tx, space, second_task)
+			.await
+			.unwrap()
+			.capacity
+			.storage_bytes,
 		21 << 30
 	);
 	tx.commit().await.unwrap();
@@ -274,6 +296,8 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	let third = Uuid::new_v4();
 	let third_settings = ExecutionPodSettings {
 		cpu: 3,
+		cpu_millis: None,
+		task_capacity: None,
 		memory_bytes: 6 << 30,
 		capacity_bytes: 61 << 30,
 		..settings
@@ -285,6 +309,55 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	assert_eq!(claimed.fence.pod_id, spare);
 	assert_eq!(claimed.layer_id, spare);
 	assert_eq!(claimed.fence.task_id, third);
+
+	// Simulate a stopped allocation made under a previous larger Pod policy.
+	let mut retained = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(spare))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	end_incarnation(&mut *tx, &mut retained, "stopped")
+		.await
+		.unwrap();
+	retained.cpu_millis = 2000;
+	retained.memory_bytes = 3 << 30;
+	TaskPod::objects()
+		.save_with_executor(&mut *tx, &retained)
+		.await
+		.unwrap();
+	let too_small = ExecutionPodSettings {
+		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
+		memory_bytes: 2 << 30,
+		..third_settings.clone()
+	};
+	assert!(
+		matches!(place(&store, &mut tx, "acme", space, third, &too_small).await,
+		Err(Error::Invalid(ref message)) if message.contains("Required: 2000 mCPU"))
+	);
+	let sufficient = ExecutionPodSettings {
+		cpu: 4,
+		cpu_millis: None,
+		task_capacity: None,
+		memory_bytes: 8 << 30,
+		..third_settings
+	};
+	let resumed = place(&store, &mut tx, "acme", space, third, &sufficient)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(resumed.fence.pod_id, spare);
+	assert_eq!(
+		resumed.capacity,
+		PodCapacity {
+			cpu_millis: 2000,
+			memory_bytes: 3 << 30,
+			storage_bytes: 20 << 30,
+		}
+	);
 	tx.commit().await.unwrap();
 	let other_scope = db.tenant("other").await;
 	let mut tx = store.control_pool.begin(&other_scope).await.unwrap();

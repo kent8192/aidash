@@ -35,6 +35,8 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
 #[serde(deny_unknown_fields)]
 pub(crate) struct EditRequest {
 	expected_revision: i64,
+	#[serde(default)]
+	task_plan: bool,
 	document: Value,
 	changes: Vec<EditChange>,
 	reason: String,
@@ -44,6 +46,8 @@ pub(crate) struct EditRequest {
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct PostedRequest {
 	pub message_id: Uuid,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub plan_review: Option<Value>,
 }
 
 pub(crate) async fn post(
@@ -79,6 +83,65 @@ async fn post_locked(
 		.await?
 		.filter(|(r, _)| r.agent_id == aidash_domain::tool::conductor::ID)
 		.ok_or(Error::Forbidden)?;
+	if edit.task_plan {
+		use crate::authorization::execution::conductor::plan;
+		if let Some(withdraw) = edit.document.get("withdraw") {
+			let id: Uuid = serde_json::from_value(withdraw.clone())?;
+			plan::withdraw(lease.access_mut(), thread, id).await?;
+			return Ok(PostedRequest {
+				message_id: id,
+				plan_review: Some(json!({"status":"withdrawn"})),
+			});
+		}
+		let sender = lease.access_mut().identity.subject.clone();
+		let review = plan::propose(
+			lease.access_mut(),
+			thread,
+			key,
+			&sender,
+			run.id,
+			edit.document,
+			&edit.reason,
+		)
+		.await?;
+		if review["status"] != "reviewing" {
+			return Ok(PostedRequest {
+				message_id: key,
+				plan_review: Some(review),
+			});
+		}
+		let text = format!(
+			"Task Plan proposal {key} from the Graph View. Read task_plan_read to review it.\n\n{}",
+			edit.reason
+		);
+		let (message, _) = posting::post(
+			&f.store,
+			Some(f),
+			lease,
+			thread,
+			ChannelMessageInput {
+				content: text,
+				idempotency_key: key,
+				attachment_ids: vec![],
+				file_versions: vec![],
+			},
+		)
+		.await?;
+		let limit = f.run_message_limit(&run).await?;
+		crate::apps::execution::models::RunInput::admit_channel_message(
+			&mut **lease.tx(),
+			f.config.deployment.as_str(),
+			&run,
+			&message.message,
+			(false, false),
+			limit,
+		)
+		.await?;
+		return Ok(PostedRequest {
+			message_id: message.message.id,
+			plan_review: Some(review),
+		});
+	}
 	let revision = crate::authorization::execution::conductor::saved(lease.access_mut(), thread)
 		.await?
 		.map_or(0, |s| s.revision);
@@ -141,6 +204,7 @@ async fn post_locked(
 	}
 	Ok(PostedRequest {
 		message_id: message.message.id,
+		plan_review: None,
 	})
 }
 

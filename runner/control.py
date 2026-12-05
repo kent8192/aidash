@@ -1053,6 +1053,8 @@ class Runner(AllocationJournal):
                   'container_id': container_id, 'epoch': epoch, 'image': image,
                   'cluster_node': pod['spec']['nodeName']}
         if action == 'v2_limits':
+            from execution_pod import pod_cpu_millis
+            fields['cpu_millis'] = pod_cpu_millis(settings)
             node = self.kube_json(['get', 'node', record['cluster_node'], '-o', 'json'])
             fields['node_allocatable_bytes'] = int(quantity_bytes(node['status']['allocatable']['memory']))
         return self.guard(record, action, protocol='aidash-runner/2', pod_name=name,

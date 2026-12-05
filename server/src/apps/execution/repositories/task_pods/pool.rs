@@ -84,10 +84,21 @@ async fn reconcile_space(
 		.as_ref()
 		.ok_or_else(|| Error::Conflict("Runner unavailable".into()))?
 		.image;
-	let settings = crate::apps::execution::services::execution_pod_command::pod_settings(
+	let mut settings = crate::apps::execution::services::execution_pod_command::pod_settings(
 		&object, tenant, policy, image,
 	)
 	.ok();
+	if let Some(settings) = &mut settings {
+		settings.task_capacity = Some(
+			crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+				&mut *tx,
+				tenant,
+				&policy.task_pods,
+			)
+			.await?
+			.capacity,
+		);
+	}
 	let mut pods = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.select_for_update()
@@ -102,8 +113,10 @@ async fn reconcile_space(
 	let mut work = Vec::new();
 	for pod in pods.iter_mut().filter(|p| p.task_id.is_none()) {
 		if remaining > 0
-			&& settings.as_ref().is_some_and(|s| s.image == pod.image)
-			&& matches!(pod.state.as_str(), "pooled" | "provisioning")
+			&& settings.as_ref().is_some_and(|s| {
+				s.image == pod.image
+					&& recorded_capacity(pod) == s.task_capacity.unwrap_or_default()
+			}) && matches!(pod.state.as_str(), "pooled" | "provisioning")
 		{
 			remaining -= 1;
 			if pod.state == "provisioning" {
@@ -121,15 +134,9 @@ async fn reconcile_space(
 	}
 	let mut request = serde_json::Value::Null;
 	if let Some(mut settings) = settings {
-		let size = PodCapacity::default();
-		let budget = PodCapacity {
-			cpu_millis: settings.cpu.saturating_mul(1000),
-			memory_bytes: settings.memory_bytes,
-			storage_bytes: settings.capacity_bytes,
-		};
-		settings.cpu = size.cpu_millis / 1000;
-		settings.memory_bytes = size.memory_bytes;
-		settings.capacity_bytes = size.storage_bytes;
+		let size = settings.task_capacity.unwrap_or_default();
+		let budget = settings.capacity();
+		settings.use_task_capacity(size);
 		request = serde_json::to_value(&settings)?;
 		for _ in 0..remaining {
 			if !budget.can_place(occupied(&pods), size) {

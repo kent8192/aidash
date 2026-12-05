@@ -328,6 +328,18 @@ def _pod_process_limit_message(limit):
             'Use fewer simultaneous processes, for example make -j4, or stop a Background process and retry.')
 
 
+def pod_cpu_millis(settings):
+    if 'cpu_millis' in settings:
+        millis = settings['cpu_millis']
+        if type(millis) is not int or millis <= 0:
+            raise ValueError('cpu_millis must be a positive integer')
+        return millis
+    cpu = settings['cpu']
+    if type(cpu) is not int or cpu <= 0:
+        raise ValueError('cpu must be a positive integer')
+    return cpu * 1000
+
+
 def execution_manifests(settings, config):
     """Build the durable claim and sandbox Pod for one Scratch Space."""
     import hashlib
@@ -341,11 +353,14 @@ def execution_manifests(settings, config):
     for image in (settings['image'], config['helper_image']):
         if not isinstance(image, str) or not re.search(r'@sha256:[0-9a-f]{64}$', image):
             raise ValueError('execution and helper images must be digest pinned')
-    for key in ('cpu', 'memory_bytes', 'capacity_bytes'):
+    cpu_millis = pod_cpu_millis(settings)
+    max_cpu = config.get('max_cpu', 256)
+    if type(max_cpu) is not int or max_cpu <= 0 or cpu_millis > max_cpu * 1000:
+        raise ValueError('cpu exceeds the Deployment ceiling')
+    for key in ('memory_bytes', 'capacity_bytes'):
         if type(settings[key]) is not int or settings[key] <= 0:
             raise ValueError(key + ' must be a positive integer')
-    for key, ceiling in (('cpu', config.get('max_cpu', 256)),
-                         ('memory_bytes', config.get('max_memory_bytes', 1 << 40)),
+    for key, ceiling in (('memory_bytes', config.get('max_memory_bytes', 1 << 40)),
                          # Unset is no ceiling (#1168 decision 4): the cluster's
                          # storage bounds a volume, and refuses what it cannot provision.
                          ('capacity_bytes', config.get('max_capacity_bytes'))):
@@ -398,27 +413,29 @@ def execution_manifests(settings, config):
     if docker:
         volumes.append({'name': 'docker', 'emptyDir': {'medium': 'Memory'}})
         mounts.append({'name': 'docker', 'mountPath': '/docker-storage'})
-    limits = {'cpu': str(settings['cpu']), 'memory': str(settings['memory_bytes']),
+    cpu_quantity = str(cpu_millis // 1000) if cpu_millis % 1000 == 0 else f'{cpu_millis}m'
+    limits = {'cpu': cpu_quantity, 'memory': str(settings['memory_bytes']),
               'ephemeral-storage': str(1 << 30)}
     podspec = {'runtimeClassName': config['docker_runtime_class'] if docker else config['runtime_class'],
                'restartPolicy': 'Never',
                'automountServiceAccountToken': False, 'enableServiceLinks': False,
                'hostNetwork': False, 'hostPID': False, 'hostIPC': False,
-               'resources': {'limits': {key: limits[key] for key in ('cpu', 'memory')}},
+               'resources': {kind: {key: limits[key] for key in ('cpu', 'memory')}
+                             for kind in ('requests', 'limits')},
                'initContainers': [
                    {'name': 'helpers', 'image': config['helper_image'],
                     'command': ['python3', '-I', '-c',
                                 "import runpy, sys; from pathlib import Path; "
                                 "Path('/opt/aidash/system_changes.py').is_file() or sys.exit(78); "
                                 "runpy.run_path('/opt/aidash/prepare_helpers.py', run_name='__main__')"],
-                    'securityContext': init_security, 'resources': {'limits': limits},
+                    'securityContext': init_security, 'resources': {'requests': limits, 'limits': limits},
                     'volumeMounts': [{'name': 'helpers', 'mountPath': '/helpers'},
                                      {'name': 'scratch', 'mountPath': '/scratch-system'}]},
                    {'name': 'image-root', 'image': settings['image'],
                     'command': base_command('image-environment'), 'terminationMessagePolicy': 'FallbackToLogsOnError',
                     'env': [{'name': key, 'value': ''} for key in ('LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'PYTHONHOME')] +
                            [{'name': 'AIDASH_IMAGE_ID', 'value': settings['image']}],
-                    'securityContext': init_security, 'resources': {'limits': limits},
+                    'securityContext': init_security, 'resources': {'requests': limits, 'limits': limits},
                     'volumeMounts': [{'name': 'image-env', 'mountPath': '/run/aidash-image'},
                                      {'name': 'helpers', 'mountPath': '/.aidash-helpers', 'readOnly': True}]},
                ],
@@ -429,7 +446,7 @@ def execution_manifests(settings, config):
                                'env': [{'name': 'AIDASH_DOCKER_ENABLED', 'value': str(docker).lower()},
                                        {'name': 'AIDASH_POD_UID',
                                         'valueFrom': {'fieldRef': {'fieldPath': 'metadata.uid'}}}],
-                               'securityContext': security, 'resources': {'limits': limits},
+                               'securityContext': security, 'resources': {'requests': limits, 'limits': limits},
                                'volumeMounts': mounts}], 'volumes': volumes}
     podspec['nodeSelector'] = dict(config.get('node_selector', {}))
     podspec['tolerations'] = list(config.get('tolerations', []))
@@ -931,11 +948,11 @@ class ExecutionPodController:
                 continue
             room = node.get('status', {}).get('allocatable', {})
             if 'cpu' in room and 'memory' in room:
-                choices.add((int(quantity_bytes(room['cpu'])), int(quantity_bytes(room['memory']))))
-        if not choices or any(cpu >= settings['cpu'] and mem >= settings['memory_bytes'] for cpu, mem in choices):
+                choices.add((int(1000 * quantity_bytes(room['cpu'])), int(quantity_bytes(room['memory']))))
+        if not choices or any(cpu >= pod_cpu_millis(settings) and mem >= settings['memory_bytes'] for cpu, mem in choices):
             return None
         # Each pair belongs to an actual node; combining maxima could suggest an impossible size.
-        return ', '.join(f'{cpu} CPU / {mem // (1 << 20)} MiB' for cpu, mem in sorted(choices)
+        return ', '.join(f'{cpu / 1000:g} CPU / {mem // (1 << 20)} MiB' for cpu, mem in sorted(choices)
                          if not any(c >= cpu and m >= mem and (c, m) != (cpu, mem) for c, m in choices))
 
     def _check_startup_problem(self, name, pod, settings):
@@ -1390,7 +1407,7 @@ print(json.dumps(r))'''
             'aidash.run/spec-digest': fingerprint,
             'aidash.run/helper-protocol': HELPER_PROTOCOL,
             'aidash.run/command-admission': '1',
-            'aidash.run/command-slots': str(max(1, min(2 * settings['cpu'], settings['memory_bytes'] // (512 << 20),
+            'aidash.run/command-slots': str(max(1, min(pod_cpu_millis(settings) // 500, settings['memory_bytes'] // (512 << 20),
                                                        settings.get('command_slots', 32), self.config.get('max_command_slots', 32)))),
         }
         if 'placement' in settings:

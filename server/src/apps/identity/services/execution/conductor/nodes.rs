@@ -3,7 +3,11 @@ use super::{Access, Error, Federation, Result, Saved};
 use crate::{authorization::peer, database::native};
 use aidash_domain::{
 	NewTask, Run, Task, TaskModel,
-	federation::execution::{Inspection, admission::InspectInput, node_handoff::NodeHandoff},
+	federation::execution::{
+		Inspection,
+		admission::InspectInput,
+		node_handoff::{ConfirmedAttachment, ConfirmedInput, NodeHandoff},
+	},
 	nodes::NodeAddress,
 	registry::EntityRef,
 	tool::conductor,
@@ -18,7 +22,8 @@ use uuid::Uuid;
 pub(super) fn executor() -> EntityRef {
 	EntityRef {
 		id: conductor::ID.into(),
-		version: conductor::VERSION.into(),
+		// Peer admission grants the receiving team Topology tools.
+		version: conductor::TOPOLOGY_VERSION.into(),
 	}
 }
 
@@ -142,6 +147,48 @@ pub(super) async fn apply(
 	Ok(json!({"revision":revision,"violations":[]}))
 }
 
+/// Pin only records from the confirmed messages, without journaling a read for
+/// the sending Conductor. The receiving grant's own lease records these pins.
+pub(super) async fn confirmed_inputs(
+	access: &mut Access,
+	messages: &[aidash_domain::Message],
+) -> Result<Vec<ConfirmedInput>> {
+	let identity = access.identity.clone();
+	let subjects = access.subjects.clone();
+	let context = access.context.clone();
+	let mut reader = access.publisher_view(identity, subjects).await?;
+	reader.context = context;
+	let mut seen = std::collections::BTreeSet::new();
+	let mut inputs = Vec::new();
+	for message in messages.iter().filter(|message| seen.insert(message.id)) {
+		reader.context["subnode_read_threads"] = json!([message.thread_id]);
+		let record = reader
+			.thread_record(message.thread_id, "message", message.id)
+			.await?;
+		let files: Vec<aidash_domain::media::ThreadAttachment> =
+			serde_json::from_value(record["attachments"].clone())?;
+		let mut attachments = Vec::with_capacity(files.len());
+		for file in files {
+			let record = reader
+				.thread_record(message.thread_id, "attachment", file.id)
+				.await?;
+			if record["message_id"] != json!(message.id) {
+				return Err(Error::Forbidden);
+			}
+			attachments.push(ConfirmedAttachment {
+				id: file.id,
+				sha256: serde_json::from_value(record["sha256"].clone())?,
+			});
+		}
+		inputs.push(ConfirmedInput {
+			thread: message.thread_id,
+			message: message.id,
+			attachments,
+		});
+	}
+	Ok(inputs)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handoff(
 	access: &mut Access,
@@ -154,17 +201,28 @@ pub(super) async fn handoff(
 	role: &str,
 	seat: &str,
 	revision: i64,
+	inputs: &[ConfirmedInput],
 ) -> Result<(Task, TaskModel)> {
 	let model = inspect(access, f, run, target).await?;
-	let prior = arrival(access, root.thread_id).await?;
-	let goal = root.goal.as_deref().ok_or(Error::Forbidden)?;
-	let route = NodeHandoff::to_node(
-		prior.as_ref(),
-		f.config.deployment.node(run.node.clone()),
-		target.clone(),
-		run.id,
-		goal,
-	)?;
+	let plan_root;
+	let goal_task = if root.goal.is_some() {
+		root
+	} else {
+		let planner = super::teams::parent_card(access, root.thread_id)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		plan_root = crate::apps::workspaces::repositories::conducted::latest_root(access, planner)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		&plan_root
+	};
+	let prior = arrival(access, goal_task.thread_id).await?;
+	let goal = goal_task.goal.as_deref().ok_or(Error::Forbidden)?;
+	let source = f.config.deployment.node(run.node.clone());
+	let mut route =
+		NodeHandoff::to_node(prior.as_ref(), source.clone(), target.clone(), run.id, goal)?;
+	route.inputs = inputs.to_vec();
+	route.validate(&source, target, Some(goal))?;
 	let input = NewTask {
 		task_model: Some(model.clone()),
 		title: root.title.clone(),
@@ -186,7 +244,13 @@ pub(super) async fn handoff(
 		&Query::update()
 			.table(Alias::new("tasks"))
 			.value(Alias::new("node_handoff"), value.clone())
+			.value(Alias::new("node_handoff_card_id"), root.thread_id)
 			.and_where(Expr::col("id").eq(Expr::value(task.id)))
+			.and_where(
+				Expr::col("node_handoff_card_id")
+					.is_null()
+					.or(Expr::col("node_handoff_card_id").eq(Expr::value(root.thread_id))),
+			)
 			.and_where(
 				Expr::col("node_handoff")
 					.is_null()

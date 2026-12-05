@@ -16,7 +16,7 @@ pub struct ExecutionFence {
 	pub task_generation: NonZeroU64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PodCapacity {
 	pub cpu_millis: u32,
 	pub memory_bytes: u64,
@@ -33,7 +33,144 @@ impl Default for PodCapacity {
 	}
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct PodCapacityOverride {
+	pub cpu_millis: Option<u32>,
+	pub memory_bytes: Option<u64>,
+	pub storage_bytes: Option<u64>,
+}
+
+impl PodCapacityOverride {
+	fn resolve(&self, inherited: PodCapacity) -> PodCapacity {
+		PodCapacity {
+			cpu_millis: self.cpu_millis.unwrap_or(inherited.cpu_millis),
+			memory_bytes: self.memory_bytes.unwrap_or(inherited.memory_bytes),
+			storage_bytes: self.storage_bytes.unwrap_or(inherited.storage_bytes),
+		}
+	}
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PodCapacityPolicy {
+	pub defaults: PodCapacityOverride,
+	pub minimum: PodCapacityOverride,
+	pub maximum: PodCapacityOverride,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PodCapacitySource {
+	BuiltIn,
+	Deployment,
+	Tenant,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct EffectivePodCapacity {
+	pub capacity: PodCapacity,
+	pub cpu_source: PodCapacitySource,
+	pub memory_source: PodCapacitySource,
+	pub storage_source: PodCapacitySource,
+}
+
+impl PodCapacityPolicy {
+	pub fn describe(&self, overrides: &PodCapacityOverride) -> EffectivePodCapacity {
+		fn source(tenant: bool, deployment: bool) -> PodCapacitySource {
+			match (tenant, deployment) {
+				(true, _) => PodCapacitySource::Tenant,
+				(false, true) => PodCapacitySource::Deployment,
+				(false, false) => PodCapacitySource::BuiltIn,
+			}
+		}
+		EffectivePodCapacity {
+			capacity: overrides.resolve(self.defaults.resolve(PodCapacity::default())),
+			cpu_source: source(
+				overrides.cpu_millis.is_some(),
+				self.defaults.cpu_millis.is_some(),
+			),
+			memory_source: source(
+				overrides.memory_bytes.is_some(),
+				self.defaults.memory_bytes.is_some(),
+			),
+			storage_source: source(
+				overrides.storage_bytes.is_some(),
+				self.defaults.storage_bytes.is_some(),
+			),
+		}
+	}
+
+	pub fn validate(&self) -> crate::Result<()> {
+		let minimum = self.minimum.resolve(Self::MINIMUM);
+		let maximum = self.maximum.resolve(Self::MAXIMUM);
+		if !minimum.contains(Self::MINIMUM)
+			|| !maximum.contains(minimum)
+			|| !Self::MAXIMUM.contains(maximum)
+		{
+			return Err(crate::Error::Invalid(
+				"Invalid Deployment Task Pod capacity bounds".into(),
+			));
+		}
+		self.check_override("Deployment defaults", &PodCapacityOverride::default())
+	}
+
+	const MINIMUM: PodCapacity = PodCapacity {
+		cpu_millis: 1,
+		memory_bytes: 64 << 20,
+		storage_bytes: 1,
+	};
+	const MAXIMUM: PodCapacity = PodCapacity {
+		cpu_millis: 256_000,
+		memory_bytes: 1 << 40,
+		storage_bytes: i64::MAX as u64,
+	};
+
+	pub fn check_override(
+		&self,
+		scope: &str,
+		overrides: &PodCapacityOverride,
+	) -> crate::Result<()> {
+		let capacity = self.describe(overrides).capacity;
+		let minimum = self.minimum.resolve(Self::MINIMUM);
+		let maximum = self.maximum.resolve(Self::MAXIMUM);
+		for (name, value, min, max) in [
+			(
+				"cpu_millis",
+				u64::from(capacity.cpu_millis),
+				u64::from(minimum.cpu_millis),
+				u64::from(maximum.cpu_millis),
+			),
+			(
+				"memory_bytes",
+				capacity.memory_bytes,
+				minimum.memory_bytes,
+				maximum.memory_bytes,
+			),
+			(
+				"storage_bytes",
+				capacity.storage_bytes,
+				minimum.storage_bytes,
+				maximum.storage_bytes,
+			),
+		] {
+			if !(min..=max).contains(&value) {
+				return Err(crate::Error::Invalid(format!(
+					"Task Pod {name} for {scope} is {value}; expected {min} through {max}"
+				)));
+			}
+		}
+		Ok(())
+	}
+}
+
 impl PodCapacity {
+	fn contains(self, requested: Self) -> bool {
+		self.cpu_millis >= requested.cpu_millis
+			&& self.memory_bytes >= requested.memory_bytes
+			&& self.storage_bytes >= requested.storage_bytes
+	}
+
 	/// Occupied storage includes PVCs retained by stopped Pods.
 	pub fn can_place(self, occupied: Self, next: Self) -> bool {
 		occupied
@@ -103,6 +240,39 @@ impl ExecutionPod {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn task_pod_settings_report_each_source_and_fit_an_eight_gib_space() {
+		let mut policy = PodCapacityPolicy::default();
+		let defaults = policy.describe(&PodCapacityOverride::default());
+		assert_eq!(defaults.capacity, PodCapacity::default());
+		assert_eq!(defaults.storage_source, PodCapacitySource::BuiltIn);
+
+		policy.defaults.storage_bytes = Some(8 << 30);
+		let tenant = PodCapacityOverride {
+			cpu_millis: Some(750),
+			..Default::default()
+		};
+		let size = policy.describe(&tenant);
+		assert_eq!(size.cpu_source, PodCapacitySource::Tenant);
+		assert_eq!(size.memory_source, PodCapacitySource::BuiltIn);
+		assert_eq!(size.storage_source, PodCapacitySource::Deployment);
+		let empty = PodCapacity {
+			cpu_millis: 0,
+			memory_bytes: 0,
+			storage_bytes: 0,
+		};
+		assert!(size.capacity.can_place(empty, size.capacity));
+
+		policy.maximum.cpu_millis = Some(1200);
+		let invalid = PodCapacityOverride {
+			cpu_millis: Some(1500),
+			..Default::default()
+		};
+		assert!(policy.check_override("tenant", &tenant).is_ok());
+		let error = policy.check_override("tenant", &invalid).unwrap_err();
+		assert!(error.to_string().contains("cpu_millis for tenant is 1500"));
+	}
 
 	#[test]
 	fn lease_boundary_refuses_late_renewals_and_commands() {

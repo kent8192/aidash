@@ -1,0 +1,36 @@
+//! Independent subscriptions from conducted Root Tasks to Duty observations.
+use chrono::{DateTime, Utc};
+use reinhardt::{db::orm::Json, model};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[model(app_label = "workspaces", table_name = "duty_plan_waits")]
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct DutyPlanWait {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub thread_id: Uuid,
+	#[field]
+	pub root_task_id: Uuid,
+	#[field]
+	pub run_id: Uuid,
+	#[field]
+	pub duty_id: Uuid,
+	#[field]
+	pub trigger_id: Uuid,
+	#[field(field_type = "text")]
+	pub requester: String,
+	#[field]
+	pub matches: Json<serde_json::Value>,
+	#[field(field_type = "text")]
+	pub condition: String,
+	#[field(null = true)]
+	pub event_id: Option<Uuid>,
+	#[field(null = true)]
+	pub released_at: Option<DateTime<Utc>>,
+	#[field]
+	pub observation_only: bool,
+}

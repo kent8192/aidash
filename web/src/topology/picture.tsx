@@ -342,9 +342,6 @@ export function TopologyPicture({
               <p>
                 {t("model")} · {p.model ?? "—"}
               </p>
-              <p>
-                {t("tools")} · {p.tools?.join(", ") || "—"}
-              </p>
               <p>{p.why}</p>
               <p>
                 {threadList(p.id).map((l) => (

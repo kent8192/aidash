@@ -36,7 +36,30 @@ pub struct Notice {
 	pub messages: Vec<String>,
 }
 
+pub const CIRCULAR_WAIT: &str = "This ask would create a circular wait.";
+
 impl Work {
+	/// Report cycles among actual outstanding asks after work changes hands.
+	pub fn wait_cycle(&self) -> Option<Vec<&str>> {
+		let participants: Vec<_> = self.waiting.iter().map(String::as_str).collect();
+		let by_id: BTreeMap<_, _> = participants
+			.iter()
+			.enumerate()
+			.map(|(index, id)| (*id, index))
+			.collect();
+		let mut edges = vec![vec![]; participants.len()];
+		for piece in &self.pieces {
+			if let Some(asker) = piece.asker.as_deref()
+				&& let (Some(&from), Some(&to)) =
+					(by_id.get(asker), by_id.get(piece.holder.as_str()))
+			{
+				edges[from].push(to);
+			}
+		}
+		super::task_plan::find_cycle(&edges)
+			.map(|cycle| cycle.into_iter().map(|index| participants[index]).collect())
+	}
+
 	pub fn unfinished(&self, member: &str) -> bool {
 		self.waiting.contains(member) || self.pieces.iter().any(|p| p.holder == member)
 	}
@@ -120,7 +143,7 @@ impl Work {
 		let mut checked = BTreeSet::new();
 		while let Some(participant) = pending.pop() {
 			if participant == from {
-				return Err("This ask would create a circular wait.");
+				return Err(CIRCULAR_WAIT);
 			}
 			if self.waiting.contains(participant) && checked.insert(participant) {
 				pending.extend(self.pieces.iter().filter_map(|piece| {

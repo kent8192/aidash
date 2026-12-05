@@ -431,6 +431,7 @@ impl GrantScope for Scope {
 		task: &Task,
 		metadata: &Value,
 	) -> Result<u64> {
+		let handoff = self.node_handoff(task.id).await?;
 		let result: NativeResult<u64> = async {
 			let identity = self.access.identity.clone();
 			let access = &mut *self.access;
@@ -440,7 +441,7 @@ impl GrantScope for Scope {
 				input.task_model.as_ref(),
 			)
 			.await?;
-			Ok({
+			let inserted = {
 				let query_bind_1 = input.id;
 				let query_bind_2 = task.id;
 				let query_bind_3 = task.revision;
@@ -526,7 +527,25 @@ impl GrantScope for Scope {
 				.execute(&mut **access.tx)
 				.await?
 			}
-			.rows_affected())
+			.rows_affected();
+			if inserted == 1
+				&& let Some(handoff) = handoff
+			{
+				for result in handoff.inputs {
+					let mut sources = vec![("message".into(), result.message)];
+					sources.extend(
+						result
+							.attachments
+							.into_iter()
+							.map(|file| ("attachment".into(), file.id)),
+					);
+					crate::apps::federation::remote::models::AuthorizationRemoteGrantRead::record_sources(
+						&mut **access.tx, input.id, result.thread, &sources,
+					)
+					.await?;
+				}
+			}
+			Ok(inserted)
 		}
 		.await;
 		result.map_err(Into::into)
