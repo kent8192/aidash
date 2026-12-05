@@ -54,6 +54,8 @@ def main():
     parser.add_argument("--observe-allocations", action="store_true",
                         help="Capture allowlisted provider evidence before the controller observes it")
     parser.add_argument('--execution-pods', action='store_true', help='Enable protocol 2 admission')
+    parser.add_argument('--prepare-execution-pod-cache', action='store_true',
+                        help='Install and describe the node cache before the CI Pod dependencies exist')
     parser.add_argument('--helper-image', help='Digest-pinned Execution Pod base image built with --target pod-base')
     parser.add_argument('--base-apply-immediately', action='store_true',
                         help='Apply Execution Pod base changes immediately')
@@ -172,15 +174,20 @@ Path('/opt/aidash').mkdir(exist_ok=True)
     run(docker + ["python3", "-c", "from pathlib import Path; import sys; Path('/opt/aidash/node_guard.py').write_bytes(sys.stdin.buffer.read())"],
         data=(ROOT / "runner" / "node_guard.py").read_bytes())
 
-    if args.execution_pods:
+    prepare_cache = args.execution_pods or args.prepare_execution_pod_cache
+    cache_path = '/var/lib/aidash-node-cache'
+    cache_bytes = str(200 << 30)
+    if prepare_cache:
         for module in ('node_cache', 'base_transfer', 'runner_journal'):
             run(docker + ['python3', '-c',
                           "from pathlib import Path; import sys; Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())",
                           '/opt/aidash/' + module + '.py'],
                 data=(ROOT / 'runner' / (module + '.py')).read_bytes())
 
-    cache_environment = ('Environment=AIDASH_NODE_CACHE=/var/lib/aidash-node-cache AIDASH_NODE_CACHE_BYTES='
-                         + str(200 << 30)) if args.execution_pods else ''
+    cache_environment = (
+        f'Environment=AIDASH_NODE_CACHE={cache_path} AIDASH_NODE_CACHE_BYTES={cache_bytes}'
+        if prepare_cache else ''
+    )
     service = f"""[Unit]
 Description=Aidash isolated runtime writer guardian
 After=containerd.service
@@ -236,12 +243,17 @@ WantedBy=multi-user.target
         },
     }
     write_private(directory / "profile.json", json.dumps(profile, indent=2) + "\n")
+    cache = {
+        'cache_node': node,
+        'cache_command': docker + ['env', 'AIDASH_CTR_BINARY=' + ctr,
+                                   'AIDASH_NODE_CACHE=' + cache_path,
+                                   'AIDASH_NODE_CACHE_BYTES=' + cache_bytes,
+                                   'python3', '-I', '/opt/aidash/node_cache.py'],
+    }
+    if args.prepare_execution_pod_cache:
+        write_private(directory / 'execution-pod-cache.json', json.dumps(cache, indent=2) + '\n')
     if args.execution_pods:
-        execution_pods = {'enabled': True, 'cache_node': node,
-                          'cache_command': docker + ['env', 'AIDASH_CTR_BINARY=' + ctr,
-                                                     'AIDASH_NODE_CACHE=/var/lib/aidash-node-cache',
-                                                     'AIDASH_NODE_CACHE_BYTES=' + str(200 << 30),
-                                                     'python3', '-I', '/opt/aidash/node_cache.py'],
+        execution_pods = {'enabled': True, **cache,
                           'helper_image': args.helper_image, 'storage_class': args.storage_class,
                           'base_apply_immediately': args.base_apply_immediately,
                           'proxy_endpoint': args.proxy_endpoint, 'proxy_namespace': args.proxy_namespace,

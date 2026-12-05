@@ -1503,10 +1503,44 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		ScriptReply::TimedOut => Some("COMMAND_TIMED_OUT"),
 		ScriptReply::NeverRan => Some("the script did not run: base64: command not found"),
 	};
+	// Only Pod allocations accepted by this mock can be renewed.
+	let pod = Arc::new(std::sync::Mutex::new(None::<Value>));
+	let observed_pod = Arc::clone(&pod);
+	runner.handle(rest::get("/v3/task-pods/leases").respond_with(move |_| {
+		let pods: Vec<_> = observed_pod.lock().unwrap().iter().cloned().collect();
+		MockResponse::json(json!({"observed_at":chrono::Utc::now().timestamp(),"pods":pods}))
+	}));
 	runner.handle(
-		rest::post("/v3/tasks/:task/pods/ensure").respond(MockResponse::json(
-			json!({"protocol":"aidash-runner/3","pod":"duty-pod","claim":"duty-claim"}),
-		)),
+		rest::post("/v3/task-pods/leases/confirm")
+			.respond(MockResponse::json(json!({"confirmed":true}))),
+	);
+	runner.handle(
+		rest::post("/v3/tasks/:task/pods/ensure").respond_with(move |request| {
+			let body: Value = request.body_json().unwrap();
+			let placement = &body["placement"];
+			*pod.lock().unwrap() = Some(json!({
+				"pod_id":placement["pod_id"],"generation":placement["pod_generation"],"ready":true
+			}));
+			MockResponse::json(
+				json!({"protocol":"aidash-runner/3","pod":"duty-pod","claim":"duty-claim"}),
+			)
+		}),
+	);
+	// Stint checkpoints need no local archive on network storage. Completion
+	// requests a snapshot so it can inspect and release the mock's empty upper.
+	runner.handle(
+		rest::post("/v3/tasks/:task/layer/checkpoint").respond_with(|request| {
+			let body: Value = request.body_json().unwrap();
+			MockResponse::json(json!({"local":body["snapshot"] == true}))
+		}),
+	);
+	runner.handle(
+		rest::post("/v3/tasks/:task/layer/manifest")
+			.respond(MockResponse::json(json!({"entries":[],"next":null}))),
+	);
+	runner.handle(
+		rest::post("/v3/tasks/:task/layer/release")
+			.respond(MockResponse::json(json!({"released":true}))),
 	);
 	runner.handle(
 		rest::post("/v3/tasks/:task/commands/submit")
@@ -1628,6 +1662,8 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 			assert_eq!(finished.phase(), RunPhase::Completed, "{finished:?}");
 			// Paged output is read whole: only the stdout after the mark remains.
 			assert_eq!(results, [stdout]);
+			assert!(runner.calls_to("/v3/tasks/:task/layer/manifest").count() > 0);
+			assert!(runner.calls_to("/v3/tasks/:task/layer/release").count() > 0);
 		}
 		Some(reason) => {
 			assert_eq!(finished.phase(), RunPhase::Failed, "{finished:?}");

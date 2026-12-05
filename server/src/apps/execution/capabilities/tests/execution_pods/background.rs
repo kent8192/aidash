@@ -85,12 +85,11 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 	let p = pod.await;
 	let run = p.admit().await;
 	let space = p.scratch_space(&run).await;
-	let worker = CapabilityWorker::start(&p);
+	let _worker = CapabilityWorker::start(&p);
 	let (status, admitted) = p.shell(run.id, background("serve", false)).await;
 	assert_eq!(status, 200, "{admitted}");
 	let mine = admitted["operation_id"].clone();
 	p.poll_until(run.id, &mine, &["running"]).await;
-	drop(worker);
 	// Another Run's process in the same Pod.
 	let other = Uuid::new_v4().to_string();
 	p.runner.lock().commands.insert(
@@ -150,7 +149,15 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 	assert_eq!(stops[1]["status"], "stopped", "{}", stops[1]);
 	// Only this Run's process was stopped, and every list named the Pod.
 	let stopped = p.runner.bodies("/v2/background/stop");
-	assert_eq!(stopped, vec![json!({"operation_id":mine})]);
+	assert_eq!(stopped.len(), 1);
+	assert_eq!(stopped[0]["operation_id"], mine);
+	let submitted = p.runner.bodies("/v2/commands/submit");
+	assert_eq!(stopped[0]["placement"], submitted[0]["placement"]);
+	assert!(
+		stopped[0]["lease_expires_at"]
+			.as_i64()
+			.is_some_and(|expires| expires > chrono::Utc::now().timestamp())
+	);
 	assert!(
 		p.runner
 			.bodies("/v2/background/list")
@@ -159,7 +166,6 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 	);
 	assert_eq!(p.runner.lock().commands[&other].result["status"], "running");
 	// The worker then records the process's end.
-	let _worker = CapabilityWorker::start(&p);
 	let result = p.operation_until(&mine, "cancelled").await;
 	assert_eq!(result["termination_confirmed"], true, "{result}");
 	p.close().await;
@@ -172,7 +178,7 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 async fn a_finished_run_stops_foreground_commands_and_keeps_background_ones(#[future] pod: Pod) {
 	let p = pod.await;
 	let run = p.admit().await;
-	let worker = CapabilityWorker::start(&p);
+	let _worker = CapabilityWorker::start(&p);
 	let (_, foreground) = p
 		.shell(
 			run.id,
@@ -184,12 +190,9 @@ async fn a_finished_run_stops_foreground_commands_and_keeps_background_ones(#[fu
 	let kept = kept["operation_id"].clone();
 	p.poll_until(run.id, &foreground, &["running"]).await;
 	p.poll_until(run.id, &kept, &["running"]).await;
-	drop(worker);
-
 	// Act: the model answers, so the Run completes.
 	let current = p.drive(run.id).await;
 	assert!(current.phase().is_terminal(), "{:?}", current.state);
-	let _worker = CapabilityWorker::start(&p);
 	let result = p.operation_until(&foreground, "cancelled").await;
 
 	// Assert

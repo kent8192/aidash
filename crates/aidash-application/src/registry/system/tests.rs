@@ -464,6 +464,48 @@ async fn seeding_adds_the_default_embedding_to_every_registry_and_repeats_safely
 }
 
 #[tokio::test]
+async fn preinstalled_office_skills_stay_out_of_the_system_catalog() {
+	use aidash_domain::registry::rules::skill_files;
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut writer = Writer::default();
+	crate::registry::office::preinstall(&mut writer)
+		.await
+		.unwrap();
+
+	for id in [
+		"anthropic-office.pptx",
+		"anthropic-office.docx",
+		"anthropic-office.xlsx",
+	] {
+		let entry = writer.definition(id, "1.0.0").await.unwrap();
+		assert_eq!(entry.kind, "skill");
+		assert_eq!(entry.config["license"], "Apache-2.0");
+		let files = skill_files(&entry).unwrap();
+		assert!(files.iter().any(|file| {
+			file.path == "LICENSE.txt"
+				&& file.content.contains("Apache License")
+				&& file.content.contains("Version 2.0")
+		}));
+		let reference = EntityRef {
+			id: entry.id.clone(),
+			version: entry.version.clone(),
+		};
+		assert!(!is_builtin(&entry));
+		assert!(!builtin_reference(&reference));
+		reject_owner_definition(&entry).unwrap();
+		writer.entries.remove(&(id.into(), "1.0.0".into()));
+	}
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	assert!(
+		!writer
+			.entries
+			.keys()
+			.any(|(id, _)| id.starts_with("anthropic-office."))
+	);
+}
+
+#[tokio::test]
 async fn seeding_keeps_the_original_workspace_read_and_adds_a_new_version() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let mut writer = Writer::default();

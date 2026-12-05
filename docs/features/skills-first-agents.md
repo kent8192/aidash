@@ -23,8 +23,32 @@ validates YAML `name` and `description` fields, preserves the complete Markdown
 (including license metadata), and lets the Deployment Administrator review all imported text
 before saving. Private repositories, arbitrary hosts, packs, and archive URLs
 are not supported by this importer.
-The UI links to the Anthropic and OpenAI Skills repositories; it does not bundle or
-relicense their content. Register a new version when adopting an upstream update.
+The UI links to the Anthropic and OpenAI Skills repositories. Register a new
+version when adopting an upstream update.
+
+## Preinstalled Office Skills
+
+New Tenant Registries receive **PowerPoint (Anthropic, Apache-2.0)**,
+**Word (Anthropic, Apache-2.0)**, and **Excel (Anthropic, Apache-2.0)**.
+Approve the formats you need in Catalog and bind
+`anthropic-office.pptx@1.0.0`, `anthropic-office.docx@1.0.0`, or
+`anthropic-office.xlsx@1.0.0` to the Agent. Give the Agent
+an approved command capability in its Scratch Space and an approved way to
+deliver the resulting file. Binding a Skill does not grant either permission.
+To remove a format from an Agent, register a new Agent version without that
+Skill Binding. To disable it for a Node, withdraw its Catalog Approval. The
+Registry retains version history and startup leaves approval decisions intact.
+With deferred exposure, load one Office Skill at a time or set
+`exposure.skill_bytes` to at least `65536` to keep all three loaded together
+on a model with sufficient context.
+
+The standard execution image supplies the matching Skill revision, scripts,
+schemas, Office libraries, and LibreOffice. Existing Scratch Spaces that
+still use an older system image must switch to an updated image or use a new
+Scratch Space. The licensed sources and attribution are listed in
+[Third-party notices](../../THIRD_PARTY_NOTICES.md#anthropic-office-skills).
+
+## Loading Skills during a Run
 
 At runtime, an Agent under the legacy Exposure policy sees the Skill instructions
 and the paths of its bundled files. It can read those files on demand with
