@@ -42,5 +42,39 @@ pub trait OperationReconciliationScope: Send {
 	async fn upload_files(&mut self, operation: &Snapshot) -> Result<Vec<MountedFile>>;
 	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>>;
 	async fn event(&mut self, data: Value) -> Result<()>;
+	async fn read_external_material(
+		&mut self,
+		_source: &crate::external_agent::ResolvedMaterial,
+		_offset: u64,
+	) -> Result<Vec<u8>> {
+		Err(crate::Error::Forbidden)
+	}
+	async fn retain_external_artifacts(
+		&mut self,
+		_job: Uuid,
+		_files: &[crate::external_agent::TransferFile],
+	) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
+	async fn record_external_agent_history(
+		&mut self,
+		_run: Uuid,
+		_exchange: Uuid,
+		_records: Vec<Value>,
+	) -> Result<()> {
+		Err(crate::Error::Forbidden)
+	}
+	async fn open_external_agent_handover(
+		&mut self,
+		_operation: Uuid,
+		_job: Uuid,
+		_harness: &str,
+		_token: &str,
+	) -> Result<Uuid> {
+		Err(crate::Error::Forbidden)
+	}
+	async fn close_external_agent_handover(&mut self, _request: Uuid, _done: bool) -> Result<()> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()>;
 }

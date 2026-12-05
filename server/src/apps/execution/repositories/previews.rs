@@ -203,6 +203,43 @@ async fn root_person(store: &Store, run: Uuid, tenant: &str) -> NativeResult<Opt
 		.map(|grant| grant.root_subject))
 }
 
+async fn require_handover_target(
+	access: &mut Access,
+	run: Uuid,
+	request: Uuid,
+	target: &crate::apps::execution::services::human_interaction::HandoverTarget,
+) -> NativeResult<()> {
+	use crate::apps::execution::services::human_interaction::HandoverTarget;
+	if let HandoverTarget::ExternalAgent {
+		external_agent_operation,
+		external_agent_job,
+	} = target
+	{
+		// This also denies a lookalike request if a generic human tool tries to
+		// point its own prompt at another Run or operation.
+		use crate::apps::execution::capabilities::models::CoreOperations;
+		let row = CoreOperations::objects()
+			.filter(CoreOperations::field_id().eq(*external_agent_operation))
+			.filter(CoreOperations::field_tenant().eq(&access.identity.tenant))
+			.filter(CoreOperations::field_run_id().eq(run))
+			.filter(CoreOperations::field_kind().eq(aidash_domain::external_agent::TOOL))
+			.filter(CoreOperations::field_state().eq("running"))
+			.all_with_executor(&mut **access.tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.pop()
+			.ok_or_else(|| NativeError::Conflict("BROWSER_UNAVAILABLE".into()))?;
+		let result = &row.result.0;
+		if aidash_application::external_agent::login_job(result) != Some(*external_agent_job)
+			|| result["login"]["request"] != serde_json::json!(request)
+			|| !result["login"]["completed"].is_null()
+		{
+			return Err(NativeError::Conflict("BROWSER_UNAVAILABLE".into()));
+		}
+	}
+	Ok(())
+}
+
 impl Scope<'_> {
 	/// Check that the request is an open Browser Handover the caller may open
 	/// the screen of, and return its parsed prompt. The caller is the person at
@@ -235,6 +272,7 @@ impl Scope<'_> {
 		if screen.run_id != row.run_id.to_string() {
 			return Err(NativeError::Forbidden);
 		}
+		require_handover_target(self.access, row.run_id, request, &screen.target).await?;
 		Ok(screen)
 	}
 
@@ -1112,6 +1150,7 @@ impl Gateway {
 			}
 			let screen =
 				crate::apps::execution::services::human_interaction::handover_screen(&row.prompt)?;
+			require_handover_target(&mut access, row.run_id, request_id, &screen.target).await?;
 			Ok(screen.screen_token)
 		}
 		.await;

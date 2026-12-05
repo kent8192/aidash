@@ -13,6 +13,7 @@ pub mod drive;
 pub mod duties;
 pub mod embedding;
 pub mod execution;
+pub mod external_agent;
 pub mod federation;
 pub mod flows;
 pub mod lifecycle;

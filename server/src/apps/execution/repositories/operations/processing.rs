@@ -71,8 +71,8 @@ impl OperationProcessingRepository for Repository<'_> {
 		result.map_err(Into::into)
 	}
 	async fn receipts(&self, after: Uuid) -> Result<Vec<Receipt>> {
-		let result: NativeResult<Vec<(Uuid, String, Option<String>, String)>> = async {
-			let rows: Vec<(Uuid, String, Option<String>, String)> = {
+		let result: NativeResult<Vec<(Uuid, String, Option<String>, String, String)>> = async {
+			let rows: Vec<(Uuid, String, Option<String>, String, String)> = {
 				let query_bind_1 = after;
 				let acknowledged = Expr::col("result").binary(
 					reinhardt::query::BinOper::PgOperator(
@@ -82,7 +82,7 @@ impl OperationProcessingRepository for Repository<'_> {
 				);
 				crate::database::native::query_as(
 					&Query::select()
-						.columns(["id", "digest", "runner_instance", "state"].map(Alias::new))
+						.columns(["id", "digest", "runner_instance", "state", "kind"].map(Alias::new))
 						.from(Alias::new("core_operations"))
 						// Ordinary uncertain reconciliation historically omitted the
 						// ACK flag. Its stopped receipts still need output adoption.
@@ -124,7 +124,7 @@ impl OperationProcessingRepository for Repository<'_> {
 						.limit(16)
 						.to_string(PostgresQueryBuilder),
 				)
-				.columns(&["id", "digest", "runner_instance", "state"])
+				.columns(&["id", "digest", "runner_instance", "state", "kind"])
 				.fetch_all(self.store.pool.in_scope(&MAINTENANCE))
 				.await?
 			};
@@ -134,11 +134,12 @@ impl OperationProcessingRepository for Repository<'_> {
 		result
 			.map(|rows| {
 				rows.into_iter()
-					.map(|(id, digest, runner_instance, state)| Receipt {
+					.map(|(id, digest, runner_instance, state, kind)| Receipt {
 						id,
 						digest,
 						runner_instance,
 						uncertain: state == "uncertain",
+						external_agent: kind == aidash_domain::external_agent::TOOL,
 					})
 					.collect()
 			})

@@ -995,6 +995,13 @@ _Avoid_: Cluster (a retired Registry kind), Coordinator (a retired Cluster role)
 The way an outside agent harness, such as Claude Code, Codex or an ACP client, hands work to an Aidash Agent and follows it in the name of the person who signed the harness in: the Deployment's MCP entrance and the local ACP command that speaks to it. Answers it gives to approvals and questions count as that person's, and record that they came through it. It is neither Federation, which joins Nodes, nor a Host connection, which leaves the Deployment.
 _Avoid_: ACP server, MCP server (unqualified), outward adapter, connector
 
+**External harness**:
+An agent program an Aidash Agent calls to do part of its Task, such as preparing slides from a brief. The Aidash Agent decides how to use the result and remains responsible for completing the Task.
+_Avoid_: Harness Bridge, model provider
+
+**External Agent**:
+The participant in a Task's work history that performs delegated work through an External harness. A record attributed to this participant may describe a request Aidash sent or an event it received from the harness.
+
 **Thread Attachment**:
 A file a person or an Agent posts together with one message in a Thread. Every reader of the Thread sees that it is there; an Agent's model sees its content only after that Agent selects it, under its own Run's authority. Its content belongs to the message.
 _Avoid_: attachment (unqualified), upload, channel attachment

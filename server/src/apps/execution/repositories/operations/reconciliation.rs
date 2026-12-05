@@ -1,5 +1,5 @@
 //! Owned Access scopes retain authority locks, atomic publication and object guards.
-use super::Operation;
+use super::{Operation, external_agent_observations as observations};
 use crate::apps::execution::capabilities::{
 	serializers::contracts::Area as NativeArea,
 	services::{operations, service, sessions},
@@ -40,6 +40,8 @@ struct Scope<'a> {
 	access: Access,
 	run: Option<Run>,
 	area: Option<NativeArea>,
+	external_agent_phase: Option<&'static str>,
+	external_agent_transition: Option<observations::Transition>,
 }
 fn domain(operation: &Operation) -> Snapshot {
 	Snapshot {
@@ -128,6 +130,8 @@ impl OperationReconciliationRepository for Repository<'_> {
 			access,
 			run: None,
 			area: None,
+			external_agent_phase: None,
+			external_agent_transition: None,
 		}))
 	}
 	async fn withdraw(&self, snapshot: &Snapshot) -> Result<()> {
@@ -197,6 +201,9 @@ impl OperationReconciliationScope for Scope<'_> {
 			},
 			operation: domain(&operation),
 		};
+		if result.operation.kind == aidash_domain::external_agent::TOOL {
+			self.external_agent_phase = Some(observations::phase(&result.operation));
+		}
 		self.run = Some(run);
 		self.area = Some(area);
 		Ok(result)
@@ -242,9 +249,15 @@ impl OperationReconciliationScope for Scope<'_> {
 		.map_err(Into::into)
 	}
 	async fn persist(&mut self, operation: &Snapshot) -> Result<()> {
-		super::persist(&mut self.access, &native(operation))
-			.await
-			.map_err(Into::into)
+		super::persist(&mut self.access, &native(operation)).await?;
+		if let Some(previous) = self.external_agent_phase {
+			let current = observations::phase(operation);
+			if current != previous {
+				self.external_agent_transition =
+					Some(observations::Transition::new(operation, previous, current));
+			}
+		}
+		Ok(())
 	}
 	async fn health(&mut self, cancelling: bool, python: bool) -> Result<Value> {
 		if cancelling {
@@ -284,6 +297,117 @@ impl OperationReconciliationScope for Scope<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn read_external_material(
+		&mut self,
+		material: &aidash_application::external_agent::ResolvedMaterial,
+		offset: u64,
+	) -> Result<Vec<u8>> {
+		let run = self.run.as_ref().expect("reconciliation scope loaded");
+		aidash_application::external_agent::read_material_part(
+			&mut crate::bootstrap::file_scope(Some(self.store), &mut self.access, Some(run)),
+			&run.metadata(),
+			material,
+			offset,
+		)
+		.await
+	}
+	async fn retain_external_artifacts(
+		&mut self,
+		job: Uuid,
+		files: &[aidash_application::external_agent::TransferFile],
+	) -> Result<Value> {
+		let run = self.run.as_ref().expect("reconciliation scope loaded");
+		let area = self.area.as_ref().expect("reconciliation scope loaded");
+		sessions::authorize(&mut self.access, area, "file.write").await?;
+		let pod = crate::apps::execution::repositories::operations::pods::tool_context(
+			self.store,
+			&mut self.access,
+			&run.metadata(),
+		)
+		.await?
+		.ok_or_else(|| {
+			aidash_application::Error::Conflict("Scratch Space is unavailable".into())
+		})?;
+		let runner = crate::bootstrap::operation_runner(self.store)?;
+		super::external_agent_artifacts::retain(
+			&runner,
+			&pod,
+			run.id,
+			job,
+			self.store.capabilities.0.working_bytes,
+			files,
+		)
+		.await
+	}
+	async fn record_external_agent_history(
+		&mut self,
+		run: Uuid,
+		exchange: Uuid,
+		records: Vec<Value>,
+	) -> Result<()> {
+		use crate::apps::execution::repositories::external_agent_history;
+		let tenant = self.access.identity.tenant.clone();
+		external_agent_history::capture(&mut self.access.tx, &tenant, run, exchange, records)
+			.await
+			.map_err(Into::into)
+	}
+	async fn open_external_agent_handover(
+		&mut self,
+		operation: Uuid,
+		job: Uuid,
+		harness: &str,
+		token: &str,
+	) -> Result<Uuid> {
+		use crate::apps::execution::services::human_interaction::{HandoverFacts, HandoverTarget};
+		let run = self.run.as_ref().expect("reconciliation scope loaded");
+		let product = match harness {
+			"codex" => "ChatGPT (Codex)",
+			"claude_code" => "Claude Code",
+			"antigravity" => "Antigravity",
+			_ => {
+				return Err(aidash_application::Error::Invalid(
+					"unknown External Agent".into(),
+				));
+			}
+		};
+		let facts = HandoverFacts {
+			reason: format!("Sign in to {product} using the account you want this Task to use."),
+			run_id: run.id.to_string(),
+			screen_token: token.into(),
+			target: HandoverTarget::ExternalAgent {
+				external_agent_operation: operation,
+				external_agent_job: job,
+			},
+		};
+		let resource = self.access.resource("run", run.id, json!({}));
+		self.access.require(&resource, "human.request").await?;
+		let tx = self.access.tx.as_mut();
+		crate::apps::execution::models::HumanRequest::require_active_run(tx, run.id).await?;
+		let request = self
+			.store
+			.human_request_in(
+				tx,
+				run,
+				aidash_domain::browser::HANDOVER_REQUEST_KIND,
+				&serde_json::to_string(&facts)?,
+				&format!("external-agent-login:{job}"),
+			)
+			.await?;
+		Ok(request.id)
+	}
+	async fn close_external_agent_handover(&mut self, request: Uuid, done: bool) -> Result<()> {
+		let tx = self.access.tx.as_mut();
+		use crate::apps::execution::models::HumanRequest as HumanRequestRecord;
+		if HumanRequestRecord::read_in(tx, request, false)
+			.await?
+			.is_some_and(|row| row.response.is_none())
+		{
+			self.store
+				.answer_in(tx, request, json!({"done": done}), "system")
+				.await?;
+		}
+		Ok(())
+	}
 	async fn event(&mut self, data: Value) -> Result<()> {
 		self.store
 			.event(
@@ -298,10 +422,15 @@ impl OperationReconciliationScope for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
-		let Scope { access, .. } = *self;
-		access
-			.finish(result.map_err(Into::into))
-			.await
-			.map_err(Into::into)
+		let Scope {
+			access,
+			external_agent_transition,
+			..
+		} = *self;
+		access.finish(result.map_err(Into::into)).await?;
+		if let Some(transition) = external_agent_transition {
+			transition.record();
+		}
+		Ok(())
 	}
 }

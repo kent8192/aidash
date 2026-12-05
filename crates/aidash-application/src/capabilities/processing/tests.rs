@@ -145,6 +145,7 @@ impl OperationProcessingRepository for Repository {
 				digest,
 				runner_instance,
 				uncertain: false,
+				external_agent: false,
 			})
 			.collect())
 	}
@@ -287,6 +288,7 @@ async fn stopped_output_keeps_logs_without_adopting_working_files(repository: Re
 		digest: "digest-one".into(),
 		runner_instance: Some("runner".into()),
 		uncertain: true,
+		external_agent: false,
 	};
 	let adopted = super::super::stopped_logs::adopt(&repository, &receipt)
 		.await
@@ -323,6 +325,7 @@ async fn discarded_output_is_recorded_before_the_runner_acknowledgement(reposito
 		digest: "digest-one".into(),
 		runner_instance: Some("runner".into()),
 		uncertain: true,
+		external_agent: false,
 	};
 	let result = super::super::stopped_logs::adopt(&repository, &receipt)
 		.await
@@ -349,6 +352,7 @@ async fn discarded_output_from_a_replacement_runner_is_not_adopted(repository: R
 		digest: "digest-one".into(),
 		runner_instance: Some("runner".into()),
 		uncertain: true,
+		external_agent: false,
 	};
 	assert!(matches!(
 		super::super::stopped_logs::adopt(&repository, &receipt).await,

@@ -677,25 +677,13 @@ impl RuntimeTasks {
 			)),
 		);
 		if recovery_runtime.store.capabilities.0.runner.is_some() {
-			let store = recovery_runtime.store.clone();
-			tasks.spawn_service(
-				"Task Pod leases",
-				runtime_task(watched_loop::run(
-					"task-pod-leases",
-					Duration::from_secs(5),
-					move |_| {
-						let store = store.clone();
-						async move {
-							if let Err(error) =
-								crate::apps::execution::repositories::task_pods::maintain(&store)
-									.await
-							{
-								tracing::warn!(%error,"Task Pod lease reconciliation failed");
-							}
-						}
-					},
-				)),
-			);
+			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
+			tasks.spawn_service("Task Pod leases", async move {
+				crate::apps::execution::capabilities::services::operations::task_pod_leases(
+					&store, stopping,
+				)
+				.await
+			});
 			let store = recovery_runtime.store.clone();
 			tasks.spawn_service(
 				"Task Pod warm pool",
@@ -717,35 +705,13 @@ impl RuntimeTasks {
 					},
 				)),
 			);
-			let store = recovery_runtime.store.clone();
-			tasks.spawn_service(
-				"Task Layer checkpoints",
-				runtime_task(watched_loop::run(
-					"task-layer-checkpoints",
-					Duration::from_secs(2),
-					move |_| {
-						let store = store.clone();
-						async move {
-							if let Err(error) =
-								crate::apps::execution::repositories::task_pods::checkpoints::deliver(
-									&store,
-								)
-								.await
-							{
-								tracing::warn!(%error,"Task Layer checkpoints reconciliation failed");
-                            }
-							if let Err(error) =
-								crate::apps::execution::repositories::task_pods::cleanup::deliver(
-									&store,
-								)
-								.await
-							{
-								tracing::warn!(%error,"Ended Task Layer cleanup failed");
-							}
-						}
-					},
-				)),
-			);
+			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
+			tasks.spawn_service("Task Layer checkpoints", async move {
+				crate::apps::execution::capabilities::services::operations::task_layer_checkpoints(
+					&store, stopping,
+				)
+				.await
+			});
 		}
 		let retention = recovery_runtime.store.clone();
 		let audit_retention_days = federation.config.tenancy.audit_retention_days;
@@ -1193,6 +1159,17 @@ impl aidash_application::ports::registry::CoreToolCatalog for NativeCoreToolCata
 			return Ok(());
 		}
 		let runtime = crate::capabilities::Runtime::from_env()?;
+		if descriptor.operation == aidash_domain::external_agent::TOOL
+			&& !runtime
+				.0
+				.runner
+				.as_ref()
+				.is_some_and(|runner| runner.external_agent_jobs)
+		{
+			return Err(aidash_application::Error::Invalid(
+				"PROVIDER_UNAVAILABLE: External Agent delegation requires a dedicated hosted job provider".into(),
+			));
+		}
 		if !runtime.0.admission
 			|| requires_runner(&descriptor.operation) && runtime.0.runner.is_none()
 		{
@@ -2307,6 +2284,8 @@ pub(crate) fn approval_scope<'a>(
 		store,
 		access,
 		run: None,
+		external_agent_approval: false,
+		external_agent_wait: None,
 	}
 }
 

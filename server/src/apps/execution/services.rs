@@ -19,6 +19,7 @@ pub(crate) mod task_evidence;
 
 pub use super::models::states;
 
+pub(crate) mod external_agent_history;
 pub mod management;
 
 pub mod bus;

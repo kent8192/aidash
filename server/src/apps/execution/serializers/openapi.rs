@@ -1,5 +1,10 @@
 //! OpenAPI payload contracts for native endpoints.
-use super::super::views;
+use super::{
+	super::views,
+	external_agent_history::{
+		ExchangeDetail, HistoryQuery, Page as ExternalAgentPage, Report as ExternalAgentReport,
+	},
+};
 use crate::apps::execution::serializers::human_requests::HumanRequest;
 use crate::apps::execution::serializers::management::ClaimInput;
 use crate::apps::execution::serializers::management::EventPage;
@@ -104,6 +109,21 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	)?;
 	contracts.query::<_, RunDetailsQuery>(document, views::management::run_get)?;
 	contracts.path(document, views::management::run_get, &["Uuid"])?;
+	let history = views::external_agent_history::list;
+	contracts.response::<_, ExternalAgentPage>(document, history, 200, "application/json")?;
+	contracts.query::<_, HistoryQuery>(document, history)?;
+	contracts.path(document, history, &["Uuid"])?;
+
+	let exchange = views::external_agent_history::get;
+	contracts.response::<_, ExchangeDetail>(document, exchange, 200, "application/json")?;
+	contracts.path(document, exchange, &["Uuid", "Uuid"])?;
+	contracts.empty(document, exchange, 404)?;
+
+	let report = views::external_agent_history::put;
+	contracts.response::<_, ()>(document, report, 200, "application/json")?;
+	contracts.request::<_, ExternalAgentReport>(document, report)?;
+	contracts.path(document, report, &["Uuid", "Uuid"])?;
+	contracts.empty(document, report, 409)?;
 	contracts
 		.response::<_, crate::apps::identity::services::execution::management::RunManagement>(
 			document,

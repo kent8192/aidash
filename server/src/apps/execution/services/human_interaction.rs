@@ -44,28 +44,47 @@ pub(crate) fn validate_prompt(prompt: &str) -> Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HandoverScreen {
 	pub run_id: String,
-	pub scratch_space_id: String,
+	pub target: HandoverTarget,
 	pub screen_token: String,
 }
 
-/// Parse a `BROWSER_HANDOVER` prompt (`HandoverPrompt`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum HandoverTarget {
+	ExternalAgent {
+		external_agent_operation: uuid::Uuid,
+		external_agent_job: uuid::Uuid,
+	},
+	AgentBrowser {
+		scratch_space_id: uuid::Uuid,
+	},
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct HandoverFacts {
+	pub reason: String,
+	pub run_id: String,
+	pub screen_token: String,
+	#[serde(flatten)]
+	pub target: HandoverTarget,
+}
+
+/// Parse a `BROWSER_HANDOVER` prompt from either kind of desktop.
 pub(crate) fn handover_screen(prompt: &str) -> Result<HandoverScreen> {
 	let invalid = || Error::Invalid("BROWSER_HANDOVER prompt is invalid".into());
-	let facts: aidash_domain::browser::HandoverPrompt =
-		serde_json::from_str(prompt).map_err(|_| invalid())?;
+	let facts: HandoverFacts = serde_json::from_str(prompt).map_err(|_| invalid())?;
 	aidash_domain::browser::validate_reason(&facts.reason)?;
-	if facts.screen_token.len() < 16
+	if !(16..=128).contains(&facts.screen_token.len())
 		|| !facts
 			.screen_token
 			.bytes()
 			.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-		|| uuid::Uuid::parse_str(&facts.scratch_space_id).is_err()
 	{
 		return Err(invalid());
 	}
 	Ok(HandoverScreen {
 		run_id: facts.run_id,
-		scratch_space_id: facts.scratch_space_id,
+		target: facts.target,
 		screen_token: facts.screen_token,
 	})
 }
@@ -234,6 +253,27 @@ mod tests {
 		assert!(validate_request("BROWSER_HANDOVER", &prompt(run), Uuid::new_v4()).is_err());
 		assert!(validate_request("BROWSER_HANDOVER", "{}", run).is_err());
 		assert!(handover_screen("not json").is_err());
+	}
+
+	#[test]
+	fn an_external_agent_handover_routes_the_sign_in_job() {
+		let run = Uuid::new_v4();
+		let target = HandoverTarget::ExternalAgent {
+			external_agent_operation: Uuid::new_v4(),
+			external_agent_job: Uuid::new_v4(),
+		};
+		let facts = HandoverFacts {
+			reason: "Sign in to Codex".into(),
+			run_id: run.to_string(),
+			screen_token: "a".repeat(43),
+			target: target.clone(),
+		};
+		let prompt = serde_json::to_string(&facts).unwrap();
+		let screen = handover_screen(&prompt).unwrap();
+		assert_eq!(screen.target, target);
+		assert_eq!(screen.screen_token, facts.screen_token);
+		assert!(validate_request("BROWSER_HANDOVER", &prompt, run).is_ok());
+		assert!(validate_request("BROWSER_HANDOVER", &prompt, Uuid::new_v4()).is_err());
 	}
 
 	#[test]

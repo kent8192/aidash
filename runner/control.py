@@ -238,6 +238,10 @@ class Runner(AllocationJournal):
         except Exception as failure:
             print(f"Admission probe retirement failed: {failure}", file=sys.stderr, flush=True)
         self.recover(resume=self.proven)
+        self.external_agent_jobs = None
+        if config.get('external_agent_jobs'):
+            from external_agent_jobs import ExternalAgentJobs
+            self.external_agent_jobs = ExternalAgentJobs(self, config['external_agent_jobs'])
         from task_pods import TaskPods
         self.task_pods = TaskPods(self)
         self.task_admission_waiting = False
@@ -426,6 +430,11 @@ class Runner(AllocationJournal):
         if check and result.returncode:
             raise RuntimeError(result.stderr.decode(errors="replace")[-2000:])
         return result
+
+    def kube_file(self, arguments, source=None, destination=None, timeout=45):
+        """Attach a bounded file stream to the fixed ACP helper."""
+        return subprocess.run(self.command + arguments, stdin=source or subprocess.DEVNULL, stdout=destination or subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, env=self.environment, timeout=timeout, check=True)
 
     def kube_json(self, arguments, data=None):
         return json.loads(self.kube(arguments, data).stdout)
@@ -1784,6 +1793,11 @@ class Runner(AllocationJournal):
         the aggregate only: no journal file is opened and the lock is held for two reads."""
         with self.lock:
             busy, completed = len(self.aggregate.unsettled), self.aggregate.last_completed
+        jobs = getattr(self, 'external_agent_jobs', None)
+        if jobs:
+            active, last = jobs.activity()
+            busy += active
+            completed = max(completed, last)
         return {'protocol': 'aidash-runner-activity/1', 'counts': {'runner': busy},
                 'busy': busy > 0, 'last_work_completed': completed}
 
@@ -1796,6 +1810,8 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + runner.token):
             raise Rejected(401, "runner authentication required")
         path = urlsplit(self.path).path
+        if path == '/v3/external-agent-jobs' or path.startswith('/v3/external-agent-jobs/'):
+            return self.external_agent_job(runner, path)
         if self.command == 'GET' and path == '/v2/capacity-metrics':
             return runner.task_pods.capacity_metrics()
         if self.command == 'GET' and path == '/v2/allocations':
@@ -1919,6 +1935,47 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == 'GET' and path == '/v1/activity':
             return runner.activity()
         raise Rejected(404, "runner route unavailable")
+
+    def external_agent_job(self, runner, path):
+        jobs = getattr(runner, 'external_agent_jobs', None)
+        if jobs is None:
+            raise Rejected(404, 'External Agent jobs unavailable')
+        if self.command == 'GET' and path == '/v3/external-agent-jobs':
+            health = {'protocol': 'aidash-external-agent-jobs/1', 'verified': runner.proven}
+            if jobs.screen_port is not None:
+                health['handover'] = True
+            return health
+        if self.command == 'POST' and path == '/v3/external-agent-jobs':
+            from external_agent_jobs import MAX_REQUEST
+            size = int(self.headers.get('Content-Length', '0'))
+            if not 0 < size <= 2 * MAX_REQUEST + 1024:
+                raise Rejected(413, 'External Agent job request limit')
+            return jobs.accept(json.loads(self.rfile.read(size)))
+        transfer = re.fullmatch(r'/v3/external-agent-jobs/([0-9a-f-]{36})/(inputs|artifacts)/([0-9a-f-]{36})', path)
+        if transfer:
+            offset = int(parse_qs(urlsplit(self.path).query).get('offset', ['0'])[0])
+            operation, transfer_kind, file_id = transfer.groups()
+            if self.command == 'POST' and transfer_kind == 'inputs':
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= 6 * 1048576:
+                    raise Rejected(413, 'External Agent chunk request limit')
+                data = base64.b64decode(json.loads(self.rfile.read(size))['data'], validate=True)
+                return jobs.input_chunk(operation, file_id, offset, data)
+            if self.command == 'GET' and transfer_kind == 'artifacts':
+                return jobs.output_chunk(operation, file_id, offset)
+        match = re.fullmatch(r'/v3/external-agent-jobs/([0-9a-f-]{36})(/cancel|/ack|/screen|/start)?', path)
+        if match:
+            if self.command == 'GET' and match[2] is None:
+                return jobs.status(match[1])
+            if self.command == 'GET' and match[2] == '/screen':
+                return jobs.screen(match[1])
+            if self.command == 'POST' and match[2] == '/start':
+                return jobs.commit_inputs(match[1])
+            if self.command == 'POST' and match[2] == '/cancel':
+                return jobs.cancel(match[1])
+            if self.command == 'POST' and match[2] == '/ack':
+                return jobs.acknowledge(match[1])
+        raise Rejected(404, 'External Agent job route unavailable')
 
     @staticmethod
     def dispatch_pod(controller, path, request):

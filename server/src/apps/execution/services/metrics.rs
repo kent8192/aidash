@@ -21,6 +21,14 @@ pub(crate) fn initialize_recorder() -> Result<PrometheusHandle> {
 					),
 					&[0.01, 0.1, 0.5, 1.0, 3.0, 10.0, 30.0, 60.0, 300.0, 1800.0],
 				)
+				.and_then(|builder| {
+					builder.set_buckets_for_metric(
+						metrics_exporter_prometheus::Matcher::Prefix(
+							"aidash_external_agent_".into(),
+						),
+						&[0.05, 0.25, 1.0, 5.0, 15.0, 60.0, 300.0, 900.0, 3600.0],
+					)
+				})
 				.and_then(PrometheusBuilder::install_recorder)
 				.map_err(|error| format!("metrics recorder: {error}"))
 		})

@@ -1115,6 +1115,178 @@ impl WorkerAuthority {
 		}
 	}
 
+	pub(crate) async fn deliverable_correction(
+		&self,
+		federation: &crate::federation::Federation,
+		run: &Run,
+		request: &aidash_domain::deliverable::CorrectionRequest,
+	) -> Result<Value> {
+		use crate::apps::{
+			drives::repository::correction_files,
+			execution::repositories::external_agent_history,
+			identity::{models::AuthorizationRunRead, repositories::execution::details},
+			workspaces::repositories::corrections::source,
+		};
+		let outer = self.access.read().await;
+		let mut access = Access::under_lease(&outer).await?;
+		let result = async {
+			let message = source(&mut access, run.thread_id, request).await?;
+			let completion = message.completion.expect("validated Completion Message");
+			let files = correction_files(&mut access, request, Some(run)).await?;
+			let tenant = access.identity.tenant.clone();
+			let mut producers = std::collections::BTreeMap::<Uuid, Vec<&str>>::new();
+			for file in &files {
+				if let Some(producer) = file.producer_run.filter(|id| *id != run.id) {
+					producers.entry(producer).or_default().push(&file.digest);
+				}
+			}
+			let mut findings = Vec::new();
+			for (producer, digests) in producers {
+				if findings.len() >= 8 {
+					break;
+				}
+				let original =
+					match details::visible_within(federation, &mut access, producer).await {
+						Ok(original) => original,
+						Err(
+							aidash_application::Error::Forbidden
+							| aidash_application::Error::NotFound(_),
+						) => continue,
+						Err(error) => return Err(error.into()),
+					};
+				if original.thread_id != run.thread_id || original.task_id != completion.task_id {
+					continue;
+				}
+				let matching = external_agent_history::correction_findings(
+					&mut access.tx,
+					&tenant,
+					producer,
+					&digests,
+				)
+				.await?;
+				if !matching.is_empty() {
+					AuthorizationRunRead::record_sources(
+						access.tx.as_mut(),
+						run.id,
+						run.thread_id,
+						&[("run".into(), producer)],
+					)
+					.await?;
+					findings.extend(matching.into_iter().take(8 - findings.len()));
+				}
+			}
+			Ok(
+				json!({"corrects_task_id":completion.task_id,"completion_message_id":message.id,
+				"files":files,"findings":findings}),
+			)
+		}
+		.await;
+		access.finish(result).await
+	}
+
+	pub(crate) async fn recheck_deliverable_correction(
+		&self,
+		run: &Run,
+		request: &aidash_domain::deliverable::CorrectionRequest,
+		observed: &Value,
+	) -> Result<()> {
+		let outer = self.access.read().await;
+		let mut access = Access::under_lease(&outer).await?;
+		let result = async {
+			crate::apps::workspaces::repositories::corrections::source(
+				&mut access,
+				run.thread_id,
+				request,
+			)
+			.await?;
+			let files =
+				crate::apps::drives::repository::correction_files(&mut access, request, None)
+					.await?;
+			if serde_json::to_value(files)? != observed["files"]
+				|| !access.run_reads_visible(run.id).await?
+			{
+				return Err(Error::Forbidden);
+			}
+			Ok(())
+		}
+		.await;
+		access.finish(result).await
+	}
+
+	pub(crate) async fn external_agent(
+		&self,
+		store: &Store,
+		run: &Run,
+		name: &str,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
+		use aidash_domain::external_agent::{POLL, TOOL};
+		if !run.is_local(store.deployment.as_str()) || !matches!(name, TOOL | POLL) {
+			return Err(Error::Forbidden);
+		}
+		let outer = self.access.read().await;
+		let mut access = Access::under_lease(&outer).await?;
+		let result = async {
+			crate::apps::execution::repositories::subnodes::require_writable(
+				access.tx.native_mut(),
+				run.thread_id,
+			)
+			.await?;
+			let mut area = crate::capabilities::sessions::for_run(&mut access, run).await?;
+			use crate::apps::execution::repositories::operations;
+			if name == POLL {
+				let id = serde_json::from_value(input["operation_id"].clone())?;
+				let operation = operations::get(&mut access, id).await?;
+				if operation.run_id != run.id
+					|| operation.area_id != area.id
+					|| operation.kind != TOOL
+					|| operation.principal != access.identity.subject
+				{
+					return Err(Error::Forbidden);
+				}
+				return Ok(aidash_application::external_agent::view(
+					id,
+					&operation.state,
+					&operation.result,
+				));
+			}
+			if !store
+				.capabilities
+				.0
+				.runner
+				.as_ref()
+				.is_some_and(|runner| runner.external_agent_jobs)
+			{
+				return Err(Error::Conflict(
+					"External Agent Runner jobs are unavailable".into(),
+				));
+			}
+			let profile = aidash_domain::registry::rules::digest(&json!([
+				"external-agent-profile",
+				store.deployment.as_str(),
+				access.identity.tenant,
+				access.identity.subject,
+			]));
+			Ok(aidash_application::external_agent::admit(
+				&mut crate::bootstrap::operation_admission_scope(
+					store,
+					&mut access,
+					run,
+					&mut area,
+				),
+				&run.metadata(),
+				profile.strip_prefix("sha256:").expect("sha256 digest"),
+				key,
+				store.capabilities.0.operation_seconds,
+				input,
+			)
+			.await?)
+		}
+		.await;
+		access.finish(result).await
+	}
+
 	pub(crate) fn drive_tool<'a>(
 		&'a self,
 		store: &'a Store,
@@ -1606,6 +1778,14 @@ impl WorkerAuthority {
 				aidash_application::capabilities::approvals::ToolCallRequest { area, ..request };
 			let mut scope = crate::bootstrap::approval_scope(Some(store), &mut access);
 			scope.run = Some(Box::new(run.clone()));
+			if let aidash_application::capabilities::approvals::ToolCallTarget::Registry(reference) =
+				&request.tool
+				&& let Some(binding) = run.context.binding_snapshot.as_ref().and_then(|snapshot| {
+					snapshot.operation(aidash_domain::external_agent::TOOL).ok()
+				}) {
+				scope.external_agent_approval = binding.identity.id == reference.id
+					&& binding.identity.version == reference.version;
+			}
 			aidash_application::capabilities::approvals::tool_call(
 				&mut scope,
 				&run.metadata(),

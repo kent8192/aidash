@@ -1269,14 +1269,45 @@ impl Store {
 		key: Option<&str>,
 		duty: Option<DutyTaskStart>,
 	) -> Result<Task> {
+		if aidash_domain::deliverable::CorrectionRequest::from_requirements(&input.requirements)?
+			.is_some()
+		{
+			return Err(Error::Forbidden);
+		}
+		self.insert_task_in(tx, thread, input, creator, key, duty)
+			.await
+	}
+
+	/// The Workspace admission path has checked the person's visible Completion
+	/// Message and the selected Drive versions in this transaction.
+	pub(crate) async fn create_correction_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		thread: Uuid,
+		input: &NewTask,
+		creator: &str,
+		key: Option<&str>,
+	) -> Result<Task> {
+		self.insert_task_in(tx, thread, input, creator, key, None)
+			.await
+	}
+
+	async fn insert_task_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		thread: Uuid,
+		input: &NewTask,
+		creator: &str,
+		key: Option<&str>,
+		duty: Option<DutyTaskStart>,
+	) -> Result<Task> {
 		nonempty(&input.title, "task title")?;
 		nonempty(&input.description, "task description")?;
 		aidash_domain::goal::validate_goal(input.goal.as_deref())?;
 		if !input.requirements.is_object() {
 			return Err(Error::Invalid("requirements must be an object".into()));
 		}
-		let _: Search = serde_json::from_value(input.requirements.clone())
-			.map_err(|e| Error::Invalid(e.to_string()))?;
+		aidash_domain::deliverable::search_requirements(&input.requirements)?;
 		// No Task commits into a Thread being deleted (#1008).
 		crate::apps::workspaces::models::Thread::lock_live(&mut **tx, thread).await?;
 		if input.goal.is_some() {
@@ -1601,7 +1632,8 @@ impl Store {
 	) -> Result<Task> {
 		super::node_cancellations::require_task_open(&mut **tx, task.id).await?;
 		let id = task.id;
-		let mut requirements: Search = serde_json::from_value(task.requirements.clone())?;
+		let mut requirements: Search =
+			aidash_domain::deliverable::search_requirements(&task.requirements)?;
 		requirements.kind = Some("agent".into());
 		if !requirements.matches(agent) {
 			return Err(Error::Invalid(
@@ -4170,7 +4202,7 @@ impl Store {
 		Ok(())
 	}
 
-	async fn human_request_in(
+	pub(crate) async fn human_request_in(
 		&self,
 		tx: &mut dyn TransactionExecutor,
 		run: &Run,

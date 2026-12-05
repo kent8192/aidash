@@ -89,6 +89,7 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		"file_save" | "file_remove" | "file_copy" => "core.scratch@1",
 		"process_list" | "process_log" | "process_stop" => "core.processes@1",
 		"mcp_stdio" => "core.mcp_stdio@1",
+		crate::external_agent::TOOL => crate::external_agent::PROVIDER,
 		// The Agent Browser's tools and its handover (ADR 0163).
 		op if crate::browser::is_browser_tool(op) => crate::browser::PROVIDER,
 		"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
@@ -199,6 +200,7 @@ pub fn requires_runner(operation: &str) -> bool {
 				| "process_log"
 				| "process_stop"
 				| "mcp_stdio"
+				| crate::external_agent::TOOL
 		)
 }
 pub fn tier(operation: &str) -> Option<ToolTier> {
@@ -220,7 +222,7 @@ pub fn tier(operation: &str) -> Option<ToolTier> {
 					| "file_save" | "file_remove"
 					| "file_copy" | "process_list"
 					| "process_log" | "process_stop"
-					| "mcp_stdio"
+					| "mcp_stdio" | crate::external_agent::TOOL
 			) {
 			ToolTier::Sandboxed
 		} else {

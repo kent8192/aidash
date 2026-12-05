@@ -69,7 +69,12 @@ with socket.socket() as listener:
     print(listener.getsockname()[1])
 PORT
 )
-python3 scripts/setup-capability-runtime.py --name "$cluster" --directory "$state/private" --port "$runner_port" > "$evidence/setup.log" 2>&1
+cache_option=
+if [[ "$mode" == --core-capabilities ]]; then
+  cache_option=--prepare-execution-pod-cache
+fi
+python3 scripts/setup-capability-runtime.py --name "$cluster" --directory "$state/private" \
+  --port "$runner_port" ${cache_option:+"$cache_option"} > "$evidence/setup.log" 2>&1
 if [[ "$mode" == --core-capabilities ]]; then
   scripts/setup-capability-test-pods.sh "$cluster" "$state" >> "$evidence/setup.log" 2>&1
 fi

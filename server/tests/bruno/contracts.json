@@ -66915,5 +66915,151 @@
     },
     "source": "server/src/apps/workspaces/views/scratch.rs",
     "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "external-agent-history",
+    "path": "/api/executions/{id}/external-agent-history",
+    "query_parameters": ["before"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ExternalAgentExchange": {
+            "properties": {
+              "captured_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "exchange_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "record_count": {
+                "format": "int32",
+                "type": "integer"
+              }
+            },
+            "required": ["exchange_id", "captured_at", "record_count"],
+            "type": "object"
+          },
+          "ExternalAgentPage": {
+            "properties": {
+              "exchanges": {
+                "items": {
+                  "$ref": "#/components/schemas/ExternalAgentExchange"
+                },
+                "type": "array"
+              },
+              "next_before": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["exchanges", "next_before"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ExternalAgentPage"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/views/external_agent_history.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "external-agent-history-get",
+    "path": "/api/executions/{id}/external-agent-history/{exchange}",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ExternalAgentActorKind": {
+            "enum": ["external_agent"],
+            "type": "string"
+          },
+          "ExternalAgentRecord": {
+            "additionalProperties": false,
+            "properties": {
+              "actor": {
+                "$ref": "#/components/schemas/ExternalAgentActorKind"
+              },
+              "method": {
+                "type": "string"
+              },
+              "observed_at_unix_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "payload": {},
+              "sequence": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "source": {
+                "$ref": "#/components/schemas/ExternalAgentSource"
+              }
+            },
+            "required": [
+              "actor",
+              "source",
+              "sequence",
+              "observed_at_unix_ms",
+              "session_id",
+              "method",
+              "payload"
+            ],
+            "type": "object"
+          },
+          "ExternalAgentReport": {
+            "additionalProperties": false,
+            "properties": {
+              "records": {
+                "items": {
+                  "$ref": "#/components/schemas/ExternalAgentRecord"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["records"],
+            "type": "object"
+          },
+          "ExternalAgentSource": {
+            "enum": ["client", "live", "replayed"],
+            "type": "string"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ExternalAgentReport"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/views/external_agent_history.rs",
+    "uuid_parameters": ["exchange", "id"]
+  },
+  {
+    "json": true,
+    "method": "PUT",
+    "name": "external-agent-history-put",
+    "path": "/api/executions/{id}/external-agent-history/{exchange}",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {},
+        "schema": {
+          "type": "null"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/views/external_agent_history.rs",
+    "uuid_parameters": ["exchange", "id"]
   }
 ]

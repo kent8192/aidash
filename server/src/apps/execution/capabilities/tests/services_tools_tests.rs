@@ -93,6 +93,7 @@ fn executable_contracts_are_derived_and_disabled_by_default() {
 			patch: true,
 			skills: true,
 			sharing: true,
+			external_agent: true,
 		},
 	);
 	assert!(tools.contains_key("file_read"));

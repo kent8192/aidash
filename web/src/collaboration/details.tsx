@@ -1,5 +1,6 @@
 import { uploadFile } from "../uploads";
 import { ProviderToolActivity } from "../provider-tools";
+import { ExternalAgentHistory } from "./external-agent-history";
 import { SafetyStopPanel } from "./safety-stop";
 import { SettingRequest } from "./setting-request";
 import { ElicitationForm, elicitationMessage } from "./elicitation";
@@ -655,6 +656,15 @@ function RunPanel({
   // administrator may monitor the Run across its Deployment.
   const canAttach = run.home_node === data.node.id && !!mediaAccept;
   const terminal = ["COMPLETED", "FAILED", "CANCELLED"].includes(run.phase);
+  const followExternalAgent =
+    !terminal &&
+    (run.context?.binding_snapshot?.bindings.some(
+      (binding) =>
+        binding.excluded_reason == null &&
+        binding.definition.kind === "tool" &&
+        binding.definition.config.operation === "external_agent_delegate",
+    ) ??
+      false);
   const control = (action: "pause" | "resume" | "cancel") => {
     if (action === "cancel" && !window.confirm(t("confirmCancel"))) return;
     void submit(() => executionControl(id, { action }));
@@ -1032,6 +1042,13 @@ function RunPanel({
           </div>
         )}
       </Panel>
+      {home && data.access.kind === "subject" && (
+        <ExternalAgentHistory
+          run={id}
+          node={node}
+          follow={followExternalAgent}
+        />
+      )}
       <ProviderToolActivity
         context={run.context}
         journal={query.data?.pages.flatMap(

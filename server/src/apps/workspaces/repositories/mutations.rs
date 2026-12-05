@@ -99,10 +99,23 @@ impl ThreadMutations for NativeMutations<'_> {
 			.map_err(Into::into)
 	}
 	async fn related_tasks(&mut self, thread: Uuid, input: &NewTask) -> Result<()> {
-		self.access
-			.related_tasks(thread, input)
-			.await
-			.map_err(Into::into)
+		self.access.related_tasks(thread, input).await?;
+		if let Some(correction) =
+			aidash_domain::deliverable::CorrectionRequest::from_requirements(&input.requirements)?
+		{
+			if self.access.read_run.is_some()
+				|| self.access.read_grant.is_some()
+				|| !crate::apps::identity::repositories::approval_preferences::is_person(
+					&self.access.snapshot.bundle,
+					&self.access.identity.subject,
+				) {
+				return Err(aidash_application::Error::Forbidden);
+			}
+			super::corrections::source(self.access, thread, &correction).await?;
+			crate::apps::drives::repository::correction_files(self.access, &correction, None)
+				.await?;
+		}
+		Ok(())
 	}
 	async fn insert_task(
 		&mut self,
@@ -111,6 +124,15 @@ impl ThreadMutations for NativeMutations<'_> {
 		created_by: &str,
 		key: Option<&str>,
 	) -> Result<Task> {
+		if aidash_domain::deliverable::CorrectionRequest::from_requirements(&input.requirements)?
+			.is_some()
+		{
+			return self
+				.store
+				.create_correction_in(&mut self.access.tx, thread, input, created_by, key)
+				.await
+				.map_err(Into::into);
+		}
 		self.store
 			.create_task_in(&mut self.access.tx, thread, input, created_by, key)
 			.await

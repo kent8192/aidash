@@ -336,6 +336,17 @@ data:
   profile.json: |-
     {{- $runner := dict "journal" "/var/lib/aidash/journal" "namespace" $sandbox "image" $image "runtime_class" $runtime "kubectl" "/usr/local/bin/kubectl" "listen_host" "0.0.0.0" "listen_port" 8949 "token_env" "AIDASH_CORE_RUNNER_TOKEN" "node_selector" $selector "tolerations" $tolerations "node_guard" (dict "namespace" $trusted "selector" (printf "aidash.run/guard=%s" .Release.Name) "container" "guard" "command" (list "python3" "-I" "/opt/aidash/node_guard.py")) }}
     {{- if hasKey $e.runner "uncertainRetentionSeconds" }}{{- $_ := set $runner "uncertain_retention_seconds" $e.runner.uncertainRetentionSeconds }}{{- end }}
+    {{- with $e.runner.externalAgentJobs }}
+    {{- if .enabled }}
+    {{- $acpImage := required "execution.runner.externalAgentJobs.image must be digest pinned" .image }}
+    {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" $acpImage) }}{{- fail "execution.runner.externalAgentJobs.image must be digest pinned" }}{{- end }}
+    {{- $storage := required "execution.runner.externalAgentJobs.storageClassName is required" .storageClassName }}
+    {{- $proxyIP := required "execution.runner.externalAgentJobs.proxyIP is required" .proxyIP }}
+    {{- $acp := dict "image" $acpImage "storage_class" $storage "proxy_ip" $proxyIP "proxy_port" (int .proxyPort) }}
+    {{- if $.Values.preview.enabled }}{{- $_ := set $acp "handover_port" (int $.Values.preview.handoverPort) }}{{- end }}
+    {{- $_ := set $runner "external_agent_jobs" $acp }}
+    {{- end }}
+    {{- end }}
     {{- $profile := dict "runner" $runner -}}
     {{- toJson (mergeOverwrite (deepCopy $e.limits) $profile) | nindent 4 }}
   {{- if $e.pods.enabled }}

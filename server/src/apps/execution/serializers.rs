@@ -3,6 +3,7 @@
 pub mod capabilities;
 
 pub mod cache_salt;
+pub(crate) mod external_agent_history;
 pub mod history;
 pub mod research_providers;
 

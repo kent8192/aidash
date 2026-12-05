@@ -248,6 +248,7 @@ struct Scope {
 	failure: Option<&'static str>,
 	calls: Vec<String>,
 	accepted: Vec<AcceptedOperation>,
+	external_continuation: Option<crate::external_agent::Continuation>,
 }
 #[fixture]
 fn scope(run: RunMetadata) -> Scope {
@@ -271,6 +272,7 @@ fn scope(run: RunMetadata) -> Scope {
 		failure: None,
 		calls: vec![],
 		accepted: vec![],
+		external_continuation: None,
 	}
 }
 impl Scope {
@@ -316,6 +318,33 @@ impl OperationAdmissionScope<Uuid> for Scope {
 		self.record("files")?;
 		Ok(self.files.clone())
 	}
+	async fn external_agent_continuation(
+		&mut self,
+		exchange: Uuid,
+		profile: &str,
+		harness: &aidash_domain::external_agent::Harness,
+	) -> Result<crate::external_agent::Continuation> {
+		assert_eq!(exchange, Uuid::from_u128(40));
+		assert_eq!(profile, "fixture-profile");
+		assert_eq!(*harness, aidash_domain::external_agent::Harness::Codex);
+		self.record("continuation")?;
+		self.external_continuation.take().ok_or(Error::Forbidden)
+	}
+	async fn resolve_external_material(
+		&mut self,
+		source: aidash_domain::external_agent::Material,
+	) -> Result<crate::external_agent::ResolvedMaterial> {
+		self.record("external-file")?;
+		Ok(crate::external_agent::ResolvedMaterial {
+			source,
+			file: crate::external_agent::TransferFile {
+				id: Uuid::from_u128(99),
+				path: "materials/new-id/brief.txt".into(),
+				digest: "a".repeat(64),
+				size: 4,
+			},
+		})
+	}
 	async fn verified_health(&mut self, python: bool) -> Result<()> {
 		self.record(if python {
 			"health:python"
@@ -342,6 +371,88 @@ impl OperationAdmissionScope<Uuid> for Scope {
 		Ok(id)
 	}
 }
+#[rstest]
+#[case::resumable(None)]
+#[case::unknown_outcome(Some("continuation"))]
+#[case::withdrawn_material(Some("external-file"))]
+#[tokio::test]
+async fn external_agent_continuation_restages_the_original_material_under_its_original_path(
+	mut scope: Scope,
+	run: RunMetadata,
+	#[case] failure: Option<&'static str>,
+) {
+	use crate::external_agent::{Continuation, ResolvedMaterial, TransferFile};
+	use aidash_domain::external_agent::Material;
+
+	let exchange = Uuid::from_u128(40);
+	let delegation = Uuid::from_u128(39);
+	let file = TransferFile {
+		id: Uuid::from_u128(60),
+		path: "materials/original-id/brief.txt".into(),
+		digest: "a".repeat(64),
+		size: 4,
+	};
+	scope.failure = failure;
+	scope.external_continuation = Some(Continuation {
+		delegation_id: delegation,
+		session: "slide-session".into(),
+		model: Some("reported-model".into()),
+		materials: vec![ResolvedMaterial {
+			source: Material::Scratch {
+				path: "brief.txt".into(),
+				expected_digest: file.digest.clone(),
+			},
+			file: file.clone(),
+		}],
+	});
+	let arguments = json!({
+		"harness": "codex",
+		"source": {"kind": "agent_instruction"},
+		"direction": "Use Codex for these revisions",
+		"selection_reason": "Requester named Codex",
+		"continue_from_exchange": exchange,
+		"prompt": "Revise the selected work.",
+		"materials": [{"kind":"scratch","path":"brief.txt","expected_digest":file.digest}],
+	});
+	let key = format!("core:{}:{}", Uuid::from_u128(2), Uuid::from_u128(1));
+	let result = crate::external_agent::admit(
+		&mut scope,
+		&run,
+		"fixture-profile",
+		&key,
+		20,
+		arguments.clone(),
+	)
+	.await;
+	if failure.is_some() {
+		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(scope.accepted.is_empty());
+		return;
+	}
+	let first_map = result.unwrap();
+	let input = &scope.accepted[0].input;
+	assert_eq!(input["delegation_id"], json!(delegation));
+	assert_eq!(input["continuation_of"], json!(exchange));
+	assert_eq!(input["job"]["request"]["session"], "slide-session");
+	assert_eq!(input["job"]["request"]["model"], "reported-model");
+	assert_eq!(input["materials"].as_array().unwrap().len(), 1);
+	assert_eq!(input["materials"][0]["file"], json!(file));
+	assert!(
+		input["job"]["request"]["text"]
+			.as_str()
+			.unwrap()
+			.contains(&file.path)
+	);
+	let accepted = &scope.accepted[0];
+	scope.previous = Some((accepted.id, accepted.digest.clone()));
+	let recovered =
+		crate::external_agent::admit(&mut scope, &run, "fixture-profile", &key, 20, arguments)
+			.await
+			.unwrap();
+	assert_eq!(recovered, first_map);
+	assert_eq!(scope.accepted.len(), 1);
+}
+
 #[rstest]
 #[tokio::test]
 async fn pod_python_admission_preserves_the_expected_session_in_idempotency(

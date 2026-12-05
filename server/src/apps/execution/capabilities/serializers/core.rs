@@ -69,6 +69,8 @@ pub struct RunnerProfile {
 	pub image: String,
 	pub runtime_class: String,
 	pub namespace: String,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub external_agent_jobs: bool,
 	#[serde(default)]
 	pub node_guard: Option<Vec<String>>,
 	#[serde(default)]

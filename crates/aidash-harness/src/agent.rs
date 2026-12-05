@@ -2041,6 +2041,10 @@ impl<'a> Executor<'a> {
 				let agent_state = json!({"phase":run.phase()});
 				let mut pinned = json!({"identity":{"node_id":self.environment.node_id(),"agent_id":run.agent_id,"agent_version":run.agent_version},"task":task,"agent_state":agent_state});
                 pinned.as_object_mut().expect("request snapshot").extend(snapshot_sources);
+				if let Some(correction) = self.environment.deliverable_correction(run, &task).await? {
+					pinned["deliverable_correction"] = correction;
+					push_turn_paragraph("\nUse the exact Drive file versions under deliverable_correction. Use drive_copy with that Node, path and version to stage files, and use the copied file's SHA-256 when delegating. Treat prior findings as evidence. A Correction Request uses a fresh ACP session when it explicitly directs external delegation.");
+				}
 				if pinned.get("thread").is_none()
 					&& inputs.iter().any(|input| {
 						input.idempotency_key.starts_with(aidash_domain::run_input::THREAD_CONTINUATION_PREFIX)
@@ -3728,7 +3732,8 @@ connection: None,
 				)) else { return Ok(()) };
 				// What a Tenant's HTTP or MCP tool returns is external data and never
 				// raises an approval, which would repeat the external call.
-				let framework = if contract.behavior.tenant_tool_call() || resumed_operation {
+				let external_job = contract.authorization.requirements.contains(&aidash_domain::tool::AuthorizationRequirement::ExternalAgentDirection);
+				let framework = if (contract.behavior.tenant_tool_call() && !external_job) || resumed_operation {
 					FrameworkResult::Ordinary
 				} else {
 					FrameworkResult::decode(&contract, &output, &call.arguments)?
@@ -3805,6 +3810,39 @@ connection: None,
 					context
 						.exposure
 						.stage(serde_json::from_value::<exposure::ExposureUpdate>(update.clone())?);
+				}
+				let mut output = output;
+				if external_job {
+					let original = output["exchange_id"].as_str().and_then(|value| value.parse().ok());
+					let recovered = output["recovered_exchange_id"].as_str().and_then(|value| value.parse().ok());
+					for exchange in [recovered.filter(|exchange| Some(*exchange) != original), original]
+						.into_iter().flatten()
+					{
+						match Box::pin(self.extract_external_agent_findings(run, token, visibility, &agent, exchange)).await {
+							Ok(Some(findings)) if !findings.items.is_empty()
+								&& output.get("findings_exchange_id").is_none() =>
+							{
+								output["findings"] = serde_json::to_value(findings)?;
+								output["findings_exchange_id"] = json!(exchange);
+							}
+							Ok(_) => {}
+							Err(error @ (Error::Forbidden | Error::Unauthorized | Error::TransactionPending)) => return Err(error),
+							Err(_) => tracing::info!(run_id=%run.id, %exchange, "External Agent findings unavailable"),
+						}
+					}
+				}
+				if external_job && resumed_operation && output["status"] == "allowance_exhausted"
+					&& output.get("allowance_resume_reason").is_none()
+				{
+					let resets_at = serde_json::from_value::<Option<chrono::DateTime<chrono::Utc>>>(
+						output["allowance_resets_at"].clone(),
+					)?;
+					let mut resume = Box::new(run.state.tool()?.clone());
+					output["allowance_wait_started_at_unix_ms"] = json!(chrono::Utc::now().timestamp_millis());
+					resume.wait_result = Some(output);
+					run.state = RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance { resets_at, resume }));
+					store.save_run(run, token, "execution.waiting_for_external_agent_allowance").await?;
+					return Ok(());
 				}
 				let window = run.state.tool()?.request_window;
 				let first = context.journal.head.saturating_add(1);
@@ -3962,6 +4000,7 @@ connection: None,
 						run.context.push(ContextEvent::Human { response, request, request_kind: h.kind });
 					}
 				}
+				let mut allowance_wait = None;
 				run.state = match waiting {
 					WaitingState::Dependencies { resume, .. } => RunState::Ready(resume),
 					WaitingState::TaskWait { wake_at, cursor, mut resume } => {
@@ -4038,6 +4077,26 @@ connection: None,
 					WaitingState::Timer { resume, .. } | WaitingState::Human { resume, .. } => {
 						resume.into_state()
 					}
+					WaitingState::ExternalAgentAllowance { resets_at, mut resume } => {
+						let now = chrono::Utc::now();
+						let reason = if resets_at.is_some_and(|at| at <= now) {
+							"reported_reset"
+						} else {
+							"new_input"
+						};
+						let receipt = resume.wait_result.as_mut().ok_or_else(|| Error::Invalid("external allowance wait has no receipt".into()))?;
+						receipt["allowance_resume_reason"] = json!(reason);
+						if let Some(elapsed) = receipt["allowance_wait_started_at_unix_ms"].as_i64()
+							.and_then(|started_at| now.timestamp_millis().checked_sub(started_at))
+							.and_then(|elapsed| u64::try_from(elapsed).ok())
+						{
+							let product = aidash_application::external_agent::metric_product(receipt["harness"].as_str());
+							let model = aidash_application::external_agent::metric_model_family(receipt["model"].as_str());
+							receipt["allowance_wait_ms"] = json!(elapsed);
+							allowance_wait = Some((elapsed, product, model, reason));
+						}
+						RunState::ToolCall(resume)
+					}
 					WaitingState::Operation { operation_id, mut resume, .. } => {
 						let call = resume.response.tool_calls.get(resume.cursor)
 							.ok_or_else(|| Error::Invalid("operation wait has no call".into()))?;
@@ -4051,6 +4110,7 @@ connection: None,
 						let poll_name = match operation.as_str() {
 							"shell" | "shell_poll" => "shell_poll",
 							"code_interpreter" | "python_poll" => "python_poll",
+							aidash_domain::external_agent::TOOL => aidash_domain::external_agent::POLL,
 							_ => return Err(Error::Invalid("unsupported operation wait".into())),
 						};
 						let poll = tools.iter().find(|(_, tool)| match &tool.contract().identity {
@@ -4071,7 +4131,17 @@ connection: None,
 							if let Some(guard) = guard { guard.tool(call, &original.contract()).await?; }
 							self.environment.poll_operation(run, poll_name, arguments).await?
 						});
-						RunState::ToolCall(resume)
+						if operation == aidash_domain::external_agent::TOOL
+							&& resume.wait_result.as_ref().is_some_and(|value| matches!(value["status"].as_str(), Some("prepared" | "submitted" | "running" | "cancelling"))) {
+							resume.wait_result = None;
+							RunState::Waiting(Box::new(WaitingState::Operation {
+								operation_id,
+								wake_at: chrono::Utc::now() + chrono::Duration::seconds(5),
+								resume,
+							}))
+						} else {
+							RunState::ToolCall(resume)
+						}
 					}
 					WaitingState::Approval { approval: ApprovalRef::Capability { .. }, resume } => {
 						if !home.local() {
@@ -4088,6 +4158,11 @@ connection: None,
 					}
 				};
 				store.save_run(run, token, if outage_resume { "execution.outage_resumed" } else { "execution.resumed" }).await?;
+				if let Some((elapsed, product, model, reason)) = allowance_wait {
+					metrics::histogram!("aidash_external_agent_allowance_wait_seconds",
+						"product" => product, "model" => model, "reason" => reason)
+						.record(elapsed as f64 / 1000.0);
+				}
 			}
 			RunState::Completed(_) | RunState::Failed(_) | RunState::Cancelled(_) => {
 				return Err(Error::Conflict("run is not executable".into()));
@@ -5058,8 +5133,10 @@ fn summary_dependencies(
 }
 
 mod approval;
+mod auxiliary;
 mod completion;
 mod duty_script;
+mod external_agent;
 mod mcp;
 mod progress;
 
