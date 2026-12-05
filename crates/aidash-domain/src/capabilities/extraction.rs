@@ -14,6 +14,13 @@ pub const EXTRACTION_OUTPUT: &str = "extracted.txt";
 pub const OUTLINE_OUTPUT: &str = "outline.json";
 /// The file `render.py` draws a page image into.
 pub const PAGE_IMAGE_OUTPUT: &str = "page.png";
+pub const PDF: &str = "application/pdf";
+pub const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+pub const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+pub const PPTX: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+pub fn visual_document(media_type: &str) -> bool {
+	matches!(media_type, PDF | XLSX | DOCX | PPTX)
+}
 /// The media type of a page image.
 pub const PAGE_IMAGE_MEDIA_TYPE: &str = "image/png";
 /// The resolution a page image is drawn at (#1168 decision 8).
@@ -72,9 +79,84 @@ pub struct CountSummary {
 	pub units: Option<u64>,
 }
 
+/// Optional worksheet coordinates or a deliberate request for a hidden slide.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct VisualOptions {
+	/// List visible worksheet names without selecting a page.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub list_sheets: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub sheet: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub cell_range: Option<String>,
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub include_hidden: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PageTarget {
+	pub page: u32,
+	pub visual: VisualOptions,
+	pub text_only: bool,
+}
+
+impl PageTarget {
+	pub fn new(page: Option<u32>, visual: VisualOptions, text_only: bool) -> crate::Result<Self> {
+		if visual.list_sheets
+			&& (page.is_some()
+				|| visual.sheet.is_some()
+				|| visual.cell_range.is_some()
+				|| visual.include_hidden)
+		{
+			return Err(crate::Error::Invalid(
+				"List worksheets without a page, sheet name or cell range".into(),
+			));
+		}
+		if visual
+			.sheet
+			.as_ref()
+			.is_some_and(|sheet| sheet.is_empty() || sheet.len() > 255)
+			|| visual
+				.cell_range
+				.as_ref()
+				.is_some_and(|range| range.is_empty() || range.len() > 23)
+		{
+			return Err(crate::Error::Invalid(
+				"Invalid worksheet name or cell range".into(),
+			));
+		}
+		let text_only = text_only || visual.list_sheets;
+		if visual.cell_range.is_some() && (visual.sheet.is_none() || page.is_some()) {
+			return Err(crate::Error::Invalid(
+				"A cell range requires a sheet name and replaces the page number".into(),
+			));
+		}
+		let page = page
+			.or_else(|| (visual.list_sheets || visual.cell_range.is_some()).then_some(1))
+			.filter(|p| *p > 0)
+			.ok_or_else(|| {
+				crate::Error::Invalid(
+					"PAGE_REQUIRED: give a page counted from 1 or a worksheet cell range".into(),
+				)
+			})?;
+		Ok(Self {
+			page,
+			visual,
+			text_only,
+		})
+	}
+}
+
 /// What one page render found, as `render.py` prints it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderSummary {
+	#[serde(default)]
+	pub sheets: Vec<String>,
+	#[serde(default)]
+	pub text: Option<String>,
+	#[serde(default)]
+	pub truncated: bool,
 	pub state: String,
 	#[serde(default)]
 	pub output: Option<String>,
@@ -91,6 +173,16 @@ pub struct RenderedPage {
 	pub digest: String,
 	pub size: u64,
 	pub page_count: Option<u32>,
+}
+
+pub enum PageView {
+	Sheets(Vec<String>),
+	Image(RenderedPage),
+	Text {
+		content: String,
+		truncated: bool,
+		page_count: Option<u32>,
+	},
 }
 
 /// One file a terminal Runner operation offers for fetching.
@@ -143,8 +235,15 @@ pub fn extraction_command(units: u64) -> (String, u64) {
 }
 
 /// The command that draws `page`, counted from 1.
-pub fn render_command(page: u32) -> String {
-	format!("python -I /opt/aidash/render.py {page}")
+pub fn render_command(target: &PageTarget) -> String {
+	use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+	let command = format!("python -I /opt/aidash/render.py {}", target.page);
+	if target.visual == VisualOptions::default() && !target.text_only {
+		return command;
+	}
+	let options = json!({"visual": target.visual, "text_only": target.text_only});
+	let encoded = URL_SAFE_NO_PAD.encode(options.to_string().as_bytes());
+	format!("{command} {encoded}")
 }
 
 /// The Runner/1 request of a one-file shell operation that writes `output`.

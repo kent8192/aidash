@@ -292,7 +292,7 @@ async fn a_page_outside_the_document_is_refused_by_name_and_still_acknowledged()
 		&shot,
 		&mut Bytes(document.clone()),
 		&original(&document),
-		9,
+		&rules::PageTarget::new(Some(9), Default::default(), false).unwrap(),
 		&mut Collected::default(),
 	)
 	.await
@@ -321,7 +321,7 @@ async fn a_page_image_is_fetched_whole_and_checked_against_its_digest() {
 		&shot,
 		&mut Bytes(document.clone()),
 		&original(&document),
-		2,
+		&rules::PageTarget::new(Some(2), Default::default(), false).unwrap(),
 		&mut sink,
 	)
 	.await

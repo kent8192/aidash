@@ -144,9 +144,10 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
       - name: Check each Cargo workspace once with warnings denied
         run: |
-          # Bound compiler concurrency where the server library and test targets overlap.
+          # Keep the backend server library and test targets from compiling together.
           if [[ '${{ matrix.workspace }}' == backend ]]; then
-            export CARGO_BUILD_JOBS=2
+            export CARGO_BUILD_JOBS=1
+            export CARGO_HTTP_TIMEOUT=120
           fi
           cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
   collaboration-ui:
@@ -579,9 +580,9 @@ jobs:
         with:
           python-version: "3.12"
       # pypdf and openpyxl let test_extract.py generate and extract a 600-page PDF (#1168).
-      - run: python3 -m pip install pytest==8.3.5 pypdf==6.19.0 openpyxl==3.1.5
+      - run: python3 -m pip install pytest==8.3.5 pypdf==6.19.0 openpyxl==3.1.5 python-pptx==1.0.2 python-docx==1.2.0
       # poppler-utils (pdftoppm, pdfinfo) lets test_render.py draw page images (#1168).
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils libreoffice-writer libreoffice-impress libreoffice-calc python3-uno
       - run: python3 -m pytest -q runner
       # Chart invariants render through Helm and parse the manifests with PyYAML.
       - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
