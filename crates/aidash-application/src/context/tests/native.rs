@@ -203,7 +203,7 @@ fn fitting_falls_back_to_the_newest_turn_before_pausing() {
 		pinned: &pinned,
 		policy: &policy,
 	};
-	let result = super::super::compact(&context, &fitting, 0).unwrap();
+	let result = super::super::compact(&context, &fitting, fitting.budget.window, 0).unwrap();
 	let Compaction::NeedsSummary(plan, _) = result else {
 		panic!("older turns remain reducible")
 	};
@@ -268,7 +268,7 @@ fn an_ordinary_step_keeps_every_turns_reasoning() {
 		policy: &policy,
 	};
 	assert!(matches!(
-		super::super::compact(&context, &fitting, 0).unwrap(),
+		super::super::compact(&context, &fitting, fitting.budget.window, 0).unwrap(),
 		Compaction::Fits
 	));
 	assert!(reasoning_by_turn(&context).iter().all(|kept| *kept));
@@ -290,11 +290,12 @@ fn a_compaction_step_drops_reasoning_only_before_the_protected_tail() {
 		policy: &policy,
 	};
 	// Act
-	let compacted = match super::super::compact(&context, &fitting, 0).unwrap() {
-		Compaction::Offloaded { context, .. } => *context,
-		Compaction::NeedsSummary(plan, _) => plan.pruned,
-		Compaction::Fits => panic!("the request does not fit"),
-	};
+	let compacted =
+		match super::super::compact(&context, &fitting, fitting.budget.window, 0).unwrap() {
+			Compaction::Offloaded { context, .. } => *context,
+			Compaction::NeedsSummary(plan, _) => plan.pruned,
+			Compaction::Fits => panic!("the request does not fit"),
+		};
 	// Assert: older turns lost their reasoning, the protected tail and the
 	// newest turn kept theirs, and the journal-backed original is untouched.
 	let kept = reasoning_by_turn(&compacted);
@@ -318,7 +319,8 @@ fn turns_a_summary_absorbs_carry_no_reasoning_into_it() {
 		pinned: &pinned,
 		policy: &policy,
 	};
-	let Compaction::NeedsSummary(plan, _) = super::super::compact(&context, &fitting, 0).unwrap()
+	let Compaction::NeedsSummary(plan, _) =
+		super::super::compact(&context, &fitting, fitting.budget.window, 0).unwrap()
 	else {
 		panic!("older turns remain reducible")
 	};
@@ -441,7 +443,7 @@ fn reasoning_stays_withheld_after_offloading() {
 	let Compaction::Offloaded {
 		context: offloaded,
 		batch,
-	} = super::super::compact(&context, &fitting, 0).unwrap()
+	} = super::super::compact(&context, &fitting, fitting.budget.window, 0).unwrap()
 	else {
 		panic!("offloading fits the request")
 	};

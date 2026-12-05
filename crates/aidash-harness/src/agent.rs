@@ -35,6 +35,8 @@ use uuid::Uuid;
 /// Added when the tool is `Unsafe`: its effect may have committed in several steps.
 const PARTLY_HAPPENED: &str = " The call may have partly happened.";
 
+const LONG_CONTEXT_COMPACTION_LIMIT: usize = 400_000;
+
 fn agent_fixable<T>(outcome: &Result<T>) -> bool {
 	matches!(
 		outcome,
@@ -2128,12 +2130,12 @@ impl<'a> Executor<'a> {
 				if (run_message_catchup || media_intake) && let Some(selection) = exposure.as_mut() {
 					selection.restrict_tools(&specifications)?;
 				}
-				let context_window = window.saturating_sub(
+				let media_reservation =
 					aidash_domain::provider::ModelRequest::content_parts_reservation(
 						&media.parts,
 						input_format,
-					)?,
-				);
+					)?;
+				let context_window = window.saturating_sub(media_reservation);
 				let private_context = if fixed_sources.is_empty() { Value::Null } else {Value::Object(fixed_sources.clone())};
 				let read_instruction = has_run_message_references.then(|| {
 					if media.defer_human || media.defer_selected {
@@ -2186,22 +2188,41 @@ impl<'a> Executor<'a> {
 					projection: &projection,
 					estimate,
 				};
+				let long_context_limit =
+					(model_cfg.context_window >= LONG_CONTEXT_COMPACTION_LIMIT).then(|| {
+						(
+							LONG_CONTEXT_COMPACTION_LIMIT.saturating_sub(media_reservation),
+							encoded_run_message_reservation(&run_messages),
+						)
+					});
 				let fit_window = |budget: &context::RequestBudget<'_>| {
 					let minimum_request = budget
 						.request(&Context::default(), &fixed_context)
 						.estimated_total_tokens();
-					let window = context_window;
-					if force_read_compaction {
-						force_thread_read_compaction_window(window, minimum_request)
+					let tool_window = context_window;
+					// The minimum already includes Reply Room. Required run messages
+					// can raise the compaction window up to the provider window.
+					let window = if let Some((limit, message_reservation)) = long_context_limit {
+						let required = minimum_request.saturating_add(message_reservation);
+						context_window.min(limit.max(required))
 					} else {
-						window
+						tool_window
+					};
+					if force_read_compaction {
+						(
+							force_thread_read_compaction_window(window, minimum_request),
+							force_thread_read_compaction_window(tool_window, minimum_request),
+						)
+					} else {
+						(window, tool_window)
 					}
 				};
-				budget.window = fit_window(&budget);
+				let (compaction_window, tool_window) = fit_window(&budget);
+				budget.window = compaction_window;
 				// Run-fixed quotas derive from the conservative fit, so calibration
 				// never moves the Stable Prefix or the semantic budget (ADR 0017).
 				let mut conservative = budget.conservative();
-				conservative.window = fit_window(&conservative);
+				conservative.window = fit_window(&conservative).0;
 				// Keep room for history and JSON message escaping. The final fitting
 				// decision below measures the complete provider input, not this quota.
 				// Snapshot quotas are bytes, so this step's token headroom converts
@@ -2357,7 +2378,7 @@ impl<'a> Executor<'a> {
                 aidash_domain::projection::native::record_evidence(&mut context, &mut pinned, volatile_budget);
                 let fitting = aidash_application::context::Fitting { budget: &budget, pinned: &pinned, policy: &policy };
                 context::observation::normalize_history(&mut context.history);
-                match aidash_application::context::compact(&context, &fitting, current_step)
+                match aidash_application::context::compact(&context, &fitting, tool_window, current_step)
                     .map_err(at_stage("compaction"))
                     .map_err(|error| remote_budget(guard, error))? {
                     aidash_application::context::Compaction::Fits => {
@@ -2751,7 +2772,7 @@ connection: None,
 					response_epoch: response_epoch(run.revision, run.step),
 					cursor: 0,
 					included_input_seq: input_seq,
-					request_window: budget.window,
+					request_window: tool_window,
 					request_tokens: tool_context_tokens,
 					finalizing: false,
 					abandoning: Vec::new(),

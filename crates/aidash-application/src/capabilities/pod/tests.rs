@@ -323,6 +323,7 @@ pub(crate) fn context(runtime: Arc<Runtime>) -> PodContext {
 }
 
 struct Repository {
+	admission_enabled: bool,
 	operation: Mutex<PodOperation>,
 	runtime: Arc<Runtime>,
 	saves: Mutex<Vec<(String, String)>>,
@@ -331,6 +332,10 @@ struct Repository {
 }
 #[async_trait::async_trait]
 impl PodOperationRepository for Repository {
+	fn admission_enabled(&self) -> bool {
+		self.admission_enabled
+	}
+
 	async fn pending(&self) -> Result<Vec<Uuid>> {
 		Ok(vec![self.operation.lock().unwrap().id])
 	}
@@ -377,6 +382,7 @@ fn repository(operation: PodOperation) -> (Repository, Arc<Runtime>) {
 	let runtime = Arc::new(Runtime::default());
 	(
 		Repository {
+			admission_enabled: true,
 			operation: Mutex::new(operation),
 			runtime: runtime.clone(),
 			saves: Mutex::default(),
@@ -766,16 +772,26 @@ async fn a_command_still_running_while_cancelling_stays_cancelling() {
 	assert_eq!(repository.operation.lock().unwrap().state, "cancelling");
 }
 
+#[rstest::rstest]
+#[case::run_finished(true, true, "RUN_NOT_ACTIVE")]
+#[case::admission_disabled(false, false, "CAPABILITIES_DISABLED")]
 #[tokio::test]
-async fn a_command_of_a_finished_run_that_never_started_is_cancelled_without_the_runner() {
+async fn a_prepared_command_is_cancelled_without_the_runner(
+	#[case] run_finished: bool,
+	#[case] admission_enabled: bool,
+	#[case] code: &str,
+) {
 	let mut prepared = operation(SHELL, "prepared");
-	prepared.run_finished = true;
-	let (repository, runtime) = repository(prepared);
+	prepared.run_finished = run_finished;
+	let (mut repository, runtime) = repository(prepared);
+	repository.admission_enabled = admission_enabled;
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	assert!(runtime.calls().is_empty());
 	let saved = repository.operation.lock().unwrap().clone();
 	assert_eq!(saved.state, "cancelled");
 	assert_eq!(saved.result["effects_may_have_occurred"], false);
+	assert_eq!(saved.result["termination_confirmed"], true);
+	assert_eq!(saved.result["error"]["code"], code);
 }
 
 #[tokio::test]
@@ -797,9 +813,17 @@ fn unsent() -> (Repository, Arc<Runtime>) {
 	(repository, runtime)
 }
 
+#[rstest::rstest]
+#[case::cancelling("cancelling", true)]
+#[case::admission_disabled("submitted", false)]
 #[tokio::test]
-async fn a_cancelled_command_the_runner_refused_never_ran() {
-	let (repository, runtime) = unsent();
+async fn a_cancelled_command_the_runner_refused_never_ran(
+	#[case] state: &str,
+	#[case] admission_enabled: bool,
+) {
+	let (mut repository, runtime) = unsent();
+	repository.operation.lock().unwrap().state = state.into();
+	repository.admission_enabled = admission_enabled;
 	*runtime.refusal.lock().unwrap() = Some(CommandRefusal {
 		refused: true,
 		status: None,

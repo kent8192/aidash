@@ -347,6 +347,10 @@ pub(crate) async fn next_batch(store: &Store) -> NativeResult<Vec<Uuid>> {
 
 #[async_trait]
 impl PodOperationRepository for Repository<'_> {
+	fn admission_enabled(&self) -> bool {
+		self.store.capabilities.0.admission
+	}
+
 	async fn pending(&self) -> Result<Vec<Uuid>> {
 		Ok(next_batch(self.store).await?)
 	}
@@ -470,7 +474,12 @@ impl PodOperationRepository for Repository<'_> {
 			tx.commit().await?;
 			return Ok(false);
 		};
-		if result["dispatch_pending"] == true && prior["runner_acknowledged"] == true {
+		// A late refusal may update a pending dispatch. Once the durable
+		// pending flag has cleared, the same refusal cannot re-arm it.
+		if expected == "submitted"
+			&& result["dispatch_pending"] == true
+			&& prior["dispatch_pending"] != true
+		{
 			tx.commit().await?;
 			return Ok(false);
 		}

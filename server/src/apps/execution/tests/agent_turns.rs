@@ -484,7 +484,7 @@ async fn a_judge_that_fails_twice_asks_a_person(
 		move |_| {
 			if failure == "unavailable" {
 				MockResponse::json(json!({"error":{"message":"judge unavailable"}}))
-					.with_status(503)
+					.with_status(500)
 			} else {
 				answer("not a judgment")
 			}

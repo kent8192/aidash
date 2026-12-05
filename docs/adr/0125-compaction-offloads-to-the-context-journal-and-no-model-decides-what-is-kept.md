@@ -39,3 +39,9 @@ The continued request keeps the Agent's reasoning settings, and its output limit
 The summarizer sees everything the continued request shows, so its prose can carry content outside the turns it folds. The summary therefore depends on every source that request shows: each tool call through the last folded entry, each message read there, the Run messages in history, the messages the run-message summary and media observations came from, and the messages listed in workspace evidence. These are rechecked like the folded ones, so withdrawing any of them discards the summary (ADR 0046). Research revoked or expired since the step began is applied first and the step starts again from the redacted projection, as before a main request. A summary response that calls a tool or carries provider activity is never adopted, in either form.
 
 Native step states and evidence lie outside Model Turns, so the Summary Stage never folds them. Offloading replaces older evidence item by item and keeps each item's identity, so an offloaded item is never appended again. The latest step state is never offloaded.
+
+## Amendment (2026-12-04, #1318)
+
+Models with a context window of at least 400,000 tokens use a Compaction Threshold of 400,000 for ordinary Run inference. The Request Estimate includes reserved output and media. Required request content can raise the threshold within the provider window, and a provider overflow can lower the available window.
+
+The arrival allowance for tool results still derives from the provider window. This lets the model see a newly fetched result in full when it fits after older material is offloaded. If the request remains oversized after that pass, the harness can offload results from the newest Model Turn, largest first, until the request fits. Its calls and the references to their results stay in the projection.

@@ -144,9 +144,10 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
       - name: Check each Cargo workspace once with warnings denied
         run: |
-          # Bound compiler concurrency where the server library and test targets overlap.
+          # Keep the backend server library and test targets from compiling together.
           if [[ '${{ matrix.workspace }}' == backend ]]; then
-            export CARGO_BUILD_JOBS=2
+            export CARGO_BUILD_JOBS=1
+            export CARGO_HTTP_TIMEOUT=120
           fi
           cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
   collaboration-ui:
