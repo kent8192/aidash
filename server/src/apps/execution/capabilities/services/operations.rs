@@ -27,6 +27,8 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 			stopping.clone()
 		)),
 		Box::pin(read_recheck_maintenance(&store, stopping.clone())),
+		Box::pin(task_pod_leases(&store, stopping.clone())),
+		Box::pin(task_layer_checkpoints(&store, stopping.clone())),
 		Box::pin(jobs.network(stopping.clone())),
 		Box::pin(jobs.references(stopping.clone())),
 		Box::pin(jobs.reclamation(stopping)),
@@ -59,6 +61,65 @@ pub(crate) async fn read_recheck_maintenance(
 				crate::apps::workspaces::repositories::scratch::wipe_pending_thread(store)
 					.await
 					.map_err(Into::into)
+			}) => {}
+		}
+		passes.pause(&mut stopping).await;
+	}
+	Ok(())
+}
+
+pub(crate) async fn task_pod_leases(
+	store: &Store,
+	mut stopping: tokio::sync::watch::Receiver<bool>,
+) -> aidash_application::Result<()> {
+	if store.capabilities.0.runner.is_none() {
+		return Ok(());
+	}
+	let mut passes = aidash_runtime::background::Passes::new(
+		"task-pod-leases",
+		std::time::Duration::from_secs(5),
+	);
+	while !*stopping.borrow() {
+		tokio::select! {
+			_ = stopping.changed() => break,
+			() = passes.run(async {
+				if let Err(error) =
+					crate::apps::execution::repositories::task_pods::maintain(store).await
+				{
+					tracing::warn!(%error, "Task Pod lease reconciliation failed");
+				}
+				Ok(())
+			}) => {}
+		}
+		passes.pause(&mut stopping).await;
+	}
+	Ok(())
+}
+
+pub(crate) async fn task_layer_checkpoints(
+	store: &Store,
+	mut stopping: tokio::sync::watch::Receiver<bool>,
+) -> aidash_application::Result<()> {
+	use crate::apps::execution::repositories::task_pods::{checkpoints, cleanup};
+
+	if store.capabilities.0.runner.is_none() {
+		return Ok(());
+	}
+	let mut passes = aidash_runtime::background::Passes::new(
+		"task-layer-checkpoints",
+		std::time::Duration::from_secs(2),
+	);
+	while !*stopping.borrow() {
+		tokio::select! {
+			_ = stopping.changed() => break,
+			() = passes.run(async {
+				if let Err(error) = checkpoints::deliver(store).await {
+					tracing::warn!(%error, "Task Layer checkpoints reconciliation failed");
+				}
+				if let Err(error) = cleanup::deliver(store).await {
+					tracing::warn!(%error, "Ended Task Layer cleanup failed");
+				}
+				Ok(())
 			}) => {}
 		}
 		passes.pause(&mut stopping).await;

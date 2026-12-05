@@ -566,6 +566,19 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 		}
 		return Ok(());
 	}
+	let admission_enabled = repository.admission_enabled();
+	if operation.state == "prepared" && !admission_enabled {
+		let mut result = refused(
+			&operation,
+			"CAPABILITIES_DISABLED",
+			"Capability admission is disabled.",
+		);
+		result["termination_confirmed"] = json!(true);
+		repository
+			.save(operation.id, "prepared", "cancelled", &result)
+			.await?;
+		return Ok(());
+	}
 	if operation.state == "prepared" && (operation.run_finished || operation.run_cancelled) {
 		let mut result = refused(
 			&operation,
@@ -712,11 +725,17 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			};
 			submit(repository, &submitted, &context).await
 		}
-		"submitted" if dispatch_pending && !operation.run_finished && !operation.run_cancelled => {
+		"submitted"
+			if dispatch_pending
+				&& admission_enabled
+				&& !operation.run_finished
+				&& !operation.run_cancelled =>
+		{
 			submit(repository, &operation, &context).await
 		}
 		"cancelling" | "submitted" | "running" => {
-			let stopping = operation.state == "cancelling"
+			let stopping = !admission_enabled
+				|| operation.state == "cancelling"
 				|| operation.run_cancelled
 				|| (operation.run_finished && operation.input["background"] != true);
 			if operation.run_cancelled {

@@ -536,19 +536,21 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 		started_at,
 		wake_at,
 		cadence,
+		cause,
 		..
 	} = wait.as_ref()
 	else {
 		panic!("the Run must wait out the allowance: {run:?}");
 	};
-	assert_eq!(service, "ChatGPT plan usage limit");
-	assert!(matches!(cadence, OutageCadence::PlanAllowance), "{run:?}");
+	assert_eq!(service, "Provider");
+	assert_eq!(cause.as_deref(), Some("plan_allowance"));
+	assert!(matches!(cadence, OutageCadence::Service), "{run:?}");
 	let hour = (*wake_at - *started_at).num_minutes();
-	assert!((59..=61).contains(&hour), "next check after {hour} minutes");
+	assert!((60..=72).contains(&hour), "next check after {hour} minutes");
 	assert_eq!(run.control.as_str(), "ACTIVE");
 	assert!(run.lease_owner.is_none(), "{run:?}");
 	let error = run.error.clone().unwrap_or_default();
-	assert!(error.contains("usage limit"), "{error}");
+	assert!(error.contains("plan_allowance"), "{error}");
 	assert!(!error.contains("limit detail"), "{error}");
 	worker.worker_once().await.unwrap();
 	assert_eq!(
@@ -560,46 +562,7 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 	// Advance the persisted wait to its next check. In the second case,
 	// advance to the last scheduled check, 24 hours after the first refusal.
 	exhausted.store(!recovers, std::sync::atomic::Ordering::SeqCst);
-	let now = chrono::Utc::now();
-	let RunState::Waiting(wait) = &mut run.state else {
-		unreachable!("the Run is waiting");
-	};
-	let WaitingState::Outage {
-		started_at,
-		wake_at,
-		..
-	} = wait.as_mut()
-	else {
-		unreachable!("the Run is in an Outage Wait");
-	};
-	*wake_at = now;
-	if !recovers {
-		*started_at = now - aidash_domain::run_state::OUTAGE_BOUND;
-		run.recovery.outage.as_mut().unwrap().started_at = *started_at;
-	}
-	let pending = run
-		.worker_snapshot("execution.outage_waiting")
-		.unwrap()
-		.pending;
-	execute(
-		&fixture.f,
-		Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(
-				Alias::new("pending"),
-				reinhardt::query::SimpleExpr::CustomWithExpr(
-					"CAST(? AS jsonb)".to_owned(),
-					vec![Expr::value(pending.to_string()).into()],
-				),
-			)
-			.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
-				"(id = ? AND set_config('aidash.input_ledger_worker','true',true)='true')"
-					.to_owned(),
-				vec![Expr::value(run.id).into()],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.await;
+	common::advance_dependency_wait(&fixture.f, &run, !recovers).await;
 	for _ in 0..10 {
 		run = run_of().await;
 		if run.phase() == RunPhase::Completed || run.control == RunControl::Paused {
@@ -618,7 +581,7 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 		);
 		assert!(run.lease_owner.is_none(), "{run:?}");
 		let notification_count: i64 = sqlx::query_scalar(
-			"SELECT count(*) FROM events WHERE kind = 'execution.plan_allowance_exhausted' AND data->>'run_id' = $1",
+			"SELECT count(*) FROM events WHERE kind = 'execution.service_unavailable' AND data->>'run_id' = $1",
 		)
 		.bind(run.id.to_string())
 		.fetch_one(fixture.f.store.pool.fixture_driver())

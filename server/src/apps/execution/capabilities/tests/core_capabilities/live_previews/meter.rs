@@ -75,7 +75,7 @@ async fn pod_time_includes_serving_a_preview_after_the_run_completes(
 	let ended_at = database_now().await;
 	assert!(started_at < completed.updated_at && completed.updated_at < ended_at);
 	let start: Value = runner
-		.calls_to("/v2/previews/start")
+		.calls_to("/v3/tasks/:task/previews/start")
 		.first()
 		.unwrap()
 		.body_json()

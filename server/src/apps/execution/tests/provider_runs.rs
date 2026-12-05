@@ -1,9 +1,7 @@
 //! Model provider failures as a Run meets them: the worker calls a fake
 //! OpenRouter-compatible endpoint, and the Run's recovery is read back from
-//! PostgreSQL. Retryable answers (408, 429, 5xx, a connection that breaks)
-//! retry the same step after 2, 4, 8, 16 and 32 seconds and then fail the
-//! Run; a provider rejection fails it at once (ADR 0129 leaves inference out
-//! of the Outage Wait).
+//! PostgreSQL. Transient inference failures retry the same step. Rate limits
+//! and gateway outages use the shared dependency schedule.
 use crate::common;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::{
@@ -168,13 +166,11 @@ impl Scenario {
 }
 
 /// Every retryable failure is retried on the same step after 2, 4, 8, 16 and
-/// 32 seconds, whatever `Retry-After` the provider sent, and the sixth
+/// 32 seconds, and the sixth
 /// failure fails the Run with the provider's safe reason.
 #[rstest::rstest]
-#[case::overloaded(Answer::Status(503))]
 #[case::server_error(Answer::Status(500))]
 #[case::timeout(Answer::Status(408))]
-#[case::rate_limited(Answer::Limited)]
 #[case::broken_connection(Answer::Broken)]
 #[tokio::test]
 async fn retryable_provider_failures_back_off_five_times_then_fail_the_run(
@@ -232,6 +228,54 @@ async fn retryable_provider_failures_back_off_five_times_then_fail_the_run(
 	s.cleanup().await;
 }
 
+/// Rated or unavailable providers park the Run behind an elected shared retry.
+#[rstest::rstest]
+#[case::unavailable(Answer::Status(503), "unavailable")]
+#[case::rate_limited(Answer::Limited, "rate_limit")]
+#[tokio::test]
+async fn shared_provider_outages_back_off_then_pause(
+	#[case] failure: Answer,
+	#[case] expected_cause: &str,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::{RunControl, RunState, WaitingState};
+	let s = Scenario::new(fixture, failure).await;
+	for attempt in 1..=5 {
+		let before = chrono::Utc::now();
+		let run = s.step_to(attempt).await;
+		let after = chrono::Utc::now();
+		assert_eq!(s.sent(), attempt);
+		let RunState::Waiting(wait) = &run.state else {
+			panic!("expected dependency wait: {run:?}");
+		};
+		let WaitingState::Outage {
+			service,
+			wake_at,
+			cause,
+			..
+		} = wait.as_ref()
+		else {
+			panic!("expected a Provider Outage Wait: {run:?}");
+		};
+		assert_eq!(service, "Provider");
+		assert_eq!(cause.as_deref(), Some(expected_cause));
+		assert_eq!(run.control, RunControl::Active);
+		assert!(run.lease_owner.is_none());
+		assert!(run.recovery.retry.is_none());
+		let seconds = 1_i64 << attempt;
+		assert!(*wake_at >= before + chrono::Duration::milliseconds(seconds * 800));
+		assert!(*wake_at <= after + chrono::Duration::milliseconds(seconds * 1200));
+		common::advance_dependency_wait(&s.f, &run, attempt == 5).await;
+	}
+	let run = s.step_to(6).await;
+	assert_eq!(s.sent(), 6);
+	assert_eq!(run.control, RunControl::Paused, "{run:?}");
+	assert!(run.error.unwrap_or_default().contains(expected_cause));
+	s.cleanup().await;
+}
+
 /// A provider that answers again within the retries lets the same step go on:
 /// the Run completes and its retry state is cleared.
 #[rstest::rstest]
@@ -243,9 +287,10 @@ async fn a_provider_that_recovers_within_the_retries_completes_the_run(
 ) {
 	let s = Scenario::new(fixture, Answer::Status(502)).await;
 	for attempt in 1..=2 {
-		let run = s.step_to(attempt as usize).await;
-		assert_eq!(run.recovery.retry.as_ref().unwrap().count, attempt);
-		s.due(&run).await;
+		let run = s.step_to(attempt).await;
+		assert_eq!(s.sent(), attempt);
+		assert_eq!(run.phase(), RunPhase::Waiting, "{run:?}");
+		common::advance_dependency_wait(&s.f, &run, false).await;
 	}
 	s.answer(Answer::Complete);
 	let mut run = s.step().await;
