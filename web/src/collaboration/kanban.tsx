@@ -122,6 +122,17 @@ function CardColumn({ node, column, open }: Props & { column: Column }) {
                     .join(" · ")}
                 </p>
               )}
+              {card.closes_at && (
+                <p
+                  role="note"
+                  className="w-fit rounded border border-border px-2 py-0.5 text-xs"
+                >
+                  {t("kanbanClosesAt")} ·{" "}
+                  <time dateTime={card.closes_at}>
+                    {new Date(card.closes_at).toLocaleString(locale)}
+                  </time>
+                </p>
+              )}
               {column === "ended" && card.ending && (
                 <span className="w-fit rounded border border-border px-2 py-0.5 text-xs">
                   {t(`kanban_${card.ending}`)}

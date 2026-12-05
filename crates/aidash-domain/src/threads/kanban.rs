@@ -85,6 +85,10 @@ pub struct Card {
 	pub tasks_by_status: std::collections::BTreeMap<String, u64>,
 	pub last_changed_at: chrono::DateTime<chrono::Utc>,
 	pub closed_at: Option<chrono::DateTime<chrono::Utc>>,
+	/// When a failed conducted Thread nobody writes in will close as
+	/// abandoned. Set only within the notice period (#1271 decision 4).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub closes_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]

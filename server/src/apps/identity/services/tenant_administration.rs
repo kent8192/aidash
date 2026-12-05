@@ -46,12 +46,14 @@ impl TenantAdministrations {
 		super::interaction::conducted(
 			&self.runtime,
 			&identity,
-			"Tenant configuration",
-			&input.request,
-			input.node.as_ref(),
-			input.task_model,
-			super::interaction::StartTopology::Configurator,
-			None,
+			super::interaction::ConductedStart {
+				title: "Tenant configuration",
+				request: &input.request,
+				node: input.node.as_ref(),
+				task_model: input.task_model,
+				topology: super::interaction::StartTopology::Configurator,
+				scratch_space_id: None,
+			},
 		)
 		.await
 	}

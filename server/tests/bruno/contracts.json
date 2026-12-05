@@ -66366,6 +66366,11 @@
                 "format": "date-time",
                 "type": ["string", "null"]
               },
+              "closes_at": {
+                "description": "When a failed conducted Thread nobody writes in will close as\nabandoned. Set only within the notice period (#1271 decision 4).",
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
               "column": {
                 "$ref": "#/components/schemas/KanbanColumn"
               },

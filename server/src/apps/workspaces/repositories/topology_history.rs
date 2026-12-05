@@ -136,6 +136,9 @@ async fn node_at(
 		.and_where(Expr::col("thread_id").in_subquery(scoped_threads))
 		.and_where(Expr::cust("node_handoff -> 'path' ->> -1").eq(node))
 		.and_where(Expr::col("created_at").lte(Expr::value(at)));
+	// The receiving Node runs a handed-over Task, so on this Node it stays
+	// open until it reports back: a recorded hand-over is the seat's wake.
+	let handed_over = handoff.is_some();
 	if let Some(handoff) = handoff {
 		if !access.event_visible(&handoff).await? {
 			return Ok(inactive);
@@ -178,8 +181,16 @@ async fn node_at(
 	)
 	.fetch_optional(&mut **access.tx)
 	.await?;
+	let awake_by_handoff = NodeActivity {
+		state: State::Awake,
+		result: None,
+	};
 	let Some(event) = event else {
-		return Ok(inactive);
+		return Ok(if handed_over {
+			awake_by_handoff
+		} else {
+			inactive
+		});
 	};
 	if !access.event_visible(&event).await? {
 		return Ok(inactive);
@@ -190,6 +201,7 @@ async fn node_at(
 		_ => match event.data["status"].as_str() {
 			Some("CLAIMED" | "RUNNING") => State::Awake,
 			Some("FAILED" | "CANCELLED" | "ABANDONED") => State::Failed,
+			Some("OPEN") | None if handed_over && event.kind != "task.completed" => State::Awake,
 			_ => State::Asleep,
 		},
 	};

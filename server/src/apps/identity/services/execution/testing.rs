@@ -52,12 +52,14 @@ pub async fn start_conducted_handoff(
 	let opened = interaction::conducted(
 		f,
 		identity,
-		title,
-		request,
-		node,
-		task_model,
-		interaction::StartTopology::Saved(reference),
-		None,
+		interaction::ConductedStart {
+			title,
+			request,
+			node,
+			task_model,
+			topology: interaction::StartTopology::Saved(reference),
+			scratch_space_id: None,
+		},
 	)
 	.await
 	.map_err(|error| Error::Invalid(format!("conducted start: {error:?}")))?;

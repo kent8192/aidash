@@ -25,6 +25,8 @@ export type KanbanCard = {
   tasks_by_status: Record<string, number>;
   last_changed_at: string;
   closed_at: string | null;
+  // Set only in the last 7 days before an idle failed Thread closes.
+  closes_at?: string;
 };
 type Board = Record<
   Column,

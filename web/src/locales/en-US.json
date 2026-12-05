@@ -79,6 +79,7 @@
   "kanbanRequester": "Requester",
   "kanbanQuestions": "Open questions",
   "kanbanApprovals": "Open approvals",
+  "kanbanClosesAt": "Closes unless someone writes",
   "kanbanChanged": "Last changed",
   "kanban_completed": "Completed",
   "kanban_cancelled": "Cancelled",

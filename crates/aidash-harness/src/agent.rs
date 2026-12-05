@@ -3082,6 +3082,24 @@ connection: None,
 							store.save_run(run, token, "execution.media_deferred").await?;
 							return Ok(());
 						}
+						// A Conductor woken while its hand-over is out answers the person
+						// and sleeps again: the handed-over Task is no child of its Task,
+						// so without this the reply would be judged as the final answer
+						// (#1271 decision 16).
+						if run.agent_id == aidash_domain::tool::conductor::ID && run.recovery.handoff_task.is_some() {
+							record_model_turn(run, &result.text, &[])?;
+							if !result.text.is_empty() {
+								self.publish_model_text(home.as_ref(), guard, run, token, &result.text).await?;
+							}
+							run.step += 1;
+							run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+								wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+								cursor: run.recovery.thread_event_cursor.unwrap_or(0),
+								resume: ResumeState::Thinking(ThinkingState::default()),
+							}));
+							store.save_run(run, token, "execution.waiting_for_handoff").await?;
+							return Ok(());
+						}
 						let children = home.child_summary(run.task_id).await?;
 						let decision = unassigned::decide_children(
 							&children,
@@ -4029,8 +4047,12 @@ connection: None,
 							}
 							if events.iter().any(|event| event.task_id == child && event.duty_event.is_none()) {
 								returned = home.handoff_answer(child).await?.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));
+								run.recovery.handoff_task = None;
 							}
-							run.recovery.handoff_task = None;
+							// A person's message or a Duty event wakes the Conductor once; the
+							// hand-over is still out, so later waits keep watching only for its
+							// return and its answer still arrives as a work return (#1271
+							// decision 16).
 						}
 						let remote = if !home.local() { Some(home.child_summary(run.task_id).await?) } else { None };
 						let remote_changed = remote.as_ref().is_some_and(|summary| run.recovery.remote_task_fingerprint.as_ref().is_some_and(|previous| *previous != summary.fingerprint()));
@@ -4069,6 +4091,9 @@ connection: None,
 						if let Some(last) = events.last() { run.recovery.thread_event_cursor = Some(last.generation); }
 						// A booked Duty event comes as data, like every tool result (#1011).
 						let mut changes = if home.local() { events.iter().map(|event| event.duty_event.clone().unwrap_or_else(|| json!({"task_id":event.task_id,"status":event.status,"outcome":event.outcome,"outcome_reason":event.outcome_reason}))).collect::<Vec<_>>() } else { Vec::new() };
+						// A Conductor that answered a person mid-hand-over resumes thinking, not
+						// inside `work_handoff`, so its work return comes as evidence instead.
+						let thinking_return = returned.clone().filter(|_| matches!(resume, ResumeState::Thinking(_)));
 						if let Some(result) = returned { changes.push(result); }
 						if remote_changed {
 							changes.push(json!({"kind":"terminal_tasks_changed"}));
@@ -4091,6 +4116,10 @@ connection: None,
 							// Tasks nobody will run, so the model can hand them over or let them go.
 							if !unassigned_tasks.is_empty() { result["unassigned_tasks"] = json!(unassigned_tasks); }
 							state.wait_result = Some(result);
+						} else if let Some(result) = thinking_return {
+							run.context.push(ContextEvent::Evidence {
+								items: vec![aidash_domain::context::EvidenceItem::new("thread_events", None, false, json!([result]))],
+							});
 						} else if matches!(resume, ResumeState::Ready(_)) && !changes.is_empty() {
 							run.context.push(ContextEvent::Evidence {
 								items: vec![aidash_domain::context::EvidenceItem::new("thread_events", None, false, json!(changes))],

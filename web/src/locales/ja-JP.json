@@ -79,6 +79,7 @@
   "kanbanRequester": "依頼者",
   "kanbanQuestions": "未回答の質問",
   "kanbanApprovals": "承認待ち",
+  "kanbanClosesAt": "書き込みがなければ閉じます",
   "kanbanChanged": "最終更新",
   "kanban_completed": "完了",
   "kanban_cancelled": "キャンセル",

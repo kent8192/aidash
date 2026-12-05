@@ -207,6 +207,60 @@ fn root_has_team() -> reinhardt::query::SimpleExpr {
 	Expr::col("topology").is_not_null()
 }
 
+/// The Thread `card` and the Threads nested in its Card.
+fn card_threads(
+	card: impl Into<reinhardt::query::SimpleExpr>,
+) -> reinhardt::query::SelectStatement {
+	let card = card.into();
+	Query::select()
+		.column(Alias::new("id"))
+		.from_as(Alias::new("threads"), Alias::new("card_threads"))
+		.and_where(
+			Expr::col((Alias::new("card_threads"), Alias::new("id")))
+				.eq(card.clone())
+				.or(Expr::col((Alias::new("card_threads"), Alias::new("card_thread_id"))).eq(card)),
+		)
+		.to_owned()
+}
+
+/// The time of the latest write anywhere in the Card of `card`.
+pub(crate) fn last_write(
+	card: impl Into<reinhardt::query::SimpleExpr>,
+) -> reinhardt::query::SimpleExpr {
+	Expr::subquery(
+		Query::select()
+			.expr(reinhardt::query::Func::max(Expr::col("created_at").into()))
+			.from(Alias::new("events"))
+			.and_where(Expr::col("thread_id").in_subquery(card_threads(card)))
+			.to_owned(),
+	)
+	.into()
+}
+
+/// Whether an unanswered question or a pending approval anywhere in the Card
+/// of `card` waits on a person, whoever is asking.
+pub(crate) fn waits_on_person(
+	card: impl Into<reinhardt::query::SimpleExpr>,
+) -> reinhardt::query::SimpleExpr {
+	let card = card.into();
+	Expr::exists(
+		Query::select()
+			.expr(Expr::value(1))
+			.from(Alias::new("human_requests"))
+			.and_where(Expr::col("thread_id").in_subquery(card_threads(card.clone())))
+			.and_where(Expr::col("response").is_null())
+			.to_owned(),
+	)
+	.or(Expr::exists(
+		Query::select()
+			.expr(Expr::value(1))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("thread_id").in_subquery(card_threads(card)))
+			.and_where(approval_wait())
+			.to_owned(),
+	))
+}
+
 pub(super) fn approval_wait() -> reinhardt::query::SimpleExpr {
 	Expr::col("phase")
 		.eq("WAITING")
@@ -437,6 +491,14 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 		.scalar_optional(&mut **access.tx)
 		.await?
 		.unwrap_or(row.created_at);
+	let closes_at = if row.conducted
+		&& row.closed_at.is_none()
+		&& root.status == aidash_domain::TaskStatus::Failed
+	{
+		idle_failure(access, row.id, root.status, row.created_at).await?
+	} else {
+		None
+	};
 	Ok(Some(Card {
 		thread_id: row.id,
 		number: row.card_number,
@@ -458,5 +520,35 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 		tasks_by_status: counts,
 		last_changed_at: last,
 		closed_at: at,
+		closes_at,
 	}))
+}
+
+/// The closing time to announce on a failed conducted Card, read with the
+/// same rule the retention sweep applies.
+async fn idle_failure(
+	access: &mut Access,
+	thread: Uuid,
+	root: aidash_domain::TaskStatus,
+	created_at: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>> {
+	use aidash_domain::threads::idle_failure::{Decision, IdleFailure};
+	let sql = Query::select()
+		.expr_as(last_write(Expr::value(thread)), Alias::new("last_write"))
+		.expr_as(waits_on_person(Expr::value(thread)), Alias::new("waiting"))
+		.to_string(PostgresQueryBuilder);
+	let (last_write, waiting): (Option<DateTime<Utc>>, bool) = native::query_as(&sql)
+		.columns(&["last_write", "waiting"])
+		.fetch_one(&mut **access.tx)
+		.await?;
+	let state = IdleFailure {
+		root,
+		last_write: last_write.unwrap_or(created_at),
+		waiting_for_person: waiting,
+	};
+	Ok(match state.decide(Utc::now()) {
+		Decision::Notice { closes_at } => Some(closes_at),
+		Decision::Close => state.closes_at(),
+		Decision::Keep => None,
+	})
 }

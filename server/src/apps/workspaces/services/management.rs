@@ -73,15 +73,17 @@ impl CollaborationManagement {
 			return interaction::conducted(
 				&f,
 				&identity,
-				&title,
-				request,
-				input.node.as_ref(),
-				input.task_model,
-				input.saved_topology.as_ref().map_or(
-					interaction::StartTopology::Design,
-					interaction::StartTopology::Saved,
-				),
-				input.scratch_space_id,
+				interaction::ConductedStart {
+					title: &title,
+					request,
+					node: input.node.as_ref(),
+					task_model: input.task_model,
+					topology: input.saved_topology.as_ref().map_or(
+						interaction::StartTopology::Design,
+						interaction::StartTopology::Saved,
+					),
+					scratch_space_id: input.scratch_space_id,
+				},
 			)
 			.await;
 		}

@@ -705,3 +705,124 @@ async fn a_cluster_is_refused_as_a_registry_kind(#[future] endpoint: EndpointFix
 		.await;
 	assert!(matches!(stored, Err(aidash_server::Error::NotFound(_))));
 }
+
+/// Set a conducted Root Task to failed and date every write in its Card
+/// `days` ago, as if nobody had written since.
+async fn fail_and_idle(app: &EndpointFixture, thread: uuid::Uuid, days: i32) {
+	let pool = app.runtime.store.pool.fixture_driver();
+	let mut tx = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query("UPDATE tasks SET status = 'FAILED' WHERE thread_id = $1 AND parent_id IS NULL")
+		.bind(thread)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(
+		"UPDATE events SET created_at = now() - make_interval(days => $2)
+         WHERE thread_id IN (SELECT id FROM threads WHERE id = $1 OR card_thread_id = $1)",
+	)
+	.bind(thread)
+	.bind(days)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	sqlx::query("UPDATE threads SET created_at = now() - make_interval(days => $2) WHERE id = $1")
+		.bind(thread)
+		.bind(days)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+}
+
+/// #1271 decision 4: a failed conducted Thread nobody writes in for 30 days
+/// closes as abandoned, gives notice on its Card in the last 7 days, and a
+/// write restarts the 30 days.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_failed_thread_left_idle_for_thirty_days_closes_as_abandoned(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let store = &app.runtime.store;
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let (idle, _) = threads
+		.open_conducted("Idle", "Check the report", None, policy)
+		.await
+		.unwrap();
+	let (written, _) = threads
+		.open_conducted("Written", "Check the plan", None, policy)
+		.await
+		.unwrap();
+	let (soon, _) = threads
+		.open_conducted("Soon", "Check the dates", None, policy)
+		.await
+		.unwrap();
+	fail_and_idle(&app, idle.id, 31).await;
+	fail_and_idle(&app, written.id, 31).await;
+	fail_and_idle(&app, soon.id, 25).await;
+	threads
+		.message(written.id, "Still looking at this.")
+		.await
+		.unwrap();
+
+	let path = format!("/api/nodes/{}/kanban", idle.node);
+	let (status, board) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{board}");
+	let stuck = board["stuck"]["cards"].as_array().unwrap();
+	let card = |id: uuid::Uuid| stuck.iter().find(|c| c["thread_id"] == json!(id)).cloned();
+	let notice: chrono::DateTime<chrono::Utc> =
+		serde_json::from_value(card(soon.id).expect("failed Card is stuck")["closes_at"].clone())
+			.expect("the Card announces its closing");
+	let expected = chrono::Utc::now() + chrono::Duration::days(5);
+	assert!((notice - expected).num_minutes().abs() < 10, "{notice}");
+	assert!(card(written.id).unwrap().get("closes_at").is_none());
+
+	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
+		.await
+		.unwrap();
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let root = |id| {
+		let scope = scope.clone();
+		async move {
+			store
+				.tasks(&scope, Some(id))
+				.await
+				.unwrap()
+				.into_iter()
+				.find(|t| t.parent_id.is_none())
+				.unwrap()
+		}
+	};
+	assert_eq!(
+		root(idle.id).await.status,
+		aidash_domain::TaskStatus::Abandoned
+	);
+	assert_eq!(
+		root(written.id).await.status,
+		aidash_domain::TaskStatus::Failed
+	);
+	assert_eq!(
+		root(soon.id).await.status,
+		aidash_domain::TaskStatus::Failed
+	);
+	let (_, board) = request(&app, &token, "GET", &path, Value::Null).await;
+	let ended = board["ended"]["cards"].as_array().unwrap();
+	let closed = ended
+		.iter()
+		.find(|c| c["thread_id"] == json!(idle.id))
+		.expect("the idle Thread closed");
+	assert_eq!(closed["ending"], "abandoned");
+	assert!(
+		board["stuck"]["cards"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|c| c["thread_id"] == json!(written.id))
+	);
+}

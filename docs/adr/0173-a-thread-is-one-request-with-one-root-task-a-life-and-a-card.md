@@ -30,3 +30,7 @@ Decided on 2026-12-01 and 2026-12-02 in the topology grilling (#1271, decisions 
 - `TaskStatus::can_transition` gains the way back from completed, cancelled or abandoned to open, used only by reopening.
 - Until every Thread can start from a saved Topology (ADR 0176), a Thread started with an Agent target, a Duty's Thread and the Tenant Configurator's Thread keep the behaviour of ADR 0140. Such a Thread is called direct, and one started from a request alone is called conducted. The two exist side by side through the first two stages of #1271.
 - The Subnode's own Thread (ADR 0110) becomes one of the nested Threads of the request.
+
+## Amendment 2026-12-05: an idle failed Thread closes
+
+#1271 decision 4 was amended. A failed Root Task kept its Thread open forever, and a Thread that never closes is never archived, so failed requests nobody returned to piled up in the stuck column. Now a conducted Thread whose Root Task has stayed failed for 30 days with nobody writing anywhere in its Card is closed as abandoned, and its 30 days to archive start then. The Card announces the closing time during the last 7 days, and any write restarts the 30 days. A Thread with an open question or approval for a person is never closed this way, because a decision only a person can make is still owed. Tasks still being worked on below the Root Task keep the Thread open until the next sweep.
