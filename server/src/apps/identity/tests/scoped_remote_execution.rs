@@ -20,6 +20,8 @@ mod previews;
 mod receiver_material;
 #[path = "../../execution/tests/support/sender_schedule.rs"]
 mod sender_schedule;
+#[path = "../../execution/tests/support/statements.rs"]
+mod statements;
 #[path = "../../execution/tests/support/tenant_openrouter.rs"]
 mod tenant_openrouter;
 #[path = "scoped_remote_execution/tool_discovery.rs"]
@@ -7575,7 +7577,21 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 	assert_eq!(view["run"]["phase"], phase);
 	assert_eq!(view["memory"], Value::Null);
 	let home_path = format!("/api/threads/{}", run.thread_id);
-	let (status, output) = request(&p.aa, &p.token, "GET", &home_path, Value::Null).await;
+	// #1294: measure the Thread read; the ceiling is set once the count is known.
+	let ((status, output), recorded) =
+		statements::recorded(request(&p.aa, &p.token, "GET", &home_path, Value::Null)).await;
+	eprintln!(
+		"THREAD_GET_STATEMENTS case={phase}/{expected} count={}",
+		recorded.len()
+	);
+	let mut by_type = std::collections::BTreeMap::new();
+	for statement in &recorded {
+		let summary = statement.split("\" \"").next().unwrap_or(statement);
+		*by_type.entry(summary).or_insert(0_usize) += 1;
+	}
+	for (summary, count) in by_type {
+		eprintln!("THREAD_GET_STATEMENT_TYPE {count} {summary}");
+	}
 	assert_eq!(status, 200, "{output}");
 	assert!(
 		output.to_string().contains("Scoped remote result"),

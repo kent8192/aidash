@@ -392,6 +392,9 @@ pub struct OperationResult {
 	pub left_running: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub stop_reason: Option<String>,
+	/// Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub waiting_reason: Option<String>,
 }
 
 use uuid::Uuid;

@@ -644,6 +644,99 @@ async fn a_stale_placement_waits_for_a_new_pod_and_then_ends_the_command_unsent(
 }
 
 #[tokio::test]
+async fn capacity_that_stays_away_ends_the_command_unsent() {
+	// #1383: a command waiting for Task Pod capacity must not wait forever.
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::NodeCacheFull,
+		message: "node cache full".into(),
+	});
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let since = {
+		let waiting = repository.operation.lock().unwrap();
+		assert_eq!(waiting.state, "prepared");
+		waiting.result["capacity_wait_since"].as_f64().unwrap()
+	};
+	// Within the bound it keeps waiting.
+	repository.operation.lock().unwrap().result["capacity_wait_since"] =
+		json!(since - CAPACITY_WAIT_SECONDS + 60.0);
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::NodeCacheFull,
+		message: "node cache full".into(),
+	});
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	assert_eq!(repository.operation.lock().unwrap().state, "prepared");
+	// Past the bound it ends without having run.
+	repository.operation.lock().unwrap().result["capacity_wait_since"] =
+		json!(since - CAPACITY_WAIT_SECONDS);
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::NodeCacheFull,
+		message: "node cache full".into(),
+	});
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let ended = repository.operation.lock().unwrap();
+	assert_eq!(ended.state, "failed");
+	assert_eq!(
+		ended.result["error"]["code"],
+		"TASK_POD_CAPACITY_UNAVAILABLE"
+	);
+	assert_eq!(ended.result["effects_may_have_occurred"], false);
+	assert!(runtime.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn admission_clears_what_the_command_waited_for() {
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::NodeCacheFull,
+		message: "node cache full".into(),
+	});
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	assert!(
+		repository.operation.lock().unwrap().result["capacity_wait_since"]
+			.as_f64()
+			.is_some()
+	);
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state, "running");
+	assert!(active.result.get("capacity_wait_since").is_none());
+	assert!(active.result.get("waiting_reason").is_none());
+}
+
+#[tokio::test]
+async fn a_full_queue_shows_its_reason_until_the_command_is_admitted() {
+	// #1383: the Agent sees why the command waits.
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	let queue_full = |message: &str| {
+		Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::QueueFull,
+			message: message.into(),
+		})
+	};
+	runtime.reply(queue_full("Scratch Space busy: 2/2 commands"));
+	assert!(drive(&repository, Uuid::from_u128(7)).await.is_err());
+	let saved = repository.operation.lock().unwrap().clone();
+	assert_eq!(
+		saved.result["waiting_reason"],
+		"Scratch Space busy: 2/2 commands"
+	);
+	// A changed reason is saved again.
+	runtime.reply(queue_full("Scratch Space busy: 1/2 commands"));
+	assert!(drive(&repository, saved.id).await.is_err());
+	assert_eq!(
+		repository.operation.lock().unwrap().result["waiting_reason"],
+		"Scratch Space busy: 1/2 commands"
+	);
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, saved.id).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state, "running");
+	assert!(active.result.get("waiting_reason").is_none());
+}
+
+#[tokio::test]
 async fn a_new_placement_within_the_wait_sends_the_command() {
 	let (repository, runtime) = repository(operation(SHELL, "prepared"));
 	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {

@@ -256,7 +256,6 @@ fn definition() -> Definition {
 		pause_after_failures: 3,
 		router: None,
 		watcher: None,
-		scratch_space_id: None,
 	}
 }
 

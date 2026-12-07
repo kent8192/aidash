@@ -602,7 +602,7 @@ pub(super) async fn child_base(
 		if let Some(source) = super::layer_source(tx, task).await?
 			&& !remote(store, tx, task).await?
 		{
-			return Ok(snapshot_of(store, tx, tenant, space, source, base, true).await?);
+			return snapshot_of(store, tx, tenant, space, source, base, true).await;
 		}
 		return Ok((base.id, base, None, None));
 	};

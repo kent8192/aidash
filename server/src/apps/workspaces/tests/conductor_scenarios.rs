@@ -3883,13 +3883,20 @@ async fn an_update_from_a_stale_revision_is_refused(
 	);
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn a_duty_trigger_opens_its_saved_topology_without_a_start_conductor_call(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
+/// A saved two-participant team (`worker` and `reviewer`, both Entry Points)
+/// approved on the Node, with a provider that fails any model request.
+struct SavedTeam {
+	runtime: Federation,
+	app: common::TestApplication,
+	token: String,
+	origin: Uuid,
+	reference: Value,
+	document: Value,
+	requests: Arc<Mutex<Vec<Value>>>,
+	_provider: TestServerGuard,
+}
+
+async fn saved_team(fixture: &common::ApplicationFixture) -> SavedTeam {
 	let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
 	let capture = requests.clone();
 	let router = StubRouter::new()
@@ -3941,38 +3948,121 @@ async fn a_duty_trigger_opens_its_saved_topology_without_a_start_conductor_call(
 	)
 	.await;
 	assert_eq!(status, 200, "{approved}");
-	let (status, duty) = common::post(
-		&app,
-		&token,
-		&format!("/api/threads/{origin}/duties"),
-		json!({"title":"Duty team","mission":"Check the report.","procedure":"Read the report.",
+	SavedTeam {
+		runtime,
+		app,
+		token,
+		origin,
+		reference,
+		document: duty_document,
+		requests,
+		_provider: provider,
+	}
+}
+
+impl SavedTeam {
+	/// Creates a Duty on the saved team. `extra` keys replace or add to the
+	/// create body; a Watcher or Router replaces the interval trigger.
+	async fn duty(&self, extra: Value) -> Uuid {
+		let mut body = json!({"title":"Duty team","mission":"Check the report.","procedure":"Read the report.",
 			"goal":"Check the report.","agent":{"id":"research","version":"1.0.0"},
-			"trigger":{"kind":"interval","every_seconds":3600}}),
-	)
-	.await;
-	assert_eq!(status, 200, "{duty}");
-	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
-	let (status, updated) = common::request(
-		&app,
-		&token,
-		"PATCH",
-		&format!("/api/duties/{id}"),
-		json!({"saved_topology":reference,
-			"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
-	)
-	.await;
-	assert_eq!(status, 200, "{updated}");
-	assert!(updated["agent"].is_null());
-	let due = Utc::now() - Span::seconds(90);
-	sqlx::query(
-		"UPDATE duties SET anchor = $1 - interval '1 day', next_scheduled_at = $1, next_fire_at = $1 WHERE id = $2",
-	)
-	.bind(due)
-	.bind(id)
-	.execute(runtime.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	let started = pass(&runtime, Utc::now()).await.unwrap();
+			"trigger":{"kind":"interval","every_seconds":3600}});
+		for (key, value) in extra.as_object().unwrap() {
+			body[key] = value.clone();
+		}
+		if body.get("watcher").is_some() || body.get("router").is_some() {
+			body.as_object_mut().unwrap().remove("trigger");
+		}
+		let (status, duty) = common::post(
+			&self.app,
+			&self.token,
+			&format!("/api/threads/{}/duties", self.origin),
+			body,
+		)
+		.await;
+		assert_eq!(status, 200, "{duty}");
+		let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+		let (status, updated) = common::request(
+			&self.app,
+			&self.token,
+			"PATCH",
+			&format!("/api/duties/{id}"),
+			json!({"saved_topology":self.reference,
+				"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
+		)
+		.await;
+		assert_eq!(status, 200, "{updated}");
+		assert!(updated["agent"].is_null());
+		id
+	}
+
+	async fn make_due(&self, duty: Uuid) {
+		let due = Utc::now() - Span::seconds(90);
+		sqlx::query(
+			"UPDATE duties SET anchor = $1 - interval '1 day', next_scheduled_at = $1, next_fire_at = $1 WHERE id = $2",
+		)
+		.bind(due)
+		.bind(duty)
+		.execute(self.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	}
+
+	/// The Conductor Run of a Task.
+	async fn run_of(&self, task: Uuid) -> Run {
+		let run_id: Uuid = sqlx::query_scalar("SELECT id FROM task_executions WHERE task_id = $1")
+			.bind(task)
+			.fetch_one(self.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		self.runtime.store.run(&TEST_FIXTURE, run_id).await.unwrap()
+	}
+
+	async fn thread_of_task(&self, task: Uuid) -> Uuid {
+		self.runtime
+			.store
+			.task(&TEST_FIXTURE, task)
+			.await
+			.unwrap()
+			.thread_id
+	}
+
+	/// The approval mode a Thread holds, if any.
+	async fn mode(&self, thread: Uuid) -> Option<String> {
+		sqlx::query_scalar("SELECT mode FROM identity_thread_approval_modes WHERE thread_id = $1")
+			.bind(thread)
+			.fetch_optional(self.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	}
+
+	/// The team-notice inputs one member Task's Run holds.
+	async fn notices(&self, task: Uuid) -> usize {
+		let runs = self.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let member = runs.iter().find(|run| run.task_id == task).unwrap();
+		self.runtime
+			.store
+			.run_inputs(&TEST_FIXTURE, member.id)
+			.await
+			.unwrap()
+			.iter()
+			.filter(|input| input.idempotency_key.starts_with("team-notice:"))
+			.count()
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_duty_trigger_opens_its_saved_topology_without_a_start_conductor_call(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = saved_team(&fixture).await;
+	let (runtime, origin) = (&team.runtime, team.origin);
+	let id = team.duty(json!({})).await;
+	team.make_due(id).await;
+	let started = pass(runtime, Utc::now()).await.unwrap();
 	assert_eq!(started.started.len(), 1, "{started:?}");
 	let task = runtime
 		.store
@@ -3981,12 +4071,7 @@ async fn a_duty_trigger_opens_its_saved_topology_without_a_start_conductor_call(
 		.unwrap();
 	// A Duty's invocation Goal prefers its procedure when one is set.
 	assert_eq!(task.goal.as_deref(), Some("Read the report."));
-	let run_id: Uuid = sqlx::query_scalar("SELECT id FROM task_executions WHERE task_id = $1")
-		.bind(started.started[0])
-		.fetch_one(runtime.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	let run = runtime.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+	let run = team.run_of(started.started[0]).await;
 	assert_ne!(run.thread_id, origin, "the Duty opens its own Card");
 	assert_eq!(run.agent_id, aidash_domain::tool::conductor::ID);
 	assert_eq!(run.step, 0, "the saved Topology skips the design turn");
@@ -3994,18 +4079,271 @@ async fn a_duty_trigger_opens_its_saved_topology_without_a_start_conductor_call(
 	assert!(run.recovery.team_wait);
 	assert_eq!(run.recovery.team_tasks.len(), 2);
 	assert!(
-		requests.lock().unwrap().is_empty(),
+		team.requests.lock().unwrap().is_empty(),
 		"starting a Duty's saved Topology makes no Conductor model call"
 	);
 	let (status, card) = common::get(
-		&app,
-		&token,
+		&team.app,
+		&team.token,
 		&format!("/api/threads/{}/topology", run.thread_id),
 	)
 	.await;
 	assert_eq!(status, 200, "{card}");
 	assert_eq!(
 		card["topology"]["document"]["entry_points"],
-		duty_document["entry_points"]
+		team.document["entry_points"]
+	);
+}
+
+/// #1298: a Duty's approval mode reaches the Thread of every member Task of
+/// its saved team, not only the Duty's own Thread.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_duty_sets_its_approval_mode_on_every_member_thread_of_a_saved_team(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = saved_team(&fixture).await;
+	let moded = team
+		.duty(json!({"title":"Moded team","approval_mode":"dont_ask"}))
+		.await;
+	team.make_due(moded).await;
+	let started = pass(&team.runtime, Utc::now()).await.unwrap();
+	assert_eq!(started.started.len(), 1, "{started:?}");
+	let run = team.run_of(started.started[0]).await;
+	assert_eq!(run.recovery.team_tasks.len(), 2);
+	assert_eq!(team.mode(run.thread_id).await.as_deref(), Some("dont_ask"));
+	for member in &run.recovery.team_tasks {
+		let thread = team.thread_of_task(*member).await;
+		assert_ne!(thread, run.thread_id, "a member works in its own Thread");
+		assert_eq!(
+			team.mode(thread).await.as_deref(),
+			Some("dont_ask"),
+			"member Task {member}"
+		);
+	}
+
+	// Negative control: a Duty without a mode leaves its member Threads alone.
+	let plain = team.duty(json!({"title":"Plain team"})).await;
+	team.make_due(plain).await;
+	let started = pass(&team.runtime, Utc::now()).await.unwrap();
+	assert_eq!(started.started.len(), 1, "{started:?}");
+	let run = team.run_of(started.started[0]).await;
+	assert_eq!(run.recovery.team_tasks.len(), 2);
+	assert_eq!(team.mode(run.thread_id).await, None);
+	for member in &run.recovery.team_tasks {
+		let thread = team.thread_of_task(*member).await;
+		assert_eq!(team.mode(thread).await, None, "member Task {member}");
+	}
+}
+
+/// Sends a signed webhook body to the trigger's URL.
+async fn send_event(
+	app: &common::TestApplication,
+	url: &str,
+	secret: &str,
+	body: &[u8],
+) -> (u16, Value) {
+	use hmac::{Hmac, Mac};
+	let path = url
+		.find("/hooks/duties/")
+		.map(|start| &url[start..])
+		.expect("a webhook URL");
+	let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+	mac.update(body);
+	let tag: String = mac
+		.finalize()
+		.into_bytes()
+		.iter()
+		.map(|byte| format!("{byte:02x}"))
+		.collect();
+	let response = app
+		.api_http
+		.request("POST".parse().unwrap(), path)
+		.header("X-Hub-Signature-256", format!("sha256={tag}"))
+		.body(bytes::Bytes::copy_from_slice(body))
+		.send()
+		.await
+		.unwrap();
+	let status = response.status_code();
+	let value = serde_json::from_slice(response.body()).unwrap_or(Value::Null);
+	(status, value)
+}
+
+/// #1298: a Router or Watcher on a saved team starts exactly one script
+/// invocation and one notice to the first Entry Point, with no model call.
+#[rstest::rstest]
+#[case::watcher("watcher")]
+#[case::router("router")]
+#[tokio::test]
+async fn a_watcher_or_router_on_a_saved_team_dispatches_exactly_once(
+	#[case] role: &str,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = saved_team(&fixture).await;
+	let driver = team.runtime.store.pool.fixture_driver();
+	let script = json!({"language":"python","source":"print('[]')"});
+	let id = if role == "watcher" {
+		let id = team
+			.duty(json!({"watcher":{"script":script,"every_seconds":60}}))
+			.await;
+		let first = pass(&team.runtime, Utc::now()).await.unwrap();
+		assert_eq!(first.watchers_started.len(), 1, "{first:?}");
+		sqlx::query("UPDATE duties SET watcher_next_at = now() - interval '1 min' WHERE id = $1")
+			.bind(id)
+			.execute(driver)
+			.await
+			.unwrap();
+		let again = pass(&team.runtime, Utc::now()).await.unwrap();
+		assert!(again.watchers_started.is_empty(), "{again:?}");
+		assert_eq!(
+			scripts_of(&team, id, role).await,
+			vec![first.watchers_started[0]]
+		);
+		id
+	} else {
+		let id = team.duty(json!({"router":script})).await;
+		let (status, trigger) = common::post(
+			&team.app,
+			&team.token,
+			&format!("/api/duties/{id}/triggers"),
+			json!({"kind":"webhook"}),
+		)
+		.await;
+		assert_eq!(status, 200, "{trigger}");
+		let (status, receipt) = send_event(
+			&team.app,
+			trigger["url"].as_str().unwrap(),
+			trigger["secret"].as_str().unwrap(),
+			br#"{"check_run":{"conclusion":"failure","id":7}}"#,
+		)
+		.await;
+		assert_eq!(status, 200, "{receipt}");
+		assert_eq!(receipt["outcome"], "routing");
+		id
+	};
+	let tasks = scripts_of(&team, id, role).await;
+	assert_eq!(tasks.len(), 1, "one {role} invocation");
+	let member = tasks[0];
+	// The notice reaches the first Entry Point only, and once: across every
+	// Run there is exactly one team notice, and it is the script Task's.
+	assert_eq!(team.notices(member).await, 1);
+	let mut total = 0;
+	for run in team.runtime.store.runs(&TEST_FIXTURE).await.unwrap() {
+		total += team
+			.runtime
+			.store
+			.run_inputs(&TEST_FIXTURE, run.id)
+			.await
+			.unwrap()
+			.iter()
+			.filter(|input| input.idempotency_key.starts_with("team-notice:"))
+			.count();
+	}
+	assert_eq!(total, 1, "one notice for one script invocation");
+	assert!(
+		team.requests.lock().unwrap().is_empty(),
+		"a script on a saved team makes no model call"
+	);
+}
+
+/// The Tasks the Duty's script invocations of `role` started.
+async fn scripts_of(team: &SavedTeam, duty: Uuid, role: &str) -> Vec<Uuid> {
+	sqlx::query_scalar("SELECT task_id FROM duty_script_runs WHERE duty_id = $1 AND role = $2")
+		.bind(duty)
+		.bind(role)
+		.fetch_all(team.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap()
+}
+
+/// #1313: a nil Node question id is refused with a message the model can act
+/// on, and an ordinary handoff still dispatches afterwards.
+#[rstest::rstest]
+#[tokio::test]
+async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_still_dispatches(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let nil = "00000000-0000-0000-0000-000000000000";
+	let id = || Uuid::new_v4().to_string();
+	let question = |task: &str, grant: &str, request: &str| json!({"task":task,"grant":grant,"request":request});
+	let handoff = |question: Value| {
+		call(
+			"work_handoff",
+			json!({"instruction":"Check the report.","question":question}),
+		)
+	};
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":document().to_string()})),
+			handoff(question(nil, &id(), &id())),
+			handoff(question(&id(), nil, &id())),
+			handoff(question(&id(), &id(), nil)),
+			handoff(Value::Null),
+		],
+	)
+	.await;
+	let run = scenario
+		.advance_until(|r| r.recovery.handoff_task.is_some())
+		.await;
+	let results: Vec<String> = run
+		.context
+		.events()
+		.filter_map(|event| match event {
+			aidash_domain::context::ContextEvent::Tool { call, result }
+				if call.name == "work_handoff" =>
+			{
+				Some(result.to_string())
+			}
+			_ => None,
+		})
+		.collect();
+	// The ordinary handoff dispatches before its own Tool result is recorded,
+	// so only the three refusals are certain to be in the context yet.
+	assert!(results.len() >= 3, "{results:?}");
+	for (result, field) in results.iter().zip(["task", "grant", "request"]) {
+		let expected = format!(
+			"question.{field} must be a nonzero UUID from an open Node question. For ordinary handoff, omit question or use null."
+		);
+		assert!(result.contains(&expected), "{field}: {result}");
+	}
+	if let Some(last) = results.get(3) {
+		assert!(!last.contains("nonzero UUID"), "{last}");
+	}
+	// The model saw each refusal in the request that followed it.
+	{
+		let requests = scenario.requests.lock().unwrap();
+		for (index, field) in [(3, "task"), (4, "grant"), (5, "request")] {
+			assert!(
+				requests[index]["messages"]
+					.to_string()
+					.contains(&format!("question.{field} must be a nonzero UUID")),
+				"request {index}"
+			);
+		}
+	}
+	let card = scenario.card().await;
+	assert_eq!(
+		card["participants"][0]["current_work"]["id"],
+		json!(run.recovery.handoff_task.unwrap())
+	);
+	assert!(
+		scenario
+			.runtime
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.iter()
+			.all(|run| run.phase() != RunPhase::Failed),
+		"no Run failed"
 	);
 }

@@ -690,6 +690,7 @@ impl Threads {
 	) -> Result<crate::apps::workspaces::repositories::topology::ThreadDetail> {
 		let mut access = Access::begin(&self.store, &self.identity).await?;
 		access.lists = true;
+		access.read_lookups.preload_rows = true;
 		let result = async {
 			let snapshot = access.thread_snapshot_before(id, events_before).await?;
 			crate::apps::workspaces::repositories::topology::detail(&mut access, snapshot).await

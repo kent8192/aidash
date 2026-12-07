@@ -53,6 +53,7 @@ impl From<OperationResult> for NativeResult {
 			deadline_expired: v.deadline_expired,
 			left_running: v.left_running,
 			stop_reason: v.stop_reason,
+			waiting_reason: v.waiting_reason,
 		}
 	}
 }

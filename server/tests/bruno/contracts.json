@@ -7633,6 +7633,10 @@
               "truncated": {
                 "type": "boolean"
               },
+              "waiting_reason": {
+                "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+                "type": ["string", "null"]
+              },
               "writer_frozen": {
                 "type": "boolean"
               }
@@ -7895,6 +7899,10 @@
               "truncated": {
                 "type": "boolean"
               },
+              "waiting_reason": {
+                "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+                "type": ["string", "null"]
+              },
               "writer_frozen": {
                 "type": "boolean"
               }
@@ -8102,6 +8110,10 @@
               },
               "truncated": {
                 "type": "boolean"
+              },
+              "waiting_reason": {
+                "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+                "type": ["string", "null"]
               },
               "writer_frozen": {
                 "type": "boolean"

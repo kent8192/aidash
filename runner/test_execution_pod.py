@@ -3539,6 +3539,10 @@ class LongRunningBackgroundTest(unittest.TestCase):
                     with self.assertRaises(ExecutionPodError) as refused:
                         self.controller.submit_command(dict(request, background=field is not None))
                     self.assertEqual(refused.exception.code, expected)
+                    if expected == 'queue_full':
+                        self.assertIn('2/2 commands', str(refused.exception))
+                        self.assertIn(f"threads {sample['threads']}/100", str(refused.exception))
+                        self.assertNotIn('background command', str(refused.exception))
                     self.assertFalse(self.controller._command_path(request['operation_id']).exists())
                     sample.update(memory_bytes=79, threads=79, pod_uid='original')
             # Background commands use actual resource use, independent of the foreground count.
@@ -3558,6 +3562,8 @@ class LongRunningBackgroundTest(unittest.TestCase):
                     dict(request, operation_id=str(uuid.UUID(int=10)), code='1+1'),
                     kind='python_cell', session_operation_id=str(uuid.UUID(int=9)))
             self.assertEqual(refused.exception.code, 'queue_full')
+            # The refusal names the background command that holds the room.
+            self.assertIn('running background command true', str(refused.exception))
 
     def test_timed_command_preserves_the_node_space_helper_protocol(self):
         import uuid

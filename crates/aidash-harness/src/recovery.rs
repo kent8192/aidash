@@ -2,7 +2,9 @@
 use aidash_application::{
 	Result, authorization::refusal_note, ports::ExecutionRecoveryStore, recovery::ExecutionFailure,
 };
-use aidash_domain::run_state::{OutageCadence, OutageTracking, SEMANTIC_CONTEXT_OUTAGE};
+use aidash_domain::run_state::{
+	CAPACITY_WAIT_SECONDS, OutageCadence, OutageTracking, SEMANTIC_CONTEXT_OUTAGE,
+};
 use aidash_domain::semantic::{Failure as SemanticFailure, OUTAGE_RETRIES, PENDING_REPLAY_SECONDS};
 use aidash_domain::{FailureTarget, RetryState, Run, RunControl, RunPhase, RunState, WaitingState};
 use chrono::{DateTime, Utc};
@@ -13,6 +15,8 @@ const DECIDER: &str = "Decider";
 const PLAN_ALLOWANCE: &str = "ChatGPT plan usage limit";
 /// What a Run sleeps on while a Budget is at its Hard Limit (#1012).
 const BUDGET: &str = "Budget";
+/// What a Run waits on while no Task Pod capacity is available (#1383).
+const TASK_POD_CAPACITY: &str = "Task Pod capacity";
 
 /// Legacy service and semantic waits predate the exhaustion flag.
 pub(crate) fn restore_outage_wait(run: &mut Run, service: &str) {
@@ -573,6 +577,31 @@ pub async fn recover(
 			| ExecutionFailure::DatabaseUnavailable
 			| ExecutionFailure::TaskPodCapacityPending
 	) {
+		if matches!(failure, ExecutionFailure::TaskPodCapacityPending) {
+			// Capacity that stays away is not an outage to wait out forever: after
+			// the bound the Run pauses, and a person resumes it (#1383).
+			let started_at = track_outage(&mut current, TASK_POD_CAPACITY, now).started_at;
+			if now >= started_at + chrono::Duration::seconds(CAPACITY_WAIT_SECONDS) {
+				store
+					.pause(
+						&current,
+						token,
+						"No Task Pod capacity became available for 10 minutes, so the Run is paused. Resume it once capacity is free.",
+						"execution.service_unavailable",
+						None,
+					)
+					.await?;
+				return Ok(false);
+			}
+		} else if current
+			.recovery
+			.outage
+			.as_ref()
+			.is_some_and(|outage| outage.service == TASK_POD_CAPACITY)
+		{
+			// The failure changed, so the capacity wait is over.
+			current.recovery.outage = None;
+		}
 		let waiting = matches!(
 			failure,
 			ExecutionFailure::DatabaseUnavailable | ExecutionFailure::TaskPodCapacityPending

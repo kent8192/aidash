@@ -2300,8 +2300,26 @@ print(json.dumps(r))'''
         memory = 100 * sample['memory_bytes'] // sample['memory_limit']
         threads = 100 * sample['threads'] // sample['process_limit']
         if (foreground and running >= limit) or memory >= 80 or threads >= 80:
-            raise ExecutionPodError('queue_full', f'Scratch Space busy: {running}/{limit} commands, '
-                                   f'memory {memory}%, threads {threads}%')
+            message = (f'Scratch Space busy: {running}/{limit} commands, memory {memory}%, '
+                       f"threads {sample['threads']}/{sample['process_limit']}")
+            background = self._running_background_command(scratch_id)
+            if background:
+                message += f', running background command {background}'
+            raise ExecutionPodError('queue_full', message)
+
+    def _running_background_command(self, scratch_id):
+        """A short name for one running background command of this allocation, or None."""
+        import json
+        for path in self._space_journal_paths(scratch_id):
+            try:
+                record = json.loads(path.read_bytes())
+            except (OSError, ValueError):
+                continue
+            if (record.get('background') and record.get('status') == 'running'
+                    and record.get('kind') != 'python_session' and isinstance(record.get('code'), str)):
+                command = ' '.join(record['code'].split())
+                return command if len(command) <= 60 else command[:57] + '...'
+        return None
 
     def _submit_command(self, request, *, kind='shell', session_operation_id=None, client_digest=None, session_replaced=False):
         import hashlib
