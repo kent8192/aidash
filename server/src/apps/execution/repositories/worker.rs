@@ -466,7 +466,9 @@ const MEMORY: &str = "Native memory";
 pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 	match error {
 		NativeError::QueueLimit => ExecutionFailure::QueueLimit,
-		NativeError::TaskPodCapacityPending => ExecutionFailure::TaskPodCapacityPending,
+		NativeError::TaskPodCapacityPending(pending) => {
+			ExecutionFailure::TaskPodCapacityPending(pending.clone())
+		}
 		// A local embedding or vector outage is typed `Unavailable` where it
 		// occurs, so it retries and pauses like a Home one. `SemanticUnavailable`
 		// also reports invariant and allowance violations, which never retry.

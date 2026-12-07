@@ -91,10 +91,17 @@ async fn context(
 		.ok_or_else(|| NativeError::Conflict("RUNTIME_UNAVAILABLE: no isolated runner".into()))?
 		.image;
 	let mut settings = pod_settings(space, tenant, policy, image)?;
+	// Read before the transaction: it may ask the Runner (#1384 decision 12).
+	let cluster_free = if allocate {
+		crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(store).await
+	} else {
+		None
+	};
 	let mut placement_tx = store
 		.control_pool
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
+	let mut cluster = None;
 	let binding = if allocate {
 		settings.task_capacity = Some(
 			crate::apps::identity::repositories::execution_settings::task_pod_capacity(
@@ -105,15 +112,38 @@ async fn context(
 			.await?
 			.capacity,
 		);
-		crate::apps::execution::repositories::task_pods::place(
-			store,
-			&mut placement_tx,
-			tenant,
-			space.id,
-			task,
-			&settings,
-		)
-		.await?
+		// A new Task Layer needs a new volume: refuse it while the cluster
+		// cannot provision one (#1384 decision 12).
+		use crate::apps::execution::{
+			models::task_pods::TaskLayer, repositories::task_pods::cluster as storage,
+		};
+		use reinhardt::db::orm::Model as _;
+		let has_layer = !TaskLayer::objects()
+			.filter(TaskLayer::field_task_id().eq(task))
+			.limit(1)
+			.all_with_executor(&mut *placement_tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.is_empty();
+		if !has_layer {
+			cluster = storage::refusal(
+				cluster_free,
+				settings.task_capacity.unwrap_or_default().storage_bytes,
+			);
+		}
+		if cluster.is_some() {
+			None
+		} else {
+			crate::apps::execution::repositories::task_pods::place(
+				store,
+				&mut placement_tx,
+				tenant,
+				space.id,
+				task,
+				&settings,
+			)
+			.await?
+		}
 	} else {
 		Some(
 			crate::apps::execution::repositories::task_pods::existing(
@@ -125,8 +155,18 @@ async fn context(
 		)
 	};
 	let Some(binding) = binding else {
+		let error = capacity_wait(
+			&mut placement_tx,
+			tenant,
+			space.id,
+			task,
+			&settings,
+			policy,
+			cluster,
+		)
+		.await?;
 		placement_tx.commit().await?;
-		return Err(NativeError::TaskPodCapacityPending);
+		return Err(error);
 	};
 	settings.use_task_capacity(binding.capacity);
 	placement_tx.commit().await?;
@@ -219,6 +259,28 @@ async fn context_for_tool(
 		)
 		.await?,
 	))
+}
+
+/// The running Pod of another Task in the Run's Scratch Space, to read its Task
+/// Layer in place (#1384 decision 3). Nothing is placed: `target` must hold a
+/// Pod already. The caller has checked that the Run may read `target`'s Card.
+pub(crate) async fn inspection_context(
+	store: &Store,
+	access: &mut Access,
+	run: &RunMetadata,
+	target: Uuid,
+) -> Result<PodContext> {
+	let policy = policy(store)?;
+	let mut services = scratch::NativeScratchServices { policy: &policy };
+	let (space_id, starter) = services.run_binding_metadata(access, run).await?;
+	let tenant = access.identity.tenant.clone();
+	let space = scratch::hold_for_use(&mut **access.tx, &tenant, space_id)
+		.await?
+		.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
+	if !space.may_use(&starter) || space.node != run.node {
+		return Err(NativeError::Forbidden.into());
+	}
+	Ok(context(store, &policy, &space, &tenant, run.id, target, false).await?)
 }
 
 /// The Run's Task selects the Duty directory when a Duty started it.
@@ -562,4 +624,39 @@ mod tests {
 			)
 		);
 	}
+}
+
+/// Record why `task` waits for room for its Task Pod and say so; once it has
+/// waited longer than the Deployment allows, end the tool call instead
+/// (#1384 decisions 10 and 11). The Run goes on, and a later call waits
+/// afresh.
+pub(crate) async fn capacity_wait(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	settings: &aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings,
+	policy: &ScratchOperatorPolicy,
+	cluster: Option<String>,
+) -> NativeResult<NativeError> {
+	use crate::apps::execution::repositories::task_pods::waits;
+	let wait = waits::record(tx, tenant, space, task, settings, cluster).await?;
+	let waited = (chrono::Utc::now() - wait.since)
+		.to_std()
+		.unwrap_or_default();
+	let limit = policy.task_pods.capacity_wait();
+	if waited >= limit {
+		waits::clear(tx, task).await?;
+		return Ok(NativeError::Conflict(format!(
+			"TASK_CAPACITY_EXHAUSTED: waited {} minutes for room for this Task's Pod. {} Ask the Conductor or a person to free room, or try again later.",
+			limit.as_secs() / 60,
+			wait.reason
+		)));
+	}
+	Ok(NativeError::TaskPodCapacityPending(
+		aidash_application::CapacityPending {
+			reason: wait.reason,
+			waited_seconds: waited.as_secs(),
+		},
+	))
 }

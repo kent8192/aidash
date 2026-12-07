@@ -36,6 +36,21 @@ pub enum Action<'a> {
 		scratch_space_id: String,
 	},
 }
+/// Where a Scratch Space `file_read` or `file_search` goes (#1384 decisions 2
+/// to 4).
+pub enum ScratchSource {
+	/// The Run's own Task Layer, through its Pod; a Pod is placed if needed.
+	Own,
+	/// Somewhere the Run reads without a Layer of its own: the Space Base, or
+	/// the Task Layer of the Task it named. `read` says which and goes into the
+	/// result; `unfolded` lists the Thread's other Tasks whose work is not in
+	/// the Space Base yet.
+	Elsewhere {
+		context: super::pod_operations::PodContext,
+		read: Value,
+		unfolded: Vec<Value>,
+	},
+}
 #[async_trait]
 pub trait VerifiedFile: Send {
 	async fn read_range(&mut self, offset: u64, limit: u64) -> Result<Vec<u8>>;
@@ -66,6 +81,15 @@ pub trait FileScopePort: Send {
 		_run: &RunMetadata,
 	) -> Result<Option<super::pod_operations::PodContext>> {
 		Ok(None)
+	}
+	/// Where a Scratch Space read of the Run goes. `task` is the Card number or
+	/// Task id the call named. Without Execution Pods every read is the Run's own.
+	async fn scratch_source(
+		&mut self,
+		_run: &RunMetadata,
+		_task: Option<&str>,
+	) -> Result<ScratchSource> {
+		Ok(ScratchSource::Own)
 	}
 	/// Recheck Scratch Space access and retain it through detached file settlement.
 	async fn recheck_pod(

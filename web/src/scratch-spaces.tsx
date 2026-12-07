@@ -380,6 +380,13 @@ function Edit({
           }
         />
       </Field>
+      {limits.cluster_free_bytes != null && (
+        // The cluster's storage bounds what the capacity can hold (#1384).
+        <p className="text-xs text-muted-foreground">
+          {t("scratchClusterFree")}{" "}
+          {Math.floor((limits.cluster_free_bytes / gib) * 10) / 10} GiB
+        </p>
+      )}
       <Field label={t("scratchHosts")}>
         <Textarea
           value={hosts}

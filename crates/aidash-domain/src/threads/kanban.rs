@@ -89,6 +89,10 @@ pub struct Card {
 	/// abandoned. Set only within the notice period (#1271 decision 4).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub closes_at: Option<chrono::DateTime<chrono::Utc>>,
+	/// Why a Task of this Card waits for room for its Task Pod, naming what
+	/// holds the room (#1384 decision 10). The longest wait is shown.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub capacity_wait: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]

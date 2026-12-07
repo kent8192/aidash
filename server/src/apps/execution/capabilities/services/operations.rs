@@ -176,6 +176,9 @@ pub(crate) async fn task_layer_checkpoints(
 				if let Err(error) = cleanup::deliver(store).await {
 					tracing::warn!(%error, "Ended Task Layer cleanup failed");
 				}
+				if let Err(error) = cleanup::release(store).await {
+					tracing::warn!(%error, "Ended Task Layer volume release failed");
+				}
 				Ok(())
 			}) => {}
 		}

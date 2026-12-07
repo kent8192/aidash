@@ -57,6 +57,10 @@ pub struct PodCapacityPolicy {
 	pub defaults: PodCapacityOverride,
 	pub minimum: PodCapacityOverride,
 	pub maximum: PodCapacityOverride,
+	/// How long a tool call may wait for room for its Task Pod before it ends
+	/// with `TASK_CAPACITY_EXHAUSTED` (#1384 decision 11). Unset is
+	/// [`Self::DEFAULT_CAPACITY_WAIT_MINUTES`]; 1 to 60.
+	pub capacity_wait_minutes: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -101,7 +105,27 @@ impl PodCapacityPolicy {
 		}
 	}
 
+	pub const DEFAULT_CAPACITY_WAIT_MINUTES: u32 = 10;
+
+	/// How long a tool call waits for Task Pod room before it gives up.
+	pub fn capacity_wait(&self) -> std::time::Duration {
+		std::time::Duration::from_secs(
+			u64::from(
+				self.capacity_wait_minutes
+					.unwrap_or(Self::DEFAULT_CAPACITY_WAIT_MINUTES),
+			) * 60,
+		)
+	}
+
 	pub fn validate(&self) -> crate::Result<()> {
+		if self
+			.capacity_wait_minutes
+			.is_some_and(|minutes| !(1..=60).contains(&minutes))
+		{
+			return Err(crate::Error::Invalid(
+				"task_pods.capacity_wait_minutes must be 1 to 60".into(),
+			));
+		}
 		let minimum = self.minimum.resolve(Self::MINIMUM);
 		let maximum = self.maximum.resolve(Self::MAXIMUM);
 		if !minimum.contains(Self::MINIMUM)

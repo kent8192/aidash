@@ -44,3 +44,15 @@ Nothing removes a layer on a timer:
 - The isolation is an integrity boundary, not a read wall. Members of a Scratch Space may still read every layer. ADR 0162's copy rule applies to Task Layers: a copy into a layer needs read authority for everyone who may use the space.
 - Exact System Change attribution comes from the layer, not from a scan (#1184).
 - Collaboration between Tasks that run at the same time goes through the Drive or messages.
+
+## Amendment (2026-12-07, #1384)
+
+A probe on a 74 GiB cluster showed three gaps. A Conductor's scratch read created an empty 20 GiB layer of its own. A Task's ended layer held its volume forever. Nothing told the waiting Task why it waited.
+
+- **A Task without a Task Layer reads the Space Base.** The server serves that read from the stored version. It creates no layer and no Pod. The result names the Base version it read. It also lists, at most ten, the Tasks of the Thread whose work is not Folded yet, among those the reader may see.
+- **Reading another Task's layer is an inspection, not a collaboration.** `file_read` and `file_search` take `task` (a Card number or a Task id). A Run that can read that Task's Card may read the Task's layer, read-only. Others get the same answer as for a Task that does not exist. Collaboration between Tasks that run at the same time still goes through the Drive or messages.
+- **What could not be Folded stays as a stored copy, not as a volume.** Once an ended layer's prune checkpoint is saved in the BlobStore, its volume is deleted. Reads of that layer, and a restart that continues it, use the checkpoint. The copy stays until a participant clears it or the Thread is deleted, as before. A network-disk profile whose checkpoint is not in the BlobStore keeps its volume.
+- **Waiting for room says why and ends.** A Task whose Pod does not fit is told why: what is short, and which layers hold the room. The reason is also shown on its Kanban Card. It retries after 1 second, doubling to 30. After the Deployment's limit, the tool call ends with `TASK_CAPACITY_EXHAUSTED`. The limit is `task_pods.capacity_wait_minutes`: 10 by default, 1 to 60. The Run goes on.
+- **The cluster's storage bounds a new layer.** Before a new layer is placed, the Runner reads the CSIStorageCapacity of the Task Layer storage class. A layer the cluster cannot provision waits with that reason instead of staying Pending. Where the driver publishes nothing, placement is as before.
+
+The restart rule is [ADR 0194](0194-a-restarted-participant-continues-in-its-old-task-layer.md).

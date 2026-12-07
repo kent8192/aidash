@@ -89,6 +89,10 @@ pub struct TaskLayer {
 	pub stint_delta: Option<String>,
 	#[field]
 	pub last_active_at: DateTime<Utc>,
+	/// When the Layer's volume was deleted after its prune checkpoint was
+	/// saved (#1384 decision 6). Its tree is then read from stored versions.
+	#[field(null = true)]
+	pub released_at: Option<DateTime<Utc>>,
 }
 
 #[model(app_label = "execution", table_name = "execution_task_pods")]

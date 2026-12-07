@@ -133,6 +133,14 @@ function CardColumn({ node, column, open }: Props & { column: Column }) {
                   </time>
                 </p>
               )}
+              {card.capacity_wait && (
+                <p
+                  role="status"
+                  className="w-fit rounded border border-border px-2 py-0.5 text-xs"
+                >
+                  {t("kanbanCapacityWait")} · {card.capacity_wait}
+                </p>
+              )}
               {column === "ended" && card.ending && (
                 <span className="w-fit rounded border border-border px-2 py-0.5 text-xs">
                   {t(`kanban_${card.ending}`)}

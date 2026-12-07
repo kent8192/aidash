@@ -34,10 +34,10 @@ pub fn describe_scratch_paths(
 			}
 		}
 		("aidash.file_read", "1.0.1" | "1.1.0" | "1.2.0" | "1.3.0") => {
-			"For Scratch Space text, give a path relative to /scratch (also mounted at /work)."
+			"For Scratch Space text, give a path relative to /scratch (also mounted at /work). A Task without its own Task Layer reads the Space Base, the work completed Tasks Folded; set task to a Card number or Task id to read that Task's unfolded Task Layer instead. The result names what was read."
 		}
 		("aidash.file_search", "1.0.1" | "1.1.0" | "1.2.0") => {
-			"With scope=scratch, use paths relative to /scratch (also mounted at /work)."
+			"With scope=scratch, use paths relative to /scratch (also mounted at /work). A Task without its own Task Layer searches the Space Base; set task to a Card number or Task id to search that Task's unfolded Task Layer. The result names what was searched and which Tasks hold unfolded work."
 		}
 		("aidash.file_copy", "1.0.0") => {
 			"A destination is relative to /scratch (also mounted at /work)."

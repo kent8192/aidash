@@ -207,6 +207,53 @@ async fn link(
 	Ok(id)
 }
 
+/// End a Participant's Task that a Topology change replaced or removed (#1384
+/// decision 5). Cancelling the Run alone left the Task RUNNING, so it never
+/// Folded, never pruned and kept its volume. A completed Task keeps its status.
+async fn end_replaced_task(access: &mut Access, f: &Federation, id: Uuid) -> Result<()> {
+	let task: aidash_domain::Task = crate::database::query_as(
+		&Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut **access.tx)
+	.await?;
+	if task.status.is_terminal() {
+		return Ok(());
+	}
+	let owner = task
+		.owner
+		.clone()
+		.unwrap_or_else(|| task.created_by.clone());
+	f.store
+		.transition_in(
+			access.tx.native_mut(),
+			task.id,
+			task.revision,
+			&owner,
+			aidash_domain::TaskStatus::Cancelled,
+		)
+		.await?;
+	Ok(())
+}
+
+/// Whether `id` ended COMPLETED: its work is in the Space Base already, so a
+/// replacement starts there instead of taking over its Layer.
+async fn completed(access: &mut Access, id: Uuid) -> Result<bool> {
+	let status: Option<String> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("status"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	Ok(status.as_deref() == Some("COMPLETED"))
+}
+
 async fn needs_restart(access: &mut Access, runtime: &Runtime) -> Result<bool> {
 	if runtime.members.is_empty() {
 		return Ok(false);
@@ -382,8 +429,18 @@ pub(super) async fn conduct(
 	}
 	let reasons = topology::team::change_reasons(previous.as_ref().map(|s| &s.document), &doc);
 	let mut existing = None;
+	// The Task each Participant id held before this change. A replacement Task
+	// for the same id takes over its Layer unless the Conductor asked for a
+	// fresh start (#1384 decision 5).
+	let mut replaced: BTreeMap<String, Uuid> = BTreeMap::new();
+	let fresh = input["from"].as_str() == Some("fresh");
 	if let Some(state) = previous {
 		runtime = state.runtime;
+		replaced = runtime
+			.members
+			.iter()
+			.map(|(id, member)| (id.clone(), member.task))
+			.collect();
 		runtime
 			.work
 			.check_replacement(&doc)
@@ -593,6 +650,18 @@ pub(super) async fn conduct(
 				t.model.clone(),
 			)
 			.await?;
+		if !fresh
+			&& let Some(&old) = replaced.get(&id)
+			&& old != child
+			&& !completed(management.access, old).await?
+		{
+			crate::apps::execution::repositories::task_pods::hand_over(
+				management.access.tx.native_mut(),
+				old,
+				child,
+			)
+			.await?;
+		}
 		let receiver: Option<Uuid> = native::query_scalar(
 			&Query::select()
 				.column(Alias::new("id"))
@@ -626,6 +695,13 @@ pub(super) async fn conduct(
 		);
 	}
 	management.access.subjects = subjects;
+	// Every replaced Task that no member keeps ends now; its Layer either went
+	// to the replacement above or is released after its prune (#1384).
+	for (_, old) in replaced {
+		if !members.values().any(|m: &Member| m.task == old) {
+			end_replaced_task(management.access, f, old).await?;
+		}
+	}
 	runtime.members = members;
 	let mut links = BTreeMap::new();
 	for written in &doc.threads {

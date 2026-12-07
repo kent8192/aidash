@@ -29,6 +29,7 @@ use uuid::Uuid;
 pub mod files;
 pub mod previews;
 pub mod processes;
+pub mod version;
 
 pub const SHELL: &str = "shell";
 pub const PYTHON: &str = "code_interpreter";
@@ -694,8 +695,27 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 	}
 	let context = match repository.context(&operation).await {
 		Ok(context) => context,
-		Err(Error::TaskPodCapacityPending) if operation.state == "prepared" => {
-			return waiting_for_capacity(repository, &operation, "Task Pod capacity").await;
+		Err(Error::TaskPodCapacityPending(pending)) if operation.state == "prepared" => {
+			return waiting_for_capacity(repository, &operation, &pending.reason).await;
+		}
+		// The Task waited longer than the Deployment allows (#1384 decision 11).
+		// The command was never sent, so it ends without effects.
+		Err(Error::Conflict(message))
+			if operation.state == "prepared" && message.starts_with("TASK_CAPACITY_EXHAUSTED") =>
+		{
+			let detail = message
+				.trim_start_matches("TASK_CAPACITY_EXHAUSTED")
+				.trim_start_matches(':')
+				.trim();
+			repository
+				.save(
+					operation.id,
+					"prepared",
+					"failed",
+					&refused(&operation, "TASK_CAPACITY_EXHAUSTED", detail),
+				)
+				.await?;
+			return Ok(());
 		}
 		Err(Error::Forbidden | Error::NotFound(_) | Error::Unauthorized)
 			if operation.state == "prepared" =>

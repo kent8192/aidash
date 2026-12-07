@@ -612,6 +612,23 @@ pub(super) async fn child_base(
 	match retry_source(tx, task, parent, space).await? {
 		RetrySource::None => {}
 		RetrySource::Gone(predecessor) => {
+			// A released volume (#1384 decision 6) left its tree stored.
+			if let Some(layer) = TaskLayer::objects()
+				.filter(TaskLayer::field_scratch_space_id().eq(space))
+				.filter(TaskLayer::field_task_id().eq(predecessor))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(DbError::from)?
+				.pop() && let Some(version) =
+				recovered_version(store, tx, tenant, space, &layer).await?
+			{
+				return Ok((
+					layer.space_ancestor_id.unwrap_or(layer.base_version_id),
+					version,
+					None,
+					Some("This retry continues from the previous attempt's saved tree; its Task Layer volume was released.".into()),
+				));
+			}
 			return Ok((
 				base.id,
 				base,
@@ -700,13 +717,31 @@ async fn snapshot_of(
 		.map_err(DbError::from)?
 		.pop();
 	let Some(pod) = pod.filter(|pod| pod.layer_id.is_some()) else {
+		// A released Layer (#1384 decision 6) is read from its stored tree.
+		if let Some(layer) = TaskLayer::objects()
+			.filter(TaskLayer::field_scratch_space_id().eq(space))
+			.filter(TaskLayer::field_task_id().eq(source))
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(DbError::from)?
+			.pop() && let Some(version) = recovered_version(store, tx, tenant, space, &layer).await?
+		{
+			return Ok((
+				layer.space_ancestor_id.unwrap_or(layer.base_version_id),
+				version,
+				None,
+				Some(format!(
+					"This Task starts from the saved tree of Task {source}, whose Task Layer volume was released."
+				)),
+			));
+		}
 		return Ok((
 			base.id,
 			base,
 			None,
 			announce.then(|| {
 				format!(
-					"The Task {source} that enqueued this item has no Task Layer, so this item starts from the Space Base."
+					"The Task {source} this Task starts from has no Task Layer, so it starts from the Space Base."
 				)
 			}),
 		));
@@ -848,7 +883,7 @@ async fn retry_source(
 /// The predecessor's last verified tree: its folded result, a retained result,
 /// or its base with the latest observed patch applied. `None` when it never
 /// wrote anything verifiable.
-async fn recovered_version(
+pub(super) async fn recovered_version(
 	store: &Store,
 	tx: &mut Transaction,
 	tenant: &str,

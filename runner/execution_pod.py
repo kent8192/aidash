@@ -473,6 +473,23 @@ def execution_manifests(settings, config):
     return claim, pod
 
 
+def largest_free_bytes(listing, storage_class):
+    """The largest per-node free storage of `storage_class` in a CSIStorageCapacity list."""
+    largest = None
+    for item in listing.get('items', ()):
+        if item.get('storageClassName') != storage_class:
+            continue
+        value = item.get('maximumVolumeSize') or item.get('capacity')
+        if value is None:
+            continue
+        try:
+            free = int(quantity_bytes(value))
+        except ValueError:
+            continue
+        largest = free if largest is None else max(largest, free)
+    return largest
+
+
 def quantity_bytes(value):
     """Parse a Kubernetes storage quantity without losing precision."""
     import re
@@ -884,6 +901,23 @@ class ExecutionPodController:
         return dict(unavailable=unavailable, oldest_seconds=oldest, crashes_last_hour=crashes,
                     max_crashes_last_hour=worst, sampled=len(samples),
                     over_memory=sum(s['memory_bytes'] * 100 >= 80 * s['memory_limit'] for s in samples))
+
+    def storage_capacity(self):
+        """The largest Task Layer volume the cluster can still provision (#1384 decision 12).
+
+        Drivers such as TopoLVM publish CSIStorageCapacity per node; a volume
+        lands on one node, so the largest free amount bounds the next volume.
+        None when the class is not set, the driver publishes nothing or the
+        objects cannot be read: the server then admits as before.
+        """
+        import json
+        storage_class = self.config.get('storage_class')
+        if not storage_class:
+            return {'largest_free_bytes': None}
+        result = self.backend.kube(['get', 'csistoragecapacities.storage.k8s.io', '-A', '-o', 'json'], check=False)
+        if result.returncode:
+            return {'largest_free_bytes': None}
+        return {'largest_free_bytes': largest_free_bytes(json.loads(result.stdout), storage_class)}
 
     def _retire_lost_node(self, scratch, name, pod, state):
         """Only move a CSI disk after the guard proves the original writer stopped."""

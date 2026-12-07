@@ -575,7 +575,7 @@ pub async fn recover(
 		failure,
 		ExecutionFailure::Deferred
 			| ExecutionFailure::DatabaseUnavailable
-			| ExecutionFailure::TaskPodCapacityPending
+			| ExecutionFailure::TaskPodCapacityPending(_)
 	) {
 		if matches!(failure, ExecutionFailure::TaskPodCapacityPending) {
 			// Capacity that stays away is not an outage to wait out forever: after
@@ -604,12 +604,22 @@ pub async fn recover(
 		}
 		let waiting = matches!(
 			failure,
-			ExecutionFailure::DatabaseUnavailable | ExecutionFailure::TaskPodCapacityPending
+			ExecutionFailure::DatabaseUnavailable | ExecutionFailure::TaskPodCapacityPending(_)
 		);
+		// A Task waiting for Pod room backs off from 1 to 30 seconds; the
+		// server ends the tool call once the Deployment's limit passes
+		// (#1384 decisions 10 and 11).
+		let delay = match &failure {
+			ExecutionFailure::TaskPodCapacityPending(pending) => {
+				chrono::Duration::from_std(pending.retry_after())
+					.unwrap_or_else(|_| chrono::Duration::seconds(1))
+			}
+			_ => chrono::Duration::seconds(1),
+		};
 		current.recovery.retry = Some(RetryState {
 			// Waiting for a resource spends none of the attempts that bound a step failure.
 			count: if waiting { attempts - 1 } else { attempts },
-			at: now + chrono::Duration::seconds(1),
+			at: now + delay,
 		});
 		if waiting {
 			// Say what the Run waits for instead of showing the error of an earlier step.

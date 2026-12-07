@@ -61,8 +61,8 @@ pub enum Error {
 	Conflict(String),
 	#[error("QUEUE_LIMIT")]
 	QueueLimit,
-	#[error("Waiting for Task Pod capacity")]
-	TaskPodCapacityPending,
+	#[error("Waiting for Task Pod capacity: {}", .0.reason)]
+	TaskPodCapacityPending(CapacityPending),
 	/// Someone else decided the approval first (ADR 0135). Only a person who
 	/// may decide it now is told who and how.
 	#[error("APPROVAL_ALREADY_DECIDED")]
@@ -319,3 +319,19 @@ pub mod egress;
 pub mod oauth_clients;
 pub mod provider_tools;
 pub mod subnodes;
+
+/// Why a Task waits for room for its Task Pod, and how long it has waited
+/// (#1384 decision 10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapacityPending {
+	pub reason: String,
+	pub waited_seconds: u64,
+}
+
+impl CapacityPending {
+	/// How long to wait before trying again: as long as the Task has already
+	/// waited, from 1 to 30 seconds, so the wait doubles (#1384 decision 10).
+	pub fn retry_after(&self) -> std::time::Duration {
+		std::time::Duration::from_secs(self.waited_seconds.clamp(1, 30))
+	}
+}

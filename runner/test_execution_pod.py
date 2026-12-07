@@ -2868,6 +2868,17 @@ class ReviewThreadRegressionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             quantity_bytes('1banana')
 
+    def test_largest_free_storage_reads_only_the_task_layer_class(self):
+        from execution_pod import largest_free_bytes
+        listing = {'items': [
+            {'storageClassName': 'topolvm', 'capacity': '14Gi'},
+            {'storageClassName': 'topolvm', 'capacity': '74Gi', 'maximumVolumeSize': '30Gi'},
+            {'storageClassName': 'other', 'capacity': '500Gi'},
+            {'storageClassName': 'topolvm'},
+        ]}
+        self.assertEqual(largest_free_bytes(listing, 'topolvm'), 30 << 30)
+        self.assertIsNone(largest_free_bytes(listing, 'missing'))
+
     def test_stopping_a_space_retires_its_executor_without_waiting_for_workers(self):
         import tempfile
         from pathlib import Path

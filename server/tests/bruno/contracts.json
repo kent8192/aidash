@@ -51642,11 +51642,17 @@
               "ceilings": {
                 "$ref": "#/components/schemas/ScratchCeilings"
               },
+              "cluster_free_bytes": {
+                "description": "The largest volume the cluster can still provision for a Task Layer,\nwhen its storage driver publishes it (#1384 decision 12). The Space's\ncapacity cannot be used beyond it.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "tenant_hosts": {
                 "$ref": "#/components/schemas/HostAllowlist"
               }
             },
-            "required": ["ceilings", "tenant_hosts"],
+            "required": ["ceilings", "tenant_hosts", "cluster_free_bytes"],
             "type": "object"
           },
           "SharedPodRefusal": {
@@ -66751,6 +66757,10 @@
           },
           "KanbanCard": {
             "properties": {
+              "capacity_wait": {
+                "description": "Why a Task of this Card waits for room for its Task Pod, naming what\nholds the room (#1384 decision 10). The longest wait is shown.",
+                "type": ["string", "null"]
+              },
               "closed_at": {
                 "format": "date-time",
                 "type": ["string", "null"]

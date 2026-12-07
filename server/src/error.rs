@@ -56,7 +56,7 @@ pub enum Error {
 	#[error("QUEUE_LIMIT")]
 	QueueLimit,
 	#[error("Waiting for Task Pod capacity")]
-	TaskPodCapacityPending,
+	TaskPodCapacityPending(aidash_application::CapacityPending),
 	/// Someone else decided the approval first (ADR 0135); 409 naming who and how.
 	#[error("APPROVAL_ALREADY_DECIDED")]
 	ApprovalDecided {
@@ -242,9 +242,9 @@ impl Error {
 				tracing::debug!(reason = s, "request conflicts with current state");
 				(StatusCode::CONFLICT, s.clone())
 			}
-			Self::TaskPodCapacityPending => (
+			Self::TaskPodCapacityPending(pending) => (
 				StatusCode::SERVICE_UNAVAILABLE,
-				"TASK_POD_CAPACITY_PENDING".into(),
+				format!("TASK_POD_CAPACITY_PENDING: {}", pending.reason),
 			),
 			Self::QueueLimit | Self::ApprovalDecided { .. } => {
 				(StatusCode::CONFLICT, self.to_string())
@@ -655,7 +655,9 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Json(error) => Self::Json(error),
 			ApplicationError::Invalid(message) => Self::Invalid(message),
 			ApplicationError::Conflict(message) => Self::Conflict(message),
-			ApplicationError::TaskPodCapacityPending => Self::TaskPodCapacityPending,
+			ApplicationError::TaskPodCapacityPending(pending) => {
+				Self::TaskPodCapacityPending(pending)
+			}
 			ApplicationError::QueueLimit => Self::QueueLimit,
 			ApplicationError::ApprovalDecided {
 				decided_by,
@@ -811,7 +813,7 @@ impl From<Error> for aidash_application::Error {
 			}
 			Error::Conflict(message) => Self::Conflict(message),
 			Error::QueueLimit => Self::QueueLimit,
-			Error::TaskPodCapacityPending => Self::TaskPodCapacityPending,
+			Error::TaskPodCapacityPending(pending) => Self::TaskPodCapacityPending(pending),
 			Error::ApprovalDecided {
 				decided_by,
 				outcome,

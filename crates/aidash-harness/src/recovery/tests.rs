@@ -1487,7 +1487,10 @@ async fn waiting_for_resources_spends_no_retry_allowance(
 			&repository,
 			repository.token,
 			if capacity {
-				ExecutionFailure::TaskPodCapacityPending
+				ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
+					reason: "storage 0.0 GiB free".into(),
+					waited_seconds: 0,
+				})
 			} else {
 				ExecutionFailure::DatabaseUnavailable
 			},

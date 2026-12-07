@@ -27,6 +27,8 @@ export type KanbanCard = {
   closed_at: string | null;
   // Set only in the last 7 days before an idle failed Thread closes.
   closes_at?: string;
+  // Why a Task waits for room for its Task Pod, naming what holds it (#1384).
+  capacity_wait?: string;
 };
 type Board = Record<
   Column,

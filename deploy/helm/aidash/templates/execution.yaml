@@ -279,6 +279,31 @@ rules:
   - apiGroups: [""]
     resources: [pods/exec]
     verbs: [create]
+{{- if $e.pods.storageClassName }}
+---
+# The Runner reads the storage the cluster can still provision for Task
+# Layers (CSIStorageCapacity, published by drivers such as TopoLVM) so the
+# server refuses a Layer that would stay Pending (#1384 decision 12).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $cluster }}-storage-capacity
+rules:
+  - apiGroups: [storage.k8s.io]
+    resources: [csistoragecapacities]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $cluster }}-storage-capacity
+subjects:
+  - { kind: ServiceAccount, name: {{ $name }}-runner, namespace: {{ $.Release.Namespace | quote }} }
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $cluster }}-storage-capacity
+{{- end }}
 {{- range $binding := list (dict "namespace" $sandbox "role" "sandbox") (dict "namespace" $trusted "role" "guard") }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

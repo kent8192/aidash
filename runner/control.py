@@ -1809,6 +1809,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if self.command == 'GET' and path == '/v2/capacity-metrics':
             return runner.task_pods.capacity_metrics()
+        if self.command == 'GET' and path == '/v2/storage-capacity':
+            return runner.execution_pods.storage_capacity()
         if self.command == 'GET' and path == '/v2/allocations':
             return runner.task_pods.allocation_list()
         if self.command == 'POST' and path == '/v3/legacy-spaces/purge':

@@ -139,6 +139,11 @@ pub(crate) struct SystemChangesPage {
 pub(crate) struct ScratchLimits {
 	pub ceilings: ScratchCeilings,
 	pub tenant_hosts: HostAllowlist,
+	/// The largest volume the cluster can still provision for a Task Layer,
+	/// when its storage driver publishes it (#1384 decision 12). The Space's
+	/// capacity cannot be used beyond it.
+	#[serde(default)]
+	pub cluster_free_bytes: Option<u64>,
 }
 
 #[derive(Serialize, JsonSchema)]

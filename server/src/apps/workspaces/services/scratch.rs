@@ -110,6 +110,11 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				serde_json::to_value(ScratchLimits {
 					ceilings,
 					tenant_hosts,
+					cluster_free_bytes:
+						crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
+							&f.store,
+						)
+						.await,
 				})?
 			}
 			Operation::Read(id) => {

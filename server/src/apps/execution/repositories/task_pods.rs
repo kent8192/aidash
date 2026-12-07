@@ -225,6 +225,102 @@ pub(super) async fn layer_source(
 	.await
 }
 
+/// Give `from`'s Task Layer, volume included, to `to` (#1384 decision 5). A
+/// Topology restart replaces a Participant's Task: the new Task takes over
+/// the old Task's Layer instead of starting from the Space Base. The Pod's
+/// incarnation ends here, which advances both generations, so the old Pod's
+/// lease renewal and every write it still holds fail their fence. Run in the
+/// same transaction that cancels `from`, so cleanup never prunes or releases
+/// the Layer in between. Returns false when `from` never had a Layer.
+pub(crate) async fn hand_over(
+	tx: &mut crate::database::native::Transaction,
+	from: Uuid,
+	to: Uuid,
+) -> Result<bool> {
+	let Some(found) = TaskPod::objects()
+		.filter(TaskPod::field_task_id().eq(Some(from)))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	else {
+		// A released Layer has no volume to give: the new Task starts from the
+		// tree stored for it instead.
+		if let Some(layer) = TaskLayer::objects()
+			.filter(TaskLayer::field_task_id().eq(from))
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(DbError::from)?
+			.pop()
+		{
+			record_layer_source(tx, &layer.tenant, to, from).await?;
+		}
+		return Ok(false);
+	};
+	lock_space(&mut **tx, &found.tenant, found.scratch_space_id).await?;
+	let Some(mut pod) = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(found.id))
+		.filter(TaskPod::field_task_id().eq(Some(from)))
+		.select_for_update()
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	else {
+		return Ok(false);
+	};
+	let Some(layer_id) = pod.layer_id else {
+		return Ok(false);
+	};
+	if TaskPod::objects()
+		.filter(TaskPod::field_task_id().eq(Some(to)))
+		.limit(1)
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.is_some()
+	{
+		return Err(Error::Conflict(
+			"The new Task already has a Task Layer.".into(),
+		));
+	}
+	let mut layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(layer_id))
+		.select_for_update()
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or_else(|| Error::Conflict("Task Layer missing".into()))?;
+	if layer.released_at.is_some() {
+		record_layer_source(tx, &layer.tenant, to, from).await?;
+		return Ok(false);
+	}
+	let mut notices: Vec<String> = layer
+		.stint_notices
+		.as_ref()
+		.and_then(|notices| serde_json::from_value(notices.0.clone()).ok())
+		.unwrap_or_default();
+	notices.push(format!(
+		"This Task continues in the Task Layer of Task {from}, which the Topology restart replaced."
+	));
+	layer.stint_notices = Some(reinhardt::db::orm::Json(serde_json::to_value(notices)?));
+	layer.task_id = to;
+	TaskLayer::objects()
+		.save_with_executor(&mut **tx, &layer)
+		.await
+		.map_err(DbError::from)?;
+	pod.task_id = Some(to);
+	let state = if pod.state == "stopped" {
+		"stopped"
+	} else {
+		"lost"
+	};
+	end_incarnation(&mut **tx, &mut pod, state).await?;
+	Ok(true)
+}
+
 /// Returns None when capacity is occupied. A later worker turn can try again.
 pub(crate) async fn place(
 	store: &Store,
@@ -386,6 +482,7 @@ pub(crate) async fn place(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or_else(|| Error::Conflict("pinned Space Base missing".into()))?;
+	waits::clear(tx, task).await?;
 	Ok(Some(to_binding(&p, &layer, version)?))
 }
 
@@ -688,10 +785,13 @@ pub(crate) async fn existing(
 
 mod bases;
 pub(crate) mod cleanup;
+pub(crate) mod cluster;
 pub(crate) mod fold;
 pub(crate) mod inspection;
 mod snapshot;
 pub(crate) mod stint;
+pub(crate) mod view;
+pub(crate) mod waits;
 
 pub(crate) mod checkpoints;
 
@@ -830,8 +930,17 @@ pub(crate) async fn wipe_thread(
 		let Some(binding) =
 			place(store, &mut tx, tenant, space, prior.fence.task_id, budget).await?
 		else {
+			// Clearing a deleted Thread is not a tool call: it waits as long as
+			// it takes, and says why (#1384 decision 10).
+			let wait =
+				waits::record(&mut tx, tenant, space, prior.fence.task_id, budget, None).await?;
 			tx.commit().await?;
-			return Err(Error::TaskPodCapacityPending);
+			return Err(Error::TaskPodCapacityPending(
+				aidash_application::CapacityPending {
+					reason: wait.reason,
+					waited_seconds: (Utc::now() - wait.since).num_seconds().max(0) as u64,
+				},
+			));
 		};
 		let mut settings = budget.clone();
 		settings.use_task_capacity(binding.capacity);
@@ -1019,5 +1128,6 @@ fn new_layer(
 		.storage_bytes(storage_bytes)
 		.last_active_at(Utc::now())
 		.stint_delta(None)
+		.released_at(None)
 		.finish()
 }

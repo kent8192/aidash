@@ -7,6 +7,118 @@ use reinhardt::query::{
 	Expr, ExprTrait as _, JoinType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
 
+/// Delete the volume of one ended Task Layer whose prune checkpoint is saved in
+/// the BlobStore (#1384 decision 6). Nothing is lost: the checkpoint and the
+/// Layer's stored versions stay until a participant clears them or the Thread
+/// is deleted, and its tree is read from them. A Layer whose last checkpoint is
+/// not in the BlobStore (a network disk) keeps its volume.
+pub(crate) async fn release(store: &Store) -> Result<()> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let mut tx = store.control_pool.begin(&scope).await?;
+	let unsettled = Query::select()
+		.expr(Expr::value(1))
+		.from("execution_layer_checkpoints")
+		.and_where(Expr::col("layer_id").equals(("execution_task_layers", "id")))
+		.and_where(Expr::col("state").ne("saved"))
+		.to_owned();
+	let saved = Query::select()
+		.expr(Expr::value(1))
+		.from("execution_layer_checkpoints")
+		.and_where(Expr::col("layer_id").equals(("execution_task_layers", "id")))
+		.and_where(Expr::col("state").eq("saved"))
+		.to_owned();
+	let candidate = query(
+		&Query::select()
+			.column(("execution_task_layers", "id"))
+			.column(("execution_task_layers", "tenant"))
+			.column(("execution_task_layers", "scratch_space_id"))
+			.column(("execution_task_layers", "task_id"))
+			.from("execution_task_layers")
+			.join(
+				JoinType::InnerJoin,
+				"execution_task_pods",
+				Expr::col(("execution_task_pods", "layer_id"))
+					.equals(("execution_task_layers", "id")),
+			)
+			.join(
+				JoinType::InnerJoin,
+				"tasks",
+				Expr::col(("tasks", "id")).equals(("execution_task_layers", "task_id")),
+			)
+			.and_where(Expr::col(("tasks", "status")).is_in([
+				"COMPLETED",
+				"CANCELLED",
+				"ABANDONED",
+				"FAILED",
+			]))
+			.and_where(Expr::col(("execution_task_pods", "state")).is_in(["stopped", "lost"]))
+			.and_where(Expr::col("pruned_generation").equals("task_generation"))
+			.and_where(Expr::col("released_at").is_null())
+			.and_where(Expr::exists(saved))
+			.and_where(Expr::not_exists(unsettled))
+			.order_by(("execution_task_layers", "last_active_at"), Order::Asc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut *tx)
+	.await?;
+	let Some(row) = candidate else {
+		return Ok(());
+	};
+	let id: Uuid = row.try_get("id")?;
+	let task: Uuid = row.try_get("task_id")?;
+	let tenant: String = row.try_get("tenant")?;
+	let space: Uuid = row.try_get("scratch_space_id")?;
+	if !inspection::task_info(&mut *tx, task, true)
+		.await?
+		.is_some_and(|(_, s)| s.is_terminal())
+	{
+		return Ok(());
+	}
+	lock_space(&mut *tx, &tenant, space).await?;
+	let Some(pod) = TaskPod::objects()
+		.filter(TaskPod::field_layer_id().eq(Some(id)))
+		.filter(TaskPod::field_task_id().eq(Some(task)))
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.filter(|pod| matches!(pod.state.as_str(), "stopped" | "lost"))
+	else {
+		return Ok(());
+	};
+	let Some(mut layer) = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(id))
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.filter(|layer| layer.released_at.is_none() && layer.task_id == task)
+	else {
+		return Ok(());
+	};
+	let binding = pinned_placement(&mut *tx, &pod).await?;
+	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime as _;
+	bound_runner(store, &tenant, binding)
+		.await?
+		.delete(&space.to_string())
+		.await
+		.map_err(|e| Error::External(e.to_string()))?;
+	TaskPod::objects()
+		.delete_with_executor(&mut *tx, pod.id)
+		.await
+		.map_err(DbError::from)?;
+	layer.released_at = Some(Utc::now());
+	TaskLayer::objects()
+		.save_with_executor(&mut *tx, &layer)
+		.await
+		.map_err(DbError::from)?;
+	tx.commit().await?;
+	Ok(())
+}
+
 pub(crate) async fn deliver(store: &Store) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 	let mut tx = store.control_pool.begin(&scope).await?;

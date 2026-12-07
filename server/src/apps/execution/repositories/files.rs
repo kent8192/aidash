@@ -207,6 +207,14 @@ impl FileScopePort for Scope<'_> {
 		let store = self.store.ok_or_else(missing)?;
 		super::operations::pods::tool_context(store, self.access, run).await
 	}
+	async fn scratch_source(
+		&mut self,
+		run: &RunMetadata,
+		task: Option<&str>,
+	) -> Result<aidash_application::ports::capabilities::files::ScratchSource> {
+		let store = self.store.ok_or_else(missing)?;
+		super::task_pods::view::scratch_source(store, self.access, run, task).await
+	}
 	async fn recheck_pod(
 		&mut self,
 		run: &RunMetadata,

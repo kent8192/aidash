@@ -6,7 +6,7 @@ use crate::{
 	Error, Result,
 	ports::capabilities::{
 		execution_pod::ManifestFile,
-		files::{Action, FileScopePort, VerifiedFile},
+		files::{Action, FileScopePort, ScratchSource, VerifiedFile},
 		pod_operations::PodContext,
 	},
 };
@@ -158,6 +158,31 @@ pub async fn invoke(
 	let mut area = scope.for_run(run).await?;
 	// Tools on the Scratch Space reach the Run's Execution Pod (#745).
 	let scratch = aidash_domain::tool::concurrency::scratch_file_read(name, &input);
+	// A Run without a Task Layer reads the Space Base, and a named Task's Layer
+	// is read in place: neither places a Layer or a Pod for this Run (#1384).
+	if scratch && matches!(name, "file_read" | "file_search") {
+		let named = input["task"].as_str().map(str::to_owned);
+		if let ScratchSource::Elsewhere {
+			context,
+			read,
+			unfolded,
+		} = scope.scratch_source(run, named.as_deref()).await?
+		{
+			scope.authorize(&area, "file.read").await?;
+			let limits = scope.limits()?;
+			let mut value = if name == "file_read" {
+				pod_files::read(&context, parse(input)?, limits.read_bytes).await
+			} else {
+				pod_files::search(&context, parse(input)?, limits).await
+			}
+			.map_err(stale_read)?;
+			value["read"] = read;
+			if !unfolded.is_empty() {
+				value["unfolded"] = json!(unfolded);
+			}
+			return Ok(Invocation::Complete(envelope(scope, &area, key, value)?));
+		}
+	}
 	let pod = if scratch || POD_TOOLS.contains(&name) {
 		scope.pod(run).await?
 	} else {
@@ -370,18 +395,24 @@ impl DeferredPodFile {
 			input,
 		} = self;
 		let pod = &access.pod;
+		// Every Scratch Space read says what it read (#1384 decision 4).
+		let own = || json!({"source": "own_task_layer", "task": run.task_id});
 		let result = match operation {
-			PodFile::Read(read, bytes) => PodFileResult::Read(
-				pod_files::read(pod, read, bytes)
+			PodFile::Read(read, bytes) => PodFileResult::Read({
+				let mut value = pod_files::read(pod, read, bytes)
 					.await
-					.map_err(stale_read)?,
-			),
+					.map_err(stale_read)?;
+				value["read"] = own();
+				value
+			}),
 			// The Runner stops at the slice and answers with a cursor; it never refuses for time.
-			PodFile::Search(search, limits) => PodFileResult::Read(
-				pod_files::search(pod, search, limits)
+			PodFile::Search(search, limits) => PodFileResult::Read({
+				let mut value = pod_files::search(pod, search, limits)
 					.await
-					.map_err(stale_read)?,
-			),
+					.map_err(stale_read)?;
+				value["read"] = own();
+				value
+			}),
 			PodFile::Patch {
 				patch,
 				key,
