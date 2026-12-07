@@ -124,6 +124,7 @@ const statusTones: Record<string, StatusTone> = {
   BROWSER_HANDOVER: "warning",
   UNCERTAIN: "warning",
   REFUSED: "warning",
+  UNRECORDED: "neutral",
   PENDING_APPROVAL: "warning",
   PENDING: "warning",
   RELEASING: "warning",

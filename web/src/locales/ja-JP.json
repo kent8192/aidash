@@ -358,6 +358,7 @@
   "STARTED": "実行開始",
   "UNCERTAIN": "照合が必要",
   "REFUSED": "拒否済み",
+  "UNRECORDED": "結果未記録",
   "QUESTION": "質問",
   "APPROVAL_REQUIRED": "承認要求",
   "CONFIRMATION": "確認",

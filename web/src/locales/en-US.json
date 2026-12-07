@@ -358,6 +358,7 @@
   "STARTED": "Started",
   "UNCERTAIN": "Needs reconciliation",
   "REFUSED": "Refused",
+  "UNRECORDED": "Outcome not recorded",
   "QUESTION": "Question",
   "APPROVAL_REQUIRED": "Approval required",
   "CONFIRMATION": "Confirmation",

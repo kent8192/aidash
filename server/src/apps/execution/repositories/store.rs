@@ -3701,6 +3701,16 @@ impl Store {
 		.fetch_optional(&mut **tx)
 		.await? }
 		.ok_or_else(|| Error::Conflict("worker lease lost".into()))?;
+		let mut saved = saved;
+		// A Run that ended, or that resumes thinking past a failed call to wait for a
+		// connection, never comes back to its started calls (#1195).
+		let moved_on = kind == "execution.failure_deferred_for_connection";
+		if (saved.phase().is_terminal() || moved_on)
+			&& let Some(error) =
+				InvocationRecord::close_unrecorded(tx.as_mut(), saved.id, moved_on).await?
+		{
+			saved.error = Some(error);
+		}
 		if saved.phase().is_terminal() {
 			// Closing an open attempt appends an event, so lock first; see `lock_end`.
 			super::subnodes::lock_for_end(tx, saved.id).await?;
@@ -4010,6 +4020,7 @@ impl Store {
 			.execute(&mut *tx)
 			.await?
 		};
+		InvocationRecord::close_unrecorded(tx.as_mut(), run.id, false).await?;
 		self.run_event(
 			&mut tx,
 			run.id,
@@ -6228,6 +6239,10 @@ mod store_tool_parallelism;
 #[cfg(test)]
 #[path = "../tests/declined_calls.rs"]
 mod declined_calls;
+
+#[cfg(test)]
+#[path = "../tests/unrecorded_calls.rs"]
+mod unrecorded_calls;
 
 #[cfg(test)]
 mod gateway_pool_tests;

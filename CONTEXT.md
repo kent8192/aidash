@@ -892,6 +892,10 @@ _Avoid_: tool outage, external error
 A tool call that may have reached its service but whose outcome Aidash never learned, because the worker stopped or the answer was lost after the request was sent. A replay-safe tool is called again under the same idempotency key; any other tool waits for a person to reconcile what the service did, told which of the two happened.
 _Avoid_: unfinished invocation, maybe-completed call
 
+**Unrecorded Call**:
+A tool call whose Run ended, or moved on without returning to it, before Aidash recorded its outcome. Nobody reconciles it and it is never made again; when the tool is not replay-safe, the Run's error says the call may have partly happened. Unlike an Uncertain Call, no Run waits on it.
+_Avoid_: abandoned call, orphaned invocation, stale invocation
+
 **Time Limit**:
 How long a command or Python cell may run, counted from the moment it starts. Preparing its sandbox does not count.
 _Avoid_: timeout, deadline (for the duration)
