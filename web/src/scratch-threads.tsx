@@ -22,6 +22,22 @@ export type ScratchThreads = {
   running_tasks: string[];
 };
 
+/** The Duties a delete of the space stops, as far as the person may see
+ *  them, by title (#1377). */
+export type ScratchDuties = {
+  duties: { id: string; title: string }[];
+  next_cursor: string | null;
+  /** Visible Duties naming the space across every page. */
+  total: number;
+};
+
+export function readScratchDuties(space: string, signal?: AbortSignal) {
+  return apiFetch<ScratchDuties>(
+    `/api/scratch-spaces/${encodeURIComponent(space)}/duties`,
+    { signal },
+  );
+}
+
 export function readScratchThreads(
   space: string,
   signal?: AbortSignal,

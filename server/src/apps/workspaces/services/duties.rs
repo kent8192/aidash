@@ -389,6 +389,26 @@ impl DutyScope for Adapter<'_> {
 			.open_in(Uuid::new_v4(), &place, definition, None)
 			.await?)
 	}
+	async fn require_scratch_space(&mut self, duty: &Duty) -> aidash_application::Result<()> {
+		// The Duty already names this space, so a space that is gone, or that
+		// the Requester left, is refused naming it, as its stop did (#1377).
+		// A newly chosen space stays a bare refusal, so nobody learns the name
+		// of a space they were never allowed to use.
+		if let Some(space) = duty.definition.scratch_space_id {
+			let tenant = tenant(self.access);
+			if let Some(reason) = crate::apps::workspaces::repositories::scratch::read(
+				&mut **self.access.tx,
+				&tenant,
+				space,
+			)
+			.await?
+			.and_then(|space| space.duty_refusal(&duty.requester))
+			{
+				return Err(aidash_application::Error::Invalid(reason));
+			}
+		}
+		Ok(self.validate_scratch(duty).await?)
+	}
 	async fn thread_deleted_at(
 		&mut self,
 		thread: Uuid,
@@ -599,6 +619,7 @@ impl DutyScope for Adapter<'_> {
 			}
 			Listing::Mine => Filter::Mine(&subject),
 			Listing::Tenant => Filter::Tenant,
+			Listing::ScratchSpace(space) => Filter::ScratchSpace(space),
 		};
 		Ok(repository::list(&mut *self.access.tx, &tenant, filter).await?)
 	}
@@ -1058,6 +1079,25 @@ async fn run_now(f: &Federation, identity: &SubjectIdentity, id: Uuid) -> Result
 		let resource = lease.access_mut().thread(duty.thread_id).await?;
 		if !lease.access_mut().decide(&resource, "thread.read").await? {
 			return Err(Error::NotFound("duty not found".into()));
+		}
+		// The Run is the clicker's, in the Duty's named space: say why they
+		// cannot use it rather than refusing bare (#1377).
+		if let Some(space) = duty.definition.scratch_space_id
+			&& let Some(reason) = crate::apps::workspaces::repositories::scratch::read(
+				&mut **lease.tx(),
+				&tenant,
+				space,
+			)
+			.await?
+			.and_then(|space| match space.duty_refusal(&identity.subject) {
+				// A deleted space is named, as the Duty's stop names it to
+				// anyone who sees the Duty; membership is not theirs to learn.
+				Some(_) if space.state == aidash_domain::scratch::ScratchState::Active => {
+					Some("you cannot use the Duty's Scratch Space".to_owned())
+				}
+				other => other,
+			}) {
+			return Err(Error::Invalid(reason));
 		}
 		let task = start(f, &mut lease, &duty, (now, &identity.subject)).await?;
 		repository::insert_tick(
@@ -1536,6 +1576,31 @@ async fn fire(
 			}
 			Err(error) => return Err(error),
 		}
+		// Its named Scratch Space must still be one its Requester may use:
+		// deleting the space stops the Duty, but a tick that held it then,
+		// a removed member and a legacy cleared space are stopped here,
+		// naming the space, rather than failing each tick (#1377).
+		if let Some(space) = duty.definition.scratch_space_id {
+			let access = lease.access_mut();
+			let space = crate::apps::workspaces::repositories::scratch::read(
+				&mut **access.tx,
+				tenant,
+				space,
+			)
+			.await?;
+			let reason = match space {
+				Some(space) => space.duty_refusal(&duty.requester),
+				None => Some("the Duty's Scratch Space no longer exists".to_owned()),
+			};
+			if let Some(reason) = reason {
+				stopping = Some((
+					Halt::ScratchSpaceUnusable,
+					reason.clone(),
+					TickStatus::Failed,
+				));
+				return Err(Error::Invalid(reason));
+			}
+		}
 		// The usage gate judges the tick as it would a Run started by hand; its
 		// refusal is a skip (limit), and any later refusal a failed start.
 		if let aidash_application::usage::Verdict::Refuse(refusal) = f
@@ -1764,6 +1829,41 @@ pub(crate) async fn stop_for_thread(
 			.await?
 			.len(),
 	)
+}
+
+/// The Duties whose Tasks work in a named Scratch Space and that the person
+/// of `access` may see, by title (#1377).
+pub(crate) async fn of_scratch_space(
+	access: &mut Access,
+	f: &Federation,
+	space: Uuid,
+	now: DateTime<Utc>,
+) -> Result<Vec<Duty>> {
+	let mut scope = Adapter {
+		access,
+		store: &f.store,
+		scratch_policy: &f.config.scratch_policy,
+		now,
+	};
+	Ok(app::list(&mut scope, Listing::ScratchSpace(space)).await?)
+}
+
+/// Stops the Duties whose Tasks work in a deleted named Scratch Space, with
+/// a reason naming it (#1377).
+pub(crate) async fn stop_for_scratch_space(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	space: &aidash_domain::scratch::ScratchSpace,
+) -> Result<usize> {
+	let reason = format!("the Duty's Scratch Space \"{}\" was deleted", space.name);
+	Ok(repository::stop(
+		tx,
+		tenant,
+		Stop::ScratchSpace(space.id, &reason),
+		Utc::now(),
+	)
+	.await?
+	.len())
 }
 
 /// Stops every Duty of a deleted Tenant; a restore leaves them stopped

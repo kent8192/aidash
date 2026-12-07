@@ -70450,5 +70450,59 @@
     },
     "source": "server/src/apps/workspaces/views/scratch.rs",
     "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "scratch-duties",
+    "path": "/api/scratch-spaces/{id}/duties",
+    "query_parameters": ["after"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ScratchCardDuty": {
+            "description": "The Duty a Card belongs to.",
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "title"],
+            "type": "object"
+          },
+          "ScratchDuties": {
+            "description": "The Duties that name a Scratch Space and that the caller may see, by\ntitle, 50 a page. Deleting the space stops them (#1377).",
+            "properties": {
+              "duties": {
+                "items": {
+                  "$ref": "#/components/schemas/ScratchCardDuty"
+                },
+                "type": "array"
+              },
+              "next_cursor": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "total": {
+                "description": "Every Duty the caller may see that names the space, across pages.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": ["duties", "next_cursor", "total"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ScratchDuties"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id"]
   }
 ]

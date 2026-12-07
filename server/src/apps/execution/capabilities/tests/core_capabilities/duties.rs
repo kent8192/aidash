@@ -3728,6 +3728,116 @@ async fn a_duty_starts_its_tasks_in_its_named_scratch_space(
 	c.close().await;
 }
 
+// #1377: deleting a Duty's named Scratch Space stops the Duty, naming the
+// space, and lists it beforehand; it resumes only once it names a usable space.
+#[rstest::rstest]
+#[tokio::test]
+async fn deleting_a_duty_scratch_space_stops_the_duty_naming_the_space(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange
+	let c = capability_fixture.await;
+	let pool = c.f.store.pool.fixture_driver();
+	let host = thread(&c).await;
+	let node: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")
+		.bind(host)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	let (status, space) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/scratch-spaces",
+		json!({"node":node,"name":"Nightly reports"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{space}");
+	let space: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
+	let mut input = definition("Nightly report", 3600);
+	input["scratch_space_id"] = json!(space);
+	let registered = register(&c, host, input).await;
+	let duty: Uuid = serde_json::from_value(registered["id"].clone()).unwrap();
+
+	// Act / Assert: the delete confirmation's list names the Duty.
+	let (status, listed) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/scratch-spaces/{space}/duties"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{listed}");
+	assert_eq!(listed["total"], 1, "{listed}");
+	assert_eq!(listed["duties"][0]["id"], json!(duty), "{listed}");
+	assert_eq!(listed["duties"][0]["title"], "Nightly report", "{listed}");
+	assert!(listed["next_cursor"].is_null(), "{listed}");
+
+	// Act: delete the space.
+	let (status, deleted) = request(
+		&c.app,
+		&c.token,
+		"DELETE",
+		&format!("/api/scratch-spaces/{space}?confirmed_tasks="),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{deleted}");
+
+	// Assert: the Duty stopped with a reason naming the space.
+	let (status, read) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/duties/{duty}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{read}");
+	assert_eq!(read["duty"]["halt"], "scratch_space_unusable", "{read}");
+	assert_eq!(
+		read["duty"]["halt_reason"], "the Duty's Scratch Space \"Nightly reports\" was deleted",
+		"{read}"
+	);
+
+	// Assert: resuming and "Run now" refuse, naming the space.
+	for (method, path) in [
+		("POST", format!("/api/duties/{duty}/resume")),
+		("POST", format!("/api/duties/{duty}/run-now")),
+	] {
+		let (status, refused) = request(&c.app, &c.token, method, &path, Value::Null).await;
+		assert_ne!(status, 200, "{path}: {refused}");
+		assert!(
+			refused.to_string().contains("Nightly reports"),
+			"{path}: {refused}"
+		);
+	}
+
+	// Act / Assert: moved back to the Node's space, it resumes.
+	let (status, changed) = request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&format!("/api/duties/{duty}"),
+		json!({"scratch_space_id":"default"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{changed}");
+	assert_eq!(changed["halt"], "scratch_space_unusable", "{changed}");
+	let (status, resumed) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{duty}/resume"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{resumed}");
+	assert!(resumed["halt"].is_null(), "{resumed}");
+	c.close().await;
+}
+
 /// Delegates a Task to the fixture Agent and returns the Run it opened.
 async fn delegate(c: &CoreFixture, task: Uuid, version: &str) -> aidash_domain::Run {
 	let (status, result) = common::request(

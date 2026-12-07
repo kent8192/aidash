@@ -1268,6 +1268,16 @@ impl aidash_application::scratch::ScratchScope for ScratchAdapter<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn stop_duties(&mut self, space: &ScratchSpace) -> aidash_application::Result<()> {
+		let tenant = self.access.identity.tenant.clone();
+		crate::apps::workspaces::services::duties::stop_for_scratch_space(
+			&mut **self.access.tx,
+			&tenant,
+			space,
+		)
+		.await?;
+		Ok(())
+	}
 	async fn clear_contents(&mut self, id: Uuid) -> aidash_application::Result<()> {
 		self.services.clear_contents(self.access, id).await
 	}
