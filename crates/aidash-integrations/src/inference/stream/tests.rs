@@ -220,24 +220,6 @@ fn incomplete_streams_produce_no_response(#[case] chunks: Vec<Value>, #[case] do
 		{"id":"one","function":{"name":"a","arguments":"{}"}}
 	]}})
 )]
-#[case::arguments_are_not_an_object(
-	vec![
-		delta(json!({"tool_calls":[{"index":0,"id":"one","function":{"name":"a","arguments":"[1]"}}]})),
-		finish("tool_calls"),
-	],
-	json!({"finish_reason":"tool_calls","message":{"tool_calls":[
-		{"id":"one","function":{"name":"a","arguments":"[1]"}}
-	]}})
-)]
-#[case::arguments_are_not_json(
-	vec![
-		delta(json!({"tool_calls":[{"index":0,"id":"one","function":{"name":"a","arguments":"{\"a\":"}}]})),
-		finish("tool_calls"),
-	],
-	json!({"finish_reason":"tool_calls","message":{"tool_calls":[
-		{"id":"one","function":{"name":"a","arguments":"{\"a\":"}}
-	]}})
-)]
 fn invalid_streams_fail_like_non_streamed_responses(
 	#[case] chunks: Vec<Value>,
 	#[case] choice: Value,
@@ -248,6 +230,37 @@ fn invalid_streams_fail_like_non_streamed_responses(
 	// Assert
 	assert!(response.is_err());
 	same_outcome(response, json!({"choices":[choice]}));
+}
+
+/// Broken argument text in a complete response is a Rejected Call, not a
+/// failed model call, and streaming does not change that (#1193).
+#[rstest::rstest]
+#[case::arguments_are_not_an_object("[1]", "invalid arguments: expected a JSON object, got array")]
+#[case::arguments_are_not_json("{\"a\":", "invalid arguments: not valid JSON (")]
+fn broken_arguments_stream_like_non_streamed_responses(
+	#[case] arguments: &str,
+	#[case] error: &str,
+) {
+	// Arrange
+	let chunks = [
+		delta(
+			json!({"tool_calls":[{"index":0,"id":"one","function":{"name":"a","arguments":arguments}}]}),
+		),
+		finish("tool_calls"),
+	];
+
+	// Act
+	let (response, _) = assemble(&sse(&chunks, true), 4096, 1_048_576);
+
+	// Assert
+	let call = &response.as_ref().unwrap().tool_calls[0];
+	assert!(call.unparsed_arguments().unwrap().starts_with(error));
+	same_outcome(
+		response,
+		json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
+			{"id":"one","function":{"name":"a","arguments":arguments}}
+		]}}]}),
+	);
 }
 
 #[rstest::rstest]

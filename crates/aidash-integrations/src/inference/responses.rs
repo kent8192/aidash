@@ -1162,13 +1162,12 @@ fn completed_with_cost(
 						.map(str::to_owned)
 						.ok_or_else(|| Error::External(format!("provider omitted {key}")))
 				};
-				result.tool_calls.push(ToolCall {
-					id: field("call_id")?,
-					name: tool_name(field("name")?),
-					arguments: serde_json::from_str(&field("arguments")?).map_err(|error| {
-						Error::External(format!("invalid provider tool arguments: {error}"))
-					})?,
-				});
+				// Argument text that is not a JSON object becomes a Rejected Call (#1193).
+				result.tool_calls.push(ToolCall::from_provider_text(
+					field("call_id")?,
+					tool_name(field("name")?),
+					&field("arguments")?,
+				));
 			}
 			// Reasoning was captured above; other items carry no output.
 			_ => {}

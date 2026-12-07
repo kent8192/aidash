@@ -18,6 +18,10 @@ use serde_json::Value;
 /// arguments. A schema that does not compile is left to the tool's own check, so this never
 /// refuses a call that the tool itself would accept.
 pub fn check_call_arguments(schema: &Value, input: &Value) -> Result<()> {
+	// Argument text that was not a JSON object (#1193) has nothing a schema could check.
+	if let Some(message) = aidash_domain::provider::unparsed_arguments(input) {
+		return Err(Error::Invalid(message.to_owned()));
+	}
 	if let Some(paths) = input.get(aidash_domain::provider::NUL_ARGUMENTS_MARKER) {
 		let fields = paths
 			.as_array()

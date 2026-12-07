@@ -1136,18 +1136,14 @@ pub fn parse_openai(body: &[u8]) -> Result<ModelResponse> {
 				}
 				return Err(Error::External("unknown provider tool call".into()));
 			}
-			result.tool_calls.push(ToolCall {
-				id: field(call, "id")?,
-				name: field(&call["function"], "name")?,
-				arguments: serde_json::from_str(
-					call.pointer("/function/arguments")
-						.and_then(Value::as_str)
-						.ok_or_else(|| Error::External("missing tool arguments".into()))?,
-				)
-				.map_err(|error| {
-					Error::External(format!("invalid provider tool arguments: {error}"))
-				})?,
-			});
+			// Argument text that is not a JSON object becomes a Rejected Call (#1193).
+			result.tool_calls.push(ToolCall::from_provider_text(
+				field(call, "id")?,
+				field(&call["function"], "name")?,
+				call.pointer("/function/arguments")
+					.and_then(Value::as_str)
+					.ok_or_else(|| Error::External("missing tool arguments".into()))?,
+			));
 		}
 	}
 	if (choice["finish_reason"] == "tool_calls") == result.tool_calls.is_empty() {

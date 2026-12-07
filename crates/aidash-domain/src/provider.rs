@@ -121,6 +121,89 @@ impl ToolCall {
 		}
 		true
 	}
+
+	/// Build a call from the argument text a provider returned (#1193). Blank
+	/// text is a call without arguments, since some OpenAI-compatible providers
+	/// send `""` for one. Text that is not a JSON object is kept behind
+	/// [`UNPARSED_ARGUMENTS_MARKER`], so the Run answers the call as a Rejected
+	/// Call instead of failing the model call.
+	pub fn from_provider_text(id: String, name: String, text: &str) -> Self {
+		let arguments = if text.trim().is_empty() {
+			json!({})
+		} else {
+			match serde_json::from_str::<Value>(text) {
+				Ok(arguments @ Value::Object(_)) => arguments,
+				Ok(other) => unparsed(
+					text,
+					format!(
+						"invalid arguments: expected a JSON object, got {}",
+						json_kind(&other)
+					),
+				),
+				Err(error) => unparsed(
+					text,
+					format!(
+						"invalid arguments: not valid JSON ({error}); send the whole arguments object again"
+					),
+				),
+			}
+		};
+		Self {
+			id,
+			name,
+			arguments,
+		}
+	}
+
+	/// The Rejected Call message of a call whose arguments were not a JSON
+	/// object, if this is one.
+	pub fn unparsed_arguments(&self) -> Option<&str> {
+		unparsed_arguments(&self.arguments)
+	}
+
+	/// The arguments a model request carries for this call. A call whose
+	/// arguments did not parse is sent back as `{}`: some providers reject a
+	/// history whose arguments are not JSON, and its text is for people only.
+	pub fn model_arguments(&self) -> std::borrow::Cow<'_, Value> {
+		if self.unparsed_arguments().is_some() {
+			std::borrow::Cow::Owned(json!({}))
+		} else {
+			std::borrow::Cow::Borrowed(&self.arguments)
+		}
+	}
+}
+
+/// Marks a Tool Call whose argument text was not a JSON object (#1193). The
+/// value holds the model-facing error and the text as received, which people
+/// can read in the call's record and which is never sent back to a model.
+pub const UNPARSED_ARGUMENTS_MARKER: &str = "__aidash_unparsed_arguments";
+
+/// The Rejected Call message held by arguments that did not parse, if these
+/// are such arguments.
+pub fn unparsed_arguments(arguments: &Value) -> Option<&str> {
+	arguments
+		.get(UNPARSED_ARGUMENTS_MARKER)?
+		.get("error")?
+		.as_str()
+}
+
+fn unparsed(text: &str, error: String) -> Value {
+	// The text is stored in `jsonb`, which cannot hold NUL; replacing it here
+	// also keeps the NUL quarantine from claiming the call.
+	let mut text = text.to_owned();
+	strip_nul_text(&mut text);
+	json!({UNPARSED_ARGUMENTS_MARKER: {"error": error, "text": text}})
+}
+
+fn json_kind(value: &Value) -> &'static str {
+	match value {
+		Value::Null => "null",
+		Value::Bool(_) => "boolean",
+		Value::Number(_) => "number",
+		Value::String(_) => "string",
+		Value::Array(_) => "array",
+		Value::Object(_) => "object",
+	}
 }
 
 /// The provider's model-visible request format, independent of Projection Version.
@@ -962,3 +1045,5 @@ mod encoded_image_tests;
 mod fit_output_tests;
 #[cfg(test)]
 mod nul_tests;
+#[cfg(test)]
+mod unparsed_arguments_tests;

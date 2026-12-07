@@ -605,8 +605,6 @@ fn invalid_outputs_are_rejected_like_chat_completions() {
 			{"type":"function_call","call_id":"a","name":"x","arguments":"{}"},
 			{"type":"function_call","call_id":"a","name":"y","arguments":"{}"}
 		]),
-		json!([{"type":"function_call","call_id":"a","name":"x","arguments":"[1]"}]),
-		json!([{"type":"function_call","call_id":"a","name":"x","arguments":"{"}]),
 		json!([{"type":"function_call","name":"x","arguments":"{}"}]),
 	] {
 		assert!(
@@ -614,6 +612,39 @@ fn invalid_outputs_are_rejected_like_chat_completions() {
 			"{output}"
 		);
 	}
+}
+
+/// Argument text that is not a JSON object is a Rejected Call, never a failed
+/// model call; blank text is a call without arguments (#1193).
+#[rstest::rstest]
+#[case::not_an_object("[1]", Some("invalid arguments: expected a JSON object, got array"))]
+#[case::not_json("{", Some("invalid arguments: not valid JSON ("))]
+#[case::blank("", None)]
+fn broken_arguments_are_rejected_calls(#[case] arguments: &str, #[case] error: Option<&str>) {
+	let output = json!([{"type":"function_call","call_id":"a","name":"x","arguments":arguments}]);
+
+	let completed = completed(&completed_event(output.clone())["response"]).unwrap();
+	let (streamed, _) = assemble(&sse(&[completed_event(output)]));
+
+	for response in [completed, streamed.unwrap()] {
+		let call = &response.tool_calls[0];
+		match error {
+			Some(error) => {
+				assert!(call.unparsed_arguments().unwrap().starts_with(error));
+				assert_eq!(*call.model_arguments(), json!({}));
+			}
+			None => assert_eq!(call.arguments, json!({})),
+		}
+	}
+}
+
+#[test]
+fn an_incomplete_response_with_broken_arguments_still_fails() {
+	let mut event = completed_event(json!([
+		{"type":"function_call","call_id":"a","name":"x","arguments":"{\"path\":"}
+	]));
+	event["response"]["status"] = json!("incomplete");
+	assert!(completed(&event["response"]).is_err());
 }
 
 #[test]

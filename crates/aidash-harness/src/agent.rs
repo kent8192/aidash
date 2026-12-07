@@ -414,6 +414,17 @@ impl<'a> Executor<'a> {
 		let mut fixable = vec![false; end - cursor];
 		let response_epoch = run.state.tool()?.response_epoch;
 		for index in cursor..end {
+			// Argument text that was not a JSON object leaves a fresh batch and is rejected on
+			// the sequential path, before any other check (#1193).
+			if let Some(message) = calls[index].unparsed_arguments() {
+				if !resumed {
+					end = index;
+					break;
+				}
+				denied[index - cursor] = Some(message.to_owned());
+				fixable[index - cursor] = true;
+				continue;
+			}
 			// A person's decision is read before the gate, which would refuse the call again.
 			let key = format!("{}:{response_epoch}:{index}", run.id);
 			if let Some(declined) = run
@@ -1242,7 +1253,8 @@ impl<'a> Executor<'a> {
 				Ok(_) => Err(Error::Conflict("run cancelled during context summary".into())),
 				Err(error) => Err(error),
 			},
-			result = provider.infer(request, &aidash_application::ports::NoProgress) => result,
+			// A summary has no turn in which the model could correct broken arguments (#1193).
+			result = provider.infer(request, &aidash_application::ports::NoProgress) => result.and_then(aidash_application::model_calls::require_parsed_arguments),
 		};
 		// Persist provider facts before resuming authorization or validating the
 		// summary. Refusal, truncation and post-I/O revocation still incur work.
@@ -3388,6 +3400,12 @@ connection: None,
 					0 => key,
 					attempt => format!("{key}:connection:{attempt}"),
 				};
+				// Argument text that was not a JSON object is rejected before every other check:
+				// nothing could authorize, approve or run a call whose arguments are unknown (#1193).
+				if let Some(message) = call.unparsed_arguments() {
+					let message = message.to_owned();
+					return self.record_refusal(run, token, &call, cursor, message, true).await;
+				}
 				// A person's decision comes before every check, because the gate refuses the call
 				// again and would never reach a stored result. Removing it and advancing the cursor
 				// commit together in `tool_error`, so the sentence is delivered exactly once.

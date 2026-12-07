@@ -150,6 +150,46 @@ fn parses_openrouter_tool_calls() {
 	let result = parse(json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"one","function":{"name":"search","arguments":"{\"q\":\"Rust\"}"}}]}}]})).unwrap();
 	assert_eq!(result.tool_calls[0].arguments, json!({"q":"Rust"}));
 }
+/// A complete response whose argument text is not a JSON object is a Rejected
+/// Call, not a failed model call; blank text is a call without arguments
+/// (#1193). Other calls of the response are unaffected.
+#[rstest::rstest]
+#[case::not_json(
+	"{\"q\":\"Rust",
+	Some("invalid arguments: not valid JSON (EOF while parsing")
+)]
+#[case::not_an_object("null", Some("invalid arguments: expected a JSON object, got null"))]
+#[case::blank(" ", None)]
+fn broken_tool_arguments_are_rejected_calls(#[case] arguments: &str, #[case] error: Option<&str>) {
+	let result = parse(
+		json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
+			{"id":"one","function":{"name":"search","arguments":arguments}},
+			{"id":"two","function":{"name":"search","arguments":"{\"q\":\"Rust\"}"}}
+		]}}]}),
+	)
+	.unwrap();
+	match error {
+		Some(error) => assert!(
+			result.tool_calls[0]
+				.unparsed_arguments()
+				.unwrap()
+				.starts_with(error)
+		),
+		None => assert_eq!(result.tool_calls[0].arguments, json!({})),
+	}
+	assert_eq!(result.tool_calls[1].arguments, json!({"q":"Rust"}));
+}
+#[rstest::rstest]
+fn missing_tool_arguments_still_fail_the_model_call() {
+	assert!(
+		parse(
+			json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
+				{"id":"one","function":{"name":"search"}}
+			]}}]})
+		)
+		.is_err()
+	);
+}
 #[rstest::rstest]
 fn whitespace_only_tool_call_content_is_not_a_thread_message() {
 	let result = parse(json!({"choices":[{"finish_reason":"tool_calls","message":{"content":" \n\t ","tool_calls":[{"id":"one","function":{"name":"search","arguments":"{}"}}]}}]})).unwrap();

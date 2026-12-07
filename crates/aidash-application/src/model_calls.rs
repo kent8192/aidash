@@ -6,6 +6,22 @@ use aidash_domain::{
 	provider::{ModelResponse, usage::UsageOutcome},
 };
 
+/// Keep failing a model call whose tool-call arguments did not parse, for a caller that has
+/// no next turn in which the model could correct them. Only a Run step answers such a call
+/// as a Rejected Call (#1193).
+pub fn require_parsed_arguments(response: ModelResponse) -> Result<ModelResponse> {
+	match response
+		.tool_calls
+		.iter()
+		.find_map(|call| call.unparsed_arguments())
+	{
+		Some(message) => Err(Error::External(format!(
+			"invalid provider tool arguments: {message}"
+		))),
+		None => Ok(response),
+	}
+}
+
 pub fn outcome(result: &Result<ModelResponse>) -> Outcome {
 	match result {
 		Ok(_) => Outcome::Accepted,
@@ -37,6 +53,26 @@ pub fn usage(result: &Result<ModelResponse>) -> UsageOutcome {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A caller without a next turn keeps failing on arguments that did not parse,
+	/// as every caller did before #1193; parsed arguments pass through.
+	#[test]
+	fn only_a_run_step_accepts_unparsed_arguments() {
+		let response = |text: &str| ModelResponse {
+			tool_calls: vec![aidash_domain::provider::ToolCall::from_provider_text(
+				"call-1".into(),
+				"search".into(),
+				text,
+			)],
+			..Default::default()
+		};
+		assert!(require_parsed_arguments(response(r#"{"q":"Rust"}"#)).is_ok());
+		assert!(matches!(
+			require_parsed_arguments(response("{")),
+			Err(Error::External(message))
+				if message.starts_with("invalid provider tool arguments: invalid arguments: not valid JSON")
+		));
+	}
 
 	#[test]
 	fn a_billed_refusal_keeps_provider_usage() {

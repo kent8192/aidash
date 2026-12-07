@@ -1050,7 +1050,8 @@ impl Models {
 		// Keep the application error until its terminal provider facts have
 		// been observed; converting to the server error would erase that usage.
 		.map_err(|_| aidash_application::Error::SemanticUnavailable)
-		.and_then(|response| response);
+		// A memory role has no turn in which the model could correct broken arguments (#1193).
+		.and_then(|response| response.and_then(aidash_application::model_calls::require_parsed_arguments));
 		let observed = match &response {
 			Ok(response) => Some(response),
 			Err(error) => error.terminal_usage(),

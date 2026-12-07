@@ -7753,6 +7753,67 @@ async fn arguments_outside_the_schema_are_a_rejected_call(
 	assert_ne!(fixture.run.phase(), RunPhase::Failed);
 }
 
+/// Argument text a provider returned that is not a JSON object is a Rejected Call before
+/// every other check: the model gets where it breaks, the call is in the Context Journal, no
+/// invocation starts, the Run goes on, and the next call of the same response still runs
+/// (#1193).
+#[rstest]
+#[case::not_json(r#"{"command":"echo "hi""}"#, "invalid arguments: not valid JSON (")]
+#[case::not_an_object("[1]", "invalid arguments: expected a JSON object, got array")]
+#[tokio::test]
+async fn unparsed_arguments_are_a_rejected_call_and_the_next_call_runs(
+	mut fixture: Fixture,
+	#[case] text: &str,
+	#[case] expected: &str,
+) {
+	// Arrange: the broken call names a tool the Run lacks, so only the first check can
+	// answer it; `shell` counts its invocations.
+	let shell = Scripted::new(
+		ToolSpec {
+			name: "shell".into(),
+			description: "Shell".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"shell",
+	);
+	*shell.outputs.lock().unwrap() = [json!({"status":"completed","stdout":"ok"})].into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert("shell".into(), shell.clone());
+	respond(
+		&mut fixture.run,
+		vec![
+			ToolCall::from_provider_text("call-1".into(), "missing_tool".into(), text),
+			call("call-2", "shell", json!({"command":"echo ok"})),
+		],
+	);
+
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert
+	let error = fixture
+		.run
+		.context
+		.events()
+		.find_map(|event| match event {
+			ContextEvent::Tool { call, result, .. } if call.id == "call-1" => {
+				result["error"].as_str().map(str::to_owned)
+			}
+			_ => None,
+		})
+		.expect("the model receives the argument error");
+	assert!(error.starts_with(expected), "{error}");
+	assert!(!error.contains("echo"), "{error}");
+	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
+	assert_ne!(fixture.run.phase(), RunPhase::Failed);
+
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(*shell.invocations.lock().unwrap(), 1);
+	assert_ne!(fixture.run.phase(), RunPhase::Failed);
+}
+
 /// A NUL anywhere in a Tool Call's arguments is a Rejected Call. The response
 /// is sanitized before persistence, the model receives a correctable error and
 /// the Task keeps running (#1373).

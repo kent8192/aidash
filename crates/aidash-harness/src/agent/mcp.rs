@@ -722,7 +722,8 @@ impl Executor<'_> {
 		let progress =
 			progress::ProgressBuffer::withholding_text(tokio::time::Instant::now(), true);
 		let result = tokio::select! {
-			result = provider.infer(request, &progress) => result,
+			// Sampling has no turn in which the model could correct broken arguments (#1193).
+			result = provider.infer(request, &progress) => result.and_then(aidash_application::model_calls::require_parsed_arguments),
 			_ = self.environment.wait_for_inference_interruption(run.id, i64::MAX) => Err(Error::Invalid("MCP_SAMPLING_CANCELLED".into())),
 			error = wait_for_inference_refusal(call.guard) => Err(error),
 		};
