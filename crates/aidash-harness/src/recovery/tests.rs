@@ -1518,7 +1518,10 @@ async fn a_capacity_wait_pauses_the_run_after_ten_minutes(
 		recover(
 			&repository,
 			repository.token,
-			ExecutionFailure::TaskPodCapacityPending,
+			ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
+				reason: "Task Pod capacity".into(),
+				waited_seconds: 0,
+			}),
 			now,
 		)
 		.await
@@ -1531,7 +1534,10 @@ async fn a_capacity_wait_pauses_the_run_after_ten_minutes(
 		recover(
 			&repository,
 			repository.token,
-			ExecutionFailure::TaskPodCapacityPending,
+			ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
+				reason: "Task Pod capacity".into(),
+				waited_seconds: 0,
+			}),
 			under,
 		)
 		.await
@@ -1551,7 +1557,10 @@ async fn a_capacity_wait_pauses_the_run_after_ten_minutes(
 		!recover(
 			&repository,
 			repository.token,
-			ExecutionFailure::TaskPodCapacityPending,
+			ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
+				reason: "Task Pod capacity".into(),
+				waited_seconds: 0,
+			}),
 			over,
 		)
 		.await
@@ -1575,7 +1584,10 @@ async fn another_failure_restarts_the_capacity_wait(repository: Repository, now:
 	recover(
 		&repository,
 		repository.token,
-		ExecutionFailure::TaskPodCapacityPending,
+		ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
+			reason: "Task Pod capacity".into(),
+			waited_seconds: 0,
+		}),
 		now,
 	)
 	.await
@@ -1593,7 +1605,10 @@ async fn another_failure_restarts_the_capacity_wait(repository: Repository, now:
 	let kept_going = recover(
 		&repository,
 		repository.token,
-		ExecutionFailure::TaskPodCapacityPending,
+		ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
+			reason: "Task Pod capacity".into(),
+			waited_seconds: 0,
+		}),
 		later,
 	)
 	.await

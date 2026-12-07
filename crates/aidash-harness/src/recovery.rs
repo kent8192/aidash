@@ -577,7 +577,7 @@ pub async fn recover(
 			| ExecutionFailure::DatabaseUnavailable
 			| ExecutionFailure::TaskPodCapacityPending(_)
 	) {
-		if matches!(failure, ExecutionFailure::TaskPodCapacityPending) {
+		if matches!(failure, ExecutionFailure::TaskPodCapacityPending(_)) {
 			// Capacity that stays away is not an outage to wait out forever: after
 			// the bound the Run pauses, and a person resumes it (#1383).
 			let started_at = track_outage(&mut current, TASK_POD_CAPACITY, now).started_at;
