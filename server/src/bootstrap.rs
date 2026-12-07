@@ -1200,10 +1200,19 @@ pub(crate) fn preinstalled_tool_options(
 	Ok(options.into_values().collect())
 }
 
+/// The first pinned declaration for `reference`; callers that must accept any
+/// compatible declaration use [`pinned_system_declarations`].
 pub(crate) fn pinned_system_declaration(
 	node: &str,
 	reference: &aidash_domain::registry::EntityRef,
 ) -> Result<Option<aidash_domain::registry::Entry>> {
+	Ok(pinned_system_declarations(node, reference)?.into_iter().next())
+}
+
+pub(crate) fn pinned_system_declarations(
+	node: &str,
+	reference: &aidash_domain::registry::EntityRef,
+) -> Result<Vec<aidash_domain::registry::Entry>> {
 	use aidash_domain::registry::Entry;
 	type Declarations = (String, Vec<Entry>);
 	static DECLARATIONS: std::sync::Mutex<Option<Declarations>> = std::sync::Mutex::new(None);
@@ -1225,8 +1234,9 @@ pub(crate) fn pinned_system_declaration(
 		.expect("system declarations for this Deployment");
 	Ok(entries
 		.iter()
-		.find(|entry| entry.id == reference.id && entry.version == reference.version)
-		.cloned())
+		.filter(|entry| entry.id == reference.id && entry.version == reference.version)
+		.cloned()
+		.collect())
 }
 
 struct NativeCoreToolCatalog;

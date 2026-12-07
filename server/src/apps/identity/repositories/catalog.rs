@@ -332,8 +332,10 @@ async fn system_document(access: &mut Access, reference: &EntityRef) -> Result<V
 	)? {
 		return Ok(serde_json::to_value(definition)?);
 	}
-	let expected = crate::bootstrap::pinned_system_declaration(&access.node_id, reference)?
-		.ok_or(crate::Error::Forbidden)?;
+	let expected = crate::bootstrap::pinned_system_declarations(&access.node_id, reference)?;
+	if expected.is_empty() {
+		return Err(crate::Error::Forbidden);
+	}
 	let entry: Entry = if let Some(entry) = access.state_definition(reference) {
 		entry?
 	} else {
@@ -345,7 +347,7 @@ async fn system_document(access: &mut Access, reference: &EntityRef) -> Result<V
 		.await?;
 		serde_json::from_value(stored.metadata.0)?
 	};
-	if entry != expected {
+	if !expected.contains(&entry) {
 		return Err(crate::Error::Conflict(
 			"system declaration bytes differ from admitted Node composition".into(),
 		));

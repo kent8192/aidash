@@ -1781,3 +1781,64 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 	.boxed()
 	.shared()
 }
+
+/// Move both the Run and its elected dependency probe to the next retry.
+#[allow(dead_code)] // Only the Provider and Plan Connection tests advance this schedule.
+pub async fn advance_dependency_wait(
+	f: &aidash_server::federation::Federation,
+	run: &aidash_domain::Run,
+	expire: bool,
+) {
+	use aidash_domain::{RunState, WaitingState, run_state::OUTAGE_BOUND};
+	let mut run = run.clone();
+	let RunState::Waiting(wait) = &mut run.state else {
+		panic!("expected a waiting Run: {run:?}");
+	};
+	let WaitingState::Outage {
+		started_at,
+		wake_at,
+		cause: Some(cause),
+		..
+	} = wait.as_mut()
+	else {
+		panic!("expected an Outage Wait: {run:?}");
+	};
+	let now = chrono::Utc::now();
+	*wake_at = now;
+	if expire {
+		*started_at = now - OUTAGE_BOUND;
+	}
+	let started_at = *started_at;
+	let cause = cause.clone();
+	let pending = run
+		.worker_snapshot("execution.outage_waiting")
+		.unwrap()
+		.pending;
+	let pool = f.store.pool.fixture_driver();
+	let run_update = sqlx::query(
+		"UPDATE task_executions SET pending = $2 WHERE id = $1
+		 AND set_config('aidash.input_ledger_worker', 'true', true) = 'true'",
+	)
+	.bind(run.id)
+	.bind(pending)
+	.execute(pool)
+	.await
+	.unwrap();
+	assert_eq!(run_update.rows_affected(), 1);
+	let shared_update = sqlx::query(
+		"UPDATE dependency_outages
+		 SET state = jsonb_set(jsonb_set(jsonb_set(state, '{open,due}', to_jsonb($2::timestamptz)),
+		     '{open,started}', to_jsonb($3::timestamptz)),
+		     ARRAY['open', 'joined', $1::text], to_jsonb($3::timestamptz))
+		 WHERE state #>> '{open,representative}' = $1::text
+		   AND state #>> '{open,reason}' = $4",
+	)
+	.bind(run.id.to_string())
+	.bind(now)
+	.bind(started_at)
+	.bind(cause)
+	.execute(pool)
+	.await
+	.unwrap();
+	assert_eq!(shared_update.rows_affected(), 1);
+}

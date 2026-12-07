@@ -349,6 +349,10 @@ pub(crate) async fn next_batch(store: &Store) -> NativeResult<Vec<Uuid>> {
 
 #[async_trait]
 impl PodOperationRepository for Repository<'_> {
+	fn admission_enabled(&self) -> bool {
+		self.store.capabilities.0.admission
+	}
+
 	async fn pending(&self) -> Result<Vec<Uuid>> {
 		Ok(next_batch(self.store).await?)
 	}

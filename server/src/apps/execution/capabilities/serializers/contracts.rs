@@ -412,6 +412,13 @@ pub enum ReadRepresentation {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
 #[serde(deny_unknown_fields)]
 pub struct ToolFileRead {
+	/// A Thread Attachment listed on a message in this Run's Thread.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub attachment_id: Option<Uuid>,
+	/// Select an Excel sheet and optionally a cell range, or explicitly include a hidden slide.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub visual: Option<aidash_domain::capabilities::extraction::VisualOptions>,
+
 	/// Pin this Drive version (or the current head) for subsequent managed reads by this Run.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub pin_snapshot: Option<bool>,
@@ -432,7 +439,7 @@ pub struct ToolFileRead {
 	pub offset: Option<usize>,
 	pub max_bytes: Option<usize>,
 	pub expected_digest: Option<String>,
-	/// With representation=page_image: the PDF page to draw, counted from 1.
+	/// With representation=page_image: the document page or slide to draw, counted from 1.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub page: Option<u32>,
 }

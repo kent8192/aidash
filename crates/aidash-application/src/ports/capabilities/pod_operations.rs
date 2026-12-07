@@ -97,6 +97,8 @@ pub struct PodOperation {
 /// The capability worker's view of Pod operations. Every call commits on its own.
 #[async_trait]
 pub trait PodOperationRepository: Send + Sync {
+	fn admission_enabled(&self) -> bool;
+
 	/// Active Pod operations, oldest update first, at most a small batch.
 	async fn pending(&self) -> Result<Vec<Uuid>>;
 	async fn load(&self, id: Uuid) -> Result<PodOperation>;

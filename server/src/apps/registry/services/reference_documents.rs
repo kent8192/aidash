@@ -57,8 +57,7 @@ const TEXT_BYTES: u64 = 256 * 1024 * 1024;
 /// #1117) is not read whole in the API.
 const IMAGE_BYTES: u64 = PATCH_BYTES as u64;
 
-const PDF: &str = "application/pdf";
-const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+use aidash_domain::capabilities::extraction::{DOCX, PDF, PPTX, XLSX, visual_document};
 const TEXT: &str = "text/plain";
 
 /// How long a worker's claim on an extraction lasts without renewal. It is
@@ -191,7 +190,16 @@ pub(crate) async fn resolve(
 			document.media_type = if head.starts_with(b"%PDF-") {
 				PDF
 			} else if head.starts_with(b"PK\x03\x04") {
-				XLSX
+				match document
+					.name
+					.rsplit_once('.')
+					.map(|(_, ext)| ext.to_ascii_lowercase())
+					.as_deref()
+				{
+					Some("docx") => DOCX,
+					Some("pptx") => PPTX,
+					_ => XLSX,
+				}
 			} else {
 				TEXT
 			}
@@ -249,7 +257,7 @@ pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
 		Ok(source) => source,
 		Err(error) => return unavailable(&error),
 	};
-	if claimed.media_type == PDF || claimed.media_type == XLSX {
+	if visual_document(&claimed.media_type) {
 		return match extraction::extract_text(store, &claimed.tenant, &mut source, TEXT_BYTES).await
 		{
 			Ok((extracted, text)) => attempt(extracted, text.bytes),

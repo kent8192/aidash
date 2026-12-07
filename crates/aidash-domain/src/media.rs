@@ -68,12 +68,14 @@ pub enum ModelMedia {
 	PageImage(PageImageSelection),
 }
 
-/// One PDF page a `file_read` drew as an image (#1168 decision 8). The image
-/// is stored by its digest; the source names the document and page for the
-/// model's label.
+/// An image selected with file_read, keyed by its digest and source location.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PageImageSelection {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub visual: Option<crate::capabilities::extraction::VisualOptions>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub thread_attachment: Option<ThreadAttachmentSelection>,
 	/// SHA-256 of the PNG.
 	pub page_image: String,
 	pub page: u32,
@@ -183,6 +185,8 @@ mod tests {
 	#[test]
 	fn a_page_image_round_trips_as_itself_and_needs_image_modality() {
 		let page = ModelMedia::PageImage(PageImageSelection {
+			visual: None,
+			thread_attachment: None,
 			page_image: "a".repeat(64),
 			page: 12,
 			source_path: "references/book.pdf".into(),
