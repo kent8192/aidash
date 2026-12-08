@@ -24,6 +24,19 @@ fn stale_read_finishes_with_an_actionable_refusal() {
 	));
 }
 
+#[test]
+fn an_empty_file_read_names_its_selectors() {
+	for input in [json!({}), json!({"path": null, "drive": null}), Value::Null] {
+		assert!(matches!(
+			refuse_empty_read("file_read", &input),
+			Err(Error::Invalid(message)) if message.contains("no arguments")
+				&& message.contains("path, drive, file_id or attachment_id")
+		));
+	}
+	assert!(refuse_empty_read("file_read", &json!({"path": "a.txt"})).is_ok());
+	assert!(refuse_empty_read("file_search", &json!({})).is_ok());
+}
+
 async fn invoke(
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
