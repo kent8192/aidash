@@ -222,7 +222,11 @@ async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<
 					&& work_queues::settled(&team.document, &team.runtime)
 				{
 					entry.execution = Execution::Finished;
-				} else if terminal(tx, &team.runtime).await? {
+				} else if work_queues::settled(&team.document, &team.runtime)
+					&& terminal(tx, &team.runtime).await?
+				{
+					// A queued seat has no member Task, so an empty member list
+					// is not an ended team while its items are open (#1395).
 					entry.execution = Execution::Failed;
 				}
 			}
