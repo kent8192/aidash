@@ -26,6 +26,7 @@ import {
   scratchClear,
   scratchLayers,
   scratchLayerClear,
+  scratchTaskLayerDiscard,
   scratchLayerSystemChanges,
   scratchDelete,
   threadScratchClear,
@@ -102,6 +103,20 @@ function TaskLayers({ space }: { space: string }) {
       setClearing(false);
     }
   }
+  async function discard(layer: string, id: string) {
+    if (!window.confirm(t("scratchLayerDiscardConfirm").replace("{task}", id)))
+      return;
+    setClearing(true);
+    setFailed(false);
+    try {
+      await scratchTaskLayerDiscard(space, layer);
+      await layers.refetch();
+    } catch {
+      setFailed(true);
+    } finally {
+      setClearing(false);
+    }
+  }
   return (
     <section className="grid gap-2">
       <strong>{t("scratchLayers")}</strong>
@@ -123,6 +138,24 @@ function TaskLayers({ space }: { space: string }) {
           >
             {t("scratchLayerChanges")}
           </Button>
+          {layer.unsaved && !layer.discarded_at && (
+            <Notice>{t("scratchLayerUnsaved")}</Notice>
+          )}
+          {layer.discarded_at && (
+            <Hint>
+              {t("scratchLayerDiscarded")
+                .replace("{by}", layer.discarded_by ?? "")
+                .replace("{at}", new Date(layer.discarded_at).toLocaleString())}
+            </Hint>
+          )}
+          {layer.may_discard && (
+            <Button
+              disabled={clearing}
+              onClick={() => void discard(layer.layer_id, layer.task_id)}
+            >
+              {t("scratchLayerDiscard")}
+            </Button>
+          )}
           {layer.may_clear && (
             <Button
               disabled={clearing}
@@ -377,9 +410,16 @@ function Edit({
         />
       </Field>
       {limits.cluster_free_bytes != null && (
-        // The cluster's storage bounds what the capacity can hold (#1384).
+        // The cluster's storage bounds what the capacity can hold, so the
+        // Space can use the smaller of the two (#1384 decision 9).
         <p className="text-xs text-muted-foreground">
-          {t("scratchClusterFree")}{" "}
+          {t("scratchEffectiveCapacity")}{" "}
+          {Math.floor(
+            (Math.min(settings.capacity_bytes, limits.cluster_free_bytes) /
+              gib) *
+              10,
+          ) / 10}{" "}
+          GiB · {t("scratchClusterFree")}{" "}
           {Math.floor((limits.cluster_free_bytes / gib) * 10) / 10} GiB
         </p>
       )}

@@ -2878,6 +2878,11 @@ class ReviewThreadRegressionTest(unittest.TestCase):
         ]}
         self.assertEqual(largest_free_bytes(listing, 'topolvm'), 30 << 30)
         self.assertIsNone(largest_free_bytes(listing, 'missing'))
+        # A nearly full volume group: free capacity is below the largest volume.
+        nearly_full = {'items': [
+            {'storageClassName': 'topolvm', 'capacity': '2Gi', 'maximumVolumeSize': '30Gi'},
+        ]}
+        self.assertEqual(largest_free_bytes(nearly_full, 'topolvm'), 2 << 30)
 
     def test_stopping_a_space_retires_its_executor_without_waiting_for_workers(self):
         import tempfile

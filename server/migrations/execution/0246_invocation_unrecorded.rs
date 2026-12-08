@@ -1,6 +1,6 @@
 // reinhardt-migration-source: 1
 // A call whose Run ended or moved on before its outcome was recorded ends UNRECORDED
-// (#1195). The historical CHECK is database-only; 0244 tracks the typed ModelEnum.
+// (#1195). The historical CHECK is database-only; 0247 tracks the typed ModelEnum.
 use reinhardt::db::migrations::prelude::*;
 pub(super) fn migration() -> Migration {
 	Migration::new("0246_invocation_unrecorded", "execution")

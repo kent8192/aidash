@@ -46,7 +46,8 @@ pub enum ScratchSource {
 	/// result; `unfolded` lists the Thread's other Tasks whose work is not in
 	/// the Space Base yet.
 	Elsewhere {
-		context: super::pod_operations::PodContext,
+		// Boxed: a Pod context is much larger than `Own`.
+		context: Box<super::pod_operations::PodContext>,
 		read: Value,
 		unfolded: Vec<Value>,
 	},

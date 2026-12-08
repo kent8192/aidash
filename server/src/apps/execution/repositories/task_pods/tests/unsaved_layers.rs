@@ -1,0 +1,325 @@
+//! Release by the newest checkpoint, retakes of a lost one and the Layers that
+//! could not be saved (#1402).
+use super::*;
+use crate::apps::execution::models::task_pods::LayerCheckpoint;
+use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_domain::{NewTask, Thread};
+use serde_json::json;
+
+struct Fixture {
+	store: Store,
+	scope: TenancyScope,
+	thread: Thread,
+	_blobs: tempfile::TempDir,
+}
+
+impl Fixture {
+	async fn new(db: &DatabaseFixture) -> Self {
+		db.tenant("acme").await;
+		let mut store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			DeploymentId::parse("aidash://unsaved-layer").unwrap(),
+		)
+		.await
+		.unwrap();
+		let blobs = tempfile::tempdir().unwrap();
+		store.capabilities = store
+			.capabilities
+			.clone()
+			.with_blob_store(std::sync::Arc::new(
+				aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+			));
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let thread = store
+			.create_thread(&scope, "alice", "Unsaved Layer")
+			.await
+			.unwrap();
+		Self {
+			store,
+			scope,
+			thread,
+			_blobs: blobs,
+		}
+	}
+
+	/// An ended Task whose pruned Layer sits on a stopped Pod.
+	async fn ended_layer(&self) -> (TaskLayer, TaskPod) {
+		let input = NewTask {
+			title: "Build".into(),
+			description: "Build the app".into(),
+			goal: Some("ship".into()),
+			task_model: None,
+			requirements: json!({}),
+			dependencies: Vec::new(),
+			parent_id: None,
+		};
+		let task = self
+			.store
+			.create_task(&self.scope, self.thread.id, &input, "alice", None)
+			.await
+			.unwrap();
+		let space = self.thread.scratch_space_id;
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		crate::database::native::query(
+			&Query::update()
+				.table("tasks")
+				.value("status", "FAILED".to_owned())
+				.and_where(Expr::col("id").eq(Expr::value(task.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		let lower = base(&self.store, &mut tx, "acme", space).await.unwrap();
+		let mut layer = new_layer(
+			Uuid::new_v4(),
+			"acme",
+			space,
+			task.id,
+			lower.id,
+			&lower,
+			None,
+			0,
+		);
+		layer.pruned_generation = Some(layer.task_generation);
+		TaskLayer::objects()
+			.insert_with_executor(&mut *tx, &layer)
+			.await
+			.unwrap();
+		let pod = TaskPod::build()
+			.id(Uuid::new_v4())
+			.tenant("acme".to_owned())
+			.scratch_space_id(space)
+			.layer_id(Some(layer.id))
+			.task_id(Some(task.id))
+			.generation(3)
+			.state("stopped".to_string())
+			.image(format!("host/image@sha256:{}", "a".repeat(64)))
+			.cpu_millis(1000)
+			.memory_bytes(2 << 30)
+			.storage_bytes(20 << 30)
+			.lease_expires_at(None)
+			.last_active_at(Utc::now())
+			.finish();
+		TaskPod::objects()
+			.insert_with_executor(&mut *tx, &pod)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		(layer, pod)
+	}
+
+	async fn checkpoint(
+		&self,
+		layer: &TaskLayer,
+		pod: &TaskPod,
+		state: &str,
+		minutes: i64,
+	) -> Uuid {
+		let ended = Utc::now() - chrono::Duration::minutes(minutes);
+		let event = LayerCheckpoint::build()
+			.id(Uuid::new_v4())
+			.tenant("acme".to_owned())
+			.scratch_space_id(layer.scratch_space_id)
+			.layer_id(layer.id)
+			.pod_id(pod.id)
+			.pod_generation(1)
+			.task_generation(layer.task_generation)
+			.ended_at(ended)
+			.retry_at(ended)
+			.state(state.to_owned())
+			.digest(None)
+			.finish();
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		LayerCheckpoint::objects()
+			.insert_with_executor(&mut *tx, &event)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		event.id
+	}
+
+	async fn layer(&self, id: Uuid) -> TaskLayer {
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		TaskLayer::objects()
+			.filter(TaskLayer::field_id().eq(id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap()
+	}
+
+	async fn states(&self, layer: Uuid) -> Vec<String> {
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		let mut events = LayerCheckpoint::objects()
+			.filter(LayerCheckpoint::field_layer_id().eq(layer))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap();
+		events.sort_by_key(|e| (e.ended_at, e.id));
+		events.into_iter().map(|e| e.state).collect()
+	}
+
+	/// Make the next retake due now.
+	async fn due(&self, id: Uuid) {
+		let mut layer = self.layer(id).await;
+		layer.retake_at = Some(Utc::now() - chrono::Duration::seconds(1));
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		TaskLayer::objects()
+			.save_with_executor(&mut *tx, &layer)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	async fn fail(&self, checkpoint: Uuid, error: &Error) -> bool {
+		let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+		let mut tx = self.store.control_pool.begin(&scope).await.unwrap();
+		let handled = unsaved::record_failure(&mut tx, checkpoint, error)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		handled
+	}
+
+	/// Whether `release` would pick the Layer: the newest checkpoint is saved.
+	async fn newest_saved(&self, id: Uuid) -> bool {
+		let saved = unsaved::newest()
+			.and_where(Expr::col(("newest", "state")).eq("saved"))
+			.to_owned();
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		crate::database::native::query(
+			&Query::select()
+				.column("id")
+				.from("execution_task_layers")
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::exists(saved))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut *tx)
+		.await
+		.unwrap()
+		.is_some()
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn the_newest_checkpoint_decides_whether_a_layer_is_released(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let f = Fixture::new(&db).await;
+	let (saved_last, pod) = f.ended_layer().await;
+	f.checkpoint(&saved_last, &pod, "lost", 30).await;
+	f.checkpoint(&saved_last, &pod, "network", 20).await;
+	f.checkpoint(&saved_last, &pod, "saved", 10).await;
+	let (lost_last, pod) = f.ended_layer().await;
+	f.checkpoint(&lost_last, &pod, "saved", 30).await;
+	f.checkpoint(&lost_last, &pod, "lost", 10).await;
+	let (network_last, pod) = f.ended_layer().await;
+	f.checkpoint(&network_last, &pod, "saved", 30).await;
+	f.checkpoint(&network_last, &pod, "network", 10).await;
+	let (pending_last, pod) = f.ended_layer().await;
+	f.checkpoint(&pending_last, &pod, "saved", 30).await;
+	f.checkpoint(&pending_last, &pod, "pending", 10).await;
+	let (none, _) = f.ended_layer().await;
+
+	assert!(
+		f.newest_saved(saved_last.id).await,
+		"older lost and network rows do not block"
+	);
+	assert!(!f.newest_saved(lost_last.id).await);
+	assert!(
+		!f.newest_saved(network_last.id).await,
+		"a network disk keeps its volume"
+	);
+	assert!(!f.newest_saved(pending_last.id).await);
+	assert!(!f.newest_saved(none.id).await);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_lost_checkpoint_is_taken_again_and_five_failures_leave_the_layer_unsaved(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let f = Fixture::new(&db).await;
+	let (layer, pod) = f.ended_layer().await;
+	let lost = f.checkpoint(&layer, &pod, "lost", 10).await;
+
+	// The first pass only notes the Layer and waits a minute.
+	unsaved::retake(&f.store).await.unwrap();
+	let noted = f.layer(layer.id).await;
+	assert_eq!(noted.retake_attempts, Some(0));
+	let wait = noted.retake_at.unwrap() - Utc::now();
+	assert!(wait > chrono::Duration::seconds(50) && wait <= chrono::Duration::minutes(1));
+	assert_eq!(f.states(layer.id).await, ["lost"]);
+	unsaved::retake(&f.store).await.unwrap();
+	assert_eq!(f.states(layer.id).await, ["lost"], "not due yet");
+
+	for failure in 1..=unsaved::ATTEMPTS {
+		f.due(layer.id).await;
+		unsaved::retake(&f.store).await.unwrap();
+		assert_eq!(
+			f.states(layer.id).await,
+			["pending"],
+			"attempt {failure} begins"
+		);
+		let started = f.layer(layer.id).await;
+		assert!(started.retake_at.is_none());
+
+		// Not reaching the Runner is not the Layer's failure.
+		let unreachable = Error::External("runner_unavailable: retry".into());
+		assert!(f.fail(lost, &unreachable).await);
+		assert_eq!(f.states(layer.id).await, ["pending"]);
+		assert_eq!(f.layer(layer.id).await.retake_attempts, Some(failure - 1));
+
+		let broken = Error::External("layer_gone: Task Layer volume unavailable".into());
+		assert!(f.fail(lost, &broken).await);
+		assert_eq!(f.states(layer.id).await, ["lost"]);
+		let failed = f.layer(layer.id).await;
+		assert_eq!(failed.retake_attempts, Some(failure));
+		// After the first failures the wait doubles: 2, 4, 8 and 16 minutes; the
+		// fifth failure stops the attempts.
+		if failure < unsaved::ATTEMPTS {
+			let wait = failed.retake_at.unwrap() - Utc::now();
+			let expected = unsaved::backoff(failure);
+			assert_eq!(expected, chrono::Duration::minutes(1 << failure));
+			assert!(wait > expected - chrono::Duration::seconds(30) && wait <= expected);
+		}
+	}
+	let last = f.layer(layer.id).await;
+	assert!(last.unsaved_at.is_some() && last.retake_at.is_none());
+	assert!(last.released_at.is_none() && last.discarded_at.is_none());
+
+	// It stays as it is: no more attempts, and no release.
+	f.due(layer.id).await;
+	unsaved::retake(&f.store).await.unwrap();
+	assert_eq!(f.states(layer.id).await, ["lost"]);
+	assert!(!f.newest_saved(layer.id).await);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_layer_without_any_checkpoint_gets_one_and_saved_ones_are_left_alone(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let f = Fixture::new(&db).await;
+	let (bare, _) = f.ended_layer().await;
+	let (saved, pod) = f.ended_layer().await;
+	f.checkpoint(&saved, &pod, "saved", 5).await;
+	let (network, pod) = f.ended_layer().await;
+	f.checkpoint(&network, &pod, "network", 5).await;
+
+	for _ in 0..2 {
+		unsaved::retake(&f.store).await.unwrap();
+		f.due(bare.id).await;
+	}
+	assert_eq!(f.states(bare.id).await, ["pending"]);
+	assert_eq!(f.states(saved.id).await, ["saved"]);
+	assert_eq!(f.states(network.id).await, ["network"]);
+	assert!(f.layer(saved.id).await.retake_attempts.is_none());
+}

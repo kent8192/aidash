@@ -644,47 +644,6 @@ async fn a_stale_placement_waits_for_a_new_pod_and_then_ends_the_command_unsent(
 }
 
 #[tokio::test]
-async fn capacity_that_stays_away_ends_the_command_unsent() {
-	// #1383: a command waiting for Task Pod capacity must not wait forever.
-	let (repository, runtime) = repository(operation(SHELL, "prepared"));
-	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
-		code: ExecutionPodErrorCode::NodeCacheFull,
-		message: "node cache full".into(),
-	});
-	drive(&repository, Uuid::from_u128(7)).await.unwrap();
-	let since = {
-		let waiting = repository.operation.lock().unwrap();
-		assert_eq!(waiting.state, "prepared");
-		waiting.result["capacity_wait_since"].as_f64().unwrap()
-	};
-	// Within the bound it keeps waiting.
-	repository.operation.lock().unwrap().result["capacity_wait_since"] =
-		json!(since - CAPACITY_WAIT_SECONDS + 60.0);
-	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
-		code: ExecutionPodErrorCode::NodeCacheFull,
-		message: "node cache full".into(),
-	});
-	drive(&repository, Uuid::from_u128(7)).await.unwrap();
-	assert_eq!(repository.operation.lock().unwrap().state, "prepared");
-	// Past the bound it ends without having run.
-	repository.operation.lock().unwrap().result["capacity_wait_since"] =
-		json!(since - CAPACITY_WAIT_SECONDS);
-	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
-		code: ExecutionPodErrorCode::NodeCacheFull,
-		message: "node cache full".into(),
-	});
-	drive(&repository, Uuid::from_u128(7)).await.unwrap();
-	let ended = repository.operation.lock().unwrap();
-	assert_eq!(ended.state, "failed");
-	assert_eq!(
-		ended.result["error"]["code"],
-		"TASK_POD_CAPACITY_UNAVAILABLE"
-	);
-	assert_eq!(ended.result["effects_may_have_occurred"], false);
-	assert!(runtime.requests.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn admission_clears_what_the_command_waited_for() {
 	let (repository, runtime) = repository(operation(SHELL, "prepared"));
 	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
@@ -693,15 +652,14 @@ async fn admission_clears_what_the_command_waited_for() {
 	});
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	assert!(
-		repository.operation.lock().unwrap().result["capacity_wait_since"]
-			.as_f64()
+		repository.operation.lock().unwrap().result["waiting_reason"]
+			.as_str()
 			.is_some()
 	);
 	runtime.reply(Ok(reply("running")));
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	let active = repository.operation.lock().unwrap();
 	assert_eq!(active.state, "running");
-	assert!(active.result.get("capacity_wait_since").is_none());
 	assert!(active.result.get("waiting_reason").is_none());
 }
 

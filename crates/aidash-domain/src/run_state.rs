@@ -400,10 +400,6 @@ pub const SEMANTIC_CONTEXT_OUTAGE: &str = "Semantic context";
 /// lift (ADR 0129).
 pub const OUTAGE_BOUND: chrono::Duration = chrono::Duration::hours(24);
 
-/// How long a command, or a Run's step, waits for Task Pod capacity before it
-/// ends unsent or the Run pauses (#1383).
-pub const CAPACITY_WAIT_SECONDS: i64 = 600;
-
 /// Retry interval for an external service or a plan allowance.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]

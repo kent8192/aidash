@@ -2988,8 +2988,28 @@ test("Scratch Space shows Task layer usage, attributed changes and shared Pod re
         json: [
           ...(cleared
             ? []
-            : [{ task_id: ended, used_bytes: 1024, may_clear: true }]),
-          { task_id: running, used_bytes: null, may_clear: false },
+            : [
+                {
+                  layer_id: ended,
+                  task_id: ended,
+                  used_bytes: 1024,
+                  may_clear: true,
+                  unsaved: false,
+                  may_discard: false,
+                  discarded_at: null,
+                  discarded_by: null,
+                },
+              ]),
+          {
+            layer_id: running,
+            task_id: running,
+            used_bytes: null,
+            may_clear: false,
+            unsaved: false,
+            may_discard: false,
+            discarded_at: null,
+            discarded_by: null,
+          },
         ],
       });
     if (path === boundSpace + "/layers/" + ended + "/system-changes")

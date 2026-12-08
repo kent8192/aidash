@@ -479,13 +479,16 @@ def largest_free_bytes(listing, storage_class):
     for item in listing.get('items', ()):
         if item.get('storageClassName') != storage_class:
             continue
-        value = item.get('maximumVolumeSize') or item.get('capacity')
-        if value is None:
-            continue
+        # A volume must fit both the node's free capacity and its largest
+        # volume, so the smaller of the two bounds what can be created.
+        values = [item.get(field) for field in ('capacity', 'maximumVolumeSize')]
         try:
-            free = int(quantity_bytes(value))
+            bounds = [int(quantity_bytes(value)) for value in values if value is not None]
         except ValueError:
             continue
+        if not bounds:
+            continue
+        free = min(bounds)
         largest = free if largest is None else max(largest, free)
     return largest
 

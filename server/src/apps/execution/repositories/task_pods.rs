@@ -790,6 +790,7 @@ pub(crate) mod fold;
 pub(crate) mod inspection;
 mod snapshot;
 pub(crate) mod stint;
+pub(crate) mod unsaved;
 pub(crate) mod view;
 pub(crate) mod waits;
 
@@ -1129,5 +1130,10 @@ fn new_layer(
 		.last_active_at(Utc::now())
 		.stint_delta(None)
 		.released_at(None)
+		.retake_attempts(None)
+		.retake_at(None)
+		.unsaved_at(None)
+		.discarded_at(None)
+		.discarded_by(None)
 		.finish()
 }

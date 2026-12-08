@@ -184,7 +184,6 @@ pub fn observe(operation: &PodOperation, reply: &CommandResult, now: f64) -> (St
 	object.remove("pod_admission_pending");
 	// The Runner admitted the command, so nothing is waited for any more.
 	object.remove("waiting_reason");
-	object.remove("capacity_wait_since");
 	// The Runner's journal holds the output; there is no `/v1` receipt to ACK.
 	object.insert("runner_acknowledged".into(), json!(true));
 	object.insert("pod_status".into(), json!(status));
@@ -366,7 +365,6 @@ fn refused(operation: &PodOperation, code: &str, message: &str) -> Value {
 	object.remove("dispatch_pending");
 	object.remove("pod_admission_pending");
 	object.remove("waiting_reason");
-	object.remove("capacity_wait_since");
 	object.insert("runner_acknowledged".into(), json!(true));
 	object.insert("termination_confirmed".into(), json!(true));
 	object.insert("effects_may_have_occurred".into(), json!(false));
@@ -412,45 +410,15 @@ pub async fn ensure(context: &PodContext) -> std::result::Result<(), ExecutionPo
 	context.ensure().await.map(|_| ())
 }
 
-/// How long a command that was never sent waits for Task Pod capacity before it
-/// ends unsent. Capacity that has not appeared by then will not heal by waiting
-/// (#1383).
-const CAPACITY_WAIT_SECONDS: f64 = aidash_domain::run_state::CAPACITY_WAIT_SECONDS as f64;
-
-/// Record why the command waits, and end it unsent once the wait has lasted
-/// [`CAPACITY_WAIT_SECONDS`]. Only for a command the Runner has not admitted,
-/// so ending it has no effects.
+/// Record why the command waits. #1384 bounds the wait with the Deployment's
+/// capacity wait limit.
 async fn waiting_for_capacity(
 	repository: &dyn PodOperationRepository,
 	operation: &PodOperation,
 	reason: &str,
 ) -> Result<()> {
-	let current = now();
-	if let Some(since) = operation.result["capacity_wait_since"].as_f64()
-		&& current - since >= CAPACITY_WAIT_SECONDS
-	{
-		return repository
-			.save(
-				operation.id,
-				&operation.state,
-				"failed",
-				&refused(
-					operation,
-					"TASK_POD_CAPACITY_UNAVAILABLE",
-					&format!(
-						"No Task Pod capacity became available for 10 minutes ({reason}); the command did not run. Submit it again later."
-					),
-				),
-			)
-			.await
-			.map(|_| ());
-	}
 	let mut result = operation.result.as_object().cloned().unwrap_or_default();
-	let first_sight = !result.contains_key("capacity_wait_since");
-	if first_sight || result.get("waiting_reason").and_then(Value::as_str) != Some(reason) {
-		if first_sight {
-			result.insert("capacity_wait_since".into(), json!(current));
-		}
+	if result.get("waiting_reason").and_then(Value::as_str) != Some(reason) {
 		result.insert("waiting_reason".into(), json!(reason));
 		repository
 			.save(operation.id, "prepared", "prepared", &Value::Object(result))
@@ -853,10 +821,6 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 				.as_object_mut()
 				.expect("object")
 				.remove("placement_stale_since");
-			pending
-				.as_object_mut()
-				.expect("object")
-				.remove("capacity_wait_since");
 			pending["dispatch_pending"] = json!(true);
 			pending["runner_acknowledged"] = json!(true);
 			if !repository

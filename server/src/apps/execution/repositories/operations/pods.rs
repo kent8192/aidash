@@ -612,20 +612,6 @@ impl PodOperationRepository for Repository<'_> {
 	}
 }
 
-#[cfg(test)]
-mod tests {
-	#[test]
-	fn pod_rows_are_selected_by_their_recorded_runtime() {
-		assert_eq!(
-			super::POD_ROWS,
-			format!(
-				"input->>'runtime' = '{}'",
-				aidash_domain::capabilities::operations::POD_RUNTIME
-			)
-		);
-	}
-}
-
 /// Record why `task` waits for room for its Task Pod and say so; once it has
 /// waited longer than the Deployment allows, end the tool call instead
 /// (#1384 decisions 10 and 11). The Run goes on, and a later call waits
@@ -659,4 +645,18 @@ pub(crate) async fn capacity_wait(
 			waited_seconds: waited.as_secs(),
 		},
 	))
+}
+
+#[cfg(test)]
+mod tests {
+	#[test]
+	fn pod_rows_are_selected_by_their_recorded_runtime() {
+		assert_eq!(
+			super::POD_ROWS,
+			format!(
+				"input->>'runtime' = '{}'",
+				aidash_domain::capabilities::operations::POD_RUNTIME
+			)
+		);
+	}
 }
