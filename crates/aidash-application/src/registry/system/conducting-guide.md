@@ -81,7 +81,7 @@ The document is JSON. It names the structure in `shape`, writes out `participant
 - Do not include `role`, `tools`, `secrets`, or `draft` on `participants`. Add `model` only to an `agent` seat whose Agent definition names no model. If no approved Agent or External Agent exists for a required capability, report the missing definition rather than inventing a draft.
 - `threads`: each Thread lists `id`, `participants`, `writers`, `ask`, `pass`, optional `wake` (required for boards of 3+ participants), and `why`.
 - `entry_points` receive your hand-over at once; `exit_points` return results to you.
-- `shape` supports `{ "queue": "<name>", "body": <Shape> }` inside `parallel` or inside `star.spokes`. A Work Queue is not a shape and never stands alone. Queue names are unique within the Topology (`^[a-z][a-z0-9_-]{0,63}$`).
+- `shape` supports `{ "queue": "<name>", "body": <Shape> }` inside `parallel`, inside `star.spokes`, or as a standalone queued shape operator `{ "queue": "<name>", "body": <Shape>, "why": "..." }`. Queue names are unique within the Topology (`^[a-z][a-z0-9_-]{0,63}$`).
 - `load_balancing` lists one entry per queue declared in `shape`:
   - `queue` (must match a queue in `shape`),
   - `why` (1 to 500 characters explaining why this slot is load-balanced),

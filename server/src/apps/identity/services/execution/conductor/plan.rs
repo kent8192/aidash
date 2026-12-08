@@ -251,9 +251,34 @@ async fn active_team_tasks(
 			let team = read_team(tx, *card).await?;
 			tasks.extend(team.runtime.members.values().map(|member| member.task));
 			tasks.extend(team.runtime.node_tasks.keys().copied());
+			// Queued items run as child Tasks outside the members (#1395).
+			tasks.extend(
+				team.runtime
+					.queues
+					.values()
+					.flat_map(|queue| queue.state.items.values())
+					.filter(|item| !item.status.is_terminal())
+					.filter_map(|item| item.child_task_id),
+			);
 		}
 	}
 	Ok(tasks)
+}
+
+/// Whether a running entry's team still has Work Queue items to settle.
+async fn unsettled_queues(tx: &mut dyn TransactionExecutor, state: &State) -> Result<bool> {
+	for (id, entry) in &state.plan.entries {
+		if entry.retired.is_none()
+			&& matches!(entry.execution, Execution::Running)
+			&& let Some(card) = state.cards.get(id)
+		{
+			let team = read_team(tx, *card).await?;
+			if !work_queues::settled(&team.document, &team.runtime) {
+				return Ok(true);
+			}
+		}
+	}
+	Ok(false)
 }
 
 async fn has_pending_observation(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<bool> {
@@ -883,7 +908,11 @@ async fn apply_next_group(
 			return Err(Error::Conflict("The Task Plan revision changed.".into()));
 		}
 		let tasks = active_team_tasks(&mut **access.tx, &state).await?;
-		if tasks.is_empty() && !has_pending_observation(&mut **access.tx, run.id).await? {
+		// Pending queue items have no child Task until dispatch (#1395).
+		if tasks.is_empty()
+			&& !unsettled_queues(&mut **access.tx, &state).await?
+			&& !has_pending_observation(&mut **access.tx, run.id).await?
+		{
 			let setups = setup_waits(&state);
 			let registered = setup_events(&mut **access.tx, &setups).await?;
 			if let Some((id, _)) = setups
