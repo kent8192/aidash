@@ -1553,7 +1553,7 @@ mod openrouter {
 			.await;
 			let result = provider.infer(request(), &Recorder::default()).await;
 			assert!(
-				matches!(result, Err(Error::ProviderRejected { status: 429, .. })),
+				matches!(&result, Err(error) if error.provider_throttle().is_some_and(|throttle| throttle.status == 429)),
 				"{result:?}"
 			);
 		}

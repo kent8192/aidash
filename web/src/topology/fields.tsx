@@ -250,7 +250,12 @@ export function StructureFields({
         ...doc,
         load_balancing: [
           ...(doc.load_balancing ?? []),
-          { queue: trimmedId, scaling: { mode: "dynamic" }, why: "" },
+          {
+            queue: trimmedId,
+            scaling: { mode: "dynamic" },
+            completion_criteria: "",
+            why: "",
+          },
         ],
       });
     } else {
@@ -434,6 +439,13 @@ export function StructureFields({
                 saveLoadBalancing({ ...q, queue });
                 choose("q/" + queue);
               }}
+            />
+            <TextField
+              label={t("topCompletionCriteria")}
+              value={q.completion_criteria}
+              save={(completion_criteria) =>
+                saveLoadBalancing({ ...q, completion_criteria })
+              }
             />
             {limit ? (
               <QueueLimitFields queue={q.queue} editor={limit} why={q.why} />

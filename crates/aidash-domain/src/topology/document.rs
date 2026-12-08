@@ -184,8 +184,23 @@ pub struct LoadBalancing {
 	pub source: Option<QueueSource>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub scaling: Option<QueueScaling>,
+	/// What done means for an item of this queue; an item's own
+	/// `completion_criteria` overrides it (#1403).
+	#[schemars(length(min = 1, max = 500))]
+	pub completion_criteria: String,
 	#[schemars(length(min = 1, max = 500))]
 	pub why: String,
+}
+
+impl LoadBalancing {
+	/// The criteria an item is judged against: its own when it states one,
+	/// otherwise the queue's.
+	pub fn effective_criteria<'a>(&'a self, item: &'a QueueItemSpec) -> &'a str {
+		item.completion_criteria
+			.as_deref()
+			.filter(|own| !own.trim().is_empty())
+			.unwrap_or(&self.completion_criteria)
+	}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

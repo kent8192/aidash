@@ -2799,6 +2799,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 					{"item_id": "ch-2", "instruction": "Summarize chapter 2"}
 				]
 			},
+			"completion_criteria": "The chapter summary cites its sections",
 			"why": "Process both chapters concurrently through one worker template"
 		}],
 		"threads": [],

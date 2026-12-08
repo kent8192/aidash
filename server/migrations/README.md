@@ -1,5 +1,14 @@
 # Aidash native migration history
 
+For #1403, `workspaces/0094_task_work_queue_item` adds the nullable
+`tasks.work_queue_item_task_id` with a partial index: the Work Queue item's Task
+points at itself and every Task a Run in its tree creates inherits it.
+`execution/0248_inference_attempt_throttle` adds `throttle_status`,
+`retry_after_ms` and `throttled_at` to `inference_attempts`, so a Work Queue can
+count accepted responses and Throttles per item Task tree. Both are
+database-only, like `tasks.duty_id`: no ORM model maps the columns and the
+writers use Reinhardt Query. They use only Reinhardt operations.
+
 For #1273, `workspaces/0077_nested_threads` links a nested Thread to its Card.
 A Reinhardt Query backfill attaches existing Conductor-created Subnodes to the
 Card of their creator Task. PostgreSQL triggers copy the owner and visibility

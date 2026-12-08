@@ -646,6 +646,9 @@ fn rejected(error: &Value) -> Error {
 	{
 		return error;
 	}
+	if let Some(error) = crate::response::throttle(status, None, Some(&json!({"error": error}))) {
+		return error;
+	}
 	let detail = error
 		.get("message")
 		.and_then(Value::as_str)

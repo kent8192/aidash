@@ -116,6 +116,8 @@ pub enum Error {
 	#[error(transparent)]
 	DependencyWait(aidash_application::recovery::DependencyWait),
 	#[error(transparent)]
+	ProviderThrottle(aidash_application::recovery::ProviderThrottle),
+	#[error(transparent)]
 	PodOutage(aidash_application::ports::capabilities::execution_pod::PodOutage),
 	#[error(transparent)]
 	RunnerTimeout(aidash_application::ports::capabilities::execution_pod::RunnerTimeout),
@@ -275,6 +277,10 @@ impl Error {
 						StatusCode::FORBIDDEN
 					}
 				},
+				self.to_string(),
+			),
+			Self::ProviderThrottle(throttle) => (
+				StatusCode::from_u16(throttle.status).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
 				self.to_string(),
 			),
 			Self::DependencyWait(_)
@@ -755,6 +761,11 @@ impl From<aidash_application::Error> for Error {
 				}
 			}
 			ApplicationError::Port(error)
+				if error.is::<aidash_application::recovery::ProviderThrottle>() =>
+			{
+				Self::ProviderThrottle(*error.downcast().expect("checked ProviderThrottle type"))
+			}
+			ApplicationError::Port(error)
 				if error.is::<aidash_application::recovery::DependencyWait>() =>
 			{
 				Self::DependencyWait(*error.downcast().expect("checked DependencyWait type"))
@@ -849,6 +860,7 @@ impl From<Error> for aidash_application::Error {
 			Error::Refused(code) => Self::Refused(code),
 			Error::Unauthorized => Self::Unauthorized,
 			Error::External(message) => Self::External(message),
+			Error::ProviderThrottle(error) => Self::Port(Box::new(error)),
 			Error::DependencyWait(error) => Self::Port(Box::new(error)),
 			Error::PodOutage(error) => Self::Port(Box::new(error)),
 			Error::RunnerTimeout(error) => Self::Port(Box::new(error)),

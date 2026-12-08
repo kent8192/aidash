@@ -31,7 +31,7 @@ Select Tasks, logical Topologies, and Work Queues directly from the deliverables
 
 Work backward from each deliverable and its acceptance criteria. Create separate `PlannedTask` entries when phases produce distinct outputs with their own completion criteria or dependencies.
 
-For a multi-Task draft, write a JSON object with a `tasks` array containing each Task's `id`, `deliverable`, `completion_criteria`, optional `parent`, optional `topology` (with its `load_balancing` declarations when queued), and `dependencies` (`producer`, `result`, `confirmed_by`). Validate multi-Task drafts with `topology_check` (`task_plan: true`) and single Topologies with `topology_check` before applying.
+For a multi-Task draft, write a JSON object with a `tasks` array containing each Task's `id`, `deliverable`, `completion_criteria`, optional `parent`, optional `topology` (with its `load_balancing` declarations when queued; every entry needs a `completion_criteria`, the queue's shared completion condition that each item's own `completion_criteria` may override), and `dependencies` (`producer`, `result`, `confirmed_by`). Validate multi-Task drafts with `topology_check` (`task_plan: true`) and single Topologies with `topology_check` before applying.
 
 ### Carry acceptance through each handoff
 

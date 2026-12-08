@@ -35,6 +35,9 @@ export type LoadBalancing = {
   queue: string;
   source?: QueueSource;
   scaling?: QueueScaling;
+  /** The queue's shared completion condition; an item's own
+   *  `completion_criteria` overrides it. The host makes it each item Task's Goal. */
+  completion_criteria: string;
   why: string;
 };
 export type Shape = { why: string } & (

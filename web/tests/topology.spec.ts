@@ -438,6 +438,7 @@ test("Work Queue badges render live metrics and drill down into child item tasks
       {
         queue: "slide-sections",
         scaling: { mode: "dynamic" },
+        completion_criteria: "Each chapter section is drafted",
         why: "Dynamic scaling per chapter",
       },
     ],

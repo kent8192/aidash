@@ -731,10 +731,8 @@ impl Executor<'_> {
 			Ok(response) => UsageOutcome::Completed(response.reported.clone()),
 			Err(error) => match error.terminal_usage() {
 				Some(response) => UsageOutcome::Completed(response.reported.clone()),
-				None if matches!(
-					error,
-					Error::ProviderRejected { .. } | Error::ContextOverflow | Error::Plan(_)
-				) =>
+				None if error.provider_refused()
+					|| matches!(error, Error::ContextOverflow | Error::Plan(_)) =>
 				{
 					UsageOutcome::Rejected {
 						class: "provider_rejected".into(),

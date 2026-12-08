@@ -648,6 +648,7 @@ pub(super) async fn conduct(
 				&instruction,
 				None,
 				t.model.clone(),
+				None,
 			)
 			.await?;
 		if !fresh
