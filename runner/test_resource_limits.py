@@ -1,4 +1,5 @@
 """Remote-controller sizing must match the execution node's physical ceiling."""
+import json
 import unittest
 import tempfile
 from pathlib import Path
@@ -70,6 +71,9 @@ class ResourceLimitsTest(unittest.TestCase):
                  patch.object(node_guard.os, 'statvfs', return_value=SimpleNamespace(f_blocks=1, f_frsize=4096)), \
                  patch.object(node_guard.os, 'sysconf', return_value=4096):
                 evidence = node_guard.handle(request)
+                # The guard answers the Runner in JSON; a Fraction ceiling broke
+                # every isolation probe (#1384 live check).
+                self.assertEqual(json.loads(json.dumps(evidence))['cpu'], 2.0)
                 self.assertEqual(evidence['host_tasks'], 512)
                 self.assertEqual(evidence['processes'], 128)
                 self.assertEqual((current / 'pids.max').read_text(), '512')
