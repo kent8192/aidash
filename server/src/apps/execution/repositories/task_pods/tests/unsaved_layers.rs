@@ -118,20 +118,31 @@ impl Fixture {
 			.fetch_one(pool)
 			.await
 			.unwrap();
-		let (run, stint) = (Uuid::new_v4(), Uuid::new_v4());
+		// One Run per Task and home Node; each checkpoint adds a Stint to it.
+		let home = format!("aidash://unsaved/{node}");
 		sqlx::query(
 			"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending)
-			 VALUES ($1, 'acme', $2, $3, $4, $5, 'agent', '1', 'FAILED', 'ACTIVE', $6)",
+			 VALUES ($1, 'acme', $2, $3, $4, $5, 'agent', '1', 'FAILED', 'ACTIVE', $6)
+			 ON CONFLICT (home_node, task_id) DO NOTHING",
 		)
-		.bind(run)
+		.bind(Uuid::new_v4())
 		.bind(task)
 		.bind(self.thread.id)
 		.bind(&node)
-		.bind(format!("aidash://unsaved/{node}"))
+		.bind(&home)
 		.bind(json!({"data": {}, "state_version": 1}))
 		.execute(pool)
 		.await
 		.unwrap();
+		let run: Uuid = sqlx::query_scalar(
+			"SELECT id FROM task_executions WHERE home_node = $1 AND task_id = $2",
+		)
+		.bind(&home)
+		.bind(task)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+		let stint = Uuid::new_v4();
 		let ended = Utc::now() - chrono::Duration::minutes(minutes);
 		sqlx::query(
 			"INSERT INTO stints (id, tenant, run_id, agent_id, agent_version, node, started_at, ended_at, end_reason)
