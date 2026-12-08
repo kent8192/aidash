@@ -35,12 +35,20 @@ recalls only facts whose source Thread the requester may read, shares them
 across the Tenant for the same Agent and keeps a Duty's facts with that Duty.
 Node sharing is a further audience beside those, not a replacement:
 
-- A fact in another Thread is recalled only when the recalling Thread's
-  requester may read the fact's Thread, as ADR 0173 requires, whatever the
-  bank.
+- A fact from a Thread source, such as a Context Journal range, a message,
+  a Deliverable, a response, an external call or a Run, is recalled in
+  another Thread only when the recalling Thread's requester may read the
+  source Thread, as ADR 0173 requires, whatever the bank. The source Thread
+  is the Thread whose bank holds the fact.
+- A fact learned only from Drive files has no source Thread. The files' own
+  access decides who may recall it, although the learning Duty stores the
+  fact in its own Thread's bank.
 - A fact in a Node's shared bank then reaches every Agent on that Node. A
   query that selects another Node reaches that Node's shared banks while the
   Run's identity may use the Node.
+- A fact whose sources include a Run that worked for a Duty stays with that
+  Duty, as ADR 0173 requires. This also applies in a Node's shared bank, for
+  example to Closing Extraction of a Duty's Run.
 - Otherwise the ADR 0173 audience decides: the same Agent while the Tenant
   shares memory per Agent, or the same Duty.
 

@@ -582,7 +582,13 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 		let Some(unit) = units::load(lease, id, false).await? else {
 			if builtin {
 				if let Some(references) = references {
-					check_retained_bank(lease, &binding.bank, &references.bank).await?;
+					check_retained_bank(
+						lease,
+						&binding.bank,
+						&references.bank,
+						&references.evidence,
+					)
+					.await?;
 					evidence
 						.entry(references.bank.thread)
 						.or_default()
@@ -695,13 +701,30 @@ async fn check_historical_bank(
 		thread: row.try_get("thread_id")?,
 		participant: row.try_get("participant_id")?,
 	};
-	check_retained_bank(lease, bound, &bank).await
+	check_retained_bank(lease, bound, &bank, &[]).await
 }
-async fn check_retained_bank(lease: &mut Lease<'_>, bound: &Bank, source: &Bank) -> Result<()> {
-	if bound.tenant != source.tenant
-		|| !super::sharing::may_read(lease, bound.thread, source).await?
-	{
+/// `evidence` is the read's retained source leaves. Sources outside every
+/// Thread (Drive files) need no read of a Node's shared bank's Thread (see
+/// `sharing::Reader`).
+async fn check_retained_bank(
+	lease: &mut Lease<'_>,
+	bound: &Bank,
+	source: &Bank,
+	evidence: &[Evidence],
+) -> Result<()> {
+	if bound.tenant != source.tenant {
 		return Err(Error::Forbidden);
+	}
+	if !super::sharing::may_read(lease, bound.thread, source).await? {
+		let threadless = !evidence.is_empty() && evidence.iter().all(Evidence::threadless);
+		if !threadless
+			|| source.thread == bound.thread
+			|| !super::sharing::can_read_published_node(lease, source, &bound.home, &bound.tenant)
+				.await?
+		{
+			return Err(Error::Forbidden);
+		}
+		return units::authorize(lease, source, "memory.read").await;
 	}
 	// Another Thread's bank is a Node's shared bank (ADR 0196), or any bank
 	// while the Tenant shares memory per Agent.
@@ -885,8 +908,13 @@ pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Op
 			let Some(unit) = units::load(lease, id, false).await? else {
 				if builtin {
 					if let Some(references) = references {
-						if let Err(error) =
-							check_retained_bank(lease, &binding.bank, &references.bank).await
+						if let Err(error) = check_retained_bank(
+							lease,
+							&binding.bank,
+							&references.bank,
+							&references.evidence,
+						)
+						.await
 						{
 							return source(error);
 						}

@@ -83,6 +83,12 @@ impl RecallAudience {
 		}
 		self.scope.permits(true, false, same_agent)
 	}
+	/// A fact in a Node's shared bank (ADR 0196) reaches every Agent on the
+	/// Node whatever the scope, but one from a Duty's Run stays with that Duty
+	/// across all of its Threads (ADR 0173), as in [`Self::permits`].
+	pub fn permits_node_shared(self, source_duty: Option<Uuid>) -> bool {
+		self.same_thread || source_duty.is_none_or(|duty| self.duty == Some(duty))
+	}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -310,6 +316,38 @@ pub enum Evidence {
 }
 
 impl Evidence {
+	/// The Run a source came from. A fact citing a Duty's Run stays with that
+	/// Duty (ADR 0173), even in a Node's shared bank.
+	pub fn run_id(&self) -> Option<Uuid> {
+		match self {
+			Self::JournalRange { run_id, .. }
+			| Self::HumanResponse { run_id, .. }
+			| Self::ExternalCall { run_id, .. } => Some(*run_id),
+			Self::Run { id, .. } => Some(*id),
+			Self::Publication { .. }
+			| Self::Unit { .. }
+			| Self::Message { .. }
+			| Self::Deliverable { .. }
+			| Self::DriveFile { .. } => None,
+		}
+	}
+	/// A source outside every Thread. Other sources are in the Thread whose
+	/// bank holds the fact, which the requester must be able to read (ADR
+	/// 0173). A Drive file's own access decides instead (ADR 0196). A Unit
+	/// stands for its own sources.
+	pub fn threadless(&self) -> bool {
+		match self {
+			Self::DriveFile { .. } => true,
+			Self::Publication { .. }
+			| Self::Unit { .. }
+			| Self::Message { .. }
+			| Self::Deliverable { .. }
+			| Self::HumanResponse { .. }
+			| Self::ExternalCall { .. }
+			| Self::Run { .. }
+			| Self::JournalRange { .. } => false,
+		}
+	}
 	pub fn is_versioned_learning_source(&self) -> bool {
 		matches!(
 			self,

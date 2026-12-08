@@ -448,7 +448,7 @@ impl AgentBindings {
 				"workspace_message" if matches!(mode, 0 | 5) => &["1.0.0", "1.0.1", "1.1.0"],
 				"workspace_search" if matches!(mode, 0 | 5) => &["1.0.0", "1.1.0"],
 				"file_read" | "file_search" | "attachment_copy" => &["1.0.0", "1.0.1"],
-				"memory_mutate" => &["1.0.0", "1.1.0"],
+				"memory_mutate" => &["1.0.0", "1.1.0", "1.2.0"],
 				"skill_read" => &["1.0.0"],
 				"thread_read" | "thread_search" | "thread_message" => &["1.0.0"],
 				_ => &[],
@@ -694,13 +694,14 @@ impl QualifiedRef {
 			registry_deployment: node.into(),
 			id: format!("aidash.{operation}"),
 			// Task Goals (#1020) and Task Models (#1155) each changed the task
-			// tools; the versions before both are kept as legacy entries.
+			// tools; the versions before both are kept as legacy entries. The
+			// versioned learning sources (#1205) added Evidence kinds to
+			// memory_mutate after the Topology's 1.2.0.
 			version: match operation {
 				"subnode_task" => "1.4.0",
-				"workspace_read" | "task_create" | "task_delegate" => "1.3.0",
+				"workspace_read" | "task_create" | "task_delegate" | "memory_mutate" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_read"
-				| "file_search" | "memory_mutate" | "duty_create" | "duty_update"
-				| "agent_discover" => "1.2.0",
+				| "file_search" | "duty_create" | "duty_update" | "agent_discover" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
 				| "skill_read" | "goal_propose" | "work_handoff" => "1.1.0",

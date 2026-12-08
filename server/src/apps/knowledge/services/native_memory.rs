@@ -819,7 +819,9 @@ async fn run_shared_recall(
 	// provenance is outside this Agent's authority). See `SharingScope::permits`.
 	// A Duty adds every bank of its own Threads (#1274). Each foreign bank still
 	// needs the requester's read of its Thread, and each Unit its audience
-	// (`sharing::Reader`).
+	// (`sharing::Reader`). A Node's shared bank is read without that Thread
+	// read too: `Reader` then admits only facts learned from Drive files alone,
+	// which have no source Thread (ADR 0196).
 	let shared_banks = || {
 		Condition::all()
 			.add(Expr::col(("b", "home")).eq(binding.bank.home.as_str()))
@@ -909,7 +911,11 @@ async fn run_shared_recall(
 		let foreign = bank != binding.bank;
 		// The requester must be able to read the source Thread (#1274).
 		if bank.thread != run.thread_id
-			&& !super::super::repositories::sharing::may_read(lease, run.thread_id, &bank).await?
+			&& !super::super::repositories::sharing::node_published(
+				&bank,
+				&run.home_node,
+				&binding.bank.tenant,
+			) && !super::super::repositories::sharing::may_read(lease, run.thread_id, &bank).await?
 		{
 			continue;
 		}

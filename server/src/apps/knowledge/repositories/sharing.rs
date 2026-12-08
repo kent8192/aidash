@@ -148,12 +148,18 @@ pub(crate) async fn can_read_published_node(
 /// Ownership of a foreign bank is proven from all leaves; a derived Unit
 /// inherits both its sources' audience and its own admission boundary.
 ///
-/// A Node's shared bank (ADR 0196) is the other audience: once the requester
-/// may read its Thread, every Agent recalls it, whatever the Tenant's scope.
+/// A Node's shared bank (ADR 0196) is the other audience: every Agent on the
+/// Node recalls it, whatever the Tenant's scope, except that a fact from a
+/// Duty's Run stays with that Duty (ADR 0173). A fact with a source Thread
+/// still needs the requester's read of that Thread; one learned only from
+/// Drive files has none, so the files' own access decides.
 pub(crate) struct Reader<'a> {
 	agent: &'a str,
 	audience: RecallAudience,
 	node_shared: bool,
+	/// The requester may read the bank's Thread. Every Thread-bound source of
+	/// a fact in the bank is in that Thread (`units::current_for_run`).
+	thread_read: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -162,10 +168,13 @@ impl<'a> Reader<'a> {
 		bank: &aidash_domain::memory::Bank,
 		run: &'a aidash_domain::RunMetadata,
 	) -> Result<Self> {
-		if !may_read(lease, run.thread_id, bank).await? {
+		let thread_read = may_read(lease, run.thread_id, bank).await?;
+		let local = bank.thread == run.thread_id;
+		// Only a shared bank of another Thread can hold a fact without a
+		// source Thread; `permits` admits nothing else from it.
+		if !thread_read && (local || bank.participant.is_some()) {
 			return Err(Error::Forbidden);
 		}
-		let local = bank.thread == run.thread_id;
 		// A local Unit needs neither the Tenant scope nor the requester's
 		// Duty: `permits` admits it on the proven Thread read alone.
 		let (scope, revision) = if local {
@@ -187,6 +196,7 @@ impl<'a> Reader<'a> {
 				legacy_agent_sharing: revision > 0 && run.home_node == bank.home,
 			},
 			node_shared: !local && node_published(bank, &run.home_node, &bank.tenant),
+			thread_read,
 		})
 	}
 	/// Also admit the shared bank of another Node of the Tenant that the
@@ -210,17 +220,86 @@ impl<'a> Reader<'a> {
 		unit: &aidash_domain::memory::Unit,
 		bound: usize,
 	) -> Result<bool> {
-		// `for_bank` already proved the requester may read the source Thread.
-		// A Unit in that same Thread, or in a Node's shared bank, then needs
-		// no provenance walk.
-		if self.audience.same_thread || self.node_shared {
+		// `for_bank` refused a bank in the requesting Thread that its
+		// requester may not read.
+		if self.audience.same_thread {
 			return Ok(true);
+		}
+		if self.node_shared {
+			return self.node_sources(lease, unit, bound).await;
+		}
+		if !self.thread_read {
+			return Ok(false);
 		}
 		let scoped = request_scoped(lease, unit.id).await?;
 		if !scoped && !self.audience.admits_legacy() {
 			return Ok(false);
 		}
 		self.provenance(lease, unit, bound, scoped).await
+	}
+	/// A fact in a Node's shared bank (ADR 0196) needs no Agent or scope, but
+	/// every Run it cites must be outside any other Duty (ADR 0173), and
+	/// without the requester's read of the bank's Thread only sources outside
+	/// every Thread (Drive files) may support it.
+	async fn node_sources(
+		&self,
+		lease: &mut super::access::Lease<'_>,
+		unit: &aidash_domain::memory::Unit,
+		bound: usize,
+	) -> Result<bool> {
+		use aidash_domain::memory::Evidence;
+		use std::collections::{BTreeSet, VecDeque};
+		let mut pending: VecDeque<_> = unit.content.evidence.iter().cloned().collect();
+		let mut seen = BTreeSet::new();
+		let mut visits = 0usize;
+		let mut threadless = false;
+		while let Some(source) = pending.pop_front() {
+			visits += 1;
+			if visits > bound {
+				return Err(Error::Invalid(
+					"memory sharing provenance exceeds its bound".into(),
+				));
+			}
+			if let Evidence::Unit { id, .. } = source {
+				if seen.insert(id) {
+					let Some(source) = super::units::load(lease, id, false).await? else {
+						return Ok(false);
+					};
+					pending.extend(source.content.evidence);
+				}
+				continue;
+			}
+			if source.threadless() {
+				threadless = true;
+				continue;
+			}
+			if !self.thread_read {
+				return Ok(false);
+			}
+			let Some(run) = source.run_id() else { continue };
+			let owner = native::query(
+				&Query::select()
+					.columns(["task_id", "thread_id"].map(Alias::new))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(run)))
+					.and_where(Expr::col("tenant").eq(unit.bank.tenant.as_str()))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut **lease.tx())
+			.await?;
+			let Some(owner) = owner else { return Ok(false) };
+			let source_duty = task_duty(
+				lease,
+				owner.try_get("task_id")?,
+				owner.try_get("thread_id")?,
+				&unit.bank.tenant,
+			)
+			.await?;
+			if !self.audience.permits_node_shared(source_duty) {
+				return Ok(false);
+			}
+		}
+		Ok(self.thread_read || threadless)
 	}
 	async fn provenance(
 		&self,
@@ -656,11 +735,13 @@ mod tests {
 			agent: "a",
 			audience,
 			node_shared: false,
+			thread_read: true,
 		};
 		let other = Reader {
 			agent: "other-agent",
 			audience,
 			node_shared: false,
+			thread_read: true,
 		};
 		assert!(
 			reader
@@ -674,6 +755,31 @@ mod tests {
 				.await
 				.unwrap()
 		);
+		// A Node's shared bank ignores the Agent, but a Journal range still
+		// needs the requester's read of its Thread; Drive files need none.
+		let shared = |thread_read| Reader {
+			agent: "other-agent",
+			audience,
+			node_shared: true,
+			thread_read,
+		};
+		assert!(shared(true).permits(&mut lease, &unit, 16).await.unwrap());
+		assert!(!shared(false).permits(&mut lease, &unit, 16).await.unwrap());
+		let drive = Unit {
+			content: Content {
+				evidence: vec![Evidence::DriveFile {
+					file: aidash_domain::drive::FileEvidence {
+						drive_id: Uuid::now_v7(),
+						version: 1,
+						entry_id: Uuid::now_v7(),
+						digest: "d".into(),
+					},
+				}],
+				..unit.content.clone()
+			},
+			..unit.clone()
+		};
+		assert!(shared(false).permits(&mut lease, &drive, 16).await.unwrap());
 		unit.content.evidence.push(Evidence::JournalRange {
 			run_id: runs[1],
 			from_seq: 1,
