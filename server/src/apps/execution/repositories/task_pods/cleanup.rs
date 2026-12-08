@@ -20,6 +20,14 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 	let saved = unsaved::newest()
 		.and_where(Expr::col(("newest", "state")).eq("saved"))
 		.to_owned();
+	// A Layer no Stint ran on never wrote anything private: nothing to save.
+	let untouched = Expr::col("last_stint_id").is_null().and(Expr::not_exists(
+		Query::select()
+			.expr(Expr::value(1))
+			.from("execution_layer_checkpoints")
+			.and_where(Expr::col("layer_id").equals(("execution_task_layers", "id")))
+			.to_owned(),
+	));
 	let candidate = query(
 		&Query::select()
 			.column(("execution_task_layers", "id"))
@@ -48,7 +56,7 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 			.and_where(Expr::col("pruned_generation").equals("task_generation"))
 			.and_where(Expr::col("released_at").is_null())
 			.and_where(Expr::col("discarded_at").is_null())
-			.and_where(Expr::exists(saved))
+			.and_where(untouched.or(Expr::exists(saved)))
 			.order_by(("execution_task_layers", "last_active_at"), Order::Asc)
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
