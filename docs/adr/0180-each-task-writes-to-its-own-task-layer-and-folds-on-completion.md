@@ -59,7 +59,7 @@ The restart rule is [ADR 0194](0194-a-restarted-participant-continues-in-its-old
 
 ## Amendment (2026-12-08, #1402)
 
-On a verification rig, 17 ended Tasks' layers held 340 GiB of a 500 GiB Scratch Space. Each had a checkpoint in state `lost`, and the release rule treated any checkpoint that was not `saved` as unsettled, so no volume was ever deleted.
+On a verification rig, 13 ended Tasks' layers held 260 GiB of a 500 GiB Scratch Space. Each had a Pod in state `lost` and a checkpoint that was not `saved`, and the release rule treated any checkpoint that was not `saved` as unsettled, so no volume was ever deleted.
 
 - **The newest checkpoint decides.** An ended layer's volume is deleted when its newest checkpoint (by end time) is `saved`. Pruning replaces the older archives with one checkpoint of everything the volume still holds, so an older `lost` or `network` checkpoint no longer blocks the release. A newest checkpoint on a network disk still keeps the volume.
 - **A lost checkpoint is taken again from the volume.** `lost` means the archive was not taken because the Pod generation moved on; the volume still holds the data. For an ended Task whose newest checkpoint is `lost`, or that has none, the checkpoint is taken again. There are at most 5 failed attempts, the first one minute after the loss is noticed and each later one twice as long after the previous failure (1, 2, 4, 8 and 16 minutes, about 31 in all). An attempt that cannot reach the Runner does not count; it only waits.
