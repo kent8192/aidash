@@ -1163,10 +1163,15 @@ fn completed_with_cost(
 						.ok_or_else(|| Error::External(format!("provider omitted {key}")))
 				};
 				// Argument text that is not a JSON object becomes a Rejected Call (#1193).
+				let text = field("arguments")?;
+				// Verification branch only (#1422): record calls that arrive empty.
+				if matches!(text.trim(), "" | "{}") {
+					tracing::warn!(tool = %field("name")?, raw = %text, "provider tool call arrived with empty arguments");
+				}
 				result.tool_calls.push(ToolCall::from_provider_text(
 					field("call_id")?,
 					tool_name(field("name")?),
-					&field("arguments")?,
+					&text,
 				));
 			}
 			// Reasoning was captured above; other items carry no output.
