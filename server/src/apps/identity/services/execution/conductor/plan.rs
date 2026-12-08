@@ -212,11 +212,14 @@ async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<
 		match entry.execution {
 			Execution::Running => {
 				let team = read_team(tx, *card).await?;
+				// A queued seat has no `work` of its own: its items live in the
+				// team's Work Queues, so those must settle as well.
 				if team
 					.document
 					.participants
 					.iter()
 					.all(|p| !team.runtime.work.unfinished(p.id()))
+					&& work_queues::settled(&team.document, &team.runtime)
 				{
 					entry.execution = Execution::Finished;
 				} else if terminal(tx, &team.runtime).await? {

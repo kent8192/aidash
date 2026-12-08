@@ -4347,3 +4347,100 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 		"no Run failed"
 	);
 }
+
+/// A Task whose team is only a Work Queue keeps running until its items settle:
+/// the queued seat has no `work` of its own, so an idle seat must not read as a
+/// finished Task (#1395).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_queued_task_plan_entry_runs_until_its_items_settle(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::authorization::services::execution::StepAuthority;
+
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Summarize both chapters."})),
+			call("task_plan_read", json!({})),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Anything else to add?"}),
+			),
+		],
+	)
+	.await;
+	let root = scenario.until(RunPhase::Waiting).await;
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+	let queued = json!({
+		"participants": [
+			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"}
+		],
+		"shape": {
+			"parallel": {
+				"queue": "chapters",
+				"body": {"one": "worker", "why": "One worker summarizes each chapter"}
+			},
+			"why": "Fan out chapters through a Work Queue"
+		},
+		"load_balancing": [{
+			"queue": "chapters",
+			"source": {"items": ["ch-1", "ch-2"]},
+			"scaling": {"mode": "dynamic"},
+			"why": "One child Task per chapter"
+		}],
+		"threads": [],
+		"entry_points": ["worker"],
+		"exit_points": ["worker"],
+		"why_entry_exit": "Each chapter returns to the Conductor"
+	});
+	let plan = json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"chapters","deliverable":"Both chapter summaries","completion_criteria":"Each chapter is summarized.",
+		"topology":queued,"dependencies":[]
+	}}]});
+	let applied = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":plan.to_string()}),
+			"queued-plan",
+		)
+		.await
+		.unwrap();
+	assert_eq!(applied["violations"], json!([]), "{applied}");
+	// Waiting on the plan refreshes every entry from its team.
+	let wait = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":"{\"revision\":1,\"operations\":[]}"}),
+			"queued-plan-wait",
+		)
+		.await
+		.unwrap();
+	assert_eq!(wait["revision"], 1, "{wait}");
+	let card = scenario.card().await;
+	assert_eq!(
+		card["task_plan"]["plan"]["entries"]["chapters"]["execution"], "running",
+		"queued items are still open: {card}"
+	);
+	let team: Uuid =
+		serde_json::from_value(card["task_plan"]["cards"]["chapters"].clone()).unwrap();
+	let (status, team_card) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{team}/topology"),
+	)
+	.await;
+	assert_eq!(status, 200, "{team_card}");
+	let queue = &team_card["work_queues"][0];
+	assert_eq!(queue["total"], 2, "{team_card}");
+	assert_eq!(queue["completed"], 0, "{team_card}");
+}
