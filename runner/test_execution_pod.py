@@ -4648,6 +4648,32 @@ class V2NetworkPolicyTest(unittest.TestCase):
         controller.sweep_canaries()
         self.assertEqual(backend.objects, {'networkpolicy': [], 'pod': []})
 
+    def test_sweep_deletes_only_finished_checkpoint_readers(self):
+        # #1411: a reader kept for a lease renewal that never comes must not
+        # hold its Task Layer claim after it finishes.
+        import json
+        from types import SimpleNamespace
+        from execution_pod import ExecutionPodController
+        class Backend:
+            def __init__(self):
+                self.pods = {'layer-read-done': 'Succeeded', 'layer-read-failed': 'Failed',
+                             'layer-read-live': 'Running'}
+                self.selectors = []
+            def kube(self, args, **kwargs):
+                if args[0] == 'get':
+                    self.selectors.append(args[args.index('-l') + 1])
+                    return SimpleNamespace(stdout=json.dumps({'items': [
+                        {'metadata': {'name': name}, 'status': {'phase': phase}}
+                        for name, phase in self.pods.items()]}).encode())
+                if args[0] == 'delete':
+                    del self.pods[args[2]]
+                    return SimpleNamespace(stdout=b'')
+                raise AssertionError(args)
+        backend = Backend()
+        ExecutionPodController(backend, {}).sweep_finished_readers()
+        self.assertEqual(backend.selectors, ['aidash.run/checkpoint'])
+        self.assertEqual(backend.pods, {'layer-read-live': 'Running'})
+
     def test_admission_requires_a_reachable_listener_and_blocked_ingress(self):
         import json
         import sys

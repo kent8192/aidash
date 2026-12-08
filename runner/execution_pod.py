@@ -1333,6 +1333,17 @@ print(json.dumps(r))'''
                 name = item['metadata']['name']
                 self.backend.kube(['delete', kind, name, '--ignore-not-found', '--wait=true'])
 
+    def sweep_finished_readers(self):
+        """Delete checkpoint readers that have finished (#1411). A reader kept
+        for a lease renewal outlives its caller when the retry never comes, and
+        after its sleep ends it would hold the Task Layer claim for good. A
+        running reader still belongs to its caller."""
+        import json
+        result = self.backend.kube(['get', 'pod', '-l', 'aidash.run/checkpoint', '-o', 'json'])
+        for item in json.loads(result.stdout)['items']:
+            if item.get('status', {}).get('phase') in ('Failed', 'Succeeded'):
+                self.backend.kube(['delete', 'pod', item['metadata']['name'], '--ignore-not-found', '--wait=false'])
+
     @staticmethod
     def _pod_base_image(pod):
         return next((container.get('image') for container in pod.get('spec', {}).get('containers', [])

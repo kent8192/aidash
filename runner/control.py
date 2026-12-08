@@ -251,6 +251,7 @@ class Runner(AllocationJournal):
         self.task_pods.start_monitor()
         threading.Thread(target=self.allocation_loop, daemon=True).start()
         threading.Thread(target=self.uncertain_output_loop, daemon=True).start()
+        threading.Thread(target=self.reader_sweep_loop, daemon=True).start()
 
     def operation_files(self):
         for path in self.root.glob("*.json"):
@@ -271,6 +272,17 @@ class Runner(AllocationJournal):
                 self.allocation_harvested(record, idle=record['status'] != 'uncertain' and record.get('writer_frozen') is True)
             if resume and record["status"] not in TERMINAL and record["status"] != "awaiting_files":
                 self.start(record["operation_id"])
+
+    def reader_sweep_loop(self):
+        """Remove finished checkpoint readers now and every five minutes (#1411)."""
+        while True:
+            if self.execution_pods.config.get('enabled'):
+                try:
+                    self.execution_pods.sweep_finished_readers()
+                except Exception as failure:
+                    print('Checkpoint reader sweep failed: ' + (str(failure) or type(failure).__name__),
+                          file=sys.stderr, flush=True)
+            time.sleep(300)
 
     def uncertain_output_loop(self):
         while True:
