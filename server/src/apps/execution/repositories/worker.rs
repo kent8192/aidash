@@ -231,7 +231,7 @@ impl WorkerStep for Step {
 				tenant.as_str(),
 				&mut self.visibility,
 			)
-			.await?;
+			.await.inspect_err(|e| tracing::warn!(run_id = %self.run.id, stage = "admit: authority_change", error = ?e, "worker step stage failed (#1428 rig trace)"))?;
 			self.tenant = Some(tenant.as_str().to_owned());
 		}
 		let store = &self.federation.store;
@@ -263,13 +263,13 @@ impl WorkerStep for Step {
 			}
 			result?
 		} else {
-			Guard::begin(&self.federation, &self.run).await?
+			Guard::begin(&self.federation, &self.run).await.inspect_err(|e| tracing::warn!(run_id = %self.run.id, stage = "admit: guard_begin", error = ?e, "worker step stage failed (#1428 rig trace)"))?
 		};
 		self.guard = Some(guard);
 		Ok(())
 	}
 	async fn invoke(&mut self, token: Uuid) -> Result<()> {
-		self.open_stint(token).await?;
+		self.open_stint(token).await.inspect_err(|e| tracing::warn!(run_id = %self.run.id, stage = "invoke: open_stint", error = ?e, "worker step stage failed (#1428 rig trace)"))?;
 		let environment = crate::bootstrap::execution_environment(
 			&self.federation,
 			self.guard.as_ref(),
