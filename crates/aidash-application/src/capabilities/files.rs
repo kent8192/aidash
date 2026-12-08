@@ -154,6 +154,7 @@ pub async fn invoke(
 	) {
 		return Err(Error::NotFound(format!("retired file tool: {name}")));
 	}
+	refuse_empty_read(name, &input)?;
 	let input = admit(scope, run, name, input).await?;
 	let mut area = scope.for_run(run).await?;
 	// Tools on the Scratch Space reach the Run's Execution Pod (#745).
@@ -225,6 +226,20 @@ pub async fn invoke(
 		_ => dispatch(scope, run, name, &mut area, legacy_input(name, input), key).await?,
 	};
 	Ok(Invocation::Complete(envelope(scope, &area, key, result)?))
+}
+/// A `file_read` with no fields at all says so and names its selectors, instead
+/// of falling through to the Working Area's `missing field file_id` (#1420).
+fn refuse_empty_read(name: &str, input: &Value) -> Result<()> {
+	let empty = input
+		.as_object()
+		.is_none_or(|fields| fields.values().all(Value::is_null));
+	if name == "file_read" && empty {
+		return Err(Error::Invalid(
+			"file_read arrived with no arguments; give one of path, drive, file_id or attachment_id"
+				.into(),
+		));
+	}
+	Ok(())
 }
 /// Tools that exist only with Execution Pods (#745).
 const POD_TOOLS: &[&str] = &["apply_patch", "process_list", "process_log", "process_stop"];
