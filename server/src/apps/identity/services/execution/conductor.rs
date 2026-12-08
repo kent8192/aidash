@@ -76,7 +76,6 @@ pub(crate) struct Team {
 	/// The model chosen for an Agent whose definition names none.
 	pub(crate) model: Option<TaskModel>,
 	pub(crate) allowance: Allowance,
-	#[allow(dead_code)]
 	pub(crate) external: bool,
 }
 

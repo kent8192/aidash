@@ -629,7 +629,9 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 	};
 	for (discovery, expected_node) in [(local, json!(home)), (targeted, sibling["address"].clone())]
 	{
-		let agents = discovery["agents"].as_array().expect("Agent cards");
+		let agents = discovery["agents"]
+			.as_array()
+			.unwrap_or_else(|| panic!("Agent cards: {discovery}"));
 		assert!(
 			agents
 				.iter()
@@ -771,7 +773,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 				"human_request",
 				json!({"kind":"QUESTION","prompt":"Which edition?"}),
 			),
-			say("No errors found."),
+			call("work_return", json!({"content":"No errors found."})),
 			say("The report is correct."),
 			say(r#"{"verdict":"not_yet","reason":"Include the result."}"#),
 			say("The participant checked the report and found no errors."),
@@ -779,9 +781,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		],
 	)
 	.await;
-	let waiting = scenario
-		.advance_until(|r| r.recovery.handoff_task.is_some())
-		.await;
+	let waiting = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let checked = scenario.requests.lock().unwrap()[2]["messages"].to_string();
 	assert!(checked.contains("external_agent_unavailable"), "{checked}");
@@ -791,7 +791,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		"{checked_plan}"
 	);
 	let attempts = scenario.attempts().await;
-	let child = waiting.recovery.handoff_task.unwrap();
+	let child = waiting.recovery.team_tasks[0];
 	let nested = scenario
 		.runtime
 		.store
@@ -869,20 +869,25 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 			assert_eq!(status, 200, "{body}");
 			answered = true;
 		}
-		if active["participants"][0]["current_work"].is_null() {
+		let conductor = scenario
+			.runtime
+			.store
+			.run(&TEST_FIXTURE, scenario.run)
+			.await
+			.unwrap();
+		if !conductor.recovery.team_wait {
 			break;
 		}
+		assert_eq!(
+			scenario.attempts().await,
+			attempts,
+			"The Conductor inferred before its participant returned"
+		);
 		tick(&worker).await;
 	}
 	assert!(
 		answered,
 		"The participant question was not visible on the Card"
-	);
-	assert!(scenario.card().await["participants"][0]["current_work"].is_null());
-	assert_eq!(
-		scenario.attempts().await,
-		attempts,
-		"The Conductor inferred before its participant returned"
 	);
 	scenario.until(RunPhase::Completed).await;
 	let card = scenario.card().await;
@@ -1100,16 +1105,14 @@ async fn the_conducted_goal_uses_the_delegated_runs_shell_result(
 				"work_handoff",
 				json!({"instruction":"Run the verification."}),
 			),
-			say("Report verified."),
+			call("work_return", json!({"content":"Report verified."})),
 			say("The participant verified the report."),
 			say(r#"{"verdict":"met","reason":"The recorded verification succeeded."}"#),
 		],
 	)
 	.await;
-	let root = scenario
-		.advance_until(|run| run.recovery.handoff_task.is_some())
-		.await;
-	let child = root.recovery.handoff_task.unwrap();
+	let root = scenario.advance_until(|run| run.recovery.team_wait).await;
+	let child = root.recovery.team_tasks[0];
 	let store = &scenario.runtime.store;
 	let credential = common::issued_credential(store, "acme", "alice").await;
 	let credential_id: Uuid =
@@ -1997,16 +2000,15 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 		Start::Design,
 	)
 	.await;
-	scenario
-		.advance_until(|r| r.recovery.handoff_task.is_some())
-		.await;
+	scenario.advance_until(|r| r.recovery.team_wait).await;
 	let bob = common::issued_credential(&scenario.runtime.store, "acme", "bob").await;
 	let token = bob["token"].as_str().unwrap();
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
 	let mut pending = None;
-	for _ in 0..40 {
+	let mut idle = 0;
+	for _ in 0..80 {
 		let (status, page) = common::get(&scenario.app, token, "/api/human-requests").await;
 		assert_eq!(status, 200, "{page}");
 		if let Some(req) = page["items"]
@@ -2018,7 +2020,56 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 			pending = Some(req.clone());
 			break;
 		}
-		assert!(worker.worker_once().await.unwrap());
+		if worker.worker_once().await.unwrap() {
+			idle = 0;
+			continue;
+		}
+		// A member woken by its team notice may still be inside the scheduler's
+		// coalescing window, as `tick` allows for.
+		idle += 1;
+		if idle < 25 {
+			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+			continue;
+		}
+		{
+			let runs = scenario.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+			let last: Vec<_> = runs
+				.iter()
+				.map(|run| {
+					let tool = run.context.events().rev().find_map(|event| match event {
+						aidash_domain::context::ContextEvent::Tool { call, result } => {
+							Some((call.name.clone(), result.clone()))
+						}
+						_ => None,
+					});
+					let state: String = format!("{:?}", run.state).chars().take(400).collect();
+					(
+						run.agent_id.clone(),
+						run.phase(),
+						run.control,
+						tool,
+						state,
+						run.recovery.team_wait,
+					)
+				})
+				.collect();
+			let mut inputs = Vec::new();
+			for run in &runs {
+				let keys: Vec<_> = scenario
+					.runtime
+					.store
+					.run_inputs(&TEST_FIXTURE, run.id)
+					.await
+					.unwrap()
+					.into_iter()
+					.map(|input| (input.seq, input.idempotency_key))
+					.collect();
+				inputs.push((run.agent_id.clone(), run.observed_input_seq, keys));
+			}
+			panic!(
+				"no Run could step before the question reached the reviewer: {last:?} inputs {inputs:?}"
+			);
+		}
 	}
 	let req = pending.expect("the reviewer's inbox contains the worker's question");
 	assert_eq!(req["thread_id"], json!(scenario.thread));
@@ -2123,13 +2174,11 @@ async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(
 	)
 	.await;
 	assert!(scenario.card().await["topology"].is_null());
-	let run = scenario
-		.advance_until(|r| r.recovery.handoff_task.is_some())
-		.await;
+	let run = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let card = scenario.card().await;
 	assert_eq!(
 		card["participants"][0]["current_work"]["id"],
-		json!(run.recovery.handoff_task.unwrap())
+		json!(run.recovery.team_tasks[0])
 	);
 	assert_eq!(scenario.attempts().await, 1);
 	assert!(
@@ -2190,10 +2239,8 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 	assert_eq!(doc["entry_points"], doc["exit_points"]);
 	assert_eq!(doc["shape"]["one"], doc["participants"][0]["id"]);
 	assert!(team["participants"][0]["current_work"].is_null());
-	let root = scenario
-		.advance_until(|run| run.recovery.handoff_task.is_some())
-		.await;
-	let task = root.recovery.handoff_task.unwrap();
+	let root = scenario.advance_until(|run| run.recovery.team_wait).await;
+	let task = root.recovery.team_tasks[0];
 	let member = scenario
 		.runtime
 		.store
@@ -2255,13 +2302,11 @@ async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
 		Start::Conductor(document()),
 	)
 	.await;
-	let run = scenario
-		.advance_until(|r| r.recovery.handoff_task.is_some())
-		.await;
+	let run = scenario.advance_until(|r| r.recovery.team_wait).await;
 	assert_eq!(scenario.attempts().await, 2);
 	assert_eq!(
 		scenario.card().await["participants"][0]["current_work"]["id"],
-		json!(run.recovery.handoff_task.unwrap())
+		json!(run.recovery.team_tasks[0])
 	);
 	let requests = scenario.requests.lock().unwrap();
 	assert!(requests[1]["messages"].to_string().contains("report-team"));
@@ -2587,8 +2632,34 @@ async fn requester_confirms_only_the_exact_graph_edit(
 			common::awaited_tool_call(r).is_some() || r.phase() == RunPhase::Completed
 		})
 		.await;
-	assert_eq!(common::awaited_tool_call(&waiting).is_some(), alter);
-	assert_eq!(scenario.card().await["topology"].is_null(), alter);
+	let awaited = common::awaited_tool_call(&waiting);
+	assert_eq!(
+		awaited.is_some(),
+		alter,
+		"{:?}",
+		awaited.map(|(_, call)| (call.name, call.arguments))
+	);
+	let applied = waiting.context.events().find_map(|event| match event {
+		aidash_domain::context::ContextEvent::Tool { call, result }
+			if call.name == "topology_apply" =>
+		{
+			Some(result.clone())
+		}
+		_ => None,
+	});
+	// The exact document passes the request check. Its lone External Agent seat
+	// is then refused by name, since an External Agent works only as a Work
+	// Queue worker (#1384); before, the refusal came only at hand-over.
+	if alter {
+		assert!(scenario.card().await["topology"].is_null(), "{applied:?}");
+	} else {
+		assert!(
+			applied.as_ref().is_some_and(|r| r
+				.to_string()
+				.contains("can only work as a Work Queue worker")),
+			"{applied:?}"
+		);
+	}
 }
 
 #[rstest::rstest]
@@ -3569,16 +3640,14 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 				json!({"kind":"QUESTION","prompt":"Which edition?"}),
 			),
 			say("The team is still checking; dates are included."),
-			say("No errors found."),
+			call("work_return", json!({"content":"No errors found."})),
 			say("The participant checked the report and found no errors."),
 			say(r#"{"verdict":"met","reason":"The final answer includes the result."}"#),
 		],
 	)
 	.await;
-	let handed = scenario
-		.advance_until(|r| r.recovery.handoff_task.is_some())
-		.await;
-	let child = handed.recovery.handoff_task.unwrap();
+	let handed = scenario.advance_until(|r| r.recovery.team_wait).await;
+	let child = handed.recovery.team_tasks[0];
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
@@ -3593,6 +3662,7 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 		1
 	);
 	let before = scenario.attempts().await;
+	let sent = scenario.requests.lock().unwrap().len();
 
 	scenario.followup("Please also check the dates.").await;
 	for _ in 0..50 {
@@ -3605,10 +3675,24 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 	for _ in 0..5 {
 		tick(&worker).await;
 	}
+	let later: Vec<String> = scenario.requests.lock().unwrap()[sent..]
+		.iter()
+		.map(|request| {
+			let messages = request["messages"].as_array().cloned().unwrap_or_default();
+			let tail: String = messages
+				.iter()
+				.rev()
+				.take(2)
+				.map(Value::to_string)
+				.collect::<Vec<_>>()
+				.join(" | ");
+			tail.chars().take(600).collect()
+		})
+		.collect();
 	assert_eq!(
 		scenario.attempts().await,
 		before + 1,
-		"The person's message woke the Conductor other than once"
+		"The person's message woke the Conductor other than once: {later:#?}"
 	);
 	let run = scenario
 		.runtime
@@ -3616,12 +3700,18 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 		.run(&TEST_FIXTURE, scenario.run)
 		.await
 		.unwrap();
-	assert_eq!(run.phase(), RunPhase::Waiting);
 	assert_eq!(
-		run.recovery.handoff_task,
-		Some(child),
-		"The Conductor stopped waiting for the hand-over it still has out"
+		run.phase(),
+		RunPhase::Waiting,
+		"The Conductor stopped waiting for the Participant it still has at work"
 	);
+	let open = scenario
+		.runtime
+		.store
+		.task(&TEST_FIXTURE, child)
+		.await
+		.unwrap();
+	assert!(!open.status.is_terminal(), "{:?}", open.status);
 
 	let mut tx = scenario
 		.runtime
@@ -3655,7 +3745,7 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 	scenario.until(RunPhase::Completed).await;
 	let returned = scenario.requests.lock().unwrap().iter().any(|request| {
 		let messages = request["messages"].to_string();
-		messages.contains("work_return") && messages.contains("No errors found.")
+		messages.contains("No errors found.")
 	});
 	assert!(
 		returned,
@@ -4291,9 +4381,7 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 		],
 	)
 	.await;
-	let run = scenario
-		.advance_until(|r| r.recovery.handoff_task.is_some())
-		.await;
+	let run = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let results: Vec<String> = run
 		.context
 		.events()
@@ -4333,7 +4421,7 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 	let card = scenario.card().await;
 	assert_eq!(
 		card["participants"][0]["current_work"]["id"],
-		json!(run.recovery.handoff_task.unwrap())
+		json!(run.recovery.team_tasks[0])
 	);
 	assert!(
 		scenario

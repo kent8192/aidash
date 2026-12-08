@@ -297,6 +297,20 @@ pub(super) async fn conduct(
 	node_inputs: &[ConfirmedInput],
 ) -> Result<Value> {
 	let previous = saved(access, task.thread_id).await?;
+	// A document names a model only as id@version. A Participant on the Card's
+	// model runs with the Card's reasoning effort, so a Duty's chosen effort
+	// still reaches its worker (#1384).
+	let team: BTreeMap<String, Team> = team
+		.into_iter()
+		.map(|(id, mut t)| {
+			if let (Some(model), Some(card)) = (t.model.as_mut(), task.task_model.as_ref())
+				&& model.model == card.model
+			{
+				model.reasoning_effort = card.reasoning_effort;
+			}
+			(id, t)
+		})
+		.collect();
 
 	if op == "work_handoff" {
 		let mut state = previous.ok_or(Error::Forbidden)?;
@@ -633,6 +647,14 @@ pub(super) async fn conduct(
 			});
 			members.insert(id, m);
 			continue;
+		}
+		// An External Agent works only as a Work Queue worker. A hand-over to a
+		// member seat goes through the recipient read check, which an External
+		// Agent's subject never passes, so it is refused by name here (#1384).
+		if t.external {
+			return Err(Error::Refused(format!(
+				"{id} is an External Agent, which can only work as a Work Queue worker. Put it in a Work Queue or name an Agent."
+			)));
 		}
 		management.access.subjects = subjects.clone();
 		let instruction = format!(
