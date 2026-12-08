@@ -232,6 +232,8 @@ impl CollaborationManagement {
 		scope
 			.message_with_team(id, &input.content, input.idempotency_key, Some(&f))
 			.await?;
+		// A Root Run waiting on its team rereads its inputs only when woken.
+		f.notify.notify_waiters();
 		Ok(SentResponse { sent: true })
 	}
 	pub(crate) async fn task_abandon(

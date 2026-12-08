@@ -170,11 +170,21 @@ impl ThreadMutations for NativeMutations<'_> {
 			return Ok(());
 		}
 		super::scratch::require_thread_space(&mut **self.access.tx, thread).await?;
-		self.store
-			.message_in(&mut self.access.tx, thread, sender, content, Some(key))
-			.await
-			.map(|_| ())
-			.map_err(Into::into)
+		aidash_domain::nonempty(content, "message")?;
+		let (message, inserted) = self
+			.store
+			.message_in_with_attachments(&mut self.access.tx, thread, sender, content, Some(key))
+			.await?;
+		if inserted && let Some(f) = self.federation {
+			crate::apps::workspaces::posting::deliver_to_running_root(
+				f,
+				self.access,
+				thread,
+				&message,
+			)
+			.await?;
+		}
+		Ok(())
 	}
 	async fn record_owner(&mut self, id: Uuid) -> Result<()> {
 		self.store
