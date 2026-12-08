@@ -33,7 +33,9 @@ use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
 
 const MAX_MANIFEST_BYTES: u64 = 1 << 20;
-const DEFAULT_FAIR_SHARE_CAP: u32 = 16;
+// Verification branch only (#1403): no fixed cap, so the OCR rig shows how far
+// the scaler grows before Task Pod capacity or the provider stops it.
+const DEFAULT_FAIR_SHARE_CAP: u32 = u32::MAX;
 
 mod slot_serde {
 	use super::QueuedSlot;
