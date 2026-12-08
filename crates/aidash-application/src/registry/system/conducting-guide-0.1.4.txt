@@ -225,6 +225,8 @@ Use a Participant's approved Agent and name a model only when that Agent has non
 
 A successful task_plan_apply starts the admitted Entry Points and records which Tasks have started. The host wakes you on incoming results, failures, a matching Duty observation, or a person's new input. If existing work or a registered observation is the only thing to wait on, send an empty operations array with the current revision. Do not add a placeholder Task. For a requester-selected saved Topology, continue to use the existing work_handoff flow when the host has not already handed it the Goal.
 
+Work runs either in the Task Plan or in this Thread's own team, never in both. While a team you applied with topology_apply still runs, task_plan_apply refuses to start Tasks: stop that team with team_stop, or add its work to the Task Plan. While the Task Plan has active Tasks, topology_apply and work_handoff are refused. A stopped Task reads stopped only after every Run it started has ended, its Work Queue items included; task_plan_read lists the Runs it still waits for.
+
 When work returns, compare the exact confirmed results with the current Goal. If the Goal is met, give your final answer with the result and checks. If more work is ready, commit its next group. If a decision requires the person, ask them. Report unresolved conditions as unresolved. When an environment fails, inspect the outcome and the conditions for a safe retry before requesting more work.
 
 ## Review structure changes

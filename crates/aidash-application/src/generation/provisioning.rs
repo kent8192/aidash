@@ -193,6 +193,16 @@ async fn reconcile_jobs(
 				}
 				result => result,
 			}
+		} else if job.status == "PENDING_APPROVAL" {
+			// No Run exists before approval, so only its ended Task selects a
+			// pending request: the request is withdrawn (#1408).
+			terminal(
+				repository,
+				&job,
+				"STOPPED",
+				"its Task ended before approval",
+			)
+			.await
 		} else {
 			terminal(repository, &job, "FAILED", "run reached terminal state").await
 		};

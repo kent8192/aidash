@@ -231,8 +231,13 @@ async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<
 				}
 			}
 			Execution::Stopping => {
+				// Stopped only once every Run the Card started has ended, its
+				// queue items' included, so a successor finds the capacity
+				// they held released (#1408).
 				let team = read_team(tx, *card).await?;
-				if terminal(tx, &team.runtime).await? {
+				if terminal(tx, &team.runtime).await?
+					&& stops::unended_runs(tx, &team.runtime).await?.is_empty()
+				{
 					entry.execution = Execution::Stopped;
 				}
 			}
@@ -240,6 +245,31 @@ async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<
 		}
 	}
 	Ok(())
+}
+
+/// The Card Threads of the Task Plan on `thread`.
+pub(crate) async fn card_threads(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+) -> Result<Vec<Uuid>> {
+	Ok(read(tx, thread).await?.cards.into_values().collect())
+}
+
+/// Whether the Task Plan on `thread` has an entry that has not ended. The
+/// Thread's own team cannot be applied or handed work next to it (#1408).
+pub(crate) async fn has_active_entries(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+) -> Result<bool> {
+	let mut state = read(tx, thread).await?;
+	refresh(tx, &mut state).await?;
+	Ok(state.plan.entries.values().any(|entry| {
+		entry.retired.is_none()
+			&& matches!(
+				entry.execution,
+				Execution::Ready | Execution::Running | Execution::Stopping
+			)
+	}))
 }
 
 async fn active_team_tasks(
@@ -370,7 +400,25 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<Value> {
 	let mut state = read(&mut **access.tx, thread).await?;
 	refresh(&mut **access.tx, &mut state).await?;
+	let mut unended = BTreeMap::new();
+	for (id, entry) in &state.plan.entries {
+		if entry.execution == Execution::Stopping
+			&& let Some(card) = state.cards.get(id)
+		{
+			let team = read_team(&mut **access.tx, *card).await?;
+			unended.insert(
+				id.clone(),
+				stops::unended_runs(&mut **access.tx, &team.runtime).await?,
+			);
+		}
+	}
 	let mut projection = project(access, thread, state).await?;
+	// A stopping entry names the Runs it still waits for (#1408).
+	for (id, runs) in unended {
+		if let Some(entry) = projection["plan"]["entries"].get_mut(&id) {
+			entry["unended_runs"] = json!(runs);
+		}
+	}
 	projection["observations"] = json!(observations(access, thread).await?);
 	Ok(projection)
 }
@@ -828,15 +876,6 @@ async fn stop_task(
 	reason: &str,
 ) -> Result<()> {
 	teams::lock_root(access, card).await?;
-	let team = read_team(&mut **access.tx, card).await?;
-	node_stops::enqueue(
-		&mut **access.tx,
-		&access.identity.tenant,
-		card,
-		source.id,
-		team.runtime.node_tasks.keys().copied(),
-	)
-	.await?;
 	let sender = source.executor_subject(f.config.deployment.as_str());
 	release_setup_wait(access, card).await?;
 	let key = format!("task-stop:{}:{id}", source.id);
@@ -849,24 +888,7 @@ async fn stop_task(
 		Some(source.id),
 	)
 	.await?;
-	let mut runs: Vec<_> = team
-		.runtime
-		.members
-		.values()
-		.filter_map(|member| member.run)
-		.collect();
-	runs.sort_unstable();
-	for run in runs {
-		let current =
-			crate::apps::execution::models::RunInput::locked_run(&mut **access.tx, run).await?;
-		if !current.metadata().phase.is_terminal()
-			&& current.control != aidash_domain::RunControl::Cancelled
-		{
-			f.store
-				.control_in(&mut access.tx, run, aidash_domain::RunControlAction::Cancel)
-				.await?;
-		}
-	}
+	stops::stop_team(access, f, source, card, reason).await?;
 	Ok(())
 }
 
@@ -965,6 +987,13 @@ async fn apply_next_group(
 		Ok(value) => value,
 		Err(violations) => return Ok(json!({"violations":violations})),
 	};
+	// Work runs either in the Task Plan or in this Thread's own team, never in
+	// both, or the same work is done twice (#1408).
+	if !transition.admit.is_empty() && stops::team_running(access, run.thread_id).await? {
+		return Err(Error::Refused(
+			"This Thread's own team is still running. Stop it with team_stop, or add its work to the Task Plan, before starting Tasks.".into(),
+		));
+	}
 	let mut checked = BTreeMap::new();
 	let mut violations = Vec::new();
 	for id in transition.admit.iter().chain(&transition.reconfigure) {
