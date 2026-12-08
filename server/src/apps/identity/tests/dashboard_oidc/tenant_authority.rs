@@ -2297,7 +2297,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 	let advance_call = |run: Uuid, name: &'static str| {
 		let (t, f, worker) = (&t, &f, &worker);
 		async move {
-			tokio::time::timeout(std::time::Duration::from_secs(30), async {
+			let finished = tokio::time::timeout(std::time::Duration::from_secs(30), async {
 				let mut decided = None;
 				loop {
 					let current = f.store.run(&TEST_FIXTURE, run).await.unwrap();
@@ -2333,8 +2333,29 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 					}
 				}
 			})
-			.await
-			.unwrap_or_else(|_| panic!("{name} did not finish while advancing the Run"))
+			.await;
+			match finished {
+				Ok(run) => run,
+				Err(_) => {
+					let current = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+					let last = current
+						.context
+						.events()
+						.rev()
+						.find_map(|event| match event {
+							ContextEvent::Tool { call, result } => {
+								Some((call.name.clone(), result.clone()))
+							}
+							_ => None,
+						});
+					let state: String = format!("{:?}", current.state).chars().take(600).collect();
+					panic!(
+						"{name} did not finish while advancing the Run: {:?} {last:?} {state} error={:?}",
+						current.phase(),
+						current.error
+					)
+				}
+			}
 		}
 	};
 	let root: Uuid = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
@@ -2417,11 +2438,23 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		.iter()
 		.map(|(name, arguments, _, _)| json!({"id":name,"name":name,"arguments":arguments}))
 		.collect();
-	let pending = common::tool_pending(json!({"response":{"tool_calls":tool_calls}}));
+	// The member already holds its team notice as an input; the batch includes
+	// it, or the harness would judge the batch stale and infer again (#1384).
+	let notice = f
+		.store
+		.run_inputs(&TEST_FIXTURE, run.id)
+		.await
+		.unwrap()
+		.last()
+		.map_or(0, |input| input.seq);
+	let pending = common::tool_pending(
+		json!({"response":{"tool_calls":tool_calls},"included_input_seq":notice}),
+	);
 	let update = Query::update()
 		.table(Alias::new("task_executions"))
 		.value(Alias::new("phase"), "TOOL_CALL")
 		.value(Alias::new("pending"), pending)
+		.value(Alias::new("observed_input_seq"), notice)
 		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
 		.to_string(PostgresQueryBuilder);
 	sqlx::query(&update)

@@ -4512,7 +4512,10 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let team = document();
+	// The `research` fixture binds no Shell, so the worker is an Agent version
+	// that binds it, registered as the Skill-author scenario does.
+	let mut team = document();
+	team["participants"][0]["agent"] = json!("shell-worker@1.0.0");
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -4525,14 +4528,17 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			call("work_handoff", json!({"instruction":"Write the file."})),
 			call(
 				"shell",
-				json!({"command":"printf kept > carried.txt && sleep 600"}),
+				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf kept > carried.txt && sleep 600"}),
 			),
 			call(
 				"topology_apply",
 				json!({"document":team.to_string(),"revision":1}),
 			),
 			call("work_handoff", json!({"instruction":"Read the file."})),
-			call("shell", json!({"command":"cat carried.txt"})),
+			call(
+				"shell",
+				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"cat carried.txt"}),
+			),
 			call(
 				"work_return",
 				json!({"content":"The file was still there."}),
@@ -4543,6 +4549,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 	)
 	.await;
 	let store = &scenario.runtime.store;
+	register_shell_worker(&scenario).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let (status, spaces) = common::get(
 		&scenario.app,
@@ -4560,8 +4567,10 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		.clone();
 	let mut settings = space["settings"].clone();
 	let capacity = aidash_domain::scratch::execution_pod::PodCapacity::default();
-	settings["cpu_millis"] = json!(capacity.cpu_millis);
-	settings["memory_bytes"] = json!(capacity.memory_bytes);
+	// Room for a warm spare Pod beside the worker's, so the restarted worker's
+	// Pod never waits on the pool; this checks the Layer, not capacity.
+	settings["cpu_millis"] = json!(capacity.cpu_millis * 2);
+	settings["memory_bytes"] = json!(capacity.memory_bytes * 2);
 	settings["capacity_bytes"] = json!(capacity.storage_bytes * 2);
 	let (status, saved) = common::request(
 		&scenario.app,
@@ -4608,23 +4617,33 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			"SELECT state FROM core_operations WHERE run_id = $1 AND kind = 'shell'",
 		)
 		.bind(old_run.id)
-		.fetch_optional(&pool)
+		.fetch_optional(pool)
 		.await
 		.unwrap();
 		if state.as_deref() == Some("running") {
 			break;
 		}
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"the first worker's command never ran: {state:?}"
-		);
+		if tokio::time::Instant::now() >= deadline {
+			let run = store.run(&TEST_FIXTURE, old_run.id).await.unwrap();
+			let last = run.context.events().rev().find_map(|event| match event {
+				aidash_domain::context::ContextEvent::Tool { call, result } => {
+					Some((call.name.clone(), result.clone()))
+				}
+				_ => None,
+			});
+			panic!(
+				"the first worker's command never ran: {state:?} {:?} {last:?} {:?}",
+				run.phase(),
+				run.error
+			);
+		}
 		tick(&worker).await;
 		tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 	}
 	tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 	let layer: Uuid = sqlx::query_scalar("SELECT id FROM execution_task_layers WHERE task_id = $1")
 		.bind(old_task)
-		.fetch_one(&pool)
+		.fetch_one(pool)
 		.await
 		.unwrap();
 	let (status, stopped) = common::post(
@@ -4635,6 +4654,26 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 	)
 	.await;
 	assert_eq!(status, 200, "{stopped}");
+	// The restart comes once the stopped worker's Pod has stopped, so its
+	// Layer is handed over at rest.
+	loop {
+		let state: Option<String> =
+			sqlx::query_scalar("SELECT state FROM execution_task_pods WHERE task_id = $1")
+				.bind(old_task)
+				.fetch_optional(pool)
+				.await
+				.unwrap();
+		if matches!(state.as_deref(), Some("stopped" | "lost")) {
+			eprintln!("old worker's Pod ended: {state:?}");
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the stopped worker's Pod never stopped: {state:?}"
+		);
+		tick(&worker).await;
+		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+	}
 	scenario
 		.followup("The worker stopped. Start it again.")
 		.await;
@@ -4658,22 +4697,109 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 	}
 	let owner: Uuid = sqlx::query_scalar("SELECT task_id FROM execution_task_layers WHERE id = $1")
 		.bind(layer)
-		.fetch_one(&pool)
+		.fetch_one(pool)
 		.await
 		.unwrap();
 	assert_ne!(owner, old_task, "the Layer stayed with the stopped Task");
 	let old = store.task(&TEST_FIXTURE, old_task).await.unwrap();
 	assert_eq!(old.status, aidash_domain::TaskStatus::Cancelled);
-	let read: serde_json::Value = sqlx::query_scalar(
-		"SELECT result FROM core_operations WHERE kind = 'shell' AND input->>'command' = 'cat carried.txt'",
-	)
-	.fetch_one(&pool)
-	.await
-	.unwrap();
+	// The worker returns as soon as its read starts; the read itself runs once
+	// the new Task's Pod is placed on the handed-over Layer.
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+	let read = loop {
+		let (state, result): (String, serde_json::Value) = sqlx::query_as(
+			"SELECT state, result FROM core_operations WHERE kind = 'shell' AND input->>'command' = 'cat carried.txt'",
+		)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+		if matches!(
+			state.as_str(),
+			"completed" | "failed" | "cancelled" | "uncertain"
+		) {
+			break result;
+		}
+		if tokio::time::Instant::now() >= deadline {
+			let rows: Vec<(String,)> = sqlx::query_as(
+				"SELECT row_to_json(x)::text FROM (
+					SELECT 'checkpoint' AS kind, c.state, c.task_generation, c.pod_generation FROM execution_layer_checkpoints c WHERE c.layer_id = $1
+					UNION ALL SELECT 'pod', p.state, NULL, p.generation FROM execution_task_pods p WHERE p.layer_id = $1
+				) x",
+			)
+			.bind(layer)
+			.fetch_all(pool)
+			.await
+			.unwrap();
+			panic!("the restarted worker's read never ran: {state} {result} {rows:?}");
+		}
+		tick(&worker).await;
+		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+	};
 	assert!(
 		read.to_string().contains("kept"),
 		"the restarted worker did not find the carried file: {read}"
 	);
 	stop.send(true).unwrap();
 	operations.await.unwrap().unwrap();
+}
+
+/// Register `shell-worker@1.0.0`: the `research` fixture with Shell bound.
+#[cfg(feature = "capability-runtime-tests")]
+async fn register_shell_worker(scenario: &Scenario) {
+	let f = &scenario.runtime;
+	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
+	let mut policy: aidash_domain::policy::PolicyBundle =
+		serde_json::from_value(common::policy(f.config.deployment.as_str())).unwrap();
+	aidash_application::registry::system::install_subjects(&mut policy, &address);
+	let mut policy = json!(policy);
+	policy["subjects"][aidash_server::domain::qualified_agent(&address, "shell-worker", "1.0.0")] =
+		json!({"kind":"agent","node":address.node});
+	common::replace_policy(&f.store, "acme", policy).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut worker = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	worker.id = "shell-worker".into();
+	worker.binding_normalization = None;
+	// Shell comes with its poll and control operations: approve and bind the
+	// Deployment's sandboxed bundles, as the Execution Pod fixture does.
+	let validation = aidash_server::bootstrap::registry_validation_for(&f.store);
+	let offered: Vec<_> = aidash_application::registry::system::packages::offered(
+		&validation,
+		&validation,
+		f.config.deployment.as_str(),
+	)
+	.unwrap()
+	.into_iter()
+	.filter(|group| group.bundle.tags.iter().any(|tag| tag == "sandboxed"))
+	.collect();
+	let approvals: Vec<Value> = offered
+		.iter()
+		.flat_map(|group| std::iter::once(&group.bundle).chain(&group.operations))
+		.map(|entry| json!({"entry":{"id":entry.id,"version":entry.version},"enabled":true,"expected_revision":0,"scope":"node"}))
+		.collect();
+	let (status, approved) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node":address.node,"approvals":approvals}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	worker.config["bindings"] = json!(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{}})).collect::<Vec<_>>());
+	let entry = json!(worker);
+	let (status, registered) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/registry",
+		entry.clone(),
+	)
+	.await;
+	assert_eq!(status, 200, "{registered}");
+	let (status, approved) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node":address.node,"approvals":[{"entry":{"id":entry["id"],"version":entry["version"]},"expected_revision":0,"enabled":true}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
 }
