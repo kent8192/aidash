@@ -98,54 +98,6 @@ pub(super) async fn inspect(
 	inspection.task_model.ok_or(Error::Forbidden)
 }
 
-pub(super) async fn apply(
-	access: &mut Access,
-	f: &Federation,
-	run: &Run,
-	previous: Option<&Saved>,
-	input: &Value,
-	document: Topology,
-	key: &str,
-) -> Result<Value> {
-	if let Some(s) = previous
-		&& s.key == key
-		&& serde_json::to_value(&s.document)? == serde_json::to_value(&document)?
-	{
-		return Ok(json!({"revision":s.revision,"violations":[]}));
-	}
-	if previous.map_or(0, |s| s.revision)
-		!= input.get("revision").and_then(Value::as_i64).unwrap_or(0)
-	{
-		return Err(Error::Conflict("The Topology revision changed.".into()));
-	}
-	let revision = previous.map_or(1, |s| s.revision + 1);
-	let saved = Saved {
-		document,
-		revision,
-		subnode: None,
-		runtime: Default::default(),
-		key: key.into(),
-	};
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("topology"), serde_json::to_value(&saved)?)
-			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **access.tx)
-	.await?;
-	f.store
-		.event(
-			&mut access.tx,
-			Some(run.thread_id),
-			"topology.updated",
-			json!({"run_id":run.id,"revision":revision,"document":saved.document,"request":input.get("request")}),
-		)
-		.await?;
-	Ok(json!({"revision":revision,"violations":[]}))
-}
-
 /// Pin only records from the confirmed messages, without journaling a read for
 /// the sending Conductor. The receiving grant's own lease records these pins.
 pub(super) async fn confirmed_inputs(

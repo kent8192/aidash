@@ -1118,9 +1118,10 @@ pub(super) async fn participate(
 		));
 	}
 	let mut state = saved(access, root).await?.ok_or(Error::Forbidden)?;
-	let sub = native::query(
+	// Only a member of the Topology's live Subnode, in its Thread, may act.
+	native::query(
 		&Query::select()
-			.columns(["creator_run_id", "leader_agent_id", "leader_agent_version"].map(Alias::new))
+			.column(Alias::new("id"))
 			.from(Alias::new("subnodes"))
 			.and_where(Expr::col("id").eq(Expr::value(state.subnode.ok_or(Error::Forbidden)?.0)))
 			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
@@ -1130,31 +1131,7 @@ pub(super) async fn participate(
 	.fetch_optional(&mut **access.tx)
 	.await?
 	.ok_or(Error::Forbidden)?;
-	let who = if state.runtime.members.is_empty() && state.runtime.queues.is_empty() {
-		if op != "topology_request"
-			|| sub.try_get::<Option<String>>("leader_agent_id")?.as_deref()
-				!= Some(run.agent_id.as_str())
-			|| sub
-				.try_get::<Option<String>>("leader_agent_version")?
-				.as_deref() != Some(run.agent_version.as_str())
-		{
-			return Err(Error::Forbidden);
-		}
-		state.runtime.conductor = Some(sub.try_get("creator_run_id")?);
-		state
-			.document
-			.participants
-			.iter()
-			.find(|p| {
-				matches!(
-					p,
-					Participant::Agent { .. } | Participant::ExternalAgent { .. }
-				)
-			})
-			.ok_or(Error::Forbidden)?
-			.id()
-			.to_owned()
-	} else if let Some(id) = state
+	let who = if let Some(id) = state
 		.runtime
 		.members
 		.iter()

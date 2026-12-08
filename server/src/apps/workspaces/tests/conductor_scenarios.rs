@@ -4347,3 +4347,245 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 		"no Run failed"
 	);
 }
+
+/// A one-Participant Topology runs as a team, so a Conductor can restart a
+/// stopped worker by applying the same document again: the old Task ends
+/// CANCELLED and a new Task takes the Participant's place (#1384 decision 11).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_one_participant_topology_restarts_its_stopped_worker(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = document();
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			call(
+				"topology_apply",
+				json!({"document":team.to_string(),"revision":1}),
+			),
+			call(
+				"work_handoff",
+				json!({"instruction":"Check the report again."}),
+			),
+			call("work_return", json!({"content":"Report checked."})),
+			say("The worker checked the report."),
+			say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
+		],
+	)
+	.await;
+	let first = scenario.advance_until(|r| r.recovery.team_wait).await;
+	let old_task = first.recovery.team_tasks[0];
+	let store = &scenario.runtime.store;
+	let old_run = store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == old_task)
+		.unwrap();
+	let (status, stopped) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/executions/{}/control", old_run.id),
+		json!({"action":"cancel"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{stopped}");
+	scenario
+		.followup("The worker stopped. Start it again.")
+		.await;
+	let second = scenario
+		.advance_until(|r| r.recovery.team_wait && r.recovery.team_tasks != [old_task])
+		.await;
+	let new_task = second.recovery.team_tasks[0];
+	assert_ne!(new_task, old_task);
+	let old = store.task(&TEST_FIXTURE, old_task).await.unwrap();
+	assert_eq!(old.status, aidash_domain::TaskStatus::Cancelled);
+	scenario.until(RunPhase::Completed).await;
+	assert!(scenario.responses.lock().unwrap().is_empty());
+}
+
+/// Live (#1384): on a cluster with real Task Pods, a restarted one-Participant
+/// worker continues in the stopped worker's Task Layer, so the file it wrote is
+/// still there. Run with `--features capability-runtime-tests` and a runner
+/// profile in `AIDASH_CAPABILITY_PROFILE`.
+#[cfg(feature = "capability-runtime-tests")]
+#[rstest::rstest]
+#[tokio::test]
+async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = document();
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call(
+				"goal_propose",
+				json!({"goal":"Keep a file across a restart."}),
+			),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Write the file."})),
+			call(
+				"shell",
+				json!({"command":"printf kept > carried.txt && sleep 600"}),
+			),
+			call(
+				"topology_apply",
+				json!({"document":team.to_string(),"revision":1}),
+			),
+			call("work_handoff", json!({"instruction":"Read the file."})),
+			call("shell", json!({"command":"cat carried.txt"})),
+			call(
+				"work_return",
+				json!({"content":"The file was still there."}),
+			),
+			say("The restarted worker found the file."),
+			say(r#"{"verdict":"met","reason":"The file carried over."}"#),
+		],
+	)
+	.await;
+	let store = &scenario.runtime.store;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, spaces) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/scratch-spaces?node={node}"),
+	)
+	.await;
+	assert_eq!(status, 200, "{spaces}");
+	let space = spaces
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|space| space["is_default"] == true)
+		.unwrap()
+		.clone();
+	let mut settings = space["settings"].clone();
+	let capacity = aidash_domain::scratch::execution_pod::PodCapacity::default();
+	settings["cpu_millis"] = json!(capacity.cpu_millis);
+	settings["memory_bytes"] = json!(capacity.memory_bytes);
+	settings["capacity_bytes"] = json!(capacity.storage_bytes * 2);
+	let (status, saved) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&format!(
+			"/api/scratch-spaces/{}/settings",
+			space["id"].as_str().unwrap()
+		),
+		json!({"revision":space["revision"],"settings":settings}),
+	)
+	.await;
+	assert_eq!(status, 200, "{saved}");
+	let (stop, receiver) = tokio::sync::watch::channel(false);
+	let operations = tokio::spawn(aidash_server::capabilities::operations::run(
+		store.clone(),
+		receiver,
+	));
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let pool = store.pool.fixture_driver();
+	// Real Pods take minutes to start, longer than `advance_until` allows.
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(900);
+	let first = loop {
+		let run = store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
+		if run.recovery.team_wait {
+			break run;
+		}
+		assert!(tokio::time::Instant::now() < deadline);
+		tick(&worker).await;
+	};
+	let old_task = first.recovery.team_tasks[0];
+	let old_run = store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == old_task)
+		.unwrap();
+	// Let the first worker start its command and write the file.
+	loop {
+		let state: Option<String> = sqlx::query_scalar(
+			"SELECT state FROM core_operations WHERE run_id = $1 AND kind = 'shell'",
+		)
+		.bind(old_run.id)
+		.fetch_optional(&pool)
+		.await
+		.unwrap();
+		if state.as_deref() == Some("running") {
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the first worker's command never ran: {state:?}"
+		);
+		tick(&worker).await;
+		tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+	}
+	tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+	let layer: Uuid = sqlx::query_scalar("SELECT id FROM execution_task_layers WHERE task_id = $1")
+		.bind(old_task)
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+	let (status, stopped) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/executions/{}/control", old_run.id),
+		json!({"action":"cancel"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{stopped}");
+	scenario
+		.followup("The worker stopped. Start it again.")
+		.await;
+	loop {
+		let run = store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
+		if run.phase() == RunPhase::Completed {
+			break;
+		}
+		assert!(
+			!run.phase().is_terminal(),
+			"{:?}: {:?}",
+			run.phase(),
+			run.error
+		);
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the restart never finished"
+		);
+		tick(&worker).await;
+		tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+	}
+	let owner: Uuid = sqlx::query_scalar("SELECT task_id FROM execution_task_layers WHERE id = $1")
+		.bind(layer)
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+	assert_ne!(owner, old_task, "the Layer stayed with the stopped Task");
+	let old = store.task(&TEST_FIXTURE, old_task).await.unwrap();
+	assert_eq!(old.status, aidash_domain::TaskStatus::Cancelled);
+	let read: serde_json::Value = sqlx::query_scalar(
+		"SELECT result FROM core_operations WHERE kind = 'shell' AND input->>'command' = 'cat carried.txt'",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert!(
+		read.to_string().contains("kept"),
+		"the restarted worker did not find the carried file: {read}"
+	);
+	stop.send(true).unwrap();
+	operations.await.unwrap().unwrap();
+}
