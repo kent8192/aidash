@@ -7,6 +7,8 @@ pub(crate) mod participants;
 #[path = "conductor/plan.rs"]
 pub(crate) mod plan;
 
+#[path = "conductor/stops.rs"]
+pub(crate) mod stops;
 #[path = "conductor/teams.rs"]
 pub(crate) mod teams;
 #[path = "conductor/work_queues.rs"]
@@ -933,7 +935,35 @@ async fn invoke(
 		"task_plan_confirm" => return plan::confirm(access, run, input).await,
 		"task_plan_reject" => return plan::reject(access, run, input).await,
 		"task_plan_observe" => return plan::observe(access, run, input, key).await,
+		"team_stop" => {
+			let reason = input["reason"]
+				.as_str()
+				.map(str::trim)
+				.filter(|reason| !reason.is_empty())
+				.ok_or_else(|| Error::Invalid("Explain the stop.".into()))?;
+			let unended = stops::stop_team(access, f, run, run.thread_id, reason).await?;
+			return Ok(json!({"stopped":true,"unended_runs":unended}));
+		}
 		_ => {}
+	}
+	// An answer to a Node's question is not new work for the Thread's team.
+	let new_work = op == "topology_apply" || (op == "work_handoff" && input["question"].is_null());
+	if new_work {
+		// Work runs either in the Task Plan or in this Thread's own team, never
+		// in both (#1408).
+		if plan::has_active_entries(&mut **access.tx, run.thread_id).await? {
+			return Err(Error::Refused(
+				"The Task Plan has active Tasks. Add this work to the Task Plan instead.".into(),
+			));
+		}
+		if saved(access, run.thread_id)
+			.await?
+			.is_some_and(|team| team.runtime.stopped.is_some())
+		{
+			return Err(Error::Refused(
+				"This Thread's team was stopped. Plan further work with task_plan_apply.".into(),
+			));
+		}
 	}
 
 	team_operation(access, f, run, &task, TeamCall::Tool(op), input, key).await

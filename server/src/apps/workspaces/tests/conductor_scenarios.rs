@@ -4446,3 +4446,152 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 	assert_eq!(queue["total"], 2, "{team_card}");
 	assert_eq!(queue["completed"], 0, "{team_card}");
 }
+
+/// Stopping a queued Task, or cancelling the Conductor Run that conducts it,
+/// closes its Work Queue: no item stays pending or running and every item Run
+/// is cancelled (#1408, #1396).
+#[rstest::rstest]
+#[case::card_stop(false)]
+#[case::conductor_cancel(true)]
+#[tokio::test]
+async fn stopping_a_queued_task_closes_its_work_queue(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] cancel_conductor: bool,
+) {
+	use aidash_server::authorization::services::execution::StepAuthority;
+
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Summarize both chapters."})),
+			call("task_plan_read", json!({})),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Anything else to add?"}),
+			),
+		],
+	)
+	.await;
+	let root = scenario.until(RunPhase::Waiting).await;
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+	let queued = json!({
+		"participants": [
+			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"}
+		],
+		"shape": {
+			"parallel": {
+				"queue": "chapters",
+				"body": {"one": "worker", "why": "One worker summarizes each chapter"}
+			},
+			"why": "Fan out chapters through a Work Queue"
+		},
+		"load_balancing": [{
+			"queue": "chapters",
+			"source": {"items": ["ch-1", "ch-2", "ch-3"]},
+			"scaling": {"mode": "dynamic"},
+			"why": "One child Task per chapter"
+		}],
+		"threads": [],
+		"entry_points": ["worker"],
+		"exit_points": ["worker"],
+		"why_entry_exit": "Each chapter returns to the Conductor"
+	});
+	let plan = json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"chapters","deliverable":"Every chapter summary","completion_criteria":"Each chapter is summarized.",
+		"topology":queued,"dependencies":[]
+	}}]});
+	let applied = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":plan.to_string()}),
+			"queued-plan",
+		)
+		.await
+		.unwrap();
+	assert_eq!(applied["violations"], json!([]), "{applied}");
+	if cancel_conductor {
+		drop(authority);
+		scenario
+			.runtime
+			.store
+			.control(
+				&TEST_FIXTURE,
+				root.id,
+				aidash_domain::RunControlAction::Cancel,
+			)
+			.await
+			.unwrap();
+	} else {
+		let stop = json!({"revision":1,"operations":[
+			{"operation":"stop","id":"chapters","reason":"The chapters were withdrawn."}
+		]});
+		let stopped = authority
+			.task_plan_call(
+				&scenario.runtime,
+				&root,
+				"task_plan_apply",
+				json!({"document":stop.to_string()}),
+				"stop-chapters",
+			)
+			.await
+			.unwrap();
+		assert_eq!(stopped["revision"], 2, "{stopped}");
+		let read = authority
+			.task_plan_call(
+				&scenario.runtime,
+				&root,
+				"task_plan_read",
+				json!({}),
+				"read-stopped",
+			)
+			.await
+			.unwrap();
+		let entry = &read["plan"]["entries"]["chapters"];
+		match entry["execution"].as_str() {
+			Some("stopped") => {}
+			// A stopping Task names the Runs it still waits for.
+			Some("stopping") => assert!(entry["unended_runs"].is_array(), "{read}"),
+			other => panic!("unexpected execution {other:?}: {read}"),
+		}
+	}
+	let card = scenario.card().await;
+	let team: Uuid =
+		serde_json::from_value(card["task_plan"]["cards"]["chapters"].clone()).unwrap();
+	let (status, team_card) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{team}/topology"),
+	)
+	.await;
+	assert_eq!(status, 200, "{team_card}");
+	let queue = &team_card["work_queues"][0];
+	assert_eq!(queue["total"], 3, "{team_card}");
+	assert_eq!(queue["pending"], 0, "{team_card}");
+	assert_eq!(queue["running"], 0, "{team_card}");
+	assert_eq!(queue["cancelled"], 3, "{team_card}");
+	let items: Vec<Uuid> = queue["items"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter_map(|item| item["child_task_id"].as_str())
+		.map(|id| id.parse().unwrap())
+		.collect();
+	for task in items {
+		let control: Option<String> =
+			sqlx::query_scalar("SELECT control::text FROM task_executions WHERE task_id=$1")
+				.bind(task)
+				.fetch_optional(scenario.runtime.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		if let Some(control) = control {
+			assert_eq!(control, "CANCELLED", "item Task {task}");
+		}
+	}
+}
