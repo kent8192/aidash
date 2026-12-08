@@ -115,7 +115,11 @@ pub(crate) async fn task_layer_checkpoints(
 			_ = stopping.changed() => break,
 			() = passes.run(async {
 				if let Err(error) = checkpoints::deliver(store).await {
-					tracing::warn!(%error, "Task Layer checkpoints reconciliation failed");
+					if crate::first_warning(format!("checkpoints:{error}")) {
+						tracing::warn!(%error, "Task Layer checkpoints reconciliation failed (repeats are logged at debug)");
+					} else {
+						tracing::debug!(%error, "Task Layer checkpoints reconciliation failed");
+					}
 				}
 				if let Err(error) = cleanup::deliver(store).await {
 					tracing::warn!(%error, "Ended Task Layer cleanup failed");

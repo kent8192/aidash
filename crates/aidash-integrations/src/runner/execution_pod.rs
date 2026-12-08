@@ -246,7 +246,24 @@ impl RunnerHttp {
 			binding.fence.task_id,
 			path.trim_start_matches("/v2/")
 		);
-		self.pod_http(&route, &body, deadline).await
+		// Verification-branch patch for #1428: name the call and the placement
+		// generations in Runner refusals. Not the #1428 fix.
+		self.pod_http(&route, &body, deadline)
+			.await
+			.map_err(|error| match error {
+				ExecutionPodError::Remote { code, message } => {
+					let message = format!(
+						"{message} [path={path} task={} pod={} pod_generation={} task_generation={}]",
+						binding.fence.task_id,
+						binding.fence.pod_id,
+						binding.fence.pod_generation,
+						binding.fence.task_generation
+					);
+					tracing::warn!(%code, %message, "Runner refused a Task Pod request");
+					ExecutionPodError::Remote { code, message }
+				}
+				other => other,
+			})
 	}
 
 	async fn pod_http(&self, path: &str, body: &Value, deadline: Duration) -> Result<Value> {

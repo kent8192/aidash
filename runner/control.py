@@ -1836,6 +1836,7 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= 512:
                 raise Rejected(413, 'allocation inspection request limit')
             request = json.loads(self.rfile.read(size))
+            self._trace_body = request if isinstance(request, dict) else {}
             space = identity(request['scratch_space_id'])
             if path == '/v2/pods/request-system-reset':
                 raise ExecutionPodError('settings_mismatch', 'Reset the affected Task Layer from the Scratch Space')
@@ -1878,6 +1879,7 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= (6 if path in ('/v2/mcp/call', '/v2/browser/call') else 2) * 1048576:
                 raise Rejected(413, 'runner request limit')
             request = json.loads(self.rfile.read(size))
+            self._trace_body = request if isinstance(request, dict) else {}
             if not isinstance(request, dict):
                 raise ValueError('object required')
             return runner.task_pods.request(task_route[1], path, request, self.dispatch_pod)
@@ -2037,6 +2039,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             data, status = ({'code': 'runner_unavailable', 'message': 'runner control unavailable'}
                             if urlsplit(self.path).path.startswith(('/v2/', '/v3/')) else {'error': 'runner control unavailable'}), 503
+        self.trace(status, data)
         encoded = json.dumps(data, separators=(",", ":")).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -2050,6 +2053,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *_):
         pass
+
+    def trace(self, status, data):
+        # Verification-branch patch for #1428: one line per request so a refusal
+        # names its path, Task and generations. Not the #1428 fix.
+        body = getattr(self, '_trace_body', None) or {}
+        placement = body.get('placement') or body
+        fields = {
+            'path': urlsplit(self.path).path, 'status': status,
+            'task': placement.get('task_id'), 'layer': placement.get('layer_id'),
+            'pod_generation': placement.get('pod_generation'),
+            'task_generation': placement.get('task_generation'),
+        }
+        if status != 200:
+            fields['code'] = data.get('code')
+            fields['message'] = data.get('message') or data.get('error')
+        if status != 200 or not fields['path'].startswith(('/v3/task-pods/leases', '/v2/viewers/heartbeat', '/health')):
+            print('runner_request ' + json.dumps(fields, separators=(',', ':'), default=str), file=sys.stderr, flush=True)
 
 
 def main():
