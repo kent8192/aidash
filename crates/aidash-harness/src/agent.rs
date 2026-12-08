@@ -1527,8 +1527,11 @@ impl<'a> Executor<'a> {
 
 		// Accepted remote inputs remain deliverable even when the home task has
 		// already reached a terminal state. Drain them before terminal recovery.
-		self.environment.deliver_run_messages(run).await?;
-		let task = home.task().await?;
+		self.environment
+			.deliver_run_messages(run)
+			.await
+			.map_err(at_stage("resume: deliver_run_messages"))?;
+		let task = home.task().await.map_err(at_stage("resume: home task"))?;
 		if task.status.is_terminal() {
 			run.state = match task.status {
 				TaskStatus::Completed => RunState::Completed(TerminalState {}),
@@ -3833,7 +3836,7 @@ connection: None,
 						3600
 					} else if call.arguments.get("seconds").is_none() {
 						// An Unassigned Task is not unfinished work: nobody is on it.
-						let pending = if home.local() { store.unfinished_owned_tasks(run).await? > 0 } else {
+						let pending = if home.local() { store.unfinished_owned_tasks(run).await.map_err(at_stage("resume: unfinished_owned_tasks"))? > 0 } else {
 							let children = home.child_summary(run.task_id).await?;
 							children.open_tasks > children.unassigned.len() as u64
 						};
@@ -4049,10 +4052,10 @@ connection: None,
 				run.state = match waiting {
 					WaitingState::Dependencies { resume, .. } => RunState::Ready(resume),
 					WaitingState::TaskWait { wake_at, cursor, mut resume } => {
-						let inputs=store.run_inputs(run.id).await?;
+						let inputs=store.run_inputs(run.id).await.map_err(at_stage("resume: run_inputs"))?;
                         let observed = match &resume { ResumeState::ToolCall(state) => state.included_input_seq, _ => run.observed_input_seq };
 						let input = inputs.last().is_some_and(|input| input.seq > observed);
-						let ThreadEvents { mut events, dropped } = store.workspace_events(run, cursor).await?;
+						let ThreadEvents { mut events, dropped } = store.workspace_events(run, cursor).await.map_err(at_stage("resume: workspace_events"))?;
 						let mut returned = None;
                         if run.recovery.team_wait {
                             let failed = events.iter().any(|event| run.recovery.team_tasks.contains(&event.task_id)
@@ -4092,7 +4095,7 @@ connection: None,
 								return Ok(());
 							}
 							if events.iter().any(|event| event.task_id == child && event.duty_event.is_none()) {
-								returned = home.handoff_answer(child).await?.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));
+								returned = home.handoff_answer(child).await.map_err(at_stage("resume: handoff_answer"))?.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));
 								run.recovery.handoff_task = None;
 							}
 							// A person's message or a Duty event wakes the Conductor once; the
@@ -4100,7 +4103,7 @@ connection: None,
 							// return and its answer still arrives as a work return (#1271
 							// decision 16).
 						}
-						let remote = if !home.local() { Some(home.child_summary(run.task_id).await?) } else { None };
+						let remote = if !home.local() { Some(home.child_summary(run.task_id).await.map_err(at_stage("resume: remote child_summary"))?) } else { None };
 						let remote_changed = remote.as_ref().is_some_and(|summary| run.recovery.remote_task_fingerprint.as_ref().is_some_and(|previous| *previous != summary.fingerprint()));
 						if !home.local() {
 							run.recovery.home_poll.observe(input || !events.is_empty() || remote_changed);
@@ -4117,7 +4120,7 @@ connection: None,
 						// were running and nothing has changed since. If they can still
 						// change, wait again without a model call or a step.
 						if matches!(resume, ResumeState::Thinking(_)) && !input && events.is_empty() && !remote_changed {
-							if children.is_none() { children = Some(home.child_summary(run.task_id).await?); }
+							if children.is_none() { children = Some(home.child_summary(run.task_id).await.map_err(at_stage("resume: child_summary"))?); }
 							if let Some(summary) = &children
 								&& matches!(
 									unassigned::decide_children(summary, &told_tasks(run)),
@@ -4126,7 +4129,7 @@ connection: None,
 							{
 								if let Some(summary) = &remote { run.recovery.remote_task_fingerprint = Some(summary.fingerprint()); }
 								run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
-									wake_at: chrono::Utc::now() + children_ceiling(store, home.as_ref(), run).await?,
+									wake_at: chrono::Utc::now() + children_ceiling(store, home.as_ref(), run).await.map_err(at_stage("resume: children_ceiling"))?,
 									cursor,
 									resume,
 								}));
@@ -4151,9 +4154,9 @@ connection: None,
 						if let Some(summary) = &remote { run.recovery.remote_task_fingerprint = Some(summary.fingerprint()); }
 						let reason = if input { "input" } else if events.iter().any(|event| event.duty_event.is_some()) { "duty_event" } else if !events.is_empty() || remote_changed { "thread_event" } else { "ceiling" };
 						// Open work somebody is on: the local count leaves out Unassigned Tasks, so the remote one does too.
-						let open_tasks = if let Some(summary) = &remote { summary.open_tasks.saturating_sub(summary.unassigned.len() as u64) } else { store.unfinished_owned_tasks(run).await? };
+						let open_tasks = if let Some(summary) = &remote { summary.open_tasks.saturating_sub(summary.unassigned.len() as u64) } else { store.unfinished_owned_tasks(run).await.map_err(at_stage("resume: unfinished_owned_tasks"))? };
 						let unassigned_tasks = if matches!(resume, ResumeState::ToolCall(_)) {
-							if children.is_none() { children = Some(home.child_summary(run.task_id).await?); }
+							if children.is_none() { children = Some(home.child_summary(run.task_id).await.map_err(at_stage("resume: child_summary"))?); }
 							children.as_ref().map(|summary| summary.unassigned.iter().take(unassigned::LIST_LIMIT).map(|task| json!({"id":task.id,"title":task.title})).collect::<Vec<_>>()).unwrap_or_default()
 						} else { Vec::new() };
 						// A remote Home reports no per-Task changes, so none were left out.
@@ -4269,7 +4272,13 @@ async fn children_ceiling(
 	run: &Run,
 ) -> Result<chrono::Duration> {
 	Ok(
-		if !home.local() || store.unfinished_owned_tasks(run).await? > 0 {
+		if !home.local()
+			|| store
+				.unfinished_owned_tasks(run)
+				.await
+				.map_err(at_stage("resume: unfinished_owned_tasks"))?
+				> 0
+		{
 			chrono::Duration::hours(1)
 		} else {
 			chrono::Duration::minutes(5)
