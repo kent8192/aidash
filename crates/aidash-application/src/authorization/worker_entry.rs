@@ -32,7 +32,7 @@ async fn acquire<S: Send>(
 	run: &RunMetadata,
 	read_context: bool,
 ) -> Result<WorkerEntry<S>> {
-	if let Some((scope, agent)) = repository.receiver_lease(run).await? {
+	if let Some((scope, agent)) = repository.receiver_lease(run).await.inspect_err(|e| tracing::warn!(run_id = %run.id, stage = "entry: receiver_lease", error = ?e, "worker entry stage failed (#1428 rig trace)"))? {
 		return Ok(WorkerEntry {
 			scope,
 			agent,
@@ -40,10 +40,11 @@ async fn acquire<S: Send>(
 			scratch_space_id: None,
 		});
 	}
-	let Some(mut scope) = repository.local_lease(run, true).await? else {
+	let Some(mut scope) = repository.local_lease(run, true).await.inspect_err(|e| tracing::warn!(run_id = %run.id, stage = "entry: local_lease", error = ?e, "worker entry stage failed (#1428 rig trace)"))? else {
+		tracing::warn!(run_id = %run.id, stage = "entry: local_lease none", "worker entry stage failed (#1428 rig trace)");
 		return Err(Error::Forbidden);
 	};
-	let agent = repository.authorize(&mut scope, run, read_context).await?;
+	let agent = repository.authorize(&mut scope, run, read_context).await.inspect_err(|e| tracing::warn!(run_id = %run.id, stage = "entry: authorize", error = ?e, "worker entry stage failed (#1428 rig trace)"))?;
 	Ok(WorkerEntry {
 		scope,
 		agent,
@@ -60,6 +61,7 @@ pub async fn execution<S: Send>(
 		repository
 			.scratch_space(&mut entry.scope, run)
 			.await
+			.inspect_err(|e| tracing::warn!(run_id = %run.metadata().id, stage = "entry: scratch_space", error = ?e, "worker entry stage failed (#1428 rig trace)"))
 			.map_err(scratch_refusal)?,
 	);
 	if entry.agent.core_capabilities.enabled() && run.control != RunControl::Cancelled {
