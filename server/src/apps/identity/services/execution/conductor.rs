@@ -941,7 +941,8 @@ async fn invoke(
 				.map(str::trim)
 				.filter(|reason| !reason.is_empty())
 				.ok_or_else(|| Error::Invalid("Explain the stop.".into()))?;
-			let unended = stops::stop_team(access, f, run, run.thread_id, reason).await?;
+			// Boxed: keeps the stop's futures off the worker coroutine's stack.
+			let unended = Box::pin(stops::stop_team(access, f, run, run.thread_id, reason)).await?;
 			return Ok(json!({"stopped":true,"unended_runs":unended}));
 		}
 		_ => {}
@@ -951,7 +952,7 @@ async fn invoke(
 	if new_work {
 		// Work runs either in the Task Plan or in this Thread's own team, never
 		// in both (#1408).
-		if plan::has_active_entries(&mut **access.tx, run.thread_id).await? {
+		if Box::pin(plan::has_active_entries(&mut **access.tx, run.thread_id)).await? {
 			return Err(Error::Refused(
 				"The Task Plan has active Tasks. Add this work to the Task Plan instead.".into(),
 			));

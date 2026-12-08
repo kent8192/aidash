@@ -236,7 +236,9 @@ async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<
 				// they held released (#1408).
 				let team = read_team(tx, *card).await?;
 				if terminal(tx, &team.runtime).await?
-					&& stops::unended_runs(tx, &team.runtime).await?.is_empty()
+					&& Box::pin(stops::unended_runs(tx, &team.runtime))
+						.await?
+						.is_empty()
 				{
 					entry.execution = Execution::Stopped;
 				}
@@ -408,7 +410,7 @@ pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<Value> {
 			let team = read_team(&mut **access.tx, *card).await?;
 			unended.insert(
 				id.clone(),
-				stops::unended_runs(&mut **access.tx, &team.runtime).await?,
+				Box::pin(stops::unended_runs(&mut **access.tx, &team.runtime)).await?,
 			);
 		}
 	}
@@ -888,7 +890,7 @@ async fn stop_task(
 		Some(source.id),
 	)
 	.await?;
-	stops::stop_team(access, f, source, card, reason).await?;
+	Box::pin(stops::stop_team(access, f, source, card, reason)).await?;
 	Ok(())
 }
 
@@ -989,7 +991,7 @@ async fn apply_next_group(
 	};
 	// Work runs either in the Task Plan or in this Thread's own team, never in
 	// both, or the same work is done twice (#1408).
-	if !transition.admit.is_empty() && stops::team_running(access, run.thread_id).await? {
+	if !transition.admit.is_empty() && Box::pin(stops::team_running(access, run.thread_id)).await? {
 		return Err(Error::Refused(
 			"This Thread's own team is still running. Stop it with team_stop, or add its work to the Task Plan, before starting Tasks.".into(),
 		));

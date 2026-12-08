@@ -4127,8 +4127,10 @@ impl Store {
 		// conducts first, taking their Thread locks in the Conductor's order
 		// (Thread before Run) (#1396).
 		let queued = if action == RunControlAction::Cancel {
-			crate::authorization::execution::conductor::stops::close_for_cancelled_run(tx, id)
-				.await?
+			Box::pin(
+				crate::authorization::execution::conductor::stops::close_for_cancelled_run(tx, id),
+			)
+			.await?
 		} else {
 			Vec::new()
 		};
@@ -4157,9 +4159,15 @@ impl Store {
 				.await?;
 		}
 		// Items the cascade did not reach end as well.
-		for item in
-			crate::authorization::execution::conductor::work_queues::live_runs(tx, &queued).await?
-		{
+		let items = if queued.is_empty() {
+			Vec::new()
+		} else {
+			Box::pin(
+				crate::authorization::execution::conductor::work_queues::live_runs(tx, &queued),
+			)
+			.await?
+		};
+		for item in items {
 			Box::pin(self.control_in_as(tx, item, RunControlAction::Cancel, source)).await?;
 		}
 		Ok(run)
