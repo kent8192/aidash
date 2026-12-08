@@ -64,7 +64,6 @@ export type Shape = { why: string } & (
   | { overlay: [Shape, Shape] }
   | { substitute: { in: Shape; replace: string; with: Shape } }
   | { loop: { body: Shape; rounds: number } }
-  | { queue: string; body: Shape }
 );
 export type Link = {
   id: string;
@@ -95,7 +94,7 @@ export const memberKind = (p: Member) =>
 export const wakeName = (w: Wake) =>
   typeof w === "string" ? w : "moderator · " + w.moderator;
 export const shapeName = (s: Shape) =>
-  "queue" in s ? "queue" : (Object.keys(s).find((k) => k !== "why") ?? "");
+  Object.keys(s).find((k) => k !== "why") ?? "";
 
 /** Every `rounds` a shape chooses, including nested rings and loops. A person
  *  owns the ceiling they must stay under (ADR 0193). */
@@ -117,8 +116,7 @@ export function roundsOf(shape: Shape): number[] {
       ...roundsOf(shape.substitute.in),
       ...roundsOf(shape.substitute.with),
     );
-  } else if ("queue" in shape) found.push(...roundsOf(shape.body));
-  else if ("star" in shape) {
+  } else if ("star" in shape) {
     for (const spoke of shape.star.spokes)
       if (typeof spoke !== "string") found.push(...roundsOf(spoke.body));
   }

@@ -2787,8 +2787,10 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"}
 		],
 		"shape": {
-			"queue": "chapters",
-			"body": {"one": "worker", "why": "One worker summarizes each chapter"},
+			"parallel": {
+				"queue": "chapters",
+				"body": {"one": "worker", "why": "One worker summarizes each chapter"}
+			},
 			"why": "Fan out chapters through a bounded Work Queue"
 		},
 		"load_balancing": [{

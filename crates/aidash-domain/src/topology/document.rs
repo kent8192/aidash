@@ -358,13 +358,10 @@ pub enum Shape {
 		#[schemars(length(min = 1, max = 500))]
 		why: String,
 	},
-	Queue {
-		queue: String,
-		body: Box<Shape>,
-		#[schemars(length(min = 1, max = 500))]
-		why: String,
-	},
 }
+
+/// A Work Queue binds scaling to a position; it is not a structure (#1397).
+pub(super) const QUEUE_IS_NOT_A_SHAPE: &str = "a Work Queue is not a shape: write { \"queue\", \"body\" } as the value of parallel or as a star spoke";
 
 impl Shape {
 	pub fn operator(&self) -> Operator {
@@ -381,7 +378,6 @@ impl Shape {
 			Self::Substitute { .. } => Operator::Substitute,
 			Self::Loop { .. } => Operator::Loop,
 			Self::Overlay { .. } => Operator::Overlay,
-			Self::Queue { .. } => Operator::Queue,
 		}
 	}
 
@@ -398,8 +394,7 @@ impl Shape {
 			| Self::Parallel { why, .. }
 			| Self::Substitute { why, .. }
 			| Self::Loop { why, .. }
-			| Self::Overlay { why, .. }
-			| Self::Queue { why, .. } => why,
+			| Self::Overlay { why, .. } => why,
 		}
 	}
 }
@@ -428,8 +423,6 @@ impl<'de> Deserialize<'de> for Shape {
 					Overlay([Box<Shape>; 2]),
 				}
 				let mut op_body: Option<Body> = None;
-				let mut queue_name: Option<String> = None;
-				let mut queue_body: Option<Box<Shape>> = None;
 				let mut reason: Option<String> = None;
 				#[derive(Deserialize)]
 				#[serde(field_identifier, rename_all = "snake_case")]
@@ -454,22 +447,11 @@ impl<'de> Deserialize<'de> for Shape {
 					match key {
 						Key::Why if reason.is_none() => reason = Some(map.next_value()?),
 						Key::Why => return Err(de::Error::duplicate_field("why")),
-						Key::Queue if queue_name.is_none() && op_body.is_none() => {
-							queue_name = Some(map.next_value()?);
-						}
-						Key::Queue => {
-							return Err(de::Error::custom(
-								"use exactly one shape or composition per object",
-							));
-						}
-						Key::Body if queue_body.is_none() && op_body.is_none() => {
-							queue_body = Some(map.next_value()?);
-						}
-						Key::Body => {
-							return Err(de::Error::custom("body is valid only on a queue shape"));
+						Key::Queue | Key::Body => {
+							return Err(de::Error::custom(QUEUE_IS_NOT_A_SHAPE));
 						}
 						other => {
-							if op_body.is_some() || queue_name.is_some() || queue_body.is_some() {
+							if op_body.is_some() {
 								return Err(de::Error::custom(
 									"use exactly one shape or composition per object",
 								));
@@ -493,13 +475,6 @@ impl<'de> Deserialize<'de> for Shape {
 					}
 				}
 				let why = reason.ok_or_else(|| de::Error::missing_field("why"))?;
-				if let Some(queue) = queue_name {
-					let body = queue_body.ok_or_else(|| de::Error::missing_field("body"))?;
-					return Ok(Shape::Queue { queue, body, why });
-				}
-				if queue_body.is_some() {
-					return Err(de::Error::missing_field("queue"));
-				}
 				match op_body {
 					Some(Body::One(one)) => Ok(Shape::One { one, why }),
 					Some(Body::Chain(chain)) => Ok(Shape::Chain { chain, why }),
