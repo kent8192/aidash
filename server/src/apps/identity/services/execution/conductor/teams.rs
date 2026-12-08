@@ -258,9 +258,11 @@ async fn completed(access: &mut Access, id: Uuid) -> Result<bool> {
 	Ok(status.as_deref() == Some("COMPLETED"))
 }
 
-async fn needs_restart(access: &mut Access, runtime: &Runtime) -> Result<bool> {
+/// The first seat whose Run has ended, if any: the team must be reapplied
+/// before it takes more work.
+async fn ended_member(access: &mut Access, runtime: &Runtime) -> Result<Option<String>> {
 	if runtime.members.is_empty() {
-		return Ok(false);
+		return Ok(None);
 	}
 	let terminal: Option<Uuid> = native::query_scalar(
 		&Query::select()
@@ -284,7 +286,13 @@ async fn needs_restart(access: &mut Access, runtime: &Runtime) -> Result<bool> {
 	)
 	.scalar_optional(&mut **access.tx)
 	.await?;
-	Ok(terminal.is_some())
+	Ok(terminal.map(|run| {
+		runtime
+			.members
+			.iter()
+			.find(|(_, member)| member.run == Some(run))
+			.map_or_else(|| run.to_string(), |(id, _)| id.clone())
+	}))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -304,8 +312,20 @@ pub(super) async fn conduct(
 
 	if op == "work_handoff" {
 		let mut state = previous.ok_or(Error::Forbidden)?;
-		if state.runtime.conductor != Some(run.id) || needs_restart(access, &state.runtime).await? {
-			return Err(Error::Refused("A team execution ended. Reapply the current document and revision before handing work over again.".into()));
+		if state.runtime.conductor != Some(run.id) {
+			return Err(Error::Refused(format!(
+				"The team on Thread {} belongs to another Conductor Run. Reapply its current document (revision {}) before handing work over.",
+				task.thread_id, state.revision
+			)));
+		}
+		if let Some(member) = ended_member(access, &state.runtime).await? {
+			// Name the team: a Conductor that also runs Task Plan entries
+			// otherwise reads this as a refusal for the entry it just applied
+			// and rebuilds its plan (#1409).
+			return Err(Error::Refused(format!(
+				"The team placed directly on Thread {} has an ended member, `{member}`. Reapply that Thread's current document (revision {}) before handing work over to it. Task Plan entries are separate: their members and Work Queue items start with task_plan_apply and need no work_handoff.",
+				task.thread_id, state.revision
+			)));
 		}
 		let text = content(input, "instruction")?;
 		let received = if run.is_local(f.config.deployment.as_str()) {
@@ -465,7 +485,7 @@ pub(super) async fn conduct(
 			if old.state == aidash_domain::subnodes::State::Active
 				&& old.leader.is_none()
 				&& ((serde_json::to_value(&state.document)? == serde_json::to_value(&doc)?
-					&& needs_restart(management.access, &runtime).await?)
+					&& ended_member(management.access, &runtime).await?.is_some())
 					|| old.creator_run_id != run.id)
 			{
 				management
