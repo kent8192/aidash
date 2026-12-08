@@ -1266,7 +1266,7 @@ The CPU, memory and storage allocated to one Task's Execution Pod. This allocati
 _Avoid_: Scratch Space capacity (the budget for the entire space)
 
 **Task Layer** (#1240):
-Where everything one Task writes in its Scratch Space goes, including installed system packages. It starts from its parent Task's layer, or from the Space Base for a Root Task, and no other Task can change it; a Task that replaces a Participant's Task in a Topology restart continues in that Task's layer (#1384). Anyone who can read a Task's Card can read its layer. When the Task completes, its changes are Folded; when it fails or is cancelled, they are not. What could not be Folded stays as a stored copy, and its volume is freed, until a participant of the Thread clears it or the Thread is deleted; nothing removes it on a timer.
+Where everything one Task writes in its Scratch Space goes, including installed system packages. It starts from its parent Task's layer, or from the Space Base for a Root Task, and no other Task can change it; a Task that replaces a Participant's Task in a Topology restart continues in that Task's layer (#1384). Anyone who can read a Task's Card can read its layer. When the Task completes, its changes are Folded; when it fails or is cancelled, they are not. What could not be Folded stays as a stored copy, and its volume is freed, until a participant of the Thread clears it or the Thread is deleted; nothing removes it on a timer. A layer whose copy could not be saved keeps its volume until a person discards it.
 _Avoid_: sandbox, overlay, working copy, Working Area (removed), scratch directory
 
 **Space Base** (#1240):
