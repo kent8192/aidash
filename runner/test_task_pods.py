@@ -230,6 +230,16 @@ class TaskPodTests(TestCase):
         with self.assertRaises(ValueError):
             placement(changed, str(uuid4()))
 
+    def test_placement_accepts_the_capacity_the_server_sends(self):
+        from task_pods import placement
+
+        task = binding()
+        capacity = {'cpu_millis': 1000, 'memory_bytes': 2 << 30, 'storage_bytes': 10 << 30}
+        self.assertEqual(placement(dict(task, capacity=capacity), task['task_id'])['capacity'], capacity)
+        for bad in ({'cpu_millis': 1000}, dict(capacity, cpu_millis=0), dict(capacity, memory_bytes='2G')):
+            with self.assertRaisesRegex(ValueError, 'capacity'):
+                placement(dict(task, capacity=bad), task['task_id'])
+
     def test_empty_pool_claim_keeps_pod_and_pvc(self):
         from runner_journal import save
         from task_pods import pod_identity
