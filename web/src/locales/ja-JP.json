@@ -7,6 +7,7 @@
   "topWake": "ボードの起動条件",
   "topModerator": "モデレーター",
   "topWhy": "理由",
+  "topCompletionCriteria": "完了条件（全アイテム共通）",
   "topNewId": "新しい項目の ID",
   "topAddMember": "参加者を追加",
   "topAddThread": "Thread を追加",

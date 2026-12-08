@@ -2801,6 +2801,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 					{"item_id": "ch-2", "instruction": "Summarize chapter 2"}
 				]
 			},
+			"completion_criteria": "The chapter summary cites its sections",
 			"why": "Process both chapters concurrently through one worker template"
 		}],
 		"threads": [],
@@ -4392,6 +4393,7 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 		},
 		"load_balancing": [{
 			"queue": "chapters",
+			"completion_criteria": "The chapter summary cites its sections",
 			"source": {"items": ["ch-1", "ch-2"]},
 			"scaling": {"mode": "dynamic"},
 			"why": "One child Task per chapter"
@@ -4492,6 +4494,7 @@ async fn stopping_a_queued_task_closes_its_work_queue(
 		},
 		"load_balancing": [{
 			"queue": "chapters",
+			"completion_criteria": "The chapter summary cites its sections",
 			"source": {"items": ["ch-1", "ch-2", "ch-3"]},
 			"scaling": {"mode": "dynamic"},
 			"why": "One child Task per chapter"

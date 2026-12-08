@@ -106,6 +106,7 @@ test("reapplying retains concurrent Participants, load_balancing, and edits to u
       {
         queue: "ingest",
         scaling: { mode: "dynamic" },
+        completion_criteria: "Every record is ingested",
         why: "Dynamic scaling",
       },
     ],
@@ -214,6 +215,7 @@ test("queued parallel shapes lay out, resolve roundLabels, and validate; a stand
       {
         queue: "ingest-docs",
         source: { glob: "docs/*.pdf" },
+        completion_criteria: "Each PDF is transcribed",
         why: "Dynamic scaling across client files",
       },
     ],
@@ -334,6 +336,7 @@ test("queued star.spokes with subgraph and external_agent lays out and validates
       {
         queue: "slide-sections",
         scaling: { mode: "dynamic" },
+        completion_criteria: "Each chapter section is drafted",
         why: "Scale chapters dynamically",
       },
     ],
@@ -366,10 +369,30 @@ test("queued star.spokes with subgraph and external_agent lays out and validates
   );
 
   const orphanLb = structuredClone(consulting);
-  orphanLb.load_balancing.push({ queue: "ghost", why: "Orphan" });
+  orphanLb.load_balancing.push({
+    queue: "ghost",
+    completion_criteria: "Done",
+    why: "Orphan",
+  });
   assert.ok(
     checkDocument(JSON.stringify(orphanLb)).some((e) => e.includes("ghost")),
   );
+
+  for (const blank of ["", "  ", undefined]) {
+    const noCriteria = structuredClone(consulting);
+    if (blank === undefined)
+      delete noCriteria.load_balancing[0].completion_criteria;
+    else noCriteria.load_balancing[0].completion_criteria = blank;
+    assert.ok(
+      checkDocument(JSON.stringify(noCriteria)).some((e) =>
+        e.includes("completion_criteria"),
+      ),
+    );
+    assert.equal(
+      editableDocument(JSON.stringify(noCriteria)) === null,
+      blank === undefined,
+    );
+  }
 
   const missingLb = structuredClone(consulting);
   missingLb.load_balancing = [];
@@ -385,7 +408,11 @@ test("queued star.spokes with subgraph and external_agent lays out and validates
     body: { chain: ["slide_author", "fact_checker"], why: "Inner" },
     why: "Nested",
   };
-  nested.load_balancing.push({ queue: "inner-q", why: "Inner" });
+  nested.load_balancing.push({
+    queue: "inner-q",
+    completion_criteria: "Done",
+    why: "Inner",
+  });
   // A queue body cannot be a Work Queue: it is not a shape (#1397).
   assert.notDeepEqual(checkDocument(JSON.stringify(nested)), []);
 });
@@ -398,7 +425,12 @@ test("the queue limit stays out of the document the editor sends", () => {
       why: "standard",
     },
     load_balancing: [
-      { queue: "docs", scaling: { mode: "dynamic" }, why: "standard" },
+      {
+        queue: "docs",
+        scaling: { mode: "dynamic" },
+        completion_criteria: "Each document is summarized",
+        why: "standard",
+      },
     ],
   };
   assert.deepEqual(checkDocument(JSON.stringify(doc)), []);

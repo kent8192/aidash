@@ -1,13 +1,14 @@
-//! Pure domain state machine for Work Queues, AIMD dynamic scaling,
+//! Pure domain state machine for Work Queues, congestion-driven dynamic scaling,
 //! circuit breaking, per-item output isolation, and ACP External Agent
 //! concurrency and Shared Outage contracts (ADR 0193).
 use super::{QueueItemInput, QueueItemSpec};
+use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Default initial concurrency for slow-start dynamic scaling.
-pub const DEFAULT_INITIAL_CONCURRENCY: u32 = 2;
+pub const DEFAULT_INITIAL_CONCURRENCY: u32 = 4;
 /// Default consecutive initial-failure threshold before circuit-breaking a queue.
 pub const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
 
@@ -79,16 +80,68 @@ pub fn normalize_item(input: &QueueItemInput, index: usize) -> QueueItemSpec {
 	}
 }
 
-/// Budget signal supplied to the dynamic scaler (ADR 0143).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Why a congestion signal reached the scaler (ADR 0193, #1403).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum BudgetPressure {
-	#[default]
-	Normal,
-	/// Soft limit reached: hold current concurrency and stop ramping upward.
-	SoftLimit,
-	/// Hard limit reached: admit zero new items until reset or budget increase.
-	HardLimit,
+pub enum CongestionKind {
+	/// A provider answered 429 / 503 / overloaded, optionally with Retry-After.
+	Throttle,
+	/// The Deployment had no Pod capacity left and the item had to wait.
+	CapacityWait,
+	/// Scheduling the item took abnormally long.
+	SchedulingDelay,
+}
+
+/// One congestion observation of an evaluation pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Congestion {
+	pub kind: CongestionKind,
+	/// When the provider said to retry (`Retry-After`), if it did.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub retry_after_until: Option<DateTime<Utc>>,
+}
+
+/// What one evaluation pass observed about a queue (decisions 1-5, #1403).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScalingSignals {
+	/// Responses (finished Runs) seen since the previous pass.
+	pub responses: u32,
+	pub congestion: Option<Congestion>,
+	/// The window was full: every allowed slot was running during the pass.
+	pub window_full: bool,
+}
+
+/// The outcome of one scaler evaluation, for metrics and logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalingChange {
+	Increased {
+		from: u32,
+		to: u32,
+		slow_start: bool,
+	},
+	Decreased {
+		from: u32,
+		to: u32,
+		kind: CongestionKind,
+	},
+	Unchanged,
+}
+
+/// Seconds a halving blocks the next halving (one decrease per round trip).
+pub const DECREASE_HOLDOFF_SECS: i64 = 30;
+/// Seconds after which a quiet round counts as complete without enough responses.
+pub const QUIET_ROUND_SECS: i64 = 60;
+
+/// Whether the queue may start new items on this pass (decisions 9 and 12).
+///
+/// A Soft Limit never appears here: it does not affect a queue (ADR 0143).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DispatchAdmission {
+	/// A Hard Limit refused the Budget.
+	pub budget_refused: bool,
+	/// The Deployment is out of capacity; do not start more items.
+	pub capacity_waiting: bool,
+	pub now: DateTime<Utc>,
 }
 
 /// The person-owned protective ceiling of one Work Queue (ADR 0193).
@@ -123,24 +176,31 @@ impl QueueLimit {
 	}
 }
 
-/// Slow-start + AIMD concurrency controller (ADR 0193).
+/// Slow-start + AIMD concurrency controller fed by evaluation passes
+/// (ADR 0193, #1403). Item outcomes never touch it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AimdScaler {
 	pub current_limit: u32,
-	pub ssthresh: u32,
-	pub healthy_since_adjust: u32,
+	/// `None` until the first congestion: slow start is unbounded.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub ssthresh: Option<u32>,
+	#[serde(default)]
+	pub responses_in_round: u32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub round_started_at: Option<DateTime<Utc>>,
+	/// No second halving before this instant.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub decrease_holdoff_until: Option<DateTime<Utc>>,
+	/// No new item starts before this instant (provider Retry-After).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub dispatch_hold_until: Option<DateTime<Utc>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub max_concurrency: Option<u32>,
 }
 
 impl Default for AimdScaler {
 	fn default() -> Self {
-		Self {
-			current_limit: DEFAULT_INITIAL_CONCURRENCY,
-			ssthresh: 16,
-			healthy_since_adjust: 0,
-			max_concurrency: None,
-		}
+		Self::from_limit(None)
 	}
 }
 
@@ -148,12 +208,15 @@ impl AimdScaler {
 	/// Start slow-start under the person's protective ceiling, when one is set.
 	pub fn from_limit(max_concurrency: Option<u32>) -> Self {
 		let initial = max_concurrency.map_or(DEFAULT_INITIAL_CONCURRENCY, |cap| {
-			DEFAULT_INITIAL_CONCURRENCY.min(cap).max(1)
+			DEFAULT_INITIAL_CONCURRENCY.min(cap)
 		});
 		Self {
-			current_limit: initial,
-			ssthresh: max_concurrency.map_or(16, |cap| cap.clamp(2, 16)),
-			healthy_since_adjust: 0,
+			current_limit: initial.max(1),
+			ssthresh: None,
+			responses_in_round: 0,
+			round_started_at: None,
+			decrease_holdoff_until: None,
+			dispatch_hold_until: None,
 			max_concurrency,
 		}
 	}
@@ -168,50 +231,77 @@ impl AimdScaler {
 		}
 	}
 
-	/// Compute effective dispatch ceiling given fair-share deployment capacity and Budget state.
-	pub fn effective_limit(&self, fair_share_cap: u32, budget: BudgetPressure) -> u32 {
-		if budget == BudgetPressure::HardLimit || fair_share_cap == 0 {
-			return 0;
-		}
-		let mut limit = self.current_limit.max(1).min(fair_share_cap);
+	/// The dispatch ceiling: the learned limit under the person's cap, at least 1.
+	pub fn effective_limit(&self) -> u32 {
+		let mut limit = self.current_limit.max(1);
 		if let Some(cap) = self.max_concurrency {
 			limit = limit.min(cap.max(1));
 		}
 		limit
 	}
 
-	/// Record a healthy item completion. Doubles during slow-start, then increases additively.
-	pub fn on_success(&mut self, fair_share_cap: u32, budget: BudgetPressure) -> bool {
-		if budget != BudgetPressure::Normal {
-			return false;
-		}
-		let prev = self.current_limit;
-		let hard_cap = self
-			.max_concurrency
-			.map_or(fair_share_cap, |c| c.min(fair_share_cap))
-			.max(1);
-		self.healthy_since_adjust = self.healthy_since_adjust.saturating_add(1);
-		if self.current_limit < self.ssthresh {
-			// Slow-start: double once the current window's completions succeed cleanly.
-			if self.healthy_since_adjust >= self.current_limit {
-				self.current_limit = (self.current_limit.saturating_mul(2)).min(hard_cap);
-				self.healthy_since_adjust = 0;
-			}
-		} else if self.healthy_since_adjust >= self.current_limit {
-			// Congestion avoidance: additive +1 per full window.
-			self.current_limit = self.current_limit.saturating_add(1).min(hard_cap);
-			self.healthy_since_adjust = 0;
-		}
-		self.current_limit != prev
+	fn reset_round(&mut self, now: DateTime<Utc>) {
+		self.responses_in_round = 0;
+		self.round_started_at = Some(now);
 	}
 
-	/// Record a provider 429 / Retry-After or transient overload signal: multiplicative decrease.
-	pub fn on_throttle(&mut self) -> bool {
-		let prev = self.current_limit;
-		self.ssthresh = (self.current_limit / 2).max(2);
-		self.current_limit = (self.current_limit / 2).max(1);
-		self.healthy_since_adjust = 0;
-		self.current_limit != prev
+	/// Apply one evaluation pass. Grows at most one step per call.
+	pub fn evaluate(&mut self, signals: ScalingSignals, now: DateTime<Utc>) -> ScalingChange {
+		if let Some(congestion) = signals.congestion {
+			if let Some(until) = congestion.retry_after_until {
+				self.dispatch_hold_until =
+					Some(self.dispatch_hold_until.map_or(until, |h| h.max(until)));
+			}
+			if self.decrease_holdoff_until.is_some_and(|until| now < until) {
+				return ScalingChange::Unchanged;
+			}
+			let from = self.current_limit;
+			let halved = (from / 2).max(1);
+			self.ssthresh = Some(halved);
+			self.current_limit = halved;
+			let floor = chrono::Duration::seconds(DECREASE_HOLDOFF_SECS);
+			let hold = congestion
+				.retry_after_until
+				.map_or(floor, |until| (until - now).max(floor));
+			self.decrease_holdoff_until = Some(now + hold);
+			self.reset_round(now);
+			return ScalingChange::Decreased {
+				from,
+				to: halved,
+				kind: congestion.kind,
+			};
+		}
+		if !signals.window_full {
+			// RFC 7661 cwnd validation: an unfilled window proves nothing.
+			self.reset_round(now);
+			return ScalingChange::Unchanged;
+		}
+		let started = *self.round_started_at.get_or_insert(now);
+		self.responses_in_round = self.responses_in_round.saturating_add(signals.responses);
+		let quiet = now - started >= chrono::Duration::seconds(QUIET_ROUND_SECS);
+		if self.responses_in_round < self.current_limit && !quiet {
+			return ScalingChange::Unchanged;
+		}
+		let from = self.current_limit;
+		let slow_start = self.ssthresh.is_none_or(|t| from < t);
+		let grown = if slow_start {
+			from.saturating_mul(2)
+		} else {
+			from.saturating_add(1)
+		};
+		self.current_limit = self
+			.max_concurrency
+			.map_or(grown, |cap| grown.min(cap.max(1)));
+		self.reset_round(now);
+		if self.current_limit == from {
+			ScalingChange::Unchanged
+		} else {
+			ScalingChange::Increased {
+				from,
+				to: self.current_limit,
+				slow_start,
+			}
+		}
 	}
 }
 
@@ -520,20 +610,33 @@ impl WorkQueueState {
 			.count()
 	}
 
-	/// Select the next batch of Pending item IDs up to the AIMD dynamic concurrency window.
-	pub fn next_dispatch_batch(
-		&mut self,
-		fair_share_cap: u32,
-		budget: BudgetPressure,
-	) -> Vec<String> {
+	/// Whether every allowed slot is running (the `window_full` evaluation signal).
+	pub fn window_full(&self) -> bool {
+		self.running_count() >= self.scaler.effective_limit() as usize
+	}
+
+	/// Apply one evaluation pass to the dynamic concurrency window.
+	pub fn evaluate(&mut self, signals: ScalingSignals, now: DateTime<Utc>) -> ScalingChange {
+		self.scaler.evaluate(signals, now)
+	}
+
+	/// Select the next batch of Pending item IDs up to the dynamic concurrency window.
+	/// A Soft Limit never reaches the queue (ADR 0143).
+	pub fn next_dispatch_batch(&mut self, admission: DispatchAdmission) -> Vec<String> {
 		if self.stopped
 			|| self.circuit_breaker.tripped
 			|| self.sign_in_hold.is_some()
 			|| self.outage_hold.is_some()
+			|| admission.budget_refused
+			|| admission.capacity_waiting
+			|| self
+				.scaler
+				.dispatch_hold_until
+				.is_some_and(|until| admission.now < until)
 		{
 			return Vec::new();
 		}
-		let limit = self.scaler.effective_limit(fair_share_cap, budget) as usize;
+		let limit = self.scaler.effective_limit() as usize;
 		let running = self.running_count();
 		let slots = limit.saturating_sub(running);
 		if slots == 0 {
@@ -570,13 +673,13 @@ impl WorkQueueState {
 		}
 	}
 
+	/// Record a confirmed success (Goal met). Only this resets the circuit breaker;
+	/// item outcomes never change concurrency (decision 14, #1403).
 	pub fn record_success(
 		&mut self,
 		item_id: &str,
 		summary: Option<String>,
 		acp: Option<AcpItemMetadata>,
-		fair_share_cap: u32,
-		budget: BudgetPressure,
 	) {
 		if let Some(item) = self.items.get_mut(item_id) {
 			item.status = QueueItemStatus::Completed;
@@ -585,16 +688,15 @@ impl WorkQueueState {
 			item.acp = acp;
 		}
 		self.circuit_breaker.on_success();
-		self.scaler.on_success(fair_share_cap, budget);
 	}
 
-	/// Record a transient environment/429 error: re-queue for retry and halve AIMD concurrency.
+	/// Record a transient environment/429 error: re-queue for retry. Congestion reaches
+	/// the scaler through evaluation signals, not through the item.
 	pub fn record_transient_failure(&mut self, item_id: &str, error: String) {
 		if let Some(item) = self.items.get_mut(item_id) {
 			item.status = QueueItemStatus::Pending;
 			item.error = Some(error);
 		}
-		self.scaler.on_throttle();
 	}
 
 	/// Record a logical item failure (e.g., corrupt file or unmet Goal). Does not halt siblings
@@ -800,7 +902,7 @@ impl WorkQueueState {
 			failed,
 			fold_conflicts,
 			cancelled,
-			current_concurrency: self.scaler.current_limit,
+			current_concurrency: self.scaler.effective_limit(),
 			max_concurrency: self.scaler.max_concurrency,
 			circuit_broken: self.circuit_breaker.tripped,
 			sign_in_hold: self.sign_in_hold.clone(),
@@ -866,26 +968,198 @@ mod tests {
 		assert!(item_output_dir("slide-sections", "a/b").is_err());
 	}
 
+	fn t(secs: i64) -> DateTime<Utc> {
+		DateTime::from_timestamp(1_800_000_000 + secs, 0).unwrap()
+	}
+
+	fn full(responses: u32) -> ScalingSignals {
+		ScalingSignals {
+			responses,
+			congestion: None,
+			window_full: true,
+		}
+	}
+
+	fn congested(retry_after_until: Option<DateTime<Utc>>) -> ScalingSignals {
+		ScalingSignals {
+			responses: 0,
+			congestion: Some(Congestion {
+				kind: CongestionKind::Throttle,
+				retry_after_until,
+			}),
+			window_full: true,
+		}
+	}
+
+	fn admit(now: DateTime<Utc>) -> DispatchAdmission {
+		DispatchAdmission {
+			budget_refused: false,
+			capacity_waiting: false,
+			now,
+		}
+	}
+
 	#[test]
-	fn aimd_scaler_slow_starts_halves_on_throttle_and_respects_budget_and_live_cap() {
-		let mut scaler = AimdScaler::default();
-		assert_eq!(scaler.effective_limit(32, BudgetPressure::Normal), 2);
-		// Complete window of 2 -> doubles to 4
-		scaler.on_success(32, BudgetPressure::Normal);
-		assert_eq!(scaler.current_limit, 2);
-		assert!(scaler.on_success(32, BudgetPressure::Normal));
-		assert_eq!(scaler.current_limit, 4);
-		// Soft limit stops growth
-		assert!(!scaler.on_success(32, BudgetPressure::SoftLimit));
-		assert_eq!(scaler.current_limit, 4);
-		// Hard limit blocks all new dispatches
-		assert_eq!(scaler.effective_limit(32, BudgetPressure::HardLimit), 0);
-		// 429 halves limit to 2
-		assert!(scaler.on_throttle());
-		assert_eq!(scaler.current_limit, 2);
-		// Live Topology Request update caps next dispatch without panicking
+	fn scaler_starts_at_four_and_clamps_to_the_cap() {
+		assert_eq!(AimdScaler::from_limit(None).effective_limit(), 4);
+		assert_eq!(AimdScaler::from_limit(Some(2)).effective_limit(), 2);
+		assert_eq!(AimdScaler::from_limit(Some(100)).effective_limit(), 4);
+		assert_eq!(AimdScaler::from_limit(None).ssthresh, None);
+		let mut scaler = AimdScaler::from_limit(None);
 		scaler.set_max_concurrency(Some(1));
-		assert_eq!(scaler.effective_limit(32, BudgetPressure::Normal), 1);
+		assert_eq!(scaler.effective_limit(), 1);
+	}
+
+	#[test]
+	fn scaler_doubles_once_per_evaluation_however_many_responses_arrive() {
+		let mut scaler = AimdScaler::from_limit(None);
+		let change = scaler.evaluate(full(100), t(0));
+		assert_eq!(
+			change,
+			ScalingChange::Increased {
+				from: 4,
+				to: 8,
+				slow_start: true
+			}
+		);
+		assert_eq!(scaler.current_limit, 8);
+		// Excess responses are dropped, not carried into the next round.
+		assert_eq!(scaler.responses_in_round, 0);
+		scaler.evaluate(full(3), t(1));
+		assert_eq!(scaler.current_limit, 8);
+		scaler.evaluate(full(5), t(2));
+		assert_eq!(scaler.current_limit, 16);
+	}
+
+	#[test]
+	fn scaler_grows_by_one_after_the_first_congestion() {
+		let mut scaler = AimdScaler::from_limit(None);
+		scaler.evaluate(full(4), t(0));
+		assert_eq!(scaler.current_limit, 8);
+		let change = scaler.evaluate(congested(None), t(1));
+		assert_eq!(
+			change,
+			ScalingChange::Decreased {
+				from: 8,
+				to: 4,
+				kind: CongestionKind::Throttle
+			}
+		);
+		assert_eq!(scaler.ssthresh, Some(4));
+		scaler.evaluate(full(4), t(2));
+		assert_eq!(scaler.current_limit, 5);
+		scaler.evaluate(full(5), t(3));
+		assert_eq!(scaler.current_limit, 6);
+	}
+
+	#[test]
+	fn scaler_halves_once_per_holdoff_and_retry_after_extends_it() {
+		let mut scaler = AimdScaler::from_limit(None);
+		scaler.evaluate(full(4), t(0));
+		scaler.evaluate(full(8), t(1));
+		assert_eq!(scaler.current_limit, 16);
+		scaler.evaluate(congested(None), t(2));
+		assert_eq!(scaler.current_limit, 8);
+		// Inside the 30 s holdoff a second signal does not halve again.
+		assert_eq!(
+			scaler.evaluate(congested(None), t(20)),
+			ScalingChange::Unchanged
+		);
+		assert_eq!(scaler.current_limit, 8);
+		scaler.evaluate(congested(None), t(33));
+		assert_eq!(scaler.current_limit, 4);
+		// Retry-After longer than 30 s stretches the holdoff.
+		scaler.evaluate(congested(Some(t(33 + 90))), t(64));
+		assert_eq!(scaler.current_limit, 2);
+		assert_eq!(scaler.decrease_holdoff_until, Some(t(33 + 90)));
+		scaler.evaluate(congested(None), t(100));
+		assert_eq!(scaler.current_limit, 2);
+		scaler.evaluate(congested(None), t(124));
+		assert_eq!(scaler.current_limit, 1);
+		scaler.evaluate(congested(None), t(200));
+		assert_eq!(scaler.current_limit, 1);
+	}
+
+	#[test]
+	fn dispatch_is_held_until_retry_after_even_inside_the_holdoff() {
+		let mut q = WorkQueueState::new("q", None);
+		q.enqueue_wave(None, vec![spec("a"), spec("b")]).unwrap();
+		q.evaluate(congested(Some(t(120))), t(0));
+		assert!(q.next_dispatch_batch(admit(t(119))).is_empty());
+		assert_eq!(q.next_dispatch_batch(admit(t(120))).len(), 2);
+		// A second signal inside the holdoff still extends the dispatch hold.
+		q.evaluate(congested(Some(t(300))), t(10));
+		assert_eq!(q.scaler.dispatch_hold_until, Some(t(300)));
+		assert_eq!(q.scaler.current_limit, 2);
+	}
+
+	#[test]
+	fn scaler_does_not_grow_while_the_window_is_not_full() {
+		let mut scaler = AimdScaler::from_limit(None);
+		let quiet = ScalingSignals {
+			responses: 50,
+			congestion: None,
+			window_full: false,
+		};
+		for i in 0..5 {
+			assert_eq!(scaler.evaluate(quiet, t(i * 100)), ScalingChange::Unchanged);
+		}
+		assert_eq!(scaler.current_limit, 4);
+		assert_eq!(scaler.responses_in_round, 0);
+		let mut q = WorkQueueState::new("q", None);
+		q.enqueue_wave(None, (0..6).map(|i| spec(&format!("i{i}"))).collect())
+			.unwrap();
+		assert!(!q.window_full());
+		q.next_dispatch_batch(admit(t(0)));
+		assert!(q.window_full());
+	}
+
+	#[test]
+	fn a_quiet_full_round_completes_after_sixty_seconds() {
+		let mut scaler = AimdScaler::from_limit(None);
+		scaler.evaluate(full(1), t(0));
+		assert_eq!(scaler.current_limit, 4);
+		scaler.evaluate(full(0), t(59));
+		assert_eq!(scaler.current_limit, 4);
+		scaler.evaluate(full(0), t(60));
+		assert_eq!(scaler.current_limit, 8);
+	}
+
+	#[test]
+	fn growth_never_passes_the_persons_cap() {
+		let mut scaler = AimdScaler::from_limit(Some(6));
+		scaler.evaluate(full(4), t(0));
+		assert_eq!(scaler.current_limit, 6);
+		scaler.evaluate(full(6), t(1));
+		assert_eq!(scaler.current_limit, 6);
+	}
+
+	#[test]
+	fn capacity_wait_and_budget_refusal_block_dispatch() {
+		let mut q = WorkQueueState::new("q", None);
+		q.enqueue_wave(None, vec![spec("a")]).unwrap();
+		let mut admission = admit(t(0));
+		admission.capacity_waiting = true;
+		assert!(q.next_dispatch_batch(admission).is_empty());
+		admission.capacity_waiting = false;
+		admission.budget_refused = true;
+		assert!(q.next_dispatch_batch(admission).is_empty());
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), vec!["a"]);
+	}
+
+	#[test]
+	fn item_outcomes_leave_the_concurrency_limit_alone() {
+		let mut q = WorkQueueState::new("q", None);
+		q.enqueue_wave(None, (0..4).map(|i| spec(&format!("i{i}"))).collect())
+			.unwrap();
+		let batch = q.next_dispatch_batch(admit(t(0)));
+		assert_eq!(batch.len(), 4);
+		q.record_success("i0", None, None);
+		q.record_success("i1", None, None);
+		q.record_transient_failure("i2", "429".into());
+		assert_eq!(q.scaler.current_limit, 4);
+		assert_eq!(q.items["i2"].status, QueueItemStatus::Pending);
+		assert_eq!(q.circuit_breaker.successes, 2);
 	}
 
 	#[test]
@@ -898,18 +1172,12 @@ mod tests {
 			)
 			.unwrap();
 		assert_eq!(w1, "wave-1");
-		let batch = q.next_dispatch_batch(16, BudgetPressure::Normal);
-		assert_eq!(batch, vec!["issue-1", "issue-2"]);
-		q.record_success(
-			"issue-1",
-			Some("ok".into()),
-			None,
-			16,
-			BudgetPressure::Normal,
-		);
+		let batch = q.next_dispatch_batch(admit(t(0)));
+		assert_eq!(batch, vec!["issue-1", "issue-2", "issue-3"]);
+		q.record_success("issue-1", Some("ok".into()), None);
 		q.record_logical_failure("issue-2", "corrupt pdf".into());
-		let batch2 = q.next_dispatch_batch(16, BudgetPressure::Normal);
-		assert_eq!(batch2, vec!["issue-3"]);
+		let batch2 = q.next_dispatch_batch(admit(t(0)));
+		assert!(batch2.is_empty());
 		q.record_fold_conflict("issue-3", "shared path collision".into());
 		assert!(q.wave_complete("wave-1"));
 		let manifest = q.manifest("wave-1");
@@ -977,7 +1245,7 @@ mod tests {
 		let mut q = WorkQueueState::new("slide-sections", None);
 		q.enqueue_wave(None, vec![spec("ch-01"), spec("ch-02"), spec("ch-03")])
 			.unwrap();
-		let batch = q.next_dispatch_batch(8, BudgetPressure::Normal);
+		let batch = q.next_dispatch_batch(admit(t(0)));
 		let t1 = uuid::Uuid::new_v4();
 		let t2 = uuid::Uuid::new_v4();
 		q.bind_child_task(&batch[0], t1);

@@ -2575,7 +2575,7 @@ impl<'a> Executor<'a> {
 						None if matches!(error, Error::ContextOverflow) => UsageOutcome::Rejected {
 							class: "context_overflow".into(),
 						},
-						None if matches!(error, Error::ProviderRejected { .. }) => UsageOutcome::Rejected {
+						None if error.provider_refused() => UsageOutcome::Rejected {
 							class: "provider_rejected".into(),
 						},
 						// A plan call OpenAI refused, or one no Plan Connection could serve.
@@ -5054,7 +5054,7 @@ fn usage_outcome(result: &Result<provider::ModelResponse>) -> UsageOutcome {
 			None if matches!(error, Error::ContextOverflow) => UsageOutcome::Rejected {
 				class: "context_overflow".into(),
 			},
-			None if matches!(error, Error::ProviderRejected { .. }) => UsageOutcome::Rejected {
+			None if error.provider_refused() => UsageOutcome::Rejected {
 				class: "provider_rejected".into(),
 			},
 			None if matches!(error, Error::Plan(_)) => UsageOutcome::Rejected {

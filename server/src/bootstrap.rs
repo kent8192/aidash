@@ -706,6 +706,29 @@ impl RuntimeTasks {
 				},
 			)),
 		);
+		// Every replica scales Work Queues from the signals of their item Task
+		// trees; the Card lock skips a Card another replica holds (#1403).
+		let queues = recovery_runtime.clone();
+		tasks.spawn_service(
+			"work-queue-evaluation",
+			runtime_task(watched_loop::run(
+				"work-queue-evaluation",
+				crate::authorization::execution::conductor::work_queues::EVALUATION_INTERVAL,
+				move |_| {
+					let runtime = queues.clone();
+					async move {
+						if let Err(error) =
+							crate::authorization::execution::conductor::work_queues::evaluation_pass(
+								&runtime,
+							)
+							.await
+						{
+							tracing::warn!(%error, "Work Queue evaluation pass failed");
+						}
+					}
+				},
+			)),
+		);
 		if recovery_runtime.store.capabilities.0.runner.is_some() {
 			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			tasks.spawn_service("Task Pod leases", async move {

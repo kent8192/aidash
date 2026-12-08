@@ -807,18 +807,26 @@ fn mark_previous_step(messages: &mut [Value]) {
 }
 
 async fn model_rejection(response: reqwest::Response, config: &ModelConfig) -> Error {
-	if let Some(backoff) = crate::response::provider_backoff(&response) {
-		return backoff;
-	}
 	let status = response.status().as_u16();
+	let retry_after = crate::tools::tool_retry_after(response.headers());
 	let body = crate::response::json::<Value>(response, 16_384).await.ok();
-	rejection(status, body.as_ref(), config)
+	rejection_after(status, retry_after, body.as_ref(), config)
+}
+
+#[cfg(test)]
+fn rejection(status: u16, body: Option<&Value>, config: &ModelConfig) -> Error {
+	rejection_after(status, None, body, config)
 }
 
 /// Classifies a non-2xx chat reply. The upstream body is never exposed.
 /// Only a body that reports a context-length limit proves an overflow; a bare
 /// `413` can also be a media payload limit, which compaction cannot fix.
-fn rejection(status: u16, body: Option<&Value>, config: &ModelConfig) -> Error {
+fn rejection_after(
+	status: u16,
+	retry_after: Option<std::time::Duration>,
+	body: Option<&Value>,
+	config: &ModelConfig,
+) -> Error {
 	if matches!(status, 400 | 413) && body.is_some_and(context_overflow) {
 		return Error::ContextOverflow;
 	}
@@ -828,7 +836,12 @@ fn rejection(status: u16, body: Option<&Value>, config: &ModelConfig) -> Error {
 			reason: provider_input_too_large(&config.provider, &config.model_id, &message),
 		};
 	}
-	crate::response::rejection(status, body, config.provider_credential.is_some())
+	crate::response::rejection_after(
+		status,
+		retry_after,
+		body,
+		config.provider_credential.is_some(),
+	)
 }
 
 /// [`rejection`] for a failure that arrived inside an open stream, where no

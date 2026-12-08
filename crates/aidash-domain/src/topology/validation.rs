@@ -540,6 +540,15 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
 			);
 		}
 		c.why(&lb.why, format!("{path}/why"));
+		if lb.completion_criteria.trim().is_empty() || lb.completion_criteria.chars().count() > 500
+		{
+			c.error(
+				Rule::WorkQueues,
+				"completion_criteria_length",
+				format!("{path}/completion_criteria"),
+				"State what done means for an item of this queue in 1 to 500 characters, including some non-whitespace text.",
+			);
+		}
 		if let Some(source) = &lb.source {
 			match source {
 				QueueSource::Items { items } => {

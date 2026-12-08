@@ -684,6 +684,10 @@ _Avoid_: cache key, retrieval cache key, boundary
 **Outage**:
 A shared dependency failure. The affected Runs elect one representative to retry the dependency and wait for its result.
 
+**Throttle**:
+A provider response saying it cannot take the request now: 429, a 503 with Retry-After, or an overloaded response. The Run waits for the time the provider names without spending an attempt; a Work Queue lowers its concurrency.
+_Avoid_: rate limit error, outage (that is a Shared Outage)
+
 **Outage Wait**:
 A Run waiting without a worker for a dependency to recover. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it.
 
@@ -1177,8 +1181,8 @@ _Avoid_: team (unqualified), sub-Node, child Node, Crew
 The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, its Entry Points and Exit Points, and any Work Queues bound inside its shape with matching `load_balancing` declarations. The Conductor writes it as one document, which names a shape and also writes the structure out, and the host validates the whole document.
 _Avoid_: shape (one part of it), team structure, Graph View (the picture of it), Cluster Node topology
 
-**Work Queue** (ADR 0193):
-A named queue bound to a position in a Topology's shape whose structured Task items run as independent child Tasks under host-managed dynamic scaling. It is not a shape: it appears only as the value of `parallel` or as a `star` spoke, and the structure is the shape around it. Items enter from a declared source or in waves from an upstream Participant, and completed items Fold their Task Layers before returning a combined manifest. A stopped Card's queues close and dispatch nothing new.
+**Work Queue** (ADR 0193, #1403):
+A named queue bound to a position in a Topology's shape whose structured Task items run as independent child Tasks. It is not a shape: it appears only as the value of `parallel` or as a `star` spoke, and the structure is the shape around it. Its concurrency grows with healthy model responses and shrinks on congestion signals, never on how items turn out. Each item succeeds when its Goal is met, taken from the item's own Completion Criteria or else the queue's, and completed items Fold their Task Layers before a combined manifest returns.
 _Avoid_: Worker Pool, Batch, Job Queue
 
 **External Agent** (the ACP delegation ADR proposed in #1321, ADR 0193):

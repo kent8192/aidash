@@ -612,7 +612,7 @@ fn units(doc: &Topology) -> BTreeMap<String, (serde_json::Value, String)> {
 		units.insert(
 			format!("load_balancing/{}", lb.queue),
 			(
-				json!({"queue": lb.queue, "source": lb.source, "scaling": lb.scaling}),
+				json!({"queue": lb.queue, "source": lb.source, "scaling": lb.scaling, "completion_criteria": lb.completion_criteria}),
 				lb.why.clone(),
 			),
 		);

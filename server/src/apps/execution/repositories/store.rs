@@ -2602,8 +2602,7 @@ impl Store {
 			self,
 			tx,
 			&t,
-			&completion.text,
-			impossible,
+			&completion,
 		)
 		.await?;
 		Ok((t, completion))

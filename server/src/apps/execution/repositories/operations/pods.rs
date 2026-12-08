@@ -631,7 +631,15 @@ pub(crate) async fn capacity_wait(
 		.to_std()
 		.unwrap_or_default();
 	let limit = policy.task_pods.capacity_wait();
-	if waited >= limit {
+	// A Work Queue item waits for room however long it takes: it never fails for
+	// being too many at once, and the queue dispatches nothing new meanwhile
+	// (#1403 decision 11).
+	if waited >= limit
+		&& !crate::apps::execution::repositories::work_queue_signals::task_is_queue_item(
+			&mut **tx, task,
+		)
+		.await?
+	{
 		waits::clear(tx, task).await?;
 		return Ok(NativeError::Conflict(format!(
 			"TASK_CAPACITY_EXHAUSTED: waited {} minutes for room for this Task's Pod. {} Ask the Conductor or a person to free room, or try again later.",

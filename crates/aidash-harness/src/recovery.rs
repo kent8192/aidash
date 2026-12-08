@@ -13,6 +13,8 @@ const DECIDER: &str = "Decider";
 const PLAN_ALLOWANCE: &str = "ChatGPT plan usage limit";
 /// What a Run sleeps on while a Budget is at its Hard Limit (#1012).
 const BUDGET: &str = "Budget";
+/// How long a queue item's Run waits after a Throttle that names no `Retry-After`.
+const THROTTLE_WAIT_SECONDS: i64 = 30;
 
 /// Legacy service and semantic waits predate the exhaustion flag.
 pub(crate) fn restore_outage_wait(run: &mut Run, service: &str) {
@@ -528,6 +530,29 @@ pub async fn recover(
 				None,
 			)
 			.await?;
+	} else if let ExecutionFailure::Throttle {
+		retry_after,
+		ref message,
+		..
+	} = failure
+		&& current.control != RunControl::Cancelled
+		&& !current.state.failure_delivery()
+		&& store.work_queue_item(&current).await?
+	{
+		// A queue item overshoots by waiting, never by failing: the Run waits
+		// for the provider's `Retry-After` (30 s when it gave none), spends no
+		// attempt and has no deadline (#1403 decision 10).
+		let delay = retry_after
+			.and_then(|delay| chrono::Duration::from_std(delay).ok())
+			.filter(|delay| *delay > chrono::Duration::zero())
+			.unwrap_or_else(|| chrono::Duration::seconds(THROTTLE_WAIT_SECONDS));
+		current.recovery.retry = Some(RetryState {
+			count: attempts - 1,
+			at: now + delay,
+		});
+		current.error = Some(message.clone());
+		store.save(&current, token, "execution.retrying").await?;
+		return Ok(true);
 	} else if let ExecutionFailure::ToolRetry {
 		count,
 		retry_after,
@@ -613,9 +638,17 @@ pub async fn recover(
 			.save(&current, token, "execution.failure_pending")
 			.await?;
 	} else if failure.retryable() && attempts <= 5 && current.control != RunControl::Cancelled {
+		// A provider's `Retry-After` is the earliest the step may run again.
+		let backoff = chrono::Duration::seconds(2_i64.pow(attempts));
+		let stated = match &failure {
+			ExecutionFailure::Throttle { retry_after, .. } => retry_after
+				.and_then(|delay| chrono::Duration::from_std(delay).ok())
+				.unwrap_or_else(chrono::Duration::zero),
+			_ => chrono::Duration::zero(),
+		};
 		current.recovery.retry = Some(RetryState {
 			count: attempts,
-			at: now + chrono::Duration::seconds(2_i64.pow(attempts)),
+			at: now + backoff.max(stated),
 		});
 		current.error = Some(failure.message());
 		store.save(&current, token, "execution.retrying").await?;
