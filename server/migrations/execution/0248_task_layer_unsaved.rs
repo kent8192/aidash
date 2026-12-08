@@ -7,17 +7,32 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	let column = |name: &str, field: FieldType| Operation::AddColumn {
-		table: "execution_task_layers".into(),
-		column: ColumnDefinition::new(name, field),
-		mysql_options: None,
-	};
 	Migration::new("0248_task_layer_unsaved", "execution")
 		.add_dependency("execution", "0247_invocation_unrecorded_state")
 		.atomic(true)
-		.add_operation(column("retake_attempts", FieldType::BigInteger))
-		.add_operation(column("retake_at", FieldType::TimestampTz))
-		.add_operation(column("unsaved_at", FieldType::TimestampTz))
-		.add_operation(column("discarded_at", FieldType::TimestampTz))
-		.add_operation(column("discarded_by", FieldType::Text))
+		.add_operation(Operation::AddColumn {
+			table: "execution_task_layers".into(),
+			column: ColumnDefinition::new("retake_attempts", FieldType::BigInteger),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AddColumn {
+			table: "execution_task_layers".into(),
+			column: ColumnDefinition::new("retake_at", FieldType::TimestampTz),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AddColumn {
+			table: "execution_task_layers".into(),
+			column: ColumnDefinition::new("unsaved_at", FieldType::TimestampTz),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AddColumn {
+			table: "execution_task_layers".into(),
+			column: ColumnDefinition::new("discarded_at", FieldType::TimestampTz),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AddColumn {
+			table: "execution_task_layers".into(),
+			column: ColumnDefinition::new("discarded_by", FieldType::Text),
+			mysql_options: None,
+		})
 }
