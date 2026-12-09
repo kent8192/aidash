@@ -105,6 +105,7 @@ fn fixture_source_plan(resident: bool, registry: bool, direct: bool) -> Vec<Plan
 struct Backend(Arc<State>);
 struct State {
 	start_memory: Option<Value>,
+	start_memory_error: Option<fn() -> Error>,
 	extra_context_sources: Vec<(ContextSourcePhase, String, Value)>,
 	conversation_memory: bool,
 	source_receipts: bool,
@@ -1294,6 +1295,9 @@ impl ExecutionAuthority for Backend {
 #[async_trait]
 impl ExecutionEnvironment for Backend {
 	async fn run_start_memory(&self, run: &Run, _task: &Task) -> Result<Option<StartMemory>> {
+		if let Some(error) = self.0.start_memory_error {
+			return Err(error());
+		}
 		let Some(content) = &self.0.start_memory else {
 			return Ok(None);
 		};
@@ -1836,6 +1840,7 @@ fn fixture() -> Fixture {
 	};
 	let backend = Backend(Arc::new(State {
 		start_memory: None,
+		start_memory_error: None,
 		extra_context_sources: vec![],
 		conversation_memory: false,
 		source_receipts: false,
@@ -2825,6 +2830,41 @@ async fn initial_memory_is_searched_once_and_rehydrated_as_data(mut fixture: Fix
 		!serde_json::to_string(&fixture.run.context)
 			.unwrap()
 			.contains("initial memory")
+	);
+}
+
+/// Native memory never degrades: a Run-start recall failure fails the step and
+/// records no recall (#1450).
+#[rstest]
+#[case::transient(|| Error::TemporaryDatabase(Box::new(std::io::Error::other("pool timed out"))), true)]
+#[case::permanent(|| Error::Forbidden, false)]
+#[tokio::test]
+async fn run_start_memory_failure_propagates_without_recording_a_recall(
+	mut fixture: Fixture,
+	#[case] error: fn() -> Error,
+	#[case] temporary: bool,
+) {
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.start_memory_error = Some(error);
+	let result = Executor::new(&fixture.backend)
+		.advance(
+			&mut fixture.run,
+			fixture.backend.0.token,
+			&mut fixture.backend.clone(),
+		)
+		.await;
+	assert_eq!(
+		matches!(result, Err(Error::TemporaryDatabase(_))),
+		temporary
+	);
+	assert!(result.is_err());
+	assert!(
+		!fixture
+			.run
+			.context
+			.events()
+			.any(|event| matches!(event, ContextEvent::MemoryRecall { .. }))
 	);
 }
 
@@ -3949,7 +3989,6 @@ async fn summary_and_main_inference_use_the_registered_provider_maximum(
 	// its standalone request, with the output budget available to the summary.
 	fixture.run.context.push(ContextEvent::MemoryRecall {
 		sources: vec![],
-		unavailable: true,
 		content: None,
 	});
 	thinking_with_history(&mut fixture, 40);

@@ -82,6 +82,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<()> {
 			// current-origin reader. Queuing a writer behind it blocks that reader
 			// and creates a lock cycle across the indexer's independent scopes.
 			// Discovery skips busy banks before its page limit; recheck races here.
+			// The settings row at the end of this pass is skipped the same way.
 			if native::query(
 				&Query::select()
 					.column(Alias::new("id"))
@@ -251,18 +252,15 @@ pub(crate) async fn sweep(store: &Store) -> Result<()> {
 			)
 			.execute(&mut **lease.tx())
 			.await?;
-			native::query(
-				&Query::update()
-					.table(Alias::new("memory_bank_settings"))
-					.value_expr(
-						Alias::new("next_maintenance"),
-						Expr::value(now + Duration::seconds(30)),
-					)
-					.and_where(Expr::col("bank_id").eq(Expr::value(id)))
-					.to_string(PostgresQueryBuilder),
+			if !super::bank_settings::schedule_maintenance(
+				&mut lease,
+				id,
+				now + Duration::seconds(30),
 			)
-			.execute(&mut **lease.tx())
-			.await?;
+			.await?
+			{
+				tracing::debug!(bank = %id, "native memory maintenance left its due time: settings row is locked");
+			}
 			Ok(())
 		}
 		.await;

@@ -151,7 +151,7 @@ impl Pool {
 		let mut executor = self.operation(scope, || self.connection.begin()).await?;
 		super::scope::enter(executor.as_mut(), scope).await?;
 		Ok(Transaction(
-			Some(executor),
+			Some(Box::new(poison::Remembering::new(executor))),
 			self.clone(),
 			Default::default(),
 			0,
@@ -170,7 +170,7 @@ impl Pool {
 			.await?;
 		super::scope::enter(executor.as_mut(), scope).await?;
 		Ok(Transaction(
-			Some(executor),
+			Some(Box::new(poison::Remembering::new(executor))),
 			self.clone(),
 			Default::default(),
 			0,
@@ -628,6 +628,7 @@ impl Executor for InScope<'_> {
 	}
 }
 
+#[derive(Debug)]
 pub struct Execution(u64);
 impl Execution {
 	pub fn rows_affected(&self) -> u64 {
@@ -827,6 +828,7 @@ impl TransactionExecutor for Transaction {
 }
 
 pub(crate) mod distribution;
+mod poison;
 #[cfg(test)]
 pub(crate) mod probe;
 #[cfg(test)]

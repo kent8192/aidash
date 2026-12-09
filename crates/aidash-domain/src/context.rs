@@ -830,8 +830,6 @@ pub enum ContextEvent {
 	/// Bounded cross-Run memory recalled from the Task at Run start.
 	MemoryRecall {
 		sources: Vec<crate::memory::Evidence>,
-		#[serde(default)]
-		unavailable: bool,
 		/// Hydrated only for a provider request; never persisted in the Journal.
 		#[serde(skip)]
 		#[schemars(skip)]
