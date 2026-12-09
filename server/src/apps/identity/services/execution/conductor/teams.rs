@@ -297,6 +297,20 @@ pub(super) async fn conduct(
 	node_inputs: &[ConfirmedInput],
 ) -> Result<Value> {
 	let previous = saved(access, task.thread_id).await?;
+	// A document names a model only as id@version. A Participant on the Card's
+	// model runs with the Card's reasoning effort, so a Duty's chosen effort
+	// still reaches its worker (#1384).
+	let team: BTreeMap<String, Team> = team
+		.into_iter()
+		.map(|(id, mut t)| {
+			if let (Some(model), Some(card)) = (t.model.as_mut(), task.task_model.as_ref())
+				&& model.model == card.model
+			{
+				model.reasoning_effort = card.reasoning_effort;
+			}
+			(id, t)
+		})
+		.collect();
 
 	if op == "work_handoff" {
 		let mut state = previous.ok_or(Error::Forbidden)?;
@@ -633,6 +647,14 @@ pub(super) async fn conduct(
 			});
 			members.insert(id, m);
 			continue;
+		}
+		// An External Agent works only as a Work Queue worker. A hand-over to a
+		// member seat goes through the recipient read check, which an External
+		// Agent's subject never passes, so it is refused by name here (#1384).
+		if t.external {
+			return Err(Error::Refused(format!(
+				"{id} is an External Agent, which can only work as a Work Queue worker. Put it in a Work Queue or name an Agent."
+			)));
 		}
 		management.access.subjects = subjects.clone();
 		let instruction = format!(
@@ -1119,9 +1141,10 @@ pub(super) async fn participate(
 		));
 	}
 	let mut state = saved(access, root).await?.ok_or(Error::Forbidden)?;
-	let sub = native::query(
+	// Only a member of the Topology's live Subnode, in its Thread, may act.
+	native::query(
 		&Query::select()
-			.columns(["creator_run_id", "leader_agent_id", "leader_agent_version"].map(Alias::new))
+			.column(Alias::new("id"))
 			.from(Alias::new("subnodes"))
 			.and_where(Expr::col("id").eq(Expr::value(state.subnode.ok_or(Error::Forbidden)?.0)))
 			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
@@ -1131,31 +1154,7 @@ pub(super) async fn participate(
 	.fetch_optional(&mut **access.tx)
 	.await?
 	.ok_or(Error::Forbidden)?;
-	let who = if state.runtime.members.is_empty() && state.runtime.queues.is_empty() {
-		if op != "topology_request"
-			|| sub.try_get::<Option<String>>("leader_agent_id")?.as_deref()
-				!= Some(run.agent_id.as_str())
-			|| sub
-				.try_get::<Option<String>>("leader_agent_version")?
-				.as_deref() != Some(run.agent_version.as_str())
-		{
-			return Err(Error::Forbidden);
-		}
-		state.runtime.conductor = Some(sub.try_get("creator_run_id")?);
-		state
-			.document
-			.participants
-			.iter()
-			.find(|p| {
-				matches!(
-					p,
-					Participant::Agent { .. } | Participant::ExternalAgent { .. }
-				)
-			})
-			.ok_or(Error::Forbidden)?
-			.id()
-			.to_owned()
-	} else if let Some(id) = state
+	let who = if let Some(id) = state
 		.runtime
 		.members
 		.iter()

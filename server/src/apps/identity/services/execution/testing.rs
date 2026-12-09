@@ -103,20 +103,17 @@ pub async fn start_conducted_handoff(
 		)
 		.await
 		.map_err(|error| Error::Invalid(format!("handoff: {error:?}")))?;
-		let agent_task = handoff["task_id"]
-			.as_str()
-			.and_then(|id| Uuid::parse_str(id).ok())
-			.or_else(|| {
-				handoff["team_tasks"]
-					.as_array()
-					.and_then(|tasks| tasks.first())
-					.and_then(|task| task.as_str())
-					.and_then(|id| Uuid::parse_str(id).ok())
-			})
+		// Every Topology runs as a team (#1384), so the hand-over names the
+		// member Tasks the Conductor waits on.
+		let team_tasks: Vec<Uuid> = serde_json::from_value(handoff["team_tasks"].clone())
+			.map_err(|error| Error::Invalid(format!("handoff: {error}")))?;
+		let agent_task = *team_tasks
+			.first()
 			.ok_or_else(|| Error::Refused("The hand-over created no Agent Task.".into()))?;
 		// The worker would park the Conductor after a hand-over; do it here so
 		// the test's `worker_once` leases the Agent, never the Conductor.
-		run.recovery.handoff_task = Some(agent_task);
+		run.recovery.team_wait = true;
+		run.recovery.team_tasks = team_tasks;
 		run.suspend(|resume| WaitingState::TaskWait {
 			wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
 			cursor: 0,

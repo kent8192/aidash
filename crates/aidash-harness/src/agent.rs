@@ -3107,11 +3107,11 @@ connection: None,
 							store.save_run(run, token, "execution.media_deferred").await?;
 							return Ok(());
 						}
-						// A Conductor woken while its hand-over is out answers the person
-						// and sleeps again: the handed-over Task is no child of its Task,
-						// so without this the reply would be judged as the final answer
-						// (#1271 decision 16).
-						if run.agent_id == aidash_domain::tool::conductor::ID && run.recovery.handoff_task.is_some() {
+						// A Conductor woken while its hand-over or its team is out answers
+						// the person and sleeps again: the handed-over Tasks are no children
+						// of its Task, so without this the reply would be judged as the
+						// final answer (#1271 decision 16, #1384).
+						if run.agent_id == aidash_domain::tool::conductor::ID && (run.recovery.handoff_task.is_some() || run.recovery.team_wait) {
 							record_model_turn(run, &result.text, &[])?;
 							if !result.text.is_empty() {
 								self.publish_model_text(home.as_ref(), guard, run, token, &result.text).await?;
@@ -4054,11 +4054,23 @@ connection: None,
 						let input = inputs.last().is_some_and(|input| input.seq > observed);
 						let ThreadEvents { mut events, dropped } = store.workspace_events(run, cursor).await?;
 						let mut returned = None;
+                        let team_was_out = run.recovery.team_wait;
                         if run.recovery.team_wait {
                             let failed = events.iter().any(|event| run.recovery.team_tasks.contains(&event.task_id)
                                 && matches!(event.status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
-                            let wake = failed || events.iter().any(|event| event.duty_event.is_some())
-                                || inputs.iter().any(|msg| msg.seq > observed && msg.wakes_team());
+                            let duty = events.iter().any(|event| event.duty_event.is_some());
+                            let waking = || inputs.iter().filter(|msg| msg.seq > observed && msg.wakes_team());
+                            let wake = failed || duty || waking().next().is_some();
+                            // A person's message wakes the Conductor once; the team is still
+                            // out, so later waits keep watching only for its return, as a
+                            // one-Participant hand-over always did (#1271 decision 16, #1384).
+                            let person_only = run.agent_id == aidash_domain::tool::conductor::ID
+                                && wake && !failed && !duty && waking().all(|msg| !msg.is_data);
+                            if person_only {
+                                let latest = events.last().map_or(cursor, |e| e.generation);
+                                events.clear();
+                                run.recovery.thread_event_cursor = Some(latest);
+                            }
                             if !wake {
                                 let latest = events.last().map_or(cursor, |e| e.generation);
                                 let scanned = inputs.last().map_or(observed, |last| last.seq.max(observed));
@@ -4075,8 +4087,10 @@ connection: None,
                                 store.save_run(run, token, "execution.waiting_for_team").await?;
                                 return Ok(());
                             }
-                            run.recovery.team_wait = false;
-                            run.recovery.team_tasks.clear();
+                            if !person_only {
+                                run.recovery.team_wait = false;
+                                run.recovery.team_tasks.clear();
+                            }
                         }
 						if let Some(child) = run.recovery.handoff_task {
 							let latest = events.last().map_or(cursor, |e| e.generation);
@@ -4140,7 +4154,7 @@ connection: None,
 						// A Conductor that answered a person mid-hand-over resumes thinking, not
 						// inside `work_handoff`, so what woke it (its work return or a Duty
 						// event) comes as evidence instead.
-						let thinking_changes = matches!(resume, ResumeState::Thinking(_)) && (returned.is_some() || (run.agent_id == aidash_domain::tool::conductor::ID && run.recovery.handoff_task.is_some()));
+						let thinking_changes = matches!(resume, ResumeState::Thinking(_)) && (returned.is_some() || (run.agent_id == aidash_domain::tool::conductor::ID && (run.recovery.handoff_task.is_some() || team_was_out)));
 						if let Some(result) = returned { changes.push(result); }
 						if remote_changed {
 							changes.push(json!({"kind":"terminal_tasks_changed"}));
