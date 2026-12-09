@@ -670,7 +670,8 @@ def handle(request):
             for name in ('work', 'temp'):
                 fs = os.statvfs(volume(pod, name))
                 disk[name] = fs.f_blocks * fs.f_frsize
-            result = {'cpu':min(cpus), 'memory_bytes':min(memory), 'host_tasks':min(processes),
+            # The answer goes out as JSON, so the exact Fraction becomes a float here.
+            result = {'cpu':float(min(cpus)), 'memory_bytes':min(memory), 'host_tasks':min(processes),
                       'working_bytes':disk['work'], 'temporary_bytes':disk['temp']}
             expected = {k: request[k] for k in result}
             page_size = os.sysconf('SC_PAGE_SIZE')

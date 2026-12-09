@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 const JOBS: &str = "task_plan_node_stops";
 
-pub(super) async fn enqueue(
+pub(crate) async fn enqueue(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	card: Uuid,

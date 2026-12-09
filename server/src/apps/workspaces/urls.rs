@@ -66,6 +66,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(scratch::clear_layer)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(scratch::discard_layer)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(scratch::read)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(scratch::threads)
@@ -119,8 +121,6 @@ pub fn url_patterns() -> UnifiedRouter {
 			.endpoint(management::task_goal_change)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::task_create)
-			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
-			.endpoint(management::message_create)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::task_abandon)
 			.with_route_middleware(

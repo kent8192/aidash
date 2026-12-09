@@ -1,6 +1,6 @@
 //! Why a Task waits for room for its Task Pod, and for how long (#1384
 //! decisions 10 and 11).
-use super::super::super::models::task_pods::TaskPod;
+use super::super::super::models::task_pods::{TaskLayer, TaskPod};
 use crate::{Result, database::native::Transaction};
 use aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings;
 use aidash_domain::scratch::execution_pod::PodCapacity;
@@ -13,6 +13,7 @@ use reinhardt::{
 		QueryStatementBuilder as _,
 	},
 };
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 /// Holders named in a reason; the rest are counted.
@@ -49,7 +50,19 @@ pub(crate) async fn record(
 				.all_with_executor(&mut **tx)
 				.await
 				.map_err(DbError::from)?;
-			describe(&pods, task, settings)
+			let named = named_holders(&pods, task);
+			let details = details(tx, &named).await?;
+			let unsaved = TaskLayer::objects()
+				.filter(TaskLayer::field_scratch_space_id().eq(space))
+				.filter(TaskLayer::field_unsaved_at().is_not_null())
+				.filter(TaskLayer::field_discarded_at().is_null())
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(DbError::from)?
+				.into_iter()
+				.map(|layer| layer.id)
+				.collect();
+			describe(&pods, task, settings, &details, &unsaved)
 		}
 	};
 	let now = Utc::now();
@@ -97,7 +110,87 @@ pub(crate) async fn clear(tx: &mut Transaction, task: Uuid) -> Result<()> {
 	Ok(())
 }
 
-fn describe(pods: &[TaskPod], task: Uuid, settings: &ExecutionPodSettings) -> String {
+/// What a Task holding room is doing, for the reason a waiting Task reads.
+pub(super) struct Detail {
+	status: String,
+	/// The Task's Card, which the reason links.
+	thread: Uuid,
+	/// The Run's control or phase and when it last changed.
+	run: Option<(String, DateTime<Utc>)>,
+}
+
+/// The Tasks whose holders a reason names, largest first.
+fn named_holders(pods: &[TaskPod], task: Uuid) -> Vec<Uuid> {
+	let mut holders: Vec<&TaskPod> = pods
+		.iter()
+		.filter(|pod| pod.storage_bytes > 0 && pod.task_id.is_some_and(|id| id != task))
+		.collect();
+	holders.sort_by_key(|pod| std::cmp::Reverse(pod.storage_bytes));
+	holders
+		.into_iter()
+		.filter_map(|pod| pod.task_id)
+		.take(NAMED_HOLDERS)
+		.collect()
+}
+
+async fn details(tx: &mut Transaction, tasks: &[Uuid]) -> Result<HashMap<Uuid, Detail>> {
+	let mut found = HashMap::new();
+	for &id in tasks {
+		let Some(task) = crate::database::native::query(
+			&Query::select()
+				.columns(["status", "thread_id"])
+				.from("tasks")
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **tx)
+		.await?
+		else {
+			continue;
+		};
+		let status: String = task.try_get("status")?;
+		let thread: Uuid = task.try_get("thread_id")?;
+		let run = crate::database::native::query(
+			&Query::select()
+				.columns(["phase", "control", "updated_at"])
+				.from("task_executions")
+				.and_where(Expr::col("task_id").eq(Expr::value(id)))
+				.order_by("created_at", reinhardt::query::Order::Desc)
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **tx)
+		.await?
+		.map(|row| {
+			let phase: String = row.try_get("phase")?;
+			let control: String = row.try_get("control")?;
+			let since: DateTime<Utc> = row.try_get("updated_at")?;
+			Ok::<_, crate::Error>((if control == "ACTIVE" { phase } else { control }, since))
+		})
+		.transpose()?;
+		found.insert(
+			id,
+			Detail {
+				status,
+				thread,
+				run,
+			},
+		);
+	}
+	Ok(found)
+}
+
+fn lower(state: &str) -> String {
+	state.to_lowercase().replace('_', " ")
+}
+
+fn describe(
+	pods: &[TaskPod],
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+	details: &HashMap<Uuid, Detail>,
+	unsaved: &HashSet<Uuid>,
+) -> String {
 	let budget = settings.capacity();
 	let need = settings.task_capacity.unwrap_or_default();
 	let mut used = PodCapacity {
@@ -117,11 +210,32 @@ fn describe(pods: &[TaskPod], task: Uuid, settings: &ExecutionPodSettings) -> St
 			holders.push((
 				pod.storage_bytes as u64,
 				match pod.task_id {
-					Some(id) => format!(
-						"Task {id}: {} ({})",
-						gib(pod.storage_bytes as u64),
-						if running { "running" } else { "stopped" }
-					),
+					Some(id) => {
+						let size = gib(pod.storage_bytes as u64);
+						let short_id = id.to_string()[..8].to_owned();
+						// The product's Card link: the collaboration page of the Task's Thread.
+						let card = details.get(&id).map_or_else(String::new, |detail| {
+							format!(" (Card /collaboration?channel={})", detail.thread)
+						});
+						if pod.layer_id.is_some_and(|layer| unsaved.contains(&layer)) {
+							format!(
+								"Task {short_id}…{card}: {size} (could not be saved — discarding frees {size})"
+							)
+						} else {
+							let what = details.get(&id).map_or_else(String::new, |detail| {
+								let run = match &detail.run {
+									Some((state, since)) => format!(
+										"Run {} since {}",
+										lower(state),
+										since.format("%H:%M UTC")
+									),
+									None => "no Run".into(),
+								};
+								format!("Task {}, ", lower(&detail.status)) + &run + ", "
+							});
+							format!("Task {short_id}…{card}: {size} ({what}Pod {})", pod.state)
+						}
+					}
 					None => format!("spare Pod: {}", gib(pod.storage_bytes as u64)),
 				},
 			));
@@ -166,8 +280,13 @@ fn describe(pods: &[TaskPod], task: Uuid, settings: &ExecutionPodSettings) -> St
 	if more > 0 {
 		named.push(format!("{more} more"));
 	}
+	let hint = if unsaved.is_empty() {
+		""
+	} else {
+		" A Task Layer that could not be saved is listed on the Scratch Space page, where a person can discard it."
+	};
 	format!(
-		"The Task's Pod does not fit in its Scratch Space: {}. Held by: {}.",
+		"The Task's Pod does not fit in its Scratch Space: {}. Held by: {}.{hint}",
 		short.join("; "),
 		if named.is_empty() {
 			"nothing".into()
@@ -179,6 +298,87 @@ fn describe(pods: &[TaskPod], task: Uuid, settings: &ExecutionPodSettings) -> St
 
 #[cfg(test)]
 mod tests {
+	use super::*;
+
+	fn pod(task: Uuid, layer: Uuid, state: &str) -> TaskPod {
+		TaskPod::build()
+			.id(Uuid::new_v4())
+			.tenant("acme".to_owned())
+			.scratch_space_id(Uuid::nil())
+			.layer_id(Some(layer))
+			.task_id(Some(task))
+			.generation(1)
+			.state(state.to_owned())
+			.image("image".to_owned())
+			.cpu_millis(1000)
+			.memory_bytes(2 << 30)
+			.storage_bytes(20 << 30)
+			.lease_expires_at(None)
+			.last_active_at(Utc::now())
+			.finish()
+	}
+
+	#[test]
+	fn the_reason_says_what_each_holder_is_doing_and_which_layers_were_not_saved() {
+		let (paused, lost) = (Uuid::new_v4(), Uuid::new_v4());
+		let card = Uuid::new_v4();
+		let (paused_layer, lost_layer) = (Uuid::new_v4(), Uuid::new_v4());
+		let pods = [
+			pod(paused, paused_layer, "stopped"),
+			pod(lost, lost_layer, "lost"),
+		];
+		let since = DateTime::parse_from_rfc3339("2026-12-08T08:21:00Z")
+			.unwrap()
+			.with_timezone(&Utc);
+		let details = HashMap::from([(
+			paused,
+			Detail {
+				status: "RUNNING".into(),
+				thread: card,
+				run: Some(("PAUSED".into(), since)),
+			},
+		)]);
+		let settings = ExecutionPodSettings {
+			fallback_images: Vec::new(),
+			command_slots: 8,
+			scratch_space_id: Uuid::nil().to_string(),
+			image: "image".into(),
+			cpu: 8,
+			cpu_millis: None,
+			task_capacity: Some(PodCapacity {
+				cpu_millis: 1000,
+				memory_bytes: 2 << 30,
+				storage_bytes: 20 << 30,
+			}),
+			memory_bytes: 16 << 30,
+			capacity_bytes: 40 << 30,
+			docker_enabled: false,
+			tenant_id: None,
+		};
+		let reason = describe(
+			&pods,
+			Uuid::new_v4(),
+			&settings,
+			&details,
+			&HashSet::from([lost_layer]),
+		);
+		assert!(
+			reason.contains(&format!(
+				"Task {}… (Card /collaboration?channel={card}): 20.0 GiB (Task running, Run paused since 08:21 UTC, Pod stopped)",
+				&paused.to_string()[..8]
+			)),
+			"{reason}"
+		);
+		assert!(
+			reason.contains(&format!(
+				"Task {}…: 20.0 GiB (could not be saved — discarding frees 20.0 GiB)",
+				&lost.to_string()[..8]
+			)),
+			"{reason}"
+		);
+		assert!(reason.contains("Scratch Space page"), "{reason}");
+	}
+
 	#[test]
 	fn gib_keeps_one_decimal() {
 		assert_eq!(super::gib(20 << 30), "20.0 GiB");

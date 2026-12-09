@@ -100,7 +100,7 @@ pub(crate) async fn task_layer_checkpoints(
 	store: &Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> aidash_application::Result<()> {
-	use crate::apps::execution::repositories::task_pods::{checkpoints, cleanup};
+	use crate::apps::execution::repositories::task_pods::{checkpoints, cleanup, unsaved};
 
 	if store.capabilities.0.runner.is_none() {
 		return Ok(());
@@ -118,6 +118,9 @@ pub(crate) async fn task_layer_checkpoints(
 				}
 				if let Err(error) = cleanup::deliver(store).await {
 					tracing::warn!(%error, "Ended Task Layer cleanup failed");
+				}
+				if let Err(error) = unsaved::retake(store).await {
+					tracing::warn!(%error, "Ended Task Layer checkpoint retake failed");
 				}
 				if let Err(error) = cleanup::release(store).await {
 					tracing::warn!(%error, "Ended Task Layer volume release failed");

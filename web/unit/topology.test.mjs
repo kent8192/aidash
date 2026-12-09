@@ -195,7 +195,7 @@ test("a substituted ring returns at the replacement's local exit", () => {
   assert.equal(rounds("writer", "a"), undefined);
 });
 
-test("queued parallel and standalone queue shapes lay out, resolve roundLabels, and validate", () => {
+test("queued parallel shapes lay out, resolve roundLabels, and validate; a standalone queue is refused", () => {
   const parallelQueued = {
     participants: [
       { id: "ocr", agent: "ocr@1.0.0", why: "Extract document fields" },
@@ -228,17 +228,19 @@ test("queued parallel and standalone queue shapes lay out, resolve roundLabels, 
   assert.equal(drawn.regions[0].shape.queue, "ingest-docs");
   assert.equal(roundLabels(parallelQueued)("ocr", "ocr"), undefined);
 
-  const standaloneQueue = {
+  const queuedLoop = {
     ...parallelQueued,
     shape: {
-      body: {
-        loop: {
-          body: { chain: ["ocr", "verify"], why: "Extract and check" },
-          rounds: 2,
+      parallel: {
+        queue: "ingest-docs",
+        body: {
+          loop: {
+            body: { chain: ["ocr", "verify"], why: "Extract and check" },
+            rounds: 2,
+          },
+          why: "Iterative check",
         },
-        why: "Iterative check",
       },
-      queue: "ingest-docs",
       why: "Queued loop",
     },
     participants: [
@@ -260,12 +262,23 @@ test("queued parallel and standalone queue shapes lay out, resolve roundLabels, 
     ],
     exit_points: ["verify"],
   };
-  assert.equal(shapeName(standaloneQueue.shape), "queue");
-  assert.deepEqual(checkDocument(JSON.stringify(standaloneQueue)), []);
-  const standaloneDrawn = layout(standaloneQueue);
-  assert.equal(standaloneDrawn.regions[0].shape.name, "queue");
-  assert.equal(standaloneDrawn.regions[0].shape.queue, "ingest-docs");
-  assert.equal(roundLabels(standaloneQueue)("verify", "ocr"), 2);
+  assert.equal(shapeName(queuedLoop.shape), "parallel");
+  assert.deepEqual(checkDocument(JSON.stringify(queuedLoop)), []);
+  const queuedDrawn = layout(queuedLoop);
+  assert.equal(queuedDrawn.regions[0].shape.name, "parallel");
+  assert.equal(queuedDrawn.regions[0].shape.queue, "ingest-docs");
+  assert.equal(roundLabels(queuedLoop)("verify", "ocr"), 2);
+
+  // A Work Queue is not a shape of its own (#1397).
+  const standaloneQueue = {
+    ...queuedLoop,
+    shape: {
+      queue: "ingest-docs",
+      body: queuedLoop.shape.parallel.body,
+      why: "Queued loop",
+    },
+  };
+  assert.notDeepEqual(checkDocument(JSON.stringify(standaloneQueue)), []);
 });
 
 test("queued star.spokes with subgraph and external_agent lays out and validates load_balancing", () => {
@@ -400,9 +413,8 @@ test("queued star.spokes with subgraph and external_agent lays out and validates
     completion_criteria: "Done",
     why: "Inner",
   });
-  assert.ok(
-    checkDocument(JSON.stringify(nested)).some((e) => e.includes("nest")),
-  );
+  // A queue body cannot be a Work Queue: it is not a shape (#1397).
+  assert.notDeepEqual(checkDocument(JSON.stringify(nested)), []);
 });
 
 test("the queue limit stays out of the document the editor sends", () => {

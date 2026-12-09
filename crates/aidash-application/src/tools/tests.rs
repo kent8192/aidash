@@ -657,7 +657,7 @@ async fn strict_task_wait_with_no_trigger_waits_for_own_tasks(
 	#[case] input: Value,
 ) {
 	let wait = builtins().remove("task_wait").unwrap();
-	super::check_call_arguments(&wait.specification().parameters, &input).unwrap();
+	super::check_call_arguments("test", &wait.specification().parameters, &input).unwrap();
 	let ctx = ToolContext {
 		run: &fixture.run,
 		operations: &fixture.operations,
@@ -705,7 +705,7 @@ fn conducted_discovery_offers_filters_that_registry_search_accepts() {
 	assert!(!filters.contains_key("skill"));
 	for field in filters.keys() {
 		let input = json!({(field):"example"});
-		super::check_call_arguments(&spec.parameters, &input).unwrap();
+		super::check_call_arguments("test", &spec.parameters, &input).unwrap();
 		// `node` scopes a Conductor's lookup and is removed before the search.
 		if field != "node" {
 			serde_json::from_value::<aidash_domain::registry::Search>(input).unwrap();
@@ -722,14 +722,14 @@ fn conducted_goal_can_omit_the_topology_but_cannot_name_an_empty_one() {
 		json!({"goal":"Publish the report","saved_topology":null}),
 		json!({"goal":"Publish the report","saved_topology":{"id":"report-team","version":"1.0.0"}}),
 	] {
-		super::check_call_arguments(&schema, &input).unwrap();
+		super::check_call_arguments("test", &schema, &input).unwrap();
 	}
 	for input in [
 		json!({"goal":"Publish the report","saved_topology":{"id":"","version":""}}),
 		json!({"goal":"Publish the report","saved_topology":{"id":"report-team"}}),
 	] {
 		assert!(matches!(
-			super::check_call_arguments(&schema, &input),
+			super::check_call_arguments("test", &schema, &input),
 			Err(Error::Invalid(_))
 		));
 	}
@@ -752,7 +752,7 @@ fn scratch_configuration_preserves_the_explicit_default_image() {
 #[case::wrong_type(json!({"kind":"thread","id":"x","offset":"secret-value"}), "invalid arguments: /offset: expected integer, got string")]
 fn schema_mismatch_names_the_field_without_its_value(#[case] input: Value, #[case] expected: &str) {
 	// Act
-	let result = super::check_call_arguments(&builtins()["thread_read"].schema, &input);
+	let result = super::check_call_arguments("test", &builtins()["thread_read"].schema, &input);
 	// Assert
 	let Err(Error::Invalid(message)) = result else {
 		panic!("expected a Rejected Call, got {result:?}");
@@ -769,7 +769,7 @@ fn a_nul_argument_is_a_correctable_rejected_call() {
 	let input = json!({
 		aidash_domain::provider::NUL_ARGUMENTS_MARKER: ["command", "path", "body"],
 	});
-	let result = super::check_call_arguments(&json!({"type":"object"}), &input);
+	let result = super::check_call_arguments("test", &json!({"type":"object"}), &input);
 	let Err(Error::Invalid(message)) = result else {
 		panic!("expected a Rejected Call, got {result:?}");
 	};
@@ -781,7 +781,9 @@ fn a_nul_argument_is_a_correctable_rejected_call() {
 /// A schema that does not compile is left to the tool's own check.
 #[rstest]
 fn an_uncompilable_schema_does_not_reject_a_call() {
-	assert!(super::check_call_arguments(&json!({"type":"no-such-type"}), &json!({})).is_ok());
+	assert!(
+		super::check_call_arguments("test", &json!({"type":"no-such-type"}), &json!({})).is_ok()
+	);
 }
 
 #[rstest]
@@ -1761,4 +1763,74 @@ fn attachment_copy_checks_an_optional_expected_digest(
 		"{}",
 		tool.schema
 	);
+}
+
+/// The tools that need a selector: a call with none, or only nulls, is a Rejected Call that
+/// says what the tool needs; a valid call passes (#1420, #1422).
+#[rstest]
+#[case::thread_search("thread_search", json!({"query":"x"}), "exactly one of query or image")]
+#[case::workspace_search("workspace_search", json!({"query":"x"}), "exactly one of query or image")]
+#[case::reference_upload("reference_upload", json!({"files":[{"path":"a.txt","data":"YQ=="}]}), "one of files or all of thread, filename, media_type, idempotency_key and data")]
+#[case::data_protection_set("data_protection_set", json!({"level":"no_training"}), "one of level, allow_keyless_endpoints, forbid_keyless_endpoints, allow_plan_connections, forbid_plan_connections or policy")]
+fn selector_rules_reject_a_call_without_a_selector(
+	#[case] name: &str,
+	#[case] valid: Value,
+	#[case] needs: &str,
+) {
+	let schema = builtins().remove(name).unwrap().specification().parameters;
+	selector_rule_rejects_and_accepts(name, &schema, valid, needs);
+}
+
+#[rstest]
+fn the_file_read_selector_rule_rejects_a_call_without_a_selector() {
+	let mut schema = json!({"type":"object","properties":{"path":{"type":"string"},"drive":{"type":"object"},"file_id":{"type":"string"},"offset":{"type":"integer"}},"additionalProperties":false});
+	super::with_selector_rule("file_read", &mut schema);
+	// `attachment_id` is not declared here, so the rule leaves it out.
+	selector_rule_rejects_and_accepts(
+		"file_read",
+		&schema,
+		json!({"path":"a.txt"}),
+		"one of path, drive or file_id",
+	);
+}
+
+fn selector_rule_rejects_and_accepts(name: &str, schema: &Value, valid: Value, needs: &str) {
+	let fields = schema["properties"].as_object().unwrap();
+	let expected = format!("invalid arguments: {name} needs {needs}; the call had none");
+	for input in [
+		json!({}),
+		Value::Object(fields.keys().map(|f| (f.clone(), Value::Null)).collect()),
+	] {
+		assert!(
+			matches!(super::check_call_arguments(name, schema, &input), Err(Error::Invalid(m)) if m == expected),
+			"{name}: {input}"
+		);
+	}
+	super::check_call_arguments(name, schema, &valid).unwrap();
+}
+
+#[rstest]
+#[case("thread_search")]
+#[case("workspace_search")]
+fn a_search_with_both_a_query_and_an_image_is_rejected(#[case] name: &str) {
+	let schema = builtins().remove(name).unwrap().specification().parameters;
+	let input = json!({"query":"x","image":{"expected_digest":"d"}});
+	assert!(matches!(
+		super::check_call_arguments(name, &schema, &input),
+		Err(Error::Invalid(m)) if m == format!("invalid arguments: {name} needs exactly one of query or image; the call had both")
+	));
+}
+
+#[test]
+fn an_incomplete_attachment_upload_says_what_it_had() {
+	let schema = builtins()
+		.remove("reference_upload")
+		.unwrap()
+		.specification()
+		.parameters;
+	let input = json!({"thread":"t","filename":"a.txt"});
+	assert!(matches!(
+		super::check_call_arguments("reference_upload", &schema, &input),
+		Err(Error::Invalid(m)) if m.ends_with("the call had only thread and filename")
+	));
 }

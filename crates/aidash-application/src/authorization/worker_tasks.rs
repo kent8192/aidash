@@ -30,7 +30,7 @@ pub enum OwnTaskRefusal {
 }
 fn block_kind(block: &ReadBlock) -> String {
 	match block {
-		ReadBlock::Source { kind, .. } => kind.clone(),
+		ReadBlock::Source { kind, .. } | ReadBlock::Removed { kind, .. } => kind.clone(),
 		ReadBlock::Definition(_) => "definition".into(),
 		ReadBlock::RemoteRead => "read from another Node".into(),
 		ReadBlock::SemanticRead => "semantic".into(),

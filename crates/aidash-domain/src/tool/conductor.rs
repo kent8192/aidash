@@ -8,6 +8,7 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 	"task_plan_confirm",
 	"task_plan_reject",
 	"task_plan_observe",
+	"team_stop",
 ];
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
@@ -67,8 +68,12 @@ pub fn remote_exclusion(operation: &str) -> Option<&'static str> {
 /// A document that names no external Node or External Agent can be applied
 /// without requesting an additional grant approval. Agent tools and Secrets
 /// belong exclusively to Registry definitions (ADR 0193).
+///
+/// A document that does not pass `decode` grants nothing either: `topology_apply`
+/// refuses it with the violated rule, so asking a person to approve it first
+/// would only park the Conductor in front of a call that cannot succeed (#1439).
 pub fn grants_nothing(document: &str) -> bool {
-	crate::topology::decode(document).is_ok_and(|doc| {
+	crate::topology::decode(document).map_or(true, |doc| {
 		doc.participants.iter().all(|p| {
 			matches!(
 				p,
@@ -203,6 +208,20 @@ mod tests {
 		let summary = approval_summary(&args);
 		assert!(summary.contains(node));
 		assert!(summary.contains(&crate::registry::rules::digest(&args)));
+	}
+
+	#[test]
+	fn a_document_that_will_be_refused_asks_no_person_first() {
+		// A Node seat needs an approval; the same seat in a document the
+		// validation refuses does not, because the refusal grants nothing.
+		let node = "aidash://receiver/peer";
+		let valid = serde_json::json!({"participants":[{"id":"exit","node":node,"why":"supplier"}],"shape":{"one":"exit","why":"supplier"},"threads":[],"entry_points":["exit"],"exit_points":["exit"],"why_entry_exit":"supplier"});
+		assert!(!grants_nothing(&valid.to_string()));
+		let mut refused = valid.clone();
+		refused["unknown_field"] = serde_json::json!(true);
+		assert!(crate::topology::decode(&refused.to_string()).is_err());
+		assert!(grants_nothing(&refused.to_string()));
+		assert!(grants_nothing("not json"));
 	}
 
 	#[test]

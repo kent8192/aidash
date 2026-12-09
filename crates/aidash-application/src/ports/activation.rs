@@ -49,6 +49,21 @@ pub trait SchedulingScope: Send {
 	/// First undelivered thread event's coalesced wake time.
 	async fn thread_event_after(&mut self, run: Uuid, cursor: i64)
 	-> Result<Option<DateTime<Utc>>>;
+	/// Whether the Run accepted after sequence `seq` an input that wakes a team wait
+	/// (a person's message, a team notice, a Node question); data inputs do not.
+	async fn team_input_after(&mut self, run: Uuid, seq: i64) -> Result<bool> {
+		self.input_after(run, seq).await
+	}
+	/// First undelivered event that can end a team wait on `tasks`: a terminal status of
+	/// one of them or a Duty event. Same coalesced wake time as `thread_event_after`.
+	async fn team_event_after(
+		&mut self,
+		run: Uuid,
+		cursor: i64,
+		_tasks: &[Uuid],
+	) -> Result<Option<DateTime<Utc>>> {
+		self.thread_event_after(run, cursor).await
+	}
 	async fn approval(&mut self, id: Uuid) -> Result<Option<Approval>>;
 	async fn dependencies_ready(&mut self, task: Uuid) -> Result<bool>;
 	/// Compare revision, install the lease, advance revision and persist recovery state.

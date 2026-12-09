@@ -252,6 +252,15 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 					.map(|member| json!({"id":member["id"],"version":member["version"]})),
 			)
 		})
+		// A Skill shared by several bundles is listed once: a repeated entry is
+		// refused as CATALOG_APPROVAL_DUPLICATE.
+		.fold(Vec::<serde_json::Value>::new(), |mut unique, entry| {
+			if !unique.contains(&entry) {
+				unique.push(entry);
+			}
+			unique
+		})
+		.into_iter()
 		.map(|entry| json!({"entry":entry,"enabled":true,"expected_revision":0}))
 		.collect::<Vec<_>>();
 	let (status, body) = request(

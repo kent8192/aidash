@@ -97,7 +97,7 @@ impl Access {
 			return Ok(false);
 		};
 		Ok(match block {
-			ReadBlock::Source { kind, id } => {
+			ReadBlock::Source { kind, id } | ReadBlock::Removed { kind, id } => {
 				crate::apps::identity::models::AuthorizationRunRead::for_run(self.tx.as_mut(), run)
 					.await?
 					.iter()
@@ -238,7 +238,9 @@ impl Access {
 		.map_err(Into::into)
 	}
 	pub(crate) async fn message_delivery_visible(&mut self, message: &Message) -> Result<bool> {
-		match (self.read_run, message.run_id) {
+		// Inside a walk the question is whether the publication reached the Run whose reads are
+		// being checked, not the reader's own Run (#1430).
+		match (self.walking_run.or(self.read_run), message.run_id) {
 			(Some(run), Some(writer)) if run != writer => {
 				crate::apps::execution::models::RunInput::exchange_visible(
 					&mut **self.tx,

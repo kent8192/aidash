@@ -231,6 +231,16 @@ impl AimdScaler {
 		}
 	}
 
+	/// Lower an untouched start to the number of runnable items when that is
+	/// smaller (#1403 decision 1): a queue of two items starts at two, not four.
+	/// A scaler that has already seen a round or a congestion keeps what it learned.
+	pub fn start_within(&mut self, runnable: usize) {
+		if self.ssthresh.is_none() && self.round_started_at.is_none() {
+			let runnable = u32::try_from(runnable).unwrap_or(u32::MAX).max(1);
+			self.current_limit = self.current_limit.min(runnable);
+		}
+	}
+
 	/// The dispatch ceiling: the learned limit under the person's cap, at least 1.
 	pub fn effective_limit(&self) -> u32 {
 		let mut limit = self.current_limit.max(1);
@@ -561,6 +571,9 @@ impl WorkQueueState {
 		if specs.is_empty() {
 			return Err("Provide at least one item to enqueue.".into());
 		}
+		if self.wave_counter == 0 {
+			self.scaler.start_within(specs.len());
+		}
 		self.wave_counter = self.wave_counter.saturating_add(1);
 		let wave = wave_name
 			.filter(|w| !w.trim().is_empty())
@@ -696,19 +709,30 @@ impl WorkQueueState {
 		summary: Option<String>,
 		acp: Option<AcpItemMetadata>,
 	) {
-		if let Some(item) = self.items.get_mut(item_id) {
-			item.status = QueueItemStatus::Completed;
-			item.summary = summary;
-			item.error = None;
-			item.acp = acp;
+		let Some(item) = self.items.get_mut(item_id) else {
+			return;
+		};
+		// A cancelled or already settled item is final: a late settlement of
+		// its child Task must not revive it.
+		if item.status.is_terminal() {
+			return;
 		}
+		item.status = QueueItemStatus::Completed;
+		item.summary = summary;
+		item.error = None;
+		item.acp = acp;
 		self.circuit_breaker.on_success();
 	}
 
 	/// Record a transient environment/429 error: re-queue for retry. Congestion reaches
 	/// the scaler through evaluation signals, not through the item.
 	pub fn record_transient_failure(&mut self, item_id: &str, error: String) {
-		if let Some(item) = self.items.get_mut(item_id) {
+		if self.stopped {
+			return;
+		}
+		if let Some(item) = self.items.get_mut(item_id)
+			&& !item.status.is_terminal()
+		{
 			item.status = QueueItemStatus::Pending;
 			item.error = Some(error);
 		}
@@ -717,9 +741,12 @@ impl WorkQueueState {
 	/// Record a logical item failure (e.g., corrupt file or unmet Goal). Does not halt siblings
 	/// unless the initial consecutive-failure circuit breaker trips.
 	pub fn record_logical_failure(&mut self, item_id: &str, error: String) -> bool {
-		if let Some(item) = self.items.get_mut(item_id) {
-			item.status = QueueItemStatus::Failed;
-			item.error = Some(error.clone());
+		match self.items.get_mut(item_id) {
+			Some(item) if !item.status.is_terminal() => {
+				item.status = QueueItemStatus::Failed;
+				item.error = Some(error.clone());
+			}
+			_ => return self.circuit_breaker.tripped,
 		}
 		let tripped = self.circuit_breaker.on_logical_failure(&error);
 		if tripped {
@@ -808,9 +835,11 @@ impl WorkQueueState {
 		}
 	}
 
-	/// Cancel all pending items and mark the queue stopped (used for `Stop this flow`).
-	/// Returns child Task IDs of currently running items so the host propagates cancellation.
-	pub fn stop_flow(&mut self, reason: &str) -> Vec<uuid::Uuid> {
+	/// Close the queue: nothing new is enqueued or dispatched, and every
+	/// unsettled item reads cancelled. A Flow stop, a Card stop and a cancelled
+	/// Conductor Run all close queues this way (#1408, #1396). Returns the child
+	/// Task IDs of the items that were under way, whose Runs the host cancels.
+	pub fn close(&mut self, reason: &str) -> Vec<uuid::Uuid> {
 		self.stopped = true;
 		self.cancel_pending(reason);
 		let mut running_tasks = Vec::new();
@@ -1096,7 +1125,9 @@ mod tests {
 	#[test]
 	fn dispatch_is_held_until_retry_after_even_inside_the_holdoff() {
 		let mut q = WorkQueueState::new("q", None);
-		q.enqueue_wave(None, vec![spec("a"), spec("b")]).unwrap();
+		// Four runnable items keep the start at 4, so one Throttle halves it to 2.
+		q.enqueue_wave(None, vec![spec("a"), spec("b"), spec("c"), spec("d")])
+			.unwrap();
 		q.evaluate(congested(Some(t(120))), t(0));
 		assert!(q.next_dispatch_batch(admit(t(119))).is_empty());
 		assert_eq!(q.next_dispatch_batch(admit(t(120))).len(), 2);
@@ -1296,7 +1327,7 @@ mod tests {
 	}
 
 	#[test]
-	fn stop_flow_cancels_pending_and_returns_running_child_tasks() {
+	fn close_cancels_pending_and_returns_running_child_tasks() {
 		let mut q = WorkQueueState::new("slide-sections", None);
 		q.enqueue_wave(None, vec![spec("ch-01"), spec("ch-02"), spec("ch-03")])
 			.unwrap();
@@ -1305,9 +1336,35 @@ mod tests {
 		let t2 = uuid::Uuid::new_v4();
 		q.bind_child_task(&batch[0], t1);
 		q.bind_child_task(&batch[1], t2);
-		let running = q.stop_flow("User stopped flow");
+		let running = q.close("User stopped flow");
 		assert_eq!(running.len(), 2);
 		assert!(running.contains(&t1) && running.contains(&t2));
 		assert_eq!(q.manifest("wave-1").cancelled, 3);
+		// A closed queue dispatches and accepts nothing more.
+		assert!(q.next_dispatch_batch(admit(t(0))).is_empty());
+		assert_eq!(q.runnable_count(), 0);
+		assert!(q.enqueue_wave(None, vec![spec("ch-04")]).is_err());
+	}
+	#[test]
+	fn the_start_is_lowered_to_the_runnable_count_of_the_first_wave() {
+		let mut q = WorkQueueState::new("q", None);
+		q.enqueue_wave(None, vec![spec("a"), spec("b")]).unwrap();
+		assert_eq!(q.scaler.effective_limit(), 2);
+		q.enqueue_wave(None, vec![spec("c"), spec("d"), spec("e")])
+			.unwrap();
+		assert_eq!(q.scaler.effective_limit(), 2, "only the start is lowered");
+	}
+
+	#[test]
+	fn a_late_settlement_cannot_revive_a_cancelled_item() {
+		let mut q = WorkQueueState::new("q", None);
+		q.enqueue_wave(None, vec![spec("a"), spec("b")]).unwrap();
+		q.next_dispatch_batch(admit(t(0)));
+		q.close("User stopped flow");
+		q.record_success("a", Some("late".into()), None);
+		q.record_transient_failure("b", "late".into());
+		assert_eq!(q.manifest("wave-1").cancelled, 2);
+		assert_eq!(q.circuit_breaker.successes, 0);
+		assert_eq!(q.runnable_count(), 0);
 	}
 }

@@ -400,6 +400,65 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.await
 			.map_err(aidash_application::Error::from)?)
 	}
+	async fn team_input_after(&mut self, run: Uuid, seq: i64) -> aidash_application::Result<bool> {
+		use aidash_domain::run_input::{SUBNODE_RESULT_PREFIX, TEAM_CONTEXT_PREFIX};
+		// Mirrors `RunInput::wakes_team`: these keys are data that never wakes a team.
+		let mut wakes = Condition::all();
+		for prefix in [
+			SUBNODE_RESULT_PREFIX,
+			TEAM_CONTEXT_PREFIX,
+			crate::apps::execution::models::input_ledger::BACKGROUND_EXIT_PREFIX,
+		] {
+			wakes = wakes.add(Expr::col("idempotency_key").not_like(format!("{prefix}%")));
+		}
+		let newer = Query::select()
+			.expr(Expr::value(1_i64))
+			.from(Alias::new("run_inputs"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("seq").gt(Expr::value(seq)))
+			.cond_where(wakes)
+			.to_owned();
+		exists(self.tx.executor(), newer).await.map_err(Into::into)
+	}
+	async fn team_event_after(
+		&mut self,
+		run: Uuid,
+		cursor: i64,
+		tasks: &[Uuid],
+	) -> aidash_application::Result<Option<DateTime<Utc>>> {
+		// Terminal statuses the harness treats as ending a team wait.
+		const ENDING: [&str; 5] = ["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"];
+		let mut reasons = Condition::any().add(Expr::col("reason").like("duty_event:%"));
+		for task in tasks {
+			for status in ENDING {
+				reasons =
+					reasons.add(Expr::col("reason").eq(format!("thread_task:{task}:{status}")));
+			}
+		}
+		let (sql, values) = Query::select()
+			.column(Alias::new("created_at"))
+			.from(Alias::new("run_activations"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("generation").gt(Expr::value(cursor)))
+			.cond_where(reasons)
+			.order_by(Alias::new("generation"), Order::Asc)
+			.limit(1)
+			.build(PostgresQueryBuilder);
+		let row = self
+			.tx
+			.executor()
+			.fetch_optional(&sql, convert_values(values))
+			.await
+			.map_err(Error::from)?;
+		row.map(|row| {
+			let value = QueryRow::from_backend_row(row).data;
+			let at: DateTime<Utc> =
+				serde_json::from_value(value["created_at"].clone()).map_err(Error::from)?;
+			Ok::<DateTime<Utc>, Error>(at + chrono::Duration::seconds(2))
+		})
+		.transpose()
+		.map_err(Into::into)
+	}
 	async fn thread_event_after(
 		&mut self,
 		run: Uuid,

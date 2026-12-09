@@ -42,6 +42,7 @@ struct Scope {
 	calls: Vec<String>,
 	fail: Option<String>,
 	deny: Option<String>,
+	refusal: Option<crate::ports::authorization::guard::RunRefusal>,
 	changed: Option<String>,
 	reference_available: bool,
 }
@@ -77,6 +78,7 @@ fn scope() -> Scope {
 		calls: vec![],
 		fail: None,
 		deny: None,
+		refusal: None,
 		changed: None,
 		reference_available: true,
 	}
@@ -153,6 +155,17 @@ impl RunGuardScope for Scope {
 	async fn run_visible(&mut self, _: &RunMetadata) -> Result<bool> {
 		self.record("visible")?;
 		Ok(self.visible)
+	}
+	async fn run_refusal(
+		&mut self,
+		_: &RunMetadata,
+	) -> Result<crate::ports::authorization::guard::RunRefusal> {
+		self.record("refusal")?;
+		Ok(self.refusal.clone().unwrap_or(
+			crate::ports::authorization::guard::RunRefusal::Authority {
+				check: "run.read".into(),
+			},
+		))
 	}
 	async fn task_read(&mut self, id: Uuid) -> Result<Task> {
 		self.record("task_read")?;
@@ -365,9 +378,9 @@ async fn hidden_run_stops_before_any_registry_disclosure(mut scope: Scope, run: 
 	scope.visible = false;
 	assert!(matches!(
 		authorize(&mut scope, &run, true).await,
-		Err(Error::Forbidden)
+		Err(Error::AuthorityRefused(_))
 	));
-	assert_eq!(scope.calls, ["visible"]);
+	assert_eq!(scope.calls, ["visible", "refusal"]);
 }
 #[rstest]
 #[tokio::test]
@@ -536,4 +549,55 @@ async fn a_withdrawn_definition_refuses_authorize_as_forbidden(mut scope: Scope,
 		authorize(&mut scope, &run, true).await,
 		Err(Error::Forbidden)
 	));
+}
+
+#[rstest]
+#[case::run_policy(None, "run.read")]
+#[case::read_policy(
+	Some(crate::ports::authorization::guard::RunRefusal::Authority { check: "message read".into() }),
+	"message read"
+)]
+#[tokio::test]
+async fn a_refused_read_walk_pauses_the_run_naming_its_check(
+	mut scope: Scope,
+	run: RunMetadata,
+	#[case] refusal: Option<crate::ports::authorization::guard::RunRefusal>,
+	#[case] check: &str,
+) {
+	scope.visible = false;
+	scope.refusal = refusal;
+	let error = authorize(&mut scope, &run, true).await.unwrap_err();
+	assert!(
+		matches!(&error, Error::AuthorityRefused(refusal)
+			if refusal.tool == "step admission" && refusal.action.as_deref() == Some(check)),
+		"{error:?}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_read_that_is_gone_fails_the_step_naming_its_check_and_never_pauses(
+	mut scope: Scope,
+	run: RunMetadata,
+) {
+	scope.visible = false;
+	scope.refusal = Some(crate::ports::authorization::guard::RunRefusal::Removed {
+		check: "message read".into(),
+	});
+	let error = authorize(&mut scope, &run, true).await.unwrap_err();
+	assert!(
+		matches!(&error, Error::Conflict(message) if message.contains("step admission: message read refused")),
+		"{error:?}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn failure_delivery_proceeds_past_a_read_that_is_gone(mut scope: Scope, run: RunMetadata) {
+	// Delivering a failure only closes the Task, so a gone source must not strand it.
+	scope.visible = false;
+	scope.refusal = Some(crate::ports::authorization::guard::RunRefusal::Removed {
+		check: "message read".into(),
+	});
+	authorize(&mut scope, &run, false).await.unwrap();
 }

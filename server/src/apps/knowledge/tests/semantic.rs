@@ -2154,7 +2154,7 @@ fn isolated_application(
 	#[with(database.clone())]
 	runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),runtime.clone())]
 	application: common::ApplicationFuture,
 ) -> common::ApplicationFuture {
 	let _ = (environment, database, runtime);

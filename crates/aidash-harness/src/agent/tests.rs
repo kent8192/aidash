@@ -115,6 +115,8 @@ struct State {
 	semantic_failure: Mutex<Option<(bool, aidash_domain::semantic::Failure)>>,
 	requests: Mutex<Vec<ModelRequest>>,
 	workspace_events: Mutex<Vec<ThreadEvent>>,
+	/// The Task Plan activity the store reports for a Conductor Run.
+	plan_activity: Mutex<Option<aidash_application::ports::execution::PlanActivity>>,
 	/// How many older events the store left out of `workspace_events`.
 	events_dropped: AtomicU64,
 	owned_tasks_pending: AtomicBool,
@@ -430,6 +432,12 @@ fn unexpected(operation: &str) -> ! {
 
 #[async_trait]
 impl ExecutionStore for Backend {
+	async fn task_plan_activity(
+		&self,
+		_: &Run,
+	) -> Result<Option<aidash_application::ports::execution::PlanActivity>> {
+		Ok(self.0.plan_activity.lock().unwrap().clone())
+	}
 	async fn duty_script(&self, _: &Run) -> Result<aidash_domain::duties::scripts::TaskScript> {
 		Ok(self.0.duty_script.clone())
 	}
@@ -1846,6 +1854,7 @@ fn fixture() -> Fixture {
 		semantic_failure: Mutex::new(None),
 		requests: Mutex::new(vec![]),
 		workspace_events: Mutex::new(vec![]),
+		plan_activity: Mutex::new(None),
 		events_dropped: AtomicU64::new(0),
 		owned_tasks_pending: AtomicBool::new(false),
 		token,
@@ -7753,6 +7762,55 @@ async fn arguments_outside_the_schema_are_a_rejected_call(
 	assert_ne!(fixture.run.phase(), RunPhase::Failed);
 }
 
+/// A call that gives none of the selectors a tool needs is a Rejected Call from the rule in the
+/// schema the model was shown: the model gets a message built from the rule, no invocation starts
+/// and the Run goes on (#1420, #1422).
+#[rstest]
+#[case::empty(json!({}), "invalid arguments: file_read needs one of path, drive or file_id; the call had none")]
+#[case::null(json!({"path":null,"drive":null,"file_id":null}), "invalid arguments: file_read needs one of path, drive or file_id; the call had none")]
+#[tokio::test]
+async fn a_call_without_a_required_selector_is_a_rejected_call(
+	mut fixture: Fixture,
+	#[case] arguments: Value,
+	#[case] expected: &str,
+) {
+	// Arrange: `Advertised` fails the test if the call is ever invoked.
+	let mut parameters = json!({"type":"object","properties":{"path":{"type":"string"},"drive":{"type":"object"},"file_id":{"type":"string"},"offset":{"type":"integer"}},"additionalProperties":false});
+	aidash_application::tools::with_selector_rule("file_read", &mut parameters);
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.tools_by_alias
+		.insert(
+			"file_read".into(),
+			Arc::new(Advertised {
+				specification: ToolSpec {
+					name: "file_read".into(),
+					description: "Fixture reader.".into(),
+					parameters,
+				},
+				contract: aidash_domain::tool::builtin_contract("file_read")
+					.expect("declared builtin"),
+			}),
+		);
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "file_read", arguments)],
+	);
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+	// Assert
+	assert!(
+		fixture.run.context.events().any(|event| matches!(
+			event,
+			ContextEvent::Tool { result, .. } if result == &json!({"error":expected})
+		)),
+		"{:?}",
+		fixture.run.context.events().collect::<Vec<_>>()
+	);
+	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
+	assert_ne!(fixture.run.phase(), RunPhase::Failed);
+}
+
 /// Argument text a provider returned that is not a JSON object is a Rejected Call before
 /// every other check: the model gets where it breaks, the call is in the Context Journal, no
 /// invocation starts, the Run goes on, and the next call of the same response still runs
@@ -8027,4 +8085,153 @@ fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fix
 	observe_tool_result(run, &call, &mut error.clone(), true);
 	assert_eq!(run.control, RunControl::Paused);
 	assert!(run.error.as_deref().unwrap().contains("Repeat Pause"));
+}
+
+fn plan_activity(
+	wait_tasks: Vec<Uuid>,
+	not_started: Vec<&str>,
+) -> aidash_application::ports::execution::PlanActivity {
+	aidash_application::ports::execution::PlanActivity {
+		now: chrono::Utc::now(),
+		wait_tasks,
+		not_started: not_started.into_iter().map(str::to_owned).collect(),
+		tasks: vec![],
+	}
+}
+
+/// #1418 decision 2: a Conductor that ends its turn while Task Plan work runs is not
+/// judged. It waits for its team with a one-hour ceiling.
+#[rstest]
+#[tokio::test]
+async fn a_conductor_ending_its_turn_with_running_tasks_waits_for_its_team(mut fixture: Fixture) {
+	let member = Uuid::new_v4();
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	*fixture.backend.0.plan_activity.lock().unwrap() = Some(plan_activity(vec![member], vec![]));
+	respond(&mut fixture.run, vec![]);
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert!(
+		matches!(&fixture.run.state, RunState::Waiting(wait)
+		if matches!(wait.as_ref(), WaitingState::TaskWait { resume: ResumeState::Thinking(_), .. })),
+		"the Conductor waits for its team: {:?}",
+		fixture.run.state
+	);
+	assert!(fixture.run.recovery.team_wait);
+	assert_eq!(fixture.run.recovery.team_tasks, vec![member]);
+	assert_eq!(
+		fixture.backend.task_value().status,
+		TaskStatus::Open,
+		"no Goal judgment"
+	);
+	let (event, _) = last_write(&fixture);
+	assert_eq!(event, "execution.waiting_for_team");
+}
+
+/// #1418 decision 2: a Running Task that is only a Work Queue has no member Task to wait
+/// on, and the Conductor still waits instead of being judged.
+#[rstest]
+#[tokio::test]
+async fn a_conductor_with_only_a_running_queue_task_waits_without_a_judgment(mut fixture: Fixture) {
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	let mut activity = plan_activity(vec![], vec![]);
+	activity
+		.tasks
+		.push(aidash_application::ports::execution::PlanTaskActivity {
+			task: "T3INV".into(),
+			execution: "running".into(),
+			started_at: None,
+			started_seconds_ago: None,
+			last_change_at: None,
+			last_change_seconds_ago: None,
+			queue: None,
+		});
+	*fixture.backend.0.plan_activity.lock().unwrap() = Some(activity);
+	respond(&mut fixture.run, vec![]);
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert!(
+		matches!(&fixture.run.state, RunState::Waiting(_)),
+		"{:?}",
+		fixture.run.state
+	);
+	assert!(fixture.run.recovery.team_wait);
+	assert_eq!(fixture.backend.task_value().status, TaskStatus::Open);
+	let (event, _) = last_write(&fixture);
+	assert_eq!(event, "execution.waiting_for_team");
+}
+
+/// #1418 decision 8: Tasks that are ready but not started are named once, without a
+/// Goal judgment; the same state at the next tool-less end reaches the judge.
+#[rstest]
+#[tokio::test]
+async fn not_started_plan_tasks_are_told_once_before_the_goal_judge(mut fixture: Fixture) {
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	*fixture.backend.0.plan_activity.lock().unwrap() =
+		Some(plan_activity(vec![], vec!["T1", "T2"]));
+	respond(&mut fixture.run, vec![]);
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert!(
+		matches!(fixture.run.state, RunState::Thinking(_)),
+		"{:?}",
+		fixture.run.state
+	);
+	assert!(fixture.run.recovery.plan_not_started_told);
+	let (event, _) = last_write(&fixture);
+	assert_eq!(event, "execution.plan_not_started_told");
+	assert!(fixture.run.context.events().any(|event| matches!(
+		event,
+		ContextEvent::GoalFeedback { instruction } if instruction.contains("Tasks not started: T1, T2")
+	)));
+
+	// A second tool-less end with the same state is not told again.
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	let (event, _) = last_write(&fixture);
+	assert_ne!(event, "execution.plan_not_started_told");
+}
+
+/// #1418 decision 4: a team wait that resumes without news keeps its first ceiling.
+#[rstest]
+#[tokio::test]
+async fn a_team_wait_without_news_keeps_its_first_ceiling(mut fixture: Fixture) {
+	let member = Uuid::new_v4();
+	let wake_at = chrono::Utc::now() + chrono::Duration::minutes(40);
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.recovery.team_wait = true;
+	fixture.run.recovery.team_tasks = vec![member];
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at,
+		cursor: 0,
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	fixture
+		.backend
+		.0
+		.workspace_events
+		.lock()
+		.unwrap()
+		.push(ThreadEvent {
+			generation: 3,
+			task_id: member,
+			status: "RUNNING".into(),
+			outcome: None,
+			outcome_reason: None,
+			duty_event: None,
+		});
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert!(
+		matches!(&fixture.run.state, RunState::Waiting(wait)
+		if matches!(wait.as_ref(), WaitingState::TaskWait { wake_at: kept, .. } if *kept == wake_at)),
+		"the first ceiling stays: {:?}",
+		fixture.run.state
+	);
+	assert!(fixture.run.recovery.team_wait);
+	let (event, _) = last_write(&fixture);
+	assert_eq!(event, "execution.waiting_for_team");
 }

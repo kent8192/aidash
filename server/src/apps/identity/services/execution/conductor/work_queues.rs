@@ -1,5 +1,5 @@
 //! Server Work Queue & Conductor Runtime execution layer (ADR 0193).
-use super::{Access, Error, Federation, Result, Saved, teams};
+use super::{Access, Error, Federation, Result, Saved, plan, teams};
 use crate::{
 	apps::{
 		execution::{
@@ -414,6 +414,27 @@ pub(crate) fn apply_person_limit(
 	true
 }
 
+/// Whether every Work Queue in the team has settled: each declared queue has
+/// received its items and none is still pending, running or waiting out an
+/// outage. A queue that declares a source but holds no items has not started.
+pub(crate) fn settled(document: &Topology, runtime: &teams::Runtime) -> bool {
+	let started = document.load_balancing.iter().all(|lb| {
+		lb.source.is_none()
+			|| runtime
+				.queues
+				.get(&lb.queue)
+				.is_some_and(|queue| !queue.state.items.is_empty())
+	});
+	started
+		&& runtime.queues.values().all(|queue| {
+			queue
+				.state
+				.items
+				.values()
+				.all(|item| item.status.is_terminal())
+		})
+}
+
 /// Set of Participant IDs owned by any declared Work Queue body.
 pub(crate) fn queued_member_ids(runtime: &teams::Runtime) -> BTreeSet<String> {
 	runtime
@@ -666,6 +687,11 @@ async fn dispatch_queue_batch(
 			capacity_waiting: queue_rt.capacity_waiting,
 			now,
 		});
+		// The first pass reads from the first dispatch, not from a fixed 5 s
+		// back, so the responses given before it still count.
+		if !ids.is_empty() {
+			queue_rt.last_evaluated_at.get_or_insert(now);
+		}
 		ids.into_iter()
 			.filter_map(|id| {
 				queue_rt.state.items.get(&id).map(|rec| SpawnItem {
@@ -1126,7 +1152,9 @@ pub(crate) async fn settle_in_tx(
 		q.state
 			.items
 			.iter()
-			.find(|(_, rec)| rec.child_task_id == Some(task.id))
+			// A closed queue already reads the item cancelled; a Run that
+			// finishes after the stop does not reopen it (#1408).
+			.find(|(_, rec)| rec.child_task_id == Some(task.id) && !rec.status.is_terminal())
 			.map(|(item_id, _)| (q_name.clone(), item_id.clone()))
 	});
 	let Some((queue_name, item_id)) = target else {
@@ -1134,6 +1162,7 @@ pub(crate) async fn settle_in_tx(
 	};
 
 	let outcome = classify_outcome(completion);
+	state.runtime.last_change_at = Some(chrono::Utc::now());
 	let (decision, waiter) = {
 		let queue_rt = state
 			.runtime
@@ -1180,6 +1209,31 @@ pub(crate) async fn settle_in_tx(
 			.await?;
 	}
 
+	// The last item may end the planned Task. Members that returned their work
+	// end with it; a pure Work Queue has no member Task to wake the Conductor,
+	// so it gets one notice. Item results alone never notify (#1418).
+	if state.runtime.stopped.is_none()
+		&& teams::is_settled(&state)
+		&& let Some(conductor) = state.runtime.conductor
+		&& let Some(name) = plan::card_name(&mut **tx, conductor, root_thread_id).await?
+	{
+		teams::complete_returned_members(store, tx, &mut state, None).await?;
+		if state.runtime.members.is_empty() {
+			deliver_notice_in(
+				store,
+				tx,
+				root_thread_id,
+				conductor,
+				&format!("Task {name} finished."),
+				format!(
+					"{}plan-task:{name}:finished",
+					aidash_domain::run_input::TEAM_NOTICE_PREFIX
+				),
+			)
+			.await?;
+		}
+	}
+
 	native::query(
 		&Query::update()
 			.table(Alias::new("threads"))
@@ -1207,14 +1261,12 @@ async fn deliver_manifest_in(
 	let Some(run_id) = target_run else {
 		return Ok(());
 	};
-	let _receiver = RunInput::locked_run(&mut **tx, run_id).await?;
 	let content = format!(
 		"Work Queue {:?} wave {:?} settled:\n{}",
 		manifest.queue,
 		manifest.wave,
 		serde_json::to_string_pretty(manifest)?
 	);
-	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let key = format!(
 		"{}{}:wq:{}:{}",
 		aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -1222,8 +1274,23 @@ async fn deliver_manifest_in(
 		manifest.queue,
 		manifest.wave
 	);
+	deliver_notice_in(store, tx, root_thread_id, run_id, &content, key).await
+}
+
+/// Put a system notice into `root_thread_id` and admit it to the input ledger
+/// of `run_id`, which a team wait treats as a reason to wake.
+async fn deliver_notice_in(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	root_thread_id: Uuid,
+	run_id: Uuid,
+	content: &str,
+	key: String,
+) -> Result<()> {
+	let _receiver = RunInput::locked_run(&mut **tx, run_id).await?;
+	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let (message, _) =
-		Message::append_keyed(&mut **tx, root_thread_id, "system", &content, &key, None).await?;
+		Message::append_keyed(&mut **tx, root_thread_id, "system", content, &key, None).await?;
 	RunInput::team_message(
 		&mut **tx,
 		store.deployment.as_str(),
@@ -1607,9 +1674,11 @@ async fn evaluate_card(f: &Federation, tenant: &str, root_thread_id: Uuid) -> Re
 	card_pass(f, &scope, root_thread_id, creator_run_id, true).await
 }
 
-/// Cancel all pending items in every Work Queue on `root_thread_id` and return
-/// all running child Task IDs so `Stop this flow` propagates cancellation.
-pub(crate) async fn stop_flow_queues(
+/// Close every Work Queue of the team on `root_thread_id` and return the child
+/// Task IDs of the items that were under way, whose Runs the caller cancels.
+/// `Stop this flow`, a Card stop and a cancelled Conductor Run all use it
+/// (#1408, #1396).
+pub(crate) async fn close_queues(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	root_thread_id: Uuid,
 	reason: &str,
@@ -1634,7 +1703,7 @@ pub(crate) async fn stop_flow_queues(
 	}
 	let mut running_tasks = Vec::new();
 	for queue_rt in state.runtime.queues.values_mut() {
-		running_tasks.extend(queue_rt.state.stop_flow(reason));
+		running_tasks.extend(queue_rt.state.close(reason));
 		emit_queue_gauges(&queue_rt.state);
 	}
 	native::query(
@@ -1647,6 +1716,29 @@ pub(crate) async fn stop_flow_queues(
 	.execute(tx)
 	.await?;
 	Ok(running_tasks)
+}
+
+/// The Runs of `tasks` that are neither ended nor already cancelled.
+pub(crate) async fn live_runs(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tasks: &[Uuid],
+) -> Result<Vec<Uuid>> {
+	if tasks.is_empty() {
+		return Ok(Vec::new());
+	}
+	let runs: Vec<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("task_id").is_in(tasks.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+			.and_where(Expr::col("control").ne("CANCELLED"))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(tx)
+	.await?;
+	Ok(runs)
 }
 
 #[cfg(test)]
@@ -1862,7 +1954,7 @@ mod tests {
 	}
 
 	#[test]
-	fn initial_consecutive_failure_circuit_breaker_and_stop_flow() {
+	fn initial_consecutive_failure_circuit_breaker_and_close() {
 		let doc = star_queued_doc();
 		let caps = limits(Some(2));
 		let mut runtime = teams::Runtime::default();
@@ -1895,7 +1987,7 @@ mod tests {
 		assert_eq!(q.state.runnable_count(), 0);
 		assert!(q.state.next_dispatch_batch(admit()).is_empty());
 
-		// Also verify stop_flow cancels pending & returns running task IDs.
+		// Also verify close cancels pending & returns running task IDs.
 		let mut runtime2 = teams::Runtime::default();
 		sync_queues(&doc, &caps, &mut runtime2).unwrap();
 		let q2 = runtime2.queues.get_mut("sections").unwrap();
@@ -1907,7 +1999,7 @@ mod tests {
 		let t2 = Uuid::new_v4();
 		q2.state.bind_child_task(&batch[0], t1);
 		q2.state.bind_child_task(&batch[1], t2);
-		let to_cancel = q2.state.stop_flow("User clicked Stop this flow");
+		let to_cancel = q2.state.close("User clicked Stop this flow");
 		assert_eq!(to_cancel, vec![t1, t2]);
 		assert_eq!(q2.state.items["x3"].status, QueueItemStatus::Cancelled);
 	}

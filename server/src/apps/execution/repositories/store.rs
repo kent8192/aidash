@@ -2605,6 +2605,18 @@ impl Store {
 			&completion,
 		)
 		.await?;
+		// A Conductor that completes ends the members of its own Thread's team
+		// that returned their work (ADR 0195). A member's Thread holds no team.
+		if !impossible && t.parent_id.is_none() {
+			Box::pin(
+				crate::authorization::execution::conductor::teams::complete_returned_members_of_thread(
+					self,
+					tx,
+					t.thread_id,
+				),
+			)
+			.await?;
+		}
 		Ok((t, completion))
 	}
 
@@ -4122,6 +4134,17 @@ impl Store {
 		action: RunControlAction,
 		source: ControlSource,
 	) -> Result<RunInspection> {
+		// A cancelled Conductor Run closes the Work Queues of the teams it
+		// conducts first, taking their Thread locks in the Conductor's order
+		// (Thread before Run) (#1396).
+		let queued = if action == RunControlAction::Cancel {
+			Box::pin(
+				crate::authorization::execution::conductor::stops::close_for_cancelled_run(tx, id),
+			)
+			.await?
+		} else {
+			Vec::new()
+		};
 		// Finish locking the cascade before `execution.control` takes the
 		// event lock. Descendant updates below use the single-Run control path.
 		let (cascade, reason) = match action {
@@ -4145,6 +4168,18 @@ impl Store {
 		if cascade {
 			self.subnode_control_in(tx, id, action, source, reason)
 				.await?;
+		}
+		// Items the cascade did not reach end as well.
+		let items = if queued.is_empty() {
+			Vec::new()
+		} else {
+			Box::pin(
+				crate::authorization::execution::conductor::work_queues::live_runs(tx, &queued),
+			)
+			.await?
+		};
+		for item in items {
+			Box::pin(self.control_in_as(tx, item, RunControlAction::Cancel, source)).await?;
 		}
 		Ok(run)
 	}

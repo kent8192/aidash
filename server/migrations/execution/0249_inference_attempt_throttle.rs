@@ -7,8 +7,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0248_inference_attempt_throttle", "execution")
-		.add_dependency("execution", "0247_invocation_unrecorded_state")
+	Migration::new("0249_inference_attempt_throttle", "execution")
+		.add_dependency("execution", "0248_task_layer_unsaved")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
