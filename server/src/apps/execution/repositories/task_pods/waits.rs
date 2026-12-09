@@ -113,6 +113,8 @@ pub(crate) async fn clear(tx: &mut Transaction, task: Uuid) -> Result<()> {
 /// What a Task holding room is doing, for the reason a waiting Task reads.
 pub(super) struct Detail {
 	status: String,
+	/// The Task's Card, which the reason links.
+	thread: Uuid,
 	/// The Run's control or phase and when it last changed.
 	run: Option<(String, DateTime<Utc>)>,
 }
@@ -134,18 +136,20 @@ fn named_holders(pods: &[TaskPod], task: Uuid) -> Vec<Uuid> {
 async fn details(tx: &mut Transaction, tasks: &[Uuid]) -> Result<HashMap<Uuid, Detail>> {
 	let mut found = HashMap::new();
 	for &id in tasks {
-		let Some(status) = crate::database::native::query_scalar::<String>(
+		let Some(task) = crate::database::native::query(
 			&Query::select()
-				.column("status")
+				.columns(["status", "thread_id"])
 				.from("tasks")
 				.and_where(Expr::col("id").eq(Expr::value(id)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(&mut **tx)
+		.fetch_optional(&mut **tx)
 		.await?
 		else {
 			continue;
 		};
+		let status: String = task.try_get("status")?;
+		let thread: Uuid = task.try_get("thread_id")?;
 		let run = crate::database::native::query(
 			&Query::select()
 				.columns(["phase", "control", "updated_at"])
@@ -164,7 +168,14 @@ async fn details(tx: &mut Transaction, tasks: &[Uuid]) -> Result<HashMap<Uuid, D
 			Ok::<_, crate::Error>((if control == "ACTIVE" { phase } else { control }, since))
 		})
 		.transpose()?;
-		found.insert(id, Detail { status, run });
+		found.insert(
+			id,
+			Detail {
+				status,
+				thread,
+				run,
+			},
+		);
 	}
 	Ok(found)
 }
@@ -202,9 +213,13 @@ fn describe(
 					Some(id) => {
 						let size = gib(pod.storage_bytes as u64);
 						let short_id = id.to_string()[..8].to_owned();
+						// The product's Card link: the collaboration page of the Task's Thread.
+						let card = details.get(&id).map_or_else(String::new, |detail| {
+							format!(" (Card /collaboration?channel={})", detail.thread)
+						});
 						if pod.layer_id.is_some_and(|layer| unsaved.contains(&layer)) {
 							format!(
-								"Task {short_id}…: {size} (could not be saved — discarding frees {size})"
+								"Task {short_id}…{card}: {size} (could not be saved — discarding frees {size})"
 							)
 						} else {
 							let what = details.get(&id).map_or_else(String::new, |detail| {
@@ -218,7 +233,7 @@ fn describe(
 								};
 								format!("Task {}, ", lower(&detail.status)) + &run + ", "
 							});
-							format!("Task {short_id}…: {size} ({what}Pod {})", pod.state)
+							format!("Task {short_id}…{card}: {size} ({what}Pod {})", pod.state)
 						}
 					}
 					None => format!("spare Pod: {}", gib(pod.storage_bytes as u64)),
@@ -306,6 +321,7 @@ mod tests {
 	#[test]
 	fn the_reason_says_what_each_holder_is_doing_and_which_layers_were_not_saved() {
 		let (paused, lost) = (Uuid::new_v4(), Uuid::new_v4());
+		let card = Uuid::new_v4();
 		let (paused_layer, lost_layer) = (Uuid::new_v4(), Uuid::new_v4());
 		let pods = [
 			pod(paused, paused_layer, "stopped"),
@@ -318,6 +334,7 @@ mod tests {
 			paused,
 			Detail {
 				status: "RUNNING".into(),
+				thread: card,
 				run: Some(("PAUSED".into(), since)),
 			},
 		)]);
@@ -347,7 +364,7 @@ mod tests {
 		);
 		assert!(
 			reason.contains(&format!(
-				"Task {}…: 20.0 GiB (Task running, Run paused since 08:21 UTC, Pod stopped)",
+				"Task {}… (Card /collaboration?channel={card}): 20.0 GiB (Task running, Run paused since 08:21 UTC, Pod stopped)",
 				&paused.to_string()[..8]
 			)),
 			"{reason}"

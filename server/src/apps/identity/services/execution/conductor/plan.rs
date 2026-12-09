@@ -1051,6 +1051,30 @@ async fn create_card(
 	Ok(root)
 }
 
+/// A Task Card works under the Approval Mode of the Card that planned it
+/// (#1439): its own Thread and every member Thread of its team take the parent
+/// Card's mode, when the owner set one.
+async fn inherit_approval_mode(access: &mut Access, parent: Uuid, card: &Task) -> Result<()> {
+	use crate::apps::identity::repositories::approval_preferences;
+	let tenant = access.identity.tenant.clone();
+	let subject = access.identity.subject.clone();
+	let Some(mode) =
+		approval_preferences::thread_mode(&mut **access.tx, &tenant, &subject, parent).await?
+	else {
+		return Ok(());
+	};
+	approval_preferences::lock_owner(&mut *access.tx, &tenant, &subject).await?;
+	approval_preferences::set_thread_mode(
+		&mut *access.tx,
+		&tenant,
+		&subject,
+		card.thread_id,
+		Some(mode),
+	)
+	.await?;
+	super::set_participant_mode(access, card.thread_id, mode).await
+}
+
 async fn stop_task(
 	access: &mut Access,
 	f: &Federation,
@@ -1271,6 +1295,7 @@ async fn apply_next_group(
 			&[],
 		)
 		.await?;
+		inherit_approval_mode(access, run.thread_id, &card).await?;
 		if previous.is_some() {
 			let current = read_team(&mut **access.tx, card.thread_id).await?;
 			teams::require_entry_inputs(access, f, &current, &messages).await?;
@@ -1307,6 +1332,7 @@ async fn apply_next_group(
 		if let Some(requests) = handoff["dispatch"].as_array() {
 			dispatch.extend(requests.iter().cloned());
 		}
+		inherit_approval_mode(access, run.thread_id, &card).await?;
 		state.cards.insert(id.clone(), card.thread_id);
 		entry.execution = Execution::Running;
 		let started = chrono::Utc::now();

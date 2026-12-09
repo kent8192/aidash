@@ -30,6 +30,15 @@ async fn conductor(s: &Scenario) -> Run {
 	s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap()
 }
 
+/// The approval mode a Thread holds, if any.
+async fn mode_of(s: &Scenario, thread: Uuid) -> Option<String> {
+	sqlx::query_scalar("SELECT mode FROM identity_thread_approval_modes WHERE thread_id = $1")
+		.bind(thread)
+		.fetch_optional(s.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap()
+}
+
 async fn run_of(s: &Scenario, task: Uuid) -> Run {
 	s.runtime
 		.store
@@ -385,6 +394,60 @@ async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
 	assert_eq!(applied["violations"], json!([]), "{applied}");
 }
 
+/// #1439 decision 14: a Task Card made for a Task Plan Task works under the
+/// Approval Mode of the Card that planned it, on its own Thread and on every
+/// member Thread of its team. A parent without a mode leaves the Card alone.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (scenario, root) = parked_conductor(&fixture).await;
+	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
+	let (status, mode) = admin
+		.send(
+			"PUT",
+			&format!("/api/threads/{}/approval-mode", scenario.thread),
+			json!({"mode":"dont_ask"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{mode}");
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+	let applied = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":source_plan().to_string()}),
+			"moded-plan",
+		)
+		.await
+		.unwrap();
+	assert_eq!(applied["violations"], json!([]), "{applied}");
+	let card: Uuid =
+		serde_json::from_value(scenario.card().await["task_plan"]["cards"]["source"].clone())
+			.unwrap();
+	assert_eq!(mode_of(&scenario, card).await.as_deref(), Some("dont_ask"));
+	let members: Vec<Uuid> =
+		sqlx::query_scalar("SELECT id FROM threads WHERE card_thread_id = $1 AND id <> $1")
+			.bind(card)
+			.fetch_all(scenario.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert!(!members.is_empty(), "the Task's team has a member Thread");
+	for member in members {
+		assert_eq!(
+			mode_of(&scenario, member).await.as_deref(),
+			Some("dont_ask"),
+			"member Thread {member}"
+		);
+	}
+}
+
 /// While a Task Plan has active Tasks the Thread's own team takes no work
 /// (`topology_apply`, `work_handoff`); stopping the entry locally ends its
 /// member's Run and Task, and the entry reads `stopped` (#1408).
@@ -675,7 +738,6 @@ async fn a_member_that_returned_its_work_stays_running_while_the_team_still_work
 /// the Conductor completed: Pod capacity stays held.
 #[rstest::rstest]
 #[tokio::test]
-#[ignore = "#1439: a settled root-Thread team leaves its members RUNNING; ADR 0195 names only plan Tasks, needs a decision"]
 async fn a_settled_root_team_leaves_no_running_member(
 	#[future(awt)]
 	#[from(common::native_application)]

@@ -2605,6 +2605,18 @@ impl Store {
 			&completion,
 		)
 		.await?;
+		// A Conductor that completes ends the members of its own Thread's team
+		// that returned their work (ADR 0195). A member's Thread holds no team.
+		if !impossible && t.parent_id.is_none() {
+			Box::pin(
+				crate::authorization::execution::conductor::teams::complete_returned_members_of_thread(
+					self,
+					tx,
+					t.thread_id,
+				),
+			)
+			.await?;
+		}
 		Ok((t, completion))
 	}
 

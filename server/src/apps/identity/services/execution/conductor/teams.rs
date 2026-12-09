@@ -1126,6 +1126,52 @@ pub(crate) async fn complete_returned_members(
 	Ok(ended)
 }
 
+/// A Task that carries the team of its own Thread (a root team, or a Task
+/// Plan's Card) has just completed: its members that returned their work end
+/// with it, so none stays RUNNING in a team wait (ADR 0195). Members still
+/// holding work keep their state and the team stays as it was.
+pub(crate) async fn complete_returned_members_of_thread(
+	store: &crate::store::Store,
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<()> {
+	let topology: Option<Value> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("topology"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.and_where(Expr::col("deleted_at").is_null())
+			.lock(LockType::NoKeyUpdate)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	.flatten();
+	let Some(topology) = topology else {
+		return Ok(());
+	};
+	let mut state: Saved = serde_json::from_value(topology)?;
+	if !state.is_team() || !is_settled(&state) {
+		return Ok(());
+	}
+	if complete_returned_members(store, tx, &mut state, None)
+		.await?
+		.is_empty()
+	{
+		return Ok(());
+	}
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("topology"), serde_json::to_value(&state)?)
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum NoticeOrigin<'a> {
 	Run(Uuid),
