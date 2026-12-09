@@ -1138,7 +1138,6 @@ async fn the_limit_control_refuses_a_zero_limit_and_a_missing_or_long_reason(
 
 #[rstest::rstest]
 #[tokio::test]
-#[ignore = "#1439: topology_apply of a document carrying scaling.max_concurrency parks the Conductor in an Approval wait (Waiting(Approval)) instead of returning the refusal rule"]
 async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
 	#[future(awt)]
 	#[from(common::native_application)]
