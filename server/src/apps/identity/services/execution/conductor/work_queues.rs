@@ -1367,8 +1367,19 @@ async fn card_pass(
 	else {
 		return Ok(());
 	};
+	// Scaling changes are counted only once the pass commits (#1455).
+	let mut changes: Vec<(String, ScalingChange)> = Vec::new();
 	let result: Result<()> = async {
 		if evaluate {
+			// The evaluation pass never waits on a lock: a busy Card is
+			// skipped until the next tick instead of holding up every other
+			// Card behind the statement timeout (#1455).
+			native::query(&format!(
+				"SET LOCAL lock_timeout = '{}ms'",
+				EVALUATION_LOCK_TIMEOUT.as_millis()
+			))
+			.execute(&mut **access.tx)
+			.await?;
 			// Another replica or a settlement holds the Card: leave it to them.
 			if !try_lock_open_root(&mut access, root_thread_id).await? {
 				return Ok(());
@@ -1383,7 +1394,8 @@ async fn card_pass(
 			let tenant = access.identity.tenant.clone();
 			let now = Utc::now();
 			for queue_rt in state.runtime.queues.values_mut() {
-				evaluate_queue(access.tx.native_mut(), &tenant, queue_rt, now).await?;
+				let change = evaluate_queue(access.tx.native_mut(), &tenant, queue_rt, now).await?;
+				changes.push((queue_rt.state.queue.clone(), change));
 			}
 		}
 		let pending_queues: Vec<(String, String)> = state
@@ -1428,7 +1440,11 @@ async fn card_pass(
 		Ok(())
 	}
 	.await;
-	access.finish(result).await
+	access.finish(result).await?;
+	for (queue, change) in changes {
+		emit_scale_change(&queue, change);
+	}
+	Ok(())
 }
 
 /// Lock an open Card for update, or report that another transaction holds it.
@@ -1453,6 +1469,8 @@ async fn try_lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
 /// How often the server evaluates the Work Queues that have items to scale or
 /// start (#1403 decision 18).
 pub(crate) const EVALUATION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long an evaluation pass may wait for one lock before it skips the Card.
+const EVALUATION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The longest a pass reads back, however long a queue went unevaluated.
 const MAX_EVALUATION_LOOKBACK: chrono::Duration = chrono::Duration::seconds(60);
 
@@ -1463,7 +1481,7 @@ async fn evaluate_queue(
 	tenant: &str,
 	queue_rt: &mut WorkQueueRuntime,
 	now: DateTime<Utc>,
-) -> Result<()> {
+) -> Result<ScalingChange> {
 	let active = queue_rt.state.items.values().any(|item| {
 		matches!(
 			item.status,
@@ -1471,7 +1489,7 @@ async fn evaluate_queue(
 		)
 	});
 	if queue_rt.state.stopped || !active {
-		return Ok(());
+		return Ok(ScalingChange::Unchanged);
 	}
 	let since = queue_rt.last_evaluated_at.map_or(
 		now - chrono::Duration::from_std(EVALUATION_INTERVAL).unwrap_or_default(),
@@ -1514,7 +1532,6 @@ async fn evaluate_queue(
 		},
 		now,
 	);
-	emit_scale_change(&queue_rt.state.queue, change);
 	queue_rt.capacity_waiting = read.capacity_waiting;
 	queue_rt.last_evaluated_at = Some(now);
 	// A tree that settled before `since` has given all its responses.
@@ -1522,7 +1539,7 @@ async fn evaluate_queue(
 		.settled_trees
 		.retain(|(_, at)| now - *at < SETTLED_TREE_KEEP);
 	emit_queue_gauges(&queue_rt.state);
-	Ok(())
+	Ok(change)
 }
 
 fn emit_scale_change(queue: &str, change: ScalingChange) {
@@ -1582,8 +1599,16 @@ pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
 			let id: Uuid = row.try_get("id")?;
 			let tenant: String = row.try_get("tenant")?;
 			after = Some(id);
-			if let Err(error) = evaluate_card(f, &tenant, id).await {
-				tracing::warn!(card = %id, %error, "Work Queue evaluation failed");
+			match evaluate_card(f, &tenant, id).await {
+				Ok(()) => {}
+				// A lock timeout or another transient failure: the next tick
+				// evaluates this Card again (#1455).
+				Err(error) if error.is_transient_database() => {
+					tracing::debug!(card = %id, %error, "Work Queue evaluation skipped this tick");
+				}
+				Err(error) => {
+					tracing::warn!(card = %id, %error, "Work Queue evaluation failed");
+				}
 			}
 		}
 		if !more {
