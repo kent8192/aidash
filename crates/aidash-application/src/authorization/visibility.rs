@@ -202,7 +202,6 @@ where
 
 pub async fn run_visible(scope: &mut dyn RunVisibilityScope, run: &RunMetadata) -> Result<bool> {
 	if !base_visible(scope, run).await? {
-		tracing::warn!(run_id = %run.id, "base visibility refused (#1428 rig trace)");
 		let held = scope.take_row_silence();
 		if held.is_some() {
 			let rest = scope.run_reads(run.id).await?;

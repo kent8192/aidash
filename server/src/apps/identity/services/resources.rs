@@ -427,7 +427,6 @@ impl Access {
 			if matches!(result, Ok(true)) {
 				result = self.verify_dependencies(pending).await;
 				if matches!(result, Ok(false)) {
-					tracing::warn!(run_id = %run, "dependency verification refused (#1428 rig trace)");
 					self.read_block.get_or_insert(ReadBlock::RemoteRead);
 				}
 			}
@@ -453,8 +452,6 @@ impl Access {
 		// A nested walk records first, so this keeps the read that actually stopped it.
 		match block {
 			Some(block) => {
-				// #1428 rig trace: name the recorded read that hides a Run.
-				tracing::warn!(run_id = %run, block = ?block, "run read walk blocked (#1428 rig trace)");
 				self.read_block.get_or_insert(block);
 				Ok(false)
 			}
