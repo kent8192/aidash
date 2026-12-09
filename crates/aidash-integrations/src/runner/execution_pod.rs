@@ -745,19 +745,10 @@ impl RunnerHttp {
 		&self,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 	) -> Result<bool> {
-		match self
+		let reply = self
 			.at_placement("/v2/layer/quiesce", &json!({}), binding)
-			.await
-		{
-			// The Runner has not adopted this placement, so no Pod of this
-			// generation can be using the layer. Verification-branch patch for
-			// #1426; the fix to land awaits the decision recorded there.
-			Err(ExecutionPodError::Remote {
-				code: ExecutionPodErrorCode::StaleGeneration,
-				..
-			}) => Ok(true),
-			result => result.map(|reply| reply["quiescent"] == true),
-		}
+			.await?;
+		Ok(reply["quiescent"] == true)
 	}
 
 	pub async fn layer_snapshot(
