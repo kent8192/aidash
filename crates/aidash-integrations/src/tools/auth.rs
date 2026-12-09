@@ -140,8 +140,7 @@ pub(crate) async fn retry(error: &Error, auth: Option<&CallSecret>) -> bool {
 pub(crate) fn source_error(error: Error, endpoint: &str) -> Error {
 	let code = match &error {
 		Error::Invalid(code) => Some(code.clone()),
-		Error::Upstream(failure) => Some(failure.to_string()),
-		_ => None,
+		error => error.flattened_text(),
 	};
 	match code {
 		Some(code)
