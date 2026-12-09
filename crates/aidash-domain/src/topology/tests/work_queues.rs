@@ -319,7 +319,8 @@ fn a_work_queue_is_not_a_shape() {
 		"body": {"one": "a", "why": "standard"},
 		"why": "standard"
 	});
-	standalone["load_balancing"] = json!([{"queue": "docs", "completion_criteria": "done", "why": "standard"}]);
+	standalone["load_balancing"] =
+		json!([{"queue": "docs", "completion_criteria": "done", "why": "standard"}]);
 	let err = decode(&standalone.to_string()).unwrap_err();
 	assert!(
 		err.iter()
