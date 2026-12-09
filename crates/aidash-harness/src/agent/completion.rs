@@ -106,6 +106,12 @@ impl Executor<'_> {
 						| Error::Unauthorized
 						| Error::TransactionPending),
 					) => return Err(error),
+					// The elected Provider probe owns the retry schedule for this Run.
+					Err(Error::Port(source))
+						if source.is::<aidash_application::recovery::DependencyWait>() =>
+					{
+						return Err(Error::Port(source));
+					}
 					Err(error) => last_error = Some(error),
 				}
 			}

@@ -73,7 +73,8 @@ async fn scratch_file_tools_read_and_search_through_the_runner(#[future] pod: Po
 			.iter()
 			.all(|body| body["scratch_space_id"] == space.to_string())
 	);
-	assert_eq!(reads[0]["limit"], 8);
+	// The transport includes three bytes for a UTF-8 boundary; the result above stays at eight.
+	assert_eq!(reads[0]["limit"], 11);
 	assert_eq!(p.runner.calls("/v2/commands/submit"), 0);
 	p.close().await;
 }

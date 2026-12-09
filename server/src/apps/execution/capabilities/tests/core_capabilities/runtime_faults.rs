@@ -18,7 +18,17 @@ async fn sandbox_cpu_and_memory_limits_are_enforced_under_load(
 	let command = "python - <<'PY'\nfrom pathlib import Path\nPath('before-memory-limit.txt').write_text('saved')\nchunks=[]\ntry:\n for i in range(80):\n  block=bytearray(64*1024*1024)\n  block[::4096]=bytes([1])*(len(block)//4096)\n  chunks.append(block)\nexcept MemoryError:\n raise SystemExit(17)\nraise RuntimeError('memory ceiling failed')\nPY";
 	let (status,op)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":cpu["revision"],"timeout_seconds":30,"command":command})).await;
 	assert_eq!(status, 200, "{op}");
-	let memory = operation_until(&c, run.id, "shell", &op["operation_id"], &["completed"]).await;
+	// Python's MemoryError (17) or a killed process (137) completes the command;
+	// when the memory cgroup kills the whole gVisor sandbox, the Runner records
+	// the OOM-killed Task Pod's command as failed with 137 (#1382).
+	let memory = operation_until(
+		&c,
+		run.id,
+		"shell",
+		&op["operation_id"],
+		&["completed", "failed"],
+	)
+	.await;
 	assert_eq!(memory["termination_confirmed"], true, "{memory}");
 	assert!(
 		matches!(memory["exit_code"].as_i64(), Some(17 | 137)),
@@ -226,12 +236,18 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 		)
 		.await;
 		assert_eq!(status, 200, "{result}");
-		if result["output_unchanged"] == true {
+		// A poll that saw no new output reports `output_unchanged` and no text.
+		let output = if result["output_unchanged"] == true {
 			assert!(result.get("output").is_none(), "{result}");
+			""
 		} else {
-			assert!(result["output"].as_str().expect("changed output").len() <= 16384);
-		}
-		if result["truncated"] == true {
+			result["output"].as_str().expect("changed output")
+		};
+		assert!(output.len() <= 16384, "{result}");
+		// The Task Pod supervisor bounds the capture and reports truncation
+		// when the command ends; while it runs, a full poll window shows the
+		// output is saturating.
+		if result["truncated"] == true || output.len() == 16384 {
 			break;
 		}
 		assert!(
@@ -259,9 +275,11 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 	assert_eq!(result["termination_confirmed"], true);
 	assert_eq!(result["truncated"], true);
 	assert!(result["output"].as_str().unwrap().len() <= 16384);
+	// The in-Pod supervisor bounds the capture to the profile's output_bytes
+	// (runner/test_execution_pod.py covers the byte limit), and the Runner's
+	// terminal output is persisted in the operation result as `preview_bytes`.
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	let operation_id: Uuid = serde_json::from_value(operation["operation_id"].clone()).unwrap();
-	// Pod commands persist the Runner's output in the operation result.
 	let persisted: Value = sqlx::query_scalar(
 		&Query::select()
 			.column(Alias::new("result"))
@@ -317,8 +335,8 @@ async fn disabled_admission_refuses_new_work_and_draining_preserves_saved_files(
 	));
 	let (status, denied) = common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"code":"raise RuntimeError('disabled work ran')"})).await;
 	assert_eq!(status, 409, "{denied}");
-	assert_eq!(denied["error"]["code"], "CAPABILITIES_DISABLED");
-	assert_eq!(denied["error"]["retryable"], false);
+	assert_eq!(denied["error"]["code"], "CAPABILITIES_DISABLED", "{denied}");
+	assert_eq!(denied["error"]["retryable"], false, "{denied}");
 	// The operational rollback drains existing work through the Runner.
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
 	c.task_pod_runner()

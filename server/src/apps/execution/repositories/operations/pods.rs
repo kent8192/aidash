@@ -347,10 +347,6 @@ pub(crate) async fn next_batch(store: &Store) -> NativeResult<Vec<Uuid>> {
 
 #[async_trait]
 impl PodOperationRepository for Repository<'_> {
-	fn admission_enabled(&self) -> bool {
-		self.store.capabilities.0.admission
-	}
-
 	async fn pending(&self) -> Result<Vec<Uuid>> {
 		Ok(next_batch(self.store).await?)
 	}
@@ -392,6 +388,7 @@ impl PodOperationRepository for Repository<'_> {
 			run_finished: status.as_ref().is_none_or(|(phase, _)| {
 				matches!(phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")
 			}),
+			admission_disabled: !self.store.capabilities.0.admission,
 		})
 	}
 
@@ -474,6 +471,13 @@ impl PodOperationRepository for Repository<'_> {
 			tx.commit().await?;
 			return Ok(false);
 		};
+		// A receipt is marked by `pod_status`; `runner_acknowledged` is already
+		// set when the operation is submitted, so it cannot tell a stale send
+		// from a first queue refusal.
+		if result["dispatch_pending"] == true && prior["pod_status"].is_string() {
+			tx.commit().await?;
+			return Ok(false);
+		}
 		// A late refusal may update a pending dispatch. Once the durable
 		// pending flag has cleared, the same refusal cannot re-arm it.
 		if expected == "submitted"

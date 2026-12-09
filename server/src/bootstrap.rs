@@ -677,10 +677,12 @@ impl RuntimeTasks {
 			)),
 		);
 		if recovery_runtime.store.capabilities.0.runner.is_some() {
-			let store = recovery_runtime.store.clone();
-			let stopping = receiver.clone();
+			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			tasks.spawn_service("Task Pod leases", async move {
-				crate::capabilities::operations::task_pod_leases(&store, stopping).await
+				crate::apps::execution::capabilities::services::operations::task_pod_leases(
+					&store, stopping,
+				)
+				.await
 			});
 			let store = recovery_runtime.store.clone();
 			tasks.spawn_service(
@@ -703,10 +705,12 @@ impl RuntimeTasks {
 					},
 				)),
 			);
-			let store = recovery_runtime.store.clone();
-			let stopping = receiver.clone();
+			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			tasks.spawn_service("Task Layer checkpoints", async move {
-				crate::capabilities::operations::task_layer_checkpoints(&store, stopping).await
+				crate::apps::execution::capabilities::services::operations::task_layer_checkpoints(
+					&store, stopping,
+				)
+				.await
 			});
 		}
 		let retention = recovery_runtime.store.clone();

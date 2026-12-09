@@ -887,12 +887,27 @@ async fn a_node_outage_pauses_once_its_wait_reaches_the_bound(
 }
 
 #[rstest]
+#[case::local_failure(false)]
+#[case::shared_dependency(true)]
 #[tokio::test]
 async fn a_reached_plan_usage_limit_waits_an_hour_instead_of_failing(
 	repository: Repository,
 	now: DateTime<Utc>,
+	#[case] shared_dependency: bool,
 ) {
-	let failure = || ExecutionFailure::PlanAllowance("usage limit reached".into());
+	let failure = || {
+		if shared_dependency {
+			ExecutionFailure::DependencyWait(aidash_application::recovery::DependencyWait {
+				service: "Provider".into(),
+				reason: "plan_allowance".into(),
+				asked: None,
+				started_at: now,
+				next_try: now + chrono::Duration::hours(1),
+			})
+		} else {
+			ExecutionFailure::PlanAllowance("usage limit reached".into())
+		}
+	};
 	recover(&repository, repository.token, failure(), now)
 		.await
 		.unwrap();
@@ -902,8 +917,9 @@ async fn a_reached_plan_usage_limit_waits_an_hour_instead_of_failing(
 		let run = repository.run.lock().unwrap();
 		assert!(matches!(
 			&run.as_ref().unwrap().state,
-			RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { wake_at, .. }
-				if *wake_at == now + chrono::Duration::hours(1))
+			RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage {
+				wake_at, service, cadence: OutageCadence::PlanAllowance, ..
+			} if *wake_at == now + chrono::Duration::hours(1) && service == PLAN_ALLOWANCE)
 		));
 	}
 	// After 24 hours the wait becomes a pause a person lifts (ADR 0129).

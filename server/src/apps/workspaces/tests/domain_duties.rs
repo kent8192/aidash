@@ -178,7 +178,7 @@ async fn duty_edits_are_validated_whole_and_state_changes_follow_the_requester(
 			json!({"watcher": {"script": {"language": "python", "source": "print('[]')"}, "every_seconds": 30}}),
 			"a Watcher runs every 60 seconds to one year",
 		),
-		(json!({"goal": "  "}), "Goal must contain 1"),
+		(json!({"goal": "  "}), "Goal must contain text"),
 	] {
 		refused(&client, &path, &with(&base, overrides), reason).await;
 	}
