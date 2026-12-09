@@ -444,9 +444,11 @@ impl<'a> Executor<'a> {
 			let call = &calls[index];
 			// A call with wrong arguments leaves a fresh batch and is rejected on the sequential
 			// path, as an authority denial does (#1165).
-			if let Err(Error::Invalid(message)) =
-				check_call_arguments(&tool(call)?.specification().parameters, &call.arguments)
-			{
+			if let Err(Error::Invalid(message)) = check_call_arguments(
+				&call.name,
+				&tool(call)?.specification().parameters,
+				&call.arguments,
+			) {
 				if !resumed {
 					end = index;
 					break;
@@ -3481,7 +3483,7 @@ connection: None,
 				}
 				// Arguments that do not match the schema the model was shown make a Rejected Call
 				// before any check reads them (#1165).
-				if let Err(Error::Invalid(message)) = check_call_arguments(&tool.specification().parameters, &call.arguments) {
+				if let Err(Error::Invalid(message)) = check_call_arguments(&call.name, &tool.specification().parameters, &call.arguments) {
 					return self.record_refusal(run, token, &call, cursor, message, true).await;
 				}
 				let contract = tool.contract().for_call(&call.arguments);
