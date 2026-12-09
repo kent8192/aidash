@@ -1,5 +1,6 @@
 //! The proposed Tasks under one Root Task (ADR 0177).
 use super::{MAX_DOCUMENT_BYTES, Rule, Topology, Violation};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -120,6 +121,12 @@ pub struct PlanEntry {
 	pub replaced_by: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub retired: Option<String>,
+	/// When the entry went from Ready to Running (#1418).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub started_at: Option<DateTime<Utc>>,
+	/// When the entry's execution last changed (#1418).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub last_change_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -393,6 +400,8 @@ impl ActivePlan {
 				stop_reason: None,
 				replaced_by: None,
 				retired: None,
+				started_at: None,
+				last_change_at: None,
 			},
 		);
 		Ok(())

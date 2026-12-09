@@ -55,6 +55,51 @@ pub(crate) async fn stop_team(
 	unended_runs(&mut **access.tx, &team.runtime).await
 }
 
+/// The running work a stop of the team on `thread` discards: its open Work
+/// Queue items, its members whose Task has not ended, and how long the team has
+/// run (#1418).
+pub(crate) async fn discarded(access: &mut Access, thread: Uuid) -> Result<Value> {
+	let Some(team) = saved(access, thread).await? else {
+		return Ok(json!({"running_items":0,"running_members":0,"started_seconds_ago":null}));
+	};
+	let running_items = team
+		.runtime
+		.queues
+		.values()
+		.flat_map(|queue| queue.state.items.values())
+		.filter(|item| !item.status.is_terminal())
+		.count();
+	let tasks: Vec<Uuid> = team.runtime.members.values().map(|m| m.task).collect();
+	let running_members: i64 = if tasks.is_empty() {
+		0
+	} else {
+		native::query_scalar(
+			&Query::select()
+				.expr(Expr::cust("COUNT(*)"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").is_in(tasks.into_iter().map(Expr::value)))
+				.and_where(Expr::col("status").is_not_in([
+					"COMPLETED",
+					"FAILED",
+					"CANCELLED",
+					"ABANDONED",
+				]))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **access.tx)
+		.await?
+	};
+	let started = team
+		.runtime
+		.started_at
+		.map(|at| (chrono::Utc::now() - at).num_seconds().max(0));
+	Ok(json!({
+		"running_items":running_items,
+		"running_members":running_members,
+		"started_seconds_ago":started,
+	}))
+}
+
 /// The Runs a team started that have not ended: its member Runs and the Runs
 /// of its Work Queue items, settled or not. A stopped Card reads `stopped`
 /// only once this is empty (#1408).

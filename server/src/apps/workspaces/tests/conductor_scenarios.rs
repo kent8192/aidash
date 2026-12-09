@@ -4445,6 +4445,146 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 	let queue = &team_card["work_queues"][0];
 	assert_eq!(queue["total"], 2, "{team_card}");
 	assert_eq!(queue["completed"], 0, "{team_card}");
+	// Item Tasks are never waited on: their results alone do not wake the
+	// Conductor, and a queue-only Task has no member Task to wait on (#1418).
+	assert_eq!(wait["team_tasks"], json!([]), "{wait}");
+	let read = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_read",
+			json!({}),
+			"queued-plan-read",
+		)
+		.await
+		.unwrap();
+	assert!(read["now"].is_string(), "{read}");
+	let activity = &read["activity"][0];
+	assert_eq!(activity["task"], "chapters", "{read}");
+	assert_eq!(activity["execution"], "running", "{read}");
+	assert!(
+		activity["started_seconds_ago"].as_i64().unwrap() >= 0,
+		"{read}"
+	);
+	assert!(
+		activity["last_change_seconds_ago"].as_i64().unwrap() >= 0,
+		"{read}"
+	);
+	let progress = &activity["queue"];
+	assert_eq!(progress["done"], 0, "{read}");
+	assert_eq!(
+		progress["running"].as_i64().unwrap() + progress["left"].as_i64().unwrap(),
+		2,
+		"{read}"
+	);
+}
+
+/// `team_stop` reports the running work it discards (#1418 decision 7). A
+/// Thread without a team of its own discards nothing.
+#[rstest::rstest]
+#[tokio::test]
+async fn team_stop_lists_the_running_work_it_discards(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::authorization::services::execution::StepAuthority;
+
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Summarize both chapters."})),
+			call("task_plan_read", json!({})),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Anything else to add?"}),
+			),
+		],
+	)
+	.await;
+	let root = scenario.until(RunPhase::Waiting).await;
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+	let stopped = authority
+		.team_stop(
+			&scenario.runtime,
+			&root,
+			"Replace the team.",
+			"stop-own-team",
+		)
+		.await
+		.unwrap();
+	assert_eq!(stopped["stopped"], true, "{stopped}");
+	let discarded = &stopped["discarded"];
+	assert_eq!(discarded["running_items"], 0, "{stopped}");
+	assert_eq!(discarded["running_members"], 0, "{stopped}");
+	assert!(discarded.get("started_seconds_ago").is_some(), "{stopped}");
+}
+
+/// A member that returns its work keeps waiting while its team may still ask
+/// it again. When the team settles, the plan Task reads Finished and no member
+/// Task is left RUNNING, so the Conductor's wait sees a COMPLETED event
+/// (#1418 decision 5, ADR 0195).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_settled_team_completes_the_members_that_returned_their_work(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let plan = json!({"revision":0,"operations":[{
+		"operation":"append",
+		"task":{"id":"source","deliverable":"Report","completion_criteria":"Cite the report.",
+			"topology":document(),"dependencies":[]}
+	}]});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Report the amount."})),
+			call("task_plan_apply", json!({"document":plan.to_string()})),
+			call("work_return", json!({"content":"The amount is 120 yen."})),
+		],
+	)
+	.await;
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let store = &scenario.runtime.store;
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let card: Uuid = loop {
+		let thread = scenario.card().await;
+		if thread["task_plan"]["plan"]["entries"]["source"]["execution"] == "finished"
+			&& let Some(id) = thread["task_plan"]["cards"].get("source")
+		{
+			break serde_json::from_value(id.clone()).unwrap();
+		}
+		assert!(tokio::time::Instant::now() < deadline, "{thread}");
+		tick(&worker).await;
+	};
+	let open: Vec<String> = sqlx::query_scalar(
+		"SELECT tk.status::text FROM tasks tk JOIN threads t ON t.id = tk.thread_id \
+		 WHERE t.card_thread_id = $1 AND tk.status NOT IN ('COMPLETED','FAILED','CANCELLED','ABANDONED')",
+	)
+	.bind(card)
+	.fetch_all(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(
+		open.is_empty(),
+		"a Finished Task has no open member Task: {open:?}"
+	);
+	let completed: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM tasks tk JOIN threads t ON t.id = tk.thread_id \
+		 WHERE t.card_thread_id = $1 AND tk.status = 'COMPLETED'",
+	)
+	.bind(card)
+	.fetch_one(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(completed >= 1, "the member Task completed");
 }
 
 /// Stopping a queued Task, or cancelling the Conductor Run that conducts it,

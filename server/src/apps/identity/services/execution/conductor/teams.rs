@@ -32,6 +32,12 @@ pub(crate) struct Runtime {
 	/// queues stay closed and a seat generated later gets no Run (#1408).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub stopped: Option<String>,
+	/// When the Conductor first applied this team (#1418).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+	/// When work was last returned or a Work Queue item last settled (#1418).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub last_change_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Saved {
@@ -56,6 +62,10 @@ pub(crate) struct Member {
 	model: Option<TaskModel>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	role_prompt: Option<RolePrompt>,
+	/// The member returned its work and waits to be asked again. Cleared when
+	/// it receives a notice. A settled team completes such members (ADR 0195).
+	#[serde(default)]
+	pub(super) returned: bool,
 }
 
 async fn record_work(
@@ -695,6 +705,7 @@ pub(super) async fn conduct(
 				receives_node_inputs: false,
 				allowance: t.allowance,
 				role_prompt,
+				returned: false,
 			},
 		);
 	}
@@ -733,6 +744,7 @@ pub(super) async fn conduct(
 	}
 	runtime.links = links;
 	runtime.conductor = Some(run.id);
+	runtime.started_at.get_or_insert_with(chrono::Utc::now);
 	let result = json!({"revision":revision+1,"violations":[]});
 	let mut state = Saved {
 		document: doc,
@@ -1009,6 +1021,88 @@ async fn deliver(
 	Ok(dispatch)
 }
 
+/// Nothing is left to do in the team: no participant holds unfinished work and
+/// its Work Queues are settled. A Running Task Plan entry reads Finished then.
+pub(super) fn is_settled(state: &Saved) -> bool {
+	work_queues::settled(&state.document, &state.runtime)
+		&& state
+			.document
+			.participants
+			.iter()
+			.all(|p| !state.runtime.work.unfinished(p.id()))
+}
+
+/// Complete the Task of every member that returned its work and end its Run,
+/// once the team has settled (ADR 0195). A Task that cannot complete here, for
+/// example one that carries a Goal, keeps its state and the team stays as it was.
+/// `caller` is the Task whose own tool call settled the team: it is left to end
+/// through its own turn, so its Run is never cancelled under its tool call.
+/// Returns the Tasks completed.
+pub(crate) async fn complete_returned_members(
+	store: &crate::store::Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	caller: Option<Uuid>,
+) -> Result<Vec<Uuid>> {
+	let mut ended = Vec::new();
+	let returned: Vec<(Uuid, Option<Uuid>)> = state
+		.runtime
+		.members
+		.values()
+		.filter(|member| member.returned && Some(member.task) != caller)
+		.map(|member| (member.task, member.run))
+		.collect();
+	for (id, run) in returned {
+		let task = goals::task(&mut **tx, id, false).await?;
+		if task.status.is_terminal() {
+			continue;
+		}
+		let Some(owner) = task.owner.clone() else {
+			continue;
+		};
+		let key = format!("team-settled:{id}");
+		let completion = aidash_domain::deliverable::Completion::new(
+			id,
+			&key,
+			"The team's work is settled; this member returned its work.".into(),
+			None,
+		);
+		let savepoint = "team_settled_member";
+		tx.savepoint(savepoint).await?;
+		// Completing a Task can settle the team again, so the future is boxed.
+		let result = Box::pin(store.complete_in(
+			tx,
+			id,
+			&owner,
+			&key,
+			&completion,
+			crate::store::Publication::by(run.unwrap_or(id), false),
+			None,
+			&[],
+		))
+		.await;
+		if result.is_err() {
+			tx.rollback_to_savepoint(savepoint).await?;
+		}
+		tx.release_savepoint(savepoint).await?;
+		if result.is_err() {
+			continue;
+		}
+		ended.push(id);
+		if let Some(run) = run {
+			let current = RunInput::locked_run(&mut **tx, run).await?;
+			if !current.metadata().phase.is_terminal()
+				&& current.control != aidash_domain::RunControl::Cancelled
+			{
+				store
+					.control_in(tx, run, aidash_domain::RunControlAction::Cancel)
+					.await?;
+			}
+		}
+	}
+	Ok(ended)
+}
+
 #[derive(Clone, Copy)]
 enum NoticeOrigin<'a> {
 	Run(Uuid),
@@ -1026,6 +1120,14 @@ async fn deliver_local(
 	origin: NoticeOrigin<'_>,
 	key: String,
 ) -> Result<()> {
+	// New input ends a member's wait after `work_return`.
+	if let Some(member) = notice
+		.recipient
+		.as_ref()
+		.and_then(|who| state.runtime.members.get_mut(who))
+	{
+		member.returned = false;
+	}
 	let (id, mut source) = match &notice.recipient {
 		Some(who) => {
 			let member = state.runtime.members.get(who).ok_or(Error::Forbidden)?;
@@ -1672,15 +1774,37 @@ pub(super) async fn participate(
 		&[],
 	)
 	.await?;
+	// A settled planned team has no work left to ask of its members: complete
+	// those parked after `work_return`, so the Conductor's wait sees the end
+	// (ADR 0195). Until then a member may be asked again and keeps waiting.
+	let mut team_settled = false;
+	if op == "work_return" {
+		state.runtime.last_change_at = Some(chrono::Utc::now());
+		if !continue_work && let Some(member) = state.runtime.members.get_mut(&who) {
+			member.returned = true;
+		}
+		if !continue_work && plan_root.is_some() && is_settled(&state) {
+			complete_returned_members(
+				&f.store,
+				access.tx.native_mut(),
+				&mut state,
+				Some(run.task_id),
+			)
+			.await?;
+			// The caller ends through its own turn instead of waiting.
+			team_settled = true;
+		}
+	}
 	// A request asks the Conductor to decide; the asking Participant must not
 	// finish its task first, because that completion would wake the Conductor
 	// ahead of the request's notice.
-	let mut result =
-		if !continue_work && matches!(op, "ask" | "pass" | "work_return" | "topology_request") {
-			json!({"team_wait":true,"wait_seconds":3600,"dispatch":dispatch})
-		} else {
-			json!({"sent":true})
-		};
+	let mut result = if team_settled {
+		json!({"sent":true,"team_settled":true,"dispatch":dispatch})
+	} else if !continue_work && matches!(op, "ask" | "pass" | "work_return" | "topology_request") {
+		json!({"team_wait":true,"wait_seconds":3600,"dispatch":dispatch})
+	} else {
+		json!({"sent":true})
+	};
 	if let Some(version) = confirmed {
 		result["confirmed_version"] = json!(version);
 	}
