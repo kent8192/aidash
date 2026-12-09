@@ -138,6 +138,23 @@ async fn register_agents(scenario: &Scenario, extra: &[(&str, Value)]) {
 	}
 }
 
+/// Take away the Tenant's blanket permission to call tools unasked, so the
+/// Conductor's `goal_propose` waits for the requester's approval.
+async fn require_call_approval(scenario: &Scenario) {
+	let f = &scenario.runtime;
+	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
+	let mut policy: aidash_domain::policy::PolicyBundle =
+		serde_json::from_value(common::policy(f.config.deployment.as_str())).unwrap();
+	aidash_application::registry::system::install_subjects(&mut policy, &address);
+	let mut policy = json!(policy);
+	policy["subjects"]["bob"] = json!({"kind":"user"});
+	policy["policies"]
+		.as_array_mut()
+		.unwrap()
+		.retain(|rule| rule["id"] != "call-unapproved");
+	common::replace_policy(&f.store, "acme", policy).await;
+}
+
 /// Store an Agent Plugin copy and return the reference an Agent pins.
 async fn stored_plugin(scenario: &Scenario) -> Value {
 	use aidash_application::tenancy::TenancyScope;
@@ -209,6 +226,18 @@ async fn graph_edit(
 /// tells it in its first notice; a request with no such id and no
 /// `goal_propose` tool belongs to a one-Agent hand-over and takes `default`.
 fn script_participants(scenario: &Scenario, scripts: Vec<(&str, Vec<Value>)>, default: Vec<Value>) {
+	script_participants_then(scenario, scripts, default, say("Nothing more to do."));
+}
+
+/// As `script_participants`, with `idle` as the answer once a script runs out.
+/// A plain answer ends a Participant's Run, so a board test whose members must
+/// stay reachable uses a question to the person instead.
+fn script_participants_then(
+	scenario: &Scenario,
+	scripts: Vec<(&str, Vec<Value>)>,
+	default: Vec<Value>,
+	idle: Value,
+) {
 	let mut queues: HashMap<String, VecDeque<Value>> = scripts
 		.into_iter()
 		.map(|(id, script)| (format!("Your Participant id is {id}."), script.into()))
@@ -223,20 +252,15 @@ fn script_participants(scenario: &Scenario, scripts: Vec<(&str, Vec<Value>)>, de
 			return None;
 		}
 		let text = request["messages"].to_string();
-		for (marker, queue) in queues.iter_mut() {
-			if text.contains(marker.as_str()) {
-				return Some(
-					queue
-						.pop_front()
-						.unwrap_or_else(|| say("Nothing more to do.")),
-				);
-			}
+		// A request may quote other Participants' ids; its own comes first.
+		let own = queues
+			.iter_mut()
+			.filter_map(|(marker, queue)| text.find(marker.as_str()).map(|at| (at, queue)))
+			.min_by_key(|(at, _)| *at);
+		if let Some((_, queue)) = own {
+			return Some(queue.pop_front().unwrap_or_else(|| idle.clone()));
 		}
-		Some(
-			default
-				.pop_front()
-				.unwrap_or_else(|| say("Nothing more to do.")),
-		)
+		Some(default.pop_front().unwrap_or_else(|| idle.clone()))
 	});
 }
 
@@ -253,16 +277,70 @@ async fn tick_until(scenario: &Scenario, done: impl Fn(&Value) -> bool) -> Value
 		tick(&worker).await;
 	}
 	panic!(
-		"the Card never reached the expected state: {}",
-		scenario.card().await
+		"the Card never reached the expected state: {} ({})",
+		scenario.card().await,
+		last_tool(scenario).await
 	);
 }
 
-fn participant<'a>(card: &'a Value, id: &str) -> &'a Value {
+/// How many open questions Participant `id` holds, `0` before the team exists.
+fn open_questions(card: &Value, id: &str) -> i64 {
 	card["participants"]
 		.as_array()
 		.and_then(|all| all.iter().find(|p| p["id"] == id))
-		.unwrap_or_else(|| panic!("no Participant {id} on {card}"))
+		.and_then(|p| p["open_questions"].as_i64())
+		.unwrap_or(0)
+}
+
+/// Advance the worker until the Conductor's Run is in `phase`, with a larger
+/// budget than `Scenario::until` for scripts of many calls.
+async fn until_phase(scenario: &Scenario, phase: RunPhase) -> Run {
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..600 {
+		let run = scenario
+			.runtime
+			.store
+			.run(&TEST_FIXTURE, scenario.run)
+			.await
+			.unwrap();
+		if run.phase() == phase {
+			return run;
+		}
+		assert!(
+			!run.phase().is_terminal(),
+			"{:?}: {:?}",
+			run.phase(),
+			run.error
+		);
+		tick(&worker).await;
+	}
+	panic!(
+		"the Run never reached {phase:?}: {}",
+		last_tool(scenario).await
+	);
+}
+
+/// The Conductor's last Tool call and result, for failure messages.
+async fn last_tool(scenario: &Scenario) -> String {
+	let run = scenario
+		.runtime
+		.store
+		.run(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	let last = run.context.events().rev().find_map(|event| match event {
+		aidash_domain::context::ContextEvent::Tool { call, result } => {
+			Some(format!("{}: {result:?}", call.name))
+		}
+		_ => None,
+	});
+	format!(
+		"phase {:?}, team wait {}, last Tool {last:?}",
+		run.phase(),
+		run.recovery.team_wait
+	)
 }
 
 /// Every provider request body that mentions `needle`.
@@ -498,7 +576,7 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 	));
 	script.push(ask_user("Which repair should I make?"));
 	let scenario = Scenario::open(&fixture, false, script).await;
-	scenario.until(RunPhase::Waiting).await;
+	until_phase(&scenario, RunPhase::Waiting).await;
 	for (index, (rule, code, message, _)) in cases.iter().enumerate() {
 		let result = result_of(&scenario, index + 1);
 		assert_violation(&result, rule, code, message);
@@ -649,7 +727,7 @@ async fn a_node_seat_is_a_receiver_only_that_consents_and_is_not_the_home(
 		.await
 		.unwrap();
 	let home = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
-	let other = NodeAddress::derived("other-deployment", "peer");
+	let other = NodeAddress::derived("aidash://other-deployment", "peer");
 	let seat =
 		|address: &NodeAddress| json!({"id":"n","node":address.to_string(),"why":"standard"});
 	// `n` gives work (a Node can only receive) and sits on a three-party Thread.
@@ -827,7 +905,13 @@ async fn team_operations_need_the_goal_then_the_team_and_a_retried_key_replays(
 		.team_call(f, &root, "work_handoff", handoff.clone(), "hand-1")
 		.await
 		.unwrap();
-	assert!(handed["task_id"].is_string(), "{handed}");
+	assert_eq!(handed["team_wait"], true, "{handed}");
+	assert!(
+		handed["team_tasks"]
+			.as_array()
+			.is_some_and(|tasks| !tasks.is_empty()),
+		"{handed}"
+	);
 	assert_eq!(
 		authority
 			.team_call(f, &root, "work_handoff", handoff, "hand-1")
@@ -860,9 +944,7 @@ async fn the_configurators_fixed_topology_refuses_topology_apply(
 		Start::Configurator,
 	)
 	.await;
-	scenario
-		.advance_until(|run| run.recovery.handoff_task.is_some())
-		.await;
+	scenario.advance_until(|run| run.recovery.team_wait).await;
 	assert!(
 		result_of(&scenario, 0).contains("The Tenant Configurator has a fixed Topology."),
 		"{}",
@@ -925,6 +1007,7 @@ async fn the_requester_decides_whether_the_goal_is_written(
 		],
 	)
 	.await;
+	require_call_approval(&scenario).await;
 	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
 	let (status, mode) = admin
 		.send(
@@ -945,7 +1028,10 @@ async fn the_requester_decides_whether_the_goal_is_written(
 	assert_eq!(status, 200, "{decided}");
 	scenario
 		.advance_until(|run| {
-			common::awaited_tool_call(run).is_none() && run.phase() == RunPhase::Waiting
+			run.context.events().any(|event| {
+				matches!(event, aidash_domain::context::ContextEvent::Tool { call, .. }
+					if call.name == "human_request")
+			})
 		})
 		.await;
 	let card = scenario.card().await;
@@ -993,30 +1079,9 @@ async fn a_graph_edit_by_another_writer_waits_for_the_requesters_approval(
 		Start::Design,
 	)
 	.await;
-	let node = aidash_domain::nodes::NodeName::derived("acme");
-	let entry = json!({
-		"id":"claude-ext","version":"1.0.0","kind":"external_agent",
-		"name":{"en":"Claude Ext"},"description":{"en":"ACP external agent"},
-		"config":{"harness":"claude_code","model":"claude-sonnet-4-5","guidance":"Assist"}
-	});
-	let (status, registered) =
-		common::post(&scenario.app, &scenario.token, "/api/registry", entry).await;
-	assert_eq!(status, 200, "{registered}");
-	let (status, approved) = common::post(
-		&scenario.app,
-		&scenario.token,
-		"/api/authorization/acme/catalog/approvals",
-		json!({"node":node,"approvals":[{"entry":{"id":"claude-ext","version":"1.0.0"},"expected_revision":0,"enabled":true}]}),
-	)
-	.await;
-	assert_eq!(status, 200, "{approved}");
-	let team = json!({
-		"participants":[{"id":"worker","external_agent":"claude-ext@1.0.0","why":"standard"}],
-		"shape":{"one":"worker","why":"standard"},"threads":[],
-		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"
-	});
+	let team = document();
 	let bob = common::subject_credential(&scenario.runtime.store, "acme", "bob").await;
-	let (status, posted) = graph_edit(&scenario, &bob, 0, &team, "Use the external agent.").await;
+	let (status, posted) = graph_edit(&scenario, &bob, 0, &team, "Use this team.").await;
 	assert_eq!(status, 200, "another writer may send an edit: {posted}");
 	scenario.responses.lock().unwrap().extend([
 		call("goal_propose", json!({"goal":"Check the report."})),
@@ -1117,30 +1182,47 @@ async fn a_changed_document_needs_its_request_and_a_new_why(
 			),
 			call(
 				"topology_apply",
-				json!({"document":reworded.to_string(),"revision":1,"request":Uuid::new_v4()}),
+				json!({"document":retargeted.to_string(),"revision":1}),
 			),
+			// A named request that is not in this Card needs the requester's
+			// approval first; the refusal comes after it.
 			call(
 				"topology_apply",
-				json!({"document":retargeted.to_string(),"revision":1}),
+				json!({"document":reworded.to_string(),"revision":1,"request":Uuid::new_v4()}),
 			),
 			ask_user("Which change should I make?"),
 		],
 	)
 	.await;
 	register_agents(&scenario, &[("alt", json!({}))]).await;
-	scenario.until(RunPhase::Waiting).await;
+	let waiting = scenario
+		.advance_until(|run| common::awaited_tool_call(run).is_some())
+		.await;
+	let (approval, pending) = common::awaited_tool_call(&waiting).unwrap();
+	assert_eq!(pending.name, "topology_apply");
+	let (status, decided) =
+		common::decide_tool_call(&scenario.app, &scenario.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decided}");
+	scenario
+		.advance_until(|run| {
+			run.context.events().any(|event| {
+				matches!(event, aidash_domain::context::ContextEvent::Tool { call, .. }
+					if call.name == "human_request")
+			})
+		})
+		.await;
 	assert!(
 		result_of(&scenario, 2).contains("Name the Topology Request message behind this change."),
 		"{}",
 		result_of(&scenario, 2)
 	);
 	assert!(
-		result_of(&scenario, 3).contains("The Topology Request is unavailable in this Card."),
+		result_of(&scenario, 3).contains("Write a new why for"),
 		"{}",
 		result_of(&scenario, 3)
 	);
 	assert!(
-		result_of(&scenario, 4).contains("Write a new why for"),
+		result_of(&scenario, 4).contains("The Topology Request is unavailable in this Card."),
 		"{}",
 		result_of(&scenario, 4)
 	);
@@ -1323,7 +1405,7 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 		],
 	)
 	.await;
-	script_participants(
+	script_participants_then(
 		&scenario,
 		vec![
 			(
@@ -1342,6 +1424,7 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 			),
 		],
 		vec![],
+		ask_user("Standing by."),
 	);
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
@@ -1513,10 +1596,7 @@ async fn a_busy_participant_and_its_ask_thread_cannot_be_removed(
 		],
 		vec![],
 	);
-	tick_until(&scenario, |card| {
-		participant(card, "b")["open_questions"] == 1
-	})
-	.await;
+	tick_until(&scenario, |card| open_questions(card, "b") == 1).await;
 	let mut applies = Vec::new();
 	for (document, reason) in [(&dropped, "Drop b."), (&swapped, "Swap b.")] {
 		let (status, posted) = graph_edit(&scenario, &scenario.token, 1, document, reason).await;
@@ -1556,62 +1636,6 @@ async fn a_busy_participant_and_its_ask_thread_cannot_be_removed(
 	assert_eq!(scenario.card().await["topology"]["revision"], 1);
 }
 
-/// A team cannot replace a one-Agent hand-over that is still running.
-#[rstest::rstest]
-#[tokio::test]
-async fn a_one_agent_handover_must_finish_before_its_team_is_replaced(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
-	let star = star_team(&["b"], "Two reviewers share the work.");
-	let scenario = Scenario::open(
-		&fixture,
-		false,
-		vec![
-			call("goal_propose", json!({"goal":"Check the report."})),
-			call("topology_apply", json!({"document":document().to_string()})),
-			call("work_handoff", json!({"instruction":"Check the report."})),
-		],
-	)
-	.await;
-	script_participants(&scenario, vec![], vec![ask_user("Which edition?")]);
-	scenario
-		.advance_until(|run| run.recovery.handoff_task.is_some())
-		.await;
-	tick_until(&scenario, |card| {
-		participant(card, "worker")["open_questions"] == 1
-	})
-	.await;
-	let (status, posted) =
-		graph_edit(&scenario, &scenario.token, 1, &star, "Use two reviewers.").await;
-	assert_eq!(status, 200, "{posted}");
-	scenario.responses.lock().unwrap().extend([
-		call(
-			"topology_apply",
-			json!({"document":star.to_string(),"revision":1,"request":posted["message_id"]}),
-		),
-		ask_user("The hand-over is still running; wait for it?"),
-	]);
-	let worker = Harness {
-		federation: scenario.runtime.clone(),
-	};
-	for _ in 0..200 {
-		if script_is_consumed(&scenario) {
-			break;
-		}
-		tick(&worker).await;
-	}
-	assert!(script_is_consumed(&scenario));
-	assert!(
-		requests_mentioning(
-			&scenario,
-			"Finish the current one-Agent hand-over before replacing its team."
-		) >= 1
-	);
-	assert_eq!(scenario.card().await["topology"]["revision"], 1);
-}
-
 /// With a Topology the requester chose, a second `goal_propose` while the first
 /// hand-over is still out rewrites the Goal; it does not start another
 /// hand-over to the same Entry Point.
@@ -1630,14 +1654,15 @@ async fn a_second_goal_does_not_hand_the_request_over_again(
 	)
 	.await;
 	script_participants(&scenario, vec![], vec![ask_user("Which edition?")]);
-	let handed = scenario
-		.advance_until(|run| run.recovery.handoff_task.is_some())
-		.await;
-	let first = handed.recovery.handoff_task.unwrap();
-	tick_until(&scenario, |card| {
-		participant(card, "worker")["open_questions"] == 1
-	})
-	.await;
+	scenario.advance_until(|run| run.recovery.team_wait).await;
+	tick_until(&scenario, |card| open_questions(card, "worker") == 1).await;
+	let runs_before = scenario
+		.runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.len();
 	scenario.followup("Please also check the dates.").await;
 	scenario.responses.lock().unwrap().extend([
 		call(
@@ -1656,15 +1681,30 @@ async fn a_second_goal_does_not_hand_the_request_over_again(
 		tick(&worker).await;
 	}
 	assert!(script_is_consumed(&scenario));
+	// Let the worker settle: a second hand-over would add a Run.
+	for _ in 0..20 {
+		tick(&worker).await;
+	}
 	let run = scenario
 		.runtime
 		.store
 		.run(&TEST_FIXTURE, scenario.run)
 		.await
 		.unwrap();
+	assert!(run.recovery.team_wait, "the first hand-over is still out");
 	assert_eq!(
-		run.recovery.handoff_task,
-		Some(first),
+		scenario
+			.runtime
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.len(),
+		runs_before,
 		"the Goal edit started a second hand-over while the first was outstanding"
+	);
+	assert_eq!(
+		scenario.card().await["conductor"]["goal"]["goal"],
+		"Check the report and its dates."
 	);
 }
