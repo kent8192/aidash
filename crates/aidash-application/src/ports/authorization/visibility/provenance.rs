@@ -25,6 +25,14 @@ pub trait ReadProvenanceScope: ResourceVisibilityScope {
 		Ok(false)
 	}
 	fn close_run_reads(&mut self) {}
+	/// Mark `run` as the Run whose reads the walk now checks, returning the one it replaces.
+	/// Checks that depend on which Run a record reached, such as file delivery, ask about this
+	/// Run rather than the reader's own (#1430).
+	fn enter_run(&mut self, _run: Uuid) -> Option<Uuid> {
+		None
+	}
+	/// Restore the Run [`Self::enter_run`] replaced.
+	fn leave_run(&mut self, _outer: Option<Uuid>) {}
 	async fn registry_entries(&mut self, run: Uuid) -> Result<Vec<EntityRef>>;
 	/// Whether the reader may read the definition `run` read: `registry.read` alone. A Catalog
 	/// Approval decides use, never who may read what a Run produced (#769).

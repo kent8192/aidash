@@ -63,22 +63,33 @@ pub async fn run_reads_block(
 	let mut pending = vec![run];
 	let mut visited = BTreeSet::new();
 	let mut silent = None;
+	let mut removed = None;
 	while let Some(run) = pending.pop() {
 		if !visited.insert(run) || !scope.first_visit(run) {
 			continue;
 		}
 		let opened = scope.open_run_reads(run).await?;
+		let outer = scope.enter_run(run);
 		let block = one_run_reads_block(scope, run, &mut pending).await;
+		scope.leave_run(outer);
 		if opened {
 			scope.close_run_reads();
 		}
-		if let Some(block) = block?
-			&& let Some(refused) = hold_or_refuse(scope, &mut silent, block)
-		{
-			return Ok(Some(refused));
+		match block? {
+			// A source that is gone is reported only once nothing else refuses: a caller may
+			// let a failed Run deliver its failure past it, never past a refusal (#1430).
+			Some(block @ ReadBlock::Removed { .. }) => {
+				removed.get_or_insert(block);
+			}
+			Some(block) => {
+				if let Some(refused) = hold_or_refuse(scope, &mut silent, block) {
+					return Ok(Some(refused));
+				}
+			}
+			None => {}
 		}
 	}
-	Ok(restore_silence(scope, silent))
+	Ok(restore_silence(scope, silent).or(removed))
 }
 
 fn hold_or_refuse(
@@ -135,17 +146,21 @@ async fn one_run_reads_block(
 	}
 	let sources = read_dependencies(scope, run).await?;
 	scope.prepare_sources(&sources).await?;
+	let mut removed = None;
 	for (thread, kind, id) in sources {
 		let block = match source_invalidity(scope, thread, &kind, id, pending, false).await? {
 			None => continue,
-			Some(Failure::Invalidated) => ReadBlock::Removed { kind, id },
+			Some(Failure::Invalidated) => {
+				removed.get_or_insert(ReadBlock::Removed { kind, id });
+				continue;
+			}
 			Some(_) => ReadBlock::Source { kind, id },
 		};
 		if let Some(block) = hold_or_refuse(scope, &mut silent, block) {
 			return Ok(Some(block));
 		}
 	}
-	Ok(restore_silence(scope, silent))
+	Ok(restore_silence(scope, silent).or(removed))
 }
 
 /// The reads `run` recorded, without the records it produced itself. A Run's own writes are not
@@ -184,7 +199,9 @@ pub async fn run_reads_invalidity_with_pending(
 			continue;
 		}
 		let opened = scope.open_run_reads(run).await?;
+		let outer = scope.enter_run(run);
 		let invalidity = one_run_reads_invalidity(scope, run, &mut pending).await;
+		scope.leave_run(outer);
 		if opened {
 			scope.close_run_reads();
 		}

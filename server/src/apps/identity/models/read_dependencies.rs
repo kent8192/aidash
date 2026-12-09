@@ -244,9 +244,7 @@ impl AuthorizationRunOutput {
 		if valid.is_empty() {
 			return Err(Error::Forbidden);
 		}
-		// A Run's own write is not one of its Read dependencies (#1430): hold the Thread, as the
-		// read journal does, but record no read.
-		AuthorizationRunRead::lock_source_in(tx, run, thread).await?;
+		AuthorizationRunRead::record_sources(tx, run, thread, &[(kind.into(), id)]).await?;
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new(Self::table_name()))
 			.columns(
@@ -275,15 +273,39 @@ impl AuthorizationRunOutput {
 		Ok(())
 	}
 
-	/// What `run` produced itself, as `(thread, kind, id)`.
+	/// The messages `run` wrote itself, as `(thread, kind, id)`. Only a message whose writer is
+	/// `run` counts: other outputs, such as an existing Task handed into a Subnode, are records
+	/// the Run did not author and may have read (#1430).
 	pub(crate) async fn of_run(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 	) -> Result<Vec<(Uuid, String, Uuid)>> {
+		let table = Self::table_name();
 		let (sql, values) = Query::select()
-			.columns(["thread_id", "resource_kind", "resource_id"].map(Alias::new))
-			.from(Alias::new(Self::table_name()))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.columns(
+				["thread_id", "resource_kind", "resource_id"]
+					.map(|column| (Alias::new(table), Alias::new(column))),
+			)
+			.from(Alias::new(table))
+			.and_where(Expr::col((Alias::new(table), Alias::new("run_id"))).eq(Expr::value(run)))
+			.and_where(
+				Expr::col((Alias::new(table), Alias::new("resource_kind")))
+					.eq(Expr::value("message")),
+			)
+			.and_where(Expr::exists(
+				Query::select()
+					.expr(Expr::val(1))
+					.from(Alias::new("messages"))
+					.and_where(
+						Expr::col((Alias::new("messages"), Alias::new("id")))
+							.equals((Alias::new(table), Alias::new("resource_id"))),
+					)
+					.and_where(
+						Expr::col((Alias::new("messages"), Alias::new("run_id")))
+							.eq(Expr::value(run)),
+					)
+					.to_owned(),
+			))
 			.build(PostgresQueryBuilder);
 		tx.fetch_all(&sql, convert_values(values))
 			.await?

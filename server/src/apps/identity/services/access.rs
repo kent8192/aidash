@@ -384,7 +384,7 @@ pub(crate) struct Access {
 	pub(super) pool: Pool,
 	pub read_run: Option<Uuid>,
 	/// The Run whose recorded reads the walk in progress is checking, if one is.
-	pub(super) walking_run: Option<Uuid>,
+	pub(crate) walking_run: Option<Uuid>,
 	pub read_grant: Option<Uuid>,
 	pub(crate) grant_dependency_checks:
 		Option<aidash_application::authorization::source::grants::DependencyChecks>,
