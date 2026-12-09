@@ -2856,7 +2856,7 @@ fn scoped_worker_preserves_pending_tool_across_revocation_and_resumes_with_inter
 	#[with(_router.clone())]
 	_server: upstream_fixtures::UpstreamFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	_application: common::ApplicationFuture,
 ) -> BoxFuture<
 	'static,
@@ -2944,7 +2944,7 @@ fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_the_ef
 	#[with(_router.clone())]
 	_server: upstream_fixtures::UpstreamFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	_application: common::ApplicationFuture,
 ) -> BoxFuture<
 	'static,
@@ -3185,7 +3185,7 @@ fn tool_call_approvals(
 	#[with(_router.clone())]
 	_server: upstream_fixtures::UpstreamFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	_application: common::ApplicationFuture,
 ) -> BoxFuture<'static, ToolCallApprovals> {
 	async move {

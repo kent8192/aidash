@@ -169,8 +169,8 @@ async fn scratch_membership_controls_discovery_and_thread_selection(
 	let refused = assert_json(
 		guest
 			.post(
-				&format!("/api/threads/{used_by}/messages"),
-				&json!({"content":"Continue"}),
+				&format!("/api/threads/{used_by}/channel-messages"),
+				&json!({"content":"Continue","idempotency_key":uuid::Uuid::new_v4()}),
 				"json",
 			)
 			.await

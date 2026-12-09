@@ -128,15 +128,7 @@ function walk(starts: string[], edges: Pair[]) {
 function validShape(shape: unknown): boolean {
   if (!record(shape) || typeof shape.why !== "string") return false;
   const ops = Object.keys(shape).filter((k) => k !== "why");
-  if (ops.includes("queue") || ops.includes("body")) {
-    return (
-      ops.length === 2 &&
-      ops.includes("queue") &&
-      ops.includes("body") &&
-      typeof shape.queue === "string" &&
-      validShape(shape.body)
-    );
-  }
+  // A Work Queue binds a position inside parallel or a star spoke (#1397).
   if (ops.length !== 1) return false;
   const op = ops[0],
     args = shape[op];

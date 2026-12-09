@@ -714,7 +714,7 @@ async fn thread_messages_deduplicate_retries_and_isolate_actor_and_thread_keys(
 		.max()
 		.unwrap_or_default();
 	let key = Uuid::new_v4();
-	let path = format!("/api/threads/{thread}/messages");
+	let path = format!("/api/threads/{thread}/channel-messages");
 	for actor in [&token, &bob] {
 		for _ in 0..2 {
 			let (status, body) = common::post(
@@ -770,7 +770,7 @@ async fn thread_messages_deduplicate_retries_and_isolate_actor_and_thread_keys(
 		common::post(
 			&app,
 			&token,
-			&format!("/api/threads/{}/messages", other.id),
+			&format!("/api/threads/{}/channel-messages", other.id),
 			json!({"content":"another thread","idempotency_key":key})
 		)
 		.await

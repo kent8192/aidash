@@ -22,6 +22,7 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 			"task_plan_confirm" => ("Confirm a named result from a producing Task at the exact Message ID you examined.",json!({"task":{"type":"string"},"result":{"type":"string"},"message":{"type":"string","format":"uuid"}}),"task,result,message"),
 			"task_plan_reject" => ("Reject the currently reviewed Task Plan proposal and reopen review admission.",json!({"proposal":{"type":"string","format":"uuid"}}),"proposal"),
 			"task_plan_observe" => ("Wait on a matching observation from an authorized Duty of the requester. The observation does not book or consume work delivery.",json!({"duty":{"type":"string","format":"uuid"},"trigger":{"type":"string","format":"uuid"},"condition":{"type":"string"},"matches":{"type":"object"},"observation_only":{"type":"boolean","description":"Stop a Duty created by this Task Plan when its last observation ends."}}),"duty,trigger,condition"),
+			"team_stop" => ("Stop this Thread's own team: cancel its members' Runs, close its Work Queues and stop its Nodes. Use it before starting Task Plan work while the team still runs. The result lists the Runs that have not ended yet.",json!({"reason":{"type":"string","minLength":1}}),"reason"),
 			_ => unreachable!()
 		};
 		Builtin{name,description,contract:aidash_domain::tool::builtin_contract(name).expect("declared Conductor tool"),schema:json!({"type":"object","properties":properties,"required":required.split(',').filter(|field| !field.is_empty()).collect::<Vec<_>>(),"additionalProperties":false})}

@@ -79,18 +79,26 @@ pub async fn due(
 					aidash_domain::ResumeState::ToolCall(state) => state.included_input_seq,
 					_ => m.observed_input_seq,
 				};
-				if scope.input_after(m.id, observed).await? {
+				// A team wait ends only for what can end it (#1418 decision 4): moving the
+				// read cursor past other events never schedules the Run again.
+				let input = if recovery.team_wait {
+					scope.team_input_after(m.id, observed).await?
+				} else {
+					scope.input_after(m.id, observed).await?
+				};
+				if input {
 					Some(now)
 				} else if !m.is_local(node) {
 					Some((*wake_at).min(m.updated_at + recovery.home_poll.delay()))
 				} else {
-					Some(
+					let event = if recovery.team_wait {
 						scope
-							.thread_event_after(m.id, *cursor)
+							.team_event_after(m.id, *cursor, &recovery.team_tasks)
 							.await?
-							.unwrap_or(*wake_at)
-							.min(*wake_at),
-					)
+					} else {
+						scope.thread_event_after(m.id, *cursor).await?
+					};
+					Some(event.unwrap_or(*wake_at).min(*wake_at))
 				}
 			} else if let WaitingState::Operation {
 				operation_id,

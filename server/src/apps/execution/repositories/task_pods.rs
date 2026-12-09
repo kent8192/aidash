@@ -306,17 +306,28 @@ pub(crate) async fn hand_over(
 		"This Task continues in the Task Layer of Task {from}, which the Topology restart replaced."
 	));
 	layer.stint_notices = Some(reinhardt::db::orm::Json(serde_json::to_value(notices)?));
+	let state = if pod.state == "stopped" {
+		"stopped"
+	} else {
+		"lost"
+	};
+	// The Pod names its Layer together with the Layer's Task, and that key is
+	// not deferrable: the Pod lets go of the Layer while it changes Task, in the
+	// ended state it keeps (a running Pod must name a Task).
+	pod.state = state.to_owned();
+	pod.task_id = None;
+	pod.layer_id = None;
+	TaskPod::objects()
+		.save_with_executor(&mut **tx, &pod)
+		.await
+		.map_err(DbError::from)?;
 	layer.task_id = to;
 	TaskLayer::objects()
 		.save_with_executor(&mut **tx, &layer)
 		.await
 		.map_err(DbError::from)?;
 	pod.task_id = Some(to);
-	let state = if pod.state == "stopped" {
-		"stopped"
-	} else {
-		"lost"
-	};
+	pod.layer_id = Some(layer_id);
 	end_incarnation(&mut **tx, &mut pod, state).await?;
 	Ok(true)
 }
@@ -790,6 +801,7 @@ pub(crate) mod fold;
 pub(crate) mod inspection;
 mod snapshot;
 pub(crate) mod stint;
+pub(crate) mod unsaved;
 pub(crate) mod view;
 pub(crate) mod waits;
 
@@ -1129,5 +1141,10 @@ fn new_layer(
 		.last_active_at(Utc::now())
 		.stint_delta(None)
 		.released_at(None)
+		.retake_attempts(None)
+		.retake_at(None)
+		.unsaved_at(None)
+		.discarded_at(None)
+		.discarded_by(None)
 		.finish()
 }

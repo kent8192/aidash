@@ -84,6 +84,17 @@ impl ExecutionStore for RunStore {
 		tx.commit().await?;
 		Ok(u64::try_from(pending).unwrap_or_default())
 	}
+	async fn task_plan_activity(&self, run: &Run) -> Result<Option<PlanActivity>> {
+		if run.agent_id != aidash_domain::tool::conductor::ID {
+			return Ok(None);
+		}
+		let mut tx = self.store.pool.begin(&self.scope).await?;
+		let activity =
+			crate::apps::identity::services::execution::conductor::plan::activity(&mut *tx, run)
+				.await?;
+		tx.commit().await?;
+		Ok(activity)
+	}
 	async fn workspace_events(&self, run: &Run, after: i64) -> Result<ThreadEvents> {
 		use reinhardt::db::orm::execution::convert_values;
 		use reinhardt::query::{

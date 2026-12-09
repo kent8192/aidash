@@ -326,13 +326,14 @@ async fn duty_thread(c: &CoreFixture, duty: Uuid) -> Uuid {
 
 async fn entry_run(c: &CoreFixture, root: Uuid) -> aidash_domain::Run {
 	let runs = c.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	// Every Topology runs as a team, so the Entry Point is the team's one
+	// member Task (#1384).
 	let entry = runs
 		.iter()
 		.find(|run| run.task_id == root)
 		.unwrap()
 		.recovery
-		.handoff_task
-		.unwrap();
+		.team_tasks[0];
 	runs.into_iter().find(|run| run.task_id == entry).unwrap()
 }
 

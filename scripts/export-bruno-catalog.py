@@ -39,6 +39,7 @@ ADDITIONS = {
     ("GET", "/api/scratch-spaces/{id}/layers"): ("scratch-layers", "server/src/apps/workspaces/views/scratch.rs"),
     ("GET", "/api/scratch-spaces/{id}/layers/{task}/system-changes"): ("scratch-layer-system-changes", "server/src/apps/workspaces/views/scratch.rs"),
     ("DELETE", "/api/scratch-spaces/{id}/layers/{task}"): ("scratch-layer-clear", "server/src/apps/workspaces/views/scratch.rs"),
+    ("DELETE", "/api/scratch-spaces/{id}/task-layers/{layer}"): ("scratch-task-layer-discard", "server/src/apps/workspaces/views/scratch.rs"),
     ("GET", "/api/scratch-spaces/{id}/system-changes"): ("scratch-system-changes", "workspaces/scratch"),
     ("GET", "/api/tenants/{tenant}/embedding-settings"): ("tenant-embedding-settings", "embedding_settings"),
     ("PUT", "/api/tenants/{tenant}/embedding-settings"): ("tenant-embedding-settings-update", "embedding_settings"),

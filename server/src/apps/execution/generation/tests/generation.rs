@@ -1757,6 +1757,18 @@ async fn matching_ordinary_agent_is_reused_without_generation_or_quota(
 			"ids":["aidash.workspace-observation"]
 		}
 	}));
+	// Every Agent is bound to the built-in Skills (#1349 decision 15), so
+	// admission reads their metadata too.
+	bundle["policies"].as_array_mut().unwrap().push(json!({
+		"id":"builtin-skill-metadata",
+		"effect":"allow",
+		"subjects":{"any":true},
+		"actions":["registry.read"],
+		"resources":{
+			"kinds":["skill"],
+			"ids":aidash_domain::registry::bindings::builtin_skills::IDS
+		}
+	}));
 	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"task-owner","effect":"allow","subjects":{"any":true},"actions":["task.read","task.execute","task.delegate"],"resources":{"kinds":["task"]},"condition":{"op":"eq","left":{"source":"resource","path":"/created_by"},"right":{"source":"literal","value":"alice"}}}));
 	assert_eq!(
 		request(

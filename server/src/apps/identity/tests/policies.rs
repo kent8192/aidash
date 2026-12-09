@@ -371,8 +371,8 @@ async fn subject_credentials_enforce_thread_isolation_and_live_revocation(
 			&app,
 			token,
 			"POST",
-			&format!("{path}/messages"),
-			json!({"content":"private-message"})
+			&format!("{path}/channel-messages"),
+			json!({"content":"private-message","idempotency_key":uuid::Uuid::new_v4()})
 		)
 		.await
 		.0,

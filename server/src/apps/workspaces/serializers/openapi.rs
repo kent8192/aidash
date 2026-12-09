@@ -13,7 +13,6 @@ use crate::apps::workspaces::serializers::entities::NewTask;
 use crate::apps::workspaces::serializers::entities::Task;
 use crate::apps::workspaces::serializers::entities::Thread;
 use crate::apps::workspaces::serializers::management::AbandonInput;
-use crate::apps::workspaces::serializers::management::MessageInput;
 use crate::apps::workspaces::serializers::management::ThreadInput;
 use crate::apps::workspaces::serializers::management::TitleInput;
 use crate::apps::workspaces::serializers::scratch::{
@@ -203,6 +202,13 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
+	contracts.path(document, views::scratch::discard_layer, &["Uuid", "Uuid"])?;
+	contracts.response::<_, SentResponse>(
+		document,
+		views::scratch::discard_layer,
+		200,
+		"application/json",
+	)?;
 	contracts
 		.request::<_, super::scratch::ScratchSettingsUpdate>(document, views::scratch::settings)?;
 	contracts.request::<_, ScratchMember>(document, views::scratch::add_member)?;
@@ -360,14 +366,6 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	)?;
 	contracts.request::<_, NewTask>(document, views::management::task_create)?;
 	contracts.path(document, views::management::task_create, &["Uuid"])?;
-	contracts.response::<_, SentResponse>(
-		document,
-		views::management::message_create,
-		200,
-		"application/json",
-	)?;
-	contracts.request::<_, MessageInput>(document, views::management::message_create)?;
-	contracts.path(document, views::management::message_create, &["Uuid"])?;
 	contracts.response::<_, Task>(
 		document,
 		views::management::task_abandon,

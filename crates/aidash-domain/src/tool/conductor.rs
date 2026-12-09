@@ -8,6 +8,7 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 	"task_plan_confirm",
 	"task_plan_reject",
 	"task_plan_observe",
+	"team_stop",
 ];
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";

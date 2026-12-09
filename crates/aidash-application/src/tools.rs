@@ -500,8 +500,8 @@ impl Plugin {
 		}
 	}
 }
-pub use arguments::check_call_arguments;
 pub(crate) use arguments::validate_arguments;
+pub use arguments::{check_call_arguments, with_selector_rule};
 use arguments::{parse, parse_memory_arguments};
 
 fn child_task_model(run: &Run, input: &Value) -> Result<Option<aidash_domain::TaskModel>> {
@@ -544,6 +544,7 @@ impl Builtin {
 	pub fn specification(&self) -> ToolSpec {
 		let mut parameters = self.schema.clone();
 		arguments::nullable_optional_properties(&mut parameters);
+		arguments::with_selector_rule(self.name, &mut parameters);
 		ToolSpec {
 			name: self.name.into(),
 			description: self.description.into(),

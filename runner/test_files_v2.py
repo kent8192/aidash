@@ -430,3 +430,32 @@ def test_file_errors_split_caller_mistakes_from_real_io_and_runner_bugs():
     assert file_error(RuntimeError('bug'))['code'] == 'runner_internal_error'
     with pytest.raises(InvalidPath):
         parts('a' * 256)
+
+
+def test_final_write_publishes_when_staging_is_on_another_filesystem(tmp_path, monkeypatch):
+    # In a Task Pod the staging directory and the Scratch Space are separate
+    # mounts, so renaming across them fails with EXDEV.
+    import errno
+    import os as real_os
+    import files_v2
+
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    service = FileService(scratch, tmp_path / 'state')
+    original = real_os.replace
+    hit = {}
+
+    def cross_device(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if src_dir_fd is not None and dst_dir_fd is not None and src_dir_fd != dst_dir_fd:
+            hit['exdev'] = True
+            raise OSError(errno.EXDEV, 'Invalid cross-device link')
+        return original(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(files_v2.os, 'replace', cross_device)
+    req = {'run_id': 'r', 'path': 'dir/book.pdf', 'data': base64.b64encode(b'pdf-bytes').decode(),
+           'offset': 0, 'final': True}
+    assert service.write(req) == {'size': 9}
+    assert hit.get('exdev')
+    assert (scratch / 'dir' / 'book.pdf').read_bytes() == b'pdf-bytes'
+    assert [p.name for p in (scratch / 'dir').iterdir()] == ['book.pdf']
+    assert not list((tmp_path / 'state').glob('*.tmp'))
