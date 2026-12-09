@@ -11,6 +11,7 @@ use aidash_domain::{
 	semantic::Failure,
 };
 use async_trait::async_trait;
+use std::collections::BTreeSet;
 use uuid::Uuid;
 pub type RecordedRead = (Uuid, String, Uuid);
 #[async_trait]
@@ -42,6 +43,11 @@ pub trait ReadProvenanceScope: ResourceVisibilityScope {
 		Ok(true)
 	}
 	async fn sources(&mut self, run: Uuid) -> Result<Vec<RecordedRead>>;
+	/// The records `run` produced itself. A Run's own writes are not its Read dependencies, so
+	/// the walk skips them in `sources` at every depth, whether or not the row was recorded.
+	async fn own_outputs(&mut self, _run: Uuid) -> Result<BTreeSet<RecordedRead>> {
+		Ok(BTreeSet::new())
+	}
 	/// Whether this is the first time the walk in progress reaches `run`. A walk
 	/// passes only if every Run it reaches passes, so one look at each is enough:
 	/// a Run reached again either passed or will fail the walk anyway.

@@ -244,7 +244,9 @@ impl AuthorizationRunOutput {
 		if valid.is_empty() {
 			return Err(Error::Forbidden);
 		}
-		AuthorizationRunRead::record_sources(tx, run, thread, &[(kind.into(), id)]).await?;
+		// A Run's own write is not one of its Read dependencies (#1430): hold the Thread, as the
+		// read journal does, but record no read.
+		AuthorizationRunRead::lock_source_in(tx, run, thread).await?;
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new(Self::table_name()))
 			.columns(
@@ -271,6 +273,29 @@ impl AuthorizationRunOutput {
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
 		Ok(())
+	}
+
+	/// What `run` produced itself, as `(thread, kind, id)`.
+	pub(crate) async fn of_run(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<Vec<(Uuid, String, Uuid)>> {
+		let (sql, values) = Query::select()
+			.columns(["thread_id", "resource_kind", "resource_id"].map(Alias::new))
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.build(PostgresQueryBuilder);
+		tx.fetch_all(&sql, convert_values(values))
+			.await?
+			.into_iter()
+			.map(|row| {
+				Ok((
+					row.get("thread_id").map_err(FrameworkError::from)?,
+					row.get("resource_kind").map_err(FrameworkError::from)?,
+					row.get("resource_id").map_err(FrameworkError::from)?,
+				))
+			})
+			.collect()
 	}
 
 	pub(crate) async fn producers(

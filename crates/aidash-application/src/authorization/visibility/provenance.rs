@@ -4,7 +4,7 @@ use crate::ports::authorization::visibility::resources::ResourceVisibilityScope;
 use crate::{
 	Error, Result,
 	ports::{
-		authorization::visibility::provenance::ReadProvenanceScope,
+		authorization::visibility::provenance::{ReadProvenanceScope, RecordedRead},
 		federation::registry_reads::RemoteReads,
 	},
 };
@@ -22,6 +22,12 @@ pub enum ReadBlock {
 	SemanticRead,
 	/// A recorded read of a source (`kind` and `id`) the reader may no longer see.
 	Source {
+		kind: String,
+		id: Uuid,
+	},
+	/// A recorded read of a source (`kind` and `id`) that no longer exists or was withdrawn.
+	/// No change of anyone's authority brings it back, unlike [`Self::Source`].
+	Removed {
 		kind: String,
 		id: Uuid,
 	},
@@ -127,16 +133,34 @@ async fn one_run_reads_block(
 	{
 		return Ok(Some(block));
 	}
-	let sources = scope.sources(run).await?;
+	let sources = read_dependencies(scope, run).await?;
 	scope.prepare_sources(&sources).await?;
 	for (thread, kind, id) in sources {
-		if !source_visible(scope, thread, &kind, id, pending).await?
-			&& let Some(block) = hold_or_refuse(scope, &mut silent, ReadBlock::Source { kind, id })
-		{
+		let block = match source_invalidity(scope, thread, &kind, id, pending, false).await? {
+			None => continue,
+			Some(Failure::Invalidated) => ReadBlock::Removed { kind, id },
+			Some(_) => ReadBlock::Source { kind, id },
+		};
+		if let Some(block) = hold_or_refuse(scope, &mut silent, block) {
 			return Ok(Some(block));
 		}
 	}
 	Ok(restore_silence(scope, silent))
+}
+
+/// The reads `run` recorded, without the records it produced itself. A Run's own writes are not
+/// its Read dependencies (#1430): its output is visible to it whatever it was delivered, and
+/// walking it from another reader's side would deny a record only its publisher may see.
+async fn read_dependencies(
+	scope: &mut dyn ReadProvenanceScope,
+	run: Uuid,
+) -> Result<Vec<RecordedRead>> {
+	let mut sources = scope.sources(run).await?;
+	if !sources.is_empty() {
+		let own = scope.own_outputs(run).await?;
+		sources.retain(|read| !own.contains(read));
+	}
+	Ok(sources)
 }
 
 /// Classify the same dependency graph for memory execution recovery.
@@ -192,7 +216,7 @@ async fn one_run_reads_invalidity(
 	if let Some(reason) = scope.semantic_invalidity(run, pending).await? {
 		return Ok(Some(reason));
 	}
-	let sources = scope.sources(run).await?;
+	let sources = read_dependencies(scope, run).await?;
 	scope.prepare_sources(&sources).await?;
 	for (thread, kind, id) in sources {
 		if let Some(reason) = source_invalidity(scope, thread, &kind, id, pending, true).await? {
