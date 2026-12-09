@@ -1130,6 +1130,13 @@ pub(crate) async fn complete_returned_members(
 /// Plan's Card) has just completed: its members that returned their work end
 /// with it, so none stays RUNNING in a team wait (ADR 0195). Members still
 /// holding work keep their state and the team stays as it was.
+///
+/// The caller already holds the completing Task and its Run, while Card
+/// operations take the Card lock first and lock Runs after it (a Card stop
+/// cancels the Conductor's Run). Waiting for the Card here would invert that
+/// order, so the Card is skipped while another operation holds it: that
+/// operation either stops the team, which ends its members itself, or leaves
+/// the members waiting as before this step existed.
 pub(crate) async fn complete_returned_members_of_thread(
 	store: &crate::store::Store,
 	tx: &mut crate::database::native::Transaction,
@@ -1142,6 +1149,7 @@ pub(crate) async fn complete_returned_members_of_thread(
 			.and_where(Expr::col("id").eq(Expr::value(thread)))
 			.and_where(Expr::col("deleted_at").is_null())
 			.lock(LockType::NoKeyUpdate)
+			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut **tx)
