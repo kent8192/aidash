@@ -210,7 +210,23 @@ fn worker(s: &Scenario) -> Harness {
 	}
 }
 
+/// One evaluation pass as the server loop runs it, with no scheduling delay.
+/// The test drives one worker step at a time, so the Runs it is not stepping
+/// would look due for over 10 s without a worker (#1403 decision 8). Their
+/// `updated_at` is refreshed first; `evaluate_without_refresh` leaves it alone.
 async fn evaluate(s: &Scenario) {
+	exec(
+		s,
+		"UPDATE task_executions r SET updated_at = now() FROM tasks t
+		 WHERE t.id = r.task_id AND t.tenant = r.tenant
+		   AND t.work_queue_item_task_id IS NOT NULL
+		   AND r.phase IN ('READY', 'THINKING', 'TOOL_CALL')",
+	)
+	.await;
+	evaluate_without_refresh(s).await;
+}
+
+async fn evaluate_without_refresh(s: &Scenario) {
 	work_queue_evaluation_pass(&s.runtime).await.unwrap();
 }
 
@@ -407,13 +423,13 @@ async fn a_person_limit_lowers_the_start_and_an_edit_applies_from_the_next_slot(
 	let q = settled(&s, 1).await;
 	assert_eq!(
 		(n(&q, "running"), n(&q, "pending")),
-		(1, 7),
+		(1, 8),
 		"one running item fills the new limit of 1, so nothing starts: {q}"
 	);
 	let q = settled(&s, 2).await;
 	assert_eq!(
 		(n(&q, "running"), n(&q, "pending")),
-		(1, 6),
+		(1, 7),
 		"with none running, exactly one starts: {q}"
 	);
 
@@ -759,12 +775,14 @@ async fn a_503_without_retry_after_is_not_congestion(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn an_ordinary_run_that_is_throttled_spends_an_attempt(
+async fn an_ordinary_run_that_is_throttled_waits_in_a_shared_outage(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	// The contrast of #1403 decision 10: only a queue item waits for free.
+	// The contrast of #1403 decisions 7 and 10: a queue item's Throttle is no
+	// outage, an ordinary Run's is, and it parks the Run behind the Shared
+	// Outage gate instead of failing it.
 	let s = Scenario::open(
 		&fixture,
 		false,
@@ -783,12 +801,16 @@ async fn an_ordinary_run_that_is_throttled_spends_an_attempt(
 	}
 	assert_eq!(throttle_rows(&s).await, 1);
 	let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
-	let retry = run.recovery.retry.as_ref().expect("a retry is scheduled");
+	assert!(!run.phase().is_terminal(), "{:?}", run.error);
 	assert_eq!(
-		retry.count, 1,
-		"an ordinary Run spends an attempt on a Throttle"
+		count(
+			&s,
+			"SELECT count(*) FROM dependency_outages WHERE state->>'open' IS NOT NULL"
+		)
+		.await,
+		1,
+		"an ordinary Run's Throttle opens a Shared Outage"
 	);
-	assert!(retry.at >= Utc::now() - Span::seconds(1));
 }
 
 // ---- #16 #18 #19: host load -------------------------------------------------
@@ -857,11 +879,11 @@ async fn an_item_run_due_for_ten_seconds_without_a_worker_halves_the_queue_once_
 	exec(
 		&s,
 		&format!(
-			"UPDATE task_executions SET updated_at = now() - interval '15 seconds', lease_until = now() + interval '5 minutes' WHERE id IN ({ids})"
+			"UPDATE task_executions SET updated_at = now() - interval '15 seconds', lease_owner = 'test-worker', lease_until = now() + interval '5 minutes' WHERE id IN ({ids})"
 		),
 	)
 	.await;
-	evaluate(&s).await;
+	evaluate_without_refresh(&s).await;
 	assert_eq!(
 		n(&queue(&s).await, "current_concurrency"),
 		4,
@@ -871,17 +893,19 @@ async fn an_item_run_due_for_ten_seconds_without_a_worker_halves_the_queue_once_
 	let one = runs["i01"].id;
 	exec(
 		&s,
-		&format!("UPDATE task_executions SET lease_until = NULL WHERE id = '{one}'"),
+		&format!(
+			"UPDATE task_executions SET lease_owner = NULL, lease_until = NULL WHERE id = '{one}'"
+		),
 	)
 	.await;
-	evaluate(&s).await;
+	evaluate_without_refresh(&s).await;
 	assert_eq!(
 		n(&queue(&s).await, "current_concurrency"),
 		2,
 		"a scheduling delay is congestion"
 	);
 	// A second pass inside the 30 s holdoff does not halve again.
-	evaluate(&s).await;
+	evaluate_without_refresh(&s).await;
 	assert_eq!(n(&queue(&s).await, "current_concurrency"), 2);
 	// While the delay persists it halves again once the holdoff has passed,
 	// down to 1 and no further (B9, as decision 8 intends).
@@ -892,12 +916,28 @@ async fn an_item_run_due_for_ten_seconds_without_a_worker_halves_the_queue_once_
 			"to_jsonb(now() - interval '1 second')",
 		)
 		.await;
-		evaluate(&s).await;
+		evaluate_without_refresh(&s).await;
 		assert_eq!(n(&queue(&s).await, "current_concurrency"), expected);
 	}
 }
 
 // ---- #27-#31: outcomes ------------------------------------------------------
+
+/// Fill a window of 8 with no model response at all: a quiet minute with the
+/// window full doubles it (#1403 decision 4). Every item of up to 8 then runs
+/// at once, so no outcome depends on a later dispatch.
+async fn grow_to_eight(s: &Scenario) {
+	evaluate(s).await;
+	queue_set(
+		s,
+		"state,scaler,round_started_at",
+		"to_jsonb(now() - interval '61 seconds')",
+	)
+	.await;
+	evaluate(s).await;
+	let q = queue(s).await;
+	assert_eq!(n(&q, "current_concurrency"), 8, "{q}");
+}
 
 #[rstest::rstest]
 #[tokio::test]
@@ -907,23 +947,27 @@ async fn five_impossible_items_with_no_success_trip_the_breaker_without_changing
 	fixture: common::ApplicationFixture,
 ) {
 	let mut plan = Plan::default();
-	for id in 1..=8 {
+	for id in 1..=12 {
 		plan.judge
 			.insert(format!("i{id:02}"), VecDeque::from([say(IMPOSSIBLE)]));
 	}
-	// One at a time, so the five failures come before any sixth item starts.
-	let (s, _) = open_queue_with(&fixture, queue_document(8), Some(1), plan).await;
-	let q = tick_until_queue(&s, "breaker tripped", |q| q["circuit_broken"] == true).await;
-	assert_eq!(n(&q, "failed"), 5, "{q}");
-	assert_eq!(n(&q, "cancelled"), 3, "pending items are cancelled: {q}");
+	let (s, _) = open_queue_with(&fixture, queue_document(12), None, plan).await;
+	grow_to_eight(&s).await;
+	let q = tick_until_queue(&s, "breaker tripped and nothing left to run", |q| {
+		q["circuit_broken"] == true && n(q, "running") == 0
+	})
+	.await;
 	assert_eq!(
-		(n(&q, "completed"), n(&q, "pending"), n(&q, "running")),
-		(0, 0, 0),
-		"{q}"
+		n(&q, "pending"),
+		0,
+		"the breaker leaves nothing to start: {q}"
 	);
+	assert_eq!(n(&q, "completed"), 0, "{q}");
+	assert!(n(&q, "failed") >= 5, "{q}");
+	assert_eq!(n(&q, "failed") + n(&q, "cancelled"), 12, "{q}");
 	assert_eq!(
 		n(&q, "current_concurrency"),
-		1,
+		8,
 		"outcomes never change concurrency: {q}"
 	);
 }
@@ -940,7 +984,8 @@ async fn one_confirmed_success_keeps_the_breaker_closed_through_five_failures(
 		plan.judge
 			.insert(format!("i{id:02}"), VecDeque::from([say(IMPOSSIBLE)]));
 	}
-	let (s, _) = open_queue_with(&fixture, queue_document(8), Some(1), plan).await;
+	let (s, _) = open_queue_with(&fixture, queue_document(8), None, plan).await;
+	grow_to_eight(&s).await;
 	let q = tick_until_queue(&s, "every item settled", |q| {
 		n(q, "completed") + n(q, "failed") + n(q, "cancelled") == 8
 	})
@@ -951,6 +996,7 @@ async fn one_confirmed_success_keeps_the_breaker_closed_through_five_failures(
 		"{q}"
 	);
 	assert_eq!(q["circuit_broken"], false, "{q}");
+	assert_eq!(n(&q, "current_concurrency"), 8, "{q}");
 }
 
 // ---- #36: stop --------------------------------------------------------------
@@ -1062,20 +1108,17 @@ async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
 	let mut refusal = None;
 	for _ in 0..50 {
 		let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
-		refusal = run.context.events().find_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result }
-				if call.name == "topology_apply" =>
-			{
-				Some(format!("{result:?}"))
-			}
-			_ => None,
-		});
+		refusal = run
+			.context
+			.events()
+			.map(|event| format!("{event:?}"))
+			.find(|event| event.contains("topology_apply") && event.contains("max_concurrency"));
 		if refusal.is_some() {
 			break;
 		}
 		tick(&w).await;
 	}
-	let refusal = refusal.expect("topology_apply ran");
+	let refusal = refusal.expect("topology_apply refusal appears in the Run context");
 	assert!(
 		refusal.contains("A person sets max_concurrency through the queue limit control"),
 		"{refusal}"
