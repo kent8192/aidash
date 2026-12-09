@@ -16,6 +16,17 @@ use std::{
 };
 use uuid::Uuid;
 
+// #1439: E2E coverage of conducted work, one file per topic. Each is a child
+// module so it reuses this harness (`super::Scenario`, `super::call`, ...).
+#[path = "conductor_e2e/duty_handoff.rs"]
+mod duty_handoff;
+#[path = "conductor_e2e/scaling.rs"]
+mod scaling;
+#[path = "conductor_e2e/stop_recovery.rs"]
+mod stop_recovery;
+#[path = "conductor_e2e/topology.rs"]
+mod topology;
+
 enum Start {
 	Design,
 	Configurator,
@@ -33,7 +44,39 @@ struct Scenario {
 	space: Option<Uuid>,
 	responses: Arc<Mutex<VecDeque<Value>>>,
 	requests: Arc<Mutex<Vec<Value>>>,
+	/// Answers a provider request before the script does; see `respond_with`.
+	responder: Responder,
 	_provider: TestServerGuard,
+}
+
+/// Chooses a reply from the request body, or `None` to fall back to the script.
+/// Concurrent Work Queue items reach the provider in no fixed order, so a test
+/// that runs several at once matches on the request instead of a FIFO script.
+type Responder = Arc<Mutex<Option<Box<dyn FnMut(&Value) -> Option<Value> + Send>>>>;
+
+/// A scripted provider failure instead of a message: answered with `status`
+/// and, when given, a Retry-After header in seconds.
+fn http_failure(status: u16, retry_after: Option<u64>) -> Value {
+	json!({"__http_status": status, "__retry_after": retry_after})
+}
+
+fn provider_reply(message: Value) -> reinhardt::Response {
+	if let Some(status) = message["__http_status"].as_u64() {
+		let status = http::StatusCode::from_u16(status as u16).unwrap();
+		let mut response = reinhardt::Response::new(status)
+			.with_json(&json!({"error":{"message":"scripted provider failure"}}))
+			.unwrap();
+		if let Some(seconds) = message["__retry_after"].as_u64() {
+			response = response.with_header("Retry-After", &seconds.to_string());
+		}
+		return response;
+	}
+	let finish = if message["tool_calls"].is_array() {
+		"tool_calls"
+	} else {
+		"stop"
+	};
+	reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":finish,"message":message}],"usage":{"prompt_tokens":12,"completion_tokens":5}})).unwrap()
 }
 
 fn say(text: &str) -> Value {
@@ -182,18 +225,32 @@ impl Scenario {
 	) -> Self {
 		let responses = Arc::new(Mutex::new(VecDeque::from(script)));
 		let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+		let responder: Responder = Arc::new(Mutex::new(None));
 		let capture = requests.clone();
 		let replies = responses.clone();
-		let router = StubRouter::new().route("/v1/chat/completions", http::Method::POST,
-			upstream_fixtures::reply(move |request: reinhardt::Request| {
-				capture.lock().unwrap().push(request.json().unwrap());
-				let response = replies.lock().unwrap().pop_front();
-				async move {
-					let Some(message) = response else { return reinhardt::Response::internal_server_error(); };
-					let finish = if message["tool_calls"].is_array() {"tool_calls"} else {"stop"};
-					reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":finish,"message":message}],"usage":{"prompt_tokens":12,"completion_tokens":5}})).unwrap()
-				}
-			})).into_server_router();
+		let chooser = responder.clone();
+		let router = StubRouter::new()
+			.route(
+				"/v1/chat/completions",
+				http::Method::POST,
+				upstream_fixtures::reply(move |request: reinhardt::Request| {
+					let body: Value = request.json().unwrap();
+					capture.lock().unwrap().push(body.clone());
+					let chosen = chooser
+						.lock()
+						.unwrap()
+						.as_mut()
+						.and_then(|choose| choose(&body));
+					let response = chosen.or_else(|| replies.lock().unwrap().pop_front());
+					async move {
+						let Some(message) = response else {
+							return reinhardt::Response::internal_server_error();
+						};
+						provider_reply(message)
+					}
+				}),
+			)
+			.into_server_router();
 		let provider = upstream_fixtures::upstream(Arc::new(router)).await;
 		let (mut policy, token) = common::bootstrap_subject(&runtime, &app, &provider.url).await;
 		policy["subjects"]["bob"] = json!({"kind":"user"});
@@ -310,8 +367,14 @@ impl Scenario {
 			space,
 			responses,
 			requests,
+			responder,
 			_provider: provider,
 		}
+	}
+
+	/// Let `choose` answer provider requests ahead of the script.
+	fn respond_with(&self, choose: impl FnMut(&Value) -> Option<Value> + Send + 'static) {
+		*self.responder.lock().unwrap() = Some(Box::new(choose));
 	}
 	async fn card(&self) -> Value {
 		let (status, card) = common::get(
