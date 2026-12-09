@@ -9600,8 +9600,11 @@ async fn unrecorded_calls_backfill_only_ended_runs_and_reverse(
 	executor
 		.rollback_migrations(&[
 			source
-				.get_migration("execution", "0248_task_layer_unsaved")
 				.get_migration("execution", "0249_inference_attempt_throttle")
+				.await
+				.unwrap(),
+			source
+				.get_migration("execution", "0248_task_layer_unsaved")
 				.await
 				.unwrap(),
 			source
