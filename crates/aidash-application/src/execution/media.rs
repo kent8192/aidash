@@ -215,6 +215,15 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 			if format!("{:x}", Sha256::digest(&attachment.content)) != attachment.sha256 {
 				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 			}
+			// Rig patch for #1443: a non-media attachment (a team exchange file,
+			// a document) is referenced by name instead of failing the step.
+			if ContentPart::modality_for_media_type(&attachment.media_type).is_err() {
+				parts.push(ContentPart::Text(format!(
+					"Run message {seq} attachment (not shown as media; open it with file_read): {} ({}, {} bytes)",
+					attachment.filename, attachment.media_type, attachment.size_bytes
+				)));
+				continue;
+			}
 			// Preserve the domain's MIME and signature error even if no route
 			// accepts this attachment.
 			ContentPart::from_media(&attachment.media_type, attachment.content.clone())?;
