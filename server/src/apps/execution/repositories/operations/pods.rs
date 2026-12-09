@@ -327,7 +327,7 @@ pub(crate) async fn stop_preview(store: &Store, preview: Uuid) -> NativeResult<b
 	let runner = crate::bootstrap::operation_runner(store)?;
 	aidash_application::capabilities::pod::previews::stop(&runner, preview)
 		.await
-		.map_err(|error| NativeError::External(error.to_string()))?;
+		.map_err(NativeError::from)?;
 	Ok(true)
 }
 

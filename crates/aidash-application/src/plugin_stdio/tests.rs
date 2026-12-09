@@ -267,6 +267,7 @@ impl ExecutionPodRuntime for Pod {
 			return Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::TerminationUnconfirmed,
 				message: "the process is still interrupted".into(),
+				call: None,
 			});
 		}
 		self.stopped.lock().unwrap().push(operation_id.into());
@@ -644,6 +645,7 @@ async fn a_lost_answer_is_uncertain_and_the_next_call_starts_a_new_session_witho
 	pod.answer(Err(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::McpCallFailed,
 		message: "MCP call outcome is unknown".into(),
+		call: None,
 	}));
 
 	// Act
@@ -689,6 +691,7 @@ async fn a_session_that_is_gone_proves_the_call_was_not_delivered() {
 	pod.answer(Err(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::McpUnavailable,
 		message: "MCP session is not running".into(),
+		call: None,
 	}));
 
 	// Act
@@ -1171,6 +1174,7 @@ async fn a_session_whose_pod_was_replaced_is_accounted_for_by_the_runs_stop() {
 	pod.answer(Err(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::McpCallFailed,
 		message: "MCP call outcome is unknown".into(),
+		call: None,
 	}));
 	let lost = bound
 		.call(

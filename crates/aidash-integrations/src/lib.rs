@@ -21,8 +21,11 @@ pub mod openrouter;
 pub mod recovery;
 #[cfg(feature = "cloud-adapters")]
 pub mod response;
+
 #[cfg(feature = "cloud-adapters")]
 pub mod semantic;
+/// Trace context sent to the Runner (#1428).
+pub mod telemetry;
 
 pub use aidash_application::{Error, Result};
 

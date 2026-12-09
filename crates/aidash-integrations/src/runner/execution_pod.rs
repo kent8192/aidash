@@ -191,11 +191,13 @@ impl RunnerHttp {
 			aggregate(path, replies)?
 		} else {
 			// Allows standalone protocol fixtures to choose their wire version.
-			self.pod_http(path, &body, pod_timeout(path, &body)).await?
+			self.pod_http(path, &body, pod_timeout(path, &body), None)
+				.await?
 		};
 		serde_json::from_value(reply).map_err(|_| ExecutionPodError::Remote {
 			code: ExecutionPodErrorCode::RunnerProtocolMismatch,
 			message: format!("Runner response for {path} does not match the expected protocol"),
+			call: None,
 		})
 	}
 
@@ -246,10 +248,39 @@ impl RunnerHttp {
 			binding.fence.task_id,
 			path.trim_start_matches("/v2/")
 		);
-		self.pod_http(&route, &body, deadline).await
+		self.pod_http(&route, &body, deadline, Some(&binding.fence))
+			.await
 	}
 
-	async fn pod_http(&self, path: &str, body: &Value, deadline: Duration) -> Result<Value> {
+	/// One Runner request inside its own `runner.call` span, whose context the
+	/// Runner receives as `traceparent` and writes on its log line (#1428).
+	async fn pod_http(
+		&self,
+		path: &str,
+		body: &Value,
+		deadline: Duration,
+		fence: Option<&aidash_domain::scratch::execution_pod::ExecutionFence>,
+	) -> Result<Value> {
+		let span = tracing::info_span!(
+			"runner.call",
+			route = path,
+			task_id = fence.map(|f| tracing::field::display(f.task_id)),
+			pod_id = fence.map(|f| tracing::field::display(f.pod_id)),
+			pod_generation = fence.map(|f| f.pod_generation.get()),
+			task_generation = fence.map(|f| f.task_generation.get()),
+			status = tracing::field::Empty,
+		);
+		tracing::Instrument::instrument(self.pod_http_in_span(path, body, deadline, fence), span)
+			.await
+	}
+
+	async fn pod_http_in_span(
+		&self,
+		path: &str,
+		body: &Value,
+		deadline: Duration,
+		fence: Option<&aidash_domain::scratch::execution_pod::ExecutionFence>,
+	) -> Result<Value> {
 		let url = reqwest::Url::parse(&self.endpoint)
 			.map_err(|_| aidash_application::Error::Invalid("invalid runner endpoint".into()))?;
 		if url.scheme() != "https"
@@ -276,10 +307,15 @@ impl RunnerHttp {
 			.build()
 			.map_err(crate::http_error)?;
 
+		let trace = crate::telemetry::traceparent();
 		let (status, value): (_, Value) = tokio::time::timeout(deadline, async {
-			let response = client
+			let mut request = client
 				.post(format!("{}{path}", self.endpoint.trim_end_matches('/')))
-				.bearer_auth(token)
+				.bearer_auth(token);
+			if let Some(trace) = &trace {
+				request = request.header("traceparent", &trace.header);
+			}
+			let response = request
 				.json(&body)
 				.send()
 				.await
@@ -304,11 +340,28 @@ impl RunnerHttp {
 				.get("message")
 				.and_then(Value::as_str)
 				.unwrap_or("Runner returned an invalid error response");
+			tracing::Span::current().record("status", status.as_u16());
+			let call = RunnerCall {
+				route: path.to_owned(),
+				status: status.as_u16(),
+				task_id: fence.map(|f| f.task_id.to_string()),
+				pod_id: fence.map(|f| f.pod_id.to_string()),
+				pod_generation: fence.map(|f| f.pod_generation.get()),
+				task_generation: fence.map(|f| f.task_generation.get()),
+				trace_id: trace.map(|trace| trace.trace_id),
+				detail: value
+					.get("detail")
+					.filter(|detail| !detail.is_null())
+					.cloned(),
+			};
+			tracing::debug!(code, %call, "Runner refused a request");
 			return Err(ExecutionPodError::Remote {
 				code: code.into(),
 				message: message.into(),
+				call: Some(Box::new(call)),
 			});
 		}
+		tracing::Span::current().record("status", status.as_u16());
 		Ok(value)
 	}
 	/// Stop a Background process through `path` and wait until the Runner shows
@@ -334,6 +387,7 @@ impl RunnerHttp {
 				return Err(ExecutionPodError::Remote {
 					code: ExecutionPodErrorCode::TerminationUnconfirmed,
 					message: format!("the process is still {}", reply.status),
+					call: None,
 				});
 			}
 			tokio::time::sleep(STOP_POLL).await;
@@ -382,6 +436,7 @@ impl ExecutionPodRuntime for RunnerHttp {
 			return Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::RunnerProtocolMismatch,
 				message: format!("Waiting for the Runner rollout to support {protocol}"),
+				call: None,
 			});
 		}
 		Ok(receipt)

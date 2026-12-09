@@ -3230,7 +3230,7 @@ impl Guard {
 		pod.runtime
 			.try_ensure(&pod.settings)
 			.await
-			.map_err(|e| Error::External(e.to_string()))?;
+			.map_err(Error::from)?;
 		stint::mounted(store, tenant, fence).await?;
 		Ok(())
 	}

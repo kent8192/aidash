@@ -883,6 +883,12 @@ fn waiting(error: &Error) -> Option<String> {
 		{
 			Some(format!("waiting for a Runner to extract it: {reason}"))
 		}
+		Error::Runner(refusal)
+			if refusal.code
+				== aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode::RunnerDiskFull =>
+		{
+			Some(format!("waiting for a Runner to extract it: {refusal}"))
+		}
 		_ => None,
 	}
 }

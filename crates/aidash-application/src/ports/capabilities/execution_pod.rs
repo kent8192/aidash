@@ -363,12 +363,92 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 	}
 }
 
+/// The Runner call a refusal answered (#1428). Kept beside the code so a log
+/// line names the route, Task and generations without reading Runner logs.
+/// `Display` leaves it out: Tenants see only the code and message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunnerCall {
+	pub route: String,
+	pub status: u16,
+	pub task_id: Option<String>,
+	pub pod_id: Option<String>,
+	pub pod_generation: Option<u64>,
+	pub task_generation: Option<u64>,
+	/// W3C trace id sent in `traceparent`, matching the Runner's log line.
+	pub trace_id: Option<String>,
+	/// The Runner's own refusal detail, such as the generations it compared.
+	pub detail: Option<serde_json::Value>,
+}
+
+impl std::fmt::Display for RunnerCall {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "route={} status={}", self.route, self.status)?;
+		if let Some(task) = &self.task_id {
+			write!(f, " task={task}")?;
+		}
+		if let Some(pod) = &self.pod_id {
+			write!(f, " pod={pod}")?;
+		}
+		if let Some(generation) = self.pod_generation {
+			write!(f, " pod_generation={generation}")?;
+		}
+		if let Some(generation) = self.task_generation {
+			write!(f, " task_generation={generation}")?;
+		}
+		if let Some(trace) = &self.trace_id {
+			write!(f, " trace_id={trace}")?;
+		}
+		if let Some(detail) = &self.detail {
+			write!(f, " detail={detail}")?;
+		}
+		Ok(())
+	}
+}
+
+/// A Runner refusal that left the execution-pod port, still typed (#1428).
+#[derive(Debug, thiserror::Error)]
+#[error("{code}: {message}")]
+pub struct RunnerRefusal {
+	pub code: ExecutionPodErrorCode,
+	pub message: String,
+	pub call: Option<Box<RunnerCall>>,
+}
+
+impl RunnerRefusal {
+	/// The code and Task, which stay the same while one row keeps failing.
+	pub fn repeat_key(&self) -> String {
+		match self.call.as_ref().and_then(|call| call.task_id.as_deref()) {
+			Some(task) => format!("{} task={task}", self.code),
+			None => self.code.to_string(),
+		}
+	}
+}
+
+impl From<ExecutionPodError> for crate::Error {
+	fn from(error: ExecutionPodError) -> Self {
+		match error {
+			ExecutionPodError::Remote {
+				code,
+				message,
+				call,
+			} => Self::Runner(Box::new(RunnerRefusal {
+				code,
+				message,
+				call,
+			})),
+			ExecutionPodError::Transport(error) => error,
+		}
+	}
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutionPodError {
 	#[error("{code}: {message}")]
 	Remote {
 		code: ExecutionPodErrorCode,
 		message: String,
+		/// Set when the refusal came back over HTTP; local refusals have none.
+		call: Option<Box<RunnerCall>>,
 	},
 	#[error("execution pod transport: {0}")]
 	Transport(#[from] crate::Error),

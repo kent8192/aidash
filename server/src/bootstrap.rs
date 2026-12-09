@@ -121,14 +121,7 @@ async fn initialize_as(
 ) -> Result<Federation> {
 	// Native runserver/worker also need the application response logs. An
 	// embedding host's existing subscriber keeps ownership of logging.
-	let _ = tracing_subscriber::fmt()
-		.with_env_filter(
-			tracing_subscriber::EnvFilter::try_from_default_env()
-				.unwrap_or_else(|_| "aidash=info".into()),
-		)
-		.with_writer(std::io::stderr)
-		.with_ansi(false)
-		.try_init();
+	crate::telemetry::initialize();
 	let mut config = Config::from_settings(settings)?;
 	// Page reading is configured before registry validation reads which
 	// providers are available.
@@ -145,7 +138,6 @@ async fn initialize_as(
 		),
 		None => tracing::warn!("no Cache Salt Key configured; Native Runs will be rejected"),
 	}
-	crate::apps::execution::services::metrics::initialize_recorder()?;
 	let store = match database {
 		DatabaseSource::Process => {
 			let pools = ProcessPools::connect(&config.database_url).await?;

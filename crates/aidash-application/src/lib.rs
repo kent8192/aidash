@@ -31,6 +31,8 @@ pub mod provider_access;
 pub mod provider_authorization;
 pub mod provider_credentials;
 pub mod recovery;
+/// Keyed suppression of repeated warnings (#1428).
+pub mod repeats;
 pub mod research;
 pub mod route_refusal;
 pub mod safety_stop;
@@ -102,6 +104,10 @@ pub enum Error {
 	RemoteExecutionRefused(aidash_domain::federation::execution::Refusal),
 	#[error("{0}")]
 	External(String),
+	/// A Runner refusal with the call it answered (#1428). It is handled
+	/// like [`Error::External`]; only logs read the call.
+	#[error(transparent)]
+	Runner(Box<ports::capabilities::execution_pod::RunnerRefusal>),
 	#[error("OAuth Client secret storage is unavailable")]
 	OAuthClientSecretsUnavailable,
 	/// This Deployment's Secret Store cannot hold MCP OAuth Connections.
@@ -247,11 +253,26 @@ pub enum Error {
 }
 
 impl Error {
+	/// An outside service failed: a flattened [`Error::External`] or a typed
+	/// Runner refusal. Recovery treats both alike.
+	pub fn is_external(&self) -> bool {
+		matches!(self, Self::External(_) | Self::Runner(_))
+	}
+
+	/// What makes two failures "the same" for [`repeats::Repeats`]: a Runner
+	/// refusal's code and Task, otherwise the start of the message.
+	pub fn repeat_key(&self) -> String {
+		match self {
+			Self::Runner(refusal) => refusal.repeat_key(),
+			error => error.to_string().chars().take(160).collect(),
+		}
+	}
+
 	/// The transport stopped answering after dispatch. The invocation journal must
 	/// reconcile this call before another worker considers replay.
 	pub fn answer_may_be_lost(&self) -> bool {
 		match self {
-			Self::External(_) => true,
+			Self::External(_) | Self::Runner(_) => true,
 			Self::Port(source) => {
 				source.is::<ports::capabilities::execution_pod::RunnerTimeout>()
 					|| source

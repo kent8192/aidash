@@ -42,6 +42,7 @@ fn refused(message: &str) -> ExecutionPodError {
 	ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::InvalidRequest,
 		message: message.into(),
+		call: None,
 	}
 }
 

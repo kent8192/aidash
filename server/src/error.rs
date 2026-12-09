@@ -159,6 +159,10 @@ pub enum Error {
 	OrchestrationUnavailable,
 	#[error("{0}")]
 	External(String),
+	/// A Runner refusal with the call it answered (#1428): handled like
+	/// [`Error::External`], logged with its route, Task and generations.
+	#[error(transparent)]
+	Runner(Box<aidash_application::ports::capabilities::execution_pod::RunnerRefusal>),
 	/// The configured Secret Store does not support MCP OAuth Connections.
 	#[error("connection_unavailable")]
 	ConnectionStoreUnavailable,
@@ -386,6 +390,13 @@ impl Error {
 				(
 					StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::BAD_REQUEST),
 					"invalid request".into(),
+				)
+			}
+			Self::Runner(refusal) => {
+				tracing::error!(error = %refusal, call = ?refusal.call, "request failed");
+				(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"operation failed; see server logs".into(),
 				)
 			}
 			_ => {
@@ -683,6 +694,7 @@ impl From<aidash_application::Error> for Error {
 				Self::RemoteExecutionRefused(reason)
 			}
 			ApplicationError::External(message) => Self::External(message),
+			ApplicationError::Runner(refusal) => Self::Runner(refusal),
 			ApplicationError::ConnectionStoreUnavailable => Self::ConnectionStoreUnavailable,
 			ApplicationError::ToolNotDelivered {
 				message,
@@ -802,6 +814,31 @@ impl From<aidash_application::Error> for Error {
 	}
 }
 
+/// A Runner refusal stays typed; a transport failure keeps its own error.
+impl From<aidash_application::ports::capabilities::execution_pod::ExecutionPodError> for Error {
+	fn from(
+		error: aidash_application::ports::capabilities::execution_pod::ExecutionPodError,
+	) -> Self {
+		aidash_application::Error::from(error).into()
+	}
+}
+
+impl Error {
+	/// An outside service failed: a flattened [`Error::External`] or a typed
+	/// Runner refusal. Callers that retry outside failures treat both alike.
+	pub(crate) fn is_external(&self) -> bool {
+		matches!(self, Self::External(_) | Self::Runner(_))
+	}
+
+	/// What makes two failures "the same" for repeated-warning suppression.
+	pub(crate) fn repeat_key(&self) -> String {
+		match self {
+			Self::Runner(refusal) => refusal.repeat_key(),
+			error => error.to_string().chars().take(160).collect(),
+		}
+	}
+}
+
 /// Preserve database codes and domain-specific recovery errors across ports.
 impl From<Error> for aidash_application::Error {
 	fn from(error: Error) -> Self {
@@ -849,6 +886,7 @@ impl From<Error> for aidash_application::Error {
 			Error::Refused(code) => Self::Refused(code),
 			Error::Unauthorized => Self::Unauthorized,
 			Error::External(message) => Self::External(message),
+			Error::Runner(refusal) => Self::Runner(refusal),
 			Error::DependencyWait(error) => Self::Port(Box::new(error)),
 			Error::PodOutage(error) => Self::Port(Box::new(error)),
 			Error::RunnerTimeout(error) => Self::Port(Box::new(error)),

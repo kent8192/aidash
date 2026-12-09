@@ -246,10 +246,14 @@ def archive_command(controller, name, stint, action="read-layer"):
         key = (binding['pod_id'], binding['pod_generation'])
         deadline = backend.runner.task_pods.deadlines.get(key, 0)
         if deadline <= time.time() + 1:
-            from execution_pod import ExecutionPodError
+            from execution_pod import stale_generation
 
             keep = True
-            raise ExecutionPodError('stale_generation', 'renew the checkpoint reader lease')
+            raise stale_generation(
+                'checkpoint_reader_lease_short', 'renew the checkpoint reader lease',
+                pod_id=key[0], pod_generation=key[1], lease_expires_at=deadline or None,
+                now=int(time.time()),
+            )
         yield (
             [
                 'exec',

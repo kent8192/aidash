@@ -649,16 +649,13 @@ impl<'a> Executor<'a> {
 					}
 				}
 				Err(error) => {
-					if failure.is_none() || !matches!(&error, Error::External(_)) {
+					if failure.is_none() || !error.is_external() {
 						failure = Some(error);
 					}
 				}
 			}
 		}
-		if failure
-			.as_ref()
-			.is_some_and(|error| !matches!(error, Error::External(_)))
-		{
+		if failure.as_ref().is_some_and(|error| !error.is_external()) {
 			return Err(failure.expect("present"));
 		}
 		if let Some((message, count, retry_after)) = retry {

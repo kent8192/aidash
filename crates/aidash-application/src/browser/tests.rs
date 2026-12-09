@@ -49,6 +49,7 @@ fn gone() -> ExecutionPodError {
 	ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::BrowserNotStarted,
 		message: "no browser".into(),
+		call: None,
 	}
 }
 
@@ -95,6 +96,7 @@ impl ExecutionPodRuntime for Pod {
 			return Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::StopFailed,
 				message: "still running".into(),
+				call: None,
 			});
 		}
 		Ok(BrowserStopped {
@@ -527,14 +529,17 @@ async fn a_lost_answer_is_not_sent_again_and_other_runner_errors_name_their_code
 		Err(ExecutionPodError::Remote {
 			code: ExecutionPodErrorCode::InvalidRequest,
 			message: "bad tool".into(),
+			call: None,
 		}),
 		Err(ExecutionPodError::Remote {
 			code: ExecutionPodErrorCode::Timeout,
 			message: "slow".into(),
+			call: None,
 		}),
 		Err(ExecutionPodError::Remote {
 			code: ExecutionPodErrorCode::BrowserCallFailed,
 			message: "The browser call outcome is unknown".into(),
+			call: None,
 		}),
 	]);
 

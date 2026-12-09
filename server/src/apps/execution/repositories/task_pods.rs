@@ -913,7 +913,7 @@ pub(crate) async fn wipe_thread(
 	let reader = crate::bootstrap::operation_runner(store)?;
 	let external =
 		|error: aidash_application::ports::capabilities::execution_pod::ExecutionPodError| {
-			Error::External(error.to_string())
+			Error::from(error)
 		};
 	for prior in lookup(store, Some(space), None, None).await? {
 		if reader
@@ -995,7 +995,7 @@ pub(crate) async fn purge_space(
 				.await?
 				.delete(&space.to_string())
 				.await
-				.map_err(|e| Error::External(e.to_string()))?;
+				.map_err(Error::from)?;
 		} else {
 			let request = serde_json::json!({
 				"action": "retire", "pod_id": pod.id,

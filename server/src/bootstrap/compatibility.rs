@@ -181,7 +181,7 @@ pub async fn egress_gateway(settings: ProjectSettings) -> Result<()> {
 	)?;
 	let group = std::env::var("AIDASH_EGRESS_IP_GROUP").ok();
 	let gateway = super::EgressGateway::bind(&store, &config, group).await?;
-	crate::apps::execution::services::metrics::initialize_recorder()?;
+	crate::telemetry::initialize();
 	let coordinator = ShutdownCoordinator::new(Duration::from_secs(20));
 	let mut stopped = coordinator.subscribe();
 	let mut tasks = aidash_runtime::Supervisor::new(Duration::from_secs(20));

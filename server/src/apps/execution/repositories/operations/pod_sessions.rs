@@ -160,7 +160,7 @@ pub(super) async fn stop_if_ended(
 	runner
 		.stop_sessions(space, &run.to_string())
 		.await
-		.map_err(|error| Error::External(error.to_string()))?;
+		.map_err(Error::from)?;
 
 	let mut tx = store.pool.begin(&scope).await?;
 	crate::database::native::query(

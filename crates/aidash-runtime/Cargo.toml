@@ -17,7 +17,7 @@ uuid.workspace = true
 tracing = "0.1"
 libc = "0.2"
 
-metrics = "0.24"
+metrics.workspace = true
 chrono.workspace = true
 
 [dev-dependencies]

@@ -380,7 +380,7 @@ fn now() -> f64 {
 /// its code, so an Agent reads `INVALID_PATH` or `PYTHON_UNAVAILABLE`.
 pub fn tool_error(error: ExecutionPodError) -> Error {
 	match error {
-		ExecutionPodError::Remote { code, message } => {
+		ExecutionPodError::Remote { code, message, .. } => {
 			let RecoveryOwner::Agent(guidance) = code.recovery_owner() else {
 				return Error::Port(Box::new(PodOutage {
 					code,
@@ -519,7 +519,7 @@ async fn submit(
 				.await?;
 			Ok(())
 		}
-		Err(ExecutionPodError::Remote { code, message })
+		Err(ExecutionPodError::Remote { code, message, .. })
 			if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_))
 				&& code != ExecutionPodErrorCode::SessionReset =>
 		{
@@ -590,7 +590,7 @@ async fn submit(
 				may_have_run: !unsent,
 			})))
 		}
-		Err(ExecutionPodError::Remote { code, message }) => {
+		Err(ExecutionPodError::Remote { code, message, .. }) => {
 			// The Runner answered, so it holds nothing for this operation.
 			let message = match code.recovery_owner() {
 				RecoveryOwner::Agent(guidance) => format!("{message}. {guidance}"),
@@ -770,7 +770,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 					// with the Runner's code tells the Agent now. Waiting instead would
 					// leave the row pending with only a sweep warning, because no sweep
 					// records an outage for a command that was never admitted.
-					ExecutionPodError::Remote { code, message }
+					ExecutionPodError::Remote { code, message, .. }
 						if code == ExecutionPodErrorCode::AdmissionFailed =>
 					{
 						repository
@@ -783,7 +783,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 							.await
 							.map(|_| ())
 					}
-					ExecutionPodError::Remote { code, message }
+					ExecutionPodError::Remote { code, message, .. }
 						if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
 					{
 						Err(Error::Port(Box::new(PodOutage {
@@ -792,7 +792,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 							may_have_run: false,
 						})))
 					}
-					ExecutionPodError::Remote { code, message } => repository
+					ExecutionPodError::Remote { code, message, .. } => repository
 						.save(
 							operation.id,
 							"prepared",
@@ -853,7 +853,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 						code: ExecutionPodErrorCode::StaleGeneration,
 						..
 					} => stale_placement(repository, &operation).await,
-					ExecutionPodError::Remote { code, message }
+					ExecutionPodError::Remote { code, message, .. }
 						if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
 					{
 						Err(Error::Port(Box::new(PodOutage {

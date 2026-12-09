@@ -587,7 +587,7 @@ impl StdioPluginSessions for RunStdio {
 			.await;
 		match reply {
 			Ok(reply) => call_result(reply.message),
-			Err(ExecutionPodError::Remote { code, message }) if unsent(&code) => {
+			Err(ExecutionPodError::Remote { code, message, .. }) if unsent(&code) => {
 				// The session is gone or busy, so the request never reached the server. A busy
 				// one still runs, so it is stopped before it is forgotten.
 				opened.retire(run).await;
@@ -599,6 +599,7 @@ impl StdioPluginSessions for RunStdio {
 			Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::InvalidRequest,
 				message,
+				..
 			}) => Err(Error::Invalid(format!("MCP_REQUEST_INVALID: {message}"))),
 			Err(error) => {
 				// The helper ends a session whose call failed; the request may have reached the
