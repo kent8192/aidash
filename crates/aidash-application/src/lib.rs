@@ -103,8 +103,6 @@ pub enum Error {
 	RunHidden(aidash_domain::run_state::RunReadsBlock),
 	#[error("{0}")]
 	RemoteExecutionRefused(aidash_domain::federation::execution::Refusal),
-	#[error("{0}")]
-	External(String),
 	/// A call to an outside service failed (ADR 0196). It shows the source's
 	/// own text; the service and operation go to logs.
 	#[error(transparent)]
@@ -118,7 +116,7 @@ pub enum Error {
 	#[error("{0}")]
 	Unavailable(String),
 	/// A Runner refusal with the call it answered (#1428). It is handled
-	/// like [`Error::External`]; only logs read the call.
+	/// like [`Error::Upstream`]; only logs read the call.
 	#[error(transparent)]
 	Runner(Box<ports::capabilities::execution_pod::RunnerRefusal>),
 	#[error("OAuth Client secret storage is unavailable")]
@@ -266,16 +264,12 @@ pub enum Error {
 }
 
 impl Error {
-	/// An outside service failed: a flattened [`Error::External`] or a typed
-	/// Runner refusal. Recovery treats both alike.
+	/// An outside call failed, a Runner refused, or a local failure occurred
+	/// that recovery treats the same way (ADR 0196).
 	pub fn is_external(&self) -> bool {
 		matches!(
 			self,
-			Self::External(_)
-				| Self::Upstream(_)
-				| Self::Internal(_)
-				| Self::Unavailable(_)
-				| Self::Runner(_)
+			Self::Upstream(_) | Self::Internal(_) | Self::Unavailable(_) | Self::Runner(_)
 		)
 	}
 
@@ -303,11 +297,7 @@ impl Error {
 	/// reconcile this call before another worker considers replay.
 	pub fn answer_may_be_lost(&self) -> bool {
 		match self {
-			Self::External(_)
-			| Self::Upstream(_)
-			| Self::Internal(_)
-			| Self::Unavailable(_)
-			| Self::Runner(_) => true,
+			Self::Upstream(_) | Self::Internal(_) | Self::Unavailable(_) | Self::Runner(_) => true,
 			Self::Port(source) => {
 				source.is::<ports::capabilities::execution_pod::RunnerTimeout>()
 					|| source

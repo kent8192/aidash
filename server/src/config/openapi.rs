@@ -37,10 +37,10 @@ fn openapi_for(offering: aidash_domain::offering::Offering) -> Result<OpenApiSch
 		.description("Management API for the Aidash agent mesh.");
 	let mut document = generator
 		.generate()
-		.map_err(|e| Error::External(e.to_string()))?;
+		.map_err(|e| Error::Internal(e.to_string()))?;
 	document.paths.paths = EndpointInspector::with_config(inspector)
 		.extract_paths()
-		.map_err(|e| Error::External(e.to_string()))?
+		.map_err(|e| Error::Internal(e.to_string()))?
 		.into_iter()
 		.collect();
 	let mut contracts = Contracts::default();
@@ -146,7 +146,7 @@ impl Contracts {
 			transform.transform(&mut schema);
 		}
 		from_value(schema.to_value()).map_err(|error| {
-			Error::External(format!("OpenAPI schema {}: {error}", T::schema_name()))
+			Error::Internal(format!("OpenAPI schema {}: {error}", T::schema_name()))
 		})
 	}
 	fn operation<'a, E: EndpointInfo>(
@@ -158,7 +158,7 @@ impl Contracts {
 			.insert((E::path().into(), E::method().to_string().to_lowercase()));
 		let path =
 			document.paths.paths.get_mut(E::path()).ok_or_else(|| {
-				Error::External(format!("missing OpenAPI endpoint {}", E::path()))
+				Error::Internal(format!("missing OpenAPI endpoint {}", E::path()))
 			})?;
 		let operation = match E::method().as_str() {
 			"GET" => &mut path.get,
@@ -166,11 +166,11 @@ impl Contracts {
 			"PUT" => &mut path.put,
 			"PATCH" => &mut path.patch,
 			"DELETE" => &mut path.delete,
-			_ => return Err(Error::External("unsupported OpenAPI method".into())),
+			_ => return Err(Error::Internal("unsupported OpenAPI method".into())),
 		};
 		let operation = operation
 			.as_mut()
-			.ok_or_else(|| Error::External(format!("missing OpenAPI method {}", E::name())))?;
+			.ok_or_else(|| Error::Internal(format!("missing OpenAPI method {}", E::name())))?;
 		if first {
 			operation.responses.responses.clear();
 			operation.parameters = None;
@@ -235,7 +235,7 @@ impl Contracts {
 			.responses
 			.get_mut(&status.to_string())
 		else {
-			return Err(Error::External("missing inline OpenAPI response".into()));
+			return Err(Error::Internal("missing inline OpenAPI response".into()));
 		};
 		response.headers.insert(name.into(), header);
 		Ok(())
@@ -411,12 +411,12 @@ impl Contracts {
 		let components = document.components.get_or_insert_with(Default::default);
 		for (name, schema) in self.response_schemas.take_definitions(true) {
 			let schema = from_value(schema)
-				.map_err(|error| Error::External(format!("OpenAPI definition {name}: {error}")))?;
+				.map_err(|error| Error::Internal(format!("OpenAPI definition {name}: {error}")))?;
 			components.schemas.insert(name, schema);
 		}
 		for (name, schema) in self.schemas.take_definitions(true) {
 			let schema: RefOr<Schema> = from_value(schema)
-				.map_err(|error| Error::External(format!("OpenAPI definition {name}: {error}")))?;
+				.map_err(|error| Error::Internal(format!("OpenAPI definition {name}: {error}")))?;
 			// The dashboard imports legacy component names for input-only types.
 			// Their defaults must keep deserialize semantics. Where an output of
 			// the same name exists, its serialize contract remains authoritative.

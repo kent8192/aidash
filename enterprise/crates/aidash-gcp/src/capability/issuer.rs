@@ -227,7 +227,13 @@ impl TokenIssuer for CapabilityIssuer {
 		};
 		let bearer = aidash_capability::mint(&claims, self.signer.as_ref())
 			.await
-			.map_err(|_| Error::External("Capability Token signing unavailable".into()))?;
+			.map_err(|_| {
+				Error::upstream(
+					aidash_application::upstream::Service::Cloud,
+					"sign token",
+					"Capability Token signing unavailable",
+				)
+			})?;
 		tracing::info!(jti=%claims.jti, subject=?claims.sub, "Capability Token minted");
 		Ok(Access {
 			endpoint: self.configuration.endpoint.clone(),

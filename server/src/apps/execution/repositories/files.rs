@@ -49,7 +49,7 @@ pub(crate) fn run_read_bytes(run: Option<&Run>) -> usize {
 		)
 }
 fn missing() -> Error {
-	Error::External("file repository scope invariant".into())
+	Error::Internal("file repository scope invariant".into())
 }
 
 pub(crate) mod reference_documents;
@@ -104,10 +104,13 @@ impl VerifiedFile for Reader {
 			.await?
 			.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
 		let mut bytes = vec![];
-		reader
-			.read_to_end(&mut bytes)
-			.await
-			.map_err(|e| Error::External(e.to_string()))?;
+		reader.read_to_end(&mut bytes).await.map_err(|e| {
+			Error::upstream(
+				aidash_application::upstream::Service::BlobStore,
+				"read file",
+				e.to_string(),
+			)
+		})?;
 		if bytes.len() as u64 != end - offset {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}

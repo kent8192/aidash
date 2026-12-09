@@ -10,7 +10,7 @@ Decided on 2026-12-09 in the #1428 grilling (decisions 1, 2, 5 and 6).
 
 ## Decisions
 
-- **`External(String)` is removed** from both the application and server error types. A Clippy `disallowed` rule keeps it from coming back.
+- **`External(String)` is removed** from both the application and server error types. The `flattened-errors` static check (`scripts/static_checks.py`) keeps it from coming back; Clippy's `disallowed-*` lints cannot name an enum variant.
 - **A Runner refusal stays a Runner refusal.** It keeps the code and message, plus the call it answered: route, HTTP status, Task, Pod, the Pod and Task generations, the trace id, and the Runner's own `detail` (such as the generations it compared).
 - **Other outside calls become `Upstream { service, operation, source }`.** `service` is a closed enum, and the original error stays the `source` so its chain survives. Sources that would carry secrets or URLs are reduced before they are stored.
 - **Failures that are not outside calls get variants named for what happened**, such as a broken invariant, an unavailable dependency or contention. They are not filed as "external".

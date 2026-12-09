@@ -1,5 +1,6 @@
 //! Bounded decoding at external HTTP trust boundaries.
 use crate::{Error, Result};
+use aidash_application::upstream::Service;
 use serde::de::DeserializeOwned;
 
 /// Only broker-owned failure codes on a BYOK call become non-retryable mint errors.
@@ -66,14 +67,23 @@ pub(crate) fn rejection(status: u16, body: Option<&serde_json::Value>, byok: boo
 }
 
 pub async fn json<T: DeserializeOwned>(response: reqwest::Response, limit: usize) -> Result<T> {
-	serde_json::from_slice(&bytes(response, limit).await?)
-		.map_err(|error| Error::External(format!("invalid response JSON: {error}")))
+	serde_json::from_slice(&bytes(response, limit).await?).map_err(|error| {
+		Error::upstream(
+			Service::Web,
+			"read response",
+			format!("invalid response JSON: {error}"),
+		)
+	})
 }
 
 pub(crate) async fn bytes(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
-	within(response, limit)
-		.await?
-		.map_err(|Oversized| Error::External(format!("response exceeds {limit} bytes")))
+	within(response, limit).await?.map_err(|Oversized| {
+		Error::upstream(
+			Service::Web,
+			"read response",
+			format!("response exceeds {limit} bytes"),
+		)
+	})
 }
 
 /// A body that declared or crossed the caller's limit. Unlike a failed

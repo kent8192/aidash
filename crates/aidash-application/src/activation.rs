@@ -496,7 +496,11 @@ async fn quarantine(
 }
 
 pub fn unavailable() -> crate::Error {
-	crate::Error::External("activation broker unavailable".into())
+	crate::Error::upstream(
+		crate::upstream::Service::Nats,
+		"reach activation broker",
+		"activation broker unavailable",
+	)
 }
 
 #[cfg(test)]

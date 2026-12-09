@@ -529,9 +529,11 @@ impl PodAdmission for PodGates {
 			{
 				Some("timeout")
 			}
-			Err(ExecutionPodError::Transport(aidash_application::Error::External(_))) => {
-				Some("transport")
-			}
+			Err(ExecutionPodError::Transport(
+				aidash_application::Error::Upstream(_)
+				| aidash_application::Error::Internal(_)
+				| aidash_application::Error::Unavailable(_),
+			)) => Some("transport"),
 			Err(ExecutionPodError::Remote {
 				code: Code::RunnerDiskFull,
 				..

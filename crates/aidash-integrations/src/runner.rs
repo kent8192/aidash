@@ -1,5 +1,6 @@
 //! Runner HTTP admits TLS, loopback, or an explicitly configured cluster Service,
 //! with rotating credentials, no proxy and endpoint-appropriate timeouts.
+use aidash_application::upstream::Service;
 use aidash_application::{
 	Error, Result,
 	ports::{Credentials, capabilities::runner::RunnerTransport},
@@ -81,11 +82,11 @@ impl RunnerTransport for RunnerHttp {
 			return Ok(json!({"status":"absent"}));
 		}
 		if !status.is_success() {
-			return Err(Error::External(format!(
-				"runner {}: {}",
-				status.as_u16(),
-				value["error"]
-			)));
+			return Err(Error::upstream(
+				Service::Runner,
+				"call Runner",
+				format!("runner {}: {}", status.as_u16(), value["error"]),
+			));
 		}
 		Ok(value)
 	}

@@ -12,7 +12,7 @@ pub struct Cursor {
 	instance: Option<Uuid>,
 }
 fn unavailable() -> Error {
-	Error::External("allocation provider evidence or journal identity unavailable".into())
+	Error::Unavailable("allocation provider evidence or journal identity unavailable".into())
 }
 fn canonical(value: Value) -> Value {
 	match value {
@@ -124,20 +124,28 @@ pub async fn sweep(repository: &dyn PodUsageRepository, cursor: &mut Cursor) -> 
 		if let Err(error) = repository.deliver_allocation(event).await {
 			failed += 1;
 			failure.get_or_insert_with(|| {
-				Error::External(format!(
-					"allocation {} delivery failed: {error}",
-					receipt.allocation_id
-				))
+				Error::upstream(
+					crate::upstream::Service::Cloud,
+					"deliver allocation",
+					format!(
+						"allocation {} delivery failed: {error}",
+						receipt.allocation_id
+					),
+				)
 			});
 			continue;
 		}
 		if let Err(error) = repository.acknowledge_allocation(receipt).await {
 			failed += 1;
 			failure.get_or_insert_with(|| {
-				Error::External(format!(
-					"allocation {} acknowledgement failed: {error}",
-					receipt.allocation_id
-				))
+				Error::upstream(
+					crate::upstream::Service::Cloud,
+					"acknowledge allocation",
+					format!(
+						"allocation {} acknowledgement failed: {error}",
+						receipt.allocation_id
+					),
+				)
 			});
 		}
 	}

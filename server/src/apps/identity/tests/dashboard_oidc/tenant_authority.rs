@@ -1771,8 +1771,10 @@ async fn invitation_waits_when_member_admission_is_refused(
 				return Ok(aidash_application::usage::Verdict::Admit);
 			}
 			if self.failing {
-				return Err(aidash_application::Error::External(
-					"payment provider unavailable".into(),
+				return Err(aidash_application::Error::upstream(
+					aidash_application::upstream::Service::Cloud,
+					"check usage verdict",
+					"payment provider unavailable",
 				));
 			}
 			Ok(aidash_application::usage::Verdict::refuse("member_limit"))

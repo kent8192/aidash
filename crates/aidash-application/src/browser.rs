@@ -152,9 +152,11 @@ impl BrowserSessions {
 			Err(ExecutionPodError::Remote { code, message, .. }) if outcome_unknown(&code) => {
 				// The Runner sent the call but lost its answer: reconciled, never resent.
 				tracing::warn!(%run, tool, %code, "browser call outcome unknown");
-				Err(Error::External(format!(
-					"BROWSER_OUTCOME_UNKNOWN: {message}"
-				)))
+				Err(Error::upstream(
+					crate::upstream::Service::Browser,
+					"call tool",
+					format!("BROWSER_OUTCOME_UNKNOWN: {message}"),
+				))
 			}
 			Err(ExecutionPodError::Remote { code, message, .. }) => {
 				Err(Error::Invalid(format!("BROWSER_ERROR: {code}: {message}")))
@@ -162,8 +164,10 @@ impl BrowserSessions {
 			Err(error) => {
 				// The request may have reached the browser, so it is reconciled, never resent.
 				tracing::warn!(%run, tool, %error, "browser call outcome unknown");
-				Err(Error::External(
-					"the browser's answer was lost after send".into(),
+				Err(Error::upstream(
+					crate::upstream::Service::Browser,
+					"call tool",
+					"the browser's answer was lost after send",
 				))
 			}
 		}

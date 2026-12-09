@@ -40,7 +40,7 @@ async fn finish<S: HomeScope, T>(scope: S, result: Result<T>) -> Result<T> {
 		}
 		Err(error) => {
 			scope.finish(Err(error)).await?;
-			Err(Error::External(
+			Err(Error::Internal(
 				"source scope accepted a rejected effect".into(),
 			))
 		}
@@ -102,7 +102,7 @@ async fn fetch_inspection<R: GrantRepository>(
 }
 
 fn inspection_unavailable(error: &Error) -> bool {
-	matches!(error, Error::External(message) if message == "remote execution authority unavailable")
+	matches!(error, Error::Upstream(failure) if failure.to_string() == "remote execution authority unavailable")
 		|| matches!(error, Error::NodeUnreachable { .. })
 }
 
@@ -637,7 +637,7 @@ async fn description_pass<R: GrantRepository>(
 		Ok(Pass::Dependency(checks, route, input)) => Ok(Pass::Dependency(checks, route, input)),
 		Err(error) => {
 			scope.finish(Err(error)).await?;
-			Err(Error::External(
+			Err(Error::Internal(
 				"source scope accepted a rejected description".into(),
 			))
 		}

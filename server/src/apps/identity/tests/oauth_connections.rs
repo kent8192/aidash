@@ -348,7 +348,11 @@ impl aidash_application::ports::oauth::OAuthTokens for FixtureOAuth {
 	> {
 		Err(
 			aidash_application::plan_connections::RefreshFailure::Unavailable(
-				aidash_application::Error::External("offline".into()),
+				aidash_application::Error::upstream(
+					aidash_application::upstream::Service::OAuth,
+					"refresh token",
+					"offline",
+				),
 			),
 		)
 	}
@@ -358,7 +362,11 @@ impl aidash_application::ports::oauth::OAuthTokens for FixtureOAuth {
 		_: &aidash_application::ports::oauth::ClientCredentials,
 		_: &secrecy::SecretString,
 	) -> aidash_application::Result<()> {
-		Err(aidash_application::Error::External("offline".into()))
+		Err(aidash_application::Error::upstream(
+			aidash_application::upstream::Service::OAuth,
+			"revoke token",
+			"offline",
+		))
 	}
 }
 #[rstest::rstest]

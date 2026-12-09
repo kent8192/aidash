@@ -3,6 +3,7 @@ use crate::{Error, Result};
 use aidash_application::ports::{InferenceProgressSink, ModelProvider};
 use aidash_application::provider_access::{Context, Inference, Operation, ProviderAccess, Source};
 use aidash_application::route_refusal::{RouteReason, RouteRefusal};
+use aidash_application::upstream::Service;
 use aidash_domain::{
 	context::recovery::Failure,
 	model::ModelConfig,
@@ -293,8 +294,10 @@ async fn verified_media_routes(
 		.and_then(Value::as_array)
 		.filter(|_| !formats.is_empty());
 	if !formats.is_empty() && modalities.is_none() {
-		return Err(Error::External(
-			"OpenRouter model modalities unavailable".into(),
+		return Err(Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			"OpenRouter model modalities unavailable",
 		));
 	}
 	for part in &request.content_parts {
@@ -313,14 +316,26 @@ async fn verified_media_routes(
 	let endpoints = endpoints
 		.pointer("/data/endpoints")
 		.and_then(Value::as_array)
-		.ok_or_else(|| Error::External("OpenRouter endpoint list unavailable".into()))?;
+		.ok_or_else(|| {
+			Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"OpenRouter endpoint list unavailable",
+			)
+		})?;
 	let zdr = zdr
 		.as_ref()
 		.map(|body| {
 			body.get("data")
 				.and_then(Value::as_array)
 				.map(Vec::as_slice)
-				.ok_or_else(|| Error::External("OpenRouter ZDR endpoint list unavailable".into()))
+				.ok_or_else(|| {
+					Error::upstream(
+						Service::ModelProvider,
+						"call model provider",
+						"OpenRouter ZDR endpoint list unavailable",
+					)
+				})
 		})
 		.transpose()?;
 	// Evidence may have expired while the catalog requests were in flight.
@@ -688,7 +703,13 @@ impl ModelProvider for OpenRouterProvider {
 			result
 		})
 		.await
-		.map_err(|_| Error::External("model inference timed out".into()))?
+		.map_err(|_| {
+			Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"model inference timed out",
+			)
+		})?
 		.map_err(|error| name_input_too_large(error, &self.config))
 	}
 }
@@ -973,8 +994,10 @@ async fn read_stream(
 			return parse_openai(&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?);
 		}
 		stream::MediaType::Other => {
-			return Err(Error::External(
-				"provider answered a streamed request with an unsupported content type".into(),
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"provider answered a streamed request with an unsupported content type",
 			));
 		}
 	}
@@ -1069,11 +1092,20 @@ pub(crate) fn response_provider_cost(event: &[u8]) -> Option<ProviderCost> {
 }
 
 pub fn parse_openai(body: &[u8]) -> Result<ModelResponse> {
-	let value: Value = serde_json::from_slice(body)
-		.map_err(|error| Error::External(format!("invalid response JSON: {error}")))?;
-	let choice = value
-		.pointer("/choices/0")
-		.ok_or_else(|| Error::External("provider returned no completion choice".into()))?;
+	let value: Value = serde_json::from_slice(body).map_err(|error| {
+		Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			format!("invalid response JSON: {error}"),
+		)
+	})?;
+	let choice = value.pointer("/choices/0").ok_or_else(|| {
+		Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			"provider returned no completion choice",
+		)
+	})?;
 	let message = &choice["message"];
 	let count = |pointer: &str| value.pointer(pointer).and_then(Value::as_u64);
 	let reported = ReportedUsage {
@@ -1110,8 +1142,10 @@ pub fn parse_openai(body: &[u8]) -> Result<ModelResponse> {
 		Some("length") => return terminal(Failure::OutputTruncated),
 		Some("content_filter") => return terminal(Failure::Refused),
 		_ => {
-			return Err(Error::External(
-				"provider returned an unexpected finish reason".into(),
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"provider returned an unexpected finish reason",
 			));
 		}
 	}
@@ -1134,7 +1168,11 @@ pub fn parse_openai(body: &[u8]) -> Result<ModelResponse> {
 					result.provider_activity.push(activity);
 					continue;
 				}
-				return Err(Error::External("unknown provider tool call".into()));
+				return Err(Error::upstream(
+					Service::ModelProvider,
+					"call model provider",
+					"unknown provider tool call",
+				));
 			}
 			// Argument text that is not a JSON object becomes a Rejected Call (#1193).
 			result.tool_calls.push(ToolCall::from_provider_text(
@@ -1142,13 +1180,21 @@ pub fn parse_openai(body: &[u8]) -> Result<ModelResponse> {
 				field(&call["function"], "name")?,
 				call.pointer("/function/arguments")
 					.and_then(Value::as_str)
-					.ok_or_else(|| Error::External("missing tool arguments".into()))?,
+					.ok_or_else(|| {
+						Error::upstream(
+							Service::ModelProvider,
+							"call model provider",
+							"missing tool arguments",
+						)
+					})?,
 			));
 		}
 	}
 	if (choice["finish_reason"] == "tool_calls") == result.tool_calls.is_empty() {
-		return Err(Error::External(
-			"provider finish reason does not match tool calls".into(),
+		return Err(Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			"provider finish reason does not match tool calls",
 		));
 	}
 	validate_response(&result)?;
@@ -1181,20 +1227,29 @@ fn provider_identity(value: &Value) -> Option<ProviderIdentity> {
 }
 
 fn field(v: &Value, key: &str) -> Result<String> {
-	v[key]
-		.as_str()
-		.map(str::to_owned)
-		.ok_or_else(|| Error::External(format!("provider omitted {key}")))
+	v[key].as_str().map(str::to_owned).ok_or_else(|| {
+		Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			format!("provider omitted {key}"),
+		)
+	})
 }
 fn validate_response(r: &ModelResponse) -> Result<()> {
 	let mut ids = std::collections::HashSet::new();
 	if r.text.is_empty() && r.tool_calls.is_empty() {
-		return Err(Error::External("empty model response".into()));
+		return Err(Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			"empty model response",
+		));
 	}
 	for c in &r.tool_calls {
 		if c.id.is_empty() || !ids.insert(&c.id) || !c.arguments.is_object() {
-			return Err(Error::External(
-				"invalid or duplicate model tool call".into(),
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"invalid or duplicate model tool call",
 			));
 		}
 	}

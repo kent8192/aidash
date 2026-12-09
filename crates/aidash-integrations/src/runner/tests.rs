@@ -176,7 +176,7 @@ async fn a_missing_operation_is_distinct_from_a_missing_collection() {
 		json!({"status":"absent"})
 	);
 	assert!(
-		matches!(client.request("GET","/v1/operations",None).await,Err(Error::External(message)) if message=="runner 404: \"missing\"")
+		matches!(client.request("GET","/v1/operations",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 404: \"missing\"")
 	);
 }
 #[rstest]
@@ -186,7 +186,7 @@ async fn a_missing_operation_is_distinct_from_a_missing_collection() {
 async fn runner_error_status_and_json_error_text_are_preserved(#[case] status: u16) {
 	let (_server, client, _keys) = fixture().await;
 	assert!(
-		matches!(client.request("GET",&format!("/error/{status}"),None).await,Err(Error::External(message)) if message==format!("runner {status}: \"fixture error\""))
+		matches!(client.request("GET",&format!("/error/{status}"),None).await,Err(Error::Upstream(message)) if message.to_string()==format!("runner {status}: \"fixture error\""))
 	);
 }
 #[rstest]
@@ -194,7 +194,7 @@ async fn runner_error_status_and_json_error_text_are_preserved(#[case] status: u
 async fn redirects_are_rejected_without_forwarding_credentials_to_another_endpoint() {
 	let (_server, client, _keys) = fixture().await;
 	assert!(
-		matches!(client.request("GET","/redirect",None).await,Err(Error::External(message)) if message=="runner 307: \"redirect rejected\"")
+		matches!(client.request("GET","/redirect",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 307: \"redirect rejected\"")
 	);
 }
 #[rstest]
@@ -205,7 +205,7 @@ async fn invalid_json_does_not_masquerade_as_an_absent_operation() {
 		client
 			.request("GET", "/v1/operations/invalid-json", None)
 			.await,
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 }
 #[rstest]
@@ -214,7 +214,7 @@ async fn oversized_runner_response_is_rejected_before_json_decoding() {
 	let (_server, client, _keys) = fixture().await;
 	assert!(matches!(
 		client.request("GET", "/oversize", None).await,
-		Err(Error::External(message)) if message.contains("response exceeds 33554432 bytes")
+		Err(Error::Upstream(message)) if message.to_string().contains("response exceeds 33554432 bytes")
 	));
 }
 #[rstest]

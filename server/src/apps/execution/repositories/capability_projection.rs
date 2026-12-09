@@ -61,12 +61,12 @@ impl From<OperationResult> for NativeResult {
 impl OutputReader for Scope<'_> {
 	fn read_bytes(&self) -> Result<usize> {
 		self.store
-			.ok_or_else(|| Error::External("output reader scope invariant".into()))?;
+			.ok_or_else(|| Error::Internal("output reader scope invariant".into()))?;
 		Ok(super::files::run_read_bytes(self.run))
 	}
 	async fn read(&mut self, file: &MountedFile) -> Result<Vec<u8>> {
 		self.store
-			.ok_or_else(|| Error::External("output reader scope invariant".into()))?
+			.ok_or_else(|| Error::Internal("output reader scope invariant".into()))?
 			.capabilities
 			.read(self.access, &FileEntry::from(file.clone()))
 			.await

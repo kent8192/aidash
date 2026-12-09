@@ -172,7 +172,7 @@ pub trait FileScopePort: Send {
 		_claim: Uuid,
 		_result: &Value,
 	) -> Result<()> {
-		Err(crate::Error::External(
+		Err(crate::Error::Unavailable(
 			"Scratch patch settlement unavailable".into(),
 		))
 	}

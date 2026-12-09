@@ -124,7 +124,11 @@ impl SecretManager {
 				.and_then(|v| v.to_str().ok())
 				!= Some("Google")
 		{
-			return Err(Error::External("Secret Store token is unavailable".into()));
+			return Err(Error::upstream(
+				aidash_application::upstream::Service::SecretStore,
+				"fetch token",
+				"Secret Store token is unavailable",
+			));
 		}
 		let token: Token = aidash_integrations::response::json(response, 16384).await?;
 		Ok(token.access_token)
@@ -152,10 +156,14 @@ impl SecretManager {
 			return Ok(None);
 		}
 		if !response.status().is_success() {
-			return Err(Error::External(format!(
-				"Secret Store request failed ({})",
-				response.status().as_u16()
-			)));
+			return Err(Error::upstream(
+				aidash_application::upstream::Service::SecretStore,
+				"call",
+				format!(
+					"Secret Store request failed ({})",
+					response.status().as_u16()
+				),
+			));
 		}
 		if response.status() == reqwest::StatusCode::NO_CONTENT {
 			return Ok(None);
@@ -163,7 +171,13 @@ impl SecretManager {
 		Ok(Some(
 			aidash_integrations::response::json(response, 1024 * 1024)
 				.await
-				.map_err(|_| Error::External("Secret Store response is unavailable".into()))?,
+				.map_err(|_| {
+					Error::upstream(
+						aidash_application::upstream::Service::SecretStore,
+						"call",
+						"Secret Store response is unavailable",
+					)
+				})?,
 		))
 	}
 	async fn create_resource(&self, resource: &str, labels: Value) -> Result<()> {
@@ -213,10 +227,20 @@ impl SecretManager {
 				false,
 			)
 			.await?
-			.ok_or_else(|| Error::External("Secret Store returned no version".into()))?;
-		let name = response["name"]
-			.as_str()
-			.ok_or_else(|| Error::External("Secret Store returned no version".into()))?;
+			.ok_or_else(|| {
+				Error::upstream(
+					aidash_application::upstream::Service::SecretStore,
+					"call",
+					"Secret Store returned no version",
+				)
+			})?;
+		let name = response["name"].as_str().ok_or_else(|| {
+			Error::upstream(
+				aidash_application::upstream::Service::SecretStore,
+				"call",
+				"Secret Store returned no version",
+			)
+		})?;
 		let id = name.rsplit('/').next().unwrap_or_default();
 		let version = format!("{resource}/versions/{id}");
 		self.validate_version(&version)?;
@@ -373,7 +397,11 @@ impl Store for SecretManager {
 						continue;
 					}
 					let name = v["name"].as_str().ok_or_else(|| {
-						Error::External("Secret Store returned an invalid version".into())
+						Error::upstream(
+							aidash_application::upstream::Service::SecretStore,
+							"call",
+							"Secret Store returned an invalid version",
+						)
 					})?;
 					let version = format!(
 						"{resource}/versions/{}",
@@ -388,8 +416,10 @@ impl Store for SecretManager {
 				break;
 			}
 			if versions.len() > 10000 {
-				return Err(Error::External(
-					"Secret Store version inventory exceeds its limit".into(),
+				return Err(Error::upstream(
+					aidash_application::upstream::Service::SecretStore,
+					"call",
+					"Secret Store version inventory exceeds its limit",
 				));
 			}
 		}

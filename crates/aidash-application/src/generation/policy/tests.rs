@@ -133,7 +133,7 @@ impl Scope {
 			(state.failure, state.pause)
 		};
 		if failure == Some(operation) {
-			return Err(Error::External(format!("fixture {operation} failed")));
+			return Err(Error::Internal(format!("fixture {operation} failed")));
 		}
 		if pause == Some(operation) {
 			std::future::pending::<()>().await;
@@ -147,7 +147,7 @@ impl Scope {
 		state.active_scopes -= 1;
 		if result.is_ok() && state.failure == Some("commit") {
 			state.rollbacks += 1;
-			return Err(Error::External("fixture commit failed".into()));
+			return Err(Error::Internal("fixture commit failed".into()));
 		}
 		if result.is_ok() {
 			state.persisted.append(&mut self.staged);
@@ -488,7 +488,7 @@ async fn failures_after_cas_leave_no_revision_or_history_and_retry_once(
 	repo.state.lock().unwrap().failure = Some(failure);
 	let result = set(&repo, "tenant", "policy", 0, &spec, &validation).await;
 	assert!(
-		matches!(result,Err(Error::External(message)) if message==format!("fixture {failure} failed"))
+		matches!(result,Err(Error::Internal(message)) if message==format!("fixture {failure} failed"))
 	);
 	{
 		let state = repo.state.lock().unwrap();

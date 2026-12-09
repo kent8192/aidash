@@ -38,7 +38,11 @@ fn native_db_error(error: crate::Error) -> Error {
 	if error.is_transient_database() {
 		error.into()
 	} else {
-		Error::External("Secret Store is unavailable".into())
+		Error::upstream(
+			aidash_application::upstream::Service::SecretStore,
+			"use store",
+			"Secret Store is unavailable",
+		)
 	}
 }
 fn db_error(error: impl Into<reinhardt::core::exception::Error>) -> Error {
@@ -431,7 +435,11 @@ impl KeyMaterialReader for PostgresStore {
 						reason = "database unavailable",
 						"Secret Store cannot read the pinned version"
 					);
-					Error::External("Secret Store is unavailable".into())
+					Error::upstream(
+						aidash_application::upstream::Service::SecretStore,
+						"use store",
+						"Secret Store is unavailable",
+					)
 				}
 				ReadFailure::Rejected(reason) => {
 					tracing::warn!(reason, "Secret Store cannot read the pinned version");
@@ -614,7 +622,7 @@ mod database_failure_tests {
 		assert!(matches!(db_error(timeout), Error::TemporaryDatabase(_)));
 		let other = native_db_error(crate::Error::Invalid("sensitive detail".into()));
 		assert!(
-			matches!(other, Error::External(message) if message == "Secret Store is unavailable")
+			matches!(other, Error::Upstream(failure) if failure.to_string() == "Secret Store is unavailable")
 		);
 	}
 }

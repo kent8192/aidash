@@ -179,7 +179,7 @@ fn incomplete_streams_produce_no_response(#[case] chunks: Vec<Value>, #[case] do
 	let (response, _) = assemble(&sse(&chunks, done), 4096, 1_048_576);
 
 	// Assert
-	assert!(matches!(response, Err(Error::External(_))));
+	assert!(matches!(response, Err(Error::Upstream(_))));
 }
 
 #[rstest::rstest]
@@ -337,7 +337,7 @@ fn oversized_streams_fail_like_oversized_bodies() {
 	// Assert
 	for result in [assembled, line] {
 		assert!(
-			matches!(result, Err(Error::External(message)) if message == "response exceeds 64 bytes")
+			matches!(result, Err(Error::Upstream(message)) if message.to_string() == "response exceeds 64 bytes")
 		);
 	}
 }
@@ -355,7 +355,7 @@ fn events_without_assembled_text_count_toward_the_stream_cap(#[case] event: Valu
 
 	// Assert
 	assert!(
-		matches!(result, Err(Error::External(message)) if message == "response stream exceeds 8192 bytes")
+		matches!(result, Err(Error::Upstream(message)) if message.to_string() == "response stream exceeds 8192 bytes")
 	);
 }
 
@@ -380,7 +380,7 @@ fn ambiguous_choice_zero_is_rejected(#[case] choices: Value, #[case] expected: &
 	let (result, _) = assemble(&body, 4096, 1_048_576);
 
 	// Assert
-	assert!(matches!(result, Err(Error::External(message)) if message == expected));
+	assert!(matches!(result, Err(Error::Upstream(message)) if message.to_string() == expected));
 }
 
 #[rstest::rstest]
@@ -494,7 +494,7 @@ fn choice_output_after_the_finish_reason_is_rejected(#[case] late: Value) {
 
 	// Assert
 	assert!(
-		matches!(result, Err(Error::External(message)) if message == "provider stream continued after its finish reason")
+		matches!(result, Err(Error::Upstream(message)) if message.to_string() == "provider stream continued after its finish reason")
 	);
 }
 
@@ -667,7 +667,7 @@ fn repeated_tool_call_indices_in_one_delta_are_rejected(#[case] calls: Value) {
 
 	// Assert
 	assert!(
-		matches!(result, Err(Error::External(message)) if message == "provider stream repeated a tool call index in one delta")
+		matches!(result, Err(Error::Upstream(message)) if message.to_string() == "provider stream repeated a tool call index in one delta")
 	);
 }
 
@@ -697,7 +697,7 @@ fn unindexed_fragments_are_rejected_once_several_calls_exist(#[case] mut chunks:
 
 	// Assert
 	assert!(
-		matches!(result, Err(Error::External(message)) if message == "provider stream returned ambiguous unindexed tool calls")
+		matches!(result, Err(Error::Upstream(message)) if message.to_string() == "provider stream returned ambiguous unindexed tool calls")
 	);
 }
 
@@ -744,11 +744,11 @@ fn each_new_tool_call_is_charged_its_structure() {
 
 	// Assert: the fifth call exceeds the cap; fragments of one call do not.
 	assert!(
-		matches!(distinct, Err(Error::External(message)) if message == format!("response exceeds {limit} bytes"))
+		matches!(distinct, Err(Error::Upstream(message)) if message.to_string() == format!("response exceeds {limit} bytes"))
 	);
 	assert_eq!(progress.len(), 4);
 	assert!(
-		!matches!(same, Err(Error::External(message)) if message.starts_with("response exceeds"))
+		!matches!(same, Err(Error::Upstream(message)) if message.to_string().starts_with("response exceeds"))
 	);
 }
 
@@ -873,7 +873,7 @@ fn streamed_reasoning_counts_toward_the_assembled_limit() {
 	// its fields, passes the limit.
 	let (result, _) = assemble(&body, 4096, 400);
 	assert!(
-		matches!(result, Err(Error::External(message)) if message == "response exceeds 400 bytes")
+		matches!(result, Err(Error::Upstream(message)) if message.to_string() == "response exceeds 400 bytes")
 	);
 }
 

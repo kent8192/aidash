@@ -97,10 +97,13 @@ impl StoredTree {
 			.map_err(transport)?
 			.ok_or_else(|| refused("the stored file is no longer available"))?;
 		let mut bytes = Vec::with_capacity((end - offset) as usize);
-		reader
-			.read_to_end(&mut bytes)
-			.await
-			.map_err(|error| transport(crate::Error::External(error.to_string())))?;
+		reader.read_to_end(&mut bytes).await.map_err(|error| {
+			transport(crate::Error::upstream(
+				crate::upstream::Service::BlobStore,
+				"read stored file",
+				error,
+			))
+		})?;
 		Ok(bytes)
 	}
 

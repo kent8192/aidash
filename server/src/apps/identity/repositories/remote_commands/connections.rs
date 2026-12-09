@@ -337,7 +337,7 @@ fn error_value(error: &Error, resource: &str) -> Value {
 		) {
 		return json!({"error":message,"resource":resource});
 	}
-	if matches!(error, Error::External(message) if message == "connection_unavailable") {
+	if error.is_external() && error.to_string() == "connection_unavailable" {
 		return json!({"error":"connection_unavailable","resource":resource});
 	}
 	if let Error::Port(source) = error

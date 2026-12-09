@@ -262,7 +262,7 @@ fn a_refusal_is_typed_whatever_the_finish_reason(#[case] finish_reason: &str) {
 fn other_unexpected_finish_reasons_remain_external() {
 	assert!(matches!(
 		parse(json!({"choices":[{"finish_reason":"error","message":{"content":"x"}}]})),
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 }
 #[rstest::rstest]

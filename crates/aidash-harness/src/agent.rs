@@ -1956,7 +1956,7 @@ impl<'a> Executor<'a> {
 				for (index, reference_only) in &page.entries {
 					let input = &inputs[*index];
 					let id = input.message_id.ok_or_else(|| {
-						Error::External("run message home delivery is pending".into())
+						Error::Unavailable("run message home delivery is pending".into())
 					})?;
 					// The same record-read path filters message.read and records the
 					// source for the later execution-boundary recheck.
@@ -2094,7 +2094,7 @@ impl<'a> Executor<'a> {
 					// explicit media selection, as with any other channel post.
 					if input.seq > context.media_inferred_seq && !input.is_channel_message() {
 						let id = input.message_id.ok_or_else(|| {
-							Error::External("run message home delivery is pending".into())
+							Error::Unavailable("run message home delivery is pending".into())
 						})?;
 						let headroom = media_headroom.saturating_sub(
 							encoded_run_message_reservation(&run_messages[..=position]),
@@ -2270,7 +2270,7 @@ impl<'a> Executor<'a> {
 				let mut result_bytes = 0_usize;
 				let mut older_results = false;
 				for input in inputs.iter().rev().filter(|input| input.is_data && input.seq <= intake_seq) {
-					let id = input.message_id.ok_or_else(|| Error::External("run message home delivery is pending".into()))?;
+					let id = input.message_id.ok_or_else(|| Error::Unavailable("run message home delivery is pending".into()))?;
 					let reference = aidash_application::execution::run_message_value(input,
 						json!({"seq":input.seq,"record":{"kind":"message","id":id}}));
 					let size = reference.to_string().len().saturating_add(1);

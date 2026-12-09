@@ -877,7 +877,7 @@ impl RuntimeTasks {
 					},
 				)
 				.await
-				.map_err(|error| Error::External(error.to_string()))
+				.map_err(|error| Error::Unavailable(error.to_string()))
 		});
 		Ok(Self {
 			stopping,
@@ -891,7 +891,7 @@ impl RuntimeTasks {
 			.take()
 			.expect("supervisor is owned")
 			.await
-			.map_err(|error| Error::External(format!("runtime supervisor failed: {error}")))?
+			.map_err(|error| Error::Unavailable(format!("runtime supervisor failed: {error}")))?
 	}
 }
 
@@ -911,7 +911,7 @@ async fn runtime_task(
 		if error.is_database() {
 			error.into()
 		} else {
-			aidash_application::Error::External(error.to_string())
+			aidash_application::Error::Internal(error.to_string())
 		}
 	})
 }
@@ -929,7 +929,7 @@ mod database_failure_tests {
 		));
 		let result = runtime_task(async { Err(Error::Invalid("bad input".into())) }).await;
 		assert!(
-			matches!(result, Err(aidash_application::Error::External(message)) if message == "bad input")
+			matches!(result, Err(aidash_application::Error::Internal(message)) if message == "bad input")
 		);
 	}
 }

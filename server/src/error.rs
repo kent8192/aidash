@@ -157,8 +157,6 @@ pub enum Error {
 	ContextOverflow,
 	#[error("Kubernetes observations unavailable; check service account and API connectivity")]
 	OrchestrationUnavailable,
-	#[error("{0}")]
-	External(String),
 	/// A call to an outside service failed (ADR 0196); see
 	/// [`aidash_application::Error::Upstream`].
 	#[error(transparent)]
@@ -173,7 +171,7 @@ pub enum Error {
 	#[error("{0}")]
 	Unavailable(String),
 	/// A Runner refusal with the call it answered (#1428): handled like
-	/// [`Error::External`], logged with its route, Task and generations.
+	/// [`Error::Upstream`], logged with its route, Task and generations.
 	#[error(transparent)]
 	Runner(Box<aidash_application::ports::capabilities::execution_pod::RunnerRefusal>),
 	/// The configured Secret Store does not support MCP OAuth Connections.
@@ -723,7 +721,6 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::RemoteExecutionRefused(reason) => {
 				Self::RemoteExecutionRefused(reason)
 			}
-			ApplicationError::External(message) => Self::External(message),
 			ApplicationError::Upstream(failure) => Self::Upstream(failure),
 			ApplicationError::Internal(message) => Self::Internal(message),
 			ApplicationError::Unavailable(message) => Self::Unavailable(message),
@@ -863,13 +860,12 @@ impl From<aidash_application::ports::capabilities::execution_pod::ExecutionPodEr
 }
 
 impl Error {
-	/// An outside service failed: a flattened [`Error::External`] or a typed
-	/// Runner refusal. Callers that retry outside failures treat both alike.
+	/// An outside call failed, a Runner refused, or a local failure occurred
+	/// that callers retrying outside failures treat the same way (ADR 0196).
 	pub(crate) fn is_external(&self) -> bool {
 		matches!(
 			self,
-			Self::External(_)
-				| Self::Upstream(_)
+			Self::Upstream(_)
 				| Self::Internal(_)
 				| Self::Unavailable(_)
 				| Self::RunLockContended
@@ -943,7 +939,6 @@ impl From<Error> for aidash_application::Error {
 			Error::RemoteExecutionRefused(reason) => Self::RemoteExecutionRefused(reason),
 			Error::Refused(code) => Self::Refused(code),
 			Error::Unauthorized => Self::Unauthorized,
-			Error::External(message) => Self::External(message),
 			Error::Upstream(failure) => Self::Upstream(failure),
 			Error::Internal(message) => Self::Internal(message),
 			Error::Unavailable(message) => Self::Unavailable(message),

@@ -1,5 +1,6 @@
 //! Bound transport bytes before either SSE framing or JSON-RPC decoding.
 use super::broker;
+use aidash_application::upstream::Service;
 use aidash_application::{
 	Error,
 	tenant_secrets::{BearerSource, SecretRoute, SecretRouteSource},
@@ -245,7 +246,7 @@ fn repeat(error: &Error) -> Error {
 		Error::BrokerRejected { correlation } => Error::BrokerRejected {
 			correlation: correlation.clone(),
 		},
-		other => Error::External(other.to_string()),
+		other => Error::upstream(Service::Mcp, "call MCP server", other.to_string()),
 	}
 }
 
@@ -277,11 +278,19 @@ pub(crate) fn initialization_error(error: &ClientInitializeError) -> Error {
 				broker_error(source)
 					.or_else(|| classify_transport(source))
 					.unwrap_or_else(|| {
-						Error::External(format!("MCP initialization failed: {error}"))
+						Error::upstream(
+							Service::Mcp,
+							"call MCP server",
+							format!("MCP initialization failed: {error}"),
+						)
 					})
 			}
 		}
-		_ => Error::External(format!("MCP initialization failed: {error}")),
+		_ => Error::upstream(
+			Service::Mcp,
+			"call MCP server",
+			format!("MCP initialization failed: {error}"),
+		),
 	}
 }
 
@@ -293,10 +302,20 @@ pub(crate) fn call_error(error: &ServiceError) -> Error {
 			} else {
 				broker_error(source)
 					.or_else(|| classify_transport(source))
-					.unwrap_or_else(|| Error::External(format!("MCP call failed: {error}")))
+					.unwrap_or_else(|| {
+						Error::upstream(
+							Service::Mcp,
+							"call MCP server",
+							format!("MCP call failed: {error}"),
+						)
+					})
 			}
 		}
-		_ => Error::External(format!("MCP call failed: {error}")),
+		_ => Error::upstream(
+			Service::Mcp,
+			"call MCP server",
+			format!("MCP call failed: {error}"),
+		),
 	}
 }
 

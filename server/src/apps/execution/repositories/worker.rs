@@ -577,8 +577,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			count: *count,
 			retry_after: *retry_after,
 		},
-		NativeError::External(_)
-		| NativeError::Upstream(_)
+		NativeError::Upstream(_)
 		| NativeError::Internal(_)
 		| NativeError::Unavailable(_)
 		| NativeError::RunLockContended
