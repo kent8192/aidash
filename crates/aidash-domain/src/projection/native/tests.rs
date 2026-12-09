@@ -356,6 +356,7 @@ fn run_start_memory_is_projected_as_data() {
 	let context = context(vec![ContextEvent::MemoryRecall {
 		sources: vec![],
 		content: Some(json!({"facts":["prior fact"]})),
+		legacy_unavailable: Default::default(),
 	}]);
 	let projection = native_context(&context, &json!({}));
 	let encoded = serde_json::to_value(&projection).unwrap();

@@ -3990,6 +3990,7 @@ async fn summary_and_main_inference_use_the_registered_provider_maximum(
 	fixture.run.context.push(ContextEvent::MemoryRecall {
 		sources: vec![],
 		content: None,
+		legacy_unavailable: Default::default(),
 	});
 	thinking_with_history(&mut fixture, 40);
 	advance_sources(&mut fixture).await.unwrap();

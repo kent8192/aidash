@@ -5,7 +5,8 @@
 //! say) would otherwise see only `25P02`, which is not transient, and lose the
 //! cause. This executor wraps the connection's own, so every statement on the
 //! transaction passes through it, whichever API issued the statement. Streams are
-//! the one exception: their per-row errors are not observed.
+//! the one exception: their per-row errors are not observed. A `COMMIT` of an
+//! aborted transaction would silently roll back, so it fails with the cause.
 use reinhardt::db::backends::error::{DatabaseError, PgvectorOperationKind, Result};
 use reinhardt::db::backends::types::{RowLockCapabilities, RowStream};
 use reinhardt::db::backends::{DatabaseType, QueryResult, QueryValue, Row, TransactionExecutor};
@@ -258,7 +259,17 @@ impl TransactionExecutor for Remembering {
 		self.observe(result)
 	}
 	async fn commit(self: Box<Self>) -> Result<()> {
-		self.inner.commit().await
+		// PostgreSQL answers COMMIT on an aborted transaction with a silent
+		// rollback, so a swallowed error must fail the commit instead.
+		match self.aborted_by {
+			Some(aborted_by) => {
+				if let Err(error) = self.inner.rollback().await {
+					tracing::warn!(%error, "rolling back an aborted transaction failed");
+				}
+				Err(aborted_by.into())
+			}
+			None => self.inner.commit().await,
+		}
 	}
 	async fn rollback(self: Box<Self>) -> Result<()> {
 		self.inner.rollback().await

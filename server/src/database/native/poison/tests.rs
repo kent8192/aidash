@@ -88,3 +88,24 @@ async fn a_savepoint_rollback_forgets_the_remembered_error(#[future] database: D
 	assert!(!later.is_transient_database(), "{later:?}");
 	tx.rollback().await.unwrap();
 }
+
+/// PostgreSQL turns `COMMIT` of an aborted transaction into a silent rollback; a
+/// swallowed error must instead fail the commit with its own (retryable) cause.
+#[rstest]
+#[tokio::test]
+async fn committing_an_aborted_transaction_fails_with_the_remembered_error(
+	#[future] database: DatabaseFixture,
+) {
+	// Arrange
+	let database = database.await;
+	let pool = database.pool().await;
+	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+	native::query(DEADLOCK).execute(&mut *tx).await.unwrap_err();
+
+	// Act
+	let committed = tx.commit().await.unwrap_err();
+
+	// Assert
+	assert!(committed.has_database_code("40P01"), "{committed:?}");
+	assert!(committed.is_transient_database(), "{committed:?}");
+}

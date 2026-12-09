@@ -1644,6 +1644,7 @@ impl<'a> Executor<'a> {
 						Ok(Some(memory)) => run.context.push(context::ContextEvent::MemoryRecall {
 							sources: memory.sources,
 							content: Some(memory.content),
+							legacy_unavailable: Default::default(),
 						}),
 						Ok(None) => {}
 						// Native memory never degrades; a failure fails the step (#1450).
@@ -1889,7 +1890,7 @@ impl<'a> Executor<'a> {
 				let mut context = run.context.clone();
 				for entry in &mut context.history {
 					if let context::ContextEvent::MemoryRecall {
-						sources, content,
+						sources, content, ..
 					} = &mut entry.event {
 						*content = Some(if sources.is_empty() {
 							json!({"status":"empty"})
