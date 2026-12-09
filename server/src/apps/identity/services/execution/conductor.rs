@@ -164,7 +164,9 @@ async fn check_handoff_visibility(
 			"the Registry definition {}@{}",
 			reference.id, reference.version
 		),
-		Some(ReadBlock::Source { kind, .. }) => format!("a recorded {kind}"),
+		Some(ReadBlock::Source { kind, .. } | ReadBlock::Removed { kind, .. }) => {
+			format!("a recorded {kind}")
+		}
 		Some(ReadBlock::RemoteRead) => "a federated read dependency".into(),
 		Some(ReadBlock::SemanticRead) => "a semantic read dependency".into(),
 		None => "a recorded read dependency".into(),
