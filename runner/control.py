@@ -20,7 +20,6 @@ import subprocess
 import sys
 import threading
 import time
-import traceback
 from urllib.parse import urlsplit, parse_qs
 import uuid
 

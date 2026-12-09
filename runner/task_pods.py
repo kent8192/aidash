@@ -295,7 +295,7 @@ class TaskPods:
         return total
 
     def request(self, task, path, body, dispatch):
-        from execution_pod import ExecutionPodError, stale_generation
+        from execution_pod import stale_generation
         from runner_journal import save
 
         binding = placement(body['placement'], task)
@@ -434,7 +434,7 @@ class TaskPods:
 
     def pool(self, body):
         """Submit idempotent pool work; lease observations continue during image pulling."""
-        from execution_pod import ExecutionPodError, stale_generation
+        from execution_pod import stale_generation
         from runner_journal import save
         from task_layer import EMPTY_MANIFEST
         import threading

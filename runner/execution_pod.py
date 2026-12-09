@@ -652,7 +652,6 @@ class ExecutionPodController:
                         if directory == 'execution-v2':
                             self.journal_metadata[path.name] = self._prune_metadata(record)
                     except (OSError, ValueError, KeyError, TypeError) as error:
-                        import sys
                         log.warning('Execution Pod journal index recovery failed: ' + str(error))
                 indexes.append(index)
             # All new records wait for the rebuild before they are written.
@@ -1677,7 +1676,6 @@ print(json.dumps(r))'''
         if not (settings.get('_admission') or settings['scratch_space_id'].startswith('admission-')):
             return
         import json
-        import sys
         parts = []
         # Statuses first: they say which init process ended and how.
         try:
@@ -2139,7 +2137,6 @@ print(json.dumps(r))'''
                         self.touch_space(state['scratch_space_id'])
                         self.helper_checks.add(state['scratch_space_id'])
                 except Exception as error:
-                    import sys
                     log.warning('Execution Pod Space recovery failed: ' + str(error))
         directory = self.backend.root / 'execution-v2'
         if not directory.exists():
@@ -2182,7 +2179,6 @@ print(json.dumps(r))'''
                         self.futures[operation] = future
                         future.add_done_callback(lambda done, op=operation: self._cancelled_command(op, done))
             except Exception as error:
-                import sys
                 log.warning('Execution Pod command recovery failed: ' + str(error))
 
     def _command_path(self, operation_id):
@@ -2613,7 +2609,6 @@ print(json.dumps(r))'''
 
     @staticmethod
     def _log_background(message, error):
-        import sys
         # Exception strings from exec may include command arguments or user output.
         log.warning(f'Execution Pod Background {message}: {type(error).__name__}')
 
@@ -4398,7 +4393,6 @@ print(json.dumps(r))'''
             try:
                 self.prune_space(scratch_id, now=current)
             except Exception as error:
-                import sys
                 log.warning('Execution Pod journal cleanup failed: ' + str(error))
         directory = self.backend.root / 'execution-v2-spaces'
         if not directory.exists():
@@ -4440,11 +4434,9 @@ print(json.dumps(r))'''
                         self.stop(scratch_id, reason='pod_updated' if outdated else 'pod_idle')
                         self.helper_checks.discard(scratch_id)
             except Exception as error:
-                import sys
                 log.warning('Execution Pod idle cleanup failed: ' + str(error))
 
     def start_idle_monitor(self):
-        import sys
         import threading
         import time
 
