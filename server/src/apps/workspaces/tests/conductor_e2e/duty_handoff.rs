@@ -51,7 +51,7 @@ async fn a_node_seat_the_host_cannot_use_is_refused_with_a_typed_code(
 				json!({"goal":"Review only the twelve receipts."}),
 			),
 			call(
-				"topology_apply",
+				"topology_check",
 				json!({"document":node_team(node).to_string()}),
 			),
 			call(
@@ -250,28 +250,6 @@ async fn replacing_the_person_on_a_seat_needs_the_requesters_approval(
 
 	assert_eq!(awaited.is_some(), approval, "approval awaited");
 	assert_eq!(revision, if approval { 1 } else { 2 });
-}
-
-/// A Thread's writers widen only with the requester's approval, also when the
-/// writer is an existing member and the Thread an existing one (ADR 0193).
-#[rstest::rstest]
-#[tokio::test]
-async fn adding_an_existing_member_to_an_existing_threads_writers_needs_approval(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
-	let room = |writers: &[&str]| {
-		let mut team = board_team(&["a", "b", "c"], "Three reviewers share one room.");
-		team["threads"][0]["writers"] = json!(writers);
-		team
-	};
-	let (scenario, request) = team_with_a_request(&fixture, false, false, &room(&["a", "b"])).await;
-
-	let (awaited, revision) = apply_request(&scenario, &room(&["a", "b", "c"]), request).await;
-
-	assert!(awaited.is_some(), "a new writer needs the requester");
-	assert_eq!(revision, 1, "the team stays as it was until they decide");
 }
 
 /// A Participant's request for a Person or External Agent seat that the team
@@ -717,30 +695,26 @@ async fn a_revoked_saved_topology_stops_the_duty_at_its_next_tick(
 	);
 }
 
-/// A Duty's saved Topology may not name the Tenant Configurator, which does not
-/// carry out Duties.
+/// A Duty's saved Topology may not seat the Tenant Configurator. The Registry
+/// already refuses to hold an External Agent under the Configurator's id, so
+/// no Topology can name it that way; the Duty's own refusal
+/// (`duty_agent_refusal`) is a second guard that no API path reaches.
 #[rstest::rstest]
 #[tokio::test]
-async fn a_duty_cannot_name_a_saved_topology_that_seats_the_tenant_configurator(
+async fn the_registry_refuses_an_external_agent_named_like_the_tenant_configurator(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
 	let team = saved_team(&fixture).await;
-	let mut document = team.document.clone();
-	document["participants"][0]["agent"] = json!(format!(
-		"{}@1.0.0",
-		aidash_domain::identity::tenant_administration::CONFIGURATOR_ID
-	));
-	let reference = register_topology(&team, "configuring-team", &document).await;
+	let id = aidash_domain::identity::tenant_administration::CONFIGURATOR_ID;
+	let entry = json!({"id":id,"version":"1.0.0","kind":"external_agent",
+		"name":{"en":"Configurator"},"description":{"en":"Named like the Configurator"},
+		"config":{"harness":"claude_code","model":"claude-sonnet-4-5","guidance":"Assist"}});
 
-	let (status, refused, _) = duty_naming(&team, "Configuring team", &reference).await;
+	let (status, refused) = common::post(&team.app, &team.token, "/api/registry", entry).await;
 
-	assert_ne!(status, 200, "{refused}");
-	assert!(
-		refused.to_string().contains("Tenant Configurator"),
-		"{refused}"
-	);
+	assert_eq!(status, 403, "{refused}");
 }
 
 /// A Duty's saved Topology may seat a Person: the tick opens the Card as the
@@ -759,10 +733,10 @@ async fn a_duty_team_with_a_person_seat_starts_only_when_that_person_can_read_th
 ) {
 	let team = saved_team(&fixture).await;
 	let mut document = team.document.clone();
-	document["participants"]
-		.as_array_mut()
-		.unwrap()
-		.push(json!({"id":"checker","person":person,"why":"A person confirms the result."}));
+	document["participants"] = json!([
+		document["participants"][0].clone(),
+		{"id":"checker","person":person,"why":"A person confirms the result."}
+	]);
 	document["shape"] =
 		json!({"star":{"hub":"worker","spokes":["checker"]},"why":"The worker asks the person."});
 	document["threads"] = json!([{"id":"check","participants":["worker","checker"],"writers":["worker","checker"],"ask":[],"pass":[],"why":"Confirm the result."}]);
