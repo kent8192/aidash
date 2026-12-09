@@ -1020,7 +1020,7 @@ fn stream_failure(error: Option<&Value>) -> Error {
 	}
 	let rejection = plan_rejection(status, body.as_ref());
 	match rejection.error {
-		Error::Upstream(_) => Error::upstream(
+		rejected if rejected.is_flattened() => Error::upstream(
 			Service::ModelProvider,
 			"call model provider",
 			safe_upstream_reason(
@@ -1030,7 +1030,7 @@ fn stream_failure(error: Option<&Value>) -> Error {
 					.unwrap_or_default(),
 			),
 		),
-		error => error,
+		rejected => rejected,
 	}
 }
 

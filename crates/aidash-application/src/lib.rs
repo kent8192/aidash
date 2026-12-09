@@ -273,6 +273,26 @@ impl Error {
 		)
 	}
 
+	/// The text of a failure that was once `External(String)`: an outside
+	/// call, a broken invariant or an unavailable dependency. Code that still
+	/// compares such text uses this so every kind takes the same branch, as
+	/// `External` did (ADR 0196).
+	pub fn flattened_text(&self) -> Option<String> {
+		match self {
+			Self::Upstream(failure) => Some(failure.to_string()),
+			Self::Internal(message) | Self::Unavailable(message) => Some(message.clone()),
+			_ => None,
+		}
+	}
+
+	/// Whether this is one of the kinds that replaced `External(String)`.
+	pub fn is_flattened(&self) -> bool {
+		matches!(
+			self,
+			Self::Upstream(_) | Self::Internal(_) | Self::Unavailable(_)
+		)
+	}
+
 	/// A failed call to an outside service, keeping its source (ADR 0196).
 	pub fn upstream(
 		service: upstream::Service,

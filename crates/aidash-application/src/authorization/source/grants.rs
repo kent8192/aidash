@@ -102,7 +102,7 @@ async fn fetch_inspection<R: GrantRepository>(
 }
 
 fn inspection_unavailable(error: &Error) -> bool {
-	matches!(error, Error::Upstream(failure) if failure.to_string() == "remote execution authority unavailable")
+	error.flattened_text().as_deref() == Some("remote execution authority unavailable")
 		|| matches!(error, Error::NodeUnreachable { .. })
 }
 
