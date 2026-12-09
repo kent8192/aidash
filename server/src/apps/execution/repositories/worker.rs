@@ -282,8 +282,7 @@ impl WorkerStep for Step {
 		};
 		let result = aidash_harness::agent::Executor::new(&environment)
 			.advance(&mut self.run, token, &mut visibility)
-			.await
-			.inspect_err(|e| tracing::warn!(stage = "invoke: executor_advance", error = ?e, "worker step stage failed (#1428 rig trace)"));
+			.await;
 		self.offloaded = environment.take_offloaded();
 		result
 	}
@@ -292,7 +291,6 @@ impl WorkerStep for Step {
 			guard
 				.finish(result.map_err(NativeError::from))
 				.await
-				.inspect_err(|e| tracing::warn!(stage = "finish_authority: guard_finish", error = ?e, "worker step stage failed (#1428 rig trace)"))
 				.map_err(Into::into)
 		} else {
 			result
@@ -429,7 +427,6 @@ impl FailureScope for Failure {
 			guard
 				.finish(result.map_err(NativeError::from))
 				.await
-				.inspect_err(|e| tracing::warn!(stage = "finish_authority: guard_finish", error = ?e, "worker step stage failed (#1428 rig trace)"))
 				.map_err(Into::into)
 		} else {
 			result
