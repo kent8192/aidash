@@ -170,6 +170,28 @@ pub async fn lease(
 	node: &str,
 	cursor: &mut RecoveryCursor,
 ) -> Result<Option<Run>> {
+	let resumed = target.is_none() && cursor.is_some();
+	if let Some(run) = lease_page(scope, token, seconds, target, node, cursor).await? {
+		return Ok(Some(run));
+	}
+	// The claim order ranks each Run within its Card (#1403), so a Run that became
+	// due after the cursor passed its place can sort before the cursor. A scan that
+	// resumed mid-way and reached the end starts once more from the front, so a
+	// worker never reports nothing to run while a due Run waits.
+	if resumed && cursor.is_none() {
+		return lease_page(scope, token, seconds, target, node, cursor).await;
+	}
+	Ok(None)
+}
+
+async fn lease_page(
+	scope: &mut dyn SchedulingScope,
+	token: Uuid,
+	seconds: i32,
+	target: Option<Uuid>,
+	node: &str,
+	cursor: &mut RecoveryCursor,
+) -> Result<Option<Run>> {
 	let now = scope.now().await?;
 	let rows = scope.candidates(target, *cursor).await?;
 	if rows.is_empty() {

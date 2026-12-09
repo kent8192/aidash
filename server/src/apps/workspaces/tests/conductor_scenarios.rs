@@ -2885,8 +2885,12 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			"work_handoff",
 			json!({"instruction": "Summarize the assigned chapter."}),
 		),
+		// Each item Task carries the queue's completion criteria as its Goal (#1403),
+		// so the Goal judge answers after each chapter.
 		say("Chapter 1 summary."),
+		say(r#"{"verdict":"met","reason":"Chapter 1 summarized."}"#),
 		say("Chapter 2 summary."),
+		say(r#"{"verdict":"met","reason":"Chapter 2 summarized."}"#),
 		say("Both chapters summarized."),
 		say(r#"{"verdict":"met","reason":"Both chapters summarized."}"#),
 	];

@@ -153,7 +153,7 @@ fn ranked(capabilities: &[PersistedCapability]) -> SelectStatement {
 /// One page of the fair claim order: the ids after the cursor, by `(rn, updated_at, id)`.
 /// The window function cannot share a statement with `FOR UPDATE`, so the page only names
 /// the Runs; `candidates` then locks exactly those. A cursor whose Run has left the queue
-/// yields an empty page, which ends the scan and starts the next one from the front.
+/// restarts the page from the front.
 fn fair_page(capabilities: &[PersistedCapability], cursor: RecoveryCursor) -> SelectStatement {
 	let mut page = Query::select();
 	page.column(Alias::new("id"))
@@ -170,18 +170,24 @@ fn fair_page(capabilities: &[PersistedCapability], cursor: RecoveryCursor) -> Se
 				.and_where(Expr::col("id").eq(Expr::value(id)));
 			Expr::subquery(rank)
 		};
+		// The cursor names the last Run `lease` looked at. A Run it just leased has
+		// left the queue, so it has no rank: start again from the front rather than
+		// answer with an empty page, which a worker would read as "nothing to run".
 		page.cond_where(
-			Condition::any().add(Expr::col("rn").gt(cursor_rank())).add(
-				Condition::all().add(Expr::col("rn").eq(cursor_rank())).add(
-					Condition::any()
-						.add(Expr::col("updated_at").gt(Expr::value(at)))
-						.add(
-							Condition::all()
-								.add(Expr::col("updated_at").eq(Expr::value(at)))
-								.add(Expr::col("id").gt(Expr::value(id))),
-						),
+			Condition::any()
+				.add(cursor_rank().is_null())
+				.add(Expr::col("rn").gt(cursor_rank()))
+				.add(
+					Condition::all().add(Expr::col("rn").eq(cursor_rank())).add(
+						Condition::any()
+							.add(Expr::col("updated_at").gt(Expr::value(at)))
+							.add(
+								Condition::all()
+									.add(Expr::col("updated_at").eq(Expr::value(at)))
+									.add(Expr::col("id").gt(Expr::value(id))),
+							),
+					),
 				),
-			),
 		);
 	}
 	page.to_owned()
