@@ -47,6 +47,9 @@ struct Plan {
 	judge: BTreeMap<String, VecDeque<Value>>,
 	/// Working-model requests the provider received per item, failures included.
 	work_calls: BTreeMap<String, u32>,
+	/// The Conductor's scripted turns. Once they are used up it keeps waiting:
+	/// its Goal is never met, so a woken Conductor does not close the Card.
+	conductor: VecDeque<Value>,
 }
 type Shared = Arc<Mutex<Plan>>;
 
@@ -63,8 +66,18 @@ fn item_of(text: &str) -> Option<String> {
 fn serve(plan: Shared) -> impl FnMut(&Value) -> Option<Value> + Send + 'static {
 	move |body| {
 		let text = body.to_string();
-		let item = item_of(&text)?;
 		let mut plan = plan.lock().unwrap();
+		let item = item_of(&text).filter(|_| !text.contains("goal_propose"));
+		let Some(item) = item else {
+			if let Some(turn) = plan.conductor.pop_front() {
+				return Some(turn);
+			}
+			return Some(if text.contains("You judge whether a task") {
+				say(r#"{"verdict":"not_yet","reason":"The items are still running."}"#)
+			} else {
+				say("Waiting for the items.")
+			});
+		};
 		if text.contains("You judge whether a task") {
 			let scripted = plan.judge.get_mut(&item).and_then(VecDeque::pop_front);
 			return Some(scripted.unwrap_or_else(|| say(MET)));
@@ -92,14 +105,13 @@ async fn open_queue_with(
 	limit: Option<u32>,
 	plan: Plan,
 ) -> (Scenario, Shared) {
-	let script = vec![
+	let mut plan = plan;
+	plan.conductor = VecDeque::from([
 		call("goal_propose", json!({"goal": "Process every item."})),
 		call("topology_apply", json!({"document": doc.to_string()})),
 		call("work_handoff", json!({"instruction": "Process the item."})),
-		say("Every item is processed."),
-		say(r#"{"verdict":"met","reason":"Every item is processed."}"#),
-	];
-	let scenario = Scenario::open(fixture, false, script).await;
+	]);
+	let scenario = Scenario::open(fixture, false, Vec::new()).await;
 	let plan: Shared = Arc::new(Mutex::new(plan));
 	scenario.respond_with(serve(plan.clone()));
 	if let Some(limit) = limit {
@@ -1154,9 +1166,10 @@ async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
 			.map(|event| format!("{event:?}").chars().take(300).collect())
 			.collect();
 		panic!(
-			"no topology_apply refusal; phase {:?}, error {:?}, events {events:#?}",
+			"no topology_apply refusal; phase {:?}, error {:?}, state {:.800}, events {events:#?}",
 			run.phase(),
-			run.error
+			run.error,
+			format!("{:?}", run.state)
 		)
 	};
 	assert!(
