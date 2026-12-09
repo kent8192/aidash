@@ -311,6 +311,28 @@ impl WorkerTaskScope for WorkerTasks<'_> {
 			)
 			.execute(&mut **self.access.tx)
 			.await?;
+			// So does a Task a Work Queue item's Run creates: it stays in the item's
+			// Task tree (#1403). The dispatcher marks the item Task itself.
+			crate::database::native::query(
+				&Query::update()
+					.table(Alias::new("tasks"))
+					.value_expr(
+						Alias::new("work_queue_item_task_id"),
+						SimpleExpr::CustomWithExpr(
+							"(SELECT s.work_queue_item_task_id FROM authorization_execution e JOIN tasks s ON s.id = e.task_id AND s.tenant = e.tenant WHERE e.run_id = ? AND e.tenant = ?)".to_owned(),
+							vec![
+								Expr::value(source).into(),
+								Expr::value(self.access.identity.tenant.clone()).into(),
+							],
+						),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(task)))
+					.and_where(Expr::col("tenant").eq(Expr::value(&self.access.identity.tenant)))
+					.and_where(Expr::col("work_queue_item_task_id").is_null())
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **self.access.tx)
+			.await?;
 			Ok(())
 		}
 		.await;

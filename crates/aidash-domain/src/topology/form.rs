@@ -47,7 +47,7 @@ fn describe(error: &ValidationError<'_>, out: &mut Vec<Violation>) {
 						return false;
 					}
 					matches!(&e.kind, ValidationErrorKind::Required {property: Value::String(key)}
-                    if !matches!(key.as_str(),"id"|"role"|"why"))
+                    if !matches!(key.as_str(),"id"|"why"))
 				})
 			});
 			if let (Some(branch), None) = (matches.next(), matches.next()) {

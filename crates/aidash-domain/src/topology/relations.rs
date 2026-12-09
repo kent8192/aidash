@@ -265,7 +265,7 @@ pub(super) fn check(doc: &Topology, expanded: &Expansion, c: &mut Check<'_>) {
 			working[i]
 				&& matches!(
 					doc.participants[i].kind(),
-					ParticipantKind::Agent | ParticipantKind::Draft
+					ParticipantKind::Agent | ParticipantKind::ExternalAgent
 				)
 		}),
 	);
@@ -290,6 +290,68 @@ pub(super) fn check(doc: &Topology, expanded: &Expansion, c: &mut Check<'_>) {
 		}
 		if carriers[i] && !can_return[i] {
 			c.error(Rule::Carriers,"stranded_carrier",format!("/participants/{i}"),"This carrier cannot return the hand-over. Make it an Exit Point or give it a pass path to one.");
+		}
+	}
+	check_closed_queues(doc, expanded, c);
+}
+
+/// Every Work Queue body must be a closed subgraph: external threads may only
+/// enter through its entry points and leave through its exit points, and no
+/// board may span across a queue boundary (ADR 0193).
+fn check_closed_queues(doc: &Topology, expanded: &Expansion<'_>, c: &mut Check<'_>) {
+	for q in &expanded.queues {
+		for (i, t) in doc.threads.iter().enumerate() {
+			let has_in = t
+				.participants
+				.iter()
+				.any(|p| q.members.contains(p.as_str()));
+			let has_out = t
+				.participants
+				.iter()
+				.any(|p| !q.members.contains(p.as_str()));
+			if !(has_in && has_out) {
+				continue;
+			}
+			let path = format!("/threads/{i}");
+			if t.participants.len() >= 3 || t.wake.is_some() {
+				c.error(
+					Rule::WorkQueues,
+					"queue_boundary_board",
+					path.clone(),
+					format!(
+						"Thread {:?} is a board crossing Work Queue {:?}. Keep boards strictly inside or outside a Work Queue.",
+						t.id, q.queue
+					),
+				);
+			}
+			for (kind, pairs) in [("ask", &t.ask), ("pass", &t.pass)] {
+				for (j, [from, to]) in pairs.iter().enumerate() {
+					let from_in = q.members.contains(from.as_str());
+					let to_in = q.members.contains(to.as_str());
+					if !from_in && to_in && !q.entries.contains(to.as_str()) {
+						c.error(
+							Rule::WorkQueues,
+							"queue_boundary_entry",
+							format!("{path}/{kind}/{j}/1"),
+							format!(
+								"External work entering Work Queue {:?} must target its entry points {:?}.",
+								q.queue, q.entries
+							),
+						);
+					}
+					if from_in && !to_in && !q.exits.contains(from.as_str()) {
+						c.error(
+							Rule::WorkQueues,
+							"queue_boundary_exit",
+							format!("{path}/{kind}/{j}/0"),
+							format!(
+								"Work leaving Work Queue {:?} must originate from its exit points {:?}.",
+								q.queue, q.exits
+							),
+						);
+					}
+				}
+			}
 		}
 	}
 }

@@ -14,6 +14,22 @@ import { Alert, Hint, Loading } from "./components/patterns";
 import { ApiError } from "./transport";
 import { Field, Panel, useI18n } from "./ui";
 
+const resources = [
+  { field: "cpu_millis", source: "cpu_source", unit: 1, label: "taskPodCpu" },
+  {
+    field: "memory_bytes",
+    source: "memory_source",
+    unit: 1 << 20,
+    label: "taskPodMemory",
+  },
+  {
+    field: "storage_bytes",
+    source: "storage_source",
+    unit: 1 << 20,
+    label: "taskPodStorage",
+  },
+] as const;
+
 /** The Tenant's Lease Recovery limit (#1009) and Preinstalled tools switch (#1359).
  *  Every member reads them; `canUpdate` comes from `tenant.update`. */
 export function ExecutionSettings({
@@ -60,13 +76,23 @@ export function ExecutionSettings({
           current={current}
           canUpdate={canUpdate}
           busy={busy}
-          onSave={(limit, disabled) => {
+          onSave={(limit, maxRounds, taskPod, disabled) => {
             if (busy || !canUpdate) return;
+            if (
+              Object.values(taskPod).some(
+                (value) => !Number.isSafeInteger(value) || value <= 0,
+              )
+            ) {
+              setError(t("taskPodInvalidSize"));
+              return;
+            }
             setBusy(true);
             setError("");
             setSaved(false);
             void tenantExecutionSettingsUpdate(encodeURIComponent(tenant), {
               lease_recovery_limit: limit,
+              topology_max_rounds: maxRounds,
+              task_pod: taskPod,
               disabled_preinstalled_tools: disabled,
               expected_revision: current.revision,
             })
@@ -87,6 +113,7 @@ export function ExecutionSettings({
           }}
         />
       )}
+      <Hint>{t("topologyMaxRoundsHelp")}</Hint>
       <DefaultConductorModel tenant={tenant} canUpdate={canUpdate} />
       {current && (
         <dl className="grid gap-1 text-sm sm:grid-cols-2">
@@ -118,9 +145,15 @@ function ExecutionSettingsForm({
   current: TenantExecutionSettings;
   canUpdate: boolean;
   busy: boolean;
-  onSave: (leaseRecoveryLimit: number, disabledTools: string[]) => void;
+  onSave: (
+    leaseRecoveryLimit: number,
+    topologyMaxRounds: number,
+    taskPod: Record<string, number>,
+    disabledTools: string[],
+  ) => void;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const number = new Intl.NumberFormat(locale);
   const [disabled, setDisabled] = useState<string[]>(
     current.disabled_preinstalled_tools,
   );
@@ -137,13 +170,19 @@ function ExecutionSettingsForm({
       className="grid min-w-0 gap-4"
       onSubmit={(event) => {
         event.preventDefault();
-        const limit = Number(
-          new FormData(event.currentTarget).get("lease_recovery_limit"),
+        const data = new FormData(event.currentTarget);
+        const limit = Number(data.get("lease_recovery_limit"));
+        const maxRounds = Number(data.get("topology_max_rounds"));
+        const taskPod = Object.fromEntries(
+          resources.flatMap(({ field, unit }) => {
+            const value = String(data.get(field) ?? "").trim();
+            return value ? [[field, Math.round(Number(value) * unit)]] : [];
+          }),
         );
-        onSave(limit, disabled);
+        onSave(limit, maxRounds, taskPod, disabled);
       }}
     >
-      <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,12rem)_auto] sm:items-end">
+      <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,12rem)_minmax(0,12rem)] sm:items-end">
         <Field label={t("leaseRecoveryLimit")}>
           <Input
             type="number"
@@ -157,12 +196,50 @@ function ExecutionSettingsForm({
             disabled={busy}
           />
         </Field>
-        {canUpdate && (
-          <div className="flex justify-end">
-            <Button disabled={busy}>{t("save")}</Button>
-          </div>
-        )}
+        <Field label={t("topologyMaxRounds")}>
+          <Input
+            type="number"
+            name="topology_max_rounds"
+            required
+            min={1}
+            max={1000}
+            className="font-mono tabular"
+            defaultValue={current.topology_max_rounds}
+            readOnly={!canUpdate}
+            disabled={busy}
+          />
+        </Field>
       </div>
+      <fieldset className="grid min-w-0 gap-3 sm:grid-cols-3">
+        <legend className="mb-2 text-sm font-medium">{t("taskPodSize")}</legend>
+        {resources.map(({ field, source, unit, label }) => {
+          const configured = current.task_pod_override[field];
+          const effective = current.task_pod.capacity[field] / unit;
+          return (
+            <div key={field} className="space-y-1">
+              {canUpdate ? (
+                <Field label={t(label)}>
+                  <Input
+                    type="number"
+                    name={field}
+                    min={unit === 1 ? 1 : 0.001}
+                    step={unit === 1 ? 1 : "any"}
+                    defaultValue={configured == null ? "" : configured / unit}
+                    placeholder={number.format(effective)}
+                    disabled={busy}
+                  />
+                </Field>
+              ) : (
+                <p className="text-sm font-medium">{t(label)}</p>
+              )}
+              <Hint>
+                {number.format(effective)} ·{" "}
+                {t("taskPodSource_" + current.task_pod[source])}
+              </Hint>
+            </div>
+          );
+        })}
+      </fieldset>
       {current.preinstalled_tools.length > 0 && (
         <fieldset
           disabled={!canUpdate || busy}
@@ -202,6 +279,11 @@ function ExecutionSettingsForm({
             })}
           </div>
         </fieldset>
+      )}
+      {canUpdate && (
+        <div className="flex justify-end">
+          <Button disabled={busy}>{t("save")}</Button>
+        </div>
       )}
     </form>
   );

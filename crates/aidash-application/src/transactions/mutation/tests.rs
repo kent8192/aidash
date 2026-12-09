@@ -109,7 +109,7 @@ impl Scope {
 	fn call(&mut self, name: &'static str) -> Result<()> {
 		self.calls.push(name);
 		if self.failure == Some(name) {
-			return Err(Error::External(format!("fault:{name}")));
+			return Err(Error::Internal(format!("fault:{name}")));
 		}
 		Ok(())
 	}

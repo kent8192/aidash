@@ -356,9 +356,20 @@ async fn a_remote_legacy_run_lists_and_loads_only_its_bound_skill(
 		),
 	]);
 	let listed = read_result(&p, 1).await;
-	let skills = listed["skills"].as_array().unwrap();
-	assert_eq!(skills.len(), 1, "{listed}");
-	assert_eq!(skills[0]["skill_id"], json!(skill.skill_id));
+	// Every Agent also lists the built-in Skills (#1349 decision 15); of the
+	// Source Skills, only the bound one is listed.
+	let sourced: Vec<&Value> = listed["skills"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|listed| {
+			!listed["origin"]
+				.as_str()
+				.is_some_and(|origin| origin.contains("/tools/aidash."))
+		})
+		.collect();
+	assert_eq!(sourced.len(), 1, "{listed}");
+	assert_eq!(sourced[0]["skill_id"], json!(skill.skill_id));
 	let loaded = read_result(&p, 2).await;
 	assert_eq!(loaded["content"], skill.instructions);
 	assert_unavailable(&read_result(&p, 3).await, "skill unavailable");

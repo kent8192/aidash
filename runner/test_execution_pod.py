@@ -161,6 +161,17 @@ class ScratchMountTest(unittest.TestCase):
 
 
 class FullDiskRegressionTest(unittest.TestCase):
+    def test_task_pod_requests_fractional_cpu_and_an_eight_gib_claim(self):
+        from task_pod_fixtures import execution_manifests
+        settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64,
+                    'cpu': 1, 'cpu_millis': 750, 'memory_bytes': 2 << 30,
+                    'capacity_bytes': 8 << 30, 'docker_enabled': False}
+        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
+        claim, pod = execution_manifests(settings, config)
+        self.assertEqual(pod['spec']['containers'][0]['resources']['requests']['cpu'], '750m')
+        self.assertEqual(pod['spec']['containers'][0]['resources']['limits']['cpu'], '750m')
+        self.assertEqual(claim['spec']['resources']['requests']['storage'], str(8 << 30))
+
     def test_operations_journal_has_independent_bounded_storage(self):
         from task_pod_fixtures import execution_manifests
         settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
@@ -2857,6 +2868,22 @@ class ReviewThreadRegressionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             quantity_bytes('1banana')
 
+    def test_largest_free_storage_reads_only_the_task_layer_class(self):
+        from execution_pod import largest_free_bytes
+        listing = {'items': [
+            {'storageClassName': 'topolvm', 'capacity': '14Gi'},
+            {'storageClassName': 'topolvm', 'capacity': '74Gi', 'maximumVolumeSize': '30Gi'},
+            {'storageClassName': 'other', 'capacity': '500Gi'},
+            {'storageClassName': 'topolvm'},
+        ]}
+        self.assertEqual(largest_free_bytes(listing, 'topolvm'), 30 << 30)
+        self.assertIsNone(largest_free_bytes(listing, 'missing'))
+        # A nearly full volume group: free capacity is below the largest volume.
+        nearly_full = {'items': [
+            {'storageClassName': 'topolvm', 'capacity': '2Gi', 'maximumVolumeSize': '30Gi'},
+        ]}
+        self.assertEqual(largest_free_bytes(nearly_full, 'topolvm'), 2 << 30)
+
     def test_stopping_a_space_retires_its_executor_without_waiting_for_workers(self):
         import tempfile
         from pathlib import Path
@@ -3528,6 +3555,10 @@ class LongRunningBackgroundTest(unittest.TestCase):
                     with self.assertRaises(ExecutionPodError) as refused:
                         self.controller.submit_command(dict(request, background=field is not None))
                     self.assertEqual(refused.exception.code, expected)
+                    if expected == 'queue_full':
+                        self.assertIn('2/2 commands', str(refused.exception))
+                        self.assertIn(f"threads {sample['threads']}/100", str(refused.exception))
+                        self.assertNotIn('background command', str(refused.exception))
                     self.assertFalse(self.controller._command_path(request['operation_id']).exists())
                     sample.update(memory_bytes=79, threads=79, pod_uid='original')
             # Background commands use actual resource use, independent of the foreground count.
@@ -3547,6 +3578,8 @@ class LongRunningBackgroundTest(unittest.TestCase):
                     dict(request, operation_id=str(uuid.UUID(int=10)), code='1+1'),
                     kind='python_cell', session_operation_id=str(uuid.UUID(int=9)))
             self.assertEqual(refused.exception.code, 'queue_full')
+            # The refusal names the background command that holds the room.
+            self.assertIn('running background command true', str(refused.exception))
 
     def test_timed_command_preserves_the_node_space_helper_protocol(self):
         import uuid
@@ -4293,6 +4326,12 @@ class GuardV2CapacityTest(unittest.TestCase):
                 self.assertEqual(result['scratch_capacity_bytes'], 99 << 30)
                 self.assertEqual((sentry / 'pids.max').read_text(), '512')
                 self.assertEqual((sentry / 'memory.swap.max').read_text(), '0')
+                (sentry / 'cpu.max').write_text('75000 100000')
+                fractional = dict(request, cpu=1, cpu_millis=750)
+                self.assertEqual(node_guard.handle(fractional)['cpu'], 0.75)
+                with self.assertRaisesRegex(ValueError, 'cgroup limits'):
+                    node_guard.handle(dict(fractional, cpu_millis=751))
+                (sentry / 'cpu.max').write_text('200000 100000')
                 (cgroups / 'pids.max').write_text('128')
                 with self.assertRaisesRegex(ValueError, 'cgroup limits'):
                     node_guard.handle(request)
@@ -4608,6 +4647,32 @@ class V2NetworkPolicyTest(unittest.TestCase):
         controller = ExecutionPodController(backend, {})
         controller.sweep_canaries()
         self.assertEqual(backend.objects, {'networkpolicy': [], 'pod': []})
+
+    def test_sweep_deletes_only_finished_checkpoint_readers(self):
+        # #1411: a reader kept for a lease renewal that never comes must not
+        # hold its Task Layer claim after it finishes.
+        import json
+        from types import SimpleNamespace
+        from execution_pod import ExecutionPodController
+        class Backend:
+            def __init__(self):
+                self.pods = {'layer-read-done': 'Succeeded', 'layer-read-failed': 'Failed',
+                             'layer-read-live': 'Running'}
+                self.selectors = []
+            def kube(self, args, **kwargs):
+                if args[0] == 'get':
+                    self.selectors.append(args[args.index('-l') + 1])
+                    return SimpleNamespace(stdout=json.dumps({'items': [
+                        {'metadata': {'name': name}, 'status': {'phase': phase}}
+                        for name, phase in self.pods.items()]}).encode())
+                if args[0] == 'delete':
+                    del self.pods[args[2]]
+                    return SimpleNamespace(stdout=b'')
+                raise AssertionError(args)
+        backend = Backend()
+        ExecutionPodController(backend, {}).sweep_finished_readers()
+        self.assertEqual(backend.selectors, ['aidash.run/checkpoint'])
+        self.assertEqual(backend.pods, {'layer-read-live': 'Running'})
 
     def test_admission_requires_a_reachable_listener_and_blocked_ingress(self):
         import json

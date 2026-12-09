@@ -461,13 +461,10 @@ fn people_receive_notes_and_nodes_stay_in_two_party_threads() {
 		&["a"],
 		&["a"],
 	);
-	d.participants[1] = serde_json::from_value(
-		json!({"id":"b","person":"requester","role":"approve","why":"standard"}),
-	)
-	.unwrap();
+	d.participants[1] =
+		serde_json::from_value(json!({"id":"b","person":"requester","why":"standard"})).unwrap();
 	d.participants[2] =
-		serde_json::from_value(json!({"id":"c","node":"remote","role":"answer","why":"standard"}))
-			.unwrap();
+		serde_json::from_value(json!({"id":"c","node":"remote","why":"standard"})).unwrap();
 	let d = checked(d);
 	assert!(
 		d.threads

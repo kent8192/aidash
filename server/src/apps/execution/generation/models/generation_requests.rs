@@ -121,7 +121,7 @@ impl GenerationRequest {
 			status: self
 				.status
 				.encode_database()
-				.map_err(|error| Error::External(error.to_string()))?,
+				.map_err(|error| Error::Internal(error.to_string()))?,
 			reason: self.reason,
 			depth: self.depth,
 			quota_released: self.quota_released,

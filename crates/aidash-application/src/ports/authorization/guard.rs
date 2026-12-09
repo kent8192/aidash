@@ -41,10 +41,27 @@ pub trait UseRecheckScope: Send {
 		))
 	}
 }
+/// Why [`RunGuardScope::run_visible`] refused a Run, named by the check that refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunRefusal {
+	/// The current authority refuses `check` (the Run's own policy, or a read it recorded). A
+	/// change of authority on the Run's Node lifts it, so the Run pauses for a person.
+	Authority { check: String },
+	/// A source the Run read no longer exists or was withdrawn. No person can lift it.
+	Removed { check: String },
+}
+
 #[async_trait]
 pub trait RunGuardScope: UseRecheckScope {
 	fn bundle(&self) -> &PolicyBundle;
 	async fn run_visible(&mut self, run: &RunMetadata) -> Result<bool>;
+	/// What the `run_visible` that just refused found. An error means the refusal could be a Node
+	/// that did not answer, and stays the caller's to classify.
+	async fn run_refusal(&mut self, _run: &RunMetadata) -> Result<RunRefusal> {
+		Ok(RunRefusal::Authority {
+			check: "run.read".into(),
+		})
+	}
 	async fn task_read(&mut self, task: Uuid) -> Result<Task>;
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource>;
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;

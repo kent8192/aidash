@@ -576,7 +576,15 @@ async fn archive_keeps_references_until_the_current_tenant_retention_expires(
 	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
 		.await
 		.unwrap();
-	assert!(threads.message(thread.id, "Again").await.is_err());
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/threads/{}/channel-messages", thread.id),
+		json!({"content":"Again","idempotency_key":uuid::Uuid::new_v4()}),
+	)
+	.await;
+	assert!(status >= 400, "{status} {body}");
 	let (_, board) = request(&app, &token, "GET", &path, Value::Null).await;
 	assert!(board["ended"]["cards"].as_array().unwrap().is_empty());
 	assert_eq!(board["planning"]["cards"][0]["thread_id"], json!(open.id));
@@ -1333,8 +1341,16 @@ async fn a_failed_thread_left_idle_for_thirty_days_closes_as_abandoned(
 	fail_and_idle(&app, soon.id, 25).await;
 	idle_for(&app, recent.id, 60).await;
 	fail_root(&app, recent.id).await;
-	threads
-		.message(written.id, "Still looking at this.")
+	// A recent write without a new Root Task: a person's post would continue
+	// the failed Root, so the write goes straight to the store.
+	store
+		.message(
+			&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+			written.id,
+			"alice",
+			"Still looking at this.",
+			None,
+		)
 		.await
 		.unwrap();
 

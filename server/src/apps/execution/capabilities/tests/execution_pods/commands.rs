@@ -100,6 +100,105 @@ async fn a_command_ensures_the_pod_and_records_what_the_runner_ran(#[future] pod
 	p.close().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_tenant_sized_task_pod_fits_an_eight_gib_scratch_space(#[future] pod: Pod) {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+
+	let p = pod.await;
+	let admin = common::BrowserMapping::new(&p.f, "acme", "alice").await;
+	let path = "/api/tenants/acme/execution-settings";
+	let (status, configured) = admin
+		.send(
+			"PUT",
+			path,
+			json!({
+				"expected_revision": 0,
+				"lease_recovery_limit": 5,
+				"task_pod": {"storage_bytes": 8_u64 << 30, "cpu_millis": 750},
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{configured}");
+	assert_eq!(configured["task_pod"]["memory_source"], "built_in");
+
+	let run = p.admit().await;
+	let space = p.scratch_space(&run).await;
+	let (status, scratch) = request(
+		&p.app,
+		&p.token,
+		"GET",
+		&format!("/api/scratch-spaces/{space}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{scratch}");
+	let mut settings = scratch["settings"].clone();
+	settings["capacity_bytes"] = json!(8_u64 << 30);
+	settings["cpu_millis"] = json!(1000);
+	settings["memory_bytes"] = json!(2_u64 << 30);
+	let (status, saved) = request(
+		&p.app,
+		&p.token,
+		"PUT",
+		&format!("/api/scratch-spaces/{space}/settings"),
+		json!({"revision":scratch["revision"],"settings":settings}),
+	)
+	.await;
+	assert_eq!(status, 200, "{saved}");
+
+	let _worker = CapabilityWorker::start(&p);
+	let (status, started) = p.shell(run.id, shell_input("echo sized pod")).await;
+	assert_eq!(status, 200, "{started}");
+	let done = p
+		.poll_until(run.id, &started["operation_id"], &["completed"])
+		.await;
+	assert_eq!(done["exit_code"], 0);
+	let ensured = p.runner.bodies("/v2/pods/ensure");
+	assert_eq!(ensured[0]["cpu_millis"], 750);
+	assert_eq!(ensured[0]["capacity_bytes"], 8_u64 << 30);
+	assert_eq!(ensured[0]["memory_bytes"], 2_u64 << 30);
+
+	let (status, changed) = admin
+		.send(
+			"PUT",
+			path,
+			json!({
+				"expected_revision": configured["revision"],
+				"lease_recovery_limit": 5,
+				"task_pod": {"storage_bytes": 4_u64 << 30, "cpu_millis": 500},
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{changed}");
+	assert_eq!(
+		changed["task_pod"]["capacity"]["storage_bytes"],
+		4_u64 << 30
+	);
+
+	let (status, started) = p.shell(run.id, shell_input("echo retained pod")).await;
+	assert_eq!(status, 200, "{started}");
+	let done = p
+		.poll_until(run.id, &started["operation_id"], &["completed"])
+		.await;
+	assert_eq!(done["exit_code"], 0);
+	let (cpu, memory, storage): (i32, i64, i64) = aidash_server::database::native::query_as(
+		&Query::select()
+			.columns(["cpu_millis", "memory_bytes", "storage_bytes"].map(Alias::new))
+			.from(Alias::new("execution_task_pods"))
+			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["cpu_millis", "memory_bytes", "storage_bytes"])
+	.fetch_one(p.f.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	assert_eq!((cpu, memory, storage), (750, 2_i64 << 30, 8_i64 << 30));
+	p.close().await;
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Limit {
 	AboveMaximum,
@@ -468,9 +567,7 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 		id: "research".into(),
 		version: "1.1.0".into(),
 	};
-	let topology =
-		common::fixture_topology_with_tools(&p.f, &agent, &["shell", "file_read", "file_search"])
-			.await;
+	let topology = common::fixture_topology(&p.f, &agent).await;
 	let Actor::Subject(identity) = (Authorization {
 		pool: p.f.store.pool.clone(),
 	})
@@ -623,12 +720,7 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 		id: "research".into(),
 		version: "1.1.0".into(),
 	};
-	let topology = common::fixture_topology_with_tools(
-		&p.f,
-		&agent,
-		&["document_create", "document_read", "file_read"],
-	)
-	.await;
+	let topology = common::fixture_topology(&p.f, &agent).await;
 	let Actor::Subject(identity) = (Authorization {
 		pool: p.f.store.pool.clone(),
 	})
@@ -691,22 +783,22 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 			panic!("{name} did not enter WaitingState::Operation");
 		};
 		let op_key = operation_id.to_string();
-		assert!(
-			p.runner.lock().commands.contains_key(&op_key),
-			"runner should have accepted {name}"
-		);
+		// The capability worker submits the operation after the Run starts
+		// waiting, so a loaded runner can see it a little later.
+		let mut accepted = false;
+		for _ in 0..300 {
+			if p.runner.lock().commands.contains_key(&op_key) {
+				accepted = true;
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+		assert!(accepted, "runner should have accepted {name}");
 		p.runner.complete_command(&op_key, runner_stdout);
-		// Requeue wake_at so the worker picks up the Operation wait immediately.
-		let mut conn = p.f.store.pool.fixture_driver().acquire().await.unwrap();
-		sqlx::query(
-			"UPDATE task_executions SET wake_at = NOW() - INTERVAL '1 second' WHERE id = $1",
-		)
-		.bind(run)
-		.execute(&mut *conn)
-		.await
-		.unwrap();
-		drop(conn);
-		for _ in 0..80 {
+		// The capability worker records the finished operation, and that wakes
+		// the Run's Operation wait; a loaded runner can take a while to get there.
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+		while tokio::time::Instant::now() < deadline {
 			let current = p.f.store.run(&TEST_FIXTURE, run).await.unwrap();
 			if let Some(result) =
 				current
@@ -726,7 +818,7 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 				tokio::time::sleep(Duration::from_millis(50)).await;
 			}
 		}
-		panic!("{name} did not complete after document_poll wakeup");
+		panic!("{name} did not complete after its operation finished");
 	}
 
 	let created = run_async_document(
@@ -830,9 +922,7 @@ async fn a_bound_working_agent_executes_quick_validate_via_shell_and_preserves_s
 		id: "research".into(),
 		version: "1.2.0".into(),
 	};
-	let topology =
-		common::fixture_topology_with_tools(&p.f, &agent, &["shell", "file_read", "file_search"])
-			.await;
+	let topology = common::fixture_topology(&p.f, &agent).await;
 	let Actor::Subject(identity) = (Authorization {
 		pool: p.f.store.pool.clone(),
 	})

@@ -64,6 +64,17 @@ pub struct ProviderBackoff {
 	pub minimum: chrono::Duration,
 }
 
+/// A provider answered that it cannot take the request now: 429, 503 with
+/// `Retry-After`, or overloaded (#1403). A spent quota is not a Throttle.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("Provider throttled the request (HTTP {status}): {reason}")]
+pub struct ProviderThrottle {
+	pub status: u16,
+	/// The provider's `Retry-After`, when it gave one.
+	pub retry_after: Option<std::time::Duration>,
+	pub reason: String,
+}
+
 /// A real retry is already scheduled for this authorized dependency.
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("{service} is waiting for recovery ({reason})")]
@@ -110,13 +121,21 @@ pub enum ExecutionFailure {
 		message: String,
 	},
 	QueueLimit,
-	TaskPodCapacityPending,
+	TaskPodCapacityPending(crate::CapacityPending),
 	Deferred,
 	/// The database could not serve the step. The Run waits and resumes for as
 	/// long as that lasts, spending none of its attempts (#728).
 	DatabaseUnavailable,
 	ToolRetry {
 		count: u32,
+		retry_after: Option<std::time::Duration>,
+		message: String,
+	},
+	/// The provider cannot take the request now (#1403). A Work Queue item's Run
+	/// waits for `retry_after` without spending an attempt; any other Run retries
+	/// no sooner than it.
+	Throttle {
+		status: u16,
 		retry_after: Option<std::time::Duration>,
 		message: String,
 	},
@@ -130,13 +149,14 @@ pub enum ExecutionFailure {
 }
 impl ExecutionFailure {
 	pub fn retryable(&self) -> bool {
-		matches!(
-			self,
-			Self::Inference {
-				transport: true,
-				..
-			}
-		) || matches!(
+		matches!(self, Self::Throttle { .. })
+			|| matches!(
+				self,
+				Self::Inference {
+					transport: true,
+					..
+				}
+			) || matches!(
 			self,
 			Self::Inference {
 				status: Some(408 | 429 | 500..=599),
@@ -153,9 +173,12 @@ impl ExecutionFailure {
 			| Self::PlanAllowance(message)
 			| Self::Budget { message, .. }
 			| Self::Inference { message, .. }
+			| Self::Throttle { message, .. }
 			| Self::Other(message) => message.clone(),
 			Self::ProjectionRetired(reason) => format!("PROJECTION_RETIRED: {reason}"),
-			Self::TaskPodCapacityPending => "Waiting for Task Pod capacity".into(),
+			Self::TaskPodCapacityPending(pending) => {
+				format!("Waiting for Task Pod capacity: {}", pending.reason)
+			}
 			Self::QueueLimit => aidash_domain::capabilities::sessions::QUEUE_LIMIT.into(),
 			Self::Deferred => "execution state is temporarily unavailable".into(),
 			Self::DatabaseUnavailable => "the database is temporarily unavailable".into(),

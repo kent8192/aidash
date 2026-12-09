@@ -152,6 +152,11 @@ pub trait ExecutionRecoveryStore: Send + Sync {
 	) -> Result<Option<crate::connection_wait::Policy>> {
 		Ok(None)
 	}
+	/// Whether the Run's Task belongs to the Task tree of a Work Queue item
+	/// (#1403). Such a Run waits out a Throttle without spending an attempt.
+	async fn work_queue_item(&self, _run: &aidash_domain::Run) -> Result<bool> {
+		Ok(false)
+	}
 	async fn connection_request(
 		&self,
 		_run: &aidash_domain::Run,

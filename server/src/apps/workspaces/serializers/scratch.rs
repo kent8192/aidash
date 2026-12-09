@@ -88,6 +88,24 @@ pub(crate) struct ScratchThreads {
 	pub running_tasks: Vec<Uuid>,
 }
 
+/// One page of the Duties whose Tasks work in a named Scratch Space (#1377).
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub(crate) struct ScratchDutiesQuery {
+	/// The `next_cursor` of the previous page.
+	#[serde(default)]
+	pub after: Option<Uuid>,
+}
+
+/// The Duties that name a Scratch Space and that the caller may see, by
+/// title, 50 a page. Deleting the space stops them (#1377).
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct ScratchDuties {
+	pub duties: Vec<ScratchCardDuty>,
+	pub next_cursor: Option<Uuid>,
+	/// Every Duty the caller may see that names the space, across pages.
+	pub total: i64,
+}
+
 #[derive(Deserialize, Serialize, JsonSchema)]
 pub(crate) struct ScratchList {
 	pub node: NodeName,
@@ -139,6 +157,11 @@ pub(crate) struct SystemChangesPage {
 pub(crate) struct ScratchLimits {
 	pub ceilings: ScratchCeilings,
 	pub tenant_hosts: HostAllowlist,
+	/// The largest volume the cluster can still provision for a Task Layer,
+	/// when its storage driver publishes it (#1384 decision 12). The Space's
+	/// capacity cannot be used beyond it.
+	#[serde(default)]
+	pub cluster_free_bytes: Option<u64>,
 }
 
 #[derive(Serialize, JsonSchema)]

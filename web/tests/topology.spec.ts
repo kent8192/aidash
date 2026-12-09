@@ -5,8 +5,6 @@ import { setup } from "./collaboration-fixture";
 const member = (id: string) => ({
   id,
   agent: id + "@1",
-  role: id + " role",
-  tools: ["read"],
   why: "Expertise",
 });
 const doc = {
@@ -71,7 +69,9 @@ test("Thread URL opens its Card, regions, work, reasons and linked Thread", asyn
     .getByRole("list", { name: "Participant lanes" })
     .getByRole("button", { name: "writer" })
     .click();
-  await expect(page.getByText("writer role", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText("Reference · writer@1", { exact: true }),
+  ).toBeVisible();
   await expect(page.getByRole("link", { name: "Open Thread" })).toHaveAttribute(
     "href",
     "/collaboration?channel=nested",
@@ -165,11 +165,11 @@ test("editor reapplies onto a newer revision before sending one reasoned message
   const field = page.getByLabel("Topology document");
   await page.getByText("Participants and Threads", { exact: true }).click();
   await page.getByLabel("Edit item").selectOption("p/writer");
-  const role = page.getByLabel("Participant role");
-  await role.fill("Coordinate delivery");
-  await role.press("Tab");
-  expect(JSON.parse(await field.inputValue()).participants[0].role).toBe(
-    "Coordinate delivery",
+  const reference = page.getByLabel("Reference");
+  await reference.fill("writer@2");
+  await reference.press("Tab");
+  expect(JSON.parse(await field.inputValue()).participants[0].agent).toBe(
+    "writer@2",
   );
   const send = page.getByRole("button", { name: "Send Topology Request" });
   await expect(send).toBeDisabled();
@@ -384,4 +384,241 @@ test("large parallel teams stack equivalent shapes and keep every Participant la
   await expect(
     page.getByRole("list", { name: "Participant lanes" }).getByRole("listitem"),
   ).toHaveCount(81);
+});
+test("Work Queue badges render live metrics and drill down into child item tasks", async ({
+  page,
+}) => {
+  const queuedDoc: Topology = {
+    participants: [
+      { id: "hub", agent: "em@1.0.0", why: "Coordinate waves" },
+      {
+        id: "slide_author",
+        external_agent: "claude-code-slides@1.0.0",
+        why: "Author slides",
+      },
+      { id: "fact_checker", agent: "checker@1.0.0", why: "Verify figures" },
+    ],
+    threads: [
+      {
+        id: "hub-author",
+        participants: ["hub", "slide_author"],
+        writers: ["hub", "slide_author"],
+        ask: [["hub", "slide_author"]],
+        pass: [],
+        why: "Dispatch",
+      },
+      {
+        id: "author-check",
+        participants: ["slide_author", "fact_checker"],
+        writers: ["slide_author", "fact_checker"],
+        ask: [],
+        pass: [["slide_author", "fact_checker"]],
+        why: "Review",
+      },
+    ],
+    shape: {
+      star: {
+        hub: "hub",
+        spokes: [
+          {
+            queue: "slide-sections",
+            body: {
+              chain: ["slide_author", "fact_checker"],
+              why: "Author and check each section",
+            },
+          },
+        ],
+      },
+      why: "Dispatch chapter waves",
+    },
+    entry_points: ["hub"],
+    exit_points: ["hub"],
+    why_entry_exit: "EM owns integration",
+    load_balancing: [
+      {
+        queue: "slide-sections",
+        scaling: { mode: "dynamic" },
+        completion_criteria: "Each chapter section is drafted",
+        why: "Dynamic scaling per chapter",
+      },
+    ],
+  };
+  await open(page, {
+    ...snapshot,
+    topology: { revision: 3, document: queuedDoc },
+    // The ceiling is a person's control outside the document (ADR 0193).
+    queue_limits: [
+      {
+        queue: "slide-sections",
+        max_concurrency: 6,
+        why_limit: "Protect ACP quota",
+        revision: 2,
+        updated_by: "alice",
+        updated_at: "2026-12-07T00:00:00Z",
+      },
+    ],
+    work_queues: [
+      {
+        queue: "slide-sections",
+        current_wave: "wave-1",
+        total: 3,
+        pending: 0,
+        running: 1,
+        waiting_outage: 0,
+        completed: 1,
+        failed: 1,
+        fold_conflicts: 0,
+        cancelled: 0,
+        current_concurrency: 2,
+        max_concurrency: 6,
+        circuit_broken: false,
+        items: [
+          {
+            item_id: "ch-01",
+            wave: "wave-1",
+            status: "completed",
+            output_dir: "/work/queues/slide-sections/ch-01/",
+            child_task_id: "task-01",
+            summary: "Completed chapter 1",
+            acp: {
+              exchange_id: "ex-123",
+              harness: "claude-code",
+              findings_ref: "/work/queues/slide-sections/ch-01/findings.md",
+            },
+          },
+          {
+            item_id: "ch-02",
+            wave: "wave-1",
+            status: "failed",
+            output_dir: "/work/queues/slide-sections/ch-02/",
+            error: "Missing source table",
+          },
+        ],
+      },
+    ],
+  });
+  await expect(
+    page.getByText("External Agent", { exact: false }),
+  ).toBeVisible();
+  const badge = page.getByRole("button", {
+    name: /Work Queue: slide-sections/,
+  });
+  await expect(badge).toContainText("1/3");
+  await expect(badge).toContainText("Concurrency 2/6");
+  await badge.click();
+  const panel = page.getByRole("region", {
+    name: "Work Queue · slide-sections",
+  });
+  await expect(panel).toContainText("ch-01");
+  await expect(panel).toContainText("ex-123");
+  await expect(panel).toContainText("Missing source table");
+  await expect(panel).toContainText("Set by alice");
+});
+
+test("the Task plan reveals exact dependencies and submits a structural draft", async ({
+  page,
+}) => {
+  await open(page, {
+    ...snapshot,
+    topology: null,
+    task_plan: {
+      plan: {
+        revision: 3,
+        entries: {
+          sources: {
+            execution: "running",
+            task: {
+              id: "sources",
+              deliverable: "Source records",
+              completion_criteria: "Signed records",
+              dependencies: [],
+            },
+          },
+          ledger: {
+            execution: "finished",
+            task: {
+              id: "ledger",
+              parent: "sources",
+              deliverable: "Exact ledger",
+              completion_criteria: "Readable exact version",
+              dependencies: [],
+            },
+          },
+          verify: {
+            execution: "running",
+            task: {
+              id: "verify",
+              deliverable: "Verify the ledger",
+              completion_criteria: "Every entry checked",
+              dependencies: [
+                {
+                  producer: "ledger",
+                  result: "Signed ledger",
+                  confirmed_by: "conductor",
+                  version: "ledger-message",
+                },
+              ],
+            },
+          },
+        },
+      },
+      proposals: [],
+      observations: [],
+      results: [],
+    },
+  });
+  await expect(page.getByRole("heading", { name: "Exact ledger" })).toHaveCount(
+    0,
+  );
+  await expect(
+    page.getByRole("button", { name: "sources → verify Signed ledger" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "sources Expand" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Exact ledger" }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "ledger → verify Signed ledger" })
+    .click();
+  await expect(page.getByText("ledger-message")).toBeVisible();
+
+  await page.route(
+    "**/api/threads/thread-one/topology/requests",
+    async (route) => {
+      expect(route.request().postDataJSON()).toMatchObject({
+        expected_revision: 3,
+        task_plan: true,
+        document: {
+          revision: 3,
+          operations: [
+            {
+              operation: "append",
+              task: {
+                id: "summary",
+                parent: "sources",
+                deliverable: "Summary",
+                completion_criteria: "Cites the ledger",
+              },
+            },
+          ],
+        },
+      });
+      await route.fulfill({
+        json: {
+          message_id: "sent",
+          plan_review: { status: "draft", reviewing: "prior-review" },
+        },
+      });
+    },
+  );
+  const plan = page.getByRole("region", { name: "Task plan" });
+  await plan.getByText("Propose Task plan changes").click();
+  await plan.getByLabel("Task ID").fill("summary");
+  await plan.getByLabel("Parent Task").selectOption("sources");
+  await plan.getByLabel("Deliverable").fill("Summary");
+  await plan.getByLabel("Completion criteria").fill("Cites the ledger");
+  await plan.getByRole("button", { name: "Draft Task" }).click();
+  await plan.getByLabel("Reason").fill("The source material is ready.");
+  await plan.getByRole("button", { name: "Send proposal" }).click();
+  await expect(plan.getByRole("status")).toContainText("prior-review");
 });

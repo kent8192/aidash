@@ -11,11 +11,21 @@ pub const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 pub struct Support<'a> {
 	pub operators: &'a [Operator],
 	pub participants: &'a [ParticipantKind],
+	/// The person-owned ceiling on a `ring` or `loop`'s `rounds` (ADR 0193).
+	/// A host reads the Tenant's execution setting, so the Conductor never
+	/// chooses an unbounded repetition.
+	pub max_rounds: u64,
 }
+
+/// The rounds ceiling a Tenant uses until a person sets another one.
+pub const DEFAULT_MAX_ROUNDS: u64 = 32;
+/// The highest rounds ceiling a person may set.
+pub const MAX_ROUNDS_LIMIT: u64 = 1000;
 
 pub const STAGE_ONE: Support<'static> = Support {
 	operators: &[Operator::One],
 	participants: &[ParticipantKind::Agent],
+	max_rounds: DEFAULT_MAX_ROUNDS,
 };
 
 /// Stage 2 enables two-party Agent links for asking and passing.
@@ -25,6 +35,7 @@ pub const STAGE_TWO: Support<'static> = Support {
 };
 
 pub const STAGE_THREE: Support<'static> = Support {
+	max_rounds: DEFAULT_MAX_ROUNDS,
 	operators: &[
 		Operator::One,
 		Operator::Chain,
@@ -38,10 +49,11 @@ pub const STAGE_THREE: Support<'static> = Support {
 		Operator::Substitute,
 		Operator::Loop,
 		Operator::Overlay,
+		Operator::Queue,
 	],
 	participants: &[
 		ParticipantKind::Agent,
-		ParticipantKind::Draft,
+		ParticipantKind::ExternalAgent,
 		ParticipantKind::Person,
 		ParticipantKind::Node,
 	],
@@ -53,6 +65,7 @@ pub const STAGE_THREE: Support<'static> = Support {
 pub const STAGE_THREE_AGENTS: Support<'static> = Support {
 	operators: STAGE_THREE.operators,
 	participants: STAGE_ONE.participants,
+	max_rounds: DEFAULT_MAX_ROUNDS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -70,6 +83,8 @@ pub enum Rule {
 	NamedEntities,
 	Authority,
 	Models,
+	WorkQueues,
+	Rounds,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, JsonSchema)]
@@ -107,7 +122,110 @@ pub fn decode(input: &str) -> Result<Topology, Vec<Violation>> {
 			"Shorten the Topology document to at most 256 KiB of UTF-8 JSON.",
 		)]);
 	}
+	if let Some(violations) = person_limit(input) {
+		return Err(violations);
+	}
+	if let Some(violations) = standalone_queue(input) {
+		return Err(violations);
+	}
 	serde_json::from_str(input).map_err(|e| super::form::errors(input, e))
+}
+
+/// A Work Queue is not a shape (#1397). The schema would only say "choose one
+/// of the alternatives", so name the two places a queue may go instead.
+fn standalone_queue(input: &str) -> Option<Vec<Violation>> {
+	use serde_json::Value;
+	fn walk(shape: &Value, path: String, out: &mut Vec<Violation>) {
+		let Some(object) = shape.as_object() else {
+			return;
+		};
+		if object.contains_key("queue") || object.contains_key("body") {
+			out.push(Violation::new(
+				Rule::WorkQueues,
+				"queue_not_a_shape",
+				path,
+				super::document::QUEUE_IS_NOT_A_SHAPE,
+			));
+			return;
+		}
+		let each = |list: &Value, at: &str, out: &mut Vec<Violation>| {
+			for (i, part) in list.as_array().into_iter().flatten().enumerate() {
+				walk(part, format!("{path}/{at}/{i}"), out);
+			}
+		};
+		if let Some(parallel) = object.get("parallel") {
+			match parallel.get("body") {
+				Some(body) => walk(body, format!("{path}/parallel/body"), out),
+				None => each(parallel, "parallel", out),
+			}
+		}
+		each(object.get("series").unwrap_or(&Value::Null), "series", out);
+		each(
+			object.get("overlay").unwrap_or(&Value::Null),
+			"overlay",
+			out,
+		);
+		if let Some(substitute) = object.get("substitute") {
+			for side in ["in", "with"] {
+				if let Some(part) = substitute.get(side) {
+					walk(part, format!("{path}/substitute/{side}"), out);
+				}
+			}
+		}
+		if let Some(body) = object.get("loop").and_then(|l| l.get("body")) {
+			walk(body, format!("{path}/loop/body"), out);
+		}
+		let spokes = object.get("star").and_then(|s| s.get("spokes"));
+		for (i, spoke) in spokes
+			.and_then(Value::as_array)
+			.into_iter()
+			.flatten()
+			.enumerate()
+		{
+			if let Some(body) = spoke.get("body") {
+				walk(body, format!("{path}/star/spokes/{i}/body"), out);
+			}
+		}
+	}
+	if !input.contains("\"queue\"") {
+		return None;
+	}
+	let document: Value = serde_json::from_str(input).ok()?;
+	let mut violations = Vec::new();
+	walk(document.get("shape")?, "/shape".into(), &mut violations);
+	(!violations.is_empty()).then_some(violations)
+}
+
+/// The protective concurrency ceiling is a person's decision (ADR 0193), so
+/// the Conductor's document never carries it. Name the person's control
+/// instead of failing with a raw closed-format error: the Conductor must
+/// learn what to do.
+fn person_limit(input: &str) -> Option<Vec<Violation>> {
+	const FIELDS: [&str; 2] = ["max_concurrency", "why_limit"];
+	if !FIELDS.iter().any(|field| input.contains(field)) {
+		return None;
+	}
+	let document: serde_json::Value = serde_json::from_str(input).ok()?;
+	let mut violations = Vec::new();
+	for (i, entry) in document
+		.get("load_balancing")?
+		.as_array()?
+		.iter()
+		.enumerate()
+	{
+		let Some(scaling) = entry.get("scaling").and_then(|s| s.as_object()) else {
+			continue;
+		};
+		for field in FIELDS.into_iter().filter(|f| scaling.contains_key(*f)) {
+			violations.push(Violation::new(
+				Rule::WorkQueues,
+				"person_sets_max_concurrency",
+				format!("/load_balancing/{i}/scaling/{field}"),
+				"A person sets max_concurrency through the queue limit control; omit it from the Topology document.",
+			));
+		}
+	}
+	(!violations.is_empty()).then_some(violations)
 }
 
 /// Admission runs the static stages in decision 32 order. Report every
@@ -121,7 +239,7 @@ pub fn parse(input: &str, host: &Support<'_>) -> Result<Topology, Vec<Violation>
 	let expanded = compare(&doc, &mut check);
 	// Some form and whole-structure checks need the recursive expansion
 	// (for example disjoint parallel parts and the number of back pairs).
-	for stage in [Rule::Form, Rule::Expansion] {
+	for stage in [Rule::Form, Rule::Expansion, Rule::WorkQueues] {
 		if check.errors.iter().any(|v| v.rule == stage) {
 			check.errors.retain(|v| v.rule == stage);
 			return Err(check.errors);
@@ -192,7 +310,7 @@ impl<'a> Check<'a> {
 			self.names(pair, &format!("{path}/{i}"));
 		}
 	}
-	fn rounds(&mut self, count: u64, path: String) {
+	fn rounds(&mut self, count: u64, path: String, max: u64) {
 		if count == 0 {
 			self.error(
 				Rule::Form,
@@ -200,11 +318,30 @@ impl<'a> Check<'a> {
 				path,
 				"Use an integer number of rounds of at least 1.",
 			);
+		} else if count > max {
+			self.error(
+				Rule::Rounds,
+				"rounds_above_cap",
+				path,
+				format!(
+					"A person sets the maximum rounds; lower rounds to {max} or ask them to raise the cap."
+				),
+			);
 		}
 	}
 	fn wake(&mut self, wake: &Wake, path: &str) {
 		if let Wake::Moderator(id) = wake {
 			self.reference(id, format!("{path}/moderator"));
+		}
+	}
+	fn queue_name(&mut self, queue: &str, path: String) {
+		if !super::work_queue::valid_queue_name(queue) {
+			self.error(
+				Rule::WorkQueues,
+				"invalid_queue_name",
+				path,
+				"Use a lowercase Work Queue identifier matching ^[a-z][a-z0-9_-]{0,63}$.",
+			);
 		}
 	}
 	fn shape(&mut self, shape: &'a Shape, path: &str, host: &Support<'_>) {
@@ -229,7 +366,23 @@ impl<'a> Check<'a> {
 			}
 			Shape::Star { star, .. } => {
 				self.reference(&star.hub, format!("{path}/star/hub"));
-				self.names(&star.spokes, &format!("{path}/star/spokes"));
+				for (i, spoke) in star.spokes.iter().enumerate() {
+					let spoke_path = format!("{path}/star/spokes/{i}");
+					match spoke {
+						StarSpoke::Member(name) => self.reference(name, spoke_path),
+						StarSpoke::Queued(q) => {
+							if !host.operators.contains(&Operator::Queue) {
+								self.unsupported(
+									Operator::Queue.name(),
+									host.operators.iter().map(|op| op.name()),
+									&spoke_path,
+								);
+							}
+							self.queue_name(&q.queue, format!("{spoke_path}/queue"));
+							self.shape(&q.body, &format!("{spoke_path}/body"), host);
+						}
+					}
+				}
 			}
 			Shape::Tree { tree, .. } => {
 				self.reference(&tree.root, format!("{path}/tree/root"));
@@ -242,7 +395,7 @@ impl<'a> Check<'a> {
 			}
 			Shape::Ring { ring, .. } => {
 				self.names(&ring.order, &format!("{path}/ring/order"));
-				self.rounds(ring.rounds, format!("{path}/ring/rounds"));
+				self.rounds(ring.rounds, format!("{path}/ring/rounds"), host.max_rounds);
 			}
 			Shape::Mesh { mesh, .. } => {
 				self.names(&mesh.members, &format!("{path}/mesh/members"));
@@ -270,23 +423,45 @@ impl<'a> Check<'a> {
 				}
 				self.wake(&board.wake, &format!("{path}/board/wake"));
 			}
-			Shape::Series { series, .. }
-			| Shape::Parallel {
-				parallel: series, ..
-			} => {
+			Shape::Series { series, .. } => {
 				if series.len() < 2 {
 					self.error(
 						Rule::Form,
 						"composition_arity",
-						format!("{path}/{}", op.name()),
+						format!("{path}/series"),
 						"List at least two parts in this composition.",
 					);
 				}
-				let key = op.name();
 				for (i, child) in series.iter().enumerate() {
-					self.shape(child, &format!("{path}/{key}/{i}"), host);
+					self.shape(child, &format!("{path}/series/{i}"), host);
 				}
 			}
+			Shape::Parallel { parallel, .. } => match parallel {
+				ParallelSpec::Parts(parts) => {
+					if parts.len() < 2 {
+						self.error(
+							Rule::Form,
+							"composition_arity",
+							format!("{path}/parallel"),
+							"List at least two parts in a non-queued parallel composition, or use { queue, body }.",
+						);
+					}
+					for (i, child) in parts.iter().enumerate() {
+						self.shape(child, &format!("{path}/parallel/{i}"), host);
+					}
+				}
+				ParallelSpec::Queued(q) => {
+					if !host.operators.contains(&Operator::Queue) {
+						self.unsupported(
+							Operator::Queue.name(),
+							host.operators.iter().map(|op| op.name()),
+							&format!("{path}/parallel"),
+						);
+					}
+					self.queue_name(&q.queue, format!("{path}/parallel/queue"));
+					self.shape(&q.body, &format!("{path}/parallel/body"), host);
+				}
+			},
 			Shape::Overlay { overlay, .. } => {
 				for (i, child) in overlay.iter().enumerate() {
 					self.shape(child, &format!("{path}/overlay/{i}"), host);
@@ -301,7 +476,7 @@ impl<'a> Check<'a> {
 				self.shape(&substitute.with, &format!("{path}/substitute/with"), host);
 			}
 			Shape::Loop { r#loop: body, .. } => {
-				self.rounds(body.rounds, format!("{path}/loop/rounds"));
+				self.rounds(body.rounds, format!("{path}/loop/rounds"), host.max_rounds);
 				self.shape(&body.body, &format!("{path}/loop/body"), host);
 			}
 		}
@@ -338,20 +513,117 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
 				&path,
 			);
 		}
-		if p.role().chars().count() > 2000 {
+		c.why(p.why(), format!("{path}/why"));
+		if p.model().is_some() && p.kind() != ParticipantKind::Agent {
 			c.error(
-				Rule::Form,
-				"role_length",
-				format!("{path}/role"),
-				"Shorten this role to at most 2,000 characters.",
+				Rule::Models,
+				"model_not_applicable",
+				format!("{path}/model"),
+				"Only an Agent seat whose Agent names no model may choose one.",
 			);
 		}
-		c.why(p.why(), format!("{path}/why"));
 	}
 	c.why(&doc.why_entry_exit, "/why_entry_exit".into());
 	c.shape(&doc.shape, "/shape", host);
 	c.names(&doc.entry_points, "/entry_points");
 	c.names(&doc.exit_points, "/exit_points");
+	let mut lb_queues = BTreeSet::new();
+	for (i, lb) in doc.load_balancing.iter().enumerate() {
+		let path = format!("/load_balancing/{i}");
+		c.queue_name(&lb.queue, format!("{path}/queue"));
+		if !lb_queues.insert(lb.queue.as_str()) {
+			c.error(
+				Rule::WorkQueues,
+				"duplicate_load_balancing_queue",
+				format!("{path}/queue"),
+				format!("Duplicate load_balancing entry for queue {:?}.", lb.queue),
+			);
+		}
+		c.why(&lb.why, format!("{path}/why"));
+		if lb.completion_criteria.trim().is_empty() || lb.completion_criteria.chars().count() > 500
+		{
+			c.error(
+				Rule::WorkQueues,
+				"completion_criteria_length",
+				format!("{path}/completion_criteria"),
+				"State what done means for an item of this queue in 1 to 500 characters, including some non-whitespace text.",
+			);
+		}
+		if let Some(source) = &lb.source {
+			match source {
+				QueueSource::Items { items } => {
+					if items.is_empty() {
+						c.error(
+							Rule::WorkQueues,
+							"empty_queue_source",
+							format!("{path}/source/items"),
+							"Provide at least one item in source.items.",
+						);
+					}
+					let mut seen_ids = BTreeSet::new();
+					for (j, item) in items.iter().enumerate() {
+						match item {
+							QueueItemInput::Shorthand(s) => {
+								if s.trim().is_empty() {
+									c.error(
+										Rule::WorkQueues,
+										"empty_queue_item",
+										format!("{path}/source/items/{j}"),
+										"Queue item values must not be blank.",
+									);
+								}
+							}
+							QueueItemInput::Structured(spec) => {
+								if !super::work_queue::valid_item_id(&spec.item_id) {
+									c.error(
+										Rule::WorkQueues,
+										"invalid_item_id",
+										format!("{path}/source/items/{j}/item_id"),
+										"Use a path-safe item_id without slashes or traversal segments.",
+									);
+								} else if !seen_ids.insert(spec.item_id.as_str()) {
+									c.error(
+										Rule::WorkQueues,
+										"duplicate_item_id",
+										format!("{path}/source/items/{j}/item_id"),
+										"Use unique item_id values within a Work Queue source.",
+									);
+								}
+								if spec.instruction.trim().is_empty() {
+									c.error(
+										Rule::WorkQueues,
+										"empty_item_instruction",
+										format!("{path}/source/items/{j}/instruction"),
+										"Provide non-blank Task instructions for each structured item.",
+									);
+								}
+							}
+						}
+					}
+				}
+				QueueSource::ManifestPath { manifest_path } => {
+					if manifest_path.trim().is_empty() {
+						c.error(
+							Rule::WorkQueues,
+							"empty_queue_source",
+							format!("{path}/source/manifest_path"),
+							"Provide a non-blank manifest_path.",
+						);
+					}
+				}
+				QueueSource::Glob { glob } => {
+					if glob.trim().is_empty() {
+						c.error(
+							Rule::WorkQueues,
+							"empty_queue_source",
+							format!("{path}/source/glob"),
+							"Provide a non-blank glob pattern.",
+						);
+					}
+				}
+			}
+		}
+	}
 	for (i, t) in doc.threads.iter().enumerate() {
 		let path = format!("/threads/{i}");
 		if !ids.insert(&t.id) {

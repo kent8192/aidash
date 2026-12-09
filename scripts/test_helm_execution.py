@@ -229,6 +229,161 @@ class ChartsTest(unittest.TestCase):
         unshared = render(self.aidash, dict(self.base, capabilities={'storage': {'existingClaim': ''}}))
         self.assertEqual(select(unshared, 'Deployment', '-aidash-server')['spec']['strategy']['type'], 'RollingUpdate')
 
+    @staticmethod
+    def container_env(objects, suffix):
+        container = select(objects, 'Deployment', suffix)['spec']['template']['spec']['containers'][0]
+        return {item['name']: item.get('value') for item in container['env']}
+
+    def test_no_metrics_listener_anywhere(self):
+        execution = {'sandboxImage': 'sandbox' + DIGEST,
+                     'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST},
+                     'guard': {'enabled': True, 'image': 'control' + DIGEST},
+                     'egress': {'enabled': True, 'clusterIP': '10.96.0.90', 'port': 8950}}
+        scaled = dict(self.base, execution=execution, otelCollector={'enabled': True},
+                      worker={'autoscaling': {'enabled': True}}, executionAlerts={'enabled': True})
+        for values in (dict(self.base, execution=execution), scaled):
+            objects = render(self.aidash, values, 'app')
+            self.assertNotIn('AIDASH_METRICS_LISTEN', json.dumps(objects))
+            for deployment in (value for value in objects if value['kind'] == 'Deployment'):
+                template = deployment['spec']['template']
+                if deployment['metadata']['name'].endswith('otel-collector'):
+                    continue
+                self.assertNotIn('prometheus.io/scrape', template['metadata'].get('annotations', {}))
+                for container in template['spec']['containers']:
+                    self.assertNotIn('metrics', [port['name'] for port in container.get('ports', [])])
+            # The Egress gateway has no scrape annotations and no metrics port policy.
+            for policy in (value for value in objects if value['kind'] == 'NetworkPolicy'
+                           and value['metadata']['name'].endswith('egress-internal')):
+                self.assertEqual([port['port'] for rule in policy['spec']['ingress'] for port in rule['ports']], [8950])
+
+    def test_telemetry_is_off_by_default_and_wired_to_the_collector(self):
+        defaults = render(self.aidash, self.base, 'app')
+        self.assertFalse(any('otel-collector' in value['metadata']['name'] for value in defaults))
+        for role in ('server', 'worker'):
+            env = self.container_env(defaults, '-aidash-' + role)
+            self.assertEqual(env['OTEL_SERVICE_NAME'], 'aidash-' + role)
+            self.assertNotIn('OTEL_EXPORTER_OTLP_ENDPOINT', env)
+            self.assertIn('k8s.pod.name=$(AIDASH_POD_NAME)', env['OTEL_RESOURCE_ATTRIBUTES'])
+
+        # An external endpoint needs no Collector.
+        external = render(self.aidash, dict(self.base, telemetry={
+            'otlpEndpoint': 'http://otel.observability:4318', 'traceSampleRatio': 0.25, 'metricExportIntervalMs': 30000}), 'app')
+        env = self.container_env(external, '-aidash-server')
+        self.assertEqual(env['OTEL_EXPORTER_OTLP_ENDPOINT'], 'http://otel.observability:4318')
+        self.assertEqual(env['OTEL_TRACES_SAMPLER_ARG'], '0.25')
+        self.assertEqual(env['OTEL_METRIC_EXPORT_INTERVAL'], '30000')
+        self.assertFalse(any('otel-collector' in value['metadata']['name'] for value in external))
+
+        execution = {'sandboxImage': 'sandbox' + DIGEST,
+                     'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST},
+                     'guard': {'enabled': True, 'image': 'control' + DIGEST},
+                     'egress': {'enabled': True, 'clusterIP': '10.96.0.90', 'port': 8950}}
+        values = dict(self.base, execution=execution, otelCollector={
+            'enabled': True, 'exporters': {'googlecloud': {'enabled': True, 'project': 'staging'}}})
+        objects = render(self.aidash, values, 'app', namespace='tenant-app')
+        endpoint = 'http://app-otel-collector.tenant-app.svc:4318'
+        for suffix, service in (('-aidash-server', 'aidash-server'), ('-aidash-worker', 'aidash-worker'),
+                                ('-egress', 'aidash-egress')):
+            env = self.container_env(objects, suffix)
+            self.assertEqual(env['OTEL_EXPORTER_OTLP_ENDPOINT'], endpoint)
+            self.assertEqual(env['OTEL_SERVICE_NAME'], service)
+        collector = select(objects, 'Deployment', '-otel-collector')
+        container = collector['spec']['template']['spec']['containers'][0]
+        self.assertRegex(container['image'], r'^otel/opentelemetry-collector-contrib:[0-9.]+@sha256:[0-9a-f]{64}$')
+        self.assertEqual({port['name'] for port in container['ports']}, {'otlp-grpc', 'otlp-http', 'prometheus', 'health'})
+        service = select(objects, 'Service', '-otel-collector')
+        self.assertEqual([port['port'] for port in service['spec']['ports']], [4317, 4318, 8889])
+        config = yaml.safe_load(select(objects, 'ConfigMap', '-otel-collector')['data']['config.yaml'])
+        self.assertEqual(config['receivers']['otlp']['protocols'],
+                         {'grpc': {'endpoint': '0.0.0.0:4317'}, 'http': {'endpoint': '0.0.0.0:4318'}})
+        pipelines = config['service']['pipelines']
+        self.assertEqual(pipelines['traces']['exporters'], ['googlecloud'])
+        self.assertEqual(pipelines['logs']['exporters'], ['googlecloud'])
+        self.assertEqual(pipelines['metrics']['exporters'], ['googlecloud', 'prometheus'])
+        self.assertEqual(config['exporters']['googlecloud']['project'], 'staging')
+        self.assertEqual(config['exporters']['prometheus']['endpoint'], '0.0.0.0:8889')
+        self.assertTrue(config['exporters']['prometheus']['resource_to_telemetry_conversion']['enabled'])
+        self.assertEqual(config['service']['pipelines']['metrics']['processors'][0], 'memory_limiter')
+
+        # Without an exporter besides Prometheus, traces and logs fall back to the debug exporter.
+        bare = render(self.aidash, dict(self.base, otelCollector={'enabled': True}), 'app')
+        pipelines = yaml.safe_load(select(bare, 'ConfigMap', '-otel-collector')['data']['config.yaml'])['service']['pipelines']
+        self.assertEqual(pipelines['traces']['exporters'], ['debug'])
+        self.assertEqual(pipelines['metrics']['exporters'], ['prometheus'])
+
+        for invalid in (
+            {'otelCollector': {'enabled': True}, 'telemetry': {'otlpEndpoint': 'http://other:4318'}},
+            {'otelCollector': {'enabled': True, 'exporters': {'otlphttp': {'enabled': True}}}},
+            {'telemetry': {'otlpEndpoint': 'otel:4318'}},
+            {'telemetry': {'traceSampleRatio': 2}},
+            {'otelCollector': {'enabled': True, 'image': {'digest': 'latest'}}},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, **invalid), 'app')
+
+    def test_worker_autoscaling(self):
+        # Default render leaves the worker HPA disabled and the worker without a metrics listener.
+        defaults = render(self.aidash, self.base, 'app')
+        self.assertFalse(any(value['kind'] == 'HorizontalPodAutoscaler' for value in defaults))
+        worker_default = select(defaults, 'Deployment', '-aidash-worker')
+        self.assertEqual(worker_default['spec']['replicas'], 1)
+        self.assertNotIn('OTEL_METRIC_EXPORT_INTERVAL', self.container_env(defaults, '-aidash-worker'))
+
+        # Enabling worker.autoscaling needs a Prometheus path to the gauge: the Collector's exporter, or an acknowledged external pipeline.
+        for refused in ({}, {'otelCollector': {'enabled': True, 'exporters': {'prometheus': {'enabled': False}}}}):
+            with self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, worker={'autoscaling': {'enabled': True}}, **refused), 'app')
+        external = render(self.aidash, dict(self.base, telemetry={'otlpEndpoint': 'http://otel:4318'}, worker={'autoscaling': {
+            'enabled': True, 'metricsPipelineManagedExternally': True}}), 'app')
+        self.assertEqual(self.container_env(external, '-aidash-worker')['OTEL_METRIC_EXPORT_INTERVAL'], '15000')
+
+        # Enabling worker.autoscaling omits worker spec.replicas, reserves DB budget, and renders HPA.
+        unshared_base = dict(self.base, capabilities={'storage': {'existingClaim': ''}})
+        scaled = render(self.aidash, dict(unshared_base, otelCollector={'enabled': True}, worker={'autoscaling': {
+            'enabled': True, 'minReplicas': 2, 'maxReplicas': 6, 'targetRunnableItemsPerPod': 5}}), 'app')
+        worker_scaled = select(scaled, 'Deployment', '-aidash-worker')
+        self.assertNotIn('replicas', worker_scaled['spec'])
+        self.assertEqual(select(scaled, 'Deployment', '-aidash-server')['spec']['replicas'], 1)
+        scaled_pod = worker_scaled['spec']['template']
+        scaled_env = {item['name']: item.get('value') for item in scaled_pod['spec']['containers'][0]['env']}
+        self.assertEqual(scaled_env['OTEL_METRIC_EXPORT_INTERVAL'], '15000')
+        self.assertEqual(scaled_env['AIDASH_DATABASE_CONNECTION_REPLICAS'], '7')
+
+        hpa = select(scaled, 'HorizontalPodAutoscaler', '-aidash-worker')
+        self.assertEqual(hpa['apiVersion'], 'autoscaling/v2')
+        self.assertEqual(hpa['spec']['scaleTargetRef'], {
+            'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': 'app-aidash-worker'})
+        self.assertEqual(hpa['spec']['minReplicas'], 2)
+        self.assertEqual(hpa['spec']['maxReplicas'], 6)
+        self.assertEqual(hpa['spec']['metrics'], [{
+            'type': 'Pods',
+            'pods': {
+                'metric': {'name': 'aidash_work_queue_runnable_items'},
+                'target': {'type': 'AverageValue', 'averageValue': '5'},
+            },
+        }])
+
+        # With memoryRecovery.existingClaim, worker Pods stay co-located on one Node while autoscaling.
+        colocated = render(self.aidash, dict(unshared_base, otelCollector={'enabled': True},
+                                             memoryRecovery={'existingClaim': 'memory-recovery'},
+                                             worker={'autoscaling': {'enabled': True}}), 'app')
+        colocated_worker = select(colocated, 'Deployment', '-aidash-worker')
+        self.assertNotIn('replicas', colocated_worker['spec'])
+        self.assertEqual(colocated_worker['spec']['strategy'], {'type': 'Recreate'})
+        self.assertEqual(colocated_worker['spec']['template']['spec']['affinity']['podAffinity']
+                         ['requiredDuringSchedulingIgnoredDuringExecution'][0]['topologyKey'],
+                         'kubernetes.io/hostname')
+
+        for invalid in (
+            {'worker': {'autoscaling': {'enabled': True, 'minReplicas': 4, 'maxReplicas': 2}}},
+            {'worker': {'autoscaling': {'enabled': True, 'minReplicas': 0}}},
+            {'worker': {'autoscaling': {'enabled': True, 'targetRunnableItemsPerPod': 0}}},
+            {'worker': {'autoscaling': {'enabled': True, 'extra': True}}},
+            {'worker': {'metrics': {'enabled': True, 'port': 9090}}},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, otelCollector={'enabled': True}, **invalid), 'app')
+
     def test_read_only_roles_have_a_writable_temp_directory(self):
         # Several migration roots are staged under the temp directory, and the
         # migration Job copies the server template.

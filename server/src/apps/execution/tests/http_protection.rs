@@ -230,7 +230,8 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 		)
 		.await
 		.unwrap();
-	assert_eq!(refused.status_code(), 400);
+	// A Deployment Administrator is refused before the body is read.
+	assert_eq!(refused.status_code(), 403);
 	let invalid_conversation = member
 		.post("/api/threads", &json!({"title":" ", "request":" "}), "json")
 		.await

@@ -500,8 +500,8 @@ impl Plugin {
 		}
 	}
 }
-pub use arguments::check_call_arguments;
 pub(crate) use arguments::validate_arguments;
+pub use arguments::{check_call_arguments, with_selector_rule};
 use arguments::{parse, parse_memory_arguments};
 
 fn child_task_model(run: &Run, input: &Value) -> Result<Option<aidash_domain::TaskModel>> {
@@ -544,6 +544,7 @@ impl Builtin {
 	pub fn specification(&self) -> ToolSpec {
 		let mut parameters = self.schema.clone();
 		arguments::nullable_optional_properties(&mut parameters);
+		arguments::with_selector_rule(self.name, &mut parameters);
 		ToolSpec {
 			name: self.name.into(),
 			description: self.description.into(),
@@ -718,6 +719,17 @@ impl Builtin {
 				)
 			}
 			"agent_discover" => {
+				let mut input = input;
+				let target = input
+					.as_object_mut()
+					.and_then(|fields| fields.remove("node"))
+					.map(|node| {
+						let node = node
+							.as_str()
+							.ok_or_else(|| Error::Invalid("node must be a Node address".into()))?;
+						Ok::<_, Error>(aidash_domain::nodes::NodeAddress::parse(node)?)
+					})
+					.transpose()?;
 				let mut search: Search = parse(input)?;
 				for filter in [
 					&mut search.query,
@@ -728,7 +740,7 @@ impl Builtin {
 				] {
 					*filter = filter.take().filter(|value| !value.trim().is_empty());
 				}
-				Ok(json!(ctx.operations.discover(&search).await?))
+				ctx.operations.discover(&search, target.as_ref()).await
 			}
 			"task_create" => {
 				let assignee = input.get("assignee").cloned();
@@ -1089,6 +1101,7 @@ impl Builtin {
 				ctx.operations.duty(key, self.name, input).await
 			}
 			op if aidash_domain::tool::conductor::TOOLS.contains(&op)
+				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)
 				|| aidash_domain::topology::team::TOOLS.contains(&op) =>
 			{
 				ctx.operations.conduct(op, input, key).await
@@ -1192,7 +1205,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			contract: aidash_domain::tool::builtin_contract("agent_discover")
 				.expect("declared builtin"),
 			description: "Find local and federated agents by query, capability, tag, language or model. Choose an exact node_id, entity id and version from these results.",
-			schema: json!({"type":"object","properties":{"capability":string,"language":string,"tag":string,"model":string,"query":string},"additionalProperties":false}),
+			schema: json!({"type":"object","properties":{"capability":string,"language":string,"tag":string,"model":string,"query":string,"node":{"type":"string","description":"For a Conductor, scope this lookup to a full Node address. Omit to search the current Node."}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "task_create",
@@ -1254,8 +1267,8 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "attachment_copy",
 			contract: aidash_domain::tool::builtin_contract("attachment_copy")
 				.expect("declared builtin"),
-			description: "Copy a Thread Attachment into the Scratch Space if all readers can read the source. Provide a path relative to the Scratch Space root, or omit the path to use the attachment filename in the Thread folder.",
-			schema: json!({"type":"object","required":["id","idempotency_key"],"properties":{"id":string,"path":string,"idempotency_key":string},"additionalProperties":false}),
+			description: "Copy a Thread Attachment into the Scratch Space if all readers can read the source. Provide a path relative to the Scratch Space root, or omit the path to use the attachment filename in the Thread folder. Pass expected_sha256 to refuse a copy whose stored bytes do not match the digest the sender reported.",
+			schema: json!({"type":"object","required":["id","idempotency_key"],"properties":{"id":string,"path":string,"idempotency_key":string,"expected_sha256":{"type":"string","pattern":"^(sha256:)?[0-9a-fA-F]{64}$","description":"The SHA-256 digest the recipient expects. The copy fails on a mismatch."}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "workspace_wait",
@@ -1460,4 +1473,27 @@ mod tests;
 /// Validate a primitive elicitation form answer through the tool argument validator.
 pub fn validate_form_answer(schema: &Value, content: &Value) -> Result<()> {
 	validate_arguments(schema, content)
+}
+
+/// Check the optional `expected_sha256` of `attachment_copy` against the stored digest.
+///
+/// Omitted leaves the existing copy behaviour unchanged. Supplied, it must be the
+/// attachment's SHA-256 in hexadecimal, optionally prefixed with `sha256:`; a
+/// different digest is refused before anything is written.
+pub fn attachment_copy_digest(input: &Value, actual: &str) -> Result<()> {
+	let Some(expected) = input.get("expected_sha256").and_then(Value::as_str) else {
+		return Ok(());
+	};
+	let expected = expected.strip_prefix("sha256:").unwrap_or(expected);
+	if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+		return Err(Error::Invalid(
+			"expected_sha256 must be a SHA-256 digest in hexadecimal".into(),
+		));
+	}
+	if !actual.eq_ignore_ascii_case(expected) {
+		return Err(Error::Invalid(format!(
+			"ATTACHMENT_DIGEST_MISMATCH: the attachment is {actual}, not {expected}"
+		)));
+	}
+	Ok(())
 }

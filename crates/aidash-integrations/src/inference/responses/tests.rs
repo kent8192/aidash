@@ -547,7 +547,7 @@ fn unavailable_plan_usage_after_the_stream_opened_is_transient() {
 		json!({"type":"error","code":"subscription_sharing_usage_unavailable","message":"later"}),
 	]);
 	let (result, _) = assemble(&stream);
-	assert!(matches!(result, Err(Error::External(_))));
+	assert!(matches!(result, Err(Error::Upstream(_))));
 }
 
 #[test]
@@ -605,8 +605,6 @@ fn invalid_outputs_are_rejected_like_chat_completions() {
 			{"type":"function_call","call_id":"a","name":"x","arguments":"{}"},
 			{"type":"function_call","call_id":"a","name":"y","arguments":"{}"}
 		]),
-		json!([{"type":"function_call","call_id":"a","name":"x","arguments":"[1]"}]),
-		json!([{"type":"function_call","call_id":"a","name":"x","arguments":"{"}]),
 		json!([{"type":"function_call","name":"x","arguments":"{}"}]),
 	] {
 		assert!(
@@ -616,11 +614,44 @@ fn invalid_outputs_are_rejected_like_chat_completions() {
 	}
 }
 
+/// Argument text that is not a JSON object is a Rejected Call, never a failed
+/// model call; blank text is a call without arguments (#1193).
+#[rstest::rstest]
+#[case::not_an_object("[1]", Some("invalid arguments: expected a JSON object, got array"))]
+#[case::not_json("{", Some("invalid arguments: not valid JSON ("))]
+#[case::blank("", None)]
+fn broken_arguments_are_rejected_calls(#[case] arguments: &str, #[case] error: Option<&str>) {
+	let output = json!([{"type":"function_call","call_id":"a","name":"x","arguments":arguments}]);
+
+	let completed = completed(&completed_event(output.clone())["response"]).unwrap();
+	let (streamed, _) = assemble(&sse(&[completed_event(output)]));
+
+	for response in [completed, streamed.unwrap()] {
+		let call = &response.tool_calls[0];
+		match error {
+			Some(error) => {
+				assert!(call.unparsed_arguments().unwrap().starts_with(error));
+				assert_eq!(*call.model_arguments(), json!({}));
+			}
+			None => assert_eq!(call.arguments, json!({})),
+		}
+	}
+}
+
+#[test]
+fn an_incomplete_response_with_broken_arguments_still_fails() {
+	let mut event = completed_event(json!([
+		{"type":"function_call","call_id":"a","name":"x","arguments":"{\"path\":"}
+	]));
+	event["response"]["status"] = json!("incomplete");
+	assert!(completed(&event["response"]).is_err());
+}
+
 #[test]
 fn streams_without_a_terminal_event_are_incomplete() {
 	let stream = sse(&[json!({"type":"response.output_text.delta","output_index":0,"delta":"x"})]);
 	let (result, _) = assemble(&stream);
-	assert!(matches!(result, Err(Error::External(_))));
+	assert!(matches!(result, Err(Error::Upstream(_))));
 }
 
 #[test]
@@ -704,7 +735,7 @@ fn rejections_follow_the_plan_error_table() {
 					&& matches!(rejection.error, Error::Plan(Failure::NeedsReconnection))
 			}
 			"ineligible" => rejection.disposition == Some(Disposition::MarkIneligible),
-			"transient" => matches!(rejection.error, Error::External(_)),
+			"transient" => matches!(rejection.error, Error::Upstream(_)),
 			"overflow" => matches!(rejection.error, Error::ContextOverflow),
 			"unsupported" => matches!(
 				rejection.error,
@@ -1095,7 +1126,7 @@ async fn rejected_access_tokens_are_refreshed_once_and_retried() {
 	let (refreshed, _server) = provider_with_rejecting_server(true).await;
 	assert!(matches!(
 		refreshed.0.infer(request(), &Recorder::default()).await,
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 	assert_eq!(
 		refreshed.1.reports.lock().unwrap().as_slice(),
@@ -1143,7 +1174,7 @@ async fn streamed_invalid_users_report_a_refresh(#[case] refresh_succeeds: bool)
 	);
 	assert_eq!(*calls.lock().unwrap(), 1);
 	if refresh_succeeds {
-		assert!(matches!(error, Error::External(_)), "{error:?}");
+		assert!(matches!(error, Error::Upstream(_)), "{error:?}");
 	} else {
 		assert!(
 			matches!(error, Error::Plan(Failure::NeedsReconnection)),
@@ -1522,7 +1553,7 @@ mod openrouter {
 			.await;
 			let result = provider.infer(request(), &Recorder::default()).await;
 			assert!(
-				matches!(result, Err(Error::ProviderRejected { status: 429, .. })),
+				matches!(&result, Err(error) if error.provider_throttle().is_some_and(|throttle| throttle.status == 429)),
 				"{result:?}"
 			);
 		}

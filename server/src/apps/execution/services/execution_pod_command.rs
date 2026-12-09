@@ -100,14 +100,16 @@ async fn run(
 ) -> Result<&'static str> {
 	let mut waiting = false;
 	loop {
-		if let Some(result) = try_place(store, policy, id, task, bytes).await? {
-			return Ok(result);
+		match try_place(store, policy, id, task, bytes).await? {
+			Ok(result) => return Ok(result),
+			Err(pending) => {
+				if !waiting {
+					eprintln!("Waiting for Task Pod capacity: {}", pending.reason);
+					waiting = true;
+				}
+				tokio::time::sleep(pending.retry_after()).await;
+			}
 		}
-		if !waiting {
-			eprintln!("Waiting for Task Pod capacity");
-			waiting = true;
-		}
-		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 	}
 }
 
@@ -117,7 +119,7 @@ async fn try_place(
 	id: Uuid,
 	task: Uuid,
 	bytes: Option<u64>,
-) -> Result<Option<&'static str>> {
+) -> Result<std::result::Result<&'static str, aidash_application::CapacityPending>> {
 	let tenant = scratch::tenant_by_id(&store.pool, id).await?;
 	let mut tx = store.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
 	let space = scratch::read(&mut *tx, &tenant, id)
@@ -148,6 +150,15 @@ async fn try_place(
 		.control_pool
 		.begin(&TenancyScope::tenant(&tenant)?)
 		.await?;
+	settings.task_capacity = Some(
+		crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+			&mut *tx,
+			&tenant,
+			&policy.task_pods,
+		)
+		.await?
+		.capacity,
+	);
 	let layers = TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(id))
 		.filter(TaskLayer::field_task_id().eq(task))
@@ -163,16 +174,20 @@ async fn try_place(
 	let Some(binding) = task_pods::place(store, &mut tx, &tenant, id, task, &settings).await?
 	else {
 		// Commit any pool retirement or successful PVC expansion before waiting.
+		let error = crate::apps::execution::repositories::operations::pods::capacity_wait(
+			&mut tx, &tenant, id, task, &settings, policy, None,
+		)
+		.await?;
 		tx.commit().await?;
-		return Ok(None);
+		return match error {
+			Error::TaskPodCapacityPending(pending) => Ok(Err(pending)),
+			error => Err(error),
+		};
 	};
-	let size = aidash_domain::scratch::execution_pod::PodCapacity::default();
-	settings.cpu = size.cpu_millis / 1000;
-	settings.memory_bytes = size.memory_bytes;
-	settings.capacity_bytes = task_pods::layer_bytes(&mut *tx, binding.layer_id).await?;
+	settings.use_task_capacity(binding.capacity);
 	tx.commit().await?;
 	let runner = task_pods::bound_runner(store, &tenant, binding).await?;
-	ensure_output(&runner, &settings).await.map(Some)
+	ensure_output(&runner, &settings).await.map(Ok)
 }
 
 pub(crate) fn pod_settings(
@@ -203,7 +218,6 @@ pub(crate) fn pod_settings(
 	{
 		return Err(Error::Forbidden);
 	}
-	// The Runner protocol accepts whole cores only. Never exceed the Space's limit.
 	let cpu = settings.cpu_millis / 1000;
 	let mut fallback_images = policy
 		.tenant_images
@@ -224,6 +238,8 @@ pub(crate) fn pod_settings(
 			.execution_image
 			.unwrap_or_else(|| default_image.to_owned()),
 		cpu,
+		cpu_millis: Some(settings.cpu_millis),
+		task_capacity: None,
 		memory_bytes: settings.memory_bytes,
 		capacity_bytes: settings.capacity_bytes,
 		docker_enabled: settings.docker_enabled,
@@ -253,7 +269,11 @@ async fn ensure_output(
 			ExecutionPodError::Transport(_) => "runner_unavailable".to_owned(),
 			ExecutionPodError::Remote { code, .. } => code.to_string(),
 		};
-		Error::External(format!("Execution Pod ensure failed: {code}"))
+		Error::upstream(
+			aidash_application::upstream::Service::Runner,
+			"ensure Execution Pod",
+			format!("Execution Pod ensure failed: {code}"),
+		)
 	})?;
 	Ok("Execution Pod: ready")
 }
@@ -392,6 +412,8 @@ mod tests {
 			scratch_space_id: id.to_string(),
 			image: "image".into(),
 			cpu: 2,
+			cpu_millis: None,
+			task_capacity: None,
 			memory_bytes: 1024,
 			capacity_bytes: 2048,
 			docker_enabled: false,

@@ -9,6 +9,7 @@ pub mod policies;
 pub mod management;
 
 pub mod http_auth;
+pub(crate) mod person;
 
 pub mod core;
 pub use core::*;

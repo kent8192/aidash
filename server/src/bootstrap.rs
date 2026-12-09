@@ -121,14 +121,7 @@ async fn initialize_as(
 ) -> Result<Federation> {
 	// Native runserver/worker also need the application response logs. An
 	// embedding host's existing subscriber keeps ownership of logging.
-	let _ = tracing_subscriber::fmt()
-		.with_env_filter(
-			tracing_subscriber::EnvFilter::try_from_default_env()
-				.unwrap_or_else(|_| "aidash=info".into()),
-		)
-		.with_writer(std::io::stderr)
-		.with_ansi(false)
-		.try_init();
+	crate::telemetry::initialize();
 	let mut config = Config::from_settings(settings)?;
 	// Page reading is configured before registry validation reads which
 	// providers are available.
@@ -145,11 +138,21 @@ async fn initialize_as(
 		),
 		None => tracing::warn!("no Cache Salt Key configured; Native Runs will be rejected"),
 	}
-	crate::apps::execution::services::metrics::initialize_recorder()?;
 	let store = match database {
 		DatabaseSource::Process => {
 			let pools = ProcessPools::connect(&config.database_url).await?;
-			Store::from_process_pools(pools, config.deployment.clone()).await?
+			let store = Store::from_process_pools(pools, config.deployment.clone()).await?;
+			let scope = aidash_application::tenancy::TenancyScope::Deployment(
+				aidash_application::tenancy::DeploymentScopeReason::DeploymentAdministratorList,
+			);
+			let mut tx = store.pool.begin(&scope).await?;
+			crate::apps::identity::repositories::execution_settings::validate_task_pods(
+				&mut *tx,
+				&config.scratch_policy.task_pods,
+			)
+			.await?;
+			tx.commit().await?;
+			store
 		}
 		DatabaseSource::Preview => {
 			let pool = crate::database::runtime::connect_preview(&config.database_url).await?;
@@ -695,6 +698,29 @@ impl RuntimeTasks {
 				},
 			)),
 		);
+		// Every replica scales Work Queues from the signals of their item Task
+		// trees; the Card lock skips a Card another replica holds (#1403).
+		let queues = recovery_runtime.clone();
+		tasks.spawn_service(
+			"work-queue-evaluation",
+			runtime_task(watched_loop::run(
+				"work-queue-evaluation",
+				crate::authorization::execution::conductor::work_queues::EVALUATION_INTERVAL,
+				move |_| {
+					let runtime = queues.clone();
+					async move {
+						if let Err(error) =
+							crate::authorization::execution::conductor::work_queues::evaluation_pass(
+								&runtime,
+							)
+							.await
+						{
+							tracing::warn!(%error, "Work Queue evaluation pass failed");
+						}
+					}
+				},
+			)),
+		);
 		if recovery_runtime.store.capabilities.0.runner.is_some() {
 			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			tasks.spawn_service("Task Pod leases", async move {
@@ -874,7 +900,7 @@ impl RuntimeTasks {
 					},
 				)
 				.await
-				.map_err(|error| Error::External(error.to_string()))
+				.map_err(|error| Error::Unavailable(error.to_string()))
 		});
 		Ok(Self {
 			stopping,
@@ -888,7 +914,7 @@ impl RuntimeTasks {
 			.take()
 			.expect("supervisor is owned")
 			.await
-			.map_err(|error| Error::External(format!("runtime supervisor failed: {error}")))?
+			.map_err(|error| Error::Unavailable(format!("runtime supervisor failed: {error}")))?
 	}
 }
 
@@ -908,7 +934,7 @@ async fn runtime_task(
 		if error.is_database() {
 			error.into()
 		} else {
-			aidash_application::Error::External(error.to_string())
+			aidash_application::Error::Internal(error.to_string())
 		}
 	})
 }
@@ -926,7 +952,7 @@ mod database_failure_tests {
 		));
 		let result = runtime_task(async { Err(Error::Invalid("bad input".into())) }).await;
 		assert!(
-			matches!(result, Err(aidash_application::Error::External(message)) if message == "bad input")
+			matches!(result, Err(aidash_application::Error::Internal(message)) if message == "bad input")
 		);
 	}
 }
@@ -1872,7 +1898,6 @@ pub(crate) fn thread_mutations<'a>(
 	store: &'a Store,
 ) -> crate::apps::workspaces::repositories::mutations::NativeMutations<'a> {
 	crate::apps::workspaces::repositories::mutations::NativeMutations {
-		federation: None,
 		access,
 		store,
 		scratch_policy: None,
@@ -2202,6 +2227,7 @@ pub(crate) fn remote_command_scope<'a>(
 		access,
 		runtime,
 		bindings: None,
+		confirmed_input: None,
 	}
 }
 

@@ -509,7 +509,11 @@ impl crate::ports::tools::PluginSessions for FakeSessions {
 					Listed::Failed(failure) => Err((*failure).into()),
 					Listed::Invalid => Err(Error::Invalid("not a tool list".into())),
 					Listed::Connection(cause) => Err(Error::Connection(cause.clone())),
-					Listed::Leaky(text) => Err(Error::External(text.clone())),
+					Listed::Leaky(text) => Err(Error::upstream(
+						crate::upstream::Service::Mcp,
+						"list tools",
+						text.clone(),
+					)),
 					Listed::SecretUnavailable(None) => Err(Error::Invalid(
 						aidash_domain::tenant_secrets::UNAVAILABLE.into(),
 					)),

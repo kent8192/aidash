@@ -7633,6 +7633,10 @@
               "truncated": {
                 "type": "boolean"
               },
+              "waiting_reason": {
+                "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+                "type": ["string", "null"]
+              },
               "writer_frozen": {
                 "type": "boolean"
               }
@@ -7895,6 +7899,10 @@
               "truncated": {
                 "type": "boolean"
               },
+              "waiting_reason": {
+                "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+                "type": ["string", "null"]
+              },
               "writer_frozen": {
                 "type": "boolean"
               }
@@ -8102,6 +8110,10 @@
               },
               "truncated": {
                 "type": "boolean"
+              },
+              "waiting_reason": {
+                "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+                "type": ["string", "null"]
               },
               "writer_frozen": {
                 "type": "boolean"
@@ -11135,33 +11147,6 @@
         },
         "schema": {
           "$ref": "#/components/schemas/Task"
-        }
-      }
-    },
-    "source": "server/src/apps/workspaces/views/management.rs",
-    "uuid_parameters": ["id"]
-  },
-  {
-    "json": true,
-    "method": "POST",
-    "name": "message-create",
-    "path": "/api/threads/{id}/messages",
-    "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "SentResponse": {
-            "properties": {
-              "sent": {
-                "type": "boolean"
-              }
-            },
-            "required": ["sent"],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/SentResponse"
         }
       }
     },
@@ -30062,6 +30047,10 @@
                 ],
                 "description": "The tool call an Authority Pause stopped, when a person may decline it (#763). Cleared on\nresume; people never read it, only whether they may decline."
               },
+              "plan_not_started_told": {
+                "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
+                "type": "boolean"
+              },
               "remote_task_fingerprint": {
                 "description": "Fingerprint of remote terminal child Tasks observed before inference.",
                 "type": ["string", "null"]
@@ -34805,6 +34794,10 @@
                   }
                 ],
                 "description": "The tool call an Authority Pause stopped, when a person may decline it (#763). Cleared on\nresume; people never read it, only whether they may decline."
+              },
+              "plan_not_started_told": {
+                "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
+                "type": "boolean"
               },
               "remote_task_fingerprint": {
                 "description": "Fingerprint of remote terminal child Tasks observed before inference.",
@@ -49426,6 +49419,10 @@
                 ],
                 "description": "The tool call an Authority Pause stopped, when a person may decline it (#763). Cleared on\nresume; people never read it, only whether they may decline."
               },
+              "plan_not_started_told": {
+                "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
+                "type": "boolean"
+              },
               "remote_task_fingerprint": {
                 "description": "Fingerprint of remote terminal child Tasks observed before inference.",
                 "type": ["string", "null"]
@@ -51510,11 +51507,17 @@
               "ceilings": {
                 "$ref": "#/components/schemas/ScratchCeilings"
               },
+              "cluster_free_bytes": {
+                "description": "The largest volume the cluster can still provision for a Task Layer,\nwhen its storage driver publishes it (#1384 decision 12). The Space's\ncapacity cannot be used beyond it.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "tenant_hosts": {
                 "$ref": "#/components/schemas/HostAllowlist"
               }
             },
-            "required": ["ceilings", "tenant_hosts"],
+            "required": ["ceilings", "tenant_hosts", "cluster_free_bytes"],
             "type": "object"
           },
           "SharedPodRefusal": {
@@ -54206,6 +54209,10 @@
                   }
                 ],
                 "description": "The tool call an Authority Pause stopped, when a person may decline it (#763). Cleared on\nresume; people never read it, only whether they may decline."
+              },
+              "plan_not_started_told": {
+                "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
+                "type": "boolean"
               },
               "remote_task_fingerprint": {
                 "description": "Fingerprint of remote terminal child Tasks observed before inference.",
@@ -66579,6 +66586,10 @@
           },
           "KanbanCard": {
             "properties": {
+              "capacity_wait": {
+                "description": "Why a Task of this Card waits for room for its Task Pod, naming what\nholds the room (#1384 decision 10). The longest wait is shown.",
+                "type": ["string", "null"]
+              },
               "closed_at": {
                 "format": "date-time",
                 "type": ["string", "null"]
@@ -69860,12 +69871,30 @@
         "definitions": {
           "LayerUsage": {
             "properties": {
+              "discarded_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "discarded_by": {
+                "type": ["string", "null"]
+              },
+              "layer_id": {
+                "format": "uuid",
+                "type": "string"
+              },
               "may_clear": {
+                "type": "boolean"
+              },
+              "may_discard": {
                 "type": "boolean"
               },
               "task_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "unsaved": {
+                "description": "The ended Task's checkpoint could not be saved, so its volume is kept\nuntil a person discards it (#1402).",
+                "type": "boolean"
               },
               "used_bytes": {
                 "description": "Allocated PVC bytes, absent if the measurement could not be obtained.",
@@ -69874,7 +69903,16 @@
                 "type": ["integer", "null"]
               }
             },
-            "required": ["task_id", "used_bytes", "may_clear"],
+            "required": [
+              "layer_id",
+              "task_id",
+              "used_bytes",
+              "may_clear",
+              "unsaved",
+              "may_discard",
+              "discarded_at",
+              "discarded_by"
+            ],
             "type": "object"
           }
         },
@@ -69915,6 +69953,33 @@
     },
     "source": "server/src/apps/workspaces/views/scratch.rs",
     "uuid_parameters": ["id", "task"]
+  },
+  {
+    "json": false,
+    "method": "DELETE",
+    "name": "scratch-task-layer-discard",
+    "path": "/api/scratch-spaces/{id}/task-layers/{layer}",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SentResponse": {
+            "properties": {
+              "sent": {
+                "type": "boolean"
+              }
+            },
+            "required": ["sent"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/SentResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id", "layer"]
   },
   {
     "json": false,
@@ -70263,6 +70328,60 @@
         },
         "schema": {
           "$ref": "#/components/schemas/ScratchThreads"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "scratch-duties",
+    "path": "/api/scratch-spaces/{id}/duties",
+    "query_parameters": ["after"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ScratchCardDuty": {
+            "description": "The Duty a Card belongs to.",
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "title"],
+            "type": "object"
+          },
+          "ScratchDuties": {
+            "description": "The Duties that name a Scratch Space and that the caller may see, by\ntitle, 50 a page. Deleting the space stops them (#1377).",
+            "properties": {
+              "duties": {
+                "items": {
+                  "$ref": "#/components/schemas/ScratchCardDuty"
+                },
+                "type": "array"
+              },
+              "next_cursor": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "total": {
+                "description": "Every Duty the caller may see that names the space, across pages.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": ["duties", "next_cursor", "total"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ScratchDuties"
         }
       }
     },

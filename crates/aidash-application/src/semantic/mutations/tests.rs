@@ -114,7 +114,7 @@ impl Scope {
 	fn touch(&mut self, name: &'static str) -> Result<()> {
 		self.calls.push(name);
 		if self.fail == Some(name) {
-			return Err(Error::External(name.into()));
+			return Err(Error::Internal(name.into()));
 		}
 		Ok(())
 	}

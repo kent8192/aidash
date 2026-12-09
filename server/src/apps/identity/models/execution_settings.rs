@@ -13,8 +13,13 @@ pub struct TenantExecutionSettings {
 	pub lease_recovery_limit: i32,
 	#[field(default = 365)]
 	pub archived_thread_retention_days: i32,
+	/// The person-owned maximum `rounds` a Topology ring or loop may choose,
+	/// 1 to 1000, 32 by default (ADR 0193).
+	#[field(default = 32)]
+	pub topology_max_rounds: i32,
 	#[field(null = true)]
 	pub disabled_preinstalled_tools: Option<reinhardt::db::orm::Json<serde_json::Value>>,
+	pub task_pod: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 	#[field]
 	pub revision: i64,
 	#[field]

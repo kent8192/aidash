@@ -803,7 +803,11 @@ pub(crate) async fn wipe_pending_space(store: &Store) -> Result<()> {
 		.await
 		{
 			wipe_failed(id);
-			return Err(Error::External(error.to_string()));
+			return Err(Error::upstream(
+				aidash_application::upstream::Service::Runner,
+				"purge Scratch Space",
+				error.to_string(),
+			));
 		}
 		let (sql, values) = Query::update()
 			.table(Alias::new("scratch_spaces"))
@@ -931,7 +935,13 @@ pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
 							RunStopReason::RunCancelled,
 						)
 						.await
-						.map_err(|error| Error::External(error.to_string()))?;
+						.map_err(|error| {
+							Error::upstream(
+								aidash_application::upstream::Service::Runner,
+								"stop Run",
+								error.to_string(),
+							)
+						})?;
 				}
 			}
 			crate::apps::execution::repositories::task_pods::wipe_thread(
@@ -1267,6 +1277,16 @@ impl aidash_application::scratch::ScratchScope for ScratchAdapter<'_> {
 		delete(&mut **self.access.tx, &tenant, id)
 			.await
 			.map_err(Into::into)
+	}
+	async fn stop_duties(&mut self, space: &ScratchSpace) -> aidash_application::Result<()> {
+		let tenant = self.access.identity.tenant.clone();
+		crate::apps::workspaces::services::duties::stop_for_scratch_space(
+			&mut **self.access.tx,
+			&tenant,
+			space,
+		)
+		.await?;
+		Ok(())
 	}
 	async fn clear_contents(&mut self, id: Uuid) -> aidash_application::Result<()> {
 		self.services.clear_contents(self.access, id).await

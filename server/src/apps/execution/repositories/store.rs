@@ -2406,6 +2406,17 @@ impl Store {
 			return Ok((t, replay));
 		}
 		let impossible = completion.failed();
+		if t.parent_id.is_none()
+			&& !impossible
+			&& completion.outcome != Some(aidash_domain::goal::TaskOutcome::CouldNot)
+		{
+			crate::apps::drives::jobs::require_exchange_archives(&mut **tx, t.id).await?;
+			crate::authorization::execution::conductor::plan::require_finished(
+				&mut **tx,
+				t.thread_id,
+			)
+			.await?;
+		}
 		if let Some(outcome) = completion.outcome {
 			aidash_domain::goal::OutcomeDeclaration {
 				outcome,
@@ -2436,6 +2447,10 @@ impl Store {
 			}
 		} else if completion.verdict.is_some() {
 			return Err(Error::Conflict("Goal changed before completion".into()));
+		}
+		if t.parent_id.is_none() {
+			crate::authorization::execution::conductor::plan::release_waits(&mut **tx, t.id)
+				.await?;
 		}
 		if t.status != crate::domain::TaskStatus::Running {
 			return Err(Error::Conflict("only a running task can complete".into()));
@@ -2581,6 +2596,25 @@ impl Store {
 					.to_string(PostgresQueryBuilder),
 			)
 			.execute(&mut **tx)
+			.await?;
+		}
+		crate::authorization::execution::conductor::work_queues::settle_in_tx(
+			self,
+			tx,
+			&t,
+			&completion,
+		)
+		.await?;
+		// A Conductor that completes ends the members of its own Thread's team
+		// that returned their work (ADR 0195). A member's Thread holds no team.
+		if !impossible && t.parent_id.is_none() {
+			Box::pin(
+				crate::authorization::execution::conductor::teams::complete_returned_members_of_thread(
+					self,
+					tx,
+					t.thread_id,
+				),
+			)
 			.await?;
 		}
 		Ok((t, completion))
@@ -3678,6 +3712,16 @@ impl Store {
 		.fetch_optional(&mut **tx)
 		.await? }
 		.ok_or_else(|| Error::Conflict("worker lease lost".into()))?;
+		let mut saved = saved;
+		// A Run that ended, or that resumes thinking past a failed call to wait for a
+		// connection, never comes back to its started calls (#1195).
+		let moved_on = kind == "execution.failure_deferred_for_connection";
+		if (saved.phase().is_terminal() || moved_on)
+			&& let Some(error) =
+				InvocationRecord::close_unrecorded(tx.as_mut(), saved.id, moved_on).await?
+		{
+			saved.error = Some(error);
+		}
 		if saved.phase().is_terminal() {
 			// Closing an open attempt appends an event, so lock first; see `lock_end`.
 			super::subnodes::lock_for_end(tx, saved.id).await?;
@@ -3987,6 +4031,7 @@ impl Store {
 			.execute(&mut *tx)
 			.await?
 		};
+		InvocationRecord::close_unrecorded(tx.as_mut(), run.id, false).await?;
 		self.run_event(
 			&mut tx,
 			run.id,
@@ -4089,6 +4134,17 @@ impl Store {
 		action: RunControlAction,
 		source: ControlSource,
 	) -> Result<RunInspection> {
+		// A cancelled Conductor Run closes the Work Queues of the teams it
+		// conducts first, taking their Thread locks in the Conductor's order
+		// (Thread before Run) (#1396).
+		let queued = if action == RunControlAction::Cancel {
+			Box::pin(
+				crate::authorization::execution::conductor::stops::close_for_cancelled_run(tx, id),
+			)
+			.await?
+		} else {
+			Vec::new()
+		};
 		// Finish locking the cascade before `execution.control` takes the
 		// event lock. Descendant updates below use the single-Run control path.
 		let (cascade, reason) = match action {
@@ -4112,6 +4168,18 @@ impl Store {
 		if cascade {
 			self.subnode_control_in(tx, id, action, source, reason)
 				.await?;
+		}
+		// Items the cascade did not reach end as well.
+		let items = if queued.is_empty() {
+			Vec::new()
+		} else {
+			Box::pin(
+				crate::authorization::execution::conductor::work_queues::live_runs(tx, &queued),
+			)
+			.await?
+		};
+		for item in items {
+			Box::pin(self.control_in_as(tx, item, RunControlAction::Cancel, source)).await?;
 		}
 		Ok(run)
 	}
@@ -6205,6 +6273,10 @@ mod store_tool_parallelism;
 #[cfg(test)]
 #[path = "../tests/declined_calls.rs"]
 mod declined_calls;
+
+#[cfg(test)]
+#[path = "../tests/unrecorded_calls.rs"]
+mod unrecorded_calls;
 
 #[cfg(test)]
 mod gateway_pool_tests;

@@ -7,7 +7,7 @@ pub(super) async fn bind(address: SocketAddr, inherited: Option<OsString>) -> Re
 	let Some(inherited) = inherited else {
 		return TcpListener::bind(address)
 			.await
-			.map_err(|error| Error::External(format!("HTTP listener bind {address}: {error}")));
+			.map_err(|error| Error::Unavailable(format!("HTTP listener bind {address}: {error}")));
 	};
 	#[cfg(unix)]
 	{
@@ -31,7 +31,7 @@ fn inherited_listener(address: SocketAddr, inherited: OsString) -> Result<TcpLis
 			Error::Invalid("AIDASH_LISTEN_FD must be an open descriptor above 2".into())
 		})?;
 	let diagnostic = |error| {
-		Error::External(format!(
+		Error::Unavailable(format!(
 			"inherited HTTP listener fd {fd} for {address}: {error}"
 		))
 	};

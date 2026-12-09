@@ -149,7 +149,7 @@ impl Repository {
 			return Err(Error::Forbidden);
 		}
 		if state.failure.as_ref() == Some(&event) {
-			return Err(Error::External(event));
+			return Err(Error::Internal(event));
 		}
 		Ok(())
 	}
@@ -746,7 +746,7 @@ async fn issue_faults_preserve_only_committed_attempts(
 	repository.state.lock().unwrap().failure = Some(fault.into());
 	assert!(matches!(
 		issue(&repository, &status(&manifest), PEER).await,
-		Err(Error::External(_))
+		Err(Error::Internal(_))
 	));
 	let state = repository.state.lock().unwrap();
 	assert_eq!(
@@ -1139,7 +1139,7 @@ async fn subject_abort_faults_preserve_the_native_commit_boundary(
 		state.failure = Some(failure.into());
 	}
 	assert!(
-		matches!(manage(&repository, &principal(&origin), &stored, "transaction.abort").await, Err(Error::External(message)) if message == failure)
+		matches!(manage(&repository, &principal(&origin), &stored, "transaction.abort").await, Err(Error::Internal(message)) if message == failure)
 	);
 	assert_eq!(
 		repository

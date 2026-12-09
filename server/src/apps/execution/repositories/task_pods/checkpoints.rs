@@ -45,16 +45,19 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 	if let Err(error) = deliver_event(store, &mut tx, id).await {
 		tx.rollback().await?;
 		let mut retry = store.control_pool.begin(&scope).await?;
-		crate::database::native::query(
-			&Query::update()
-				.table("execution_layer_checkpoints")
-				.value("retry_at", Utc::now() + chrono::Duration::seconds(10))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("state").is_in(["pending", "uploaded"]))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *retry)
-		.await?;
+		// A retake of a lost checkpoint counts its own failures (#1402).
+		if !super::unsaved::record_failure(&mut retry, id, &error).await? {
+			crate::database::native::query(
+				&Query::update()
+					.table("execution_layer_checkpoints")
+					.value("retry_at", Utc::now() + chrono::Duration::seconds(10))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("state").is_in(["pending", "uploaded"]))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *retry)
+			.await?;
+		}
 		retry.commit().await?;
 		return Err(error);
 	}
@@ -100,7 +103,7 @@ async fn deliver_event(
 	let runner = crate::bootstrap::operation_runner(store)?;
 	let external =
 		|e: aidash_application::ports::capabilities::execution_pod::ExecutionPodError| {
-			Error::External(e.to_string())
+			Error::from(e)
 		};
 	let same_generation =
 		layer.task_generation == event.task_generation && pod.generation == event.pod_generation;

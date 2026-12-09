@@ -679,6 +679,7 @@ mod duty_templates {
 
 	fn template() -> Template {
 		let duty = Definition {
+			scratch_space_id: None,
 			saved_topology: None,
 			task_model: None,
 			title: "GitHub CI duty".into(),
@@ -698,7 +699,6 @@ mod duty_templates {
 				source: "print('{\"action\":\"task\"}')".into(),
 			}),
 			watcher: None,
-			scratch_space_id: None,
 		};
 		Template::from_duty(
 			&duty,

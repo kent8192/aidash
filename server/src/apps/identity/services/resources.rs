@@ -97,7 +97,7 @@ impl Access {
 			return Ok(false);
 		};
 		Ok(match block {
-			ReadBlock::Source { kind, id } => {
+			ReadBlock::Source { kind, id } | ReadBlock::Removed { kind, id } => {
 				crate::apps::identity::models::AuthorizationRunRead::for_run(self.tx.as_mut(), run)
 					.await?
 					.iter()
@@ -237,6 +237,21 @@ impl Access {
 		.await
 		.map_err(Into::into)
 	}
+	pub(crate) async fn message_delivery_visible(&mut self, message: &Message) -> Result<bool> {
+		// Inside a walk the question is whether the publication reached the Run whose reads are
+		// being checked, not the reader's own Run (#1430).
+		match (self.walking_run.or(self.read_run), message.run_id) {
+			(Some(run), Some(writer)) if run != writer => {
+				crate::apps::execution::models::RunInput::exchange_visible(
+					&mut **self.tx,
+					run,
+					message,
+				)
+				.await
+			}
+			_ => Ok(true),
+		}
+	}
 	pub(crate) async fn resource_event_visible(&mut self, event: &Event) -> Result<Option<bool>> {
 		aidash_application::authorization::visibility::resources::event_visible(
 			&mut crate::bootstrap::run_visibility_scope(self),
@@ -320,7 +335,31 @@ impl Access {
 		if threads.is_empty() {
 			return Ok(false);
 		}
-		self.recheck_threads.push(threads);
+		let mut reachable = Vec::new();
+		for (id, delivered_input) in &threads {
+			if *delivered_input {
+				reachable.extend(
+					super::execution::conductor::teams::delivery_proof_threads(self, *id).await?,
+				);
+			} else {
+				reachable.push(*id);
+			}
+		}
+		self.recheck_threads.push(reachable);
+		let decision = async {
+			for (id, delivered_input) in threads {
+				if delivered_input {
+					let thread = self.thread(id).await?;
+					self.require(&thread, "thread.read").await?;
+				}
+			}
+			Ok(())
+		}
+		.await;
+		if let Err(error) = decision {
+			self.close_run_reads();
+			return Err(error);
+		}
 		Ok(true)
 	}
 	pub(crate) fn close_run_reads(&mut self) {

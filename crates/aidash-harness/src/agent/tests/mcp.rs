@@ -275,7 +275,7 @@ async fn sampling_resume_failures_close_the_attempt_and_invocation(
 	let result = execute(&mut fixture, &Remote(Reply::Sample)).await;
 	if visibility {
 		assert!(
-			matches!(result, Err(Error::External(message)) if message == "visibility resume failed")
+			matches!(result, Err(Error::Unavailable(message)) if message == "visibility resume failed")
 		);
 	} else {
 		assert!(matches!(result, Err(Error::Forbidden)));

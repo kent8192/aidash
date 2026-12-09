@@ -139,7 +139,7 @@ impl CatalogScope for Fixture {
 		self.calls.push(format!("pinned:{}", entry.id));
 		match self.denied.as_deref() {
 			Some("pinned") => Err(Error::Forbidden),
-			Some("external") => Err(Error::External("fixture dependency read failed".into())),
+			Some("external") => Err(Error::Internal("fixture dependency read failed".into())),
 			_ => Ok(()),
 		}
 	}
@@ -461,7 +461,7 @@ async fn dependency_connection_failure_retains_the_external_retry_error() {
 	scope.denied = Some("external".into());
 	let result = get(&mut scope, &reference("first")).await;
 	assert!(
-		matches!(result,Err(Error::External(message)) if message=="fixture dependency read failed")
+		matches!(result,Err(Error::Internal(message)) if message=="fixture dependency read failed")
 	);
 }
 

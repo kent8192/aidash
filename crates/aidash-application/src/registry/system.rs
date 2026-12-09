@@ -30,9 +30,12 @@ pub fn install_subjects(
 	let mut changed = configurator::install_subject(bundle, node);
 	let worker_groups =
 		aidash_domain::identity::tenant_administration::default_agent_groups(bundle);
-	for (agent, version) in [(conductor::ID, conductor::VERSION)]
-		.into_iter()
-		.chain(agents::IDS.map(|id| (id, agents::VERSION)))
+	for (agent, version) in [
+		(conductor::ID, conductor::VERSION),
+		(conductor::ID, conductor::TOPOLOGY_VERSION),
+	]
+	.into_iter()
+	.chain(agents::IDS.map(|id| (id, agents::VERSION)))
 	{
 		let id = aidash_domain::qualified_agent(node, agent, version);
 		if let std::collections::btree_map::Entry::Vacant(slot) = bundle.subjects.entry(id) {
@@ -73,6 +76,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.chain(NOTIFY_TOOLS.iter().copied())
 		.chain(aidash_domain::tool::configurator::TOOLS.iter().copied())
 		.chain(aidash_domain::tool::conductor::TOOLS.iter().copied())
+		.chain(aidash_domain::tool::conductor::TASK_PLAN_TOOLS.iter().copied())
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
 		// versions pin them, so they stay declared with their original bytes.
 		.chain(aidash_domain::tool::thread_tools::WORKSPACE_TOOLS)
@@ -493,6 +497,24 @@ fn legacy_conducted_tool_entries(
 	Ok(entries)
 }
 
+fn legacy_agent_discovery_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
+	let mut old = entries(validation, node)?;
+	old.retain_mut(|entry| {
+		if entry.id != "aidash.agent_discover" {
+			return false;
+		}
+		entry.version = "1.1.0".into();
+		if let Some(properties) = entry.schema["properties"].as_object_mut() {
+			properties.remove("node");
+		}
+		true
+	});
+	Ok(old)
+}
+
 /// Keep the original fixed-length Goal tool schemas available to pinned
 /// Bindings: historical Task tools whose Goal field had a 4,000-character limit.
 pub fn legacy_fixed_goal_entries(
@@ -521,6 +543,10 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 	declared.extend(configurator::definitions(node)?);
 	declared.extend(agents::definitions(node)?);
 	declared.extend(conductor::definitions(node)?);
+	declared.extend(conductor::definitions_for_version(
+		node,
+		conductor::TOPOLOGY_VERSION,
+	)?);
 	declared.extend(skills::definitions()?);
 	declared.push(tenant_default_embedding()?);
 	declared.push(aidash_domain::registry::bindings::source_defaults::workspace_observation()?);
@@ -536,10 +562,6 @@ pub fn pinned_declarations(
 	Ok(declarations(validation, node)?
 		.into_iter()
 		.chain(preinstalled_entries(validation, node)?)
-		.chain(conductor::definitions_for_version(
-			node,
-			aidash_domain::tool::conductor::TASK_PLANNING_VERSION,
-		)?)
 		.chain(legacy_workspace_entries(validation, node)?)
 		.chain(legacy_goal_entries(validation, node)?)
 		.chain(legacy_fixed_goal_entries(validation, node)?)
@@ -547,6 +569,7 @@ pub fn pinned_declarations(
 		.chain(legacy_task_model_entries(validation, node)?)
 		.chain(legacy_memory_and_skill_entries(validation, node)?)
 		.chain(legacy_conducted_tool_entries(validation, node)?)
+		.chain(legacy_agent_discovery_entries(validation, node)?)
 		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?))
@@ -694,6 +717,10 @@ pub async fn seed(
 		.chain(configurator::definitions(node)?)
 		.chain(agents::definitions(node)?)
 		.chain(conductor::definitions(node)?)
+		.chain(conductor::definitions_for_version(
+			node,
+			conductor::TOPOLOGY_VERSION,
+		)?)
 		.chain(skills::definitions()?)
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
 		.chain(preinstalled_entries(validation, node)?)

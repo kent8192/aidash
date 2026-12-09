@@ -27,6 +27,10 @@ pub enum Listing {
 	Mine,
 	/// Every Duty of the Tenant, for holders of `duty.administer`.
 	Tenant,
+	/// The Duties whose Tasks work in a named Scratch Space, of those the
+	/// person can see (#1377). The caller checks the person may read the
+	/// space.
+	ScratchSpace(Uuid),
 }
 
 /// Persistence and policy for one person's Duty transaction.
@@ -72,6 +76,9 @@ pub trait DutyScope: Send {
 	/// `from`, created by the Requester, with the Duty's title and its
 	/// mission as the first message (#1008, ADR 0140).
 	async fn open_thread(&mut self, from: Uuid, definition: &Definition) -> Result<Uuid>;
+	/// Refuses, naming the space and saying why, a Duty whose named Scratch
+	/// Space its Requester can no longer use for new Tasks (#1377).
+	async fn require_scratch_space(&mut self, duty: &Duty) -> Result<()>;
 	/// When the Thread was deleted, or None while it is not. A deleted Thread
 	/// keeps its row, so this reads it whoever may see it.
 	async fn thread_deleted_at(&mut self, thread: Uuid) -> Result<Option<DateTime<Utc>>>;
@@ -295,20 +302,24 @@ async fn visible(scope: &mut dyn DutyScope, id: Uuid, lock: bool) -> Result<Duty
 	} else {
 		scope.load(id).await?
 	};
-	// The named successor sees the Duty they are asked to take over,
-	// even without the Thread, so they can review and take it over.
-	if duty.requester == scope.subject()
+	if sees(scope, &duty).await? {
+		Ok(duty)
+	} else {
+		Err(Error::NotFound("duty not found".into()))
+	}
+}
+
+/// Whether the person may see the Duty. The named successor sees the Duty
+/// they are asked to take over, even without the Thread, so they can review
+/// and take it over.
+async fn sees(scope: &mut dyn DutyScope, duty: &Duty) -> Result<bool> {
+	Ok(duty.requester == scope.subject()
 		|| duty.successor.as_deref() == Some(scope.subject())
 		|| scope.sees_thread(duty.thread_id).await?
 		|| match duty.origin_thread_id {
 			Some(origin) => scope.sees_thread(origin).await?,
 			None => false,
-		} || scope.administers().await?
-	{
-		Ok(duty)
-	} else {
-		Err(Error::NotFound("duty not found".into()))
-	}
+		} || scope.administers().await?)
 }
 
 async fn permitted(scope: &mut dyn DutyScope, duty: &Duty, change: Change) -> Result<()> {
@@ -478,6 +489,9 @@ pub async fn resume(scope: &mut dyn DutyScope, id: Uuid) -> Result<Duty> {
 	// within the limits, with what the Duty names.
 	scope.require_thread(duty.thread_id, duties::CREATE).await?;
 	check_definition(scope, duty.thread_id, &duty.definition).await?;
+	// Its named Scratch Space may have been deleted, or the person removed
+	// from it, since it stopped; editing it to another space comes first.
+	scope.require_scratch_space(&duty).await?;
 	let now = scope.now();
 	// The person resumes it as their own action, with their Mapping's
 	// credential as it stands now (ADR 0134).
@@ -540,6 +554,15 @@ pub async fn list(scope: &mut dyn DutyScope, listing: Listing) -> Result<Vec<Dut
 			if !scope.administers().await? {
 				return Err(Error::Forbidden);
 			}
+		}
+		Listing::ScratchSpace(_) => {
+			let mut seen = vec![];
+			for duty in scope.list(listing).await? {
+				if sees(scope, &duty).await? {
+					seen.push(duty);
+				}
+			}
+			return Ok(seen);
 		}
 	}
 	scope.list(listing).await

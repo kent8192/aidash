@@ -78,6 +78,8 @@ pub enum DeploymentScopeReason {
 	Retention,
 	/// Discover closed Threads with pending continuation judgments.
 	ThreadReopening,
+	/// Discover Conducted Cards whose Work Queues have items to scale or start.
+	WorkQueueEvaluation,
 	/// Listing atomic transactions that need recovery.
 	TransactionRecovery,
 	/// Preparing, committing and rolling back an atomic transaction's
@@ -177,6 +179,7 @@ impl DeploymentScopeReason {
 			Self::SemanticMaintenance => "semantic-maintenance",
 			Self::Retention => "retention",
 			Self::ThreadReopening => "thread-reopening",
+			Self::WorkQueueEvaluation => "work-queue-evaluation",
 			Self::TransactionRecovery => "transaction-recovery",
 			Self::AtomicParticipant => "atomic-participant",
 			Self::CapabilityMaintenance => "capability-maintenance",
@@ -238,6 +241,7 @@ impl DeploymentScopeReason {
 			| Self::OAuthAuthorization => true,
 			Self::SemanticIndexing
 			| Self::ThreadReopening
+			| Self::WorkQueueEvaluation
 			| Self::TransactionRecovery
 			| Self::CredentialReconcile
 			| Self::DeploymentAdministratorList
@@ -284,6 +288,7 @@ mod tests {
 			DeploymentScopeReason::SemanticMaintenance,
 			DeploymentScopeReason::Retention,
 			DeploymentScopeReason::ThreadReopening,
+			DeploymentScopeReason::WorkQueueEvaluation,
 			DeploymentScopeReason::TransactionRecovery,
 			DeploymentScopeReason::AtomicParticipant,
 			DeploymentScopeReason::CapabilityMaintenance,

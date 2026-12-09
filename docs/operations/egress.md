@@ -35,9 +35,10 @@ The Run's Egress waits show admitted Host connections from
 `egress_scope_connections.wait_ms`. External service records include their
 wait in admission time.
 
-`AIDASH_METRICS_LISTEN` enables the standalone metrics listener. Helm binds it
-on port 9090. Configure `execution.egress.metricsScrapeNamespaces` with the
-namespaces of external Prometheus scrapers. Scrape each gateway replica for:
+The gateway exports its metrics over OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is
+set (ADR 0195). With the chart's Collector, Prometheus reads them from the
+Collector's export (`otelCollector.metricsScrapeNamespaces`). Each gateway
+replica reports:
 
 - `aidash_egress_open_connections{tenant}` and `aidash_egress_open_connections_total`
 - `aidash_egress_waiting_connections` and `aidash_egress_fair_share_wait_seconds`

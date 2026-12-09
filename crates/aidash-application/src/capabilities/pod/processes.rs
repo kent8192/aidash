@@ -93,9 +93,13 @@ pub async fn log(context: &PodContext, run_id: &str, input: ProcessLog) -> Resul
 		limit,
 	};
 	let chunk = in_pod!(context, context.runtime.background_log(&request))?;
-	let bytes = STANDARD
-		.decode(&chunk.data)
-		.map_err(|_| Error::External("invalid Runner log encoding".into()))?;
+	let bytes = STANDARD.decode(&chunk.data).map_err(|_| {
+		Error::upstream(
+			crate::upstream::Service::Runner,
+			"decode log",
+			"invalid Runner log encoding",
+		)
+	})?;
 	Ok(json!({
 		"operation_id": input.operation_id,
 		"content": String::from_utf8_lossy(&bytes),

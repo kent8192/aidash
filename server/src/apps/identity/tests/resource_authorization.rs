@@ -179,8 +179,8 @@ async fn task_and_message_denials_filter_aggregate_events_and_run_details(
 		common::post(
 			&app,
 			&token,
-			&format!("/api/threads/{}/messages", task_record.thread_id),
-			json!({"content":"private-message-content"})
+			&format!("/api/threads/{}/channel-messages", task_record.thread_id),
+			json!({"content":"private-message-content","idempotency_key":uuid::Uuid::new_v4()})
 		)
 		.await
 		.0,
@@ -535,7 +535,7 @@ async fn stored_message_author_controls_visibility_and_forged_authorship_is_reje
 	);
 	let bob = common::issued_credential(&f.store, "acme", "bob").await;
 	let bob = bob["token"].as_str().unwrap();
-	let path = format!("/api/threads/{thread}/messages");
+	let path = format!("/api/threads/{thread}/channel-messages");
 	let authorization = format!("Bearer {bob}");
 	// Keep the shared
 	// anonymous client free of default credentials so later Alice requests stay isolated.
@@ -544,7 +544,7 @@ async fn stored_message_author_controls_visibility_and_forged_authorship_is_reje
 		let mut request = client
 			.request(http::Method::POST, &path)
 			.body(bytes::Bytes::copy_from_slice(
-				json!({"content":"bob-private","sender":"alice"})
+				json!({"content":"bob-private","sender":"alice","idempotency_key":uuid::Uuid::new_v4()})
 					.to_string()
 					.as_bytes(),
 			))
@@ -562,15 +562,25 @@ async fn stored_message_author_controls_visibility_and_forged_authorship_is_reje
 		"forged authorship must retain the existing text rejection"
 	);
 	assert_eq!(
-		common::post(&app, bob, &path, json!({"content":"bob-private"}))
-			.await
-			.0,
+		common::post(
+			&app,
+			bob,
+			&path,
+			json!({"content":"bob-private","idempotency_key":uuid::Uuid::new_v4()})
+		)
+		.await
+		.0,
 		200
 	);
 	assert_eq!(
-		common::post(&app, &alice, &path, json!({"content":"alice-visible"}))
-			.await
-			.0,
+		common::post(
+			&app,
+			&alice,
+			&path,
+			json!({"content":"alice-visible","idempotency_key":uuid::Uuid::new_v4()})
+		)
+		.await
+		.0,
 		200
 	);
 	let (_, snapshot) = common::get(&app, &alice, &format!("/api/threads/{thread}")).await;
@@ -870,8 +880,8 @@ async fn worker_continues_with_visible_subset_and_never_sends_denied_records(
 		common::post(
 			&app,
 			&token,
-			&format!("/api/threads/{thread}/messages"),
-			json!({"content":"hidden-message"})
+			&format!("/api/threads/{thread}/channel-messages"),
+			json!({"content":"hidden-message","idempotency_key":uuid::Uuid::new_v4()})
 		)
 		.await
 		.0,
@@ -1293,7 +1303,7 @@ fn retained_snapshot_revocation_provider(
 	#[with(_router.clone())]
 	_server: upstream_fixtures::UpstreamFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	_application: common::ApplicationFuture,
 ) -> BoxFuture<'static, RetainedSnapshotRevocationProvider> {
 	async move {
@@ -1353,7 +1363,7 @@ fn worker_continues_with_visible_subset_and_never_sends_denied_records_provider(
 	#[with(_router.clone())]
 	_server: upstream_fixtures::UpstreamFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	_application: common::ApplicationFuture,
 ) -> BoxFuture<'static, WorkerContinuesWithVisibleSubsetAndNeverSendsDeniedRecordsProvider> {
 	async move {
@@ -1451,7 +1461,7 @@ fn discovered_registry_entries_remain_live_journal_dependencies_provider(
 	#[with(_router.clone())]
 	_server: upstream_fixtures::UpstreamFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	_application: common::ApplicationFuture,
 ) -> BoxFuture<'static, DiscoveredRegistryEntriesRemainLiveJournalDependenciesProvider> {
 	async move {

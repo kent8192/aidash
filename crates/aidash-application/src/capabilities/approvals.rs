@@ -1222,8 +1222,14 @@ pub async fn tool_call(
 		let record = scope.load(id, TOOL_CALL).await?;
 		return recorded_tool_call(scope, run, record).await;
 	}
-	let requester_only = run.agent_id == aidash_domain::tool::conductor::ID
-		&& request.tool.id() == "aidash.topology_apply";
+	let conducted = run.agent_id == aidash_domain::tool::conductor::ID;
+	let topology_apply = conducted && request.tool.id() == "aidash.topology_apply";
+	let planned_node = conducted
+		&& request.tool.id() == "aidash.task_plan_apply"
+		&& request.call.arguments["document"]
+			.as_str()
+			.is_some_and(aidash_domain::tool::conductor::plan_names_grants);
+	let requester_only = topology_apply || planned_node;
 	let destination = tool_target(&request.tool, &request.operation, request.host.as_deref());
 	let target = tool_resource(scope, &request.tool, &request.operation, run.id);
 	let direct = match ordinary(scope, &target, CALL_UNAPPROVED) {
@@ -1237,7 +1243,7 @@ pub async fn tool_call(
 	// A Read-only operation needs no approval and leaves no record; only the
 	// Tenant's policy can still forbid the call.
 	if (request.read_only && !requester_only)
-		|| (requester_only
+		|| (topology_apply
 			&& eligible(scope, scope.principal(), scope.principal(), &target)
 			&& scope
 				.confirmed_team_edit(run, &request.call.arguments)

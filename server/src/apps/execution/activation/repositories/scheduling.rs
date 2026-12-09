@@ -17,7 +17,7 @@ use reinhardt::db::orm::{QueryRow, execution::convert_values};
 use reinhardt::query::{
 	Alias, BinOper, ColumnRef, Condition, Expr, ExprTrait, Func, IntoIden, LockBehavior, LockType,
 	Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement, SimpleExpr,
-	types::PgBinOper,
+	types::{OrderExpr, PgBinOper, WindowStatement},
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -119,6 +119,80 @@ fn leasable() -> SelectStatement {
 		.to_owned()
 }
 
+/// How many Runs one candidate scan offers `activation::lease`.
+const CANDIDATE_LIMIT: u64 = 128;
+
+/// The leasable Runs with their claim rank: the position in their Card's own line, oldest
+/// first. A Card is one top-level Thread; a Run in a nested Thread counts for the Card its
+/// Thread points to, and every other Run (a Duty's, a Scratch Thread's) is the only member
+/// of its own Thread's line. Ordering by `rn` before `updated_at` makes the oldest Run of
+/// every Card come before the second-oldest Run of any Card, so one Card with a long line
+/// of Runs cannot hold the workers back from the others (#1403). Fair share is claim order,
+/// not a cap: when only one Card has Runs, all of them are still claimed in turn.
+fn ranked(capabilities: &[PersistedCapability]) -> SelectStatement {
+	let card = Expr::cust(
+		"COALESCE((SELECT card_thread_id FROM threads WHERE threads.id = task_executions.thread_id), task_executions.thread_id)",
+	);
+	let line = WindowStatement {
+		partition_by: vec![card.into()],
+		order_by: vec![
+			OrderExpr::new(Alias::new("updated_at")),
+			OrderExpr::new(Alias::new("id")),
+		],
+		frame: None,
+	};
+	let mut ranked = leasable();
+	ranked
+		.column(Alias::new("id"))
+		.column(Alias::new("updated_at"))
+		.expr_as(Expr::row_number().over(line), Alias::new("rn"))
+		.cond_where(selectable_by(capabilities));
+	ranked
+}
+
+/// One page of the fair claim order: the ids after the cursor, by `(rn, updated_at, id)`.
+/// The window function cannot share a statement with `FOR UPDATE`, so the page only names
+/// the Runs; `candidates` then locks exactly those. A cursor whose Run has left the queue
+/// restarts the page from the front.
+fn fair_page(capabilities: &[PersistedCapability], cursor: RecoveryCursor) -> SelectStatement {
+	let mut page = Query::select();
+	page.column(Alias::new("id"))
+		.from_subquery(ranked(capabilities), Alias::new("fair"))
+		.order_by(Alias::new("rn"), Order::Asc)
+		.order_by(Alias::new("updated_at"), Order::Asc)
+		.order_by(Alias::new("id"), Order::Asc)
+		.limit(CANDIDATE_LIMIT);
+	if let Some((at, id)) = cursor {
+		let cursor_rank = || {
+			let mut rank = Query::select();
+			rank.column(Alias::new("rn"))
+				.from_subquery(ranked(capabilities), Alias::new("fair"))
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+			Expr::subquery(rank)
+		};
+		// The cursor names the last Run `lease` looked at. A Run it just leased has
+		// left the queue, so it has no rank: start again from the front rather than
+		// answer with an empty page, which a worker would read as "nothing to run".
+		page.cond_where(
+			Condition::any()
+				.add(cursor_rank().is_null())
+				.add(Expr::col("rn").gt(cursor_rank()))
+				.add(
+					Condition::all().add(Expr::col("rn").eq(cursor_rank())).add(
+						Condition::any()
+							.add(Expr::col("updated_at").gt(Expr::value(at)))
+							.add(
+								Condition::all()
+									.add(Expr::col("updated_at").eq(Expr::value(at)))
+									.add(Expr::col("id").gt(Expr::value(id))),
+							),
+					),
+				),
+		);
+	}
+	page.to_owned()
+}
+
 impl<E: Executor> Scope<E> {
 	/// Runs the candidate query hides from this worker only because their stored
 	/// requirement exceeds its capabilities. `lease` never sees them, so a recovery scan
@@ -211,35 +285,51 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		ready
 			.column(ColumnRef::Asterisk)
 			.cond_where(selectable_by(self.capabilities))
-			.order_by(Alias::new("updated_at"), Order::Asc)
-			.order_by(Alias::new("id"), Order::Asc)
-			.limit(128)
 			.lock(LockType::Update)
 			.lock_behavior(LockBehavior::SkipLocked);
-		if let Some(id) = target {
-			ready.and_where(Expr::col("id").eq(Expr::value(id)));
-		}
-		if let Some((at, id)) = cursor {
-			ready.cond_where(
-				Condition::any()
-					.add(Expr::col("updated_at").gt(Expr::value(at)))
-					.add(
-						Condition::all()
-							.add(Expr::col("updated_at").eq(Expr::value(at)))
-							.add(Expr::col("id").gt(Expr::value(id))),
-					),
-			);
-		}
+		let order = match target {
+			// A notification names its Run, so there is nothing to put in order.
+			Some(id) => {
+				ready.and_where(Expr::col("id").eq(Expr::value(id)));
+				Vec::new()
+			}
+			None => {
+				let (sql, values) =
+					fair_page(self.capabilities, cursor).build(PostgresQueryBuilder);
+				let mut ids = Vec::new();
+				for row in self
+					.tx
+					.executor()
+					.fetch_all(&sql, convert_values(values))
+					.await
+					.map_err(Error::from)?
+				{
+					ids.push(
+						row.get::<Uuid>("id")
+							.map_err(FrameworkError::from)
+							.map_err(Error::from)?,
+					);
+				}
+				if ids.is_empty() {
+					return Ok(Vec::new());
+				}
+				ready.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)));
+				ids
+			}
+		};
 		let (sql, values) = ready.build(PostgresQueryBuilder);
-		self.tx
+		let mut runs = self
+			.tx
 			.executor()
 			.fetch_all(&sql, convert_values(values))
 			.await
 			.map_err(Error::from)?
 			.into_iter()
 			.map(raw)
-			.collect::<Result<_>>()
-			.map_err(Into::into)
+			.collect::<Result<Vec<_>>>()?;
+		// Locking returns rows in any order; the page order is the fair claim order.
+		runs.sort_by_key(|run| order.iter().position(|id| *id == run.metadata.id));
+		Ok(runs)
 	}
 	async fn lease_recovery_limit(&mut self, run: Uuid) -> aidash_application::Result<u32> {
 		// The Tenant's own limit (#1009), else the default.
@@ -309,6 +399,65 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		Ok(!exists(self.tx.executor(), active)
 			.await
 			.map_err(aidash_application::Error::from)?)
+	}
+	async fn team_input_after(&mut self, run: Uuid, seq: i64) -> aidash_application::Result<bool> {
+		use aidash_domain::run_input::{SUBNODE_RESULT_PREFIX, TEAM_CONTEXT_PREFIX};
+		// Mirrors `RunInput::wakes_team`: these keys are data that never wakes a team.
+		let mut wakes = Condition::all();
+		for prefix in [
+			SUBNODE_RESULT_PREFIX,
+			TEAM_CONTEXT_PREFIX,
+			crate::apps::execution::models::input_ledger::BACKGROUND_EXIT_PREFIX,
+		] {
+			wakes = wakes.add(Expr::col("idempotency_key").not_like(format!("{prefix}%")));
+		}
+		let newer = Query::select()
+			.expr(Expr::value(1_i64))
+			.from(Alias::new("run_inputs"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("seq").gt(Expr::value(seq)))
+			.cond_where(wakes)
+			.to_owned();
+		exists(self.tx.executor(), newer).await.map_err(Into::into)
+	}
+	async fn team_event_after(
+		&mut self,
+		run: Uuid,
+		cursor: i64,
+		tasks: &[Uuid],
+	) -> aidash_application::Result<Option<DateTime<Utc>>> {
+		// Terminal statuses the harness treats as ending a team wait.
+		const ENDING: [&str; 5] = ["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"];
+		let mut reasons = Condition::any().add(Expr::col("reason").like("duty_event:%"));
+		for task in tasks {
+			for status in ENDING {
+				reasons =
+					reasons.add(Expr::col("reason").eq(format!("thread_task:{task}:{status}")));
+			}
+		}
+		let (sql, values) = Query::select()
+			.column(Alias::new("created_at"))
+			.from(Alias::new("run_activations"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("generation").gt(Expr::value(cursor)))
+			.cond_where(reasons)
+			.order_by(Alias::new("generation"), Order::Asc)
+			.limit(1)
+			.build(PostgresQueryBuilder);
+		let row = self
+			.tx
+			.executor()
+			.fetch_optional(&sql, convert_values(values))
+			.await
+			.map_err(Error::from)?;
+		row.map(|row| {
+			let value = QueryRow::from_backend_row(row).data;
+			let at: DateTime<Utc> =
+				serde_json::from_value(value["created_at"].clone()).map_err(Error::from)?;
+			Ok::<DateTime<Utc>, Error>(at + chrono::Duration::seconds(2))
+		})
+		.transpose()
+		.map_err(Into::into)
 	}
 	async fn thread_event_after(
 		&mut self,

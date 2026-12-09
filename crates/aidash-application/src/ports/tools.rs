@@ -190,7 +190,7 @@ pub trait StdioPluginSessions: Send + Sync {
 	/// session started for this call first refuses with `Error::Invalid("CAPABILITY_CHANGED: …")`
 	/// when the tool's schema digest moved. A failure before the request reached the server is
 	/// [`Error::ToolNotDelivered`](crate::Error::ToolNotDelivered); a lost answer is
-	/// [`Error::External`](crate::Error::External) and is never sent again.
+	/// [`Error::Upstream`](crate::Error::Upstream) and is never sent again.
 	#[allow(clippy::too_many_arguments)]
 	async fn call(
 		&self,
@@ -299,7 +299,11 @@ pub trait ToolOperations: Send + Sync {
 	}
 	async fn registered_skills(&self) -> Result<Vec<EntityRef>>;
 	async fn skill_files(&self, reference: &EntityRef) -> Result<Vec<SkillFile>>;
-	async fn discover(&self, search: &Search) -> Result<Value>;
+	async fn discover(
+		&self,
+		search: &Search,
+		target: Option<&aidash_domain::nodes::NodeAddress>,
+	) -> Result<Value>;
 	async fn create_task(&self, key: &str, input: &NewTask) -> Result<Task>;
 	async fn assign(
 		&self,

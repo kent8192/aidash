@@ -352,7 +352,7 @@ pub(crate) struct Access {
 	/// The Subnode Threads a Read Recheck in progress has opened, one entry per
 	/// Run it is checking, and what each Run opens.
 	pub(crate) recheck_threads: Vec<Vec<Uuid>>,
-	pub(crate) subnode_threads: std::collections::BTreeMap<Uuid, Vec<Uuid>>,
+	pub(crate) subnode_threads: std::collections::BTreeMap<Uuid, Vec<(Uuid, bool)>>,
 	/// Which Run created the Subnode that owns a Thread, if any.
 	pub(crate) subnode_creators: std::collections::BTreeMap<Uuid, Option<Uuid>>,
 	pub tx: AccessTransaction,
@@ -383,6 +383,8 @@ pub(crate) struct Access {
 	pub(crate) decision_serial: u64,
 	pub(super) pool: Pool,
 	pub read_run: Option<Uuid>,
+	/// The Run whose recorded reads the walk in progress is checking, if one is.
+	pub(crate) walking_run: Option<Uuid>,
 	pub read_grant: Option<Uuid>,
 	pub(crate) grant_dependency_checks:
 		Option<aidash_application::authorization::source::grants::DependencyChecks>,
@@ -699,6 +701,7 @@ impl Access {
 			checking_reads: Default::default(),
 			read_verdicts: Default::default(),
 			read_block: None,
+			walking_run: None,
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
 			subnode_threads: Default::default(),
@@ -906,6 +909,7 @@ impl Access {
 			checking_reads: Default::default(),
 			read_verdicts: Default::default(),
 			read_block: None,
+			walking_run: None,
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
 			subnode_threads: Default::default(),

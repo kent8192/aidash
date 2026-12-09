@@ -9,9 +9,14 @@ import time
 from pathlib import Path
 from uuid import UUID
 
+from runner_log import get_logger
+
+log = get_logger('task_pods')
+
 
 def placement(value, task):
-    if not isinstance(value, dict) or (set(value) - {'patch', 'inherited'}) != {
+    # The server sends the Pod's recorded capacity with every placement.
+    if not isinstance(value, dict) or (set(value) - {'patch', 'inherited', 'capacity'}) != {
         'pod_id',
         'pod_generation',
         'task_id',
@@ -24,6 +29,12 @@ def placement(value, task):
         raise ValueError('complete Task Pod placement required')
     if type(value['manifest_bytes']) is not int or value['manifest_bytes'] < 2:
         raise ValueError('invalid manifest size')
+    if 'capacity' in value:
+        capacity = value['capacity']
+        if (not isinstance(capacity, dict)
+                or set(capacity) != {'cpu_millis', 'memory_bytes', 'storage_bytes'}
+                or any(type(v) is not int or v < 1 for v in capacity.values())):
+            raise ValueError('invalid Task Pod capacity')
     for extra in ('patch', 'inherited'):
         if extra not in value:
             continue
@@ -189,6 +200,21 @@ def pod_identity(binding):
     }
 
 
+def fence_detail(binding, previous):
+    """The requested and current generations a placement refusal compared."""
+    return dict(
+        pod_id=binding['pod_id'],
+        requested_pod_generation=binding['pod_generation'],
+        current_pod_generation=previous and previous['pod_generation'],
+        requested_task_generation=binding['task_generation'],
+        current_task_generation=previous and previous['task_generation'],
+        requested_task_id=binding['task_id'],
+        current_task_id=previous and previous['task_id'],
+        layer_id=binding['layer_id'],
+        current_layer_id=previous and previous['layer_id'],
+    )
+
+
 def allocation_key(binding):
     return 'task-' + '-'.join(str(binding[k]) for k in ('pod_id', 'pod_generation'))
 
@@ -206,11 +232,17 @@ class TaskPods:
         self.deadlines = {}
 
     def confirm(self, key, deadline):
-        from execution_pod import ExecutionPodError
+        from execution_pod import stale_generation
 
         now = time.time()
         if type(deadline) is not int or deadline <= now or deadline > now + 31:
-            raise ExecutionPodError('stale_generation', 'Task Pod lease has expired')
+            raise stale_generation(
+                'lease_expired', 'Task Pod lease has expired',
+                pod_id=key[0], requested_pod_generation=key[1],
+                lease_expires_at=deadline if type(deadline) is int else None,
+                lease_expires_at_type=None if type(deadline) is int else type(deadline).__name__,
+                now=int(now), max_lease_seconds=31,
+            )
         self.deadlines[key] = max(self.deadlines.get(key, 0), deadline)
 
     def controller(self, binding):
@@ -270,7 +302,7 @@ class TaskPods:
         return total
 
     def request(self, task, path, body, dispatch):
-        from execution_pod import ExecutionPodError
+        from execution_pod import stale_generation
         from runner_journal import save
 
         binding = placement(body['placement'], task)
@@ -282,11 +314,13 @@ class TaskPods:
             marker = self.root / pod / 'placement.json'
             previous = json.loads(marker.read_bytes()) if marker.exists() else None
             tombstone = marker.parent / 'retired.json'
-            if (
-                tombstone.exists()
-                and json.loads(tombstone.read_bytes()) >= binding['pod_generation']
-            ):
-                raise ExecutionPodError('stale_generation', 'Task Pod placement retired')
+            retired = json.loads(tombstone.read_bytes()) if tombstone.exists() else None
+            if retired is not None and retired >= binding['pod_generation']:
+                raise stale_generation(
+                    'placement_retired', 'Task Pod placement retired',
+                    pod_id=pod, requested_pod_generation=binding['pod_generation'],
+                    retired_pod_generation=retired,
+                )
             key = (pod, binding['pod_generation'])
             if previous and previous != binding:
                 same_layer = (
@@ -301,7 +335,11 @@ class TaskPods:
                     binding
                 )
                 if not same_layer or not (next_generation or pool_claim):
-                    raise ExecutionPodError('stale_generation', 'Task Pod placement has changed')
+                    raise stale_generation(
+                        'placement_not_successor', 'Task Pod placement has changed',
+                        **fence_detail(binding, previous),
+                        same_layer=same_layer, next_generation=next_generation, pool_claim=pool_claim,
+                    )
             if path == '/v2/layer/checkpoint' and previous is None and body.get('snapshot') is not True:
                 self.confirm(key, body['lease_expires_at'])
                 controller = self.controller(binding)
@@ -310,7 +348,7 @@ class TaskPods:
                     # mounted Layer or an existing claim, there are no bytes to upload.
                     UUID(body['stint_id'])
                     return {'local': False}
-            if path in ('/v2/base/has', '/v2/base/chunk', '/v2/layer/prune-chunk'):
+            if path == '/v2/layer/prune-chunk':
                 from base_transfer import receive
 
                 self.confirm(key, body['lease_expires_at'])
@@ -360,7 +398,10 @@ class TaskPods:
                     '/v2/runs/stop_sessions',
                     '/v2/layer/checkpoint',
                 ):
-                    raise ExecutionPodError('stale_generation', 'Task Pod placement has changed')
+                    raise stale_generation(
+                        'placement_changed', 'Task Pod placement has changed',
+                        **fence_detail(binding, previous), path=path,
+                    )
                 self.confirm(key, body['lease_expires_at'])
                 if previous and not claim:
                     self.controller(previous).stop(allocation_key(previous), reason='pod_lost')
@@ -371,8 +412,9 @@ class TaskPods:
                 self.confirm(key, body['lease_expires_at'])
             controller = self.controller(binding)
             if path == '/v2/pods/ensure' and (controller.backend.root / 'stopped.json').exists():
-                raise ExecutionPodError(
-                    'stale_generation', 'Stopped Task Pod requires a new generation'
+                raise stale_generation(
+                    'stopped_pod_needs_new_generation', 'Stopped Task Pod requires a new generation',
+                    **fence_detail(binding, previous),
                 )
             local = dict(body, scratch_space_id=allocation_key(binding))
             local.pop('lease_expires_at')
@@ -399,10 +441,9 @@ class TaskPods:
 
     def pool(self, body):
         """Submit idempotent pool work; lease observations continue during image pulling."""
-        from execution_pod import ExecutionPodError
+        from execution_pod import stale_generation
         from runner_journal import save
         from task_layer import EMPTY_MANIFEST
-        import sys
         import threading
 
         pod = str(UUID(body['pod_id']))
@@ -437,7 +478,13 @@ class TaskPods:
                 or previous['scratch_space_id'] != space
                 or previous['pod_generation'] > generation
             ):
-                raise ExecutionPodError('stale_generation', 'pool allocation changed')
+                raise stale_generation(
+                    'pool_allocation_changed', 'pool allocation changed',
+                    pod_id=pod, requested_pod_generation=generation,
+                    current_pod_generation=previous['pod_generation'],
+                    current_task_id=previous['task_id'],
+                    scratch_space_matches=previous['scratch_space_id'] == space,
+                )
             if body['action'] == 'retire':
                 if previous:
                     self.controller(previous).delete(allocation_key(previous))
@@ -449,7 +496,11 @@ class TaskPods:
                 return {'retired': True}
             tombstone = marker.parent / 'retired.json'
             if tombstone.exists() and json.loads(tombstone.read_bytes()) >= generation:
-                raise ExecutionPodError('stale_generation', 'pool allocation retired')
+                raise stale_generation(
+                    'pool_allocation_retired', 'pool allocation retired',
+                    pod_id=pod, requested_pod_generation=generation,
+                    retired_pod_generation=json.loads(tombstone.read_bytes()),
+                )
             if job in self.pool_workers:
                 return {'accepted': True}
             self.pool_workers.add(job)
@@ -468,9 +519,7 @@ class TaskPods:
                     save(marker, binding)
                     self.controller(binding).ensure(settings)
             except Exception as error:
-                print(
-                    'Task Pod pool preparation failed: ' + str(error), file=sys.stderr, flush=True
-                )
+                log.warning('Task Pod pool preparation failed: ' + str(error))
             finally:
                 with lock:
                     self.pool_workers.discard(job)
@@ -482,8 +531,11 @@ class TaskPods:
         self.controllers.pop(allocation_key(binding), None)
         self.deadlines.pop((binding['pod_id'], binding['pod_generation']), None)
 
+    def space_staging(self, space):
+        return self.root / 'base-transfer' / space
+
     def staging(self, binding):
-        return self.root / 'base-transfer' / binding['scratch_space_id'] / binding['base_manifest']
+        return self.space_staging(binding['scratch_space_id'])
 
     def materialize(self, backend, guard, request):
         from base_transfer import materialize
@@ -550,7 +602,6 @@ class TaskPods:
         }
 
     def start_monitor(self):
-        import sys
         import time
         from threading import Thread
 
@@ -565,7 +616,7 @@ class TaskPods:
                 try:
                     self.last_renewals = self.renewals()
                 except Exception as exc:
-                    print('Task Pod lease renewal failed: ' + str(exc), file=sys.stderr, flush=True)
+                    log.warning('Task Pod lease renewal failed: ' + str(exc))
                 time.sleep(max(0.1, 10 - (time.monotonic() - started)))
 
         def idle():
@@ -575,20 +626,14 @@ class TaskPods:
                 try:
                     expire_transfers(self.root / 'base-transfer', time.time() - 3600)
                 except OSError as exc:
-                    print(
-                        'Space Base staging cleanup failed: ' + str(exc),
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                    log.warning('Space Base staging cleanup failed: ' + str(exc))
                 for controller in list(self.controllers.values()):
                     if controller.backend.binding['task_id'] is None:
                         continue
                     try:
                         controller.stop_idle()
                     except Exception as exc:
-                        print(
-                            'Task Pod idle check failed: ' + str(exc), file=sys.stderr, flush=True
-                        )
+                        log.warning('Task Pod idle check failed: ' + str(exc))
                 time.sleep(30)
 
         Thread(target=monitor, name='task-pod-leases', daemon=True).start()
@@ -758,9 +803,14 @@ def prepare_node_cache(backend, config, pod_name, settings, check_startup):
     else:
         raise TimeoutError('Task Pod did not start its cache reader')
     if not observe_uid(backend.root, pod['metadata']['uid']):
-        from execution_pod import ExecutionPodError
+        from execution_pod import stale_generation
 
-        raise ExecutionPodError('stale_generation', 'Kubernetes Pod incarnation changed')
+        raise stale_generation(
+            'pod_incarnation_changed', 'Kubernetes Pod incarnation changed',
+            pod_id=settings['placement']['pod_id'],
+            requested_pod_generation=settings['placement']['pod_generation'],
+            pod_uid=pod['metadata']['uid'],
+        )
     node = pod['spec']['nodeName']
     args = guard_on_node(backend, node)
     binding = settings['placement']

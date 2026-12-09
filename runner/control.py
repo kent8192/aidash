@@ -20,7 +20,6 @@ import subprocess
 import sys
 import threading
 import time
-import traceback
 from urllib.parse import urlsplit, parse_qs
 import uuid
 
@@ -29,8 +28,12 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from allocation_usage import AllocationJournal, FINALIZER
 from runner_journal import Rejected, identity, save, sync_directory
+import runner_log
+from runner_log import get_logger
 from execution_pod import (ExecutionPodController, ExecutionPodError, PodStartupWait, preview_ingress_from_legacy,
                            v2_network_policy, v2_preview_ingress, quantity_bytes)
+
+log = get_logger('control')
 
 TERMINAL = {"completed", "cancelled", "failed", "uncertain"}
 # A document operation's time follows its work (#1168 decision 6): this start-up
@@ -231,12 +234,11 @@ class Runner(AllocationJournal):
             self.verified = self.python_verified = False
             self.probe = None
             proof_failure = str(failure) or type(failure).__name__
-            print(f"Deployment Administrator: isolation proof failed, so new work is refused: {proof_failure}",
-                  file=sys.stderr, flush=True)
+            log.warning(f"Deployment Administrator: isolation proof failed, so new work is refused: {proof_failure}")
         try:
             self.retire_admission_probes()
         except Exception as failure:
-            print(f"Admission probe retirement failed: {failure}", file=sys.stderr, flush=True)
+            log.warning(f"Admission probe retirement failed: {failure}")
         self.recover(resume=self.proven)
         from task_pods import TaskPods
         self.task_pods = TaskPods(self)
@@ -251,6 +253,7 @@ class Runner(AllocationJournal):
         self.task_pods.start_monitor()
         threading.Thread(target=self.allocation_loop, daemon=True).start()
         threading.Thread(target=self.uncertain_output_loop, daemon=True).start()
+        threading.Thread(target=self.reader_sweep_loop, daemon=True).start()
 
     def operation_files(self):
         for path in self.root.glob("*.json"):
@@ -271,6 +274,17 @@ class Runner(AllocationJournal):
                 self.allocation_harvested(record, idle=record['status'] != 'uncertain' and record.get('writer_frozen') is True)
             if resume and record["status"] not in TERMINAL and record["status"] != "awaiting_files":
                 self.start(record["operation_id"])
+
+    def reader_sweep_loop(self):
+        """Remove finished checkpoint readers now and every five minutes (#1411)."""
+        while True:
+            if self.execution_pods.config.get('enabled'):
+                try:
+                    self.execution_pods.sweep_finished_readers()
+                except Exception as failure:
+                    print('Checkpoint reader sweep failed: ' + (str(failure) or type(failure).__name__),
+                          file=sys.stderr, flush=True)
+            time.sleep(300)
 
     def uncertain_output_loop(self):
         while True:
@@ -328,12 +342,12 @@ class Runner(AllocationJournal):
                                                  files=[], displays=[], truncated=True)
                             proof = self.output_digest(record)
                             self.update(operation, acknowledged=True, acknowledged_output_digest=proof)
-                            print(f"Deployment Administrator: discarded unreadable output for {operation}", file=sys.stderr, flush=True)
+                            log.warning(f"Deployment Administrator: discarded unreadable output for {operation}")
                 finally:
                     with self.lock:
                         self.active.discard(operation)
             except Exception as error:
-                print(f"Uncertain output recovery {path.stem}: {error}", file=sys.stderr, flush=True)
+                log.warning(f"Uncertain output recovery {path.stem}: {error}")
 
     def verify_isolation(self):
         operation = str(uuid.uuid4())
@@ -491,8 +505,7 @@ class Runner(AllocationJournal):
             self.task_admission_waiting = False
             self.execution_pods.admitted = False
             self.execution_pods.admission_error = str(failure) or type(failure).__name__
-            print('Execution Pod admission failed: ' + self.execution_pods.admission_error,
-                  file=sys.stderr, flush=True)
+            log.warning('Execution Pod admission failed: ' + self.execution_pods.admission_error)
             return
         for attempt in range(3):
             allocation = str(uuid.uuid4())
@@ -543,7 +556,7 @@ class Runner(AllocationJournal):
         self.execution_pods.admitted = error is None
         self.execution_pods.admission_error = error
         if error:
-            print('Execution Pod admission failed: ' + error, file=sys.stderr, flush=True)
+            log.warning('Execution Pod admission failed: ' + error)
 
     def path(self, operation):
         return self.root / f"{identity(operation)}.json"
@@ -1053,6 +1066,8 @@ class Runner(AllocationJournal):
                   'container_id': container_id, 'epoch': epoch, 'image': image,
                   'cluster_node': pod['spec']['nodeName']}
         if action == 'v2_limits':
+            from execution_pod import pod_cpu_millis
+            fields['cpu_millis'] = pod_cpu_millis(settings)
             node = self.kube_json(['get', 'node', record['cluster_node'], '-o', 'json'])
             fields['node_allocatable_bytes'] = int(quantity_bytes(node['status']['allocatable']['memory']))
         return self.guard(record, action, protocol='aidash-runner/2', pod_name=name,
@@ -1169,7 +1184,7 @@ class Runner(AllocationJournal):
                                 self.close_allocation(record)
                             except Exception as cleanup_error:
                                 error = cleanup_error
-                            print(f"Deployment Administrator: awaiting Python Pod deletion for {operation}: {error}", file=sys.stderr, flush=True)
+                            log.warning(f"Deployment Administrator: awaiting Python Pod deletion for {operation}: {error}")
                             last_warning = now
                     time.sleep(1)
         finally:
@@ -1500,7 +1515,7 @@ class Runner(AllocationJournal):
             try:
                 collected = self.collect_through_collector(record)
             except Exception as error:
-                print(f"Collector harvest {record['operation_id']}: {error}", file=sys.stderr, flush=True)
+                log.warning(f"Collector harvest {record['operation_id']}: {error}")
         if collected is None:
             if self.guard(record, 'status').get('termination_confirmed') is not True:
                 raise Rejected(409, 'physical termination proof unavailable')
@@ -1525,7 +1540,7 @@ class Runner(AllocationJournal):
             self.close_allocation(record)
             self.update(operation, startup_cleanup_pending=False)
         except Exception as error:
-            print(f"Deployment Administrator: startup cleanup pending for {operation}: {error}", file=sys.stderr, flush=True)
+            log.warning(f"Deployment Administrator: startup cleanup pending for {operation}: {error}")
 
     def fail_start(self, operation, message):
         record = self.update(operation, status='failed', executed=False, termination_confirmed=True,
@@ -1601,7 +1616,7 @@ class Runner(AllocationJournal):
                                 self.close_allocation(record)
                             except Exception as cleanup_error:
                                 error = cleanup_error
-                            print(f"Deployment Administrator: awaiting Pod deletion for {operation}: {error}", file=sys.stderr, flush=True)
+                            log.warning(f"Deployment Administrator: awaiting Pod deletion for {operation}: {error}")
                             last_warning = now
                     time.sleep(1)
         finally:
@@ -1807,6 +1822,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if self.command == 'GET' and path == '/v2/capacity-metrics':
             return runner.task_pods.capacity_metrics()
+        if self.command == 'GET' and path == '/v2/storage-capacity':
+            return runner.execution_pods.storage_capacity()
         if self.command == 'GET' and path == '/v2/allocations':
             return runner.task_pods.allocation_list()
         if self.command == 'POST' and path == '/v3/legacy-spaces/purge':
@@ -1844,11 +1861,13 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get('Content-Length', '0'))
             if not 0 < size <= 8192:
                 raise Rejected(413, 'pool request limit')
-            return runner.task_pods.pool(json.loads(self.rfile.read(size)))
+            request = json.loads(self.rfile.read(size))
+            self.request_context = runner_log.request_context(path, request)
+            return runner.task_pods.pool(request)
         task_route = re.fullmatch(r'/v3/tasks/([0-9a-f-]{36})/(.+)', path)
         if task_route:
             path = '/v2/' + task_route[2]
-        if self.command == 'POST' and task_route and (path in ('/v2/base/has', '/v2/base/chunk', '/v2/layer/checkpoint', '/v2/layer/read', '/v2/layer/manifest', '/v2/layer/quiesce', '/v2/layer/prune', '/v2/layer/prune-chunk', '/v2/layer/release') or path in (
+        if self.command == 'POST' and task_route and (path in ('/v2/layer/checkpoint', '/v2/layer/read', '/v2/layer/manifest', '/v2/layer/quiesce', '/v2/layer/prune', '/v2/layer/prune-chunk', '/v2/layer/release') or path in (
                 '/v2/pods/ensure', '/v2/pods/stop', '/v2/pods/delete',
                 '/v2/commands/submit', '/v2/commands/result', '/v2/commands/refuse', '/v2/commands/stop',
                 '/v2/runs/cancel', '/v2/runs/stop', '/v2/runs/stop_sessions',
@@ -1864,6 +1883,7 @@ class Handler(BaseHTTPRequestHandler):
             request = json.loads(self.rfile.read(size))
             if not isinstance(request, dict):
                 raise ValueError('object required')
+            self.request_context = runner_log.request_context(urlsplit(self.path).path, request)
             return runner.task_pods.request(task_route[1], path, request, self.dispatch_pod)
         if self.command == "POST" and path == "/v1/operations":
             size = int(self.headers.get("Content-Length", "0"))
@@ -2003,6 +2023,16 @@ class Handler(BaseHTTPRequestHandler):
                                                 request.get('limit', 65536))
 
     def respond(self):
+        started = time.monotonic()
+        token = runner_log.set_trace_id(runner_log.parse_traceparent(self.headers.get('traceparent')))
+        path = urlsplit(self.path).path
+        self.request_context = runner_log.request_context(path)
+        try:
+            self.respond_inner(path, started)
+        finally:
+            runner_log.reset_trace_id(token)
+
+    def respond_inner(self, path, started):
         try:
             data, status = self.handle_request(), 200
         except ExecutionPodError as error:
@@ -2012,6 +2042,8 @@ class Handler(BaseHTTPRequestHandler):
                                             'unschedulable', 'node_lost', 'admission_unverified', 'startup_failed', 'pod_unavailable', 'pod_updating', 'node_cache_full',
                                             'change_log_unavailable') else 409)
             data = {'code': error.code, 'message': error.message}
+            if error.detail:
+                data['detail'] = error.detail
         except Rejected as error:
             data, status = ({'code': 'request_rejected', 'message': error.message}
                             if urlsplit(self.path).path.startswith(('/v2/', '/v3/')) else {'error': error.message}), error.code
@@ -2019,9 +2051,12 @@ class Handler(BaseHTTPRequestHandler):
             data, status = ({'code': 'invalid_request', 'message': str(error) or 'invalid request'}
                             if urlsplit(self.path).path.startswith(('/v2/', '/v3/')) else {'error': str(error)}), 400
         except Exception:
+            log.exception('request failed unexpectedly')
             data, status = ({'code': 'runner_unavailable', 'message': 'runner control unavailable'}
                             if urlsplit(self.path).path.startswith(('/v2/', '/v3/')) else {'error': 'runner control unavailable'}), 503
         encoded = json.dumps(data, separators=(",", ":")).encode()
+        # Logged before the write so the line exists once the client has its answer.
+        self.log_request_line(path, status, data, started)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(encoded)))
@@ -2029,14 +2064,110 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
+    def tus_respond(self):
+        """tus 1.0 receiver for Space Base blobs. Bodies are raw bytes, never JSON."""
+        from base_transfer import MAX_PATCH_BYTES, TransferError, blob_state, receive_blob
+        from node_cache import digest
+
+        headers = {'Tus-Resumable': '1.0.0', 'Cache-Control': 'no-store'}
+        # A response sent before the body is read must close the connection, or the
+        # unread bytes are parsed as the next request (or reset the peer).
+        unread = self.command == 'PATCH'
+        try:
+            if not hmac.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + self.server.runner.token):
+                raise Rejected(401, 'runner authentication required')
+            match = re.fullmatch(r'/v3/spaces/([0-9A-Fa-f-]{36})/base/blobs/([0-9a-f]{64})', urlsplit(self.path).path)
+            if match is None:
+                raise Rejected(404, 'runner route unavailable')
+            space, checksum = identity(match[1]), digest(match[2])
+            folder = self.server.runner.task_pods.space_staging(space)
+            if self.command == 'OPTIONS':
+                headers.update({'Tus-Version': '1.0.0', 'Tus-Extension': 'creation-defer-length'})
+                return self.tus_send(204, headers)
+            if self.headers.get('Tus-Resumable') != '1.0.0':
+                headers['Tus-Version'] = '1.0.0'
+                raise Rejected(412, 'Tus-Resumable 1.0.0 required')
+            if self.command == 'HEAD':
+                offset, length = blob_state(folder, checksum)
+                headers['Upload-Offset'] = str(offset)
+                if length is None:
+                    headers['Upload-Defer-Length'] = '1'
+                else:
+                    headers['Upload-Length'] = str(length)
+                return self.tus_send(200, headers)
+            try:
+                size = int(self.headers['Content-Length'])
+            except (KeyError, ValueError):
+                raise Rejected(400, 'Content-Length required') from None
+            if not 0 <= size <= MAX_PATCH_BYTES:
+                raise Rejected(413, 'Space Base segment limit')
+            body = self.rfile.read(size)
+            unread = False
+            if len(body) != size:
+                self.close_connection = True
+                return
+            if self.headers.get('Content-Type') != 'application/offset+octet-stream':
+                raise Rejected(415, 'application/offset+octet-stream required')
+            try:
+                offset = int(self.headers['Upload-Offset'])
+                declared = self.headers.get('Upload-Length')
+                length = None if declared is None else int(declared)
+            except (KeyError, ValueError):
+                raise Rejected(400, 'Upload-Offset and Upload-Length must be integers') from None
+            if offset < 0 or (length is not None and length < 0):
+                raise Rejected(400, 'negative Upload-Offset or Upload-Length')
+            headers['Upload-Offset'] = str(receive_blob(folder, checksum, offset, length, body))
+            return self.tus_send(204, headers)
+        except TransferError as error:
+            status, code, message = error.status, error.code, error.message
+        except Rejected as error:
+            status, code, message = error.code, 'request_rejected', error.message
+        except (ValueError, KeyError, TypeError) as error:
+            status, code, message = 400, 'invalid_request', str(error) or 'invalid request'
+        except Exception:
+            status, code, message = 503, 'runner_unavailable', 'runner control unavailable'
+        if unread:
+            self.close_connection = True
+            headers['Connection'] = 'close'
+        encoded = json.dumps({'code': code, 'message': message}, separators=(',', ':')).encode()
+        headers['Content-Type'] = 'application/json'
+        self.tus_send(status, headers, b'' if self.command == 'HEAD' else encoded, len(encoded))
+
+    def tus_send(self, status, headers, body=b'', length=None):
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        if status != 204:
+            self.send_header('Content-Length', str(len(body) if length is None else length))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def log_request_line(self, path, status, data, started):
+        # One logfmt line per request, after the status is known. Logging never fails the request.
+        try:
+            task_route = re.fullmatch(r'/v3/tasks/[0-9a-f-]{36}/(.+)', path)
+            level = runner_log.request_level(self.command, path, status, task_route and '/v2/' + task_route[1])
+            if log.isEnabledFor(level):
+                code = data.get('code') if status >= 400 and isinstance(data, dict) else None
+                log.log(level, runner_log.request_line(
+                    self.command, path, status, int((time.monotonic() - started) * 1000),
+                    self.request_context, code, runner_log.current_trace_id()))
+        except Exception:
+            pass
+
     do_POST = respond
     do_GET = respond
+    do_HEAD = tus_respond
+    do_PATCH = tus_respond
+    do_OPTIONS = tus_respond
 
     def log_message(self, *_):
         pass
 
 
 def main():
+    runner_log.configure()
     try:
         profile = json.loads(Path(os.environ["AIDASH_CAPABILITY_PROFILE"]).read_bytes())
         config = dict(profile, **profile["runner"])
@@ -2048,8 +2179,9 @@ def main():
         # Recovered commands are watched on non-daemon threads. An exception
         # that ends startup after they began would otherwise leave this process
         # alive and serving nothing, so leave explicitly and let it restart.
-        traceback.print_exc()
-        sys.stderr.flush()
+        log.critical('Runner control failed to start', exc_info=True)
+        for handler in log.handlers + log.parent.handlers:
+            handler.flush()
         os._exit(1)
 
 

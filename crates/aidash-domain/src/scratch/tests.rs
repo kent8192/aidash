@@ -134,6 +134,43 @@ fn named_space_membership_uses_the_conversation_starter() {
 }
 
 #[test]
+fn a_duty_refusal_names_the_space_and_why() {
+	use chrono::{TimeZone, Utc};
+	let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+	let mut space = ScratchSpace {
+		is_default: false,
+		id: uuid::Uuid::nil(),
+		node: crate::nodes::NodeName::derived("scratch-test"),
+		name: "Reports".into(),
+		creator: "alice".into(),
+		members: BTreeSet::from(["bob".into()]),
+		state: ScratchState::Active,
+		revision: 0,
+		wipe_generation: 0,
+		wipe_completed_generation: 0,
+		settings: ScratchSettings::default(),
+		created_at: now,
+		last_used_at: now,
+	};
+	assert_eq!(space.duty_refusal("alice"), None);
+	assert_eq!(space.duty_refusal("bob"), None);
+	assert_eq!(
+		space.duty_refusal("eve").as_deref(),
+		Some("the Requester is no longer a member of the Duty's Scratch Space \"Reports\"")
+	);
+	space.state = ScratchState::Cleared;
+	assert_eq!(
+		space.duty_refusal("alice").as_deref(),
+		Some("the Duty's Scratch Space \"Reports\" was cleared and can no longer be used")
+	);
+	space.tombstone();
+	assert_eq!(
+		space.duty_refusal("alice").as_deref(),
+		Some("the Duty's Scratch Space \"Reports\" was deleted")
+	);
+}
+
+#[test]
 fn a_cleared_space_is_not_a_deleted_one() {
 	// An automatic wipe leaves the space `cleared`; only `tombstone` marks a
 	// deletion, so decision 6 refuses writing only after that (#724).

@@ -3,10 +3,10 @@ use aidash_domain::registry::{
 	Entry,
 	bindings::{QualifiedRef, builtin_agents},
 };
-pub use aidash_domain::tool::conductor::{ID, VERSION};
+pub use aidash_domain::tool::conductor::{ID, TOPOLOGY_VERSION, VERSION};
 use aidash_domain::{
 	exposure::ExposurePolicy,
-	tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION, TASK_PLANNING_VERSION},
+	tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, TOOLS},
 };
 use serde_json::json;
 pub const GUIDE: &str = "aidash.conducting-guide";
@@ -17,9 +17,11 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
 	let guide_text = include_str!("conducting-guide.md");
-	let mut instructions = if matches!(
+	let mut instructions = if version == VERSION {
+		include_str!("conducting-guide-0.1.4.txt").to_owned()
+	} else if matches!(
 		version,
-		VERSION | TASK_PLANNING_VERSION | HANDOFF_VERSION | PLANNING_VERSION
+		TOPOLOGY_VERSION | HANDOFF_VERSION | PLANNING_VERSION
 	) {
 		let (intro, choices) = guide_text
 			.split_once("## Choose the structure\n")
@@ -28,7 +30,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 			.split_once("## Write the Topology document\n")
 			.expect("the Conducting guide has a Topology format section");
 		let mut plan = include_str!("conducting-plan.txt").to_owned();
-		if matches!(version, VERSION | TASK_PLANNING_VERSION) {
+		if version == TOPOLOGY_VERSION {
 			let (_, examples) = plan
 				.split_once("## Recommended Topologies for concrete tasks")
 				.expect("the planning guide has Topology examples");
@@ -37,12 +39,12 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 				include_str!("conducting-task-planning.md"),
 			);
 		}
-		if matches!(version, VERSION | TASK_PLANNING_VERSION | HANDOFF_VERSION) {
+		if matches!(version, TOPOLOGY_VERSION | HANDOFF_VERSION) {
 			let (format_intro, format_rest) = remainder
-				.split_once("## People, draft Agents and other Nodes")
+				.split_once("## People, External Agents and other Nodes")
 				.expect("the Conducting guide explains addressed questions");
 			format!(
-				"{intro}{plan}\n{}\n## Write the Topology document\n{format_intro}{}\n## People, draft Agents and other Nodes{format_rest}",
+				"{intro}{plan}\n{}\n## Write the Topology document\n{format_intro}{}\n## People, External Agents and other Nodes{format_rest}",
 				include_str!("conducting-handoffs.md"),
 				include_str!("conducting-thread-example.md"),
 			)
@@ -63,11 +65,13 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 		json!({"kind":"skill","target":{"registry_deployment":node,"id":GUIDE,"version":version}}),
 	];
 	let mut exposure = ExposurePolicy::Legacy;
+	let mut plan_tools: &[&str] = &[];
 	if version == VERSION {
 		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
 			skill_bytes: 50_000,
 			..Default::default()
 		});
+		plan_tools = TASK_PLAN_TOOLS;
 		bindings[0]["exposure"] = json!("eager");
 		bindings.push(json!({"kind":"tool","target":builtin_agents::page_target(node)}));
 		bindings.extend(
@@ -79,7 +83,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 			.map(|target| json!({"kind":"tool","target":target})),
 		);
 	}
-	for &name in aidash_domain::tool::conductor::TOOLS {
+	for &name in TOOLS.iter().chain(plan_tools) {
 		let mut binding =
 			json!({"kind":"tool","target":QualifiedRef::builtin(node,name),"alias":name});
 		if exposure.is_deferred() {
@@ -114,14 +118,12 @@ mod tests {
 	#[test]
 	fn page_reading_is_deferred_and_the_existing_guide_stays_resident() {
 		let [guide, agent] = definitions("aidash://test").unwrap();
-		let [previous, _] =
-			definitions_for_version("aidash://test", TASK_PLANNING_VERSION).unwrap();
 		assert_eq!(
 			guide.config["instructions"]
 				.as_str()
 				.unwrap()
 				.strip_suffix(include_str!("conducting-request-research.md")),
-			previous.config["instructions"].as_str()
+			Some(include_str!("conducting-guide-0.1.4.txt"))
 		);
 		assert_eq!(agent.config["exposure"]["version"], "deferred@1");
 		assert_eq!(agent.config["bindings"][0]["exposure"], "eager");
@@ -217,7 +219,8 @@ mod tests {
 		let [previous, previous_agent] = definitions_for_version(node, PREVIOUS_VERSION).unwrap();
 		let [planning, planning_agent] = definitions_for_version(node, PLANNING_VERSION).unwrap();
 		let [handoff, handoff_agent] = definitions_for_version(node, HANDOFF_VERSION).unwrap();
-		let [revised, revised_agent] = definitions(node).unwrap();
+		let [revised, revised_agent] = definitions_for_version(node, TOPOLOGY_VERSION).unwrap();
+		let [current, current_agent] = definitions(node).unwrap();
 		assert_eq!(
 			previous.config["instructions"],
 			include_str!("conducting-guide.md")
@@ -238,11 +241,20 @@ mod tests {
 		assert!(text.contains("## Recommended Topologies for concrete tasks"));
 		assert!(!text.contains("Start from one Agent"));
 		assert!(text.contains("## Write the Topology document"));
+		assert_eq!(
+			current.config["instructions"].as_str().unwrap(),
+			format!(
+				"{}{}",
+				include_str!("conducting-guide-0.1.4.txt"),
+				include_str!("conducting-request-research.md")
+			)
+		);
 		for (guide, agent) in [
 			(previous, previous_agent),
 			(planning, planning_agent),
 			(handoff, handoff_agent),
 			(revised, revised_agent),
+			(current, current_agent),
 		] {
 			assert_eq!(
 				agent.config["bindings"][0]["target"]["version"],

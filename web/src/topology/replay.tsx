@@ -4,6 +4,7 @@ import { transportGeneration } from "../transport";
 import { useI18n } from "../ui";
 import { readReplay } from "./api";
 import { TopologyFrame } from "./picture";
+import { TaskPlanGraph } from "./task-plan";
 import type { Topology } from "./document";
 function changedElements(before?: Topology, after?: Topology) {
   const old = new Map(
@@ -18,6 +19,11 @@ function changedElements(before?: Topology, after?: Topology) {
     .map((el) => el.id);
   if (JSON.stringify(before?.shape) !== JSON.stringify(after?.shape))
     ids.push("shape");
+  if (
+    JSON.stringify(before?.load_balancing ?? []) !==
+    JSON.stringify(after?.load_balancing ?? [])
+  )
+    ids.push("load_balancing");
   if (
     JSON.stringify([
       before?.entry_points,
@@ -196,7 +202,11 @@ export function ThreadReplay({
       </ol>
       {mark && (
         <div role="status">
-          <strong>{mark.summary}</strong>
+          <strong>
+            {mark.kind === "task_plan_revision" && snap.task_plan
+              ? t("task_plan_revision") + " " + snap.task_plan.plan.revision
+              : mark.summary}
+          </strong>
           {changes?.removed.map((id) => (
             <p className="text-destructive" key={id}>
               {t("topRemoved")} · {id}
@@ -207,6 +217,9 @@ export function ThreadReplay({
             <p key={n}>{why}</p>
           ))}
         </div>
+      )}
+      {snap.task_plan && (
+        <TaskPlanGraph id={id} snapshot={snap.task_plan} canWrite={false} />
       )}
       <TopologyFrame
         snapshot={snap}

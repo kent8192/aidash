@@ -67,6 +67,7 @@ pub struct ScratchOperatorPolicy {
 	pub docker_tenants: std::collections::BTreeSet<String>,
 	pub tenant_hosts: std::collections::BTreeMap<String, Vec<String>>,
 	pub tenant_images: std::collections::BTreeMap<String, Vec<String>>,
+	pub task_pods: aidash_domain::scratch::execution_pod::PodCapacityPolicy,
 }
 pub use crate::apps::identity::serializers::settings::{OidcConfig, SessionConfig};
 
@@ -172,6 +173,7 @@ impl Config {
 			.map_err(|_| Error::Invalid("the dashboard origin is not an HTTP(S) URL".into()))?;
 		let preview = settings.preview.configured(&dashboard_origin)?;
 		let node = &settings.deployment;
+		node.task_pods.validate()?;
 		let web_dir = settings.core.base_dir.join(&node.web_dir);
 		Ok(Self {
 			smtp: node.smtp.clone(),
@@ -197,6 +199,7 @@ impl Config {
 				docker_tenants: node.scratch_docker_tenants.iter().cloned().collect(),
 				tenant_hosts: node.scratch_tenant_hosts.clone(),
 				tenant_images: node.scratch_tenant_images.clone(),
+				task_pods: node.task_pods.clone(),
 			},
 			deployment: aidash_domain::nodes::DeploymentId::parse(&node.id)?,
 			endpoint: node.endpoint.clone(),

@@ -1,13 +1,15 @@
 mod compositions;
 mod joins;
+mod limits;
 mod shapes;
 mod simulator;
+mod work_queues;
 
 use super::*;
 use serde_json::{Value, json};
 
 fn agent(id: &str) -> Value {
-	json!({"id":id,"agent":"worker@1","role":"Work","why":"standard"})
+	json!({"id":id,"agent":"worker@1","why":"standard"})
 }
 
 fn one() -> Value {
@@ -54,7 +56,6 @@ fn one_round_trips_and_matches_schema() {
 #[test]
 fn size_counts_bytes_before_parsing_and_text_counts_scalars() {
 	let mut doc = one();
-	doc["participants"][0]["role"] = json!("界".repeat(2000));
 	doc["participants"][0]["why"] = json!("界".repeat(500));
 	let mut input = doc.to_string();
 	input.push_str(&" ".repeat(MAX_DOCUMENT_BYTES - input.len()));
@@ -63,12 +64,10 @@ fn size_counts_bytes_before_parsing_and_text_counts_scalars() {
 		parse(&("!".repeat(MAX_DOCUMENT_BYTES + 1)), &STAGE_ONE).unwrap_err()[0].code,
 		"document_size"
 	);
-	doc["participants"][0]["role"] = json!("界".repeat(2001));
 	doc["participants"][0]["why"] = json!("界".repeat(501));
 	doc["why_entry_exit"] = json!("　 ");
 	let e = errors(&doc);
 	for (code, path) in [
-		("role_length", "/participants/0/role"),
 		("why_length", "/participants/0/why"),
 		("why_length", "/why_entry_exit"),
 	] {
@@ -100,7 +99,7 @@ fn vocabulary_is_decoded_before_host_support_is_checked() {
 	for (key, value) in [
 		("person", json!("requester")),
 		("node", json!("remote")),
-		("draft", json!({"policy":"p","instructions":"work"})),
+		("external_agent", json!("claude-code@1.0.0")),
 	] {
 		let mut doc = one();
 		let p = doc["participants"][0].as_object_mut().unwrap();
@@ -202,8 +201,8 @@ fn asked_spoke_can_return_without_being_an_exit_but_passed_work_cannot() {
 #[test]
 fn people_nodes_and_board_rules_use_the_written_relations() {
 	let mut doc = one();
-	doc["participants"] = json!([agent("a"),{"id":"b","node":"remote","role":"answer","why":"standard"},
-        {"id":"c","person":"requester","role":"approve","why":"standard"}]);
+	doc["participants"] = json!([agent("a"),{"id":"b","node":"remote","why":"standard"},
+        {"id":"c","person":"requester","why":"standard"}]);
 	let mut thread = link();
 	thread["participants"] = json!(["a", "b", "c"]);
 	thread["writers"] = json!(["a"]);
@@ -243,14 +242,13 @@ fn people_nodes_and_board_rules_use_the_written_relations() {
 }
 
 #[test]
-fn agent_only_stage_refuses_people_nodes_and_drafts() {
+fn agent_only_stage_refuses_people_nodes_and_external_agents() {
 	for participant in [
-		json!({"id":"a","person":"requester","role":"Approve","why":"standard"}),
-		json!({"id":"a","node":"remote","role":"Answer","why":"standard"}),
+		json!({"id":"a","person":"requester","why":"standard"}),
+		json!({"id":"a","node":"remote","why":"standard"}),
 		json!({
 			"id":"a",
-			"draft":{"policy":"standard","instructions":"Answer"},
-			"role":"Answer",
+			"external_agent":"claude-code@1.0.0",
 			"why":"standard"
 		}),
 	] {
@@ -569,10 +567,10 @@ fn a_second_handoff_waits_for_the_other_handoffs_copies() {
 }
 
 #[test]
-fn replacing_a_changed_role_needs_its_own_reason() {
+fn replacing_a_changed_agent_needs_its_own_reason() {
 	let original = parse(&one().to_string(), &STAGE_THREE).unwrap();
 	let mut edited = one();
-	edited["participants"][0]["role"] = json!("Review this draft.");
+	edited["participants"][0]["agent"] = json!("reviewer@2");
 	let changed = parse(&edited.to_string(), &STAGE_THREE).unwrap();
 	assert_eq!(
 		team::stale_reason(&original, &changed).as_deref(),
@@ -590,7 +588,8 @@ fn replacing_a_changed_role_needs_its_own_reason() {
 #[test]
 fn concurrent_handoffs_to_one_node_keep_their_own_returns() {
 	let mut doc = one();
-	doc["participants"][0] = json!({"id":"a","node":"aidash://peer/brave-otter-k3m9q2xa","role":"Audit","why":"Keeps the receipts."});
+	doc["participants"][0] =
+		json!({"id":"a","node":"aidash://peer/brave-otter-k3m9q2xa","why":"Keeps the receipts."});
 	let doc = parse(&doc.to_string(), &STAGE_THREE).unwrap();
 	let first = uuid::Uuid::from_u128(1);
 	let second = uuid::Uuid::from_u128(2);

@@ -103,20 +103,17 @@ pub async fn start_conducted_handoff(
 		)
 		.await
 		.map_err(|error| Error::Invalid(format!("handoff: {error:?}")))?;
-		let agent_task = handoff["task_id"]
-			.as_str()
-			.and_then(|id| Uuid::parse_str(id).ok())
-			.or_else(|| {
-				handoff["team_tasks"]
-					.as_array()
-					.and_then(|tasks| tasks.first())
-					.and_then(|task| task.as_str())
-					.and_then(|id| Uuid::parse_str(id).ok())
-			})
+		// Every Topology runs as a team (#1384), so the hand-over names the
+		// member Tasks the Conductor waits on.
+		let team_tasks: Vec<Uuid> = serde_json::from_value(handoff["team_tasks"].clone())
+			.map_err(|error| Error::Invalid(format!("handoff: {error}")))?;
+		let agent_task = *team_tasks
+			.first()
 			.ok_or_else(|| Error::Refused("The hand-over created no Agent Task.".into()))?;
 		// The worker would park the Conductor after a hand-over; do it here so
 		// the test's `worker_once` leases the Agent, never the Conductor.
-		run.recovery.handoff_task = Some(agent_task);
+		run.recovery.team_wait = true;
+		run.recovery.team_tasks = team_tasks;
 		run.suspend(|resume| WaitingState::TaskWait {
 			wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
 			cursor: 0,
@@ -156,4 +153,100 @@ pub async fn start_conducted_handoff(
 		agent_task,
 		agent_run,
 	})
+}
+
+impl super::StepAuthority {
+	/// Exercise the host's Task Plan operations under an admitted Conductor's lease.
+	/// A test can verify the runtime while the model-facing guide is being evaluated.
+	pub async fn task_plan_call(
+		&self,
+		f: &Federation,
+		run: &Run,
+		operation: &str,
+		input: serde_json::Value,
+		key: &str,
+	) -> Result<serde_json::Value> {
+		if !aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&operation) {
+			return Err(Error::Forbidden);
+		}
+		// The harness opens the execution lease again before dispatching a tool.
+		{
+			let mut access = self.0.access.write().await;
+			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+		}
+		let result = self.0.conduct(f, run, operation, input, key).await;
+		let mut access = self.0.access.write().await;
+		if access.tx.is_active() {
+			access.suspend().await?;
+		}
+		result
+	}
+
+	/// Run one of the Conductor's team operations (`goal_propose`,
+	/// `topology_check`, `topology_apply`, `work_handoff`) under its lease with a call key the
+	/// caller chooses, so a test can replay the key as a retried call would
+	/// (#1439). Not a production entry point.
+	pub async fn team_call(
+		&self,
+		f: &Federation,
+		run: &Run,
+		operation: &str,
+		input: serde_json::Value,
+		key: &str,
+	) -> Result<serde_json::Value> {
+		if !matches!(
+			operation,
+			"goal_propose" | "topology_check" | "topology_apply" | "work_handoff"
+		) {
+			return Err(Error::Forbidden);
+		}
+		{
+			let mut access = self.0.access.write().await;
+			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+		}
+		let result = self.0.conduct(f, run, operation, input, key).await;
+		let mut access = self.0.access.write().await;
+		if access.tx.is_active() {
+			access.suspend().await?;
+		}
+		result
+	}
+
+	/// `team_stop` as the Conductor Run calls it.
+	pub async fn team_stop(
+		&self,
+		f: &Federation,
+		run: &Run,
+		reason: &str,
+		key: &str,
+	) -> Result<serde_json::Value> {
+		{
+			let mut access = self.0.access.write().await;
+			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+		}
+		let result = self
+			.0
+			.conduct(
+				f,
+				run,
+				"team_stop",
+				serde_json::json!({"reason":reason}),
+				key,
+			)
+			.await;
+		let mut access = self.0.access.write().await;
+		if access.tx.is_active() {
+			access.suspend().await?;
+		}
+		result
+	}
+}
+
+/// Run one Work Queue evaluation pass, exactly as the server's 5 s loop does
+/// (#1403). Lets an end-to-end test scale and dispatch a queue on demand
+/// instead of waiting for the loop. Not a production entry point: no route
+/// calls it.
+#[doc(hidden)]
+pub async fn work_queue_evaluation_pass(f: &Federation) -> Result<()> {
+	conductor::work_queues::evaluation_pass(f).await
 }

@@ -27,6 +27,15 @@ fn plain_log(line: &str) -> String {
 	plain
 }
 
+/// Whether `metrics` (Prometheus text) has a `name{...}` line carrying every label and ending in `value`.
+fn series_present(metrics: &str, name: &str, labels: &[&str], value: &str) -> bool {
+	metrics.lines().any(|line| {
+		line.starts_with(&format!("{name}{{"))
+			&& labels.iter().all(|label| line.contains(label))
+			&& line.ends_with(value)
+	})
+}
+
 #[rstest]
 #[case::reinhardt_runserver(false)]
 #[case::standalone_api_server(true)]
@@ -90,10 +99,7 @@ async fn native_http_server_initializes_routes_authentication_and_persistence(
 		app.probes.get("/api/state").await.unwrap().status_code(),
 		404
 	);
-	let metrics = app.metrics.get("/metrics").await.unwrap();
-	assert_eq!(metrics.status_code(), 200);
-	let metrics = metrics.text();
-	for (name, labels, value) in [
+	let expected = [
 		(
 			"axum_http_requests_total",
 			[
@@ -119,15 +125,28 @@ async fn native_http_server_initializes_routes_authentication_and_persistence(
 			["method=\"GET\"", "endpoint=\"/api/threads/{id}\""].as_slice(),
 			" 0",
 		),
-	] {
-		assert!(
-			metrics
-				.lines()
-				.any(|line| line.starts_with(&format!("{name}{{"))
-					&& labels.iter().all(|label| line.contains(label))
-					&& line.ends_with(value)),
-			"{metrics}"
-		);
+	];
+	// Metrics leave the process through periodic OTLP exports, so poll the receiver.
+	let metrics = app
+		.metrics
+		.wait_until(
+			|text| {
+				expected
+					.iter()
+					.all(|(name, labels, value)| series_present(text, name, labels, value))
+					&& text
+						.lines()
+						.any(|line| line == "aidash_sse_reconcile_interval_seconds 2")
+					&& text
+						.lines()
+						.any(|line| line == "aidash_sse_backpressure_timeout_seconds 7")
+			},
+			std::time::Duration::from_secs(20),
+		)
+		.await
+		.unwrap_or_else(|last| panic!("expected series were not exported: {last}"));
+	for (name, labels, value) in expected {
+		assert!(series_present(&metrics, name, labels, value), "{metrics}");
 	}
 	let log = app.log();
 	let response_logs: Vec<_> = log

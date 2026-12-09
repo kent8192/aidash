@@ -34,7 +34,7 @@ async fn two_native_replicas_and_a_restart_retain_the_first_trusted_runner_insta
 	confirm(&restarted, &deployment, winner).await.unwrap();
 	assert!(matches!(
 		confirm(&restarted, &deployment, rejected).await,
-		Err(Error::External(_))
+		Err(Error::Internal(_))
 	));
 	// A failure cannot mutate the first pin; it remains recoverable by restoring that journal.
 	confirm(&restarted, &deployment, winner).await.unwrap();

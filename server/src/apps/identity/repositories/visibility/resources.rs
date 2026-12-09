@@ -29,6 +29,12 @@ impl ResourceVisibilityScope for Reads<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn message_delivery_visible(&mut self, message: &Message) -> Result<bool> {
+		self.access
+			.message_delivery_visible(message)
+			.await
+			.map_err(Into::into)
+	}
 	async fn output_visible(&mut self, thread: Uuid, kind: &str, id: Uuid) -> Result<bool> {
 		self.access
 			.output_visible(thread, kind, id)
@@ -97,6 +103,12 @@ impl ResourceVisibilityScope for NativeReads<'_> {
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool> {
 		self.access
 			.decide(resource, action)
+			.await
+			.map_err(Into::into)
+	}
+	async fn message_delivery_visible(&mut self, message: &Message) -> Result<bool> {
+		self.access
+			.message_delivery_visible(message)
 			.await
 			.map_err(Into::into)
 	}

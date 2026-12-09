@@ -123,7 +123,7 @@ impl Repository {
 			if *forbidden {
 				Err(Error::Forbidden)
 			} else {
-				Err(Error::External(format!("fault:{name}")))
+				Err(Error::Internal(format!("fault:{name}")))
 			}
 		} else {
 			Ok(())
@@ -336,7 +336,7 @@ async fn external_failures_keep_their_identity_without_impersonating_withdrawal(
 ) {
 	repository.0.lock().unwrap().failure = Some((boundary.into(), false));
 	assert!(
-		matches!(run(&repository).await,Err(Error::External(message)) if message==format!("fault:{boundary}"))
+		matches!(run(&repository).await,Err(Error::Internal(message)) if message==format!("fault:{boundary}"))
 	);
 	let trace = repository.0.lock().unwrap();
 	assert!(!trace.calls.contains(&"withdraw".into()));
@@ -502,7 +502,7 @@ async fn a_shell_writer_is_not_confirmed_stopped_by_a_python_freeze_claim(reposi
 	repository.0.lock().unwrap().observed =
 		json!({"status":"completed","writer_frozen":true,"termination_confirmed":false});
 	assert!(
-		matches!(run(&repository).await,Err(Error::External(message)) if message=="invalid runner operation state")
+		matches!(run(&repository).await,Err(Error::Internal(message)) if message=="invalid runner operation state")
 	);
 	let trace = repository.0.lock().unwrap();
 	assert!(trace.saved.is_empty());

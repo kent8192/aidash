@@ -545,7 +545,7 @@ async fn card(
 	let sql = Query::select()
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("task_id").is_in(ids.into_iter().map(Expr::value)))
+		.and_where(Expr::col("task_id").is_in(ids.iter().copied().map(Expr::value)))
 		.and_where(approval_wait())
 		.and_where(Expr::col("pending_human_request_id").is_null())
 		.to_string(PostgresQueryBuilder);
@@ -602,6 +602,17 @@ async fn card(
 		.scalar_optional(&mut **access.tx)
 		.await?
 		.unwrap_or(row.created_at);
+	let capacity_wait = native::query_scalar::<String>(
+		&Query::select()
+			.column(Alias::new("reason"))
+			.from(Alias::new("execution_task_capacity_waits"))
+			.and_where(Expr::col("task_id").is_in(ids.iter().copied().map(Expr::value)))
+			.order_by(Alias::new("since"), reinhardt::query::Order::Asc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
 	let closes_at = if row.conducted
 		&& row.closed_at.is_none()
 		&& root.status == aidash_domain::TaskStatus::Failed
@@ -632,6 +643,7 @@ async fn card(
 		last_changed_at: last,
 		closed_at: at,
 		closes_at,
+		capacity_wait,
 	}))
 }
 

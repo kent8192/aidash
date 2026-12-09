@@ -71,6 +71,19 @@ pub struct ThreadVisibility {
 	pub node_readable: bool,
 }
 
+/// A person's queue limit edit (ADR 0193). A missing `max_concurrency`
+/// clears the limit; `expected_revision` is the limit revision the person
+/// read (0 when none was set).
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct QueueLimitInput {
+	pub expected_revision: i64,
+	#[serde(default)]
+	pub max_concurrency: Option<u32>,
+	#[serde(default)]
+	pub why_limit: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SaveTopology {

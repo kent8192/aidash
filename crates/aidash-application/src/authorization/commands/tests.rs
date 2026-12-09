@@ -44,7 +44,7 @@ impl Scope {
 	fn call(&mut self, name: &str) -> Result<()> {
 		self.calls.push(name.into());
 		if self.failure.as_deref() == Some(name) {
-			return Err(Error::External(format!("fault:{name}")));
+			return Err(Error::Internal(format!("fault:{name}")));
 		}
 		Ok(())
 	}
@@ -221,7 +221,7 @@ async fn failed_ports_preserve_the_error_and_stop_admission_at_that_boundary(
 	let data = json!({"key":"id"});
 	scope.failure = Some(failure.into());
 	assert!(
-		matches!(prepare(&mut scope,input(&data)).await,Err(Error::External(message)) if message==format!("fault:{failure}"))
+		matches!(prepare(&mut scope,input(&data)).await,Err(Error::Internal(message)) if message==format!("fault:{failure}"))
 	);
 	assert_eq!(scope.calls.last().unwrap(), failure);
 }
@@ -237,7 +237,7 @@ async fn revoked_builtin_stops_durable_replay_before_reading_saved_result(mut sc
 	scope.failure = Some("builtin:thread_message".into());
 	assert!(matches!(
 		prepare(&mut scope, input(&data)).await,
-		Err(Error::External(_))
+		Err(Error::Internal(_))
 	));
 	assert_eq!(
 		scope.calls,

@@ -6,27 +6,27 @@
         {
           "id": "a",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         },
         {
           "id": "b",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         },
         {
           "id": "c",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         }
       ],
       "shape": {
-        "tree": { "root": "a", "children": { "a": ["b"], "b": ["c"] } },
+        "tree": {
+          "root": "a",
+          "children": {
+            "a": ["b"],
+            "b": ["c"]
+          }
+        },
         "why": "standard"
       },
       "threads": [
@@ -60,20 +60,19 @@
         {
           "id": "a",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         },
         {
           "id": "b",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         }
       ],
       "shape": {
-        "ring": { "order": ["a", "b"], "rounds": 2 },
+        "ring": {
+          "order": ["a", "b"],
+          "rounds": 2
+        },
         "why": "standard"
       },
       "threads": [
@@ -107,19 +106,20 @@
         {
           "id": "a",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         },
         {
           "id": "b",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         }
       ],
-      "shape": { "mesh": { "members": ["a", "b"] }, "why": "standard" },
+      "shape": {
+        "mesh": {
+          "members": ["a", "b"]
+        },
+        "why": "standard"
+      },
       "threads": [
         {
           "id": "link-ab",
@@ -146,27 +146,24 @@
         {
           "id": "a",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         },
         {
           "id": "b",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         },
         {
           "id": "c",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         }
       ],
       "shape": {
-        "board": { "members": ["a", "b", "c"], "wake": "named" },
+        "board": {
+          "members": ["a", "b", "c"],
+          "wake": "named"
+        },
         "why": "standard"
       },
       "threads": [
@@ -200,22 +197,24 @@
         {
           "id": "a",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         },
         {
           "id": "b",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         }
       ],
       "shape": {
         "parallel": [
-          { "one": "a", "why": "standard" },
-          { "one": "b", "why": "standard" }
+          {
+            "one": "a",
+            "why": "standard"
+          },
+          {
+            "one": "b",
+            "why": "standard"
+          }
         ],
         "why": "standard"
       },
@@ -233,22 +232,16 @@
         {
           "id": "a",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         },
         {
           "id": "b",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         },
         {
           "id": "c",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         }
       ],
@@ -256,12 +249,21 @@
         "series": [
           {
             "parallel": [
-              { "one": "a", "why": "standard" },
-              { "one": "b", "why": "standard" }
+              {
+                "one": "a",
+                "why": "standard"
+              },
+              {
+                "one": "b",
+                "why": "standard"
+              }
             ],
             "why": "standard"
           },
-          { "one": "c", "why": "standard" }
+          {
+            "one": "c",
+            "why": "standard"
+          }
         ],
         "why": "standard"
       },
@@ -296,30 +298,33 @@
         {
           "id": "a",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         },
         {
           "id": "b",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         },
         {
           "id": "c",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         }
       ],
       "shape": {
         "substitute": {
-          "in": { "star": { "hub": "a", "spokes": ["b"] }, "why": "standard" },
+          "in": {
+            "star": {
+              "hub": "a",
+              "spokes": ["b"]
+            },
+            "why": "standard"
+          },
           "replace": "b",
-          "with": { "chain": ["b", "c"], "why": "standard" }
+          "with": {
+            "chain": ["b", "c"],
+            "why": "standard"
+          }
         },
         "why": "standard"
       },
@@ -354,21 +359,20 @@
         {
           "id": "a",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         },
         {
           "id": "b",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         }
       ],
       "shape": {
         "loop": {
-          "body": { "chain": ["a", "b"], "why": "standard" },
+          "body": {
+            "chain": ["a", "b"],
+            "why": "standard"
+          },
           "rounds": 1
         },
         "why": "standard"
@@ -404,22 +408,27 @@
         {
           "id": "a",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         },
         {
           "id": "b",
           "agent": "research@1.0.0",
-          "role": "Check the report",
-          "tools": [],
           "why": "standard"
         }
       ],
       "shape": {
         "overlay": [
-          { "chain": ["a", "b"], "why": "standard" },
-          { "star": { "hub": "a", "spokes": ["b"] }, "why": "standard" }
+          {
+            "chain": ["a", "b"],
+            "why": "standard"
+          },
+          {
+            "star": {
+              "hub": "a",
+              "spokes": ["b"]
+            },
+            "why": "standard"
+          }
         ],
         "why": "standard"
       },

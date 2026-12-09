@@ -1,4 +1,9 @@
-import { shapeName, type Shape, type Topology } from "./document.ts";
+import {
+  shapeName,
+  type QueuedShape,
+  type Shape,
+  type Topology,
+} from "./document.ts";
 export type Region = {
   name: string;
   why: string;
@@ -6,28 +11,61 @@ export type Region = {
   children: Region[];
   rounds?: number;
   copies?: number;
+  queue?: string;
   source: Shape;
 };
+const isQueuedShape = (value: unknown): value is QueuedShape =>
+  typeof value === "object" &&
+  value !== null &&
+  "queue" in value &&
+  typeof (value as QueuedShape).queue === "string" &&
+  "body" in value;
 export function region(shape: Shape): Region {
-  const children =
-    "series" in shape
-      ? shape.series
-      : "parallel" in shape
-        ? shape.parallel
-        : "overlay" in shape
-          ? shape.overlay
-          : "substitute" in shape
-            ? [shape.substitute.in, shape.substitute.with]
-            : "loop" in shape
-              ? [shape.loop.body]
-              : [];
+  const queue =
+    "parallel" in shape && !Array.isArray(shape.parallel)
+      ? shape.parallel.queue
+      : undefined;
+  let children: Region[] = [];
+  if ("series" in shape) {
+    children = shape.series.map(region);
+  } else if ("parallel" in shape) {
+    children = Array.isArray(shape.parallel)
+      ? shape.parallel.map(region)
+      : [region(shape.parallel.body)];
+  } else if ("overlay" in shape) {
+    children = shape.overlay.map(region);
+  } else if ("substitute" in shape) {
+    children = [shape.substitute.in, shape.substitute.with].map(region);
+  } else if ("loop" in shape) {
+    children = [region(shape.loop.body)];
+  } else if ("star" in shape) {
+    children = shape.star.spokes.filter(isQueuedShape).map((spoke) => {
+      const bodyRegion = region(spoke.body);
+      if (bodyRegion.queue !== undefined) {
+        return {
+          source: spoke.body,
+          name: "queue",
+          why: spoke.body.why,
+          ids: [],
+          children: [bodyRegion],
+          queue: spoke.queue,
+        };
+      }
+      return { ...bodyRegion, queue: spoke.queue };
+    });
+  }
   const ids =
     "one" in shape
       ? [shape.one]
       : "chain" in shape
         ? shape.chain
         : "star" in shape
-          ? [shape.star.hub, ...shape.star.spokes]
+          ? [
+              shape.star.hub,
+              ...shape.star.spokes.filter(
+                (spoke): spoke is string => typeof spoke === "string",
+              ),
+            ]
           : "ring" in shape
             ? shape.ring.order
             : "tree" in shape
@@ -46,7 +84,8 @@ export function region(shape: Shape): Region {
     name: shapeName(shape),
     why: shape.why,
     ids: [...new Set(ids)],
-    children: children.map(region),
+    children,
+    queue,
     rounds:
       "loop" in shape
         ? shape.loop.rounds
@@ -91,6 +130,7 @@ export function layout(doc: Topology) {
         return value;
       }
       return JSON.stringify([
+        r.queue ?? null,
         names(r.source),
         ids.map((id) => ({ ...definitions.get(id), id: undefined })),
         doc.threads
@@ -168,10 +208,16 @@ export function roundLabels(
   doc: Pick<Topology, "shape" | "entry_points" | "exit_points">,
 ) {
   function expand(s: Shape): Ports {
+    if ("parallel" in s && !Array.isArray(s.parallel))
+      return expand(s.parallel.body);
     if ("series" in s || "parallel" in s || "overlay" in s) {
-      const parts = (
-        "series" in s ? s.series : "parallel" in s ? s.parallel : s.overlay
-      ).map(expand);
+      const list =
+        "series" in s
+          ? s.series
+          : "parallel" in s
+            ? (s.parallel as Shape[])
+            : s.overlay;
+      const parts = list.map(expand);
       const entry =
         "parallel" in s
           ? parts.flatMap((p) => p.entry)
@@ -227,7 +273,13 @@ export function roundLabels(
         backs: last ? [[last, first, s.ring.rounds]] : [],
       };
     }
-    const id = "star" in s ? s.star.hub : "tree" in s ? s.tree.root : s.one;
+    if ("star" in s) {
+      const backs = s.star.spokes.flatMap((spoke) =>
+        typeof spoke === "string" ? [] : expand(spoke.body).backs,
+      );
+      return { entry: [s.star.hub], exit: [s.star.hub], backs };
+    }
+    const id = "tree" in s ? s.tree.root : s.one;
     return { entry: [id], exit: [id], backs: [] };
   }
   const backs = new Map(

@@ -12,6 +12,7 @@ fn scratch_read(path: &str, offset: Option<u64>, max_bytes: Option<usize>) -> Sc
 		offset,
 		max_bytes,
 		page: None,
+		task: None,
 	}
 }
 
@@ -93,6 +94,7 @@ fn line_search(limit: Option<usize>, cursor: Option<String>) -> ScratchSearch {
 		glob: Some("*.rs".into()),
 		cursor,
 		limit,
+		task: None,
 	}
 }
 
@@ -215,6 +217,7 @@ async fn a_path_search_lists_matching_paths_from_the_manifest() {
 			glob: Some("src/*.rs".into()),
 			cursor: None,
 			limit: Some(1),
+			task: None,
 		},
 		limits(32_768),
 	)
@@ -238,6 +241,7 @@ async fn a_path_search_lists_matching_paths_from_the_manifest() {
 			glob: Some("src/*.rs".into()),
 			cursor: result["next_cursor"].as_str().map(str::to_owned),
 			limit: Some(1),
+			task: None,
 		},
 		limits(32_768),
 	)

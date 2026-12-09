@@ -545,6 +545,7 @@ fn halts_and_tick_statuses_round_trip() {
 		Halt::RequesterLeft,
 		Halt::AgentVersionUnusable,
 		Halt::ThreadDeleted,
+		Halt::ScratchSpaceUnusable,
 		Halt::TenantDeleted,
 	] {
 		assert_eq!(Halt::parse(halt.as_str()).unwrap(), halt);

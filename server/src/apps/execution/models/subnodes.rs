@@ -47,20 +47,22 @@ pub struct SubnodeRecord {
 }
 
 impl SubnodeRecord {
-	/// The Threads of the Subnodes `run` created or works in, ended ones included.
+	/// The Run's Subnodes and the Threads of its explicitly delivered inputs.
+	/// The flag marks the latter so the provenance walk also checks Thread policy.
 	pub(crate) async fn threads_of_run(
 		tx: impl crate::database::native::Executor,
 		tenant: &str,
 		run: Uuid,
-	) -> crate::Result<Vec<Uuid>> {
+	) -> crate::Result<Vec<(Uuid, bool)>> {
 		let own = Query::select()
 			.column(Alias::new("thread_id"))
 			.from(Alias::new("authorization_execution"))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.to_owned();
-		crate::database::native::query_scalar(
+		crate::database::native::query_as(
 			&Query::select()
 				.column(Alias::new("thread_id"))
+				.expr_as(Expr::val(false), Alias::new("delivered_input"))
 				.from(Alias::new("subnodes"))
 				.and_where(Expr::col("tenant").eq(tenant))
 				.and_where(
@@ -68,9 +70,17 @@ impl SubnodeRecord {
 						.eq(Expr::value(run))
 						.or(Expr::col("thread_id").in_subquery(own)),
 				)
+				.union_all(
+					super::RunInput::delivered_inputs(run)
+						.column(("messages", "thread_id"))
+						.expr(Expr::val(true))
+						.distinct()
+						.to_owned(),
+				)
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_all(tx)
+		.columns(&["thread_id", "delivered_input"])
+		.fetch_all(tx)
 		.await
 	}
 

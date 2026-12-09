@@ -165,10 +165,21 @@ impl RemoteCommandEffects for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn record(&mut self, thread: Uuid, kind: &str, id: Uuid) -> Result<Value> {
-		self.access
-			.thread_record(thread, kind, id)
-			.await
-			.map_err(Into::into)
+		let source = self.confirmed_input.map_or(thread, |input| input.thread);
+		let mut record = self.access.thread_record(source, kind, id).await?;
+		if let Some(input) = self.confirmed_input {
+			if kind == "attachment" {
+				input.check_attachment(id, &record)?;
+			} else if let Some(files) = record["attachments"].as_array_mut() {
+				files.retain(|file| {
+					input
+						.attachments
+						.iter()
+						.any(|pin| file["id"] == json!(pin.id))
+				});
+			}
+		}
+		Ok(record)
 	}
 	async fn children(&mut self, thread: Uuid, parent: Uuid) -> Result<Value> {
 		self.access
@@ -313,6 +324,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 							task,
 							owner,
 							&reason,
+							None,
 						)
 						.await?;
 					}
@@ -388,6 +400,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						task,
 						owner,
 						&message.text,
+						Some(message.message_id),
 					)
 					.await?;
 					(json!(message), Some(message.message_id))

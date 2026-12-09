@@ -36,7 +36,30 @@ pub struct Notice {
 	pub messages: Vec<String>,
 }
 
+pub const CIRCULAR_WAIT: &str = "This ask would create a circular wait.";
+
 impl Work {
+	/// Report cycles among actual outstanding asks after work changes hands.
+	pub fn wait_cycle(&self) -> Option<Vec<&str>> {
+		let participants: Vec<_> = self.waiting.iter().map(String::as_str).collect();
+		let by_id: BTreeMap<_, _> = participants
+			.iter()
+			.enumerate()
+			.map(|(index, id)| (*id, index))
+			.collect();
+		let mut edges = vec![vec![]; participants.len()];
+		for piece in &self.pieces {
+			if let Some(asker) = piece.asker.as_deref()
+				&& let (Some(&from), Some(&to)) =
+					(by_id.get(asker), by_id.get(piece.holder.as_str()))
+			{
+				edges[from].push(to);
+			}
+		}
+		super::task_plan::find_cycle(&edges)
+			.map(|cycle| cycle.into_iter().map(|index| participants[index]).collect())
+	}
+
 	pub fn unfinished(&self, member: &str) -> bool {
 		self.waiting.contains(member) || self.pieces.iter().any(|p| p.holder == member)
 	}
@@ -120,7 +143,7 @@ impl Work {
 		let mut checked = BTreeSet::new();
 		while let Some(participant) = pending.pop() {
 			if participant == from {
-				return Err("This ask would create a circular wait.");
+				return Err(CIRCULAR_WAIT);
 			}
 			if self.waiting.contains(participant) && checked.insert(participant) {
 				pending.extend(self.pieces.iter().filter_map(|piece| {
@@ -437,10 +460,61 @@ pub const TOOLS: &[&str] = &[
 	"work_return",
 	"write_note",
 	"topology_request",
+	"queue_enqueue",
 ];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedSlot {
+	pub queue: String,
+	pub members: BTreeSet<String>,
+	pub entries: BTreeSet<String>,
+	pub exits: BTreeSet<String>,
+	pub upstream: BTreeSet<String>,
+}
+
+/// Extract every declared Work Queue slot and its derived subgraph boundaries
+/// directly from `doc.shape` (ADR 0193).
+pub fn queued_slots(doc: &Topology) -> Vec<QueuedSlot> {
+	let mut check = Check::default();
+	for p in &doc.participants {
+		check.kinds.insert(p.id(), p.kind());
+	}
+	expand(doc, &mut check)
+		.queues
+		.into_iter()
+		.map(|q| QueuedSlot {
+			queue: q.queue.into(),
+			members: q.members.into_iter().map(Into::into).collect(),
+			entries: q.entries.into_iter().map(Into::into).collect(),
+			exits: q.exits.into_iter().map(Into::into).collect(),
+			upstream: q.upstream.into_iter().map(Into::into).collect(),
+		})
+		.collect()
+}
+
+/// Check whether `caller` is permitted to enqueue waves into `queue`.
+/// Upstream feeders (such as a `star` hub) may enqueue; Participants inside
+/// the queued body itself may not self-enqueue directly (ADR 0193).
+pub fn can_enqueue(doc: &Topology, caller: &str, queue: &str) -> bool {
+	queued_slots(doc).iter().any(|slot| {
+		slot.queue == queue && slot.upstream.contains(caller) && !slot.members.contains(caller)
+	})
+}
+
 pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
-	let mut names = vec!["work_return", "topology_request"];
+	let slots = queued_slots(doc);
+	// Ephemeral Work Queue child Tasks settle their item when their Run completes;
+	// exposing persistent-seat `work_return` would put the child into `team_wait`
+	// and wake the Conductor mid-wave instead of settling the queue item.
+	let in_queue = slots.iter().any(|slot| slot.members.contains(id));
+	let mut names = if in_queue {
+		vec!["topology_request"]
+	} else {
+		vec!["work_return", "topology_request"]
+	};
+	let may_enqueue = slots
+		.iter()
+		.any(|slot| slot.upstream.contains(id) && !slot.members.contains(id));
 	for (name, available) in [
 		(
 			"ask",
@@ -460,6 +534,7 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 				.iter()
 				.any(|l| l.writers.iter().any(|w| w == id)),
 		),
+		("queue_enqueue", may_enqueue),
 	] {
 		if available {
 			names.push(name);
@@ -533,6 +608,15 @@ fn units(doc: &Topology) -> BTreeMap<String, (serde_json::Value, String)> {
 			doc.why_entry_exit.clone(),
 		),
 	);
+	for lb in &doc.load_balancing {
+		units.insert(
+			format!("load_balancing/{}", lb.queue),
+			(
+				json!({"queue": lb.queue, "source": lb.source, "scaling": lb.scaling, "completion_criteria": lb.completion_criteria}),
+				lb.why.clone(),
+			),
+		);
+	}
 	units
 }
 /// Identify an edited unit whose rationale was carried over verbatim. Shape
@@ -545,6 +629,27 @@ pub fn stale_reason(old: &Topology, new: &Topology) -> Option<String> {
 			.is_some_and(|(v, r)| v != &value && r == &reason)
 			.then_some(path)
 	})
+}
+
+/// Threads whose writers the new document widened. A writer it adds is a
+/// writing right the Conductor cannot grant alone: the requester approves it,
+/// or the change is refused with a rule to ask them (ADR 0193). A new Thread
+/// introduces its writers too; removing a writer or keeping the set is not a
+/// widening.
+pub fn widened_writers(old: &Topology, new: &Topology) -> Vec<String> {
+	new.threads
+		.iter()
+		.filter_map(|thread| {
+			let widened = match old.threads.iter().find(|saved| saved.id == thread.id) {
+				None => !thread.writers.is_empty(),
+				Some(previous) => thread
+					.writers
+					.iter()
+					.any(|writer| !previous.writers.contains(writer)),
+			};
+			widened.then(|| thread.id.clone())
+		})
+		.collect()
 }
 
 pub fn change_reasons(old: Option<&Topology>, new: &Topology) -> Vec<String> {

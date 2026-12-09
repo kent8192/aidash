@@ -697,10 +697,11 @@ impl QualifiedRef {
 				"subnode_task" => "1.4.0",
 				"workspace_read" | "task_create" | "task_delegate" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_read"
-				| "file_search" | "memory_mutate" | "duty_create" | "duty_update" => "1.2.0",
+				| "file_search" | "memory_mutate" | "duty_create" | "duty_update"
+				| "agent_discover" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "skill_read" | "agent_discover" | "goal_propose" | "work_handoff" => "1.1.0",
+				| "skill_read" | "goal_propose" | "work_handoff" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),

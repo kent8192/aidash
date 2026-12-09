@@ -225,8 +225,10 @@ fn persisted_semantic_decode_errors_keep_the_internal_error_boundary(#[case] sou
 fn stalled_streams_retry_like_provider_transport_timeouts() {
 	// Arrange
 	let stalled = Error::from(aidash_application::Error::InferenceStalled);
-	let timeout = Error::from(aidash_application::Error::External(
-		"model inference timed out".into(),
+	let timeout = Error::from(aidash_application::Error::upstream(
+		aidash_application::upstream::Service::ModelProvider,
+		"infer",
+		"model inference timed out",
 	));
 	// Act
 	let classify = crate::apps::execution::repositories::worker::classify_failure;
@@ -482,4 +484,44 @@ async fn repeated_connection_failures_cannot_keep_holding_lease_recoveries() {
 	advance(Duration::from_secs(30)).await;
 	outage.note(&error, 30);
 	assert!(outage.holds_recoveries(30));
+}
+
+/// #1430: a refusal in step admission names its check. One a person can lift pauses the Run; one
+/// nobody can lift fails it. Neither is the bare, unnamed `Forbidden` that paused a Conductor
+/// forever.
+#[test]
+fn step_admission_refusals_pause_or_fail_by_whether_a_person_can_lift_them() {
+	use aidash_application::{
+		authorization::worker_entry::{policy_refusal, unliftable_refusal},
+		recovery::{AuthorityFailure, ExecutionFailure},
+	};
+	let classify = crate::apps::execution::repositories::worker::classify_failure;
+	for check in ["run.read", "registry.read", "message read", "authorize"] {
+		let failure = classify(&Error::from(policy_refusal(check)));
+		assert!(
+			matches!(
+				&failure,
+				ExecutionFailure::Authority(AuthorityFailure::Denied(Some(refusal)))
+					if refusal.tool == "step admission" && refusal.action.as_deref() == Some(check)
+			),
+			"{check}: {failure:?}"
+		);
+	}
+	for check in [
+		"local_lease",
+		"scratch_space",
+		"require_node_inputs",
+		"message read",
+	] {
+		let failure = classify(&Error::from(unliftable_refusal(check, "gone")));
+		assert!(
+			matches!(
+				&failure,
+				ExecutionFailure::Other(message)
+					if message.starts_with(&format!("conflict: step admission: {check} refused"))
+					|| message.contains(&format!("step admission: {check} refused"))
+			),
+			"{check}: {failure:?}"
+		);
+	}
 }

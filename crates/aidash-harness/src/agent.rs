@@ -414,6 +414,17 @@ impl<'a> Executor<'a> {
 		let mut fixable = vec![false; end - cursor];
 		let response_epoch = run.state.tool()?.response_epoch;
 		for index in cursor..end {
+			// Argument text that was not a JSON object leaves a fresh batch and is rejected on
+			// the sequential path, before any other check (#1193).
+			if let Some(message) = calls[index].unparsed_arguments() {
+				if !resumed {
+					end = index;
+					break;
+				}
+				denied[index - cursor] = Some(message.to_owned());
+				fixable[index - cursor] = true;
+				continue;
+			}
 			// A person's decision is read before the gate, which would refuse the call again.
 			let key = format!("{}:{response_epoch}:{index}", run.id);
 			if let Some(declined) = run
@@ -433,9 +444,11 @@ impl<'a> Executor<'a> {
 			let call = &calls[index];
 			// A call with wrong arguments leaves a fresh batch and is rejected on the sequential
 			// path, as an authority denial does (#1165).
-			if let Err(Error::Invalid(message)) =
-				check_call_arguments(&tool(call)?.specification().parameters, &call.arguments)
-			{
+			if let Err(Error::Invalid(message)) = check_call_arguments(
+				&call.name,
+				&tool(call)?.specification().parameters,
+				&call.arguments,
+			) {
 				if !resumed {
 					end = index;
 					break;
@@ -638,16 +651,13 @@ impl<'a> Executor<'a> {
 					}
 				}
 				Err(error) => {
-					if failure.is_none() || !matches!(&error, Error::External(_)) {
+					if failure.is_none() || !error.is_external() {
 						failure = Some(error);
 					}
 				}
 			}
 		}
-		if failure
-			.as_ref()
-			.is_some_and(|error| !matches!(error, Error::External(_)))
-		{
+		if failure.as_ref().is_some_and(|error| !error.is_external()) {
 			return Err(failure.expect("present"));
 		}
 		if let Some((message, count, retry_after)) = retry {
@@ -1242,7 +1252,8 @@ impl<'a> Executor<'a> {
 				Ok(_) => Err(Error::Conflict("run cancelled during context summary".into())),
 				Err(error) => Err(error),
 			},
-			result = provider.infer(request, &aidash_application::ports::NoProgress) => result,
+			// A summary has no turn in which the model could correct broken arguments (#1193).
+			result = provider.infer(request, &aidash_application::ports::NoProgress) => result.and_then(aidash_application::model_calls::require_parsed_arguments),
 		};
 		// Persist provider facts before resuming authorization or validating the
 		// summary. Refusal, truncation and post-I/O revocation still incur work.
@@ -1947,7 +1958,7 @@ impl<'a> Executor<'a> {
 				for (index, reference_only) in &page.entries {
 					let input = &inputs[*index];
 					let id = input.message_id.ok_or_else(|| {
-						Error::External("run message home delivery is pending".into())
+						Error::Unavailable("run message home delivery is pending".into())
 					})?;
 					// The same record-read path filters message.read and records the
 					// source for the later execution-boundary recheck.
@@ -2085,7 +2096,7 @@ impl<'a> Executor<'a> {
 					// explicit media selection, as with any other channel post.
 					if input.seq > context.media_inferred_seq && !input.is_channel_message() {
 						let id = input.message_id.ok_or_else(|| {
-							Error::External("run message home delivery is pending".into())
+							Error::Unavailable("run message home delivery is pending".into())
 						})?;
 						let headroom = media_headroom.saturating_sub(
 							encoded_run_message_reservation(&run_messages[..=position]),
@@ -2261,7 +2272,7 @@ impl<'a> Executor<'a> {
 				let mut result_bytes = 0_usize;
 				let mut older_results = false;
 				for input in inputs.iter().rev().filter(|input| input.is_data && input.seq <= intake_seq) {
-					let id = input.message_id.ok_or_else(|| Error::External("run message home delivery is pending".into()))?;
+					let id = input.message_id.ok_or_else(|| Error::Unavailable("run message home delivery is pending".into()))?;
 					let reference = aidash_application::execution::run_message_value(input,
 						json!({"seq":input.seq,"record":{"kind":"message","id":id}}));
 					let size = reference.to_string().len().saturating_add(1);
@@ -2563,7 +2574,7 @@ impl<'a> Executor<'a> {
 						None if matches!(error, Error::ContextOverflow) => UsageOutcome::Rejected {
 							class: "context_overflow".into(),
 						},
-						None if matches!(error, Error::ProviderRejected { .. }) => UsageOutcome::Rejected {
+						None if error.provider_refused() => UsageOutcome::Rejected {
 							class: "provider_rejected".into(),
 						},
 						// A plan call OpenAI refused, or one no Plan Connection could serve.
@@ -2755,6 +2766,7 @@ impl<'a> Executor<'a> {
 				context.goal_transcript = result.tool_calls.is_empty().then_some(goal_transcript);
 				if !result.tool_calls.is_empty() || !result.provider_activity.is_empty() {
 					context.goal_judging.consecutive_not_yet = 0;
+					run.recovery.plan_not_started_told = false;
 				}
 				run.context = context;
 				run.state = RunState::ToolCall(Box::new(ToolCallState {
@@ -3095,11 +3107,11 @@ connection: None,
 							store.save_run(run, token, "execution.media_deferred").await?;
 							return Ok(());
 						}
-						// A Conductor woken while its hand-over is out answers the person
-						// and sleeps again: the handed-over Task is no child of its Task,
-						// so without this the reply would be judged as the final answer
-						// (#1271 decision 16).
-						if run.agent_id == aidash_domain::tool::conductor::ID && run.recovery.handoff_task.is_some() {
+						// A Conductor woken while its hand-over or its team is out answers
+						// the person and sleeps again: the handed-over Tasks are no children
+						// of its Task, so without this the reply would be judged as the
+						// final answer (#1271 decision 16, #1384).
+						if run.agent_id == aidash_domain::tool::conductor::ID && (run.recovery.handoff_task.is_some() || run.recovery.team_wait) {
 							record_model_turn(run, &result.text, &[])?;
 							if !result.text.is_empty() {
 								self.publish_model_text(home.as_ref(), guard, run, token, &result.text).await?;
@@ -3185,6 +3197,44 @@ connection: None,
 						let judged_goal = home.task().await?.goal;
 						let declaration = run.context.task_outcome.clone();
 						let could_not = declaration.as_ref().is_some_and(|value| value.outcome == aidash_domain::goal::TaskOutcome::CouldNot);
+						// A Conductor whose Task Plan still has work running waits for its team
+						// instead of being judged (#1418 decisions 2 and 8).
+						if !could_not && let Some(activity) = store.task_plan_activity(run).await? {
+							// A Running Task with only Work Queue items has no member Task to
+							// wait on, but it still ends the turn without a judgment; its last
+							// item settling sends the team notice that wakes the Conductor.
+							let running = activity.tasks.iter().any(|task| matches!(task.execution.as_str(), "running" | "stopping"));
+							if !activity.wait_tasks.is_empty() || running {
+								record_model_turn(run, &result.text, &[])?;
+								if !result.text.is_empty() {
+									self.publish_model_text(home.as_ref(), guard, run, token, &result.text).await?;
+								}
+								run.recovery.team_wait = true;
+								run.recovery.team_tasks = activity.wait_tasks;
+								run.step += 1;
+								run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+									wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+									cursor: run.recovery.thread_event_cursor.unwrap_or(0),
+									resume: ResumeState::Thinking(ThinkingState::default()),
+								}));
+								store.save_run(run, token, "execution.waiting_for_team").await?;
+								return Ok(());
+							}
+							if !activity.not_started.is_empty() && !run.recovery.plan_not_started_told {
+								record_model_turn(run, &result.text, &[])?;
+								run.recovery.plan_not_started_told = true;
+								run.context.push(ContextEvent::GoalFeedback {
+									instruction: format!(
+										"Tasks not started: {}. Start them or retire them before ending the turn.",
+										activity.not_started.join(", ")
+									),
+								});
+								run.step += 1;
+								run.state = RunState::Thinking(ThinkingState::default());
+								store.save_run(run, token, "execution.plan_not_started_told").await?;
+								return Ok(());
+							}
+						}
 						let evidence = Box::pin(self.environment.goal_evidence(run, judged_goal.as_deref(), &answer.attachments)).await?;
 						// The harness's own status comes first. A publish that failed
 						// and was never retried to the same destination ends the Task
@@ -3388,6 +3438,12 @@ connection: None,
 					0 => key,
 					attempt => format!("{key}:connection:{attempt}"),
 				};
+				// Argument text that was not a JSON object is rejected before every other check:
+				// nothing could authorize, approve or run a call whose arguments are unknown (#1193).
+				if let Some(message) = call.unparsed_arguments() {
+					let message = message.to_owned();
+					return self.record_refusal(run, token, &call, cursor, message, true).await;
+				}
 				// A person's decision comes before every check, because the gate refuses the call
 				// again and would never reach a stored result. Removing it and advancing the cursor
 				// commit together in `tool_error`, so the sentence is delivered exactly once.
@@ -3421,7 +3477,7 @@ connection: None,
 				}
 				// Arguments that do not match the schema the model was shown make a Rejected Call
 				// before any check reads them (#1165).
-				if let Err(Error::Invalid(message)) = check_call_arguments(&tool.specification().parameters, &call.arguments) {
+				if let Err(Error::Invalid(message)) = check_call_arguments(&call.name, &tool.specification().parameters, &call.arguments) {
 					return self.record_refusal(run, token, &call, cursor, message, true).await;
 				}
 				let contract = tool.contract().for_call(&call.arguments);
@@ -3515,9 +3571,17 @@ connection: None,
 				// Read-only operation needs none, yet only the Tenant's own authority
 				// can tell whether its policy forbids the call outright.
                 let returning_refusal = run.state.tool()?.connection.as_ref().is_some_and(|state|state.refused.is_some());
+                // A first team that grants nothing needs no grant approval. A
+                // replacement names the requester's Topology Request, so it
+                // passes the same confirmation gate: a change that widens a
+                // Thread's writers is an authority change the Conductor cannot
+                // make alone (ADR 0193).
                 let empty_team_grants = run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply" &&
+					call.arguments["request"].is_null() &&
 					call.arguments["document"].as_str().is_some_and(aidash_domain::tool::conductor::grants_nothing);
-                if !returning_refusal && !empty_team_grants && (contract.behavior.tool_call_approval
+                let planned_node_grants = run.agent_id == aidash_domain::tool::conductor::ID && call.name == "task_plan_apply" &&
+					call.arguments["document"].as_str().is_some_and(aidash_domain::tool::conductor::plan_names_grants);
+                if !returning_refusal && !empty_team_grants && (contract.behavior.tool_call_approval || planned_node_grants
                     || (contract.behavior.read_only_operation && home.local() && guard.is_some()))
                 {
 					let page_reading = page_reading(run, &contract.identity);
@@ -3530,7 +3594,7 @@ connection: None,
 							version: reference.version.clone(),
 						}),
 						ToolIdentity::Registry(reference) => ToolCallTarget::Registry(reference.clone()),
-						ToolIdentity::Builtin(_) if run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(),"goal_propose"|"topology_apply") => ToolCallTarget::Registry(aidash_domain::registry::bindings::QualifiedRef::builtin("",&call.name).local()),
+						ToolIdentity::Builtin(_) if run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(),"goal_propose"|"topology_apply"|"task_plan_apply") => ToolCallTarget::Registry(aidash_domain::registry::bindings::QualifiedRef::builtin("",&call.name).local()),
 						ToolIdentity::Builtin(_) => return Err(Error::Invalid("builtin cannot require external tool approval".into())),
 						ToolIdentity::AgentPlugin(tool) => ToolCallTarget::AgentPlugin(tool.clone()),
 					};
@@ -3605,7 +3669,7 @@ connection: None,
 							tool_step!(*call, guard.action("human.request", "run", run.id));
 						}
 						// The person who can approve is at the Node the Run executes for.
-						let prompt = if run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply" {
+						let prompt = if planned_node_grants || (run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply") {
                             aidash_domain::tool::conductor::approval_summary(&call.arguments)
                         } else {
                             format!("Approve this exact external tool action once? Tool: {}; call: {}",target.label(),serde_json::to_string(call)?)
@@ -3795,7 +3859,7 @@ connection: None,
 					return Ok(());
 				}
 				if let FrameworkResult::Wait(seconds) = framework && !resumed_operation {
-					let handoff = run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(), "work_handoff" | "goal_propose");
+					let handoff = run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(), "work_handoff" | "goal_propose" | "task_plan_apply" | "task_plan_observe");
 					let seconds = if output["team_wait"] == true && (handoff || aidash_domain::topology::team::TOOLS.contains(&call.name.as_str())) {
                         run.recovery.team_wait = true;
                         if handoff {
@@ -4028,29 +4092,45 @@ connection: None,
 						let input = inputs.last().is_some_and(|input| input.seq > observed);
 						let ThreadEvents { mut events, dropped } = store.workspace_events(run, cursor).await?;
 						let mut returned = None;
+                        let team_was_out = run.recovery.team_wait;
                         if run.recovery.team_wait {
                             let failed = events.iter().any(|event| run.recovery.team_tasks.contains(&event.task_id)
                                 && matches!(event.status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
-                            let wake = failed || events.iter().any(|event| event.duty_event.is_some())
-                                || inputs.iter().any(|msg| msg.seq > observed && msg.wakes_team());
-                            if !wake {
+                            let duty = events.iter().any(|event| event.duty_event.is_some());
+                            let waking = || inputs.iter().filter(|msg| msg.seq > observed && msg.wakes_team());
+                            let wake = failed || duty || waking().next().is_some();
+                            // A person's message wakes the Conductor once; the team is still
+                            // out, so later waits keep watching only for its return, as a
+                            // one-Participant hand-over always did (#1271 decision 16, #1384).
+                            let person_only = run.agent_id == aidash_domain::tool::conductor::ID
+                                && wake && !failed && !duty && waking().all(|msg| !msg.is_data);
+                            if person_only {
                                 let latest = events.last().map_or(cursor, |e| e.generation);
+                                events.clear();
+                                run.recovery.thread_event_cursor = Some(latest);
+                            }
+                            // The first ceiling stays (#1418 decision 4). The cursor stays too:
+                            // only a terminal team event or a Duty event can end this wait, so
+                            // moving it would only change the saved state and activate the Run
+                            // again. At the ceiling the model wakes with the times.
+                            if !wake && chrono::Utc::now() < wake_at {
                                 let scanned = inputs.last().map_or(observed, |last| last.seq.max(observed));
                                 if let ResumeState::ToolCall(state) = &mut resume {
                                     state.included_input_seq = scanned;
                                 }
                                 run.observed_input_seq = run.observed_input_seq.max(scanned);
-                                run.recovery.thread_event_cursor = Some(latest);
                                 run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
-                                    wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
-                                    cursor: latest,
+                                    wake_at,
+                                    cursor,
                                     resume,
                                 }));
                                 store.save_run(run, token, "execution.waiting_for_team").await?;
                                 return Ok(());
                             }
-                            run.recovery.team_wait = false;
-                            run.recovery.team_tasks.clear();
+                            if !person_only {
+                                run.recovery.team_wait = false;
+                                run.recovery.team_tasks.clear();
+                            }
                         }
 						if let Some(child) = run.recovery.handoff_task {
 							let latest = events.last().map_or(cursor, |e| e.generation);
@@ -4090,7 +4170,7 @@ connection: None,
 						// The ceiling of the internal wait: the model answered while children
 						// were running and nothing has changed since. If they can still
 						// change, wait again without a model call or a step.
-						if matches!(resume, ResumeState::Thinking(_)) && !input && events.is_empty() && !remote_changed {
+						if !team_was_out && matches!(resume, ResumeState::Thinking(_)) && !input && events.is_empty() && !remote_changed {
 							if children.is_none() { children = Some(home.child_summary(run.task_id).await?); }
 							if let Some(summary) = &children
 								&& matches!(
@@ -4114,7 +4194,7 @@ connection: None,
 						// A Conductor that answered a person mid-hand-over resumes thinking, not
 						// inside `work_handoff`, so what woke it (its work return or a Duty
 						// event) comes as evidence instead.
-						let thinking_changes = matches!(resume, ResumeState::Thinking(_)) && (returned.is_some() || (run.agent_id == aidash_domain::tool::conductor::ID && run.recovery.handoff_task.is_some()));
+						let thinking_changes = matches!(resume, ResumeState::Thinking(_)) && (team_was_out || returned.is_some() || (run.agent_id == aidash_domain::tool::conductor::ID && run.recovery.handoff_task.is_some()));
 						if let Some(result) = returned { changes.push(result); }
 						if remote_changed {
 							changes.push(json!({"kind":"terminal_tasks_changed"}));
@@ -4132,14 +4212,22 @@ connection: None,
 						} else { Vec::new() };
 						// A remote Home reports no per-Task changes, so none were left out.
 						let dropped = if home.local() { dropped } else { 0 };
+						// How long each Task Plan Task has run and how long since it changed, so a
+						// quiet wake is not read as a stall (#1418 decision 6).
+						let task_plan = if home.local() { store.task_plan_activity(run).await? } else { None };
 						if let ResumeState::ToolCall(state) = &mut resume {
 							let mut result = json!({"reason":reason,"changes":changes,"dropped_changes":dropped,"open_tasks":open_tasks});
+							if let Some(plan) = &task_plan { result["task_plan"] = json!(plan); }
 							// Tasks nobody will run, so the model can hand them over or let them go.
 							if !unassigned_tasks.is_empty() { result["unassigned_tasks"] = json!(unassigned_tasks); }
 							state.wait_result = Some(result);
-						} else if (thinking_changes || matches!(resume, ResumeState::Ready(_))) && !changes.is_empty() {
+						} else if (thinking_changes || matches!(resume, ResumeState::Ready(_))) && (!changes.is_empty() || task_plan.is_some()) {
+							let payload = match &task_plan {
+								Some(plan) => json!({"reason":reason,"changes":changes,"task_plan":plan}),
+								None => json!(changes),
+							};
 							run.context.push(ContextEvent::Evidence {
-								items: vec![aidash_domain::context::EvidenceItem::new("thread_events", None, false, json!(changes))],
+								items: vec![aidash_domain::context::EvidenceItem::new("thread_events", None, false, payload)],
 							});
 						}
 						run.recovery.home_poll.observe(true);
@@ -5028,7 +5116,7 @@ fn usage_outcome(result: &Result<provider::ModelResponse>) -> UsageOutcome {
 			None if matches!(error, Error::ContextOverflow) => UsageOutcome::Rejected {
 				class: "context_overflow".into(),
 			},
-			None if matches!(error, Error::ProviderRejected { .. }) => UsageOutcome::Rejected {
+			None if error.provider_refused() => UsageOutcome::Rejected {
 				class: "provider_rejected".into(),
 			},
 			None if matches!(error, Error::Plan(_)) => UsageOutcome::Rejected {

@@ -35,6 +35,8 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
 #[serde(deny_unknown_fields)]
 pub(crate) struct EditRequest {
 	expected_revision: i64,
+	#[serde(default)]
+	task_plan: bool,
 	document: Value,
 	changes: Vec<EditChange>,
 	reason: String,
@@ -44,6 +46,8 @@ pub(crate) struct EditRequest {
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct PostedRequest {
 	pub message_id: Uuid,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub plan_review: Option<Value>,
 }
 
 pub(crate) async fn post(
@@ -79,6 +83,65 @@ async fn post_locked(
 		.await?
 		.filter(|(r, _)| r.agent_id == aidash_domain::tool::conductor::ID)
 		.ok_or(Error::Forbidden)?;
+	if edit.task_plan {
+		use crate::authorization::execution::conductor::plan;
+		if let Some(withdraw) = edit.document.get("withdraw") {
+			let id: Uuid = serde_json::from_value(withdraw.clone())?;
+			plan::withdraw(lease.access_mut(), thread, id).await?;
+			return Ok(PostedRequest {
+				message_id: id,
+				plan_review: Some(json!({"status":"withdrawn"})),
+			});
+		}
+		let sender = lease.access_mut().identity.subject.clone();
+		let review = plan::propose(
+			lease.access_mut(),
+			thread,
+			key,
+			&sender,
+			run.id,
+			edit.document,
+			&edit.reason,
+		)
+		.await?;
+		if review["status"] != "reviewing" {
+			return Ok(PostedRequest {
+				message_id: key,
+				plan_review: Some(review),
+			});
+		}
+		let text = format!(
+			"Task Plan proposal {key} from the Graph View. Read task_plan_read to review it.\n\n{}",
+			edit.reason
+		);
+		let (message, _) = posting::post(
+			&f.store,
+			Some(f),
+			lease,
+			thread,
+			ChannelMessageInput {
+				content: text,
+				idempotency_key: key,
+				attachment_ids: vec![],
+				file_versions: vec![],
+			},
+		)
+		.await?;
+		let limit = f.run_message_limit(&run).await?;
+		crate::apps::execution::models::RunInput::admit_channel_message(
+			&mut **lease.tx(),
+			f.config.deployment.as_str(),
+			&run,
+			&message.message,
+			(false, false),
+			limit,
+		)
+		.await?;
+		return Ok(PostedRequest {
+			message_id: message.message.id,
+			plan_review: Some(review),
+		});
+	}
 	let revision = crate::authorization::execution::conductor::saved(lease.access_mut(), thread)
 		.await?
 		.map_or(0, |s| s.revision);
@@ -91,11 +154,17 @@ async fn post_locked(
 		.map(serde_json::to_string)
 		.collect::<std::result::Result<Vec<_>, _>>()?
 		.join("\n");
-	let violations = aidash_domain::topology::parse(
-		&document,
-		&crate::authorization::execution::conductor::SUPPORTED,
+	let tenant = lease.access_mut().identity.tenant.clone();
+	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+		lease.tx(),
+		&tenant,
 	)
-	.err();
+	.await? as u64;
+	let support = aidash_domain::topology::Support {
+		max_rounds,
+		..crate::authorization::execution::conductor::SUPPORTED
+	};
+	let violations = aidash_domain::topology::parse(&document, &support).err();
 	let findings = violations
 		.map(|v| serde_json::to_string(&v))
 		.transpose()?
@@ -141,6 +210,7 @@ async fn post_locked(
 	}
 	Ok(PostedRequest {
 		message_id: message.message.id,
+		plan_review: None,
 	})
 }
 
@@ -175,9 +245,11 @@ pub(crate) async fn confirmed(
 	else {
 		return Ok(false);
 	};
-	// A Participant asks for a structural change. It needs the requester only
-	// when it adds tools, Secrets or another kind of Participant; a change that
-	// only removes or rearranges existing authority proceeds to the team check.
+	// A Participant asks for a structural change. It needs the requester when it
+	// adds another kind of Participant or widens a Thread's writers; a change
+	// that only removes or rearranges existing authority proceeds to the team
+	// check. Tools and Secrets live on the Registry definition, so the
+	// document's authority is its Participant kinds and its writing rights.
 	// `request_message` already proved the message belongs to this Card.
 	if message.run_id.is_some() {
 		let Some(saved) =
@@ -220,37 +292,49 @@ fn adds_authority(
 	old: &aidash_domain::topology::Topology,
 	new: &aidash_domain::topology::Topology,
 ) -> bool {
-	use std::collections::BTreeSet;
-	let tools = |doc: &aidash_domain::topology::Topology| {
-		doc.participants
-			.iter()
-			.flat_map(|p| p.tools().iter().cloned())
-			.collect::<BTreeSet<_>>()
-	};
-	let secrets = |doc: &aidash_domain::topology::Topology| {
-		doc.participants
-			.iter()
-			.flat_map(|p| p.secrets().iter().cloned())
-			.collect::<BTreeSet<_>>()
-	};
-	if !tools(new).is_subset(&tools(old)) || !secrets(new).is_subset(&secrets(old)) {
+	use aidash_domain::topology::{Participant, ParticipantKind};
+	// A writer added to a Thread is a new writing right, exactly like another
+	// kind of Participant seat: the requester approves it (ADR 0193).
+	if !aidash_domain::topology::team::widened_writers(old, new).is_empty() {
 		return true;
 	}
 	new.participants.iter().any(|participant| {
-		participant.kind() != aidash_domain::topology::ParticipantKind::Agent
-			&& !old.participants.iter().any(|previous| {
-				use aidash_domain::topology::Participant;
-				match (previous, participant) {
-					(
-						Participant::Node { id, node, .. },
-						Participant::Node {
-							id: next,
-							node: target,
-							..
-						},
-					) => id == next && node == target,
-					_ => previous.id() == participant.id() && previous.kind() == participant.kind(),
-				}
+		matches!(
+			participant.kind(),
+			ParticipantKind::Node | ParticipantKind::ExternalAgent | ParticipantKind::Person
+		) && !old
+			.participants
+			.iter()
+			.any(|previous| match (previous, participant) {
+				(
+					Participant::Node { id, node, .. },
+					Participant::Node {
+						id: next,
+						node: target,
+						..
+					},
+				) => id == next && node == target,
+				(
+					Participant::ExternalAgent {
+						id, external_agent, ..
+					},
+					Participant::ExternalAgent {
+						id: next,
+						external_agent: target,
+						..
+					},
+				) => id == next && external_agent == target,
+				// A seat that names another person asks someone else, which is
+				// the same widening as naming another Node.
+				(
+					Participant::Person { id, person, .. },
+					Participant::Person {
+						id: next,
+						person: target,
+						..
+					},
+				) => id == next && person == target,
+				_ => previous.id() == participant.id() && previous.kind() == participant.kind(),
 			})
 	})
 }

@@ -1,6 +1,7 @@
 //! Broker-owned Tenant Secret failures and where a brokered call goes
 //! (ADR 0095). A response with `x-aidash-broker-error` is the broker speaking;
 //! every other status is the tool endpoint's, passed through unchanged.
+use aidash_application::upstream::Service;
 use aidash_application::{Error, Result};
 use reqwest::header::HeaderMap;
 
@@ -123,13 +124,17 @@ impl BrokerFailure {
 			},
 			// A broker that could not reach the destination is the tool's
 			// upstream outage, as a direct call's connect failure is.
-			BrokerCode::UpstreamUnreachable => {
-				Error::External("Tenant Secret broker could not reach the tool endpoint".into())
-			}
+			BrokerCode::UpstreamUnreachable => Error::upstream(
+				Service::Broker,
+				"call Tenant Secret broker",
+				"Tenant Secret broker could not reach the tool endpoint",
+			),
 			// No tool-level rate-limit retry policy exists; keep it an outage.
-			BrokerCode::RateLimited => {
-				Error::External("Tenant Secret broker rate limited the call".into())
-			}
+			BrokerCode::RateLimited => Error::upstream(
+				Service::Broker,
+				"call Tenant Secret broker",
+				"Tenant Secret broker rate limited the call",
+			),
 		}
 	}
 }

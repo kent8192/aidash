@@ -51,6 +51,41 @@ async fn completed_command_reports_adopted_background_process() {
 	);
 }
 #[tokio::test]
+async fn a_command_that_has_not_started_shows_why_it_waits() {
+	// #1383: the reason is shown while the command waits, and only then.
+	let input = json!({});
+	let data = json!({"waiting_reason":"Scratch Space busy: 2/2 commands"});
+	for (state, shown) in [
+		("prepared", true),
+		("submitted", true),
+		("running", false),
+		("failed", false),
+		("completed", false),
+	] {
+		let mut reader = Reader {
+			bytes: vec![],
+			limit: 16,
+			reads: 0,
+		};
+		let page = result(&mut reader, &view(state, &input, &data), 0)
+			.await
+			.unwrap();
+		assert_eq!(
+			page.waiting_reason.as_deref(),
+			shown.then_some("Scratch Space busy: 2/2 commands"),
+			"{state}"
+		);
+		assert_eq!(
+			serde_json::to_value(page)
+				.unwrap()
+				.get("waiting_reason")
+				.is_some(),
+			shown,
+			"{state}"
+		);
+	}
+}
+#[tokio::test]
 async fn a_pod_python_result_exposes_the_interpreter_id() {
 	let session = Uuid::from_u128(12);
 	let input = json!({"expected_session_id": null});

@@ -1,12 +1,8 @@
 //! Resolve names under the authority of the person or policy the document names.
 use super::{Access, Error, Federation, Participant, Result, Rule, Violation};
+use crate::authorization::catalog;
 use aidash_domain::{nodes::NodeAddress, policy::SubjectKind};
 use uuid::Uuid;
-
-pub(crate) struct DraftSeat {
-	pub policy: String,
-	pub definition: aidash_domain::generation::policy::Draft,
-}
 
 struct PersonRead<'a> {
 	access: &'a mut Access,
@@ -100,8 +96,7 @@ pub(super) async fn check(
 	p: &Participant,
 	i: usize,
 	violations: &mut Vec<Violation>,
-) -> Result<Option<aidash_domain::registry::Entry>> {
-	let mut template = None;
+) -> Result<()> {
 	let mut issue = |field: &str, code, message| {
 		violations.push(Violation::new(
 			Rule::NamedEntities,
@@ -111,20 +106,7 @@ pub(super) async fn check(
 		))
 	};
 	match p {
-		Participant::Person {
-			person,
-			model,
-			tools,
-			secrets,
-			..
-		} => {
-			if model.is_some() || !tools.is_empty() || !secrets.is_empty() {
-				issue(
-					"person",
-					"person_authority",
-					"People receive questions and approvals under their own authority.",
-				);
-			}
+		Participant::Person { person, .. } => {
 			if let Some((f, run)) = live {
 				if !run.is_local(f.config.deployment.as_str()) {
 					issue(
@@ -141,77 +123,6 @@ pub(super) async fn check(
 				}
 			}
 		}
-		Participant::Draft { draft, model, .. } => {
-			let resource = crate::generation::resource(access, &draft.policy);
-			let policy = if access.decide(&resource, "generation.read").await?
-				&& access.decide(&resource, "generation.request").await?
-			{
-				match crate::generation::policy::load(
-					&mut access.tx,
-					&access.identity.tenant,
-					&draft.policy,
-					false,
-				)
-				.await
-				{
-					Ok(policy) => Some(policy),
-					Err(Error::NotFound(_)) => None,
-					Err(e) => return Err(e),
-				}
-			} else {
-				None
-			};
-			if let Some(free) = policy
-				.as_ref()
-				.filter(|p| p.spec.enabled)
-				.and_then(|p| p.spec.free_form.as_ref())
-			{
-				if model
-					.as_deref()
-					.is_some_and(|m| super::reference(m).is_none_or(|r| !free.allows(&r)))
-				{
-					issue(
-						"model",
-						"draft_model_unavailable",
-						"Choose a model allowed by the Generation policy.",
-					);
-				}
-			} else {
-				issue(
-					"draft/policy",
-					"generation_policy_unavailable",
-					"Choose an enabled Generation policy that permits writing an Agent.",
-				);
-			}
-			if let Some(policy) = policy {
-				let mut entry = policy.spec.template;
-				entry.config["instructions"] = serde_json::json!(draft.instructions);
-				if let Some(model) = model.as_deref().and_then(super::reference) {
-					entry.config["model"] = serde_json::json!(model);
-				}
-				template = Some(entry);
-			}
-
-			if aidash_domain::nonempty(&draft.instructions, "draft instructions").is_err()
-				|| draft.instructions.contains('\0')
-			{
-				issue(
-					"draft/instructions",
-					"invalid_draft_instructions",
-					"Write nonempty instructions of at most 64000 bytes without null characters.",
-				);
-			}
-		}
-		Participant::Node {
-			model,
-			tools,
-			secrets,
-			..
-		} if model.is_some() || !tools.is_empty() || !secrets.is_empty() => issue(
-			"node",
-			"receiving_authority",
-			"The receiving Node chooses its own model, tools and Secrets.",
-		),
 		Participant::Node { node, .. } => match (NodeAddress::parse(node), live) {
 			(Err(_), _) => issue(
 				"node",
@@ -257,9 +168,32 @@ pub(super) async fn check(
 				}
 			}
 		},
+		Participant::ExternalAgent { external_agent, .. } => {
+			let available = if let Some(ext_ref) = super::reference(external_agent) {
+				match catalog::entry(access, &ext_ref, "agent.execute").await {
+					Ok(entry) => entry.kind == "external_agent",
+					Err(
+						Error::NotFound(_)
+						| Error::Forbidden
+						| Error::AuthorityRefused(_)
+						| Error::Refused(_),
+					) => false,
+					Err(e) => return Err(e),
+				}
+			} else {
+				false
+			};
+			if !available {
+				issue(
+					"external_agent",
+					"external_agent_unavailable",
+					"Choose an approved External Agent version on this Node.",
+				);
+			}
+		}
 		Participant::Agent { .. } => {}
 	}
-	Ok(template)
+	Ok(())
 }
 
 impl super::WorkerAuthority {
@@ -354,9 +288,7 @@ async fn ask(
 			} else {
 				match seat {
 					Participant::Agent { agent, .. } => agent == &caller,
-					Participant::Draft { .. } => saved.draft_member.as_ref().is_some_and(|agent| {
-						agent.id == run.agent_id && agent.version == run.agent_version
-					}),
+					Participant::ExternalAgent { external_agent, .. } => external_agent == &caller,
 					_ => false,
 				}
 			};

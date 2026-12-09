@@ -11,6 +11,7 @@ use aidash_domain::{
 	semantic::Failure,
 };
 use async_trait::async_trait;
+use std::collections::BTreeSet;
 use uuid::Uuid;
 pub type RecordedRead = (Uuid, String, Uuid);
 #[async_trait]
@@ -24,6 +25,14 @@ pub trait ReadProvenanceScope: ResourceVisibilityScope {
 		Ok(false)
 	}
 	fn close_run_reads(&mut self) {}
+	/// Mark `run` as the Run whose reads the walk now checks, returning the one it replaces.
+	/// Checks that depend on which Run a record reached, such as file delivery, ask about this
+	/// Run rather than the reader's own (#1430).
+	fn enter_run(&mut self, _run: Uuid) -> Option<Uuid> {
+		None
+	}
+	/// Restore the Run [`Self::enter_run`] replaced.
+	fn leave_run(&mut self, _outer: Option<Uuid>) {}
 	async fn registry_entries(&mut self, run: Uuid) -> Result<Vec<EntityRef>>;
 	/// Whether the reader may read the definition `run` read: `registry.read` alone. A Catalog
 	/// Approval decides use, never who may read what a Run produced (#769).
@@ -42,6 +51,11 @@ pub trait ReadProvenanceScope: ResourceVisibilityScope {
 		Ok(true)
 	}
 	async fn sources(&mut self, run: Uuid) -> Result<Vec<RecordedRead>>;
+	/// The records `run` produced itself. A Run's own writes are not its Read dependencies, so
+	/// the walk skips them in `sources` at every depth, whether or not the row was recorded.
+	async fn own_outputs(&mut self, _run: Uuid) -> Result<BTreeSet<RecordedRead>> {
+		Ok(BTreeSet::new())
+	}
 	/// Whether this is the first time the walk in progress reaches `run`. A walk
 	/// passes only if every Run it reaches passes, so one look at each is enough:
 	/// a Run reached again either passed or will fail the walk anyway.

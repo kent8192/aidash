@@ -55,7 +55,7 @@ async fn service_failure_stops_and_drains_workers() {
 		Ok(())
 	});
 	supervisor.spawn_service("test service", async {
-		Err(Error::External("broker unavailable".into()))
+		Err(Error::Unavailable("broker unavailable".into()))
 	});
 
 	let result = supervisor.run(pending()).await;

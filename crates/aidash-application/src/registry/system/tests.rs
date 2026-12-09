@@ -207,6 +207,7 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 			+ NODE_TOOLS.len()
 			+ NOTIFY_TOOLS.len()
 			+ aidash_domain::tool::conductor::TOOLS.len()
+			+ aidash_domain::tool::conductor::TASK_PLAN_TOOLS.len()
 			+ aidash_domain::tool::configurator::TOOLS.len()
 			// The Workspace tools the Thread tools replace stay declared (#1008).
 			+ aidash_domain::tool::thread_tools::WORKSPACE_TOOLS.len()
@@ -288,6 +289,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
+	let topology_conductor =
+		conductor::definitions_for_version(NODE, conductor::TOPOLOGY_VERSION).unwrap();
 	let skills = skills::definitions().unwrap();
 	let memory = aidash_domain::registry::bindings::memory_defaults::definitions().unwrap();
 
@@ -302,6 +305,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
+		topology_conductor.as_slice(),
 		skills.as_slice(),
 	] {
 		assert_eq!(&declared[offset..offset + group.len()], group);
@@ -846,6 +850,40 @@ fn configurator_sandbox_metadata_is_limited_to_pinned_local_operations() {
 		},
 	] {
 		assert!(sandbox_operation(&agent, &target).is_none());
+	}
+}
+
+#[test]
+fn only_the_incremental_conductor_binds_task_plan_calls() {
+	use aidash_domain::registry::bindings::QualifiedRef;
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let current = entries(&validation, NODE).unwrap();
+	let [_, current_conductor] = conductor::definitions(NODE).unwrap();
+	let [_, topology_conductor] =
+		conductor::definitions_for_version(NODE, aidash_domain::tool::conductor::TOPOLOGY_VERSION)
+			.unwrap();
+	for operation in aidash_domain::tool::conductor::TASK_PLAN_TOOLS {
+		let id = format!("aidash.{operation}");
+		let entry = current.iter().find(|entry| entry.id == id).unwrap();
+		assert_eq!(entry.config["provider"], "core.conductor@1");
+		assert_eq!(entry.config["operation"], *operation);
+		assert!(
+			topology_conductor.config["bindings"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.all(|binding| binding["target"]["id"] != id)
+		);
+		assert_eq!(
+			current_conductor.config["bindings"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.find(|binding| binding["alias"] == *operation)
+				.unwrap()["target"],
+			serde_json::json!(QualifiedRef::builtin(NODE, operation))
+		);
 	}
 }
 

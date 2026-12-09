@@ -31,6 +31,8 @@ pub mod provider_access;
 pub mod provider_authorization;
 pub mod provider_credentials;
 pub mod recovery;
+/// Keyed suppression of repeated warnings (#1428).
+pub mod repeats;
 pub mod research;
 pub mod route_refusal;
 pub mod safety_stop;
@@ -38,6 +40,7 @@ pub mod scratch;
 pub mod site_signins;
 pub mod tenancy;
 pub mod tenant_secrets;
+pub mod upstream;
 pub mod usage;
 pub mod web_request;
 
@@ -61,8 +64,8 @@ pub enum Error {
 	Conflict(String),
 	#[error("QUEUE_LIMIT")]
 	QueueLimit,
-	#[error("Waiting for Task Pod capacity")]
-	TaskPodCapacityPending,
+	#[error("Waiting for Task Pod capacity: {}", .0.reason)]
+	TaskPodCapacityPending(CapacityPending),
 	/// Someone else decided the approval first (ADR 0135). Only a person who
 	/// may decide it now is told who and how.
 	#[error("APPROVAL_ALREADY_DECIDED")]
@@ -100,8 +103,22 @@ pub enum Error {
 	RunHidden(aidash_domain::run_state::RunReadsBlock),
 	#[error("{0}")]
 	RemoteExecutionRefused(aidash_domain::federation::execution::Refusal),
+	/// A call to an outside service failed (ADR 0196). It shows the source's
+	/// own text; the service and operation go to logs.
+	#[error(transparent)]
+	Upstream(Box<upstream::UpstreamFailure>),
+	/// An invariant this process relies on broke: a poisoned lock, an
+	/// impossible state or a value that cannot be encoded.
 	#[error("{0}")]
-	External(String),
+	Internal(String),
+	/// A local dependency this process needs is not available, such as missing
+	/// configuration or a stopped supervisor.
+	#[error("{0}")]
+	Unavailable(String),
+	/// A Runner refusal with the call it answered (#1428). It is handled
+	/// like [`Error::Upstream`]; only logs read the call.
+	#[error(transparent)]
+	Runner(Box<ports::capabilities::execution_pod::RunnerRefusal>),
 	#[error("OAuth Client secret storage is unavailable")]
 	OAuthClientSecretsUnavailable,
 	/// This Deployment's Secret Store cannot hold MCP OAuth Connections.
@@ -247,11 +264,60 @@ pub enum Error {
 }
 
 impl Error {
+	/// An outside call failed, a Runner refused, or a local failure occurred
+	/// that recovery treats the same way (ADR 0196).
+	pub fn is_external(&self) -> bool {
+		matches!(
+			self,
+			Self::Upstream(_) | Self::Internal(_) | Self::Unavailable(_) | Self::Runner(_)
+		)
+	}
+
+	/// The text of a failure that was once `External(String)`: an outside
+	/// call, a broken invariant or an unavailable dependency. Code that still
+	/// compares such text uses this so every kind takes the same branch, as
+	/// `External` did (ADR 0196).
+	pub fn flattened_text(&self) -> Option<String> {
+		match self {
+			Self::Upstream(failure) => Some(failure.to_string()),
+			Self::Internal(message) | Self::Unavailable(message) => Some(message.clone()),
+			_ => None,
+		}
+	}
+
+	/// Whether this is one of the kinds that replaced `External(String)`.
+	pub fn is_flattened(&self) -> bool {
+		matches!(
+			self,
+			Self::Upstream(_) | Self::Internal(_) | Self::Unavailable(_)
+		)
+	}
+
+	/// A failed call to an outside service, keeping its source (ADR 0196).
+	pub fn upstream(
+		service: upstream::Service,
+		operation: &'static str,
+		source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+	) -> Self {
+		Self::Upstream(Box::new(upstream::UpstreamFailure::new(
+			service, operation, source,
+		)))
+	}
+
+	/// What makes two failures "the same" for [`repeats::Repeats`]: a Runner
+	/// refusal's code and Task, otherwise the start of the message.
+	pub fn repeat_key(&self) -> String {
+		match self {
+			Self::Runner(refusal) => refusal.repeat_key(),
+			error => error.to_string().chars().take(160).collect(),
+		}
+	}
+
 	/// The transport stopped answering after dispatch. The invocation journal must
 	/// reconcile this call before another worker considers replay.
 	pub fn answer_may_be_lost(&self) -> bool {
 		match self {
-			Self::External(_) => true,
+			Self::Upstream(_) | Self::Internal(_) | Self::Unavailable(_) | Self::Runner(_) => true,
 			Self::Port(source) => {
 				source.is::<ports::capabilities::execution_pod::RunnerTimeout>()
 					|| source
@@ -260,6 +326,19 @@ impl Error {
 			}
 			_ => false,
 		}
+	}
+
+	/// The provider's refusal to take the request now (#1403).
+	pub fn provider_throttle(&self) -> Option<&recovery::ProviderThrottle> {
+		match self {
+			Self::Port(source) => source.downcast_ref(),
+			_ => None,
+		}
+	}
+
+	/// The provider answered with a refusal, including a Throttle.
+	pub fn provider_refused(&self) -> bool {
+		matches!(self, Self::ProviderRejected { .. }) || self.provider_throttle().is_some()
 	}
 
 	/// Billable usage of a completed provider call, including a terminal one.
@@ -319,3 +398,19 @@ pub mod egress;
 pub mod oauth_clients;
 pub mod provider_tools;
 pub mod subnodes;
+
+/// Why a Task waits for room for its Task Pod, and how long it has waited
+/// (#1384 decision 10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapacityPending {
+	pub reason: String,
+	pub waited_seconds: u64,
+}
+
+impl CapacityPending {
+	/// How long to wait before trying again: as long as the Task has already
+	/// waited, from 1 to 30 seconds, so the wait doubles (#1384 decision 10).
+	pub fn retry_after(&self) -> std::time::Duration {
+		std::time::Duration::from_secs(self.waited_seconds.clamp(1, 30))
+	}
+}
