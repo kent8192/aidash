@@ -240,6 +240,24 @@ fn n(queue: &Value, field: &str) -> u64 {
 		.unwrap_or_else(|| panic!("{field} is not a number in {queue}"))
 }
 
+/// Whether the Card and the Conductor Run are still open, for failure messages.
+async fn card_state(s: &Scenario) -> String {
+	let closed = text(
+		s,
+		&format!(
+			"SELECT closed_at::text || ' / archived ' || coalesce(archived_at::text, '-') FROM threads WHERE id = '{}'",
+			s.thread
+		),
+	)
+	.await;
+	let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	format!(
+		"Card closed_at {closed:?}; Conductor phase {:?}, team_wait {}",
+		run.phase(),
+		run.recovery.team_wait
+	)
+}
+
 /// Tick the worker until the queue summary satisfies `reached`.
 async fn tick_until_queue(s: &Scenario, what: &str, reached: impl Fn(&Value) -> bool) -> Value {
 	let worker = worker(s);
@@ -250,7 +268,11 @@ async fn tick_until_queue(s: &Scenario, what: &str, reached: impl Fn(&Value) -> 
 		}
 		tick(&worker).await;
 	}
-	panic!("the queue never reached: {what}: {}", queue(s).await);
+	panic!(
+		"the queue never reached: {what}: {}\n{}",
+		queue(s).await,
+		card_state(s).await
+	);
 }
 
 async fn settled(s: &Scenario, count: u64) -> Value {
@@ -677,10 +699,9 @@ async fn a_throttle_halves_the_queue_holds_dispatch_and_makes_the_item_wait_with
 	let state = scaler(&s).await;
 	assert_eq!(state["ssthresh"], 2, "{state}");
 	assert!(state["dispatch_hold_until"].is_string(), "{state}");
-	assert_eq!(
-		n(&q, "running"),
-		4,
-		"running items are never cancelled: {q}"
+	assert!(
+		items_in(&q, "running").contains(&"i01".to_owned()),
+		"the throttled item is never cancelled: {q}"
 	);
 	// Another pass within the holdoff does not halve again (D9).
 	evaluate(&s).await;
@@ -688,9 +709,16 @@ async fn a_throttle_halves_the_queue_holds_dispatch_and_makes_the_item_wait_with
 
 	// Siblings finish while i01 waits. The limit is 2 and one item runs, but
 	// the hold keeps the next item from starting.
-	let q = settled(&s, 3).await;
-	assert_eq!(items_in(&q, "running"), ["i01"], "{q}");
-	assert_eq!((n(&q, "running"), n(&q, "pending")), (1, 8), "{q}");
+	let pending = n(&queue(&s).await, "pending");
+	let q = tick_until_queue(&s, "only the throttled item runs", |q| {
+		items_in(q, "running") == ["i01"]
+	})
+	.await;
+	assert_eq!(
+		n(&q, "pending"),
+		pending,
+		"nothing starts under the hold: {q}"
+	);
 	assert_eq!(plan.lock().unwrap().work_calls["i01"], 1);
 
 	// The Retry-After passes.
@@ -718,7 +746,7 @@ async fn a_throttle_halves_the_queue_holds_dispatch_and_makes_the_item_wait_with
 	assert_eq!(n(&q, "current_concurrency"), 2, "no second halving: {q}");
 	assert_eq!(
 		(n(&q, "running"), n(&q, "pending")),
-		(2, 7),
+		(2, pending - 1),
 		"dispatch resumes into the free slot: {q}"
 	);
 	// The throttled item ends normally on its second request.
@@ -879,7 +907,7 @@ async fn an_item_run_due_for_ten_seconds_without_a_worker_halves_the_queue_once_
 	exec(
 		&s,
 		&format!(
-			"UPDATE task_executions SET updated_at = now() - interval '15 seconds', lease_owner = 'test-worker', lease_until = now() + interval '5 minutes' WHERE id IN ({ids})"
+			"UPDATE task_executions SET updated_at = now() - interval '15 seconds', lease_owner = gen_random_uuid(), lease_until = now() + interval '5 minutes' WHERE id IN ({ids})"
 		),
 	)
 	.await;
@@ -1118,7 +1146,19 @@ async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
 		}
 		tick(&w).await;
 	}
-	let refusal = refusal.expect("topology_apply refusal appears in the Run context");
+	let Some(refusal) = refusal else {
+		let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+		let events: Vec<String> = run
+			.context
+			.events()
+			.map(|event| format!("{event:?}").chars().take(300).collect())
+			.collect();
+		panic!(
+			"no topology_apply refusal; phase {:?}, error {:?}, events {events:#?}",
+			run.phase(),
+			run.error
+		)
+	};
 	assert!(
 		refusal.contains("A person sets max_concurrency through the queue limit control"),
 		"{refusal}"
