@@ -60,6 +60,7 @@ pub async fn run_reads_block(
 	scope: &mut dyn ReadProvenanceScope,
 	run: Uuid,
 ) -> Result<Option<ReadBlock>> {
+	let root = run;
 	let mut pending = vec![run];
 	let mut visited = BTreeSet::new();
 	let mut silent = None;
@@ -70,7 +71,7 @@ pub async fn run_reads_block(
 		}
 		let opened = scope.open_run_reads(run).await?;
 		let outer = scope.enter_run(run);
-		let block = one_run_reads_block(scope, run, &mut pending).await;
+		let block = one_run_reads_block(scope, run, run == root, &mut pending).await;
 		scope.leave_run(outer);
 		if opened {
 			scope.close_run_reads();
@@ -119,6 +120,7 @@ fn restore_silence(
 async fn one_run_reads_block(
 	scope: &mut dyn ReadProvenanceScope,
 	run: Uuid,
+	root: bool,
 	pending: &mut Vec<Uuid>,
 ) -> Result<Option<ReadBlock>> {
 	let mut silent = None;
@@ -134,12 +136,16 @@ async fn one_run_reads_block(
 			}
 		}
 	}
-	if !scope.semantic_reads(run).await?
+	// #1449 rig patch: a producer reached through its published output does not pass
+	// on its private semantic or Built-in Memory reads; only the walked Run's own count.
+	if root
+		&& !scope.semantic_reads(run).await?
 		&& let Some(block) = hold_or_refuse(scope, &mut silent, ReadBlock::SemanticRead)
 	{
 		return Ok(Some(block));
 	}
-	if !scope.received_semantic(run).await?
+	if root
+		&& !scope.received_semantic(run).await?
 		&& let Some(block) = hold_or_refuse(scope, &mut silent, ReadBlock::SemanticRead)
 	{
 		return Ok(Some(block));
