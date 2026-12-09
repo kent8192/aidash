@@ -2789,8 +2789,8 @@ async fn semantic_dependencies_hide_both_node_outputs_and_journals_after_source_
 		&p.aa,
 		&p.token,
 		"POST",
-		&format!("/api/threads/{thread}/messages"),
-		json!({"content":"independent-stream-tail"}),
+		&format!("/api/threads/{thread}/channel-messages"),
+		json!({"content":"independent-stream-tail","idempotency_key":uuid::Uuid::new_v4()}),
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");

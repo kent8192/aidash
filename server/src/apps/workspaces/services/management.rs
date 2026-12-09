@@ -1,7 +1,6 @@
 //! Management use cases.
 use crate::{
 	Error, Result,
-	apps::federation::remote::serializers::actions::SentResponse,
 	apps::workspaces::serializers::tasks::PageQuery,
 	apps::workspaces::serializers::tasks::TaskPage,
 	authorization::{identity::Actor, interaction},
@@ -13,7 +12,6 @@ use reinhardt::injectable;
 use uuid::Uuid;
 
 use crate::apps::workspaces::serializers::management::AbandonInput;
-use crate::apps::workspaces::serializers::management::MessageInput;
 use crate::apps::workspaces::serializers::management::ThreadInput;
 use crate::apps::workspaces::serializers::management::TitleInput;
 
@@ -213,28 +211,6 @@ impl CollaborationManagement {
 				headers.get("idempotency-key").and_then(|h| h.to_str().ok()),
 			)
 			.await
-	}
-	pub(crate) async fn message_create(
-		&self,
-		actor: Actor,
-		id: Uuid,
-		input: MessageInput,
-	) -> Result<SentResponse> {
-		if !input.attachment_ids.is_empty() {
-			return Err(Error::Invalid(
-				"thread messages do not accept run attachments".into(),
-			));
-		}
-		let f = self.runtime.clone();
-		let Some(scope) = scoped(&f, actor) else {
-			return Err(Error::Forbidden);
-		};
-		scope
-			.message_with_team(id, &input.content, input.idempotency_key, Some(&f))
-			.await?;
-		// A Root Run waiting on its team rereads its inputs only when woken.
-		f.notify.notify_waiters();
-		Ok(SentResponse { sent: true })
 	}
 	pub(crate) async fn task_abandon(
 		&self,

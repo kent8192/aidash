@@ -14,7 +14,6 @@ use reinhardt::{get, patch, post};
 use uuid::Uuid;
 
 use crate::apps::workspaces::serializers::management::AbandonInput;
-use crate::apps::workspaces::serializers::management::MessageInput;
 use crate::apps::workspaces::serializers::management::ThreadInput;
 use crate::apps::workspaces::serializers::management::TitleInput;
 use crate::apps::workspaces::services::management::CollaborationManagement;
@@ -79,20 +78,6 @@ pub async fn task_create(
 			.task_create(actor, id, request.headers.clone(), input)
 			.await,
 	)
-}
-
-#[post(
-	"/api/threads/{id}/messages",
-	name = "message-create",
-	auth = "protected"
-)]
-pub async fn message_create(
-	#[inject] service: Depends<CollaborationManagement>,
-	#[inject] actor: Actor,
-	Path(id): Path<Uuid>,
-	Json(input): Json<MessageInput>,
-) -> ViewResult<Response> {
-	crate::http::json(service.message_create(actor, id, input).await)
 }
 
 #[post("/api/tasks/{id}/abandon", name = "task-abandon", auth = "protected")]
