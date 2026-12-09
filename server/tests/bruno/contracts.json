@@ -69855,12 +69855,30 @@
         "definitions": {
           "LayerUsage": {
             "properties": {
+              "discarded_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "discarded_by": {
+                "type": ["string", "null"]
+              },
+              "layer_id": {
+                "format": "uuid",
+                "type": "string"
+              },
               "may_clear": {
+                "type": "boolean"
+              },
+              "may_discard": {
                 "type": "boolean"
               },
               "task_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "unsaved": {
+                "description": "The ended Task's checkpoint could not be saved, so its volume is kept\nuntil a person discards it (#1402).",
+                "type": "boolean"
               },
               "used_bytes": {
                 "description": "Allocated PVC bytes, absent if the measurement could not be obtained.",
@@ -69869,7 +69887,16 @@
                 "type": ["integer", "null"]
               }
             },
-            "required": ["task_id", "used_bytes", "may_clear"],
+            "required": [
+              "layer_id",
+              "task_id",
+              "used_bytes",
+              "may_clear",
+              "unsaved",
+              "may_discard",
+              "discarded_at",
+              "discarded_by"
+            ],
             "type": "object"
           }
         },
@@ -69910,6 +69937,33 @@
     },
     "source": "server/src/apps/workspaces/views/scratch.rs",
     "uuid_parameters": ["id", "task"]
+  },
+  {
+    "json": false,
+    "method": "DELETE",
+    "name": "scratch-task-layer-discard",
+    "path": "/api/scratch-spaces/{id}/task-layers/{layer}",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SentResponse": {
+            "properties": {
+              "sent": {
+                "type": "boolean"
+              }
+            },
+            "required": ["sent"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/SentResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id", "layer"]
   },
   {
     "json": false,

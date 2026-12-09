@@ -35,6 +35,7 @@ pub(crate) enum Operation {
 	Layers(Uuid),
 	SystemChanges(Uuid, Uuid),
 	ClearLayer(Uuid, Uuid),
+	DiscardLayer(Uuid, Uuid),
 	List(NodeName),
 	Limits(NodeName),
 	Read(Uuid),
@@ -46,6 +47,16 @@ pub(crate) enum Operation {
 	Clear(Uuid, ScratchClear),
 	ClearThread(Uuid),
 	Delete(Uuid, ScratchDeleteQuery),
+}
+
+/// Whether the person administers the Scratch Space: its creator, or an
+/// administrator of the node for the node's default one (#1402 decision 8).
+async fn administers(scope: &mut dyn ScratchScope, space: &ScratchSpace) -> bool {
+	if space.is_default {
+		scope.require_node_admin(&space.node).await.is_ok()
+	} else {
+		space.creator == scope.person()
+	}
 }
 
 pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
@@ -262,12 +273,14 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				})?
 			}
 			Operation::Layers(id) => {
-				app::read(&mut scope, id, now).await?;
+				let space = app::read(&mut scope, id, now).await?;
+				let administrator = administers(&mut scope, &space).await;
 				serde_json::to_value(
 					crate::apps::execution::repositories::task_pods::inspection::list(
 						&f.store,
 						scope.access,
 						id,
+						administrator,
 					)
 					.await?,
 				)?
@@ -291,6 +304,19 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					scope.access,
 					id,
 					task,
+				)
+				.await?;
+				json!({"sent":true})
+			}
+			Operation::DiscardLayer(id, layer) => {
+				let space = app::read(&mut scope, id, now).await?;
+				let administrator = administers(&mut scope, &space).await;
+				crate::apps::execution::repositories::task_pods::unsaved::discard(
+					&f.store,
+					scope.access,
+					id,
+					layer,
+					administrator,
 				)
 				.await?;
 				json!({"sent":true})

@@ -10,7 +10,7 @@ is SQL, and it cannot be reversed.
 For #1403, `workspaces/0094_task_work_queue_item` adds the nullable
 `tasks.work_queue_item_task_id` with a partial index: the Work Queue item's Task
 points at itself and every Task a Run in its tree creates inherits it.
-`execution/0248_inference_attempt_throttle` adds `throttle_status`,
+`execution/0249_inference_attempt_throttle` adds `throttle_status`,
 `retry_after_ms` and `throttled_at` to `inference_attempts`, so a Work Queue can
 count accepted responses and Throttles per item Task tree. Both are
 database-only, like `tasks.duty_id`: no ORM model maps the columns and the

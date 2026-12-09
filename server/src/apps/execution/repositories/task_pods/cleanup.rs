@@ -1,5 +1,5 @@
 //! Retire Folded bytes after the final writer and its pending checkpoints stop.
-use super::*;
+use super::{unsaved, *};
 use crate::apps::execution::models::task_pods::LayerCheckpoint;
 use crate::database::native::{Transaction, query};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
@@ -7,26 +7,27 @@ use reinhardt::query::{
 	Expr, ExprTrait as _, JoinType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
 
-/// Delete the volume of one ended Task Layer whose prune checkpoint is saved in
-/// the BlobStore (#1384 decision 6). Nothing is lost: the checkpoint and the
-/// Layer's stored versions stay until a participant clears them or the Thread
-/// is deleted, and its tree is read from them. A Layer whose last checkpoint is
-/// not in the BlobStore (a network disk) keeps its volume.
+/// Delete the volume of one ended Task Layer whose newest checkpoint is saved in
+/// the BlobStore (#1384 decision 6, #1402 decision 1). Nothing is lost: the
+/// checkpoint and the Layer's stored versions stay until a participant clears
+/// them or the Thread is deleted, and its tree is read from them. A Layer whose
+/// newest checkpoint is not in the BlobStore (a network disk) keeps its volume.
 pub(crate) async fn release(store: &Store) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 	let mut tx = store.control_pool.begin(&scope).await?;
-	let unsettled = Query::select()
-		.expr(Expr::value(1))
-		.from("execution_layer_checkpoints")
-		.and_where(Expr::col("layer_id").equals(("execution_task_layers", "id")))
-		.and_where(Expr::col("state").ne("saved"))
+	// The newest checkpoint is the prune checkpoint, a full copy of what the
+	// volume still holds, so older lost or network ones no longer matter (#1402).
+	let saved = unsaved::newest()
+		.and_where(Expr::col(("newest", "state")).eq("saved"))
 		.to_owned();
-	let saved = Query::select()
-		.expr(Expr::value(1))
-		.from("execution_layer_checkpoints")
-		.and_where(Expr::col("layer_id").equals(("execution_task_layers", "id")))
-		.and_where(Expr::col("state").eq("saved"))
-		.to_owned();
+	// A Layer no Stint ran on never wrote anything private: nothing to save.
+	let untouched = Expr::col("last_stint_id").is_null().and(Expr::not_exists(
+		Query::select()
+			.expr(Expr::value(1))
+			.from("execution_layer_checkpoints")
+			.and_where(Expr::col("layer_id").equals(("execution_task_layers", "id")))
+			.to_owned(),
+	));
 	let candidate = query(
 		&Query::select()
 			.column(("execution_task_layers", "id"))
@@ -54,8 +55,8 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 			.and_where(Expr::col(("execution_task_pods", "state")).is_in(["stopped", "lost"]))
 			.and_where(Expr::col("pruned_generation").equals("task_generation"))
 			.and_where(Expr::col("released_at").is_null())
-			.and_where(Expr::exists(saved))
-			.and_where(Expr::not_exists(unsettled))
+			.and_where(Expr::col("discarded_at").is_null())
+			.and_where(untouched.or(Expr::exists(saved)))
 			.order_by(("execution_task_layers", "last_active_at"), Order::Asc)
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
@@ -268,6 +269,13 @@ async fn prune(store: &Store, tx: &mut Transaction, id: Uuid) -> Result<()> {
 				.await
 				.map_err(DbError::from)?;
 		}
+		// Nothing is left to save or to retake, and the Pod row only holds
+		// capacity for a volume that no longer exists (#1402).
+		TaskPod::objects()
+			.delete_with_executor(&mut **tx, pod.id)
+			.await
+			.map_err(DbError::from)?;
+		layer.released_at = Some(Utc::now());
 		layer.stint_delta = None;
 		layer.pruned_generation = Some(layer.task_generation);
 		layer.prune_retry_at = None;

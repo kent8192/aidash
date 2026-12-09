@@ -202,6 +202,13 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
+	contracts.path(document, views::scratch::discard_layer, &["Uuid", "Uuid"])?;
+	contracts.response::<_, SentResponse>(
+		document,
+		views::scratch::discard_layer,
+		200,
+		"application/json",
+	)?;
 	contracts
 		.request::<_, super::scratch::ScratchSettingsUpdate>(document, views::scratch::settings)?;
 	contracts.request::<_, ScratchMember>(document, views::scratch::add_member)?;
