@@ -1528,7 +1528,8 @@ async fn evaluate_queue(
 		ScalingSignals {
 			responses: read.responses,
 			congestion,
-			window_full: queue_rt.state.window_full(),
+			// #1458: only items that have started fill the window.
+			window_full: read.started >= queue_rt.state.scaler.effective_limit(),
 		},
 		now,
 	);
