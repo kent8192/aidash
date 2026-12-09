@@ -475,11 +475,6 @@ impl<'a> Builder<'a, '_, '_> {
 				}
 				ParallelSpec::Queued(q) => return self.queued(q, &source, Names::new()),
 			},
-			Shape::Queue { queue, body, .. } => {
-				let mut child = self.shape(body, &format!("{path}/body"));
-				self.register_queue(&mut child, queue, path, Names::new());
-				return child;
-			}
 			Shape::Loop { r#loop: lp, .. } => {
 				e = self.shape(&lp.body, &format!("{source}/body"));
 				e.rounds.insert(source.clone(), lp.rounds);

@@ -182,7 +182,7 @@ fn work_queue_static_validation_catches_missing_orphan_limit_and_boundary_faults
 		"shape": {
 			"parallel": {
 				"queue": "outer",
-				"body": {"queue": "inner", "body": {"one": "a", "why": "standard"}, "why": "standard"}
+				"body": {"parallel": {"queue": "inner", "body": {"one": "a", "why": "standard"}}, "why": "standard"}
 			},
 			"why": "standard"
 		},
@@ -307,6 +307,32 @@ fn the_person_limit_rule_covers_concurrency_and_reason() {
 		.validate()
 		.is_ok()
 	);
+}
+
+/// A Work Queue binds scaling to a position; it is not a shape of its own
+/// (#1397). Only `parallel` and a `star` spoke take `{ "queue", "body" }`.
+#[test]
+fn a_work_queue_is_not_a_shape() {
+	let mut standalone = one();
+	standalone["shape"] = json!({
+		"queue": "docs",
+		"body": {"one": "a", "why": "standard"},
+		"why": "standard"
+	});
+	standalone["load_balancing"] = json!([{"queue": "docs", "completion_criteria": "done", "why": "standard"}]);
+	let err = decode(&standalone.to_string()).unwrap_err();
+	assert!(
+		err.iter()
+			.any(|v| v.message.contains("a Work Queue is not a shape")),
+		"{err:?}"
+	);
+
+	let mut queued = standalone.clone();
+	queued["shape"] = json!({
+		"parallel": {"queue": "docs", "body": {"one": "a", "why": "standard"}},
+		"why": "standard"
+	});
+	parse(&queued.to_string(), &STAGE_THREE).unwrap();
 }
 
 #[test]

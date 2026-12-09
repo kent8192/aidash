@@ -414,6 +414,27 @@ pub(crate) fn apply_person_limit(
 	true
 }
 
+/// Whether every Work Queue in the team has settled: each declared queue has
+/// received its items and none is still pending, running or waiting out an
+/// outage. A queue that declares a source but holds no items has not started.
+pub(crate) fn settled(document: &Topology, runtime: &teams::Runtime) -> bool {
+	let started = document.load_balancing.iter().all(|lb| {
+		lb.source.is_none()
+			|| runtime
+				.queues
+				.get(&lb.queue)
+				.is_some_and(|queue| !queue.state.items.is_empty())
+	});
+	started
+		&& runtime.queues.values().all(|queue| {
+			queue
+				.state
+				.items
+				.values()
+				.all(|item| item.status.is_terminal())
+		})
+}
+
 /// Set of Participant IDs owned by any declared Work Queue body.
 pub(crate) fn queued_member_ids(runtime: &teams::Runtime) -> BTreeSet<String> {
 	runtime
