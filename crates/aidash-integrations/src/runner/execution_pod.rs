@@ -360,7 +360,8 @@ impl ExecutionPodRuntime for RunnerHttp {
 		loop {
 			match self.try_ensure(settings).await {
 				Err(ExecutionPodError::Remote {
-					code: ExecutionPodErrorCode::NodeCacheFull,
+					code:
+						ExecutionPodErrorCode::NodeCacheFull | ExecutionPodErrorCode::SpaceBaseStaging,
 					..
 				}) => {
 					tokio::time::sleep(Duration::from_secs(2)).await;
@@ -585,88 +586,49 @@ impl ExecutionPodRuntime for RunnerHttp {
 }
 
 impl RunnerHttp {
+	/// Ask the background staging job whether the Space Base reached the Runner.
+	/// The job runs off the processing sweep (ADR 0195); this call only reads it.
 	async fn stage_base(&self) -> Result<()> {
+		use super::space_base_staging::{Status, Target, Version, global};
 		let Some(bound) = &self.placement else {
 			return Ok(());
 		};
-		self.stage_version(
-			bound,
+		let versions: Vec<Version> = [(
 			&bound.placement.base_manifest,
 			bound.placement.manifest_bytes,
+		)]
+		.into_iter()
+		.chain(
+			[&bound.placement.patch, &bound.placement.inherited]
+				.into_iter()
+				.flatten()
+				.map(|patch| (&patch.digest, patch.manifest_bytes)),
 		)
-		.await?;
-		for patch in [&bound.placement.patch, &bound.placement.inherited]
-			.into_iter()
-			.flatten()
-		{
-			self.stage_version(bound, &patch.digest, patch.manifest_bytes)
-				.await?;
-		}
-		Ok(())
-	}
-
-	async fn stage_version(
-		&self,
-		bound: &super::BoundTaskPod,
-		hash: &str,
-		size: u64,
-	) -> Result<()> {
-		use base64::{Engine as _, engine::general_purpose::STANDARD};
-		use std::collections::BTreeSet;
-		use tokio::io::AsyncReadExt as _;
-		let digest = hash
-			.parse()
-			.map_err(|_| aidash_application::Error::Invalid("invalid Space Base digest".into()))?;
-		if size == 2 {
-			// The canonical empty manifest has no files. Validate its content address.
-			let empty = aidash_domain::scratch::space_base::SpaceBaseManifest::read(b"{}", digest)
-				.map_err(aidash_application::Error::from)?;
-			debug_assert!(empty.files().next().is_none());
-			return Ok(());
-		}
-		let manifest = aidash_application::scratch::space_base::read_manifest(
-			bound.blobs.as_ref(),
-			&bound.tenant,
-			digest,
+		.map(|(digest, size)| Version {
+			digest: digest.clone(),
 			size,
-		)
-		.await?;
-		let mut unique = BTreeSet::from([digest.to_string()]);
-		unique.extend(manifest.files().map(|(_, d)| d.to_string()));
-		for hash in unique {
-			let present: bool = self
-				.pod_call("/v2/base/has", &json!({"digest":hash}))
-				.await?;
-			if present {
-				continue;
-			}
-			let file = hash
-				.parse()
-				.map_err(|_| aidash_application::Error::Invalid("invalid file digest".into()))?;
-			let mut input = bound
-				.blobs
-				.get(&bound.tenant, file, None)
-				.await?
-				.ok_or_else(|| aidash_application::Error::NotFound("Space Base blob".into()))?;
-			let mut bytes = vec![0; 1 << 20];
-			let mut offset = 0u64;
-			loop {
-				let count = input
-					.read(&mut bytes)
-					.await
-					.map_err(|e| aidash_application::Error::External(e.to_string()))?;
-				let chunk = json!({
-					"digest": hash, "offset": offset,
-					"data": STANDARD.encode(&bytes[..count]), "complete": count == 0,
-				});
-				let _: bool = self.pod_call("/v2/base/chunk", &chunk).await?;
-				if count == 0 {
-					break;
-				}
-				offset += count as u64;
-			}
+		})
+		.collect();
+		let target = Target {
+			endpoint: self.endpoint.clone(),
+			credential_env: self.credential_env.clone(),
+			credentials: self.credentials.clone(),
+			tenant: bound.tenant.clone(),
+			space: bound.placement.scratch_space_id,
+			blobs: bound.blobs.clone(),
+			directory: self.directory.clone(),
+		};
+		match global().status(&target, &versions).await? {
+			Status::Complete => Ok(()),
+			Status::Running => Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::SpaceBaseStaging,
+				message: "The Space Base is being sent to the Runner".into(),
+			}),
+			Status::Stalled => Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::SpaceBaseStagingStalled,
+				message: "The Space Base made no progress to the Runner for 90 seconds".into(),
+			}),
 		}
-		Ok(())
 	}
 }
 

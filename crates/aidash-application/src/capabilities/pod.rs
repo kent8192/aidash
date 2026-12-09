@@ -427,6 +427,25 @@ async fn waiting_for_capacity(
 	Ok(())
 }
 
+/// Wait for the background Space Base transfer. The 600 s placement clock does
+/// not run meanwhile: a lapsed lease during staging is re-placed at once and the
+/// transfer resumes (#1424).
+async fn waiting_for_space_base(
+	repository: &dyn PodOperationRepository,
+	operation: &PodOperation,
+) -> Result<()> {
+	const REASON: &str = "Space Base staging";
+	let mut result = operation.result.as_object().cloned().unwrap_or_default();
+	let had_clock = result.remove("placement_stale_since").is_some();
+	if had_clock || result.get("waiting_reason").and_then(Value::as_str) != Some(REASON) {
+		result.insert("waiting_reason".into(), json!(REASON));
+		repository
+			.save(operation.id, "prepared", "prepared", &Value::Object(result))
+			.await?;
+	}
+	Ok(())
+}
+
 /// How long a command that was never sent waits for a stale Task Pod placement.
 /// A stopped Pod is replaced once the Runner reports its end and the server
 /// places a new generation, which takes a few lease intervals. A placement still
@@ -765,6 +784,26 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 						code: ExecutionPodErrorCode::NodeCacheFull,
 						..
 					} => waiting_for_capacity(repository, &operation, "node cache full").await,
+					ExecutionPodError::Remote {
+						code: ExecutionPodErrorCode::SpaceBaseStaging,
+						..
+					} => waiting_for_space_base(repository, &operation).await,
+					ExecutionPodError::Remote {
+						code: ExecutionPodErrorCode::SpaceBaseStagingStalled,
+						..
+					} => repository
+						.save(
+							operation.id,
+							"prepared",
+							"failed",
+							&refused(
+								&operation,
+								"SPACE_BASE_STAGING_STALLED",
+								"The Space Base could not reach the Runner, so the command did not run. Submit it again.",
+							),
+						)
+						.await
+						.map(|_| ()),
 					// A pre-dispatch admission refusal is definite: the command never
 					// reached the Runner, so it is never sent again. Ending the operation
 					// with the Runner's code tells the Agent now. Waiting instead would
@@ -853,6 +892,14 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 						code: ExecutionPodErrorCode::StaleGeneration,
 						..
 					} => stale_placement(repository, &operation).await,
+					// The command is already admitted, so it is never refused here.
+					// Staging resumes on the next sweep, with a fresh job after a stall.
+					ExecutionPodError::Remote {
+						code:
+							ExecutionPodErrorCode::SpaceBaseStaging
+							| ExecutionPodErrorCode::SpaceBaseStagingStalled,
+						..
+					} => Ok(()),
 					ExecutionPodError::Remote { code, message }
 						if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
 					{
