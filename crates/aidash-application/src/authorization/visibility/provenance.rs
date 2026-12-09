@@ -47,7 +47,12 @@ pub async fn registry_reads_visible(
 	Ok(registry_read_block(scope, run).await?.is_none())
 }
 pub async fn run_reads_visible(scope: &mut dyn ReadProvenanceScope, run: Uuid) -> Result<bool> {
-	Ok(run_reads_block(scope, run).await?.is_none())
+	let block = run_reads_block(scope, run).await?;
+	if let Some(block) = &block {
+		// #1428 rig trace: name the recorded read that hides a Run.
+		tracing::warn!(run_id = %run, block = ?block, "run read walk blocked (#1428 rig trace)");
+	}
+	Ok(block.is_none())
 }
 /// Walk recorded reads; a refusal takes precedence over the first silent dependency.
 pub async fn run_reads_block(
