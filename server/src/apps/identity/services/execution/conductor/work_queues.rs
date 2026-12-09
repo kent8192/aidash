@@ -1524,6 +1524,13 @@ async fn evaluate_queue(
 	} else {
 		None
 	};
+	// Missed passes (rolled back) leave the round stale; do not count the gap
+	// as a quiet round (#1457).
+	queue_rt.state.scaler.restart_round_after_gap(
+		queue_rt.last_evaluated_at,
+		chrono::Duration::from_std(EVALUATION_INTERVAL * 3).unwrap_or_default(),
+		now,
+	);
 	let change = queue_rt.state.evaluate(
 		ScalingSignals {
 			responses: read.responses,
