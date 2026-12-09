@@ -1,0 +1,524 @@
+//! Background Space Base staging over the tus 1.0 core protocol (ADR 0195).
+//!
+//! The server is the sender and the Runner the receiver of
+//! `/v3/spaces/{space}/base/blobs/{digest}`. One job per (endpoint, Tenant,
+//! Space, version digest set) runs outside the processing sweep; the sweep only
+//! asks for its status. A segment the Runner accepts extends the provisioning
+//! leases of the Space's Task Pods, so a large blob never outlasts them.
+use aidash_application::{
+	Error, Result,
+	ports::{Credentials, blob_store::BlobStore},
+	scratch::space_base::{TaskPodDirectory, read_manifest},
+};
+use aidash_domain::{
+	capabilities::Digest,
+	scratch::{execution_pod::RENEW_INTERVAL, space_base::SpaceBaseManifest},
+};
+use std::{
+	collections::{BTreeSet, HashMap},
+	sync::{Arc, Mutex, OnceLock},
+	time::Duration,
+};
+use tokio::{io::AsyncReadExt as _, sync::watch, time::Instant};
+use uuid::Uuid;
+
+const TUS_VERSION: &str = "1.0.0";
+const OFFSET_STREAM: &str = "application/offset+octet-stream";
+/// A finished or failed job nobody asked about for this long is forgotten.
+const UNCLAIMED_TTL: Duration = Duration::from_secs(600);
+
+/// Timings of one staging job. Tests shorten them.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StagingConfig {
+	/// Raw bytes of one PATCH (16 MiB).
+	pub segment_bytes: u64,
+	/// One request must finish within this (30 s).
+	pub request_timeout: Duration,
+	/// No accepted byte for this long is a stall: three 30 s windows.
+	pub stall_after: Duration,
+	/// Pause before the next attempt after a request failed or was refused.
+	pub retry_pause: Duration,
+	/// At most one lease extension per this interval.
+	pub renew_every: Duration,
+	/// A new job may finish within this, so an already staged Space Base does not
+	/// cost the sweep an extra round.
+	pub start_grace: Duration,
+}
+
+impl Default for StagingConfig {
+	fn default() -> Self {
+		Self {
+			segment_bytes: 16 << 20,
+			request_timeout: Duration::from_secs(30),
+			stall_after: Duration::from_secs(90),
+			retry_pause: Duration::from_secs(2),
+			renew_every: RENEW_INTERVAL.to_std().expect("positive interval"),
+			start_grace: Duration::from_secs(1),
+		}
+	}
+}
+
+/// Where and for whom one Space Base goes.
+#[derive(Clone)]
+pub(super) struct Target {
+	pub endpoint: String,
+	pub credential_env: String,
+	pub credentials: Arc<dyn Credentials>,
+	pub tenant: String,
+	pub space: Uuid,
+	pub blobs: Arc<dyn BlobStore>,
+	pub directory: Option<Arc<dyn TaskPodDirectory>>,
+}
+
+/// A Space Base version manifest to stage, with its size.
+#[derive(Clone, Debug)]
+pub(super) struct Version {
+	pub digest: String,
+	pub size: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Status {
+	Complete,
+	Running,
+	Stalled,
+}
+
+#[derive(Clone, Debug)]
+enum State {
+	Running,
+	Complete,
+	Stalled,
+	Failed(String),
+}
+
+/// Why a job ended without staging everything.
+enum Stop {
+	Stalled,
+	Failed(String),
+}
+
+type Key = (String, String, Uuid, BTreeSet<String>);
+
+struct Entry {
+	state: watch::Receiver<State>,
+	task: tokio::task::AbortHandle,
+	touched: Instant,
+}
+
+pub(super) struct Staging {
+	config: StagingConfig,
+	jobs: Mutex<HashMap<Key, Entry>>,
+}
+
+/// The process-wide registry: every Runner client of this process shares it.
+pub(super) fn global() -> &'static Staging {
+	static GLOBAL: OnceLock<Staging> = OnceLock::new();
+	GLOBAL.get_or_init(|| Staging::new(StagingConfig::default()))
+}
+
+impl Staging {
+	pub(super) fn new(config: StagingConfig) -> Self {
+		Self {
+			config,
+			jobs: Mutex::new(HashMap::new()),
+		}
+	}
+
+	/// Start the job for these versions if none runs, and report its state. A
+	/// `Complete`, `Stalled` or failed job is forgotten as it is reported, so the
+	/// next call starts a fresh one.
+	pub(super) async fn status(&self, target: &Target, versions: &[Version]) -> Result<Status> {
+		let base = checked_endpoint(&target.endpoint)?;
+		target
+			.credentials
+			.resolve(&target.credential_env)
+			.map_err(|_| {
+				Error::Conflict("RUNTIME_UNAVAILABLE: runner credential unavailable".into())
+			})?;
+		let key: Key = (
+			base.clone(),
+			target.tenant.clone(),
+			target.space,
+			versions.iter().map(|v| v.digest.clone()).collect(),
+		);
+		let (mut state, fresh) = {
+			let mut jobs = self.jobs.lock().expect("staging registry");
+			jobs.retain(|_, entry| {
+				entry.touched.elapsed() < UNCLAIMED_TTL
+					|| matches!(*entry.state.borrow(), State::Running)
+			});
+			if let Some(entry) = jobs.get_mut(&key) {
+				entry.touched = Instant::now();
+				(entry.state.clone(), false)
+			} else {
+				let (sender, receiver) = watch::channel(State::Running);
+				let worker = Worker::new(self.config, target.clone(), base, versions.to_vec());
+				let task = tokio::spawn(async move {
+					let result = worker.run().await;
+					let _ = sender.send(match result {
+						Ok(()) => State::Complete,
+						Err(Stop::Stalled) => State::Stalled,
+						Err(Stop::Failed(message)) => State::Failed(message),
+					});
+				});
+				jobs.insert(
+					key.clone(),
+					Entry {
+						state: receiver.clone(),
+						task: task.abort_handle(),
+						touched: Instant::now(),
+					},
+				);
+				(receiver, true)
+			}
+		};
+		if fresh {
+			let _ = tokio::time::timeout(
+				self.config.start_grace,
+				state.wait_for(|s| !matches!(s, State::Running)),
+			)
+			.await;
+		}
+		let current = state.borrow().clone();
+		let outcome = match current {
+			State::Running => return Ok(Status::Running),
+			State::Complete => Ok(Status::Complete),
+			State::Stalled => Ok(Status::Stalled),
+			State::Failed(message) => Err(Error::External(message)),
+		};
+		if let Some(entry) = self.jobs.lock().expect("staging registry").remove(&key) {
+			entry.task.abort();
+		}
+		outcome
+	}
+
+	#[cfg(test)]
+	pub(super) fn running_jobs(&self) -> usize {
+		self.jobs.lock().expect("staging registry").len()
+	}
+}
+
+/// The transport rule of every Runner route: TLS, loopback or a cluster Service.
+fn checked_endpoint(endpoint: &str) -> Result<String> {
+	let url = reqwest::Url::parse(endpoint)
+		.map_err(|_| Error::Invalid("invalid runner endpoint".into()))?;
+	if url.scheme() != "https"
+		&& !(url.scheme() == "http"
+			&& url.host_str().is_some_and(|host| {
+				matches!(host, "127.0.0.1" | "[::1]") || host.ends_with(".svc.cluster.local")
+			})) {
+		return Err(Error::Invalid(
+			"runner transport requires TLS, loopback or a cluster Service".into(),
+		));
+	}
+	Ok(endpoint.trim_end_matches('/').to_owned())
+}
+
+struct Head {
+	offset: u64,
+	length: Option<u64>,
+}
+
+/// An open blob reader at a known position, with at most one byte read ahead.
+struct Source {
+	reader: aidash_application::ports::blob_store::BlobReader,
+	/// Offset of the next byte this source will hand out.
+	position: u64,
+	peeked: Option<u8>,
+}
+
+impl Source {
+	/// Up to `want` bytes, and whether the end of the blob was reached. With
+	/// `look_ahead`, one byte beyond a full segment tells an exact boundary.
+	async fn segment(
+		&mut self,
+		want: u64,
+		look_ahead: bool,
+	) -> std::result::Result<(Vec<u8>, bool), Stop> {
+		let want = usize::try_from(want).map_err(|_| Stop::Failed("segment too large".into()))?;
+		let mut body = Vec::with_capacity(want);
+		body.extend(self.peeked.take());
+		let mut chunk = vec![0; 1 << 20];
+		while body.len() < want {
+			let room = (want - body.len()).min(chunk.len());
+			let count = self
+				.reader
+				.read(&mut chunk[..room])
+				.await
+				.map_err(|e| Stop::Failed(e.to_string()))?;
+			if count == 0 {
+				self.position += body.len() as u64;
+				return Ok((body, true));
+			}
+			body.extend_from_slice(&chunk[..count]);
+		}
+		let mut end = false;
+		if look_ahead {
+			let mut one = [0u8; 1];
+			match self
+				.reader
+				.read(&mut one)
+				.await
+				.map_err(|e| Stop::Failed(e.to_string()))?
+			{
+				0 => end = true,
+				_ => self.peeked = Some(one[0]),
+			}
+		}
+		self.position += body.len() as u64;
+		Ok((body, end))
+	}
+}
+
+struct Worker {
+	config: StagingConfig,
+	target: Target,
+	base: String,
+	versions: Vec<Version>,
+	client: reqwest::Client,
+	last_progress: Instant,
+	last_extend: Option<Instant>,
+}
+
+impl Worker {
+	fn new(config: StagingConfig, target: Target, base: String, versions: Vec<Version>) -> Self {
+		Self {
+			config,
+			target,
+			base,
+			versions,
+			client: reqwest::Client::builder()
+				.no_proxy()
+				.redirect(reqwest::redirect::Policy::none())
+				.build()
+				.expect("static client configuration"),
+			last_progress: Instant::now(),
+			last_extend: None,
+		}
+	}
+
+	async fn run(mut self) -> std::result::Result<(), Stop> {
+		let mut blobs = BTreeSet::new();
+		for version in self.versions.clone() {
+			let digest: Digest = version
+				.digest
+				.parse()
+				.map_err(|_| Stop::Failed("invalid Space Base digest".into()))?;
+			if version.size == 2 {
+				// The canonical empty manifest has no files. Validate its content address.
+				SpaceBaseManifest::read(b"{}", digest).map_err(|e| Stop::Failed(e.to_string()))?;
+				continue;
+			}
+			let manifest = read_manifest(
+				self.target.blobs.as_ref(),
+				&self.target.tenant,
+				digest,
+				version.size,
+			)
+			.await
+			.map_err(|e| Stop::Failed(e.to_string()))?;
+			blobs.insert(digest.to_string());
+			blobs.extend(manifest.files().map(|(_, d)| d.to_string()));
+		}
+		for hash in blobs {
+			let digest = hash
+				.parse()
+				.map_err(|_| Stop::Failed("invalid file digest".into()))?;
+			self.upload(digest).await?;
+		}
+		Ok(())
+	}
+
+	fn check_stall(&self) -> std::result::Result<(), Stop> {
+		if self.last_progress.elapsed() >= self.config.stall_after {
+			return Err(Stop::Stalled);
+		}
+		Ok(())
+	}
+
+	/// A refused or failed attempt made no progress: wait, then let the stall
+	/// rule decide whether to try again.
+	async fn retry_later(&self) -> std::result::Result<(), Stop> {
+		tokio::time::sleep(self.config.retry_pause).await;
+		self.check_stall()
+	}
+
+	async fn upload(&mut self, digest: Digest) -> std::result::Result<(), Stop> {
+		// One reader serves the segments of an attempt, so a blob is read once.
+		let mut source: Option<Source> = None;
+		loop {
+			self.check_stall()?;
+			let Some(head) = self.head(digest).await else {
+				source = None;
+				self.retry_later().await?;
+				continue;
+			};
+			if head.length.is_some_and(|l| l == head.offset) {
+				return Ok(());
+			}
+			if source.as_ref().is_none_or(|s| s.position != head.offset) {
+				source = Some(self.open_at(digest, head.offset).await?);
+			}
+			let reader = source.as_mut().expect("opened above");
+			let want = head.length.map_or(self.config.segment_bytes, |l| {
+				self.config.segment_bytes.min(l.saturating_sub(head.offset))
+			});
+			let (body, end) = reader.segment(want, head.length.is_none()).await?;
+			if head.length.is_some() && end && (body.len() as u64) < want {
+				return Err(Stop::Failed(
+					"Space Base blob is shorter than the Runner expects".into(),
+				));
+			}
+			// The length is declared once the end of the blob is seen.
+			let declared = head.length.or(end.then(|| head.offset + body.len() as u64));
+			let finished = declared.is_some_and(|l| l == head.offset + body.len() as u64);
+			match self.patch(digest, &head, declared, body).await {
+				Some(204) => {
+					self.last_progress = Instant::now();
+					self.extend_leases().await;
+					if finished {
+						return Ok(());
+					}
+				}
+				// An offset mismatch: read HEAD again and resume where the Runner is.
+				Some(409) => source = None,
+				// 460: the Runner dropped a partial that failed its digest check.
+				// The next HEAD starts the blob over, and nothing counts as progress.
+				_ => {
+					source = None;
+					self.retry_later().await?;
+				}
+			}
+		}
+	}
+
+	async fn extend_leases(&mut self) {
+		let Some(directory) = &self.target.directory else {
+			return;
+		};
+		if self
+			.last_extend
+			.is_some_and(|at| at.elapsed() < self.config.renew_every)
+		{
+			return;
+		}
+		self.last_extend = Some(Instant::now());
+		if let Err(error) = directory.extend_staging_leases(self.target.space).await {
+			tracing::warn!(%error, space = %self.target.space, "could not extend staging leases");
+		}
+	}
+
+	fn url(&self, digest: Digest) -> String {
+		format!(
+			"{}/v3/spaces/{}/base/blobs/{digest}",
+			self.base, self.target.space
+		)
+	}
+
+	fn token(&self) -> Option<String> {
+		self.target
+			.credentials
+			.resolve(&self.target.credential_env)
+			.ok()
+	}
+
+	async fn head(&self, digest: Digest) -> Option<Head> {
+		let response = self
+			.client
+			.head(self.url(digest))
+			.bearer_auth(self.token()?)
+			.header("Tus-Resumable", TUS_VERSION)
+			.timeout(self.config.request_timeout)
+			.send()
+			.await
+			.ok()?;
+		if response.status() != reqwest::StatusCode::OK {
+			return None;
+		}
+		let number = |name: &str| {
+			response
+				.headers()
+				.get(name)?
+				.to_str()
+				.ok()?
+				.parse::<u64>()
+				.ok()
+		};
+		Some(Head {
+			offset: number("upload-offset")?,
+			length: number("upload-length"),
+		})
+	}
+
+	/// The status of one PATCH, or `None` when it could not be sent.
+	async fn patch(
+		&self,
+		digest: Digest,
+		head: &Head,
+		declared: Option<u64>,
+		body: Vec<u8>,
+	) -> Option<u16> {
+		let mut request = self
+			.client
+			.patch(self.url(digest))
+			.bearer_auth(self.token()?)
+			.header("Tus-Resumable", TUS_VERSION)
+			.header("Content-Type", OFFSET_STREAM)
+			.header("Upload-Offset", head.offset)
+			.timeout(self.config.request_timeout);
+		// While the Runner does not know the length, it is declared on the PATCH
+		// that reaches the end of the blob.
+		if head.length.is_none()
+			&& let Some(total) = declared
+		{
+			request = request.header("Upload-Length", total);
+		}
+		let response = request.body(body).send().await.ok()?;
+		Some(response.status().as_u16())
+	}
+
+	/// Open the blob and skip what the Runner already holds. A range past the
+	/// end of the blob is an error in the stores, so a bounded range cannot
+	/// find the end; one reader for the whole attempt can.
+	async fn open_at(&self, digest: Digest, offset: u64) -> std::result::Result<Source, Stop> {
+		let reader = self.open(digest, None).await?;
+		let mut source = Source {
+			reader,
+			position: 0,
+			peeked: None,
+		};
+		let mut skip = offset;
+		while skip > 0 {
+			let step = skip.min(1 << 20) as usize;
+			let mut buffer = vec![0; step];
+			let count = source
+				.reader
+				.read(&mut buffer)
+				.await
+				.map_err(|e| Stop::Failed(e.to_string()))?;
+			if count == 0 {
+				break;
+			}
+			source.position += count as u64;
+			skip -= count as u64;
+		}
+		Ok(source)
+	}
+
+	async fn open(
+		&self,
+		digest: Digest,
+		range: Option<std::ops::Range<u64>>,
+	) -> std::result::Result<aidash_application::ports::blob_store::BlobReader, Stop> {
+		self.target
+			.blobs
+			.get(&self.target.tenant, digest, range)
+			.await
+			.map_err(|e| Stop::Failed(e.to_string()))?
+			.ok_or_else(|| Stop::Failed("Space Base blob not found".into()))
+	}
+}
+
+#[cfg(test)]
+mod tests;

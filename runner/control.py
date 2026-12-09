@@ -1852,7 +1852,7 @@ class Handler(BaseHTTPRequestHandler):
         task_route = re.fullmatch(r'/v3/tasks/([0-9a-f-]{36})/(.+)', path)
         if task_route:
             path = '/v2/' + task_route[2]
-        if self.command == 'POST' and task_route and (path in ('/v2/base/has', '/v2/base/chunk', '/v2/layer/checkpoint', '/v2/layer/read', '/v2/layer/manifest', '/v2/layer/quiesce', '/v2/layer/prune', '/v2/layer/prune-chunk', '/v2/layer/release') or path in (
+        if self.command == 'POST' and task_route and (path in ('/v2/layer/checkpoint', '/v2/layer/read', '/v2/layer/manifest', '/v2/layer/quiesce', '/v2/layer/prune', '/v2/layer/prune-chunk', '/v2/layer/release') or path in (
                 '/v2/pods/ensure', '/v2/pods/stop', '/v2/pods/delete',
                 '/v2/commands/submit', '/v2/commands/result', '/v2/commands/refuse', '/v2/commands/stop',
                 '/v2/runs/cancel', '/v2/runs/stop', '/v2/runs/stop_sessions',
@@ -2033,8 +2033,90 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
+    def tus_respond(self):
+        """tus 1.0 receiver for Space Base blobs. Bodies are raw bytes, never JSON."""
+        from base_transfer import MAX_PATCH_BYTES, TransferError, blob_state, receive_blob
+        from node_cache import digest
+
+        headers = {'Tus-Resumable': '1.0.0', 'Cache-Control': 'no-store'}
+        # A response sent before the body is read must close the connection, or the
+        # unread bytes are parsed as the next request (or reset the peer).
+        unread = self.command == 'PATCH'
+        try:
+            if not hmac.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + self.server.runner.token):
+                raise Rejected(401, 'runner authentication required')
+            match = re.fullmatch(r'/v3/spaces/([0-9A-Fa-f-]{36})/base/blobs/([0-9a-f]{64})', urlsplit(self.path).path)
+            if match is None:
+                raise Rejected(404, 'runner route unavailable')
+            space, checksum = identity(match[1]), digest(match[2])
+            folder = self.server.runner.task_pods.space_staging(space)
+            if self.command == 'OPTIONS':
+                headers.update({'Tus-Version': '1.0.0', 'Tus-Extension': 'creation-defer-length'})
+                return self.tus_send(204, headers)
+            if self.headers.get('Tus-Resumable') != '1.0.0':
+                headers['Tus-Version'] = '1.0.0'
+                raise Rejected(412, 'Tus-Resumable 1.0.0 required')
+            if self.command == 'HEAD':
+                offset, length = blob_state(folder, checksum)
+                headers['Upload-Offset'] = str(offset)
+                if length is None:
+                    headers['Upload-Defer-Length'] = '1'
+                else:
+                    headers['Upload-Length'] = str(length)
+                return self.tus_send(200, headers)
+            try:
+                size = int(self.headers['Content-Length'])
+            except (KeyError, ValueError):
+                raise Rejected(400, 'Content-Length required') from None
+            if not 0 <= size <= MAX_PATCH_BYTES:
+                raise Rejected(413, 'Space Base segment limit')
+            body = self.rfile.read(size)
+            unread = False
+            if len(body) != size:
+                self.close_connection = True
+                return
+            if self.headers.get('Content-Type') != 'application/offset+octet-stream':
+                raise Rejected(415, 'application/offset+octet-stream required')
+            try:
+                offset = int(self.headers['Upload-Offset'])
+                declared = self.headers.get('Upload-Length')
+                length = None if declared is None else int(declared)
+            except (KeyError, ValueError):
+                raise Rejected(400, 'Upload-Offset and Upload-Length must be integers') from None
+            if offset < 0 or (length is not None and length < 0):
+                raise Rejected(400, 'negative Upload-Offset or Upload-Length')
+            headers['Upload-Offset'] = str(receive_blob(folder, checksum, offset, length, body))
+            return self.tus_send(204, headers)
+        except TransferError as error:
+            status, code, message = error.status, error.code, error.message
+        except Rejected as error:
+            status, code, message = error.code, 'request_rejected', error.message
+        except (ValueError, KeyError, TypeError) as error:
+            status, code, message = 400, 'invalid_request', str(error) or 'invalid request'
+        except Exception:
+            status, code, message = 503, 'runner_unavailable', 'runner control unavailable'
+        if unread:
+            self.close_connection = True
+            headers['Connection'] = 'close'
+        encoded = json.dumps({'code': code, 'message': message}, separators=(',', ':')).encode()
+        headers['Content-Type'] = 'application/json'
+        self.tus_send(status, headers, b'' if self.command == 'HEAD' else encoded, len(encoded))
+
+    def tus_send(self, status, headers, body=b'', length=None):
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        if status != 204:
+            self.send_header('Content-Length', str(len(body) if length is None else length))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
     do_POST = respond
     do_GET = respond
+    do_HEAD = tus_respond
+    do_PATCH = tus_respond
+    do_OPTIONS = tus_respond
 
     def log_message(self, *_):
         pass

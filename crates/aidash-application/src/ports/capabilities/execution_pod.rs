@@ -11,6 +11,10 @@ pub enum ExecutionPodErrorCode {
 	/// The Task Layer volume no longer exists, so its bytes cannot be read or pruned.
 	LayerGone,
 	NodeCacheFull,
+	/// The Space Base is still being sent to the Runner. A wait, not a failure (#1424).
+	SpaceBaseStaging,
+	/// The Space Base transfer made no progress in three 30 s windows (#1424).
+	SpaceBaseStagingStalled,
 	CommandConflict,
 	InvalidRequest,
 	Timeout,
@@ -137,6 +141,8 @@ impl ExecutionPodErrorCode {
 			}
 			StaleGeneration
 			| NodeCacheFull
+			| SpaceBaseStaging
+			| SpaceBaseStagingStalled
 			| TerminationUnconfirmed
 			| PodUnavailable
 			| Timeout
@@ -211,6 +217,8 @@ impl From<&str> for ExecutionPodErrorCode {
 			"stale_generation" => Self::StaleGeneration,
 			"layer_gone" => Self::LayerGone,
 			"node_cache_full" => Self::NodeCacheFull,
+			"space_base_staging" => Self::SpaceBaseStaging,
+			"space_base_staging_stalled" => Self::SpaceBaseStagingStalled,
 			"command_conflict" => Self::CommandConflict,
 			"invalid_request" => Self::InvalidRequest,
 			"timeout" => Self::Timeout,
@@ -290,6 +298,8 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 			Self::StaleGeneration => "stale_generation",
 			Self::LayerGone => "layer_gone",
 			Self::NodeCacheFull => "node_cache_full",
+			Self::SpaceBaseStaging => "space_base_staging",
+			Self::SpaceBaseStagingStalled => "space_base_staging_stalled",
 			Self::CommandConflict => "command_conflict",
 			Self::InvalidRequest => "invalid_request",
 			Self::Timeout => "timeout",

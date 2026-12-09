@@ -35,7 +35,7 @@ def active_transfer(folder):
 
 
 def expire_transfers(root, older_than):
-    for folder in root.glob('*/*'):
+    for folder in root.glob('*'):
         try:
             fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
         except FileNotFoundError:
@@ -51,6 +51,85 @@ def expire_transfers(root, older_than):
             os.close(fd)
 
 
+MAX_PATCH_BYTES = 16 << 20
+
+
+class TransferError(Exception):
+    def __init__(self, status, code, message):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def blob_state(folder, checksum):
+    """Return (offset, length) of a staged blob; length is None until a PATCH declares it."""
+    target = folder / checksum
+    try:
+        size = target.stat().st_size
+        return size, size
+    except FileNotFoundError:
+        pass
+    try:
+        offset = target.with_suffix('.partial').stat().st_size
+    except FileNotFoundError:
+        offset = 0
+    try:
+        length = int(target.with_suffix('.length').read_text())
+    except (FileNotFoundError, ValueError):
+        length = None
+    return offset, length
+
+
+def receive_blob(folder, checksum, offset, length, body):
+    """Append one tus PATCH body; return the new offset."""
+    with active_transfer(folder):
+        target = folder / checksum
+        with target.with_suffix('.lock').open('ab') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return append_blob(folder, target, checksum, offset, length, body)
+
+
+def append_blob(folder, target, checksum, offset, length, body):
+    current, stored = blob_state(folder, checksum)
+    if target.is_file():
+        if offset != current:
+            raise TransferError(409, 'offset_mismatch', 'Space Base blob offset mismatch')
+        return current
+    if stored is not None and length is not None and length != stored:
+        raise TransferError(400, 'invalid_request', 'Upload-Length differs from the declared length')
+    length = stored if stored is not None else length
+    if offset != current:
+        raise TransferError(409, 'offset_mismatch', 'Space Base blob offset mismatch')
+    new_offset = current + len(body)
+    if length is not None and new_offset > length:
+        raise TransferError(400, 'invalid_request', 'Space Base blob exceeds Upload-Length')
+    sidecar = target.with_suffix('.length')
+    if stored is None and length is not None:
+        pending = sidecar.with_suffix('.length.tmp')
+        pending.write_text(str(length))
+        os.replace(pending, sidecar)
+    partial = target.with_suffix('.partial')
+    with partial.open('ab') as out:
+        out.write(body)
+        out.flush()
+        os.fsync(out.fileno())
+    if length is None or new_offset < length:
+        return new_offset
+    sha = hashlib.sha256()
+    with partial.open('rb') as source:
+        while chunk := source.read(1 << 20):
+            sha.update(chunk)
+    if sha.hexdigest() != checksum:
+        partial.unlink()
+        sidecar.unlink(missing_ok=True)
+        raise TransferError(460, 'checksum_mismatch', 'staged blob digest mismatch')
+    os.replace(partial, target)
+    sidecar.unlink(missing_ok=True)
+    sync_directory(folder)
+    return length
+
+
 def receive(folder, route, request):
     with active_transfer(folder):
         return receive_chunk(folder, route, request)
@@ -60,8 +139,6 @@ def receive_chunk(folder, route, request):
     """A retry may restart a transfer or repeat the last accepted chunk."""
     checksum = digest(request['digest'])
     target = folder / checksum
-    if route == '/v2/base/has':
-        return target.is_file()
     with target.with_suffix('.lock').open('ab') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         return append_chunk(folder, target, checksum, request)

@@ -367,3 +367,94 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 
 mod final_completion;
 mod retry;
+
+#[rstest::rstest]
+#[tokio::test]
+async fn staging_extends_a_live_provisioning_lease_and_never_revives_a_lapsed_one(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::scratch::space_base::TaskPodDirectory as _;
+	let db = database.await;
+	let scope = db.tenant("acme").await;
+	let store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://staging-lease").unwrap(),
+	)
+	.await
+	.unwrap();
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let space = crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("scratch_spaces")
+			.and_where(Expr::col("is_default").eq(true))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let settings = ExecutionPodSettings {
+		fallback_images: Vec::new(),
+		command_slots: 8,
+		scratch_space_id: space.to_string(),
+		image: format!("host/image@sha256:{}", "a".repeat(64)),
+		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
+		memory_bytes: 2 << 30,
+		capacity_bytes: 40 << 30,
+		docker_enabled: false,
+		tenant_id: Some("acme".into()),
+	};
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let placed = place(&store, &mut tx, "acme", space, Uuid::new_v4(), &settings)
+		.await
+		.unwrap()
+		.expect("one Task Pod fits");
+	tx.commit().await.unwrap();
+	let set_lease = async |lease: Option<DateTime<Utc>>| {
+		let mut tx = store.control_pool.begin(&scope).await.unwrap();
+		let mut pod = TaskPod::objects()
+			.filter(TaskPod::field_id().eq(placed.fence.pod_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		pod.state = "provisioning".into();
+		pod.lease_expires_at = lease;
+		TaskPod::objects()
+			.save_with_executor(&mut *tx, &pod)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	};
+	let lease = async || {
+		let mut tx = store.control_pool.begin(&scope).await.unwrap();
+		let pod = TaskPod::objects()
+			.filter(TaskPod::field_id().eq(placed.fence.pod_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		tx.commit().await.unwrap();
+		pod.lease_expires_at
+	};
+	// Postgres keeps microseconds, so compare at that precision.
+	let micros =
+		|at: DateTime<Utc>| DateTime::from_timestamp_micros(at.timestamp_micros()).unwrap();
+	let soon = micros(Utc::now() + chrono::Duration::seconds(3));
+	set_lease(Some(soon)).await;
+	store.extend_staging_leases(space).await.unwrap();
+	assert!(lease().await.unwrap() > soon + chrono::Duration::seconds(20));
+	let lapsed = micros(Utc::now() - chrono::Duration::seconds(5));
+	set_lease(Some(lapsed)).await;
+	store.extend_staging_leases(space).await.unwrap();
+	assert_eq!(lease().await, Some(lapsed));
+	// Another Space's Pods are not touched.
+	set_lease(Some(soon)).await;
+	store.extend_staging_leases(Uuid::new_v4()).await.unwrap();
+	assert_eq!(lease().await, Some(soon));
+}

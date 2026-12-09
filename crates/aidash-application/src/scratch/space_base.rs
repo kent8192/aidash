@@ -79,6 +79,11 @@ pub trait TaskPodDirectory: Send + Sync {
 		run: Option<uuid::Uuid>,
 		operation: Option<uuid::Uuid>,
 	) -> Result<Vec<TaskPlacement>>;
+
+	/// A Space Base segment the Runner accepted counts as a Runner observation
+	/// (ADR 0195): extend the live lease of every Task Pod still `provisioning`
+	/// for `space`. A lease that already lapsed is never revived.
+	async fn extend_staging_leases(&self, space: uuid::Uuid) -> Result<()>;
 }
 
 /// Publish a manifest only against the current version observed by its author.
