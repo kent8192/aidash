@@ -1384,6 +1384,17 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 	);
 	maintenance.maintenance =
 		Some(aidash_application::provider_access::MaintenancePurpose::MemoryIndexing);
+	// A maintenance pin other than the Tenant's current binding is refused (#1205).
+	assert_eq!(
+		access
+			.resolve(&maintenance, Provider::Openrouter.base_url(), &source)
+			.await
+			.unwrap_err()
+			.to_string(),
+		"forbidden"
+	);
+	// Without a pin, maintenance uses the Tenant's current binding.
+	maintenance.provider_credential_id = None;
 	assert!(
 		access
 			.resolve(&maintenance, Provider::Openrouter.base_url(), &source)

@@ -17,8 +17,9 @@ use std::sync::{
 const DEFERRED: &str = "2.0.0";
 const LEGACY: &str = "2.0.1";
 const METADATA_BYTES: usize = 16384;
-// Keep the memory-free fixture large enough for eager tools, but small enough
-// that its discoverable tool schemas exceed the exposure budget.
+// Large enough for eager tools and for the largest single bound Tool (Built-in
+// Memory's memory_mutate 1.3.0 is 7758 bytes, #1205), but small enough that the
+// discoverable tool schemas together exceed the exposure budget.
 const SCHEMA_BYTES: usize = 8192;
 const SKILL_BYTES: usize = 2048;
 const MANDATORY: [&str; 8] = [
