@@ -2167,6 +2167,72 @@ async fn a_saved_parallel_team_receives_the_same_request_and_goal_at_both_entry_
 	assert!(copies[0].contains("Identify every inconsistency."));
 }
 
+/// A requester's message in a Conducted Thread reaches the Conductor while it
+/// waits on its team, instead of waiting out the team wait (#1406).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_requester_message_reaches_and_wakes_a_conductor_waiting_on_its_team(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Two entry points, so the Conductor waits on its team rather than on a
+	// single handoff.
+	let mut doc = document();
+	let mut second = doc["participants"][0].clone();
+	second["id"] = json!("reviewer");
+	doc["participants"].as_array_mut().unwrap().push(second);
+	doc["shape"] = json!({"parallel":[{"one":"worker","why":"independent review"},{"one":"reviewer","why":"independent review"}],"why":"Check in parallel"});
+	doc["entry_points"] = json!(["worker", "reviewer"]);
+	doc["exit_points"] = doc["entry_points"].clone();
+	let scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![call(
+			"goal_propose",
+			json!({"goal":"Identify every inconsistency."}),
+		)],
+		Start::Requester(doc),
+	)
+	.await;
+	scenario.advance_until(|run| run.recovery.team_wait).await;
+	let wake = scenario.runtime.notify.notified();
+	tokio::pin!(wake);
+	wake.as_mut().enable();
+
+	let (status, posted) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/channel-messages", scenario.thread),
+		json!({"content":"Also check the appendix.","idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+
+	assert_eq!(status, 200, "{posted}");
+	let message: Uuid = serde_json::from_value(posted["message"]["id"].clone()).unwrap();
+	let inputs = scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	let delivered = inputs
+		.iter()
+		.find(|input| input.message_id == Some(message))
+		.expect("the message is an input of the waiting Conductor Run");
+	assert_eq!(
+		delivered.idempotency_key,
+		format!(
+			"{}{message}",
+			aidash_domain::run_input::CHANNEL_MESSAGE_PREFIX
+		)
+	);
+	assert_eq!(delivered.content, "Also check the appendix.");
+	tokio::time::timeout(std::time::Duration::from_secs(10), &mut wake)
+		.await
+		.expect("the post wakes waiting Runs");
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(

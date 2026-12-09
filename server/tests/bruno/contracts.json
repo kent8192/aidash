@@ -11156,33 +11156,6 @@
   {
     "json": true,
     "method": "POST",
-    "name": "message-create",
-    "path": "/api/threads/{id}/messages",
-    "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "SentResponse": {
-            "properties": {
-              "sent": {
-                "type": "boolean"
-              }
-            },
-            "required": ["sent"],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/SentResponse"
-        }
-      }
-    },
-    "source": "server/src/apps/workspaces/views/management.rs",
-    "uuid_parameters": ["id"]
-  },
-  {
-    "json": true,
-    "method": "POST",
     "name": "task-abandon",
     "path": "/api/tasks/{id}/abandon",
     "query_parameters": [],
