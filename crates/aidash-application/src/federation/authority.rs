@@ -125,7 +125,11 @@ impl Client {
 					retry_after: None,
 				}
 			} else {
-				Error::External("remote execution authority unavailable".into())
+				Error::upstream(
+					crate::upstream::Service::Federation,
+					"call remote authority",
+					"remote execution authority unavailable",
+				)
 			}
 		})?;
 		let home = home_authority(path);
@@ -149,26 +153,35 @@ impl Client {
 			} else if home {
 				home_unreachable(node)
 			} else {
-				Error::External("remote execution authority unavailable".into())
+				Error::upstream(
+					crate::upstream::Service::Federation,
+					"call remote authority",
+					"remote execution authority unavailable",
+				)
 			}
 		})?;
 		let status = reply.status;
 		let value = classify_request(path, reply)
 			.map_err(|error| {
-				if home && matches!(status, 502..=504) && matches!(error, Error::External(_)) {
+				if home && matches!(status, 502..=504) && matches!(error, Error::Upstream(_)) {
 					home_unreachable(node)
 				} else {
 					error
 				}
 			})
 			.inspect_err(|error| {
-				if matches!(error,Error::External(message) if message=="remote execution authority unavailable")
+				if matches!(error,Error::Upstream(failure) if failure.to_string()=="remote execution authority unavailable")
 				{
 					tracing::warn!(%node,%path,status,"authority request rejected");
 				}
 			})?;
-		serde_json::from_slice(&value)
-			.map_err(|_| Error::External("invalid remote authority response".into()))
+		serde_json::from_slice(&value).map_err(|_| {
+			Error::upstream(
+				crate::upstream::Service::Federation,
+				"read remote authority response",
+				"invalid remote authority response",
+			)
+		})
 	}
 }
 fn classify_request(path: &str, reply: Reply) -> Result<Vec<u8>> {
@@ -227,9 +240,13 @@ fn classify(reply: Reply) -> Result<Vec<u8>> {
 		});
 	}
 	match reply.status {
-		200..=299 => reply
-			.body
-			.map_err(|_| Error::External("invalid remote authority response".into())),
+		200..=299 => reply.body.map_err(|_| {
+			Error::upstream(
+				crate::upstream::Service::Federation,
+				"read remote authority response",
+				"invalid remote authority response",
+			)
+		}),
 		401 | 403 => Err(Error::Forbidden),
 		// The receiver did not find it. That is no denial: the model hears it as a Rejected
 		// Call, and an authority refresh maps it back to `Forbidden` itself.
@@ -239,8 +256,10 @@ fn classify(reply: Reply) -> Result<Vec<u8>> {
 		503 if reply.policy_busy.is_some() => Err(Error::PolicyBusy {
 			retry_after: reply.policy_busy.unwrap_or(1),
 		}),
-		_ => Err(Error::External(
-			"remote execution authority unavailable".into(),
+		_ => Err(Error::upstream(
+			crate::upstream::Service::Federation,
+			"call remote authority",
+			"remote execution authority unavailable",
 		)),
 	}
 }

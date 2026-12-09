@@ -201,16 +201,18 @@ impl Middleware for AccessBoundary {
 		let result: Result<Response> = async {
 			let context = request
 				.get_di_context::<Arc<InjectionContext>>()
-				.ok_or_else(|| Error::External("HTTP dependency context is unavailable".into()))?;
+				.ok_or_else(|| {
+					Error::Unavailable("HTTP dependency context is unavailable".into())
+				})?;
 			let runtime = Federation::inject(&context)
 				.await
-				.map_err(|error| Error::External(error.to_string()))?;
+				.map_err(|error| Error::Unavailable(error.to_string()))?;
 			self.authorize(&runtime, &request).await?;
 			let protection = reinhardt::Depends::<crate::http::Protection>::resolve_from_registry(
 				&context, true,
 			)
 			.await
-			.map_err(|e| Error::External(e.to_string()))?;
+			.map_err(|e| Error::Unavailable(e.to_string()))?;
 			let actor = request.extensions.get::<Actor>();
 			if !protection.authenticated(&request, actor.as_ref()) {
 				return Ok(Response::new(reinhardt::StatusCode::TOO_MANY_REQUESTS)

@@ -28,6 +28,21 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 rstest = "0.26.1"
+metrics = "0.25"
+# OpenTelemetry export (#1428). Only server and integrations use these;
+# domain, application and harness stay on plain `tracing`.
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = [
+  "trace",
+  "logs",
+  "metrics",
+  "http-proto",
+  "reqwest-blocking-client",
+] }
+opentelemetry-appender-tracing = "0.33"
+tracing-opentelemetry = "0.34"
+metrics-opentelemetry = "0.25033"
 
 [workspace.lints.clippy]
 # Domain names remain explicit when types are imported independently.

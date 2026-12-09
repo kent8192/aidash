@@ -120,7 +120,7 @@ impl Scope for Lease {
 			self.guard.passing_commits -= 1;
 		} else if self.guard.failing_commits > 0 {
 			self.guard.failing_commits -= 1;
-			return Err(Error::External("database unavailable".into()));
+			return Err(Error::Internal("database unavailable".into()));
 		}
 		let failing = self.guard.failing_commits;
 		let passing = self.guard.passing_commits;
@@ -187,7 +187,11 @@ impl Store for FakeStore {
 			if faults.passing_versions > 0 {
 				faults.passing_versions -= 1;
 			} else if faults.add_version {
-				return Err(Error::External("store unavailable".into()));
+				return Err(Error::upstream(
+					crate::upstream::Service::SecretStore,
+					"write secret",
+					"store unavailable",
+				));
 			}
 		}
 		let mut state = self.0.lock().unwrap();
@@ -219,7 +223,11 @@ impl Store for FakeStore {
 			if faults.passing_destroys > 0 {
 				faults.passing_destroys -= 1;
 			} else if faults.destroy {
-				return Err(Error::External("store unavailable".into()));
+				return Err(Error::upstream(
+					crate::upstream::Service::SecretStore,
+					"write secret",
+					"store unavailable",
+				));
 			}
 		}
 		let (resource, n) = split(version);
@@ -230,7 +238,11 @@ impl Store for FakeStore {
 	}
 	async fn delete(&self, _tenant: &str, resource: &str) -> Result<()> {
 		if self.1.lock().unwrap().delete {
-			return Err(Error::External("store unavailable".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::SecretStore,
+				"write secret",
+				"store unavailable",
+			));
 		}
 		self.0.lock().unwrap().remove(resource);
 		Ok(())
@@ -366,8 +378,10 @@ impl Authorization for FakeAuthorization {
 				Some("openid offline_access"),
 			)),
 			RefreshMode::Terminal => Err(RefreshFailure::Terminal),
-			RefreshMode::Ambiguous => Err(RefreshFailure::Ambiguous(Error::External(
-				"lost refresh response".into(),
+			RefreshMode::Ambiguous => Err(RefreshFailure::Ambiguous(Error::upstream(
+				crate::upstream::Service::OAuth,
+				"refresh token",
+				"lost refresh response",
 			))),
 			RefreshMode::Unavailable => Err(RefreshFailure::Unavailable(Error::ProviderRejected {
 				status: 503,
@@ -389,7 +403,11 @@ impl Authorization for FakeAuthorization {
 			.revoked
 			.push(refresh_token.expose_secret().to_owned());
 		if self.revoke_fails {
-			return Err(Error::External("revocation unavailable".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::OAuth,
+				"revoke token",
+				"revocation unavailable",
+			));
 		}
 		Ok(())
 	}
@@ -1308,7 +1326,7 @@ async fn rotated_tokens_are_abandoned_only_before_local_durability(
 		}
 		assert!(fixture.store.plaintexts().is_empty());
 	} else {
-		assert!(matches!(result, Err(Error::External(_))));
+		assert!(matches!(result, Err(Error::Internal(_))));
 		assert_eq!(
 			fixture.service.bearer(pin).await.unwrap().expose_secret(),
 			"access-r1"
@@ -1335,7 +1353,7 @@ async fn a_refresh_requires_durable_intent_before_dispatch() {
 	fixture.store.1.lock().unwrap().add_version = true;
 	assert!(matches!(
 		fixture.service.bearer(before.pin()).await,
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 0);
 	assert_eq!(
@@ -1368,7 +1386,7 @@ async fn an_unknown_refresh_result_is_never_replayed_or_reported_revoked(
 	let pin = only_row(&fixture).await.pin();
 	assert!(matches!(
 		fixture.service.bearer(pin).await,
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 	for _ in 0..2 {
 		assert!(matches!(
@@ -1441,7 +1459,7 @@ async fn recovery_after_partial_disconnect_keeps_revocation_unconfirmed(
 	let pin = only_row(&fixture).await.pin();
 	assert!(matches!(
 		fixture.service.bearer(pin).await,
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 1);
 	connect(&fixture, Some("oaiapp_1"), None).await.unwrap();
@@ -1455,7 +1473,7 @@ async fn recovery_after_partial_disconnect_keeps_revocation_unconfirmed(
 	fixture.repo.0.lock().await.failing_commits = 1;
 	assert!(matches!(
 		fixture.service.bearer(pin).await,
-		Err(Error::External(_))
+		Err(Error::Internal(_))
 	));
 	assert_eq!(fixture.store.plaintexts().len(), 4);
 
@@ -1471,7 +1489,7 @@ async fn recovery_after_partial_disconnect_keeps_revocation_unconfirmed(
 			.service
 			.disconnect(&owner(), before.revision, "alice")
 			.await,
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 	let retained = fixture.store.plaintexts();
 	assert_eq!(retained.len(), 2);
@@ -1665,7 +1683,7 @@ async fn failed_discards_are_retried_by_the_next_call() {
 	fixture.store.1.lock().unwrap().destroy = true;
 	assert!(matches!(
 		fixture.service.bearer(pin).await,
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 	let row = only_row(&fixture).await;
 	assert_eq!(row.state, State::Active);
@@ -1708,7 +1726,7 @@ async fn discards_lost_after_their_cleanup_are_recorded_by_the_next_call() {
 	fixture.repo.0.lock().await.failing_commits = 1;
 	assert!(matches!(
 		fixture.service.bearer(pin).await,
-		Err(Error::External(_))
+		Err(Error::Internal(_))
 	));
 	assert_eq!(only_row(&fixture).await.state, State::Active);
 	assert!(fixture.store.plaintexts().is_empty());
@@ -1753,7 +1771,7 @@ async fn rejected_refreshed_tokens_are_unavailability() {
 	*fixture.authorization.models_reject.lock().unwrap() = 2;
 	assert!(matches!(
 		fixture.service.models(&owner()).await,
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 1);
 	assert_eq!(only_row(&fixture).await.state, State::Active);
@@ -1772,7 +1790,7 @@ async fn forced_refreshes_wait_for_the_earliest_refresh_time() {
 	let pin = only_row(&fixture).await.pin();
 	assert!(matches!(
 		fixture.service.refresh_rejected(pin).await,
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 0);
 	set_row(&fixture, |row| row.earliest_refresh_at = Some(Utc::now())).await;
@@ -1920,7 +1938,7 @@ async fn a_stale_rotation_receipt_never_replaces_a_reconnected_grant() {
 	fixture.repo.0.lock().await.failing_commits = 1;
 	assert!(matches!(
 		fixture.service.bearer(pin).await,
-		Err(Error::External(_))
+		Err(Error::Internal(_))
 	));
 	connect(&fixture, Some("oaiapp_1"), None).await.unwrap();
 	assert_eq!(

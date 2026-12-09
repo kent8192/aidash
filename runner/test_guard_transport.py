@@ -1,5 +1,6 @@
 import contextlib
 import io
+import logging
 import json
 import base64
 from pathlib import Path
@@ -196,9 +197,17 @@ class StartupTest(unittest.TestCase):
               patch.object(Runner, 'recover', side_effect=lambda resume=True: steps.append(('recover', resume))),
               patch('task_pods.TaskPods.start_monitor', side_effect=lambda: steps.append('watch')),
               patch.object(Runner, 'activate_execution_pods', side_effect=lambda: steps.append('admit')),
-              patch('control.threading.Thread'), contextlib.redirect_stderr(io.StringIO()) as log):
-            runner = Runner(config)
-        return runner, steps, log.getvalue()
+              patch('control.threading.Thread')):
+            captured = []
+            handler = logging.Handler()
+            handler.emit = lambda record: captured.append(record.getMessage())
+            logger = logging.getLogger('aidash.runner')
+            logger.addHandler(handler)
+            try:
+                runner = Runner(config)
+            finally:
+                logger.removeHandler(handler)
+        return runner, steps, '\n'.join(captured)
 
     @staticmethod
     def health(runner):

@@ -97,7 +97,7 @@ impl ReclamationScope for Scope {
 		let mut state = self.state.lock().unwrap();
 		state.calls.push("quota".into());
 		if state.quota_failure {
-			Err(Error::External("quota failed".into()))
+			Err(Error::Internal("quota failed".into()))
 		} else {
 			Ok(())
 		}
@@ -300,7 +300,7 @@ async fn quota_failure_preserves_the_reservation_and_does_not_delete_bytes(repos
 	inbound(&repository);
 	repository.0.lock().unwrap().quota_failure = true;
 	assert!(
-		matches!(reclaim(&repository,Uuid::from_u128(1)).await,Err(Error::External(message)) if message=="quota failed")
+		matches!(reclaim(&repository,Uuid::from_u128(1)).await,Err(Error::Internal(message)) if message=="quota failed")
 	);
 	let state = repository.0.lock().unwrap();
 	assert_eq!(

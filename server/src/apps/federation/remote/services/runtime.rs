@@ -34,7 +34,13 @@ fn decode_attachment_part(
 	offset: u64,
 ) -> Result<AttachmentPart> {
 	use base64::Engine as _;
-	let invalid = || Error::External("invalid attachment response".into());
+	let invalid = || {
+		Error::upstream(
+			aidash_application::upstream::Service::Federation,
+			"read attachment",
+			"invalid attachment response",
+		)
+	};
 	let text = |key: &str| {
 		response[key]
 			.as_str()
@@ -1006,12 +1012,22 @@ impl Home {
 				for name in ["tasks", "events", "messages"] {
 					output[name]
 						.as_array_mut()
-						.ok_or_else(|| Error::External("invalid remote observation".into()))?
+						.ok_or_else(|| {
+							Error::upstream(
+								aidash_application::upstream::Service::Federation,
+								"read observation",
+								"invalid remote observation",
+							)
+						})?
 						.truncate(candidate);
 					let page = &mut output["pages"][name];
-					let total = page["total"]
-						.as_u64()
-						.ok_or_else(|| Error::External("invalid remote observation".into()))?;
+					let total = page["total"].as_u64().ok_or_else(|| {
+						Error::upstream(
+							aidash_application::upstream::Service::Federation,
+							"read observation",
+							"invalid remote observation",
+						)
+					})?;
 					let end = (offset as u64).saturating_add(candidate as u64).min(total);
 					page["limit"] = json!(candidate);
 					page["next_offset"] = json!((end < total).then_some(end));
@@ -1206,8 +1222,10 @@ impl Home {
 				return Ok(items);
 			};
 			if after.is_some_and(|previous| next <= previous) {
-				return Err(Error::External(
-					"peer snapshot cursor did not advance".into(),
+				return Err(Error::upstream(
+					aidash_application::upstream::Service::Federation,
+					"read snapshot",
+					"peer snapshot cursor did not advance",
 				));
 			}
 			after = Some(next);
@@ -1556,8 +1574,8 @@ impl Home {
 						call: None,
 					})),
 					Error::RemoteExecutionRefused(reason) => Error::Invalid(reason.to_string()),
-					Error::External(message)
-						if message == "remote execution authority unavailable" =>
+					Error::Upstream(failure)
+						if failure.to_string() == "remote execution authority unavailable" =>
 					{
 						Error::Invalid("the target Node is unreachable".into())
 					}

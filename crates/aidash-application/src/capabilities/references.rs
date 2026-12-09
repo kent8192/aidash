@@ -319,7 +319,15 @@ impl extraction::OriginalSource for ExtractionTarget<'_> {
 /// document; the extraction waits and retries, naming the volume.
 fn disk_full(error: &Error) -> Option<String> {
 	match error {
-		Error::External(message) if message.contains("runner_disk_full") => Some(message.clone()),
+		Error::Upstream(failure) if failure.to_string().contains("runner_disk_full") => {
+			Some(failure.to_string())
+		}
+		Error::Runner(refusal)
+			if refusal.code
+				== crate::ports::capabilities::execution_pod::ExecutionPodErrorCode::RunnerDiskFull =>
+		{
+			Some(refusal.to_string())
+		}
 		_ => None,
 	}
 }

@@ -1,6 +1,7 @@
 //! HTTP and MCP transports for validated application tools.
 use crate::{broker, keyless::Clients};
 use aidash_application::execution::bounded_utf8_end;
+use aidash_application::upstream::Service;
 use aidash_application::{
 	Error, Result, ports::tools::ToolTransport, provider_access::KeylessAccess,
 	tenant_secrets::CallSecret, tools::required,
@@ -64,7 +65,13 @@ where
 {
 	tokio::time::timeout_at(deadline, lookup)
 		.await
-		.map_err(|_| Error::External("HTTP tool DNS resolution timed out".into()))?
+		.map_err(|_| {
+			Error::upstream(
+				Service::Web,
+				"resolve HTTP tool host",
+				"HTTP tool DNS resolution timed out",
+			)
+		})?
 		.map(Iterator::collect)
 		.map_err(|error| Error::Port(Box::new(error)))
 }
@@ -372,10 +379,11 @@ impl ToolTransport for HttpTools {
 					return Ok(json!({"error":error}));
 				}
 				if !response.status().is_success() {
-					return Err(Error::External(format!(
-						"HTTP tool returned {}",
-						response.status()
-					)));
+					return Err(Error::upstream(
+						Service::Web,
+						"call HTTP tool",
+						format!("HTTP tool returned {}", response.status()),
+					));
 				}
 				Ok(crate::response::json(response, 256_000)
 					.await
@@ -524,10 +532,16 @@ pub(crate) fn mcp_protocol_failure(message: &str) -> Value {
 pub(crate) fn mcp_protocol_result(message: &str) -> Result<Value> {
 	match mcp_sse_outcome(message) {
 		Some(true) => Ok(json!({"message":"The call succeeded but its result could not be read."})),
-		Some(false) => Err(Error::External("MCP answer was lost after send".into())),
-		None if message.starts_with("aidash-internal-sse-") => {
-			Err(Error::External("MCP answer was lost after send".into()))
-		}
+		Some(false) => Err(Error::upstream(
+			Service::Mcp,
+			"call tool",
+			"MCP answer was lost after send",
+		)),
+		None if message.starts_with("aidash-internal-sse-") => Err(Error::upstream(
+			Service::Mcp,
+			"call tool",
+			"MCP answer was lost after send",
+		)),
 		None => Ok(mcp_protocol_failure(message)),
 	}
 }
@@ -599,7 +613,11 @@ pub(crate) fn tool_setup_failure(error: Error, replay_safe: bool) -> Result<Valu
 			})
 		}
 
-		Error::External(message) => Err(Error::ToolNotDelivered {
+		Error::Upstream(failure) => Err(Error::ToolNotDelivered {
+			message: failure.to_string(),
+			retry_after: None,
+		}),
+		Error::Internal(message) | Error::Unavailable(message) => Err(Error::ToolNotDelivered {
 			message,
 			retry_after: None,
 		}),
@@ -978,7 +996,7 @@ pub async fn mcp_read_only_hint(
 				.await
 				.map_err(|error| match error {
 					error @ (Error::ToolNotDelivered { .. } | Error::ToolServiceStatus { .. }) => {
-						Error::External(error.to_string())
+						Error::upstream(Service::Mcp, "call tool", error.to_string())
 					}
 					other => other,
 				})?;
@@ -1003,7 +1021,7 @@ async fn listed_hint(
 				if auth::is_connection(&error) || matches!(&error, Error::Port(source) if source.is::<aidash_application::ports::tools::ListFailure>()) {
 					error
 				} else {
-					Error::External(format!("MCP tool listing failed: {error}"))
+					Error::upstream(Service::Mcp, "call tool", format!("MCP tool listing failed: {error}"))
 				}
 			})?;
 		Ok::<_, Error>(aidash_application::mcp_listing::Page {

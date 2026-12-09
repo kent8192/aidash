@@ -194,7 +194,12 @@ impl PreparedDispatch for Dispatch<'_> {
 	async fn dispatch(self: Box<Self>) -> Result<BTreeMap<String, Probability>, DispatchError> {
 		self.provider.calls.fetch_add(1, Ordering::SeqCst);
 		if self.provider.outage.load(Ordering::SeqCst) {
-			return Err(aidash_application::Error::External("route outage".into()).into());
+			return Err(aidash_application::Error::upstream(
+				aidash_application::upstream::Service::ModelProvider,
+				"dispatch decision",
+				"route outage",
+			)
+			.into());
 		}
 		Ok(self
 			.request

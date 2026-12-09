@@ -4,6 +4,7 @@
 //! Credential (ADR 0041, ADR 0066); no environment-selected fallback. Requests
 //! stay within the byte budget of the Route they travel on.
 use crate::{Error, Result};
+use aidash_application::upstream::Service;
 use aidash_application::{
 	ports::decision::{
 		DecisionProvider, DispatchError, PreparedDispatch, PreparedRequest, ReportedDispatch,
@@ -357,7 +358,13 @@ impl RouteDispatch {
 				.access
 				.resolve(&scope, Provider::Openrouter.base_url(), &self.source)
 				.await
-				.map_err(|_| Error::External("decision provider credential unavailable".into()))?;
+				.map_err(|_| {
+					Error::upstream(
+						Service::ModelProvider,
+						"call decision provider",
+						"decision provider credential unavailable",
+					)
+				})?;
 			let mut request = self
 				.client
 				.post(route_url(&access.endpoint, &self.route.provider_contract)?)
@@ -366,10 +373,13 @@ impl RouteDispatch {
 			if !access.bearer.expose_secret().is_empty() {
 				request = request.bearer_auth(access.bearer.expose_secret());
 			}
-			let mut response = request
-				.send()
-				.await
-				.map_err(|_| Error::External("decision provider transport failed".into()))?;
+			let mut response = request.send().await.map_err(|_| {
+				Error::upstream(
+					Service::ModelProvider,
+					"call decision provider",
+					"decision provider transport failed",
+				)
+			})?;
 			let status = response.status().as_u16();
 			// Read bounded, safe metadata on unsuccessful responses too. The original
 			// HTTP failure class still wins over a malformed/oversized error body.
@@ -398,8 +408,10 @@ impl RouteDispatch {
 			let mut body = Vec::new();
 			while let Some(chunk) = response.chunk().await.map_err(|_| {
 				response_failure.take().unwrap_or_else(|| {
-					DispatchError::ProviderFailure(Error::External(
-						"decision response unavailable".into(),
+					DispatchError::ProviderFailure(Error::upstream(
+						Service::ModelProvider,
+						"call decision provider",
+						"decision response unavailable",
 					))
 				})
 			})? {
@@ -590,13 +602,22 @@ fn validate_response(route: &DeciderRoute, questions: &Questions, body: &[u8]) -
 			deserializer.deserialize_map(Visitor)
 		}
 	}
-	let response: Response = serde_json::from_slice(body)
-		.map_err(|_| Error::External("invalid decision response JSON".into()))?;
+	let response: Response = serde_json::from_slice(body).map_err(|_| {
+		Error::upstream(
+			Service::ModelProvider,
+			"call decision provider",
+			"invalid decision response JSON",
+		)
+	})?;
 	let served = response
 		.model
 		.filter(|served| served_by(&route.model, served))
 		.ok_or_else(|| {
-			Error::External("decision response model differs from the pinned version".into())
+			Error::upstream(
+				Service::ModelProvider,
+				"call decision provider",
+				"decision response model differs from the pinned version",
+			)
 		})?;
 	// A Decisions Route must have been answered by a host it names.
 	if route.provider_contract == DECISIONS
@@ -605,24 +626,36 @@ fn validate_response(route: &DeciderRoute, questions: &Questions, body: &[u8]) -
 			.as_deref()
 			.is_some_and(|host| named_host(&route.hosts, host))
 	{
-		return Err(Error::External(
-			"decision response came from a host the Route does not name".into(),
+		return Err(Error::upstream(
+			Service::ModelProvider,
+			"call decision provider",
+			"decision response came from a host the Route does not name",
 		));
 	}
 	let answers = response
 		.answers
-		.ok_or_else(|| Error::External("decision response has no answer map".into()))?
+		.ok_or_else(|| {
+			Error::upstream(
+				Service::ModelProvider,
+				"call decision provider",
+				"decision response has no answer map",
+			)
+		})?
 		.0;
 	if answers.len() != questions.len() || questions.keys().any(|key| !answers.contains_key(key)) {
-		return Err(Error::External(
-			"decision response question coverage differs".into(),
+		return Err(Error::upstream(
+			Service::ModelProvider,
+			"call decision provider",
+			"decision response question coverage differs",
 		));
 	}
 	let mut validated = BTreeMap::new();
 	for (id, answer) in answers {
 		if answer.kind.as_deref().is_some_and(|kind| kind != "noul") {
-			return Err(Error::External(
-				"decision response contains an unsupported answer type".into(),
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"call decision provider",
+				"decision response contains an unsupported answer type",
 			));
 		}
 		// Parse the original decimal with Rust's binary64 parser. This preserves
@@ -631,11 +664,22 @@ fn validate_response(route: &DeciderRoute, questions: &Questions, body: &[u8]) -
 			.noul
 			.as_ref()
 			.and_then(|raw| raw.get().parse::<f64>().ok())
-			.ok_or_else(|| Error::External("decision response lacks a Noul probability".into()))?;
+			.ok_or_else(|| {
+				Error::upstream(
+					Service::ModelProvider,
+					"call decision provider",
+					"decision response lacks a Noul probability",
+				)
+			})?;
 		validated.insert(
 			id,
-			Probability::new(value)
-				.map_err(|_| Error::External("invalid decision probability".into()))?,
+			Probability::new(value).map_err(|_| {
+				Error::upstream(
+					Service::ModelProvider,
+					"call decision provider",
+					"invalid decision probability",
+				)
+			})?,
 		);
 	}
 	validate_answers(questions, &validated)?;

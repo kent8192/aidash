@@ -5,6 +5,8 @@ mod common;
 mod common_auth;
 #[path = "sse_delivery/edge_cases.rs"]
 mod edge_cases;
+#[path = "../../../execution/tests/support/otlp.rs"]
+mod otlp;
 #[path = "sse_delivery/process.rs"]
 mod process;
 use aidash_application::tenancy::TEST_FIXTURE;

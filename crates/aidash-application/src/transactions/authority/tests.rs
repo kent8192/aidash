@@ -73,7 +73,7 @@ impl Scope {
 	fn call(&mut self, name: String) -> Result<()> {
 		self.calls.push(name.clone());
 		if self.failure.as_deref() == Some(name.as_str()) {
-			return Err(Error::External(format!("fault:{name}")));
+			return Err(Error::Internal(format!("fault:{name}")));
 		}
 		Ok(())
 	}
@@ -285,7 +285,7 @@ async fn errors_stop_authority_checks_before_later_targets_and_preserve_error_id
 		"transaction.prepare",
 	)
 	.await;
-	assert!(matches!(result,Err(Error::External(message)) if message==format!("fault:{failure}")));
+	assert!(matches!(result,Err(Error::Internal(message)) if message==format!("fault:{failure}")));
 	assert_eq!(scope.calls.last().unwrap(), failure);
 }
 #[rstest]
@@ -481,7 +481,7 @@ async fn denied_source_permission_stops_source_checks(mut scope: Scope, input: P
 	let failure = "transaction.submit:thread:aidash://peer/airy-hawk-2lu4as22";
 	scope.failure = Some(failure.into());
 	assert!(
-		matches!(source_checks(&mut scope,&manifest,SEED,&input.origin,"transaction.submit").await,Err(Error::External(message)) if message==format!("fault:{failure}"))
+		matches!(source_checks(&mut scope,&manifest,SEED,&input.origin,"transaction.submit").await,Err(Error::Internal(message)) if message==format!("fault:{failure}"))
 	);
 	assert_eq!(scope.calls.last().unwrap(), failure);
 }

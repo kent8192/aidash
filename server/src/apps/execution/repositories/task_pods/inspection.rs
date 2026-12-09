@@ -187,7 +187,7 @@ pub(super) async fn purge(
 			.await?
 			.delete(&space.to_string())
 			.await
-			.map_err(|e| Error::External(e.to_string()))?;
+			.map_err(Error::from)?;
 		TaskPod::objects()
 			.delete_with_executor(&mut *tx, pod.id)
 			.await

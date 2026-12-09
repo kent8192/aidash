@@ -478,7 +478,7 @@ impl ExecutionStore for Backend {
 			.take_if(|kind| *kind == event)
 			.is_some()
 		{
-			return Err(Error::External("save failed".into()));
+			return Err(Error::Unavailable("save failed".into()));
 		}
 		if event == "model.completed" {
 			// The store closes the pending attempt as accepted in the same transaction.
@@ -521,7 +521,7 @@ impl ExecutionStore for Backend {
 			"progress is appended only to the pending attempt"
 		);
 		if self.0.fail_append {
-			return Err(Error::External("progress store unavailable".into()));
+			return Err(Error::Unavailable("progress store unavailable".into()));
 		}
 		if self.0.block_append {
 			return std::future::pending().await;
@@ -1650,7 +1650,7 @@ impl ExecutionVisibility for Backend {
 	async fn resume(&mut self) -> Result<()> {
 		self.record("visibility.resume");
 		if self.0.deny_visibility_resume {
-			Err(Error::External("visibility resume failed".into()))
+			Err(Error::Unavailable("visibility resume failed".into()))
 		} else {
 			Ok(())
 		}
@@ -4435,7 +4435,14 @@ async fn revoked_authority_mid_stream_interrupts_and_stops_progress(
 
 #[rstest]
 #[case::stall(Error::InferenceStalled, InterruptionReason::Stall)]
-#[case::stream_error(Error::External("connection reset".into()), InterruptionReason::StreamError)]
+#[case::stream_error(
+	Error::upstream(
+		aidash_application::upstream::Service::ModelProvider,
+		"stream response",
+		"connection reset"
+	),
+	InterruptionReason::StreamError
+)]
 #[tokio::test(start_paused = true)]
 async fn failed_streams_store_their_progress_then_interrupt(
 	fixture: Fixture,

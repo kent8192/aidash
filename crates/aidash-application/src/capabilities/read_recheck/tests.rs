@@ -41,7 +41,7 @@ impl ReadRecheckRepository for Repository {
 	async fn check(&self, target: Target) -> Result<Outcome> {
 		self.checks.lock().unwrap().push(target);
 		if self.check_fails {
-			return Err(Error::External("database unavailable".into()));
+			return Err(Error::Internal("database unavailable".into()));
 		}
 		Ok(self
 			.outcomes
@@ -54,7 +54,11 @@ impl ReadRecheckRepository for Repository {
 	async fn stop_refused(&self, target: Target) -> Result<()> {
 		self.stop_attempts.lock().unwrap().push(target);
 		if self.stop_fails {
-			return Err(Error::External("runner unavailable".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::Runner,
+				"call Runner",
+				"runner unavailable",
+			));
 		}
 		self.refused.lock().unwrap().push(target);
 		Ok(())

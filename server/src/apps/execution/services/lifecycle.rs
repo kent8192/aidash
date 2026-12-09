@@ -82,7 +82,7 @@ impl ProbeServer {
 			let result = server
 				.listen_on_with_shutdown(listener, server_shutdown)
 				.await
-				.map_err(|error| Error::External(format!("probe listener failed: {error}")));
+				.map_err(|error| Error::Unavailable(format!("probe listener failed: {error}")));
 			if result.is_err() {
 				process.shutdown();
 			}
@@ -100,7 +100,7 @@ impl ProbeServer {
 			.take()
 			.expect("probe task is owned")
 			.await
-			.map_err(|error| Error::External(format!("probe task failed: {error}")))?
+			.map_err(|error| Error::Unavailable(format!("probe task failed: {error}")))?
 	}
 }
 

@@ -45,16 +45,54 @@ the Pod and force-attaches its regional disks wherever it is rescheduled. This
 needs the cluster's Stateful HA add-on and claims on a regional
 `regional-hard-failover` StorageClass; production uses both (ADR 0067).
 
-## Worker metrics and autoscaling
+## Telemetry (OpenTelemetry)
 
-Worker Pods expose Prometheus metrics on `/metrics` when `worker.metrics.enabled`
-(`false` by default) or `worker.autoscaling.enabled` (`false` by default) is set.
-Enabling either sets `AIDASH_METRICS_LISTEN=0.0.0.0:<port>` (`worker.metrics.port`,
-default `9090`), declares `containerPort: metrics`, and adds
-`prometheus.io/scrape: "true"` and `prometheus.io/port` annotations on worker
-Pods, matching the egress gateway convention. Workers export Work Queue gauges
-including `aidash_work_queue_runnable_items` (runnable Work Queue backlog) and
-`aidash_work_queue_active_concurrency` (active execution concurrency).
+Server, worker and Egress gateway processes no longer serve Prometheus
+`/metrics`; `AIDASH_METRICS_LISTEN`, `worker.metrics` and
+`execution.egress.metricsScrapeNamespaces` are gone, and so are the
+`prometheus.io/*` annotations and the `metrics` container ports on those Pods.
+Traces, logs and metrics leave over OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT`
+is set; nothing is exported otherwise. Stderr text logs always stay. Metric names
+are unchanged (for example `aidash_work_queue_runnable_items`); labels become
+OTLP attributes.
+
+Every workload gets `OTEL_SERVICE_NAME` (`aidash-server`, `aidash-worker`,
+`aidash-egress`) and `OTEL_RESOURCE_ATTRIBUTES`
+(`k8s.namespace.name`, `k8s.pod.name`, `service.instance.id`, from the Downward
+API). Choose one destination:
+
+- `telemetry.otlpEndpoint`: an external OTLP/HTTP endpoint (no in-chart Collector).
+- `otelCollector.enabled: true`: an in-chart OpenTelemetry Collector
+  (`otel/opentelemetry-collector-contrib`, pinned by tag and digest) receiving OTLP
+  on 4317 (grpc) and 4318 (http), with `memory_limiter`, `resourcedetection` and
+  `batch` processors and one pipeline each for traces, logs and metrics. The
+  workloads' endpoint is set to its Service. Exporters, each optional:
+  `otelCollector.exporters.otlphttp` (any OTLP/HTTP backend),
+  `googlecloud` (Cloud Trace, Cloud Logging and Cloud Monitoring through
+  Workload Identity on `otelCollector.serviceAccount.annotations`) and
+  `prometheus` (metrics only, on `otelCollector.prometheusPort`, default `8889`).
+  A pipeline with no exporter falls back to the `debug` exporter. `k8sattributes`
+  is not used: the Downward API attributes avoid Kubernetes API RBAC.
+
+`telemetry.traceSampleRatio` (`OTEL_TRACES_SAMPLER_ARG`, ParentBased, default `1.0`)
+and `telemetry.metricExportIntervalMs` (`OTEL_METRIC_EXPORT_INTERVAL`, default
+`60000`) tune the application.
+
+### Alerts and series labels
+
+`executionAlerts.enabled` renders a `PrometheusRule` (needs the
+`monitoring.coreos.com` CRD) and Prometheus must scrape the Collector's exporter
+(its Pod carries `prometheus.io/scrape` and `prometheus.io/port`; add Prometheus's
+namespace to `otelCollector.metricsScrapeNamespaces` for the NetworkPolicy). The
+exporter copies resource attributes to labels, so `job` and `instance` now name
+the Collector. Series carry `k8s_namespace_name`, `k8s_pod_name`, `service_name`
+and `service_instance_id`; the alert guards join on
+`k8s_namespace_name, k8s_pod_name` instead of `instance, job`.
+
+## Worker autoscaling
+
+Workers push the Work Queue gauges, including `aidash_work_queue_runnable_items`
+(runnable backlog) and `aidash_work_queue_active_concurrency`, over OTLP.
 
 Set `worker.autoscaling.enabled: true` to opt into an `autoscaling/v2`
 `HorizontalPodAutoscaler` (`<release>-aidash-worker`) targeting the worker
@@ -66,6 +104,30 @@ for `max(worker.replicas, worker.autoscaling.maxReplicas)`, and configures:
 - `worker.autoscaling.minReplicas` (default `1`) and `worker.autoscaling.maxReplicas` (default `8`)
 - `worker.autoscaling.targetRunnableItemsPerPod` (default `4`): scales using the
   `Pods` metric `aidash_work_queue_runnable_items` with `AverageValue` target
+
+The HPA reads that metric through the custom metrics API. The chart does not install
+Prometheus or a Prometheus Adapter; the Deployment must provide both:
+
+1. Prometheus scraping the Collector's exporter port (`otelCollector.prometheusPort`).
+2. A Prometheus Adapter rule that maps the exporter's labels to Pods:
+
+   ```yaml
+   rules:
+     - seriesQuery: 'aidash_work_queue_runnable_items{k8s_namespace_name!="",k8s_pod_name!=""}'
+       resources:
+         overrides:
+           k8s_namespace_name: { resource: namespace }
+           k8s_pod_name: { resource: pod }
+       name: { matches: "^(.*)$", as: "${1}" }
+       metricsQuery: "sum(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)"
+   ```
+
+Rendering fails when `worker.autoscaling.enabled` is set without
+`otelCollector.enabled` and its `prometheus` exporter. Set
+`worker.autoscaling.metricsPipelineManagedExternally: true` to acknowledge a pipeline
+the Deployment owns that exports the same series with those labels. Autoscaled
+workers export metrics every 15 seconds (`telemetry.metricExportIntervalMs`
+overrides) so the HPA sees backlog changes within a scrape or two.
 
 When `memoryRecovery.existingClaim` or `capabilities.storage.existingClaim`
 (ReadWriteOnce shared claim) is set, required Pod affinity co-locates all

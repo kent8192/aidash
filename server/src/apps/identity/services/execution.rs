@@ -1392,7 +1392,7 @@ impl WorkerAuthority {
 		let path = store.capabilities.0.storage.clone();
 		let temp = tokio::task::spawn_blocking(move || tempfile::tempfile_in(path))
 			.await
-			.map_err(|error| Error::External(error.to_string()))??;
+			.map_err(|error| Error::Internal(error.to_string()))??;
 		let mut body = tokio::fs::File::from_std(temp);
 		let mut bytes = 0u64;
 		let mut charged = 0u64;
@@ -3237,7 +3237,7 @@ impl Guard {
 		pod.runtime
 			.try_ensure(&pod.settings)
 			.await
-			.map_err(|e| Error::External(e.to_string()))?;
+			.map_err(Error::from)?;
 		stint::mounted(store, tenant, fence).await?;
 		Ok(())
 	}

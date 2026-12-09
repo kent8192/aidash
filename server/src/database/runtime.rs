@@ -374,7 +374,7 @@ async fn refuse_bypass(connection: &DatabaseConnection, login: Login) -> Result<
 	let row = connection.fetch_one(&sql, convert_values(values)).await?;
 	let flag = |name: &str| {
 		row.get::<bool>(name)
-			.map_err(|error| Error::External(format!("database login check: {error}")))
+			.map_err(|error| Error::Unavailable(format!("database login check: {error}")))
 	};
 	let reason = if flag("switched")? {
 		"starts as another role"

@@ -125,13 +125,22 @@ worker:
   slots: 64
   # Ignored when worker.autoscaling.enabled is true so Helm upgrades do not fight HPA.
   replicas: 1
-  # Standalone Prometheus /metrics listener on worker Pods (ADR 0193).
-  # Also enabled automatically when worker.autoscaling.enabled is true.
-  metrics:
-    enabled: false
-    port: 9090
   # Opt-in autoscaling/v2 HorizontalPodAutoscaler scaling on aidash_work_queue_runnable_items
-  # (ADR 0193). When memoryRecovery.existingClaim or capabilities.storage.existingClaim (shared
+  # (ADR 0193). Workers no longer serve /metrics (#1428): they push the gauge over OTLP to the
+  # OpenTelemetry Collector, whose Prometheus exporter (otelCollector.exporters.prometheus) is
+  # scraped by Prometheus; a Prometheus Adapter serves it to the HPA as a Pods metric. The chart
+  # does not install Prometheus or the adapter. The Deployment must configure:
+  #   1. Prometheus scraping the Collector Service port otelCollector.prometheusPort (the Pod also
+  #      carries prometheus.io/scrape and port annotations).
+  #   2. A Prometheus Adapter rule mapping the Collector's resource labels to Pods, for example
+  #        seriesQuery: 'aidash_work_queue_runnable_items{k8s_namespace_name!="",k8s_pod_name!=""}'
+  #        resources: { overrides: { k8s_namespace_name: {resource: namespace}, k8s_pod_name: {resource: pod} } }
+  #        name: { matches: "^(.*)$", as: "${1}" }
+  #        metricsQuery: 'sum(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)'
+  # Rendering fails unless otelCollector.enabled with its prometheus exporter, or
+  # metricsPipelineManagedExternally acknowledges a pipeline the Deployment owns that exports the
+  # same series with k8s_namespace_name and k8s_pod_name labels. Autoscaled workers export metrics
+  # every 15 s (telemetry.metricExportIntervalMs overrides). When memoryRecovery.existingClaim or capabilities.storage.existingClaim (shared
   # ReadWriteOnce claim) is set, required Pod affinity co-locates all worker Pods on the same
   # Cluster Node as the server, bounding scale-out to that single Node's capacity. Deployments
   # without shared RWO claims scale worker Pods horizontally across Cluster Nodes.
@@ -140,6 +149,7 @@ worker:
     minReplicas: 1
     maxReplicas: 8
     targetRunnableItemsPerPod: 4
+    metricsPipelineManagedExternally: false
   resources:
     requests: { cpu: 100m, memory: 128Mi }
     limits: { cpu: "2", memory: 1Gi }
@@ -294,7 +304,6 @@ execution:
     sharedNodePool: false
     # Managed deployments set replicas to zero until database migration completes.
     suspended: false
-    metricsScrapeNamespaces: []
     limits:
       { sent_bytes: 1073741824, received_bytes: 1073741824, requests: 1000 }
   limits:
@@ -347,6 +356,65 @@ activation:
   namespace: default
   replicas: 1
 
-# Requires the monitoring.coreos.com PrometheusRule CRD.
+# OpenTelemetry (#1428). Server, worker and Egress gateway Pods push traces, logs and
+# metrics over OTLP/HTTP when an endpoint is set, and export nothing otherwise. They no
+# longer serve /metrics. Stderr text logs always stay.
+telemetry:
+  # An external OTLP/HTTP endpoint, for example http://otel-collector.observability:4318.
+  # Mutually exclusive with otelCollector.enabled, which supplies its own Service.
+  otlpEndpoint: ""
+  # OTEL_TRACES_SAMPLER_ARG: ParentBased trace-id ratio between 0 and 1; "" keeps 1.0.
+  traceSampleRatio: ""
+  # OTEL_METRIC_EXPORT_INTERVAL in milliseconds; "" keeps 60000 (15000 for autoscaled workers).
+  metricExportIntervalMs: ""
+# Optional in-chart OpenTelemetry Collector. Applications send it OTLP (grpc 4317, http 4318);
+# it fans out to the enabled exporters. Pipelines for traces, logs and metrics use every enabled
+# exporter that supports the signal, and the debug exporter when none does.
+otelCollector:
+  enabled: false
+  replicas: 1
+  # Pinned by tag and digest (the multi-arch index digest of the tag).
+  image:
+    repository: otel/opentelemetry-collector-contrib
+    tag: 0.166.0
+    digest: sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
+  # The googlecloud exporter authenticates through Workload Identity: annotate the
+  # Collector's ServiceAccount with iam.gke.io/gcp-service-account and grant it
+  # roles/cloudtrace.agent, roles/logging.logWriter and roles/monitoring.metricWriter.
+  serviceAccount:
+    annotations: {}
+  # resourcedetection processor detectors; the application already sets k8s.namespace.name and
+  # k8s.pod.name from the Downward API, so no Kubernetes API access (k8sattributes) is needed.
+  # Add gcp, gke or other detectors the Deployment's environment supports.
+  resourceDetectors: [env]
+  # The port of the Prometheus exporter (exporters.prometheus).
+  prometheusPort: 8889
+  # Namespaces whose Pods (Prometheus) may scrape the exporter port, in addition to this release.
+  metricsScrapeNamespaces: []
+  exporters:
+    # Forward everything to any OTLP/HTTP backend.
+    otlphttp:
+      enabled: false
+      endpoint: ""
+      headers: {}
+    # Cloud Trace, Cloud Logging and Cloud Monitoring (staging).
+    googlecloud:
+      enabled: false
+      # Empty detects the project from the environment.
+      project: ""
+    # Metrics only, so the PrometheusRule alerts and the worker HPA read them through
+    # Prometheus. Resource attributes become labels: k8s_namespace_name, k8s_pod_name,
+    # service_name (aidash-server, aidash-worker, aidash-egress), service_instance_id.
+    prometheus:
+      enabled: true
+      # Must exceed the metric export interval or series vanish between exports.
+      metricExpiration: 5m
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 512Mi }
+
+# Requires the monitoring.coreos.com PrometheusRule CRD and Prometheus scraping the
+# Collector's exporter. The alerts join on k8s_namespace_name and k8s_pod_name (see
+# templates/execution-alerts.yaml); job and instance name the Collector, not the Pod.
 executionAlerts:
   enabled: false

@@ -73,7 +73,7 @@ async fn ordinary_transport_failures_stay_external() {
 		.send()
 		.await
 		.unwrap_err();
-	assert!(matches!(send_error(error), Error::External(_)));
+	assert!(matches!(send_error(error), Error::Upstream(_)));
 }
 
 /// A permitted origin cannot redirect a request to another origin.

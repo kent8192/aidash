@@ -222,7 +222,11 @@ impl HomeRepository for Repository {
 		let value = {
 			let mut state = self.state.lock().unwrap();
 			if state.rpc_fails {
-				return Err(Error::External("receiver unavailable".into()));
+				return Err(Error::upstream(
+					crate::upstream::Service::Federation,
+					"call receiver",
+					"receiver unavailable",
+				));
 			}
 			if state
 				.rpc_error
@@ -283,7 +287,7 @@ impl HomeScope for Scope {
 			tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 		}
 		if fail {
-			return Err(Error::External("journal unavailable".into()));
+			return Err(Error::Internal("journal unavailable".into()));
 		}
 		Ok(())
 	}
@@ -447,7 +451,7 @@ impl HomeScope for Scope {
 	async fn mark_activated(&mut self, _: Uuid) -> Result<()> {
 		self.repository.call("mark_activated");
 		if self.repository.state.lock().unwrap().mark_activated_fails {
-			return Err(Error::External("binding unavailable".into()));
+			return Err(Error::Internal("binding unavailable".into()));
 		}
 		Ok(())
 	}
@@ -547,7 +551,7 @@ async fn failed_receiver_cancel_keeps_home_ledger_open() {
 		RemoteExecutionControl::Cancel,
 	)
 	.await;
-	assert!(matches!(result, Err(Error::External(_))));
+	assert!(matches!(result, Err(Error::Upstream(_))));
 	assert!(!repository.calls().contains(&"revoke".into()));
 	assert!(repository.state.lock().unwrap().cancelled.is_none());
 }
@@ -637,7 +641,11 @@ const ACTIVATE: &str = "/activate";
 #[case::refused(Error::RemoteExecutionRefused(
 	aidash_domain::federation::execution::Refusal::Policy
 ))]
-#[case::unreachable(Error::External("remote execution authority unavailable".into()))]
+#[case::unreachable(Error::upstream(
+	crate::upstream::Service::Federation,
+	"call receiver",
+	"remote execution authority unavailable"
+))]
 #[tokio::test]
 async fn a_refused_activation_after_admission_tells_the_tool_the_delegation_may_have_partly_happened(
 	#[case] error: Error,
@@ -803,7 +811,11 @@ async fn delegation_reuses_the_attested_task_model_of_a_fixed_model_agent(
 		// Observe grant selection before the receiver performs admission.
 		state.rpc_error = Some((
 			"/admissions",
-			Error::External("admission unavailable".into()),
+			Error::upstream(
+				crate::upstream::Service::Federation,
+				"call receiver",
+				"admission unavailable",
+			),
 		));
 	}
 	// A fixed-model Agent's binding snapshot has no Task Model; its inspection
@@ -828,7 +840,9 @@ async fn delegation_reuses_the_attested_task_model_of_a_fixed_model_agent(
 		Some(&requested),
 	)
 	.await;
-	assert!(matches!(result, Err(Error::External(message)) if message == "admission unavailable"));
+	assert!(
+		matches!(result, Err(Error::Upstream(failure)) if failure.to_string() == "admission unavailable")
+	);
 	assert_eq!(
 		repository
 			.calls()

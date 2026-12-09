@@ -152,13 +152,21 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 		limit: u32::try_from(limit.saturating_add(3).min(CHUNK_BYTES)).expect("bounded read"),
 	};
 	let chunk = in_pod!(context, context.runtime.file_read(&request))?;
-	let bytes = STANDARD
-		.decode(&chunk.data)
-		.map_err(|_| Error::External("invalid Runner file encoding".into()))?;
+	let bytes = STANDARD.decode(&chunk.data).map_err(|_| {
+		Error::upstream(
+			crate::upstream::Service::Runner,
+			"decode file",
+			"invalid Runner file encoding",
+		)
+	})?;
 	let base = read_start.min(chunk.size);
 	let mut start = usize::try_from(requested.min(chunk.size) - base).expect("at most three bytes");
 	if start > bytes.len() {
-		return Err(Error::External("incomplete Runner file range".into()));
+		return Err(Error::upstream(
+			crate::upstream::Service::Runner,
+			"read file range",
+			"incomplete Runner file range",
+		));
 	}
 	while !crate::capabilities::projection::boundary(&bytes, start) {
 		start -= 1;
@@ -261,9 +269,13 @@ pub async fn read_part(context: &PodContext, file: &ManifestFile, offset: u64) -
 		limit: file.size.saturating_sub(offset).min(CHUNK_BYTES as u64) as u32,
 	};
 	let chunk = in_pod!(context, context.runtime.file_read(&input))?;
-	let block = STANDARD
-		.decode(chunk.data)
-		.map_err(|_| Error::External("invalid Runner file encoding".into()))?;
+	let block = STANDARD.decode(chunk.data).map_err(|_| {
+		Error::upstream(
+			crate::upstream::Service::Runner,
+			"decode file",
+			"invalid Runner file encoding",
+		)
+	})?;
 	if chunk.size != file.size || block.is_empty() || block.len() as u64 > u64::from(input.limit) {
 		return Err(Error::Conflict("FILE_CHANGED".into()));
 	}
@@ -553,7 +565,7 @@ pub async fn write_stream<R: tokio::io::AsyncRead + Unpin + Send>(
 			let read = reader
 				.read(&mut buffer[filled..])
 				.await
-				.map_err(|error| Error::External(error.to_string()))?;
+				.map_err(|error| Error::Internal(error.to_string()))?;
 			if read == 0 {
 				break;
 			}

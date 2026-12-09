@@ -10,7 +10,7 @@ use std::{
 };
 
 fn pool_timeout() -> Error {
-	Error::External("Database error: Pool timed out".into())
+	Error::Unavailable("Database error: Pool timed out".into())
 }
 
 #[rstest]

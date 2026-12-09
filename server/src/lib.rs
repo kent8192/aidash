@@ -10,6 +10,8 @@ pub mod apps;
 pub mod config;
 pub mod error;
 pub mod http;
+/// Process telemetry: stderr logs and OTLP export (#1428).
+pub(crate) mod telemetry;
 pub use apps::execution::context;
 pub use apps::execution::repositories::store;
 pub use apps::execution::{activation, capabilities, generation};

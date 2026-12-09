@@ -373,12 +373,92 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 	}
 }
 
+/// The Runner call a refusal answered (#1428). Kept beside the code so a log
+/// line names the route, Task and generations without reading Runner logs.
+/// `Display` leaves it out: Tenants see only the code and message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunnerCall {
+	pub route: String,
+	pub status: u16,
+	pub task_id: Option<String>,
+	pub pod_id: Option<String>,
+	pub pod_generation: Option<u64>,
+	pub task_generation: Option<u64>,
+	/// W3C trace id sent in `traceparent`, matching the Runner's log line.
+	pub trace_id: Option<String>,
+	/// The Runner's own refusal detail, such as the generations it compared.
+	pub detail: Option<serde_json::Value>,
+}
+
+impl std::fmt::Display for RunnerCall {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "route={} status={}", self.route, self.status)?;
+		if let Some(task) = &self.task_id {
+			write!(f, " task={task}")?;
+		}
+		if let Some(pod) = &self.pod_id {
+			write!(f, " pod={pod}")?;
+		}
+		if let Some(generation) = self.pod_generation {
+			write!(f, " pod_generation={generation}")?;
+		}
+		if let Some(generation) = self.task_generation {
+			write!(f, " task_generation={generation}")?;
+		}
+		if let Some(trace) = &self.trace_id {
+			write!(f, " trace_id={trace}")?;
+		}
+		if let Some(detail) = &self.detail {
+			write!(f, " detail={detail}")?;
+		}
+		Ok(())
+	}
+}
+
+/// A Runner refusal that left the execution-pod port, still typed (#1428).
+#[derive(Debug, thiserror::Error)]
+#[error("{code}: {message}")]
+pub struct RunnerRefusal {
+	pub code: ExecutionPodErrorCode,
+	pub message: String,
+	pub call: Option<Box<RunnerCall>>,
+}
+
+impl RunnerRefusal {
+	/// The code and Task, which stay the same while one row keeps failing.
+	pub fn repeat_key(&self) -> String {
+		match self.call.as_ref().and_then(|call| call.task_id.as_deref()) {
+			Some(task) => format!("{} task={task}", self.code),
+			None => self.code.to_string(),
+		}
+	}
+}
+
+impl From<ExecutionPodError> for crate::Error {
+	fn from(error: ExecutionPodError) -> Self {
+		match error {
+			ExecutionPodError::Remote {
+				code,
+				message,
+				call,
+			} => Self::Runner(Box::new(RunnerRefusal {
+				code,
+				message,
+				call,
+			})),
+			ExecutionPodError::Transport(error) => error,
+		}
+	}
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutionPodError {
 	#[error("{code}: {message}")]
 	Remote {
 		code: ExecutionPodErrorCode,
 		message: String,
+		/// Set when the refusal came back over HTTP; local refusals have none.
+		call: Option<Box<RunnerCall>>,
 	},
 	#[error("execution pod transport: {0}")]
 	Transport(#[from] crate::Error),
@@ -817,14 +897,14 @@ pub trait ExecutionPodRuntime: Send + Sync {
 		_scratch_space_id: &str,
 		_run_id: &str,
 	) -> Result<CommandRefusal> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime cannot refuse a command".into(),
 		)))
 	}
 	async fn cancel_waiting(&self, scratch_space_id: &str, run_id: &str) -> Result<()>;
 	/// Stop one foreground command; the Run's other commands keep running.
 	async fn stop_command(&self, _operation_id: &str) -> Result<CommandResult> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime cannot stop one command".into(),
 		)))
 	}
@@ -847,7 +927,7 @@ pub trait ExecutionPodRuntime: Send + Sync {
 		_settings: &ExecutionPodSettings,
 		_thread: uuid::Uuid,
 	) -> Result<()> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime cannot clear a Thread directory".into(),
 		)))
 	}
@@ -861,13 +941,13 @@ pub trait ExecutionPodRuntime: Send + Sync {
 	/// including one whose start the caller lost track of. Other Background processes of
 	/// the Run keep running. Returns once each session ended.
 	async fn mcp_stop_run(&self, _scratch_space_id: &str, _run_id: &str) -> Result<()> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime cannot stop a Run's MCP sessions".into(),
 		)))
 	}
 	/// Start the Run's Agent Browser, or find the one it has (ADR 0163).
 	async fn browser_start(&self, _request: &BrowserStartRequest) -> Result<BrowserStarted> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime has no Agent Browser".into(),
 		)))
 	}
@@ -875,25 +955,25 @@ pub trait ExecutionPodRuntime: Send + Sync {
 	/// Space's Pod answers it; an error when the Run has no browser there. The Preview
 	/// gateway connects to it for a Browser Handover screen.
 	async fn browser_address(&self, _scratch_space_id: &str, _run_id: &str) -> Result<String> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime has no Agent Browser".into(),
 		)))
 	}
 	/// Forward one Playwright MCP tool call to the Run's browser.
 	async fn browser_call(&self, _request: &BrowserCallRequest) -> Result<BrowserCallResult> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime has no Agent Browser".into(),
 		)))
 	}
 	/// The browser's storage state now; the browser keeps running.
 	async fn browser_state(&self, _run_id: &str) -> Result<BrowserState> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime has no Agent Browser".into(),
 		)))
 	}
 	/// Stop the Run's browser and return its final storage state, if it had one.
 	async fn browser_stop(&self, _run_id: &str) -> Result<BrowserStopped> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime has no Agent Browser".into(),
 		)))
 	}

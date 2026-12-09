@@ -359,7 +359,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// Atomically persists typed refusal state and removes only this attempt's STARTED row.
 	async fn connection_refused(&self, run: &Run, token: Uuid, key: &str) -> Result<()> {
 		let _ = (run, token, key);
-		Err(crate::Error::External(
+		Err(crate::Error::Unavailable(
 			"connection refusal checkpoint is unavailable".into(),
 		))
 	}

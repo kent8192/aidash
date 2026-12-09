@@ -109,21 +109,24 @@ pub(crate) async fn task_layer_checkpoints(
 		"task-layer-checkpoints",
 		std::time::Duration::from_secs(2),
 	);
+	// Each stage fails on the same rows every pass until they change; log each
+	// failure once, then a count (#1428).
+	let mut repeats = aidash_application::repeats::Repeats::new();
 	while !*stopping.borrow() {
 		tokio::select! {
 			_ = stopping.changed() => break,
 			() = passes.run(async {
-				if let Err(error) = checkpoints::deliver(store).await {
-					tracing::warn!(%error, "Task Layer checkpoints reconciliation failed");
-				}
-				if let Err(error) = cleanup::deliver(store).await {
-					tracing::warn!(%error, "Ended Task Layer cleanup failed");
-				}
-				if let Err(error) = unsaved::retake(store).await {
-					tracing::warn!(%error, "Ended Task Layer checkpoint retake failed");
-				}
-				if let Err(error) = cleanup::release(store).await {
-					tracing::warn!(%error, "Ended Task Layer volume release failed");
+				let stages = [
+					("checkpoints", checkpoints::deliver(store).await, "Task Layer checkpoints reconciliation failed"),
+					("cleanup", cleanup::deliver(store).await, "Ended Task Layer cleanup failed"),
+					("retake", unsaved::retake(store).await, "Ended Task Layer checkpoint retake failed"),
+					("release", cleanup::release(store).await, "Ended Task Layer volume release failed"),
+				];
+				for (stage, result, message) in stages {
+					match result {
+						Ok(_) => repeats.recover(stage),
+						Err(error) => repeats.warn(stage, &error.repeat_key(), &error, message),
+					}
 				}
 				Ok(())
 			}) => {}

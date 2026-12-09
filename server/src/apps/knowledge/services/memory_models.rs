@@ -1246,7 +1246,9 @@ impl Models {
 		// (#233), the same as a semantic search embedding.
 		.map_err(|_| Error::RemoteSemantic(crate::semantic::remote::Failure::Unavailable))?
 		.map_err(|error| match error {
-			aidash_application::Error::External(_) => {
+			aidash_application::Error::Upstream(_)
+			| aidash_application::Error::Internal(_)
+			| aidash_application::Error::Unavailable(_) => {
 				Error::RemoteSemantic(crate::semantic::remote::Failure::Unavailable)
 			}
 			error => error.into(),

@@ -419,7 +419,7 @@ async fn a_missing_blob_fails_the_job_with_its_cause() {
 		}
 	}
 	assert!(
-		matches!(outcome, Some(Err(Error::External(_)))),
+		matches!(outcome, Some(Err(Error::Upstream(_)))),
 		"{outcome:?}"
 	);
 	assert_eq!(staging.running_jobs(), 0);

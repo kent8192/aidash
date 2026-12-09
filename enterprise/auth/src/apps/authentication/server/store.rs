@@ -26,7 +26,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub(crate) fn unavailable(_: impl std::fmt::Display) -> Error {
-	Error::External("authentication persistence unavailable".into())
+	Error::Unavailable("authentication persistence unavailable".into())
 }
 /// A temporary database failure stays typed so callers answer 503 with
 /// `Retry-After`; anything else keeps the redacted message. This copies the
@@ -147,7 +147,7 @@ impl Store {
 			.await
 			.map_err(database_failure)?;
 		if row.data.get("standby") != Some(&reinhardt::db::backends::QueryValue::Bool(false)) {
-			return Err(Error::External(
+			return Err(Error::Unavailable(
 				"authentication requires the writable primary".into(),
 			));
 		}

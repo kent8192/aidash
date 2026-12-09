@@ -29,7 +29,7 @@ async fn finish<S: PeerAdmissionScope, T>(scope: S, result: Result<T>) -> Result
 		}
 		Err(error) => {
 			scope.finish(Err(error)).await?;
-			Err(Error::External(
+			Err(Error::Internal(
 				"receiver scope accepted a rejected effect".into(),
 			))
 		}
@@ -292,7 +292,11 @@ pub async fn worker_lease<R: PeerAdmissionRepository>(
 					match error {
 						Error::RemoteExecutionRefused(
 							aidash_domain::federation::execution::Refusal::NodeUnreachable,
-						) => Error::External("remote execution authority unavailable".into()),
+						) => Error::upstream(
+							crate::upstream::Service::Federation,
+							"inspect remote execution authority",
+							"remote execution authority unavailable",
+						),
 						Error::RemoteExecutionRefused(_) => Error::Forbidden,
 						other => other,
 					}

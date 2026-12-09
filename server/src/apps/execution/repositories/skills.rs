@@ -23,7 +23,7 @@ use reinhardt::query::{
 use serde_json::Value;
 use uuid::Uuid;
 fn missing() -> Error {
-	Error::External("skill repository scope invariant".into())
+	Error::Internal("skill repository scope invariant".into())
 }
 impl From<NativePinned> for Pinned {
 	fn from(v: NativePinned) -> Self {

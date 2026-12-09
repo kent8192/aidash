@@ -80,7 +80,7 @@ impl Wire {
 		body: Option<&Value>,
 	) -> Result<local::Outcome> {
 		let Some(runtime) = &self.runtime else {
-			return Err(aidash_application::Error::External(
+			return Err(aidash_application::Error::Unavailable(
 				"in-process Federation needs the runtime".into(),
 			));
 		};
@@ -247,8 +247,10 @@ impl Wire {
 		)
 		.await
 		.map_err(|_| {
-			aidash_application::Error::External(
-				"transaction participant response timed out; outcome retained for recovery".into(),
+			aidash_application::Error::upstream(
+				aidash_application::upstream::Service::Federation,
+				"call transaction participant",
+				"transaction participant response timed out; outcome retained for recovery",
 			)
 		})??;
 		local::classify_transaction(outcome)

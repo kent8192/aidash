@@ -103,7 +103,7 @@ async fn deliver_event(
 	let runner = crate::bootstrap::operation_runner(store)?;
 	let external =
 		|e: aidash_application::ports::capabilities::execution_pod::ExecutionPodError| {
-			Error::External(e.to_string())
+			Error::from(e)
 		};
 	let same_generation =
 		layer.task_generation == event.task_generation && pod.generation == event.pod_generation;

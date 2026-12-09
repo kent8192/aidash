@@ -481,7 +481,7 @@ pub(super) async fn deliver_pending(f: &Federation) -> Result<bool> {
 /// the start or an unavailable peer, which would otherwise answer 409 or 500.
 /// A database outage already answers 503.
 pub(crate) fn sender_retries(error: &Error) -> bool {
-	matches!(error, Error::Conflict(_) | Error::External(_)) && !super::duties::refused(error)
+	(matches!(error, Error::Conflict(_)) || error.is_external()) && !super::duties::refused(error)
 }
 
 /// What delivering an event did in the Requester's transaction.
@@ -828,7 +828,14 @@ mod tests {
 	/// A start that may pass answers 503; a definite refusal does not.
 	#[rstest]
 	#[case(Error::Conflict("authorization revision changed".into()), true)]
-	#[case(Error::External("peer unavailable".into()), true)]
+	#[case(
+		Error::upstream(
+			aidash_application::upstream::Service::Federation,
+			"call peer",
+			"peer unavailable"
+		),
+		true
+	)]
 	#[case(Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into()), false)]
 	#[case(Error::NotFound("webhook not found".into()), false)]
 	#[case(Error::Invalid("payload".into()), false)]

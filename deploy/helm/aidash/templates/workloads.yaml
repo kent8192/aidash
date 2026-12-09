@@ -86,6 +86,9 @@ stages them under the temp directory, and the migration Job copies this template
 {{- end -}}
 {{- end -}}
 {{- if .Values.worker.autoscaling.enabled -}}
+{{- if not (or .Values.worker.autoscaling.metricsPipelineManagedExternally (and .Values.otelCollector.enabled .Values.otelCollector.exporters.prometheus.enabled)) -}}
+{{- fail "worker.autoscaling needs aidash_work_queue_runnable_items in Prometheus: enable otelCollector with its prometheus exporter, or set worker.autoscaling.metricsPipelineManagedExternally when the Deployment's own pipeline exports it" -}}
+{{- end -}}
 {{- if lt (int .Values.worker.autoscaling.minReplicas) 1 -}}
 {{- fail "worker.autoscaling.minReplicas must be at least 1" -}}
 {{- end -}}
@@ -99,8 +102,8 @@ stages them under the temp directory, and the migration Job copies this template
 {{- range $role := list "server" "worker" }}
 {{- $settings := index $.Values $role }}
 {{- $secret := required (printf "%s.existingSecret or existingSecret is required" $role) ($settings.existingSecret | default $.Values.existingSecret) }}
-{{- $workerMetricsEnabled := and (eq $role "worker") (or $.Values.worker.autoscaling.enabled $.Values.worker.metrics.enabled) }}
-{{- $workerMetricsPort := int $.Values.worker.metrics.port }}
+{{- /* Autoscaled workers export every 15 s unless telemetry.metricExportIntervalMs says otherwise, so the HPA sees backlog changes quickly. */}}
+{{- $exportInterval := $.Values.telemetry.metricExportIntervalMs | default (ternary 15000 "" (and (eq $role "worker") $.Values.worker.autoscaling.enabled)) }}
 ---
 apiVersion: apps/v1
 kind: {{ $kind }}
@@ -129,15 +132,9 @@ spec:
   template:
     metadata:
       {{- $hasChecksum := or $profile $providerCredentials $gcip $deploymentSettings }}
-      {{- if or $hasChecksum $workerMetricsEnabled }}
+      {{- if $hasChecksum }}
       annotations:
-        {{- if $hasChecksum }}
         checksum/settings: {{ printf "%s\n%s\n%s\n%s" $profile $providerCredentials $gcip $deploymentSettings | sha256sum }}
-        {{- end }}
-        {{- if $workerMetricsEnabled }}
-        prometheus.io/scrape: "true"
-        prometheus.io/port: {{ $workerMetricsPort | quote }}
-        {{- end }}
       {{- end }}
       labels:
         app.kubernetes.io/name: aidash
@@ -240,9 +237,7 @@ spec:
               value: {{ $.Values.deployment.endpoint | default (printf "http://%s.%s.svc:8080" $backend $.Release.Namespace) | quote }}
             - { name: AIDASH_LISTEN, value: "0.0.0.0:8080" }
             - { name: AIDASH_PROBE_LISTEN, value: "0.0.0.0:8081" }
-            {{- if $workerMetricsEnabled }}
-            - { name: AIDASH_METRICS_LISTEN, value: {{ printf "0.0.0.0:%d" $workerMetricsPort | quote }} }
-            {{- end }}
+            {{- include "aidash.telemetryEnv" (dict "root" $ "service" (printf "aidash-%s" $role) "metricExportIntervalMs" $exportInterval) | nindent 12 }}
             {{- if and $.Values.observability.enabled (eq $role "server") }}
             - name: AIDASH_KUBERNETES_NAMESPACE
               valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
@@ -252,9 +247,6 @@ spec:
             - { name: probes, containerPort: 8081 }
             {{- if eq $role "server" }}
             - { name: http, containerPort: 8080 }
-            {{- end }}
-            {{- if $workerMetricsEnabled }}
-            - { name: metrics, containerPort: {{ $workerMetricsPort }} }
             {{- end }}
           startupProbe:
             httpGet: { path: /live, port: probes }
@@ -280,7 +272,9 @@ spec:
 {{- if .Values.worker.autoscaling.enabled }}
 ---
 {{- /*
-Opt-in HorizontalPodAutoscaler for worker Pods (ADR 0193).
+Opt-in HorizontalPodAutoscaler for worker Pods (ADR 0193, #1428). The Pods
+metric comes from a Prometheus Adapter reading the OpenTelemetry Collector's
+Prometheus exporter; see worker.autoscaling in values.yaml.
 When memoryRecovery.existingClaim or capabilities.storage.existingClaim (shared
 ReadWriteOnce claim) is set, required Pod affinity (_scheduling.tpl) co-locates
 server and worker Pods on a single Cluster Node, bounding worker scaling to that

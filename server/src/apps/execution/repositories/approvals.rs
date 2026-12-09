@@ -44,7 +44,7 @@ pub(crate) struct Scope<'a> {
 	pub(crate) run: Option<Box<Run>>,
 }
 fn missing() -> Error {
-	Error::External("approval repository scope invariant".into())
+	Error::Internal("approval repository scope invariant".into())
 }
 impl From<NativeOutbound> for Outbound {
 	fn from(value: NativeOutbound) -> Self {

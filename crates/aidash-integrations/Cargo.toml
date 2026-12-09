@@ -26,8 +26,10 @@ aidash-capability.workspace = true
 aidash-domain.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
-metrics = "0.24"
+metrics.workspace = true
 tracing = "0.1"
+opentelemetry.workspace = true
+tracing-opentelemetry.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -125,7 +127,7 @@ test-support = []
 
 [dev-dependencies]
 aidash-application = { workspace = true, features = ["test-support"] }
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 socket2 = "0.6"
 tracing-subscriber = { version = "0.3", default-features = false, features = [
   "fmt",

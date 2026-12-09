@@ -54,7 +54,7 @@ impl Failure {
 			Self::DomainInvalid => aidash_domain::Error::Invalid("rejected".into()).into(),
 			Self::DomainConflict => aidash_domain::Error::Conflict("rejected".into()).into(),
 			Self::Json => Error::Json(serde_json::from_str::<Value>("{").unwrap_err()),
-			Self::External => Error::External("database unavailable".into()),
+			Self::External => Error::Internal("database unavailable".into()),
 			Self::Busy => Error::PolicyBusy { retry_after: 30 },
 		}
 	}

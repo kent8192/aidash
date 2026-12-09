@@ -159,8 +159,23 @@ pub enum Error {
 	ContextOverflow,
 	#[error("Kubernetes observations unavailable; check service account and API connectivity")]
 	OrchestrationUnavailable,
+	/// A call to an outside service failed (ADR 0196); see
+	/// [`aidash_application::Error::Upstream`].
+	#[error(transparent)]
+	Upstream(Box<aidash_application::upstream::UpstreamFailure>),
+	/// An invariant this process relies on broke.
 	#[error("{0}")]
-	External(String),
+	Internal(String),
+	/// Another transaction holds the Run row during an activation claim.
+	#[error("Run row lock contended")]
+	RunLockContended,
+	/// A local dependency this process needs is not available.
+	#[error("{0}")]
+	Unavailable(String),
+	/// A Runner refusal with the call it answered (#1428): handled like
+	/// [`Error::Upstream`], logged with its route, Task and generations.
+	#[error(transparent)]
+	Runner(Box<aidash_application::ports::capabilities::execution_pod::RunnerRefusal>),
 	/// The configured Secret Store does not support MCP OAuth Connections.
 	#[error("connection_unavailable")]
 	ConnectionStoreUnavailable,
@@ -392,6 +407,25 @@ impl Error {
 				(
 					StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::BAD_REQUEST),
 					"invalid request".into(),
+				)
+			}
+			Self::Upstream(failure) => {
+				tracing::error!(
+					error = %failure,
+					service = %failure.service,
+					operation = failure.operation,
+					"request failed"
+				);
+				(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"operation failed; see server logs".into(),
+				)
+			}
+			Self::Runner(refusal) => {
+				tracing::error!(error = %refusal, call = ?refusal.call, "request failed");
+				(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"operation failed; see server logs".into(),
 				)
 			}
 			_ => {
@@ -637,7 +671,12 @@ mod tests;
 impl From<reqwest::Error> for Error {
 	fn from(e: reqwest::Error) -> Self {
 		// URLs can contain credentials; provider response bodies are never exposed.
-		Self::External(e.without_url().to_string())
+		// A URL can carry credentials; the source keeps none.
+		Self::upstream(
+			aidash_application::upstream::Service::Web,
+			"send HTTP request",
+			e.without_url(),
+		)
 	}
 }
 
@@ -688,7 +727,10 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::RemoteExecutionRefused(reason) => {
 				Self::RemoteExecutionRefused(reason)
 			}
-			ApplicationError::External(message) => Self::External(message),
+			ApplicationError::Upstream(failure) => Self::Upstream(failure),
+			ApplicationError::Internal(message) => Self::Internal(message),
+			ApplicationError::Unavailable(message) => Self::Unavailable(message),
+			ApplicationError::Runner(refusal) => Self::Runner(refusal),
 			ApplicationError::ConnectionStoreUnavailable => Self::ConnectionStoreUnavailable,
 			ApplicationError::ToolNotDelivered {
 				message,
@@ -700,9 +742,11 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::NodeUnreachable { node, after_effect } => {
 				Self::NodeUnreachable { node, after_effect }
 			}
-			ApplicationError::ToolServiceStatus { status, .. } => {
-				Self::External(format!("tool service returned HTTP {status}"))
-			}
+			error @ ApplicationError::ToolServiceStatus { .. } => Self::upstream(
+				aidash_application::upstream::Service::Mcp,
+				"call tool",
+				error,
+			),
 			ApplicationError::ToolRetry {
 				message,
 				count,
@@ -745,10 +789,14 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::TransactionPending => Self::TransactionPending,
 			ApplicationError::VisibilityChanged => Self::StaleInference,
 			ApplicationError::PolicyBusy { retry_after } => Self::PolicyBusy { retry_after },
-			ApplicationError::RunLockContended => Self::External("Run row lock contended".into()),
+			ApplicationError::RunLockContended => Self::RunLockContended,
 			// The broker fault keeps its generic Deployment Administrator message and correlation.
 			error @ (ApplicationError::BrokerUnavailable { .. }
-			| ApplicationError::BrokerRejected { .. }) => Self::External(error.to_string()),
+			| ApplicationError::BrokerRejected { .. }) => Self::upstream(
+				aidash_application::upstream::Service::Broker,
+				"serve Tenant Secret",
+				error,
+			),
 			ApplicationError::Port(error)
 				if error.is::<aidash_application::recovery::ProviderBackoff>() =>
 			{
@@ -806,9 +854,52 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Port(error) | ApplicationError::TemporaryDatabase(error) => {
 				match error.downcast::<Self>() {
 					Ok(error) => *error,
-					Err(error) => Self::External(error.to_string()),
+					Err(error) => Self::Unavailable(error.to_string()),
 				}
 			}
+		}
+	}
+}
+
+/// A Runner refusal stays typed; a transport failure keeps its own error.
+impl From<aidash_application::ports::capabilities::execution_pod::ExecutionPodError> for Error {
+	fn from(
+		error: aidash_application::ports::capabilities::execution_pod::ExecutionPodError,
+	) -> Self {
+		aidash_application::Error::from(error).into()
+	}
+}
+
+impl Error {
+	/// An outside call failed, a Runner refused, or a local failure occurred
+	/// that callers retrying outside failures treat the same way (ADR 0196).
+	pub(crate) fn is_external(&self) -> bool {
+		matches!(
+			self,
+			Self::Upstream(_)
+				| Self::Internal(_)
+				| Self::Unavailable(_)
+				| Self::RunLockContended
+				| Self::Runner(_)
+		)
+	}
+
+	/// A failed call to an outside service, keeping its source (ADR 0196).
+	pub(crate) fn upstream(
+		service: aidash_application::upstream::Service,
+		operation: &'static str,
+		source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+	) -> Self {
+		Self::Upstream(Box::new(
+			aidash_application::upstream::UpstreamFailure::new(service, operation, source),
+		))
+	}
+
+	/// What makes two failures "the same" for repeated-warning suppression.
+	pub(crate) fn repeat_key(&self) -> String {
+		match self {
+			Self::Runner(refusal) => refusal.repeat_key(),
+			error => error.to_string().chars().take(160).collect(),
 		}
 	}
 }
@@ -859,7 +950,11 @@ impl From<Error> for aidash_application::Error {
 			Error::RemoteExecutionRefused(reason) => Self::RemoteExecutionRefused(reason),
 			Error::Refused(code) => Self::Refused(code),
 			Error::Unauthorized => Self::Unauthorized,
-			Error::External(message) => Self::External(message),
+			Error::Upstream(failure) => Self::Upstream(failure),
+			Error::Internal(message) => Self::Internal(message),
+			Error::Unavailable(message) => Self::Unavailable(message),
+			Error::RunLockContended => Self::RunLockContended,
+			Error::Runner(refusal) => Self::Runner(refusal),
 			Error::ProviderThrottle(error) => Self::Port(Box::new(error)),
 			Error::DependencyWait(error) => Self::Port(Box::new(error)),
 			Error::PodOutage(error) => Self::Port(Box::new(error)),

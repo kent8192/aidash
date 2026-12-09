@@ -13,6 +13,7 @@ use crate::{
 		},
 		tools::{ListFailure, PluginServer, StdioPluginHost, StdioPluginSessions, StdioPod},
 	},
+	upstream::Service,
 };
 use aidash_domain::agent_plugin::{
 	ListedTool, PluginFile, PluginName, STDIO_UNAVAILABLE, ServerName, StdioServer,
@@ -587,7 +588,7 @@ impl StdioPluginSessions for RunStdio {
 			.await;
 		match reply {
 			Ok(reply) => call_result(reply.message),
-			Err(ExecutionPodError::Remote { code, message }) if unsent(&code) => {
+			Err(ExecutionPodError::Remote { code, message, .. }) if unsent(&code) => {
 				// The session is gone or busy, so the request never reached the server. A busy
 				// one still runs, so it is stopped before it is forgotten.
 				opened.retire(run).await;
@@ -599,6 +600,7 @@ impl StdioPluginSessions for RunStdio {
 			Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::InvalidRequest,
 				message,
+				..
 			}) => Err(Error::Invalid(format!("MCP_REQUEST_INVALID: {message}"))),
 			Err(error) => {
 				// The helper ends a session whose call failed; the request may have reached the
@@ -612,7 +614,11 @@ impl StdioPluginSessions for RunStdio {
 					{
 						Err(Error::Port(source))
 					}
-					_ => Err(Error::External("MCP answer was lost after send".into())),
+					_ => Err(Error::upstream(
+						Service::Plugin,
+						"call tool",
+						"MCP answer was lost after send",
+					)),
 				}
 			}
 		}
@@ -679,7 +685,11 @@ fn call_result(message: Value) -> Result<Value> {
 		return Ok(json!({"error": {"kind": "mcp_error", "message": &text[..end]}}));
 	}
 	// The server answered something that is not a response; whether the call ran is unknown.
-	Err(Error::External("MCP answer was unreadable".into()))
+	Err(Error::upstream(
+		Service::Plugin,
+		"read tool answer",
+		"MCP answer was unreadable",
+	))
 }
 
 /// Prepares the shared Pod and plugin files while holding the Run state lock. Register the
@@ -1099,7 +1109,7 @@ pub async fn read_layer_data(pod: &StdioPod, path: &str) -> Result<Option<Vec<Pl
 			missing_ok: true,
 		})
 		.await
-		.map_err(|e| Error::External(e.to_string()))?;
+		.map_err(|e| Error::upstream(Service::Runner, "read plugin snapshot", e.to_string()))?;
 	if manifest.files.is_empty() && manifest.skipped_symlinks.is_empty() && !manifest.truncated {
 		return Ok(None);
 	}
@@ -1133,5 +1143,5 @@ pub async fn save_layer_data(
 	.map_err(|e| Error::Invalid(e.into()))?;
 	write(pod, run, path, &stdio_session::pack_data(files), 0o600)
 		.await
-		.map_err(|e| Error::External(e.0))
+		.map_err(|e| Error::upstream(Service::Runner, "write plugin snapshot", e.0))
 }
