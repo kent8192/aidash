@@ -906,6 +906,15 @@ async fn invoke(
 			},
 		)
 		.await?;
+		// A second Goal while the team still works only rewrites the Goal: handing
+		// the saved Topology over again would start a second team (#1439).
+		if selected.is_some()
+			&& let Some(state) = saved(access, run.thread_id).await?
+			&& state.is_team()
+			&& !teams::is_settled(&state)
+		{
+			return Ok(json!({"goal":detail.goal}));
+		}
 		if let Some(reference) = selected {
 			let mut output = if reference.as_str() == Some(FIXED_CONFIGURATOR) {
 				handoff_goal(access, f, run, &task, goal, key).await?
