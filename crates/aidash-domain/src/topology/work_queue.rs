@@ -1110,7 +1110,9 @@ mod tests {
 	#[test]
 	fn dispatch_is_held_until_retry_after_even_inside_the_holdoff() {
 		let mut q = WorkQueueState::new("q", None);
-		q.enqueue_wave(None, vec![spec("a"), spec("b")]).unwrap();
+		// Four runnable items keep the start at 4, so one Throttle halves it to 2.
+		q.enqueue_wave(None, vec![spec("a"), spec("b"), spec("c"), spec("d")])
+			.unwrap();
 		q.evaluate(congested(Some(t(120))), t(0));
 		assert!(q.next_dispatch_batch(admit(t(119))).is_empty());
 		assert_eq!(q.next_dispatch_batch(admit(t(120))).len(), 2);
