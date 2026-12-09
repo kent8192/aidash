@@ -1282,7 +1282,7 @@ mod tests {
 		assert!(running.contains(&t1) && running.contains(&t2));
 		assert_eq!(q.manifest("wave-1").cancelled, 3);
 		// A closed queue dispatches and accepts nothing more.
-		assert!(q.next_dispatch_batch(8, BudgetPressure::Normal).is_empty());
+		assert!(q.next_dispatch_batch(admit(t(0))).is_empty());
 		assert_eq!(q.runnable_count(), 0);
 		assert!(q.enqueue_wave(None, vec![spec("ch-04")]).is_err());
 	}
@@ -1301,7 +1301,7 @@ mod tests {
 		let mut q = WorkQueueState::new("q", None);
 		q.enqueue_wave(None, vec![spec("a"), spec("b")]).unwrap();
 		q.next_dispatch_batch(admit(t(0)));
-		q.stop_flow("User stopped flow");
+		q.close("User stopped flow");
 		q.record_success("a", Some("late".into()), None);
 		q.record_transient_failure("b", "late".into());
 		assert_eq!(q.manifest("wave-1").cancelled, 2);

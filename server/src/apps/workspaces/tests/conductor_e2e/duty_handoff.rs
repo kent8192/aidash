@@ -451,12 +451,7 @@ async fn a_person_who_lost_read_access_is_not_asked(
 		.advance_until(|run| run.phase() == RunPhase::Waiting && script.lock().unwrap().is_empty())
 		.await;
 
-	let asked_bob: i64 =
-		sqlx::query_scalar("SELECT count(*) FROM human_requests WHERE prompt = $1")
-			.bind("Is the total twelve?")
-			.fetch_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
-			.await
-			.unwrap();
+	let asked_bob: i64 = questions_with_prompt(&scenario, "Is the total twelve?").await;
 	assert_eq!(asked_bob, 0, "no question reached a person who cannot read");
 }
 
@@ -523,11 +518,7 @@ async fn a_member_that_does_not_write_to_the_person_cannot_ask_them(
 		tick(&worker).await;
 	}
 
-	let asked: i64 = sqlx::query_scalar("SELECT count(*) FROM human_requests WHERE prompt = $1")
-		.bind("Is the total twelve?")
-		.fetch_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
-		.await
-		.unwrap();
+	let asked: i64 = questions_with_prompt(&scenario, "Is the total twelve?").await;
 	assert_eq!(asked, 0, "bob was never asked");
 	assert!(
 		scenario.responses.lock().unwrap().is_empty(),
@@ -800,4 +791,25 @@ async fn a_duty_team_with_a_person_seat_starts_only_when_that_person_can_read_th
 			"{reasons:?}"
 		);
 	}
+}
+
+/// How many human requests carry `prompt`, read outside any Tenant scope.
+async fn questions_with_prompt(scenario: &Scenario, prompt: &str) -> i64 {
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query_scalar("SELECT count(*) FROM human_requests WHERE prompt = $1")
+		.bind(prompt)
+		.fetch_one(&mut *tx)
+		.await
+		.unwrap()
 }
