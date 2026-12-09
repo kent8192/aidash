@@ -504,3 +504,132 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 	assert_eq!(pods, 1, "the volume's Pod went with the Layer");
 	p.close().await;
 }
+
+/// #1384 decisions 6, 10 and 11 with #1402: a Task whose Pod does not fit
+/// waits and says which Layer holds the room; once the holder's Task ended
+/// and its newest checkpoint is saved, release frees the room and the wait
+/// ends in the Task's own Pod.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_task_waits_for_room_naming_the_holder_until_the_ended_layer_is_released(
+	#[future] pod: Pod,
+) {
+	let p = pod.await;
+	// Room for exactly one 8 GiB Task Pod in the Scratch Space.
+	let admin = common::BrowserMapping::new(&p.f, "acme", "alice").await;
+	let (status, configured) = admin
+		.send(
+			"PUT",
+			"/api/tenants/acme/execution-settings",
+			json!({"expected_revision":0,"lease_recovery_limit":5,
+				"task_pod":{"storage_bytes":8_u64 << 30,"cpu_millis":750}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{configured}");
+	let first_run = p.admit().await;
+	let space = p.scratch_space(&first_run).await;
+	let (status, scratch) = request(
+		&p.app,
+		&p.token,
+		"GET",
+		&format!("/api/scratch-spaces/{space}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{scratch}");
+	let mut settings = scratch["settings"].clone();
+	settings["capacity_bytes"] = json!(8_u64 << 30);
+	settings["cpu_millis"] = json!(1000);
+	settings["memory_bytes"] = json!(2_u64 << 30);
+	let (status, saved) = request(
+		&p.app,
+		&p.token,
+		"PUT",
+		&format!("/api/scratch-spaces/{space}/settings"),
+		json!({"revision":scratch["revision"],"settings":settings}),
+	)
+	.await;
+	assert_eq!(status, 200, "{saved}");
+	let worker = CapabilityWorker::start(&p);
+	let (status, started) = p
+		.shell(
+			first_run.id,
+			json!({"idempotency_key":Uuid::new_v4(),"command":"echo first","expected_revision":1,"timeout_seconds":30}),
+		)
+		.await;
+	assert_eq!(status, 200, "{started}");
+	p.poll_until(first_run.id, &started["operation_id"], &["completed"])
+		.await;
+
+	// A Task of another Thread in the same Scratch Space has no room left.
+	let (status, thread) = p
+		.post(
+			"/api/threads",
+			json!({"title":"Second","request":"Needs its own Task Layer","target_kind":"node",
+				"target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{thread}");
+	let second: Uuid = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
+	let (status, delegated) = p
+		.post(
+			&format!("/api/tasks/{second}/delegate"),
+			json!({"node_id":p.f.config.deployment,"agent":{"id":"research","version":"1.1.0"}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{delegated}");
+	let second_run =
+		p.f.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.task_id == second)
+			.unwrap();
+	let second_input = json!({"idempotency_key":Uuid::new_v4(),"command":"echo second","expected_revision":1,"timeout_seconds":30});
+	let (status, refused) = p.shell(second_run.id, second_input.clone()).await;
+	assert_eq!(status, 503, "{refused}");
+	assert_eq!(refused["error"]["code"], "TASK_POD_CAPACITY_PENDING");
+	assert_eq!(refused["error"]["retryable"], true, "{refused}");
+	let reason = refused["error"]["message"].as_str().unwrap();
+	assert!(
+		reason.contains("does not fit") && reason.contains("Held by"),
+		"{reason}"
+	);
+	assert!(
+		reason.contains(&first_run.task_id.to_string()[..8]),
+		"the reason names the holder: {reason}"
+	);
+	let held: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM execution_task_pods WHERE task_id = $1 AND layer_id IS NOT NULL",
+	)
+	.bind(second)
+	.fetch_one(p.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(held, 0, "no Pod was placed for the waiting Task");
+
+	// The holder ends with a saved checkpoint: release frees its room.
+	worker.stop().await;
+	let first = Ended {
+		layer: sqlx::query_scalar("SELECT id FROM execution_task_layers WHERE task_id = $1")
+			.bind(first_run.task_id)
+			.fetch_one(p.f.store.pool.fixture_driver())
+			.await
+			.unwrap(),
+		run: first_run,
+		space,
+	};
+	p.end(&first).await;
+	p.checkpoint(&first, "saved", 1).await;
+	let _worker = CapabilityWorker::start(&p);
+	p.wait_for(&first, |state| state.0).await;
+	// The caller retries as the error says; the freed room takes the Pod.
+	let (status, admitted) = p.shell(second_run.id, second_input).await;
+	assert_eq!(status, 200, "{admitted}");
+	let done = p
+		.poll_until(second_run.id, &admitted["operation_id"], &["completed"])
+		.await;
+	assert_eq!(done["exit_code"], 0, "{done}");
+	p.close().await;
+}
