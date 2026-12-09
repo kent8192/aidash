@@ -666,6 +666,11 @@ async fn dispatch_queue_batch(
 			capacity_waiting: queue_rt.capacity_waiting,
 			now,
 		});
+		// The first pass reads from the first dispatch, not from a fixed 5 s
+		// back, so the responses given before it still count.
+		if !ids.is_empty() {
+			queue_rt.last_evaluated_at.get_or_insert(now);
+		}
 		ids.into_iter()
 			.filter_map(|id| {
 				queue_rt.state.items.get(&id).map(|rec| SpawnItem {

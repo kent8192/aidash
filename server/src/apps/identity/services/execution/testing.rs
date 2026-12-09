@@ -184,4 +184,43 @@ impl super::StepAuthority {
 		}
 		result
 	}
+
+	/// Run one of the Conductor's team operations (`goal_propose`,
+	/// `topology_check`, `topology_apply`, `work_handoff`) under its lease with a call key the
+	/// caller chooses, so a test can replay the key as a retried call would
+	/// (#1439). Not a production entry point.
+	pub async fn team_call(
+		&self,
+		f: &Federation,
+		run: &Run,
+		operation: &str,
+		input: serde_json::Value,
+		key: &str,
+	) -> Result<serde_json::Value> {
+		if !matches!(
+			operation,
+			"goal_propose" | "topology_check" | "topology_apply" | "work_handoff"
+		) {
+			return Err(Error::Forbidden);
+		}
+		{
+			let mut access = self.0.access.write().await;
+			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+		}
+		let result = self.0.conduct(f, run, operation, input, key).await;
+		let mut access = self.0.access.write().await;
+		if access.tx.is_active() {
+			access.suspend().await?;
+		}
+		result
+	}
+}
+
+/// Run one Work Queue evaluation pass, exactly as the server's 5 s loop does
+/// (#1403). Lets an end-to-end test scale and dispatch a queue on demand
+/// instead of waiting for the loop. Not a production entry point: no route
+/// calls it.
+#[doc(hidden)]
+pub async fn work_queue_evaluation_pass(f: &Federation) -> Result<()> {
+	conductor::work_queues::evaluation_pass(f).await
 }
