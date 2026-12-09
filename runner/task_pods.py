@@ -11,7 +11,8 @@ from uuid import UUID
 
 
 def placement(value, task):
-    if not isinstance(value, dict) or (set(value) - {'patch', 'inherited'}) != {
+    # The server sends the Pod's recorded capacity with every placement.
+    if not isinstance(value, dict) or (set(value) - {'patch', 'inherited', 'capacity'}) != {
         'pod_id',
         'pod_generation',
         'task_id',
@@ -24,6 +25,12 @@ def placement(value, task):
         raise ValueError('complete Task Pod placement required')
     if type(value['manifest_bytes']) is not int or value['manifest_bytes'] < 2:
         raise ValueError('invalid manifest size')
+    if 'capacity' in value:
+        capacity = value['capacity']
+        if (not isinstance(capacity, dict)
+                or set(capacity) != {'cpu_millis', 'memory_bytes', 'storage_bytes'}
+                or any(type(v) is not int or v < 1 for v in capacity.values())):
+            raise ValueError('invalid Task Pod capacity')
     for extra in ('patch', 'inherited'):
         if extra not in value:
             continue

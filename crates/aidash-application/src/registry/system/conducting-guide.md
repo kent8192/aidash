@@ -85,6 +85,7 @@ The document is JSON. It names the structure in `shape`, writes out `participant
 - `load_balancing` lists one entry per queue declared in `shape`:
   - `queue` (must match a queue in `shape`),
   - `why` (1 to 500 characters explaining why this slot is load-balanced),
+  - `completion_criteria` (required): the queue's shared completion condition, checkable by someone who did not do the work. The host makes it the Goal of each item's child Task, and an item succeeds only when that Goal is met. An item's own `completion_criteria` overrides it,
   - optional `source` (`{ "items": [...] }`, `{ "manifest_path": "..." }`, or `{ "glob": "..." }`) when items are known at start rather than enqueued dynamically by an upstream Participant,
   - optional `scaling` holding only `{ "mode": "dynamic" }`. Never write `max_concurrency` or `why_limit`: a person owns the ceiling and sets it from the queue limit control.
 

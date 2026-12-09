@@ -3831,7 +3831,7 @@ fn browser_oidc_runtime(
 fn browser_oidc_application(
 	#[from(browser_oidc_runtime)] runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),std::sync::Arc::new(|r|r),runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),std::sync::Arc::new(|r|r),runtime.clone())]
 	application: common::ApplicationFuture,
 ) -> common::ApplicationFuture {
 	drop(runtime);

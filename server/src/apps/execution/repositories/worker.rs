@@ -582,6 +582,11 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			status: None,
 			message: error.to_string(),
 		},
+		NativeError::ProviderThrottle(throttle) => ExecutionFailure::Throttle {
+			status: throttle.status,
+			retry_after: throttle.retry_after,
+			message: error.to_string(),
+		},
 		NativeError::ProviderRejected { status, .. } => ExecutionFailure::Inference {
 			transport: false,
 			status: Some(*status),

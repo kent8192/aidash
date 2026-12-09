@@ -234,3 +234,15 @@ pub async fn clear_layer(
 ) -> ViewResult<Response> {
 	crate::http::json(execute(&runtime, actor, Operation::ClearLayer(id, task)).await)
 }
+#[delete(
+	"/api/scratch-spaces/{id}/task-layers/{layer}",
+	name = "scratch-task-layer-discard",
+	auth = "protected"
+)]
+pub async fn discard_layer(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path((id, layer)): Path<(Uuid, Uuid)>,
+) -> ViewResult<Response> {
+	crate::http::json(execute(&runtime, actor, Operation::DiscardLayer(id, layer)).await)
+}

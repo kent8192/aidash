@@ -484,7 +484,12 @@ export function TopologyPicture({
             </button>
           </div>
           {queueConfig && (
-            <p className="text-xs text-muted-foreground">{queueConfig.why}</p>
+            <>
+              <p className="text-xs text-muted-foreground">{queueConfig.why}</p>
+              <p className="text-xs text-muted-foreground">
+                {t("topCompletionCriteria")}: {queueConfig.completion_criteria}
+              </p>
+            </>
           )}
           {queueLimit && (
             <p className="text-xs text-muted-foreground">

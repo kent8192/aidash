@@ -7,6 +7,8 @@ pub(crate) mod participants;
 #[path = "conductor/plan.rs"]
 pub(crate) mod plan;
 
+#[path = "conductor/stops.rs"]
+pub(crate) mod stops;
 #[path = "conductor/teams.rs"]
 pub(crate) mod teams;
 #[path = "conductor/work_queues.rs"]
@@ -76,7 +78,6 @@ pub(crate) struct Team {
 	/// The model chosen for an Agent whose definition names none.
 	pub(crate) model: Option<TaskModel>,
 	pub(crate) allowance: Allowance,
-	#[allow(dead_code)]
 	pub(crate) external: bool,
 }
 
@@ -165,7 +166,9 @@ async fn check_handoff_visibility(
 			"the Registry definition {}@{}",
 			reference.id, reference.version
 		),
-		Some(ReadBlock::Source { kind, .. }) => format!("a recorded {kind}"),
+		Some(ReadBlock::Source { kind, .. } | ReadBlock::Removed { kind, .. }) => {
+			format!("a recorded {kind}")
+		}
 		Some(ReadBlock::RemoteRead) => "a federated read dependency".into(),
 		Some(ReadBlock::SemanticRead) => "a semantic read dependency".into(),
 		None => "a recorded read dependency".into(),
@@ -433,10 +436,11 @@ pub(crate) async fn install_configurator(
 		id: ID.into(),
 		version: VERSION.into(),
 	};
+	// The Configurator has no model of its own, so it runs on the Card's.
 	let doc = agent_document(
 		access,
 		&agent,
-		None,
+		task.task_model.as_ref(),
 		"The Tenant Configurator carries out the administrator's settings request.",
 	)
 	.await?;
@@ -902,9 +906,18 @@ async fn invoke(
 			},
 		)
 		.await?;
+		// A second Goal while the team still works only rewrites the Goal: handing
+		// the saved Topology over again would start a second team (#1439).
+		if selected.is_some()
+			&& let Some(state) = saved(access, run.thread_id).await?
+			&& state.is_team()
+			&& !teams::is_settled(&state)
+		{
+			return Ok(json!({"goal":detail.goal}));
+		}
 		if let Some(reference) = selected {
 			let mut output = if reference.as_str() == Some(FIXED_CONFIGURATOR) {
-				handoff_goal(access, f, run, &task, goal, key, task.task_model.as_ref()).await?
+				handoff_goal(access, f, run, &task, goal, key).await?
 			} else {
 				let document =
 					approved_document(access, &serde_json::from_value(reference)?).await?;
@@ -933,7 +946,38 @@ async fn invoke(
 		"task_plan_confirm" => return plan::confirm(access, run, input).await,
 		"task_plan_reject" => return plan::reject(access, run, input).await,
 		"task_plan_observe" => return plan::observe(access, run, input, key).await,
+		"team_stop" => {
+			let reason = input["reason"]
+				.as_str()
+				.map(str::trim)
+				.filter(|reason| !reason.is_empty())
+				.ok_or_else(|| Error::Invalid("Explain the stop.".into()))?;
+			// What the stop throws away, read before it ends anything (#1418).
+			let discarded = stops::discarded(access, run.thread_id).await?;
+			// Boxed: keeps the stop's futures off the worker coroutine's stack.
+			let unended = Box::pin(stops::stop_team(access, f, run, run.thread_id, reason)).await?;
+			return Ok(json!({"stopped":true,"unended_runs":unended,"discarded":discarded}));
+		}
 		_ => {}
+	}
+	// An answer to a Node's question is not new work for the Thread's team.
+	let new_work = op == "topology_apply" || (op == "work_handoff" && input["question"].is_null());
+	if new_work {
+		// Work runs either in the Task Plan or in this Thread's own team, never
+		// in both (#1408).
+		if Box::pin(plan::has_active_entries(&mut **access.tx, run.thread_id)).await? {
+			return Err(Error::Refused(
+				"The Task Plan has active Tasks. Add this work to the Task Plan instead.".into(),
+			));
+		}
+		if saved(access, run.thread_id)
+			.await?
+			.is_some_and(|team| team.runtime.stopped.is_some())
+		{
+			return Err(Error::Refused(
+				"This Thread's team was stopped. Plan further work with task_plan_apply.".into(),
+			));
+		}
 	}
 
 	team_operation(access, f, run, &task, TeamCall::Tool(op), input, key).await
@@ -967,7 +1011,6 @@ pub(crate) enum Handoff<'a> {
 	Duty {
 		goal: &'a str,
 		script: Option<aidash_domain::duties::scripts::Role>,
-		agent_model: Option<&'a TaskModel>,
 	},
 }
 
@@ -1005,28 +1048,18 @@ pub(crate) async fn handoff_document(
 			return Err(Error::Refused(applied.to_string()));
 		}
 	}
-	let (goal, agent_model) = match handoff {
-		Handoff::Work(goal) => (goal, None),
+	let goal = match handoff {
+		Handoff::Work(goal) | Handoff::Duty { goal, script: None } => goal,
 		Handoff::Duty {
-			goal,
-			script: None,
-			agent_model,
-		} => (goal, agent_model),
-		Handoff::Duty {
-			goal,
-			script: Some(_),
-			agent_model,
+			script: Some(_), ..
 		} => {
 			let mut state = saved(access, run.thread_id)
 				.await?
 				.ok_or(Error::Forbidden)?;
-			if !state.runtime.members.is_empty() {
-				return teams::start_script(access, f, &mut state, run, task, key).await;
-			}
-			(goal, agent_model)
+			return teams::start_script(access, f, &mut state, run, task, key).await;
 		}
 	};
-	handoff_goal(access, f, run, task, goal, key, agent_model).await
+	handoff_goal(access, f, run, task, goal, key).await
 }
 
 async fn handoff_goal(
@@ -1036,7 +1069,6 @@ async fn handoff_goal(
 	task: &aidash_domain::Task,
 	goal: &str,
 	key: &str,
-	agent_model: Option<&TaskModel>,
 ) -> Result<Value> {
 	let handoff_key = format!("{key}:handoff");
 	let instruction = format!("{}\n\nGoal: {}", task.description, goal);
@@ -1045,7 +1077,7 @@ async fn handoff_goal(
 		f,
 		run,
 		task,
-		TeamCall::Handoff(agent_model),
+		TeamCall::Handoff,
 		json!({"instruction":instruction}),
 		&handoff_key,
 	)
@@ -1054,7 +1086,7 @@ async fn handoff_goal(
 
 enum TeamCall<'a> {
 	Tool(&'a str),
-	Handoff(Option<&'a TaskModel>),
+	Handoff,
 }
 
 async fn team_operation(
@@ -1066,9 +1098,9 @@ async fn team_operation(
 	input: Value,
 	key: &str,
 ) -> Result<Value> {
-	let (op, agent_model) = match call {
-		TeamCall::Tool(op) => (op, None),
-		TeamCall::Handoff(model) => ("work_handoff", model),
+	let op = match call {
+		TeamCall::Tool(op) => op,
+		TeamCall::Handoff => "work_handoff",
 	};
 
 	if matches!(op, "topology_apply" | "work_handoff") {
@@ -1166,216 +1198,10 @@ async fn team_operation(
 			}
 		}
 	}
-	let workers: Vec<_> = doc
-		.participants
-		.iter()
-		.filter(|p| !matches!(p, Participant::Person { .. }))
-		.collect();
-	if let [Participant::Node { id, node, .. }] = workers.as_slice()
-		&& doc.load_balancing.is_empty()
-		&& saved.as_ref().is_none_or(|s| !s.is_team())
-	{
-		if op == "work_handoff" {
-			let target = aidash_domain::nodes::NodeAddress::parse(node)?;
-			let instruction = input["instruction"]
-				.as_str()
-				.ok_or_else(|| Error::Invalid("A work instruction is required".into()))?;
-			let revision = saved.as_ref().ok_or(Error::Forbidden)?.revision;
-			let (child, selection) = nodes::handoff(
-				access,
-				f,
-				run,
-				task,
-				&target,
-				key,
-				instruction,
-				id,
-				revision,
-				&[],
-			)
-			.await?;
-			let result = json!({"task_id":child.id,"wait_seconds":3600,"dispatch":[{"task_id":child.id,"node":target,"model":selection}]});
-			return record_receipt(access, run, op, &input, key, result).await;
-		}
-		if op != "topology_apply" {
-			return Err(Error::Forbidden);
-		}
-		if let Some(old) = saved.as_ref().and_then(|s| s.subnode) {
-			let mut manager = Management {
-				access,
-				federation: f,
-				creator_authority: Allowance::default(),
-				candidate_authority: None,
-				message_limit: 0,
-			};
-			let prior = manager.lock(old).await?.ok_or(Error::Forbidden)?;
-			if manager
-				.member_has_active_work(&prior, prior.leader.as_ref().ok_or(Error::Forbidden)?)
-				.await?
-			{
-				return Err(Error::Conflict(
-					"A Participant with unfinished work cannot be removed.".into(),
-				));
-			}
-			aidash_application::subnodes::dissolve(&mut manager, &run.metadata(), old).await?;
-		}
-		nodes::require_idle_on_change(access, task, saved.as_ref(), &doc).await?;
-		let result = nodes::apply(access, f, run, saved.as_ref(), &input, doc, key).await?;
-		return record_receipt(access, run, op, &input, key, result).await;
-	}
+	// Every Topology runs as a team, whatever its size, so a restart hands a
+	// Participant's Task Layer to its replacement the same way (#1384).
 	nodes::require_idle_on_change(access, task, saved.as_ref(), &doc).await?;
-	if !doc.load_balancing.is_empty()
-		|| doc
-			.participants
-			.iter()
-			.filter(|seat| !matches!(seat, Participant::Person { .. }))
-			.count() > 1
-		|| saved.as_ref().is_some_and(|s| s.is_team())
-	{
-		return teams::conduct(access, f, run, task, doc, team, op, &input, key, &[]).await;
-	}
-	let team = team.into_values().next().ok_or(Error::Forbidden)?;
-	let mut management = Management {
-		access,
-		federation: f,
-		creator_authority: team.allowance.clone(),
-		candidate_authority: Some(team.allowance.clone()),
-		message_limit: 0,
-	};
-	if op == "work_handoff" {
-		let state = saved.ok_or(Error::Forbidden)?;
-		let instruction = input["instruction"]
-			.as_str()
-			.ok_or_else(|| Error::Invalid("A work instruction is required".into()))?;
-		let child = aidash_application::subnodes::task(
-			&mut management,
-			&run.metadata(),
-			state.subnode.ok_or(Error::Forbidden)?,
-			key,
-			&task.title,
-			instruction,
-			None,
-			agent_model.cloned(),
-		)
-		.await?;
-		let result = json!({"task_id":child,"wait_seconds":3600});
-		return record_receipt(management.access, run, op, &input, key, result).await;
-	}
-	if op != "topology_apply" {
-		return Err(Error::Forbidden);
-	}
-	let mut retained = None;
-	let revision = match saved {
-		Some(ref state)
-			if state.subnode.is_none() && input["revision"].as_i64() == Some(state.revision) =>
-		{
-			state.revision + 1
-		}
-		Some(ref state) if input["revision"].as_i64() == Some(state.revision) => {
-			let old_id = state.subnode.ok_or(Error::Forbidden)?;
-			let old = management.lock(old_id).await?.ok_or(Error::Forbidden)?;
-			let same_member = old.leader.as_ref() == Some(&team.agent)
-				&& state.document.entry_points == doc.entry_points;
-			if old.state == aidash_domain::subnodes::State::Active && same_member {
-				let node = management.access.node_resource(&run.node).await?;
-				management
-					.access
-					.require(
-						&node,
-						aidash_domain::identity::tenant_administration::SUBNODE_CREATE,
-					)
-					.await?;
-				native::query(
-					&Query::update()
-						.table(Alias::new("subnodes"))
-						.value(
-							Alias::new("allowance"),
-							serde_json::to_value(&team.allowance)?,
-						)
-						.and_where(Expr::col("id").eq(Expr::value(old_id.0)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut **management.access.tx)
-				.await?;
-				retained = Some(old_id);
-			} else if old.state == aidash_domain::subnodes::State::Active {
-				if management
-					.member_has_active_work(&old, old.leader.as_ref().ok_or(Error::Forbidden)?)
-					.await?
-				{
-					return Err(Error::Conflict(
-						"A Participant with unfinished work cannot be removed.".into(),
-					));
-				}
-				aidash_application::subnodes::dissolve(&mut management, &run.metadata(), old_id)
-					.await?;
-			}
-			state.revision + 1
-		}
-		None if input.get("revision").is_none() || input["revision"].as_i64() == Some(0) => 1,
-		_ => {
-			return Err(Error::Conflict(
-				"The Topology revision changed; read it before applying.".into(),
-			));
-		}
-	};
-	let subnode = if let Some(id) = retained {
-		id
-	} else {
-		let input = Create {
-			leader: Some(team.agent.clone()),
-			members: vec![team.agent.clone()],
-			allowance: team.allowance.clone(),
-			title: Some(task.title.clone()),
-		};
-		let node_address = format!("{}/{}", management.access.node_id, run.node);
-		let member = format!("{}@{}", team.agent.id, team.agent.version);
-		let mut creation = Creation {
-			access: &mut *management.access,
-			federation: f,
-			node_address,
-			card_thread_id: None,
-			creator_authority: team.allowance.clone(),
-			members: [(member, team.allowance)].into(),
-		};
-		aidash_application::subnodes::create(&mut creation, &run.metadata(), key, &input)
-			.await?
-			.id
-	};
-	let reasons = topology::team::change_reasons(saved.as_ref().map(|s| &s.document), &doc);
-	let value = Saved {
-		document: doc,
-		revision,
-		subnode: Some(subnode),
-		key: key.into(),
-		runtime: Default::default(),
-	};
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("topology"), serde_json::to_value(&value)?)
-			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **management.access.tx)
-	.await?;
-	f.store
-		.event(
-			&mut management.access.tx,
-			Some(run.thread_id),
-			"topology.updated",
-			json!({"run_id":run.id, "subnode":value.subnode, "revision":revision,"reasons":reasons,"document":value.document,"request":input.get("request")}),
-		)
-		.await?;
-	record_receipt(
-		management.access,
-		run,
-		op,
-		&input,
-		key,
-		json!({"revision":revision,"violations":[]}),
-	)
-	.await
+	teams::conduct(access, f, run, task, doc, team, op, &input, key, &[]).await
 }
 
 async fn record_receipt(

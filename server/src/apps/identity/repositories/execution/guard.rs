@@ -129,7 +129,15 @@ impl RunGuardScope for RunGuard<'_> {
 			run.id,
 		)
 		.await?;
+		// A block left by an earlier walk of this authority is not this check's.
+		self.access.read_block = None;
 		self.access.run_visible(run).await.map_err(Into::into)
+	}
+	async fn run_refusal(
+		&mut self,
+		_: &RunMetadata,
+	) -> Result<aidash_application::ports::authorization::guard::RunRefusal> {
+		self.access.run_refusal().map_err(Into::into)
 	}
 	async fn task_read(&mut self, task: Uuid) -> Result<Task> {
 		self.access.task_read(task).await.map_err(Into::into)

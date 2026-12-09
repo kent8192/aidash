@@ -66,6 +66,8 @@ pub struct State {
 	pub script: VecDeque<Value>,
 	/// Model requests, in order.
 	pub model_requests: Vec<Value>,
+	/// The Scratch Space of each `/v2/pods/delete` the Runner accepted.
+	pub deleted_pods: Vec<Value>,
 }
 
 impl State {
@@ -346,6 +348,10 @@ impl FakeRunner {
 			reply(json!({"entries":[],"next":null}))
 		});
 		self.route("/v2/layer/release", |_, _| reply(json!({"released":true})));
+		self.route("/v2/pods/delete", |state, body| {
+			state.deleted_pods.push(body["scratch_space_id"].clone());
+			reply(json!({"deleted":true}))
+		});
 		self.route("/v2/commands/submit", |state, body| {
 			if let Some(answer) = &state.submit_error {
 				return error(answer.clone());

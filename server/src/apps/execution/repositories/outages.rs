@@ -726,6 +726,30 @@ pub(crate) struct RunProvider {
 }
 
 impl RunProvider {
+	/// Record the Throttle on the Run's pending Inference Attempt and say whether
+	/// the Run belongs to a Work Queue item's Task tree.
+	async fn note_throttle(
+		&self,
+		throttle: &aidash_application::recovery::ProviderThrottle,
+	) -> Result<bool> {
+		let mut tx = self
+			.store
+			.pool
+			.begin(&TenancyScope::tenant(&self.tenant)?)
+			.await?;
+		super::work_queue_signals::record_throttle(
+			tx.as_mut(),
+			self.run,
+			throttle.status,
+			throttle.retry_after,
+		)
+		.await?;
+		let queue_item =
+			super::work_queue_signals::run_is_queue_item(tx.as_mut(), self.run).await?;
+		tx.commit().await?;
+		Ok(queue_item)
+	}
+
 	async fn gate(&self) -> aidash_application::Result<Gate> {
 		// Catalog names alone do not identify a quota domain. Admission pins
 		// the actual credential or connection separately for each Run.
@@ -788,28 +812,61 @@ impl ModelProvider for RunProvider {
 		let deadline = Duration::seconds(self.config.request_timeout()?.as_secs() as i64);
 		let ticket = gate.admit(deadline).await?;
 		let result = self.inner.infer(request, progress).await;
+		// A Throttle of a Work Queue item's Run is no outage: the Run waits for its
+		// own `Retry-After` and the other Runs go on (#1403 decisions 7 and 10).
+		let throttle = match &result {
+			Err(error) => error.provider_throttle().cloned(),
+			Ok(_) => None,
+		};
+		// Bookkeeping must not strand the gate ticket: a failed write only means
+		// the Run is treated as an ordinary one.
+		let skip_gate = match &throttle {
+			Some(throttle) => match self.note_throttle(throttle).await {
+				Ok(queue_item) => queue_item,
+				Err(error) => {
+					tracing::warn!(run_id = %self.run, %error, "could not record the Throttle");
+					false
+				}
+			},
+			None => false,
+		};
 		let failure = match &result {
 			Err(Error::Plan(aidash_domain::plan_connections::Failure::UsageLimit)) => {
 				Some(("plan_allowance", Duration::hours(1)))
 			}
-			Err(Error::ProviderRejected { status: 429, .. }) => {
-				Some(("rate_limit", Duration::zero()))
-			}
 			Err(Error::ProviderRejected {
 				status: 502..=504, ..
 			}) => Some(("unavailable", Duration::zero())),
-			Err(Error::Port(source)) => source
-				.downcast_ref::<aidash_application::recovery::ProviderBackoff>()
-				.map(|backoff| {
-					(
-						if backoff.status == 429 {
-							"rate_limit"
-						} else {
-							"unavailable"
-						},
-						backoff.minimum,
-					)
-				}),
+			Err(Error::Port(source)) => {
+				if let Some(throttle) = &throttle {
+					(!skip_gate).then(|| {
+						(
+							if throttle.status == 429 {
+								"rate_limit"
+							} else {
+								"unavailable"
+							},
+							throttle
+								.retry_after
+								.and_then(|delay| Duration::from_std(delay).ok())
+								.unwrap_or_else(Duration::zero),
+						)
+					})
+				} else {
+					source
+						.downcast_ref::<aidash_application::recovery::ProviderBackoff>()
+						.map(|backoff| {
+							(
+								if backoff.status == 429 {
+									"rate_limit"
+								} else {
+									"unavailable"
+								},
+								backoff.minimum,
+							)
+						})
+				}
+			}
 			_ => None,
 		};
 		if let Some((reason, minimum)) = failure {

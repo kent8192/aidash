@@ -262,6 +262,19 @@ impl Error {
 		}
 	}
 
+	/// The provider's refusal to take the request now (#1403).
+	pub fn provider_throttle(&self) -> Option<&recovery::ProviderThrottle> {
+		match self {
+			Self::Port(source) => source.downcast_ref(),
+			_ => None,
+		}
+	}
+
+	/// The provider answered with a refusal, including a Throttle.
+	pub fn provider_refused(&self) -> bool {
+		matches!(self, Self::ProviderRejected { .. }) || self.provider_throttle().is_some()
+	}
+
 	/// Billable usage of a completed provider call, including a terminal one.
 	pub fn terminal_usage(&self) -> Option<&aidash_domain::provider::ModelResponse> {
 		match self {

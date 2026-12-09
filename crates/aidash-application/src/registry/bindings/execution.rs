@@ -224,10 +224,14 @@ pub fn bound_specification(binding: &ResolvedBinding, mut inner: ToolSpec) -> To
 	if binding.definition.config["tier"] == "provider" {
 		return provider_specification(binding);
 	}
-	if let Some(alias) = &binding.alias {
-		inner.name = alias.clone();
-	}
+	let operation = std::mem::take(&mut inner.name);
+	inner.name = binding.alias.clone().unwrap_or_else(|| operation.clone());
 	inner.parameters = binding.definition.schema.clone();
+	// The Registry declaration stays as registered; the selector rule of a core tool only
+	// joins what the model is shown (#1420, #1422).
+	if binding.definition.config["transport"].is_null() {
+		crate::tools::with_selector_rule(&operation, &mut inner.parameters);
+	}
 	if let Some(description) = binding.definition.description.get("en") {
 		inner.description = description.clone();
 	}

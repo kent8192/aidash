@@ -25,6 +25,7 @@ pub fn require_parsed_arguments(response: ModelResponse) -> Result<ModelResponse
 pub fn outcome(result: &Result<ModelResponse>) -> Outcome {
 	match result {
 		Ok(_) => Outcome::Accepted,
+		Err(error) if error.provider_throttle().is_some() => Outcome::Refused,
 		Err(
 			Error::Forbidden
 			| Error::Unauthorized

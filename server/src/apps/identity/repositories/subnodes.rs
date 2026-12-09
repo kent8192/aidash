@@ -592,6 +592,7 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 			request,
 			journal_range,
 			task_model,
+			None,
 		)
 		.await
 		.map(|(task, _)| task)
@@ -871,6 +872,7 @@ impl Management<'_> {
 		request: &str,
 		journal_range: Option<aidash_domain::subnodes::JournalRange>,
 		task_model: Option<aidash_domain::TaskModel>,
+		goal: Option<String>,
 	) -> Result<(Uuid, EntityRef)> {
 		use aidash_application::ports::authorization::worker_tasks::WorkerTaskScope;
 		if let Some(range) = journal_range {
@@ -908,7 +910,7 @@ impl Management<'_> {
 			task_model,
 			title: title.into(),
 			description: request.into(),
-			goal: None,
+			goal,
 			requirements: json!({}),
 			dependencies: vec![],
 			parent_id: None,

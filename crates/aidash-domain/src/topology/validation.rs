@@ -125,7 +125,75 @@ pub fn decode(input: &str) -> Result<Topology, Vec<Violation>> {
 	if let Some(violations) = person_limit(input) {
 		return Err(violations);
 	}
+	if let Some(violations) = standalone_queue(input) {
+		return Err(violations);
+	}
 	serde_json::from_str(input).map_err(|e| super::form::errors(input, e))
+}
+
+/// A Work Queue is not a shape (#1397). The schema would only say "choose one
+/// of the alternatives", so name the two places a queue may go instead.
+fn standalone_queue(input: &str) -> Option<Vec<Violation>> {
+	use serde_json::Value;
+	fn walk(shape: &Value, path: String, out: &mut Vec<Violation>) {
+		let Some(object) = shape.as_object() else {
+			return;
+		};
+		if object.contains_key("queue") || object.contains_key("body") {
+			out.push(Violation::new(
+				Rule::WorkQueues,
+				"queue_not_a_shape",
+				path,
+				super::document::QUEUE_IS_NOT_A_SHAPE,
+			));
+			return;
+		}
+		let each = |list: &Value, at: &str, out: &mut Vec<Violation>| {
+			for (i, part) in list.as_array().into_iter().flatten().enumerate() {
+				walk(part, format!("{path}/{at}/{i}"), out);
+			}
+		};
+		if let Some(parallel) = object.get("parallel") {
+			match parallel.get("body") {
+				Some(body) => walk(body, format!("{path}/parallel/body"), out),
+				None => each(parallel, "parallel", out),
+			}
+		}
+		each(object.get("series").unwrap_or(&Value::Null), "series", out);
+		each(
+			object.get("overlay").unwrap_or(&Value::Null),
+			"overlay",
+			out,
+		);
+		if let Some(substitute) = object.get("substitute") {
+			for side in ["in", "with"] {
+				if let Some(part) = substitute.get(side) {
+					walk(part, format!("{path}/substitute/{side}"), out);
+				}
+			}
+		}
+		if let Some(body) = object.get("loop").and_then(|l| l.get("body")) {
+			walk(body, format!("{path}/loop/body"), out);
+		}
+		let spokes = object.get("star").and_then(|s| s.get("spokes"));
+		for (i, spoke) in spokes
+			.and_then(Value::as_array)
+			.into_iter()
+			.flatten()
+			.enumerate()
+		{
+			if let Some(body) = spoke.get("body") {
+				walk(body, format!("{path}/star/spokes/{i}/body"), out);
+			}
+		}
+	}
+	if !input.contains("\"queue\"") {
+		return None;
+	}
+	let document: Value = serde_json::from_str(input).ok()?;
+	let mut violations = Vec::new();
+	walk(document.get("shape")?, "/shape".into(), &mut violations);
+	(!violations.is_empty()).then_some(violations)
 }
 
 /// The protective concurrency ceiling is a person's decision (ADR 0193), so
@@ -394,10 +462,6 @@ impl<'a> Check<'a> {
 					self.shape(&q.body, &format!("{path}/parallel/body"), host);
 				}
 			},
-			Shape::Queue { queue, body, .. } => {
-				self.queue_name(queue, format!("{path}/queue"));
-				self.shape(body, &format!("{path}/body"), host);
-			}
 			Shape::Overlay { overlay, .. } => {
 				for (i, child) in overlay.iter().enumerate() {
 					self.shape(child, &format!("{path}/overlay/{i}"), host);
@@ -476,6 +540,15 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
 			);
 		}
 		c.why(&lb.why, format!("{path}/why"));
+		if lb.completion_criteria.trim().is_empty() || lb.completion_criteria.chars().count() > 500
+		{
+			c.error(
+				Rule::WorkQueues,
+				"completion_criteria_length",
+				format!("{path}/completion_criteria"),
+				"State what done means for an item of this queue in 1 to 500 characters, including some non-whitespace text.",
+			);
+		}
 		if let Some(source) = &lb.source {
 			match source {
 				QueueSource::Items { items } => {

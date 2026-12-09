@@ -790,6 +790,21 @@ async fn recovery_failure_releases_visibility_without_notifying_or_starting_loca
 
 #[rstest]
 #[tokio::test]
+async fn a_pending_request_whose_task_ended_is_withdrawn_as_stopped(
+	repository: Repository,
+	validation: DefinitionValidation,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.job.status = "PENDING_APPROVAL".into();
+		state.scan = vec![state.job.clone()];
+	}
+	assert_eq!(reconcile(&repository, &validation).await.unwrap(), 1);
+	assert_eq!(repository.0.lock().unwrap().job.status, "STOPPED");
+}
+
+#[rstest]
+#[tokio::test]
 async fn empty_scan_keeps_remote_order_and_never_notifies(
 	repository: Repository,
 	validation: DefinitionValidation,

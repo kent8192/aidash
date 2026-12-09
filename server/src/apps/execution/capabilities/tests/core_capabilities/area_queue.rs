@@ -69,21 +69,29 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 			.await
 			.unwrap();
 	assert_eq!(task.goal.as_deref(), Some("Read the latest CI result."));
-	let child = root
-		.recovery
-		.handoff_task
-		.expect("host handed the procedure to the Entry Point");
+	assert!(
+		root.recovery.team_wait,
+		"host handed the procedure to the Entry Point"
+	);
+	let child = root.recovery.team_tasks[0];
 	let child_run =
 		c.f.store
 			.run(&TEST_FIXTURE, execution(&c, child).await)
 			.await
 			.unwrap();
 	assert_eq!(child_run.agent_id, "research");
-	let delegated = c.f.store.task(&TEST_FIXTURE, child).await.unwrap();
+	// The procedure reaches the Entry Point as its team notice (#1384).
+	let inputs =
+		c.f.store
+			.run_inputs(&TEST_FIXTURE, child_run.id)
+			.await
+			.unwrap();
 	assert!(
-		delegated
-			.description
-			.contains("Goal: Read the latest CI result.")
+		inputs
+			.iter()
+			.any(|input| input.idempotency_key.starts_with("team-notice:")
+				&& input.content.contains("Goal: Read the latest CI result.")),
+		"{inputs:?}"
 	);
 	// The next invocation can use a registered version while the first keeps its team.
 	let reference = json!({"id":"ci-team","version":"1.0.0"});

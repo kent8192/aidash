@@ -22,11 +22,9 @@ const isQueuedShape = (value: unknown): value is QueuedShape =>
   "body" in value;
 export function region(shape: Shape): Region {
   const queue =
-    "queue" in shape
-      ? shape.queue
-      : "parallel" in shape && !Array.isArray(shape.parallel)
-        ? shape.parallel.queue
-        : undefined;
+    "parallel" in shape && !Array.isArray(shape.parallel)
+      ? shape.parallel.queue
+      : undefined;
   let children: Region[] = [];
   if ("series" in shape) {
     children = shape.series.map(region);
@@ -40,8 +38,6 @@ export function region(shape: Shape): Region {
     children = [shape.substitute.in, shape.substitute.with].map(region);
   } else if ("loop" in shape) {
     children = [region(shape.loop.body)];
-  } else if ("queue" in shape) {
-    children = [region(shape.body)];
   } else if ("star" in shape) {
     children = shape.star.spokes.filter(isQueuedShape).map((spoke) => {
       const bodyRegion = region(spoke.body);
@@ -212,7 +208,6 @@ export function roundLabels(
   doc: Pick<Topology, "shape" | "entry_points" | "exit_points">,
 ) {
   function expand(s: Shape): Ports {
-    if ("queue" in s) return expand(s.body);
     if ("parallel" in s && !Array.isArray(s.parallel))
       return expand(s.parallel.body);
     if ("series" in s || "parallel" in s || "overlay" in s) {

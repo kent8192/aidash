@@ -79,18 +79,26 @@ pub async fn due(
 					aidash_domain::ResumeState::ToolCall(state) => state.included_input_seq,
 					_ => m.observed_input_seq,
 				};
-				if scope.input_after(m.id, observed).await? {
+				// A team wait ends only for what can end it (#1418 decision 4): moving the
+				// read cursor past other events never schedules the Run again.
+				let input = if recovery.team_wait {
+					scope.team_input_after(m.id, observed).await?
+				} else {
+					scope.input_after(m.id, observed).await?
+				};
+				if input {
 					Some(now)
 				} else if !m.is_local(node) {
 					Some((*wake_at).min(m.updated_at + recovery.home_poll.delay()))
 				} else {
-					Some(
+					let event = if recovery.team_wait {
 						scope
-							.thread_event_after(m.id, *cursor)
+							.team_event_after(m.id, *cursor, &recovery.team_tasks)
 							.await?
-							.unwrap_or(*wake_at)
-							.min(*wake_at),
-					)
+					} else {
+						scope.thread_event_after(m.id, *cursor).await?
+					};
+					Some(event.unwrap_or(*wake_at).min(*wake_at))
 				}
 			} else if let WaitingState::Operation {
 				operation_id,
@@ -155,6 +163,28 @@ pub async fn due(
 
 /// Targeted notification and keyset recovery share exactly the same eligibility path.
 pub async fn lease(
+	scope: &mut dyn SchedulingScope,
+	token: Uuid,
+	seconds: i32,
+	target: Option<Uuid>,
+	node: &str,
+	cursor: &mut RecoveryCursor,
+) -> Result<Option<Run>> {
+	let resumed = target.is_none() && cursor.is_some();
+	if let Some(run) = lease_page(scope, token, seconds, target, node, cursor).await? {
+		return Ok(Some(run));
+	}
+	// The claim order ranks each Run within its Card (#1403), so a Run that became
+	// due after the cursor passed its place can sort before the cursor. A scan that
+	// resumed mid-way and reached the end starts once more from the front, so a
+	// worker never reports nothing to run while a due Run waits.
+	if resumed && cursor.is_none() {
+		return lease_page(scope, token, seconds, target, node, cursor).await;
+	}
+	Ok(None)
+}
+
+async fn lease_page(
 	scope: &mut dyn SchedulingScope,
 	token: Uuid,
 	seconds: i32,

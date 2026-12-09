@@ -56,6 +56,7 @@ fn queued_parallel_single_and_subgraph_validate_and_match_schema() {
 			{
 				"queue": "ingest-docs",
 				"source": {"glob": "docs/*.pdf"},
+				"completion_criteria": "A verified extraction file exists for the document",
 				"why": "Dynamic scaling across all received client files"
 			}
 		]
@@ -121,6 +122,7 @@ fn star_spoke_subgraph_with_external_agent_validates_and_restricts_enqueue() {
 			{
 				"queue": "slide-sections",
 				"scaling": {"mode": "dynamic"},
+				"completion_criteria": "The chapter is authored and fact-checked",
 				"why": "Scale chapter production dynamically across waves"
 			}
 		]
@@ -162,6 +164,7 @@ fn work_queue_static_validation_catches_missing_orphan_limit_and_boundary_faults
 	orphan["load_balancing"] = json!([
 		{
 			"queue": "ghost-queue",
+			"completion_criteria": "done",
 			"why": "orphan"
 		}
 	]);
@@ -179,7 +182,7 @@ fn work_queue_static_validation_catches_missing_orphan_limit_and_boundary_faults
 		"shape": {
 			"parallel": {
 				"queue": "outer",
-				"body": {"queue": "inner", "body": {"one": "a", "why": "standard"}, "why": "standard"}
+				"body": {"parallel": {"queue": "inner", "body": {"one": "a", "why": "standard"}}, "why": "standard"}
 			},
 			"why": "standard"
 		},
@@ -188,8 +191,8 @@ fn work_queue_static_validation_catches_missing_orphan_limit_and_boundary_faults
 		"exit_points": ["a"],
 		"why_entry_exit": "standard",
 		"load_balancing": [
-			{"queue": "outer", "why": "outer"},
-			{"queue": "inner", "why": "inner"}
+			{"queue": "outer", "completion_criteria": "done", "why": "outer"},
+			{"queue": "inner", "completion_criteria": "done", "why": "inner"}
 		]
 	});
 	let err = parse(&nested.to_string(), &STAGE_THREE).unwrap_err();
@@ -233,7 +236,7 @@ fn work_queue_static_validation_catches_missing_orphan_limit_and_boundary_faults
 		"entry_points": ["hub"],
 		"exit_points": ["hub"],
 		"why_entry_exit": "standard",
-		"load_balancing": [{"queue": "q", "why": "standard"}]
+		"load_balancing": [{"queue": "q", "completion_criteria": "done", "why": "standard"}]
 	});
 	let err = validate(&decode(&crossing_board.to_string()).unwrap(), &STAGE_THREE);
 	has(&err, Rule::WorkQueues, "queue_boundary_board", "/threads/2");
@@ -249,7 +252,7 @@ fn a_document_carrying_the_person_limit_is_refused_with_the_rule() {
 		"why": "standard"
 	});
 	doc["load_balancing"] = json!([
-		{"queue": "docs", "scaling": {"mode": "dynamic"}, "why": "standard"}
+		{"queue": "docs", "scaling": {"mode": "dynamic"}, "completion_criteria": "done", "why": "standard"}
 	]);
 	assert!(parse(&doc.to_string(), &STAGE_THREE).is_ok());
 
@@ -304,4 +307,75 @@ fn the_person_limit_rule_covers_concurrency_and_reason() {
 		.validate()
 		.is_ok()
 	);
+}
+
+/// A Work Queue binds scaling to a position; it is not a shape of its own
+/// (#1397). Only `parallel` and a `star` spoke take `{ "queue", "body" }`.
+#[test]
+fn a_work_queue_is_not_a_shape() {
+	let mut standalone = one();
+	standalone["shape"] = json!({
+		"queue": "docs",
+		"body": {"one": "a", "why": "standard"},
+		"why": "standard"
+	});
+	standalone["load_balancing"] =
+		json!([{"queue": "docs", "completion_criteria": "done", "why": "standard"}]);
+	let err = decode(&standalone.to_string()).unwrap_err();
+	assert!(
+		err.iter()
+			.any(|v| v.message.contains("a Work Queue is not a shape")),
+		"{err:?}"
+	);
+
+	let mut queued = standalone.clone();
+	queued["shape"] = json!({
+		"parallel": {"queue": "docs", "body": {"one": "a", "why": "standard"}},
+		"why": "standard"
+	});
+	parse(&queued.to_string(), &STAGE_THREE).unwrap();
+}
+
+#[test]
+fn load_balancing_requires_queue_completion_criteria() {
+	// Arrange
+	let mut missing = one();
+	missing["shape"] = json!({"parallel": {"queue": "docs", "body": {"one": "a", "why": "standard"}}, "why": "standard"});
+	missing["load_balancing"] = json!([{"queue": "docs", "why": "standard"}]);
+	// Act / Assert: absent field is refused at decode.
+	assert!(decode(&missing.to_string()).is_err());
+	// A blank one is refused by validation.
+	let mut blank = missing.clone();
+	blank["load_balancing"][0]["completion_criteria"] = json!("  ");
+	let err = validate(&decode(&blank.to_string()).unwrap(), &STAGE_THREE);
+	has(
+		&err,
+		Rule::WorkQueues,
+		"completion_criteria_length",
+		"/load_balancing/0/completion_criteria",
+	);
+}
+
+#[test]
+fn item_criteria_override_the_queue_criteria() {
+	// Arrange
+	let lb = LoadBalancing {
+		queue: "docs".into(),
+		source: None,
+		scaling: None,
+		completion_criteria: "queue rule".into(),
+		why: "standard".into(),
+	};
+	let mut item = QueueItemSpec {
+		item_id: "a".into(),
+		instruction: "do".into(),
+		inputs: vec![],
+		completion_criteria: Some("own rule".into()),
+	};
+	// Act / Assert
+	assert_eq!(lb.effective_criteria(&item), "own rule");
+	item.completion_criteria = Some("  ".into());
+	assert_eq!(lb.effective_criteria(&item), "queue rule");
+	item.completion_criteria = None;
+	assert_eq!(lb.effective_criteria(&item), "queue rule");
 }

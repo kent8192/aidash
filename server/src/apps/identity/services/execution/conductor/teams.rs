@@ -28,6 +28,16 @@ pub(crate) struct Runtime {
 	pub(super) conductor: Option<Uuid>,
 	#[serde(default)]
 	pub queues: BTreeMap<String, work_queues::WorkQueueRuntime>,
+	/// Why the team was stopped. A stopped team starts nothing again: its
+	/// queues stay closed and a seat generated later gets no Run (#1408).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stopped: Option<String>,
+	/// When the Conductor first applied this team (#1418).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+	/// When work was last returned or a Work Queue item last settled (#1418).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub last_change_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Saved {
@@ -52,6 +62,10 @@ pub(crate) struct Member {
 	model: Option<TaskModel>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	role_prompt: Option<RolePrompt>,
+	/// The member returned its work and waits to be asked again. Cleared when
+	/// it receives a notice. A settled team completes such members (ADR 0195).
+	#[serde(default)]
+	pub(super) returned: bool,
 }
 
 async fn record_work(
@@ -210,7 +224,7 @@ async fn link(
 /// End a Participant's Task that a Topology change replaced or removed (#1384
 /// decision 5). Cancelling the Run alone left the Task RUNNING, so it never
 /// Folded, never pruned and kept its volume. A completed Task keeps its status.
-async fn end_replaced_task(access: &mut Access, f: &Federation, id: Uuid) -> Result<()> {
+pub(super) async fn end_replaced_task(access: &mut Access, f: &Federation, id: Uuid) -> Result<()> {
 	let task: aidash_domain::Task = crate::database::query_as(
 		&Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
@@ -297,6 +311,20 @@ pub(super) async fn conduct(
 	node_inputs: &[ConfirmedInput],
 ) -> Result<Value> {
 	let previous = saved(access, task.thread_id).await?;
+	// A document names a model only as id@version. A Participant on the Card's
+	// model runs with the Card's reasoning effort, so a Duty's chosen effort
+	// still reaches its worker (#1384).
+	let team: BTreeMap<String, Team> = team
+		.into_iter()
+		.map(|(id, mut t)| {
+			if let (Some(model), Some(card)) = (t.model.as_mut(), task.task_model.as_ref())
+				&& model.model == card.model
+			{
+				model.reasoning_effort = card.reasoning_effort;
+			}
+			(id, t)
+		})
+		.collect();
 
 	if op == "work_handoff" {
 		let mut state = previous.ok_or(Error::Forbidden)?;
@@ -634,6 +662,14 @@ pub(super) async fn conduct(
 			members.insert(id, m);
 			continue;
 		}
+		// An External Agent works only as a Work Queue worker. A hand-over to a
+		// member seat goes through the recipient read check, which an External
+		// Agent's subject never passes, so it is refused by name here (#1384).
+		if t.external {
+			return Err(Error::Refused(format!(
+				"{id} is an External Agent, which can only work as a Work Queue worker. Put it in a Work Queue or name an Agent."
+			)));
+		}
 		management.access.subjects = subjects.clone();
 		let instruction = format!(
 			"Your Participant id is {id}.\nUse ask for a declared question, pass to hand work on, and work_return to answer. Your Topology is {document}."
@@ -648,6 +684,7 @@ pub(super) async fn conduct(
 				&instruction,
 				None,
 				t.model.clone(),
+				None,
 			)
 			.await?;
 		if !fresh
@@ -691,6 +728,7 @@ pub(super) async fn conduct(
 				receives_node_inputs: false,
 				allowance: t.allowance,
 				role_prompt,
+				returned: false,
 			},
 		);
 	}
@@ -729,6 +767,7 @@ pub(super) async fn conduct(
 	}
 	runtime.links = links;
 	runtime.conductor = Some(run.id);
+	runtime.started_at.get_or_insert_with(chrono::Utc::now);
 	let result = json!({"revision":revision+1,"violations":[]});
 	let mut state = Saved {
 		document: doc,
@@ -1005,6 +1044,142 @@ async fn deliver(
 	Ok(dispatch)
 }
 
+/// Nothing is left to do in the team: no participant holds unfinished work and
+/// its Work Queues are settled. A Running Task Plan entry reads Finished then.
+pub(super) fn is_settled(state: &Saved) -> bool {
+	work_queues::settled(&state.document, &state.runtime)
+		&& state
+			.document
+			.participants
+			.iter()
+			.all(|p| !state.runtime.work.unfinished(p.id()))
+}
+
+/// Complete the Task of every member that returned its work and end its Run,
+/// once the team has settled (ADR 0195). A Task that cannot complete here, for
+/// example one that carries a Goal, keeps its state and the team stays as it was.
+/// `caller` is the Task whose own tool call settled the team: it is left to end
+/// through its own turn, so its Run is never cancelled under its tool call.
+/// Returns the Tasks completed.
+pub(crate) async fn complete_returned_members(
+	store: &crate::store::Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	caller: Option<Uuid>,
+) -> Result<Vec<Uuid>> {
+	let mut ended = Vec::new();
+	let returned: Vec<(Uuid, Option<Uuid>)> = state
+		.runtime
+		.members
+		.values()
+		.filter(|member| member.returned && Some(member.task) != caller)
+		.map(|member| (member.task, member.run))
+		.collect();
+	for (id, run) in returned {
+		let task = goals::task(&mut **tx, id, false).await?;
+		if task.status.is_terminal() {
+			continue;
+		}
+		let Some(owner) = task.owner.clone() else {
+			continue;
+		};
+		let key = format!("team-settled:{id}");
+		let completion = aidash_domain::deliverable::Completion::new(
+			id,
+			&key,
+			"The team's work is settled; this member returned its work.".into(),
+			None,
+		);
+		let savepoint = "team_settled_member";
+		tx.savepoint(savepoint).await?;
+		// Completing a Task can settle the team again, so the future is boxed.
+		let result = Box::pin(store.complete_in(
+			tx,
+			id,
+			&owner,
+			&key,
+			&completion,
+			crate::store::Publication::by(run.unwrap_or(id), false),
+			None,
+			&[],
+		))
+		.await;
+		if result.is_err() {
+			tx.rollback_to_savepoint(savepoint).await?;
+		}
+		tx.release_savepoint(savepoint).await?;
+		if result.is_err() {
+			continue;
+		}
+		ended.push(id);
+		if let Some(run) = run {
+			let current = RunInput::locked_run(&mut **tx, run).await?;
+			if !current.metadata().phase.is_terminal()
+				&& current.control != aidash_domain::RunControl::Cancelled
+			{
+				store
+					.control_in(tx, run, aidash_domain::RunControlAction::Cancel)
+					.await?;
+			}
+		}
+	}
+	Ok(ended)
+}
+
+/// A Task that carries the team of its own Thread (a root team, or a Task
+/// Plan's Card) has just completed: its members that returned their work end
+/// with it, so none stays RUNNING in a team wait (ADR 0195). Members still
+/// holding work keep their state and the team stays as it was.
+///
+/// The caller already holds the completing Task and its Run, while Card
+/// operations take the Card lock first and lock Runs after it (a Card stop
+/// cancels the Conductor's Run). Waiting for the Card here would invert that
+/// order, so the Card is skipped while another operation holds it: that
+/// operation either stops the team, which ends its members itself, or leaves
+/// the members waiting as before this step existed.
+pub(crate) async fn complete_returned_members_of_thread(
+	store: &crate::store::Store,
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<()> {
+	let topology: Option<Value> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("topology"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.and_where(Expr::col("deleted_at").is_null())
+			.lock(LockType::NoKeyUpdate)
+			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	.flatten();
+	let Some(topology) = topology else {
+		return Ok(());
+	};
+	let mut state: Saved = serde_json::from_value(topology)?;
+	if !state.is_team() || !is_settled(&state) {
+		return Ok(());
+	}
+	if complete_returned_members(store, tx, &mut state, None)
+		.await?
+		.is_empty()
+	{
+		return Ok(());
+	}
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("topology"), serde_json::to_value(&state)?)
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum NoticeOrigin<'a> {
 	Run(Uuid),
@@ -1022,6 +1197,14 @@ async fn deliver_local(
 	origin: NoticeOrigin<'_>,
 	key: String,
 ) -> Result<()> {
+	// New input ends a member's wait after `work_return`.
+	if let Some(member) = notice
+		.recipient
+		.as_ref()
+		.and_then(|who| state.runtime.members.get_mut(who))
+	{
+		member.returned = false;
+	}
 	let (id, mut source) = match &notice.recipient {
 		Some(who) => {
 			let member = state.runtime.members.get(who).ok_or(Error::Forbidden)?;
@@ -1118,9 +1301,10 @@ pub(super) async fn participate(
 		));
 	}
 	let mut state = saved(access, root).await?.ok_or(Error::Forbidden)?;
-	let sub = native::query(
+	// Only a member of the Topology's live Subnode, in its Thread, may act.
+	native::query(
 		&Query::select()
-			.columns(["creator_run_id", "leader_agent_id", "leader_agent_version"].map(Alias::new))
+			.column(Alias::new("id"))
 			.from(Alias::new("subnodes"))
 			.and_where(Expr::col("id").eq(Expr::value(state.subnode.ok_or(Error::Forbidden)?.0)))
 			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
@@ -1130,31 +1314,7 @@ pub(super) async fn participate(
 	.fetch_optional(&mut **access.tx)
 	.await?
 	.ok_or(Error::Forbidden)?;
-	let who = if state.runtime.members.is_empty() && state.runtime.queues.is_empty() {
-		if op != "topology_request"
-			|| sub.try_get::<Option<String>>("leader_agent_id")?.as_deref()
-				!= Some(run.agent_id.as_str())
-			|| sub
-				.try_get::<Option<String>>("leader_agent_version")?
-				.as_deref() != Some(run.agent_version.as_str())
-		{
-			return Err(Error::Forbidden);
-		}
-		state.runtime.conductor = Some(sub.try_get("creator_run_id")?);
-		state
-			.document
-			.participants
-			.iter()
-			.find(|p| {
-				matches!(
-					p,
-					Participant::Agent { .. } | Participant::ExternalAgent { .. }
-				)
-			})
-			.ok_or(Error::Forbidden)?
-			.id()
-			.to_owned()
-	} else if let Some(id) = state
+	let who = if let Some(id) = state
 		.runtime
 		.members
 		.iter()
@@ -1651,7 +1811,7 @@ pub(super) async fn participate(
 		notices.push(Notice {
 			recipient: None,
 			messages: vec![format!(
-				"The current work waits form a cycle: {}.",
+				"The current work waits in a cycle: {}.",
 				cycle.join(" → ")
 			)],
 		});
@@ -1668,15 +1828,37 @@ pub(super) async fn participate(
 		&[],
 	)
 	.await?;
+	// A settled planned team has no work left to ask of its members: complete
+	// those parked after `work_return`, so the Conductor's wait sees the end
+	// (ADR 0195). Until then a member may be asked again and keeps waiting.
+	let mut team_settled = false;
+	if op == "work_return" {
+		state.runtime.last_change_at = Some(chrono::Utc::now());
+		if !continue_work && let Some(member) = state.runtime.members.get_mut(&who) {
+			member.returned = true;
+		}
+		if !continue_work && plan_root.is_some() && is_settled(&state) {
+			complete_returned_members(
+				&f.store,
+				access.tx.native_mut(),
+				&mut state,
+				Some(run.task_id),
+			)
+			.await?;
+			// The caller ends through its own turn instead of waiting.
+			team_settled = true;
+		}
+	}
 	// A request asks the Conductor to decide; the asking Participant must not
 	// finish its task first, because that completion would wake the Conductor
 	// ahead of the request's notice.
-	let mut result =
-		if !continue_work && matches!(op, "ask" | "pass" | "work_return" | "topology_request") {
-			json!({"team_wait":true,"wait_seconds":3600,"dispatch":dispatch})
-		} else {
-			json!({"sent":true})
-		};
+	let mut result = if team_settled {
+		json!({"sent":true,"team_settled":true,"dispatch":dispatch})
+	} else if !continue_work && matches!(op, "ask" | "pass" | "work_return" | "topology_request") {
+		json!({"team_wait":true,"wait_seconds":3600,"dispatch":dispatch})
+	} else {
+		json!({"sent":true})
+	};
 	if let Some(version) = confirmed {
 		result["confirmed_version"] = json!(version);
 	}
@@ -1953,6 +2135,14 @@ pub(crate) async fn generated(
 		} else {
 			Err(Error::Forbidden)
 		};
+	}
+	if state.runtime.stopped.is_some() {
+		// The team was stopped while this seat awaited generation: the new
+		// Run ends at once instead of starting work for a stopped Card (#1408).
+		f.store
+			.control_in(&mut access.tx, id, aidash_domain::RunControlAction::Cancel)
+			.await?;
+		return Ok(());
 	}
 	park(access, f, id, member.role_prompt.clone()).await?;
 	member.run = Some(id);

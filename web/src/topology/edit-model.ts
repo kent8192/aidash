@@ -128,15 +128,7 @@ function walk(starts: string[], edges: Pair[]) {
 function validShape(shape: unknown): boolean {
   if (!record(shape) || typeof shape.why !== "string") return false;
   const ops = Object.keys(shape).filter((k) => k !== "why");
-  if (ops.includes("queue") || ops.includes("body")) {
-    return (
-      ops.length === 2 &&
-      ops.includes("queue") &&
-      ops.includes("body") &&
-      typeof shape.queue === "string" &&
-      validShape(shape.body)
-    );
-  }
+  // A Work Queue binds a position inside parallel or a star spoke (#1397).
   if (ops.length !== 1) return false;
   const op = ops[0],
     args = shape[op];
@@ -232,6 +224,7 @@ function validLoadBalancingEntry(lb: unknown): boolean {
     record(lb) &&
     typeof lb.queue === "string" &&
     typeof lb.why === "string" &&
+    typeof lb.completion_criteria === "string" &&
     (lb.scaling === undefined || record(lb.scaling)) &&
     (lb.source === undefined || record(lb.source))
   );
@@ -455,6 +448,14 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
           );
         lbQueues.add(lb.queue);
         reason(lb.why, path);
+        if (
+          typeof lb.completion_criteria !== "string" ||
+          !lb.completion_criteria.trim()
+        )
+          errors.push(
+            path +
+              "/completion_criteria: Provide a non-blank completion condition shared by every item.",
+          );
         const scaling = lb.scaling as Record<string, unknown> | undefined;
         if (scaling !== undefined) {
           if (!record(scaling)) {
@@ -535,7 +536,10 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
     }
     for (const q of shapeQueues) {
       if (!lbQueues.has(q))
-        errors.push(q + ": Add a matching load_balancing entry with a why.");
+        errors.push(
+          q +
+            ": Add a matching load_balancing entry with a why and a completion_criteria.",
+        );
     }
     for (const q of lbQueues) {
       if (!shapeQueues.has(q))

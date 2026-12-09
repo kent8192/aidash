@@ -3197,7 +3197,14 @@ impl Guard {
 			Self::require_node_inputs(f, &mut entry.scope, &run.metadata()).await?;
 		}
 		Ok(Self {
-			scratch_space_id: entry.scratch_space_id.ok_or(Error::Forbidden)?,
+			scratch_space_id: entry.scratch_space_id.ok_or_else(|| {
+				Error::from(
+					aidash_application::authorization::worker_entry::unliftable_refusal(
+						"scratch_space",
+						"the Run's Scratch Space was not resolved",
+					),
+				)
+			})?,
 			tenancy: entry.scope.tenancy()?,
 			remote: entry.remote.then(|| f.clone()),
 			access: Arc::new(RwLock::new(entry.scope)),
@@ -3270,9 +3277,18 @@ impl Guard {
 				return Ok(());
 			};
 			let parent = f.store.run(&access.tenancy()?, admission).await?;
+			// The Run that admitted this Node's inputs no longer holds a lease: no person
+			// changes that, so the Run fails and says which check refused.
 			let (lease, _) = super::peer::admission::worker_lease(f, &parent.metadata())
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or_else(|| {
+					Error::from(
+						aidash_application::authorization::worker_entry::unliftable_refusal(
+							"require_node_inputs",
+							"the Run that admitted this Node's inputs holds no lease",
+						),
+					)
+				})?;
 			lease.finish(Ok(())).await
 		})
 	}

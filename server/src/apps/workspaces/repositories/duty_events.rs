@@ -479,6 +479,39 @@ pub(crate) async fn conclude(
 	Ok(())
 }
 
+/// The Task and Run a booking made by the Run `run` of `thread` wakes. What a
+/// Duty's Router delivers to running work goes to that Thread's Conductor
+/// (ADR 0176), so a team member books for the Conductor of its Card; a Run that
+/// is not in a conducted Card books for itself.
+pub(crate) async fn waking_run(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+	task: Uuid,
+	run: Uuid,
+) -> Result<(Uuid, Uuid)> {
+	let card = Query::select()
+		.expr(Expr::cust("COALESCE(card_thread_id, id)"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(thread)))
+		.to_owned();
+	let row = native::query(
+		&Query::select()
+			.columns(["task_id", "id"].map(Alias::new))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("thread_id").in_subquery(card))
+			.and_where(Expr::col("agent_id").eq(aidash_domain::tool::conductor::ID))
+			.order_by(Alias::new("created_at"), Order::Asc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut *tx)
+	.await?;
+	match row {
+		Some(row) => Ok((row.try_get("task_id")?, row.try_get("id")?)),
+		None => Ok((task, run)),
+	}
+}
+
 /// Books the next event of `trigger` for the Task the Run works on.
 pub(crate) async fn book(
 	tx: &mut dyn TransactionExecutor,
