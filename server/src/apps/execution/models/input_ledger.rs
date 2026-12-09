@@ -20,7 +20,7 @@ use reinhardt::query::{
 };
 use uuid::Uuid;
 
-const BACKGROUND_EXIT_PREFIX: &str = "background_exit:";
+pub(crate) const BACKGROUND_EXIT_PREFIX: &str = "background_exit:";
 
 enum Publication {
 	Append { publisher: Option<Uuid> },

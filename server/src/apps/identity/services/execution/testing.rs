@@ -181,4 +181,33 @@ impl super::StepAuthority {
 		}
 		result
 	}
+
+	/// `team_stop` as the Conductor Run calls it.
+	pub async fn team_stop(
+		&self,
+		f: &Federation,
+		run: &Run,
+		reason: &str,
+		key: &str,
+	) -> Result<serde_json::Value> {
+		{
+			let mut access = self.0.access.write().await;
+			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+		}
+		let result = self
+			.0
+			.conduct(
+				f,
+				run,
+				"team_stop",
+				serde_json::json!({"reason":reason}),
+				key,
+			)
+			.await;
+		let mut access = self.0.access.write().await;
+		if access.tx.is_active() {
+			access.suspend().await?;
+		}
+		result
+	}
 }

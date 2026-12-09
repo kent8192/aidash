@@ -943,9 +943,11 @@ async fn invoke(
 				.map(str::trim)
 				.filter(|reason| !reason.is_empty())
 				.ok_or_else(|| Error::Invalid("Explain the stop.".into()))?;
+			// What the stop throws away, read before it ends anything (#1418).
+			let discarded = stops::discarded(access, run.thread_id).await?;
 			// Boxed: keeps the stop's futures off the worker coroutine's stack.
 			let unended = Box::pin(stops::stop_team(access, f, run, run.thread_id, reason)).await?;
-			return Ok(json!({"stopped":true,"unended_runs":unended}));
+			return Ok(json!({"stopped":true,"unended_runs":unended,"discarded":discarded}));
 		}
 		_ => {}
 	}

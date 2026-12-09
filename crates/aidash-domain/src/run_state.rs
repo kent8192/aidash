@@ -582,6 +582,10 @@ pub struct RecoveryState {
 	pub handoff_task: Option<uuid::Uuid>,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub team_wait: bool,
+	/// The Conductor was told once that Task Plan Tasks have not started. A tool call
+	/// resets it; a second tool-less turn end then reaches the Goal judge.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub plan_not_started_told: bool,
 	/// The active team's Task failures also wake its Conductor.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub team_tasks: Vec<uuid::Uuid>,
