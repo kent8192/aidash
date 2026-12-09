@@ -7753,6 +7753,55 @@ async fn arguments_outside_the_schema_are_a_rejected_call(
 	assert_ne!(fixture.run.phase(), RunPhase::Failed);
 }
 
+/// A call that gives none of the selectors a tool needs is a Rejected Call from the rule in the
+/// schema the model was shown: the model gets a message built from the rule, no invocation starts
+/// and the Run goes on (#1420, #1422).
+#[rstest]
+#[case::empty(json!({}), "invalid arguments: file_read needs one of path, drive or file_id; the call had none")]
+#[case::null(json!({"path":null,"drive":null,"file_id":null}), "invalid arguments: file_read needs one of path, drive or file_id; the call had none")]
+#[tokio::test]
+async fn a_call_without_a_required_selector_is_a_rejected_call(
+	mut fixture: Fixture,
+	#[case] arguments: Value,
+	#[case] expected: &str,
+) {
+	// Arrange: `Advertised` fails the test if the call is ever invoked.
+	let mut parameters = json!({"type":"object","properties":{"path":{"type":"string"},"drive":{"type":"object"},"file_id":{"type":"string"},"offset":{"type":"integer"}},"additionalProperties":false});
+	aidash_application::tools::with_selector_rule("file_read", &mut parameters);
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.tools_by_alias
+		.insert(
+			"file_read".into(),
+			Arc::new(Advertised {
+				specification: ToolSpec {
+					name: "file_read".into(),
+					description: "Fixture reader.".into(),
+					parameters,
+				},
+				contract: aidash_domain::tool::builtin_contract("file_read")
+					.expect("declared builtin"),
+			}),
+		);
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "file_read", arguments)],
+	);
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+	// Assert
+	assert!(
+		fixture.run.context.events().any(|event| matches!(
+			event,
+			ContextEvent::Tool { result, .. } if result == &json!({"error":expected})
+		)),
+		"{:?}",
+		fixture.run.context.events().collect::<Vec<_>>()
+	);
+	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
+	assert_ne!(fixture.run.phase(), RunPhase::Failed);
+}
+
 /// Argument text a provider returned that is not a JSON object is a Rejected Call before
 /// every other check: the model gets where it breaks, the call is in the Context Journal, no
 /// invocation starts, the Run goes on, and the next call of the same response still runs
