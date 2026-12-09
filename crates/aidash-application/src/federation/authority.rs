@@ -163,14 +163,15 @@ impl Client {
 		let status = reply.status;
 		let value = classify_request(path, reply)
 			.map_err(|error| {
-				if home && matches!(status, 502..=504) && matches!(error, Error::Upstream(_)) {
+				if home && matches!(status, 502..=504) && error.is_flattened() {
 					home_unreachable(node)
 				} else {
 					error
 				}
 			})
 			.inspect_err(|error| {
-				if matches!(error,Error::Upstream(failure) if failure.to_string()=="remote execution authority unavailable")
+				if error.flattened_text().as_deref()
+					== Some("remote execution authority unavailable")
 				{
 					tracing::warn!(%node,%path,status,"authority request rejected");
 				}

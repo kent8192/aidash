@@ -1574,8 +1574,9 @@ impl Home {
 						call: None,
 					})),
 					Error::RemoteExecutionRefused(reason) => Error::Invalid(reason.to_string()),
-					Error::Upstream(failure)
-						if failure.to_string() == "remote execution authority unavailable" =>
+					error
+						if error.flattened_text().as_deref()
+							== Some("remote execution authority unavailable") =>
 					{
 						Error::Invalid("the target Node is unreachable".into())
 					}

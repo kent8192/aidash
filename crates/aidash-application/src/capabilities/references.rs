@@ -319,8 +319,12 @@ impl extraction::OriginalSource for ExtractionTarget<'_> {
 /// document; the extraction waits and retries, naming the volume.
 fn disk_full(error: &Error) -> Option<String> {
 	match error {
-		Error::Upstream(failure) if failure.to_string().contains("runner_disk_full") => {
-			Some(failure.to_string())
+		error
+			if error
+				.flattened_text()
+				.is_some_and(|text| text.contains("runner_disk_full")) =>
+		{
+			error.flattened_text()
 		}
 		Error::Runner(refusal)
 			if refusal.code

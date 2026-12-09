@@ -873,6 +873,17 @@ impl Error {
 		)
 	}
 
+	/// The text of a failure that was once `External(String)`; see
+	/// [`aidash_application::Error::flattened_text`].
+	pub(crate) fn flattened_text(&self) -> Option<String> {
+		match self {
+			Self::Upstream(failure) => Some(failure.to_string()),
+			Self::Internal(message) | Self::Unavailable(message) => Some(message.clone()),
+			Self::RunLockContended => Some(self.to_string()),
+			_ => None,
+		}
+	}
+
 	/// A failed call to an outside service, keeping its source (ADR 0196).
 	pub(crate) fn upstream(
 		service: aidash_application::upstream::Service,
