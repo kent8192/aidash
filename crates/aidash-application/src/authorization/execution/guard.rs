@@ -181,24 +181,54 @@ pub async fn authorize(
 	run: &RunMetadata,
 	read_context: bool,
 ) -> Result<AgentConfig> {
-	if !scope.run_visible(run).await? {
+	// #1428 rig trace: name the check that refuses a worker step.
+	let stage = |name: &'static str| {
+		move |error: Error| {
+			tracing::warn!(run_id = %run.id, stage = name, error = ?error, "guard authorize stage failed (#1428 rig trace)");
+			error
+		}
+	};
+	if !scope.run_visible(run).await.map_err(stage("run_visible"))? {
+		tracing::warn!(run_id = %run.id, stage = "run_visible=false", "guard authorize stage failed (#1428 rig trace)");
 		return Err(Error::Forbidden);
 	}
-	let task = scope.task_read(run.task_id).await?;
-	let resource = scope.task_resource(&task).await?;
-	scope.require(&resource, "task.execute").await?;
+	let task = scope
+		.task_read(run.task_id)
+		.await
+		.map_err(stage("task_read"))?;
+	let resource = scope
+		.task_resource(&task)
+		.await
+		.map_err(stage("task_resource"))?;
+	scope
+		.require(&resource, "task.execute")
+		.await
+		.map_err(stage("require task.execute"))?;
 	let reference = EntityRef {
 		id: run.agent_id.clone(),
 		version: run.agent_version.clone(),
 	};
-	scope.require_live(run.task_id, &reference).await?;
-	let (entry, agent) = match recheck(scope, run, read_context).await? {
+	scope
+		.require_live(run.task_id, &reference)
+		.await
+		.map_err(stage("require_live"))?;
+	let (entry, agent) = match recheck(scope, run, read_context)
+		.await
+		.map_err(stage("recheck"))?
+	{
 		UseRecheck::Usable { entry, agent } => (entry, agent),
-		UseRecheck::Blocked(_) => return Err(Error::Forbidden),
+		UseRecheck::Blocked(reason) => {
+			tracing::warn!(run_id = %run.id, stage = "recheck blocked", reason = ?reason, "guard authorize stage failed (#1428 rig trace)");
+			return Err(Error::Forbidden);
+		}
 		UseRecheck::EmbeddingUnavailable(_) => return Err(embedding_unavailable()),
 	};
-	super::require_agent(scope.bundle(), &run.executor_subject(scope.node_id()))?;
-	scope.check_pinned(&entry).await?;
+	super::require_agent(scope.bundle(), &run.executor_subject(scope.node_id()))
+		.map_err(stage("require_agent"))?;
+	scope
+		.check_pinned(&entry)
+		.await
+		.map_err(stage("check_pinned"))?;
 	if !read_context {
 		// Failure delivery only closes the Task under current Task, Agent and
 		// installation authority. It cannot infer, read Sources or invoke Tools.
@@ -206,7 +236,10 @@ pub async fn authorize(
 		return Ok(*agent);
 	}
 	if agent.needs_context_authority() {
-		scope.context_authority(run).await?;
+		scope
+			.context_authority(run)
+			.await
+			.map_err(stage("context_authority"))?;
 	}
 	Ok(*agent)
 }
