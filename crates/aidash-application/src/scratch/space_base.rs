@@ -33,7 +33,13 @@ pub async fn read_manifest(
 		.take(size.saturating_add(1))
 		.read_to_end(&mut bytes)
 		.await
-		.map_err(|e| Error::External(e.to_string()))?;
+		.map_err(|e| {
+			Error::upstream(
+				crate::upstream::Service::BlobStore,
+				"read manifest",
+				e.to_string(),
+			)
+		})?;
 	if bytes.len() as u64 != size {
 		return Err(Error::Invalid("Space Base manifest size mismatch".into()));
 	}

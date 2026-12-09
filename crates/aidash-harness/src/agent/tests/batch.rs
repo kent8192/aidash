@@ -72,7 +72,7 @@ impl Lab {
 			async move {
 				tokio::time::timeout(RENDEZVOUS, barrier.wait())
 					.await
-					.map_err(|_| Error::External(format!("{} never overlapped", call.path)))?;
+					.map_err(|_| Error::Unavailable(format!("{} never overlapped", call.path)))?;
 				Ok(read(&call.path))
 			}
 			.boxed()
@@ -201,7 +201,7 @@ impl ExecutionTool for Probe {
 			.fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1))
 			.is_ok()
 		{
-			return Err(Error::External("worker stopped after admission".into()));
+			return Err(Error::Unavailable("worker stopped after admission".into()));
 		}
 		if self
 			.lab
@@ -1289,7 +1289,7 @@ async fn out_of_order_finishes_are_adopted_in_call_order() {
 			if call.path == "p0" {
 				tokio::time::timeout(RENDEZVOUS, gate.notified())
 					.await
-					.map_err(|_| Error::External("call 1 never finished first".into()))?;
+					.map_err(|_| Error::Unavailable("call 1 never finished first".into()))?;
 			} else {
 				gate.notify_one();
 			}
@@ -1373,7 +1373,7 @@ async fn admitted_batch_that_never_dispatched_resumes_each_call_once() {
 	);
 	assert!(matches!(
 		advance(&bench, &mut run).await,
-		Err(Error::External(_))
+		Err(Error::Unavailable(_))
 	));
 	assert!(lab.events("dispatch").is_empty());
 	assert!(bench.saved().is_empty());
@@ -1719,7 +1719,7 @@ async fn infrastructure_error_lets_siblings_finish_and_reuses_them_later() {
 	let lab = Lab::new(|_, call| {
 		async move {
 			match (call.path.as_str(), call.attempt) {
-				("p1", 1) => Err(Error::External("disk unavailable".into())),
+				("p1", 1) => Err(Error::Unavailable("disk unavailable".into())),
 				("p0", _) => {
 					tokio::time::sleep(Duration::from_millis(20)).await;
 					Ok(read("p0"))
@@ -1738,7 +1738,7 @@ async fn infrastructure_error_lets_siblings_finish_and_reuses_them_later() {
 	// Act
 	let result = advance(&bench, &mut run).await;
 	// Assert: the sibling finished and was journaled; nothing was adopted.
-	assert!(matches!(result, Err(Error::External(message)) if message == "disk unavailable"));
+	assert!(matches!(result, Err(Error::Unavailable(message)) if message == "disk unavailable"));
 	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(read("p0"))));
 	assert_eq!(bench.status(&key(&run, 1)), ("STARTED", None));
 	assert!(bench.saved().is_empty());

@@ -28,10 +28,7 @@ pub(crate) struct Repository {
 }
 
 pub(super) fn error(error: Error) -> aidash_application::Error {
-	match error {
-		Error::External(reason) => aidash_application::Error::External(reason),
-		error => error.into(),
-	}
+	error.into()
 }
 
 impl Repository {

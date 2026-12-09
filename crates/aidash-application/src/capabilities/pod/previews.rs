@@ -16,13 +16,19 @@ use uuid::Uuid;
 /// Where the gateway connects: the host of the Runner's `<pod-ip>:<port>`
 /// answer. The port must be the one the preview was started on.
 pub fn host(address: &str, port: u16) -> Result<String> {
-	let (host, answered) = address
-		.rsplit_once(':')
-		.ok_or_else(|| Error::External("the Runner returned no preview address".into()))?;
+	let (host, answered) = address.rsplit_once(':').ok_or_else(|| {
+		Error::upstream(
+			crate::upstream::Service::Runner,
+			"start preview",
+			"the Runner returned no preview address",
+		)
+	})?;
 	let host = host.trim_start_matches('[').trim_end_matches(']');
 	if host.is_empty() || answered.parse::<u16>().ok() != Some(port) {
-		return Err(Error::External(
-			"the Runner returned a preview address on another port".into(),
+		return Err(Error::upstream(
+			crate::upstream::Service::Runner,
+			"start preview",
+			"the Runner returned a preview address on another port",
 		));
 	}
 	Ok(host.to_owned())

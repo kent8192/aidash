@@ -50,7 +50,7 @@ async fn point(world: &Arc<Mutex<World>>, name: &'static str) -> Result<()> {
 		std::future::pending::<()>().await;
 	}
 	if failure == Some(name) {
-		return Err(Error::External(format!("{name} failed")));
+		return Err(Error::Internal(format!("{name} failed")));
 	}
 	Ok(())
 }
@@ -242,7 +242,7 @@ async fn cancellation_failure_preserves_exact_error_and_durable_claim(
 ) {
 	repository.0.lock().unwrap().failure = Some(operation);
 	assert!(
-		matches!(deliver_cancel(&repository,Uuid::from_u128(4),"aidash://executor").await,Err(Error::External(message)) if message==format!("{operation} failed"))
+		matches!(deliver_cancel(&repository,Uuid::from_u128(4),"aidash://executor").await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
 	);
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.claimed, claimed);
@@ -371,7 +371,7 @@ async fn terminal_failure_does_not_commit_or_notify(
 ) {
 	repository.0.lock().unwrap().failure = Some(operation);
 	assert!(
-		matches!(terminate(&repository,&test_support::request(9),"STOPPED").await,Err(Error::External(message)) if message==format!("{operation} failed"))
+		matches!(terminate(&repository,&test_support::request(9),"STOPPED").await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
 	);
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.commits, 0);

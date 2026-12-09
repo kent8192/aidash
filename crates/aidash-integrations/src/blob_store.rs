@@ -1,6 +1,7 @@
 //! Immutable Tenant-owned blobs backed by an object store.
 use crate::{Error, Result};
 use aidash_application::ports::blob_store::{BlobReader, BlobStore, PutResult};
+use aidash_application::upstream::Service;
 use aidash_domain::capabilities::Digest;
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
@@ -13,7 +14,7 @@ use std::{ops::Range, path::Path, sync::Arc};
 use tokio::io::AsyncReadExt;
 
 fn external(e: impl std::fmt::Display) -> Error {
-	Error::External(e.to_string())
+	Error::upstream(Service::BlobStore, "call blob store", e.to_string())
 }
 
 /// Backends must provide atomic conditional copy (S3 requires its multipart

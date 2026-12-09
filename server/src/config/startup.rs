@@ -91,7 +91,7 @@ impl RunserverHook for AidashRuntime {
 							true,
 						)
 						.await
-						.map_err(|error| crate::Error::External(error.to_string()))?)
+						.map_err(|error| crate::Error::Unavailable(error.to_string()))?)
 						.clone(),
 					),
 				)

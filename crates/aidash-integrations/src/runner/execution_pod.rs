@@ -1,5 +1,6 @@
 use super::{MAX_RUNNER_RESPONSE_BYTES, RunnerHttp};
 use aidash_application::ports::capabilities::execution_pod::*;
+use aidash_application::upstream::Service;
 use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -55,7 +56,11 @@ fn aggregate(path: &str, mut replies: Vec<Value>) -> Result<Value> {
 					reply["stopped"]
 						.as_array()
 						.ok_or_else(|| {
-							aidash_application::Error::External("missing stop confirmations".into())
+							aidash_application::Error::upstream(
+								Service::Runner,
+								"call Runner",
+								"missing stop confirmations",
+							)
 						})?
 						.iter()
 						.cloned(),
@@ -68,7 +73,11 @@ fn aggregate(path: &str, mut replies: Vec<Value>) -> Result<Value> {
 			for reply in replies {
 				total = total
 					.checked_add(reply["bytes"].as_u64().ok_or_else(|| {
-						aidash_application::Error::External("missing usage".into())
+						aidash_application::Error::upstream(
+							Service::Runner,
+							"call Runner",
+							"missing usage",
+						)
 					})?)
 					.ok_or_else(|| aidash_application::Error::Invalid("usage overflow".into()))?;
 			}
@@ -398,7 +407,11 @@ impl RunnerHttp {
 		let value: Value = self.pod_call(path, body).await?;
 		if value.get(field) != Some(&Value::Bool(true)) {
 			return Err(ExecutionPodError::Transport(
-				aidash_application::Error::External(format!("Runner did not confirm {field}")),
+				aidash_application::Error::upstream(
+					Service::Runner,
+					"call Runner",
+					format!("Runner did not confirm {field}"),
+				),
 			));
 		}
 		Ok(())
@@ -574,8 +587,12 @@ impl ExecutionPodRuntime for RunnerHttp {
 			.and_then(Value::as_str)
 			.map(str::to_owned)
 			.ok_or_else(|| {
-				aidash_application::Error::External("the Runner returned no browser address".into())
-					.into()
+				aidash_application::Error::upstream(
+					Service::Runner,
+					"call Runner",
+					"the Runner returned no browser address",
+				)
+				.into()
 			})
 	}
 	async fn browser_call(&self, request: &BrowserCallRequest) -> Result<BrowserCallResult> {
@@ -706,10 +723,13 @@ impl RunnerHttp {
 			let mut bytes = vec![0; 1 << 20];
 			let mut offset = 0u64;
 			loop {
-				let count = input
-					.read(&mut bytes)
-					.await
-					.map_err(|e| aidash_application::Error::External(e.to_string()))?;
+				let count = input.read(&mut bytes).await.map_err(|e| {
+					aidash_application::Error::upstream(
+						Service::Runner,
+						"call Runner",
+						e.to_string(),
+					)
+				})?;
 				let chunk = json!({
 					"digest": hash, "offset": offset,
 					"data": STANDARD.encode(&bytes[..count]), "complete": count == 0,
@@ -740,7 +760,12 @@ impl RunnerHttp {
 			)
 			.await?;
 		reply.as_bool().ok_or_else(|| {
-			aidash_application::Error::External("invalid Thread wipe receipt".into()).into()
+			aidash_application::Error::upstream(
+				Service::Runner,
+				"call Runner",
+				"invalid Thread wipe receipt",
+			)
+			.into()
 		})
 	}
 
@@ -871,10 +896,19 @@ impl RunnerHttp {
 			.await?;
 		STANDARD
 			.decode(r["data"].as_str().ok_or_else(|| {
-				aidash_application::Error::External("missing checkpoint bytes".into())
+				aidash_application::Error::upstream(
+					Service::Runner,
+					"call Runner",
+					"missing checkpoint bytes",
+				)
 			})?)
 			.map_err(|_| {
-				aidash_application::Error::External("invalid checkpoint encoding".into()).into()
+				aidash_application::Error::upstream(
+					Service::Runner,
+					"call Runner",
+					"invalid checkpoint encoding",
+				)
+				.into()
 			})
 	}
 	pub async fn release_checkpoint(
@@ -886,8 +920,10 @@ impl RunnerHttp {
 			.at_placement("/v2/layer/release", &json!({"stint_id":stint}), binding)
 			.await?;
 		if r["released"] != true {
-			return Err(aidash_application::Error::External(
-				"checkpoint cleanup unconfirmed".into(),
+			return Err(aidash_application::Error::upstream(
+				Service::Runner,
+				"call Runner",
+				"checkpoint cleanup unconfirmed",
 			)
 			.into());
 		}

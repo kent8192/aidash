@@ -190,7 +190,7 @@ pub trait StdioPluginSessions: Send + Sync {
 	/// session started for this call first refuses with `Error::Invalid("CAPABILITY_CHANGED: …")`
 	/// when the tool's schema digest moved. A failure before the request reached the server is
 	/// [`Error::ToolNotDelivered`](crate::Error::ToolNotDelivered); a lost answer is
-	/// [`Error::External`](crate::Error::External) and is never sent again.
+	/// [`Error::Upstream`](crate::Error::Upstream) and is never sent again.
 	#[allow(clippy::too_many_arguments)]
 	async fn call(
 		&self,

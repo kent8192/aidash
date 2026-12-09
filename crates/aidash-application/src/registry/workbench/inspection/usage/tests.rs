@@ -137,7 +137,7 @@ impl InspectionScope for Scope<'_> {
 	}
 	async fn run_visible(&mut self, row: &RunMetadata) -> Result<bool> {
 		if self.0.failed == Some(row.id) {
-			return Err(Error::External("authority store unavailable".into()));
+			return Err(Error::Internal("authority store unavailable".into()));
 		}
 		if self.0.forbidden == Some(row.id) {
 			return Err(Error::Forbidden);
@@ -307,7 +307,7 @@ async fn forbidden_runs_are_hidden_but_authority_store_failures_are_not(#[case] 
 	}
 	let result = inspect(&r, reference()).await;
 	if external {
-		assert!(matches!(result, Err(Error::External(_))));
+		assert!(matches!(result, Err(Error::Internal(_))));
 		assert!(!r.state.lock().unwrap().finished);
 	} else {
 		assert!(result.unwrap().threads.is_empty());

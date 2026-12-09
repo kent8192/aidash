@@ -81,7 +81,11 @@ impl Scope {
 	) -> Result<(Entry, Vec<Vec<f32>>)> {
 		self.trace.push("image_embedding".into());
 		if self.fail_image_embedding {
-			return Err(Error::External("embedding unavailable".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::Semantic,
+				"embed images",
+				"embedding unavailable",
+			));
 		}
 		let entry = self
 			.entries

@@ -110,7 +110,7 @@ impl Scope for Lease {
 				.commit_failure
 				.load(std::sync::atomic::Ordering::SeqCst)
 		{
-			return Err(Error::External("database commit failed".into()));
+			return Err(Error::Internal("database commit failed".into()));
 		}
 		*self.guard = self.data.clone();
 		Ok(())
@@ -162,7 +162,11 @@ impl Store for FakeStore {
 	}
 	async fn disable(&self, _tenant: &str, version: &str) -> Result<()> {
 		if let Some(error) = self.disable_failure.lock().await.as_ref() {
-			return Err(Error::External(error.clone()));
+			return Err(Error::upstream(
+				crate::upstream::Service::SecretStore,
+				"disable secret",
+				error.clone(),
+			));
 		}
 		let mut state = self.state.lock().await;
 		for versions in state.values_mut() {
@@ -175,7 +179,11 @@ impl Store for FakeStore {
 	}
 	async fn destroy(&self, _tenant: &str, version: &str) -> Result<()> {
 		if self.destroy_failure.lock().await.as_deref() == Some(version) {
-			return Err(Error::External("destroy-error-canary".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::SecretStore,
+				"destroy secret",
+				"destroy-error-canary",
+			));
 		}
 		let mut state = self.state.lock().await;
 		for versions in state.values_mut() {
@@ -189,7 +197,11 @@ impl Store for FakeStore {
 	}
 	async fn delete(&self, _tenant: &str, resource: &str) -> Result<()> {
 		if *self.delete_failure.lock().await {
-			return Err(Error::External("delete-error-canary".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::SecretStore,
+				"delete secret",
+				"delete-error-canary",
+			));
 		}
 		self.state.lock().await.remove(resource);
 		if let Some(flag) = self.fail_commit_after_delete.lock().await.as_ref() {

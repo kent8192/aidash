@@ -660,7 +660,7 @@ impl ActivationRepository for Repository {
 		assert_eq!(sequence, Some(11));
 		self.0.record(format!("quarantine:{}", reason.as_str()));
 		if self.0.quarantine_error.load(Ordering::Acquire) {
-			Err(crate::Error::External("storage unavailable".into()))
+			Err(crate::Error::Internal("storage unavailable".into()))
 		} else {
 			Ok(())
 		}

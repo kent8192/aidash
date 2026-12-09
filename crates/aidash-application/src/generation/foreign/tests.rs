@@ -147,7 +147,7 @@ impl Scope {
 	async fn point(&mut self, name: &'static str) -> Result<()> {
 		self.events.push(name);
 		if self.failure == Some(name) {
-			return Err(Error::External(format!("{name} failed")));
+			return Err(Error::Internal(format!("{name} failed")));
 		}
 		if self.pause == Some(name) {
 			std::future::pending::<()>().await;

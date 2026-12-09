@@ -118,7 +118,7 @@ impl RealDispatchRepository for Repository {
 			"simulated fixtures must not dispatch real tools"
 		);
 		s.session.scenario["pending_approval"] = json!({"state":"pending"});
-		Err(Error::External("database unavailable".into()))
+		Err(Error::Internal("database unavailable".into()))
 	}
 }
 #[async_trait]
@@ -408,7 +408,11 @@ impl ModelProvider for Model {
 			return std::future::pending().await;
 		}
 		if self.failure {
-			return Err(Error::External("inference failed".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::ModelProvider,
+				"run inference",
+				"inference failed",
+			));
 		}
 		Ok(self
 			.responses
@@ -838,7 +842,11 @@ async fn completion_classifies_failure_from_durable_evidence(
 	let failure = if timeout {
 		Failure::TimedOut
 	} else {
-		Failure::Execution(Error::External("inference failed".into()))
+		Failure::Execution(Error::upstream(
+			crate::upstream::Service::ModelProvider,
+			"run inference",
+			"inference failed",
+		))
 	};
 	settle(
 		repository.as_ref(),

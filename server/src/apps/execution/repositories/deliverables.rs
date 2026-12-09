@@ -141,7 +141,7 @@ pub(crate) async fn stage_attachments(
 		.scratch_upload_slots
 		.acquire()
 		.await
-		.map_err(|error| Error::External(error.to_string()))?;
+		.map_err(|error| Error::Internal(error.to_string()))?;
 	let mut tx = store
 		.scratch_upload_pool
 		.begin(&TenancyScope::tenant(tenant)?)
@@ -172,10 +172,20 @@ pub(crate) async fn stage_attachments(
 					limit: (file.size - offset).min(64 * 1024) as u32,
 				})
 				.await
-				.map_err(|error| Error::External(error.to_string()))?;
-			let bytes = STANDARD
-				.decode(chunk.data)
-				.map_err(|_| Error::External("Invalid Runner file encoding".into()))?;
+				.map_err(|error| {
+					Error::upstream(
+						aidash_application::upstream::Service::Runner,
+						"read file",
+						error.to_string(),
+					)
+				})?;
+			let bytes = STANDARD.decode(chunk.data).map_err(|_| {
+				Error::upstream(
+					aidash_application::upstream::Service::Runner,
+					"read file",
+					"Invalid Runner file encoding",
+				)
+			})?;
 			if bytes.is_empty()
 				|| chunk.size != file.size
 				|| bytes.len() as u64 > file.size - offset
@@ -221,7 +231,13 @@ pub(crate) async fn attachment_file(
 			missing_ok: false,
 		})
 		.await
-		.map_err(|error| Error::External(error.to_string()))?;
+		.map_err(|error| {
+			Error::upstream(
+				aidash_application::upstream::Service::Runner,
+				"list files",
+				error.to_string(),
+			)
+		})?;
 	manifest
 		.files
 		.into_iter()

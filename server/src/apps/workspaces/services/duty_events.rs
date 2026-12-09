@@ -825,7 +825,14 @@ mod tests {
 	/// A start that may pass answers 503; a definite refusal does not.
 	#[rstest]
 	#[case(Error::Conflict("authorization revision changed".into()), true)]
-	#[case(Error::External("peer unavailable".into()), true)]
+	#[case(
+		Error::upstream(
+			aidash_application::upstream::Service::Federation,
+			"call peer",
+			"peer unavailable"
+		),
+		true
+	)]
 	#[case(Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into()), false)]
 	#[case(Error::NotFound("webhook not found".into()), false)]
 	#[case(Error::Invalid("payload".into()), false)]

@@ -70,7 +70,7 @@ pub fn run_message_page(
 	{
 		let id = input
 			.message_id
-			.ok_or_else(|| Error::External("run message home delivery is pending".into()))?;
+			.ok_or_else(|| Error::Unavailable("run message home delivery is pending".into()))?;
 		let full = run_message_value(
 			input,
 			json!({"seq":input.seq,"sender":input.sender,"content":input.content}),

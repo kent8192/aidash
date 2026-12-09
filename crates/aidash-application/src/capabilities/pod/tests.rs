@@ -119,11 +119,13 @@ impl ExecutionPodRuntime for Runtime {
 	}
 	async fn refuse_command(&self, _: &str, _: &str, _: &str) -> PodResult<CommandRefusal> {
 		self.call("refuse_command");
-		self.refusal
-			.lock()
-			.unwrap()
-			.clone()
-			.ok_or_else(|| ExecutionPodError::Transport(Error::External("unreachable".into())))
+		self.refusal.lock().unwrap().clone().ok_or_else(|| {
+			ExecutionPodError::Transport(Error::upstream(
+				crate::upstream::Service::Runner,
+				"call Runner",
+				"unreachable",
+			))
+		})
 	}
 	async fn cancel_waiting(&self, _: &str, _: &str) -> PodResult<()> {
 		self.call("cancel_waiting");
@@ -716,8 +718,10 @@ async fn a_new_placement_within_the_wait_sends_the_command() {
 #[tokio::test]
 async fn a_lost_submit_reply_is_resent_unchanged() {
 	let (repository, runtime) = repository(operation(SHELL, "prepared"));
-	runtime.reply(Err(ExecutionPodError::Transport(Error::External(
-		"connection reset".into(),
+	runtime.reply(Err(ExecutionPodError::Transport(Error::upstream(
+		crate::upstream::Service::Runner,
+		"call Runner",
+		"connection reset",
 	))));
 	assert!(drive(&repository, Uuid::from_u128(7)).await.is_err());
 	assert_eq!(repository.operation.lock().unwrap().state, "submitted");

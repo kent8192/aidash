@@ -15,9 +15,11 @@ pub fn require_parsed_arguments(response: ModelResponse) -> Result<ModelResponse
 		.iter()
 		.find_map(|call| call.unparsed_arguments())
 	{
-		Some(message) => Err(Error::External(format!(
-			"invalid provider tool arguments: {message}"
-		))),
+		Some(message) => Err(Error::upstream(
+			crate::upstream::Service::ModelProvider,
+			"parse tool arguments",
+			format!("invalid provider tool arguments: {message}"),
+		)),
 		None => Ok(response),
 	}
 }
@@ -69,8 +71,8 @@ mod tests {
 		assert!(require_parsed_arguments(response(r#"{"q":"Rust"}"#)).is_ok());
 		assert!(matches!(
 			require_parsed_arguments(response("{")),
-			Err(Error::External(message))
-				if message.starts_with("invalid provider tool arguments: invalid arguments: not valid JSON")
+			Err(Error::Upstream(failure))
+				if failure.to_string().starts_with("invalid provider tool arguments: invalid arguments: not valid JSON")
 		));
 	}
 

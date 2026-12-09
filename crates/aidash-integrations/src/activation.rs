@@ -4,6 +4,7 @@ use aidash_application::ports::activation::{
 	ActivationConnector, ActivationDelivery, ActivationTransport, Publish, StreamPosition,
 	StreamStatus,
 };
+use aidash_application::upstream::Service;
 use aidash_domain::activation::Envelope;
 use async_nats::jetstream::{
 	self,
@@ -72,7 +73,13 @@ impl Broker {
 			Self::setup(url, node, settings, worker),
 		)
 		.await
-		.map_err(|_| Error::External("activation setup timeout".into()))?
+		.map_err(|_| {
+			Error::upstream(
+				Service::Nats,
+				"reach activation broker",
+				"activation setup timeout",
+			)
+		})?
 	}
 	async fn setup(url: &str, node: &str, settings: &Configuration, worker: bool) -> Result<Self> {
 		let disconnected = Arc::new(AtomicBool::new(false));
@@ -231,11 +238,19 @@ impl Broker {
 }
 
 fn unavailable() -> Error {
-	Error::External("activation broker unavailable".into())
+	Error::upstream(
+		Service::Nats,
+		"reach activation broker",
+		"activation broker unavailable",
+	)
 }
 
 fn timed_out() -> Error {
-	Error::External("activation broker did not answer in time".into())
+	Error::upstream(
+		Service::Nats,
+		"reach activation broker",
+		"activation broker did not answer in time",
+	)
 }
 
 fn publish_error(reason: &'static str) {

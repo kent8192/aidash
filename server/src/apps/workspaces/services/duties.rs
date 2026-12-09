@@ -2107,7 +2107,14 @@ mod tests {
 	#[case(Error::Conflict("authorization revision changed".into()), false)]
 	#[case(Error::PolicyBusy { retry_after: 1 }, false)]
 	#[case(Error::RateLimited, false)]
-	#[case(Error::External("peer unavailable".into()), false)]
+	#[case(
+		Error::upstream(
+			aidash_application::upstream::Service::Federation,
+			"call peer",
+			"peer unavailable"
+		),
+		false
+	)]
 	fn only_a_definite_refusal_burns_a_tick(#[case] error: Error, #[case] recorded: bool) {
 		// Act
 		let miss = classify(&error);

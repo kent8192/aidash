@@ -1,5 +1,6 @@
 //! Atomic protocol replies keep their deadline, body bound and retry classification.
 use super::HttpTransport;
+use aidash_application::upstream::Service;
 use aidash_application::{Error, Result};
 use aidash_domain::federation::route::Route;
 use serde::{Serialize, de::DeserializeOwned};
@@ -42,15 +43,21 @@ impl HttpTransport {
 					{
 						Error::TransactionPending
 					}
-					_ => Error::External(format!("transaction participant returned {status}")),
+					_ => Error::upstream(
+						Service::Federation,
+						"call transaction participant",
+						format!("transaction participant returned {status}"),
+					),
 				});
 			}
 			crate::response::json(response, 4_194_304).await
 		})
 		.await
 		.map_err(|_| {
-			Error::External(
-				"transaction participant response timed out; outcome retained for recovery".into(),
+			Error::upstream(
+				Service::Federation,
+				"call transaction participant",
+				"transaction participant response timed out; outcome retained for recovery",
 			)
 		})?
 	}

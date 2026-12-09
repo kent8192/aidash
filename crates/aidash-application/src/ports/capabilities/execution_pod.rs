@@ -887,14 +887,14 @@ pub trait ExecutionPodRuntime: Send + Sync {
 		_scratch_space_id: &str,
 		_run_id: &str,
 	) -> Result<CommandRefusal> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime cannot refuse a command".into(),
 		)))
 	}
 	async fn cancel_waiting(&self, scratch_space_id: &str, run_id: &str) -> Result<()>;
 	/// Stop one foreground command; the Run's other commands keep running.
 	async fn stop_command(&self, _operation_id: &str) -> Result<CommandResult> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime cannot stop one command".into(),
 		)))
 	}
@@ -917,7 +917,7 @@ pub trait ExecutionPodRuntime: Send + Sync {
 		_settings: &ExecutionPodSettings,
 		_thread: uuid::Uuid,
 	) -> Result<()> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime cannot clear a Thread directory".into(),
 		)))
 	}
@@ -931,13 +931,13 @@ pub trait ExecutionPodRuntime: Send + Sync {
 	/// including one whose start the caller lost track of. Other Background processes of
 	/// the Run keep running. Returns once each session ended.
 	async fn mcp_stop_run(&self, _scratch_space_id: &str, _run_id: &str) -> Result<()> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime cannot stop a Run's MCP sessions".into(),
 		)))
 	}
 	/// Start the Run's Agent Browser, or find the one it has (ADR 0163).
 	async fn browser_start(&self, _request: &BrowserStartRequest) -> Result<BrowserStarted> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime has no Agent Browser".into(),
 		)))
 	}
@@ -945,25 +945,25 @@ pub trait ExecutionPodRuntime: Send + Sync {
 	/// Space's Pod answers it; an error when the Run has no browser there. The Preview
 	/// gateway connects to it for a Browser Handover screen.
 	async fn browser_address(&self, _scratch_space_id: &str, _run_id: &str) -> Result<String> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime has no Agent Browser".into(),
 		)))
 	}
 	/// Forward one Playwright MCP tool call to the Run's browser.
 	async fn browser_call(&self, _request: &BrowserCallRequest) -> Result<BrowserCallResult> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime has no Agent Browser".into(),
 		)))
 	}
 	/// The browser's storage state now; the browser keeps running.
 	async fn browser_state(&self, _run_id: &str) -> Result<BrowserState> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime has no Agent Browser".into(),
 		)))
 	}
 	/// Stop the Run's browser and return its final storage state, if it had one.
 	async fn browser_stop(&self, _run_id: &str) -> Result<BrowserStopped> {
-		Err(ExecutionPodError::Transport(crate::Error::External(
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime has no Agent Browser".into(),
 		)))
 	}

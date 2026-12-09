@@ -269,7 +269,11 @@ async fn ensure_output(
 			ExecutionPodError::Transport(_) => "runner_unavailable".to_owned(),
 			ExecutionPodError::Remote { code, .. } => code.to_string(),
 		};
-		Error::External(format!("Execution Pod ensure failed: {code}"))
+		Error::upstream(
+			aidash_application::upstream::Service::Runner,
+			"ensure Execution Pod",
+			format!("Execution Pod ensure failed: {code}"),
+		)
 	})?;
 	Ok("Execution Pod: ready")
 }

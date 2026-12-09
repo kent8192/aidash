@@ -34,8 +34,21 @@ pub use aidash_application::{Error, Result};
 pub const USER_AGENT: &str = concat!("Aidash/", env!("CARGO_PKG_VERSION"));
 
 pub fn http_error(error: reqwest::Error) -> Error {
+	upstream_http(
+		aidash_application::upstream::Service::Web,
+		"send HTTP request",
+		error,
+	)
+}
+
+/// A failed HTTP call to `service`, keeping the reqwest error without its URL.
+pub fn upstream_http(
+	service: aidash_application::upstream::Service,
+	operation: &'static str,
+	error: reqwest::Error,
+) -> Error {
 	// External URLs can contain credentials; never retain them in errors.
-	Error::External(error.without_url().to_string())
+	Error::upstream(service, operation, error.without_url())
 }
 
 #[cfg(feature = "cloud-adapters")]

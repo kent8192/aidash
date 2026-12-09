@@ -60,8 +60,10 @@ impl Store for FakeStore {
 	}
 	async fn create(&self, _tenant: &str, id: Uuid) -> Result<()> {
 		if self.fail_create {
-			return Err(aidash_application::Error::External(
-				"Secret Store unavailable".into(),
+			return Err(aidash_application::Error::upstream(
+				aidash_application::upstream::Service::SecretStore,
+				"create secret",
+				"Secret Store unavailable",
 			));
 		}
 		self.secrets
@@ -1940,12 +1942,12 @@ async fn postgres_store_reports_database_outages_as_retryable_and_rejections_as_
 			"{error:?}"
 		);
 	}
-	// Semantic indexing retries External failures; a database outage must not
+	// Semantic indexing retries outside failures; a database outage must not
 	// permanently fail indexing or execution work.
 	f.runtime.store.control_pool.close().await;
 	let error = store.read("alpha", &resource, &version).await.unwrap_err();
 	assert!(
-		matches!(error, aidash_application::Error::External(_)),
+		matches!(error, aidash_application::Error::Upstream(_)),
 		"{error:?}"
 	);
 }
@@ -3460,7 +3462,7 @@ async fn failed_subject_creates_preserve_the_operation_error_and_durable_allow_a
 		let error = failure.error;
 		if fail_store {
 			assert!(
-				matches!(error, aidash_server::Error::External(ref message) if message == "Secret Store unavailable")
+				matches!(error, aidash_server::Error::Upstream(ref failure) if failure.to_string() == "Secret Store unavailable")
 			);
 		} else {
 			assert!(

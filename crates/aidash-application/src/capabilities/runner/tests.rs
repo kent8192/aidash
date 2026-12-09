@@ -13,7 +13,11 @@ impl RunnerTransport for Transport {
 		assert_eq!(path, "/v1/health");
 		assert!(body.is_none());
 		if self.fail {
-			Err(Error::External("fixture failure".into()))
+			Err(Error::upstream(
+				crate::upstream::Service::Runner,
+				"call Runner",
+				"fixture failure",
+			))
 		} else {
 			Ok(self.health.clone())
 		}

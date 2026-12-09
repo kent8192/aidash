@@ -181,7 +181,9 @@ impl RegistryManagement {
 		.map_err(|error| match error {
 			// The reason can name hosts and ports the caller should not probe, and
 			// an address the Deployment does not permit reads like an unreachable one.
-			error @ (aidash_application::Error::External(_)
+			error @ (aidash_application::Error::Upstream(_)
+			| aidash_application::Error::Internal(_)
+			| aidash_application::Error::Unavailable(_)
 			| aidash_application::Error::Forbidden) => {
 				tracing::debug!(%error, "MCP tool hint unavailable");
 				Error::Invalid("the MCP server could not be read".into())
