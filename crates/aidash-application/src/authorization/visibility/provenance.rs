@@ -71,7 +71,9 @@ pub async fn run_reads_block(
 		}
 		let opened = scope.open_run_reads(run).await?;
 		let outer = scope.enter_run(run);
-		let block = one_run_reads_block(scope, run, run == root, &mut pending).await;
+		// A producer reached through another walk's output is not that walk's root.
+		let block =
+			one_run_reads_block(scope, run, run == root && outer.is_none(), &mut pending).await;
 		scope.leave_run(outer);
 		if opened {
 			scope.close_run_reads();
