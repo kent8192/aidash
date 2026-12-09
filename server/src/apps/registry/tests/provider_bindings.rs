@@ -813,12 +813,30 @@ async fn seed_system_reinstalls_missing_builtin_agent_subjects_when_configurator
 ) {
 	let database = database.await;
 	let registry = registry(&database).await;
-	registry.seed_system().await.unwrap();
-
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let authorization = aidash_server::authorization::Authorization {
 		pool: database.connection.clone().into_postgres().unwrap().into(),
 	};
+	// `seed_system` passes over a Tenant without a policy. Like
+	// `tenants::create`, the first policy holds every built-in Agent subject.
+	let mut bundle: aidash_domain::policy::PolicyBundle = serde_json::from_value(json!({
+		"tenant":"acme",
+		"subjects":{"alice":{"kind":"user"}},
+		"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]
+	}))
+	.unwrap();
+	aidash_application::registry::system::install_subjects(
+		&mut bundle,
+		&aidash_domain::nodes::DeploymentId::parse("aidash://node")
+			.unwrap()
+			.node(aidash_domain::nodes::NodeName::derived("acme")),
+	);
+	authorization
+		.replace(tenant.as_str(), 0, bundle, "fixture")
+		.await
+		.unwrap();
+	registry.seed_system().await.unwrap();
+
 	let snapshot = authorization.snapshot(tenant.as_str()).await.unwrap();
 	let missing_subject = snapshot
 		.bundle

@@ -222,7 +222,7 @@ fn provider(
 	#[with(_router.clone())]
 	_server: upstream_fixtures::UpstreamFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	_application: common::ApplicationFuture,
 ) -> BoxFuture<'static, Provider> {
 	async move {

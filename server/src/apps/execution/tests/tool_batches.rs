@@ -1343,7 +1343,6 @@ async fn task_in_thread(b: &Batching, thread: Uuid, title: &str, description: &s
 		.iter()
 		.find(|task| task.parent_id.is_none())
 		.expect("the Node conversation has a Root Task");
-
 	let (status, task) = common::post(
 		&b.app,
 		&b.token,
@@ -1762,7 +1761,18 @@ async fn duty_task_in(
 	title: &str,
 	description: &str,
 ) -> Uuid {
-	let task = task_in_thread(b, thread, title, description).await;
+	// The Thread is made straight in the store, with no request and no Root
+	// Task; each case runs its own top-level Task there, which the API would
+	// refuse (a top-level Thread starts from a request).
+	let input: aidash_domain::NewTask =
+		serde_json::from_value(json!({"title":title,"description":description,"parent_id":null}))
+			.unwrap();
+	let task =
+		b.f.store
+			.create_task(&TEST_FIXTURE, thread, &input, "alice", None)
+			.await
+			.unwrap()
+			.id;
 	sqlx::query("UPDATE tasks SET duty_id=$1 WHERE id=$2")
 		.bind(owner)
 		.bind(task)
@@ -2054,8 +2064,20 @@ async fn person_deletion_marks_transitive_facts_and_notifies_the_active_reader(
 				.unwrap()
 				.block_on(async move {
 					let b = Batching::new(runtime, scripted_model, 1).await;
-					let source = b.delegate(b.task).await;
-					let thread = source.thread_id;
+					// Learn under a child: finishing the Root Task would close the
+					// Thread to the children added below.
+					let thread =
+						b.f.store
+							.task(&TEST_FIXTURE, b.task)
+							.await
+							.unwrap()
+							.thread_id;
+					let source = b
+						.delegate(
+							task_in_thread(&b, thread, "Staging deploy key", "Note the rotation.")
+								.await,
+						)
+						.await;
 					let deleted = "The staging deploy key rotates every quarter.";
 					let first = learn(&b, &source, &[deleted], "staging deploy key").await[0];
 					let reader = b
