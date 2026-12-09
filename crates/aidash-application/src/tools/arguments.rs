@@ -14,10 +14,10 @@ use jsonschema::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
-/// Check a call against the schema the model was shown, before any other check reads its
-/// arguments. A schema that does not compile is left to the tool's own check, so this never
+/// Check a call to `tool` against the schema the model was shown, before any other check reads
+/// its arguments. A schema that does not compile is left to the tool's own check, so this never
 /// refuses a call that the tool itself would accept.
-pub fn check_call_arguments(schema: &Value, input: &Value) -> Result<()> {
+pub fn check_call_arguments(tool: &str, schema: &Value, input: &Value) -> Result<()> {
 	// Argument text that was not a JSON object (#1193) has nothing a schema could check.
 	if let Some(message) = aidash_domain::provider::unparsed_arguments(input) {
 		return Err(Error::Invalid(message.to_owned()));
@@ -41,9 +41,194 @@ pub fn check_call_arguments(schema: &Value, input: &Value) -> Result<()> {
 	let Ok(validator) = jsonschema::validator_for(schema) else {
 		return Ok(());
 	};
-	validator
-		.validate(input)
-		.map_err(|error| Error::Invalid(argument_error(&error)))
+	validator.validate(input).map_err(|error| {
+		// A call that breaks a selector rule says what the tool needs, not which branch of
+		// the rule failed (#1420, #1422).
+		Error::Invalid(
+			selector_error(tool, schema, input).unwrap_or_else(|| argument_error(&error)),
+		)
+	})
+}
+
+/// How many of a selector rule's alternatives a call must satisfy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+	/// One or more (`anyOf`).
+	AnyOf,
+	/// Exactly one (`oneOf`).
+	ExactlyOne,
+}
+
+impl Selection {
+	fn keyword(self) -> &'static str {
+		match self {
+			Self::AnyOf => "anyOf",
+			Self::ExactlyOne => "oneOf",
+		}
+	}
+}
+
+/// The alternatives of a tool that needs one of several selectors. An alternative is the
+/// set of fields that must all be given together.
+fn selector_alternatives(
+	operation: &str,
+) -> Option<(Selection, &'static [&'static [&'static str]])> {
+	Some(match operation {
+		"file_read" => (
+			Selection::AnyOf,
+			&[&["path"], &["drive"], &["file_id"], &["attachment_id"]],
+		),
+		"thread_search" | "workspace_search" => (Selection::ExactlyOne, &[&["query"], &["image"]]),
+		// Batch mode, or one attachment (see the Configurator's `reference_upload`).
+		"reference_upload" => (
+			Selection::AnyOf,
+			&[
+				&["files"],
+				&[
+					"thread",
+					"filename",
+					"media_type",
+					"idempotency_key",
+					"data",
+				],
+			],
+		),
+		// A call with none of these changes nothing.
+		"data_protection_set" => (
+			Selection::AnyOf,
+			&[
+				&["level"],
+				&["allow_keyless_endpoints"],
+				&["forbid_keyless_endpoints"],
+				&["allow_plan_connections"],
+				&["forbid_plan_connections"],
+				&["policy"],
+			],
+		),
+		_ => return None,
+	})
+}
+
+/// A field counts as given only when its value is not null.
+fn given_alternative(fields: &[&str]) -> Value {
+	serde_json::json!({
+		"required": fields,
+		"properties": fields
+			.iter()
+			.map(|field| ((*field).to_owned(), serde_json::json!({"not": {"type": "null"}})))
+			.collect::<serde_json::Map<_, _>>(),
+	})
+}
+
+/// Add the selector rule of `operation` to the top level of the model-facing `parameters`.
+/// The rule lives in the schema the model is shown, not in a Registry declaration, so no tool
+/// version changes. An alternative naming a field the schema does not declare is left out,
+/// and a schema that already has the rule's keyword is left alone.
+pub fn with_selector_rule(operation: &str, parameters: &mut Value) {
+	let Some((selection, alternatives)) = selector_alternatives(operation) else {
+		return;
+	};
+	let Some(properties) = parameters.get("properties").and_then(Value::as_object) else {
+		return;
+	};
+	let rule = alternatives
+		.iter()
+		.filter(|fields| fields.iter().all(|field| properties.contains_key(*field)))
+		.map(|fields| given_alternative(fields))
+		.collect::<Vec<_>>();
+	if rule.is_empty() || parameters.get(selection.keyword()).is_some() {
+		return;
+	}
+	parameters[selection.keyword()] = Value::Array(rule);
+}
+
+/// Read a selector rule back from a schema; `None` for any other top-level `anyOf` or `oneOf`.
+fn read_selector_rule(schema: &Value) -> Option<(Selection, Vec<Vec<&str>>)> {
+	let (selection, alternatives) = [Selection::AnyOf, Selection::ExactlyOne]
+		.into_iter()
+		.find_map(|selection| Some((selection, schema.get(selection.keyword())?.as_array()?)))?;
+	let not_null = serde_json::json!({"not": {"type": "null"}});
+	let alternatives = alternatives
+		.iter()
+		.map(|alternative| {
+			let required = alternative
+				.get("required")?
+				.as_array()?
+				.iter()
+				.map(Value::as_str)
+				.collect::<Option<Vec<_>>>()?;
+			let properties = alternative.get("properties")?.as_object()?;
+			(!required.is_empty()
+				&& properties.len() == required.len()
+				&& required
+					.iter()
+					.all(|field| properties.get(*field) == Some(&not_null)))
+			.then_some(required)
+		})
+		.collect::<Option<Vec<_>>>()?;
+	(!alternatives.is_empty()).then_some((selection, alternatives))
+}
+
+fn list(items: &[String], last: &str) -> String {
+	match items {
+		[] => String::new(),
+		[only] => only.clone(),
+		[head @ .., tail] => format!("{} {last} {tail}", head.join(", ")),
+	}
+}
+
+/// The message for a call that breaks the schema's selector rule, built from the rule itself.
+/// `None` when the schema has no selector rule or the call satisfies it.
+fn selector_error(tool: &str, schema: &Value, input: &Value) -> Option<String> {
+	let (selection, alternatives) = read_selector_rule(schema)?;
+	let object = input.as_object()?;
+	let given = |field: &str| object.get(field).is_some_and(|value| !value.is_null());
+	let satisfied = alternatives
+		.iter()
+		.filter(|fields| fields.iter().all(|field| given(field)))
+		.count();
+	let broken = match selection {
+		Selection::AnyOf => satisfied == 0,
+		Selection::ExactlyOne => satisfied != 1,
+	};
+	if !broken {
+		return None;
+	}
+	let described = alternatives
+		.iter()
+		.map(|fields| match fields.as_slice() {
+			[only] => (*only).to_owned(),
+			many => format!(
+				"all of {}",
+				list(
+					&many
+						.iter()
+						.map(|field| (*field).to_owned())
+						.collect::<Vec<_>>(),
+					"and"
+				)
+			),
+		})
+		.collect::<Vec<_>>();
+	let needs = match selection {
+		Selection::AnyOf => format!("one of {}", list(&described, "or")),
+		Selection::ExactlyOne => format!("exactly one of {}", list(&described, "or")),
+	};
+	let mut present = Vec::new();
+	for field in alternatives.iter().flatten() {
+		if given(field) && !present.contains(&(*field).to_owned()) {
+			present.push((*field).to_owned());
+		}
+	}
+	let had = match (present.len(), selection) {
+		(0, _) => "none".to_owned(),
+		(2, Selection::ExactlyOne) if satisfied > 1 => "both".to_owned(),
+		(_, Selection::ExactlyOne) if satisfied > 1 => format!("all of {}", list(&present, "and")),
+		_ => format!("only {}", list(&present, "and")),
+	};
+	Some(format!(
+		"invalid arguments: {tool} needs {needs}; the call had {had}"
+	))
 }
 
 /// Strict callers send null for every omitted optional property. Keep required
