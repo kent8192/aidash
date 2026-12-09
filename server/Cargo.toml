@@ -108,7 +108,6 @@ indexmap = "2"
 regex = "1.12"
 libc = "0.2"
 metrics.workspace = true
-metrics-exporter-prometheus = { version = "0.19", default-features = false }
 time = "0.3"
 tempfile = "3"
 sqlx = { version = "0.8.6", default-features = false, features = [
@@ -134,6 +133,8 @@ metrics-opentelemetry.workspace = true
 cfg_aliases = "0.2"
 
 [dev-dependencies]
+# In-process recorder for unit tests that read counters (#1428).
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 # Test OTLP receiver for process tests that check metrics (#1428).
 opentelemetry-proto = { version = "0.33", default-features = false, features = [
   "gen-tonic-messages",
