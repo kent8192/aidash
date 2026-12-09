@@ -4,6 +4,8 @@
 pub(crate) mod node_stops;
 
 use super::*;
+use aidash_application::ports::execution::{PlanActivity, PlanTaskActivity, QueueProgress};
+use aidash_domain::topology::work_queue::QueueItemStatus;
 use aidash_domain::{
 	Message, Task,
 	topology::task_plan::{
@@ -151,6 +153,10 @@ async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<State> {
 }
 
 async fn write(access: &mut Access, thread: Uuid, state: &State) -> Result<()> {
+	write_tx(&mut **access.tx, thread, state).await
+}
+
+async fn write_tx(tx: &mut dyn TransactionExecutor, thread: Uuid, state: &State) -> Result<()> {
 	native::query(
 		&Query::update()
 			.table(Alias::new("threads"))
@@ -158,7 +164,7 @@ async fn write(access: &mut Access, thread: Uuid, state: &State) -> Result<()> {
 			.and_where(Expr::col("id").eq(Expr::value(thread)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(&mut **access.tx)
+	.execute(tx)
 	.await?;
 	Ok(())
 }
@@ -204,31 +210,46 @@ async fn terminal(tx: &mut dyn TransactionExecutor, members: &teams::Runtime) ->
 	Ok(open.is_none() && !node_stops::pending(tx, members.node_tasks.keys().copied()).await?)
 }
 
-async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<()> {
+/// What a Running team reads as: Finished when no participant holds unfinished
+/// work and its Work Queues are settled, Failed when it is settled but no member
+/// Task is open any more.
+pub(super) async fn running_outcome(
+	tx: &mut dyn TransactionExecutor,
+	team: &Saved,
+) -> Result<Option<Execution>> {
+	// A queued seat has no `work` of its own: its items live in the team's
+	// Work Queues, so those must settle as well.
+	let settled = work_queues::settled(&team.document, &team.runtime);
+	if settled
+		&& team
+			.document
+			.participants
+			.iter()
+			.all(|p| !team.runtime.work.unfinished(p.id()))
+	{
+		Ok(Some(Execution::Finished))
+	} else if settled && terminal(tx, &team.runtime).await? {
+		// A queued seat has no member Task, so an empty member list is not an
+		// ended team while its items are open (#1395).
+		Ok(Some(Execution::Failed))
+	} else {
+		Ok(None)
+	}
+}
+
+/// Derive each entry's execution from its team. Returns whether an entry
+/// changed; a change stamps `last_change_at`.
+async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<bool> {
+	let now = chrono::Utc::now();
+	let mut changed = false;
 	for (id, entry) in &mut state.plan.entries {
 		let Some(card) = state.cards.get(id) else {
 			continue;
 		};
-		match entry.execution {
+		let next = match entry.execution {
 			Execution::Running => {
 				let team = read_team(tx, *card).await?;
-				// A queued seat has no `work` of its own: its items live in the
-				// team's Work Queues, so those must settle as well.
-				if team
-					.document
-					.participants
-					.iter()
-					.all(|p| !team.runtime.work.unfinished(p.id()))
-					&& work_queues::settled(&team.document, &team.runtime)
-				{
-					entry.execution = Execution::Finished;
-				} else if work_queues::settled(&team.document, &team.runtime)
-					&& terminal(tx, &team.runtime).await?
-				{
-					// A queued seat has no member Task, so an empty member list
-					// is not an ended team while its items are open (#1395).
-					entry.execution = Execution::Failed;
-				}
+				running_outcome(tx, &team).await?
 			}
 			Execution::Stopping => {
 				// Stopped only once every Run the Card started has ended, its
@@ -236,15 +257,75 @@ async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<
 				// they held released (#1408).
 				let team = read_team(tx, *card).await?;
 				if terminal(tx, &team.runtime).await?
-					&& stops::unended_runs(tx, &team.runtime).await?.is_empty()
+					&& Box::pin(stops::unended_runs(tx, &team.runtime))
+						.await?
+						.is_empty()
 				{
-					entry.execution = Execution::Stopped;
+					Some(Execution::Stopped)
+				} else {
+					None
 				}
 			}
-			_ => {}
+			_ => None,
+		};
+		if let Some(next) = next {
+			entry.execution = next;
+			entry.last_change_at = Some(now);
+			changed = true;
 		}
 	}
-	Ok(())
+	Ok(changed)
+}
+
+/// Read the plan, derive the executions and keep a derived change, so
+/// `last_change_at` stays the time it happened instead of the time of each read.
+/// The plan row is locked and re-read before the write, because structural
+/// decisions rewrite it under the same lock.
+async fn refreshed(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<State> {
+	let mut state = read(tx, thread).await?;
+	if refresh(tx, &mut state).await? {
+		native::query(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").eq(Expr::value(thread)))
+				.lock(reinhardt::query::LockType::Update)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&mut *tx)
+		.await?;
+		state = read(tx, thread).await?;
+		if refresh(tx, &mut state).await? {
+			write_tx(tx, thread, &state).await?;
+		}
+	}
+	Ok(state)
+}
+
+/// The plan Task whose team runs on `card`, when `conductor` is the Run of a
+/// Task Plan that started it.
+pub(crate) async fn card_name(
+	tx: &mut dyn TransactionExecutor,
+	conductor: Uuid,
+	card: Uuid,
+) -> Result<Option<String>> {
+	let thread: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("thread_id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(conductor)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	let Some(thread) = thread else {
+		return Ok(None);
+	};
+	let state = read(tx, thread).await?;
+	Ok(state
+		.cards
+		.into_iter()
+		.find_map(|(name, id)| (id == card).then_some(name)))
 }
 
 /// The Card Threads of the Task Plan on `thread`.
@@ -272,6 +353,8 @@ pub(crate) async fn has_active_entries(
 	}))
 }
 
+/// The member and Node Tasks the Conductor waits on. Work Queue item Tasks are
+/// left out: their results alone never wake it (#1418).
 async fn active_team_tasks(
 	tx: &mut dyn TransactionExecutor,
 	state: &State,
@@ -285,15 +368,6 @@ async fn active_team_tasks(
 			let team = read_team(tx, *card).await?;
 			tasks.extend(team.runtime.members.values().map(|member| member.task));
 			tasks.extend(team.runtime.node_tasks.keys().copied());
-			// Queued items run as child Tasks outside the members (#1395).
-			tasks.extend(
-				team.runtime
-					.queues
-					.values()
-					.flat_map(|queue| queue.state.items.values())
-					.filter(|item| !item.status.is_terminal())
-					.filter_map(|item| item.child_task_id),
-			);
 		}
 	}
 	Ok(tasks)
@@ -313,6 +387,112 @@ async fn unsettled_queues(tx: &mut dyn TransactionExecutor, state: &State) -> Re
 		}
 	}
 	Ok(false)
+}
+
+fn seconds_ago(
+	now: chrono::DateTime<chrono::Utc>,
+	at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<i64> {
+	at.map(|at| (now - at).num_seconds().max(0))
+}
+
+/// Per-Task times and Work Queue progress of the committed plan (#1418).
+async fn task_activities(
+	tx: &mut dyn TransactionExecutor,
+	state: &State,
+	now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<PlanTaskActivity>> {
+	let mut tasks = Vec::new();
+	for (id, entry) in &state.plan.entries {
+		if entry.retired.is_some() {
+			continue;
+		}
+		let mut last_change_at = entry.last_change_at;
+		let mut queue = None;
+		if let Some(card) = state.cards.get(id) {
+			let team = read_team(tx, *card).await?;
+			// Work returned and items settled change the team, not the entry.
+			last_change_at = last_change_at.max(team.runtime.last_change_at);
+			if !team.runtime.queues.is_empty() {
+				let mut progress = QueueProgress {
+					done: 0,
+					running: 0,
+					left: 0,
+				};
+				for item in team
+					.runtime
+					.queues
+					.values()
+					.flat_map(|queue| queue.state.items.values())
+				{
+					if item.status.is_terminal() {
+						progress.done += 1;
+					} else if matches!(item.status, QueueItemStatus::Running) {
+						progress.running += 1;
+					} else {
+						progress.left += 1;
+					}
+				}
+				queue = Some(progress);
+			}
+		}
+		tasks.push(PlanTaskActivity {
+			task: id.clone(),
+			execution: serde_json::to_value(entry.execution)?
+				.as_str()
+				.unwrap_or_default()
+				.to_owned(),
+			started_at: entry.started_at,
+			started_seconds_ago: seconds_ago(now, entry.started_at),
+			last_change_at,
+			last_change_seconds_ago: seconds_ago(now, last_change_at),
+			queue,
+		});
+	}
+	Ok(tasks)
+}
+
+/// Ready, not retired Tasks whose dependencies have all finished: the Conductor
+/// has to start them, nothing else will (#1418 decision 8).
+fn not_started(state: &State) -> Vec<String> {
+	state
+		.plan
+		.entries
+		.iter()
+		.filter(|(_, entry)| entry.retired.is_none() && entry.execution == Execution::Ready)
+		.filter(|(_, entry)| {
+			entry.task.dependencies.iter().all(|dependency| {
+				state
+					.plan
+					.entries
+					.get(&dependency.producer)
+					.is_some_and(|producer| producer.execution == Execution::Finished)
+			})
+		})
+		.map(|(id, _)| id.clone())
+		.collect()
+}
+
+/// The wait logic's view of a Conductor Run's Task Plan; `None` when `run` is
+/// not the Conductor Run of a Thread that has one.
+pub(crate) async fn activity(
+	tx: &mut dyn TransactionExecutor,
+	run: &Run,
+) -> Result<Option<PlanActivity>> {
+	if run.agent_id != aidash_domain::tool::conductor::ID {
+		return Ok(None);
+	}
+	let state = refreshed(tx, run.thread_id).await?;
+	if state.plan.entries.is_empty() {
+		return Ok(None);
+	}
+	let now = chrono::Utc::now();
+	Ok(Some(PlanActivity {
+		now,
+		wait_tasks: active_team_tasks(tx, &state).await?.into_iter().collect(),
+		not_started: not_started(&state),
+		tasks: task_activities(tx, &state, now).await?,
+	}))
 }
 
 async fn has_pending_observation(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<bool> {
@@ -398,8 +578,9 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 }
 
 pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<Value> {
-	let mut state = read(&mut **access.tx, thread).await?;
-	refresh(&mut **access.tx, &mut state).await?;
+	let state = refreshed(&mut **access.tx, thread).await?;
+	let now = chrono::Utc::now();
+	let activity = task_activities(&mut **access.tx, &state, now).await?;
 	let mut unended = BTreeMap::new();
 	for (id, entry) in &state.plan.entries {
 		if entry.execution == Execution::Stopping
@@ -408,7 +589,7 @@ pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<Value> {
 			let team = read_team(&mut **access.tx, *card).await?;
 			unended.insert(
 				id.clone(),
-				stops::unended_runs(&mut **access.tx, &team.runtime).await?,
+				Box::pin(stops::unended_runs(&mut **access.tx, &team.runtime)).await?,
 			);
 		}
 	}
@@ -420,6 +601,9 @@ pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<Value> {
 		}
 	}
 	projection["observations"] = json!(observations(access, thread).await?);
+	// Elapsed times let a Conductor tell a quiet team from a stuck one (#1418).
+	projection["now"] = json!(now);
+	projection["activity"] = json!(activity);
 	Ok(projection)
 }
 
@@ -888,7 +1072,7 @@ async fn stop_task(
 		Some(source.id),
 	)
 	.await?;
-	stops::stop_team(access, f, source, card, reason).await?;
+	Box::pin(stops::stop_team(access, f, source, card, reason)).await?;
 	Ok(())
 }
 
@@ -989,7 +1173,7 @@ async fn apply_next_group(
 	};
 	// Work runs either in the Task Plan or in this Thread's own team, never in
 	// both, or the same work is done twice (#1408).
-	if !transition.admit.is_empty() && stops::team_running(access, run.thread_id).await? {
+	if !transition.admit.is_empty() && Box::pin(stops::team_running(access, run.thread_id)).await? {
 		return Err(Error::Refused(
 			"This Thread's own team is still running. Stop it with team_stop, or add its work to the Task Plan, before starting Tasks.".into(),
 		));
@@ -1038,6 +1222,12 @@ async fn apply_next_group(
 		}
 	}
 	state.plan = transition.plan;
+	let changed_at = chrono::Utc::now();
+	for id in &transition.stop {
+		if let Some(entry) = state.plan.entries.get_mut(id) {
+			entry.last_change_at = Some(changed_at);
+		}
+	}
 	for id in transition.stop {
 		let entry = &state.plan.entries[&id];
 		let card = state.cards[&id];
@@ -1119,6 +1309,9 @@ async fn apply_next_group(
 		}
 		state.cards.insert(id.clone(), card.thread_id);
 		entry.execution = Execution::Running;
+		let started = chrono::Utc::now();
+		entry.started_at = Some(started);
+		entry.last_change_at = Some(started);
 	}
 	access.context = root_context;
 	access.subjects = root_subjects;
@@ -1414,10 +1607,14 @@ pub(super) async fn observe(
 	}
 	let id = Uuid::new_v5(&run.id, format!("task-plan-observe:{key}").as_bytes());
 	register_observation(access, id, run.thread_id, run.task_id, run.id, input).await?;
-	let mut state = read(&mut **access.tx, run.thread_id).await?;
-	refresh(&mut **access.tx, &mut state).await?;
+	let state = refreshed(&mut **access.tx, run.thread_id).await?;
 	let team_tasks = active_team_tasks(&mut **access.tx, &state).await?;
-	Ok(json!({"wait_id":id,"team_wait":true,"wait_seconds":3600,"team_tasks":team_tasks}))
+	let now = chrono::Utc::now();
+	let activity = task_activities(&mut **access.tx, &state, now).await?;
+	Ok(json!({
+		"wait_id":id,"team_wait":true,"wait_seconds":3600,"team_tasks":team_tasks,
+		"now":now,"activity":activity
+	}))
 }
 
 async fn register_observation(
@@ -1575,5 +1772,50 @@ mod tests {
 		};
 		task.dependencies[0].version = Some(version);
 		assert!(proposal_waits(&state, &proposal).is_empty());
+	}
+
+	fn entry(execution: &str, dependencies: Value) -> Value {
+		json!({"task": {
+			"id": "t",
+			"deliverable": "d",
+			"completion_criteria": "c",
+			"dependencies": dependencies
+		}, "execution": execution})
+	}
+
+	#[test]
+	fn only_ready_tasks_with_finished_dependencies_are_not_started() {
+		let state: State = serde_json::from_value(json!({
+			"plan": {"revision": 1, "entries": {
+				"done": entry("finished", json!([])),
+				"busy": entry("running", json!([])),
+				"after_done": entry("ready", json!([{"producer":"done","result":"r","confirmed_by":"conductor"}])),
+				"after_busy": entry("ready", json!([{"producer":"busy","result":"r","confirmed_by":"conductor"}])),
+				"free": entry("ready", json!([])),
+				"retired": {"task": {"id":"r","deliverable":"d","completion_criteria":"c"},
+					"execution": "ready", "retired": "replaced"}
+			}},
+			"cards": {},
+			"results": []
+		}))
+		.unwrap();
+		// A Task behind a running dependency needs no entry: the running
+		// dependency's Tasks are already waited on.
+		assert_eq!(not_started(&state), ["after_done", "free"]);
+	}
+
+	#[test]
+	fn a_plan_stored_without_times_still_decodes() {
+		let state: State = serde_json::from_value(json!({
+			"plan": {"revision": 1, "entries": {"a": entry("running", json!([]))}},
+			"cards": {},
+			"results": []
+		}))
+		.unwrap();
+		let entry = &state.plan.entries["a"];
+		assert!(entry.started_at.is_none() && entry.last_change_at.is_none());
+		assert_eq!(seconds_ago(chrono::Utc::now(), entry.started_at), None);
+		let at = chrono::Utc::now() - chrono::Duration::seconds(90);
+		assert_eq!(seconds_ago(chrono::Utc::now(), Some(at)), Some(90));
 	}
 }

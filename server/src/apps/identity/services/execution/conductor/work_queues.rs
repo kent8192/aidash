@@ -1,5 +1,5 @@
 //! Server Work Queue & Conductor Runtime execution layer (ADR 0193).
-use super::{Access, Error, Federation, Result, Saved, teams};
+use super::{Access, Error, Federation, Result, Saved, plan, teams};
 use crate::{
 	apps::{
 		execution::{
@@ -1157,6 +1157,7 @@ pub(crate) async fn settle_in_tx(
 	};
 
 	let outcome = classify_outcome(completion);
+	state.runtime.last_change_at = Some(chrono::Utc::now());
 	let (decision, waiter) = {
 		let queue_rt = state
 			.runtime
@@ -1203,6 +1204,31 @@ pub(crate) async fn settle_in_tx(
 			.await?;
 	}
 
+	// The last item may end the planned Task. Members that returned their work
+	// end with it; a pure Work Queue has no member Task to wake the Conductor,
+	// so it gets one notice. Item results alone never notify (#1418).
+	if state.runtime.stopped.is_none()
+		&& teams::is_settled(&state)
+		&& let Some(conductor) = state.runtime.conductor
+		&& let Some(name) = plan::card_name(&mut **tx, conductor, root_thread_id).await?
+	{
+		teams::complete_returned_members(store, tx, &mut state, None).await?;
+		if state.runtime.members.is_empty() {
+			deliver_notice_in(
+				store,
+				tx,
+				root_thread_id,
+				conductor,
+				&format!("Task {name} finished."),
+				format!(
+					"{}plan-task:{name}:finished",
+					aidash_domain::run_input::TEAM_NOTICE_PREFIX
+				),
+			)
+			.await?;
+		}
+	}
+
 	native::query(
 		&Query::update()
 			.table(Alias::new("threads"))
@@ -1230,14 +1256,12 @@ async fn deliver_manifest_in(
 	let Some(run_id) = target_run else {
 		return Ok(());
 	};
-	let _receiver = RunInput::locked_run(&mut **tx, run_id).await?;
 	let content = format!(
 		"Work Queue {:?} wave {:?} settled:\n{}",
 		manifest.queue,
 		manifest.wave,
 		serde_json::to_string_pretty(manifest)?
 	);
-	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let key = format!(
 		"{}{}:wq:{}:{}",
 		aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -1245,8 +1269,23 @@ async fn deliver_manifest_in(
 		manifest.queue,
 		manifest.wave
 	);
+	deliver_notice_in(store, tx, root_thread_id, run_id, &content, key).await
+}
+
+/// Put a system notice into `root_thread_id` and admit it to the input ledger
+/// of `run_id`, which a team wait treats as a reason to wake.
+async fn deliver_notice_in(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	root_thread_id: Uuid,
+	run_id: Uuid,
+	content: &str,
+	key: String,
+) -> Result<()> {
+	let _receiver = RunInput::locked_run(&mut **tx, run_id).await?;
+	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let (message, _) =
-		Message::append_keyed(&mut **tx, root_thread_id, "system", &content, &key, None).await?;
+		Message::append_keyed(&mut **tx, root_thread_id, "system", content, &key, None).await?;
 	RunInput::team_message(
 		&mut **tx,
 		store.deployment.as_str(),

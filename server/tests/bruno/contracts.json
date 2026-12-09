@@ -30094,6 +30094,10 @@
                 ],
                 "description": "The tool call an Authority Pause stopped, when a person may decline it (#763). Cleared on\nresume; people never read it, only whether they may decline."
               },
+              "plan_not_started_told": {
+                "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
+                "type": "boolean"
+              },
               "remote_task_fingerprint": {
                 "description": "Fingerprint of remote terminal child Tasks observed before inference.",
                 "type": ["string", "null"]
@@ -34877,6 +34881,10 @@
                   }
                 ],
                 "description": "The tool call an Authority Pause stopped, when a person may decline it (#763). Cleared on\nresume; people never read it, only whether they may decline."
+              },
+              "plan_not_started_told": {
+                "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
+                "type": "boolean"
               },
               "remote_task_fingerprint": {
                 "description": "Fingerprint of remote terminal child Tasks observed before inference.",
@@ -49538,6 +49546,10 @@
                 ],
                 "description": "The tool call an Authority Pause stopped, when a person may decline it (#763). Cleared on\nresume; people never read it, only whether they may decline."
               },
+              "plan_not_started_told": {
+                "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
+                "type": "boolean"
+              },
               "remote_task_fingerprint": {
                 "description": "Fingerprint of remote terminal child Tasks observed before inference.",
                 "type": ["string", "null"]
@@ -54364,6 +54376,10 @@
                   }
                 ],
                 "description": "The tool call an Authority Pause stopped, when a person may decline it (#763). Cleared on\nresume; people never read it, only whether they may decline."
+              },
+              "plan_not_started_told": {
+                "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
+                "type": "boolean"
               },
               "remote_task_fingerprint": {
                 "description": "Fingerprint of remote terminal child Tasks observed before inference.",
