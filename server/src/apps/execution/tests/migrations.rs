@@ -203,6 +203,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0092_thread_queue_limits_row_level_security"),
 	("workspaces", "0093_duty_scratch_space_halt"),
 	("workspaces", "0094_task_work_queue_item"),
+	("workspaces", "0095_drop_unreadable_topologies"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -397,6 +398,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0092_thread_queue_limits_row_level_security"),
 	("workspaces", "0093_duty_scratch_space_halt"),
 	("workspaces", "0094_task_work_queue_item"),
+	("workspaces", "0095_drop_unreadable_topologies"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -544,6 +546,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0092_thread_queue_limits_row_level_security"),
 	("workspaces", "0093_duty_scratch_space_halt"),
 	("workspaces", "0094_task_work_queue_item"),
+	("workspaces", "0095_drop_unreadable_topologies"),
 	("workspaces", "0074_task_outcome"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
@@ -603,6 +606,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0092_thread_queue_limits_row_level_security"),
 	("workspaces", "0093_duty_scratch_space_halt"),
 	("workspaces", "0094_task_work_queue_item"),
+	("workspaces", "0095_drop_unreadable_topologies"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
@@ -803,7 +807,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("identity"), ["0135_topology_max_rounds"]);
 	assert_eq!(head("execution"), ["0248_inference_attempt_throttle"]);
 	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
-	assert_eq!(head("workspaces"), ["0094_task_work_queue_item"]);
+	assert_eq!(head("workspaces"), ["0095_drop_unreadable_topologies"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
@@ -1215,6 +1219,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0092_thread_queue_limits_row_level_security"),
 			("workspaces", "0093_duty_scratch_space_halt"),
 			("workspaces", "0094_task_work_queue_item"),
+			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0074_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
@@ -1502,7 +1507,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		generated.dependencies,
 		vec![(
 			"workspaces".to_owned(),
-			"0094_task_work_queue_item".to_owned()
+			"0095_drop_unreadable_topologies".to_owned()
 		)]
 	);
 	assert_eq!(generated.operations.len(), 1);
@@ -3228,6 +3233,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0092_thread_queue_limits_row_level_security"),
 			("workspaces", "0093_duty_scratch_space_halt"),
 			("workspaces", "0094_task_work_queue_item"),
+			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0074_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
@@ -6043,6 +6049,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0092_thread_queue_limits_row_level_security"),
 	("workspaces", "0093_duty_scratch_space_halt"),
 	("workspaces", "0094_task_work_queue_item"),
+	("workspaces", "0095_drop_unreadable_topologies"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -6835,6 +6842,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0092_thread_queue_limits_row_level_security"),
 			("workspaces", "0093_duty_scratch_space_halt"),
 			("workspaces", "0094_task_work_queue_item"),
+			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -7029,6 +7037,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0092_thread_queue_limits_row_level_security"),
 			("workspaces", "0093_duty_scratch_space_halt"),
 			("workspaces", "0094_task_work_queue_item"),
+			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -7231,6 +7240,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0092_thread_queue_limits_row_level_security"),
 			("workspaces", "0093_duty_scratch_space_halt"),
 			("workspaces", "0094_task_work_queue_item"),
+			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -7399,6 +7409,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0092_thread_queue_limits_row_level_security"),
 			("workspaces", "0093_duty_scratch_space_halt"),
 			("workspaces", "0094_task_work_queue_item"),
+			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -9585,4 +9596,72 @@ async fn unrecorded_calls_backfill_only_ended_runs_and_reverse(
 
 	// Assert
 	assert_eq!(statuses(pool, keys).await, ["STARTED", "STARTED"]);
+}
+
+/// A Topology document whose Work Queue lacks the `completion_criteria` that
+/// #1403 made required is dropped; a current document is kept (#1428).
+#[rstest]
+#[tokio::test]
+async fn unreadable_topologies_are_dropped(#[future] fresh_database: MigrationFixture) {
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("workspaces", "0095_drop_unreadable_topologies")])
+		.await;
+	let tenant = "old-topology";
+	fixture.tenant_root(tenant).await;
+	let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+	let scratch = fixture.scratch_space(tenant).await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let document = |criteria: Option<&str>| {
+		let mut queue = json!({"queue": "sections", "why": "Items"});
+		if let Some(criteria) = criteria {
+			queue["completion_criteria"] = json!(criteria);
+		}
+		json!({"document": {"load_balancing": [queue]}, "revision": 1, "subnode": null, "key": "k"})
+	};
+	let (old, current) = (Uuid::new_v4(), Uuid::new_v4());
+	for (id, topology) in [(old, document(None)), (current, document(Some("Verified")))] {
+		let insert = Query::insert()
+			.into_table(Alias::new("threads"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"node",
+					"title",
+					"revision",
+					"scratch_space_id",
+					"created_by",
+					"topology",
+				]
+				.map(Alias::new),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				id.into(),
+				tenant.into(),
+				node.clone().into(),
+				"Card".into(),
+				0_i64.into(),
+				scratch.into(),
+				"alice".into(),
+				topology.into(),
+			])
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&insert).execute(&pool).await.unwrap();
+	}
+
+	// Act
+	fixture.migrate_excluding(&[]).await;
+
+	// Assert
+	let kept: Vec<(Uuid, bool)> =
+		sqlx::query_as("SELECT id, topology IS NOT NULL FROM threads WHERE id = ANY($1)")
+			.bind(vec![old, current])
+			.fetch_all(&pool)
+			.await
+			.unwrap();
+	let kept: BTreeMap<_, _> = kept.into_iter().collect();
+	assert!(!kept[&old], "the old document is dropped");
+	assert!(kept[&current], "a current document is kept");
 }

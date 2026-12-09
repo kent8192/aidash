@@ -1,5 +1,12 @@
 # Aidash native migration history
 
+For #1428, `workspaces/0095_drop_unreadable_topologies` sets `threads.topology`
+to NULL where a Work Queue lacks `completion_criteria`, which #1403 made
+required. Those documents no longer read, and the Work Queue evaluation failed
+on them every pass. Nothing is deployed, so they are dropped rather than given a
+guessed criterion. Reinhardt Query has no JSON path predicate, so the backfill
+is SQL, and it cannot be reversed.
+
 For #1403, `workspaces/0094_task_work_queue_item` adds the nullable
 `tasks.work_queue_item_task_id` with a partial index: the Work Queue item's Task
 points at itself and every Task a Run in its tree creates inherits it.

@@ -18,7 +18,7 @@ use aidash_domain::{
 	budgets::Gate,
 	deliverable::Completion,
 	goal::{TaskOutcome, Verdict},
-	subnodes::Allowance,
+	subnodes::{Allowance, SubnodeId},
 	topology::{
 		Participant, QueueItemInput, QueueItemSpec, QueueSource, Topology,
 		team::{QueuedSlot, can_enqueue, queued_slots},
@@ -1535,9 +1535,11 @@ async fn evaluate_card(f: &Federation, tenant: &str, root_thread_id: Uuid) -> Re
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	let creator: Option<Uuid> = {
 		let mut tx = f.store.pool.begin(&scope).await?;
-		let topology: Option<Value> = native::query_scalar(
+		// Only the Subnode is needed here, so only it is read: evaluation must
+		// not depend on the rest of the document's shape.
+		let subnode: Option<Value> = native::query_scalar(
 			&Query::select()
-				.column(Alias::new("topology"))
+				.expr(Expr::cust("topology -> 'subnode'"))
 				.from(Alias::new("threads"))
 				.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
 				.to_string(PostgresQueryBuilder),
@@ -1545,10 +1547,10 @@ async fn evaluate_card(f: &Federation, tenant: &str, root_thread_id: Uuid) -> Re
 		.scalar_optional(&mut *tx)
 		.await?
 		.flatten();
-		let subnode = topology
-			.map(serde_json::from_value::<Saved>)
+		let subnode = subnode
+			.map(serde_json::from_value::<Option<SubnodeId>>)
 			.transpose()?
-			.and_then(|saved| saved.subnode);
+			.flatten();
 		let creator = match subnode {
 			Some(subnode) => {
 				native::query_scalar(
