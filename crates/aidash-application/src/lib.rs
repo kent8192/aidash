@@ -40,6 +40,7 @@ pub mod scratch;
 pub mod site_signins;
 pub mod tenancy;
 pub mod tenant_secrets;
+pub mod upstream;
 pub mod usage;
 pub mod web_request;
 
@@ -104,6 +105,18 @@ pub enum Error {
 	RemoteExecutionRefused(aidash_domain::federation::execution::Refusal),
 	#[error("{0}")]
 	External(String),
+	/// A call to an outside service failed (ADR 0196). It shows the source's
+	/// own text; the service and operation go to logs.
+	#[error(transparent)]
+	Upstream(Box<upstream::UpstreamFailure>),
+	/// An invariant this process relies on broke: a poisoned lock, an
+	/// impossible state or a value that cannot be encoded.
+	#[error("{0}")]
+	Internal(String),
+	/// A local dependency this process needs is not available, such as missing
+	/// configuration or a stopped supervisor.
+	#[error("{0}")]
+	Unavailable(String),
 	/// A Runner refusal with the call it answered (#1428). It is handled
 	/// like [`Error::External`]; only logs read the call.
 	#[error(transparent)]
@@ -256,7 +269,25 @@ impl Error {
 	/// An outside service failed: a flattened [`Error::External`] or a typed
 	/// Runner refusal. Recovery treats both alike.
 	pub fn is_external(&self) -> bool {
-		matches!(self, Self::External(_) | Self::Runner(_))
+		matches!(
+			self,
+			Self::External(_)
+				| Self::Upstream(_)
+				| Self::Internal(_)
+				| Self::Unavailable(_)
+				| Self::Runner(_)
+		)
+	}
+
+	/// A failed call to an outside service, keeping its source (ADR 0196).
+	pub fn upstream(
+		service: upstream::Service,
+		operation: &'static str,
+		source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+	) -> Self {
+		Self::Upstream(Box::new(upstream::UpstreamFailure::new(
+			service, operation, source,
+		)))
 	}
 
 	/// What makes two failures "the same" for [`repeats::Repeats`]: a Runner
@@ -272,7 +303,11 @@ impl Error {
 	/// reconcile this call before another worker considers replay.
 	pub fn answer_may_be_lost(&self) -> bool {
 		match self {
-			Self::External(_) | Self::Runner(_) => true,
+			Self::External(_)
+			| Self::Upstream(_)
+			| Self::Internal(_)
+			| Self::Unavailable(_)
+			| Self::Runner(_) => true,
 			Self::Port(source) => {
 				source.is::<ports::capabilities::execution_pod::RunnerTimeout>()
 					|| source
