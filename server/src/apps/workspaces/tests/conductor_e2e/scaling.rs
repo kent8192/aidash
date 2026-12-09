@@ -736,7 +736,7 @@ async fn a_throttle_halves_the_queue_holds_dispatch_and_makes_the_item_wait_with
 	// The Retry-After passes.
 	exec(
 		&s,
-		"UPDATE inference_attempts SET throttled_at = throttled_at - interval '60 seconds' WHERE throttle_status IS NOT NULL",
+		"UPDATE inference_attempts SET throttled_at = throttled_at - interval '400 seconds' WHERE throttle_status IS NOT NULL",
 	)
 	.await;
 	queue_set(
