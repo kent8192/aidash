@@ -124,6 +124,33 @@ impl Access {
 		Ok(Some(read_block_reason(block)))
 	}
 
+	/// Why the [`Self::run_visible`] that just refused did, named by its check, for step
+	/// admission (#1430). A source that is gone cannot be brought back by any person; every other
+	/// refusal lifts when authority changes. A refusal reached while a Node did not answer may be
+	/// that Node's silence, so it stays the caller's to classify.
+	pub(crate) fn run_refusal(
+		&mut self,
+	) -> crate::Result<aidash_application::ports::authorization::guard::RunRefusal> {
+		use aidash_application::authorization::visibility::provenance::ReadBlock;
+		use aidash_application::ports::authorization::guard::RunRefusal;
+		if !self.denied && !self.unavailable_peers.is_empty() {
+			return Err(crate::Error::Forbidden);
+		}
+		let authority = |check: &str| RunRefusal::Authority {
+			check: check.to_owned(),
+		};
+		Ok(match self.read_block.take() {
+			None => authority("run.read"),
+			Some(ReadBlock::Definition(_)) => authority("registry.read"),
+			Some(ReadBlock::RemoteRead) => authority("read from another Node"),
+			Some(ReadBlock::SemanticRead) => authority("semantic read"),
+			Some(ReadBlock::Source { kind, .. }) => authority(&format!("{kind} read")),
+			Some(ReadBlock::Removed { kind, .. }) => RunRefusal::Removed {
+				check: format!("{kind} read"),
+			},
+		})
+	}
+
 	/// What stops a person from letting the Run go on: the Run's own read walk alone, without
 	/// asking whether this reader may read the Run itself (#763). Declining shows the tool and the
 	/// kind of refusal, never content, so it does not depend on `run.read` or on the Run's
@@ -605,7 +632,9 @@ fn read_block_reason(
 		ReadBlock::Definition(_) => RunReadsBlock::DefinitionNotReadable,
 		ReadBlock::RemoteRead => RunReadsBlock::RemoteRead,
 		ReadBlock::SemanticRead => RunReadsBlock::SemanticRead,
-		ReadBlock::Source { kind, .. } => RunReadsBlock::Source { source: kind },
+		ReadBlock::Source { kind, .. } | ReadBlock::Removed { kind, .. } => {
+			RunReadsBlock::Source { source: kind }
+		}
 	}
 }
 

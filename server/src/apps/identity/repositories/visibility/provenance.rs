@@ -247,6 +247,12 @@ impl ReadProvenanceScope for Reads<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
+	async fn own_outputs(&mut self, run: Uuid) -> Result<std::collections::BTreeSet<RecordedRead>> {
+		crate::apps::identity::models::AuthorizationRunOutput::of_run(self.access.tx.as_mut(), run)
+			.await
+			.map(|rows| rows.into_iter().collect())
+			.map_err(Into::into)
+	}
 	async fn sources(&mut self, run: Uuid) -> Result<Vec<RecordedRead>> {
 		if let Some(sources) = self.access.state_sources(run) {
 			return Ok(sources);
@@ -579,6 +585,12 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		self.access
 			.semantic_reads_invalidity(run, pending)
 			.await
+			.map_err(Into::into)
+	}
+	async fn own_outputs(&mut self, run: Uuid) -> Result<std::collections::BTreeSet<RecordedRead>> {
+		crate::apps::identity::models::AuthorizationRunOutput::of_run(self.access.tx.as_mut(), run)
+			.await
+			.map(|rows| rows.into_iter().collect())
 			.map_err(Into::into)
 	}
 	async fn sources(&mut self, run: Uuid) -> Result<Vec<RecordedRead>> {
