@@ -109,6 +109,55 @@ impl Fixture {
 		(layer, pod)
 	}
 
+	/// A finished Stint of `task`; a checkpoint is the record of one, so its id
+	/// is the Stint's.
+	async fn stint(&self, task: Uuid, minutes: i64) -> Uuid {
+		let pool = self.store.pool.fixture_driver();
+		let node: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")
+			.bind(self.thread.id)
+			.fetch_one(pool)
+			.await
+			.unwrap();
+		// One Run per Task and home Node; each checkpoint adds a Stint to it.
+		let home = format!("aidash://unsaved/{node}");
+		sqlx::query(
+			"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending)
+			 VALUES ($1, 'acme', $2, $3, $4, $5, 'agent', '1', 'FAILED', 'ACTIVE', $6)
+			 ON CONFLICT (home_node, task_id) DO NOTHING",
+		)
+		.bind(Uuid::new_v4())
+		.bind(task)
+		.bind(self.thread.id)
+		.bind(&node)
+		.bind(&home)
+		.bind(json!({"data": {}, "state_version": 1}))
+		.execute(pool)
+		.await
+		.unwrap();
+		let run: Uuid = sqlx::query_scalar(
+			"SELECT id FROM task_executions WHERE home_node = $1 AND task_id = $2",
+		)
+		.bind(&home)
+		.bind(task)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+		let stint = Uuid::new_v4();
+		let ended = Utc::now() - chrono::Duration::minutes(minutes);
+		sqlx::query(
+			"INSERT INTO stints (id, tenant, run_id, agent_id, agent_version, node, started_at, ended_at, end_reason)
+			 VALUES ($1, 'acme', $2, 'agent', '1', $3, $4, $4, 'stopped')",
+		)
+		.bind(stint)
+		.bind(run)
+		.bind(&node)
+		.bind(ended)
+		.execute(pool)
+		.await
+		.unwrap();
+		stint
+	}
+
 	async fn checkpoint(
 		&self,
 		layer: &TaskLayer,
@@ -116,9 +165,13 @@ impl Fixture {
 		state: &str,
 		minutes: i64,
 	) -> Uuid {
+		let id = self.stint(layer.task_id, minutes).await;
 		let ended = Utc::now() - chrono::Duration::minutes(minutes);
+		// Saved and uploaded archives carry their digest, and no other state does.
+		let digest =
+			matches!(state, "saved" | "uploaded").then(|| Digest::from_bytes([7; 32]).to_string());
 		let event = LayerCheckpoint::build()
-			.id(Uuid::new_v4())
+			.id(id)
 			.tenant("acme".to_owned())
 			.scratch_space_id(layer.scratch_space_id)
 			.layer_id(layer.id)
@@ -128,7 +181,7 @@ impl Fixture {
 			.ended_at(ended)
 			.retry_at(ended)
 			.state(state.to_owned())
-			.digest(None)
+			.digest(digest)
 			.finish();
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		LayerCheckpoint::objects()
@@ -308,7 +361,17 @@ async fn a_layer_without_any_checkpoint_gets_one_and_saved_ones_are_left_alone(
 ) {
 	let db = database.await;
 	let f = Fixture::new(&db).await;
-	let (bare, _) = f.ended_layer().await;
+	let (mut bare, _) = f.ended_layer().await;
+	let (untouched, _) = f.ended_layer().await;
+	// A Stint ran on `bare`, so its checkpoint is that Stint's record.
+	let stint = f.stint(bare.task_id, 5).await;
+	bare.last_stint_id = Some(stint);
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	TaskLayer::objects()
+		.save_with_executor(&mut *tx, &bare)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
 	let (saved, pod) = f.ended_layer().await;
 	f.checkpoint(&saved, &pod, "saved", 5).await;
 	let (network, pod) = f.ended_layer().await;
@@ -319,6 +382,8 @@ async fn a_layer_without_any_checkpoint_gets_one_and_saved_ones_are_left_alone(
 		f.due(bare.id).await;
 	}
 	assert_eq!(f.states(bare.id).await, ["pending"]);
+	// No Stint ran on this one: nothing private was written and `release` takes it.
+	assert!(f.states(untouched.id).await.is_empty());
 	assert_eq!(f.states(saved.id).await, ["saved"]);
 	assert_eq!(f.states(network.id).await, ["network"]);
 	assert!(f.layer(saved.id).await.retake_attempts.is_none());

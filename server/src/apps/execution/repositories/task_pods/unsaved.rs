@@ -72,6 +72,11 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 	let not_lost = newest()
 		.and_where(Expr::col(("newest", "state")).ne("lost"))
 		.to_owned();
+	let has_any = Query::select()
+		.expr(Expr::value(1))
+		.from("execution_layer_checkpoints")
+		.and_where(Expr::col("layer_id").equals(("execution_task_layers", "id")))
+		.to_owned();
 	let candidate = query(
 		&Query::select()
 			.column(("execution_task_layers", "id"))
@@ -98,6 +103,11 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 			.and_where(Expr::col("released_at").is_null())
 			.and_where(Expr::col("unsaved_at").is_null())
 			.and_where(Expr::col("discarded_at").is_null())
+			.and_where(
+				Expr::col("last_stint_id")
+					.is_not_null()
+					.or(Expr::exists(has_any)),
+			)
 			.and_where(
 				Expr::col("retake_at")
 					.is_null()
@@ -169,8 +179,14 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 					.map_err(DbError::from)?;
 			}
 			None => {
+				// A checkpoint is the record of one Stint (its id is the
+				// Stint's). A Layer no Stint ran on holds nothing private;
+				// `release` takes that one without a checkpoint.
+				let Some(stint) = layer.last_stint_id else {
+					return Ok(());
+				};
 				let fresh = LayerCheckpoint::build()
-					.id(Uuid::new_v4())
+					.id(stint)
 					.tenant(layer.tenant.clone())
 					.scratch_space_id(layer.scratch_space_id)
 					.layer_id(id)
