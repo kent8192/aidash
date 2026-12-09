@@ -4616,6 +4616,7 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 			"queue": "chapters",
 			"source": {"items": ["ch-1", "ch-2"]},
 			"scaling": {"mode": "dynamic"},
+			"completion_criteria": "The chapter is summarized.",
 			"why": "One child Task per chapter"
 		}],
 		"threads": [],
@@ -5226,6 +5227,7 @@ async fn stopping_a_queued_task_closes_its_work_queue(
 			"queue": "chapters",
 			"source": {"items": ["ch-1", "ch-2", "ch-3"]},
 			"scaling": {"mode": "dynamic"},
+			"completion_criteria": "The chapter is summarized.",
 			"why": "One child Task per chapter"
 		}],
 		"threads": [],
