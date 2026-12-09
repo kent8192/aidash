@@ -58,6 +58,12 @@ impl ReadProvenanceScope for Reads<'_> {
 	async fn open_run_reads(&mut self, run: Uuid) -> Result<bool> {
 		self.access.open_run_reads(run).await.map_err(Into::into)
 	}
+	fn enter_run(&mut self, run: Uuid) -> Option<Uuid> {
+		self.access.walking_run.replace(run)
+	}
+	fn leave_run(&mut self, outer: Option<Uuid>) {
+		self.access.walking_run = outer;
+	}
 	fn close_run_reads(&mut self) {
 		self.access.close_run_reads();
 	}
@@ -544,6 +550,12 @@ impl ReadProvenanceScope for NativeReads<'_> {
 	}
 	async fn open_run_reads(&mut self, run: Uuid) -> Result<bool> {
 		self.access.open_run_reads(run).await.map_err(Into::into)
+	}
+	fn enter_run(&mut self, run: Uuid) -> Option<Uuid> {
+		self.access.walking_run.replace(run)
+	}
+	fn leave_run(&mut self, outer: Option<Uuid>) {
+		self.access.walking_run = outer;
 	}
 	fn close_run_reads(&mut self) {
 		self.access.close_run_reads();

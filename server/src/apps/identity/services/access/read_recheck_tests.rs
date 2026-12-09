@@ -2969,14 +2969,20 @@ async fn a_publication_another_run_read_still_binds_that_run(#[future] database:
 
 #[rstest]
 #[tokio::test]
-async fn recording_an_output_records_no_read_of_it(#[future] database: DatabaseFixture) {
-	// Arrange
-	let fixture = fixture(database.await, 0).await;
-	let member = finished_run(&fixture).await;
-	let message = Uuid::new_v4();
-	sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content) VALUES ($1,'acme',$2,'reader','Result')")
-		.bind(message)
+async fn an_output_the_run_did_not_write_stays_one_of_its_reads(
+	#[future] database: DatabaseFixture,
+) {
+	// Arrange: the member read a publication another Run wrote and never delivered to it, and
+	// that record is also listed among the member's outputs, as a Task handed into a Subnode is.
+	let fixture = fixture(database.await, 1).await;
+	let (member, _) = conductor_that_read_a_members_notice(&fixture).await;
+	let writer = finished_run(&fixture).await;
+	let foreign = Uuid::new_v4();
+	sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content,idempotency_key,run_id) VALUES ($1,'acme',$2,'reader','Files',$3,$4)")
+		.bind(foreign)
 		.bind(fixture.thread)
+		.bind(format!("team-file-source:{writer}"))
+		.bind(writer)
 		.execute(fixture.driver())
 		.await
 		.unwrap();
@@ -2986,37 +2992,23 @@ async fn recording_an_output_records_no_read_of_it(#[future] database: DatabaseF
 		.begin(&TenancyScope::tenant("acme").unwrap())
 		.await
 		.unwrap();
-
-	// Act
 	crate::apps::identity::models::AuthorizationRunOutput::record(
 		&mut *tx,
 		member,
 		fixture.thread,
 		"message",
-		message,
+		foreign,
 	)
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	// Assert
-	let reads: i64 = sqlx::query_scalar(
-		"SELECT count(*) FROM authorization_run_reads WHERE run_id=$1 AND resource_id=$2",
-	)
-	.bind(member)
-	.bind(message)
-	.fetch_one(fixture.driver())
-	.await
-	.unwrap();
-	let outputs: i64 = sqlx::query_scalar(
-		"SELECT count(*) FROM authorization_run_outputs WHERE run_id=$1 AND resource_id=$2",
-	)
-	.bind(member)
-	.bind(message)
-	.fetch_one(fixture.driver())
-	.await
-	.unwrap();
-	assert_eq!((reads, outputs), (0, 1));
+	// Act
+	let (visible, access) = walk_as(&fixture, fixture.run, fixture.run).await;
+
+	// Assert: only what the member wrote itself is skipped.
+	assert!(!visible);
+	access.finish(Ok(())).await.unwrap();
 }
 
 #[rstest]

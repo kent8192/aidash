@@ -423,9 +423,7 @@ impl Access {
 		if coordinator {
 			self.dependency_frontier = Some(vec![]);
 		}
-		let outer = self.walking_run.replace(run);
 		let mut result = self.run_reads_visible_in(run).await;
-		self.walking_run = outer;
 		if coordinator {
 			let pending = self.dependency_frontier.take().unwrap_or_default();
 			if matches!(result, Ok(true)) {

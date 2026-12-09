@@ -3271,10 +3271,18 @@ impl Store {
 		if !valid {
 			return Err(Error::Forbidden);
 		}
-		// A Run's own write is not one of its Read dependencies (#1430): hold the Thread, as the
-		// read journal does, but record no read.
-		crate::apps::identity::models::AuthorizationRunRead::lock_source_in(&mut **tx, run, thread)
-			.await?;
+		let read_kind = if kind == "delegated_task" {
+			"task"
+		} else {
+			kind
+		};
+		crate::apps::identity::models::AuthorizationRunRead::record_sources(
+			&mut **tx,
+			run,
+			thread,
+			&[(read_kind.to_owned(), id)],
+		)
+		.await?;
 		Self::insert_output_in(tx, run, thread, kind, id).await
 	}
 	/// A Subnode member Run produced the `message` it sent to the Run that created
