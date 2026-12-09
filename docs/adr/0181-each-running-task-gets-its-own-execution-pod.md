@@ -20,6 +20,8 @@ The server keeps one row per Pod: its Scratch Space, its Task, a generation, a s
 
 - The Runner and the in-Pod supervisor refuse any request whose generations do not match.
 - Fold and Drive publication check the Task generation in their database transaction.
+- A request for a newer generation of the same Layer is adopted only on these routes: `/v2/pods/ensure`, `/v2/pods/delete`, `/v2/runs/stop`, `/v2/runs/stop_sessions`, `/v2/layer/checkpoint` and `/v2/layer/quiesce`. Any other route, another Layer or an older generation is refused as `stale_generation`.
+- Adopting a placement stops the previous placement's Pod (`pod_lost`) before the request runs. This is safe because the server has already advanced the generation, so the old incarnation is fenced and its commands are refused.
 - The Runner renews each lease every 10 s. After 30 s without a renewal the Pod is lost and its generation advances.
 - Commands in flight are reported as interrupted with an unknown outcome and are not replayed. The Runner-local epoch is gone.
 

@@ -459,3 +459,4 @@ async fn staging_extends_a_live_provisioning_lease_and_never_revives_a_lapsed_on
 	store.extend_staging_leases(Uuid::new_v4()).await.unwrap();
 	assert_eq!(lease().await, Some(soon));
 }
+mod stint_rebase;

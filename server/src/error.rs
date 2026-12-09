@@ -121,6 +121,10 @@ pub enum Error {
 	PodOutage(aidash_application::ports::capabilities::execution_pod::PodOutage),
 	#[error(transparent)]
 	RunnerTimeout(aidash_application::ports::capabilities::execution_pod::RunnerTimeout),
+	/// A Runner call failed and the caller needs the typed cause, for example to
+	/// pin a Stint Rebase instead of retrying it. Anywhere else it reads as [`Error::External`].
+	#[error(transparent)]
+	Runner(aidash_application::ports::capabilities::execution_pod::ExecutionPodError),
 	#[error(transparent)]
 	McpListing(aidash_application::ports::tools::ListFailure),
 	#[error(transparent)]
@@ -864,6 +868,7 @@ impl From<Error> for aidash_application::Error {
 			Error::DependencyWait(error) => Self::Port(Box::new(error)),
 			Error::PodOutage(error) => Self::Port(Box::new(error)),
 			Error::RunnerTimeout(error) => Self::Port(Box::new(error)),
+			Error::Runner(error) => Self::External(error.to_string()),
 			Error::McpListing(error) => error.into(),
 			Error::McpSessionMemoryShort(error) => Self::Port(Box::new(error)),
 			Error::Json(error) => Self::Json(error),

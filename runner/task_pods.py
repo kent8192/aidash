@@ -4,6 +4,7 @@ from collections import defaultdict
 import json
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -200,6 +201,19 @@ def allocation_key(binding):
     return 'task-' + '-'.join(str(binding[k]) for k in ('pod_id', 'pod_generation'))
 
 
+def refuse_stale(path, pod, previous, binding, check):
+    """Log one line for a refused placement, so a looping Stint shows which check refused it."""
+    marker = (previous['pod_generation'], previous['task_generation']) if previous else None
+    print(
+        f"Task Pod stale_generation: route={path} pod_id={pod} "
+        f"marker(pod_generation, task_generation)={marker} "
+        f"request(pod_generation, task_generation)="
+        f"{(binding['pod_generation'], binding['task_generation'])} check={check}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 class TaskPods:
     def __init__(self, runner):
         import threading
@@ -308,6 +322,10 @@ class TaskPods:
                     binding
                 )
                 if not same_layer or not (next_generation or pool_claim):
+                    refuse_stale(
+                        path, pod, previous, binding,
+                        'the marker is another Layer or the request is not a newer generation',
+                    )
                     raise ExecutionPodError('stale_generation', 'Task Pod placement has changed')
             if path == '/v2/layer/checkpoint' and previous is None and body.get('snapshot') is not True:
                 self.confirm(key, body['lease_expires_at'])
@@ -366,7 +384,12 @@ class TaskPods:
                     '/v2/runs/stop',
                     '/v2/runs/stop_sessions',
                     '/v2/layer/checkpoint',
+                    '/v2/layer/quiesce',
                 ):
+                    refuse_stale(
+                        path, pod, previous, binding,
+                        'the route may not adopt a newer placement',
+                    )
                     raise ExecutionPodError('stale_generation', 'Task Pod placement has changed')
                 self.confirm(key, body['lease_expires_at'])
                 if previous and not claim:

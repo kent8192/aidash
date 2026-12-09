@@ -1,5 +1,5 @@
 import base64
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr
 import hashlib
 import io
 import json
@@ -248,6 +248,63 @@ class TaskPodTests(TestCase):
         for bad in ({'cpu_millis': 1000}, dict(capacity, cpu_millis=0), dict(capacity, memory_bytes='2G')):
             with self.assertRaisesRegex(ValueError, 'capacity'):
                 placement(dict(task, capacity=bad), task['task_id'])
+    def quiesce_manager(self):
+        stopped = []
+        local_root = self.root / 'controller'
+        local_root.mkdir()
+        controller = SimpleNamespace(
+            backend=SimpleNamespace(root=local_root),
+            stop=lambda key, **kwargs: stopped.append((key, kwargs)),
+        )
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        manager.controller = lambda _: controller
+        manager.forget = lambda _: None
+        return manager, stopped
+
+    def send(self, manager, route, task, **body):
+        return manager.request(
+            task['task_id'],
+            route,
+            {'placement': task, 'lease_expires_at': int(time.time()) + 30, **body},
+            lambda _controller, _path, _body: {'quiescent': True},
+        )
+
+    def test_quiesce_adopts_a_newer_placement_of_the_same_layer_and_stops_the_old_pod(self):
+        task = binding()
+        manager, stopped = self.quiesce_manager()
+        self.send(manager, '/v2/pods/ensure', task)
+        newer = dict(task, pod_generation=2, task_generation=2)
+        self.assertEqual(self.send(manager, '/v2/layer/quiesce', newer), {'quiescent': True})
+        self.assertEqual(
+            stopped, [(allocation_key(task), {'reason': 'pod_lost'})]
+        )
+        marker = json.loads((self.root / 'task-pods' / task['pod_id'] / 'placement.json').read_bytes())
+        self.assertEqual(marker['pod_generation'], 2)
+        self.assertEqual(marker['task_generation'], 2)
+
+    def test_quiesce_still_refuses_other_layers_and_older_or_equal_generations(self):
+        from execution_pod import ExecutionPodError
+
+        task = binding()
+        manager, stopped = self.quiesce_manager()
+        newer = dict(task, pod_generation=2, task_generation=2)
+        self.send(manager, '/v2/pods/ensure', newer)
+        for bad, check in [
+            (dict(newer, layer_id=str(uuid4()), pod_generation=3, task_generation=3), 'another Layer'),
+            (task, 'not a newer generation'),
+            (dict(newer, task_generation=1, pod_generation=3), 'not a newer generation'),
+            (dict(newer, pod_generation=2, task_generation=2, scratch_space_id=str(uuid4())), None),
+        ]:
+            logged = io.StringIO()
+            with redirect_stderr(logged), self.assertRaisesRegex(
+                ExecutionPodError, 'placement has changed'
+            ):
+                self.send(manager, '/v2/layer/quiesce', bad)
+            if check:
+                self.assertIn('route=/v2/layer/quiesce', logged.getvalue())
+                self.assertIn(f"pod_id={task['pod_id']}", logged.getvalue())
+                self.assertIn('marker(pod_generation, task_generation)=(2, 2)', logged.getvalue())
+        self.assertEqual(stopped, [])
 
     def test_empty_pool_claim_keeps_pod_and_pvc(self):
         from runner_journal import save

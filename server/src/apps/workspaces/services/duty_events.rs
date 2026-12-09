@@ -481,7 +481,10 @@ pub(super) async fn deliver_pending(f: &Federation) -> Result<bool> {
 /// the start or an unavailable peer, which would otherwise answer 409 or 500.
 /// A database outage already answers 503.
 pub(crate) fn sender_retries(error: &Error) -> bool {
-	matches!(error, Error::Conflict(_) | Error::External(_)) && !super::duties::refused(error)
+	matches!(
+		error,
+		Error::Conflict(_) | Error::External(_) | Error::Runner(_)
+	) && !super::duties::refused(error)
 }
 
 /// What delivering an event did in the Requester's transaction.
