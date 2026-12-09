@@ -1177,6 +1177,10 @@ _Avoid_: sandbox, overlay, working copy, Working Area (removed), scratch directo
 The content of a Scratch Space that every Task in it sees, read-only: what completed Tasks Folded there, on top of the Space's image. A Task sees the version that was current when it started, and takes in newer changes it did not touch itself at the start of each Stint.
 _Avoid_: shared directory, base image (the image alone), snapshot (fine in prose)
 
+**Stint Rebase** (#1426):
+Taking newer Space Base changes into a Task Layer at the start of a Stint. When it cannot run, the Task stays pinned to its previous Space Base and the Rebase is retried at the next Stint. Fold is the opposite direction: a completed Task's changes going into the Space Base.
+_Avoid_: stint fold
+
 **Shared Directory** (#1240):
 The directory of a Scratch Space (`/work/shared`) that Tasks choose to write when they mean to share something, such as a common clone or tool. What a Task writes there reaches the Space Base when the Task completes, and the last Task to complete wins; it is never shared while Tasks run.
 _Avoid_: shared workspace, `/work/shared` (fine in prose), cache (caches are shared differently)
