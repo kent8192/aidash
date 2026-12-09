@@ -638,6 +638,45 @@ async fn a_stale_placement_waits_for_a_new_pod_and_then_ends_the_command_unsent(
 }
 
 #[tokio::test]
+async fn space_base_staging_waits_without_running_the_stale_placement_clock() {
+	// #1424: a transfer that outlasts a lease must not eat the 600 s placement wait.
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	repository.operation.lock().unwrap().result = json!({"placement_stale_since": 1.0});
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::SpaceBaseStaging,
+		message: "The Space Base is being sent to the Runner".into(),
+	});
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	{
+		let waiting = repository.operation.lock().unwrap();
+		assert_eq!(waiting.state, "prepared");
+		assert_eq!(waiting.result["waiting_reason"], "Space Base staging");
+		assert!(waiting.result.get("placement_stale_since").is_none());
+	}
+	assert!(runtime.requests.lock().unwrap().is_empty());
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state, "running");
+	assert!(active.result.get("waiting_reason").is_none());
+}
+
+#[tokio::test]
+async fn a_stalled_space_base_transfer_ends_the_command_unsent() {
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::SpaceBaseStagingStalled,
+		message: "no progress".into(),
+	});
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let ended = repository.operation.lock().unwrap();
+	assert_eq!(ended.state, "failed");
+	assert_eq!(ended.result["error"]["code"], "SPACE_BASE_STAGING_STALLED");
+	assert_eq!(ended.result["effects_may_have_occurred"], false);
+	assert!(runtime.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn admission_clears_what_the_command_waited_for() {
 	let (repository, runtime) = repository(operation(SHELL, "prepared"));
 	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {

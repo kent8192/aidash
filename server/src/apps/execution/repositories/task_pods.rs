@@ -686,6 +686,48 @@ impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
 			.await
 			.map_err(Into::into)
 	}
+
+	async fn extend_staging_leases(&self, space: Uuid) -> aidash_application::Result<()> {
+		extend_staging(self, space).await.map_err(Into::into)
+	}
+}
+
+/// A Space Base segment the Runner accepted counts as a Runner observation
+/// (ADR 0195): extend the live lease of each Task Pod still provisioning for the
+/// Space. A lapsed lease is never revived, because `maintain()` may already have
+/// ended that incarnation.
+async fn extend_staging(store: &Store, space: Uuid) -> Result<()> {
+	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+	let mut tx = store
+		.control_pool
+		.begin(&TenancyScope::Deployment(
+			DeploymentScopeReason::CapabilityMaintenance,
+		))
+		.await?;
+	let now = Utc::now();
+	let pods = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.filter(TaskPod::field_state().eq("provisioning".to_owned()))
+		.filter(TaskPod::field_task_id().is_not_null())
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?;
+	for mut pod in pods {
+		let Some(lease) = pod.lease_expires_at.filter(|lease| *lease > now) else {
+			continue;
+		};
+		let extended = now + LEASE_DURATION;
+		if extended > lease {
+			pod.lease_expires_at = Some(extended);
+			TaskPod::objects()
+				.save_with_executor(&mut *tx, &pod)
+				.await
+				.map_err(DbError::from)?;
+		}
+	}
+	tx.commit().await?;
+	Ok(())
 }
 
 async fn lookup(

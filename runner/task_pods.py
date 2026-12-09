@@ -317,7 +317,7 @@ class TaskPods:
                     # mounted Layer or an existing claim, there are no bytes to upload.
                     UUID(body['stint_id'])
                     return {'local': False}
-            if path in ('/v2/base/has', '/v2/base/chunk', '/v2/layer/prune-chunk'):
+            if path == '/v2/layer/prune-chunk':
                 from base_transfer import receive
 
                 self.confirm(key, body['lease_expires_at'])
@@ -489,8 +489,11 @@ class TaskPods:
         self.controllers.pop(allocation_key(binding), None)
         self.deadlines.pop((binding['pod_id'], binding['pod_generation']), None)
 
+    def space_staging(self, space):
+        return self.root / 'base-transfer' / space
+
     def staging(self, binding):
-        return self.root / 'base-transfer' / binding['scratch_space_id'] / binding['base_manifest']
+        return self.space_staging(binding['scratch_space_id'])
 
     def materialize(self, backend, guard, request):
         from base_transfer import materialize
