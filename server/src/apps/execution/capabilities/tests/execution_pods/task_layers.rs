@@ -361,3 +361,146 @@ async fn a_participant_who_does_not_administer_the_space_discards_an_unsaved_lay
 	assert_eq!(by.as_deref(), Some("alice"));
 	p.close().await;
 }
+
+/// ADR 0194, #1384: a Topology restart replaces a Participant's Task, and the
+/// new Task takes over the old Task's Layer, volume included, with a notice
+/// for its first Stint. The fake Runner stands in for the real Pods the
+/// ignored live scenario needs (#1425).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future] pod: Pod) {
+	let p = pod.await;
+	let _capabilities = CapabilityWorker::start(&p);
+	let address =
+		aidash_domain::nodes::NodeAddress::derived(p.f.config.deployment.as_str(), "acme");
+	let mut policy = serde_json::from_value(p.policy.clone()).unwrap();
+	aidash_application::registry::system::install_subjects(&mut policy, &address);
+	common::replace_policy(&p.f.store, "acme", json!(policy)).await;
+	let doc = json!({
+		"participants":[{"id":"worker","agent":"research@1.1.0","why":"standard"}],
+		"shape":{"one":"worker","why":"standard"},"threads":[],
+		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"
+	});
+	let (status, opened) = p
+		.post(
+			"/api/threads",
+			json!({
+				"request":"Keep a file across a restart.",
+				"node":address.node,
+				"task_model":{"model":{"id":"model","version":"1.0.0"}}
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{opened}");
+	let root: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+	p.runner.script([
+		call("goal_propose", json!({"goal":"Keep a file across a restart."})),
+		call("topology_apply", json!({"document":doc.to_string()})),
+		call("work_handoff", json!({"instruction":"Write the file."})),
+		// The first worker starts a command that does not end, which places its Pod.
+		call(
+			"shell",
+			json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"sleep 600","timeout_seconds":900}),
+		),
+	]);
+	let harness = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+	let pool = p.f.store.pool.fixture_driver();
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+	// The first worker's Task and its Layer.
+	let (old_task, layer) = loop {
+		let found: Option<(Uuid, Uuid)> = sqlx::query_as(
+			"SELECT l.task_id, l.id FROM execution_task_layers l JOIN tasks t ON t.id = l.task_id WHERE t.title = 'worker'",
+		)
+		.fetch_optional(pool)
+		.await
+		.unwrap();
+		if let Some(found) = found {
+			break found;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the first worker never got a Layer"
+		);
+		if !harness.worker_once().await.unwrap() {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	};
+	let old_run: Uuid = sqlx::query_scalar("SELECT id FROM task_executions WHERE task_id = $1")
+		.bind(old_task)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	let (status, stopped) = p
+		.post(
+			&format!("/api/executions/{old_run}/control"),
+			json!({"action":"cancel"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{stopped}");
+	// The Conductor restarts the stopped worker with the same Topology.
+	p.runner.script([
+		call(
+			"topology_apply",
+			json!({"document":doc.to_string(),"revision":1}),
+		),
+		call("work_handoff", json!({"instruction":"Read the file."})),
+	]);
+	let (status, message) = p
+		.post(
+			&format!("/api/threads/{root}/channel-messages"),
+			json!({"content":"The worker stopped. Start it again.","idempotency_key":Uuid::new_v4()}),
+		)
+		.await;
+	assert_eq!(status, 200, "{message}");
+	aidash_server::apps::workspaces::services::reopening::sweep(&p.f)
+		.await
+		.unwrap();
+	let owner = loop {
+		let owner: Uuid =
+			sqlx::query_scalar("SELECT task_id FROM execution_task_layers WHERE id = $1")
+				.bind(layer)
+				.fetch_one(pool)
+				.await
+				.unwrap();
+		if owner != old_task {
+			break owner;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the Layer stayed with the stopped Task"
+		);
+		if !harness.worker_once().await.unwrap() {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	};
+	let (old_status, new_title): (String, String) = sqlx::query_as(
+		"SELECT (SELECT status FROM tasks WHERE id = $1), (SELECT title FROM tasks WHERE id = $2)",
+	)
+	.bind(old_task)
+	.bind(owner)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	assert_eq!(old_status, "CANCELLED");
+	assert_eq!(
+		new_title, "worker",
+		"the restarted Participant owns the Layer"
+	);
+	let (notices, pods): (Value, i64) = sqlx::query_as(
+		"SELECT stint_notices, (SELECT count(*) FROM execution_task_pods WHERE layer_id = $1) FROM execution_task_layers WHERE id = $1",
+	)
+	.bind(layer)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	assert!(
+		notices.to_string().contains(&format!(
+			"This Task continues in the Task Layer of Task {old_task}, which the Topology restart replaced."
+		)),
+		"{notices}"
+	);
+	assert_eq!(pods, 1, "the volume's Pod went with the Layer");
+	p.close().await;
+}
