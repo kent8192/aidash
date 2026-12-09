@@ -1176,7 +1176,7 @@ The structure of one Subnode: its Participants, the Threads that link them, who 
 _Avoid_: shape (one part of it), team structure, Graph View (the picture of it), Cluster Node topology
 
 **Work Queue** (ADR 0193, #1403):
-A named queue bound to a position in a Topology's shape whose structured Task items run as independent child Tasks. It is not a shape: it appears only as the value of `parallel` or as a `star` spoke, and the structure is the shape around it. Its concurrency grows with healthy model responses and shrinks on congestion signals, never on how items turn out. Each item succeeds when its Goal is met, taken from the item's own Completion Criteria or else the queue's, and completed items Fold their Task Layers before a combined manifest returns.
+A named queue bound to a position in a Topology's shape whose structured Task items run as independent child Tasks. It is not a shape: it appears only as the value of `parallel` or as a `star` spoke, and the structure is the shape around it. Its concurrency grows with healthy model responses and shrinks on congestion signals, never on how items turn out. Each item succeeds when its Goal is met, taken from the item's own Completion Criteria or else the queue's, and completed items Fold their Task Layers before a combined manifest returns. A stopped Card's queues close and dispatch nothing new.
 _Avoid_: Worker Pool, Batch, Job Queue
 
 **External Agent** (the ACP delegation ADR proposed in #1321, ADR 0193):

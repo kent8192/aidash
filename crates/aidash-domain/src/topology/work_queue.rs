@@ -793,9 +793,11 @@ impl WorkQueueState {
 		}
 	}
 
-	/// Cancel all pending items and mark the queue stopped (used for `Stop this flow`).
-	/// Returns child Task IDs of currently running items so the host propagates cancellation.
-	pub fn stop_flow(&mut self, reason: &str) -> Vec<uuid::Uuid> {
+	/// Close the queue: nothing new is enqueued or dispatched, and every
+	/// unsettled item reads cancelled. A Flow stop, a Card stop and a cancelled
+	/// Conductor Run all close queues this way (#1408, #1396). Returns the child
+	/// Task IDs of the items that were under way, whose Runs the host cancels.
+	pub fn close(&mut self, reason: &str) -> Vec<uuid::Uuid> {
 		self.stopped = true;
 		self.cancel_pending(reason);
 		let mut running_tasks = Vec::new();
@@ -1239,7 +1241,7 @@ mod tests {
 	}
 
 	#[test]
-	fn stop_flow_cancels_pending_and_returns_running_child_tasks() {
+	fn close_cancels_pending_and_returns_running_child_tasks() {
 		let mut q = WorkQueueState::new("slide-sections", None);
 		q.enqueue_wave(None, vec![spec("ch-01"), spec("ch-02"), spec("ch-03")])
 			.unwrap();
@@ -1248,9 +1250,13 @@ mod tests {
 		let t2 = uuid::Uuid::new_v4();
 		q.bind_child_task(&batch[0], t1);
 		q.bind_child_task(&batch[1], t2);
-		let running = q.stop_flow("User stopped flow");
+		let running = q.close("User stopped flow");
 		assert_eq!(running.len(), 2);
 		assert!(running.contains(&t1) && running.contains(&t2));
 		assert_eq!(q.manifest("wave-1").cancelled, 3);
+		// A closed queue dispatches and accepts nothing more.
+		assert!(q.next_dispatch_batch(8, BudgetPressure::Normal).is_empty());
+		assert_eq!(q.runnable_count(), 0);
+		assert!(q.enqueue_wave(None, vec![spec("ch-04")]).is_err());
 	}
 }

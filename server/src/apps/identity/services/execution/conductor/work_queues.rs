@@ -1147,7 +1147,9 @@ pub(crate) async fn settle_in_tx(
 		q.state
 			.items
 			.iter()
-			.find(|(_, rec)| rec.child_task_id == Some(task.id))
+			// A closed queue already reads the item cancelled; a Run that
+			// finishes after the stop does not reopen it (#1408).
+			.find(|(_, rec)| rec.child_task_id == Some(task.id) && !rec.status.is_terminal())
 			.map(|(item_id, _)| (q_name.clone(), item_id.clone()))
 	});
 	let Some((queue_name, item_id)) = target else {
@@ -1596,9 +1598,11 @@ async fn evaluate_card(f: &Federation, tenant: &str, root_thread_id: Uuid) -> Re
 	card_pass(f, &scope, root_thread_id, creator_run_id, true).await
 }
 
-/// Cancel all pending items in every Work Queue on `root_thread_id` and return
-/// all running child Task IDs so `Stop this flow` propagates cancellation.
-pub(crate) async fn stop_flow_queues(
+/// Close every Work Queue of the team on `root_thread_id` and return the child
+/// Task IDs of the items that were under way, whose Runs the caller cancels.
+/// `Stop this flow`, a Card stop and a cancelled Conductor Run all use it
+/// (#1408, #1396).
+pub(crate) async fn close_queues(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	root_thread_id: Uuid,
 	reason: &str,
@@ -1623,7 +1627,7 @@ pub(crate) async fn stop_flow_queues(
 	}
 	let mut running_tasks = Vec::new();
 	for queue_rt in state.runtime.queues.values_mut() {
-		running_tasks.extend(queue_rt.state.stop_flow(reason));
+		running_tasks.extend(queue_rt.state.close(reason));
 		emit_queue_gauges(&queue_rt.state);
 	}
 	native::query(
@@ -1636,6 +1640,29 @@ pub(crate) async fn stop_flow_queues(
 	.execute(tx)
 	.await?;
 	Ok(running_tasks)
+}
+
+/// The Runs of `tasks` that are neither ended nor already cancelled.
+pub(crate) async fn live_runs(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tasks: &[Uuid],
+) -> Result<Vec<Uuid>> {
+	if tasks.is_empty() {
+		return Ok(Vec::new());
+	}
+	let runs: Vec<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("task_id").is_in(tasks.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+			.and_where(Expr::col("control").ne("CANCELLED"))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(tx)
+	.await?;
+	Ok(runs)
 }
 
 #[cfg(test)]
@@ -1851,7 +1878,7 @@ mod tests {
 	}
 
 	#[test]
-	fn initial_consecutive_failure_circuit_breaker_and_stop_flow() {
+	fn initial_consecutive_failure_circuit_breaker_and_close() {
 		let doc = star_queued_doc();
 		let caps = limits(Some(2));
 		let mut runtime = teams::Runtime::default();
@@ -1884,7 +1911,7 @@ mod tests {
 		assert_eq!(q.state.runnable_count(), 0);
 		assert!(q.state.next_dispatch_batch(admit()).is_empty());
 
-		// Also verify stop_flow cancels pending & returns running task IDs.
+		// Also verify close cancels pending & returns running task IDs.
 		let mut runtime2 = teams::Runtime::default();
 		sync_queues(&doc, &caps, &mut runtime2).unwrap();
 		let q2 = runtime2.queues.get_mut("sections").unwrap();
@@ -1896,7 +1923,7 @@ mod tests {
 		let t2 = Uuid::new_v4();
 		q2.state.bind_child_task(&batch[0], t1);
 		q2.state.bind_child_task(&batch[1], t2);
-		let to_cancel = q2.state.stop_flow("User clicked Stop this flow");
+		let to_cancel = q2.state.close("User clicked Stop this flow");
 		assert_eq!(to_cancel, vec![t1, t2]);
 		assert_eq!(q2.state.items["x3"].status, QueueItemStatus::Cancelled);
 	}

@@ -287,7 +287,7 @@ impl TenantAdministrations {
 				let Some(root_thread_id) = row else {
 					return Ok(Vec::new());
 				};
-				crate::authorization::execution::conductor::work_queues::stop_flow_queues(
+				crate::authorization::execution::conductor::work_queues::close_queues(
 					tx,
 					root_thread_id,
 					"Flow stopped by user",

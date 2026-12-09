@@ -28,6 +28,10 @@ pub(crate) struct Runtime {
 	pub(super) conductor: Option<Uuid>,
 	#[serde(default)]
 	pub queues: BTreeMap<String, work_queues::WorkQueueRuntime>,
+	/// Why the team was stopped. A stopped team starts nothing again: its
+	/// queues stay closed and a seat generated later gets no Run (#1408).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stopped: Option<String>,
 }
 
 impl Saved {
@@ -210,7 +214,7 @@ async fn link(
 /// End a Participant's Task that a Topology change replaced or removed (#1384
 /// decision 5). Cancelling the Run alone left the Task RUNNING, so it never
 /// Folded, never pruned and kept its volume. A completed Task keeps its status.
-async fn end_replaced_task(access: &mut Access, f: &Federation, id: Uuid) -> Result<()> {
+pub(super) async fn end_replaced_task(access: &mut Access, f: &Federation, id: Uuid) -> Result<()> {
 	let task: aidash_domain::Task = crate::database::query_as(
 		&Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
@@ -1953,6 +1957,14 @@ pub(crate) async fn generated(
 		} else {
 			Err(Error::Forbidden)
 		};
+	}
+	if state.runtime.stopped.is_some() {
+		// The team was stopped while this seat awaited generation: the new
+		// Run ends at once instead of starting work for a stopped Card (#1408).
+		f.store
+			.control_in(&mut access.tx, id, aidash_domain::RunControlAction::Cancel)
+			.await?;
+		return Ok(());
 	}
 	park(access, f, id, member.role_prompt.clone()).await?;
 	member.run = Some(id);
