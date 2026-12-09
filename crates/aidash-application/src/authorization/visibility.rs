@@ -67,7 +67,6 @@ pub async fn local_run_visible(
 	run: &RunMetadata,
 ) -> Result<bool> {
 	if !local_base_visible(scope, run).await? {
-		tracing::warn!(run_id = %run.id, "local base visibility refused (#1428 rig trace)");
 		let held = scope.take_row_silence();
 		if held.is_some() {
 			let rest = scope.run_reads(run.id).await?;
