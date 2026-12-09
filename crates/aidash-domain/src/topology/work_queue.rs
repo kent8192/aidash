@@ -245,6 +245,21 @@ impl AimdScaler {
 		self.round_started_at = Some(now);
 	}
 
+	/// Start a new round when the scaler missed evaluation passes (#1457).
+	/// A failed or skipped pass rolls back and leaves `round_started_at`
+	/// stale; the gap was not observed, so it must not count as a quiet round.
+	/// Call before `evaluate`; a congestion signal in that pass still halves.
+	pub fn restart_round_after_gap(
+		&mut self,
+		last_evaluated_at: Option<DateTime<Utc>>,
+		max_gap: chrono::Duration,
+		now: DateTime<Utc>,
+	) {
+		if last_evaluated_at.is_some_and(|at| now - at > max_gap) {
+			self.reset_round(now);
+		}
+	}
+
 	/// Apply one evaluation pass. Grows at most one step per call.
 	pub fn evaluate(&mut self, signals: ScalingSignals, now: DateTime<Utc>) -> ScalingChange {
 		if let Some(congestion) = signals.congestion {
@@ -1110,6 +1125,48 @@ mod tests {
 		assert!(!q.window_full());
 		q.next_dispatch_batch(admit(t(0)));
 		assert!(q.window_full());
+	}
+
+	#[test]
+	fn a_missed_evaluation_gap_is_not_a_quiet_round() {
+		// Arrange: a round opened at t(0); passes failed until t(1260).
+		let gap = chrono::Duration::seconds(15);
+		let mut scaler = AimdScaler::from_limit(None);
+		scaler.evaluate(full(0), t(0));
+		// Act
+		scaler.restart_round_after_gap(Some(t(5)), gap, t(1260));
+		let change = scaler.evaluate(full(0), t(1260));
+		// Assert
+		assert_eq!(change, ScalingChange::Unchanged);
+		assert_eq!(scaler.current_limit, 4);
+		// An observed quiet round after the restart still grows.
+		scaler.restart_round_after_gap(Some(t(1315)), gap, t(1320));
+		scaler.evaluate(full(0), t(1320));
+		assert_eq!(scaler.current_limit, 8);
+	}
+
+	#[test]
+	fn a_short_gap_keeps_the_round_and_congestion_after_a_gap_still_halves() {
+		// Arrange
+		let gap = chrono::Duration::seconds(15);
+		let mut scaler = AimdScaler::from_limit(None);
+		scaler.evaluate(full(0), t(0));
+		// Act / Assert: within the gap the round is kept and grows.
+		scaler.restart_round_after_gap(Some(t(55)), gap, t(60));
+		scaler.evaluate(full(0), t(60));
+		assert_eq!(scaler.current_limit, 8);
+		// Congestion after a long gap still halves.
+		scaler.restart_round_after_gap(Some(t(60)), gap, t(1000));
+		let change = scaler.evaluate(congested(None), t(1000));
+		assert_eq!(
+			change,
+			ScalingChange::Decreased {
+				from: 8,
+				to: 4,
+				kind: CongestionKind::Throttle
+			}
+		);
+		assert_eq!(scaler.current_limit, 4);
 	}
 
 	#[test]
