@@ -2,6 +2,8 @@ import { useState } from "react";
 import { useI18n } from "../ui";
 import {
   memberKind,
+  roundsOf,
+  type LoadBalancing,
   type Topology,
   type Member,
   type Link,
@@ -130,23 +132,100 @@ function Names({
     </fieldset>
   );
 }
+/// The live Thread whose person-owned queue limits this editor may change.
+/// Absent while editing a Saved Topology: a person sets the limit for the
+/// Thread after starting it (ADR 0193).
+export type LimitEditor = {
+  limits: import("./api").QueueLimit[];
+  save: (
+    queue: string,
+    limit: { max_concurrency: number; why_limit: string } | null,
+    expected_revision: number,
+  ) => void;
+};
+function QueueLimitFields({
+  queue,
+  editor,
+  why,
+}: {
+  queue: string;
+  editor: LimitEditor;
+  why: string;
+}) {
+  const { t } = useI18n();
+  const current = editor.limits.find((limit) => limit.queue === queue);
+  return (
+    <>
+      <p className="text-xs text-muted-foreground">{t("topLimitPersonOnly")}</p>
+      <TextField
+        label={t("topMaxConcurrency")}
+        value={current ? String(current.max_concurrency) : ""}
+        save={(raw) => {
+          const expected_revision = current?.revision ?? 0;
+          const trimmed = raw.trim();
+          if (!trimmed) {
+            if (current) editor.save(queue, null, expected_revision);
+            return;
+          }
+          const parsed = Number(trimmed);
+          if (!Number.isSafeInteger(parsed) || parsed < 1) return;
+          editor.save(
+            queue,
+            {
+              max_concurrency: parsed,
+              why_limit: current?.why_limit ?? why,
+            },
+            expected_revision,
+          );
+        }}
+      />
+      <TextField
+        label={t("topWhyLimit")}
+        value={current?.why_limit ?? ""}
+        save={(why_limit) => {
+          if (!current || !why_limit.trim()) return;
+          editor.save(
+            queue,
+            { max_concurrency: current.max_concurrency, why_limit },
+            current.revision,
+          );
+        }}
+      />
+      {current && (
+        <p className="text-xs text-muted-foreground">
+          {t("topLimitSetBy")} {current.updated_by}
+        </p>
+      )}
+    </>
+  );
+}
 export function StructureFields({
   doc,
   change,
+  limit,
+  maxRounds,
 }: {
   doc: Topology;
   change: (doc: Topology) => void;
+  limit?: LimitEditor;
+  maxRounds?: number;
 }) {
   const { t } = useI18n();
   const [unit, choose] = useState(""),
     [newId, setId] = useState("");
   const p = doc.participants.find((el) => "p/" + el.id === unit),
-    l = doc.threads.find((el) => "t/" + el.id === unit);
+    l = doc.threads.find((el) => "t/" + el.id === unit),
+    q = (doc.load_balancing ?? []).find((el) => "q/" + el.queue === unit);
   const ids = doc.participants.map((el) => el.id);
+  const rounds = roundsOf(doc.shape);
+  const trimmedId = newId.trim();
   const available =
-    !!newId.trim() &&
-    !ids.includes(newId.trim()) &&
-    !doc.threads.some((el) => el.id === newId.trim());
+    !!trimmedId &&
+    !ids.includes(trimmedId) &&
+    !doc.threads.some((el) => el.id === trimmedId);
+  const availableQueue =
+    !!trimmedId &&
+    !(doc.load_balancing ?? []).some((el) => el.queue === trimmedId);
   const saveMember = (member: Member) =>
     change({
       ...doc,
@@ -157,50 +236,75 @@ export function StructureFields({
       ...doc,
       threads: doc.threads.map((el) => (el === l ? thread : el)),
     });
-  const select = (group: "p" | "t") => {
-    const id = newId.trim();
-    if (!available) return;
-    if (group === "p")
+  const saveLoadBalancing = (entry: LoadBalancing) =>
+    change({
+      ...doc,
+      load_balancing: (doc.load_balancing ?? []).map((el) =>
+        el === q ? entry : el,
+      ),
+    });
+  const select = (group: "p" | "t" | "q") => {
+    if (group === "q") {
+      if (!availableQueue) return;
       change({
         ...doc,
-        participants: [
-          ...doc.participants,
-          { id, agent: "", role: "", why: "" },
-        ],
-      });
-    else
-      change({
-        ...doc,
-        threads: [
-          ...doc.threads,
+        load_balancing: [
+          ...(doc.load_balancing ?? []),
           {
-            id,
-            participants: [],
-            writers: [],
-            ask: [],
-            pass: [],
+            queue: trimmedId,
+            scaling: { mode: "dynamic" },
+            completion_criteria: "",
             why: "",
           },
         ],
       });
+    } else {
+      if (!available) return;
+      if (group === "p")
+        change({
+          ...doc,
+          participants: [
+            ...doc.participants,
+            { id: trimmedId, agent: "", why: "" },
+          ],
+        });
+      else
+        change({
+          ...doc,
+          threads: [
+            ...doc.threads,
+            {
+              id: trimmedId,
+              participants: [],
+              writers: [],
+              ask: [],
+              pass: [],
+              why: "",
+            },
+          ],
+        });
+    }
     setId("");
-    choose(group + "/" + id);
+    choose(group + "/" + trimmedId);
   };
   const replace = (kind: string) => {
     if (!p) return;
-    const { id, role, why, model } = p;
-    const reference =
-      kind === "draft"
-        ? { draft: { policy: "", instructions: "" } }
-        : { [kind]: "" };
+    const { id, why, model } = p;
     saveMember({
       id,
-      role,
       why,
-      model: kind === "agent" || kind === "draft" ? model : undefined,
-      ...reference,
+      ...(kind === "agent" && model ? { model } : {}),
+      [kind]: "",
     } as Member);
   };
+  const memberValue = (member: Member) =>
+    "agent" in member
+      ? member.agent
+      : "external_agent" in member
+        ? member.external_agent
+        : "person" in member
+          ? member.person
+          : member.node;
   return (
     <details className="rounded border p-2">
       <summary>{t("topStructure")}</summary>
@@ -223,6 +327,11 @@ export function StructureFields({
                 Thread · {el.id}
               </option>
             ))}
+            {(doc.load_balancing ?? []).map((el) => (
+              <option key={"q/" + el.queue} value={"q/" + el.queue}>
+                {t("workQueue")} · {el.queue}
+              </option>
+            ))}
           </select>
         </label>
         {p && (
@@ -234,41 +343,19 @@ export function StructureFields({
                 value={memberKind(p)}
                 onChange={(e) => replace(e.target.value)}
               >
-                {["agent", "draft", "person", "node"].map((k) => (
+                {["agent", "external_agent", "person", "node"].map((k) => (
                   <option value={k} key={k}>
                     {t(k)}
                   </option>
                 ))}
               </select>
             </label>
-            {"draft" in p ? (
-              <>
-                {(["policy", "instructions"] as const).map((k) => (
-                  <TextField
-                    key={k}
-                    label={t(k)}
-                    value={p.draft[k]}
-                    save={(v) =>
-                      saveMember({ ...p, draft: { ...p.draft, [k]: v } })
-                    }
-                  />
-                ))}
-              </>
-            ) : (
-              <TextField
-                label={t("reference")}
-                value={
-                  "agent" in p ? p.agent : "person" in p ? p.person : p.node
-                }
-                save={(v) => saveMember({ ...p, [memberKind(p)]: v })}
-              />
-            )}
             <TextField
-              label={t("topRole")}
-              value={p.role}
-              save={(v) => saveMember({ ...p, role: v })}
+              label={t("reference")}
+              value={memberValue(p)}
+              save={(v) => saveMember({ ...p, [memberKind(p)]: v })}
             />
-            {("agent" in p || "draft" in p) && (
+            {"agent" in p && (
               <TextField
                 label={t("topFallbackModel")}
                 value={p.model ?? ""}
@@ -291,6 +378,9 @@ export function StructureFields({
               ids={l.participants}
               change={(v) => saveThread({ ...l, writers: v })}
             />
+            <p className="text-xs text-muted-foreground">
+              {t("topWritersApproval")}
+            </p>
             {(["ask", "pass"] as const).map((kind) => (
               <Traffic
                 key={l.id + kind}
@@ -334,13 +424,49 @@ export function StructureFields({
             )}
           </>
         )}
-        {p || l ? (
+        {rounds.length > 0 && (
+          <p className="text-xs text-muted-foreground">
+            {t("topRoundsPersonOnly")}
+            {maxRounds !== undefined ? ` · ${maxRounds}` : ""}
+          </p>
+        )}
+        {q && (
+          <>
+            <TextField
+              label={t("workQueue")}
+              value={q.queue}
+              save={(queue) => {
+                saveLoadBalancing({ ...q, queue });
+                choose("q/" + queue);
+              }}
+            />
+            <TextField
+              label={t("topCompletionCriteria")}
+              value={q.completion_criteria}
+              save={(completion_criteria) =>
+                saveLoadBalancing({ ...q, completion_criteria })
+              }
+            />
+            {limit ? (
+              <QueueLimitFields queue={q.queue} editor={limit} why={q.why} />
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                {t("topLimitPersonOnly")}
+              </p>
+            )}
+          </>
+        )}
+        {p || l || q ? (
           <>
             <TextField
               label={t("topWhy")}
-              value={(p ?? l)!.why}
+              value={(p ?? l ?? q)!.why}
               save={(why) =>
-                p ? saveMember({ ...p, why }) : l && saveThread({ ...l, why })
+                p
+                  ? saveMember({ ...p, why })
+                  : l
+                    ? saveThread({ ...l, why })
+                    : q && saveLoadBalancing({ ...q, why })
               }
             />
             <button
@@ -352,11 +478,20 @@ export function StructureFields({
                     ...doc,
                     participants: doc.participants.filter((el) => el !== p),
                   });
-                else
+                else if (l)
                   change({
                     ...doc,
                     threads: doc.threads.filter((el) => el !== l),
                   });
+                else if (q) {
+                  const next = (doc.load_balancing ?? []).filter(
+                    (el) => el !== q,
+                  );
+                  const updated = { ...doc };
+                  if (next.length) updated.load_balancing = next;
+                  else delete updated.load_balancing;
+                  change(updated);
+                }
                 choose("");
               }}
             >
@@ -392,7 +527,7 @@ export function StructureFields({
             onChange={(e) => setId(e.target.value)}
           />
         </label>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
             disabled={!available}
@@ -406,6 +541,13 @@ export function StructureFields({
             onClick={() => select("t")}
           >
             {t("topAddThread")}
+          </button>
+          <button
+            type="button"
+            disabled={!availableQueue}
+            onClick={() => select("q")}
+          >
+            {t("topAddLoadBalancing")}
           </button>
         </div>
       </div>

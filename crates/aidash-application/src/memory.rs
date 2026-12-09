@@ -561,7 +561,9 @@ impl Engine<'_> {
 			Err(
 				error @ (Error::SemanticUnavailable
 				| Error::RemoteSemantic(_)
-				| Error::External(_)
+				| Error::Upstream(_)
+				| Error::Internal(_)
+				| Error::Unavailable(_)
 				| Error::BudgetExhausted { .. }),
 			) => {
 				tracing::warn!(thread = %bank.thread, %error, "memory search by meaning skipped");

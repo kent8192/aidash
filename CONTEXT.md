@@ -131,7 +131,7 @@ The rule that repeating a check with the same outcome adds no new Authorization 
 _Avoid_: audit dedupe, audit sampling, deduplication
 
 **Read dependency**:
-Something a Run read, recorded with the Run: a Task, Message, memory record or definition, or an Agent it found on another Node. A Run's outputs are shown only to a reader who may still read every Read dependency of that Run and of the Runs it read from, and one held by another Node is confirmed with that Node, except an Agent found on another Node of the same Tenant, which that Tenant's policy decides without asking. When that Node does not answer, the output stays hidden and the reader is told the Node could not be reached; that is not a refusal. The exception is the Run that produced the output: it always sees its own outputs, because its own Read Recheck is what checks its Read dependencies.
+Something a Run read, recorded with the Run: a Task, Message, memory record or definition, or an Agent it found on another Node. A Run's outputs are shown only to a reader who may still read every Read dependency of that Run and of the Runs it read from, and one held by another Node is confirmed with that Node, except an Agent found on another Node of the same Tenant, which that Tenant's policy decides without asking. When that Node does not answer, the output stays hidden and the reader is told the Node could not be reached; that is not a refusal. The exception is the Run that produced the output: it always sees its own outputs, because its own Read Recheck is what checks its Read dependencies. What a Run wrote itself is never one of its own Read dependencies: reading it back brings in nothing from outside, however deep in the chain of Runs that Run sits.
 _Avoid_: provenance, taint, dependency (unqualified)
 
 **Unconfirmed item**:
@@ -264,7 +264,7 @@ A Deployment Administrator's pause or cancellation of one Run that this Deployme
 _Avoid_: emergency stop, kill, Run management (the route's name, which Tenant subjects also use)
 
 **Run Control**:
-A person's pause, resume or cancellation of a Run under their Tenant's own authority, or their declining the call it paused on. Pausing and cancelling never depend on what the Run has read and show nothing it contains; resuming and declining do depend on it, and resuming also on the Use Recheck.
+A person's pause, resume or cancellation of a Run under their Tenant's own authority, or their declining the call it paused on. Pausing and cancelling never depend on what the Run has read and show nothing it contains; resuming and declining do depend on it, and resuming also on the Use Recheck. Cancelling stops the Run; it never withdraws what the Run already handed to other Runs, which stay readable to those that received them.
 _Avoid_: Run management (the route's name)
 
 **Authority Change**:
@@ -684,6 +684,10 @@ _Avoid_: cache key, retrieval cache key, boundary
 **Outage**:
 A shared dependency failure. The affected Runs elect one representative to retry the dependency and wait for its result.
 
+**Throttle**:
+A provider response saying it cannot take the request now: 429, a 503 with Retry-After, or an overloaded response. The Run waits for the time the provider names without spending an attempt; a Work Queue lowers its concurrency.
+_Avoid_: rate limit error, outage (that is a Shared Outage)
+
 **Outage Wait**:
 A Run waiting without a worker for a dependency to recover. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it.
 
@@ -892,6 +896,10 @@ _Avoid_: tool outage, external error
 A tool call that may have reached its service but whose outcome Aidash never learned, because the worker stopped or the answer was lost after the request was sent. A replay-safe tool is called again under the same idempotency key; any other tool waits for a person to reconcile what the service did, told which of the two happened.
 _Avoid_: unfinished invocation, maybe-completed call
 
+**Unrecorded Call**:
+A tool call whose Run ended, or moved on without returning to it, before Aidash recorded its outcome. Nobody reconciles it and it is never made again; when the tool is not replay-safe, the Run's error says the call may have partly happened. Unlike an Uncertain Call, no Run waits on it.
+_Avoid_: abandoned call, orphaned invocation, stale invocation
+
 **Time Limit**:
 How long a command or Python cell may run, counted from the moment it starts. Preparing its sandbox does not count.
 _Avoid_: timeout, deadline (for the duration)
@@ -909,7 +917,7 @@ A command whose time limit has passed without Aidash being able to confirm that 
 _Avoid_: uncertain operation, lost command
 
 **Authority Pause**:
-A Run stopped because authority refuses a step: a policy denial or a missing Catalog Approval on its Node, for the Run or for the Agent it delegates to there, an agent setting or capability it lacks, another Node's policy asking for approval, or a Tenant Deletion. It names the tool or stage and the check that refused, and whose authority refused when it is not the Run's own, without the protected content, and resuming lets the step run once a person has changed that authority. A person may instead decline a tool call that certainly did not run, which makes it a Declined Call. A call whose arguments are wrong never causes one; that is a Rejected Call. A refusal that no change of authority could lift within the Run, because its Binding snapshot lacks what the step needs, must never cause one either.
+A Run stopped because authority refuses a step: a policy denial or a missing Catalog Approval on its Node, for the Run or for the Agent it delegates to there, an agent setting or capability it lacks, another Node's policy asking for approval, or a Tenant Deletion. It names the tool or stage and the check that refused, and whose authority refused when it is not the Run's own, without the protected content, and resuming lets the step run once a person has changed that authority. A person may instead decline a tool call that certainly did not run, which makes it a Declined Call. A call whose arguments are wrong never causes one; that is a Rejected Call. A refusal that no change of authority could lift within the Run, because its Binding snapshot lacks what the step needs, must never cause one either. Nor may a refusal that names no check: one that no person can lift, such as a read whose source was withdrawn, ends the Run with its reason instead of leaving it paused.
 _Avoid_: authorization blocked, execution authority denied (as a reason), Forbidden pause
 
 **Declined Call**:
@@ -1062,7 +1070,7 @@ One Agent's unbroken stretch of work on one Task, from waking until it goes to s
 _Avoid_: Run (its former name), session, shift, activation
 
 **Duty**:
-A standing responsibility in a Node that one Agent carries out for the person who set it up, with its mission, procedure, triggers, routing, budget, memory and its own Thread. It never completes and has no authority of its own: every Task it starts acts for its requester, and it stops when that person leaves until its named successor takes it over, becoming its requester while it stays stopped. Deleting its Thread stops it too; its requester's next edit or resume opens a new Thread for it, without the old Thread's memory. Its Tasks work in the Node's Scratch Space unless it names one of the Node's named spaces its requester may use (#1274). A Node may hold any number of Duties.
+A standing responsibility in a Node that one Agent carries out for the person who set it up, with its mission, procedure, triggers, routing, budget, memory and its own Thread. It never completes and has no authority of its own: every Task it starts acts for its requester, and it stops when that person leaves until its named successor takes it over, becoming its requester while it stays stopped. Deleting its Thread stops it too; its requester's next edit or resume opens a new Thread for it, without the old Thread's memory. Its Tasks work in the Node's Scratch Space unless it names one of the Node's named spaces its requester may use (#1274). Deleting that named space stops it, as does its requester no longer being allowed to use it; it resumes only once it names a space its requester may use. A Node may hold any number of Duties.
 _Avoid_: post, role, standing task, routine, watcher (one of its parts)
 
 **Root Task**:
@@ -1147,12 +1155,12 @@ _Avoid_: managed Thread, orchestrated Thread
 A top-level Thread without a Conductor: one started with an Agent as its Thread target, a Duty's Thread, or the Tenant Configurator's Thread. It keeps the behaviour of ADR 0140, and exists only until stage 3 of #1271.
 _Avoid_: legacy Thread, plain Thread
 
-**Participant** (Agents from stage 1; people and other Nodes from stage 3):
-A person, an Agent or another Node that takes part in a Thread.
-_Avoid_: member (a Tenant's member), subscriber
+**Participant** (Agents from stage 1; External Agents, people and other Nodes from stage 3; ADR 0192, ADR 0193):
+A person, an approved Agent, an approved External Agent, or another Node that takes part in a Thread. A Topology Participant references the definition by identifier and states why it is placed there; Agent instructions, roles, tools, Secrets, and models live on the Registry definition, while work-specific instructions belong to the Task. The Conductor names a model only for an Agent whose definition leaves the model unset.
+_Avoid_: member (a Tenant's member), subscriber, Draft Agent
 
 **Conductor** (from stage 1):
-The Built-in agent of a top-level Thread that proposes the Goal for the requester to approve, breaks the request into Tasks and decides each Task's Topology. It checks the returned work against the Goal before an independent Judge assesses the final answer.
+The Built-in agent of a top-level Thread that proposes the Goal for the requester to approve, breaks the request into Tasks and decides each Task's Topology and Work Queue declarations. It checks the returned work against the Goal before an independent Judge assesses the final answer. It never does the work itself and never rewrites an Agent definition.
 _Avoid_: Architect (its working name), Coordinator, leader, orchestrator
 
 **Root Task** (supersedes the earlier entry, #1271; for Conducted Threads from stage 1, every Thread from stage 3):
@@ -1163,9 +1171,17 @@ _Avoid_: Workspace, goal, project
 The team that carries out a Task, with Participants linked by Threads as its Topology specifies. Under ADR 0177, each Task with its own deliverable and completion criteria can have its own team, including within a larger Root Task. The Conductor stands outside the team and creates or changes it. It has no leader. An Agent Participant uses the capabilities of its Agent version under the authority inherited from the requester. It is not a Node: it has no identity or address of its own.
 _Avoid_: team (unqualified), sub-Node, child Node, Crew
 
-**Topology** (from stage 1 for one Agent; star and chain from stage 2; the other shapes and compositions from stage 3):
-The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, and its Entry Points and Exit Points. The Conductor writes it as one document, which names a shape and also writes the structure out, and the host validates the whole document.
+**Topology** (from stage 1 for one Agent; star and chain from stage 2; the other shapes, compositions, and Work Queues from stage 3; ADR 0193):
+The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, its Entry Points and Exit Points, and any Work Queues bound inside its shape with matching `load_balancing` declarations. The Conductor writes it as one document, which names a shape and also writes the structure out, and the host validates the whole document.
 _Avoid_: shape (one part of it), team structure, Graph View (the picture of it), Cluster Node topology
+
+**Work Queue** (ADR 0193, #1403):
+A named queue bound to a position in a Topology's shape whose structured Task items run as independent child Tasks. It is not a shape: it appears only as the value of `parallel` or as a `star` spoke, and the structure is the shape around it. Its concurrency grows with healthy model responses and shrinks on congestion signals, never on how items turn out. Each item succeeds when its Goal is met, taken from the item's own Completion Criteria or else the queue's, and completed items Fold their Task Layers before a combined manifest returns. A stopped Card's queues close and dispatch nothing new.
+_Avoid_: Worker Pool, Batch, Job Queue
+
+**External Agent** (the ACP delegation ADR proposed in #1321, ADR 0193):
+A Registry-approved ACP harness definition (such as Claude Code, Codex, or Antigravity) that can serve directly as a Topology Participant or inside a Work Queue. Each run executes in an isolated ACP Pod using a snapshot of the requester's signed-in profile and respects subscription allowance waits.
+_Avoid_: CLI wrapper, host agent, BYOK agent
 
 **Entry Point** (from stage 1):
 A Participant of a Subnode that receives work from the Conductor. All Entry Points of a Subnode receive their work at the same time.
@@ -1187,8 +1203,8 @@ _Avoid_: forward, relay
 A request to the Conductor to change a Subnode's Topology, with its reason. A Participant sends one from inside the Subnode; a person sends one by editing the Graph View.
 _Avoid_: request (unqualified), change request
 
-**Saved Topology** (from stage 3):
-A Topology kept in the Registry, which a person approved, so that a Thread or a Duty can start with it.
+**Saved Topology** (from stage 3; ADR 0193):
+A Topology kept in the Registry, together with its `load_balancing` declarations, which a person approved so that a Thread or a Duty can start with it while supplying or overriding runtime queue sources.
 _Avoid_: template (a Duty template), Cluster, preset
 
 **Kanban** (from stage 1):
@@ -1254,7 +1270,7 @@ The CPU, memory and storage allocated to one Task's Execution Pod. This allocati
 _Avoid_: Scratch Space capacity (the budget for the entire space)
 
 **Task Layer** (#1240):
-Where everything one Task writes in its Scratch Space goes, including installed system packages. It starts from its parent Task's layer, or from the Space Base for a Root Task, and no other Task can change it. When the Task completes, its changes are Folded; when it fails or is cancelled, they are not. What could not be Folded stays until a participant of the Thread clears it or the Thread is deleted; nothing removes it on a timer.
+Where everything one Task writes in its Scratch Space goes, including installed system packages. It starts from its parent Task's layer, or from the Space Base for a Root Task, and no other Task can change it; a Task that replaces a Participant's Task in a Topology restart continues in that Task's layer (#1384). Anyone who can read a Task's Card can read its layer. When the Task completes, its changes are Folded; when it fails or is cancelled, they are not. What could not be Folded stays as a stored copy, and its volume is freed, until a participant of the Thread clears it or the Thread is deleted; nothing removes it on a timer. A layer whose copy could not be saved keeps its volume until a person discards it.
 _Avoid_: sandbox, overlay, working copy, Working Area (removed), scratch directory
 
 **Space Base** (#1240):

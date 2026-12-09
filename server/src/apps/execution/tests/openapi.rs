@@ -34,6 +34,7 @@ fn openapi_describes_authenticated_management_routes_and_streams(document: Value
 		("/api/threads/{id}/topology", "get"),
 		("/api/threads/{id}/topology/history", "get"),
 		("/api/threads/{id}/topology/requests", "post"),
+		("/api/threads/{id}/queues/{queue}/limit", "put"),
 		("/api/nodes/{node}/kanban", "get"),
 		("/api/tenants/{tenant}/conductor-model", "get"),
 		("/api/tenants/{tenant}/conductor-model", "put"),
@@ -67,6 +68,8 @@ fn openapi_describes_authenticated_management_routes_and_streams(document: Value
 		"/api/federation/graph",
 		"/api/federation/graph/peers",
 		"/federation/v0.1/scoped/graph",
+		// Posting goes through channel-messages only (#1406).
+		"/api/threads/{id}/messages",
 	] {
 		assert!(!paths.contains_key(retired), "{retired}");
 	}

@@ -110,7 +110,7 @@ async fn oversized_final_result_on_get_stream_keeps_its_request_identity() {
 	);
 	assert!(matches!(
 		crate::tools::mcp_protocol_result(message),
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 	server.abort();
 }

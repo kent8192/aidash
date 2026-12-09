@@ -2749,7 +2749,7 @@ async fn login_prunes_expired_transactions_and_bounds_pending_browser_logins_fix
 	#[with(_listener.clone())]
 	_runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	application: common::ApplicationFuture,
 	#[future(awt)]
 	#[from(upstream_fixtures::fixed_upstream)]
@@ -2808,7 +2808,7 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 	#[with(_issuer)]
 	_runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	application: common::ApplicationFuture,
 	browser_client: reinhardt::test::APIClientBuilder,
 ) -> common::ApplicationFixture {

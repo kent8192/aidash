@@ -107,8 +107,7 @@ icu_segmenter = { version = "2.3", default-features = false, features = [
 indexmap = "2"
 regex = "1.12"
 libc = "0.2"
-metrics = "0.24"
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+metrics.workspace = true
 time = "0.3"
 tempfile = "3"
 sqlx = { version = "0.8.6", default-features = false, features = [
@@ -123,11 +122,27 @@ sqlx = { version = "0.8.6", default-features = false, features = [
 ] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+opentelemetry-appender-tracing.workspace = true
+tracing-opentelemetry.workspace = true
+metrics-opentelemetry.workspace = true
 
 [build-dependencies]
 cfg_aliases = "0.2"
 
 [dev-dependencies]
+# In-process recorder for unit tests that read counters (#1428).
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
+# Test OTLP receiver for process tests that check metrics (#1428).
+opentelemetry-proto = { version = "0.33", default-features = false, features = [
+  "gen-tonic-messages",
+  "metrics",
+  "trace",
+  "logs",
+] }
+prost = "0.14"
 # Keep the framework browser-fixture feature and locked test dependency versions
 # aligned with the standalone Pages projects in the Enterprise workspace.
 reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "b1941d9c2239319ce8cd93c1638b2fcee614fc27", default-features = false, features = [
@@ -503,6 +518,10 @@ path = "src/apps/identity/tests/state_latency.rs"
 [[test]]
 name = "state_statement_count"
 path = "src/apps/identity/tests/state_statement_count.rs"
+
+[[test]]
+name = "thread_statement_count"
+path = "src/apps/identity/tests/thread_statement_count.rs"
 
 [[test]]
 name = "state_light_runs"

@@ -1,3 +1,4 @@
+use super::otlp::OtlpReceiver;
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
 use reinhardt::test::testcontainers::{
@@ -20,7 +21,7 @@ fn directory(label: &str, schema: &str) -> PathBuf {
 	dir
 }
 fn free_port() -> u16 {
-	// Child binaries bind their own HTTP and metrics listeners; reserve a released port for each lifecycle Act.
+	// Child binaries bind their own HTTP listener; reserve a released port for each lifecycle Act.
 	std::net::TcpListener::bind("127.0.0.1:0")
 		.unwrap()
 		.local_addr()
@@ -36,7 +37,11 @@ fn candidate_binary() -> PathBuf {
 struct Process {
 	child: Child,
 	endpoint: String,
-	metrics: String,
+	/// Receives the child's OTLP metric exports (the Prometheus listener is gone).
+	otlp: OtlpReceiver,
+	/// Only the pre-OTLP `baseline-aidash` benchmark binary still serves Prometheus
+	/// `/metrics`; it is scraped here because it cannot export over OTLP.
+	legacy_metrics: Option<String>,
 	log: PathBuf,
 }
 impl Process {
@@ -48,9 +53,12 @@ impl Process {
 		binary: &Path,
 	) -> Self {
 		let port = free_port();
-		let metrics_port = free_port();
 		let endpoint = format!("http://127.0.0.1:{port}");
-		let metrics = format!("http://127.0.0.1:{metrics_port}/metrics");
+		let otlp = OtlpReceiver::start();
+		let legacy_port = binary
+			.file_name()
+			.is_some_and(|name| name == "baseline-aidash")
+			.then(free_port);
 		let mut database = reqwest::Url::parse(&fixture.url).unwrap();
 		database.query_pairs_mut().append_pair(
 			"options",
@@ -81,7 +89,8 @@ impl Process {
 			.env("AIDASH_DEPLOYMENT_ID", fixture.f.config.deployment.as_str())
 			.env("AIDASH_ENDPOINT", &endpoint)
 			.env("AIDASH_LISTEN", format!("127.0.0.1:{port}"))
-			.env("AIDASH_METRICS_LISTEN", format!("127.0.0.1:{metrics_port}"))
+			.envs(otlp.environment())
+			.envs(legacy_port.map(|port| ("AIDASH_METRICS_LISTEN", format!("127.0.0.1:{port}"))))
 			.env("AIDASH_API_TOKEN", &fixture.f.config.api_token)
 			.env("NATS_URL", &fixture.f.config.nats_url)
 			.env("AIDASH_ACTIVATION_NAMESPACE", &fixture.schema)
@@ -97,7 +106,8 @@ impl Process {
 		Self {
 			child,
 			endpoint,
-			metrics,
+			otlp,
+			legacy_metrics: legacy_port.map(|port| format!("http://127.0.0.1:{port}/metrics")),
 			log,
 		}
 	}
@@ -117,12 +127,14 @@ impl Process {
 					.send()
 					.await
 					.is_ok_and(|r| r.status().is_success())
-				&& client
-					.get(&self.metrics)
-					.send()
-					.await
-					.is_ok_and(|r| r.status().is_success())
-			{
+				&& match &self.legacy_metrics {
+					Some(url) => client
+						.get(url)
+						.send()
+						.await
+						.is_ok_and(|r| r.status().is_success()),
+					None => true,
+				} {
 				break;
 			}
 			assert!(
@@ -132,15 +144,20 @@ impl Process {
 			tokio::time::sleep(Duration::from_millis(50)).await;
 		}
 	}
+	/// Metrics as Prometheus text, reflecting process state at call time: OTLP
+	/// exports are periodic, so this waits for fresh exports before reading.
 	async fn metrics(&self) -> String {
-		reqwest::get(&self.metrics)
-			.await
-			.unwrap()
-			.error_for_status()
-			.unwrap()
-			.text()
-			.await
-			.unwrap()
+		match &self.legacy_metrics {
+			Some(url) => reqwest::get(url)
+				.await
+				.unwrap()
+				.error_for_status()
+				.unwrap()
+				.text()
+				.await
+				.unwrap(),
+			None => self.otlp.fresh().await,
+		}
 	}
 	async fn stop(&mut self) {
 		assert!(

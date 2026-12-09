@@ -267,7 +267,7 @@ async fn interrupted_response_body_is_an_outage_and_malformed_json_a_contract_vi
 	.await;
 	// Assert
 	if matches!(body, Body::Interrupted) {
-		assert!(matches!(result, Err(Error::External(_))), "{result:?}");
+		assert!(matches!(result, Err(Error::Upstream(_))), "{result:?}");
 	} else {
 		assert!(
 			matches!(

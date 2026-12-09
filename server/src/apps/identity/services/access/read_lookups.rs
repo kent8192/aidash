@@ -41,6 +41,13 @@ impl<K, V> Default for Loaded<K, V> {
 }
 
 impl<K: Ord + Clone, V: Clone> Loaded<K, V> {
+	/// Add what `other` asked and found; an earlier answer is replaced by a later one.
+	fn merge(&mut self, other: &Self) {
+		self.asked.extend(other.asked.iter().cloned());
+		for (key, value) in &other.found {
+			self.found.insert(key.clone(), value.clone());
+		}
+	}
 	fn get(&self, key: &K) -> Option<Option<V>> {
 		self.asked
 			.contains(key)
@@ -57,6 +64,9 @@ pub(crate) struct ReadLookups {
 	producers: Loaded<Output, Vec<Uuid>>,
 	grants: Loaded<Output, Vec<Uuid>>,
 	walking: bool,
+	/// Set by the Thread detail read: its row pages load their raw rows in one
+	/// statement per table, as `/api/state` does (#1294).
+	pub(crate) preload_rows: bool,
 	state: Option<StateRows>,
 	passes: Passes,
 	/// Evaluations already allowed under this authority (`Access::repeat_key`).
@@ -119,6 +129,7 @@ impl ReadLookups {
 		*self = Self {
 			passes: std::mem::take(&mut self.passes),
 			state: self.state.take(),
+			preload_rows: self.preload_rows,
 			allowed: std::mem::take(&mut self.allowed),
 			..Self::default()
 		};
@@ -552,8 +563,41 @@ impl Access {
 			for task in tasks {
 				rows.tasks.insert((task.id, task.thread_id), task.clone());
 			}
-			rows.outputs = outputs;
-			rows.remote_outputs = remote_outputs;
+			rows.outputs.merge(&outputs);
+			rows.remote_outputs.merge(&remote_outputs);
+		}
+		Ok(())
+	}
+
+	/// Start the raw-row preload if none is active; an active one is kept.
+	pub(crate) async fn ensure_state_preload(&mut self) -> Result<()> {
+		if !self.has_state_preload() {
+			self.begin_state_registry_preload();
+			self.prepare_state_builtin_definitions().await?;
+		}
+		Ok(())
+	}
+
+	/// Load who produced these Messages in one statement per table. Disclosure
+	/// still runs for every Message; only the raw producer rows are shared.
+	pub(crate) async fn prepare_state_messages(
+		&mut self,
+		messages: &[domain::Message],
+	) -> Result<()> {
+		if messages.is_empty() {
+			return Ok(());
+		}
+		self.ensure_state_preload().await?;
+		let outputs = messages
+			.iter()
+			.map(|message| (message.thread_id, "message".to_owned(), message.id))
+			.collect();
+		self.prepare_outputs(outputs).await?;
+		let producers = self.read_lookups.producers.clone();
+		let grants = self.read_lookups.grants.clone();
+		if let Some(rows) = self.read_lookups.state.as_mut() {
+			rows.outputs.merge(&producers);
+			rows.remote_outputs.merge(&grants);
 		}
 		Ok(())
 	}

@@ -180,7 +180,7 @@ async fn refused_allowance_stops_before_provider_effects() {
 	assert!(scope.reported.lock().unwrap().is_empty());
 }
 #[rstest]
-#[case::transport(|| Error::External("sensitive provider diagnostic".into()))]
+#[case::transport(|| Error::upstream(crate::upstream::Service::Semantic, "embed", "sensitive provider diagnostic"))]
 #[case::provider_status(|| Error::RemoteSemantic(aidash_domain::semantic::Failure::Unavailable))]
 #[tokio::test]
 async fn provider_outage_keeps_conservative_charge_and_hides_provider_details(

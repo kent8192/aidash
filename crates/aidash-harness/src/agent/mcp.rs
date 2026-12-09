@@ -221,7 +221,7 @@ impl Executor<'_> {
 					let wire_started = tokio::time::Instant::now();
 					tokio::select! {
 						result = &mut future => break result,
-						_ = tokio::time::sleep(wire_remaining) => break (Err(Error::External("MCP request timed out".into())), None),
+						_ = tokio::time::sleep(wire_remaining) => break (Err(Error::upstream(aidash_application::upstream::Service::Mcp, "call tool", "MCP request timed out")), None),
 						Some(input) = inputs.recv() => {
 							wire_remaining = wire_remaining.saturating_sub(wire_started.elapsed());
 							let answer = self.mcp_live_input(run, token, &mut call, &checkpoint, input.id, input.request).await;
@@ -722,7 +722,8 @@ impl Executor<'_> {
 		let progress =
 			progress::ProgressBuffer::withholding_text(tokio::time::Instant::now(), true);
 		let result = tokio::select! {
-			result = provider.infer(request, &progress) => result,
+			// Sampling has no turn in which the model could correct broken arguments (#1193).
+			result = provider.infer(request, &progress) => result.and_then(aidash_application::model_calls::require_parsed_arguments),
 			_ = self.environment.wait_for_inference_interruption(run.id, i64::MAX) => Err(Error::Invalid("MCP_SAMPLING_CANCELLED".into())),
 			error = wait_for_inference_refusal(call.guard) => Err(error),
 		};
@@ -730,10 +731,8 @@ impl Executor<'_> {
 			Ok(response) => UsageOutcome::Completed(response.reported.clone()),
 			Err(error) => match error.terminal_usage() {
 				Some(response) => UsageOutcome::Completed(response.reported.clone()),
-				None if matches!(
-					error,
-					Error::ProviderRejected { .. } | Error::ContextOverflow | Error::Plan(_)
-				) =>
+				None if error.provider_refused()
+					|| matches!(error, Error::ContextOverflow | Error::Plan(_)) =>
 				{
 					UsageOutcome::Rejected {
 						class: "provider_rejected".into(),

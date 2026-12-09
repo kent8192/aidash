@@ -1,0 +1,1031 @@
+//! #1439 E2E: stopping, waking and recovering conducted work (#1408, #1396,
+//! #1418, #1384, #1430, ADR 0173, 0177, 0194, 0195).
+//!
+//! Most scenarios hand work to one parked member (a `research` Participant
+//! waiting on a person's question), so the Conductor sleeps in a team wait and
+//! nothing else moves until the test acts.
+use super::*;
+use aidash_domain::{RunState, WaitingState, context::ContextEvent};
+use aidash_server::authorization::services::execution::StepAuthority;
+use std::future::Future;
+
+fn worker(s: &Scenario) -> Harness {
+	Harness {
+		federation: s.runtime.clone(),
+	}
+}
+
+/// The results of every Tool Call `name` in `run`'s context, oldest first.
+fn results(run: &Run, name: &str) -> Vec<Value> {
+	run.context
+		.events()
+		.filter_map(|event| match event {
+			ContextEvent::Tool { call, result } if call.name == name => Some(result.clone()),
+			_ => None,
+		})
+		.collect()
+}
+
+async fn conductor(s: &Scenario) -> Run {
+	s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap()
+}
+
+/// The approval mode a Thread holds, if any.
+async fn mode_of(s: &Scenario, thread: Uuid) -> Option<String> {
+	sqlx::query_scalar("SELECT mode FROM identity_thread_approval_modes WHERE thread_id = $1")
+		.bind(thread)
+		.fetch_optional(s.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap()
+}
+
+async fn run_of(s: &Scenario, task: Uuid) -> Run {
+	s.runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task)
+		.expect("the Task has a Run")
+}
+
+/// Tick the worker until `done` holds.
+async fn ticks_until<F, Fut>(s: &Scenario, what: &str, mut done: F)
+where
+	F: FnMut() -> Fut,
+	Fut: Future<Output = bool>,
+{
+	let worker = worker(s);
+	for _ in 0..80 {
+		if done().await {
+			return;
+		}
+		tick(&worker).await;
+	}
+	panic!("never reached: {what}");
+}
+
+/// A transaction that reads every Tenant's rows.
+async fn deployment(s: &Scenario) -> sqlx::Transaction<'static, sqlx::Postgres> {
+	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx
+}
+
+/// `run_activations` rows of `run`: one per wake or recovery claim.
+async fn activations(s: &Scenario, run: Uuid) -> i64 {
+	let mut tx = deployment(s).await;
+	let count = sqlx::query_scalar("SELECT count(*) FROM run_activations WHERE run_id = $1")
+		.bind(run)
+		.fetch_one(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	count
+}
+
+/// Task statuses of the Card's member Threads (the Conductor's own Thread is
+/// not one of them).
+async fn member_statuses(s: &Scenario) -> Vec<String> {
+	sqlx::query_scalar(
+		"SELECT tk.status::text FROM tasks tk JOIN threads t ON t.id = tk.thread_id \
+		 WHERE t.card_thread_id = $1 AND t.id <> $1",
+	)
+	.bind(s.thread)
+	.fetch_all(s.runtime.store.pool.fixture_driver())
+	.await
+	.unwrap()
+}
+
+fn open(statuses: &[String]) -> usize {
+	statuses
+		.iter()
+		.filter(|status| {
+			!matches!(
+				status.as_str(),
+				"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED"
+			)
+		})
+		.count()
+}
+
+/// Goal-judge requests reach the provider with the deliverable record.
+fn judge_calls(s: &Scenario) -> usize {
+	s.requests
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|request| request.to_string().contains("aidash_deliverable_record"))
+		.count()
+}
+
+fn outage(run: &Run) -> bool {
+	matches!(&run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { .. }))
+}
+
+fn task_wait(run: &Run) -> Option<(chrono::DateTime<Utc>, u64)> {
+	match &run.state {
+		RunState::Waiting(wait) => match wait.as_ref() {
+			WaitingState::TaskWait {
+				wake_at, cursor, ..
+			} => Some((*wake_at, *cursor as u64)),
+			_ => None,
+		},
+		_ => None,
+	}
+}
+
+/// A Conductor that handed `document()`'s one Participant its work and sleeps
+/// in a team wait; the Participant asked "Which edition?" and parks. `tail`
+/// follows the Participant's question in the script.
+async fn handed_over(fixture: &common::ApplicationFixture, tail: Vec<Value>) -> (Scenario, Uuid) {
+	let mut script = vec![
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call("topology_apply", json!({"document":document().to_string()})),
+		call(
+			"work_handoff",
+			json!({"instruction":"Check the report for errors."}),
+		),
+		call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Which edition?"}),
+		),
+	];
+	script.extend(tail);
+	let scenario = Scenario::open(fixture, false, script).await;
+	let handed = scenario.advance_until(|r| r.recovery.team_wait).await;
+	let child = handed.recovery.team_tasks[0];
+	let probe = &scenario;
+	ticks_until(probe, "the member's open question", move || async move {
+		probe.card().await["participants"][0]["open_questions"] == 1
+	})
+	.await;
+	(scenario, child)
+}
+
+/// Answer the member's question so it carries on.
+async fn answer_question(s: &Scenario, child: Uuid) {
+	let mut tx = deployment(s).await;
+	let question: Uuid = sqlx::query_scalar(
+		"SELECT pending_human_request_id FROM task_executions \
+		 WHERE task_id = $1 AND pending_human_request_id IS NOT NULL",
+	)
+	.bind(child)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let (status, body) = common::post(
+		&s.app,
+		&s.token,
+		&format!("/api/human-requests/{question}/answer"),
+		json!({"edition":"current"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+}
+
+fn queued_plan(items: &[&str]) -> Value {
+	let queued = json!({
+		"participants": [
+			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"}
+		],
+		"shape": {
+			"parallel": {
+				"queue": "chapters",
+				"body": {"one": "worker", "why": "One worker summarizes each chapter"}
+			},
+			"why": "Fan out chapters through a Work Queue"
+		},
+		"load_balancing": [{
+			"queue": "chapters",
+			"source": {"items": items},
+			"completion_criteria": "Each chapter is summarized.",
+			"scaling": {"mode": "dynamic"},
+			"why": "One child Task per chapter"
+		}],
+		"threads": [],
+		"entry_points": ["worker"],
+		"exit_points": ["worker"],
+		"why_entry_exit": "Each chapter returns to the Conductor"
+	});
+	json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"chapters","deliverable":"Every chapter summary","completion_criteria":"Each chapter is summarized.",
+		"topology":queued,"dependencies":[]
+	}}]})
+}
+
+fn source_plan() -> Value {
+	json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"source","deliverable":"Report","completion_criteria":"Cite the report.",
+		"topology":document(),"dependencies":[]
+	}}]})
+}
+
+/// A Conductor with an agreed Goal, parked on a question to the requester, so
+/// a test can drive its tools through `StepAuthority`.
+async fn parked_conductor(fixture: &common::ApplicationFixture) -> (Scenario, Run) {
+	let scenario = Scenario::open(
+		fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("task_plan_read", json!({})),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Anything else to add?"}),
+			),
+		],
+	)
+	.await;
+	let root = scenario.until(RunPhase::Waiting).await;
+	(scenario, root)
+}
+
+// --- Card stop and `team_stop` (#1408, #1396, #1418 decision 7) ---
+
+/// The Conductor stops its own team with `team_stop`: the member's Run ends,
+/// and neither a new Topology nor a new hand-over is accepted afterwards
+/// (#1408). The result says what was discarded.
+#[rstest::rstest]
+#[tokio::test]
+async fn team_stop_ends_the_team_and_a_stopped_team_takes_no_new_work(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (scenario, child) = handed_over(
+		&fixture,
+		vec![
+			call(
+				"team_stop",
+				json!({"reason":"The requester changed the plan."}),
+			),
+			call(
+				"topology_apply",
+				json!({"document":document().to_string(),"revision":1}),
+			),
+			call("work_handoff", json!({"instruction":"Check it again."})),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Shall I plan this as Tasks?"}),
+			),
+		],
+	)
+	.await;
+	scenario.followup("Please stop the team.").await;
+	// The first hand-over's own result is delivered with its wake, not before.
+	let refused = |r: &Run, name: &str| {
+		results(r, name)
+			.iter()
+			.any(|result| result.to_string().contains("was stopped"))
+	};
+	let conductor = scenario
+		.advance_until(|r| refused(r, "topology_apply") && refused(r, "work_handoff"))
+		.await;
+
+	let stop = results(&conductor, "team_stop");
+	assert_eq!(stop[0]["stopped"], true, "{stop:?}");
+	assert!(stop[0]["unended_runs"].is_array(), "{stop:?}");
+	assert_eq!(
+		stop[0]["discarded"]["running_members"], 1,
+		"the stop names the member it discards: {stop:?}"
+	);
+	let probe = &scenario;
+	ticks_until(probe, "the member's Run ends", move || async move {
+		run_of(probe, child).await.phase() == RunPhase::Cancelled
+	})
+	.await;
+	let task = scenario
+		.runtime
+		.store
+		.task(&TEST_FIXTURE, child)
+		.await
+		.unwrap();
+	assert!(task.status.is_terminal(), "{:?}", task.status);
+}
+
+/// `team_stop` on a Thread that never applied a team stops nothing and says
+/// so; the Thread stays free to start one.
+#[rstest::rstest]
+#[tokio::test]
+async fn team_stop_on_a_thread_without_a_team_discards_nothing(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("team_stop", json!({"reason":"Nothing was started."})),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Anything else to add?"}),
+			),
+		],
+	)
+	.await;
+	let run = scenario.until(RunPhase::Waiting).await;
+	let stop = results(&run, "team_stop");
+	assert_eq!(stop.len(), 1, "{stop:?}");
+	assert_eq!(stop[0]["stopped"], true, "{stop:?}");
+	assert_eq!(stop[0]["unended_runs"], json!([]), "{stop:?}");
+	assert_eq!(stop[0]["discarded"]["running_items"], 0, "{stop:?}");
+	assert_eq!(stop[0]["discarded"]["running_members"], 0, "{stop:?}");
+}
+
+/// Work runs either in the Task Plan or in the Thread's own team (#1408):
+/// a Task Plan cannot start Tasks beside a running team, and starts them once
+/// the team was stopped.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (scenario, _child) = handed_over(&fixture, vec![]).await;
+	let root = conductor(&scenario).await;
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+	let plan = source_plan();
+	let refused = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":plan.to_string()}),
+			"plan-beside-team",
+		)
+		.await
+		.unwrap_err();
+	assert!(
+		format!("{refused:?}").contains("own team is still running"),
+		"{refused:?}"
+	);
+	let stopped = authority
+		.team_stop(
+			&scenario.runtime,
+			&root,
+			"Make room for the Task Plan.",
+			"stop-for-plan",
+		)
+		.await
+		.unwrap();
+	assert_eq!(stopped["stopped"], true, "{stopped}");
+	assert_eq!(stopped["discarded"]["running_members"], 1, "{stopped}");
+	let applied = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":plan.to_string()}),
+			"plan-after-stop",
+		)
+		.await
+		.unwrap();
+	assert_eq!(applied["violations"], json!([]), "{applied}");
+}
+
+/// #1439 decision 14: a Task Card made for a Task Plan Task works under the
+/// Approval Mode of the Card that planned it, on its own Thread and on every
+/// member Thread of its team. A parent without a mode leaves the Card alone.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (scenario, root) = parked_conductor(&fixture).await;
+	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
+	let (status, mode) = admin
+		.send(
+			"PUT",
+			&format!("/api/threads/{}/approval-mode", scenario.thread),
+			json!({"mode":"dont_ask"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{mode}");
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+	let applied = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":source_plan().to_string()}),
+			"moded-plan",
+		)
+		.await
+		.unwrap();
+	assert_eq!(applied["violations"], json!([]), "{applied}");
+	let card: Uuid =
+		serde_json::from_value(scenario.card().await["task_plan"]["cards"]["source"].clone())
+			.unwrap();
+	assert_eq!(mode_of(&scenario, card).await.as_deref(), Some("dont_ask"));
+	let members: Vec<Uuid> =
+		sqlx::query_scalar("SELECT id FROM threads WHERE card_thread_id = $1 AND id <> $1")
+			.bind(card)
+			.fetch_all(scenario.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert!(!members.is_empty(), "the Task's team has a member Thread");
+	for member in members {
+		assert_eq!(
+			mode_of(&scenario, member).await.as_deref(),
+			Some("dont_ask"),
+			"member Thread {member}"
+		);
+	}
+}
+
+/// While a Task Plan has active Tasks the Thread's own team takes no work
+/// (`topology_apply`, `work_handoff`); stopping the entry locally ends its
+/// member's Run and Task, and the entry reads `stopped` (#1408).
+#[rstest::rstest]
+#[tokio::test]
+async fn an_active_task_plan_refuses_team_work_and_a_local_stop_ends_its_member(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (scenario, root) = parked_conductor(&fixture).await;
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+	let applied = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":source_plan().to_string()}),
+			"active-plan",
+		)
+		.await
+		.unwrap();
+	assert_eq!(applied["violations"], json!([]), "{applied}");
+	for (operation, input) in [
+		("topology_apply", json!({"document":document().to_string()})),
+		("work_handoff", json!({"instruction":"Check the report."})),
+	] {
+		let refused = authority
+			.team_call(
+				&scenario.runtime,
+				&root,
+				operation,
+				input,
+				&format!("beside-plan-{operation}"),
+			)
+			.await
+			.unwrap_err();
+		assert!(
+			format!("{refused:?}").contains("Task Plan has active Tasks"),
+			"{operation}: {refused:?}"
+		);
+	}
+
+	let stop = json!({"revision":1,"operations":[
+		{"operation":"stop","id":"source","reason":"The report was withdrawn."}
+	]});
+	let stopped = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":stop.to_string()}),
+			"stop-source",
+		)
+		.await
+		.unwrap();
+	assert_eq!(stopped["revision"], 2, "{stopped}");
+	let card_thread: Uuid =
+		serde_json::from_value(scenario.card().await["task_plan"]["cards"]["source"].clone())
+			.unwrap();
+	let worker = worker(&scenario);
+	for _ in 0..40 {
+		let read = authority
+			.task_plan_call(
+				&scenario.runtime,
+				&root,
+				"task_plan_read",
+				json!({}),
+				"poll",
+			)
+			.await
+			.unwrap();
+		if read["plan"]["entries"]["source"]["execution"] == "stopped" {
+			break;
+		}
+		tick(&worker).await;
+	}
+	let read = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_read",
+			json!({}),
+			"last",
+		)
+		.await
+		.unwrap();
+	assert_eq!(
+		read["plan"]["entries"]["source"]["execution"], "stopped",
+		"{read}"
+	);
+	let tasks: Vec<String> = sqlx::query_scalar(
+		"SELECT tk.status::text FROM tasks tk JOIN threads t ON t.id = tk.thread_id \
+		 WHERE t.card_thread_id = $1 AND t.id <> $1",
+	)
+	.bind(card_thread)
+	.fetch_all(scenario.runtime.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(!tasks.is_empty() && open(&tasks) == 0, "{tasks:?}");
+}
+
+// --- #1441 through the real worker ---
+
+/// A team wait that resumes without news is not scheduled again: the first
+/// `wake_at` and cursor stay, no activation row is added, and the Conductor
+/// asks the model nothing while its member waits for a person (ADR 0195).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_waiting_conductor_is_not_reactivated_without_news(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (scenario, _child) = handed_over(&fixture, vec![]).await;
+	let worker = worker(&scenario);
+	for _ in 0..10 {
+		tick(&worker).await;
+	}
+	let before = conductor(&scenario).await;
+	let wait = task_wait(&before).expect("a team wait");
+	let rows = activations(&scenario, scenario.run).await;
+	let attempts = scenario.attempts().await;
+	let inferences = scenario.inference_attempts().await;
+	for _ in 0..30 {
+		tick(&worker).await;
+	}
+	let after = conductor(&scenario).await;
+	assert_eq!(after.phase(), RunPhase::Waiting);
+	assert!(after.recovery.team_wait);
+	assert_eq!(
+		task_wait(&after),
+		Some(wait),
+		"a quiet resume keeps the first wake_at and cursor"
+	);
+	assert_eq!(
+		activations(&scenario, scenario.run).await,
+		rows,
+		"a wake without news added activations"
+	);
+	assert_eq!(scenario.attempts().await, attempts);
+	assert_eq!(scenario.inference_attempts().await, inferences);
+}
+
+/// A Task Plan Task made only of Work Queue items has no member Task, yet the
+/// Conductor that ends a turn while it runs waits instead of running the Goal
+/// judge (ADR 0195).
+#[rstest::rstest]
+#[tokio::test]
+async fn the_goal_judge_does_not_run_while_a_queue_only_plan_task_runs(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Summarize both chapters."})),
+			call(
+				"task_plan_apply",
+				json!({"document":queued_plan(&["ch-1", "ch-2"]).to_string()}),
+			),
+			say("The chapters are being summarized."),
+		],
+	)
+	.await;
+	// The queue's item Runs share the provider: they park on a question, and
+	// only the Conductor's own requests (and the judge's) read the script.
+	scenario.respond_with(|body| {
+		let conductor = body["tools"].to_string().contains("task_plan_apply")
+			|| body.to_string().contains("aidash_deliverable_record");
+		(!conductor).then(|| {
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which edition?"}),
+			)
+		})
+	});
+	let run = scenario
+		.advance_until(|r| {
+			scenario.responses.lock().unwrap().is_empty() && r.phase() == RunPhase::Waiting
+		})
+		.await;
+	let worker = worker(&scenario);
+	for _ in 0..4 {
+		tick(&worker).await;
+	}
+	assert_eq!(
+		judge_calls(&scenario),
+		0,
+		"the Goal judge ran while a plan Task still ran"
+	);
+	let after = conductor(&scenario).await;
+	assert_eq!(after.phase(), RunPhase::Waiting, "{:?}", run.phase());
+	assert!(
+		scenario.card().await["task_plan"]["plan"]["entries"]["chapters"]["execution"]
+			.as_str()
+			.is_some_and(|execution| execution == "running" || execution == "failed"),
+		"{}",
+		scenario.card().await
+	);
+}
+
+/// A star of three members: the hub asks the writer and the reviewer, each of
+/// whom returns its work, and the hub returns last.
+fn star_script() -> Vec<Value> {
+	let ids = ["lead", "writer", "reviewer"];
+	let mut doc = document();
+	let member = doc["participants"][0].clone();
+	doc["participants"] = json!(ids.map(|id| {
+		let mut p = member.clone();
+		p["id"] = json!(id);
+		p
+	}));
+	doc["shape"] =
+		json!({"star":{"hub":"lead","spokes":["writer","reviewer"]},"why":"independent checks"});
+	doc["entry_points"] = json!(["lead"]);
+	doc["exit_points"] = json!(["lead"]);
+	doc["threads"] = json!(["writer", "reviewer"].map(|to| json!({
+		"id":format!("to-{to}"),"participants":["lead",to],"writers":["lead",to],
+		"ask":[["lead",to]],"pass":[],"why":"standard"
+	})));
+	let mut script = vec![
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call("topology_apply", json!({"document":doc.to_string()})),
+		call("work_handoff", json!({"instruction":"Check the report."})),
+	];
+	for to in ["writer", "reviewer"] {
+		script.push(call(
+			"ask",
+			json!({"thread":format!("to-{to}"),"to":to,"content":"Review your section."}),
+		));
+		script.push(call(
+			"work_return",
+			json!({"content":format!("Checked by {to}.")}),
+		));
+	}
+	script.extend([
+		call("work_return", json!({"content":"Both sections checked."})),
+		say("Both sections checked."),
+		say(r#"{"verdict":"met","reason":"Both checks completed."}"#),
+	]);
+	script
+}
+
+/// A member that returns its work stays RUNNING while the team still has
+/// outstanding work: its Task is not completed under a hub that may ask it
+/// again (ADR 0195).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_member_that_returned_its_work_stays_running_while_the_team_still_works(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let script = star_script();
+	let total = script.len();
+	let scenario = Scenario::open(&fixture, false, script).await;
+	let worker = worker(&scenario);
+	let mut observed = 0;
+	for _ in 0..200 {
+		if conductor(&scenario).await.phase().is_terminal() {
+			break;
+		}
+		let left = scenario.responses.lock().unwrap().len();
+		// The writer's `work_return` is consumed (index 4), the reviewer's (6) not yet.
+		if left == total - 5 || left == total - 6 {
+			let statuses = member_statuses(&scenario).await;
+			assert_eq!(
+				open(&statuses),
+				3,
+				"a member that returned while the team still works must stay RUNNING: {statuses:?}"
+			);
+			observed += 1;
+		}
+		tick(&worker).await;
+	}
+	assert!(observed > 0, "never saw the team between the two returns");
+	scenario.until(RunPhase::Completed).await;
+}
+
+/// ADR 0195: once the team settles, every member that returned its work is
+/// COMPLETED. The settle step runs only for Task Plan teams (`plan_root`), so
+/// a Thread's own team keeps its members RUNNING in a one-hour team wait after
+/// the Conductor completed: Pod capacity stays held.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_settled_root_team_leaves_no_running_member(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, star_script()).await;
+	scenario.until(RunPhase::Completed).await;
+	let worker = worker(&scenario);
+	for _ in 0..20 {
+		if open(&member_statuses(&scenario).await) == 0 {
+			break;
+		}
+		tick(&worker).await;
+	}
+	let statuses = member_statuses(&scenario).await;
+	assert_eq!(open(&statuses), 0, "{statuses:?}");
+}
+
+/// #1430: a member returns its work while the Conductor sleeps. The Conductor
+/// wakes, passes step admission and finishes; it is never paused by the system,
+/// and the member's own output is not among its own read dependencies.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conductor_woken_by_a_members_return_is_not_system_paused(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Report the amount."})),
+			call("topology_apply", json!({"document":document().to_string()})),
+			call("work_handoff", json!({"instruction":"Report the amount."})),
+			call("work_return", json!({"content":"The amount is 120 yen."})),
+			say("The participant reported 120 yen."),
+			say(r#"{"verdict":"met","reason":"The amount was reported."}"#),
+		],
+	)
+	.await;
+	let handed = scenario.advance_until(|r| r.recovery.team_wait).await;
+	let child = handed.recovery.team_tasks[0];
+	let done = scenario.until(RunPhase::Completed).await;
+	assert_eq!(
+		done.control,
+		aidash_domain::RunControl::Active,
+		"{:?}",
+		done.error
+	);
+	assert!(done.error.is_none(), "{:?}", done.error);
+	let member = run_of(&scenario, child).await;
+	let mut tx = deployment(&scenario).await;
+	let own_reads: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM authorization_run_reads r \
+		 JOIN authorization_run_outputs o ON o.run_id = r.run_id \
+		   AND o.resource_kind = r.resource_kind AND o.resource_id = r.resource_id \
+		 WHERE r.run_id = $1",
+	)
+	.bind(member.id)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(
+		own_reads, 0,
+		"a Run's own outputs are not its read dependencies"
+	);
+}
+
+// --- Goal judge (#1418 decisions 2 and 8) ---
+
+/// Three `not_yet` verdicts in a row, with no tool call in between, send the
+/// question to the requester instead of a fourth turn.
+#[rstest::rstest]
+#[tokio::test]
+async fn three_not_yet_verdicts_ask_the_requester_for_guidance(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let not_yet = || say(r#"{"verdict":"not_yet","reason":"Read the report first."}"#);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Explain the report."})),
+			say("Draft one."),
+			not_yet(),
+			say("Draft two."),
+			not_yet(),
+			say("Draft three."),
+			not_yet(),
+		],
+	)
+	.await;
+	let run = scenario
+		.advance_until(|r| r.phase() == RunPhase::Waiting)
+		.await;
+	assert_eq!(scenario.requests.lock().unwrap().len(), 7);
+	let mut tx = deployment(&scenario).await;
+	let question: Option<Uuid> =
+		sqlx::query_scalar("SELECT pending_human_request_id FROM task_executions WHERE id = $1")
+			.bind(run.id)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+	tx.commit().await.unwrap();
+	assert!(question.is_some(), "the requester was asked: {run:?}");
+}
+
+// --- Recovery (#786, ADR 0184, ADR 0194) ---
+
+/// A worker takes the woken Conductor and dies; another worker recovers it
+/// once. The team wait, its Task list and the member's open question survive,
+/// and the Conductor answers exactly once.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conductor_recovered_after_a_lost_lease_keeps_its_team_wait(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (scenario, child) = handed_over(
+		&fixture,
+		vec![
+			say("The team is still checking."),
+			call("work_return", json!({"content":"No errors found."})),
+			say("The participant checked the report."),
+			say(r#"{"verdict":"met","reason":"The report was checked."}"#),
+		],
+	)
+	.await;
+	let before = conductor(&scenario).await;
+	let attempts = scenario.attempts().await;
+	scenario.followup("Please also check the dates.").await;
+	let store = &scenario.runtime.store;
+	let leased = store
+		.lease_run(Uuid::new_v4(), 600)
+		.await
+		.unwrap()
+		.expect("the woken Conductor is due");
+	assert_eq!(leased.id, scenario.run, "only the Conductor was woken");
+	let mut tx = deployment(&scenario).await;
+	sqlx::query(
+		"UPDATE task_executions SET lease_until = now() - interval '1 second' WHERE id = $1",
+	)
+	.bind(scenario.run)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let probe = &scenario;
+	ticks_until(
+		probe,
+		"another worker takes the Conductor over",
+		move || async move { probe.attempts().await > attempts },
+	)
+	.await;
+	let worker = worker(&scenario);
+	for _ in 0..5 {
+		tick(&worker).await;
+	}
+	assert_eq!(
+		scenario.attempts().await,
+		attempts + 1,
+		"the recovered step answered more than once"
+	);
+	let after = conductor(&scenario).await;
+	assert_eq!(after.phase(), RunPhase::Waiting);
+	assert!(after.recovery.team_wait);
+	assert_eq!(after.recovery.team_tasks, before.recovery.team_tasks);
+	assert!(!run_of(&scenario, child).await.phase().is_terminal());
+
+	answer_question(&scenario, child).await;
+	scenario.until(RunPhase::Completed).await;
+}
+
+/// The provider is out while the woken Conductor answers. It waits out the
+/// outage without losing its team wait or touching the member, then answers
+/// and the conduct finishes (ADR 0184).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conductor_waits_out_a_provider_outage_without_losing_its_team(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (scenario, child) = handed_over(
+		&fixture,
+		vec![
+			http_failure(503, None),
+			say("The team is still checking."),
+			call("work_return", json!({"content":"No errors found."})),
+			say("The participant checked the report."),
+			say(r#"{"verdict":"met","reason":"The report was checked."}"#),
+		],
+	)
+	.await;
+	let before = conductor(&scenario).await;
+	let sent = scenario.requests.lock().unwrap().len();
+	scenario.followup("Please also check the dates.").await;
+	let waiting = scenario.advance_until(outage).await;
+	assert_eq!(waiting.control, aidash_domain::RunControl::Active);
+	assert!(waiting.recovery.team_wait);
+	assert_eq!(waiting.recovery.team_tasks, before.recovery.team_tasks);
+	assert_eq!(
+		scenario.requests.lock().unwrap().len(),
+		sent + 1,
+		"one request met the outage"
+	);
+	assert!(!run_of(&scenario, child).await.phase().is_terminal());
+
+	// The retry is the same step: the Conductor answers and sleeps again.
+	let resumed = scenario
+		.advance_until(|r| scenario.responses.lock().unwrap().len() == 3 && task_wait(r).is_some())
+		.await;
+	assert!(resumed.recovery.team_wait);
+	assert_eq!(resumed.recovery.team_tasks, before.recovery.team_tasks);
+	answer_question(&scenario, child).await;
+	scenario.until(RunPhase::Completed).await;
+}
+
+/// `from: "fresh"` restarts the worker as a new Task, as an ordinary restart
+/// does, and the Conductor continues with it (ADR 0194).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_fresh_restart_replaces_the_stopped_worker_with_a_new_task(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = document();
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			call(
+				"topology_apply",
+				json!({"document":team.to_string(),"revision":1,"from":"fresh"}),
+			),
+			call(
+				"work_handoff",
+				json!({"instruction":"Check the report again."}),
+			),
+			call("work_return", json!({"content":"Report checked."})),
+			say("The worker checked the report."),
+			say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
+		],
+	)
+	.await;
+	let first = scenario.advance_until(|r| r.recovery.team_wait).await;
+	let old_task = first.recovery.team_tasks[0];
+	let old_run = run_of(&scenario, old_task).await;
+	let (status, stopped) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/executions/{}/control", old_run.id),
+		json!({"action":"cancel"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{stopped}");
+	scenario
+		.followup("The worker stopped. Start it again from scratch.")
+		.await;
+	let second = scenario
+		.advance_until(|r| r.recovery.team_wait && r.recovery.team_tasks != [old_task])
+		.await;
+	let new_task = second.recovery.team_tasks[0];
+	assert_ne!(new_task, old_task);
+	let old = scenario
+		.runtime
+		.store
+		.task(&TEST_FIXTURE, old_task)
+		.await
+		.unwrap();
+	assert_eq!(old.status, aidash_domain::TaskStatus::Cancelled);
+	let applied = results(&second, "topology_apply");
+	assert!(
+		applied
+			.iter()
+			.all(|result| !result.to_string().contains("error")),
+		"{applied:?}"
+	);
+	scenario.until(RunPhase::Completed).await;
+	assert!(scenario.responses.lock().unwrap().is_empty());
+}

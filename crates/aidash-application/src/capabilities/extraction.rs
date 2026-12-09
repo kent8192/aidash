@@ -230,7 +230,7 @@ async fn send(
 }
 
 fn no_sink() -> Error {
-	Error::External("one-shot operation has no output sink".into())
+	Error::Internal("one-shot operation has no output sink".into())
 }
 
 #[async_trait]

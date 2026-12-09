@@ -145,6 +145,8 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			// The Root-failure backfill reads every Tenant's failed conducted
 			// Threads and opens Deployment Scope for the same reason.
 			"migrations/workspaces/sql/forward/0083_root_failed_at_backfill.sql",
+			// Unreadable Topology documents are dropped in every Tenant at once.
+			"migrations/workspaces/sql/forward/0095_drop_unreadable_topologies.sql",
 		]
 	);
 	for path in migration_openers {

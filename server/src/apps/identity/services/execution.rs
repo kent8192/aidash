@@ -1392,7 +1392,7 @@ impl WorkerAuthority {
 		let path = store.capabilities.0.storage.clone();
 		let temp = tokio::task::spawn_blocking(move || tempfile::tempfile_in(path))
 			.await
-			.map_err(|error| Error::External(error.to_string()))??;
+			.map_err(|error| Error::Internal(error.to_string()))??;
 		let mut body = tokio::fs::File::from_std(temp);
 		let mut bytes = 0u64;
 		let mut charged = 0u64;
@@ -2573,7 +2573,6 @@ impl WorkerAuthority {
 		};
 		let mut access = Access::under_lease(&lease).await?;
 		let mut scope = Management {
-			draft: None,
 			access: &mut access,
 			federation: f,
 			creator_authority,
@@ -3198,7 +3197,14 @@ impl Guard {
 			Self::require_node_inputs(f, &mut entry.scope, &run.metadata()).await?;
 		}
 		Ok(Self {
-			scratch_space_id: entry.scratch_space_id.ok_or(Error::Forbidden)?,
+			scratch_space_id: entry.scratch_space_id.ok_or_else(|| {
+				Error::from(
+					aidash_application::authorization::worker_entry::unliftable_refusal(
+						"scratch_space",
+						"the Run's Scratch Space was not resolved",
+					),
+				)
+			})?,
 			tenancy: entry.scope.tenancy()?,
 			remote: entry.remote.then(|| f.clone()),
 			access: Arc::new(RwLock::new(entry.scope)),
@@ -3231,7 +3237,7 @@ impl Guard {
 		pod.runtime
 			.try_ensure(&pod.settings)
 			.await
-			.map_err(|e| Error::External(e.to_string()))?;
+			.map_err(Error::from)?;
 		stint::mounted(store, tenant, fence).await?;
 		Ok(())
 	}
@@ -3271,9 +3277,18 @@ impl Guard {
 				return Ok(());
 			};
 			let parent = f.store.run(&access.tenancy()?, admission).await?;
+			// The Run that admitted this Node's inputs no longer holds a lease: no person
+			// changes that, so the Run fails and says which check refused.
 			let (lease, _) = super::peer::admission::worker_lease(f, &parent.metadata())
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or_else(|| {
+					Error::from(
+						aidash_application::authorization::worker_entry::unliftable_refusal(
+							"require_node_inputs",
+							"the Run that admitted this Node's inputs holds no lease",
+						),
+					)
+				})?;
 			lease.finish(Ok(())).await
 		})
 	}

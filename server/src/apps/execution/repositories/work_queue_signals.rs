@@ -1,0 +1,338 @@
+//! What a Work Queue reads from the execution side to scale (#1403): the model
+//! responses of its item Task trees, Throttles, Task Pod capacity waits and
+//! Runs that wait for a worker, and the marker that says a Task belongs to an
+//! item's tree.
+//!
+//! An item's own Task points at itself in `tasks.work_queue_item_task_id`; a
+//! Task a Run in that tree creates inherits the marker in `insert_origin`.
+//! Attempt rows are never pruned (only their progress rows are), so counting
+//! them is stable for as long as the Run lives.
+use crate::Result;
+use crate::database::native::{Decode, Executor, Transaction};
+use chrono::{DateTime, Duration, Utc};
+use reinhardt::db::orm::execution::convert_values;
+use reinhardt::query::{
+	Alias, Condition, Expr, ExprTrait as _, JoinType, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, TableRef,
+};
+use uuid::Uuid;
+
+/// How long a Run that could run may go unclaimed before the queue counts it as
+/// waiting for a worker (decision 8).
+const SCHEDULING_DELAY: Duration = Duration::seconds(10);
+/// A Throttle recorded just before `since` may commit after the previous pass
+/// read; reading this far back keeps it from falling between two passes. The
+/// caller's halving cooldown absorbs a Throttle seen twice.
+const THROTTLE_SLACK: Duration = Duration::seconds(10);
+/// Throttles read per pass; the longest one decides.
+const THROTTLE_ROWS: u64 = 64;
+
+/// The newest or longest Throttle the queue's items met.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ThrottleSignal {
+	pub status: u16,
+	/// Until when the provider asked to wait, when it said how long.
+	pub retry_after_until: Option<DateTime<Utc>>,
+}
+
+/// The execution signals of a set of item Task trees.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct QueueSignalsRead {
+	/// Model responses accepted in `(since, now]`, none of them a Throttle.
+	pub responses: u32,
+	/// The longest Throttle recorded within the window or still in force.
+	pub throttle: Option<ThrottleSignal>,
+	/// An item Task waits in `execution_task_capacity_waits`.
+	pub capacity_waiting: bool,
+	/// An item Run could run and no worker has taken it for over 10 s.
+	pub scheduling_delayed: bool,
+}
+
+struct Count {
+	count: i64,
+}
+crate::native_record!(Count { count });
+
+struct ThrottleRow {
+	throttle_status: i32,
+	throttled_at: DateTime<Utc>,
+	retry_after_ms: Option<i64>,
+}
+crate::native_record!(ThrottleRow {
+	throttle_status,
+	throttled_at,
+	retry_after_ms
+});
+
+/// Only the row's existence is read.
+#[allow(dead_code)]
+struct Present {
+	present: i64,
+}
+crate::native_record!(Present { present });
+
+async fn rows<T: Decode>(
+	executor: impl Executor,
+	statement: &impl QueryStatementBuilder,
+) -> Result<Vec<T>> {
+	let (sql, values) = statement.build(PostgresQueryBuilder);
+	executor
+		.rows(&sql, convert_values(values))
+		.await?
+		.iter()
+		.map(|row| T::decode(row, &[]))
+		.collect()
+}
+
+/// Make `task` the root of a Work Queue item's Task tree. The dispatcher calls
+/// this once, right after it creates the item's child Task, in the same
+/// transaction; every Task a Run in the tree creates then inherits the marker.
+pub(crate) async fn mark_work_queue_item(
+	tx: &mut Transaction,
+	tenant: &str,
+	task: Uuid,
+) -> Result<()> {
+	let (sql, values) = Query::update()
+		.table(Alias::new("tasks"))
+		.value_expr(Alias::new("work_queue_item_task_id"), Expr::col("id"))
+		.and_where(Expr::col("id").eq(Expr::value(task)))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+		.build(PostgresQueryBuilder);
+	Executor::execute(&mut *tx, &sql, convert_values(values)).await?;
+	Ok(())
+}
+
+/// Whether `task` belongs to a Work Queue item's Task tree.
+pub(crate) async fn task_is_queue_item(executor: impl Executor, task: Uuid) -> Result<bool> {
+	let found: Vec<Present> = rows(
+		executor,
+		Query::select()
+			.expr_as(Expr::value(1_i64), Alias::new("present"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.and_where(Expr::col("work_queue_item_task_id").is_not_null()),
+	)
+	.await?;
+	Ok(!found.is_empty())
+}
+
+/// Whether the Run's Task belongs to a Work Queue item's Task tree.
+pub(crate) async fn run_is_queue_item(executor: impl Executor, run: Uuid) -> Result<bool> {
+	let found: Vec<Present> = rows(
+		executor,
+		Query::select()
+			.expr_as(Expr::value(1_i64), Alias::new("present"))
+			.from_as(Alias::new("task_executions"), Alias::new("r"))
+			.join(
+				JoinType::InnerJoin,
+				TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
+				Condition::all()
+					.add(Expr::col(("t", "id")).equals(("r", "task_id")))
+					.add(Expr::col(("t", "tenant")).equals(("r", "tenant"))),
+			)
+			.and_where(Expr::col(("r", "id")).eq(Expr::value(run)))
+			.and_where(Expr::col(("t", "work_queue_item_task_id")).is_not_null()),
+	)
+	.await?;
+	Ok(!found.is_empty())
+}
+
+/// Record a Throttle on the Run's pending Inference Attempt. A Run has at most
+/// one pending attempt; without one nothing is written.
+pub(crate) async fn record_throttle(
+	executor: impl Executor,
+	run: Uuid,
+	status: u16,
+	retry_after: Option<std::time::Duration>,
+) -> Result<()> {
+	let (sql, values) = Query::update()
+		.table(Alias::new("inference_attempts"))
+		.value_expr(
+			Alias::new("throttle_status"),
+			Expr::value(i32::from(status)),
+		)
+		.value_expr(
+			Alias::new("retry_after_ms"),
+			Expr::value(
+				retry_after.map(|delay| i64::try_from(delay.as_millis()).unwrap_or(i64::MAX)),
+			),
+		)
+		.value_expr(Alias::new("throttled_at"), Expr::current_timestamp())
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.and_where(Expr::col("outcome").is_null())
+		.build(PostgresQueryBuilder);
+	executor.execute(&sql, convert_values(values)).await?;
+	Ok(())
+}
+
+/// `FROM <table> x JOIN task_executions r JOIN tasks t` restricted to the
+/// trees of `items`, for statements that start at an attempt or a Run.
+fn in_trees(
+	statement: &mut reinhardt::query::SelectStatement,
+	tenant: &str,
+	items: &[Uuid],
+	run_column: (&'static str, &'static str),
+) {
+	statement
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("task_executions"), Alias::new("r")),
+			Condition::all()
+				.add(Expr::col(("r", "id")).equals(run_column))
+				.add(Expr::col(("r", "tenant")).equals(("a", "tenant"))),
+		)
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
+			Condition::all()
+				.add(Expr::col(("t", "id")).equals(("r", "task_id")))
+				.add(Expr::col(("t", "tenant")).equals(("r", "tenant"))),
+		)
+		.and_where(Expr::col(("a", "tenant")).eq(Expr::value(tenant.to_owned())))
+		.and_where(
+			Expr::col(("t", "work_queue_item_task_id"))
+				.is_in(items.iter().copied().map(Expr::value)),
+		);
+}
+
+/// The signals of the item Task trees `item_task_ids` of one queue, for the
+/// window `(since, now]`.
+///
+/// - `responses` counts attempts the saved model response accepted in the window.
+///   A closed attempt keeps its row and its `finished_at` for as long as its Run
+///   lives, so a pass every 5 s counts each response once, except for a
+///   response whose closing transaction began before `since` and committed
+///   after the previous pass read, which is missed.
+/// - `throttle` is the Throttle whose `Retry-After` ends last, else the newest,
+///   among those recorded since `since` minus ten seconds and those whose
+///   `Retry-After` has not ended.
+/// - `capacity_waiting` is true while any item Task has a row in
+///   `execution_task_capacity_waits`.
+/// - `scheduling_delayed` is true for an item Run in `READY`, `THINKING` or
+///   `TOOL_CALL`, not paused, no live lease, last written over 10 s ago, and
+///   without a recovery retry still ahead. Waiting Runs are not counted: their
+///   due time is decided by application logic, not by a column.
+pub(crate) async fn queue_signals(
+	tx: &mut Transaction,
+	tenant: &str,
+	item_task_ids: &[Uuid],
+	since: DateTime<Utc>,
+	now: DateTime<Utc>,
+) -> Result<QueueSignalsRead> {
+	if item_task_ids.is_empty() {
+		return Ok(QueueSignalsRead::default());
+	}
+	let attempts = || {
+		let mut statement = Query::select();
+		statement.from_as(Alias::new("inference_attempts"), Alias::new("a"));
+		in_trees(&mut statement, tenant, item_task_ids, ("a", "run_id"));
+		statement
+	};
+	let mut responses = attempts();
+	responses
+		.expr_as(Expr::cust("COUNT(*)"), Alias::new("count"))
+		.and_where(Expr::col(("a", "outcome")).eq(Expr::value("accepted")))
+		.and_where(Expr::col(("a", "throttle_status")).is_null())
+		.and_where(Expr::col(("a", "finished_at")).gt(Expr::value(since)))
+		.and_where(Expr::col(("a", "finished_at")).lte(Expr::value(now)));
+	let responses = rows::<Count>(&mut *tx, &responses)
+		.await?
+		.first()
+		.map_or(0, |row| row.count);
+
+	let mut throttles = attempts();
+	throttles
+		.column(("a", "throttle_status"))
+		.column(("a", "throttled_at"))
+		.column(("a", "retry_after_ms"))
+		.and_where(Expr::col(("a", "throttle_status")).is_not_null())
+		.cond_where(
+			Condition::any()
+				.add(Expr::col(("a", "throttled_at")).gt(Expr::value(since - THROTTLE_SLACK)))
+				.add(Expr::cust_with_values(
+					"a.throttled_at + a.retry_after_ms * interval '1 millisecond' > ?",
+					[Expr::value(now)],
+				)),
+		)
+		.order_by(("a", "throttled_at"), Order::Desc)
+		.limit(THROTTLE_ROWS);
+	let throttle = rows::<ThrottleRow>(&mut *tx, &throttles)
+		.await?
+		.into_iter()
+		.map(|row| ThrottleSignal {
+			status: u16::try_from(row.throttle_status).unwrap_or(429),
+			retry_after_until: row
+				.retry_after_ms
+				.map(|ms| row.throttled_at + Duration::milliseconds(ms)),
+		})
+		// Rows arrive newest first, and `max_by_key` keeps the last of equal
+		// keys, so reverse them to prefer the newest.
+		.rev()
+		.max_by_key(|signal| signal.retry_after_until);
+
+	let mut waits = Query::select();
+	waits
+		.expr_as(Expr::cust("COUNT(*)"), Alias::new("count"))
+		.from_as(Alias::new("execution_task_capacity_waits"), Alias::new("a"))
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
+			Condition::all()
+				.add(Expr::col(("t", "id")).equals(("a", "task_id")))
+				.add(Expr::col(("t", "tenant")).equals(("a", "tenant"))),
+		)
+		.and_where(Expr::col(("a", "tenant")).eq(Expr::value(tenant.to_owned())))
+		.and_where(
+			Expr::col(("t", "work_queue_item_task_id"))
+				.is_in(item_task_ids.iter().copied().map(Expr::value)),
+		);
+	let capacity_waiting = rows::<Count>(&mut *tx, &waits)
+		.await?
+		.first()
+		.is_some_and(|row| row.count > 0);
+
+	let idle_since = now - SCHEDULING_DELAY;
+	let mut delayed = Query::select();
+	delayed
+		.expr_as(Expr::cust("COUNT(*)"), Alias::new("count"))
+		.from_as(Alias::new("task_executions"), Alias::new("a"))
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
+			Condition::all()
+				.add(Expr::col(("t", "id")).equals(("a", "task_id")))
+				.add(Expr::col(("t", "tenant")).equals(("a", "tenant"))),
+		)
+		.and_where(Expr::col(("a", "tenant")).eq(Expr::value(tenant.to_owned())))
+		.and_where(
+			Expr::col(("t", "work_queue_item_task_id"))
+				.is_in(item_task_ids.iter().copied().map(Expr::value)),
+		)
+		.and_where(Expr::col(("a", "phase")).is_in(["READY", "THINKING", "TOOL_CALL"]))
+		.and_where(Expr::col(("a", "control")).ne(Expr::value("PAUSED")))
+		.cond_where(
+			Condition::any()
+				.add(Expr::col(("a", "lease_until")).is_null())
+				.add(Expr::col(("a", "lease_until")).lte(Expr::value(now))),
+		)
+		.and_where(Expr::col(("a", "updated_at")).lte(Expr::value(idle_since)))
+		.cond_where(
+			Condition::any()
+				.add(Expr::cust("a.pending #>> '{recovery,retry,at}' IS NULL"))
+				.add(Expr::cust_with_values(
+					"(a.pending #>> '{recovery,retry,at}')::timestamptz <= ?",
+					[Expr::value(idle_since)],
+				)),
+		);
+	let scheduling_delayed = rows::<Count>(&mut *tx, &delayed)
+		.await?
+		.first()
+		.is_some_and(|row| row.count > 0);
+
+	Ok(QueueSignalsRead {
+		responses: u32::try_from(responses).unwrap_or(u32::MAX),
+		throttle,
+		capacity_waiting,
+		scheduling_delayed,
+	})
+}

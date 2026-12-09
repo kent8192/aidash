@@ -41,10 +41,10 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 		}
 		if matches!(version, TOPOLOGY_VERSION | HANDOFF_VERSION) {
 			let (format_intro, format_rest) = remainder
-				.split_once("## People, draft Agents and other Nodes")
+				.split_once("## People, External Agents and other Nodes")
 				.expect("the Conducting guide explains addressed questions");
 			format!(
-				"{intro}{plan}\n{}\n## Write the Topology document\n{format_intro}{}\n## People, draft Agents and other Nodes{format_rest}",
+				"{intro}{plan}\n{}\n## Write the Topology document\n{format_intro}{}\n## People, External Agents and other Nodes{format_rest}",
 				include_str!("conducting-handoffs.md"),
 				include_str!("conducting-thread-example.md"),
 			)

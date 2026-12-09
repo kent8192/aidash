@@ -154,15 +154,29 @@ impl AgentToolScope for Scope<'_> {
 			if let Some(root) = root
 				&& let Some(saved) =
 					crate::authorization::execution::conductor::saved(&mut self.access, root)
-						.await? && !saved.runtime.members.is_empty()
-				&& let Some((id, member)) = saved
+						.await?
+			{
+				if let Some((id, member)) = saved
 					.runtime
 					.members
 					.iter()
 					.find(|(_, m)| m.run == Some(self.run.id) && m.task == self.run.task_id)
-			{
-				allowance = member.allowance.clone();
-				routed = Some(aidash_domain::topology::team::tools(&saved.document, id));
+				{
+					allowance = member.allowance.clone();
+					routed = Some(aidash_domain::topology::team::tools(&saved.document, id));
+				} else if let Some(id) =
+					crate::authorization::execution::conductor::work_queues::participant_for_task(
+						&saved.runtime,
+						self.run.task_id,
+					) {
+					allowance = saved
+						.runtime
+						.allowances
+						.get(&id)
+						.cloned()
+						.unwrap_or(allowance);
+					routed = Some(aidash_domain::topology::team::tools(&saved.document, &id));
+				}
 			}
 		}
 		Ok(Some(

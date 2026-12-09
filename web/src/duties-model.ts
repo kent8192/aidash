@@ -52,6 +52,7 @@ export type Halt =
   | "requester_left"
   | "agent_version_unusable"
   | "thread_deleted"
+  | "scratch_space_unusable"
   | "tenant_deleted";
 export type Duty = {
   saved_topology?: { id: string; version: string } | null;
@@ -469,6 +470,10 @@ export const haltCopy: Record<Halt, { ja: string; en: string }> = {
   thread_deleted: {
     ja: "職務のスレッドが削除されたため停止しました",
     en: "Stopped: its Thread was deleted",
+  },
+  scratch_space_unusable: {
+    ja: "職務のスクラッチスペースが使えなくなったため停止しました",
+    en: "Stopped: its Scratch Space can no longer be used",
   },
   tenant_deleted: {
     ja: "Tenant が削除されたため停止しました",

@@ -100,14 +100,16 @@ async fn run(
 ) -> Result<&'static str> {
 	let mut waiting = false;
 	loop {
-		if let Some(result) = try_place(store, policy, id, task, bytes).await? {
-			return Ok(result);
+		match try_place(store, policy, id, task, bytes).await? {
+			Ok(result) => return Ok(result),
+			Err(pending) => {
+				if !waiting {
+					eprintln!("Waiting for Task Pod capacity: {}", pending.reason);
+					waiting = true;
+				}
+				tokio::time::sleep(pending.retry_after()).await;
+			}
 		}
-		if !waiting {
-			eprintln!("Waiting for Task Pod capacity");
-			waiting = true;
-		}
-		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 	}
 }
 
@@ -117,7 +119,7 @@ async fn try_place(
 	id: Uuid,
 	task: Uuid,
 	bytes: Option<u64>,
-) -> Result<Option<&'static str>> {
+) -> Result<std::result::Result<&'static str, aidash_application::CapacityPending>> {
 	let tenant = scratch::tenant_by_id(&store.pool, id).await?;
 	let mut tx = store.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
 	let space = scratch::read(&mut *tx, &tenant, id)
@@ -172,13 +174,20 @@ async fn try_place(
 	let Some(binding) = task_pods::place(store, &mut tx, &tenant, id, task, &settings).await?
 	else {
 		// Commit any pool retirement or successful PVC expansion before waiting.
+		let error = crate::apps::execution::repositories::operations::pods::capacity_wait(
+			&mut tx, &tenant, id, task, &settings, policy, None,
+		)
+		.await?;
 		tx.commit().await?;
-		return Ok(None);
+		return match error {
+			Error::TaskPodCapacityPending(pending) => Ok(Err(pending)),
+			error => Err(error),
+		};
 	};
 	settings.use_task_capacity(binding.capacity);
 	tx.commit().await?;
 	let runner = task_pods::bound_runner(store, &tenant, binding).await?;
-	ensure_output(&runner, &settings).await.map(Some)
+	ensure_output(&runner, &settings).await.map(Ok)
 }
 
 pub(crate) fn pod_settings(
@@ -260,7 +269,11 @@ async fn ensure_output(
 			ExecutionPodError::Transport(_) => "runner_unavailable".to_owned(),
 			ExecutionPodError::Remote { code, .. } => code.to_string(),
 		};
-		Error::External(format!("Execution Pod ensure failed: {code}"))
+		Error::upstream(
+			aidash_application::upstream::Service::Runner,
+			"ensure Execution Pod",
+			format!("Execution Pod ensure failed: {code}"),
+		)
 	})?;
 	Ok("Execution Pod: ready")
 }

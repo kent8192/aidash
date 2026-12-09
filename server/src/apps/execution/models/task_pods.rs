@@ -89,6 +89,27 @@ pub struct TaskLayer {
 	pub stint_delta: Option<String>,
 	#[field]
 	pub last_active_at: DateTime<Utc>,
+	/// When the Layer's volume was deleted after its prune checkpoint was
+	/// saved (#1384 decision 6). Its tree is then read from stored versions.
+	#[field(null = true)]
+	pub released_at: Option<DateTime<Utc>>,
+	/// Failed attempts to save the checkpoint again from the volume, set once
+	/// a retake has begun (#1402 decision 2).
+	#[field(null = true)]
+	pub retake_attempts: Option<i64>,
+	/// The earliest the next retake may begin.
+	#[field(null = true)]
+	pub retake_at: Option<DateTime<Utc>>,
+	/// When the last retake failed: the Layer "could not be saved" and keeps
+	/// its volume until a person discards it.
+	#[field(null = true)]
+	pub unsaved_at: Option<DateTime<Utc>>,
+	/// When a person discarded the unsaved Layer; its volume is gone and no
+	/// copy exists.
+	#[field(null = true)]
+	pub discarded_at: Option<DateTime<Utc>>,
+	#[field(field_type = "text", null = true)]
+	pub discarded_by: Option<String>,
 }
 
 #[model(app_label = "execution", table_name = "execution_task_pods")]

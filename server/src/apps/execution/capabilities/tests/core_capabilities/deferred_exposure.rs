@@ -2153,13 +2153,12 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 		json!({"kind":"agent","node":node.node});
 	common::replace_policy(&d.c.f.store, "acme", policy).await;
 
-	let topology = common::fixture_topology_with_tools(
+	let topology = common::fixture_topology(
 		&d.c.f,
 		&aidash_domain::registry::EntityRef {
 			id: "plain-participant".into(),
 			version: "1.0.0".into(),
 		},
-		&["thread_read"],
 	)
 	.await;
 	let Actor::Subject(identity) = (Authorization {
@@ -2248,13 +2247,12 @@ async fn conducted_deferred_participant_uses_capability_search_load_and_skill_as
 		json!({"kind":"agent","node":node.node});
 	common::replace_policy(&d.c.f.store, "acme", policy).await;
 
-	let topology = common::fixture_topology_with_tools(
+	let topology = common::fixture_topology(
 		&d.c.f,
 		&aidash_domain::registry::EntityRef {
 			id: "deferred-skill-participant".into(),
 			version: "1.0.0".into(),
 		},
-		&["thread_read"],
 	)
 	.await;
 	let Actor::Subject(identity) = (Authorization {

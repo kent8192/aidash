@@ -398,8 +398,10 @@ async fn verify_expired_route_retry(
 		.await
 		.unwrap();
 	model.version = "1.0.2".into();
-	model.config["media_routes"][0]["expires_at"] =
-		json!(chrono::Utc::now() + chrono::Duration::seconds(3));
+	// The first message must arrive while the route is current; a loaded runner
+	// has taken more than 3 s to set up the Agent and upload the image.
+	let route_expires_at = chrono::Utc::now() + chrono::Duration::seconds(20);
+	model.config["media_routes"][0]["expires_at"] = json!(route_expires_at);
 	let (status, body) = common::post(app, member, "/api/registry", json!(model)).await;
 	assert_eq!(status, 200, "{body}");
 	let (status, body) = common::post(app, member, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"model","version":"1.0.2"},"expected_revision":0,"enabled":true}))
@@ -449,7 +451,10 @@ async fn verify_expired_route_retry(
 	let path = format!("/api/executions/{}/message", run.id);
 	let (status, body) = common::post(app, member, &path, input.clone()).await;
 	assert_eq!(status, 200, "{body}");
-	tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+	let expired = (route_expires_at - chrono::Utc::now() + chrono::Duration::seconds(1))
+		.to_std()
+		.unwrap_or_default();
+	tokio::time::sleep(expired).await;
 	let (status, body) = common::post(app, member, &path, input).await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(

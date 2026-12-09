@@ -16,15 +16,34 @@ use reinhardt::query::LockType;
 pub(crate) struct Runtime {
 	pub members: BTreeMap<String, Member>,
 	#[serde(default)]
+	pub allowances: BTreeMap<String, Allowance>,
+	/// The model chosen for each seat whose Agent names none; queued items
+	/// start with it as well (ADR 0192).
+	#[serde(default)]
+	pub models: BTreeMap<String, TaskModel>,
+	#[serde(default)]
 	pub node_tasks: BTreeMap<Uuid, String>,
 	pub links: BTreeMap<String, Uuid>,
 	pub(crate) work: Work,
 	pub(super) conductor: Option<Uuid>,
+	#[serde(default)]
+	pub queues: BTreeMap<String, work_queues::WorkQueueRuntime>,
+	/// Why the team was stopped. A stopped team starts nothing again: its
+	/// queues stay closed and a seat generated later gets no Run (#1408).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stopped: Option<String>,
+	/// When the Conductor first applied this team (#1418).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+	/// When work was last returned or a Work Queue item last settled (#1418).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub last_change_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Saved {
 	pub(super) fn is_team(&self) -> bool {
 		!self.runtime.members.is_empty()
+			|| !self.runtime.queues.is_empty()
 			|| (self.subnode.is_none() && self.runtime.conductor.is_some())
 	}
 }
@@ -43,6 +62,10 @@ pub(crate) struct Member {
 	model: Option<TaskModel>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	role_prompt: Option<RolePrompt>,
+	/// The member returned its work and waits to be asked again. Cleared when
+	/// it receives a notice. A settled team completes such members (ADR 0195).
+	#[serde(default)]
+	pub(super) returned: bool,
 }
 
 async fn record_work(
@@ -70,7 +93,7 @@ async fn record_work(
 	Ok(())
 }
 
-async fn persist(access: &mut Access, root: Uuid, state: &Saved) -> Result<()> {
+pub(crate) async fn persist(access: &mut Access, root: Uuid, state: &Saved) -> Result<()> {
 	native::query(
 		&Query::update()
 			.table(Alias::new("threads"))
@@ -198,9 +221,58 @@ async fn link(
 	Ok(id)
 }
 
-async fn needs_restart(access: &mut Access, runtime: &Runtime) -> Result<bool> {
+/// End a Participant's Task that a Topology change replaced or removed (#1384
+/// decision 5). Cancelling the Run alone left the Task RUNNING, so it never
+/// Folded, never pruned and kept its volume. A completed Task keeps its status.
+pub(super) async fn end_replaced_task(access: &mut Access, f: &Federation, id: Uuid) -> Result<()> {
+	let task: aidash_domain::Task = crate::database::query_as(
+		&Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut **access.tx)
+	.await?;
+	if task.status.is_terminal() {
+		return Ok(());
+	}
+	let owner = task
+		.owner
+		.clone()
+		.unwrap_or_else(|| task.created_by.clone());
+	f.store
+		.transition_in(
+			access.tx.native_mut(),
+			task.id,
+			task.revision,
+			&owner,
+			aidash_domain::TaskStatus::Cancelled,
+		)
+		.await?;
+	Ok(())
+}
+
+/// Whether `id` ended COMPLETED: its work is in the Space Base already, so a
+/// replacement starts there instead of taking over its Layer.
+async fn completed(access: &mut Access, id: Uuid) -> Result<bool> {
+	let status: Option<String> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("status"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	Ok(status.as_deref() == Some("COMPLETED"))
+}
+
+/// The first seat whose Run has ended, if any: the team must be reapplied
+/// before it takes more work.
+async fn ended_member(access: &mut Access, runtime: &Runtime) -> Result<Option<String>> {
 	if runtime.members.is_empty() {
-		return Ok(false);
+		return Ok(None);
 	}
 	let terminal: Option<Uuid> = native::query_scalar(
 		&Query::select()
@@ -224,7 +296,13 @@ async fn needs_restart(access: &mut Access, runtime: &Runtime) -> Result<bool> {
 	)
 	.scalar_optional(&mut **access.tx)
 	.await?;
-	Ok(terminal.is_some())
+	Ok(terminal.map(|run| {
+		runtime
+			.members
+			.iter()
+			.find(|(_, member)| member.run == Some(run))
+			.map_or_else(|| run.to_string(), |(id, _)| id.clone())
+	}))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -241,11 +319,37 @@ pub(super) async fn conduct(
 	node_inputs: &[ConfirmedInput],
 ) -> Result<Value> {
 	let previous = saved(access, task.thread_id).await?;
+	// A document names a model only as id@version. A Participant on the Card's
+	// model runs with the Card's reasoning effort, so a Duty's chosen effort
+	// still reaches its worker (#1384).
+	let team: BTreeMap<String, Team> = team
+		.into_iter()
+		.map(|(id, mut t)| {
+			if let (Some(model), Some(card)) = (t.model.as_mut(), task.task_model.as_ref())
+				&& model.model == card.model
+			{
+				model.reasoning_effort = card.reasoning_effort;
+			}
+			(id, t)
+		})
+		.collect();
 
 	if op == "work_handoff" {
 		let mut state = previous.ok_or(Error::Forbidden)?;
-		if state.runtime.conductor != Some(run.id) || needs_restart(access, &state.runtime).await? {
-			return Err(Error::Refused("A team execution ended. Reapply the current document and revision before handing work over again.".into()));
+		if state.runtime.conductor != Some(run.id) {
+			return Err(Error::Refused(format!(
+				"The team on Thread {} belongs to another Conductor Run. Reapply its current document (revision {}) before handing work over.",
+				task.thread_id, state.revision
+			)));
+		}
+		if let Some(member) = ended_member(access, &state.runtime).await? {
+			// Name the team: a Conductor that also runs Task Plan entries
+			// otherwise reads this as a refusal for the entry it just applied
+			// and rebuilds its plan (#1409).
+			return Err(Error::Refused(format!(
+				"The team placed directly on Thread {} has an ended member, `{member}`. Reapply that Thread's current document (revision {}) before handing work over to it. Task Plan entries are separate: their members and Work Queue items start with task_plan_apply and need no work_handoff.",
+				task.thread_id, state.revision
+			)));
 		}
 		let text = content(input, "instruction")?;
 		let received = if run.is_local(f.config.deployment.as_str()) {
@@ -253,62 +357,86 @@ pub(super) async fn conduct(
 		} else {
 			nodes::arrival(access, task.thread_id).await?
 		};
-		let mut notices = state
-			.runtime
-			.work
-			.handoff(&state.document, text)
-			.map_err(refusal)?;
-		let node = f.config.deployment.node(run.node.clone()).to_string();
-		for notice in &mut notices {
-			if let Some(member) = notice
-				.recipient
-				.as_ref()
-				.and_then(|id| state.runtime.members.get_mut(id))
-			{
-				// Every local Entry Point repeats a local Conductor's reads, whether
-				// its Run already started or starts with this delivery (ADR 0189). A
-				// remote Conductor's sources are checked at its own Home.
-				if member.run.is_some() || run.is_local(f.config.deployment.as_str()) {
-					let worker_task = goals::task(&mut **access.tx, member.task, false).await?;
-					super::require_handoff_reads(
-						access,
-						&run.metadata(),
-						&member.agent,
-						&node,
-						&worker_task,
-					)
-					.await?;
-				}
-				if member.run.is_some()
-					&& let Some(handoff) =
-						received.as_ref().filter(|route| !route.inputs.is_empty())
+		let queued_members = work_queues::queued_member_ids(&state.runtime);
+		let has_non_queued_entry = state
+			.document
+			.entry_points
+			.iter()
+			.any(|id| !queued_members.contains(id));
+		let queue_tasks =
+			work_queues::handoff_sources(access, f, &mut state, run, task, text, key).await?;
+		let dispatch = if has_non_queued_entry {
+			let mut notices: Vec<Notice> = state
+				.runtime
+				.work
+				.handoff(&state.document, text)
+				.map_err(refusal)?
+				.into_iter()
+				.filter(|n| {
+					n.recipient
+						.as_ref()
+						.is_none_or(|id| !queued_members.contains(id))
+				})
+				.collect();
+			let node = f.config.deployment.node(run.node.clone()).to_string();
+			for notice in &mut notices {
+				if let Some(member) = notice
+					.recipient
+					.as_ref()
+					.and_then(|id| state.runtime.members.get_mut(id))
 				{
-					member.receives_node_inputs = true;
-					for result in &handoff.inputs {
-						use std::fmt::Write as _;
-						let mut text = format!("Confirmed input Message {}", result.message);
-						for file in &result.attachments {
-							let _ =
-								write!(text, "\n- Attachment {} SHA-256 {}", file.id, file.sha256);
+					// Every local Entry Point repeats a local Conductor's reads, whether
+					// its Run already started or starts with this delivery (ADR 0189). A
+					// remote Conductor's sources are checked at its own Home.
+					if member.run.is_some() || run.is_local(f.config.deployment.as_str()) {
+						let worker_task = goals::task(&mut **access.tx, member.task, false).await?;
+						super::require_handoff_reads(
+							access,
+							&run.metadata(),
+							&member.agent,
+							&node,
+							&worker_task,
+						)
+						.await?;
+					}
+					if member.run.is_some()
+						&& let Some(handoff) =
+							received.as_ref().filter(|route| !route.inputs.is_empty())
+					{
+						member.receives_node_inputs = true;
+						for result in &handoff.inputs {
+							use std::fmt::Write as _;
+							let mut text = format!("Confirmed input Message {}", result.message);
+							for file in &result.attachments {
+								let _ = write!(
+									text,
+									"\n- Attachment {} SHA-256 {}",
+									file.id, file.sha256
+								);
+							}
+							notice.messages.push(text);
 						}
-						notice.messages.push(text);
 					}
 				}
 			}
-		}
-		let dispatch = deliver(
-			access,
-			f,
-			&mut state,
-			run,
-			task,
-			key,
-			notices,
-			None,
-			node_inputs,
-		)
-		.await?;
-		let result = json!({"team_wait":true,"dispatch":dispatch,"team_tasks":state.runtime.members.values().map(|m|m.task).collect::<Vec<_>>(),"wait_seconds":3600});
+			deliver(
+				access,
+				f,
+				&mut state,
+				run,
+				task,
+				key,
+				notices,
+				None,
+				node_inputs,
+			)
+			.await?
+		} else {
+			vec![]
+		};
+		let mut team_tasks: Vec<Uuid> = state.runtime.members.values().map(|m| m.task).collect();
+		team_tasks.extend(queue_tasks);
+		let result = json!({"team_wait":true,"dispatch":dispatch,"team_tasks":team_tasks,"wait_seconds":3600});
 		persist(access, task.thread_id, &state).await?;
 		record_work(access, f, &state, run, "Work handed to the Entry Points").await?;
 		return super::record_receipt(access, run, op, input, key, result).await;
@@ -331,7 +459,6 @@ pub(super) async fn conduct(
 		.collect();
 	let mut runtime = Runtime::default();
 	let mut management = Management {
-		draft: None,
 		access,
 		federation: f,
 		creator_authority: Allowance::default(),
@@ -350,8 +477,18 @@ pub(super) async fn conduct(
 	}
 	let reasons = topology::team::change_reasons(previous.as_ref().map(|s| &s.document), &doc);
 	let mut existing = None;
+	// The Task each Participant id held before this change. A replacement Task
+	// for the same id takes over its Layer unless the Conductor asked for a
+	// fresh start (#1384 decision 5).
+	let mut replaced: BTreeMap<String, Uuid> = BTreeMap::new();
+	let fresh = input["from"].as_str() == Some("fresh");
 	if let Some(state) = previous {
 		runtime = state.runtime;
+		replaced = runtime
+			.members
+			.iter()
+			.map(|(id, member)| (id.clone(), member.task))
+			.collect();
 		runtime
 			.work
 			.check_replacement(&doc)
@@ -372,7 +509,7 @@ pub(super) async fn conduct(
 			if old.state == aidash_domain::subnodes::State::Active
 				&& old.leader.is_none()
 				&& ((serde_json::to_value(&state.document)? == serde_json::to_value(&doc)?
-					&& needs_restart(management.access, &runtime).await?)
+					&& ended_member(management.access, &runtime).await?.is_some())
 					|| old.creator_run_id != run.id)
 			{
 				management
@@ -493,31 +630,70 @@ pub(super) async fn conduct(
 				.await?,
 		)
 	};
+	// The Conductor's document never names the protective ceiling: the person's
+	// stored limit for each queue is what the scaler dispatches under.
+	let limits = crate::apps::workspaces::repositories::queue_limits::caps(
+		&mut **management.access.tx,
+		run.thread_id,
+	)
+	.await?;
+	work_queues::sync_queues(&doc, &limits, &mut runtime)?;
+	let queued_members = work_queues::queued_member_ids(&runtime);
+	runtime.allowances = team
+		.iter()
+		.map(|(id, t)| (id.clone(), t.allowance.clone()))
+		.collect();
+	runtime.models = team
+		.iter()
+		.filter_map(|(id, t)| Some((id.clone(), t.model.clone()?)))
+		.collect();
 	let subjects = management.access.subjects.clone();
 	let mut members = BTreeMap::new();
 	let mut updates = Vec::new();
 	let document = serde_json::to_string(&doc)?;
 	for (id, t) in team {
-		if let Some(mut m) = runtime.members.remove(&id).filter(|m| m.agent == t.agent) {
+		if queued_members.contains(&id) {
+			if let Some(old_member) = runtime.members.remove(&id)
+				&& let Some(old_run) = old_member.run
+			{
+				f.store
+					.control_in(
+						&mut management.access.tx,
+						old_run,
+						aidash_domain::RunControlAction::Cancel,
+					)
+					.await?;
+			}
+			continue;
+		}
+		if let Some(mut m) = runtime
+			.members
+			.remove(&id)
+			.filter(|m| m.agent == t.agent && m.model == t.model)
+		{
 			m.allowance = t.allowance;
 			updates.push(Notice {
 				recipient: Some(id.clone()),
 				messages: vec![format!(
-					"The team changed to revision {}. Your role is {}. The current Topology is {document}.",
+					"The team changed to revision {}. The current Topology is {document}.",
 					revision + 1,
-					t.role
 				)],
 			});
 			members.insert(id, m);
 			continue;
 		}
+		// An External Agent works only as a Work Queue worker. A hand-over to a
+		// member seat goes through the recipient read check, which an External
+		// Agent's subject never passes, so it is refused by name here (#1384).
+		if t.external {
+			return Err(Error::Refused(format!(
+				"{id} is an External Agent, which can only work as a Work Queue worker. Put it in a Work Queue or name an Agent."
+			)));
+		}
 		management.access.subjects = subjects.clone();
 		let instruction = format!(
-			"Your Participant id is {id}. {}\nUse ask for a declared question, pass to hand work on, and work_return to answer. Your Topology is {}.",
-			t.role,
-			serde_json::to_string(&doc)?
+			"Your Participant id is {id}.\nUse ask for a declared question, pass to hand work on, and work_return to answer. Your Topology is {document}."
 		);
-		management.draft = t.draft;
 		let (child, agent) = management
 			.task_for(
 				subnode.as_ref().ok_or(Error::Forbidden)?,
@@ -528,8 +704,21 @@ pub(super) async fn conduct(
 				&instruction,
 				None,
 				t.model.clone(),
+				None,
 			)
 			.await?;
+		if !fresh
+			&& let Some(&old) = replaced.get(&id)
+			&& old != child
+			&& !completed(management.access, old).await?
+		{
+			crate::apps::execution::repositories::task_pods::hand_over(
+				management.access.tx.native_mut(),
+				old,
+				child,
+			)
+			.await?;
+		}
 		let receiver: Option<Uuid> = native::query_scalar(
 			&Query::select()
 				.column(Alias::new("id"))
@@ -544,11 +733,10 @@ pub(super) async fn conduct(
 			.role_prompt
 			.as_ref()
 			.map(|prompt| RolePrompt::new(prompt.requester(), participant_position(&doc, &id)));
-		if let Some(run) = receiver {
-			park(management.access, f, run, role_prompt.clone()).await?;
-		} else if management.draft.is_none() {
+		let Some(run) = receiver else {
 			return Err(Error::Forbidden);
-		}
+		};
+		park(management.access, f, run, role_prompt.clone()).await?;
 		members.insert(
 			id,
 			Member {
@@ -560,10 +748,18 @@ pub(super) async fn conduct(
 				receives_node_inputs: false,
 				allowance: t.allowance,
 				role_prompt,
+				returned: false,
 			},
 		);
 	}
 	management.access.subjects = subjects;
+	// Every replaced Task that no member keeps ends now; its Layer either went
+	// to the replacement above or is released after its prune (#1384).
+	for (_, old) in replaced {
+		if !members.values().any(|m: &Member| m.task == old) {
+			end_replaced_task(management.access, f, old).await?;
+		}
+	}
 	runtime.members = members;
 	let mut links = BTreeMap::new();
 	for written in &doc.threads {
@@ -591,9 +787,9 @@ pub(super) async fn conduct(
 	}
 	runtime.links = links;
 	runtime.conductor = Some(run.id);
+	runtime.started_at.get_or_insert_with(chrono::Utc::now);
 	let result = json!({"revision":revision+1,"violations":[]});
 	let mut state = Saved {
-		draft_member: None,
 		document: doc,
 		revision: revision + 1,
 		subnode: subnode.map(|s| s.id),
@@ -813,7 +1009,7 @@ async fn deliver(
 	let mut dispatch = vec![];
 	for (i, notice) in notices.into_iter().enumerate() {
 		if let Some(who) = &notice.recipient
-			&& let Some(Participant::Node { node, role, .. }) =
+			&& let Some(Participant::Node { node, .. }) =
 				state.document.participants.iter().find(|p| p.id() == who)
 		{
 			let target = aidash_domain::nodes::NodeAddress::parse(node)?;
@@ -826,7 +1022,6 @@ async fn deliver(
 				&target,
 				&request,
 				&notice.messages.join("\n\n"),
-				role,
 				who,
 				state.revision,
 				node_inputs,
@@ -869,6 +1064,142 @@ async fn deliver(
 	Ok(dispatch)
 }
 
+/// Nothing is left to do in the team: no participant holds unfinished work and
+/// its Work Queues are settled. A Running Task Plan entry reads Finished then.
+pub(super) fn is_settled(state: &Saved) -> bool {
+	work_queues::settled(&state.document, &state.runtime)
+		&& state
+			.document
+			.participants
+			.iter()
+			.all(|p| !state.runtime.work.unfinished(p.id()))
+}
+
+/// Complete the Task of every member that returned its work and end its Run,
+/// once the team has settled (ADR 0195). A Task that cannot complete here, for
+/// example one that carries a Goal, keeps its state and the team stays as it was.
+/// `caller` is the Task whose own tool call settled the team: it is left to end
+/// through its own turn, so its Run is never cancelled under its tool call.
+/// Returns the Tasks completed.
+pub(crate) async fn complete_returned_members(
+	store: &crate::store::Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	caller: Option<Uuid>,
+) -> Result<Vec<Uuid>> {
+	let mut ended = Vec::new();
+	let returned: Vec<(Uuid, Option<Uuid>)> = state
+		.runtime
+		.members
+		.values()
+		.filter(|member| member.returned && Some(member.task) != caller)
+		.map(|member| (member.task, member.run))
+		.collect();
+	for (id, run) in returned {
+		let task = goals::task(&mut **tx, id, false).await?;
+		if task.status.is_terminal() {
+			continue;
+		}
+		let Some(owner) = task.owner.clone() else {
+			continue;
+		};
+		let key = format!("team-settled:{id}");
+		let completion = aidash_domain::deliverable::Completion::new(
+			id,
+			&key,
+			"The team's work is settled; this member returned its work.".into(),
+			None,
+		);
+		let savepoint = "team_settled_member";
+		tx.savepoint(savepoint).await?;
+		// Completing a Task can settle the team again, so the future is boxed.
+		let result = Box::pin(store.complete_in(
+			tx,
+			id,
+			&owner,
+			&key,
+			&completion,
+			crate::store::Publication::by(run.unwrap_or(id), false),
+			None,
+			&[],
+		))
+		.await;
+		if result.is_err() {
+			tx.rollback_to_savepoint(savepoint).await?;
+		}
+		tx.release_savepoint(savepoint).await?;
+		if result.is_err() {
+			continue;
+		}
+		ended.push(id);
+		if let Some(run) = run {
+			let current = RunInput::locked_run(&mut **tx, run).await?;
+			if !current.metadata().phase.is_terminal()
+				&& current.control != aidash_domain::RunControl::Cancelled
+			{
+				store
+					.control_in(tx, run, aidash_domain::RunControlAction::Cancel)
+					.await?;
+			}
+		}
+	}
+	Ok(ended)
+}
+
+/// A Task that carries the team of its own Thread (a root team, or a Task
+/// Plan's Card) has just completed: its members that returned their work end
+/// with it, so none stays RUNNING in a team wait (ADR 0195). Members still
+/// holding work keep their state and the team stays as it was.
+///
+/// The caller already holds the completing Task and its Run, while Card
+/// operations take the Card lock first and lock Runs after it (a Card stop
+/// cancels the Conductor's Run). Waiting for the Card here would invert that
+/// order, so the Card is skipped while another operation holds it: that
+/// operation either stops the team, which ends its members itself, or leaves
+/// the members waiting as before this step existed.
+pub(crate) async fn complete_returned_members_of_thread(
+	store: &crate::store::Store,
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<()> {
+	let topology: Option<Value> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("topology"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.and_where(Expr::col("deleted_at").is_null())
+			.lock(LockType::NoKeyUpdate)
+			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	.flatten();
+	let Some(topology) = topology else {
+		return Ok(());
+	};
+	let mut state: Saved = serde_json::from_value(topology)?;
+	if !state.is_team() || !is_settled(&state) {
+		return Ok(());
+	}
+	if complete_returned_members(store, tx, &mut state, None)
+		.await?
+		.is_empty()
+	{
+		return Ok(());
+	}
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("topology"), serde_json::to_value(&state)?)
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum NoticeOrigin<'a> {
 	Run(Uuid),
@@ -886,6 +1217,14 @@ async fn deliver_local(
 	origin: NoticeOrigin<'_>,
 	key: String,
 ) -> Result<()> {
+	// New input ends a member's wait after `work_return`.
+	if let Some(member) = notice
+		.recipient
+		.as_ref()
+		.and_then(|who| state.runtime.members.get_mut(who))
+	{
+		member.returned = false;
+	}
 	let (id, mut source) = match &notice.recipient {
 		Some(who) => {
 			let member = state.runtime.members.get(who).ok_or(Error::Forbidden)?;
@@ -982,9 +1321,10 @@ pub(super) async fn participate(
 		));
 	}
 	let mut state = saved(access, root).await?.ok_or(Error::Forbidden)?;
-	let sub = native::query(
+	// Only a member of the Topology's live Subnode, in its Thread, may act.
+	native::query(
 		&Query::select()
-			.columns(["creator_run_id", "leader_agent_id", "leader_agent_version"].map(Alias::new))
+			.column(Alias::new("id"))
 			.from(Alias::new("subnodes"))
 			.and_where(Expr::col("id").eq(Expr::value(state.subnode.ok_or(Error::Forbidden)?.0)))
 			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
@@ -994,39 +1334,27 @@ pub(super) async fn participate(
 	.fetch_optional(&mut **access.tx)
 	.await?
 	.ok_or(Error::Forbidden)?;
-	let who = if state.runtime.members.is_empty() {
-		if op != "topology_request"
-			|| sub.try_get::<Option<String>>("leader_agent_id")?.as_deref()
-				!= Some(run.agent_id.as_str())
-			|| sub
-				.try_get::<Option<String>>("leader_agent_version")?
-				.as_deref() != Some(run.agent_version.as_str())
-		{
-			return Err(Error::Forbidden);
-		}
-		state.runtime.conductor = Some(sub.try_get("creator_run_id")?);
-		state
-			.document
-			.participants
-			.iter()
-			.find(|p| matches!(p, Participant::Agent { .. } | Participant::Draft { .. }))
-			.ok_or(Error::Forbidden)?
-			.id()
-			.to_owned()
+	let who = if let Some(id) = state
+		.runtime
+		.members
+		.iter()
+		.find(|(_, m)| {
+			m.run == Some(run.id)
+				&& m.task == run.task_id
+				&& m.agent.id == run.agent_id
+				&& m.agent.version == run.agent_version
+		})
+		.map(|(id, _)| id.clone())
+	{
+		id
 	} else {
-		state
-			.runtime
-			.members
-			.iter()
-			.find(|(_, m)| {
-				m.run == Some(run.id)
-					&& m.task == run.task_id
-					&& m.agent.id == run.agent_id
-					&& m.agent.version == run.agent_version
-			})
-			.map(|(id, _)| id.clone())
-			.ok_or(Error::Forbidden)?
+		work_queues::participant_for_task(&state.runtime, run.task_id).ok_or(Error::Forbidden)?
 	};
+	if op == "work_return"
+		&& work_queues::participant_for_task(&state.runtime, run.task_id).is_some()
+	{
+		return Err(Error::Forbidden);
+	}
 	let file_exchange = input
 		.get("files")
 		.map(|_| file_exchange_id(run.id, key, &input));
@@ -1042,6 +1370,21 @@ pub(super) async fn participate(
 	.await?
 	{
 		return Ok(result);
+	}
+	if op == "queue_enqueue" {
+		let output =
+			work_queues::enqueue(access, f, &mut state, run, root, &who, &input, &key).await?;
+		SubnodeOperationReceipt::save(
+			&mut **access.tx,
+			&access.identity.tenant,
+			run.id,
+			&key,
+			&signature,
+			output.clone(),
+		)
+		.await?;
+		persist(access, root, &state).await?;
+		return Ok(output);
 	}
 	let text = content(
 		&input,
@@ -1488,7 +1831,7 @@ pub(super) async fn participate(
 		notices.push(Notice {
 			recipient: None,
 			messages: vec![format!(
-				"The current work waits form a cycle: {}.",
+				"The current work waits in a cycle: {}.",
 				cycle.join(" → ")
 			)],
 		});
@@ -1505,15 +1848,37 @@ pub(super) async fn participate(
 		&[],
 	)
 	.await?;
+	// A settled planned team has no work left to ask of its members: complete
+	// those parked after `work_return`, so the Conductor's wait sees the end
+	// (ADR 0195). Until then a member may be asked again and keeps waiting.
+	let mut team_settled = false;
+	if op == "work_return" {
+		state.runtime.last_change_at = Some(chrono::Utc::now());
+		if !continue_work && let Some(member) = state.runtime.members.get_mut(&who) {
+			member.returned = true;
+		}
+		if !continue_work && plan_root.is_some() && is_settled(&state) {
+			complete_returned_members(
+				&f.store,
+				access.tx.native_mut(),
+				&mut state,
+				Some(run.task_id),
+			)
+			.await?;
+			// The caller ends through its own turn instead of waiting.
+			team_settled = true;
+		}
+	}
 	// A request asks the Conductor to decide; the asking Participant must not
 	// finish its task first, because that completion would wake the Conductor
 	// ahead of the request's notice.
-	let mut result =
-		if !continue_work && matches!(op, "ask" | "pass" | "work_return" | "topology_request") {
-			json!({"team_wait":true,"wait_seconds":3600,"dispatch":dispatch})
-		} else {
-			json!({"sent":true})
-		};
+	let mut result = if team_settled {
+		json!({"sent":true,"team_settled":true,"dispatch":dispatch})
+	} else if !continue_work && matches!(op, "ask" | "pass" | "work_return" | "topology_request") {
+		json!({"team_wait":true,"wait_seconds":3600,"dispatch":dispatch})
+	} else {
+		json!({"sent":true})
+	};
 	if let Some(version) = confirmed {
 		result["confirmed_version"] = json!(version);
 	}
@@ -1790,6 +2155,14 @@ pub(crate) async fn generated(
 		} else {
 			Err(Error::Forbidden)
 		};
+	}
+	if state.runtime.stopped.is_some() {
+		// The team was stopped while this seat awaited generation: the new
+		// Run ends at once instead of starting work for a stopped Card (#1408).
+		f.store
+			.control_in(&mut access.tx, id, aidash_domain::RunControlAction::Cancel)
+			.await?;
+		return Ok(());
 	}
 	park(access, f, id, member.role_prompt.clone()).await?;
 	member.run = Some(id);

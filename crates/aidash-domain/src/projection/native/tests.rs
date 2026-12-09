@@ -1498,3 +1498,36 @@ fn changed_page_counts_record_a_new_step_state() {
 		.expect("a step state");
 	assert_eq!(last["thread_pages"]["events"]["total"], json!(3));
 }
+
+/// A call whose argument text did not parse is replayed with `{}`: some
+/// providers reject a history whose arguments are not JSON, and the text is
+/// kept for people only (#1193).
+#[test]
+fn an_unparsed_call_is_replayed_without_its_text() {
+	// Arrange
+	let broken = ToolCall::from_provider_text(
+		"bad".into(),
+		"workspace_read".into(),
+		r#"{"kind":"task","id":"secret-draft"#,
+	);
+	let error = broken.unparsed_arguments().unwrap().to_owned();
+	let mut context = context(vec![
+		assistant(1, "", &["bad"]),
+		ContextEvent::tool(broken, json!({"error": error})),
+	]);
+
+	// Act
+	let messages = request_messages(&mut context, &json!({}));
+
+	// Assert
+	let call = messages
+		.iter()
+		.find_map(|message| message["tool_calls"].get(0))
+		.expect("the assistant turn carries the call");
+	assert_eq!(call["function"]["arguments"], "{}");
+	assert!(
+		!serde_json::to_string(&messages)
+			.unwrap()
+			.contains("secret-draft")
+	);
+}

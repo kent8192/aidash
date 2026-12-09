@@ -3,7 +3,13 @@ import { useRef, useState } from "react";
 import { ApiError } from "../transport";
 import { useI18n } from "../ui";
 import { changesTo, emptyDocument, reapply } from "./edit-model";
-import { readTopology, sendRequest, type Snapshot } from "./api";
+import {
+  readTopology,
+  sendRequest,
+  setQueueLimit,
+  type QueueLimit,
+  type Snapshot,
+} from "./api";
 const pretty = (v: unknown) => JSON.stringify(v, null, 2);
 export function ThreadEditor({
   id,
@@ -21,7 +27,32 @@ export function ThreadEditor({
   );
   const [reason, setReason] = useState(""),
     [notice, setNotice] = useState(""),
-    [busy, setBusy] = useState(false);
+    [busy, setBusy] = useState(false),
+    [limits, setLimits] = useState<QueueLimit[]>(snapshot.queue_limits ?? []);
+  // The queue limit is a person's control outside the document: saving it
+  // never writes a Topology Request (ADR 0193).
+  const saveLimit = (
+    queue: string,
+    limit: { max_concurrency: number; why_limit: string } | null,
+    expected_revision: number,
+  ) => {
+    void (async () => {
+      try {
+        const applied = await setQueueLimit(
+          id,
+          queue,
+          limit ? { expected_revision, ...limit } : { expected_revision },
+        );
+        setLimits((current) => [
+          ...current.filter((entry) => entry.queue !== queue),
+          ...(applied.limit ? [applied.limit] : []),
+        ]);
+        setNotice(t("topLimitSaved"));
+      } catch (e) {
+        setNotice(e instanceof Error ? e.message : String(e));
+      }
+    })();
+  };
 
   const attempt = useRef<{ signature: string; key: string }>(undefined);
   async function send() {
@@ -92,7 +123,12 @@ export function ThreadEditor({
   }
   return (
     <section className="space-y-2">
-      <DocumentField text={text} change={setText} />
+      <DocumentField
+        text={text}
+        change={setText}
+        limit={{ limits, save: saveLimit }}
+        maxRounds={snapshot.rounds_cap}
+      />
       <label className="block">
         {t("topReason")}
         <textarea

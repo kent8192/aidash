@@ -108,6 +108,9 @@ pub struct ScratchRead {
 	/// name rather than as an unknown field.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub page: Option<u32>,
+	/// Read another Task's Task Layer: its Card number or Task id (#1384).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub task: Option<String>,
 }
 /// A `file_search` of the Run's Scratch Space (#745). `path` narrows it to a
 /// directory or file and `glob` to matching paths.
@@ -123,6 +126,9 @@ pub struct ScratchSearch {
 	#[serde(default)]
 	pub cursor: Option<String>,
 	pub limit: Option<usize>,
+	/// Search another Task's Task Layer: its Card number or Task id (#1384).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub task: Option<String>,
 }
 /// Register Scratch Space files in the Working Area (#745). Each of `paths` is
 /// a file or a directory; `include` beats `exclude`, which beats the rules of

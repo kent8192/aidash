@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Conducted Agents use their own Bindings

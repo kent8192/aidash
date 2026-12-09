@@ -110,7 +110,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"subnode_members" => Link("subnode_id", Subnode),
 		"scratch_space_settings" | "scratch_space_members" => Link("space_id", ScratchSpace),
 		"agent_plugin_data" => Link("scratch_space_id", ScratchSpace),
-		"identity_thread_approval_modes" => Link("thread_id", Thread),
+		"identity_thread_approval_modes" | "thread_queue_limits" => Link("thread_id", Thread),
 		"approval_observations" | "approval_observation_population" => Approvals,
 		"approval_observation_attempts" => Link("observation", Observation),
 		"tasks"
@@ -144,7 +144,9 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"delegations"
 		| "memory_task_participants"
 		| "generation_remote_intents" => Link("task_id", Task),
-		"authorization_task_origins" => Link("task_id", Task),
+		"authorization_task_origins"
+		| "execution_task_layer_sources"
+		| "execution_task_capacity_waits" => Link("task_id", Task),
 		"url_intents"
 		| "authorization_execution"
 		| "authorization_run_reads"

@@ -392,6 +392,9 @@ pub struct OperationResult {
 	pub left_running: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub stop_reason: Option<String>,
+	/// Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub waiting_reason: Option<String>,
 }
 
 use uuid::Uuid;
@@ -435,6 +438,11 @@ pub struct ToolFileRead {
 	/// With representation=page_image: the PDF page to draw, counted from 1.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub page: Option<u32>,
+	/// With path: read the Task Layer of another Task of your Thread instead of
+	/// your own, by its Card number (such as 12) or Task id. Without it, a Run
+	/// that has written nothing reads the Space Base.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub task: Option<String>,
 }
 
 /// Where `file_search` looks; `scratch` is the Run's Scratch Space (#745).
@@ -462,6 +470,10 @@ pub struct ToolFileSearch {
 	pub glob: Option<String>,
 	pub cursor: Option<String>,
 	pub limit: Option<usize>,
+	/// Scratch Space only: search the Task Layer of another Task of your Thread
+	/// by its Card number (such as 12) or Task id.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub task: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

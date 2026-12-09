@@ -7,8 +7,9 @@ use super::super::{
 	},
 	serializers::scratch::{
 		ScratchCardDuty, ScratchClear, ScratchClearResult, ScratchCreate, ScratchDeleteQuery,
-		ScratchLimits, ScratchSettingsUpdate, ScratchThreadCard, ScratchThreads,
-		ScratchThreadsQuery, ScratchView, SystemChangeRow, SystemChangeRun, SystemChangesPage,
+		ScratchDuties, ScratchDutiesQuery, ScratchLimits, ScratchSettingsUpdate, ScratchThreadCard,
+		ScratchThreads, ScratchThreadsQuery, ScratchView, SystemChangeRow, SystemChangeRun,
+		SystemChangesPage,
 	},
 };
 use crate::{
@@ -26,21 +27,36 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// Duties on one page of `GET /api/scratch-spaces/{id}/duties` (#1377).
+const DUTY_PAGE: usize = 50;
+
 pub(crate) enum Operation {
 	Create(ScratchCreate),
 	Layers(Uuid),
 	SystemChanges(Uuid, Uuid),
 	ClearLayer(Uuid, Uuid),
+	DiscardLayer(Uuid, Uuid),
 	List(NodeName),
 	Limits(NodeName),
 	Read(Uuid),
 	Threads(Uuid, ScratchThreadsQuery),
+	Duties(Uuid, ScratchDutiesQuery),
 	Settings(Uuid, ScratchSettingsUpdate),
 	AddMember(Uuid, String),
 	RemoveMember(Uuid, String),
 	Clear(Uuid, ScratchClear),
 	ClearThread(Uuid),
 	Delete(Uuid, ScratchDeleteQuery),
+}
+
+/// Whether the person administers the Scratch Space: its creator, or an
+/// administrator of the node for the node's default one (#1402 decision 8).
+async fn administers(scope: &mut dyn ScratchScope, space: &ScratchSpace) -> bool {
+	if space.is_default {
+		scope.require_node_admin(&space.node).await.is_ok()
+	} else {
+		space.creator == scope.person()
+	}
 }
 
 pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
@@ -55,6 +71,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 			| Operation::List(_)
 			| Operation::Read(_)
 			| Operation::Threads(_, _)
+			| Operation::Duties(_, _)
 			| Operation::Limits(_)
 	);
 	let result: Result<Value> = async {
@@ -110,6 +127,11 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				serde_json::to_value(ScratchLimits {
 					ceilings,
 					tenant_hosts,
+					cluster_free_bytes:
+						crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
+							&f.store,
+						)
+						.await,
 				})?
 			}
 			Operation::Read(id) => {
@@ -178,6 +200,43 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				};
 				serde_json::to_value(threads)?
 			}
+			Operation::Duties(id, query) => {
+				let space = app::read(&mut scope, id, now).await?;
+				let duties = if space.is_default {
+					Vec::new()
+				} else {
+					super::duties::of_scratch_space(scope.access, f, id, now).await?
+				};
+				let total = i64::try_from(duties.len()).unwrap_or(i64::MAX);
+				let start = match query.after {
+					Some(after) => duties
+						.iter()
+						.position(|duty| duty.id == after)
+						.map_or(duties.len(), |index| index + 1),
+					None => 0,
+				};
+				let page: Vec<ScratchCardDuty> = duties
+					.into_iter()
+					.skip(start)
+					.take(DUTY_PAGE + 1)
+					.map(|duty| ScratchCardDuty {
+						id: duty.id,
+						title: duty.definition.title,
+					})
+					.collect();
+				let (page, next_cursor) = if page.len() > DUTY_PAGE {
+					let page: Vec<_> = page.into_iter().take(DUTY_PAGE).collect();
+					let last = page.last().map(|duty| duty.id);
+					(page, last)
+				} else {
+					(page, None)
+				};
+				serde_json::to_value(ScratchDuties {
+					duties: page,
+					next_cursor,
+					total,
+				})?
+			}
 			Operation::Settings(id, value) => {
 				app::update_settings(&mut scope, id, now, value.revision, value.settings).await?;
 				json!({"sent":true})
@@ -214,12 +273,14 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				})?
 			}
 			Operation::Layers(id) => {
-				app::read(&mut scope, id, now).await?;
+				let space = app::read(&mut scope, id, now).await?;
+				let administrator = administers(&mut scope, &space).await;
 				serde_json::to_value(
 					crate::apps::execution::repositories::task_pods::inspection::list(
 						&f.store,
 						scope.access,
 						id,
+						administrator,
 					)
 					.await?,
 				)?
@@ -243,6 +304,19 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					scope.access,
 					id,
 					task,
+				)
+				.await?;
+				json!({"sent":true})
+			}
+			Operation::DiscardLayer(id, layer) => {
+				let space = app::read(&mut scope, id, now).await?;
+				let administrator = administers(&mut scope, &space).await;
+				crate::apps::execution::repositories::task_pods::unsaved::discard(
+					&f.store,
+					scope.access,
+					id,
+					layer,
+					administrator,
 				)
 				.await?;
 				json!({"sent":true})

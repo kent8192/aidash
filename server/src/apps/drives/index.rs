@@ -877,11 +877,23 @@ async fn prepare_all(
 /// A refusal that clears up on its own, such as a full Runner volume; the file
 /// shows it and the batch retries.
 fn waiting(error: &Error) -> Option<String> {
+	let clears_up = |reason: &str| {
+		reason.contains("runner_disk_full") || reason.starts_with("RUNTIME_UNAVAILABLE")
+	};
 	match error {
-		Error::External(reason) | Error::Conflict(reason)
-			if reason.contains("runner_disk_full") || reason.starts_with("RUNTIME_UNAVAILABLE") =>
+		Error::Conflict(reason) | Error::Internal(reason) | Error::Unavailable(reason)
+			if clears_up(reason) =>
 		{
 			Some(format!("waiting for a Runner to extract it: {reason}"))
+		}
+		Error::Upstream(failure) if clears_up(&failure.to_string()) => {
+			Some(format!("waiting for a Runner to extract it: {failure}"))
+		}
+		Error::Runner(refusal)
+			if refusal.code
+				== aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode::RunnerDiskFull =>
+		{
+			Some(format!("waiting for a Runner to extract it: {refusal}"))
 		}
 		_ => None,
 	}

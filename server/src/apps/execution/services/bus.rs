@@ -22,7 +22,13 @@ impl EventBus {
 					Self::connect(&f.config.nats_url, f.config.deployment.as_str()),
 				)
 				.await
-				.map_err(|_| Error::External("event bus connection timed out".into()))??;
+				.map_err(|_| {
+					Error::upstream(
+						aidash_application::upstream::Service::Nats,
+						"connect",
+						"event bus connection timed out",
+					)
+				})??;
 				tokio::select! {
 					result = bus.publisher(f.clone()) => result,
 					result = bus.consumer(f.clone()) => result,

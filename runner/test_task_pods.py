@@ -124,19 +124,28 @@ class TaskPodTests(TestCase):
                 )
         assert not list((self.root / 'metadata').glob('*.json'))
 
-    def test_staging_retries_and_verifies_before_publication(self):
+    def test_prune_chunk_retries_and_verifies_before_publication(self):
         data = b'new file'
         request = dict(
             digest=sha(data), offset=0, complete=False, data=base64.b64encode(data).decode()
         )
         for _ in range(2):
-            assert receive(self.root, '/v2/base/chunk', request)
-        assert not receive(self.root, '/v2/base/has', request)
+            assert receive(self.root, '/v2/layer/prune-chunk', request)
+        assert not (self.root / sha(data)).exists()
         assert receive(
-            self.root, '/v2/base/chunk', dict(request, offset=len(data), complete=True, data='')
+            self.root,
+            '/v2/layer/prune-chunk',
+            dict(request, offset=len(data), complete=True, data=''),
         )
-        assert receive(self.root, '/v2/base/has', request)
         assert (self.root / sha(data)).read_bytes() == data
+
+    def test_staging_is_one_folder_per_space(self):
+        pods = TaskPods(SimpleNamespace(root=self.root))
+        first, second = binding(), binding()
+        second['scratch_space_id'] = first['scratch_space_id']
+        second['base_manifest'] = sha(b'other')
+        assert pods.staging(first) == pods.staging(second)
+        assert pods.staging(first) == self.root / 'task-pods' / 'base-transfer' / first['scratch_space_id']
 
     def test_startup_source_requires_real_mount(self):
         for setting, phase, expected in (
@@ -229,6 +238,16 @@ class TaskPodTests(TestCase):
                 )
         with self.assertRaises(ValueError):
             placement(changed, str(uuid4()))
+
+    def test_placement_accepts_the_capacity_the_server_sends(self):
+        from task_pods import placement
+
+        task = binding()
+        capacity = {'cpu_millis': 1000, 'memory_bytes': 2 << 30, 'storage_bytes': 10 << 30}
+        self.assertEqual(placement(dict(task, capacity=capacity), task['task_id'])['capacity'], capacity)
+        for bad in ({'cpu_millis': 1000}, dict(capacity, cpu_millis=0), dict(capacity, memory_bytes='2G')):
+            with self.assertRaisesRegex(ValueError, 'capacity'):
+                placement(dict(task, capacity=bad), task['task_id'])
 
     def test_empty_pool_claim_keeps_pod_and_pvc(self):
         from runner_journal import save

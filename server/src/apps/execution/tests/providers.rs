@@ -462,7 +462,7 @@ async fn media_route_lookup_obeys_the_total_inference_deadline(
 	.await
 	.expect("the configured inference deadline was exceeded");
 	assert!(
-		matches!(result, Err(aidash_application::Error::External(message)) if message == "model inference timed out")
+		matches!(result, Err(aidash_application::Error::Upstream(failure)) if failure.to_string() == "model inference timed out")
 	);
 	drop(server);
 }
@@ -490,7 +490,7 @@ fn malformed_arguments_and_inconsistent_stop_reasons_are_retryable() {
 					.to_string()
 					.as_bytes()
 			),
-			Err(Error::External(_))
+			Err(Error::Upstream(_))
 		));
 	}
 }

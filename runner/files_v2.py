@@ -148,6 +148,43 @@ def pattern_matches(path, pattern, *, is_dir=False):
     return re.fullmatch(prefix + ''.join(tokens) + suffix, path) is not None
 
 
+def publish_staged(state, staged, parent, name):
+    """Move a staged file into place, also when the staging directory sits on
+    another filesystem (a Task Pod mounts /scratch-system apart from the
+    Scratch Space, so a direct rename fails with EXDEV)."""
+    try:
+        os.replace(staged, name, src_dir_fd=state, dst_dir_fd=parent)
+        return
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+    # Copy beside the target, then rename within its directory so readers
+    # still see either the old file or the whole new one.
+    local = '.aidash-' + uuid.uuid4().hex + '.tmp'
+    source = os.open(staged, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=state)
+    try:
+        mode = stat.S_IMODE(os.fstat(source).st_mode)
+        target = os.open(local, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=parent)
+        try:
+            while chunk := os.read(source, 1048576):
+                os.write(target, chunk)
+            os.fchmod(target, mode)
+            os.fsync(target)
+        finally:
+            os.close(target)
+    finally:
+        os.close(source)
+    try:
+        os.replace(local, name, src_dir_fd=parent, dst_dir_fd=parent)
+    except BaseException:
+        try:
+            os.unlink(local, dir_fd=parent)
+        except FileNotFoundError:
+            pass
+        raise
+    os.unlink(staged, dir_fd=state)
+
+
 class FileService:
     def __init__(self, root, state):
         self.root = os.fspath(root)
@@ -251,7 +288,7 @@ class FileService:
                         os.fchmod(staged, stat.S_IMODE(existing.st_mode) if existing else 0o644)
                     finally:
                         os.close(staged)
-                os.replace(key + '.tmp', path[-1], src_dir_fd=state, dst_dir_fd=parent)
+                publish_staged(state, key + '.tmp', parent, path[-1])
                 os.fsync(parent)
             return {'size': size}
         finally:

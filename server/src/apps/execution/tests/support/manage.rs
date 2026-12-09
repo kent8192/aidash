@@ -4,6 +4,7 @@
 #![allow(clippy::too_many_arguments)]
 use crate::deployment::deployment_command;
 use crate::native_database::{DatabaseFixture, database};
+use crate::otlp::OtlpReceiver;
 use reinhardt::test::APIClient;
 use reinhardt::test::fixtures::{api_client_from_url, http_client, temp_dir};
 use rstest::fixture;
@@ -14,7 +15,8 @@ use tokio::process::{Child, Command};
 pub struct ManageFixture {
 	pub client: APIClient,
 	pub probes: APIClient,
-	pub metrics: APIClient,
+	/// Receives the child's OTLP metric exports; it replaces the removed `/metrics` listener.
+	pub metrics: OtlpReceiver,
 	pub process: Child,
 	pub database: DatabaseFixture,
 	pub directory: TempDir,
@@ -44,7 +46,7 @@ pub async fn native_worker(
 
 #[derive(Clone)]
 struct ManagementAddresses {
-	listeners: Arc<[TcpListener; 3]>,
+	listeners: Arc<[TcpListener; 2]>,
 }
 #[fixture]
 fn management_addresses() -> ManagementAddresses {
@@ -52,7 +54,6 @@ fn management_addresses() -> ManagementAddresses {
 	// its own listeners. An in-process HTTP guard cannot exercise that handoff.
 	ManagementAddresses {
 		listeners: Arc::new([
-			TcpListener::bind("127.0.0.1:0").unwrap(),
 			TcpListener::bind("127.0.0.1:0").unwrap(),
 			TcpListener::bind("127.0.0.1:0").unwrap(),
 		]),
@@ -83,17 +84,14 @@ async fn native_process(
 	_state: ManagementClients,
 	http_client: reqwest::Client,
 ) -> ManageFixture {
-	let ManagementClients {
-		client,
-		probes,
-		metrics,
-	} = _state;
+	let ManagementClients { client, probes } = _state;
+	// The child exports metrics over OTLP to this in-test receiver.
+	let metrics = OtlpReceiver::start();
 	let database = database.await;
 	let address = management_addresses.listeners[0].local_addr().unwrap();
 	let probe_address = management_addresses.listeners[if worker { 0 } else { 1 }]
 		.local_addr()
 		.unwrap();
-	let metrics_address = management_addresses.listeners[2].local_addr().unwrap();
 	let mut command = deployment_command(&database.url, temp_dir.path());
 	command.env("REINHARDT_ENV", profile);
 	if profile == "oidc" {
@@ -118,7 +116,7 @@ async fn native_process(
 	let process = command
 		.env("AIDASH_ENDPOINT", format!("http://{address}"))
 		.env("AIDASH_PROBE_LISTEN", probe_address.to_string())
-		.env("AIDASH_METRICS_LISTEN", metrics_address.to_string())
+		.envs(metrics.environment())
 		.env("AIDASH_SSE_RECONCILE_INTERVAL_MS", "2000")
 		.env("AIDASH_SSE_BACKPRESSURE_TIMEOUT_SECONDS", "7")
 		.stdin(Stdio::null())
@@ -156,13 +154,7 @@ async fn native_process(
 					.send()
 					.await
 					.is_ok_and(|response| response.status().is_success());
-			let metrics_ready = probe
-				.get(format!("http://{metrics_address}/metrics"))
-				.timeout(Duration::from_millis(500))
-				.send()
-				.await
-				.is_ok_and(|response| response.status().is_success());
-			if runtime_ready && http_ready && metrics_ready {
+			if runtime_ready && http_ready {
 				break;
 			}
 			tokio::time::sleep(Duration::from_millis(50)).await;
@@ -220,7 +212,6 @@ impl ManageFixture {
 struct ManagementClients {
 	client: APIClient,
 	probes: APIClient,
-	metrics: APIClient,
 }
 #[rstest::fixture]
 fn management_clients(
@@ -232,14 +223,7 @@ fn management_clients(
 	#[from(manage_client)]
 	#[with(if worker {0} else {1}, management_addresses.clone())]
 	probes: APIClient,
-	#[from(manage_client)]
-	#[with(2, management_addresses.clone())]
-	metrics: APIClient,
 ) -> ManagementClients {
 	let _ = (worker, management_addresses);
-	ManagementClients {
-		client,
-		probes,
-		metrics,
-	}
+	ManagementClients { client, probes }
 }

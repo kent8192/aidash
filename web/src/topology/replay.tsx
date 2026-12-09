@@ -20,6 +20,11 @@ function changedElements(before?: Topology, after?: Topology) {
   if (JSON.stringify(before?.shape) !== JSON.stringify(after?.shape))
     ids.push("shape");
   if (
+    JSON.stringify(before?.load_balancing ?? []) !==
+    JSON.stringify(after?.load_balancing ?? [])
+  )
+    ids.push("load_balancing");
+  if (
     JSON.stringify([
       before?.entry_points,
       before?.exit_points,

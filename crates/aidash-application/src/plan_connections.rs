@@ -323,8 +323,10 @@ fn issued_lifetime(issued: &Issued) -> Result<Duration> {
 		|| issued.access_token.expose_secret().is_empty()
 		|| issued.refresh_token.expose_secret().is_empty()
 	{
-		return Err(Error::External(
-			"Sign in with ChatGPT returned unusable tokens".into(),
+		return Err(Error::upstream(
+			crate::upstream::Service::OAuth,
+			"issue tokens",
+			"Sign in with ChatGPT returned unusable tokens",
 		));
 	}
 	Ok(Duration::seconds(issued.expires_in))
@@ -349,7 +351,11 @@ fn gone(result: Result<()>) -> Result<()> {
 
 /// Retried with the usual bounded backoff, never a request to reconnect.
 fn plan_unavailable() -> Error {
-	Error::External("ChatGPT plan usage is temporarily unavailable".into())
+	Error::upstream(
+		crate::upstream::Service::ModelProvider,
+		"read plan usage",
+		"ChatGPT plan usage is temporarily unavailable",
+	)
 }
 
 pub struct Service {

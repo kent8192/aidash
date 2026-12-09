@@ -48,6 +48,12 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 			}),
 		)
 	}
+	async fn work_queue_item(&self, run: &Run) -> Result<bool> {
+		let mut tx = self.store.pool.begin(&worker::claimed()).await?;
+		let item = work_queue_signals::run_is_queue_item(tx.as_mut(), run.id).await?;
+		tx.commit().await?;
+		Ok(item)
+	}
 	async fn connection_request(
 		&self,
 		run: &Run,
@@ -161,6 +167,7 @@ pub(crate) mod approvals;
 
 pub(crate) mod reclamation;
 pub(crate) mod task_pods;
+pub(crate) mod work_queue_signals;
 
 pub(crate) mod capability_areas;
 pub(crate) mod sessions;

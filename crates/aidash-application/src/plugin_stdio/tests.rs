@@ -205,11 +205,13 @@ impl ExecutionPodRuntime for Pod {
 		assert_eq!(scratch_space_id, "space");
 		assert_eq!(run_id, run().to_string());
 		self.refused.lock().unwrap().push(operation_id.into());
-		self.refusals
-			.lock()
-			.unwrap()
-			.pop_front()
-			.ok_or_else(|| ExecutionPodError::Transport(Error::External("runner offline".into())))
+		self.refusals.lock().unwrap().pop_front().ok_or_else(|| {
+			ExecutionPodError::Transport(Error::upstream(
+				crate::upstream::Service::Runner,
+				"refuse command",
+				"runner offline",
+			))
+		})
 	}
 	async fn mcp_start(&self, request: &McpStartRequest) -> PodResult<McpSession> {
 		self.call("mcp_start");
@@ -267,6 +269,7 @@ impl ExecutionPodRuntime for Pod {
 			return Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::TerminationUnconfirmed,
 				message: "the process is still interrupted".into(),
+				call: None,
 			});
 		}
 		self.stopped.lock().unwrap().push(operation_id.into());
@@ -644,6 +647,7 @@ async fn a_lost_answer_is_uncertain_and_the_next_call_starts_a_new_session_witho
 	pod.answer(Err(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::McpCallFailed,
 		message: "MCP call outcome is unknown".into(),
+		call: None,
 	}));
 
 	// Act
@@ -671,7 +675,7 @@ async fn a_lost_answer_is_uncertain_and_the_next_call_starts_a_new_session_witho
 		.await;
 
 	// Assert
-	assert!(matches!(lost, Err(Error::External(_))));
+	assert!(matches!(lost, Err(Error::Upstream(_))));
 	assert!(next.is_ok());
 	assert_eq!(pod.starts.lock().unwrap().len(), 2);
 	let calls = pod
@@ -689,6 +693,7 @@ async fn a_session_that_is_gone_proves_the_call_was_not_delivered() {
 	pod.answer(Err(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::McpUnavailable,
 		message: "MCP session is not running".into(),
+		call: None,
 	}));
 
 	// Act
@@ -1059,8 +1064,10 @@ async fn a_start_whose_answer_was_lost_blocks_the_next_start_until_it_is_account
 	// Arrange: the start fails after the Runner may have launched the process, and the
 	// Runner cannot be asked about it yet.
 	let (pod, host, sessions, bound) = setup();
-	*pod.start_outcome.lock().unwrap() = Some(Some(ExecutionPodError::Transport(Error::External(
-		"connection reset".into(),
+	*pod.start_outcome.lock().unwrap() = Some(Some(ExecutionPodError::Transport(Error::upstream(
+		crate::upstream::Service::Runner,
+		"start session",
+		"connection reset",
 	))));
 
 	// Act
@@ -1171,6 +1178,7 @@ async fn a_session_whose_pod_was_replaced_is_accounted_for_by_the_runs_stop() {
 	pod.answer(Err(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::McpCallFailed,
 		message: "MCP call outcome is unknown".into(),
+		call: None,
 	}));
 	let lost = bound
 		.call(
@@ -1183,7 +1191,7 @@ async fn a_session_whose_pod_was_replaced_is_accounted_for_by_the_runs_stop() {
 			"k1",
 		)
 		.await;
-	assert!(matches!(lost, Err(Error::External(_))));
+	assert!(matches!(lost, Err(Error::Upstream(_))));
 	for _ in 0..2 {
 		pod.refusals.lock().unwrap().push_back(CommandRefusal {
 			refused: false,
@@ -1213,8 +1221,10 @@ async fn run_wide_recovery_reopens_a_sibling_session_it_stopped() {
 	};
 	bound.list(run(), &first, &node()).await.unwrap();
 
-	*pod.start_outcome.lock().unwrap() = Some(Some(ExecutionPodError::Transport(Error::External(
-		"connection reset".into(),
+	*pod.start_outcome.lock().unwrap() = Some(Some(ExecutionPodError::Transport(Error::upstream(
+		crate::upstream::Service::Runner,
+		"start session",
+		"connection reset",
 	))));
 	*pod.stop_fails.lock().unwrap() = true;
 	for _ in 0..2 {

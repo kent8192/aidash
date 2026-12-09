@@ -1,4 +1,5 @@
 use super::*;
+use aidash_application::upstream::Service;
 use aidash_application::{federation::key::DeploymentKey, provider_access::KeylessAccess};
 use aidash_capability::{
 	InMemorySigner, PublicKeys, SignError,
@@ -452,7 +453,7 @@ async fn oversized_peer_success_is_rejected_before_json_decoding() {
 	let (_server, client, route, _key) = fixture().await;
 	let result = client.request(&route, "GET", "/oversize", None).await;
 	assert!(
-		matches!(result,Err(Error::External(message)) if message == "response exceeds 4194304 bytes")
+		matches!(result,Err(Error::Upstream(message)) if message.to_string() == "response exceeds 4194304 bytes")
 	);
 }
 
@@ -490,7 +491,7 @@ async fn composite_authority_responses_can_complete_after_the_leaf_deadline(
 		.await;
 	assert_eq!(observed.load(Ordering::SeqCst), 1);
 	if leaf_timeout {
-		assert!(matches!(result, Err(Error::External(_))));
+		assert!(matches!(result, Err(Error::Upstream(_))));
 	} else {
 		assert_eq!(result.unwrap().body, json!({"completed":true}));
 	}
@@ -514,7 +515,11 @@ async fn outbound_uses_selected_signer_and_embeds_transition_without_changing_re
 	impl DeploymentKeys for Selected {
 		async fn signing(&self, _: u64) -> Result<FederationSigning> {
 			if !self.available {
-				return Err(Error::External("scheduled source unavailable".into()));
+				return Err(Error::upstream(
+					Service::Federation,
+					"call Federation peer",
+					"scheduled source unavailable",
+				));
 			}
 			Ok(FederationSigning {
 				key: self.key.clone(),
@@ -598,7 +603,7 @@ async fn outbound_uses_selected_signer_and_embeds_transition_without_changing_re
 			client
 				.send(&route, "POST", "/reply/200?attempt=2", Some(&body))
 				.await,
-			Err(Error::External(_))
+			Err(Error::Upstream(_))
 		),
 		"scheduled signer failure cannot use the raw predecessor fallback"
 	);

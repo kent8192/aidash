@@ -118,7 +118,7 @@ async fn shorter_provider_timeout_is_enforced(
 	shared_client: reqwest::Client,
 ) {
 	let (response, elapsed) = infer_after(delayed_server.await, Some(30), 60, shared_client).await;
-	assert!(matches!(response, Err(Error::External(_))));
+	assert!(matches!(response, Err(Error::Upstream(_))));
 	assert!(
 		(29..=31).contains(&elapsed.as_secs()),
 		"elapsed: {elapsed:?}"
@@ -132,7 +132,7 @@ async fn omitted_provider_timeout_expires_at_900_seconds(
 	shared_client: reqwest::Client,
 ) {
 	let (response, elapsed) = infer_after(delayed_server.await, None, 1000, shared_client).await;
-	assert!(matches!(response, Err(Error::External(_))));
+	assert!(matches!(response, Err(Error::Upstream(_))));
 	assert!(
 		(899..=901).contains(&elapsed.as_secs()),
 		"elapsed: {elapsed:?}"

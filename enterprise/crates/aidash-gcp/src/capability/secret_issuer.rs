@@ -102,7 +102,11 @@ impl SecretTokenIssuer {
 		let token = aidash_capability::tenant_secret::mint_secret(&claims, self.signer.as_ref())
 			.await
 			.map_err(|_| {
-				Error::External("Tenant Secret Capability Token signing unavailable".into())
+				Error::upstream(
+					aidash_application::upstream::Service::Cloud,
+					"sign token",
+					"Tenant Secret Capability Token signing unavailable",
+				)
 			})?;
 		tracing::info!(
 			jti = %claims.jti,

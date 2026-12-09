@@ -321,8 +321,8 @@ async fn worker_remote_discovery_dependencies_survive_restart_and_hide_revoked_j
 			&a_app,
 			&token,
 			"POST",
-			&format!("/api/threads/{}/messages", run.thread_id),
-			json!({"content":"public-stream-tail"})
+			&format!("/api/threads/{}/channel-messages", run.thread_id),
+			json!({"content":"public-stream-tail","idempotency_key":uuid::Uuid::new_v4()})
 		)
 		.await
 		.0,

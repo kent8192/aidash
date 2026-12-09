@@ -187,16 +187,33 @@ its fixture passwords and unprotected network are local-test settings.
 
 ## Scale, update and stop
 
-Set `server.replicas` and `worker.replicas` through Helm/GitOps. Each worker Pod
-runs four concurrent execution loops. Without a Home ledger, rolling updates
-allow one surge Pod and keep existing ready replicas until replacements become
-available. With the shared ledger, required Pod affinity co-locates both roles
-on one Cluster Node and `Recreate` prevents Multi-Attach during replacement.
-This profile pauses during replacement and disk reattachment. Configure
-resources, node selectors, affinity, tolerations and image pull secrets through
-the chart values. Replica count zero stops that role while retaining its DB.
-Scale both roles to zero to stop a node; scale them back up to resume. Removing
-the chart leaves externally managed databases and volumes intact.
+Set `server.replicas` and `worker.replicas` through Helm/GitOps, or opt into
+dynamic worker scaling with `worker.autoscaling.enabled=true` (ADR 0193). Each
+worker Pod runs concurrent Work Queue execution loops up to `worker.slots`.
+Without a Home ledger or shared capability storage claim, rolling updates allow
+one surge Pod and keep existing ready replicas until replacements become
+available. With `memoryRecovery.existingClaim` or
+`capabilities.storage.existingClaim` (ReadWriteOnce shared claims), required Pod
+affinity co-locates both roles on one Cluster Node and `Recreate` prevents
+Multi-Attach during replacement; this profile pauses during replacement and disk
+reattachment, and any worker autoscaling remains bounded by that single Cluster
+Node's capacity. Deployments without shared RWO claims can scale worker Pods
+horizontally across Cluster Nodes.
+
+Workers push their metrics over OTLP (ADR 0195) instead of serving
+`/metrics`, including `aidash_work_queue_runnable_items` and
+`aidash_work_queue_active_concurrency`. The worker HPA reads the Collector's
+Prometheus export through a Prometheus Adapter (see the chart README).
+With `worker.autoscaling.enabled=true`, Helm omits fixed `spec.replicas` on the
+worker workload, reserves PostgreSQL connection budget capacity up to
+`worker.autoscaling.maxReplicas` (default `8`), and renders an `autoscaling/v2`
+`HorizontalPodAutoscaler` targeting `aidash_work_queue_runnable_items`
+(`AverageValue` `worker.autoscaling.targetRunnableItemsPerPod`, default `4`,
+between `minReplicas` `1` and `maxReplicas` `8`). Configure resources, node
+selectors, affinity, tolerations and image pull secrets through the chart values.
+Replica count zero stops that role while retaining its DB. Scale both roles to
+zero to stop a node; scale them back up to resume. Removing the chart leaves
+externally managed databases and volumes intact.
 
 The runtime handles SIGINT and SIGTERM. It stops claiming new work, marks probe
 readiness unavailable, drains current worker steps and HTTP requests for up to

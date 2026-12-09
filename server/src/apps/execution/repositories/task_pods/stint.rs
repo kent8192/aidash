@@ -456,11 +456,7 @@ pub(crate) async fn start(
 		let binding = pinned_placement(&mut *tx, &pod).await?;
 		let runner = crate::bootstrap::operation_runner(store)?;
 		if !matches!(pod.state.as_str(), "stopped" | "lost") {
-			if !runner
-				.quiesce_layer(&binding)
-				.await
-				.map_err(|e| Error::External(e.to_string()))?
-			{
+			if !runner.quiesce_layer(&binding).await.map_err(Error::from)? {
 				notices.push("The Task is pinned to its previous Space Base while a command or Live preview uses the layer.".into());
 			} else {
 				end_incarnation(&mut *tx, &mut pod, "stopped").await?;

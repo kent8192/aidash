@@ -736,6 +736,14 @@ pub(crate) async fn root_execution(
 	lease: &mut Lease,
 	thread: Uuid,
 ) -> crate::Result<Option<(aidash_domain::Run, aidash_domain::Task)>> {
+	root_execution_in(lease.access_mut(), thread).await
+}
+
+/// [`root_execution`] inside an `Access` transaction that holds no `Lease`.
+pub(crate) async fn root_execution_in(
+	access: &mut crate::apps::identity::services::access::Access,
+	thread: Uuid,
+) -> crate::Result<Option<(aidash_domain::Run, aidash_domain::Task)>> {
 	use aidash_domain::Task;
 	use reinhardt::query::JoinType;
 
@@ -758,14 +766,14 @@ pub(crate) async fn root_execution(
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **lease.tx())
+	.scalar_optional(&mut **access.tx)
 	.await?;
 	let Some(id) = selected else {
 		return Ok(None);
 	};
 	// Arbitrate against the same row that fences terminal delivery. Read the
 	// Task after waiting for the lock so a concurrent completion is visible.
-	let run = crate::apps::execution::models::RunInput::locked_run(&mut **lease.tx(), id).await?;
+	let run = crate::apps::execution::models::RunInput::locked_run(&mut **access.tx, id).await?;
 	let task: Task = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -773,7 +781,7 @@ pub(crate) async fn root_execution(
 			.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut **lease.tx())
+	.fetch_one(&mut **access.tx)
 	.await?;
 	Ok(Some((run, task)))
 }

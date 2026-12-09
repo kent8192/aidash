@@ -5,6 +5,7 @@ mod relations;
 pub mod task_plan;
 pub mod team;
 mod validation;
+pub mod work_queue;
 
 pub use document::*;
 pub use validation::*;

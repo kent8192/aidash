@@ -34,10 +34,10 @@ pub fn describe_scratch_paths(
 			}
 		}
 		("aidash.file_read", "1.0.1" | "1.1.0" | "1.2.0") => {
-			"For Scratch Space text, give a path relative to /scratch (also mounted at /work)."
+			"For Scratch Space text, give a path relative to /scratch (also mounted at /work). A Task without its own Task Layer reads the Space Base, the work completed Tasks Folded; set task to a Card number or Task id to read that Task's unfolded Task Layer instead. The result names what was read."
 		}
 		("aidash.file_search", "1.0.1" | "1.1.0" | "1.2.0") => {
-			"With scope=scratch, use paths relative to /scratch (also mounted at /work)."
+			"With scope=scratch, use paths relative to /scratch (also mounted at /work). A Task without its own Task Layer searches the Space Base; set task to a Card number or Task id to search that Task's unfolded Task Layer. The result names what was searched and which Tasks hold unfolded work."
 		}
 		("aidash.file_copy", "1.0.0") => {
 			"A destination is relative to /scratch (also mounted at /work)."
@@ -605,6 +605,7 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "task_plan_confirm"
 		| "task_plan_reject"
 		| "task_plan_observe"
+		| "team_stop"
 		| "work_handoff" => ToolReach::ReceiverAgents,
 		"human_request" | "connection_request" => ToolReach::People,
 		"outbound_get" => ToolReach::ExternalServices,
@@ -948,7 +949,9 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
 		}
-		"task_plan_confirm" | "task_plan_reject" => behavior.effect = ToolEffect::Idempotent,
+		"task_plan_confirm" | "task_plan_reject" | "team_stop" => {
+			behavior.effect = ToolEffect::Idempotent
+		}
 		"goal_propose" | "topology_apply" => {
 			if name == "goal_propose" {
 				behavior.continuation = Continuation::Wait;
@@ -957,7 +960,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.tool_call_approval = true;
 		}
 		"write_note" => {}
-		"ask" | "pass" | "work_return" | "work_handoff" | "topology_request" => {
+		"ask" | "pass" | "work_return" | "work_handoff" | "topology_request" | "queue_enqueue" => {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
 		}
@@ -1069,11 +1072,13 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"task_plan_confirm",
 	"task_plan_reject",
 	"task_plan_observe",
+	"team_stop",
 	"ask",
 	"pass",
 	"work_return",
 	"write_note",
 	"topology_request",
+	"queue_enqueue",
 	"work_handoff",
 	"aidash_api_catalog",
 	"tenant_overview",
@@ -1360,12 +1365,14 @@ mod tests {
 				"task_plan_confirm",
 				"task_plan_reject",
 				"task_plan_observe",
+				"team_stop",
 				"work_handoff",
 				"ask",
 				"pass",
 				"write_note",
 				"work_return",
-				"topology_request"
+				"topology_request",
+				"queue_enqueue"
 			])
 		);
 		assert_eq!(

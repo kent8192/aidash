@@ -161,7 +161,7 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 	let sibling_address = sibling["address"].clone();
 	let participants = ["hub", "first", "second"].map(|id| {
 		json!({
-			"id":id,"agent":"research@1.1.0","role":id,"why":"Independent artifact production"
+			"id":id,"agent":"research@1.1.0","why":"Independent artifact production"
 		})
 	});
 	let doc = json!({
@@ -522,7 +522,7 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 		assert_eq!(status, 200, "{approved}");
 	}
 	let doc = json!({
-		"participants":[{"id":"worker","agent":"skill-author@1.0.0","role":"Read the authoring instructions","why":"standard"}],
+		"participants":[{"id":"worker","agent":"skill-author@1.0.0","why":"standard"}],
 		"shape":{"one":"worker","why":"standard"},"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"
 	});

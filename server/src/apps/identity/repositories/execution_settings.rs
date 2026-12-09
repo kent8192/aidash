@@ -19,6 +19,7 @@ pub(crate) struct Stored {
 	pub lease_recovery_limit: u32,
 	pub task_pod: PodCapacityOverride,
 	pub archived_thread_retention_days: u32,
+	pub topology_max_rounds: u32,
 	pub disabled_preinstalled_tools: Vec<String>,
 	pub revision: i64,
 	pub updated_at: Option<DateTime<Utc>>,
@@ -31,6 +32,7 @@ impl Default for Stored {
 			lease_recovery_limit: LEASE_RECOVERY_LIMIT,
 			task_pod: PodCapacityOverride::default(),
 			archived_thread_retention_days: 365,
+			topology_max_rounds: aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32,
 			disabled_preinstalled_tools: vec![],
 			revision: 0,
 			updated_at: None,
@@ -62,6 +64,7 @@ async fn read(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> 
 			[
 				"lease_recovery_limit",
 				"archived_thread_retention_days",
+				"topology_max_rounds",
 				"task_pod",
 				"disabled_preinstalled_tools",
 				"revision",
@@ -78,6 +81,8 @@ async fn read(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> 
 			task_pod: decode_task_pod(row.try_get("task_pod")?)?,
 			archived_thread_retention_days: row.try_get::<i32>("archived_thread_retention_days")?
 				as u32,
+			topology_max_rounds: u32::try_from(row.try_get::<i32>("topology_max_rounds")?)
+				.unwrap_or(aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32),
 			disabled_preinstalled_tools: row
 				.try_get::<Option<serde_json::Value>>("disabled_preinstalled_tools")?
 				.map(serde_json::from_value)
@@ -96,6 +101,15 @@ async fn read(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> 
 pub(crate) async fn get(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> {
 	lock_tenant(tx, tenant, LockType::KeyShare).await?;
 	read(tx, tenant).await
+}
+
+/// The person-owned maximum rounds for a Topology ring or loop (ADR 0193).
+/// A Tenant that never stored settings reads the default.
+pub(crate) async fn topology_max_rounds(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> Result<u32> {
+	Ok(read(tx, tenant).await?.topology_max_rounds)
 }
 
 fn decode_task_pod(value: Option<serde_json::Value>) -> Result<PodCapacityOverride> {
@@ -175,6 +189,15 @@ pub(crate) async fn set(
 			"archived_thread_retention_days must be from 1 to 365".into(),
 		));
 	}
+	let max_rounds = update
+		.topology_max_rounds
+		.unwrap_or(stored.topology_max_rounds);
+	if !(1..=aidash_domain::topology::MAX_ROUNDS_LIMIT as u32).contains(&max_rounds) {
+		return Err(Error::Invalid(format!(
+			"topology_max_rounds must be from 1 to {}",
+			aidash_domain::topology::MAX_ROUNDS_LIMIT
+		)));
+	}
 	if current != update.expected_revision || current == i64::MAX {
 		return Err(Error::Conflict(
 			"execution settings revision changed".into(),
@@ -192,6 +215,7 @@ pub(crate) async fn set(
 					"tenant",
 					"lease_recovery_limit",
 					"archived_thread_retention_days",
+					"topology_max_rounds",
 					"task_pod",
 					"disabled_preinstalled_tools",
 					"revision",
@@ -204,6 +228,7 @@ pub(crate) async fn set(
 				Expr::value(tenant),
 				Expr::value(lease_recovery_limit as i32),
 				Expr::value(retention_days as i32),
+				Expr::value(max_rounds as i32),
 				Expr::value(serde_json::to_value(task_pod)?),
 				Expr::value(serde_json::to_value(disabled)?),
 				Expr::value(revision),
@@ -216,6 +241,7 @@ pub(crate) async fn set(
 						[
 							"lease_recovery_limit",
 							"archived_thread_retention_days",
+							"topology_max_rounds",
 							"task_pod",
 							"disabled_preinstalled_tools",
 							"revision",

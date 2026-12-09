@@ -124,6 +124,14 @@ pub async fn result(
 		deadline_expired: operation.result["deadline_expired"].as_bool(),
 		left_running: operation.result["left_running"].as_str().map(str::to_owned),
 		stop_reason: operation.result["stop_reason"].as_str().map(str::to_owned),
+		// Only a command that has not started has a reason to wait.
+		waiting_reason: matches!(operation.state, "prepared" | "submitted")
+			.then(|| {
+				operation.result["waiting_reason"]
+					.as_str()
+					.map(str::to_owned)
+			})
+			.flatten(),
 	})
 }
 #[cfg(test)]

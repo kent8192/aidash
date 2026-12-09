@@ -589,6 +589,8 @@ pub(crate) enum Filter<'a> {
 	/// as the named successor.
 	Mine(&'a str),
 	Tenant,
+	/// The Duties whose Tasks work in a named Scratch Space (#1377).
+	ScratchSpace(Uuid),
 }
 
 pub(crate) async fn list(
@@ -614,6 +616,9 @@ pub(crate) async fn list(
 				.or(DutyRecord::field_successor().eq(Some(subject.to_owned()))),
 		),
 		Filter::Tenant => query,
+		Filter::ScratchSpace(space) => {
+			query.filter(DutyRecord::field_scratch_space_id().eq(Some(space)))
+		}
 	};
 	query
 		.order_by(&["title", "id"])
@@ -1045,6 +1050,9 @@ pub(crate) enum Stop<'a> {
 	Flow(&'a [Uuid]),
 	/// Their fixed Thread was deleted.
 	Thread(Uuid),
+	/// The named Scratch Space their Tasks work in was deleted; the reason
+	/// names it (#1377).
+	ScratchSpace(Uuid, &'a str),
 	/// The Tenant was deleted.
 	Tenant,
 }
@@ -1068,35 +1076,49 @@ pub(crate) async fn stop(
 			query.filter(DutyRecord::field_thread_id().eq(thread)),
 			Halt::ThreadDeleted,
 		),
+		Stop::ScratchSpace(space, _) => (
+			query.filter(DutyRecord::field_scratch_space_id().eq(Some(space))),
+			Halt::ScratchSpaceUnusable,
+		),
 		Stop::Tenant => (query, Halt::TenantDeleted),
 		Stop::Flow(ids) => (
 			query.filter(DutyRecord::field_id().is_in(ids.to_vec())),
 			Halt::Paused,
 		),
 	};
-	// Deleting a Thread holds its row, and a tick holds its Duty while it
-	// reads that row: waiting here could deadlock. A Duty a tick holds is
-	// skipped; that tick then finds the Thread deleted and stops it.
-	let query = match stop {
-		Stop::Thread(thread) => {
-			let held: Vec<Uuid> = native::query_scalar(
+	// Deleting a Thread or a Scratch Space holds its row, and a tick holds
+	// its Duty while it reads that row: waiting here could deadlock. A Duty
+	// a tick holds is skipped; that tick then finds the Thread or space
+	// deleted and stops it.
+	let unheld = match stop {
+		Stop::Thread(thread) => Some(("thread_id", thread)),
+		Stop::ScratchSpace(space, _) => Some(("scratch_space_id", space)),
+		Stop::Requester(_) | Stop::Tenant | Stop::Flow(_) => None,
+	};
+	let query = match unheld {
+		Some((column, value)) => {
+			let free: Vec<Uuid> = native::query_scalar(
 				&Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("duties"))
 					.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-					.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+					.and_where(Expr::col(column).eq(Expr::value(value)))
 					.lock(LockType::Update)
 					.lock_behavior(LockBehavior::SkipLocked)
 					.to_string(PostgresQueryBuilder),
 			)
 			.scalar_all(&mut *tx)
 			.await?;
-			if held.is_empty() {
+			if free.is_empty() {
 				return Ok(vec![]);
 			}
-			query.filter(DutyRecord::field_id().is_in(held))
+			query.filter(DutyRecord::field_id().is_in(free))
 		}
-		Stop::Requester(_) | Stop::Tenant | Stop::Flow(_) => query,
+		None => query,
+	};
+	let reason = match stop {
+		Stop::ScratchSpace(_, reason) => Some(reason.to_owned()),
+		_ => None,
 	};
 	let rows = query
 		.select_for_update()
@@ -1107,9 +1129,9 @@ pub(crate) async fn stop(
 	for row in rows {
 		let mut duty = domain(row)?;
 		let keep = match halt {
-			// A paused Duty stays paused when its Thread goes; resuming
-			// it then refuses until the Thread is changed.
-			Halt::ThreadDeleted => duty.halt.is_some(),
+			// A paused Duty stays paused when its Thread or space goes;
+			// resuming it then refuses until that is changed.
+			Halt::ThreadDeleted | Halt::ScratchSpaceUnusable => duty.halt.is_some(),
 			Halt::RequesterLeft => {
 				matches!(duty.halt, Some(Halt::RequesterLeft | Halt::TenantDeleted))
 			}
@@ -1120,7 +1142,7 @@ pub(crate) async fn stop(
 		if keep {
 			continue;
 		}
-		duty.stop(halt, now);
+		duty.stop_because(halt, reason.clone(), now);
 		duty.updated_at = now;
 		stopped.push(save(tx, tenant, &duty).await?);
 	}

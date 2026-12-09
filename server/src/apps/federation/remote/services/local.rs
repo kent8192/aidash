@@ -452,6 +452,10 @@ pub(crate) fn classify_transaction<T: DeserializeOwned>(
 		403 => E::Forbidden,
 		409 => E::Conflict("transaction participant rejected its state precondition".into()),
 		503 if outcome.transaction_pending => E::TransactionPending,
-		_ => E::External(format!("transaction participant returned {label}")),
+		_ => E::upstream(
+			aidash_application::upstream::Service::Federation,
+			"call transaction participant",
+			format!("transaction participant returned {label}"),
+		),
 	})
 }

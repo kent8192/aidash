@@ -776,8 +776,10 @@ async fn manifest(
 				break;
 			}
 			if next.is_none() || next == request.after {
-				return Err(Error::External(
-					"Execution Pod manifest cursor did not advance".into(),
+				return Err(Error::upstream(
+					aidash_application::upstream::Service::Runner,
+					"list files",
+					"Execution Pod manifest cursor did not advance",
 				));
 			}
 			request.after = next;
@@ -1111,7 +1113,7 @@ async fn stage_batch(
 		.scratch_upload_slots
 		.acquire()
 		.await
-		.map_err(|error| Error::External(error.to_string()))?;
+		.map_err(|error| Error::Internal(error.to_string()))?;
 	let mut tx = store.scratch_upload_pool.begin(scope).await?;
 	let query = db::select("drive_job_blobs", &job.tenant)
 		.and_where(db::col("job_id").eq(Expr::value(job.id)))
@@ -1154,7 +1156,7 @@ async fn stage_batch(
 	// be uploaded on the next attempt without changing the publication plan.
 	query.lock(LockType::Share);
 	if db::rows::<Digest>(tx.as_mut(), &query).await?.len() != files.len() {
-		return Err(Error::External("A reused Drive blob was collected".into()));
+		return Err(Error::Internal("A reused Drive blob was collected".into()));
 	}
 	db::insert_batch(
 		tx.as_mut(),
@@ -1196,9 +1198,13 @@ async fn upload(
 			.file_read(&request)
 			.await
 			.map_err(aidash_application::capabilities::pod::tool_error)?;
-		let bytes = STANDARD
-			.decode(chunk.data)
-			.map_err(|_| Error::External("invalid Pod file data".into()))?;
+		let bytes = STANDARD.decode(chunk.data).map_err(|_| {
+			Error::upstream(
+				aidash_application::upstream::Service::Runner,
+				"read file",
+				"invalid Pod file data",
+			)
+		})?;
 		if bytes.is_empty() || chunk.size != file.size {
 			return Err(Error::Conflict(format!(
 				"Scratch Space file changed: {}",

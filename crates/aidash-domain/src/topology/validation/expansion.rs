@@ -2,7 +2,8 @@
 //! structural signature participates in comparison with the written document.
 use super::{Check, MAX_DOCUMENT_BYTES, Rule};
 use crate::topology::{
-	Board, Mesh, Operator, ParticipantKind, Ring, Shape, Thread, Topology, Tree, Wake,
+	Board, Mesh, Operator, ParallelSpec, ParticipantKind, QueuedShape, Ring, Shape, StarSpoke,
+	Thread, Topology, Tree, Wake,
 };
 use serde::Serialize;
 use std::{
@@ -96,6 +97,16 @@ impl<'a> Wire<'a> {
 	}
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct QueuedRegion<'a> {
+	pub(crate) queue: &'a str,
+	pub(crate) path: String,
+	pub(crate) members: Names<'a>,
+	pub(crate) entries: Names<'a>,
+	pub(crate) exits: Names<'a>,
+	pub(crate) upstream: Names<'a>,
+}
+
 #[derive(Default)]
 pub(crate) struct Expansion<'a> {
 	wires: Vec<Wire<'a>>,
@@ -105,6 +116,7 @@ pub(crate) struct Expansion<'a> {
 	pub(crate) exits: Names<'a>,
 	// A declaration survives even when a substitution removes its only pair.
 	rounds: BTreeMap<Rc<str>, u64>,
+	pub(crate) queues: Vec<QueuedRegion<'a>>,
 }
 
 fn names(v: &[String]) -> Names<'_> {
@@ -123,6 +135,7 @@ impl<'a> Expansion<'a> {
 		self.replaced_slots.extend(other.replaced_slots);
 		self.wires.extend(other.wires);
 		self.rounds.extend(other.rounds);
+		self.queues.extend(other.queues);
 	}
 	fn at(id: &'a str) -> Self {
 		Self {
@@ -213,6 +226,52 @@ impl<'a> Expansion<'a> {
 					"different_points",
 					format!("/{key}"),
 					format!("Set {key} to the shape's Participants {expected:?}."),
+				);
+			}
+		}
+		// Two-sided Work Queue consistency between shape and load_balancing (ADR 0193).
+		let mut shape_queues = BTreeSet::new();
+		for q in &self.queues {
+			if !shape_queues.insert(q.queue) {
+				c.error(
+					Rule::WorkQueues,
+					"duplicate_queue_name",
+					q.path.clone(),
+					format!(
+						"Queue name {:?} is declared more than once in shape.",
+						q.queue
+					),
+				);
+			}
+		}
+		let lb_queues: BTreeSet<&str> = doc
+			.load_balancing
+			.iter()
+			.map(|lb| lb.queue.as_str())
+			.collect();
+		for q in &self.queues {
+			if !lb_queues.contains(q.queue) {
+				c.error(
+					Rule::WorkQueues,
+					"missing_load_balancing",
+					q.path.clone(),
+					format!(
+						"Add a matching entry for queue {:?} in load_balancing with a why.",
+						q.queue
+					),
+				);
+			}
+		}
+		for (i, lb) in doc.load_balancing.iter().enumerate() {
+			if !shape_queues.contains(lb.queue.as_str()) {
+				c.error(
+					Rule::WorkQueues,
+					"unknown_queue",
+					format!("/load_balancing/{i}/queue"),
+					format!(
+						"Queue {:?} is not declared anywhere in shape. Remove it or bind it in shape.",
+						lb.queue
+					),
 				);
 			}
 		}
@@ -360,15 +419,35 @@ impl<'a> Builder<'a, '_, '_> {
 			Shape::One { one, .. } => return Expansion::at(one),
 			Shape::Star { star, .. } => {
 				e = Expansion::at(&star.hub);
-				e.members.extend(names(&star.spokes));
-				for b in names(&star.spokes) {
-					self.link(
-						&mut e,
-						[&star.hub, b],
-						Traffic::Ask,
-						Class::Ordinary,
-						&source,
-					);
+				for (i, spoke) in star.spokes.iter().enumerate() {
+					match spoke {
+						StarSpoke::Member(b) => {
+							e.members.insert(b);
+							self.link(
+								&mut e,
+								[&star.hub, b],
+								Traffic::Ask,
+								Class::Ordinary,
+								&source,
+							);
+						}
+						StarSpoke::Queued(q) => {
+							let spoke_path = format!("{source}/spokes/{i}");
+							let mut child = self.queued(q, &spoke_path, [star.hub.as_str()].into());
+							for &entry in &child.entries {
+								self.link(
+									&mut e,
+									[&star.hub, entry],
+									Traffic::Ask,
+									Class::Ordinary,
+									&source,
+								);
+							}
+							child.entries.clear();
+							child.exits.clear();
+							e.absorb(child);
+						}
+					}
 				}
 			}
 			Shape::Chain { chain, .. } => {
@@ -389,10 +468,13 @@ impl<'a> Builder<'a, '_, '_> {
 			Shape::Ring { ring, .. } => return self.ring(ring, &source),
 			Shape::Mesh { mesh, .. } => return self.mesh(mesh, &source),
 			Shape::Board { board, .. } => return self.board(board, &source),
-			Shape::Series { series, .. }
-			| Shape::Parallel {
-				parallel: series, ..
-			} => return self.parts(s.operator(), series, &source),
+			Shape::Series { series, .. } => return self.parts(Operator::Series, series, &source),
+			Shape::Parallel { parallel, .. } => match parallel {
+				ParallelSpec::Parts(parts) => {
+					return self.parts(Operator::Parallel, parts, &source);
+				}
+				ParallelSpec::Queued(q) => return self.queued(q, &source, Names::new()),
+			},
 			Shape::Loop { r#loop: lp, .. } => {
 				e = self.shape(&lp.body, &format!("{source}/body"));
 				e.rounds.insert(source.clone(), lp.rounds);
@@ -593,14 +675,60 @@ impl<'a> Builder<'a, '_, '_> {
 		e
 	}
 
+	fn queued(&mut self, q: &'a QueuedShape, path: &str, upstream: Names<'a>) -> Expansion<'a> {
+		let mut child = self.shape(&q.body, &format!("{path}/body"));
+		self.register_queue(&mut child, &q.queue, path, upstream);
+		child
+	}
+
+	fn register_queue(
+		&mut self,
+		child: &mut Expansion<'a>,
+		queue: &'a str,
+		path: &str,
+		upstream: Names<'a>,
+	) {
+		if !child.queues.is_empty() {
+			self.c.error(
+				Rule::WorkQueues,
+				"nested_work_queue",
+				path.to_owned(),
+				format!("Work Queue {queue:?} cannot nest another Work Queue inside its body."),
+			);
+		}
+		if child.entries.is_empty() || child.exits.is_empty() {
+			self.c.error(
+				Rule::WorkQueues,
+				"empty_queue_interface",
+				path.to_owned(),
+				format!(
+					"Work Queue {queue:?} body must have at least one Entry Point and Exit Point."
+				),
+			);
+		}
+		child.queues.push(QueuedRegion {
+			queue,
+			path: path.to_owned(),
+			members: child.members.clone(),
+			entries: child.entries.clone(),
+			exits: child.exits.clone(),
+			upstream,
+		});
+	}
+
 	fn parts(&mut self, op: Operator, series: &'a [Shape], source: &Rc<str>) -> Expansion<'a> {
 		let mut e = Expansion::default();
 		for (i, part) in series.iter().enumerate() {
-			let child = self.shape(part, &format!("{source}/{i}"));
+			let mut child = self.shape(part, &format!("{source}/{i}"));
 			if op == Operator::Series {
 				if i == 0 {
 					e.entries = child.entries.clone();
 				} else {
+					for q in &mut child.queues {
+						if !q.entries.is_disjoint(&child.entries) {
+							q.upstream.extend(e.exits.iter().copied());
+						}
+					}
 					if e.exits.is_empty() || child.entries.is_empty() {
 						self.c.error(
 							Rule::EntryExit,

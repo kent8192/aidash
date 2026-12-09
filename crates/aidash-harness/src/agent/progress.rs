@@ -104,7 +104,7 @@ impl ProgressBuffer {
 				)
 				.await
 				.unwrap_or_else(|_| {
-					Err(aidash_application::Error::External(
+					Err(aidash_application::Error::Unavailable(
 						"progress append timed out".into(),
 					))
 				})

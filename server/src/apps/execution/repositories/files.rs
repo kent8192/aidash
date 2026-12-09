@@ -49,7 +49,7 @@ pub(crate) fn run_read_bytes(run: Option<&Run>) -> usize {
 		)
 }
 fn missing() -> Error {
-	Error::External("file repository scope invariant".into())
+	Error::Internal("file repository scope invariant".into())
 }
 
 pub(crate) mod reference_documents;
@@ -104,10 +104,13 @@ impl VerifiedFile for Reader {
 			.await?
 			.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
 		let mut bytes = vec![];
-		reader
-			.read_to_end(&mut bytes)
-			.await
-			.map_err(|e| Error::External(e.to_string()))?;
+		reader.read_to_end(&mut bytes).await.map_err(|e| {
+			Error::upstream(
+				aidash_application::upstream::Service::BlobStore,
+				"read file",
+				e.to_string(),
+			)
+		})?;
 		if bytes.len() as u64 != end - offset {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
@@ -206,6 +209,14 @@ impl FileScopePort for Scope<'_> {
 	) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
 		let store = self.store.ok_or_else(missing)?;
 		super::operations::pods::tool_context(store, self.access, run).await
+	}
+	async fn scratch_source(
+		&mut self,
+		run: &RunMetadata,
+		task: Option<&str>,
+	) -> Result<aidash_application::ports::capabilities::files::ScratchSource> {
+		let store = self.store.ok_or_else(missing)?;
+		super::task_pods::view::scratch_source(store, self.access, run, task).await
 	}
 	async fn recheck_pod(
 		&mut self,

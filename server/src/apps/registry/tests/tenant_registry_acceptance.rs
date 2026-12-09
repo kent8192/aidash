@@ -102,7 +102,7 @@ async fn credential(fixture: &EndpointFixture, tenant: &str, subject: &str) -> A
 fn topology(agent: &str) -> Value {
 	json!({"id":"fixture-team","version":"1.0.0","kind":"topology","name":{"en":"Fixture team"},
 	"description":{"en":"Acceptance"},"schema":{},"config":{
-		"participants":[{"id":"worker","agent":agent,"role":"Use my agent","why":"the acceptance test","tools":[],"secrets":[]}],
+		"participants":[{"id":"worker","agent":agent,"why":"the acceptance test"}],
 		"shape":{"one":"worker","why":"the acceptance test"},"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"the acceptance test"
 	}})

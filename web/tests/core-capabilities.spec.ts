@@ -638,7 +638,6 @@ test("a Tool call approval shows the exact call and is allowed once, for this Ru
               {
                 id: "review",
                 agent: "reviewer@1",
-                role: "Check",
                 why: "Expertise",
               },
             ],

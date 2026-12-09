@@ -76,7 +76,7 @@ export function ExecutionSettings({
           current={current}
           canUpdate={canUpdate}
           busy={busy}
-          onSave={(limit, taskPod, disabled) => {
+          onSave={(limit, maxRounds, taskPod, disabled) => {
             if (busy || !canUpdate) return;
             if (
               Object.values(taskPod).some(
@@ -91,6 +91,7 @@ export function ExecutionSettings({
             setSaved(false);
             void tenantExecutionSettingsUpdate(encodeURIComponent(tenant), {
               lease_recovery_limit: limit,
+              topology_max_rounds: maxRounds,
               task_pod: taskPod,
               disabled_preinstalled_tools: disabled,
               expected_revision: current.revision,
@@ -112,6 +113,7 @@ export function ExecutionSettings({
           }}
         />
       )}
+      <Hint>{t("topologyMaxRoundsHelp")}</Hint>
       <DefaultConductorModel tenant={tenant} canUpdate={canUpdate} />
       {current && (
         <dl className="grid gap-1 text-sm sm:grid-cols-2">
@@ -145,6 +147,7 @@ function ExecutionSettingsForm({
   busy: boolean;
   onSave: (
     leaseRecoveryLimit: number,
+    topologyMaxRounds: number,
     taskPod: Record<string, number>,
     disabledTools: string[],
   ) => void;
@@ -169,16 +172,17 @@ function ExecutionSettingsForm({
         event.preventDefault();
         const data = new FormData(event.currentTarget);
         const limit = Number(data.get("lease_recovery_limit"));
+        const maxRounds = Number(data.get("topology_max_rounds"));
         const taskPod = Object.fromEntries(
           resources.flatMap(({ field, unit }) => {
             const value = String(data.get(field) ?? "").trim();
             return value ? [[field, Math.round(Number(value) * unit)]] : [];
           }),
         );
-        onSave(limit, taskPod, disabled);
+        onSave(limit, maxRounds, taskPod, disabled);
       }}
     >
-      <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,12rem)_auto] sm:items-end">
+      <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,12rem)_minmax(0,12rem)] sm:items-end">
         <Field label={t("leaseRecoveryLimit")}>
           <Input
             type="number"
@@ -188,6 +192,19 @@ function ExecutionSettingsForm({
             max={20}
             className="font-mono tabular"
             defaultValue={current.lease_recovery_limit}
+            readOnly={!canUpdate}
+            disabled={busy}
+          />
+        </Field>
+        <Field label={t("topologyMaxRounds")}>
+          <Input
+            type="number"
+            name="topology_max_rounds"
+            required
+            min={1}
+            max={1000}
+            className="font-mono tabular"
+            defaultValue={current.topology_max_rounds}
             readOnly={!canUpdate}
             disabled={busy}
           />

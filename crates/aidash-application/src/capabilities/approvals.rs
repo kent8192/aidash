@@ -1228,7 +1228,7 @@ pub async fn tool_call(
 		&& request.tool.id() == "aidash.task_plan_apply"
 		&& request.call.arguments["document"]
 			.as_str()
-			.is_some_and(aidash_domain::tool::conductor::plan_names_nodes);
+			.is_some_and(aidash_domain::tool::conductor::plan_names_grants);
 	let requester_only = topology_apply || planned_node;
 	let destination = tool_target(&request.tool, &request.operation, request.host.as_deref());
 	let target = tool_resource(scope, &request.tool, &request.operation, run.id);

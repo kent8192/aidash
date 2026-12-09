@@ -1050,7 +1050,8 @@ impl Models {
 		// Keep the application error until its terminal provider facts have
 		// been observed; converting to the server error would erase that usage.
 		.map_err(|_| aidash_application::Error::SemanticUnavailable)
-		.and_then(|response| response);
+		// A memory role has no turn in which the model could correct broken arguments (#1193).
+		.and_then(|response| response.and_then(aidash_application::model_calls::require_parsed_arguments));
 		let observed = match &response {
 			Ok(response) => Some(response),
 			Err(error) => error.terminal_usage(),
@@ -1245,7 +1246,9 @@ impl Models {
 		// (#233), the same as a semantic search embedding.
 		.map_err(|_| Error::RemoteSemantic(crate::semantic::remote::Failure::Unavailable))?
 		.map_err(|error| match error {
-			aidash_application::Error::External(_) => {
+			aidash_application::Error::Upstream(_)
+			| aidash_application::Error::Internal(_)
+			| aidash_application::Error::Unavailable(_) => {
 				Error::RemoteSemantic(crate::semantic::remote::Failure::Unavailable)
 			}
 			error => error.into(),

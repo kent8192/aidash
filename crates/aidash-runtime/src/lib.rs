@@ -58,14 +58,14 @@ impl Supervisor {
 		self.stop.send_replace(true);
 		let drained = tokio::time::timeout(self.drain_timeout, async {
 			while let Some(result) = self.workers.join_next().await {
-				result.map_err(|error| Error::External(format!("worker failed: {error}")))??;
+				result.map_err(|error| Error::Unavailable(format!("worker failed: {error}")))??;
 			}
 			Ok(())
 		})
 		.await;
 		self.workers.shutdown().await;
 		self.services.shutdown().await;
-		drained.map_err(|_| Error::External("worker drain deadline reached".into()))?
+		drained.map_err(|_| Error::Unavailable("worker drain deadline reached".into()))?
 	}
 
 	pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<()> {
@@ -115,7 +115,7 @@ fn stopped(
 		.and_then(|id| names.get(&id).copied())
 		.unwrap_or("unknown");
 	tracing::error!(kind, name, %outcome, "stopping the process");
-	Error::External(format!("{kind} {name} stopped: {outcome}"))
+	Error::Unavailable(format!("{kind} {name} stopped: {outcome}"))
 }
 
 impl Drop for Supervisor {

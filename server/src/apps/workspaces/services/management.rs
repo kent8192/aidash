@@ -1,7 +1,6 @@
 //! Management use cases.
 use crate::{
 	Error, Result,
-	apps::federation::remote::serializers::actions::SentResponse,
 	apps::workspaces::serializers::tasks::PageQuery,
 	apps::workspaces::serializers::tasks::TaskPage,
 	authorization::{identity::Actor, interaction},
@@ -13,7 +12,6 @@ use reinhardt::injectable;
 use uuid::Uuid;
 
 use crate::apps::workspaces::serializers::management::AbandonInput;
-use crate::apps::workspaces::serializers::management::MessageInput;
 use crate::apps::workspaces::serializers::management::ThreadInput;
 use crate::apps::workspaces::serializers::management::TitleInput;
 
@@ -214,26 +212,6 @@ impl CollaborationManagement {
 			)
 			.await
 	}
-	pub(crate) async fn message_create(
-		&self,
-		actor: Actor,
-		id: Uuid,
-		input: MessageInput,
-	) -> Result<SentResponse> {
-		if !input.attachment_ids.is_empty() {
-			return Err(Error::Invalid(
-				"thread messages do not accept run attachments".into(),
-			));
-		}
-		let f = self.runtime.clone();
-		let Some(scope) = scoped(&f, actor) else {
-			return Err(Error::Forbidden);
-		};
-		scope
-			.message_with_team(id, &input.content, input.idempotency_key, Some(&f))
-			.await?;
-		Ok(SentResponse { sent: true })
-	}
 	pub(crate) async fn task_abandon(
 		&self,
 		actor: Actor,
@@ -335,6 +313,84 @@ impl CollaborationManagement {
 		};
 		super::super::repositories::topology_requests::post(&self.runtime, actor, id, key, input)
 			.await
+	}
+	/// A person sets, replaces or clears the protective concurrency ceiling of
+	/// a Work Queue (ADR 0193). The Conductor never chooses it, a Topology
+	/// replacement never overwrites it, and the edit applies from the next
+	/// dispatch slot without cancelling running items.
+	pub(crate) async fn queue_limit(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		queue: String,
+		input: super::super::serializers::management::QueueLimitInput,
+	) -> Result<crate::apps::workspaces::repositories::queue_limits::Applied> {
+		use crate::apps::identity::services::person;
+		use crate::apps::workspaces::repositories::queue_limits;
+		use crate::authorization::execution::conductor::{self, teams, work_queues};
+		use aidash_domain::topology::work_queue::QueueLimit;
+
+		let limit = match input.max_concurrency {
+			None => {
+				if input.why_limit.is_some() {
+					return Err(Error::Invalid(
+						"Omit why_limit when no limit is set.".into(),
+					));
+				}
+				None
+			}
+			Some(max_concurrency) => {
+				let limit = QueueLimit {
+					max_concurrency,
+					why_limit: input.why_limit.unwrap_or_default(),
+				};
+				limit.validate().map_err(Error::Invalid)?;
+				Some(limit)
+			}
+		};
+		let f = self.runtime.clone();
+		let mut lease =
+			crate::apps::workspaces::access::Lease::begin(&f.store, actor, id, "message.create")
+				.await?;
+		let result = async {
+			person::require_person(lease.access_mut()).await?;
+			teams::lock_root(lease.access_mut(), id).await?;
+			let Some(mut saved) = conductor::saved(lease.access_mut(), id)
+				.await?
+				.filter(|saved| {
+					saved
+						.document
+						.load_balancing
+						.iter()
+						.any(|entry| entry.queue == queue)
+				})
+			else {
+				return Err(Error::NotFound("queue unavailable".into()));
+			};
+			let tenant = lease.access_mut().identity.tenant.clone();
+			let by = lease.sender();
+			let applied = queue_limits::write(
+				lease.tx(),
+				&tenant,
+				id,
+				&queue,
+				limit.as_ref(),
+				input.expected_revision,
+				&by,
+			)
+			.await?;
+			work_queues::apply_person_limit(
+				&mut saved.runtime,
+				&queue,
+				limit.as_ref().map(|limit| limit.max_concurrency),
+			);
+			teams::persist(lease.access_mut(), id, &saved).await?;
+			Ok(applied)
+		}
+		.await;
+		let applied = lease.finish(result).await?;
+		f.notify.notify_waiters();
+		Ok(applied)
 	}
 	pub(crate) async fn topology_history(
 		&self,

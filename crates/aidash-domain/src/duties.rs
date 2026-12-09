@@ -126,6 +126,9 @@ pub enum Halt {
 	AgentVersionUnusable,
 	/// Its Thread was deleted.
 	ThreadDeleted,
+	/// The named Scratch Space it works in was deleted, or its Requester may
+	/// no longer use it (#1377). The reason names the space.
+	ScratchSpaceUnusable,
 	/// The Tenant was deleted. A restore leaves it stopped.
 	TenantDeleted,
 }
@@ -138,6 +141,7 @@ impl Halt {
 			Self::RequesterLeft => "requester_left",
 			Self::AgentVersionUnusable => "agent_version_unusable",
 			Self::ThreadDeleted => "thread_deleted",
+			Self::ScratchSpaceUnusable => "scratch_space_unusable",
 			Self::TenantDeleted => "tenant_deleted",
 		}
 	}
@@ -149,6 +153,7 @@ impl Halt {
 			"requester_left" => Self::RequesterLeft,
 			"agent_version_unusable" => Self::AgentVersionUnusable,
 			"thread_deleted" => Self::ThreadDeleted,
+			"scratch_space_unusable" => Self::ScratchSpaceUnusable,
 			"tenant_deleted" => Self::TenantDeleted,
 			other => return Err(Error::Invalid(format!("unknown Duty halt {other}"))),
 		})

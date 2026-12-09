@@ -20,6 +20,8 @@ mod previews;
 mod receiver_material;
 #[path = "../../execution/tests/support/sender_schedule.rs"]
 mod sender_schedule;
+#[path = "../../execution/tests/support/statements.rs"]
+mod statements;
 #[path = "../../execution/tests/support/tenant_openrouter.rs"]
 mod tenant_openrouter;
 #[path = "scoped_remote_execution/tool_discovery.rs"]
@@ -2787,8 +2789,8 @@ async fn semantic_dependencies_hide_both_node_outputs_and_journals_after_source_
 		&p.aa,
 		&p.token,
 		"POST",
-		&format!("/api/threads/{thread}/messages"),
-		json!({"content":"independent-stream-tail"}),
+		&format!("/api/threads/{thread}/channel-messages"),
+		json!({"content":"independent-stream-tail","idempotency_key":uuid::Uuid::new_v4()}),
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
@@ -5960,7 +5962,16 @@ async fn revocation_during_remote_inference_discards_response_and_cancel_closes_
 			.collect::<Vec<_>>()
 			.is_empty()
 	);
-	assert!(snapshot.messages.is_empty());
+	// A conducted Thread records its own request as a message; the discarded
+	// response must not add one published by a Run.
+	assert!(
+		snapshot
+			.messages
+			.iter()
+			.all(|message| message.run_id.is_none()),
+		"{:?}",
+		snapshot.messages
+	);
 	let control = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
 	assert_eq!(
 		request(
@@ -6418,6 +6429,14 @@ async fn prepare_generated_pair(
 	}
 	.unwrap();
 	let parent_run = a.store.run(&TEST_FIXTURE, parent_run).await.unwrap();
+	// A conducted Thread refuses a second Root Task, so the origin sits under the
+	// Task it seeds. Only its Run and authority chain matter here; settle it so
+	// the Task under test does not wait on it as an unfinished child.
+	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
+		.bind(parent_id)
+		.execute(a.store.pool.fixture_driver())
+		.await
+		.unwrap();
 	// Seed the trusted origin to isolate the two-owner allowance assertions.
 	// The cluster driver creates this child through the actual task_create tool.
 	let chain = vec![
@@ -7440,7 +7459,8 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 			break;
 		}
 	}
-	assert_eq!(p.run().await.phase().as_str(), "COMPLETED");
+	let run = p.run().await;
+	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.state);
 	// Retain produced output, then seed the durable worker terminal cut. The
 	// generation lifecycle and every subsequent read use the production paths.
 	if phase != "COMPLETED" {
@@ -7575,7 +7595,21 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 	assert_eq!(view["run"]["phase"], phase);
 	assert_eq!(view["memory"], Value::Null);
 	let home_path = format!("/api/threads/{}", run.thread_id);
-	let (status, output) = request(&p.aa, &p.token, "GET", &home_path, Value::Null).await;
+	// #1294: measure the Thread read; the ceiling is set once the count is known.
+	let ((status, output), recorded) =
+		statements::recorded(request(&p.aa, &p.token, "GET", &home_path, Value::Null)).await;
+	eprintln!(
+		"THREAD_GET_STATEMENTS case={phase}/{expected} count={}",
+		recorded.len()
+	);
+	let mut by_type = std::collections::BTreeMap::new();
+	for statement in &recorded {
+		let summary = statement.split("\" \"").next().unwrap_or(statement);
+		*by_type.entry(summary).or_insert(0_usize) += 1;
+	}
+	for (summary, count) in by_type {
+		eprintln!("THREAD_GET_STATEMENT_TYPE {count} {summary}");
+	}
 	assert_eq!(status, 200, "{output}");
 	assert!(
 		output.to_string().contains("Scoped remote result"),
@@ -9119,7 +9153,7 @@ fn scoped_application(
 	#[with(_native,_node,listener.clone(),directory.clone())]
 	runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),runtime.clone())]
 	application: common::ApplicationFuture,
 ) -> ScopedApplicationFuture {
 	async move {

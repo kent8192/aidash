@@ -567,9 +567,7 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 		id: "research".into(),
 		version: "1.1.0".into(),
 	};
-	let topology =
-		common::fixture_topology_with_tools(&p.f, &agent, &["shell", "file_read", "file_search"])
-			.await;
+	let topology = common::fixture_topology(&p.f, &agent).await;
 	let Actor::Subject(identity) = (Authorization {
 		pool: p.f.store.pool.clone(),
 	})
@@ -722,12 +720,7 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 		id: "research".into(),
 		version: "1.1.0".into(),
 	};
-	let topology = common::fixture_topology_with_tools(
-		&p.f,
-		&agent,
-		&["document_create", "document_read", "file_save", "file_read"],
-	)
-	.await;
+	let topology = common::fixture_topology(&p.f, &agent).await;
 	let Actor::Subject(identity) = (Authorization {
 		pool: p.f.store.pool.clone(),
 	})
@@ -790,22 +783,22 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 			panic!("{name} did not enter WaitingState::Operation");
 		};
 		let op_key = operation_id.to_string();
-		assert!(
-			p.runner.lock().commands.contains_key(&op_key),
-			"runner should have accepted {name}"
-		);
+		// The capability worker submits the operation after the Run starts
+		// waiting, so a loaded runner can see it a little later.
+		let mut accepted = false;
+		for _ in 0..300 {
+			if p.runner.lock().commands.contains_key(&op_key) {
+				accepted = true;
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+		assert!(accepted, "runner should have accepted {name}");
 		p.runner.complete_command(&op_key, runner_stdout);
-		// Requeue wake_at so the worker picks up the Operation wait immediately.
-		let mut conn = p.f.store.pool.fixture_driver().acquire().await.unwrap();
-		sqlx::query(
-			"UPDATE task_executions SET wake_at = NOW() - INTERVAL '1 second' WHERE id = $1",
-		)
-		.bind(run)
-		.execute(&mut *conn)
-		.await
-		.unwrap();
-		drop(conn);
-		for _ in 0..80 {
+		// The capability worker records the finished operation, and that wakes
+		// the Run's Operation wait; a loaded runner can take a while to get there.
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+		while tokio::time::Instant::now() < deadline {
 			let current = p.f.store.run(&TEST_FIXTURE, run).await.unwrap();
 			if let Some(result) =
 				current
@@ -825,7 +818,7 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 				tokio::time::sleep(Duration::from_millis(50)).await;
 			}
 		}
-		panic!("{name} did not complete after document_poll wakeup");
+		panic!("{name} did not complete after its operation finished");
 	}
 
 	let created = run_async_document(
@@ -929,9 +922,7 @@ async fn a_bound_working_agent_executes_quick_validate_via_shell_and_preserves_s
 		id: "research".into(),
 		version: "1.2.0".into(),
 	};
-	let topology =
-		common::fixture_topology_with_tools(&p.f, &agent, &["shell", "file_read", "file_search"])
-			.await;
+	let topology = common::fixture_topology(&p.f, &agent).await;
 	let Actor::Subject(identity) = (Authorization {
 		pool: p.f.store.pool.clone(),
 	})

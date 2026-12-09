@@ -47,5 +47,3 @@ pub mod management;
 pub mod frontend;
 pub mod lifecycle;
 pub mod schema;
-
-pub mod metrics;

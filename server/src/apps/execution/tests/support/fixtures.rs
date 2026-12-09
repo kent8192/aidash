@@ -1352,15 +1352,6 @@ pub async fn start_research_handoff(
 /// approved on the fixture Node.
 #[allow(dead_code)]
 pub async fn fixture_topology(f: &Federation, agent: &EntityRef) -> EntityRef {
-	fixture_topology_with_tools(f, agent, &[]).await
-}
-
-#[allow(dead_code)]
-pub async fn fixture_topology_with_tools(
-	f: &Federation,
-	agent: &EntityRef,
-	tools: &[&str],
-) -> EntityRef {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	// A fresh id per call: a test may start twice, and each start approves its
 	// own topology at catalog revision zero.
@@ -1370,7 +1361,7 @@ pub async fn fixture_topology_with_tools(
 	};
 	let document = json!({
 		"participants":[{"id":"worker","agent":format!("{}@{}",agent.id,agent.version),
-			"role":"Carry out the request","why":"The fixture's one-Agent team","tools":tools,"secrets":[]}],
+			"why":"The fixture's one-Agent team"}],
 		"shape":{"one":"worker","why":"The fixture uses one Agent"},"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"The one Agent is the whole team"
 	});

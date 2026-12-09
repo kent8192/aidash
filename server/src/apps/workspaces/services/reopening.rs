@@ -324,7 +324,8 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 		)
 		.await
 		.map_err(|_| aidash_application::Error::SemanticUnavailable)
-		.and_then(|r| r);
+		// A judgment has no turn in which the model could correct broken arguments (#1193).
+		.and_then(|r| r.and_then(aidash_application::model_calls::require_parsed_arguments));
 		let observed = match &response {
 			Ok(r) => Some(r),
 			Err(e) => e.terminal_usage(),
