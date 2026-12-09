@@ -46,6 +46,9 @@ pub(crate) struct QueueSignalsRead {
 	pub capacity_waiting: bool,
 	/// An item Run could run and no worker has taken it for over 10 s.
 	pub scheduling_delayed: bool,
+	/// Item trees (#1458) with a Run that holds a live execution lease, that
+	/// is, items that have actually started rather than waiting for a Pod.
+	pub started: u32,
 }
 
 struct Count {
@@ -329,10 +332,38 @@ pub(crate) async fn queue_signals(
 		.first()
 		.is_some_and(|row| row.count > 0);
 
+	// Rig patch (#1458): items whose Run holds a live lease have started.
+	let mut started = Query::select();
+	started
+		.expr_as(
+			Expr::cust("COUNT(DISTINCT t.work_queue_item_task_id)"),
+			Alias::new("count"),
+		)
+		.from_as(Alias::new("task_executions"), Alias::new("a"))
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
+			Condition::all()
+				.add(Expr::col(("t", "id")).equals(("a", "task_id")))
+				.add(Expr::col(("t", "tenant")).equals(("a", "tenant"))),
+		)
+		.and_where(Expr::col(("a", "tenant")).eq(Expr::value(tenant.to_owned())))
+		.and_where(
+			Expr::col(("t", "work_queue_item_task_id"))
+				.is_in(item_task_ids.iter().copied().map(Expr::value)),
+		)
+		.and_where(Expr::col(("a", "phase")).is_in(["READY", "THINKING", "TOOL_CALL"]))
+		.and_where(Expr::col(("a", "lease_until")).gt(Expr::value(now)));
+	let started = rows::<Count>(&mut *tx, &started)
+		.await?
+		.first()
+		.map_or(0, |row| row.count);
+
 	Ok(QueueSignalsRead {
 		responses: u32::try_from(responses).unwrap_or(u32::MAX),
 		throttle,
 		capacity_waiting,
 		scheduling_delayed,
+		started: u32::try_from(started).unwrap_or(u32::MAX),
 	})
 }
