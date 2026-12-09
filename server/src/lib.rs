@@ -50,15 +50,5 @@ pub(crate) fn first_warning(key: String) -> bool {
 	use std::collections::HashSet;
 	use std::sync::{LazyLock, Mutex};
 	static SEEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
-	// Bounded: past 1,024 keys the set starts over, so memory stays flat and a
-	// long-lived repeat is reported again at most once per cycle.
-	const LIMIT: usize = 1024;
-	SEEN.lock()
-		.map(|mut seen| {
-			if seen.len() >= LIMIT {
-				seen.clear();
-			}
-			seen.insert(key)
-		})
-		.unwrap_or(true)
+	SEEN.lock().map(|mut seen| seen.insert(key)).unwrap_or(true)
 }

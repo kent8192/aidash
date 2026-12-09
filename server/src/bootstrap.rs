@@ -1229,9 +1229,7 @@ pub(crate) fn pinned_system_declaration(
 	node: &str,
 	reference: &aidash_domain::registry::EntityRef,
 ) -> Result<Option<aidash_domain::registry::Entry>> {
-	Ok(pinned_system_declarations(node, reference)?
-		.into_iter()
-		.next())
+	Ok(pinned_system_declarations(node, reference)?.into_iter().next())
 }
 
 pub(crate) fn pinned_system_declarations(
