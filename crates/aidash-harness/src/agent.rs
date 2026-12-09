@@ -1669,6 +1669,11 @@ impl<'a> Executor<'a> {
 							content: Some(memory.content),
 						}),
 						Ok(None) => {}
+						// #1450 rig patch: a transient database error may have aborted the
+						// step's transaction; retry the step instead of degrading on it.
+						Err(error @ aidash_application::Error::TemporaryDatabase(_)) => {
+							return Err(error.into());
+						}
 						Err(_) => run.context.push(context::ContextEvent::MemoryRecall {
 							sources: vec![],
 							unavailable: true,
