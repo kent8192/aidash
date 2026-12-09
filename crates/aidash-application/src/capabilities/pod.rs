@@ -404,6 +404,25 @@ pub fn tool_error(error: ExecutionPodError) -> Error {
 	}
 }
 
+/// One admission attempt that waits out a running Space Base transfer. For
+/// callers that are not durable operations and cannot yield to the sweep: the
+/// transfer runs in its own job (#1424), so they poll it. A stalled or failed
+/// transfer ends the wait.
+pub async fn try_ensure_staged(
+	runtime: &dyn crate::ports::capabilities::execution_pod::ExecutionPodRuntime,
+	settings: &crate::ports::capabilities::execution_pod::ExecutionPodSettings,
+) -> std::result::Result<crate::ports::capabilities::execution_pod::PodReceipt, ExecutionPodError> {
+	loop {
+		match runtime.try_ensure(settings).await {
+			Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::SpaceBaseStaging,
+				..
+			}) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+			result => return result,
+		}
+	}
+}
+
 /// Start the Pod if needed. Never call this inside an authority transaction:
 /// a first start waits for the Pod to become ready.
 pub async fn ensure(context: &PodContext) -> std::result::Result<(), ExecutionPodError> {
