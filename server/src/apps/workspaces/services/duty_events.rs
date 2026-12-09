@@ -743,7 +743,8 @@ async fn record(
 }
 
 /// Books the next event of a trigger for the Run's Task (#1011, decision B):
-/// that event wakes this Run instead of starting a new Task. Only a trigger of
+/// that event wakes this Run instead of starting a new Task. A team member
+/// books for the Conductor of its Card, which that event wakes (ADR 0176). Only a trigger of
 /// a Duty of the person at the root of the Run's chain may be booked, in that
 /// person's Tenant; a federated Run books none.
 pub async fn book(
@@ -782,13 +783,15 @@ pub async fn book(
 				.await?
 				.filter(|duty| duty.requester == person)
 				.ok_or_else(|| Error::NotFound("trigger not found".into()))?;
+			let (task, wake) =
+				repository::waking_run(&mut **tx, run.thread_id, run.task_id, run.id).await?;
 			repository::book(
 				&mut **tx,
 				&tenant,
 				duty.thread_id,
 				trigger,
-				run.task_id,
-				run.id,
+				task,
+				wake,
 				Utc::now(),
 			)
 			.await
