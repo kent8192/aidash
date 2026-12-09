@@ -43,12 +43,3 @@ pub mod database;
 #[cfg(test)]
 #[path = "apps/execution/repositories/egress/tests.rs"]
 mod egress_tests;
-
-/// Verification-branch patch for #1428: report a repeating warning once per key,
-/// then count repeats at debug level. Not the #1428 fix.
-pub(crate) fn first_warning(key: String) -> bool {
-	use std::collections::HashSet;
-	use std::sync::{LazyLock, Mutex};
-	static SEEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
-	SEEN.lock().map(|mut seen| seen.insert(key)).unwrap_or(true)
-}

@@ -1583,11 +1583,7 @@ pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
 			let tenant: String = row.try_get("tenant")?;
 			after = Some(id);
 			if let Err(error) = evaluate_card(f, &tenant, id).await {
-				if crate::first_warning(format!("work-queue:{id}:{error}")) {
-					tracing::warn!(card = %id, %error, "Work Queue evaluation failed (repeats are logged at debug)");
-				} else {
-					tracing::debug!(card = %id, %error, "Work Queue evaluation failed");
-				}
+				tracing::warn!(card = %id, %error, "Work Queue evaluation failed");
 			}
 		}
 		if !more {
