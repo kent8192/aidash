@@ -3201,7 +3201,11 @@ connection: None,
 						// A Conductor whose Task Plan still has work running waits for its team
 						// instead of being judged (#1418 decisions 2 and 8).
 						if !could_not && let Some(activity) = store.task_plan_activity(run).await? {
-							if !activity.wait_tasks.is_empty() {
+							// A Running Task with only Work Queue items has no member Task to
+							// wait on, but it still ends the turn without a judgment; its last
+							// item settling sends the team notice that wakes the Conductor.
+							let running = activity.tasks.iter().any(|task| matches!(task.execution.as_str(), "running" | "stopping"));
+							if !activity.wait_tasks.is_empty() || running {
 								record_model_turn(run, &result.text, &[])?;
 								if !result.text.is_empty() {
 									self.publish_model_text(home.as_ref(), guard, run, token, &result.text).await?;

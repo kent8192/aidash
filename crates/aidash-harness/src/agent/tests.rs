@@ -8079,6 +8079,40 @@ async fn a_conductor_ending_its_turn_with_running_tasks_waits_for_its_team(mut f
 	assert_eq!(event, "execution.waiting_for_team");
 }
 
+/// #1418 decision 2: a Running Task that is only a Work Queue has no member Task to wait
+/// on, and the Conductor still waits instead of being judged.
+#[rstest]
+#[tokio::test]
+async fn a_conductor_with_only_a_running_queue_task_waits_without_a_judgment(mut fixture: Fixture) {
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	let mut activity = plan_activity(vec![], vec![]);
+	activity
+		.tasks
+		.push(aidash_application::ports::execution::PlanTaskActivity {
+			task: "T3INV".into(),
+			execution: "running".into(),
+			started_at: None,
+			started_seconds_ago: None,
+			last_change_at: None,
+			last_change_seconds_ago: None,
+			queue: None,
+		});
+	*fixture.backend.0.plan_activity.lock().unwrap() = Some(activity);
+	respond(&mut fixture.run, vec![]);
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert!(
+		matches!(&fixture.run.state, RunState::Waiting(_)),
+		"{:?}",
+		fixture.run.state
+	);
+	assert!(fixture.run.recovery.team_wait);
+	assert_eq!(fixture.backend.task_value().status, TaskStatus::Open);
+	let (event, _) = last_write(&fixture);
+	assert_eq!(event, "execution.waiting_for_team");
+}
+
 /// #1418 decision 8: Tasks that are ready but not started are named once, without a
 /// Goal judgment; the same state at the next tool-less end reaches the judge.
 #[rstest]
