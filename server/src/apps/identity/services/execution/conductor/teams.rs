@@ -1652,7 +1652,7 @@ pub(super) async fn participate(
 		notices.push(Notice {
 			recipient: None,
 			messages: vec![format!(
-				"The current work waits form a cycle: {}.",
+				"The current work waits in a cycle: {}.",
 				cycle.join(" → ")
 			)],
 		});
