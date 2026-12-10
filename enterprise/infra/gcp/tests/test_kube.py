@@ -26,6 +26,7 @@ from policy import IMAGE_KINDS, Refused
 
 HANDLE = f"projects/{PROJECT}/zones/us-central1-a/disks/aidash-preview-tls"
 OUTPUT = {
+    "egress_service_account": "egress@example.test",
     "hostname": "pr-2.aidash.run",
     "runtime_secret": "pr-2",
     "provider_credentials": None,
@@ -585,6 +586,8 @@ class SealAndMigrationTests(unittest.TestCase):
                 kube.migrate(self.cluster, "test", "a" * 40)
                 (key,) = [key for key in self.cluster.objects if key[0] == "job"]
                 pod = self.cluster.objects.pop(key)["spec"]["template"]
+                self.assertEqual(pod["spec"]["serviceAccountName"], "app-aidash-migration")
+                self.assertFalse(pod["spec"]["automountServiceAccountToken"])
                 selected = pod["metadata"]["labels"]
                 # With the writers at zero, the Job Pod must match its own required term.
                 for required in pod["spec"]["affinity"].get("podAffinity", {}).get("requiredDuringSchedulingIgnoredDuringExecution", []):

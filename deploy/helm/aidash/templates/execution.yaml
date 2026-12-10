@@ -487,9 +487,11 @@ spec:
           startupProbe: { tcpSocket: { port: http }, periodSeconds: 5, failureThreshold: 120 }
           readinessProbe: { tcpSocket: { port: http }, periodSeconds: 5 }
           volumeMounts:
+            - {{ include "aidash.enrolmentMount" $ | nindent 14 | trim }}
             - { name: profile, mountPath: /etc/aidash, readOnly: true }
             - { name: journal, mountPath: /var/lib/aidash/journal }
       volumes:
+        - {{ include "aidash.enrolmentVolume" $ | nindent 10 | trim }}
         - { name: profile, configMap: { name: {{ $name }}-profile } }
         - name: journal
           persistentVolumeClaim:

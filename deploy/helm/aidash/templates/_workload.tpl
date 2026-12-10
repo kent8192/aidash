@@ -115,3 +115,18 @@ spec:
 {{- end -}}
 {{- $budget -}}
 {{- end -}}
+
+{{- define "aidash.enrolmentVolume" -}}
+name: workload-enrolment
+projected:
+  sources:
+    - serviceAccountToken:
+        path: token
+        audience: {{ printf "aidash-workload-issuer:%s:%s" .Release.Namespace .Release.Name | quote }}
+        expirationSeconds: 600
+{{- end -}}
+{{- define "aidash.enrolmentMount" -}}
+name: workload-enrolment
+mountPath: /run/aidash/enrolment
+readOnly: true
+{{- end -}}

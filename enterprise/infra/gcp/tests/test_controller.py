@@ -170,6 +170,7 @@ class CloudFixture:
                 hostname=f"{key}.aidash.run",
                 runtime_secret=key,
                 server_service_account=f"{key}-server@{PROJECT}.iam.gserviceaccount.com",
+                egress_service_account=f"{key}-egress@{PROJECT}.iam.gserviceaccount.com",
                 worker_service_account=f"{key}-worker@{PROJECT}.iam.gserviceaccount.com",
                 provider_credentials=None,
                 memory_recovery={"required": key == "production" or self.managed[key].get("recovery_protected", False), "history_bucket": key + "-history",

@@ -430,3 +430,5 @@ otelCollector:
 # templates/execution-alerts.yaml); job and instance name the Collector, not the Pod.
 executionAlerts:
   enabled: false
+
+workloadServiceAccountAnnotations: {}

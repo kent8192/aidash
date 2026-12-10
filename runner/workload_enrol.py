@@ -1,0 +1,121 @@
+"""Enrol at process start, then renew the Workload's certificate while the service runs."""
+import argparse
+import http.client
+import json
+import logging
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import ssl
+import subprocess
+import tempfile
+import time
+
+LOG = logging.getLogger('workload-enrolment')
+SERVER = 'server.workload.aidash.internal'
+
+
+def publish(path, contents):
+    path.parent.mkdir(exist_ok=True, parents=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(contents)
+            tmp.flush()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def openssl(*args, data=None):
+    return subprocess.run(['openssl', *args], input=data, check=True, capture_output=True).stdout
+
+
+def start_key(path):
+    key = secrets.token_hex(32)
+    publish(path, key.encode())
+    return key
+
+
+def enrol(config, material, token, root, csr):
+    # Kubernetes Service addresses route connections. The verified TLS name is
+    # the Deployment-wide server identity, even when an IP/Service address changes.
+    context = ssl.create_default_context(cadata=root.decode())
+    body = json.dumps({'identity':config['identity'], 'csr':csr.decode()}).encode()
+    with socket.create_connection((config['host'], config.get('port', 8443)), timeout=10) as raw:
+        with context.wrap_socket(raw, server_hostname=SERVER) as tls:
+            connection = http.client.HTTPSConnection(SERVER, timeout=10, context=context)
+            connection.sock = tls
+            connection.request('POST', '/v1/enrol', body, {'Authorization': 'Bearer ' + token})
+            response = connection.getresponse()
+            if response.status != 200:
+                raise ValueError('issuer HTTP status ' + str(response.status))
+            chain = response.read(32769)
+    if len(chain) > 32768 or chain.count(b'-----BEGIN CERTIFICATE-----') != 2:
+        raise ValueError('invalid issued chain')
+    leaf, issuer = chain.split(b'-----END CERTIFICATE-----', 1)
+    leaf += b'-----END CERTIFICATE-----\n'
+    expiry = min(ssl.cert_time_to_seconds(openssl('x509', '-noout', '-enddate', data=cert).decode().strip().split('=', 1)[1])
+                 for cert in (leaf, issuer))
+    if openssl('x509', '-pubkey', '-noout', data=leaf) != openssl('pkey', '-pubout', '-in', material / 'tls.key'):
+        raise ValueError('issued certificate does not match the local key')
+    publish(material / 'ca.pem', root)
+    publish(material / 'tls.crt', chain)
+    return expiry
+
+
+def run(config, child_args):
+    material = Path(config['material'])
+    publish(material / 'tls.key', openssl('genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256'))
+    csr = openssl('req', '-new', '-key', material / 'tls.key', '-subj', '/')
+    token_path = Path(config['token_file'])
+    if config.get('compose'):
+        start_key(token_path)
+    role = config['identity']['workload']
+    margin = 43200 if role in {'postgres', 'nats'} else 1200
+    child = None
+    stopping = False
+
+    def stop(signum, _frame):
+        nonlocal stopping
+        stopping = True
+        if child is not None and child.poll() is None:
+            child.send_signal(signum)
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, stop)
+    next_attempt = expiry = 0
+    while not stopping:
+        if child is not None and child.poll() is not None:
+            return child.returncode
+        now = time.time()
+        if now >= next_attempt:
+            try:
+                expiry = enrol(config, material, token_path.read_text().strip(), Path(config['trust']).read_bytes(), csr)
+                next_attempt = expiry - margin
+                if child is None:
+                    child = subprocess.Popen(child_args)
+                elif role in {'postgres', 'nats'}:
+                    child.send_signal(signal.SIGHUP)
+            except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as exc:
+                LOG.warning('Workload renewal failed (%s), retry in 30s', type(exc).__name__)
+                next_attempt = now + 30
+        if expiry and expiry - now <= 600:
+            marker = material / 'expires-soon'
+            if not marker.exists():
+                LOG.warning('Workload certificate has at most ten minutes left')
+                publish(marker, str(expiry).encode())
+        else:
+            (material / 'expires-soon').unlink(missing_ok=True)
+        time.sleep(1)
+    return child.wait() if child is not None else 0
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('settings', type=Path)
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if not args.command:
+        parser.error('missing workload command')
+    raise SystemExit(run(json.loads(args.settings.read_text()), args.command))

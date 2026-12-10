@@ -351,6 +351,7 @@ class AutomaticStagingTests(unittest.TestCase):
                   "memory_recovery": {"required": True, "history_bucket": "production-history", "archive_bucket": "production-archives",
                                       "backup_service_account": f"backup@{PROJECT}.iam.gserviceaccount.com", "prune_service_account": f"prune@{PROJECT}.iam.gserviceaccount.com"},
                   "server_service_account": f"server@{PROJECT}.iam.gserviceaccount.com",
+                  "egress_service_account": f"egress@{PROJECT}.iam.gserviceaccount.com",
                   "worker_service_account": f"worker@{PROJECT}.iam.gserviceaccount.com"}
         kube.prepare(cluster, "production")
         runtime = {"AIDASH_OIDC_CLIENT_ID": "production-client", "AIDASH_OIDC_CLIENT_SECRET": "production-only-secret"}

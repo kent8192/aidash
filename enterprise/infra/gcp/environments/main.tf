@@ -52,6 +52,7 @@ output "environments" {
     runtime_secret         = m.runtime_secret
     server_service_account = m.server_service_account
     worker_service_account = m.worker_service_account
+    egress_service_account = m.egress_service_account
     byok_project_id        = m.byok_project_id
     secret_prefix          = m.secret_prefix
     provider_credentials   = m.provider_credentials

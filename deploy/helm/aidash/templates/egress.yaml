@@ -52,7 +52,7 @@ spec:
         checksum/settings: {{ printf "%s\n%s\n%s" $profile $provider (toJson $.Values.deployment.settings) | sha256sum }}
     spec:
       hostNetwork: false
-      serviceAccountName: {{ $app }}-server
+      serviceAccountName: {{ $app }}-egress-gateway
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ $.Values.terminationGracePeriodSeconds }}
       securityContext:
@@ -108,6 +108,7 @@ spec:
             requests: { cpu: 100m, memory: 2Gi }
             limits: { memory: 2Gi }
           volumeMounts:
+            - {{ include "aidash.enrolmentMount" $ | nindent 14 | trim }}
             - { name: tmp, mountPath: /tmp }
             - { name: capability-profile, mountPath: /etc/aidash/capability-profile, readOnly: true }
             {{- if $provider }}
@@ -117,6 +118,7 @@ spec:
             - { name: deployment-settings, mountPath: /etc/aidash/deployment-settings, readOnly: true }
             {{- end }}
       volumes:
+        - {{ include "aidash.enrolmentVolume" $ | nindent 10 | trim }}
         - { name: tmp, emptyDir: { sizeLimit: 64Mi } }
         - { name: capability-profile, configMap: { name: {{ $app }}-capability-profile } }
         {{- if $provider }}

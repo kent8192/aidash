@@ -64,6 +64,8 @@
 stages them under the temp directory, and the migration Job copies this template. */ -}}
 {{- $mounts := list (dict "name" "tmp" "mountPath" "/tmp") -}}
 {{- $volumes := list (dict "name" "tmp" "emptyDir" (dict "sizeLimit" "64Mi")) -}}
+{{- $mounts = append $mounts (include "aidash.enrolmentMount" . | fromYaml) -}}
+{{- $volumes = append $volumes (include "aidash.enrolmentVolume" . | fromYaml) -}}
 {{- if $commonAuth -}}
 {{- $mounts = append $mounts (dict "name" "common-auth" "mountPath" "/run/auth-tls" "readOnly" true) -}}
 {{- $mounts = append $mounts (dict "name" "common-auth" "mountPath" "/app/server/settings/managed-common-auth.toml" "subPath" "settings.toml" "readOnly" true) -}}
@@ -148,7 +150,7 @@ spec:
     spec:
       hostNetwork: false
       serviceAccountName: {{ $name }}-{{ $role }}
-      automountServiceAccountToken: {{ and $.Values.observability.enabled (eq $role "server") }}
+      automountServiceAccountToken: {{ eq $role "server" }}
       terminationGracePeriodSeconds: {{ $.Values.terminationGracePeriodSeconds }}
       securityContext:
         runAsNonRoot: true
@@ -238,7 +240,7 @@ spec:
             - { name: AIDASH_LISTEN, value: "0.0.0.0:8080" }
             - { name: AIDASH_PROBE_LISTEN, value: "0.0.0.0:8081" }
             {{- include "aidash.telemetryEnv" (dict "root" $ "service" (printf "aidash-%s" $role) "metricExportIntervalMs" $exportInterval) | nindent 12 }}
-            {{- if and $.Values.observability.enabled (eq $role "server") }}
+            {{- if eq $role "server" }}
             - name: AIDASH_KUBERNETES_NAMESPACE
               valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
             - { name: AIDASH_KUBERNETES_RELEASE, value: {{ $.Release.Name | quote }} }

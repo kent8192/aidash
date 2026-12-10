@@ -850,6 +850,10 @@ def app_values(cluster, identity, output, release, sha, settings):
         "providerCredentials": {"settings": settings["provider"]},
         "gcip": {"settings": settings["gcip"]},
         "commonAuth": {"existingSecret": settings.get("common_auth", "")},
+        "workloadServiceAccountAnnotations": {
+            "migration": role(output["server_service_account"])["serviceAccount"]["annotations"],
+            "egress-gateway": role(output["egress_service_account"])["serviceAccount"]["annotations"],
+        },
         "server": role(output["server_service_account"]),
         "worker": role(output["worker_service_account"]),
         "environment": {"nodeSelector": selector, "tolerations": tolerations},
@@ -1137,7 +1141,7 @@ def deploy(cluster, identity, output, release, sha, settings, demo_people=None, 
 
 
 def migrate(cluster, identity, sha, demo_people=None, fork=False):
-    """One-shot Job with the server's exact image, env, mounts and identity.
+    """One-shot Job with the server image and mounts, using the migration identity.
 
     Every Environment but production also loads Demo data in the Job (ADR 0080).
     `demo_people` is the people file's JSON; an Environment built from a fork
@@ -1148,6 +1152,8 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False):
     people = demo_people if demo and not fork else None
     template = deepcopy(cluster.get(*target(identity, SERVER).split("/", 1), namespace)["spec"]["template"])
     spec = template["spec"]
+    spec["serviceAccountName"] = "app-aidash-migration"
+    spec["automountServiceAccountToken"] = False
     container = next(item for item in spec["containers"] if item["name"] == "aidash")
     for key in ("startupProbe", "readinessProbe", "livenessProbe", "ports"):
         container.pop(key, None)

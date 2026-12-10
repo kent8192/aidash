@@ -39,6 +39,19 @@ class ChartsTest(unittest.TestCase):
     base = {'deployment': {'id': 'aidash://fixture'}, 'existingSecret': 'fixture',
             'capabilities': {'storage': {'existingClaim': 'objects'}}}
 
+    def test_enrolment_uses_projected_pod_tokens_and_only_the_server_can_review(self):
+        objects = render(self.aidash, self.base)
+        for role in ('server', 'worker'):
+            pod = select(objects, 'Deployment', '-aidash-' + role)['spec']['template']['spec']
+            projection = next(v for v in pod['volumes'] if v['name'] == 'workload-enrolment')
+            self.assertEqual(projection['projected']['sources'], [{'serviceAccountToken': {
+                'audience': 'aidash-workload-issuer:environment:fixture', 'expirationSeconds': 600, 'path': 'token'}}])
+            self.assertEqual(pod['serviceAccountName'], 'fixture-aidash-' + role)
+        self.assertEqual(select(objects, 'ClusterRole', '-workload-reviewer')['rules'], [
+            {'apiGroups': ['authentication.k8s.io'], 'resources': ['tokenreviews'], 'verbs': ['create']}])
+        self.assertEqual(select(objects, 'ClusterRoleBinding', '-workload-reviewer')['subjects'], [
+            {'kind': 'ServiceAccount', 'namespace': 'environment', 'name': 'fixture-aidash-server'}])
+
     def database_budgets(self, values):
         objects = render(self.aidash, values)
         budgets = []

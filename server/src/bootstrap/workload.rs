@@ -106,7 +106,33 @@ impl Issuer {
 				let digest = Sha256::digest(token.as_bytes());
 				let mut bound = None;
 				for key in keys {
-					let secret = tokio::fs::read_to_string(&key.file).await?;
+					// A stopped Compose service may not have created its start key yet.
+					let path = key.file.clone();
+					let secret = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+						use std::io::Read;
+						use std::os::unix::fs::OpenOptionsExt;
+						let mut options = std::fs::OpenOptions::new();
+						let file = match options
+							.read(true)
+							.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+							.open(path)
+						{
+							Ok(file) => file,
+							Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+								return Ok(None);
+							}
+							Err(err) => return Err(err.into()),
+						};
+						if !file.metadata()?.is_file() {
+							return Err(Error::Unauthorized);
+						}
+						let mut data = String::new();
+						file.take(65).read_to_string(&mut data)?;
+						Ok(Some(data))
+					})
+					.await
+					.map_err(invalid)??;
+					let Some(secret) = secret else { continue };
 					if secret.trim().len() == 64
 						&& Sha256::digest(secret.trim().as_bytes()) == digest
 					{
