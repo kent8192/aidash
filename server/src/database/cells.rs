@@ -37,39 +37,7 @@ impl Cells {
 		tenant: &str,
 		data: Data<'_>,
 	) -> Result<Pool> {
-		let scope = TenancyScope::tenant(tenant)?;
-		let cell = directory
-			.atomic(&scope, async |tx| {
-				let mut query = Query::select();
-				query
-					.column((Alias::new("tenants"), Alias::new("home_cell")))
-					.from(Alias::new("tenants"))
-					.and_where(Expr::col(("tenants", "name")).eq(tenant));
-				if let Data::Node(node) | Data::TenantAndNode(node) = data {
-					query
-						.column((Alias::new("node_names"), Alias::new("cell")))
-						.inner_join(
-							Alias::new("node_names"),
-							Expr::col(("node_names", "tenant")).eq(Expr::col(("tenants", "name"))),
-						)
-						.and_where(Expr::col(("node_names", "name")).eq(node));
-				}
-				let row = native::query(&query.to_string(PostgresQueryBuilder))
-					.fetch_optional(tx)
-					.await?
-					.ok_or_else(|| Error::NotFound("placement not found".into()))?;
-				let home: String = row.try_get("home_cell")?;
-				match data {
-					Data::Node(_) => row.try_get("cell"),
-					Data::TenantAndNode(_) if row.try_get::<String>("cell")? != home => {
-						Err(Error::Conflict(
-							"operation needs Tenant and Node locks in the same Cell".into(),
-						))
-					}
-					_ => Ok(home),
-				}
-			})
-			.await?;
+		let cell = resolve(directory, tenant, data).await?;
 		if cell == "default" {
 			return Ok(directory.clone());
 		}
@@ -80,8 +48,79 @@ impl Cells {
 		Ok(pool
 			.work
 			.clone()
-			.with_dashboard_policy(directory.dashboard_policy().cloned()))
+			.with_dashboard_policy(directory.dashboard_policy()))
 	}
+}
+
+async fn resolve(directory: &Pool, tenant: &str, data: Data<'_>) -> Result<String> {
+	let scope = TenancyScope::tenant(tenant)?;
+	directory
+		.atomic(&scope, async |tx| {
+			let mut query = Query::select();
+			query
+				.column((Alias::new("tenants"), Alias::new("home_cell")))
+				.from(Alias::new("tenants"))
+				.and_where(Expr::col(("tenants", "name")).eq(tenant));
+			if let Data::Node(node) | Data::TenantAndNode(node) = data {
+				query
+					.column((Alias::new("node_names"), Alias::new("cell")))
+					.inner_join(
+						Alias::new("node_names"),
+						Expr::col(("node_names", "tenant")).eq(Expr::col(("tenants", "name"))),
+					)
+					.and_where(Expr::col(("node_names", "name")).eq(node));
+			}
+			let row = native::query(&query.to_string(PostgresQueryBuilder))
+				.fetch_optional(tx)
+				.await?
+				.ok_or_else(|| Error::NotFound("placement not found".into()))?;
+			let home: String = row.try_get("home_cell")?;
+			match data {
+				Data::Node(_) => row.try_get("cell"),
+				Data::TenantAndNode(_) if row.try_get::<String>("cell")? != home => {
+					Err(Error::Conflict(
+						"operation needs Tenant and Node locks in the same Cell".into(),
+					))
+				}
+				_ => Ok(home),
+			}
+		})
+		.await
+}
+
+pub(crate) fn endpoint(
+	settings: &crate::config::settings::ProjectSettings,
+	default_url: &str,
+	cell: &str,
+) -> Result<String> {
+	if cell == "default" {
+		return Ok(default_url.to_owned());
+	}
+	settings
+		.core
+		.databases
+		.get(&format!("cell_{cell}"))
+		.map(|db| db.to_url())
+		.ok_or_else(|| Error::Invalid("unknown Cell".into()))
+}
+
+/// One-shot Tenant commands open just the work pool on the authoritative home.
+pub(crate) async fn command_home(
+	settings: &crate::config::settings::ProjectSettings,
+	default_url: &str,
+	tenant: &str,
+) -> Result<Pool> {
+	async fn open(url: &str) -> Result<Pool> {
+		let db = super::runtime::connect_command(url, 4).await?;
+		Ok(Pool::from(db.into_postgres().ok_or(Error::Forbidden)?))
+	}
+	let directory = open(default_url).await?;
+	let home = resolve(&directory, tenant, Data::Tenant).await?;
+	if home == "default" {
+		return Ok(directory);
+	}
+	directory.close().await;
+	open(&endpoint(settings, default_url, &home)?).await
 }
 
 #[cfg(test)]

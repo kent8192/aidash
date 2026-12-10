@@ -144,17 +144,8 @@ async fn check(args: &clap::ArgMatches, stage: bool) -> Result<()> {
 	let node = NodeName::parse(arg("node"))?;
 	let settings = crate::config::startup::load_settings()?;
 	let config = crate::config::Config::from_settings(&settings)?;
-	let endpoint = |name: &str| -> Result<String> {
-		if name == "default" {
-			return Ok(config.database_url.clone());
-		}
-		settings
-			.core
-			.databases
-			.get(&format!("cell_{name}"))
-			.map(|db| db.to_url())
-			.ok_or_else(|| Error::Invalid("unknown Cell".into()))
-	};
+	let endpoint =
+		|name: &str| crate::database::cells::endpoint(&settings, &config.database_url, name);
 	let source = endpoint(arg("source"))?;
 	let target = endpoint(arg("target"))?;
 	if source == target {
