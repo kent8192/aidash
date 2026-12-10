@@ -1032,6 +1032,66 @@ async fn fresh_database(
 
 #[rstest]
 #[tokio::test]
+async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell(
+	#[future] fresh_database: MigrationFixture,
+	#[future]
+	#[from(fresh_database)]
+	second: MigrationFixture,
+) {
+	let first = fresh_database.await;
+	let second = second.await;
+	let directory = first.directory.path();
+	let mut migrate = deployment_command(&first.url, directory);
+	let second_url = reqwest::Url::parse(&second.url).unwrap();
+	let cell_settings = format!(
+		"[core.databases.cell_second]\nengine='postgresql'\nhost='{}'\nport={}\nname='aidash'\nuser='{}'\npassword='{}'\n",
+		second_url.host_str().unwrap(),
+		second_url.port().unwrap(),
+		postgres::ADMIN.0,
+		postgres::ADMIN.1,
+	);
+	std::fs::write(directory.join("settings/container.toml"), cell_settings).unwrap();
+	let migrated = migrate.arg("migrate").output().await.unwrap();
+	assert!(
+		migrated.status.success(),
+		"{}",
+		String::from_utf8_lossy(&migrated.stderr)
+	);
+	for db in [&first, &second] {
+		let pool = db.connection.clone().into_postgres().unwrap();
+		let count: i64 = sqlx::query_scalar("SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='node_names' AND column_name='cell'")
+			.fetch_one(&pool).await.unwrap();
+		assert_eq!(count, 1);
+	}
+
+	let pool = second.connection.clone().into_postgres().unwrap();
+	let removed = sqlx::query(
+		"DELETE FROM reinhardt_migrations WHERE app='identity' AND name='0156_cell_directory'",
+	)
+	.execute(&pool)
+	.await
+	.unwrap();
+	assert_eq!(removed.rows_affected(), 1);
+	let mut server = deployment_command(&first.url, directory);
+	let result = tokio::time::timeout(
+		Duration::from_secs(60),
+		server
+			.args(["runserver", "127.0.0.1:0", "--noreload"])
+			.output(),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert!(!result.status.success());
+	let error = String::from_utf8_lossy(&result.stderr);
+	assert!(
+		error.contains("cell_second") && error.contains("1 migrations are not applied"),
+		"{error}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn makemigrations_writes_only_to_the_requested_directory(
 	#[future] fresh_database: MigrationFixture,
 ) {
