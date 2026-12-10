@@ -1,4 +1,4 @@
-use super::{bearer, deployment_administrator_allowed};
+use super::{bearer, browser_deployment_administrator_allowed};
 use http::Method;
 use rstest::rstest;
 
@@ -28,8 +28,8 @@ fn bearer_schemes_preserve_case_sensitive_credentials(
 #[case::invitation("/api/tenants/t/invitations", true)]
 #[case::invitation_revoke("/api/tenants/t/invitations/i/revoke", true)]
 #[case::registration("/api/tenants/t/registrations/r/approve", false)]
-#[case::deletion("/api/tenants/t/deletion", true)]
-#[case::purge("/api/tenants/t/purge", true)]
+#[case::deletion("/api/tenants/t/deletion", false)]
+#[case::purge("/api/tenants/t/purge", false)]
 #[case::policy("/api/authorization/t", true)]
 #[case::skills_import("/api/skills/import", false)]
 #[case::personal_agents("/api/agents/personal", false)]
@@ -46,7 +46,7 @@ fn browser_deployment_administrator_writes_only_on_administered_routes(
 	#[case] permitted: bool,
 ) {
 	assert_eq!(
-		deployment_administrator_allowed(&Method::POST, path),
+		browser_deployment_administrator_allowed(&Method::POST, path),
 		permitted
 	);
 }
@@ -69,7 +69,7 @@ fn browser_deployment_administrator_run_writes_preserve_management_without_subje
 		.unwrap();
 
 	assert_eq!(
-		deployment_administrator_allowed(&request.method, request.uri.path()),
+		browser_deployment_administrator_allowed(&request.method, request.uri.path()),
 		permitted
 	);
 }

@@ -577,12 +577,22 @@ async fn only_a_deployment_administrator_restores_a_tenant_one_deleted(
 	let d = Deployment::new(runtime, open_rules()).await;
 	let alice = d.person("alice").await;
 	let (tenant, context) = d.tenant_of(&alice, "Team").await;
+	let operator = d.person("tenant-deletion-operator").await;
+	let issued = d.issue_host_token(&operator).await;
+	let path = format!("/api/tenants/{tenant}/deletion");
+	let input = json!({"confirmation": tenant});
 	let (status, body) = d
-		.as_deployment_administrator(
+		.as_person(
+			&operator,
 			"POST",
-			&format!("/api/tenants/{tenant}/deletion"),
-			json!({"confirmation":tenant}),
+			&path,
+			Some("deployment_administrator"),
+			input.clone(),
 		)
+		.await;
+	assert_eq!(status, 403, "{body}");
+	let (status, body, _) = d
+		.send("POST", &path, None, None, Some(&issued.token), input)
 		.await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(body["deleted_by_kind"], "deployment_administrator");

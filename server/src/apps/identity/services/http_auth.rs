@@ -51,27 +51,26 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
 		.split_once(' ')?;
 	scheme.eq_ignore_ascii_case("Bearer").then_some(token)
 }
-/// The writes an authenticated Deployment Administrator may send. They are exactly the
+/// The writes a browser Deployment Administrator may send. They are exactly the
 /// writes on routes the boundary admits administrators to (`administered()` and
 /// `deployment_administrator()`); Tenant content is refused by the boundary
 /// itself, so nothing here grants Tenant authority (#484, #301).
-pub(crate) fn deployment_administrator_allowed(method: &Method, path: &str) -> bool {
+pub(crate) fn browser_deployment_administrator_allowed(method: &Method, path: &str) -> bool {
 	if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
 		return true;
 	}
 	let path = path.strip_prefix("/api").unwrap_or(path);
 	let segments: Vec<&str> = path.split('/').collect();
-	// A Deployment Administrator administers the installation and may stop work.
+	// Browser Deployment Administrator mode administers the installation and may stop work.
 	// It cannot silently become a tenant subject for new work or resumption.
 	if matches!(segments.as_slice(), ["", "executions", _, "management"]) {
 		return true;
 	}
-	// Deployment Administrators manage Invitations and Tenant Deletions.
+	// Deployment Administrators issue and revoke Invitations for any Tenant.
 	if *method == Method::POST
 		&& matches!(
 			segments.as_slice(),
-			["", "tenants", _, "invitations" | "deletion" | "purge"]
-				| ["", "tenants", _, "invitations", _, "revoke"]
+			["", "tenants", _, "invitations"] | ["", "tenants", _, "invitations", _, "revoke"]
 		) {
 		return true;
 	}

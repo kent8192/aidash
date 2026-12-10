@@ -1,6 +1,6 @@
 //! Authentication and transaction visibility at the HTTP boundary.
 use super::deployment_administrator_token;
-use super::http_auth::{InboundCall, bearer, deployment_administrator_allowed};
+use super::http_auth::{InboundCall, bearer, browser_deployment_administrator_allowed};
 use crate::apps::identity::models::DashboardRegistrationRequest;
 use crate::{
 	Error, Result,
@@ -152,7 +152,12 @@ impl AccessBoundary {
 			token.filter(|token| deployment_administrator_token::recognizes(token))
 		{
 			let origin = deployment_administrator_token::origin(runtime, token).await?;
-			if !deployment_administrator_allowed(&request.method, request.uri.path()) {
+			// Preserve the former bearer route policy. The browser has its own
+			// write allowlist because it acts in an interactive context.
+			if !matches!(
+				self.requirement,
+				Requirement::Administered | Requirement::DeploymentAdministrator
+			) {
 				return Err(Error::Forbidden);
 			}
 			request.extensions.insert(origin);
@@ -174,7 +179,7 @@ impl AccessBoundary {
 				dashboard_auth::actor_from_headers(runtime, &request.headers, &request.method)
 					.await?;
 			if matches!(actor, Actor::DeploymentAdministrator)
-				&& !deployment_administrator_allowed(&request.method, request.uri.path())
+				&& !browser_deployment_administrator_allowed(&request.method, request.uri.path())
 			{
 				return Err(Error::Forbidden);
 			}
