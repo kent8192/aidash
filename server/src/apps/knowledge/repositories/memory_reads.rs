@@ -3,7 +3,7 @@ use super::{access::Lease, bindings, units};
 use crate::{Error, Result, database::native};
 use aidash_domain::{
 	RunMetadata,
-	memory::{Bank, Evidence, Unit},
+	memory::{Bank, Evidence, SourceFilter, Unit, UserRole},
 	semantic::Failure,
 };
 use reinhardt::query::{
@@ -48,6 +48,344 @@ async fn source_references(lease: &mut Lease<'_>, unit: &Unit, cap: usize) -> Re
 		bank: unit.bank.clone(),
 		evidence,
 	})
+}
+
+/// A bare name remains ambiguous. Only an explicit Handle matching a known
+/// Tenant person establishes the Mentioned relation.
+fn mentions(text: &str, subject: &str) -> bool {
+	text.split(|ch: char| ch.is_whitespace() || "()[]{}<>,;!?、。！？".contains(ch))
+		.any(|part| {
+			part.strip_prefix('@').is_some_and(|handle| {
+				handle == subject || handle.strip_suffix('.').is_some_and(|name| name == subject)
+			})
+		})
+}
+
+enum RunAssociation<'a> {
+	Correction,
+	Exact(Uuid),
+	Requester(&'a str),
+}
+
+async fn has_associated_run(
+	lease: &mut Lease<'_>,
+	thread: Uuid,
+	message: Uuid,
+	cap: usize,
+	association: RunAssociation<'_>,
+) -> Result<bool> {
+	let mut inputs = Query::select();
+	inputs
+		.column(Alias::new("run_id"))
+		.from(Alias::new("run_inputs"))
+		.and_where(Expr::col("message_id").eq(Expr::value(message)));
+	match association {
+		RunAssociation::Correction => {
+			use aidash_domain::run_input::{CHANNEL_MESSAGE_PREFIX, THREAD_CONTINUATION_PREFIX};
+			inputs
+				.and_where(Expr::col("reference_only").eq(false))
+				.and_where(
+					Expr::col("idempotency_key").not_like(format!("{CHANNEL_MESSAGE_PREFIX}%")),
+				)
+				.and_where(
+					Expr::col("idempotency_key").not_like(format!("{THREAD_CONTINUATION_PREFIX}%")),
+				);
+		}
+		RunAssociation::Exact(run) => {
+			inputs.and_where(Expr::col("run_id").eq(Expr::value(run)));
+		}
+		RunAssociation::Requester(user) => {
+			inputs.and_where(
+				Expr::col("run_id").in_subquery(
+					Query::select()
+						.column(Alias::new("run_id"))
+						.from(Alias::new("authorization_execution"))
+						.and_where(Expr::col("root_subject").eq(user))
+						.to_owned(),
+				),
+			);
+		}
+	}
+	let runs: Vec<RunMetadata> = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.and_where(Expr::col("id").in_subquery(inputs))
+			.limit(cap.saturating_add(1) as u64)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **lease.tx())
+	.await?;
+	if runs.len() > cap {
+		return Err(Error::Conflict(
+			"memory Run associations exceed their bound".into(),
+		));
+	}
+	let access = lease.access().ok_or(Error::Forbidden)?;
+	for metadata in runs {
+		if Box::pin(access.run_visible(metadata)).await? {
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
+pub(super) async fn is_correction(
+	lease: &mut Lease<'_>,
+	thread: Uuid,
+	message: Uuid,
+	cap: usize,
+) -> Result<bool> {
+	has_associated_run(lease, thread, message, cap, RunAssociation::Correction).await
+}
+
+/// Rank corrections only after source and bank admission, including for a
+/// derived Unit whose support is an authorized human correction.
+pub(crate) async fn is_corrected(lease: &mut Lease<'_>, unit: &Unit, cap: usize) -> Result<bool> {
+	if lease.access().is_none() {
+		return Ok(false);
+	}
+	let sources = source_references(lease, unit, cap).await?;
+	for source in sources.evidence {
+		if let Evidence::Message { id, .. } = source
+			&& is_correction(lease, unit.bank.thread, id, cap).await?
+		{
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
+/// Report a missing original only after the Unit has passed its retained
+/// provenance and current authority checks. This is delivery metadata.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct ExpiredCitation {
+	pub unit: Uuid,
+	pub source: Evidence,
+}
+
+pub(crate) async fn expired_citations(
+	lease: &mut Lease<'_>,
+	unit: &Unit,
+	cap: usize,
+) -> Result<Vec<ExpiredCitation>> {
+	use reinhardt::query::Func;
+	let sources = source_references(lease, unit, cap).await?;
+	let mut expired = Vec::new();
+	for source in sources.evidence {
+		let Evidence::JournalRange {
+			run_id,
+			from_seq,
+			through_seq,
+		} = source
+		else {
+			continue;
+		};
+		let count: i64 = native::query_scalar(
+			&Query::select()
+				.expr(Func::count(Expr::col(ColumnRef::Asterisk).into()))
+				.from(Alias::new(
+					crate::apps::execution::repositories::context_journal::EVENTS,
+				))
+				.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
+				.and_where(Expr::col("seq").gte(from_seq as i64))
+				.and_where(Expr::col("seq").lte(through_seq as i64))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **lease.tx())
+		.await?;
+		if count as u64 != through_seq.saturating_sub(from_seq).saturating_add(1)
+			&& super::journal_proofs::load(lease, run_id, from_seq, through_seq)
+				.await?
+				.is_some()
+		{
+			expired.push(ExpiredCitation {
+				unit: unit.id,
+				source,
+			});
+		}
+	}
+	Ok(expired)
+}
+
+/// Association filters run on Units that passed the current provenance check.
+pub(super) async fn matches_filter(
+	lease: &mut Lease<'_>,
+	unit: &Unit,
+	filter: &SourceFilter,
+	limit: usize,
+) -> Result<bool> {
+	use aidash_application::ports::semantic::visibility::SemanticDisclosureScope;
+	let source_thread = filter.thread.filter(|id| *id != unit.bank.thread);
+	if source_thread.is_none() && filter.run.is_none() && filter.user.is_none() {
+		return Ok(true);
+	}
+	if let Some(user) = &filter.user {
+		let access = lease.access().ok_or(Error::Forbidden)?;
+		if !crate::apps::identity::repositories::approval_preferences::is_person(
+			&access.snapshot.bundle,
+			user,
+		) {
+			return Ok(false);
+		}
+	}
+	let sources = source_references(lease, unit, limit).await?;
+	let mut runs = std::collections::BTreeSet::new();
+	let mut messages = Vec::new();
+	let mut user_matches = filter.user.is_none();
+	for source in sources.evidence {
+		match source {
+			Evidence::JournalRange { run_id, .. } | Evidence::ExternalCall { run_id, .. } => {
+				runs.insert(run_id);
+			}
+			Evidence::Run { id, .. } => {
+				runs.insert(id);
+			}
+			Evidence::Message { id, .. } | Evidence::Deliverable { id, .. } => {
+				let mut disclosure = super::disclosure::Disclosure { lease };
+				if let Some(message) = disclosure.message(id, unit.bank.thread).await? {
+					runs.extend(message.run_id);
+					if filter.role.is_none_or(|role| role == UserRole::Author)
+						&& filter.user.as_deref() == Some(message.sender.as_str())
+					{
+						user_matches = true;
+					}
+					if filter.role.is_none_or(|role| role == UserRole::Mentioned)
+						&& filter
+							.user
+							.as_deref()
+							.is_some_and(|subject| mentions(&message.content, subject))
+					{
+						user_matches = true;
+					}
+					messages.push(id);
+				}
+			}
+			Evidence::HumanResponse { id, run_id, .. } => {
+				let (record, text) =
+					super::learning::human_response(lease, unit.bank.thread, id).await?;
+				runs.insert(run_id);
+				if filter.role.is_none_or(|role| role == UserRole::Author)
+					&& filter.user.as_deref() == record.answered_by.as_deref()
+				{
+					user_matches = true;
+				}
+				if filter.role.is_none_or(|role| role == UserRole::Mentioned)
+					&& filter
+						.user
+						.as_deref()
+						.is_some_and(|subject| mentions(&text, subject))
+				{
+					user_matches = true;
+				}
+			}
+			Evidence::DriveFile { file } => {
+				let origin = units::drive_file_origin(lease, unit.bank.thread, &file).await?;
+				if let Some(run) = origin.run_id {
+					let metadata: Option<RunMetadata> = crate::database::query_as(
+						&Query::select()
+							.column(ColumnRef::Asterisk)
+							.from(Alias::new("task_executions"))
+							.and_where(Expr::col("id").eq(Expr::value(run)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.fetch_optional(&mut **lease.tx())
+					.await?;
+					let access = lease.access().ok_or(Error::Forbidden)?;
+					if let Some(metadata) = metadata
+						&& Box::pin(access.run_visible(metadata)).await?
+					{
+						runs.insert(run);
+					}
+				}
+				if filter.role.is_none_or(|role| role == UserRole::Author)
+					&& filter.user.as_deref() == Some(origin.author.as_str())
+				{
+					user_matches = true;
+				}
+			}
+			// An explicit publication can disclose its text without disclosing
+			// identities from the private bank that produced it.
+			_ => {}
+		}
+	}
+	if let Some(run) = filter.run
+		&& !runs.contains(&run)
+	{
+		let mut matched = false;
+		for message in &messages {
+			if has_associated_run(
+				lease,
+				unit.bank.thread,
+				*message,
+				limit,
+				RunAssociation::Exact(run),
+			)
+			.await?
+			{
+				matched = true;
+				break;
+			}
+		}
+		if !matched {
+			return Ok(false);
+		}
+		runs.insert(run);
+	}
+	if let Some(thread) = source_thread
+		&& (runs.is_empty()
+			|| native::query(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+					.and_where(Expr::col("id").is_in(runs.iter().copied().map(Expr::value)))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut **lease.tx())
+			.await?
+			.is_none())
+	{
+		return Ok(false);
+	}
+	if !user_matches
+		&& filter.role.is_none_or(|role| role == UserRole::Requester)
+		&& let Some(user) = &filter.user
+	{
+		if !runs.is_empty()
+			&& native::query(
+				&Query::select()
+					.column(Alias::new("run_id"))
+					.from(Alias::new("authorization_execution"))
+					.and_where(Expr::col("run_id").is_in(runs.into_iter().map(Expr::value)))
+					.and_where(Expr::col("root_subject").eq(user.as_str()))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut **lease.tx())
+			.await?
+			.is_some()
+		{
+			return Ok(true);
+		}
+		for message in messages {
+			if has_associated_run(
+				lease,
+				unit.bank.thread,
+				message,
+				limit,
+				RunAssociation::Requester(user),
+			)
+			.await?
+			{
+				return Ok(true);
+			}
+		}
+	}
+
+	Ok(user_matches)
 }
 
 pub(crate) async fn record(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Result<()> {
@@ -257,6 +595,8 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 			return Err(Error::Forbidden);
 		};
 		if builtin {
+			// The requester and audience are rechecked for every read Unit
+			// (#1274); a Node's shared bank is one audience (ADR 0196).
 			if !read_allowed(
 				lease,
 				&unit,
@@ -268,7 +608,7 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 			{
 				return Err(Error::Forbidden);
 			}
-			if unit.bank.thread != metadata.thread_id {
+			if unit.bank.thread != metadata.thread_id || unit.bank != binding.bank {
 				units::authorize(lease, &unit.bank, "memory.read").await?;
 			}
 		}
@@ -360,18 +700,28 @@ async fn check_historical_bank(
 async fn check_retained_bank(lease: &mut Lease<'_>, bound: &Bank, source: &Bank) -> Result<()> {
 	if bound.tenant != source.tenant
 		|| !super::sharing::may_read(lease, bound.thread, source).await?
-		|| (source.thread != bound.thread
-			&& super::sharing::get(&mut **lease.tx(), &source.tenant)
-				.await?
-				.0 != aidash_domain::memory::SharingScope::TenantAgent)
 	{
+		return Err(Error::Forbidden);
+	}
+	// Another Thread's bank is a Node's shared bank (ADR 0196), or any bank
+	// while the Tenant shares memory per Agent.
+	let shared = source.thread == bound.thread
+		|| super::sharing::can_read_published_node(lease, source, &bound.home, &bound.tenant)
+			.await?
+		|| super::sharing::get(&mut **lease.tx(), &source.tenant)
+			.await?
+			.0 == aidash_domain::memory::SharingScope::TenantAgent;
+	if !shared {
 		return Err(Error::Forbidden);
 	}
 	units::authorize(lease, source, "memory.read").await
 }
 
 /// Recheck the requester and the recorded ownership boundary on replay,
-/// including Runs that execute without a credential.
+/// including Runs that execute without a credential. A Node's shared bank,
+/// also one of another Node the Run's identity may use, is an audience of its
+/// own (ADR 0196). The caller also rechecks the current source and
+/// `memory.read` authority.
 async fn read_allowed(
 	lease: &mut Lease<'_>,
 	unit: &Unit,
@@ -382,7 +732,7 @@ async fn read_allowed(
 	if unit.bank.tenant != tenant {
 		return Ok(false);
 	}
-	match super::sharing::require_unit(lease, unit, run, max_visits).await {
+	match super::sharing::require_unit_in(lease, unit, run, max_visits, true).await {
 		Ok(()) => Ok(true),
 		Err(Error::Forbidden) => Ok(false),
 		Err(error) => Err(error),
@@ -576,7 +926,7 @@ pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Op
 			{
 				return Ok(Some(Failure::Authority));
 			}
-			if unit.bank.thread != run.thread_id {
+			if unit.bank.thread != run.thread_id || (builtin && unit.bank != binding.bank) {
 				if !builtin {
 					return Ok(Some(Failure::Authority));
 				}
@@ -658,3 +1008,17 @@ pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Op
 #[cfg(test)]
 #[path = "memory_reads/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod association_tests {
+	use super::mentions;
+
+	#[test]
+	fn a_mention_requires_an_exact_explicit_handle() {
+		assert!(mentions("Ask @alice、then review.", "alice"));
+		assert!(mentions("Ask @alice.", "alice"));
+		assert!(!mentions("Ask Alice.", "alice"));
+		assert!(!mentions("Ask @alice2.", "alice"));
+		assert!(!mentions("Email team@alice.", "alice"));
+	}
+}

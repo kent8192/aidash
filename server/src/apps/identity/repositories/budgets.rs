@@ -280,7 +280,8 @@ pub(crate) async fn spent(
 	Ok((row.try_get("spent")?, row.try_get("unpriced")?))
 }
 
-/// What a model call by `run` is charged to.
+/// What a model call is charged to.
+#[derive(Clone)]
 pub(crate) struct Charge {
 	pub tenant: String,
 	pub node: String,

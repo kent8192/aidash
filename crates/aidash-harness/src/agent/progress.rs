@@ -30,6 +30,7 @@ pub(super) struct ProgressBuffer {
 	/// not displayed; tool-call assembly progress still is.
 	withhold_text: bool,
 	pending: Mutex<Pending>,
+	wire_request: Option<Mutex<Option<aidash_domain::memory::closing::WireRequest>>>,
 	wake: Notify,
 }
 
@@ -56,8 +57,22 @@ impl ProgressBuffer {
 			started,
 			withhold_text,
 			pending: Mutex::new(Pending::default()),
+			wire_request: None,
 			wake: Notify::new(),
 		}
+	}
+
+	pub(super) fn with_request_capture(mut self, capture: bool) -> Self {
+		self.wire_request = capture.then(|| Mutex::new(None));
+		self
+	}
+
+	pub(super) fn take_request(&self) -> Option<aidash_domain::memory::closing::WireRequest> {
+		self.wire_request
+			.as_ref()?
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.take()
 	}
 
 	fn pending(&self) -> MutexGuard<'_, Pending> {
@@ -125,6 +140,28 @@ impl ProgressBuffer {
 }
 
 impl InferenceProgressSink for ProgressBuffer {
+	fn offer_request(
+		&self,
+		wire: aidash_domain::model::WireApi,
+		provider: &str,
+		body: &serde_json::Value,
+		session: Option<&str>,
+	) {
+		use aidash_domain::memory::closing::{MAX_WIRE_REQUEST_BYTES, WireRequest};
+		let Some(request) = &self.wire_request else {
+			return;
+		};
+		let capture = serde_json::to_string(body)
+			.ok()
+			.filter(|body| body.len() <= MAX_WIRE_REQUEST_BYTES);
+		*request.lock().unwrap_or_else(PoisonError::into_inner) = capture.map(|body| WireRequest {
+			provider: provider.into(),
+			wire,
+			body,
+			session: session.map(str::to_owned),
+		});
+	}
+
 	fn offer(&self, progress: InferenceProgress) {
 		if self.withhold_text && matches!(progress, InferenceProgress::Text { .. }) {
 			return;

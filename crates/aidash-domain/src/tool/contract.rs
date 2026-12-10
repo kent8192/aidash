@@ -118,9 +118,14 @@ impl AgentFlag {
 			}
 			Self::MemoryRead => {
 				config.memory.is_some()
-					&& ["memory_recall", "memory_reflect"]
-						.iter()
-						.any(|name| config.operations.contains(*name))
+					&& [
+						"memory_recall",
+						"memory_reflect",
+						"memory_repl",
+						"memory_semantic_search",
+					]
+					.iter()
+					.any(|name| config.operations.contains(*name))
 			}
 			Self::WorkspaceRetrieval => config.operations.contains("thread_read"),
 		}
@@ -582,9 +587,20 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "capability_unload"
 		| "task_wait"
 		| "task_outcome" => ToolReach::Run,
-		"task_create" | "task_assign" | "deliverable_note" | "thread_message" | "thread_read"
-		| "thread_observe" | "thread_search" | "memory_recall" | "memory_reflect"
-		| "memory_mutate" | "file_share" | "attachment_copy" => ToolReach::HomeWorkspace,
+		"task_create"
+		| "task_assign"
+		| "deliverable_note"
+		| "thread_message"
+		| "thread_read"
+		| "thread_observe"
+		| "thread_search"
+		| "memory_recall"
+		| "memory_reflect"
+		| "memory_repl"
+		| "memory_semantic_search"
+		| "memory_mutate"
+		| "file_share"
+		| "attachment_copy" => ToolReach::HomeWorkspace,
 		// A remote Run discovers through its Home and hands a Task on through
 		// it: the Home serves both commands and grants every onward hop under
 		// the whole chain (#654, #1013), so they reach the Home's Thread.
@@ -736,18 +752,21 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			auth.requirements
 				.push(resource("memory.write", "memory", Agent));
 		}
-		"memory_recall" | "memory_reflect" => {
+		"memory_recall" | "memory_reflect" | "memory_repl" | "memory_semantic_search" => {
 			auth.flag = Some(AgentFlag::MemoryRead);
 			auth.requirements.push(resource(
-				if name == "memory_recall" {
-					"memory.read"
-				} else {
+				if name == "memory_reflect" {
 					"memory.reflect"
+				} else {
+					"memory.read"
 				},
 				"memory",
 				Agent,
 			));
 			behavior.effect = ToolEffect::ReadOnly;
+			if matches!(name, "memory_repl" | "memory_semantic_search") {
+				contract.disclosure = DisclosureBoundary::Local;
+			}
 		}
 		"human_request" | "connection_request" | "setting_request" => {
 			auth.requirements
@@ -1009,6 +1028,8 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"thread_search",
 	"memory_recall",
 	"memory_reflect",
+	"memory_repl",
+	"memory_semantic_search",
 	"memory_mutate",
 	"file_share",
 	"attachment_copy",
@@ -1330,6 +1351,8 @@ mod tests {
 				"thread_search",
 				"memory_recall",
 				"memory_reflect",
+				"memory_repl",
+				"memory_semantic_search",
 				"memory_mutate",
 				"file_share",
 				"attachment_copy",

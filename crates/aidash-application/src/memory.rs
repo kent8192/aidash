@@ -20,6 +20,14 @@ pub struct Learned {
 	pub dropped: usize,
 }
 
+/// An authority-checked bank snapshot filtered before query execution.
+pub struct SourceQueryCandidates<'query> {
+	query: &'query SourceQuery,
+	mode: SourceQueryMode,
+	units: Vec<Unit>,
+	authority_revision: String,
+}
+
 struct Budget(Allowance);
 impl Budget {
 	fn new(bounds: &Bounds) -> Self {
@@ -71,6 +79,12 @@ enum RecallMode<'a> {
 	Active,
 	IncludingDormant,
 	TaskStart { keywords: &'a [&'a str] },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceQueryMode {
+	Lookup,
+	Semantic,
 }
 
 pub struct Engine<'a> {
@@ -231,38 +245,68 @@ impl Engine<'_> {
 				"Run learning needs matching durable Run or Journal evidence".into(),
 			));
 		}
-		scope
-			.authorize(
-				bank,
-				self.provider,
-				if builtin {
-					"memory.write"
-				} else {
-					"memory.candidate.propose"
-				},
-			)
-			.await?;
+		let (mode, permission) = if builtin {
+			(extraction::Mode::OffloadedRange, "memory.write")
+		} else {
+			(extraction::Mode::RunCandidate, "memory.candidate.propose")
+		};
+		self.learn_evidence(scope, bank, run, text, evidence, mode, permission)
+			.await
+	}
+
+	/// Learn directly from the immutable input selected by a managed Duty.
+	/// A source reader supplies both the bytes and the matching authority proof.
+	pub async fn learn_versioned_source(
+		&self,
+		scope: &mut dyn MemoryScope,
+		bank: &Bank,
+		source: &Evidence,
+		text: &str,
+	) -> Result<Learned> {
+		self.validate()?;
+		if self.provider.id != aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+			|| self.provider.version != aidash_domain::registry::bindings::memory_defaults::VERSION
+			|| !source.is_versioned_learning_source()
+		{
+			return Err(Error::Forbidden);
+		}
+		self.learn_evidence(
+			scope,
+			bank,
+			source,
+			text,
+			std::slice::from_ref(source),
+			extraction::Mode::VersionedSource,
+			"memory.write",
+		)
+		.await
+	}
+
+	#[allow(clippy::too_many_arguments)] // Input evidence and memory authority are independent.
+	async fn learn_evidence(
+		&self,
+		scope: &mut dyn MemoryScope,
+		bank: &Bank,
+		source: &Evidence,
+		text: &str,
+		evidence: &[Evidence],
+		mode: extraction::Mode,
+		permission: &str,
+	) -> Result<Learned> {
+		scope.authorize(bank, self.provider, permission).await?;
 		scope.current(bank, evidence).await?;
 		let extracted = self
-			.extract(
-				text,
-				evidence,
-				if builtin {
-					extraction::Mode::OffloadedRange
-				} else {
-					extraction::Mode::RunCandidate
-				},
-				&mut Budget::new(&self.policy.bounds),
-			)
+			.extract(text, evidence, mode, &mut Budget::new(&self.policy.bounds))
 			.await?;
 		if !extracted.causal.is_empty() {
 			return Err(Error::Invalid(
-				"Run extraction cannot bind causal links to unadmitted batch identities".into(),
+				"automatic extraction cannot bind causal links to unadmitted batch identities"
+					.into(),
 			));
 		}
 		Ok(Learned {
 			candidates: scope
-				.propose(bank, run, &extracted.facts, &self.policy.bounds)
+				.propose(bank, source, &extracted.facts, &self.policy.bounds)
 				.await?,
 			dropped: extracted.dropped.len(),
 		})
@@ -590,6 +634,130 @@ impl Engine<'_> {
 		)
 		.await
 	}
+	/// Only visible facts that match the source selectors are eligible for a query.
+	pub async fn source_query_candidates<'query>(
+		&self,
+		scope: &mut dyn MemoryScope,
+		bank: &Bank,
+		query: &'query SourceQuery,
+		mode: SourceQueryMode,
+	) -> Result<Option<SourceQueryCandidates<'query>>> {
+		self.validate()?;
+		let bounds = &self.policy.bounds;
+		query.validate(bounds, mode == SourceQueryMode::Semantic)?;
+		scope.authorize(bank, self.provider, "memory.read").await?;
+		let snapshot = match query.id {
+			Some(id) => scope.lookup_snapshot(bank, id, bounds.max_units).await?,
+			None => scope.recall_snapshot(bank, bounds.max_units).await?,
+		};
+		if snapshot.units.len() > bounds.max_units
+			|| snapshot.units.iter().any(|unit| &unit.bank != bank)
+		{
+			return Err(Error::Invalid("invalid memory source snapshot".into()));
+		}
+		let candidates: Vec<_> = snapshot
+			.units
+			.into_iter()
+			.filter(|unit| unit.visible() && query.id.is_none_or(|id| unit.id == id))
+			.collect();
+		let matched_ids = scope.filter_sources(&candidates, &query.source).await?;
+		let units: Vec<_> = candidates
+			.into_iter()
+			.filter(|unit| matched_ids.contains(&unit.id))
+			.collect();
+		if units.is_empty() {
+			return Ok(None);
+		}
+		Ok(Some(SourceQueryCandidates {
+			query,
+			mode,
+			units,
+			authority_revision: snapshot.authority_revision,
+		}))
+	}
+
+	/// Execute a query against the candidates admitted by the source selectors.
+	/// Meaning queries require an available index and never call the keyword arm.
+	pub async fn query_sources(
+		&self,
+		scope: &mut dyn MemoryScope,
+		bank: &Bank,
+		candidates: SourceQueryCandidates<'_>,
+	) -> Result<Recall> {
+		let SourceQueryCandidates {
+			query,
+			mode,
+			units,
+			authority_revision,
+		} = candidates;
+		let bounds = &self.policy.bounds;
+		scope.authorize(bank, self.provider, "memory.read").await?;
+		if query.max_tokens == 0 {
+			return Ok(Recall::NoSpace);
+		}
+		if units.iter().any(|unit| &unit.bank != bank) {
+			return Err(Error::Invalid("invalid memory source snapshot".into()));
+		}
+		let ids: Vec<_> = units.iter().map(|unit| unit.id).collect();
+		let limit = bounds.max_results;
+		let ranked = match mode {
+			SourceQueryMode::Lookup => match &query.text {
+				Some(text) => {
+					scope
+						.keyword(bank, KeywordQuery::Text(text), &ids, limit)
+						.await?
+				}
+				None => ids.iter().copied().take(limit).collect(),
+			},
+			SourceQueryMode::Semantic => {
+				let text = query.text.as_deref().expect("validated semantic query");
+				let allowance = Budget::new(bounds).allowance()?;
+				if let Some(model) = &self.policy.embedding {
+					scope
+						.semantic(bank, model, text, &ids, limit, allowance)
+						.await?
+						.output
+				} else if self.policy.thread_index_embedding {
+					scope
+						.thread_semantic(bank, text, &ids, limit, allowance)
+						.await?
+						.ok_or(Error::SemanticUnavailable)?
+						.output
+				} else {
+					return Err(Error::SemanticUnavailable);
+				}
+			}
+		};
+		let mut by_id: BTreeMap<_, _> = units.into_iter().map(|unit| (unit.id, unit)).collect();
+		if ranked.len() > limit || by_id.len() != ids.len() {
+			return Err(Error::Invalid("invalid memory source query results".into()));
+		}
+		let matched = !ranked.is_empty();
+		let mut selected = Vec::new();
+		for id in ranked {
+			selected.push(by_id.remove(&id).ok_or_else(|| {
+				Error::Invalid("memory source query escaped its authorized candidates".into())
+			})?);
+			let envelope = serde_json::to_string(&Recall::Ready {
+				units: selected.clone(),
+			})?;
+			if self
+				.models
+				.tokens(&self.policy.tokenizer, &envelope)
+				.await? > query.max_tokens
+			{
+				selected.pop();
+			}
+		}
+		let evidence: Vec<_> = selected.iter().map(Unit::evidence).collect();
+		scope.deliver(bank, &authority_revision, &evidence).await?;
+		Ok(match (matched, selected.is_empty()) {
+			(false, _) => Recall::Empty,
+			(true, true) => Recall::NoSpace,
+			(true, false) => Recall::Ready { units: selected },
+		})
+	}
+
 	async fn recall_in(
 		&self,
 		scope: &mut dyn MemoryScope,
@@ -756,7 +924,13 @@ impl Engine<'_> {
 			}
 			_ => scores,
 		};
-		scores.sort_by_key(|(id, _)| !by_id[id].deletion_marks.is_empty());
+		let corrections = scope.corrections(&candidates).await?;
+		scores.sort_by_key(|(id, _)| {
+			(
+				!by_id[id].deletion_marks.is_empty(),
+				!corrections.contains(id),
+			)
+		});
 		let mut selected = Vec::new();
 		if matches!(mode, RecallMode::TaskStart { .. }) {
 			for (id, _) in scores {

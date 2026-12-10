@@ -61,6 +61,8 @@ pub const SCHEDULE_TOOLS: &[&str] = &["duty_create", "duty_list", "duty_update",
 /// offering them (#600, #617). Binding resolution gives an Agent that binds
 /// no provider Built-in Memory (#852).
 pub const MEMORY_TOOLS: &[&str] = &["memory_mutate", "memory_recall", "memory_reflect"];
+/// Opt-in memory tools are registered but not added to existing default Bindings.
+pub const EXPLICIT_MEMORY_TOOLS: &[&str] = &["memory_repl", "memory_semantic_search"];
 /// Whether a resolved definition is a memory provider. A native conversation
 /// or semantic memory source (a definition with `schema_version`) is a
 /// `memory` Binding without one: it only feeds automatic context. This is

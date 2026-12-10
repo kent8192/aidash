@@ -108,11 +108,47 @@ async fn authorize_inner(
 	action: &str,
 	initial_builtin: bool,
 ) -> Result<()> {
-	if !initial_builtin && !super::bank_settings::is_builtin(lease, bank).await? {
+	let builtin = initial_builtin || super::bank_settings::is_builtin(lease, bank).await?;
+	if !builtin {
 		lease.tx().pool().require_memory_serving()?;
 	}
 	bank.validate()?;
 	if let Some(access) = lease.access() {
+		if builtin && bank.participant.is_none() && action == "memory.read" {
+			// This Thread stores the Node's shared bank. The source checks
+			// still require Thread visibility for any fact learned from it.
+			let home = aidash_domain::nodes::NodeAddress::parse(&bank.home)?;
+			if home.deployment.as_str() != access.node_id
+				|| bank.tenant != access.identity.tenant
+				|| home.node != access.thread_node(bank.thread).await?
+			{
+				return Err(Error::Forbidden);
+			}
+			access.use_node(home.node).await?;
+			// The Topology's private Cards and conducted Threads stay hidden
+			// (#1274).
+			let subject = access.identity.subject.clone();
+			let owner = crate::apps::identity::models::AuthorizationThread::owner_in(
+				&mut *access.tx,
+				bank.thread,
+				&bank.tenant,
+				true,
+				Some(&subject),
+			)
+			.await?
+			.ok_or(Error::Forbidden)?;
+			let mut attributes =
+				aidash_application::authorization::threads::attributes(bank.thread, &owner);
+			attributes["participant_id"] = serde_json::Value::Null;
+			attributes["shared"] = json!(true);
+			let mut resource = access.resource("memory", bank.thread, attributes);
+			if owner.duty_id.is_none()
+				&& let Some(attributes) = resource.attributes.as_object_mut()
+			{
+				attributes.remove("duty_id");
+			}
+			return access.require(&resource, action).await;
+		}
 		let thread = access.thread(bank.thread).await?;
 		if aidash_domain::nodes::deployment_of(&bank.home) != access.node_id
 			|| bank.tenant != thread.tenant
@@ -287,6 +323,17 @@ pub(crate) enum UnitChanges {
 	Forgive,
 }
 
+pub(super) async fn drive_file_origin(
+	lease: &mut Lease<'_>,
+	thread: Uuid,
+	file: &aidash_domain::drive::FileEvidence,
+) -> Result<crate::apps::drives::repository::MemoryFileOrigin> {
+	let access = lease.access().ok_or(Error::Forbidden)?;
+	let node = access.thread_node(thread).await?;
+	let (origin, _) = crate::apps::drives::repository::memory_file(access, &node, file).await?;
+	Ok(origin)
+}
+
 /// [`current_in_reader`] with a choice of how changed Units count.
 pub(crate) fn sources_in_reader<'a>(
 	lease: &'a mut Lease<'_>,
@@ -332,6 +379,7 @@ pub(crate) fn sources_in_reader<'a>(
 			}
 			// A silent Node stops one piece of evidence, not the walk: the rest is
 			// judged too, so a unit another check refuses is not counted (#770).
+			let deliverable = matches!(&source, Evidence::Deliverable { .. });
 			let step: Result<()> = async {
 				match source {
 					Evidence::JournalRange {
@@ -357,7 +405,11 @@ pub(crate) fn sources_in_reader<'a>(
 						if reader != Some(run_id) {
 							select.lock(LockType::KeyShare);
 						}
-						let run: aidash_domain::Run =
+						// Metadata only: a Run stored by an older build may not decode
+						// into the current `Run` context, and one unreadable provenance
+						// row must not make every recall unavailable. The check needs
+						// the Thread, the visibility and the phase, not the context.
+						let run: aidash_domain::RunMetadata =
 							crate::database::query_as(&select.to_string(PostgresQueryBuilder))
 								.fetch_optional(&mut **lease.tx())
 								.await?
@@ -375,10 +427,10 @@ pub(crate) fn sources_in_reader<'a>(
 						// An active Run's facts are available to that Run only. At a
 						// terminal state the same evidence becomes cross-Run memory.
 						let terminal = matches!(
-							run.state,
-							aidash_domain::run_state::RunState::Completed(_)
-								| aidash_domain::run_state::RunState::Failed(_)
-								| aidash_domain::run_state::RunState::Cancelled(_)
+							run.phase,
+							aidash_domain::RunPhase::Completed
+								| aidash_domain::RunPhase::Failed
+								| aidash_domain::RunPhase::Cancelled
 						);
 						if !run_memory_visible(reader, run_id, terminal) {
 							return Err(Error::Forbidden);
@@ -484,6 +536,11 @@ pub(crate) fn sources_in_reader<'a>(
 						id,
 						revision,
 						digest,
+					}
+					| Evidence::Deliverable {
+						id,
+						revision,
+						digest,
 					} => {
 						let mut disclosure = super::disclosure::Disclosure { lease };
 						let message = disclosure.message(id, thread).await?.ok_or_else(|| {
@@ -493,12 +550,44 @@ pub(crate) fn sources_in_reader<'a>(
 							return Err(Error::Forbidden);
 						}
 						// Message bodies are immutable version 1; Run input sequence is tracked separately.
+						let text = if deliverable {
+							Box::pin(super::learning::require_deliverable_source(lease, &message))
+								.await?;
+							super::learning::deliverable_text(&message)?
+						} else {
+							message.content
+						};
 						if revision != 1
-							|| aidash_domain::semantic::indexing::content_digest(&message.content)
-								!= digest
+							|| aidash_domain::semantic::indexing::content_digest(&text) != digest
 						{
 							return Err(Error::Conflict("memory message source changed".into()));
 						}
+					}
+					Evidence::HumanResponse {
+						id,
+						run_id,
+						revision,
+						digest,
+					} => {
+						let (record, text) =
+							Box::pin(super::learning::human_response(lease, thread, id)).await?;
+						if record.run_id != run_id
+							|| revision != 1 || aidash_domain::semantic::indexing::content_digest(
+							&text,
+						) != digest
+						{
+							return Err(Error::Conflict("memory response source changed".into()));
+						}
+					}
+					ref proof @ Evidence::ExternalCall { ref key, .. } => {
+						let (current, _) =
+							Box::pin(super::external_memory::source(lease, thread, key)).await?;
+						if &current != proof {
+							return Err(Error::Conflict("memory external source changed".into()));
+						}
+					}
+					Evidence::DriveFile { file } => {
+						Box::pin(drive_file_origin(lease, thread, &file)).await?;
 					}
 					Evidence::Run {
 						id,
@@ -537,6 +626,12 @@ pub(crate) fn sources_in_reader<'a>(
 							return Err(Error::Conflict(
 								"memory Run evidence has a failed outcome".into(),
 							));
+						}
+						if super::external_memory::RunSources::load(lease, &run)
+							.await?
+							.has_external_invocation
+						{
+							return Err(Error::Forbidden);
 						}
 						// A Run can carry an admitted unit into extracted candidates or
 						// later memory. Preserve this exact dependency for Deployment Administrator

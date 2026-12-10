@@ -1152,3 +1152,71 @@ fn cosine(left: &[f32], right: &[f32]) -> Option<f32> {
 	let score: f32 = dot / (l2 * r2).sqrt();
 	score.is_finite().then_some(score)
 }
+
+/// Read a bounded textual publication after the caller resolved the exact
+/// manifest entry. The Drive and Runner adapters verify the bytes in transit.
+pub(crate) async fn memory_text(
+	store: &Store,
+	tenant: &str,
+	file: &aidash_domain::drive::File,
+	limit: usize,
+) -> Result<Option<String>> {
+	use crate::apps::execution::capabilities::services::extraction;
+	use aidash_application::capabilities::extraction::Collected;
+
+	if !supported(&file.media_type, &file.path) || file.media_type.starts_with("image/") {
+		return Ok(None);
+	}
+	let too_large = || Error::Invalid("memory Drive source exceeds its byte bound".into());
+	let size = u64::try_from(file.size).map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+	let bytes = if document(&file.media_type, &file.path) {
+		let mut source = extraction::BlobSource::new(store, tenant, &file.digest, size).await?;
+		let held = extraction::extract_held(store, tenant, &mut source).await?;
+		let result = async {
+			let Some(size) = held.text_bytes() else {
+				return Ok(None);
+			};
+			if size > limit as u64 {
+				return Err(too_large());
+			}
+			let mut collected = Collected::default();
+			extraction::stream_text(store, tenant, &held, &mut collected).await?;
+			Ok(Some(collected.bytes))
+		}
+		.await;
+		extraction::release(store, tenant, &held).await;
+		let Some(bytes) = result? else {
+			return Ok(None);
+		};
+		bytes
+	} else {
+		if size > limit as u64 {
+			return Err(too_large());
+		}
+		let digest = file
+			.digest
+			.parse()
+			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		let reader = store
+			.capabilities
+			.blob_store()
+			.await?
+			.get(tenant, digest, None)
+			.await?
+			.ok_or_else(|| Error::Conflict("memory Drive bytes were removed".into()))?;
+		let mut bytes = Vec::new();
+		reader
+			.take(size.saturating_add(1))
+			.read_to_end(&mut bytes)
+			.await?;
+		if bytes.len() as u64 != size
+			|| aidash_domain::semantic::indexing::content_digest_bytes(&bytes) != file.digest
+		{
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		bytes
+	};
+	Ok(String::from_utf8(bytes)
+		.ok()
+		.filter(|text| !text.contains('\0')))
+}

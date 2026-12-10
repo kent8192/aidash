@@ -642,6 +642,24 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(operation_error)
 	}
+	async fn memory_query(
+		&self,
+		key: &str,
+		query: &aidash_domain::memory::SourceQuery,
+		mode: aidash_application::memory::SourceQueryMode,
+	) -> Result<Value> {
+		let ctx = &self.0;
+		let authority = ctx
+			.home
+			.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		let (mut result, left_out) = authority
+			.memory_query(&ctx.store, &ctx.run, key, query.clone(), mode)
+			.await?;
+		aidash_domain::unconfirmed::attach(&mut result, left_out);
+		Ok(result)
+	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
 		// A connection request of a Run executing for another Home asks the Home's person
 		// under the `connection_request` tool, not under `human_request`.

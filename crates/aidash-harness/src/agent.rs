@@ -1663,11 +1663,16 @@ impl<'a> Executor<'a> {
 							content: Some(memory.content),
 						}),
 						Ok(None) => {}
-						Err(_) => run.context.push(context::ContextEvent::MemoryRecall {
-							sources: vec![],
-							unavailable: true,
-							content: None,
-						}),
+						Err(error) => {
+							// The Journal records only "unavailable"; keep the cause
+							// in the server log so start recall is diagnosable.
+							tracing::warn!(run = %run.id, %error, "start memory recall failed");
+							run.context.push(context::ContextEvent::MemoryRecall {
+								sources: vec![],
+								unavailable: true,
+								content: None,
+							})
+						}
 					}
 				}
 				self.pin_plugin_tools(run, token, guard, visibility).await?;
@@ -2515,8 +2520,9 @@ impl<'a> Executor<'a> {
 					return Err(error);
 				}
 				let started = tokio::time::Instant::now();
-				let progress =
-					progress::ProgressBuffer::withholding_text(started, false);
+				let capture = store.closing_prefix_enabled(run).await.unwrap_or(false);
+				let progress = progress::ProgressBuffer::withholding_text(started, false)
+					.with_request_capture(capture);
 				// Summary text may depend on a source revoked while the provider
 				// runs, and stored progress is served live and on replay. Such a
 				// Run's progress is held until the sources are rechecked after
@@ -2813,6 +2819,12 @@ connection: None,
 				run.error = None;
 				record_provider_turn(run)?;
 				store.save_run(run, token, "model.completed").await?;
+				if let Some(request) = progress.take_request()
+					&& store.retain_closing_prefix(run, attempt, request).await.is_err()
+				{
+					tracing::debug!(run_id = %run.id, "closing extraction prefix is unavailable");
+				}
+
 				metrics::histogram!("aidash_inference_accepted_seconds")
 					.record(started.elapsed().as_secs_f64());
 				Ok(())

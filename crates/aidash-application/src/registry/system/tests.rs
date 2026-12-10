@@ -202,6 +202,8 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 		REQUIRED_TOOLS.len()
 			+ DEFAULT_TOOLS.len()
 			+ EXPOSURE_TOOLS.len()
+			// Registered but never added to an existing default Binding (#1205).
+			+ EXPLICIT_MEMORY_TOOLS.len()
 			+ SUBNODE_TOOLS.len()
 			+ JOURNAL_TOOLS.len()
 			+ NODE_TOOLS.len()

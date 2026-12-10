@@ -1,0 +1,757 @@
+//! Bounded source discovery under a managed Duty's Requester authority.
+use super::*;
+use crate::authorization::{access::Access, identity::SubjectIdentity};
+use aidash_application::ports::semantic::visibility::SemanticDisclosureScope;
+use aidash_domain::{drive::FileEvidence, nodes::NodeName};
+
+const PAGE: u64 = 8;
+
+pub(super) async fn schedule(store: &Store) -> Result<()> {
+	let mut tx = store.pool.begin(&MAINTENANCE).await?;
+	let rows = native::query(
+		&Query::select()
+			.columns(
+				[
+					"id",
+					"tenant",
+					"node",
+					"requester",
+					"duty_id",
+					"revision",
+					"message_cursor",
+					"drive_cursor",
+					"run_cursor",
+					"human_cursor",
+					"external_cursor",
+					"source_event_cursor",
+					"published_drive_version",
+					"published_drive_entry",
+				]
+				.map(Alias::new),
+			)
+			.from(Alias::new("memory_learning_enrollments"))
+			.and_where(Expr::col("selection").is_not_null())
+			.and_where(Expr::col("duty_id").is_not_null())
+			.and_where(Expr::col("payer").is_not_null())
+			.and_where(Expr::col("next_scan").lte(Expr::value(Utc::now())))
+			.order_by(Alias::new("next_scan"), Order::Asc)
+			.order_by(Alias::new("id"), Order::Asc)
+			.limit(4)
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::SkipLocked)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut *tx)
+	.await?;
+	let ids: Vec<Uuid> = rows
+		.iter()
+		.map(|row| row.try_get("id"))
+		.collect::<Result<_>>()?;
+	if !ids.is_empty() {
+		native::query(
+			&Query::update()
+				.table(Alias::new("memory_learning_enrollments"))
+				.value(Alias::new("next_scan"), Utc::now() + Duration::seconds(30))
+				.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?;
+	}
+	tx.commit().await?;
+	for row in rows {
+		let result = scan(store, &row).await;
+		match result {
+			Ok(())
+			| Err(
+				Error::Forbidden
+				| Error::CredentialForbidden(_)
+				| Error::Conflict(_)
+				| Error::BudgetExhausted { .. },
+			) => {}
+			Err(error) => tracing::warn!(%error, "memory Duty discovery failed"),
+		}
+	}
+	Ok(())
+}
+
+async fn scan(store: &Store, row: &native::Row) -> Result<()> {
+	let tenant: String = row.try_get("tenant")?;
+	let node = NodeName::parse(&row.try_get::<String>("node")?)?;
+	let pin = DutyPin {
+		duty: row.try_get("duty_id")?,
+		revision: row.try_get("revision")?,
+		stage: LearningStage::Extraction,
+	};
+	let scope = TenancyScope::tenant(&tenant)?;
+	let mut tx = store.pool.begin(&scope).await?;
+	let duty =
+		crate::apps::workspaces::repositories::duties::load(&mut *tx, &tenant, pin.duty, false)
+			.await?
+			.ok_or(Error::Forbidden)?;
+	tx.commit().await?;
+	if duty.requester != row.try_get::<String>("requester")? || duty.halt.is_some() {
+		return Err(Error::Forbidden);
+	}
+	let identity = SubjectIdentity {
+		http_session: None,
+		tenant: tenant.clone(),
+		subject: duty.requester,
+		credential_id: duty.credential_id,
+	};
+	let mut access = Access::begin(store, &identity).await?;
+	access.worker();
+	let result = async {
+		memory_learning::authorize_duty(store, &mut access, &node, &pin).await?;
+		let consolidation = DutyPin {
+			stage: LearningStage::Consolidation,
+			..pin.clone()
+		};
+		match memory_learning::authorize_duty(store, &mut access, &node, &consolidation).await {
+			Ok(_) => resume_consolidation(&mut access, &consolidation).await?,
+			Err(
+				Error::Forbidden
+				| Error::CredentialForbidden(_)
+				| Error::BudgetExhausted { .. }
+				| Error::Plan(_),
+			) => {}
+			Err(error) => return Err(error),
+		}
+		let enrollment = super::super::memory_enrollment::read(&mut access, &node).await?;
+		let selection = enrollment.selection.ok_or(Error::Forbidden)?;
+		let sources = candidates(&mut access, &node, duty.thread_id, row, &selection).await?;
+		Ok::<_, Error>(sources)
+	}
+	.await;
+	let discovered = access.finish(result).await?;
+	for run in discovered.runs {
+		match super::closing::schedule_run(store, run).await {
+			Ok(()) | Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
+			}
+			Err(error) if error.is_transient_database() => return Err(error),
+			Err(error) => {
+				tracing::warn!(run_id = %run, %error, "closing extraction discovery failed")
+			}
+		}
+	}
+	for (thread, kind) in discovered.sources {
+		match enqueue_source(store, &identity, &node, thread, &pin, kind).await {
+			Ok(())
+			| Err(
+				Error::Forbidden
+				| Error::CredentialForbidden(_)
+				| Error::Conflict(_)
+				| Error::BudgetExhausted { .. },
+			) => {}
+			// Revisit the same page after a transient failure to persist a job.
+			// Jobs already committed on this page have stable identities.
+			Err(error) if error.is_transient_database() => return Err(error),
+			Err(error) => tracing::warn!(%error, "memory Duty could not queue a source"),
+		}
+	}
+	// Cursor updates from an obsolete enrollment cannot hide new work.
+	let mut tx = store.pool.begin(&scope).await?;
+	native::query(
+		&Query::update()
+			.table(Alias::new("memory_learning_enrollments"))
+			.value(Alias::new("message_cursor"), discovered.message_cursor)
+			.value(Alias::new("drive_cursor"), discovered.drive_cursor)
+			.value(Alias::new("run_cursor"), discovered.run_cursor)
+			.value(Alias::new("human_cursor"), discovered.human_cursor)
+			.value(Alias::new("external_cursor"), discovered.external_cursor)
+			.value(
+				Alias::new("source_event_cursor"),
+				discovered.source_event_cursor,
+			)
+			.value(
+				Alias::new("published_drive_version"),
+				discovered.published_drive_version,
+			)
+			.value(
+				Alias::new("published_drive_entry"),
+				discovered.published_drive_entry,
+			)
+			.and_where(Expr::col("id").eq(Expr::value(row.try_get::<Uuid>("id")?)))
+			.and_where(Expr::col("revision").eq(pin.revision))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
+	tx.commit().await
+}
+
+/// Resume only work blocked by a previously missing Duty prerequisite. Source
+/// failures remain blocked and completed provider requests keep their ledger.
+async fn resume_consolidation(access: &mut Access, duty: &DutyPin) -> Result<()> {
+	use reinhardt::query::{BinOper, types::PgBinOper};
+	let recorded = Expr::col("input").binary(
+		BinOper::PgOperator(PgBinOper::JsonGetByIndex),
+		Expr::value("duty"),
+	);
+	let field = |key: &'static str| {
+		recorded.clone().binary(
+			BinOper::PgOperator(PgBinOper::JsonGetAsText),
+			Expr::value(key).into(),
+		)
+	};
+	native::query(
+		&Query::update()
+			.table(Alias::new("memory_engine_jobs"))
+			.value(Alias::new("state"), "pending")
+			.value(Alias::new("next_attempt"), Utc::now())
+			.value(Alias::new("updated_at"), Utc::now())
+			.and_where(Expr::col("state").eq("blocked"))
+			.and_where(Expr::col("last_error").eq(DUTY_AUTHORITY_UNAVAILABLE))
+			.and_where(Expr::col("kind").eq("observation"))
+			.and_where(field("duty").eq(duty.duty.to_string()))
+			.and_where(field("revision").eq(duty.revision.to_string()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *access.tx)
+	.await?;
+	Ok(())
+}
+
+enum Candidate {
+	ExternalSource(String),
+	HumanResponse(Uuid),
+	Message(Uuid),
+	File(FileEvidence),
+}
+
+fn asks_to_remember(content: &str) -> bool {
+	let text = content.trim_start().to_lowercase();
+	[
+		"remember ",
+		"please remember ",
+		"remember:",
+		"覚えて",
+		"記憶して",
+		"メモリに保存して",
+	]
+	.iter()
+	.any(|prefix| text.starts_with(prefix))
+}
+
+struct Discovery {
+	sources: Vec<(Uuid, Candidate)>,
+	runs: Vec<Uuid>,
+	message_cursor: Option<Uuid>,
+	drive_cursor: Option<Uuid>,
+	run_cursor: Option<Uuid>,
+	human_cursor: Option<Uuid>,
+	external_cursor: Option<String>,
+	source_event_cursor: Option<i64>,
+	published_drive_version: Option<i64>,
+	published_drive_entry: Option<Uuid>,
+}
+
+/// The existing event sequence is commit ordered. Its payload only identifies
+/// the source; the ordinary source reader still verifies authority and bytes.
+async fn changes(
+	access: &mut Access,
+	node: &NodeName,
+	after: Option<i64>,
+	sources: &mut Vec<(Uuid, Candidate)>,
+) -> Result<Option<i64>> {
+	let mut query = Query::select();
+	query
+		.columns(["sequence", "thread_id", "kind", "data"].map(Alias::new))
+		.from(Alias::new("events"))
+		.and_where(Expr::col("node").eq(node.as_str()))
+		.and_where(Expr::col("thread_id").is_not_null())
+		.and_where(Expr::col("kind").is_in(["human.answered", "message.created"]));
+	if let Some(after) = after {
+		query
+			.and_where(Expr::col("sequence").gt(after))
+			.order_by(Alias::new("sequence"), Order::Asc)
+			.limit(PAGE);
+	} else {
+		// Existing messages and responses have an independent historical scan.
+		query.order_by(Alias::new("sequence"), Order::Desc).limit(1);
+	}
+	let mut cursor = after;
+	for row in native::query(&query.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut *access.tx)
+		.await?
+	{
+		cursor = Some(row.try_get("sequence")?);
+		let data: serde_json::Value = row.try_get("data")?;
+		let Some(id) = data["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
+			continue;
+		};
+		let candidate = if row.try_get::<String>("kind")? == "human.answered" {
+			Candidate::HumanResponse(id)
+		} else {
+			Candidate::Message(id)
+		};
+		sources.push((row.try_get("thread_id")?, candidate));
+	}
+	Ok(cursor)
+}
+
+/// Drive entries and their publication version commit together under the
+/// Drive's lock. Resume within a Version when its manifest exceeds one page.
+async fn published_drive(
+	access: &mut Access,
+	node: &NodeName,
+	thread: Uuid,
+	row: &native::Row,
+	sources: &mut Vec<(Uuid, Candidate)>,
+) -> Result<(Option<i64>, Option<Uuid>)> {
+	use reinhardt::query::Condition;
+	let mut version: Option<i64> = row.try_get("published_drive_version")?;
+	let mut entry: Option<Uuid> = row.try_get("published_drive_entry")?;
+	let mut query = Query::select();
+	query
+		.columns([
+			("drive_entries", "id"),
+			("drive_entries", "drive_id"),
+			("drive_entries", "added_in_version"),
+			("drive_entries", "digest"),
+		])
+		.from(Alias::new("drive_entries"))
+		.inner_join(
+			Alias::new("drives"),
+			Expr::col(("drives", "id")).equals(("drive_entries", "drive_id")),
+		)
+		.and_where(Expr::col(("drives", "node")).eq(node.as_str()))
+		.and_where(Expr::col(("drive_entries", "removed_in_version")).is_null())
+		.order_by(("drive_entries", "added_in_version"), Order::Asc)
+		.order_by(("drive_entries", "id"), Order::Asc)
+		.limit(PAGE);
+	if let (Some(version), Some(entry)) = (version, entry) {
+		query.cond_where(
+			Condition::any()
+				.add(Expr::col(("drive_entries", "added_in_version")).gt(version))
+				.add(
+					Condition::all()
+						.add(Expr::col(("drive_entries", "added_in_version")).eq(version))
+						.add(Expr::col(("drive_entries", "id")).gt(Expr::value(entry))),
+				),
+		);
+	} else {
+		query
+			.and_where(Expr::col(("drive_entries", "added_in_version")).equals(("drives", "head")));
+	}
+	for row in native::query(&query.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut *access.tx)
+		.await?
+	{
+		let publication = row.try_get("added_in_version")?;
+		let id = row.try_get("id")?;
+		version = Some(publication);
+		entry = Some(id);
+		sources.push((
+			thread,
+			Candidate::File(FileEvidence {
+				drive_id: row.try_get("drive_id")?,
+				version: publication,
+				entry_id: id,
+				digest: row.try_get("digest")?,
+			}),
+		));
+	}
+	Ok((version, entry))
+}
+
+async fn candidates(
+	access: &mut Access,
+	node: &NodeName,
+	duty_thread: Uuid,
+	row: &native::Row,
+	selection: &aidash_domain::memory::enrollment::Selection,
+) -> Result<Discovery> {
+	use reinhardt::query::Condition;
+	let scopes = &selection.external_scopes;
+	let mut versions =
+		Condition::any().add(Expr::col(("drive_entries", "removed_in_version")).is_null());
+	for version in &selection.historical_drive_versions {
+		versions = versions.add(
+			Condition::all()
+				.add(Expr::col(("drives", "head")).gte(*version))
+				.add(Expr::col(("drive_entries", "added_in_version")).lte(*version))
+				.add(Expr::col(("drive_entries", "removed_in_version")).gt(*version)),
+		);
+	}
+	let mut sources = Vec::new();
+	let source_event_cursor = changes(
+		access,
+		node,
+		row.try_get("source_event_cursor")?,
+		&mut sources,
+	)
+	.await?;
+	let mut human = Query::select();
+	human
+		.columns([("human_requests", "id"), ("human_requests", "thread_id")])
+		.from(Alias::new("human_requests"))
+		.inner_join(
+			Alias::new("threads"),
+			Expr::col(("threads", "id")).equals(("human_requests", "thread_id")),
+		)
+		.and_where(Expr::col(("threads", "node")).eq(node.as_str()))
+		.and_where(Expr::col(("threads", "deleted_at")).is_null())
+		.and_where(Expr::col(("human_requests", "answered_by")).is_not_null())
+		.and_where(Expr::col(("human_requests", "response")).is_not_null())
+		.and_where(Expr::col(("human_requests", "kind")).is_in([
+			"APPROVAL_REQUIRED",
+			"QUESTION",
+			"CONFIRMATION",
+			"INFORMATION_REQUEST",
+		]))
+		.order_by(("human_requests", "id"), Order::Asc)
+		.limit(PAGE);
+	if let Some(cursor) = row.try_get::<Option<Uuid>>("human_cursor")? {
+		human.and_where(Expr::col(("human_requests", "id")).gt(Expr::value(cursor)));
+	}
+	let mut human_cursor = None;
+	for row in native::query(&human.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut *access.tx)
+		.await?
+	{
+		let id = row.try_get("id")?;
+		human_cursor = Some(id);
+		sources.push((row.try_get("thread_id")?, Candidate::HumanResponse(id)));
+	}
+	let mut messages = Query::select();
+	messages
+		.columns([("messages", "id"), ("messages", "thread_id")])
+		.from(Alias::new("messages"))
+		.inner_join(
+			Alias::new("threads"),
+			Expr::col(("threads", "id")).equals(("messages", "thread_id")),
+		)
+		.and_where(Expr::col(("threads", "node")).eq(node.as_str()))
+		.and_where(Expr::col(("threads", "deleted_at")).is_null())
+		.cond_where(
+			reinhardt::query::Condition::any()
+				.add(Expr::col(("messages", "run_id")).is_null())
+				.add(Expr::col(("messages", "completion")).is_not_null()),
+		)
+		.order_by(("messages", "id"), Order::Asc)
+		.limit(PAGE);
+	if let Some(cursor) = row.try_get::<Option<Uuid>>("message_cursor")? {
+		messages.and_where(Expr::col(("messages", "id")).gt(Expr::value(cursor)));
+	}
+	let mut message_cursor = None;
+	for row in native::query(&messages.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut *access.tx)
+		.await?
+	{
+		let id = row.try_get("id")?;
+		message_cursor = Some(id);
+		sources.push((row.try_get("thread_id")?, Candidate::Message(id)));
+	}
+	let (published_drive_version, published_drive_entry) =
+		published_drive(access, node, duty_thread, row, &mut sources).await?;
+	let mut files = Query::select();
+	files
+		.columns([
+			("drive_entries", "id"),
+			("drive_entries", "drive_id"),
+			("drive_entries", "added_in_version"),
+			("drive_entries", "digest"),
+		])
+		.from(Alias::new("drive_entries"))
+		.inner_join(
+			Alias::new("drives"),
+			Expr::col(("drives", "id")).equals(("drive_entries", "drive_id")),
+		)
+		.and_where(Expr::col(("drives", "node")).eq(node.as_str()))
+		.cond_where(versions)
+		.order_by(("drive_entries", "id"), Order::Asc)
+		.limit(PAGE);
+	if let Some(cursor) = row.try_get::<Option<Uuid>>("drive_cursor")? {
+		files.and_where(Expr::col(("drive_entries", "id")).gt(Expr::value(cursor)));
+	}
+	let mut drive_cursor = None;
+	for row in native::query(&files.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut *access.tx)
+		.await?
+	{
+		let entry_id = row.try_get("id")?;
+		drive_cursor = Some(entry_id);
+		sources.push((
+			duty_thread,
+			Candidate::File(FileEvidence {
+				drive_id: row.try_get("drive_id")?,
+				version: row.try_get("added_in_version")?,
+				entry_id,
+				digest: row.try_get("digest")?,
+			}),
+		));
+	}
+	let mut runs = Query::select();
+	runs.column(("task_executions", "id"))
+		.from(Alias::new("task_executions"))
+		.inner_join(
+			Alias::new("authorization_execution"),
+			Expr::col(("authorization_execution", "run_id")).equals(("task_executions", "id")),
+		)
+		.and_where(Expr::col(("task_executions", "node")).eq(node.as_str()))
+		.and_where(
+			Expr::col(("authorization_execution", "root_subject"))
+				.eq(access.identity.subject.as_str()),
+		)
+		.and_where(Expr::col(("task_executions", "phase")).is_in(["COMPLETED", "FAILED"]))
+		.order_by(("task_executions", "id"), Order::Asc)
+		.limit(PAGE);
+	if let Some(cursor) = row.try_get::<Option<Uuid>>("run_cursor")? {
+		runs.and_where(Expr::col(("task_executions", "id")).gt(Expr::value(cursor)));
+	}
+	let runs: Vec<Uuid> = native::query_scalar(&runs.to_string(PostgresQueryBuilder))
+		.scalar_all(&mut *access.tx)
+		.await?;
+	let mut external_cursor = None;
+	if !scopes.is_empty() {
+		let mut invocations = Query::select();
+		invocations
+			.columns([
+				("invocations", "idempotency_key"),
+				("task_executions", "thread_id"),
+			])
+			.from(Alias::new("invocations"))
+			.inner_join(
+				Alias::new("task_executions"),
+				Expr::col(("task_executions", "id")).equals(("invocations", "run_id")),
+			)
+			.and_where(Expr::col(("task_executions", "node")).eq(node.as_str()))
+			.and_where(Expr::col(("invocations", "status")).eq("COMPLETED"))
+			.and_where(
+				Expr::col(("invocations", "connection_id"))
+					.is_in(scopes.iter().map(|scope| Expr::value(scope.connection))),
+			)
+			.order_by(("invocations", "idempotency_key"), Order::Asc)
+			.limit(PAGE);
+		if let Some(cursor) = row.try_get::<Option<String>>("external_cursor")? {
+			invocations.and_where(Expr::col(("invocations", "idempotency_key")).gt(cursor));
+		}
+		for row in native::query(&invocations.to_string(PostgresQueryBuilder))
+			.fetch_all(&mut *access.tx)
+			.await?
+		{
+			let key: String = row.try_get("idempotency_key")?;
+			external_cursor = Some(key.clone());
+			sources.push((row.try_get("thread_id")?, Candidate::ExternalSource(key)));
+		}
+	}
+	Ok(Discovery {
+		sources,
+		message_cursor,
+		drive_cursor,
+		run_cursor: runs.last().copied(),
+		human_cursor,
+		external_cursor,
+		source_event_cursor,
+		published_drive_version,
+		published_drive_entry,
+		runs,
+	})
+}
+
+async fn enqueue_source(
+	store: &Store,
+	identity: &SubjectIdentity,
+	node: &NodeName,
+	thread: Uuid,
+	duty: &DutyPin,
+	candidate: Candidate,
+) -> Result<()> {
+	use aidash_domain::registry::bindings::memory_defaults;
+	let mut access = Access::begin(store, identity).await?;
+	access.use_node(node.clone()).await?;
+	access.require_thread(thread, "thread.read").await?;
+	access.worker();
+	let enrollment = super::super::memory_enrollment::read_for_dispatch(&mut access, node).await?;
+	if enrollment.revision != duty.revision
+		|| enrollment.duty != Some(duty.duty)
+		|| enrollment.payer.is_none()
+	{
+		return Err(Error::Forbidden);
+	}
+	let mut lease = Lease::Scoped(Box::new(access));
+	let result = async {
+		let bank = Bank {
+			home: store.deployment.node(node.clone()).to_string(),
+			tenant: identity.tenant.clone(),
+			thread,
+			participant: None,
+		};
+		let provider = EntityRef {
+			id: memory_defaults::MEMORY_ID.into(),
+			version: memory_defaults::VERSION.into(),
+		};
+		let (source, priority) = match candidate {
+			Candidate::ExternalSource(key) => {
+				let (source, _) =
+					super::super::external_memory::source(&mut lease, thread, &key).await?;
+				if let Evidence::ExternalCall { scope, .. } = &source
+					&& !enrollment
+						.selection
+						.as_ref()
+						.is_some_and(|selection| selection.external_scopes.contains(scope))
+				{
+					return Err(Error::Forbidden);
+				}
+				(source, false)
+			}
+			Candidate::HumanResponse(id) => {
+				let (record, text) =
+					super::super::learning::human_response(&mut lease, thread, id).await?;
+				(
+					Evidence::HumanResponse {
+						id,
+						run_id: record.run_id,
+						revision: 1,
+						digest: aidash_domain::semantic::indexing::content_digest(&text),
+					},
+					true,
+				)
+			}
+			Candidate::Message(id) => {
+				let mut disclosure = super::super::disclosure::Disclosure { lease: &mut lease };
+				let message = disclosure
+					.message(id, thread)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				if !disclosure.message_visible(&message).await? {
+					return Err(Error::Forbidden);
+				}
+				if message.completion.is_some() {
+					let text = super::super::learning::deliverable_text(&message)?;
+					(
+						Evidence::Deliverable {
+							id,
+							revision: 1,
+							digest: aidash_domain::semantic::indexing::content_digest(&text),
+						},
+						false,
+					)
+				} else {
+					let priority = asks_to_remember(&message.content)
+						|| super::super::memory_reads::is_correction(&mut lease, thread, id, 32)
+							.await?;
+					(
+						Evidence::Message {
+							id,
+							revision: 1,
+							digest: aidash_domain::semantic::indexing::content_digest(
+								&message.content,
+							),
+						},
+						priority,
+					)
+				}
+			}
+			Candidate::File(file) => (Evidence::DriveFile { file }, false),
+		};
+		repository::lock_thread(&mut lease, thread, true).await?;
+		super::super::bank_settings::ensure(&mut lease, &bank, &provider).await?;
+		crate::semantic::native_memory::scope(store, &mut lease, &bank, "memory.write").await?;
+		let policy =
+			crate::semantic::native_memory::policy(&mut lease, &bank.tenant, &provider).await?;
+		let source_key =
+			aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(&source)?);
+		let job_seed = crate::semantic::native_memory::request_id(
+			thread,
+			&format!("source:{source_key}:{}:{}", duty.duty, duty.revision),
+		)?;
+		if already_queued(&mut lease, &bank, &source_key).await? {
+			return Ok(());
+		}
+		let text = super::super::learning::versioned_text(
+			store,
+			&mut lease,
+			&bank,
+			&source,
+			MAX_VERSIONED_SOURCE_BYTES,
+		)
+		.await?;
+		let partition = text
+			.as_deref()
+			.and_then(|text| OffloadVersion::from_text(text, policy.bounds.max_input_bytes));
+		for part in 0..partition.as_ref().map_or(1, OffloadVersion::part_count) {
+			let id = crate::semantic::native_memory::request_id(job_seed, &format!("part:{part}"))?;
+			enqueue(
+				&mut lease,
+				&bank,
+				&provider,
+				&policy,
+				id,
+				Input::VersionedSource {
+					duty: duty.clone(),
+					source: source.clone(),
+					source_key: source_key.clone(),
+					part,
+					partition: partition.clone(),
+					priority,
+				},
+				"pending",
+				None,
+			)
+			.await?;
+		}
+		Ok(())
+	}
+	.await;
+	lease.finish(result).await
+}
+
+/// A second Requester may take over after a blocked attempt. Prior work covers
+/// a source only when every immutable part completed without dropped facts.
+async fn already_queued(lease: &mut Lease<'_>, bank: &Bank, key: &str) -> Result<bool> {
+	use reinhardt::query::{BinOper, types::PgBinOper};
+	use std::collections::{BTreeMap, BTreeSet};
+	let bank_id = repository::bank_id(lease, bank, false)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	let rows = native::query(
+		&Query::select()
+			.columns(["input", "state", "dropped_facts"].map(Alias::new))
+			.from(Alias::new("memory_engine_jobs"))
+			.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)))
+			.and_where(Expr::col("kind").eq("learn"))
+			.and_where(
+				Expr::col("input")
+					.binary(
+						BinOper::PgOperator(PgBinOper::JsonGetAsText),
+						Expr::value("source_key"),
+					)
+					.eq(key),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **lease.tx())
+	.await?;
+	let mut batches = BTreeMap::<(Uuid, i64), (Option<OffloadVersion>, BTreeSet<usize>)>::new();
+	for row in rows {
+		let state: String = row.try_get("state")?;
+		if matches!(state.as_str(), "pending" | "running") {
+			return Ok(true);
+		}
+		if state != "complete" || row.try_get::<i32>("dropped_facts")? != 0 {
+			continue;
+		}
+		if let Input::VersionedSource {
+			duty,
+			part,
+			partition,
+			..
+		} = row.try_get("input")?
+		{
+			let (version, parts) = batches
+				.entry((duty.duty, duty.revision))
+				.or_insert_with(|| (partition.clone(), BTreeSet::new()));
+			if *version != partition
+				|| part >= partition.as_ref().map_or(1, OffloadVersion::part_count)
+			{
+				return Err(Error::Conflict("versioned source coverage changed".into()));
+			}
+			parts.insert(part);
+		}
+	}
+	Ok(batches.values().any(|(partition, parts)| {
+		parts.len() == partition.as_ref().map_or(1, OffloadVersion::part_count)
+	}))
+}

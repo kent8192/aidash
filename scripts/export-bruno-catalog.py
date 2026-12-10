@@ -36,6 +36,8 @@ ADDITIONS = {
     ("GET", "/api/nodes/{node}/kanban"): ("node-kanban", "workspaces/management"),
     ("PUT", "/api/nodes/{node}/thread-visibility"): ("node-thread-visibility-update", "workspaces/management"),
     ("GET", "/api/scratch-spaces/{id}/threads"): ("scratch-threads", "server/src/apps/workspaces/views/scratch.rs"),
+    ("GET", "/api/threads/{thread}/memory/learning"): ("memory-learning-read", "server/src/apps/knowledge/views/memory.rs"),
+    ("PUT", "/api/threads/{thread}/memory/learning"): ("memory-learning-update", "server/src/apps/knowledge/views/memory.rs"),
     ("GET", "/api/scratch-spaces/{id}/layers"): ("scratch-layers", "server/src/apps/workspaces/views/scratch.rs"),
     ("GET", "/api/scratch-spaces/{id}/layers/{task}/system-changes"): ("scratch-layer-system-changes", "server/src/apps/workspaces/views/scratch.rs"),
     ("DELETE", "/api/scratch-spaces/{id}/layers/{task}"): ("scratch-layer-clear", "server/src/apps/workspaces/views/scratch.rs"),

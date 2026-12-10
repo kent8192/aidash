@@ -81,7 +81,11 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		"file_search" | "file_read" | "apply_patch" | "attachment_copy" => "core.files@1",
 		"deliverable_note" => "core.deliverables@1",
 		"drive_publish" | "drive_publish_status" | "drive_search" | "drive_copy" => "core.drives@1",
-		"memory_mutate" | "memory_recall" | "memory_reflect" => "core.memory@1",
+		"memory_mutate"
+		| "memory_recall"
+		| "memory_reflect"
+		| "memory_repl"
+		| "memory_semantic_search" => "core.memory@1",
 		"journal_search" | "journal_read" | "journal_query" => "core.journal@1",
 		"document_read" | "document_create" | "document_poll" | "document_cancel" => {
 			"core.documents@1"
@@ -504,7 +508,10 @@ pub fn memory_exclusion(
 	operation: &str,
 	memory_provider: bool,
 ) -> Result<Option<String>> {
-	if memory_provider || !crate::registry::bindings::MEMORY_TOOLS.contains(&operation) {
+	use crate::registry::bindings::{EXPLICIT_MEMORY_TOOLS, MEMORY_TOOLS};
+	if memory_provider
+		|| !(MEMORY_TOOLS.contains(&operation) || EXPLICIT_MEMORY_TOOLS.contains(&operation))
+	{
 		Ok(None)
 	} else if origin == crate::registry::bindings::BindingOrigin::Default {
 		Ok(Some("memory tools need a memory provider".into()))

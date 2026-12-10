@@ -1,7 +1,7 @@
 //! Tenant-controlled reach of built-in cross-Run memory.
 mod requester;
 use crate::{Error, Result, database::native};
-use aidash_domain::memory::{RecallAudience, SharingScope};
+use aidash_domain::memory::{Bank, RecallAudience, SharingScope};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, LockType, OnConflict, PostgresQueryBuilder, Query,
@@ -106,11 +106,54 @@ pub(crate) async fn set(
 	Ok(revision)
 }
 
+/// A published bank can be discovered within the Node where its Thread lives.
+pub(crate) fn node_published(bank: &Bank, home: &str, tenant: &str) -> bool {
+	bank.home == home && bank.tenant == tenant && bank.participant.is_none()
+}
+
+/// Published banks from a different Node still require the Run's current
+/// Tenant and NODE_USE authority. Thread and source ACLs are checked separately.
+pub(crate) async fn can_read_published_node(
+	lease: &mut super::access::Lease<'_>,
+	bank: &Bank,
+	from_home: &str,
+	tenant: &str,
+) -> Result<bool> {
+	if bank.tenant != tenant || bank.participant.is_some() {
+		return Ok(false);
+	}
+	if bank.home == from_home {
+		return Ok(true);
+	}
+	let target = aidash_domain::nodes::NodeAddress::parse(&bank.home)?;
+	let Some(access) = lease.access() else {
+		return Ok(false);
+	};
+	if access.identity.tenant != tenant || target.deployment.as_str() != access.node_id {
+		return Ok(false);
+	}
+	let resource = match access.node_resource(&target.node).await {
+		Ok(resource) => resource,
+		Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
+		Err(error) => return Err(error),
+	};
+	access
+		.decide(
+			&resource,
+			aidash_domain::identity::tenant_administration::NODE_USE,
+		)
+		.await
+}
+
 /// Ownership of a foreign bank is proven from all leaves; a derived Unit
 /// inherits both its sources' audience and its own admission boundary.
+///
+/// A Node's shared bank (ADR 0196) is the other audience: once the requester
+/// may read its Thread, every Agent recalls it, whatever the Tenant's scope.
 pub(crate) struct Reader<'a> {
 	agent: &'a str,
 	audience: RecallAudience,
+	node_shared: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -143,7 +186,23 @@ impl<'a> Reader<'a> {
 				duty,
 				legacy_agent_sharing: revision > 0 && run.home_node == bank.home,
 			},
+			node_shared: !local && node_published(bank, &run.home_node, &bank.tenant),
 		})
+	}
+	/// Also admit the shared bank of another Node of the Tenant that the
+	/// Run's identity may use: one a query explicitly selected, or a read of
+	/// one that is replayed (ADR 0196).
+	pub(crate) async fn with_published_node(
+		mut self,
+		lease: &mut super::access::Lease<'_>,
+		bank: &Bank,
+		run: &aidash_domain::RunMetadata,
+	) -> Result<Self> {
+		if !self.audience.same_thread && !self.node_shared {
+			self.node_shared =
+				can_read_published_node(lease, bank, &run.home_node, &bank.tenant).await?;
+		}
+		Ok(self)
 	}
 	pub(crate) async fn permits(
 		&self,
@@ -152,8 +211,9 @@ impl<'a> Reader<'a> {
 		bound: usize,
 	) -> Result<bool> {
 		// `for_bank` already proved the requester may read the source Thread.
-		// A Unit in that same Thread then needs no provenance walk.
-		if self.audience.same_thread {
+		// A Unit in that same Thread, or in a Node's shared bank, then needs
+		// no provenance walk.
+		if self.audience.same_thread || self.node_shared {
 			return Ok(true);
 		}
 		let scoped = request_scoped(lease, unit.id).await?;
@@ -264,7 +324,22 @@ pub(crate) async fn require_unit(
 	run: &aidash_domain::RunMetadata,
 	bound: usize,
 ) -> Result<()> {
-	let reader = Reader::for_bank(lease, &unit.bank, run).await?;
+	require_unit_in(lease, unit, run, bound, false).await
+}
+
+/// [`require_unit`] that, with `other_nodes`, also admits a shared bank of
+/// another Node the Run's identity may use (see [`Reader::with_published_node`]).
+pub(crate) async fn require_unit_in(
+	lease: &mut super::access::Lease<'_>,
+	unit: &aidash_domain::memory::Unit,
+	run: &aidash_domain::RunMetadata,
+	bound: usize,
+	other_nodes: bool,
+) -> Result<()> {
+	let mut reader = Reader::for_bank(lease, &unit.bank, run).await?;
+	if other_nodes {
+		reader = reader.with_published_node(lease, &unit.bank, run).await?;
+	}
 	if !reader.permits(lease, unit, bound).await? {
 		return Err(Error::Forbidden);
 	}
@@ -342,6 +417,7 @@ async fn request_scoped(lease: &mut super::access::Lease<'_>, id: Uuid) -> Resul
 
 #[cfg(test)]
 mod tests {
+	use super::super::access::Lease;
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use crate::apps::knowledge::repositories::fixture::{bounds, setup};
@@ -349,6 +425,94 @@ mod tests {
 	use aidash_domain::memory::*;
 	use rstest::rstest;
 	use uuid::Uuid;
+
+	#[rstest]
+	#[tokio::test]
+	async fn cross_node_publication_requires_current_node_use_and_never_includes_private_banks(
+		#[future] database: DatabaseFixture,
+		bounds: Bounds,
+	) {
+		use crate::apps::identity::repositories::{nodes, tenants::Creator};
+		use crate::apps::knowledge::repositories::fixture::administrator;
+		use crate::authorization::Authorization;
+
+		let database = database.await;
+		let (store, _, thread) = setup(&database, bounds).await;
+		let actor = administrator(&store).await;
+		let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let node = nodes::create(
+			&mut *tx,
+			"acme",
+			"Published Memory",
+			false,
+			Creator::HostAccess,
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		let origin = store
+			.deployment
+			.node(aidash_domain::nodes::NodeName::derived("acme"));
+		let target = store.deployment.node(node.name);
+		let bank = Bank {
+			home: target.to_string(),
+			tenant: "acme".into(),
+			thread,
+			participant: None,
+		};
+
+		{
+			let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
+			assert!(
+				can_read_published_node(&mut lease, &bank, &origin.to_string(), "acme")
+					.await
+					.unwrap()
+			);
+			let private = Bank {
+				participant: Some(Uuid::now_v7()),
+				..bank.clone()
+			};
+			assert!(
+				!can_read_published_node(&mut lease, &private, &origin.to_string(), "acme")
+					.await
+					.unwrap()
+			);
+			assert!(
+				!can_read_published_node(&mut lease, &bank, &origin.to_string(), "other")
+					.await
+					.unwrap()
+			);
+			lease.finish(Ok(())).await.unwrap();
+		}
+
+		let policy = serde_json::json!({
+			"tenant": "acme",
+			"subjects": {"alice": {"kind": "user"}},
+			"policies": [
+				{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},
+				{"id":"revoke-target","effect":"deny","subjects":{"any":true},"actions":["node.use"],
+				 "resources":{"kinds":["node"],"ids":[target.node]}}
+			],
+		});
+		Authorization {
+			pool: store.pool.clone(),
+		}
+		.replace(
+			"acme",
+			1,
+			serde_json::from_value(policy).unwrap(),
+			"fixture",
+		)
+		.await
+		.unwrap();
+		let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
+		assert!(
+			!can_read_published_node(&mut lease, &bank, &origin.to_string(), "acme")
+				.await
+				.unwrap()
+		);
+		lease.finish(Ok(())).await.unwrap();
+	}
 
 	#[rstest]
 	#[tokio::test]
@@ -491,10 +655,12 @@ mod tests {
 		let reader = Reader {
 			agent: "a",
 			audience,
+			node_shared: false,
 		};
 		let other = Reader {
 			agent: "other-agent",
 			audience,
+			node_shared: false,
 		};
 		assert!(
 			reader

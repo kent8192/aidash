@@ -8,7 +8,7 @@ use aidash_domain::{
 	registry::{
 		EntityRef, Entry,
 		bindings::{
-			DEFAULT_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS, SKILL_ASSET_READ,
+			DEFAULT_TOOLS, EXPLICIT_MEMORY_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS, SKILL_ASSET_READ,
 			pre_scratch_tool_version,
 		},
 	},
@@ -68,6 +68,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.iter()
 		.chain(DEFAULT_TOOLS)
 		.chain(EXPOSURE_TOOLS)
+		.chain(EXPLICIT_MEMORY_TOOLS)
 		.copied()
 		.chain([SKILL_ASSET_READ, TASK_ASSIGN, "setting_request"])
 		.chain(SUBNODE_TOOLS.iter().copied())

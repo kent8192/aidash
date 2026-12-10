@@ -812,9 +812,23 @@ _Avoid_: Summary (unqualified), run message summary
 A tool result that the Context Projection shows only as a marker naming its place in the Context Journal, either on arrival because it is too large or later to free room. The original stays in the Context Journal, and the Agent reads it back with Journal Query.
 _Avoid_: pruned result, truncated result, elided result, cleared result
 
+**Closing Extraction**:
+The background learning pass for a completed or failed Run. It extracts facts from eligible Context Journal evidence that earlier extraction has not covered. When the last accepted provider request is still available and compatible with the authorized route, the pass replays its prefix with one appended user message. Otherwise it rebuilds the input from the Journal.
+
 **Built-in Memory**:
-The memory every Agent has without any setup. It learns facts from the Agent's Runs with the Agent's own model, finds them by keyword, time and the links between them, and keeps them without a person admitting them; contradictions are reconciled into observations. Each fact names the Run and the range of its Context Journal it came from, and what it recalls reaches the model as data. It is shared within one Workspace unless the Tenant widens it to the Agent across the Tenant. A person's deletion of a fact puts a Deletion Mark on the facts learned from Runs that recalled it, and tells the running Runs that read it; the memory's own evictions, corrections and reconciliations do neither.
+The Tenant's collection of source-backed facts, preferences, decisions and observations available to Agents and people under their current authority. Shared facts are available within their Node and restricted facts follow the visibility of their sources. Recall reaches the model as data. A person's deletion of a fact puts a Deletion Mark on the facts learned from Runs that recalled it and tells the running Runs that read it. Ordinary eviction, correction and reconciliation do not create a Deletion Mark or notify Runs.
 _Avoid_: default memory, preinstalled memory, Hindsight (the upstream project)
+
+**Node-shared Memory**:
+Built-in Memory backed by material shared with one Node and available to users authorized to use that Node. A fact from restricted material retains that material's reader boundary.
+_Avoid_: Tenant-public memory, Agent-private memory (for this scope)
+
+**Memory REPL**:
+Read-only code an Agent writes to list and inspect Built-in Memory using source and identity filters.
+_Avoid_: Journal Query, REPL (unqualified)
+
+**Memory Semantic Search**:
+The tool for finding authorized Built-in Memory by meaning. It uses the same source and identity filters as Memory REPL.
 
 **Derived Fact**:
 A memory fact that reconciling other facts produces: an observation or a mental model. It may cite only facts the memory already holds, and learning from a Run or a retain request never produces one; such learning yields only world facts and experiences.

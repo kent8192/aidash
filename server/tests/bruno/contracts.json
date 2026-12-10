@@ -70154,6 +70154,448 @@
   {
     "json": false,
     "method": "GET",
+    "name": "memory-learning-read",
+    "path": "/api/threads/{thread}/memory/learning",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "Awaiting": {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["catalog_approval"],
+                    "type": "string"
+                  },
+                  "root": {
+                    "$ref": "#/components/schemas/EntityRef"
+                  }
+                },
+                "required": ["kind", "root"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["inference_route"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["duty_budget"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["duty_paused"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["external_connection"],
+                    "type": "string"
+                  },
+                  "root": {
+                    "$ref": "#/components/schemas/EntityRef"
+                  }
+                },
+                "required": ["kind", "root"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["payer_authorization"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              }
+            ]
+          },
+          "EnrollmentView": {
+            "properties": {
+              "awaiting": {
+                "items": {
+                  "$ref": "#/components/schemas/Awaiting"
+                },
+                "type": "array"
+              },
+              "duty_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "node": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "selection": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Selection"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "node",
+              "revision",
+              "selection",
+              "duty_id",
+              "awaiting"
+            ],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "ExternalScope": {
+            "additionalProperties": false,
+            "description": "One explicitly selected read-only Tool version over the Requester's own\nOAuth Connection. An unselected Connection never supplies intake.",
+            "properties": {
+              "connection": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "tool": {
+                "$ref": "#/components/schemas/EntityRef"
+              }
+            },
+            "required": ["tool", "connection"],
+            "type": "object"
+          },
+          "Route": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["chat_gpt_plan"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["open_router"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["deployment_hosted"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              }
+            ]
+          },
+          "Selection": {
+            "additionalProperties": false,
+            "description": "A persisted choice of the two catalog entries and the intended billing route.",
+            "properties": {
+              "consolidation_agent": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "external_scopes": {
+                "items": {
+                  "$ref": "#/components/schemas/ExternalScope"
+                },
+                "type": "array"
+              },
+              "extraction_agent": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "historical_drive_versions": {
+                "items": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "route": {
+                "$ref": "#/components/schemas/Route"
+              }
+            },
+            "required": ["extraction_agent", "consolidation_agent", "route"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/EnrollmentView"
+        }
+      }
+    },
+    "source": "server/src/apps/knowledge/views/memory.rs",
+    "uuid_parameters": ["thread"]
+  },
+  {
+    "json": true,
+    "method": "PUT",
+    "name": "memory-learning-update",
+    "path": "/api/threads/{thread}/memory/learning",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "Awaiting": {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["catalog_approval"],
+                    "type": "string"
+                  },
+                  "root": {
+                    "$ref": "#/components/schemas/EntityRef"
+                  }
+                },
+                "required": ["kind", "root"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["inference_route"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["duty_budget"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["duty_paused"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["external_connection"],
+                    "type": "string"
+                  },
+                  "root": {
+                    "$ref": "#/components/schemas/EntityRef"
+                  }
+                },
+                "required": ["kind", "root"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["payer_authorization"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              }
+            ]
+          },
+          "EnrollmentView": {
+            "properties": {
+              "awaiting": {
+                "items": {
+                  "$ref": "#/components/schemas/Awaiting"
+                },
+                "type": "array"
+              },
+              "duty_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "node": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "selection": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Selection"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "node",
+              "revision",
+              "selection",
+              "duty_id",
+              "awaiting"
+            ],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "ExternalScope": {
+            "additionalProperties": false,
+            "description": "One explicitly selected read-only Tool version over the Requester's own\nOAuth Connection. An unselected Connection never supplies intake.",
+            "properties": {
+              "connection": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "tool": {
+                "$ref": "#/components/schemas/EntityRef"
+              }
+            },
+            "required": ["tool", "connection"],
+            "type": "object"
+          },
+          "Route": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["chat_gpt_plan"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["open_router"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["deployment_hosted"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              }
+            ]
+          },
+          "Selection": {
+            "additionalProperties": false,
+            "description": "A persisted choice of the two catalog entries and the intended billing route.",
+            "properties": {
+              "consolidation_agent": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "external_scopes": {
+                "items": {
+                  "$ref": "#/components/schemas/ExternalScope"
+                },
+                "type": "array"
+              },
+              "extraction_agent": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "historical_drive_versions": {
+                "items": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "route": {
+                "$ref": "#/components/schemas/Route"
+              }
+            },
+            "required": ["extraction_agent", "consolidation_agent", "route"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/EnrollmentView"
+        }
+      }
+    },
+    "source": "server/src/apps/knowledge/views/memory.rs",
+    "uuid_parameters": ["thread"]
+  },
+  {
+    "json": false,
+    "method": "GET",
     "name": "scratch-threads",
     "path": "/api/scratch-spaces/{id}/threads",
     "query_parameters": ["before"],

@@ -13,9 +13,26 @@ use crate::{Result, config::openapi::Contracts};
 use reinhardt::rest::openapi::OpenApiSchema;
 
 pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) -> Result<()> {
+	use super::super::services::memory_learning::{EnrollmentUpdate, EnrollmentView};
 	use super::super::services::native_memory::{CreateParticipant, Participant, ReadBank};
 	use super::super::services::native_memory::{Operation, Outcome, UpgradeParticipant};
 	use aidash_domain::memory::Mutation;
+	contracts.path(document, views::memory::learning, &["Uuid"])?;
+	contracts.response::<_, EnrollmentView>(
+		document,
+		views::memory::learning,
+		200,
+		"application/json",
+	)?;
+	contracts.path(document, views::memory::update_learning, &["Uuid"])?;
+	contracts.request::<_, EnrollmentUpdate>(document, views::memory::update_learning)?;
+	contracts.response::<_, EnrollmentView>(
+		document,
+		views::memory::update_learning,
+		200,
+		"application/json",
+	)?;
+
 	contracts.response::<_, super::super::services::native_memory::ParticipantPage>(
 		document,
 		views::memory::participants,

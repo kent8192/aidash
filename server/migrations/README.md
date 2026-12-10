@@ -1346,3 +1346,15 @@ the shared Task outcome migrations.
 `registry/0110_web_request_descriptor` validates the Web request provider using its Preinstalled tier and the existing core descriptor shape checks. `registry/0111_document_descriptors` validates the Document provider using the existing Sandboxed descriptor and lifecycle shape checks. PostgreSQL validation function bodies have no typed Reinhardt operation. `identity/0133_disabled_preinstalled_tools` adds a nullable list to the existing Tenant execution settings table. Seed writes do not update the setting.
 
 `registry/0112_builtin_skill_removals` keeps the Agent contract's tool-only `remove_default` check away from the built-in Skill IDs `AgentBindings` accepts (#1355): the wrapper removes `aidash.*` entries before delegating to the previous validator, which stays the authority for Tool names. PostgreSQL validation function bodies have no typed Reinhardt operation. Rollback restores the previous validator, so new registrations that remove built-in Skills are refused until the migration is reapplied.
+
+`knowledge/0073_merge_topology_and_memory_learning` joins the Topology's
+`knowledge/0069_memory_request_scope` with Built-in Memory's learning history
+(`0070_memory_learning_enrollments` to `0072_memory_deletion_replay_fences`,
+#1205). `registry/0117_merge_topology_and_memory_queries` joins the Topology's
+descriptor and Agent contract history (`0105_conductor_tools` to
+`0116_team_stop_tool`) with `registry/0108_memory_query_descriptors`.
+Both are empty: the two sides change different columns and each descriptor
+wrapper delegates every operation it does not own to the validator it
+replaced, so either order of application gives the same contract. The merge
+keeps both histories' names, so a database that already applied either side
+records nothing twice.
