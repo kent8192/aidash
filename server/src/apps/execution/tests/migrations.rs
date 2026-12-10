@@ -663,7 +663,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		160
+		161
 	);
 	let tables = migrations
 		.iter()
@@ -944,7 +944,7 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0244_policy_probe")
+		.get_migration("execution", "0246_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
@@ -1663,7 +1663,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		160
+		161
 	);
 }
 
