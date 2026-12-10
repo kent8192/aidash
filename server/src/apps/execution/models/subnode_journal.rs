@@ -1,0 +1,318 @@
+//! The ordered events and searchable projections of a Subnode.
+use reinhardt::{db::orm::Json, model};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+#[model(app_label = "execution", table_name = "subnode_journal_events")]
+#[derive(Serialize, Deserialize)]
+pub struct JournalEvent {
+	#[field(primary_key = true)]
+	pub subnode: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub node: String,
+	#[field]
+	pub card: Uuid,
+	#[field(primary_key = true)]
+	pub sequence: i64,
+	#[field(null = true)]
+	pub management_subnode: Option<Uuid>,
+	#[field(field_type = "text")]
+	pub dedup_key: String,
+	#[field]
+	pub event: Json<Value>,
+}
+
+#[model(app_label = "execution", table_name = "subnode_journal_items")]
+#[derive(Serialize, Deserialize)]
+pub struct JournalItem {
+	#[field(null = true)]
+	pub child_task: Option<Uuid>,
+	#[field(field_type = "text", null = true)]
+	pub participant: Option<String>,
+	#[field(primary_key = true)]
+	pub subnode: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub node: String,
+	#[field]
+	pub card: Uuid,
+	#[field(primary_key = true, field_type = "text")]
+	pub queue: String,
+	#[field(primary_key = true, field_type = "text")]
+	pub item: String,
+	#[field(field_type = "text")]
+	pub status: String,
+	#[field]
+	pub record: Json<Value>,
+}
+
+#[model(app_label = "execution", table_name = "subnode_journal_participants")]
+#[derive(Serialize, Deserialize)]
+pub struct JournalParticipant {
+	#[field(null = true)]
+	pub member_task: Option<Uuid>,
+	#[field(primary_key = true)]
+	pub subnode: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub node: String,
+	#[field]
+	pub card: Uuid,
+	#[field(primary_key = true, field_type = "text")]
+	pub participant: String,
+	#[field]
+	pub record: Json<Value>,
+}
+
+use crate::{Error, Result};
+use aidash_domain::topology::{
+	journal::{self, Command, Decision, Event, State},
+	team::Notice,
+};
+use reinhardt::db::{
+	backends::TransactionExecutor,
+	orm::{Model, execution::convert_values},
+};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use std::collections::BTreeMap;
+
+fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
+	Error::from(error.into())
+}
+
+pub(crate) mod batch;
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone)]
+pub(crate) struct Stream {
+	pub tenant: String,
+	pub node: String,
+	pub card: Uuid,
+	pub subnode: Uuid,
+}
+
+pub(crate) enum Append {
+	Written(Event, Vec<Notice>),
+	Replay(Event),
+}
+
+impl Stream {
+	pub(crate) async fn rows(&self, tx: &mut dyn TransactionExecutor) -> Result<Vec<JournalEvent>> {
+		let mut committed = self.committed(tx).await?;
+		let pending = batch::pending(tx, self).await?;
+		if let Some(first) = pending.first()
+			&& first.sequence != committed.last().map_or(1, |r| r.sequence + 1)
+		{
+			return Err(batch::conflict());
+		}
+		committed.extend(pending);
+		Ok(committed)
+	}
+	async fn committed(&self, tx: &mut dyn TransactionExecutor) -> Result<Vec<JournalEvent>> {
+		Ok(JournalEvent::objects()
+			.filter(JournalEvent::field_tenant().eq(self.tenant.clone()))
+			.filter(JournalEvent::field_subnode().eq(self.subnode))
+			.order_by(&["sequence"])
+			.all_with_executor(tx)
+			.await
+			.map_err(framework)?)
+	}
+	pub(crate) fn decode(&self, rows: Vec<JournalEvent>) -> Result<Vec<Event>> {
+		rows.into_iter()
+			.map(|row| {
+				let event: Event = serde_json::from_value(row.event.0)?;
+				if i64::try_from(event.sequence).ok() != Some(row.sequence)
+					|| row.dedup_key != event.dedup_key
+					|| row.card != self.card
+					|| self.node != row.node
+					|| event.trace_id != row.card
+				{
+					return Err(Error::Internal("Inconsistent Subnode Journal row".into()));
+				}
+				Ok(event)
+			})
+			.collect()
+	}
+
+	pub(crate) async fn append(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		command: Command,
+		management_subnode: Option<Uuid>,
+	) -> Result<Append> {
+		let events = self.decode(self.rows(tx).await?)?;
+		let before = journal::fold(&events)
+			.map_err(|reason| Error::Internal(format!("Invalid Subnode Journal: {reason:?}")))?;
+		if command.trace_id != self.card {
+			return Err(Error::Invalid("Expected the Card trace".into()));
+		}
+		let prior = before.seen.get(&command.dedup_key);
+		if before.sequence != command.expected_sequence && prior.is_none() {
+			return Err(batch::conflict());
+		}
+		let (event, notices) = match journal::decide(&before, command)
+			.map_err(|reason| Error::Invalid(format!("Invalid Journal command: {reason:?}")))?
+		{
+			Decision::Accepted { event, notices } => (event, notices),
+			Decision::Refused { event, .. } => (event, vec![]),
+			Decision::Duplicate => {
+				return events
+					.into_iter()
+					.find(|e| Some(&e.sequence) == prior)
+					.map(Append::Replay)
+					.ok_or_else(|| Error::Internal("Missing Journal receipt".into()));
+			}
+		};
+		let mut after = before.clone();
+		after
+			.apply(&event)
+			.map_err(|reason| Error::Internal(format!("Invalid decided event: {reason:?}")))?;
+		let row = JournalEvent {
+			subnode: self.subnode,
+			tenant: self.tenant.clone(),
+			node: self.node.clone(),
+			card: self.card,
+			management_subnode,
+			sequence: i64::try_from(event.sequence)
+				.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?,
+			dedup_key: event.dedup_key.clone(),
+			event: Json(serde_json::to_value(&event)?),
+		};
+		if !batch::stage(tx, &row).await? {
+			batch::insert(tx, &row).await?;
+			self.project(tx, &before, &after).await?;
+		}
+		Ok(Append::Written(event, notices))
+	}
+
+	async fn project(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		before: &State,
+		after: &State,
+	) -> Result<()> {
+		let members = |state: &State| -> Result<BTreeMap<String, Value>> {
+			let mut rows = BTreeMap::new();
+			if let Some(applied) = &state.topology {
+				for p in &applied.document.participants {
+					let id = p.id();
+					rows.insert(id.to_owned(), serde_json::json!({"participant":p, "member":state.members.get(id), "binding":applied.bindings.get(id),"inactive":state.inactive_participants.contains(id)}));
+				}
+			}
+			Ok(rows)
+		};
+		let previous = members(before)?;
+		let current = members(after)?;
+		for id in previous
+			.keys()
+			.chain(current.keys())
+			.collect::<std::collections::BTreeSet<_>>()
+		{
+			if previous.get(id) == current.get(id) {
+				continue;
+			}
+			if previous.contains_key(id) {
+				let (sql, values) = Query::delete()
+					.from_table(Alias::new("subnode_journal_participants"))
+					.and_where(Expr::col("subnode").eq(Expr::value(self.subnode)))
+					.and_where(Expr::col("participant").eq(id.clone()))
+					.build(PostgresQueryBuilder);
+				tx.execute(&sql, convert_values(values)).await?;
+			}
+			if let Some(value) = current.get(id) {
+				JournalParticipant::objects()
+					.insert_with_executor(
+						tx,
+						&JournalParticipant {
+							member_task: after.members.get(id).map(|m| m.task),
+							subnode: self.subnode,
+							tenant: self.tenant.clone(),
+							node: self.node.clone(),
+							card: self.card,
+							participant: id.clone(),
+							record: Json(value.clone()),
+						},
+					)
+					.await
+					.map_err(framework)?;
+			}
+		}
+		for name in before
+			.queues
+			.keys()
+			.chain(after.queues.keys())
+			.collect::<std::collections::BTreeSet<_>>()
+		{
+			let entry = |state: &State| {
+				state
+					.topology
+					.as_ref()
+					.and_then(|t| {
+						aidash_domain::topology::team::queued_slots(&t.document)
+							.into_iter()
+							.find(|s| &s.queue == name)
+					})
+					.and_then(|s| s.entries.into_iter().next())
+			};
+			let old_entry = entry(before);
+			let new_entry = entry(after);
+			let old = before.queues.get(name).map(|q| &q.state.items);
+			let new = after.queues.get(name).map(|q| &q.state.items);
+			let keys = old
+				.into_iter()
+				.chain(new)
+				.flat_map(|items| items.keys())
+				.collect::<std::collections::BTreeSet<_>>();
+			for id in keys {
+				let previous = old.and_then(|rows| rows.get(id));
+				let current = new.and_then(|rows| rows.get(id));
+				if previous == current && old_entry == new_entry {
+					continue;
+				}
+				if previous.is_some() {
+					let (sql, values) = Query::delete()
+						.from_table(Alias::new("subnode_journal_items"))
+						.and_where(Expr::col("subnode").eq(Expr::value(self.subnode)))
+						.and_where(Expr::col("queue").eq(name.clone()))
+						.and_where(Expr::col("item").eq(id.clone()))
+						.build(PostgresQueryBuilder);
+					tx.execute(&sql, convert_values(values)).await?;
+				}
+				if let Some(item) = current {
+					let record = serde_json::to_value(item)?;
+					let status = record["status"]
+						.as_str()
+						.ok_or_else(|| Error::Internal("Invalid queue item status".into()))?
+						.to_owned();
+					JournalItem::objects()
+						.insert_with_executor(
+							tx,
+							&JournalItem {
+								child_task: item.child_task_id,
+								participant: new_entry.clone(),
+								subnode: self.subnode,
+								tenant: self.tenant.clone(),
+								node: self.node.clone(),
+								card: self.card,
+								queue: name.clone(),
+								item: id.clone(),
+								status,
+								record: Json(record),
+							},
+						)
+						.await
+						.map_err(framework)?;
+				}
+			}
+		}
+		Ok(())
+	}
+}

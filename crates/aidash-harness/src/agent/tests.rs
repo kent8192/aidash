@@ -976,6 +976,9 @@ impl ExecutionHome for Backend {
 				.find(|input| input.message_id == Some(id))
 				.expect("delivered run message");
 			return Ok(json!(Message {
+				causing_event: None,
+				dedup_key: None,
+				trace_id: None,
 				id,
 				thread_id: self.task_value().thread_id,
 				sender: input.sender.clone(),
@@ -4873,6 +4876,9 @@ fn run_message(fixture: &mut Fixture) {
 		is_data: false,
 	}]);
 	state.messages = vec![Message {
+		causing_event: None,
+		dedup_key: None,
+		trace_id: None,
 		completion: None,
 		id,
 		thread_id,

@@ -12,6 +12,9 @@ fn thread() -> Uuid {
 }
 fn message(id: u128) -> Message {
 	Message {
+		causing_event: None,
+		dedup_key: None,
+		trace_id: None,
 		id: Uuid::from_u128(id),
 		thread_id: thread(),
 		sender: "fixture".into(),

@@ -51,6 +51,18 @@ pub struct Member {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Route {
+	/// A person published this Message to a linked Thread under its write policy.
+	PersonNote {
+		message: Uuid,
+		thread: String,
+		named: Vec<String>,
+		text: String,
+	},
+	PlanProposed {
+		from: String,
+		proposal: Uuid,
+		reason: String,
+	},
 	Progress {
 		from: String,
 		result: String,
@@ -354,11 +366,17 @@ impl State {
 	}
 
 	pub fn finished(&self) -> bool {
-		self.work.is_empty()
-			&& self
-				.queues
+		self.work.is_empty() && !self.has_unfinished_items()
+	}
+
+	pub fn has_unfinished_items(&self) -> bool {
+		self.queues.values().any(|queue| {
+			queue
+				.state
+				.items
 				.values()
-				.all(|q| q.state.items.values().all(|i| i.status.is_terminal()))
+				.any(|item| !item.status.is_terminal())
+		})
 	}
 
 	fn document(&self) -> Result<&Topology, Refusal> {

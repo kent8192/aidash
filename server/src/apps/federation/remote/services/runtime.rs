@@ -623,40 +623,55 @@ impl Home {
 	/// The Node at which this remote Run executes, as the Home's callbacks are
 	/// sent from it. A callback acts as the Node and names no subject.
 	pub(crate) async fn admitted_sender(&self, operation: &str, data: &Value) -> Result<Sender> {
+		Ok(self.admitted_origin(operation, data).await?.0)
+	}
+
+	async fn admitted_origin(
+		&self,
+		operation: &str,
+		data: &Value,
+	) -> Result<(
+		Sender,
+		Option<aidash_domain::federation::execution::node_handoff::NodeHandoff>,
+	)> {
 		let scope = self.tenancy().await?;
 		let tenant = scope.tenant_name().ok_or(Error::Forbidden)?.clone();
-		let node: String = self
+		let (node, handoff): (String, Option<Value>) = self
 			.federation
 			.store
 			.pool
 			.atomic(&scope, async |tx| {
-				use reinhardt::db::orm::execution::convert_values;
 				use reinhardt::query::{
 					Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 				};
 				home_commands::require_in(tx, tenant.as_str(), &self.run, operation, data).await?;
-				let (sql, values) = Query::select()
+				let sql = Query::select()
 					.column(Alias::new("node"))
+					.expr_as(
+						Expr::cust("description -> 'node_handoff'"),
+						Alias::new("handoff"),
+					)
 					.from(Alias::new("authorization_remote_admissions"))
 					.and_where(Expr::col("id").eq(Expr::value(self.run.id)))
-					.build(PostgresQueryBuilder);
-				let row = reinhardt::db::backends::TransactionExecutor::fetch_optional(
-					tx,
-					&sql,
-					convert_values(values),
-				)
-				.await?
-				.ok_or(Error::Forbidden)?;
-				Ok(row
-					.get("node")
-					.map_err(reinhardt::core::exception::Error::from)?)
+					.to_string(PostgresQueryBuilder);
+				let row = crate::database::native::query(&sql)
+					.fetch_optional(&mut *tx)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				Ok((row.try_get("node")?, row.try_get("handoff")?))
 			})
 			.await?;
-		Ok(Sender {
-			tenant,
-			node: Some(aidash_domain::nodes::NodeName::parse(&node)?),
-			subject: None,
-		})
+		Ok((
+			Sender {
+				tenant,
+				node: Some(aidash_domain::nodes::NodeName::parse(&node)?),
+				subject: None,
+			},
+			handoff
+				.filter(|h| !h.is_null())
+				.map(serde_json::from_value)
+				.transpose()?,
+		))
 	}
 	/// Fetch an immutable attachment from the direct Home without caching it.
 	pub(crate) async fn thread_attachment(
@@ -754,11 +769,11 @@ impl Home {
 				crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
 					.await?
 					.ok_or(Error::Forbidden)?;
-			let sender = self.admitted_sender(op, &data).await?;
-			Ok::<_, Error>((grant, sender))
+			let (sender, handoff) = self.admitted_origin(op, &data).await?;
+			Ok::<_, Error>((grant, sender, handoff))
 		}
 		.await;
-		let (grant, sender) = preflight.map_err(|error| {
+		let (grant, sender, handoff) = preflight.map_err(|error| {
 			if op == aidash_domain::identity::commands::connections::CALL
 				&& !matches!(
 					error,
@@ -776,12 +791,22 @@ impl Home {
 				error
 			}
 		})?;
+		let mut command =
+			json!({"grant_id":grant,"admission_id":self.run.id,"operation":op,"data":data});
+		if let Some(route) = handoff
+			&& let (Some(seq), Some(key), Some(trace)) =
+				(route.causing_event, route.dedup_key, route.trace_id)
+		{
+			command["causing_event"] = json!(seq);
+			command["dedup_key"] = json!(key);
+			command["trace_id"] = json!(trace);
+		}
 		crate::authorization::peer::authority_request_keeping_not_found(
 			&self.federation,
 			&sender,
 			&self.run.home_node,
 			"/scoped/execution/commands",
-			&json!({"grant_id":grant,"admission_id":self.run.id,"operation":op,"data":data}),
+			&command,
 		)
 		.await
 	}

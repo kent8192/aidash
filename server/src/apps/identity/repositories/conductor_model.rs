@@ -33,9 +33,10 @@ pub(crate) async fn set(
 ) -> Result<()> {
 	if let Some(model) = model {
 		model.validate()?;
-		if super::goal_judge::registered(&mut *tx, &model.model)
-			.await?
-			.is_none()
+		if !model.model.is_latest()
+			&& super::goal_judge::registered(&mut *tx, &model.model)
+				.await?
+				.is_none()
 		{
 			return Err(Error::Invalid(
 				"Conductor must name a registered model".into(),

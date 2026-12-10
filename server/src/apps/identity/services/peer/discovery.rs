@@ -43,7 +43,7 @@ pub(crate) async fn discover_from(
 	target: Option<&NodeAddress>,
 ) -> Result<Discovery> {
 	let scope = target.map_or(DiscoveryScope::All, DiscoveryScope::Node);
-	discover_scoped(f, access, node, search, scope).await
+	discover_scoped(f, access, node, search, scope, true).await
 }
 
 pub(crate) async fn discover_local(
@@ -52,7 +52,35 @@ pub(crate) async fn discover_local(
 	node: Option<NodeName>,
 	search: &Search,
 ) -> Result<Discovery> {
-	discover_scoped(f, access, node, search, DiscoveryScope::Local).await
+	discover_scoped(f, access, node, search, DiscoveryScope::Local, true).await
+}
+
+/// Check the single exact Agent named in a Topology. This admission check does
+/// not disclose the other cards returned by the destination to the model.
+pub(crate) async fn visible_agent(
+	f: &Federation,
+	access: &mut Access,
+	node: NodeName,
+	target: &NodeAddress,
+	agent: &aidash_domain::registry::EntityRef,
+) -> Result<bool> {
+	let search = Search {
+		query: Some(agent.id.clone()),
+		..Search::default()
+	};
+	let result = discover_scoped(
+		f,
+		access,
+		Some(node),
+		&search,
+		DiscoveryScope::Node(target),
+		false,
+	)
+	.await?;
+	Ok(result
+		.agents
+		.iter()
+		.any(|found| found.entity.id == agent.id && found.entity.version == agent.version))
 }
 
 enum DiscoveryScope<'a> {
@@ -67,6 +95,7 @@ async fn discover_scoped(
 	node: Option<NodeName>,
 	search: &Search,
 	scope: DiscoveryScope<'_>,
+	track: bool,
 ) -> Result<Discovery> {
 	let mut query = search.clone();
 	query.kind = Some("agent".into());
@@ -205,7 +234,9 @@ async fn discover_scoped(
 	result
 		.errors
 		.sort_by(|left, right| left.node_id.cmp(&right.node_id));
-	access.track_discovery(&result.agents, &same_tenant).await?;
+	if track {
+		access.track_discovery(&result.agents, &same_tenant).await?;
+	}
 	Ok(result)
 }
 

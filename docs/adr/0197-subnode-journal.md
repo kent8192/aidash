@@ -23,6 +23,15 @@ the Journal write. The tool Guard and Egress retain their checks.
 
 Append with Reinhardt ORM under a unique (Subnode, sequence) constraint. Commit
 the event, item and Participant projections and delivery/receipt records together.
+A conflicting PostgreSQL unique insert can wait for an uncommitted append.
+Read the head and append at the end of the owning transaction, then commit.
+The transaction that starts a planned team includes its Thread, source wave
+and Participant Tasks. Keep model, HTTP and Runner calls outside the append-to-commit
+window and publish outside effects after commit. A sequence clash rolls back the
+whole entry point. Retry from the start up to five times with the original call
+key, then return a retryable error. A retry reads the earlier receipt if its
+key already committed. The Journal uses the caller's database connection.
+
 After a conflicting append, load the winning events and check the original
 command's preconditions. Preserve the Task and Run identity from the initiating
 operation across retries. Replay the stream in sequence. Its unique event key

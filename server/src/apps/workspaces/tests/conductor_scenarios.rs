@@ -971,35 +971,41 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		.execute(&mut *tx)
 		.await
 		.unwrap();
-	let (mut stored, nested): (Value, Uuid) = sqlx::query_as(
-		"SELECT t.topology, s.thread_id
-         FROM threads t JOIN subnodes s ON s.id = (t.topology->>'subnode')::uuid
-         WHERE t.id = $1",
+	let (sent, matched): (i64,i64) = sqlx::query_as("SELECT count(*),count(j.sequence) FROM messages m LEFT JOIN subnode_journal_events j ON j.subnode=$1 AND j.sequence=m.causing_event AND j.dedup_key=m.dedup_key AND j.card=m.trace_id WHERE m.thread_id IN ($1,$2) AND m.idempotency_key LIKE 'team-notice:%'")
+		.bind(scenario.thread).bind(nested).fetch_one(&mut *tx).await.unwrap();
+	assert!(sent > 0);
+	assert_eq!(
+		sent, matched,
+		"every delivered notice names its event on the Card trace"
+	);
+	let (dispatches, attributed):(i64,i64) = sqlx::query_as("SELECT count(*),count(*) FILTER (WHERE u.subnode_cost->>'card'=$2::uuid::text AND u.subnode_cost->>'requester'=a.root_subject AND u.subnode_cost->>'participant'='worker' AND u.subnode_cost->'model'->>'id'=u.model_id AND u.subnode_cost->'model'->>'version'=u.model_version) FROM inference_usage u JOIN task_executions r ON r.id=u.run_id JOIN authorization_execution a ON a.run_id=r.id WHERE r.task_id=$1")
+		.bind(child).bind(scenario.thread).fetch_one(&mut *tx).await.unwrap();
+	assert!(dispatches > 0);
+	assert_eq!(
+		dispatches, attributed,
+		"each Participant dispatch retains the requester's budget attribution"
+	);
+	tx.commit().await.unwrap();
+	let mut document = board_team(&["worker", "peer", "reviewer"], "Updates");
+	document["entry_points"] = json!(["worker"]);
+	document["exit_points"] = json!(["worker"]);
+	document["threads"][0]["id"] = json!("exchange");
+	document["participants"][1] =
+		json!({"id":"peer","node":"aidash://peer/brave-otter-k3m9q2xa","why":"External service"});
+	document["participants"][2] =
+		json!({"id":"reviewer","person":"requester","why":"Owns the request"});
+	let links = std::collections::BTreeMap::from([
+		("exchange".into(), nested),
+		("removed".into(), Uuid::new_v4()),
+	]);
+	aidash_server::authorization::services::execution::testing::replace_projected_topology(
+		&scenario.runtime,
+		scenario.thread,
+		serde_json::from_value(document.clone()).unwrap(),
+		links,
 	)
-	.bind(scenario.thread)
-	.fetch_one(&mut *tx)
 	.await
 	.unwrap();
-	stored["document"]["participants"]
-		.as_array_mut()
-		.unwrap()
-		.extend([
-			json!({"id":"peer","node":"remote","why":"External service"}),
-			json!({"id":"reviewer","person":"requester","why":"Owns the request"}),
-		]);
-	let thread = |name: &str| json!({"id":name,"participants":["worker","peer"],"writers":["worker"],"ask":[],"pass":[],"why":"Updates"});
-	stored["document"]["threads"] = json!([thread("exchange"), thread("missing")]);
-	stored["runtime"] = json!({});
-	stored["runtime"]["links"] =
-		json!({"exchange":nested,"missing":Uuid::new_v4(),"removed":Uuid::new_v4()});
-
-	sqlx::query("UPDATE threads SET topology = $1 WHERE id = $2")
-		.bind(stored)
-		.bind(scenario.thread)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	tx.commit().await.unwrap();
 	let projection = scenario.card().await;
 	assert_eq!(projection["participants"][2]["id"], "reviewer");
 	assert_eq!(projection["participants"][2]["open_questions"], 0);
@@ -1008,6 +1014,16 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		projection["participants"][1],
 		json!({"id":"peer","state":"asleep","result":null})
 	);
+	let missing = std::collections::BTreeMap::from([("exchange".into(), Uuid::new_v4())]);
+	aidash_server::authorization::services::execution::testing::replace_projected_topology(
+		&scenario.runtime,
+		scenario.thread,
+		serde_json::from_value(document).unwrap(),
+		missing,
+	)
+	.await
+	.unwrap();
+	assert_eq!(scenario.card().await["thread_ids"], json!({}));
 	assert_eq!(
 		card["conductor"]["goal"]["verdicts"]
 			.as_array()
@@ -2412,12 +2428,19 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 }
 
 #[rstest::rstest]
+#[case::exact(Some("1.0.0"))]
+#[case::omitted(None)]
 #[tokio::test]
 async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
+	#[case] version: Option<&str>,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	let mut chosen = json!({"id":"report-team"});
+	if let Some(version) = version {
+		chosen["version"] = json!(version);
+	}
 	let scenario = Scenario::start(
 		&fixture,
 		false,
@@ -2425,7 +2448,7 @@ async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
 			call("topology_search", json!({"query":"standard"})),
 			call(
 				"goal_propose",
-				json!({"goal":"Explain the report.","saved_topology":{"id":"report-team","version":"1.0.0"}}),
+				json!({"goal":"Explain the report.","saved_topology":chosen}),
 			),
 		],
 		Start::Conductor(document()),

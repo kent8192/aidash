@@ -224,6 +224,9 @@ fn input(seq: i64, key: &str) -> RunInput {
 }
 fn message(scope: &Scope, key: &str) -> Message {
 	Message {
+		causing_event: None,
+		dedup_key: None,
+		trace_id: None,
 		id: Uuid::new_v4(),
 		thread_id: scope.run.thread_id,
 		sender: "human".into(),

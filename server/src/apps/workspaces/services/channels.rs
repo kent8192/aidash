@@ -22,64 +22,71 @@ impl Channels {
 		input: ChannelMessageInput,
 	) -> Result<ChannelMessage> {
 		crate::http::validate(&input)?;
-		let mut lease =
-			Lease::begin_message_create(&self.runtime.store, self.actor.clone(), thread).await?;
-		let result = async {
-			let card = crate::authorization::execution::conductor::teams::link_root(
-				lease.access_mut(),
-				thread,
-			)
-			.await?;
-			// Serialize Root Task selection with concurrent starts and sends.
-			let root =
-				if crate::apps::workspaces::repositories::conducted::closed(lease.tx(), thread)
-					.await?
-				{
-					None
-				} else {
-					crate::apps::workspaces::models::Thread::lock_existing(
-						&mut **lease.tx(),
-						thread,
-					)
+		use crate::apps::execution::models::subnode_journal::batch;
+		let (message, delivered) = batch::retry!(async {
+			let mut lease =
+				Lease::begin_message_create(&self.runtime.store, self.actor.clone(), thread)
 					.await?;
-					crate::apps::workspaces::repositories::channels::root_execution(
-						&mut lease, thread,
+			batch::begin(&mut **lease.access_mut().tx).await?;
+			let result = async {
+				let card = crate::authorization::execution::conductor::teams::link_root(
+					lease.access_mut(),
+					thread,
+				)
+				.await?;
+				// Serialize Root Task selection with concurrent starts and sends.
+				let root =
+					if crate::apps::workspaces::repositories::conducted::closed(lease.tx(), thread)
+						.await?
+					{
+						None
+					} else {
+						crate::apps::workspaces::models::Thread::lock_existing(
+							&mut **lease.tx(),
+							thread,
+						)
+						.await?;
+						crate::apps::workspaces::repositories::channels::root_execution(
+							&mut lease, thread,
+						)
+						.await?
+					};
+				let (mut message, inserted) = posting::post(
+					&self.runtime.store,
+					Some(&self.runtime),
+					&mut lease,
+					thread,
+					input.clone(),
+				)
+				.await?;
+				let mut attachments: Vec<_> = message.attachments.iter_mut().collect();
+				super::readability::annotate(
+					&mut lease,
+					thread,
+					self.runtime.config.deployment.as_str(),
+					&mut attachments,
+				)
+				.await?;
+				let delivered = if let Some(card) = card.filter(|_| inserted) {
+					crate::authorization::execution::conductor::teams::requester_note(
+						lease.access_mut(),
+						&self.runtime,
+						card,
+						&mut message.message,
 					)
 					.await?
+				} else if let Some(root) = root.filter(|_| inserted) {
+					posting::deliver(&self.runtime, &mut lease, root, &message).await?
+				} else {
+					false
 				};
-			let (mut message, inserted) = posting::post(
-				&self.runtime.store,
-				Some(&self.runtime),
-				&mut lease,
-				thread,
-				input,
-			)
-			.await?;
-			let mut attachments: Vec<_> = message.attachments.iter_mut().collect();
-			super::readability::annotate(
-				&mut lease,
-				thread,
-				self.runtime.config.deployment.as_str(),
-				&mut attachments,
-			)
-			.await?;
-			let delivered = if let Some(card) = card.filter(|_| inserted) {
-				crate::authorization::execution::conductor::teams::requester_note(
-					lease.access_mut(),
-					&self.runtime,
-					card,
-					&message.message,
-				)
-				.await?
-			} else if let Some(root) = root.filter(|_| inserted) {
-				posting::deliver(&self.runtime, &mut lease, root, &message).await?
-			} else {
-				false
-			};
-			Ok((message, delivered))
-		}
-		.await;
-		let (message, delivered) = lease.finish(result).await?;
+				Ok((message, delivered))
+			}
+			.await;
+			let result = batch::finish(&mut **lease.access_mut().tx, result).await;
+			lease.finish(result).await
+		})
+		.await?;
 		if delivered {
 			self.runtime.notify.notify_waiters();
 		}

@@ -93,46 +93,7 @@ impl State {
 				if i.status != QueueItemStatus::Running || i.child_task_id != Some(*task) {
 					return Err(Refusal::StaleHolder);
 				}
-				match outcome {
-					Outcome::Completed { summary, acp } => {
-						q.state.record_success(item, summary.clone(), acp.clone())
-					}
-					Outcome::Conflict(error) => q.state.record_fold_conflict(item, error.clone()),
-					Outcome::Failed(error) => {
-						q.state.record_logical_failure(item, error.clone());
-					}
-					Outcome::Retry(error) if i.attempts >= 3 => {
-						let reason = format!(
-							"Failed {} times for infrastructure reasons: {error}",
-							i.attempts
-						);
-						q.state.record_logical_failure(item, reason);
-					}
-					Outcome::Retry(error) => q.state.record_transient_failure(item, error.clone()),
-					Outcome::SignIn {
-						profile,
-						request_id,
-					} => {
-						q.state.record_acp_sign_in_required(
-							item,
-							profile.clone(),
-							request_id.clone(),
-						);
-					}
-					Outcome::Outage {
-						profile,
-						reset_at,
-						reason,
-					} => q.state.record_acp_allowance_exhausted(
-						item,
-						profile,
-						reset_at.clone(),
-						reason.clone(),
-					),
-					Outcome::Reconcile(reason) => {
-						q.state.record_acp_unknown_disconnect(item, reason.clone())
-					}
-				}
+				outcome.settle_item(&mut q.state, item)?;
 				q.settled_trees.push((*task, now));
 				self.last_change_at = Some(now);
 			}
@@ -161,6 +122,48 @@ impl State {
 				}
 			}
 			_ => return Err(Refusal::UnknownQueue),
+		}
+		Ok(())
+	}
+}
+
+impl Outcome {
+	/// Apply the classified outcome after the Journal has checked the running child Task.
+	pub fn settle_item(&self, state: &mut WorkQueueState, item: &str) -> Result<(), Refusal> {
+		let attempts = state.items.get(item).ok_or(Refusal::UnknownItem)?.attempts;
+		match self {
+			Outcome::Completed { summary, acp } => {
+				state.record_success(item, summary.clone(), acp.clone())
+			}
+			Outcome::Conflict(error) => state.record_fold_conflict(item, error.clone()),
+			Outcome::Failed(error) => {
+				state.record_logical_failure(item, error.clone());
+			}
+			Outcome::Retry(error) if attempts >= 3 => {
+				let reason = format!(
+					"Failed {} times for infrastructure reasons: {error}",
+					attempts
+				);
+				state.record_logical_failure(item, reason);
+			}
+			Outcome::Retry(error) => state.record_transient_failure(item, error.clone()),
+			Outcome::SignIn {
+				profile,
+				request_id,
+			} => {
+				state.record_acp_sign_in_required(item, profile.clone(), request_id.clone());
+			}
+			Outcome::Outage {
+				profile,
+				reset_at,
+				reason,
+			} => state.record_acp_allowance_exhausted(
+				item,
+				profile,
+				reset_at.clone(),
+				reason.clone(),
+			),
+			Outcome::Reconcile(reason) => state.record_acp_unknown_disconnect(item, reason.clone()),
 		}
 		Ok(())
 	}

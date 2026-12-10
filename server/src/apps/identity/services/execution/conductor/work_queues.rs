@@ -13,15 +13,16 @@ use crate::{
 	store::Store,
 };
 use aidash_application::ports::subnodes::ManageScope;
+use aidash_domain::topology::journal::{Change as JournalChange, Outcome as JournalOutcome};
 use aidash_domain::{
 	Run, Task,
 	budgets::Gate,
 	deliverable::Completion,
 	goal::{TaskOutcome, Verdict},
-	subnodes::{Allowance, SubnodeId},
+	subnodes::Allowance,
 	topology::{
 		Participant, QueueItemInput, QueueItemSpec, QueueSource, Topology,
-		team::{QueuedSlot, can_enqueue, queued_slots},
+		team::{QueuedSlot, queued_slots},
 		work_queue::{
 			AcpItemMetadata, AcpProfileKey, AcpProfileMode, AggregatedManifest, Congestion,
 			CongestionKind, DispatchAdmission, QueueItemStatus, ScalingChange, ScalingSignals,
@@ -43,6 +44,7 @@ use uuid::Uuid;
 const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 /// Dispatches of one item after which an infrastructure failure counts as a
 /// logical one, so an item that keeps failing for the same reason ends (#1403).
+#[cfg(test)]
 const MAX_ITEM_ATTEMPTS: u32 = 3;
 /// How long a settled item's Task tree stays in the response count, so the
 /// responses it gave just before settling still reach the next pass.
@@ -140,6 +142,39 @@ pub(crate) enum ItemOutcome {
 	},
 }
 
+impl From<ItemOutcome> for JournalOutcome {
+	fn from(outcome: ItemOutcome) -> Self {
+		match outcome {
+			ItemOutcome::Completed {
+				fold_conflict: Some(detail),
+				..
+			} => JournalOutcome::Conflict(detail),
+			ItemOutcome::Completed { summary, acp, .. } => {
+				JournalOutcome::Completed { summary, acp }
+			}
+			ItemOutcome::TransientFailure { error } => JournalOutcome::Retry(error),
+			ItemOutcome::LogicalFailure { error } => JournalOutcome::Failed(error),
+			ItemOutcome::AcpSignInRequired {
+				profile,
+				request_id,
+			} => JournalOutcome::SignIn {
+				profile,
+				request_id,
+			},
+			ItemOutcome::AcpAllowanceExhausted {
+				profile,
+				reset_at,
+				reason,
+			} => JournalOutcome::Outage {
+				profile,
+				reset_at,
+				reason,
+			},
+			ItemOutcome::AcpUnknownDisconnect { detail } => JournalOutcome::Reconcile(detail),
+		}
+	}
+}
+
 /// Result of settling one Work Queue item.
 #[derive(Clone, Debug)]
 pub(crate) struct SettleDecision {
@@ -176,137 +211,62 @@ impl WorkQueueRuntime {
 		self.state.summary()
 	}
 
-	/// Apply item settlement to the Work Queue state machine and emit Prometheus metrics.
-	pub(crate) fn on_item_settled(
+	#[cfg(test)]
+	fn on_item_settled(
 		&mut self,
-		item_id: &str,
+		item: &str,
 		outcome: ItemOutcome,
 		now: DateTime<Utc>,
 	) -> SettleDecision {
-		let queue = self.state.queue.clone();
-		let (child_task, attempts) = self
-			.state
-			.items
-			.get(item_id)
-			.map_or((None, 0), |item| (item.child_task_id, item.attempts));
-		// An item that keeps failing for infrastructure reasons ends instead of
-		// looping (#1403 decision 15).
-		let outcome = match outcome {
-			ItemOutcome::TransientFailure { error } if attempts >= MAX_ITEM_ATTEMPTS => {
-				ItemOutcome::LogicalFailure {
-					error: format!("Failed {attempts} times for infrastructure reasons: {error}"),
-				}
-			}
-			other => other,
-		};
-		let wave = self
-			.state
-			.items
-			.get(item_id)
-			.map(|item| item.wave.clone())
-			.or_else(|| self.state.current_wave.clone())
-			.unwrap_or_default();
-		let mut emit_sign_in_prompt = false;
-		let mut circuit_broken = false;
-
-		match outcome {
-			ItemOutcome::Completed {
-				summary: _,
-				fold_conflict: Some(conflict),
-				..
-			} => {
-				self.state.record_fold_conflict(item_id, conflict);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "fold_conflict"
-				)
-				.increment(1);
-			}
-			ItemOutcome::Completed {
-				summary,
-				fold_conflict: None,
-				acp,
-			} => {
-				self.state.record_success(item_id, summary, acp);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "completed"
-				)
-				.increment(1);
-			}
-			ItemOutcome::TransientFailure { error } => {
-				self.state.record_transient_failure(item_id, error);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "retried"
-				)
-				.increment(1);
-			}
-			ItemOutcome::LogicalFailure { error } => {
-				circuit_broken = self.state.record_logical_failure(item_id, error);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "failed"
-				)
-				.increment(1);
-			}
-			ItemOutcome::AcpSignInRequired {
-				profile,
-				request_id,
-			} => {
-				emit_sign_in_prompt = self
-					.state
-					.record_acp_sign_in_required(item_id, profile, request_id);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "waiting_sign_in"
-				)
-				.increment(1);
-			}
-			ItemOutcome::AcpAllowanceExhausted {
-				profile,
-				reset_at,
-				reason,
-			} => {
-				self.state
-					.record_acp_allowance_exhausted(item_id, &profile, reset_at, reason);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "waiting_outage"
-				)
-				.increment(1);
-			}
-			ItemOutcome::AcpUnknownDisconnect { detail } => {
-				self.state.record_acp_unknown_disconnect(item_id, detail);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "needs_reconciliation"
-				)
-				.increment(1);
-			}
+		let outcome = JournalOutcome::from(outcome);
+		let prior = self.state.sign_in_hold.clone();
+		let child = self.state.items[item].child_task_id;
+		outcome.settle_item(&mut self.state, item).unwrap();
+		if let Some(child) = child {
+			self.settled_trees.push((child, now));
 		}
-
-		if let Some(task) = child_task {
-			self.settled_trees.push((task, now));
-		}
-		emit_queue_gauges(&self.state);
-		let wave_completed = (!wave.is_empty() && self.state.wave_complete(&wave))
-			.then(|| self.state.manifest(&wave));
-		let should_dispatch_more = self.state.runnable_count() > 0;
-		SettleDecision {
-			wave_completed,
-			emit_sign_in_prompt,
-			circuit_broken,
-			should_dispatch_more,
-		}
+		settlement_effects(&self.state, item, &outcome, prior.as_ref())
 	}
+}
+
+fn settlement_effects(
+	queue: &WorkQueueState,
+	item: &str,
+	outcome: &JournalOutcome,
+	prior: Option<&aidash_domain::topology::work_queue::SignInHold>,
+) -> SettleDecision {
+	let record = &queue.items[item];
+	let status = match outcome {
+		JournalOutcome::Completed { .. } => "completed",
+		JournalOutcome::Conflict(_) => "fold_conflict",
+		JournalOutcome::Retry(_) if record.status != QueueItemStatus::Failed => "retried",
+		JournalOutcome::Retry(_) | JournalOutcome::Failed(_) => "failed",
+		JournalOutcome::SignIn { .. } => "waiting_sign_in",
+		JournalOutcome::Outage { .. } => "waiting_outage",
+		JournalOutcome::Reconcile(_) => "needs_reconciliation",
+	};
+	metrics::counter!("aidash_work_queue_items_total","queue"=>queue.queue.clone(),"status"=>status).increment(1);
+	emit_queue_gauges(queue);
+	SettleDecision {
+		emit_sign_in_prompt: matches!(outcome, JournalOutcome::SignIn { .. })
+			&& prior != queue.sign_in_hold.as_ref(),
+		circuit_broken: status == "failed" && queue.circuit_breaker.tripped,
+		wave_completed: queue
+			.wave_complete(&record.wave)
+			.then(|| queue.manifest(&record.wave)),
+		should_dispatch_more: queue.runnable_count() > 0,
+	}
+}
+
+fn sync_queue<'a>(saved: &'a mut Saved, name: &str) -> Result<&'a WorkQueueRuntime> {
+	let current = saved.state.queues.get(name).ok_or(Error::Forbidden)?;
+	let cached = saved.runtime.queues.get_mut(name).ok_or(Error::Forbidden)?;
+	cached.state.clone_from(&current.state);
+	cached.waiter.clone_from(&current.waiter);
+	cached.last_evaluated_at = current.last_evaluated_at;
+	cached.capacity_waiting = current.capacity_waiting;
+	cached.settled_trees.clone_from(&current.settled_trees);
+	Ok(cached)
 }
 
 pub(crate) fn emit_queue_gauges(state: &WorkQueueState) {
@@ -392,11 +352,8 @@ pub(crate) fn sync_queues(
 /// Apply a person's queue limit to the live runtime, from the next dispatch
 /// slot. `None` clears the ceiling and returns the queue to unbounded-but-
 /// scaled slow-start/AIMD. Reports whether a live queue took the edit.
-pub(crate) fn apply_person_limit(
-	runtime: &mut teams::Runtime,
-	queue: &str,
-	limit: Option<u32>,
-) -> bool {
+#[cfg(test)]
+fn apply_person_limit(runtime: &mut teams::Runtime, queue: &str, limit: Option<u32>) -> bool {
 	let Some(existing) = runtime.queues.get_mut(queue) else {
 		return false;
 	};
@@ -412,27 +369,6 @@ pub(crate) fn apply_person_limit(
 	}
 	emit_queue_gauges(&existing.state);
 	true
-}
-
-/// Whether every Work Queue in the team has settled: each declared queue has
-/// received its items and none is still pending, running or waiting out an
-/// outage. A queue that declares a source but holds no items has not started.
-pub(crate) fn settled(document: &Topology, runtime: &teams::Runtime) -> bool {
-	let started = document.load_balancing.iter().all(|lb| {
-		lb.source.is_none()
-			|| runtime
-				.queues
-				.get(&lb.queue)
-				.is_some_and(|queue| !queue.state.items.is_empty())
-	});
-	started
-		&& runtime.queues.values().all(|queue| {
-			queue
-				.state
-				.items
-				.values()
-				.all(|item| item.status.is_terminal())
-		})
 }
 
 /// Set of Participant IDs owned by any declared Work Queue body.
@@ -472,36 +408,38 @@ pub(crate) async fn enqueue(
 		.as_str()
 		.filter(|s| !s.trim().is_empty())
 		.ok_or_else(|| Error::Invalid("A Work Queue name is required.".into()))?;
-	if !can_enqueue(&state.document, caller, queue_name) {
-		return Err(Error::Forbidden);
-	}
+
 	let wave = input.get("wave").and_then(Value::as_str).map(str::to_owned);
 	let specs = parse_enqueue_specs(access, f, card_thread_id, input).await?;
 
-	let entry_seat = {
-		let queue_rt = state
-			.runtime
-			.queues
-			.get_mut(queue_name)
-			.ok_or_else(|| Error::Invalid(format!("Unknown Work Queue {queue_name:?}.")))?;
-		queue_rt.waiter = Some(caller.to_owned());
-		let (wave_id, added) = queue_rt
-			.state
-			.enqueue_wave(wave, specs)
-			.map_err(Error::Invalid)?;
-		// Items start from the enqueuing Participant's Task Layer (#1386).
-		queue_rt.state.set_source_task(&added, run.task_id);
-		metrics::counter!(
-			"aidash_work_queue_items_total",
-			"queue" => queue_name.to_owned(),
-			"status" => "enqueued"
+	let (event, _) = state
+		.append(
+			&mut **access.tx,
+			JournalChange::Enqueued {
+				queue: queue_name.into(),
+				waiter: Some(caller.into()),
+				wave,
+				items: specs.clone(),
+			},
+			format!("{key}:enqueue"),
+			Some(run.task_id),
+			Utc::now(),
 		)
-		.increment(added.len() as u64);
-		emit_queue_gauges(&queue_rt.state);
-		(wave_id, added, queue_rt.slot.entries.iter().next().cloned())
-	};
-	let (wave_id, added, entry_id) = entry_seat;
-	let entry_id = entry_id.ok_or(Error::Forbidden)?;
+		.await?;
+	if let JournalChange::Refused(reason) = event.change {
+		return Ok(json!({"status":"refused","reason":format!("{reason:?}")}));
+	}
+	let queue = sync_queue(state, queue_name)?;
+	let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
+	let wave_id = queue.state.current_wave.clone().ok_or(Error::Forbidden)?;
+	let entry_id = queue
+		.slot
+		.entries
+		.first()
+		.cloned()
+		.ok_or(Error::Forbidden)?;
+	metrics::counter!("aidash_work_queue_items_total","queue"=>queue_name.to_owned(),"status"=>"enqueued").increment(added.len() as u64);
+	emit_queue_gauges(&queue.state);
 	let dispatched = dispatch_queue_batch(
 		access,
 		f,
@@ -511,6 +449,7 @@ pub(crate) async fn enqueue(
 		queue_name,
 		&entry_id,
 		key,
+		Utc::now(),
 	)
 	.await?;
 
@@ -580,26 +519,23 @@ pub(crate) async fn handoff_sources(
 		for spec in &mut specs {
 			spec.instruction = format!("{}\n\nContext: {}", spec.instruction, handoff_instruction);
 		}
-		let (wave_id, added) = {
-			let queue_rt = state
-				.runtime
-				.queues
-				.get_mut(&queue_name)
-				.ok_or(Error::Forbidden)?;
-			queue_rt.waiter = None;
-			let (wave_id, added) = queue_rt
-				.state
-				.enqueue_wave(None, specs)
-				.map_err(Error::Invalid)?;
-			metrics::counter!(
-				"aidash_work_queue_items_total",
-				"queue" => queue_name.clone(),
-				"status" => "enqueued"
+		state
+			.change(
+				&mut **access.tx,
+				JournalChange::Enqueued {
+					queue: queue_name.clone(),
+					waiter: None,
+					wave: None,
+					items: specs.clone(),
+				},
+				format!("{key}:source:{queue_name}"),
 			)
-			.increment(added.len() as u64);
-			emit_queue_gauges(&queue_rt.state);
-			(wave_id, added)
-		};
+			.await?;
+		let queue = sync_queue(state, &queue_name)?;
+		let wave_id = queue.state.current_wave.clone().ok_or(Error::Forbidden)?;
+		let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
+		metrics::counter!("aidash_work_queue_items_total","queue"=>queue_name.clone(),"status"=>"enqueued").increment(added.len() as u64);
+		emit_queue_gauges(&queue.state);
 		let batch = dispatch_queue_batch(
 			access,
 			f,
@@ -609,6 +545,7 @@ pub(crate) async fn handoff_sources(
 			&queue_name,
 			&entry_id,
 			key,
+			Utc::now(),
 		)
 		.await?;
 		f.store
@@ -640,10 +577,10 @@ async fn dispatch_queue_batch(
 	queue_name: &str,
 	entry_id: &str,
 	key: &str,
+	now: DateTime<Utc>,
 ) -> Result<Vec<Uuid>> {
 	let subnode_id = state.subnode.ok_or(Error::Forbidden)?;
 	let entry_team = resolve_participant_ref(&state.document, entry_id)?;
-	let now = Utc::now();
 	// Ask the Budgets only when an item could start: the gate reads every
 	// covering Budget.
 	let wants_items = state
@@ -680,21 +617,17 @@ async fn dispatch_queue_batch(
 		let queue_rt = state
 			.runtime
 			.queues
-			.get_mut(queue_name)
+			.get(queue_name)
 			.ok_or(Error::Forbidden)?;
-		let ids = queue_rt.state.next_dispatch_batch(DispatchAdmission {
+		let mut proposed = queue_rt.state.clone();
+		let ids = proposed.next_dispatch_batch(DispatchAdmission {
 			budget_refused,
 			capacity_waiting: queue_rt.capacity_waiting,
 			now,
 		});
-		// The first pass reads from the first dispatch, not from a fixed 5 s
-		// back, so the responses given before it still count.
-		if !ids.is_empty() {
-			queue_rt.last_evaluated_at.get_or_insert(now);
-		}
 		ids.into_iter()
 			.filter_map(|id| {
-				queue_rt.state.items.get(&id).map(|rec| SpawnItem {
+				proposed.items.get(&id).map(|rec| SpawnItem {
 					criteria: balancing.effective_criteria(&rec.spec).to_owned(),
 					id,
 					spec: rec.spec.clone(),
@@ -710,6 +643,7 @@ async fn dispatch_queue_batch(
 	}
 
 	let doc_json = serde_json::to_string(&state.document)?;
+	let mut taken = BTreeMap::new();
 	let mut spawned = Vec::with_capacity(items_to_spawn.len());
 	for SpawnItem {
 		id: item_id,
@@ -762,13 +696,27 @@ async fn dispatch_queue_batch(
 			)
 			.await?;
 		}
-		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
-			queue_rt.state.bind_child_task(&item_id, child_task_id);
-			emit_queue_gauges(&queue_rt.state);
-		}
+		taken.insert(item_id, child_task_id);
 		spawned.push(child_task_id);
 	}
-	let _ = card_thread_id;
+	let (taken_event, _) = state
+		.append(
+			&mut **management.access.tx,
+			JournalChange::Taken {
+				queue: queue_name.into(),
+				tasks: taken,
+				budget_refused,
+			},
+			format!("taken:{card_thread_id}:{}", spawned[0]),
+			None,
+			now,
+		)
+		.await?;
+	if let JournalChange::Refused(reason) = taken_event.change {
+		return Err(Error::Conflict(format!("Dispatch refused: {reason:?}")));
+	}
+
+	emit_queue_gauges(&sync_queue(state, queue_name)?.state);
 	Ok(spawned)
 }
 
@@ -796,7 +744,9 @@ fn resolve_participant_ref(
 		Participant::ExternalAgent { external_agent, .. } => external_agent.as_str(),
 		_ => return Err(Error::Forbidden),
 	};
-	super::reference(raw).ok_or(Error::Forbidden)
+	aidash_domain::registry::EntityRef::parse_short(raw)
+		.filter(|reference| !reference.is_latest())
+		.ok_or(Error::Forbidden)
 }
 
 fn item_task_instruction(
@@ -1131,23 +1081,9 @@ pub(crate) async fn settle_in_tx(
 	let Some(root_thread_id) = card_thread else {
 		return Ok(());
 	};
-	// Lock the Card row in the same order as Conductor operations.
-	let topology_val: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("topology"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-			.and_where(Expr::col("deleted_at").is_null())
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?
-	.flatten();
-	let Some(topology_val) = topology_val else {
+	let Some(mut state) = super::journal::read(&mut **tx, root_thread_id).await? else {
 		return Ok(());
 	};
-	let mut state: Saved = serde_json::from_value(topology_val)?;
 	let target = state.runtime.queues.iter().find_map(|(q_name, q)| {
 		q.state
 			.items
@@ -1162,16 +1098,24 @@ pub(crate) async fn settle_in_tx(
 	};
 
 	let outcome = classify_outcome(completion);
-	state.runtime.last_change_at = Some(chrono::Utc::now());
-	let (decision, waiter) = {
-		let queue_rt = state
-			.runtime
-			.queues
-			.get_mut(&queue_name)
-			.ok_or(Error::Forbidden)?;
-		let decision = queue_rt.on_item_settled(&item_id, outcome, Utc::now());
-		(decision, queue_rt.waiter.clone())
-	};
+	let settled = JournalOutcome::from(outcome);
+	let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
+	state
+		.change(
+			&mut **tx,
+			JournalChange::Settled {
+				queue: queue_name.clone(),
+				item: item_id.clone(),
+				task: task.id,
+				outcome: settled.clone(),
+			},
+			format!("settled:{}", task.id),
+		)
+		.await?;
+	state.runtime.last_change_at = state.state.last_change_at;
+	let queue = sync_queue(&mut state, &queue_name)?;
+	let decision = settlement_effects(&queue.state, &item_id, &settled, prior_hold.as_ref());
+	let waiter = queue.waiter.clone();
 
 	store
 		.event(
@@ -1215,7 +1159,7 @@ pub(crate) async fn settle_in_tx(
 	if state.runtime.stopped.is_none()
 		&& teams::is_settled(&state)
 		&& let Some(conductor) = state.runtime.conductor
-		&& let Some(name) = plan::card_name(&mut **tx, conductor, root_thread_id).await?
+		&& let Some(name) = plan::subnode_name(&mut **tx, conductor, root_thread_id).await?
 	{
 		teams::complete_returned_members(store, tx, &mut state, None).await?;
 		if state.runtime.members.is_empty() {
@@ -1229,20 +1173,12 @@ pub(crate) async fn settle_in_tx(
 					"{}plan-task:{name}:finished",
 					aidash_domain::run_input::TEAM_NOTICE_PREFIX
 				),
+				state.cause(),
 			)
 			.await?;
 		}
 	}
 
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("topology"), serde_json::to_value(&state)?)
-			.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **tx)
-	.await?;
 	Ok(())
 }
 
@@ -1274,7 +1210,16 @@ async fn deliver_manifest_in(
 		manifest.queue,
 		manifest.wave
 	);
-	deliver_notice_in(store, tx, root_thread_id, run_id, &content, key).await
+	deliver_notice_in(
+		store,
+		tx,
+		root_thread_id,
+		run_id,
+		&content,
+		key,
+		state.cause(),
+	)
+	.await
 }
 
 /// Put a system notice into `root_thread_id` and admit it to the input ledger
@@ -1286,11 +1231,20 @@ async fn deliver_notice_in(
 	run_id: Uuid,
 	content: &str,
 	key: String,
+	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
 	let _receiver = RunInput::locked_run(&mut **tx, run_id).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
-	let (message, _) =
-		Message::append_keyed(&mut **tx, root_thread_id, "system", content, &key, None).await?;
+	let (message, _) = Message::append_caused(
+		&mut **tx,
+		root_thread_id,
+		"system",
+		content,
+		&key,
+		None,
+		cause,
+	)
+	.await?;
 	RunInput::team_message(
 		&mut **tx,
 		store.deployment.as_str(),
@@ -1349,10 +1303,10 @@ pub(crate) async fn dispatch_pending_for_thread(
 	let (Some(root_thread_id), Some(creator_run_id)) = (card_thread, subnode_creator) else {
 		return Ok(());
 	};
-	card_pass(f, scope, root_thread_id, creator_run_id, false).await
+	card_pass(f, scope, root_thread_id, creator_run_id, None).await
 }
 
-/// One pass over a Card's Work Queues under the Card lock: with `evaluate`,
+/// One pass over a Subnode's Work Queues. During evaluation,
 /// first read each queue's signals and scale it (#1403), then start the items
 /// the queue now admits.
 async fn card_pass(
@@ -1360,8 +1314,22 @@ async fn card_pass(
 	scope: &aidash_application::tenancy::TenancyScope,
 	root_thread_id: Uuid,
 	creator_run_id: Uuid,
-	evaluate: bool,
+	evaluate_at: Option<DateTime<Utc>>,
 ) -> Result<()> {
+	use crate::apps::execution::models::subnode_journal::batch;
+	batch::retry!(async {
+		subnode_pass_once(f, scope, root_thread_id, creator_run_id, evaluate_at).await
+	})
+	.await
+}
+async fn subnode_pass_once(
+	f: &Federation,
+	scope: &aidash_application::tenancy::TenancyScope,
+	root_thread_id: Uuid,
+	creator_run_id: Uuid,
+	evaluate_at: Option<DateTime<Utc>>,
+) -> Result<()> {
+	use crate::apps::execution::models::subnode_journal::batch;
 	let creator_run = match f.store.run(scope, creator_run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(()),
@@ -1375,32 +1343,36 @@ async fn card_pass(
 	// Scaling changes are counted only once the pass commits (#1455).
 	let mut changes: Vec<(String, ScalingChange)> = Vec::new();
 	let result: Result<()> = async {
-		if evaluate {
-			// The evaluation pass never waits on a lock: a busy Card is
-			// skipped until the next tick instead of holding up every other
-			// Card behind the statement timeout (#1455).
-			native::query(&format!(
-				"SET LOCAL lock_timeout = '{}ms'",
-				EVALUATION_LOCK_TIMEOUT.as_millis()
-			))
-			.execute(&mut **access.tx)
-			.await?;
-			// Another replica or a settlement holds the Card: leave it to them.
-			if !try_lock_open_root(&mut access, root_thread_id).await? {
-				return Ok(());
-			}
-		} else {
-			teams::lock_root(&mut access, root_thread_id).await?;
+		batch::begin(&mut **access.tx).await?;
+		if !teams::root_is_open(&mut access, root_thread_id).await? {
+			return Ok(());
 		}
 		let Some(mut state) = super::saved(&mut access, root_thread_id).await? else {
 			return Ok(());
 		};
-		if evaluate {
+		if let Some(now) = evaluate_at {
 			let tenant = access.identity.tenant.clone();
-			let now = Utc::now();
+			let mut observations = Vec::new();
 			for queue_rt in state.runtime.queues.values_mut() {
-				let change = evaluate_queue(access.tx.native_mut(), &tenant, queue_rt, now).await?;
+				let (change, signals) =
+					evaluate_queue(access.tx.native_mut(), &tenant, queue_rt, now).await?;
+				if let Some(signals) = signals {
+					observations.push(JournalChange::Evaluated {
+						queue: queue_rt.state.queue.clone(),
+						signals,
+						capacity_waiting: queue_rt.capacity_waiting,
+					});
+				}
 				changes.push((queue_rt.state.queue.clone(), change));
+			}
+			for observation in observations {
+				let key = format!("evaluate:{}:{}", now, state.state.sequence);
+				let (event, _) = state
+					.append(&mut **access.tx, observation, key, None, now)
+					.await?;
+				if matches!(event.change, JournalChange::Refused(_)) {
+					return Err(Error::Conflict("Work Queue evaluation raced".into()));
+				}
 			}
 		}
 		let pending_queues: Vec<(String, String)> = state
@@ -1416,7 +1388,7 @@ async fn card_pass(
 					.map(|entry| (name.clone(), entry.clone()))
 			})
 			.collect();
-		if pending_queues.is_empty() && !evaluate {
+		if pending_queues.is_empty() && evaluate_at.is_none() {
 			return Ok(());
 		}
 		for (queue_name, entry_id) in pending_queues {
@@ -1430,21 +1402,14 @@ async fn card_pass(
 				&queue_name,
 				&entry_id,
 				&key,
+				evaluate_at.unwrap_or_else(Utc::now),
 			)
 			.await?;
 		}
-		native::query(
-			&Query::update()
-				.table(Alias::new("threads"))
-				.value(Alias::new("topology"), serde_json::to_value(&state)?)
-				.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **access.tx)
-		.await?;
 		Ok(())
 	}
 	.await;
+	let result = batch::finish(&mut **access.tx, result).await;
 	access.finish(result).await?;
 	for (queue, change) in changes {
 		emit_scale_change(&queue, change);
@@ -1452,30 +1417,9 @@ async fn card_pass(
 	Ok(())
 }
 
-/// Lock an open Card for update, or report that another transaction holds it.
-async fn try_lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
-	Ok(native::query(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(root)))
-			.and_where(Expr::col("deleted_at").is_null())
-			.and_where(Expr::col("closed_at").is_null())
-			.and_where(Expr::col("archived_at").is_null())
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **access.tx)
-	.await?
-	.is_some())
-}
-
 /// How often the server evaluates the Work Queues that have items to scale or
 /// start (#1403 decision 18).
 pub(crate) const EVALUATION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-/// How long an evaluation pass may wait for one lock before it skips the Card.
-const EVALUATION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The longest a pass reads back, however long a queue went unevaluated.
 const MAX_EVALUATION_LOOKBACK: chrono::Duration = chrono::Duration::seconds(60);
 
@@ -1486,7 +1430,7 @@ async fn evaluate_queue(
 	tenant: &str,
 	queue_rt: &mut WorkQueueRuntime,
 	now: DateTime<Utc>,
-) -> Result<ScalingChange> {
+) -> Result<(ScalingChange, Option<ScalingSignals>)> {
 	let active = queue_rt.state.items.values().any(|item| {
 		matches!(
 			item.status,
@@ -1494,7 +1438,7 @@ async fn evaluate_queue(
 		)
 	});
 	if queue_rt.state.stopped || !active {
-		return Ok(ScalingChange::Unchanged);
+		return Ok((ScalingChange::Unchanged, None));
 	}
 	let since = queue_rt.last_evaluated_at.map_or(
 		now - chrono::Duration::from_std(EVALUATION_INTERVAL).unwrap_or_default(),
@@ -1536,14 +1480,12 @@ async fn evaluate_queue(
 		chrono::Duration::from_std(EVALUATION_INTERVAL * 3).unwrap_or_default(),
 		now,
 	);
-	let change = queue_rt.state.evaluate(
-		ScalingSignals {
-			responses: read.responses,
-			congestion,
-			window_full: queue_rt.state.window_full(),
-		},
-		now,
-	);
+	let signals = ScalingSignals {
+		responses: read.responses,
+		congestion,
+		window_full: queue_rt.state.window_full(),
+	};
+	let change = queue_rt.state.evaluate(signals, now);
 	queue_rt.capacity_waiting = read.capacity_waiting;
 	queue_rt.last_evaluated_at = Some(now);
 	// A tree that settled before `since` has given all its responses.
@@ -1551,7 +1493,7 @@ async fn evaluate_queue(
 		.settled_trees
 		.retain(|(_, at)| now - *at < SETTLED_TREE_KEEP);
 	emit_queue_gauges(&queue_rt.state);
-	Ok(change)
+	Ok((change, Some(signals)))
 }
 
 fn emit_scale_change(queue: &str, change: ScalingChange) {
@@ -1578,10 +1520,11 @@ fn emit_scale_change(queue: &str, change: ScalingChange) {
 /// The server loop of #1403 decision 18: evaluate every open Card whose Work
 /// Queues have pending or running items.
 ///
-/// Discovery is a JSONB predicate over `threads.topology` limited to open
-/// Cards that have a saved Topology; no marker column exists for it. Every
-/// replica runs it; the SKIP LOCKED Card lock keeps one Card to one evaluator.
 pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
+	evaluation_pass_at(f, Utc::now()).await
+}
+
+pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Result<()> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	const PAGE: u64 = 64;
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::WorkQueueEvaluation);
@@ -1594,9 +1537,13 @@ pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
 			.and_where(Expr::col("deleted_at").is_null())
 			.and_where(Expr::col("closed_at").is_null())
 			.and_where(Expr::col("archived_at").is_null())
-			.and_where(Expr::col("topology").is_not_null())
-			.and_where(Expr::cust(
-				r#"topology @@ '($.runtime.queues.*.state.items.*.status == "pending") || ($.runtime.queues.*.state.items.*.status == "running")'::jsonpath"#,
+			.and_where(Expr::exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from(Alias::new("subnode_journal_items"))
+					.and_where(Expr::col("subnode").eq(Expr::col(("threads", "id"))))
+					.and_where(Expr::col("status").is_in(["pending", "running"]))
+					.to_owned(),
 			))
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 			.limit(PAGE);
@@ -1611,7 +1558,7 @@ pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
 			let id: Uuid = row.try_get("id")?;
 			let tenant: String = row.try_get("tenant")?;
 			after = Some(id);
-			match evaluate_card(f, &tenant, id).await {
+			match evaluate_card(f, &tenant, id, now).await {
 				Ok(()) => {}
 				// A lock timeout or another transient failure: the next tick
 				// evaluates this Card again (#1455).
@@ -1630,26 +1577,20 @@ pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
 }
 
 /// Evaluate one Card's queues in the Card's Tenant scope.
-async fn evaluate_card(f: &Federation, tenant: &str, root_thread_id: Uuid) -> Result<()> {
+async fn evaluate_card(
+	f: &Federation,
+	tenant: &str,
+	root_thread_id: Uuid,
+	now: DateTime<Utc>,
+) -> Result<()> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	let creator: Option<Uuid> = {
 		let mut tx = f.store.pool.begin(&scope).await?;
 		// Only the Subnode is needed here, so only it is read: evaluation must
 		// not depend on the rest of the document's shape.
-		let subnode: Option<Value> = native::query_scalar(
-			&Query::select()
-				.expr(Expr::cust("topology -> 'subnode'"))
-				.from(Alias::new("threads"))
-				.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?
-		.flatten();
-		let subnode = subnode
-			.map(serde_json::from_value::<Option<SubnodeId>>)
-			.transpose()?
-			.flatten();
+		let subnode = super::journal::read(&mut *tx, root_thread_id)
+			.await?
+			.and_then(|s| s.subnode);
 		let creator = match subnode {
 			Some(subnode) => {
 				native::query_scalar(
@@ -1671,7 +1612,7 @@ async fn evaluate_card(f: &Federation, tenant: &str, root_thread_id: Uuid) -> Re
 	let Some(creator_run_id) = creator else {
 		return Ok(());
 	};
-	card_pass(f, &scope, root_thread_id, creator_run_id, true).await
+	card_pass(f, &scope, root_thread_id, creator_run_id, Some(now)).await
 }
 
 /// Close every Work Queue of the team on `root_thread_id` and return the child
@@ -1683,38 +1624,27 @@ pub(crate) async fn close_queues(
 	root_thread_id: Uuid,
 	reason: &str,
 ) -> Result<Vec<Uuid>> {
-	let topology_val: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("topology"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?
-	.flatten();
-	let Some(topology_val) = topology_val else {
-		return Ok(Vec::new());
+	let Some(mut state) = super::journal::read(tx, root_thread_id).await? else {
+		return Ok(vec![]);
 	};
-	let mut state: Saved = serde_json::from_value(topology_val)?;
-	if state.runtime.queues.is_empty() {
-		return Ok(Vec::new());
+	if state.runtime.queues.is_empty() || state.runtime.queues.values().all(|q| q.state.stopped) {
+		return Ok(vec![]);
 	}
-	let mut running_tasks = Vec::new();
-	for queue_rt in state.runtime.queues.values_mut() {
-		running_tasks.extend(queue_rt.state.close(reason));
-		emit_queue_gauges(&queue_rt.state);
-	}
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("topology"), serde_json::to_value(&state)?)
-			.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(tx)
-	.await?;
+	let running_tasks = state
+		.runtime
+		.queues
+		.values_mut()
+		.flat_map(|q| q.state.close(reason))
+		.collect();
+	state
+		.change(
+			tx,
+			JournalChange::QueuesClosed {
+				reason: reason.into(),
+			},
+			format!("queues-closed:{}", state.revision),
+		)
+		.await?;
 	Ok(running_tasks)
 }
 
@@ -1744,6 +1674,7 @@ pub(crate) async fn live_runs(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aidash_domain::topology::team::can_enqueue;
 	use aidash_domain::{
 		deliverable::Completion,
 		goal::Judgment,

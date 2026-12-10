@@ -247,6 +247,36 @@ impl super::StepAuthority {
 /// instead of waiting for the loop. Not a production entry point: no route
 /// calls it.
 #[doc(hidden)]
-pub async fn work_queue_evaluation_pass(f: &Federation) -> Result<()> {
-	conductor::work_queues::evaluation_pass(f).await
+pub async fn work_queue_evaluation_pass(
+	f: &Federation,
+	now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+	conductor::work_queues::evaluation_pass_at(f, now).await
+}
+
+/// Exercise Graph View reads with a resolved remote Participant and physical links.
+pub async fn replace_projected_topology(
+	f: &Federation,
+	thread: Uuid,
+	document: aidash_domain::topology::Topology,
+	links: std::collections::BTreeMap<String, Uuid>,
+) -> Result<()> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
+	let mut tx = f.store.pool.begin(&scope).await?;
+	let mut saved = conductor::journal::read(&mut *tx, thread)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	let mut applied = saved.state.topology.clone().ok_or(Error::Forbidden)?;
+	applied.document = document;
+	applied.links = links;
+	let key = format!("graph-revision-{}", saved.revision + 1);
+	saved
+		.change(
+			&mut *tx,
+			aidash_domain::topology::journal::Change::TopologyApplied(applied),
+			key,
+		)
+		.await?;
+	tx.commit().await?;
+	Ok(())
 }

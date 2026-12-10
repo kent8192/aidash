@@ -15,6 +15,14 @@ pub async fn activate(
 	requested: &Request,
 	validation: &DefinitionValidation,
 ) -> Result<()> {
+	crate::subnode_journal::retry(|| activate_once(repository, requested, validation)).await
+}
+
+async fn activate_once(
+	repository: &dyn GenerationProvisioning,
+	requested: &Request,
+	validation: &DefinitionValidation,
+) -> Result<()> {
 	// The Task's Read dependencies may need other Nodes, which cannot be asked
 	// under the exclusive lock; a shared lease checks them first. A real refusal
 	// is the admission denial it always was; a Node that did not answer leaves
@@ -100,6 +108,15 @@ pub async fn activate_in(
 }
 
 pub async fn terminal(
+	repository: &dyn GenerationProvisioning,
+	requested: &Request,
+	status: &str,
+	reason: &str,
+) -> Result<()> {
+	crate::subnode_journal::retry(|| terminal_once(repository, requested, status, reason)).await
+}
+
+async fn terminal_once(
 	repository: &dyn GenerationProvisioning,
 	requested: &Request,
 	status: &str,

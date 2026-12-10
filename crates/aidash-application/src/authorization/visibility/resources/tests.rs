@@ -28,6 +28,9 @@ fn task() -> Task {
 }
 fn message(id: u128, sender: &str) -> Message {
 	Message {
+		causing_event: None,
+		dedup_key: None,
+		trace_id: None,
 		id: Uuid::from_u128(id),
 		thread_id: Uuid::from_u128(2),
 		sender: sender.into(),

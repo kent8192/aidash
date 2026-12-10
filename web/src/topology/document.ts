@@ -8,7 +8,7 @@ export type Member = {
   | { agent: string }
   | { external_agent: string }
   | { person: string }
-  | { node: string }
+  | { node: string; agent?: string }
 );
 export type QueuedShape = {
   queue: string;
@@ -87,12 +87,12 @@ export type Topology = {
   load_balancing?: LoadBalancing[];
 };
 export const memberKind = (p: Member) =>
-  "agent" in p
-    ? "agent"
-    : "external_agent" in p
-      ? "external_agent"
-      : "node" in p
-        ? "node"
+  "node" in p
+    ? "node"
+    : "agent" in p
+      ? "agent"
+      : "external_agent" in p
+        ? "external_agent"
         : "person";
 export const wakeName = (w: Wake) =>
   typeof w === "string" ? w : "moderator · " + w.moderator;

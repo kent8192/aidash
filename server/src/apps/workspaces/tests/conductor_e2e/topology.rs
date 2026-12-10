@@ -1708,3 +1708,311 @@ async fn a_second_goal_does_not_hand_the_request_over_again(
 		"Check the report and its dates."
 	);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn latest_topology_pins_the_current_stable_carried_approval(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut topology = document();
+	topology["participants"][0]["agent"] = json!("research@latest");
+	let script = || {
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":topology.to_string()})),
+			ask_user("Which report?"),
+		]
+	};
+	let scenario = Scenario::open(&fixture, false, script()).await;
+	scenario.until(RunPhase::Waiting).await;
+	assert_eq!(
+		scenario.card().await["topology"]["document"]["participants"][0]["agent"],
+		"research@1.0.0"
+	);
+
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let applied:Value=sqlx::query_scalar("SELECT event->'change'->'topology_applied' FROM subnode_journal_events WHERE subnode = $1 AND event->'change' ? 'topology_applied' ORDER BY sequence DESC LIMIT 1")
+ .bind(scenario.thread).fetch_one(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(
+		applied["document"]["participants"][0]["agent"],
+		"research@1.0.0"
+	);
+	assert_eq!(applied["bindings"]["worker"]["agent"]["version"], "1.0.0");
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, approval) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog",
+		json!({"node":node,"entry":{"id":"research","version":"1.0.0"},"enabled":true,
+			"expected_revision":1,"carry_over":true,"scope":"node"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approval}");
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut agent = scenario
+		.runtime
+		.registry
+		.get(&tenant, "research", "1.0.0")
+		.await
+		.unwrap();
+	agent.binding_normalization = None;
+	for version in ["1.1.0", "1.2.0-rc.1"] {
+		agent.version = version.into();
+		let (status, response) = common::post(
+			&scenario.app,
+			&scenario.token,
+			"/api/registry",
+			json!(agent),
+		)
+		.await;
+		assert_eq!(status, 200, "{response}");
+		if version == "1.1.0" {
+			assert!(
+				response["carry_results"]
+					.as_array()
+					.unwrap()
+					.iter()
+					.any(|result| result["carried"] == true),
+				"{response}"
+			);
+		} else {
+			let (status, approval) = common::post(
+				&scenario.app, &scenario.token,"/api/authorization/acme/catalog/approvals",
+				json!({"node":node,"approvals":[{"entry":{"id":"research","version":version},"expected_revision":0,"enabled":true}]}),
+			).await;
+			assert_eq!(status, 200, "{approval}");
+		}
+	}
+	assert_eq!(
+		scenario.card().await["topology"]["document"]["participants"][0]["agent"],
+		"research@1.0.0"
+	);
+
+	let mut binding = agent.clone();
+	binding.id = "latest-tool-registration".into();
+	binding.version = "1.0.0".into();
+	binding.config["bindings"][0]["target"]["version"] = json!("latest");
+	let (status, registered) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/registry",
+		json!(binding),
+	)
+	.await;
+	assert_eq!(status, 200, "{registered}");
+	assert_eq!(
+		registered["config"]["bindings"][0]["target"]["version"],
+		"1.0.0"
+	);
+	let stored = scenario
+		.runtime
+		.registry
+		.get(&tenant, &binding.id, &binding.version)
+		.await
+		.unwrap();
+	assert_eq!(stored.config["bindings"][0]["target"]["version"], "1.0.0");
+
+	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
+	let (status, saved) = admin
+		.send(
+			"PUT",
+			"/api/tenants/acme/conductor-model",
+			json!({"task_model":{"model":{"id":"model"}}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{saved}");
+	assert_eq!(saved["task_model"]["model"]["version"], "latest");
+
+	let (status, opened) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/threads",
+		json!({"request":"Check a second report.","node":node}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	assert_eq!(opened["task"]["task_model"]["model"]["version"], "1.0.0");
+	let thread = serde_json::from_value(opened["id"].clone()).unwrap();
+	let run = scenario
+		.runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|candidate| candidate.thread_id == thread)
+		.unwrap()
+		.id;
+	scenario.responses.lock().unwrap().extend(script());
+	let next = Scenario {
+		thread,
+		run,
+		..scenario
+	};
+	next.until(RunPhase::Waiting).await;
+	assert_eq!(
+		next.card().await["topology"]["document"]["participants"][0]["agent"],
+		"research@1.1.0"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_named_node_seat_runs_the_receivers_visible_agent(
+	#[future(awt)]
+	#[from(common::native_peer)]
+	home: common::PeerFixture,
+	#[future(awt)]
+	#[from(common::native_peer)]
+	#[with("aidash://named-agent-receiver")]
+	receiver: common::PeerFixture,
+) {
+	let (a, _, _) = home.runtime.parts();
+	let (b, _, _) = receiver.runtime.parts();
+	let an = NodeAddress::derived(a.config.deployment.as_str(), "acme");
+	let bn = NodeAddress::derived(b.config.deployment.as_str(), "acme");
+	let selected = |agent| {
+		let mut team = document();
+		team["participants"][0] =
+			json!({"id":"worker","node":bn,"agent":agent,"why":"The receiver owns the work."});
+		team
+	};
+	let scenario = Scenario::open_on(
+		a.clone(),
+		home.application.clone(),
+		false,
+		false,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call(
+				"topology_check",
+				json!({"document": selected("unknown").to_string()}),
+			),
+			call(
+				"topology_apply",
+				json!({"document": selected("research").to_string()}),
+			),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+		],
+		Start::Design,
+	)
+	.await;
+	b.store
+		.keyless
+		.declare_hosted_origin_of(&scenario._provider.url)
+		.unwrap();
+	common::bootstrap_subject(&b, &receiver.application, &scenario._provider.url).await;
+	common::register_pair(
+		(&a, &home.application, "acme"),
+		(&b, &receiver.application, "acme"),
+	)
+	.await;
+	let credential = common::issued_credential(&b.store, "acme", "alice").await;
+	let (status, body) = common::set_peer_mapping(&b, "acme", "alice", json!({
+		"node":bn.node,"source_node":an,"source_subject":"alice","credential_id":credential["credential"]["id"],
+		"enabled":true,"expected_revision":0
+	})).await;
+	assert_eq!(status, 200, "{body}");
+	for (f, local, other) in [(&a, &an, &bn), (&b, &bn, &an)] {
+		let admin = common::BrowserMapping::new(f, "acme", "alice").await;
+		let other = other.to_string().replace(':', "%3A").replace('/', "%2F");
+		let path = format!(
+			"/api/tenants/acme/nodes/{}/registrations/{other}/tool-lists",
+			local.node
+		);
+		let (status, body) = admin
+			.send(
+				"PUT",
+				&path,
+				json!({"revision":1,"request":{"tools":["*"],"hosts":[]},"allowance":["*"],"block":[]}),
+			)
+			.await;
+		assert_eq!(status, 200, "{body}");
+	}
+
+	let waiting = scenario
+		.advance_until(|run| common::awaited_tool_call(run).is_some())
+		.await;
+	let (approval, _) = common::awaited_tool_call(&waiting).unwrap();
+	assert_violation(
+		&result_of(&scenario, 1),
+		"named_entities",
+		"node_agent_unavailable",
+		"visible",
+	);
+	let (status, decision) =
+		common::decide_tool_call(&scenario.app, &scenario.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decision}");
+	let worker = Harness { federation: a };
+	for _ in 0..45 {
+		let runs = b.store.runs(&TEST_FIXTURE).await.unwrap();
+		if let Some(run) = runs.iter().find(|run| run.agent_id == "research") {
+			assert_eq!(run.agent_version, "1.0.0");
+			let mut receiver_tx = b.store.pool.fixture_driver().begin().await.unwrap();
+			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+				.execute(&mut *receiver_tx)
+				.await
+				.unwrap();
+			let handoff: Value = sqlx::query_scalar(
+				"SELECT description->'node_handoff' FROM authorization_remote_admissions WHERE id=$1",
+			)
+			.bind(run.id)
+			.fetch_one(&mut *receiver_tx)
+			.await
+			.unwrap();
+			receiver_tx.commit().await.unwrap();
+			assert_eq!(handoff["trace_id"], json!(scenario.thread));
+			let mut home_tx = scenario
+				.runtime
+				.store
+				.pool
+				.fixture_driver()
+				.begin()
+				.await
+				.unwrap();
+			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+				.execute(&mut *home_tx)
+				.await
+				.unwrap();
+			let cause: Value = sqlx::query_scalar(
+				"SELECT event FROM subnode_journal_events WHERE subnode=$1 AND sequence=$2 AND dedup_key=$3",
+			)
+			.bind(scenario.thread)
+			.bind(handoff["causing_event"].as_i64().unwrap())
+			.bind(handoff["dedup_key"].as_str().unwrap())
+			.fetch_one(&mut *home_tx)
+			.await
+			.unwrap();
+			home_tx.commit().await.unwrap();
+			assert!(cause["change"]["routed"].get("handed_off").is_some());
+			assert_eq!(cause["trace_id"], handoff["trace_id"]);
+
+			assert_eq!(
+				scenario.card().await["topology"]["document"]["participants"][0]["agent"],
+				"research@1.0.0"
+			);
+			assert!(
+				runs.iter()
+					.all(|run| run.agent_id != aidash_domain::tool::conductor::ID)
+			);
+			return;
+		}
+		tick(&worker).await;
+	}
+	panic!("the receiving Node must start the named Agent");
+}

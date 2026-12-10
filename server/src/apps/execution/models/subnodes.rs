@@ -405,7 +405,8 @@ impl SubnodeOperationReceipt {
 		Self::objects()
 			.insert_with_executor(tx, &row)
 			.await
-			.map_err(framework)?;
+			.map_err(framework)
+			.map_err(super::subnode_journal::batch::receipt_error)?;
 		Ok(())
 	}
 }

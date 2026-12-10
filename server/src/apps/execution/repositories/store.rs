@@ -2365,21 +2365,24 @@ impl Store {
 		remote_run_fence: Option<(Uuid, i64)>,
 		abandon: &[Uuid],
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
-		let mut tx = self.pool.begin(scope).await?;
-		let result = self
-			.complete_in(
-				&mut tx,
-				id,
-				owner,
-				key,
-				completion,
-				publication,
-				remote_run_fence,
-				abandon,
-			)
-			.await?;
-		tx.commit().await?;
-		Ok(result)
+		crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&self.pool,
+			scope,
+			async |tx| {
+				self.complete_in(
+					tx,
+					id,
+					owner,
+					key,
+					completion,
+					publication,
+					remote_run_fence,
+					abandon,
+				)
+				.await
+			},
+		)
+		.await
 	}
 	// Preserve the existing fenced store contract while sharing the caller authority transaction.
 	#[allow(clippy::too_many_arguments)]
@@ -4145,9 +4148,12 @@ impl Store {
 		id: Uuid,
 		action: RunControlAction,
 	) -> Result<RunInspection> {
-		let mut tx = self.pool.begin(scope).await?;
-		let run = self.control_in(&mut tx, id, action).await?;
-		tx.commit().await?;
+		let run = crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&self.pool,
+			scope,
+			async |tx| self.control_in(tx, id, action).await,
+		)
+		.await?;
 		self.run_control_committed(run.id, run.control);
 		Ok(run)
 	}
