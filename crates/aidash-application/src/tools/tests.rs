@@ -533,6 +533,12 @@ async fn journal_fallback_searches_and_reads_only_the_requested_range(fixture: F
 		.unwrap();
 	assert_eq!(first["results"].as_array().unwrap().len(), 20);
 	assert_eq!(first["next_cursor"], "20");
+	// Strict model outputs send an omitted cursor as "": the first page.
+	let blank = search
+		.invoke(&ctx, json!({"query":"repeated","cursor":""}), "")
+		.await
+		.unwrap();
+	assert_eq!(blank, first);
 	let second = search
 		.invoke(
 			&ctx,

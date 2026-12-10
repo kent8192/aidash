@@ -208,6 +208,7 @@ async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 				.ok_or_else(|| Error::Invalid("invalid cursor".into()))
 		})
 		.transpose()?
+		.filter(|cursor| !cursor.trim().is_empty())
 		.unwrap_or("0")
 		.parse::<usize>()
 		.map_err(|_| Error::Invalid("invalid cursor".into()))?;
