@@ -352,6 +352,46 @@ pub fn batch(
 	result
 }
 
+/// Make room in an over-budget request by offloading the largest results
+/// of its newest Model Turn. The turn and its call/result pairing survive.
+pub(super) fn newest_results(
+	context: &mut Context,
+	step: u32,
+	mut fits: impl FnMut(&Context) -> bool,
+) -> OffloadBatch {
+	let mut batch = OffloadBatch::default();
+	let turns = aidash_domain::projection::native::model_turns(&context.history);
+	let Some(newest) = turns.iter().flatten().max().copied() else {
+		return batch;
+	};
+	let mut results = context
+		.history
+		.iter()
+		.zip(turns)
+		.enumerate()
+		.filter_map(|(index, (entry, turn))| {
+			if turn != Some(newest) || context.offload_reads.protects(entry.seq, step) {
+				return None;
+			}
+			match &entry.event {
+				ContextEvent::Tool { result, .. } if !is_marker(result) => {
+					Some((result.to_string().len(), index))
+				}
+				_ => None,
+			}
+		})
+		.collect::<Vec<_>>();
+	results.sort_unstable_by(|left, right| right.cmp(left));
+	for (_, index) in results {
+		if fits(context) {
+			break;
+		}
+		replace(context, index, &mut batch);
+	}
+	batch.ranges.sort_by_key(|range| range.from_seq);
+	batch
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

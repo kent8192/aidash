@@ -1,0 +1,105 @@
+//! #1450: Built-in Memory maintenance holds a Thread and must not wait for the bank's
+//! settings row, which a Run start holds before it reads the Thread.
+use super::fixture::*;
+use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::apps::knowledge::repositories::{access::Lease, bank_settings};
+use crate::apps::knowledge::services::native_memory as memory;
+use crate::database::native;
+use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_domain::memory::Bounds;
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use rstest::rstest;
+use uuid::Uuid;
+
+async fn next_maintenance(
+	store: &crate::store::Store,
+	bank: Uuid,
+) -> chrono::DateTime<chrono::Utc> {
+	native::query_scalar(
+		&Query::select()
+			.column(Alias::new("next_maintenance"))
+			.from(Alias::new("memory_bank_settings"))
+			.and_where(Expr::col("bank_id").eq(Expr::value(bank)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn maintenance_leaves_its_due_time_when_the_settings_row_is_locked(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	// Arrange
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let participant = memory::create_participant(
+		&store,
+		&administrator(&store).await,
+		thread,
+		memory::CreateParticipant {
+			agent: reference("a"),
+		},
+	)
+	.await
+	.unwrap();
+	let bank: Uuid = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("memory_banks"))
+			.and_where(
+				Expr::col("participant_id").eq(Expr::value(participant.bank.participant.unwrap())),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	let before = next_maintenance(&store, bank).await;
+	let at = before + chrono::Duration::days(1);
+	// A Run start's recheck holds the row for share until its transaction ends.
+	let mut reader = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	native::query(
+		&Query::select()
+			.column(Alias::new("bank_id"))
+			.from(Alias::new("memory_bank_settings"))
+			.and_where(Expr::col("bank_id").eq(Expr::value(bank)))
+			.lock(LockType::Share)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut *reader)
+	.await
+	.unwrap();
+	let mut lease = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
+
+	// Act: a waiting writer would never return while the reader is open.
+	let locked = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		bank_settings::schedule_maintenance(&mut lease, bank, at),
+	)
+	.await
+	.expect("maintenance must not wait for the settings row")
+	.unwrap();
+	lease.finish(Ok::<(), crate::Error>(())).await.unwrap();
+
+	// Assert
+	assert!(!locked);
+	assert_eq!(next_maintenance(&store, bank).await, before);
+
+	// Act: once the row is free, the time is written.
+	reader.rollback().await.unwrap();
+	let mut lease = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
+	let written = bank_settings::schedule_maintenance(&mut lease, bank, at)
+		.await
+		.unwrap();
+	lease.finish(Ok::<(), crate::Error>(())).await.unwrap();
+
+	// Assert
+	assert!(written);
+	assert_eq!(next_maintenance(&store, bank).await, at);
+}

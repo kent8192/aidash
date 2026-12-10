@@ -12,7 +12,8 @@ pub(in crate::apps::execution) async fn request_files(
 }
 
 /// Run the complete capability set for callers that own a single lifecycle.
-/// Production supervises each loop separately in bootstrap.
+/// Includes Task Pod lease renewal and Stint-end checkpoints. Production
+/// supervises the same loops separately in bootstrap.
 pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> Result<()> {
 	use aidash_application::ports::capabilities::processing::CapabilityBackgroundJobs as _;
 	let repository = crate::bootstrap::operation_processing_repository(&store);
