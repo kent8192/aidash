@@ -103,6 +103,7 @@ async fn admit(
 	settings(scope, run).await?;
 	let binding = scope.binding_snapshot()?.operation(name)?.clone();
 	if binding.identity.registry_deployment != scope.local_node() {
+		tracing::warn!(target: "rig_1483", tool = name, run = %run.id, "file call refused: binding registry node is not local");
 		return Err(Error::Forbidden);
 	}
 	let current = scope
@@ -169,7 +170,7 @@ pub async fn invoke(
 			unfolded,
 		} = scope.scratch_source(run, named.as_deref()).await?
 		{
-			scope.authorize(&area, "file.read").await?;
+			scope.authorize(&area, "file.read").await.inspect_err(|e| tracing::warn!(target: "rig_1483", run = %run.id, error = %e, "scratch read refused: file.read authorization"))?;
 			let limits = scope.limits()?;
 			let mut value = if name == "file_read" {
 				pod_files::read(&context, parse(input)?, limits.read_bytes).await
@@ -301,16 +302,32 @@ struct PodFileAccess {
 impl PodFileAccess {
 	async fn recheck(&self, scope: &mut dyn FileScopePort, run: &RunMetadata) -> Result<Area> {
 		if scope.policy_revision() != self.policy_revision {
+			tracing::warn!(target: "rig_1483", run = %run.id, before = self.policy_revision, now = scope.policy_revision(), "pod file recheck refused: policy revision moved");
 			return Err(Error::Forbidden);
 		}
 		let area = scope.for_run(run).await?;
-		let pod = scope.recheck_pod(run).await?.ok_or(Error::Forbidden)?;
+		let pod = scope.recheck_pod(run).await?.ok_or_else(|| {
+			tracing::warn!(target: "rig_1483", run = %run.id, "pod file recheck refused: no Pod at settlement");
+			Error::Forbidden
+		})?;
 		if pod.settings != self.pod.settings
 			|| pod.credential != self.pod.credential
 			|| area.id != self.area.id
 			|| area.generation != self.area.generation
 			|| area.epoch != self.area.epoch
 		{
+			tracing::warn!(
+				target: "rig_1483",
+				run = %run.id,
+				settings = pod.settings != self.pod.settings,
+				credential = pod.credential != self.pod.credential,
+				area_id = area.id != self.area.id,
+				generation_before = self.area.generation,
+				generation_now = area.generation,
+				epoch_before = self.area.epoch,
+				epoch_now = area.epoch,
+				"pod file recheck refused: context moved"
+			);
 			return Err(Error::Forbidden);
 		}
 		Ok(area)
@@ -348,11 +365,11 @@ async fn prepare_pod_file(
 ) -> Result<Prepared<PodFile>> {
 	Ok(Prepared::Call(match name {
 		"file_read" => {
-			scope.authorize(area, "file.read").await?;
+			scope.authorize(area, "file.read").await.inspect_err(|e| tracing::warn!(target: "rig_1483", run = %run.id, error = %e, "pod file refused: file.read authorization"))?;
 			PodFile::Read(parse(input.clone())?, scope.limits()?.read_bytes)
 		}
 		"file_search" => {
-			scope.authorize(area, "file.read").await?;
+			scope.authorize(area, "file.read").await.inspect_err(|e| tracing::warn!(target: "rig_1483", run = %run.id, error = %e, "pod file refused: file.read authorization"))?;
 			PodFile::Search(parse(input.clone())?, scope.limits()?)
 		}
 		"apply_patch" => {

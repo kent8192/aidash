@@ -239,12 +239,14 @@ async fn context_for_tool(
 	let (space_id, starter) = services.run_binding_metadata(access, run).await?;
 	let tenant = access.identity.tenant.clone();
 	if run_revoked(&mut **access.tx, &tenant, run.id).await? {
+		tracing::warn!(target: "rig_1483", run = %run.id, "pod context refused: run revoked");
 		return Err(NativeError::Forbidden.into());
 	}
 	let space = scratch::hold_for_use(&mut **access.tx, &tenant, space_id)
 		.await?
 		.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
 	if !space.may_use(&starter) || space.node != run.node {
+		tracing::warn!(target: "rig_1483", run = %run.id, may_use = space.may_use(&starter), node_matches = space.node == run.node, "pod context refused: Scratch Space use");
 		return Err(NativeError::Forbidden.into());
 	}
 	Ok(Some(
@@ -278,6 +280,7 @@ pub(crate) async fn inspection_context(
 		.await?
 		.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
 	if !space.may_use(&starter) || space.node != run.node {
+		tracing::warn!(target: "rig_1483", run = %run.id, may_use = space.may_use(&starter), node_matches = space.node == run.node, "pod context refused: Scratch Space use");
 		return Err(NativeError::Forbidden.into());
 	}
 	Ok(context(store, &policy, &space, &tenant, run.id, target, false).await?)
