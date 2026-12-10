@@ -49,13 +49,14 @@ ENV UV_PYTHON_DOWNLOADS=never UV_PYTHON=/usr/local/bin/python
 COPY requirements.lock /opt/aidash/requirements.lock
 RUN pip install --no-cache-dir --require-hashes -r /opt/aidash/requirements.lock
 # Anthropic's Office Skills run in the same Scratch Space as the generated files.
+# LibreOffice and the CJK fonts come from the base layer above.
 ENV NODE_PATH=/opt/aidash/office/node_modules
 COPY office/package.json office/package-lock.json /opt/aidash/office/
 COPY office/anthropic-skills.tar.gz /tmp/anthropic-office-skills.tar.gz
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-        fonts-noto-cjk gcc libc6-dev libreoffice-calc libreoffice-impress libreoffice-writer pandoc zip; \
+        gcc libc6-dev pandoc zip; \
     rm -rf /var/lib/apt/lists/*; \
     cd /opt/aidash/office; \
     npm ci --omit=dev --ignore-scripts --no-audit --no-fund; \
