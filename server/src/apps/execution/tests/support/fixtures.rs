@@ -1694,6 +1694,20 @@ pub fn execution_database(
 	.shared()
 }
 
+/// Install the PostgreSQL Secret Store only for suites that exercise webhooks.
+#[allow(dead_code)]
+pub async fn configure_webhook_store(f: &mut Federation) {
+	f.store.duty_webhook_secrets = Some(Arc::new(
+		aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
+			f.store.control_pool.clone(),
+			secrecy::SecretString::from("1f".repeat(32)),
+			Vec::new(),
+		)
+		.await
+		.unwrap(),
+	));
+}
+
 #[fixture]
 pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client) -> RuntimeFuture {
 	async move {
@@ -1721,15 +1735,6 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 			.await
 			.unwrap()
 			.with_cache_salt(Some(fixture_cache_salt()));
-		store.duty_webhook_secrets = Some(Arc::new(
-			aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
-				store.control_pool.clone(),
-				secrecy::SecretString::from("1f".repeat(32)),
-				Vec::new(),
-			)
-			.await
-			.unwrap(),
-		));
 		// A digest lock protects one database. Independent databases using the
 		// same Tenant and digest must not publish or reclaim each other's bytes.
 		let mut profile = (*store.capabilities.0).clone();

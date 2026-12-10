@@ -305,6 +305,7 @@ fn core_runtime(
 	async move {
 		let mut owner = runtime.await;
 		let f = &mut owner.federation;
+		common::configure_webhook_store(f).await;
 		f.config.deployment = node.clone();
 		f.store.deployment = node.clone();
 		f.registry = aidash_server::registry::Registry::new(f.store.pool.clone(), &node)
