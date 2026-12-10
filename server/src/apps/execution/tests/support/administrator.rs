@@ -10,20 +10,29 @@ pub async fn administrator_token_for_issuer(
 	pool: &aidash_server::database::native::Pool,
 	issuer: &str,
 ) -> String {
-	let identity = Uuid::new_v4();
+	// One administrator per issuer: every request of a suite reuses it, so the
+	// suite does not accumulate identities (paging tests count them).
 	let db = pool.fixture_driver();
-	sqlx::query("INSERT INTO dashboard_identities (id, issuer, subject, last_valid_at) VALUES ($1, $2, $3, clock_timestamp())")
-		.bind(identity)
-		.bind(issuer)
-		.bind(format!("host-administrator-{identity}"))
-		.execute(db)
-		.await
-		.unwrap();
-	sqlx::query("INSERT INTO dashboard_deployment_administrator_grants (identity_id) VALUES ($1)")
-		.bind(identity)
-		.execute(db)
-		.await
-		.unwrap();
+	let candidate = Uuid::new_v4();
+	let identity: Uuid = sqlx::query_scalar(
+		"INSERT INTO dashboard_identities (id, issuer, subject, last_valid_at)
+		 VALUES ($1, $2, 'host-administrator-fixture', clock_timestamp())
+		 ON CONFLICT (issuer, subject) DO UPDATE SET last_valid_at = clock_timestamp()
+		 RETURNING id",
+	)
+	.bind(candidate)
+	.bind(issuer)
+	.fetch_one(db)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO dashboard_deployment_administrator_grants (identity_id) VALUES ($1)
+		 ON CONFLICT DO NOTHING",
+	)
+	.bind(identity)
+	.execute(db)
+	.await
+	.unwrap();
 	aidash_server::apps::identity::services::deployment_administrator_token::issue(
 		pool, identity, 3600,
 	)
