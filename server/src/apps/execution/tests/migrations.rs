@@ -872,7 +872,10 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		head("knowledge"),
 		["0073_merge_topology_and_memory_learning"]
 	);
-	assert_eq!(head("workspaces"), ["0137_merge_webhook_secrets_and_findings"]);
+	assert_eq!(
+		head("workspaces"),
+		["0137_merge_webhook_secrets_and_findings"]
+	);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
