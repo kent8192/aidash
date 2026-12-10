@@ -31456,6 +31456,25 @@
               },
               {
                 "additionalProperties": false,
+                "description": "The original exchange is complete. A reset time or newer input lets\nthe Run consider what to do with its receipt.",
+                "properties": {
+                  "reason": {
+                    "enum": ["external_agent_allowance"],
+                    "type": "string"
+                  },
+                  "resets_at": {
+                    "format": "date-time",
+                    "type": ["string", "null"]
+                  },
+                  "resume": {
+                    "$ref": "#/components/schemas/ToolCallState"
+                  }
+                },
+                "required": ["reason", "resets_at", "resume"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "properties": {
                   "reason": {
                     "enum": ["dependencies"],
@@ -32572,13 +32591,9 @@
                       "$ref": "#/components/schemas/Evidence"
                     },
                     "type": "array"
-                  },
-                  "unavailable": {
-                    "default": false,
-                    "type": "boolean"
                   }
                 },
-                "required": ["kind", "sources", "unavailable"],
+                "required": ["kind", "sources"],
                 "type": "object"
               },
               {
@@ -36704,6 +36719,25 @@
                   }
                 },
                 "required": ["reason", "operation_id", "wake_at", "resume"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "The original exchange is complete. A reset time or newer input lets\nthe Run consider what to do with its receipt.",
+                "properties": {
+                  "reason": {
+                    "enum": ["external_agent_allowance"],
+                    "type": "string"
+                  },
+                  "resets_at": {
+                    "format": "date-time",
+                    "type": ["string", "null"]
+                  },
+                  "resume": {
+                    "$ref": "#/components/schemas/ToolCallState"
+                  }
+                },
+                "required": ["reason", "resets_at", "resume"],
                 "type": "object"
               },
               {
@@ -50639,6 +50673,25 @@
               },
               {
                 "additionalProperties": false,
+                "description": "The original exchange is complete. A reset time or newer input lets\nthe Run consider what to do with its receipt.",
+                "properties": {
+                  "reason": {
+                    "enum": ["external_agent_allowance"],
+                    "type": "string"
+                  },
+                  "resets_at": {
+                    "format": "date-time",
+                    "type": ["string", "null"]
+                  },
+                  "resume": {
+                    "$ref": "#/components/schemas/ToolCallState"
+                  }
+                },
+                "required": ["reason", "resets_at", "resume"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "properties": {
                   "reason": {
                     "enum": ["dependencies"],
@@ -55466,6 +55519,25 @@
                   }
                 },
                 "required": ["reason", "operation_id", "wake_at", "resume"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "The original exchange is complete. A reset time or newer input lets\nthe Run consider what to do with its receipt.",
+                "properties": {
+                  "reason": {
+                    "enum": ["external_agent_allowance"],
+                    "type": "string"
+                  },
+                  "resets_at": {
+                    "format": "date-time",
+                    "type": ["string", "null"]
+                  },
+                  "resume": {
+                    "$ref": "#/components/schemas/ToolCallState"
+                  }
+                },
+                "required": ["reason", "resets_at", "resume"],
                 "type": "object"
               },
               {
@@ -70314,6 +70386,448 @@
   {
     "json": false,
     "method": "GET",
+    "name": "memory-learning-read",
+    "path": "/api/threads/{thread}/memory/learning",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "Awaiting": {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["catalog_approval"],
+                    "type": "string"
+                  },
+                  "root": {
+                    "$ref": "#/components/schemas/EntityRef"
+                  }
+                },
+                "required": ["kind", "root"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["inference_route"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["duty_budget"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["duty_paused"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["external_connection"],
+                    "type": "string"
+                  },
+                  "root": {
+                    "$ref": "#/components/schemas/EntityRef"
+                  }
+                },
+                "required": ["kind", "root"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["payer_authorization"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              }
+            ]
+          },
+          "EnrollmentView": {
+            "properties": {
+              "awaiting": {
+                "items": {
+                  "$ref": "#/components/schemas/Awaiting"
+                },
+                "type": "array"
+              },
+              "duty_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "node": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "selection": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Selection"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "node",
+              "revision",
+              "selection",
+              "duty_id",
+              "awaiting"
+            ],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "ExternalScope": {
+            "additionalProperties": false,
+            "description": "One explicitly selected read-only Tool version over the Requester's own\nOAuth Connection. An unselected Connection never supplies intake.",
+            "properties": {
+              "connection": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "tool": {
+                "$ref": "#/components/schemas/EntityRef"
+              }
+            },
+            "required": ["tool", "connection"],
+            "type": "object"
+          },
+          "Route": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["chat_gpt_plan"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["open_router"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["deployment_hosted"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              }
+            ]
+          },
+          "Selection": {
+            "additionalProperties": false,
+            "description": "A persisted choice of the two catalog entries and the intended billing route.",
+            "properties": {
+              "consolidation_agent": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "external_scopes": {
+                "items": {
+                  "$ref": "#/components/schemas/ExternalScope"
+                },
+                "type": "array"
+              },
+              "extraction_agent": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "historical_drive_versions": {
+                "items": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "route": {
+                "$ref": "#/components/schemas/Route"
+              }
+            },
+            "required": ["extraction_agent", "consolidation_agent", "route"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/EnrollmentView"
+        }
+      }
+    },
+    "source": "server/src/apps/knowledge/views/memory.rs",
+    "uuid_parameters": ["thread"]
+  },
+  {
+    "json": true,
+    "method": "PUT",
+    "name": "memory-learning-update",
+    "path": "/api/threads/{thread}/memory/learning",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "Awaiting": {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["catalog_approval"],
+                    "type": "string"
+                  },
+                  "root": {
+                    "$ref": "#/components/schemas/EntityRef"
+                  }
+                },
+                "required": ["kind", "root"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["inference_route"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["duty_budget"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["duty_paused"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["external_connection"],
+                    "type": "string"
+                  },
+                  "root": {
+                    "$ref": "#/components/schemas/EntityRef"
+                  }
+                },
+                "required": ["kind", "root"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["payer_authorization"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              }
+            ]
+          },
+          "EnrollmentView": {
+            "properties": {
+              "awaiting": {
+                "items": {
+                  "$ref": "#/components/schemas/Awaiting"
+                },
+                "type": "array"
+              },
+              "duty_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "node": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "selection": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Selection"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "node",
+              "revision",
+              "selection",
+              "duty_id",
+              "awaiting"
+            ],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "ExternalScope": {
+            "additionalProperties": false,
+            "description": "One explicitly selected read-only Tool version over the Requester's own\nOAuth Connection. An unselected Connection never supplies intake.",
+            "properties": {
+              "connection": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "tool": {
+                "$ref": "#/components/schemas/EntityRef"
+              }
+            },
+            "required": ["tool", "connection"],
+            "type": "object"
+          },
+          "Route": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["chat_gpt_plan"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["open_router"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["deployment_hosted"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              }
+            ]
+          },
+          "Selection": {
+            "additionalProperties": false,
+            "description": "A persisted choice of the two catalog entries and the intended billing route.",
+            "properties": {
+              "consolidation_agent": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "external_scopes": {
+                "items": {
+                  "$ref": "#/components/schemas/ExternalScope"
+                },
+                "type": "array"
+              },
+              "extraction_agent": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "historical_drive_versions": {
+                "items": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "route": {
+                "$ref": "#/components/schemas/Route"
+              }
+            },
+            "required": ["extraction_agent", "consolidation_agent", "route"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/EnrollmentView"
+        }
+      }
+    },
+    "source": "server/src/apps/knowledge/views/memory.rs",
+    "uuid_parameters": ["thread"]
+  },
+  {
+    "json": false,
+    "method": "GET",
     "name": "scratch-threads",
     "path": "/api/scratch-spaces/{id}/threads",
     "query_parameters": ["before"],
@@ -70546,6 +71060,336 @@
       }
     },
     "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "external-agent-history",
+    "path": "/api/executions/{id}/external-agent-history",
+    "query_parameters": ["before"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ExternalAgentExchange": {
+            "properties": {
+              "adapter_version": {
+                "type": ["string", "null"]
+              },
+              "captured_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "delegation_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "exchange_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "first_response_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "harness": {
+                "type": ["string", "null"]
+              },
+              "history_recovery": {
+                "type": ["string", "null"]
+              },
+              "history_truncated": {
+                "type": "boolean"
+              },
+              "model": {
+                "type": ["string", "null"]
+              },
+              "previous_exchange_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "record_count": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "recovered": {
+                "type": "boolean"
+              },
+              "started_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "status": {
+                "type": ["string", "null"]
+              },
+              "stop_reason": {
+                "type": ["string", "null"]
+              },
+              "turn_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              }
+            },
+            "required": ["exchange_id", "captured_at", "record_count"],
+            "type": "object"
+          },
+          "ExternalAgentPage": {
+            "properties": {
+              "exchanges": {
+                "items": {
+                  "$ref": "#/components/schemas/ExternalAgentExchange"
+                },
+                "type": "array"
+              },
+              "next_before": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["exchanges", "next_before"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ExternalAgentPage"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/views/external_agent_history.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "external-agent-history-get",
+    "path": "/api/executions/{id}/external-agent-history/{exchange}",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ExternalAgentActorKind": {
+            "enum": ["external_agent"],
+            "type": "string"
+          },
+          "ExternalAgentExchangeDetail": {
+            "properties": {
+              "findings": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Findings"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "records": {
+                "items": {
+                  "$ref": "#/components/schemas/ExternalAgentRecord"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["records"],
+            "type": "object"
+          },
+          "ExternalAgentRecord": {
+            "additionalProperties": false,
+            "properties": {
+              "actor": {
+                "$ref": "#/components/schemas/ExternalAgentActorKind"
+              },
+              "method": {
+                "type": "string"
+              },
+              "observed_at_unix_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "payload": {},
+              "sequence": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "source": {
+                "$ref": "#/components/schemas/ExternalAgentSource"
+              }
+            },
+            "required": [
+              "actor",
+              "source",
+              "sequence",
+              "observed_at_unix_ms",
+              "session_id",
+              "method",
+              "payload"
+            ],
+            "type": "object"
+          },
+          "ExternalAgentSource": {
+            "enum": ["client", "live", "replayed"],
+            "type": "string"
+          },
+          "Finding2": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "$ref": "#/components/schemas/Kind2"
+              },
+              "records": {
+                "items": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "text", "records"],
+            "type": "object"
+          },
+          "Findings": {
+            "additionalProperties": false,
+            "properties": {
+              "items": {
+                "items": {
+                  "$ref": "#/components/schemas/Finding2"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["items"],
+            "type": "object"
+          },
+          "Kind2": {
+            "enum": ["decision", "source", "open_question"],
+            "type": "string"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ExternalAgentExchangeDetail"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/views/external_agent_history.rs",
+    "uuid_parameters": ["exchange", "id"]
+  },
+  {
+    "json": true,
+    "method": "PUT",
+    "name": "external-agent-history-put",
+    "path": "/api/executions/{id}/external-agent-history/{exchange}",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {},
+        "schema": {
+          "type": "null"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/views/external_agent_history.rs",
+    "uuid_parameters": ["exchange", "id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "external-agent-sign-in-challenge",
+    "path": "/api/human-requests/{id}/external-agent-sign-in",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "Challenge": {
+            "additionalProperties": false,
+            "description": "The live vendor OAuth challenge captured inside the isolated sign-in Pod\nand returned exclusively to the Run's requester.",
+            "properties": {
+              "authorization_url": {
+                "type": "string"
+              },
+              "callback_host": {
+                "type": "string"
+              },
+              "callback_path": {
+                "type": "string"
+              },
+              "callback_port": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "flow": {
+                "$ref": "#/components/schemas/SignInFlow"
+              },
+              "harness": {
+                "$ref": "#/components/schemas/Harness"
+              }
+            },
+            "required": [
+              "flow",
+              "harness",
+              "authorization_url",
+              "callback_host",
+              "callback_port",
+              "callback_path"
+            ],
+            "type": "object"
+          },
+          "Harness": {
+            "description": "The fixed set of account-backed harnesses supported by this tool.",
+            "enum": ["claude_code", "codex", "antigravity"],
+            "type": "string"
+          },
+          "SignInFlow": {
+            "description": "The sign-in challenge flow supported for an External Agent account.\nExplicit flow tagging lets future RFC 8628 Device Code or ACP Remote OAuth\nflows coexist without changing the boundary.",
+            "enum": ["loopback_redirect"],
+            "type": "string"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/Challenge"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/views/external_agent_sign_in.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "external-agent-sign-in-callback",
+    "path": "/api/human-requests/{id}/external-agent-sign-in/callback",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ExternalAgentSignInCallbackAccepted": {
+            "properties": {
+              "accepted": {
+                "type": "boolean"
+              }
+            },
+            "required": ["accepted"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ExternalAgentSignInCallbackAccepted"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/views/external_agent_sign_in.rs",
     "uuid_parameters": ["id"]
   }
 ]

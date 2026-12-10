@@ -27,7 +27,7 @@ async fn finish<T>(scope: Box<dyn ControlScope>, result: Result<T>) -> Result<T>
 		}
 		Err(error) => {
 			scope.finish(Err(error)).await?;
-			Err(Error::External("authority scope lost its failure".into()))
+			Err(Error::Internal("authority scope lost its failure".into()))
 		}
 	}
 }
@@ -40,7 +40,7 @@ async fn finish_submission<T>(scope: Box<dyn SubmissionScope>, result: Result<T>
 		}
 		Err(error) => {
 			scope.finish(Err(error)).await?;
-			Err(Error::External("authority scope lost its failure".into()))
+			Err(Error::Internal("authority scope lost its failure".into()))
 		}
 	}
 }

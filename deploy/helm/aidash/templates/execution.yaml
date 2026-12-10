@@ -364,6 +364,48 @@ data:
   profile.json: |-
     {{- $runner := dict "journal" "/var/lib/aidash/journal" "namespace" $sandbox "image" $image "runtime_class" $runtime "kubectl" "/usr/local/bin/kubectl" "listen_host" "0.0.0.0" "listen_port" 8949 "token_env" "AIDASH_CORE_RUNNER_TOKEN" "node_selector" $selector "tolerations" $tolerations "node_guard" (dict "namespace" $trusted "selector" (printf "aidash.run/guard=%s" .Release.Name) "container" "guard" "command" (list "python3" "-I" "/opt/aidash/node_guard.py")) }}
     {{- if hasKey $e.runner "uncertainRetentionSeconds" }}{{- $_ := set $runner "uncertain_retention_seconds" $e.runner.uncertainRetentionSeconds }}{{- end }}
+    {{- with $e.runner.externalAgentJobs }}
+    {{- if .enabled }}
+    {{- $acpImage := required "execution.runner.externalAgentJobs.image must be digest pinned" .image }}
+    {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" $acpImage) }}{{- fail "execution.runner.externalAgentJobs.image must be digest pinned" }}{{- end }}
+    {{- $storage := required "execution.runner.externalAgentJobs.storageClassName is required" .storageClassName }}
+    {{- $proxyIP := required "execution.runner.externalAgentJobs.proxyIP is required" .proxyIP }}
+    {{- $acp := dict "image" $acpImage "storage_class" $storage "proxy_ip" $proxyIP "proxy_port" (int .proxyPort) }}
+    {{- $gatewayPort := int (.gatewayPort | default 0) }}
+    {{- if or $e.egress.enabled .gatewayIP (gt $gatewayPort 0) .gatewayOrigin }}
+    {{- $gatewayIP := .gatewayIP | default (ternary $e.egress.clusterIP "" $e.egress.enabled) }}
+    {{- if not $gatewayIP }}{{- fail "execution.runner.externalAgentJobs.gatewayIP is required when configuring external agent gateway without execution.egress.enabled" }}{{- end }}
+    {{- if eq $gatewayPort 0 }}
+      {{- if $e.egress.enabled }}
+        {{- $gatewayPort = int $e.egress.port }}
+      {{- else }}
+        {{- fail "execution.runner.externalAgentJobs.gatewayPort is required when gatewayIP is set without execution.egress.enabled" }}
+      {{- end }}
+    {{- end }}
+    {{- $gatewayOrigin := .gatewayOrigin }}
+    {{- if not $gatewayOrigin }}
+      {{- if contains ":" $gatewayIP }}
+        {{- $gatewayOrigin = printf "http://[%s]:%d" $gatewayIP $gatewayPort }}
+      {{- else }}
+        {{- $gatewayOrigin = printf "http://%s:%d" $gatewayIP $gatewayPort }}
+      {{- end }}
+    {{- end }}
+    {{- $_ := set $acp "gateway_ip" $gatewayIP }}
+    {{- $_ := set $acp "gateway_port" $gatewayPort }}
+    {{- $_ := set $acp "gateway_origin" $gatewayOrigin }}
+    {{- end }}
+    {{- if and $e.egress.enabled $e.egress.ipGroups }}
+    {{- $extraGateways := list }}
+    {{- range $groupName := (keys $e.egress.ipGroups | sortAlpha) }}
+      {{- $group := index $e.egress.ipGroups $groupName }}
+      {{- $groupPort := int $e.egress.port }}
+      {{- $extraGateways = append $extraGateways (dict "ip" $group.clusterIP "port" $groupPort "origin" (printf "http://%s:%d" $group.clusterIP $groupPort)) }}
+    {{- end }}
+    {{- $_ := set $acp "extra_gateways" $extraGateways }}
+    {{- end }}
+    {{- $_ := set $runner "external_agent_jobs" $acp }}
+    {{- end }}
+    {{- end }}
     {{- $profile := dict "runner" $runner -}}
     {{- toJson (mergeOverwrite (deepCopy $e.limits) $profile) | nindent 4 }}
   {{- if $e.pods.enabled }}

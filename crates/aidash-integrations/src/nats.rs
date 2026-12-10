@@ -1,6 +1,7 @@
 //! JetStream transport, wire envelopes, payload limits, and acknowledgements.
 use crate::{Error, Result};
 use aidash_application::ports::events::*;
+use aidash_application::upstream::Service;
 use aidash_domain::Event;
 use async_nats::jetstream::{
 	self,
@@ -27,7 +28,7 @@ impl NatsBus {
 		let client = options
 			.connect(address)
 			.await
-			.map_err(|e| Error::External(e.to_string()))?;
+			.map_err(|e| Error::upstream(Service::Nats, "use NATS", e.to_string()))?;
 		let context = jetstream::new(client);
 		let suffix = node_id
 			.strip_prefix("aidash://")
@@ -43,7 +44,7 @@ impl NatsBus {
 				..Default::default()
 			})
 			.await
-			.map_err(|e| Error::External(e.to_string()))?;
+			.map_err(|e| Error::upstream(Service::Nats, "use NATS", e.to_string()))?;
 		Ok(Self {
 			context,
 			stream_name,
@@ -56,7 +57,7 @@ impl NatsBus {
 			.context
 			.get_stream(&self.stream_name)
 			.await
-			.map_err(|error| Error::External(error.to_string()))?;
+			.map_err(|error| Error::upstream(Service::Nats, "use NATS", error.to_string()))?;
 		let consumer = stream
 			.get_or_create_consumer(
 				"execution",
@@ -69,7 +70,7 @@ impl NatsBus {
 				},
 			)
 			.await
-			.map_err(|error| Error::External(error.to_string()))?;
+			.map_err(|error| Error::upstream(Service::Nats, "use NATS", error.to_string()))?;
 		Ok(NatsSubscription {
 			consumer,
 			messages: None,
@@ -100,16 +101,18 @@ impl EventPublisher for NatsBus {
 		// Even reference envelopes must fit before HPUB: oversize frames
 		// disconnect the shared connection and disrupt healthy events.
 		if payload.len().saturating_add(header_len) > limit {
-			return Err(Error::External(format!(
-				"event exceeds NATS max_payload {limit}"
-			)));
+			return Err(Error::upstream(
+				Service::Nats,
+				"use NATS",
+				format!("event exceeds NATS max_payload {limit}"),
+			));
 		}
 		self.context
 			.publish_with_headers(self.subject.clone(), headers, payload.into())
 			.await
-			.map_err(|error| Error::External(error.to_string()))?
+			.map_err(|error| Error::upstream(Service::Nats, "use NATS", error.to_string()))?
 			.await
-			.map_err(|error| Error::External(error.to_string()))?;
+			.map_err(|error| Error::upstream(Service::Nats, "use NATS", error.to_string()))?;
 		Ok(())
 	}
 }
@@ -122,12 +125,9 @@ impl EventSubscription for NatsSubscription {
 	async fn next(&mut self) -> Result<Box<dyn EventDelivery>> {
 		loop {
 			if self.messages.is_none() {
-				self.messages = Some(
-					self.consumer
-						.messages()
-						.await
-						.map_err(|error| Error::External(error.to_string()))?,
-				);
+				self.messages = Some(self.consumer.messages().await.map_err(|error| {
+					Error::upstream(Service::Nats, "use NATS", error.to_string())
+				})?);
 			}
 			if let Some(message) = self
 				.messages
@@ -136,9 +136,9 @@ impl EventSubscription for NatsSubscription {
 				.next()
 				.await
 			{
-				return Ok(Box::new(NatsDelivery(
-					message.map_err(|error| Error::External(error.to_string()))?,
-				)));
+				return Ok(Box::new(NatsDelivery(message.map_err(|error| {
+					Error::upstream(Service::Nats, "use NATS", error.to_string())
+				})?)));
 			}
 			self.messages = None;
 		}
@@ -156,13 +156,13 @@ impl EventDelivery for NatsDelivery {
 		self.0
 			.ack()
 			.await
-			.map_err(|error| Error::External(error.to_string()))
+			.map_err(|error| Error::upstream(Service::Nats, "use NATS", error.to_string()))
 	}
 	async fn discard(self: Box<Self>) -> Result<()> {
 		self.0
 			.ack_with(jetstream::AckKind::Term)
 			.await
-			.map_err(|error| Error::External(error.to_string()))
+			.map_err(|error| Error::upstream(Service::Nats, "use NATS", error.to_string()))
 	}
 }
 pub mod connection;

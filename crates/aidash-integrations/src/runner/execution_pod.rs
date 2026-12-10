@@ -1,5 +1,6 @@
 use super::{MAX_RUNNER_RESPONSE_BYTES, RunnerHttp};
 use aidash_application::ports::capabilities::execution_pod::*;
+use aidash_application::upstream::Service;
 use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -55,7 +56,11 @@ fn aggregate(path: &str, mut replies: Vec<Value>) -> Result<Value> {
 					reply["stopped"]
 						.as_array()
 						.ok_or_else(|| {
-							aidash_application::Error::External("missing stop confirmations".into())
+							aidash_application::Error::upstream(
+								Service::Runner,
+								"call Runner",
+								"missing stop confirmations",
+							)
 						})?
 						.iter()
 						.cloned(),
@@ -68,7 +73,11 @@ fn aggregate(path: &str, mut replies: Vec<Value>) -> Result<Value> {
 			for reply in replies {
 				total = total
 					.checked_add(reply["bytes"].as_u64().ok_or_else(|| {
-						aidash_application::Error::External("missing usage".into())
+						aidash_application::Error::upstream(
+							Service::Runner,
+							"call Runner",
+							"missing usage",
+						)
 					})?)
 					.ok_or_else(|| aidash_application::Error::Invalid("usage overflow".into()))?;
 			}
@@ -191,11 +200,13 @@ impl RunnerHttp {
 			aggregate(path, replies)?
 		} else {
 			// Allows standalone protocol fixtures to choose their wire version.
-			self.pod_http(path, &body, pod_timeout(path, &body)).await?
+			self.pod_http(path, &body, pod_timeout(path, &body), None)
+				.await?
 		};
 		serde_json::from_value(reply).map_err(|_| ExecutionPodError::Remote {
 			code: ExecutionPodErrorCode::RunnerProtocolMismatch,
 			message: format!("Runner response for {path} does not match the expected protocol"),
+			call: None,
 		})
 	}
 
@@ -246,10 +257,39 @@ impl RunnerHttp {
 			binding.fence.task_id,
 			path.trim_start_matches("/v2/")
 		);
-		self.pod_http(&route, &body, deadline).await
+		self.pod_http(&route, &body, deadline, Some(&binding.fence))
+			.await
 	}
 
-	async fn pod_http(&self, path: &str, body: &Value, deadline: Duration) -> Result<Value> {
+	/// One Runner request inside its own `runner.call` span, whose context the
+	/// Runner receives as `traceparent` and writes on its log line (#1428).
+	async fn pod_http(
+		&self,
+		path: &str,
+		body: &Value,
+		deadline: Duration,
+		fence: Option<&aidash_domain::scratch::execution_pod::ExecutionFence>,
+	) -> Result<Value> {
+		let span = tracing::info_span!(
+			"runner.call",
+			route = path,
+			task_id = fence.map(|f| tracing::field::display(f.task_id)),
+			pod_id = fence.map(|f| tracing::field::display(f.pod_id)),
+			pod_generation = fence.map(|f| f.pod_generation.get()),
+			task_generation = fence.map(|f| f.task_generation.get()),
+			status = tracing::field::Empty,
+		);
+		tracing::Instrument::instrument(self.pod_http_in_span(path, body, deadline, fence), span)
+			.await
+	}
+
+	async fn pod_http_in_span(
+		&self,
+		path: &str,
+		body: &Value,
+		deadline: Duration,
+		fence: Option<&aidash_domain::scratch::execution_pod::ExecutionFence>,
+	) -> Result<Value> {
 		let url = reqwest::Url::parse(&self.endpoint)
 			.map_err(|_| aidash_application::Error::Invalid("invalid runner endpoint".into()))?;
 		if url.scheme() != "https"
@@ -276,10 +316,15 @@ impl RunnerHttp {
 			.build()
 			.map_err(crate::http_error)?;
 
+		let trace = crate::telemetry::traceparent();
 		let (status, value): (_, Value) = tokio::time::timeout(deadline, async {
-			let response = client
+			let mut request = client
 				.post(format!("{}{path}", self.endpoint.trim_end_matches('/')))
-				.bearer_auth(token)
+				.bearer_auth(token);
+			if let Some(trace) = &trace {
+				request = request.header("traceparent", &trace.header);
+			}
+			let response = request
 				.json(&body)
 				.send()
 				.await
@@ -304,11 +349,28 @@ impl RunnerHttp {
 				.get("message")
 				.and_then(Value::as_str)
 				.unwrap_or("Runner returned an invalid error response");
+			tracing::Span::current().record("status", status.as_u16());
+			let call = RunnerCall {
+				route: path.to_owned(),
+				status: status.as_u16(),
+				task_id: fence.map(|f| f.task_id.to_string()),
+				pod_id: fence.map(|f| f.pod_id.to_string()),
+				pod_generation: fence.map(|f| f.pod_generation.get()),
+				task_generation: fence.map(|f| f.task_generation.get()),
+				trace_id: trace.map(|trace| trace.trace_id),
+				detail: value
+					.get("detail")
+					.filter(|detail| !detail.is_null())
+					.cloned(),
+			};
+			tracing::debug!(code, %call, "Runner refused a request");
 			return Err(ExecutionPodError::Remote {
 				code: code.into(),
 				message: message.into(),
+				call: Some(Box::new(call)),
 			});
 		}
+		tracing::Span::current().record("status", status.as_u16());
 		Ok(value)
 	}
 	/// Stop a Background process through `path` and wait until the Runner shows
@@ -334,6 +396,7 @@ impl RunnerHttp {
 				return Err(ExecutionPodError::Remote {
 					code: ExecutionPodErrorCode::TerminationUnconfirmed,
 					message: format!("the process is still {}", reply.status),
+					call: None,
 				});
 			}
 			tokio::time::sleep(STOP_POLL).await;
@@ -344,7 +407,11 @@ impl RunnerHttp {
 		let value: Value = self.pod_call(path, body).await?;
 		if value.get(field) != Some(&Value::Bool(true)) {
 			return Err(ExecutionPodError::Transport(
-				aidash_application::Error::External(format!("Runner did not confirm {field}")),
+				aidash_application::Error::upstream(
+					Service::Runner,
+					"call Runner",
+					format!("Runner did not confirm {field}"),
+				),
 			));
 		}
 		Ok(())
@@ -383,6 +450,7 @@ impl ExecutionPodRuntime for RunnerHttp {
 			return Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::RunnerProtocolMismatch,
 				message: format!("Waiting for the Runner rollout to support {protocol}"),
+				call: None,
 			});
 		}
 		Ok(receipt)
@@ -520,8 +588,12 @@ impl ExecutionPodRuntime for RunnerHttp {
 			.and_then(Value::as_str)
 			.map(str::to_owned)
 			.ok_or_else(|| {
-				aidash_application::Error::External("the Runner returned no browser address".into())
-					.into()
+				aidash_application::Error::upstream(
+					Service::Runner,
+					"call Runner",
+					"the Runner returned no browser address",
+				)
+				.into()
 			})
 	}
 	async fn browser_call(&self, request: &BrowserCallRequest) -> Result<BrowserCallResult> {
@@ -623,10 +695,12 @@ impl RunnerHttp {
 			Status::Running => Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::SpaceBaseStaging,
 				message: "The Space Base is being sent to the Runner".into(),
+				call: None,
 			}),
 			Status::Stalled => Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::SpaceBaseStagingStalled,
 				message: "The Space Base made no progress to the Runner for 90 seconds".into(),
+				call: None,
 			}),
 		}
 	}
@@ -647,7 +721,12 @@ impl RunnerHttp {
 			)
 			.await?;
 		reply.as_bool().ok_or_else(|| {
-			aidash_application::Error::External("invalid Thread wipe receipt".into()).into()
+			aidash_application::Error::upstream(
+				Service::Runner,
+				"call Runner",
+				"invalid Thread wipe receipt",
+			)
+			.into()
 		})
 	}
 
@@ -778,10 +857,19 @@ impl RunnerHttp {
 			.await?;
 		STANDARD
 			.decode(r["data"].as_str().ok_or_else(|| {
-				aidash_application::Error::External("missing checkpoint bytes".into())
+				aidash_application::Error::upstream(
+					Service::Runner,
+					"call Runner",
+					"missing checkpoint bytes",
+				)
 			})?)
 			.map_err(|_| {
-				aidash_application::Error::External("invalid checkpoint encoding".into()).into()
+				aidash_application::Error::upstream(
+					Service::Runner,
+					"call Runner",
+					"invalid checkpoint encoding",
+				)
+				.into()
 			})
 	}
 	pub async fn release_checkpoint(
@@ -793,8 +881,10 @@ impl RunnerHttp {
 			.at_placement("/v2/layer/release", &json!({"stint_id":stint}), binding)
 			.await?;
 		if r["released"] != true {
-			return Err(aidash_application::Error::External(
-				"checkpoint cleanup unconfirmed".into(),
+			return Err(aidash_application::Error::upstream(
+				Service::Runner,
+				"call Runner",
+				"checkpoint cleanup unconfirmed",
 			)
 			.into());
 		}

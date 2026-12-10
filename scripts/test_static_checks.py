@@ -239,6 +239,25 @@ class FileRuleTests(unittest.TestCase):
         self.assertEqual(static_checks.check_markers(tree.root), [])
 
 
+class FlattenedErrorTests(unittest.TestCase):
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def test_an_external_string_variant_fails(self):
+        tree = self.tree().write("src/error.rs", "pub enum Error {\n\t#[error(\"{0}\")]\n\tExternal(String),\n}\n").commit()
+        [error] = static_checks.check_flattened_errors(tree.root)
+        self.assertTrue(error.startswith("src/error.rs:3:"), error)
+        self.assertIn("ADR 0196", error)
+
+    def test_other_external_names_pass(self):
+        tree = self.tree().write(
+            "src/lib.rs", "enum Kind { External(Service), ExternalService(String) }\nlet e = External(String::new());\n"
+        ).commit()
+        self.assertEqual(static_checks.check_flattened_errors(tree.root), [])
+
+
 class RouteGuardTests(unittest.TestCase):
     def tree(self, routes):
         tree = Tree()

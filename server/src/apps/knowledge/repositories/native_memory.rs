@@ -8,7 +8,7 @@ use reinhardt::query::{
 	Alias, ArrayType, ColumnRef, Expr, ExprTrait, Func, LockType, OnConflict, Order,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr, Value,
 };
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod dependencies;
 #[cfg(test)]
@@ -109,6 +109,7 @@ enum MutationSource {
 	Person,
 	Agent,
 	Automatic,
+	VersionedSource,
 }
 
 /// Exact receipts contain identities/revisions, not a second copy of memory bodies.
@@ -126,7 +127,7 @@ pub(crate) async fn mutate_by_person(
 	mutation: &Mutation,
 	bounds: &Bounds,
 ) -> Result<Vec<Unit>> {
-	mutate_from(lease, mutation, bounds, None, MutationSource::Person).await
+	mutate_from(lease, mutation, bounds, None, MutationSource::Person, None).await
 }
 pub(crate) async fn mutate_by_agent(
 	lease: &mut Lease<'_>,
@@ -134,7 +135,7 @@ pub(crate) async fn mutate_by_agent(
 	bounds: &Bounds,
 ) -> Result<Vec<Unit>> {
 	let origin = lease.access().and_then(|access| access.read_run);
-	mutate_from(lease, mutation, bounds, origin, MutationSource::Agent).await
+	mutate_from(lease, mutation, bounds, origin, MutationSource::Agent, None).await
 }
 
 pub(crate) async fn mutate_origin(
@@ -143,7 +144,110 @@ pub(crate) async fn mutate_origin(
 	bounds: &Bounds,
 	origin: Option<Uuid>,
 ) -> Result<Vec<Unit>> {
-	mutate_from(lease, mutation, bounds, origin, MutationSource::Automatic).await
+	mutate_from(
+		lease,
+		mutation,
+		bounds,
+		origin,
+		MutationSource::Automatic,
+		None,
+	)
+	.await
+}
+
+pub(super) async fn mutate_versioned(
+	lease: &mut Lease<'_>,
+	mutation: &Mutation,
+	bounds: &Bounds,
+	duty: &crate::apps::knowledge::services::memory_learning::DutyPin,
+) -> Result<Vec<Unit>> {
+	mutate_from(
+		lease,
+		mutation,
+		bounds,
+		None,
+		MutationSource::VersionedSource,
+		Some(duty),
+	)
+	.await
+}
+
+fn deleted_text_digest(text: &str) -> String {
+	aidash_domain::semantic::indexing::content_digest(
+		&text.split_whitespace().collect::<Vec<_>>().join(" "),
+	)
+}
+
+fn same_source(left: &Evidence, right: &Evidence) -> bool {
+	match (left, right) {
+		(
+			Evidence::JournalRange {
+				run_id: run,
+				from_seq: first,
+				through_seq: last,
+			},
+			Evidence::JournalRange {
+				run_id: other,
+				from_seq: start,
+				through_seq: end,
+			},
+		) => run == other && first <= end && start <= last,
+		_ => left == right,
+	}
+}
+
+async fn without_deleted_facts(
+	lease: &mut Lease<'_>,
+	mutation: &Mutation,
+	bank_id: Uuid,
+) -> Result<Mutation> {
+	if mutation.provider.id != aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+		|| !mutation
+			.changes
+			.iter()
+			.any(|change| matches!(change, Change::Add { .. }))
+	{
+		return Ok(mutation.clone());
+	}
+	let digests: BTreeSet<String> = mutation
+		.changes
+		.iter()
+		.filter_map(|change| match change {
+			Change::Add { content, .. } => Some(deleted_text_digest(&content.text)),
+			_ => None,
+		})
+		.collect();
+	let mut fences = BTreeMap::<String, Vec<Evidence>>::new();
+	for row in native::query(
+		&Query::select()
+			.columns(["deleted_text_digest", "evidence"].map(Alias::new))
+			.from(Alias::new("memory_units"))
+			.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)))
+			.and_where(Expr::col("deleted").eq(true))
+			.and_where(Expr::col("deleted_text_digest").is_in(digests))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **lease.tx())
+	.await?
+	{
+		fences
+			.entry(row.try_get("deleted_text_digest")?)
+			.or_default()
+			.extend(row.try_get::<Vec<Evidence>>("evidence")?);
+	}
+	let mut filtered = mutation.clone();
+	filtered.changes.retain(|change| match change {
+		Change::Add { content, .. } => !fences
+			.get(&deleted_text_digest(&content.text))
+			.is_some_and(|sources| {
+				content
+					.evidence
+					.iter()
+					.any(|current| sources.iter().any(|old| same_source(current, old)))
+			}),
+		_ => true,
+	});
+	Ok(filtered)
 }
 
 async fn mutate_from(
@@ -152,6 +256,7 @@ async fn mutate_from(
 	bounds: &Bounds,
 	origin: Option<Uuid>,
 	source: MutationSource,
+	duty: Option<&crate::apps::knowledge::services::memory_learning::DutyPin>,
 ) -> Result<Vec<Unit>> {
 	mutation.validate_bounds(bounds)?;
 	lock_thread(lease, mutation.bank.thread, true).await?;
@@ -210,6 +315,18 @@ async fn mutate_from(
 		}
 		return Ok(result);
 	}
+	// Keep the original request digest and receipt identity even if a
+	// manual deletion masks part of the automatic result.
+	let filtered;
+	let mutation = if matches!(
+		source,
+		MutationSource::Automatic | MutationSource::VersionedSource
+	) {
+		filtered = without_deleted_facts(lease, mutation, bank_id).await?;
+		&filtered
+	} else {
+		mutation
+	};
 	let policy =
 		crate::semantic::native_memory::policy(lease, &mutation.bank.tenant, &mutation.provider)
 			.await?;
@@ -350,7 +467,7 @@ async fn mutate_from(
 				unit.stale = false;
 				match change {
 					Change::Correct { content, .. } => {
-						if source != MutationSource::Automatic
+						if matches!(source, MutationSource::Person | MutationSource::Agent)
 							&& content
 								.evidence
 								.iter()
@@ -385,14 +502,18 @@ async fn mutate_from(
 				== aidash_domain::registry::bindings::memory_defaults::VERSION
 			&& !unit.deleted
 			&& !unit.content.kind.derived()
-			&& !unit
-				.content
-				.evidence
-				.iter()
-				.any(|source| matches!(source, Evidence::JournalRange { .. }))
-		{
+			&& !unit.content.evidence.iter().any(|evidence| {
+				matches!(evidence, Evidence::JournalRange { .. })
+					|| (source == MutationSource::VersionedSource
+						&& evidence.is_versioned_learning_source())
+			}) {
 			return Err(Error::Invalid(
-				"built-in memory facts require Journal provenance".into(),
+				if source == MutationSource::VersionedSource {
+					"versioned memory facts require admissible source provenance"
+				} else {
+					"built-in memory facts require Journal provenance"
+				}
+				.into(),
 			));
 		}
 		if !unit.deleted {
@@ -588,6 +709,19 @@ async fn mutate_from(
 		Box::pin(mutate_origin(lease, &eviction, bounds, origin)).await?;
 	}
 	for deleted in &person_deletions {
+		native::query(
+			&Query::update()
+				.table(Alias::new("memory_units"))
+				.value(
+					Alias::new("deleted_text_digest"),
+					deleted_text_digest(&deleted.content.text),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(deleted.id)))
+				.and_where(Expr::col("deleted").eq(true))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **lease.tx())
+		.await?;
 		super::deletion_marks::apply(lease, deleted, bounds.max_graph_visits).await?;
 	}
 	let changed: Vec<Unit> = result
@@ -644,6 +778,7 @@ async fn mutate_from(
 			&policy,
 			&changed,
 			origin,
+			duty,
 		)
 		.await?;
 	}
@@ -923,7 +1058,12 @@ pub(crate) async fn refresh_dependencies(
 					("unit", source, revision)
 				}
 				Evidence::Unit { id, revision, .. } => ("unit", *id, *revision),
-				Evidence::Message { id, revision, .. } => ("message", *id, *revision),
+				Evidence::Message { id, revision, .. }
+				| Evidence::Deliverable { id, revision, .. } => ("message", *id, *revision),
+				Evidence::HumanResponse { run_id, .. } | Evidence::ExternalCall { run_id, .. } => {
+					("run", *run_id, 1)
+				}
+				Evidence::DriveFile { file } => ("artifact", file.entry_id, file.version),
 				Evidence::Run { id, revision, .. } => ("run", *id, *revision),
 			};
 			if !dependencies.insert((kind, id, revision)) {
@@ -1369,15 +1509,7 @@ async fn fence_dependents(
 					.ok_or(Error::Forbidden)?;
 				save(lease, bank, &unit, operation, actor, None).await?;
 				bump_bank(lease, bank).await?;
-				native::query(
-					&Query::update()
-						.table(Alias::new("memory_bank_settings"))
-						.value(Alias::new("next_maintenance"), Utc::now())
-						.and_where(Expr::col("bank_id").eq(Expr::value(bank)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut **lease.tx())
-				.await?;
+				super::bank_settings::schedule_maintenance(lease, bank, Utc::now()).await?;
 				pending.push_back(unit.id);
 			}
 		}

@@ -94,7 +94,7 @@ impl OperationReconciliationRepository for Repository {
 				"runner file quota".into(),
 			)))
 		} else {
-			Err(Error::External("snapshot fixture unavailable".into()))
+			Err(Error::Internal("snapshot fixture unavailable".into()))
 		}
 	}
 	async fn begin(&self, _: &Snapshot) -> Result<Box<dyn OperationReconciliationScope + '_>> {
@@ -126,7 +126,7 @@ impl OperationProcessingRepository for Repository {
 		let mut trace = self.0.lock().unwrap();
 		trace.calls.push("active".into());
 		if trace.active_failure {
-			Err(Error::External("scan failed".into()))
+			Err(Error::Internal("scan failed".into()))
 		} else {
 			Ok(trace.active.clone())
 		}
@@ -145,6 +145,7 @@ impl OperationProcessingRepository for Repository {
 				digest,
 				runner_instance,
 				uncertain: false,
+				external_agent: false,
 			})
 			.collect())
 	}
@@ -152,7 +153,7 @@ impl OperationProcessingRepository for Repository {
 		let mut trace = self.0.lock().unwrap();
 		trace.calls.push("mark".into());
 		if trace.mark_failure {
-			Err(Error::External("mark failed".into()))
+			Err(Error::Internal("mark failed".into()))
 		} else {
 			trace.marked.push(id);
 			Ok(())
@@ -162,7 +163,7 @@ impl OperationProcessingRepository for Repository {
 		let mut trace = self.0.lock().unwrap();
 		trace.calls.push(format!("blocked:{id}"));
 		if trace.block_failure {
-			Err(Error::External("block failed".into()))
+			Err(Error::Internal("block failed".into()))
 		} else {
 			trace.blocked.push(detail);
 			Ok(())
@@ -176,14 +177,14 @@ impl OperationProcessingRepository for Repository {
 			if path != "/v1/health" && !trace.operation.is_null() {
 				Ok(trace.operation.clone())
 			} else if trace.health_failure {
-				Err(Error::External("health failed".into()))
+				Err(Error::Internal("health failed".into()))
 			} else {
 				Ok(trace.health.clone())
 			}
 		} else {
 			assert_eq!(body.unwrap()["digest"], json!("digest-one"));
 			if trace.ack_failure {
-				Err(Error::External("ack failed".into()))
+				Err(Error::Internal("ack failed".into()))
 			} else {
 				Ok(json!({"acknowledged":true}))
 			}
@@ -287,6 +288,7 @@ async fn stopped_output_keeps_logs_without_adopting_working_files(repository: Re
 		digest: "digest-one".into(),
 		runner_instance: Some("runner".into()),
 		uncertain: true,
+		external_agent: false,
 	};
 	let adopted = super::super::stopped_logs::adopt(&repository, &receipt)
 		.await
@@ -323,6 +325,7 @@ async fn discarded_output_is_recorded_before_the_runner_acknowledgement(reposito
 		digest: "digest-one".into(),
 		runner_instance: Some("runner".into()),
 		uncertain: true,
+		external_agent: false,
 	};
 	let result = super::super::stopped_logs::adopt(&repository, &receipt)
 		.await
@@ -349,6 +352,7 @@ async fn discarded_output_from_a_replacement_runner_is_not_adopted(repository: R
 		digest: "digest-one".into(),
 		runner_instance: Some("runner".into()),
 		uncertain: true,
+		external_agent: false,
 	};
 	assert!(matches!(
 		super::super::stopped_logs::adopt(&repository, &receipt).await,
@@ -371,7 +375,7 @@ async fn failed_health_or_mark_preserves_the_error_and_cursor_without_a_false_re
 	}
 	let mut cursor = ReceiptCursor::default();
 	assert!(
-		matches!(acknowledge(&repository,&mut cursor).await,Err(Error::External(message)) if message==format!("{failure} failed"))
+		matches!(acknowledge(&repository,&mut cursor).await,Err(Error::Internal(message)) if message==format!("{failure} failed"))
 	);
 	let trace = repository.0.lock().unwrap();
 	assert!(trace.marked.is_empty());
@@ -456,7 +460,7 @@ async fn fatal_scan_and_blocked_update_errors_stop_the_batch_before_receipt_work
 		trace.active = vec![Uuid::from_u128(2)];
 	}
 	assert!(
-		matches!(sweep(&repository,&mut ReceiptCursor::default()).await,Err(Error::External(message)) if message==format!("{failure} failed"))
+		matches!(sweep(&repository,&mut ReceiptCursor::default()).await,Err(Error::Internal(message)) if message==format!("{failure} failed"))
 	);
 	assert!(
 		!repository
@@ -470,7 +474,10 @@ async fn fatal_scan_and_blocked_update_errors_stop_the_batch_before_receipt_work
 #[rstest]
 #[case::native_conflict(Error::Conflict("STORAGE_QUOTA: tenant".into()),true)]
 #[case::domain_conflict(Error::Domain(aidash_domain::Error::Conflict("runner output quota".into())),true)]
-#[case::external(Error::External("runner output quota".into()),false)]
+#[case::external(
+	Error::upstream(crate::upstream::Service::Runner, "call Runner", "runner output quota"),
+	false
+)]
 #[case::other_conflict(Error::Conflict("AREA_BUSY".into()),false)]
 fn publication_disclosure_preserves_conflict_classification_across_the_domain_boundary(
 	#[case] error: Error,
@@ -485,7 +492,11 @@ impl PodUsageRepository for Repository {
 		let mut trace = self.0.lock().unwrap();
 		trace.allocation_scans += 1;
 		if !trace.runner_configured || trace.allocation_scan_failure {
-			return Err(Error::External("Runner unavailable".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::Runner,
+				"call Runner",
+				"Runner unavailable",
+			));
 		}
 		// A further page stands for a full page: the scan continues past it
 		// while other allocations (for example quarantined ones) stay incomplete.

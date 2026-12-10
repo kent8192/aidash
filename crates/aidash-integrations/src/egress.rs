@@ -1,7 +1,8 @@
 //! Internal HTTP streaming adapter. The dashboard framework buffers incoming
 //! bodies, so this listener uses Hyper directly; it has no public API routes.
 use aidash_application::egress::{
-	Admission, Direction, EgressScopes, ExternalAdmission, Meter, RequestTimes, ServiceRefusal,
+	Admission, Direction, EgressScopes, ExternalAdmission, ExternalAgentGatewayAdmission, Meter,
+	RequestTimes, ServiceRefusal,
 };
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
@@ -1177,6 +1178,10 @@ async fn serve_with_manager(
 								} else { proxy::forward(request, scopes, tunnels, &settings, connection_lease, proxy::public_addresses).await };
 								if !connect || response.status() != StatusCode::OK { response.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("close")); }
 								response
+							} else if request.uri().path().starts_with(aidash_domain::external_agent::GATEWAY_PATH_PREFIX) {
+								let mut response = forward_external_agent_gateway(request, client, public, scopes, settings).await;
+								response.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("close"));
+								response
 							} else { refuse(StatusCode::NOT_FOUND, "egress_route_not_found") };
 							Ok::<_,Infallible>(response)
 						}
@@ -1785,6 +1790,353 @@ async fn forward_service(
 		};
 		if let Some(refusal) = interrupted {
 			let _ = sender.send(Err(io_error(refusal.code))).await;
+		}
+	});
+	let output = futures_util::stream::unfold(receiver, |mut receiver| async move {
+		receiver.recv().await.map(|frame| (frame, receiver))
+	});
+	let mut result = Response::new(StreamBody::new(output).boxed_unsync());
+	*result.status_mut() = status;
+	*result.headers_mut() = headers;
+	result
+}
+
+fn external_agent_target(rest: &str, query: Option<&str>) -> Result<Url, BoxError> {
+	if rest.is_empty()
+		|| rest.contains('\\')
+		|| rest.chars().any(char::is_control)
+		|| rest.split('/').any(|segment| segment == "..")
+	{
+		return Err(io_error("invalid_egress_route"));
+	}
+	let base = Url::parse(aidash_domain::external_agent::CLAUDE_API_ORIGIN)?;
+	let mut url = base.join(rest.trim_start_matches('/'))?;
+	if url.origin() != base.origin() || !url.username().is_empty() || url.password().is_some() {
+		return Err(io_error("invalid_egress_route"));
+	}
+	url.set_query(query);
+	url.set_fragment(None);
+	Ok(url)
+}
+
+fn spawn_gateway_monitor(
+	scopes: Arc<dyn EgressScopes>,
+	operation_id: uuid::Uuid,
+	tenant: String,
+) -> (
+	tokio::task::JoinHandle<()>,
+	watch::Receiver<Option<Refusal>>,
+) {
+	let (active_tx, active_rx) = watch::channel(None);
+	let monitor = tokio::spawn(async move {
+		let mut interval = tokio::time::interval(Duration::from_secs(4));
+		interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+		interval.tick().await;
+		let mut failures = 0;
+		loop {
+			interval.tick().await;
+			match tokio::time::timeout(
+				Duration::from_secs(1),
+				scopes.external_agent_gateway_active(operation_id, &tenant),
+			)
+			.await
+			{
+				Ok(Ok(())) => failures = 0,
+				Ok(Err(error)) if Refusal::of(&error) != Refusal::UNAVAILABLE => {
+					let _ = active_tx.send(Some(Refusal::of(&error)));
+					break;
+				}
+				_ => {
+					failures += 1;
+					if failures >= 3 {
+						let _ = active_tx.send(Some(Refusal::UNAVAILABLE));
+						break;
+					}
+				}
+			}
+		}
+	});
+	(monitor, active_rx)
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+	fn drop(&mut self) {
+		self.0.abort();
+	}
+}
+
+/// Forwards `/v3/external-agent-gateway/{operation_id}/{*rest}` from an isolated
+/// Claude Code ACP Pod to `https://api.anthropic.com/{rest}` (directly or via the
+/// Tenant Secret Broker with a fresh capability token).
+async fn forward_external_agent_gateway(
+	request: Request<hyper::body::Incoming>,
+	client: reqwest::Client,
+	public: reqwest::Client,
+	scopes: Arc<dyn EgressScopes>,
+	settings: Arc<GatewaySettings>,
+) -> Response<Body> {
+	use aidash_domain::external_agent::{CLAUDE_API_ORIGIN, GATEWAY_HEADER, GATEWAY_PATH_PREFIX};
+	let tail = request
+		.uri()
+		.path()
+		.strip_prefix(GATEWAY_PATH_PREFIX)
+		.unwrap_or("");
+	let Some((op_raw, rest)) = tail.split_once('/') else {
+		return refuse(StatusCode::NOT_FOUND, "egress_route_not_found");
+	};
+	let Ok(operation_id) = uuid::Uuid::parse_str(op_raw) else {
+		return refuse(StatusCode::NOT_FOUND, "egress_route_not_found");
+	};
+	let query = request.uri().query().map(str::to_owned);
+	let service_url = match external_agent_target(rest, query.as_deref()) {
+		Ok(url) => url,
+		Err(_) => return refuse(StatusCode::BAD_REQUEST, "invalid_egress_route"),
+	};
+	let Some(token) = request
+		.headers()
+		.get(GATEWAY_HEADER)
+		.and_then(|value| value.to_str().ok())
+		.map(str::trim)
+		.filter(|value| !value.is_empty() && value.len() <= 2048)
+		.map(str::to_owned)
+	else {
+		return refuse(StatusCode::UNAUTHORIZED, "gateway_token_required");
+	};
+	let admission: ExternalAgentGatewayAdmission = match scopes
+		.admit_external_agent_gateway(operation_id, &token, request.method().as_str(), rest)
+		.await
+	{
+		Ok(admission) => admission,
+		Err(aidash_application::Error::Unauthorized) => {
+			return refuse(StatusCode::UNAUTHORIZED, "gateway_token_invalid");
+		}
+		Err(aidash_application::Error::Forbidden) => {
+			return refuse(StatusCode::FORBIDDEN, "gateway_forbidden");
+		}
+		Err(aidash_application::Error::Invalid(message)) if message == "secret_unavailable" => {
+			return refuse(StatusCode::FAILED_DEPENDENCY, "secret_unavailable");
+		}
+		Err(
+			aidash_application::Error::Invalid(_)
+			| aidash_application::Error::Upstream(_)
+			| aidash_application::Error::Internal(_)
+			| aidash_application::Error::Unavailable(_),
+		) => {
+			return refuse(StatusCode::SERVICE_UNAVAILABLE, "broker_unavailable");
+		}
+		Err(error) => {
+			let cause = without(
+				without(error.to_string(), &token, "[token]"),
+				rest,
+				"[path]",
+			);
+			tracing::error!(
+				%operation_id,
+				method = %request.method(),
+				%cause,
+				"External agent gateway admission failed"
+			);
+			return refuse(
+				StatusCode::SERVICE_UNAVAILABLE,
+				aidash_domain::egress::UNAVAILABLE,
+			);
+		}
+	};
+	if !settings.accepts(&admission.tenant) {
+		return refuse(StatusCode::FORBIDDEN, "egress_wrong_ip_group");
+	}
+	let remaining = (admission.expires_at - chrono::Utc::now())
+		.to_std()
+		.unwrap_or_default();
+	if remaining.is_zero() {
+		return refuse(StatusCode::FORBIDDEN, "operation_expired");
+	}
+	let deadline = tokio::time::Instant::now() + remaining;
+	let brokered = admission.route.is_some();
+	let upstream_url = match &admission.route {
+		Some(route) => {
+			let base = Url::parse(CLAUDE_API_ORIGIN).expect("valid Claude API origin");
+			match broker_url(route, &service_url, &base) {
+				Ok(url) => url,
+				Err(_) => return refuse(StatusCode::BAD_REQUEST, "invalid_egress_route"),
+			}
+		}
+		None => service_url.clone(),
+	};
+	let selected = if brokered {
+		&client
+	} else {
+		match admission.destination {
+			aidash_domain::keyless::Destination::PublicOnly => &public,
+			aidash_domain::keyless::Destination::Permitted => &client,
+			aidash_domain::keyless::Destination::Forbidden => {
+				return refuse(StatusCode::FORBIDDEN, "destination_forbidden");
+			}
+		}
+	};
+	let connection = request
+		.headers()
+		.get("connection")
+		.and_then(|v| v.to_str().ok())
+		.unwrap_or("")
+		.split(',')
+		.map(|s| s.trim().to_ascii_lowercase())
+		.collect::<Vec<_>>();
+	let mut upstream = selected.request(request.method().clone(), upstream_url);
+	let attach_header = admission.attach.header().to_ascii_lowercase();
+	for (name, value) in request.headers() {
+		let lower = name.as_str();
+		if forwarded_header(lower, &connection)
+			&& lower != GATEWAY_HEADER
+			&& lower != "x-api-key"
+			&& lower != "authorization"
+			&& lower != attach_header
+			&& !(brokered && lower == SECRET_CALL)
+		{
+			upstream = upstream.header(name, value);
+		}
+	}
+	if let Some(route) = &admission.route {
+		let Ok(mut value) = hyper::header::HeaderValue::from_str(route.token.expose_secret())
+		else {
+			return refuse(StatusCode::SERVICE_UNAVAILABLE, "broker_unavailable");
+		};
+		value.set_sensitive(true);
+		upstream = upstream.header(SECRET_CALL, value);
+	} else if let Some(secret) = &admission.credential {
+		upstream = match &admission.attach {
+			aidash_capability::tenant_secret::Attach::Bearer => {
+				upstream.bearer_auth(secret.expose_secret())
+			}
+			aidash_capability::tenant_secret::Attach::Header { name } => {
+				let Ok(mut value) = hyper::header::HeaderValue::from_str(secret.expose_secret())
+				else {
+					return refuse(StatusCode::FAILED_DEPENDENCY, "secret_unavailable");
+				};
+				value.set_sensitive(true);
+				upstream.header(name, value)
+			}
+		};
+	} else {
+		return refuse(StatusCode::FAILED_DEPENDENCY, "secret_unavailable");
+	}
+	let label = Label {
+		service: "external_agent_gateway".to_owned(),
+		method: request.method().to_string(),
+	};
+	let (monitor, mut active_rx) = spawn_gateway_monitor(scopes, operation_id, admission.tenant);
+	let monitor_guard = AbortOnDrop(monitor);
+	let head = request.method() == hyper::Method::HEAD;
+	let mut incoming = request.into_body().into_data_stream();
+	let upload = async_stream::try_stream! {
+		loop {
+			let frame = tokio::time::timeout_at(deadline, tokio::time::timeout(IDLE, incoming.next()))
+				.await
+				.map_err(|_| io_error("operation_expired"))?
+				.map_err(|_| io_error("egress_idle_timeout"))?;
+			let Some(frame) = frame else { break; };
+			yield frame.map_err(|_| io_error("egress_upload_interrupted"))?;
+		}
+	}
+	.map_err(|error: BoxError| error);
+	let response = match tokio::select! {
+		refusal = stopped(&mut active_rx) => return refusal.response(),
+		response = tokio::time::timeout_at(
+			deadline,
+			upstream.body(reqwest::Body::wrap_stream(upload)).send(),
+		) => response,
+	} {
+		Ok(Ok(response)) => response,
+		Ok(Err(error)) => {
+			upstream_failed(&label, &upstream_cause(error));
+			return failure(StatusCode::BAD_GATEWAY, "EGRESS_UNAVAILABLE");
+		}
+		Err(_) => return refuse(StatusCode::FORBIDDEN, "operation_expired"),
+	};
+	if brokered
+		&& let Some(code) = response
+			.headers()
+			.get(BROKER_ERROR)
+			.and_then(|value| value.to_str().ok())
+	{
+		let (status, code) = broker_failure(code);
+		if broker_reports_failure(code) {
+			upstream_failed(&label, code);
+		}
+		return failure(status, code);
+	}
+	let mut headers = response.headers().clone();
+	let resp_connection = headers
+		.get("connection")
+		.and_then(|v| v.to_str().ok())
+		.unwrap_or("")
+		.split(',')
+		.map(|s| s.trim().to_ascii_lowercase())
+		.collect::<Vec<_>>();
+	for name in headers.keys().cloned().collect::<Vec<_>>() {
+		let lower = name.as_str();
+		if !forwarded_header(lower, &resp_connection)
+			|| lower == "x-api-key"
+			|| lower == "authorization"
+			|| lower == attach_header
+		{
+			headers.remove(name);
+		}
+	}
+	headers.insert("cache-control", "no-store".parse().unwrap());
+	let status = response.status();
+	if head || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED) {
+		let mut result = Response::new(
+			Full::new(Bytes::new())
+				.map_err(|never| match never {})
+				.boxed_unsync(),
+		);
+		*result.status_mut() = status;
+		*result.headers_mut() = headers;
+		return result;
+	}
+	let mut downstream = response.bytes_stream();
+	let output = async_stream::try_stream! {
+		let _monitor = monitor_guard;
+		loop {
+			let checked = tokio::select! {
+				refusal = stopped(&mut active_rx) => Err(refusal),
+				next = tokio::time::timeout_at(deadline, tokio::time::timeout(IDLE, downstream.next())) => Ok(next),
+			};
+			let next = match checked {
+				Ok(next) => next,
+				Err(refusal) => {
+					Err(io_error(refusal.code))?;
+					unreachable!()
+				}
+			};
+			let next = match next {
+				Ok(Ok(next)) => next,
+				_ => {
+					upstream_failed(&label, "timed out");
+					Err(io_error("egress_timeout"))?;
+					unreachable!()
+				}
+			};
+			let Some(bytes) = next else { break; };
+			match bytes {
+				Ok(bytes) => yield Frame::data(bytes),
+				Err(error) => {
+					upstream_failed(&label, &upstream_cause(error));
+					Err(io_error("upstream_interrupted"))?;
+					unreachable!()
+				}
+			}
+		}
+	};
+	let (sender, receiver) = tokio::sync::mpsc::channel(1);
+	tokio::spawn(async move {
+		let mut output = Box::pin(output);
+		while let Some(frame) = output.next().await {
+			if sender.send(frame).await.is_err() {
+				break;
+			}
 		}
 	});
 	let output = futures_util::stream::unfold(receiver, |mut receiver| async move {

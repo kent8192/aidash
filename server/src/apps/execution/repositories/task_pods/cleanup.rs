@@ -106,7 +106,7 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 		.await?
 		.delete(&space.to_string())
 		.await
-		.map_err(|e| Error::External(e.to_string()))?;
+		.map_err(Error::from)?;
 	TaskPod::objects()
 		.delete_with_executor(&mut *tx, pod.id)
 		.await
@@ -257,7 +257,7 @@ async fn prune(store: &Store, tx: &mut Transaction, id: Uuid) -> Result<()> {
 	let pruned = crate::bootstrap::operation_runner(store)?
 		.prune_layer(&binding, &receipt)
 		.await
-		.map_err(|e| Error::External(e.to_string()))?;
+		.map_err(Error::from)?;
 	// The Layer volume is gone, so there is no private data left to carry into a
 	// replacement checkpoint. Retire the generation and drop the archive records:
 	// retrying instead would fail on every pass and, because deliver() takes the

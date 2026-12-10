@@ -762,20 +762,24 @@ async fn a_rate_limited_plugin_call_recovers_or_pauses_after_the_outage(
 			}
 			// Advance the persisted clocks after observing the real schedule.
 			// The next worker pass still owns delivery and outage settlement.
-			let moved = sqlx::query(
-				"UPDATE task_executions SET pending = jsonb_set(
-					CASE WHEN $2 THEN jsonb_set(pending, '{recovery,outage,started_at}',
-						to_jsonb($3::timestamptz)) ELSE pending END,
-					'{recovery,retry,at}', to_jsonb(clock_timestamp()))
-				 WHERE id = $1 AND set_config('aidash.input_ledger_worker', 'true', true) = 'true'",
-			)
-			.bind(current.id)
-			.bind(expire_outage)
-			.bind(step_started - aidash_domain::run_state::OUTAGE_BOUND)
-			.execute(world.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
-			assert_eq!(moved.rows_affected(), 1);
+			let pending = Expr::col("pending").into();
+			let pending = if expire_outage {
+				fixture_json_set(
+					pending,
+					&["recovery", "outage", "started_at"],
+					json!(step_started - aidash_domain::run_state::OUTAGE_BOUND),
+				)
+			} else {
+				pending
+			};
+			let pending = fixture_json_set(
+				pending,
+				&["recovery", "retry", "at"],
+				json!(chrono::Utc::now()),
+			);
+			let mut tx = world.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+			update_fixture_pending(&mut tx, current.id, pending).await;
+			tx.commit().await.unwrap();
 		}
 		assert!(tokio::time::Instant::now() < deadline, "{current:?}");
 	};

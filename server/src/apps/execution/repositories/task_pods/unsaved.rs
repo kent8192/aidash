@@ -24,12 +24,16 @@ pub(crate) fn backoff(failures: i64) -> chrono::Duration {
 /// Whether a failed attempt counts against the Layer. One that could not reach
 /// the Runner says nothing about the Layer, so it only waits.
 pub(crate) fn counts(error: &Error) -> bool {
-	const UNREACHABLE: [&str; 3] = [
-		"runner_unavailable",
-		"runner_timeout",
-		"execution pod transport",
-	];
-	!matches!(error, Error::External(message) if UNREACHABLE.iter().any(|code| message.contains(code)))
+	use aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode;
+	let unreachable = match error {
+		Error::Runner(refusal) => refusal.code == ExecutionPodErrorCode::RunnerUnavailable,
+		Error::RunnerTimeout(_) => true,
+		Error::Upstream(failure) => {
+			failure.service == aidash_application::upstream::Service::Runner
+		}
+		_ => false,
+	};
+	!unreachable
 }
 
 /// What a Task Layer read answers once a person discarded the Layer.
@@ -333,7 +337,7 @@ pub(crate) async fn discard(
 			.await?
 			.delete(&space.to_string())
 			.await
-			.map_err(|e| Error::External(e.to_string()))?;
+			.map_err(Error::from)?;
 		TaskPod::objects()
 			.delete_with_executor(&mut **access.tx, pod.id)
 			.await
@@ -351,6 +355,17 @@ pub(crate) async fn discard(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aidash_application::ports::capabilities::execution_pod::{
+		ExecutionPodErrorCode, RunnerRefusal,
+	};
+
+	fn refusal(code: ExecutionPodErrorCode) -> Error {
+		Error::Runner(Box::new(RunnerRefusal {
+			code,
+			message: "Task Layer retake".into(),
+			call: None,
+		}))
+	}
 
 	#[test]
 	fn retakes_wait_one_two_four_eight_and_sixteen_minutes() {
@@ -362,14 +377,13 @@ mod tests {
 
 	#[test]
 	fn an_unreachable_runner_does_not_count_against_the_layer() {
-		let unreachable = Error::External("runner_unavailable: runner control unavailable".into());
-		assert!(!counts(&unreachable));
-		assert!(!counts(&Error::External(
-			"execution pod transport: connection refused".into()
-		)));
-		assert!(counts(&Error::External(
-			"layer_gone: Task Layer volume unavailable".into()
-		)));
+		assert!(!counts(&refusal(ExecutionPodErrorCode::RunnerUnavailable)));
+		assert!(!counts(&Error::from(aidash_application::Error::upstream(
+			aidash_application::upstream::Service::Runner,
+			"call Runner",
+			"connection refused",
+		))));
+		assert!(counts(&refusal(ExecutionPodErrorCode::LayerGone)));
 		assert!(counts(&Error::Invalid(
 			"Task Layer checksum mismatch".into()
 		)));

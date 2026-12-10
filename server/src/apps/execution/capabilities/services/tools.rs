@@ -77,6 +77,11 @@ impl Tool for CoreTool {
 				.drive_tool(&ctx.store, &ctx.run, self.name, input, key)
 				.await;
 		}
+		if self.name == aidash_domain::external_agent::TOOL {
+			return authority
+				.external_agent(&ctx.store, &ctx.run, self.name, input, key)
+				.await;
+		}
 		let shared_read = aidash_domain::tool::concurrency::batchable(&self.contract.behavior)
 			&& aidash_domain::tool::concurrency::shares_every_resource(self.name, &input);
 		authority
@@ -353,6 +358,18 @@ pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 			}),
 		);
 	}
+	let external_agent = aidash_application::external_agent::specification();
+	let name = aidash_domain::external_agent::TOOL;
+	tools.insert(
+		name.into(),
+		Arc::new(CoreTool {
+			name,
+			contract: aidash_domain::tool::builtin_contract(name)
+				.expect("declared External Agent tool"),
+			description: external_agent.description.into(),
+			schema: external_agent.parameters,
+		}),
+	);
 	// The Agent Browser's tools: the pinned Playwright MCP declarations and the handover.
 	for (name, description, parameters) in aidash_application::browser::specifications() {
 		let name: &'static str = aidash_domain::browser::FORWARDED_TOOLS

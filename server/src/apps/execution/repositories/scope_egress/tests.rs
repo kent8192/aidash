@@ -58,7 +58,7 @@ impl Meter for FlakyAuditMeter {
 	async fn charge(&self, _: Direction, bytes: usize) -> aidash_application::Result<()> {
 		use std::sync::atomic::Ordering::Relaxed;
 		if self.calls.fetch_add(1, Relaxed) == 0 {
-			return Err(aidash_application::Error::External(
+			return Err(aidash_application::Error::Unavailable(
 				"audit unavailable".into(),
 			));
 		}
@@ -90,7 +90,7 @@ impl ScopeAuthority for FlakyAuthority {
 			.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 			== 0
 		{
-			return Err(aidash_application::Error::External(
+			return Err(aidash_application::Error::Unavailable(
 				"authority unavailable".into(),
 			));
 		}
@@ -1693,7 +1693,7 @@ async fn forwarded_bytes_count_for_the_scope_while_its_authority_is_refused(
 	// the scope side has already taken its bytes and does not take them twice.
 	assert!(matches!(
 		meter.charge(Direction::Received, 10).await,
-		Err(aidash_application::Error::External(_))
+		Err(aidash_application::Error::Unavailable(_))
 	));
 	assert!(matches!(
 		meter.charge(Direction::Received, 10).await,

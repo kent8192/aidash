@@ -3,6 +3,7 @@ use crate::Result;
 use aidash_domain::{
 	HumanRequest, RunMetadata, Task,
 	agent_plugin::PluginTools,
+	external_agent::DirectionSource,
 	federation::tool_lists::{OwnedRemoteToolLists, ToolList},
 	policy::Resource,
 	registry::{EntityRef, Entry, bindings::BindingSnapshot},
@@ -76,6 +77,12 @@ pub trait AgentToolScope: Send {
 	async fn task_read(&mut self, task: Uuid, delegating_run: Option<&RunMetadata>)
 	-> Result<Task>;
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource>;
+
+	/// Read the exact source through the current Run’s initiating person and authority.
+	async fn external_agent_direction(
+		&mut self,
+		source: &DirectionSource,
+	) -> Result<Option<String>>;
 
 	async fn memory_resource(&mut self, run: &RunMetadata) -> Result<Resource>;
 

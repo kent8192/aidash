@@ -169,7 +169,7 @@ async fn failed_jobs_do_not_stop_the_remaining_session_or_close_admission() {
 		.permit()
 		.unwrap()
 		.spawn(SessionId::from_u128(8), async {
-			Err(Error::External("session failed".into()))
+			Err(Error::Unavailable("session failed".into()))
 		})
 		.unwrap();
 	sessions

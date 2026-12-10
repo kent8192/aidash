@@ -124,7 +124,7 @@ def test_exit_notice_is_ready_before_all_saved_output_has_been_collected(control
     assert polled[-1]['truncated'] is False
 
 
-def test_poll_failures_are_logged_before_individual_probes(controller, capsys, monkeypatch):
+def test_poll_failures_are_logged_before_individual_probes(controller, caplog, monkeypatch):
     controller, _ = controller
     for number in (1, 2):
         controller.submit_command(command(number))
@@ -141,10 +141,10 @@ def test_poll_failures_are_logged_before_individual_probes(controller, capsys, m
     controller.backend.kube.side_effect = kube
     observe(controller, monkeypatch=monkeypatch)
     assert [len(batch) for batch in probes] == [2, 2, 2, 1, 1]
-    assert capsys.readouterr().err.count('poll failed for Pod') == 3
+    assert caplog.text.count('poll failed for Pod') == 3
 
 
-def test_rejects_unverified_result_until_pod_is_replaced(controller, capsys, monkeypatch):
+def test_rejects_unverified_result_until_pod_is_replaced(controller, caplog, monkeypatch):
     controller, _ = controller
     operation = command(1)['operation_id']
     controller.submit_command(command(1))
@@ -164,7 +164,7 @@ def test_rejects_unverified_result_until_pod_is_replaced(controller, capsys, mon
     assert result['status'] == 'interrupted'
     assert result['stop_reason'] == 'pod_lost'
     assert result['pod_stop_confirmed'] is True
-    assert 'result rejected' in capsys.readouterr().err
+    assert 'result rejected' in caplog.text
 
 
 def test_watcher_start_failure_is_recorded_and_signals_process(controller):

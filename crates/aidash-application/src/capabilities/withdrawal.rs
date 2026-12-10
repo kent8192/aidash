@@ -42,7 +42,19 @@ pub async fn withdraw(
 		// A pass of the sweep ended it while the Runner was being asked.
 		return Ok(());
 	}
-	scope.commit(settled.change(stop)).await
+	let mut change = settled.change(stop);
+	if settled.kind == aidash_domain::external_agent::TOOL {
+		if reply["history_truncated"] == true {
+			change.result["history_truncated"] = serde_json::json!(true);
+		}
+		if !reply["recovered_exchange_id"].is_null() {
+			change.result["recovered_exchange_id"] = reply["recovered_exchange_id"].clone();
+			if change.result["history_recovery"] != "replayed" {
+				change.result["history_recovery"] = serde_json::json!("partial");
+			}
+		}
+	}
+	scope.commit(change).await
 }
 /// A durable Node deletion owns this exact operation. Unlike authority withdrawal,
 /// it must also stop terminal/uncertain writers without rewriting their outcome.

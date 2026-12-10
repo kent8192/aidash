@@ -195,3 +195,53 @@ fn a_deployment_without_a_preview_domain_offers_no_live_preview_group() {
 	assert!(with_previews.contains(&"live_preview".to_owned()));
 	assert!(with_previews.contains(&"shell".to_owned()));
 }
+
+#[test]
+fn external_delegation_is_an_explicit_binding_with_local_idempotent_admission() {
+	use aidash_domain::{
+		external_agent::{GROUP, PROVIDER, TOOL},
+		registry::bindings::{DEFAULT_TOOLS, REQUIRED_TOOLS},
+		tool::{Continuation, DisclosureBoundary, ToolEffect, ToolReach, builtin_contract},
+	};
+
+	let validation = validation(true);
+	let pkg = declarations(&validation, "aidash://node")
+		.unwrap()
+		.into_iter()
+		.find(|package| package.name == GROUP)
+		.expect("External Agent package declaration");
+	assert_eq!(pkg.bundle.id, "aidash.bundle.external_agent");
+	let [entry] = pkg.operations.as_slice() else {
+		panic!("External Agent package must have one tool");
+	};
+	assert_eq!(entry.id, format!("aidash.{TOOL}"));
+	let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone()).unwrap();
+	assert_eq!(descriptor.provider, PROVIDER);
+	assert_eq!(descriptor.operation, TOOL);
+	assert!(!DEFAULT_TOOLS.contains(&TOOL));
+	assert!(!REQUIRED_TOOLS.contains(&TOOL));
+	assert!(requires_runner(TOOL));
+
+	let contract = builtin_contract(TOOL).unwrap();
+	assert_eq!(contract.reach, ToolReach::Never);
+	assert_eq!(contract.disclosure, DisclosureBoundary::External);
+	assert_eq!(contract.behavior.effect, ToolEffect::Idempotent);
+	assert_eq!(contract.behavior.continuation, Continuation::Operation);
+	assert!(contract.behavior.tool_call_approval);
+	assert!(contract.replay_safe());
+
+	let mandatory = entry.schema["required"].as_array().unwrap();
+	for property in [
+		"source",
+		"direction",
+		"harness",
+		"selection_reason",
+		"prompt",
+	] {
+		assert!(mandatory.contains(&json!(property)));
+	}
+	assert_eq!(
+		entry.schema["properties"]["harness"]["enum"],
+		json!(["claude_code", "codex", "antigravity"])
+	);
+}

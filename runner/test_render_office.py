@@ -1,4 +1,5 @@
 """Exercise the same sandbox entry point with real OOXML and Poppler."""
+import os
 import shutil
 import tempfile
 import unittest
@@ -7,7 +8,9 @@ from pathlib import Path
 import render
 
 
-@unittest.skipUnless(shutil.which('soffice') and shutil.which('pdftoppm'), 'requires the Office renderer')
+# CI installs the renderer, so a failed install fails there instead of skipping.
+@unittest.skipUnless(os.environ.get('CI') or (shutil.which('soffice') and shutil.which('pdftoppm')),
+                     'requires the Office renderer')
 class OfficePage(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

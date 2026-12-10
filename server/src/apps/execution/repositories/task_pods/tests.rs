@@ -365,6 +365,86 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	tx.commit().await.unwrap();
 }
 
+/// A restart hands the stopped Task's Layer and Pod to its replacement. The
+/// Pod names its Layer together with the Layer's Task, so the move must never
+/// leave the two naming different Tasks (#1384).
+#[rstest::rstest]
+#[tokio::test]
+async fn hand_over_moves_a_live_pod_and_its_layer_to_the_new_task(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let scope = db.tenant("acme").await;
+	let mut store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://pod-placement").unwrap(),
+	)
+	.await
+	.unwrap();
+	let root = tempfile::tempdir().unwrap();
+	store.capabilities = store
+		.capabilities
+		.clone()
+		.with_blob_store(std::sync::Arc::new(
+			aidash_integrations::blob_store::LocalBlobStore::new(root.path()).unwrap(),
+		));
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let space = crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("scratch_spaces")
+			.and_where(Expr::col("is_default").eq(true))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let settings = ExecutionPodSettings {
+		fallback_images: Vec::new(),
+		command_slots: 8,
+		scratch_space_id: space.to_string(),
+		image: format!("host/image@sha256:{}", "a".repeat(64)),
+		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
+		memory_bytes: 2 << 30,
+		capacity_bytes: 40 << 30,
+		docker_enabled: false,
+		tenant_id: Some("acme".into()),
+	};
+	let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let placed = place(&store, &mut tx, "acme", space, old, &settings)
+		.await
+		.unwrap()
+		.expect("an empty Space fits one Task Pod");
+	tx.commit().await.unwrap();
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	assert!(hand_over(&mut tx, old, new).await.unwrap());
+	tx.commit().await.unwrap();
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let pod = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(placed.fence.pod_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(placed.layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert_eq!(pod.task_id, Some(new));
+	assert_eq!(pod.layer_id, Some(placed.layer_id));
+	assert_eq!(pod.state, "lost");
+	assert_eq!(layer.task_id, new);
+	tx.rollback().await.unwrap();
+}
+
 mod final_completion;
 mod retry;
 mod unsaved_layers;
@@ -459,7 +539,6 @@ async fn staging_extends_a_live_provisioning_lease_and_never_revives_a_lapsed_on
 	store.extend_staging_leases(Uuid::new_v4()).await.unwrap();
 	assert_eq!(lease().await, Some(soon));
 }
-mod stint_rebase;
 
 /// Lease renewal and expiry touch Pods by id. They must first wait for the Space
 /// lock that placement holds, otherwise a Pod row held here and a Space-wide row
@@ -517,3 +596,4 @@ async fn lease_paths_take_the_space_lock_before_pod_rows(#[future] database: Dat
 	}
 	lease.commit().await.unwrap();
 }
+mod stint_rebase;

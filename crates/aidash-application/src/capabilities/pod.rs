@@ -380,7 +380,7 @@ fn now() -> f64 {
 /// its code, so an Agent reads `INVALID_PATH` or `PYTHON_UNAVAILABLE`.
 pub fn tool_error(error: ExecutionPodError) -> Error {
 	match error {
-		ExecutionPodError::Remote { code, message } => {
+		ExecutionPodError::Remote { code, message, .. } => {
 			let RecoveryOwner::Agent(guidance) = code.recovery_owner() else {
 				return Error::Port(Box::new(PodOutage {
 					code,
@@ -401,6 +401,25 @@ pub fn tool_error(error: ExecutionPodError) -> Error {
 			}
 		}
 		ExecutionPodError::Transport(error) => error,
+	}
+}
+
+/// One admission attempt that waits out a running Space Base transfer. For
+/// callers that are not durable operations and cannot yield to the sweep: the
+/// transfer runs in its own job (#1424), so they poll it. A stalled or failed
+/// transfer ends the wait.
+pub async fn try_ensure_staged(
+	runtime: &dyn crate::ports::capabilities::execution_pod::ExecutionPodRuntime,
+	settings: &crate::ports::capabilities::execution_pod::ExecutionPodSettings,
+) -> std::result::Result<crate::ports::capabilities::execution_pod::PodReceipt, ExecutionPodError> {
+	loop {
+		match runtime.try_ensure(settings).await {
+			Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::SpaceBaseStaging,
+				..
+			}) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+			result => return result,
+		}
 	}
 }
 
@@ -538,7 +557,7 @@ async fn submit(
 				.await?;
 			Ok(())
 		}
-		Err(ExecutionPodError::Remote { code, message })
+		Err(ExecutionPodError::Remote { code, message, .. })
 			if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_))
 				&& code != ExecutionPodErrorCode::SessionReset =>
 		{
@@ -609,7 +628,7 @@ async fn submit(
 				may_have_run: !unsent,
 			})))
 		}
-		Err(ExecutionPodError::Remote { code, message }) => {
+		Err(ExecutionPodError::Remote { code, message, .. }) => {
 			// The Runner answered, so it holds nothing for this operation.
 			let message = match code.recovery_owner() {
 				RecoveryOwner::Agent(guidance) => format!("{message}. {guidance}"),
@@ -809,7 +828,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 					// with the Runner's code tells the Agent now. Waiting instead would
 					// leave the row pending with only a sweep warning, because no sweep
 					// records an outage for a command that was never admitted.
-					ExecutionPodError::Remote { code, message }
+					ExecutionPodError::Remote { code, message, .. }
 						if code == ExecutionPodErrorCode::AdmissionFailed =>
 					{
 						repository
@@ -822,7 +841,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 							.await
 							.map(|_| ())
 					}
-					ExecutionPodError::Remote { code, message }
+					ExecutionPodError::Remote { code, message, .. }
 						if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
 					{
 						Err(Error::Port(Box::new(PodOutage {
@@ -831,7 +850,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 							may_have_run: false,
 						})))
 					}
-					ExecutionPodError::Remote { code, message } => repository
+					ExecutionPodError::Remote { code, message, .. } => repository
 						.save(
 							operation.id,
 							"prepared",
@@ -900,7 +919,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 							| ExecutionPodErrorCode::SpaceBaseStagingStalled,
 						..
 					} => Ok(()),
-					ExecutionPodError::Remote { code, message }
+					ExecutionPodError::Remote { code, message, .. }
 						if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
 					{
 						Err(Error::Port(Box::new(PodOutage {

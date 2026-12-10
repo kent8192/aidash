@@ -324,12 +324,24 @@ async fn a_lost_checkpoint_is_taken_again_and_five_failures_leave_the_layer_unsa
 		assert!(started.retake_at.is_none());
 
 		// Not reaching the Runner is not the Layer's failure.
-		let unreachable = Error::External("runner_unavailable: retry".into());
+		let unreachable = Error::Runner(Box::new(
+			aidash_application::ports::capabilities::execution_pod::RunnerRefusal {
+				code: aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode::RunnerUnavailable,
+				message: "retake".into(),
+				call: None,
+			},
+		));
 		assert!(f.fail(lost, &unreachable).await);
 		assert_eq!(f.states(layer.id).await, ["pending"]);
 		assert_eq!(f.layer(layer.id).await.retake_attempts, Some(failure - 1));
 
-		let broken = Error::External("layer_gone: Task Layer volume unavailable".into());
+		let broken = Error::Runner(Box::new(
+			aidash_application::ports::capabilities::execution_pod::RunnerRefusal {
+				code: aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode::LayerGone,
+				message: "retake".into(),
+				call: None,
+			},
+		));
 		assert!(f.fail(lost, &broken).await);
 		assert_eq!(f.states(layer.id).await, ["lost"]);
 		let failed = f.layer(layer.id).await;

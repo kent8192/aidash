@@ -71,7 +71,7 @@ impl OperationWithdrawalRepository for Repository {
 			let mut state = self.0.lock().unwrap();
 			state.calls.push("lock");
 			if state.failure == Some("lock") {
-				return Err(Error::External("lock fault".into()));
+				return Err(Error::Internal("lock fault".into()));
 			}
 			state.alive += 1;
 		}
@@ -99,7 +99,7 @@ impl OperationWithdrawalRepository for Repository {
 			state.calls.push("cancel");
 			state.refusals.push(refusal);
 			if state.failure == Some("cancel") {
-				return Err(Error::External("cancel fault".into()));
+				return Err(Error::Internal("cancel fault".into()));
 			}
 			if let Some(settled) = state.settled_by_the_sweep {
 				state.snapshot.state = settled.into();
@@ -126,7 +126,7 @@ impl OperationWithdrawalScope for Scope {
 			let mut state = self.0.lock().unwrap();
 			state.calls.push("commit");
 			if state.failure == Some("commit") {
-				return Err(Error::External("commit fault".into()));
+				return Err(Error::Internal("commit fault".into()));
 			}
 			state.snapshot.state = change.state.clone();
 			state.snapshot.result = change.result.clone();
@@ -180,6 +180,30 @@ async fn a_dispatched_operation_is_marked_before_the_runner_is_asked_and_the_sto
 	assert_eq!(change.result["error"], "AUTHORITY_WITHDRAWN");
 }
 #[rstest]
+#[tokio::test]
+async fn external_agent_withdrawal_keeps_incomplete_history_metadata(repository: Repository) {
+	let recovered = Uuid::from_u128(8);
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.snapshot.kind = aidash_domain::external_agent::TOOL.into();
+		state.reply = Some(json!({
+			"termination_confirmed": true,
+			"history_truncated": true,
+			"recovered_exchange_id": recovered,
+		}));
+	}
+	withdraw(&repository, Uuid::from_u128(2), Uuid::from_u128(1))
+		.await
+		.unwrap();
+	let state = repository.0.lock().unwrap();
+	let change = state.committed.last().unwrap();
+	assert_eq!(change.state, "withdrawn");
+	assert_eq!(change.result["history_truncated"], true);
+	assert_eq!(change.result["history_recovery"], "partial");
+	assert_eq!(change.result["recovered_exchange_id"], json!(recovered));
+}
+
+#[rstest]
 #[case::terminal("completed")]
 #[case::uncertain("uncertain")]
 #[tokio::test]
@@ -206,7 +230,7 @@ async fn a_failed_boundary_releases_its_scope_and_preserves_the_original_error(
 ) {
 	repository.0.lock().unwrap().failure = Some(failure);
 	let result = withdraw(&repository, Uuid::from_u128(2), Uuid::from_u128(1)).await;
-	assert!(matches!(result,Err(Error::External(message)) if message==format!("{failure} fault")));
+	assert!(matches!(result,Err(Error::Internal(message)) if message==format!("{failure} fault")));
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.alive, 0);
 	assert!(state.committed.is_empty());
@@ -222,7 +246,7 @@ async fn a_failed_boundary_releases_its_scope_and_preserves_the_original_error(
 async fn an_unreachable_runner_leaves_the_operation_marked_withdrawn(repository: Repository) {
 	repository.0.lock().unwrap().failure = Some("cancel");
 	let result = withdraw(&repository, Uuid::from_u128(2), Uuid::from_u128(1)).await;
-	assert!(matches!(result, Err(Error::External(message)) if message == "cancel fault"));
+	assert!(matches!(result, Err(Error::Internal(message)) if message == "cancel fault"));
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.alive, 0);
 	assert_eq!(state.calls, vec!["lock", "commit", "drop", "cancel"]);

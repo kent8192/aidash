@@ -133,7 +133,7 @@ impl HttpTransport {
 			let token = claims
 				.mint(&Signing(key.as_ref()))
 				.await
-				.map_err(|_| Error::External("the Deployment Key could not sign".into()))?;
+				.map_err(|_| Error::Internal(String::from("the Deployment Key could not sign")))?;
 			let method = reqwest::Method::from_bytes(method.as_bytes())
 				.map_err(|_| Error::Invalid("invalid peer method".into()))?;
 			let mut request = client

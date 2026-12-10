@@ -59,11 +59,11 @@ pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {
 	let protection =
 		reinhardt::Depends::<crate::http::Protection>::resolve_from_registry(&context, true)
 			.await
-			.map_err(|error| Error::External(error.to_string()))?;
+			.map_err(|error| Error::Unavailable(error.to_string()))?;
 	let event_streams =
 		(*reinhardt::Depends::<crate::sse::Service>::resolve_from_registry(&context, true)
 			.await
-			.map_err(|error| Error::External(error.to_string()))?)
+			.map_err(|error| Error::Unavailable(error.to_string()))?)
 		.clone();
 	let probes = match settings.deployment.probe_listen {
 		Some(address) => {
@@ -91,7 +91,7 @@ pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {
 		server
 			.listen_on_with_shutdown(listener, coordinator.clone())
 			.await
-			.map_err(|error| Error::External(format!("HTTP listener: {error}")))
+			.map_err(|error| Error::Unavailable(format!("HTTP listener: {error}")))
 	};
 	tokio::pin!(serving);
 	let finished = tokio::select! {
@@ -105,7 +105,7 @@ pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {
 			Some(result) => result,
 			None => tokio::time::timeout(Duration::from_secs(20), serving)
 				.await
-				.map_err(|_| Error::External("HTTP drain deadline reached".into()))?,
+				.map_err(|_| Error::Unavailable("HTTP drain deadline reached".into()))?,
 		}
 	};
 	let close_probes = async {
@@ -159,7 +159,7 @@ pub async fn preview_gateway(settings: ProjectSettings) -> Result<()> {
 		Some(result) => result,
 		None => tokio::time::timeout(Duration::from_secs(20), serving)
 			.await
-			.map_err(|_| Error::External("preview gateway drain deadline reached".into()))?,
+			.map_err(|_| Error::Unavailable("preview gateway drain deadline reached".into()))?,
 	};
 	result.map_err(Into::into)
 }
@@ -172,6 +172,7 @@ pub async fn egress_gateway(settings: ProjectSettings) -> Result<()> {
 	let mut store = crate::store::Store::from_gateway_pool(pool, config.deployment.clone())
 		.await?
 		.with_data_protection_floor(settings.deployment.floor())
+		.with_offering(settings.deployment.offering)
 		.with_capacity(settings.deployment.capacity()?);
 	super::configure_provider_credentials(&mut store, &settings.provider_credentials).await?;
 	super::configure_tenant_secrets(
@@ -181,7 +182,7 @@ pub async fn egress_gateway(settings: ProjectSettings) -> Result<()> {
 	)?;
 	let group = std::env::var("AIDASH_EGRESS_IP_GROUP").ok();
 	let gateway = super::EgressGateway::bind(&store, &config, group).await?;
-	crate::apps::execution::services::metrics::initialize_recorder()?;
+	crate::telemetry::initialize();
 	let coordinator = ShutdownCoordinator::new(Duration::from_secs(20));
 	let mut stopped = coordinator.subscribe();
 	let mut tasks = aidash_runtime::Supervisor::new(Duration::from_secs(20));

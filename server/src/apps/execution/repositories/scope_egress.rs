@@ -2,8 +2,9 @@
 use std::sync::Arc;
 
 use aidash_application::egress::{
-	ConnectionRecord, DebitRefusal, Direction, EgressScopes, ExternalAdmission, Meter,
-	RefusalTally, RequestTimes, ScopeAuthority, ScopeSettings,
+	ConnectionRecord, DebitRefusal, Direction, EgressScopes, ExternalAdmission,
+	ExternalAgentGatewayAdmission, Meter, RefusalTally, RequestTimes, ScopeAuthority,
+	ScopeSettings,
 };
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::egress::{ScopeId, price::EgressPrices};
@@ -872,6 +873,23 @@ impl EgressScopes for DurableScopes {
 		}
 		.await;
 		result.map_err(application_error)
+	}
+	async fn admit_external_agent_gateway(
+		&self,
+		operation_id: Uuid,
+		token: &str,
+		method: &str,
+		path: &str,
+	) -> aidash_application::Result<ExternalAgentGatewayAdmission> {
+		super::egress::admit_external_agent_gateway(&self.store, operation_id, token, method, path)
+			.await
+	}
+	async fn external_agent_gateway_active(
+		&self,
+		operation_id: Uuid,
+		tenant: &str,
+	) -> aidash_application::Result<()> {
+		super::egress::external_agent_gateway_active(&self.store, operation_id, tenant).await
 	}
 }
 /// What one side of a debit has taken ahead of a charge both sides have

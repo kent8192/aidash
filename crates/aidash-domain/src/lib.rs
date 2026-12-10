@@ -15,6 +15,7 @@ pub mod drive;
 pub mod duties;
 pub mod entities;
 pub mod exposure;
+pub mod external_agent;
 pub mod goal;
 pub mod identity;
 pub mod keyless;

@@ -225,8 +225,10 @@ fn persisted_semantic_decode_errors_keep_the_internal_error_boundary(#[case] sou
 fn stalled_streams_retry_like_provider_transport_timeouts() {
 	// Arrange
 	let stalled = Error::from(aidash_application::Error::InferenceStalled);
-	let timeout = Error::from(aidash_application::Error::External(
-		"model inference timed out".into(),
+	let timeout = Error::from(aidash_application::Error::upstream(
+		aidash_application::upstream::Service::ModelProvider,
+		"infer",
+		"model inference timed out",
 	));
 	// Act
 	let classify = crate::apps::execution::repositories::worker::classify_failure;

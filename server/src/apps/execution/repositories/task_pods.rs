@@ -320,17 +320,28 @@ pub(crate) async fn hand_over(
 		"This Task continues in the Task Layer of Task {from}, which the Topology restart replaced."
 	));
 	layer.stint_notices = Some(reinhardt::db::orm::Json(serde_json::to_value(notices)?));
+	let state = if pod.state == "stopped" {
+		"stopped"
+	} else {
+		"lost"
+	};
+	// The Pod names its Layer together with the Layer's Task, and that key is
+	// not deferrable: the Pod lets go of the Layer while it changes Task, in the
+	// ended state it keeps (a running Pod must name a Task).
+	pod.state = state.to_owned();
+	pod.task_id = None;
+	pod.layer_id = None;
+	TaskPod::objects()
+		.save_with_executor(&mut **tx, &pod)
+		.await
+		.map_err(DbError::from)?;
 	layer.task_id = to;
 	TaskLayer::objects()
 		.save_with_executor(&mut **tx, &layer)
 		.await
 		.map_err(DbError::from)?;
 	pod.task_id = Some(to);
-	let state = if pod.state == "stopped" {
-		"stopped"
-	} else {
-		"lost"
-	};
+	pod.layer_id = Some(layer_id);
 	end_incarnation(&mut **tx, &mut pod, state).await?;
 	Ok(true)
 }
@@ -954,9 +965,7 @@ pub(crate) async fn wipe_thread(
 	deleted: bool,
 	budget: &ExecutionPodSettings,
 ) -> Result<()> {
-	use aidash_application::{
-		ports::capabilities::execution_pod::ExecutionPodRuntime, tenancy::TenancyScope,
-	};
+	use aidash_application::tenancy::TenancyScope;
 	if deleted {
 		use reinhardt::query::{
 			Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -990,7 +999,7 @@ pub(crate) async fn wipe_thread(
 	let reader = crate::bootstrap::operation_runner(store)?;
 	let external =
 		|error: aidash_application::ports::capabilities::execution_pod::ExecutionPodError| {
-			Error::External(error.to_string())
+			Error::from(error)
 		};
 	for prior in lookup(store, Some(space), None, None).await? {
 		if reader
@@ -1023,7 +1032,9 @@ pub(crate) async fn wipe_thread(
 		settings.use_task_capacity(binding.capacity);
 		tx.commit().await?;
 		let writer = bound_runner(store, tenant, binding).await?;
-		writer.try_ensure(&settings).await.map_err(external)?;
+		aidash_application::capabilities::pod::try_ensure_staged(&writer, &settings)
+			.await
+			.map_err(external)?;
 		writer
 			.wipe_thread_layer(&settings, thread, ticket)
 			.await
@@ -1072,7 +1083,7 @@ pub(crate) async fn purge_space(
 				.await?
 				.delete(&space.to_string())
 				.await
-				.map_err(|e| Error::External(e.to_string()))?;
+				.map_err(Error::from)?;
 		} else {
 			let request = serde_json::json!({
 				"action": "retire", "pod_id": pod.id,

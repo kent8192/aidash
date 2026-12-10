@@ -326,13 +326,14 @@ async fn duty_thread(c: &CoreFixture, duty: Uuid) -> Uuid {
 
 async fn entry_run(c: &CoreFixture, root: Uuid) -> aidash_domain::Run {
 	let runs = c.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	// Every Topology runs as a team, so the Entry Point is the team's one
+	// member Task (#1384).
 	let entry = runs
 		.iter()
 		.find(|run| run.task_id == root)
 		.unwrap()
 		.recovery
-		.handoff_task
-		.unwrap();
+		.team_tasks[0];
 	runs.into_iter().find(|run| run.task_id == entry).unwrap()
 }
 
@@ -3838,6 +3839,181 @@ async fn deleting_a_duty_scratch_space_stops_the_duty_naming_the_space(
 	c.close().await;
 }
 
+/// #1377 (#1439): registers a Duty naming a new named Scratch Space and returns
+/// both ids. The space is created by the fixture person.
+async fn duty_in_named_space(c: &CoreFixture, name: &str) -> (Uuid, Uuid) {
+	let host = thread(c).await;
+	let node: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")
+		.bind(host)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (status, space) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/scratch-spaces",
+		json!({"node":node,"name":name}),
+	)
+	.await;
+	assert_eq!(status, 200, "{space}");
+	let space: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
+	let mut input = definition(name, 3600);
+	input["scratch_space_id"] = json!(space);
+	let duty = register(c, host, input).await;
+	(serde_json::from_value(duty["id"].clone()).unwrap(), space)
+}
+
+/// Rewrites one Scratch Space row the way an old release or a membership change
+/// would have left it. `set` is the SET clause.
+async fn rewrite_space(c: &CoreFixture, space: Uuid, set: &str) {
+	let mut tx = c.f.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(&format!("UPDATE scratch_spaces SET {set} WHERE id = $1"))
+		.bind(space)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+}
+
+async fn halt_reason(c: &CoreFixture, duty: Uuid) -> Value {
+	let (status, read) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/duties/{duty}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{read}");
+	read["duty"]["halt_reason"].clone()
+}
+
+// #1377 G2: a tick re-checks the named space before it starts work. A
+// Requester who is no longer a member, or a legacy cleared space, stops the
+// Duty naming the space instead of failing every tick.
+#[rstest::rstest]
+#[case::requester_left(
+	"creator = 'bob'",
+	"the Requester is no longer a member of the Duty's Scratch Space \"Tick check\""
+)]
+#[case::legacy_cleared(
+	"state = 'cleared'",
+	"the Duty's Scratch Space \"Tick check\" was cleared and can no longer be used"
+)]
+#[tokio::test]
+async fn a_tick_stops_a_duty_whose_scratch_space_is_no_longer_usable(
+	#[case] change: &str,
+	#[case] reason: &str,
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let (duty, space) = duty_in_named_space(&c, "Tick check").await;
+	rewrite_space(&c, space, change).await;
+	make_due(&c, duty).await;
+
+	let report = pass(&c.f, Utc::now()).await.unwrap();
+
+	assert!(report.started.is_empty(), "{report:?}");
+	assert_eq!(
+		halt(&c, duty).await.as_deref(),
+		Some("scratch_space_unusable")
+	);
+	assert_eq!(halt_reason(&c, duty).await, reason);
+	let recorded = ticks(&c, duty).await;
+	assert_eq!(recorded.len(), 1, "{recorded:?}");
+	assert_eq!(recorded[0].0, "failed");
+	assert_eq!(recorded[0].1.as_deref(), Some(reason));
+	// Stopped for good: a later tick does not fire it again.
+	make_due(&c, duty).await;
+	assert!(pass(&c.f, Utc::now()).await.unwrap().started.is_empty());
+	assert_eq!(ticks(&c, duty).await.len(), 1);
+	c.close().await;
+}
+
+// #1377 G7: a Duty already paused keeps its pause when its space is deleted,
+// and resuming it refuses, naming the space.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_paused_duty_keeps_its_pause_when_its_scratch_space_is_deleted(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let (duty, space) = duty_in_named_space(&c, "Paused space").await;
+	let (status, paused) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{duty}/pause"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{paused}");
+	let before = halt(&c, duty).await;
+	assert_eq!(before.as_deref(), Some("paused"));
+
+	let (status, deleted) = request(
+		&c.app,
+		&c.token,
+		"DELETE",
+		&format!("/api/scratch-spaces/{space}?confirmed_tasks="),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{deleted}");
+
+	assert_eq!(halt(&c, duty).await, before, "the pause keeps its reason");
+	let (status, refused) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{duty}/resume"),
+		Value::Null,
+	)
+	.await;
+	assert_ne!(status, 200, "{refused}");
+	assert!(refused.to_string().contains("Paused space"), "{refused}");
+	c.close().await;
+}
+
+// #1377 G2, G10: an ordinary Clear empties the space and keeps it active, so
+// no Duty naming it stops and its next tick starts.
+#[rstest::rstest]
+#[tokio::test]
+async fn clearing_a_scratch_space_leaves_the_duty_naming_it_running(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let (duty, space) = duty_in_named_space(&c, "Cleared by hand").await;
+
+	let (status, cleared) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/scratch-spaces/{space}/clear"),
+		json!({"confirmed_tasks":[]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{cleared}");
+	assert_eq!(cleared["sent"], true, "{cleared}");
+
+	let state: String = sqlx::query_scalar("SELECT state FROM scratch_spaces WHERE id = $1")
+		.bind(space)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(state, "active");
+	assert_eq!(halt(&c, duty).await, None);
+	make_due(&c, duty).await;
+	assert_eq!(pass(&c.f, Utc::now()).await.unwrap().started.len(), 1);
+	assert_eq!(halt(&c, duty).await, None);
+	c.close().await;
+}
+
 /// Delegates a Task to the fixture Agent and returns the Run it opened.
 async fn delegate(c: &CoreFixture, task: Uuid, version: &str) -> aidash_domain::Run {
 	let (status, result) = common::request(
@@ -3960,9 +4136,9 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 	let board_id = format!("board-team-{}", Uuid::new_v4().simple());
 	let board_doc = json!({
 		"participants":[
-			{"id":"lead","agent":"research@1.0.0","role":"Moderate","why":"Lead","tools":[],"secrets":[]},
-			{"id":"member","agent":"research@1.0.0","role":"Contribute","why":"Contributor","tools":[],"secrets":[]},
-			{"id":"final","agent":"research@1.0.0","role":"Synthesize","why":"Exit","tools":[],"secrets":[]}
+			{"id":"lead","agent":"research@1.0.0","why":"Lead"},
+			{"id":"member","agent":"research@1.0.0","why":"Contributor"},
+			{"id":"final","agent":"research@1.0.0","why":"Exit"}
 		],
 		// The moderator receives hand-overs; as an Exit Point it can return
 		// them, which the Carriers rule requires.

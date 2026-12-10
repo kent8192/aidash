@@ -327,7 +327,7 @@ pub(crate) async fn stop_preview(store: &Store, preview: Uuid) -> NativeResult<b
 	let runner = crate::bootstrap::operation_runner(store)?;
 	aidash_application::capabilities::pod::previews::stop(&runner, preview)
 		.await
-		.map_err(|error| NativeError::External(error.to_string()))?;
+		.map_err(NativeError::from)?;
 	Ok(true)
 }
 
@@ -411,10 +411,6 @@ pub(crate) async fn next_batch(store: &Store) -> NativeResult<Vec<Uuid>> {
 
 #[async_trait]
 impl PodOperationRepository for Repository<'_> {
-	fn admission_enabled(&self) -> bool {
-		self.store.capabilities.0.admission
-	}
-
 	async fn pending(&self) -> Result<Vec<Uuid>> {
 		Ok(next_batch(self.store).await?)
 	}
@@ -539,10 +535,24 @@ impl PodOperationRepository for Repository<'_> {
 			tx.commit().await?;
 			return Ok(false);
 		};
-		// A receipt is marked by `pod_status`; `runner_acknowledged` is already
-		// set when the operation is submitted, so it cannot tell a stale send
-		// from a first queue refusal.
-		if result["dispatch_pending"] == true && prior["pod_status"].is_string() {
+		// A stale send must not restore `dispatch_pending`. A receipt is marked by
+		// `pod_status`. A send whose outcome is unknown clears the flag without a
+		// receipt, so the next pass polls before it sends again. Submission
+		// already sets `runner_acknowledged`, so the first queue refusal, written
+		// while the flag is still set, is kept.
+		if result["dispatch_pending"] == true
+			&& (prior["pod_status"].is_string()
+				|| (prior["dispatch_pending"] != true && prior["runner_acknowledged"] == true))
+		{
+			tx.commit().await?;
+			return Ok(false);
+		}
+		// A late refusal may update a pending dispatch. Once the durable
+		// pending flag has cleared, the same refusal cannot re-arm it.
+		if expected == "submitted"
+			&& result["dispatch_pending"] == true
+			&& prior["dispatch_pending"] != true
+		{
 			tx.commit().await?;
 			return Ok(false);
 		}

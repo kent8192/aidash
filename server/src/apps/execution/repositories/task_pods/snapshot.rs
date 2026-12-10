@@ -27,7 +27,7 @@ pub(super) struct Snapshot {
 fn external(
 	error: aidash_application::ports::capabilities::execution_pod::ExecutionPodError,
 ) -> Error {
-	Error::Runner(error)
+	Error::from(error)
 }
 
 #[derive(Deserialize)]

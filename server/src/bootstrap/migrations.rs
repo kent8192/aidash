@@ -38,7 +38,7 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 	let connection = DatabaseConnection::connect_postgres_or_create(url)
 		.await
 		.map_err(|_| {
-			Error::External("Failed to connect to PostgreSQL migration database".into())
+			Error::Unavailable("Failed to connect to PostgreSQL migration database".into())
 		})?;
 	let mut schema_lock = connection.begin().await?;
 	let (sql, values) = Query::select()
@@ -56,7 +56,7 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 	let migrations = FilesystemSource::new(&directory)
 		.all_migrations()
 		.await
-		.map_err(|error| Error::External(error.to_string()))?;
+		.map_err(|error| Error::Unavailable(error.to_string()))?;
 	if migrations.is_empty() {
 		return Err(Error::Invalid(
 			"Aidash migration sources are missing".into(),
@@ -66,7 +66,7 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 	let applied = recorder
 		.get_applied_migrations_if_present()
 		.await
-		.map_err(|error| Error::External(error.to_string()))?;
+		.map_err(|error| Error::Unavailable(error.to_string()))?;
 	let known: HashSet<_> = migrations
 		.iter()
 		.map(|migration| (migration.app_label.as_str(), migration.name.as_str()))
@@ -110,7 +110,7 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 	let migrated = MigrateCommand
 		.execute(&native)
 		.await
-		.map_err(|error| Error::External(error.to_string()));
+		.map_err(|error| Error::Unavailable(error.to_string()));
 	// Each migration commits on its own, so a failed run still leaves the
 	// ledger, and the records of the migrations it applied, behind: seal it
 	// either way. A run killed outright is sealed by the next `migrate`. The
@@ -139,20 +139,20 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 pub async fn require_current(url: &str, roots: &[PathBuf]) -> Result<()> {
 	let connection = DatabaseConnection::connect_postgres(url)
 		.await
-		.map_err(|_| Error::External("Failed to connect to PostgreSQL".into()))?;
+		.map_err(|_| Error::Unavailable("Failed to connect to PostgreSQL".into()))?;
 	let mut migrations = Vec::new();
 	for root in roots {
 		migrations.extend(
 			FilesystemSource::new(root)
 				.all_migrations()
 				.await
-				.map_err(|error| Error::External(error.to_string()))?,
+				.map_err(|error| Error::Unavailable(error.to_string()))?,
 		);
 	}
 	let applied = DatabaseMigrationRecorder::new(connection.clone())
 		.get_applied_migrations_if_present()
 		.await
-		.map_err(|error| Error::External(error.to_string()))?;
+		.map_err(|error| Error::Unavailable(error.to_string()))?;
 	connection
 		.into_postgres()
 		.expect("a PostgreSQL connection")

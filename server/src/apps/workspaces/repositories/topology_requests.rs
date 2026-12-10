@@ -324,6 +324,16 @@ fn adds_authority(
 						..
 					},
 				) => id == next && external_agent == target,
+				// A seat that names another person asks someone else, which is
+				// the same widening as naming another Node.
+				(
+					Participant::Person { id, person, .. },
+					Participant::Person {
+						id: next,
+						person: target,
+						..
+					},
+				) => id == next && person == target,
 				_ => previous.id() == participant.id() && previous.kind() == participant.kind(),
 			})
 	})

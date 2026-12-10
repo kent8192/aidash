@@ -1136,6 +1136,26 @@ def render():
         if route["name"] in {"task-executions", "thread-executions", "human-requests", "thread-list"}:
             add(endpoint, "Deployment Administrator cannot read Tenant data", 403,
                 headers=DEPLOYMENT_ADMINISTRATOR)
+        if route["source"] == "server/src/apps/execution/views/external_agent_history.rs":
+            body = json.dumps({"records": []}) if method == "PUT" else None
+            add(endpoint, "Deployment Administrator has no Tenant history authority", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR, body=body, immutable=method == "PUT")
+            add(endpoint, "Subject cannot reach history for an unknown Run", 403,
+                headers=SUBJECT, body=body, immutable=method == "PUT")
+            add(endpoint, "Typed Run IDs reject malformed UUIDs", 400,
+                path=path.replace("{id}", "not-a-uuid"), headers=SUBJECT, body=body,
+                immutable=method == "PUT")
+            continue
+        if route["source"] == "server/src/apps/execution/views/external_agent_sign_in.rs":
+            body = json.dumps({"callback_url": "http://127.0.0.1:1455/auth/callback?code=c&state=s"}) if method == "POST" else None
+            add(endpoint, "Deployment Administrator cannot act on External Agent sign-in", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR, body=body, immutable=method == "POST")
+            add(endpoint, "Unknown External Agent sign-in request returns not found", 404,
+                headers=SUBJECT, body=body, immutable=method == "POST")
+            add(endpoint, "Typed request IDs reject malformed UUIDs", 400,
+                path=path.replace("{id}", "not-a-uuid"), headers=SUBJECT, body=body,
+                immutable=method == "POST")
+            continue
         if route["name"] == "tenants-personal":
             # Only a signed-in browser session recreates its Personal Tenant.
             add(endpoint, "Deployment Administrator bearer cannot recreate a Personal Tenant", 401,
@@ -1641,6 +1661,27 @@ def render():
                 add(endpoint, "Unknown Ticket fields are rejected", 422,
                     headers=SUBJECT, body=json.dumps({"area_id": MISSING, "file_id": MISSING, "unexpected": True}))
                 add(endpoint, "Ticket input is required", 422, headers=SUBJECT, body="{}")
+            continue
+        if route["name"] == "memory-learning-update":
+            enrollment = "/api/threads/{{thread_id}}/memory/learning"
+            add(endpoint, "A stale enrollment revision cannot change learning", 409,
+                path=enrollment, headers=SUBJECT,
+                body=json.dumps({"expected_revision": -1, "selection": None}), immutable=True)
+            add(endpoint, "Enrollment updates require an expected revision", 422,
+                path=enrollment, headers=SUBJECT, body='{"selection":null}', immutable=True)
+            add(endpoint, "A Deployment Administrator cannot enroll for a requester", 403,
+                path=enrollment, headers=DEPLOYMENT_ADMINISTRATOR,
+                body=json.dumps({"expected_revision": 0, "selection": None}), immutable=True)
+            continue
+        if route["name"] == "memory-learning-read":
+            enrollment = "/api/threads/{{thread_id}}/memory/learning"
+            add(endpoint, "New memory learning enrollment is opt-in", 200,
+                path=enrollment, headers=SUBJECT,
+                checks='expect(res.getBody().revision).to.equal(0);expect(res.getBody().selection).to.equal(null);expect(res.getBody().duty_id).to.equal(null);expect(res.getBody().awaiting).to.eql([]);')
+            add(endpoint, "A Deployment Administrator cannot read a requester enrollment", 403,
+                path=enrollment, headers=DEPLOYMENT_ADMINISTRATOR)
+            add(endpoint, "Invalid Thread IDs cannot reach the enrollment reader", 400,
+                path="/api/threads/not-a-uuid/memory/learning", headers=SUBJECT)
             continue
         if route["json"]:
             add(

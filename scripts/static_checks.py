@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|migrations|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|runner-codes|flattened-errors|migrations|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -294,8 +294,25 @@ def check_runner_codes(root):
     return errors
 
 
+FLATTENED = re.compile(r"^\s*External\(\s*String\s*\)\s*,")
+
+
+def check_flattened_errors(root):
+    """An error variant that holds only text loses where a failure came from (ADR 0196)."""
+    errors = []
+    for name in tracked(root, "*.rs"):
+        for number, line in enumerate((root / name).read_text().splitlines(), 1):
+            if FLATTENED.match(line):
+                errors.append(
+                    f"{name}:{number}: do not add External(String); use Upstream, Internal or "
+                    "Unavailable with the original error kept (ADR 0196)"
+                )
+    return errors
+
+
 CHECKS = {
     "runner-codes": check_runner_codes,
+    "flattened-errors": check_flattened_errors,
     "migrations": check_migrations,
     "boundaries": check_boundaries,
     "mod-rs": check_mod_rs,

@@ -49,7 +49,7 @@ pub(crate) fn run_read_bytes(run: Option<&Run>) -> usize {
 		)
 }
 fn missing() -> Error {
-	Error::External("file repository scope invariant".into())
+	Error::Internal("file repository scope invariant".into())
 }
 
 pub(crate) mod reference_documents;
@@ -104,10 +104,13 @@ impl VerifiedFile for Reader {
 			.await?
 			.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
 		let mut bytes = vec![];
-		reader
-			.read_to_end(&mut bytes)
-			.await
-			.map_err(|e| Error::External(e.to_string()))?;
+		reader.read_to_end(&mut bytes).await.map_err(|e| {
+			Error::upstream(
+				aidash_application::upstream::Service::BlobStore,
+				"read file",
+				e.to_string(),
+			)
+		})?;
 		if bytes.len() as u64 != end - offset {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
@@ -446,7 +449,6 @@ impl FileScopePort for Scope<'_> {
 		use crate::apps::execution::capabilities::services::extraction;
 		use crate::apps::workspaces::models::channel_attachments::ChannelAttachment;
 		use aidash_domain::media::{PageImageSelection, ThreadAttachmentSelection};
-		use reinhardt::db::orm::Model;
 		let store = self.store.ok_or_else(missing)?;
 		let run = self.run.ok_or(Error::Forbidden)?;
 		if !run.is_local(store.deployment.as_str()) {
@@ -456,16 +458,10 @@ impl FileScopePort for Scope<'_> {
 			.access
 			.tool_thread_record(run.thread_id, run.thread_id, "attachment", id)
 			.await?;
-		let row = ChannelAttachment::objects()
-			.filter(ChannelAttachment::field_id().eq(id))
-			.all_with_executor(&mut **self.access.tx)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(NativeError::from)?
-			.into_iter()
-			.next()
+		let row = ChannelAttachment::state_in(&mut **self.access.tx, run.thread_id, id)
+			.await?
 			.ok_or(Error::Forbidden)?;
-		let message_id = row.message_key.ok_or(Error::Forbidden)?;
+		let message_id = row.message_id.ok_or(Error::Forbidden)?;
 		if record["message_id"] != serde_json::json!(message_id)
 			|| record["sha256"] != row.sha256
 			|| expected.is_some_and(|d| d != row.sha256)

@@ -62,6 +62,7 @@ impl Runtime {
 			return Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::from("file_helper_failed"),
 				message: "File helper failed; the call may have taken effect".into(),
+				call: None,
 			});
 		}
 		let mut stale = self.stale.lock().unwrap();
@@ -70,6 +71,7 @@ impl Runtime {
 			return Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::StaleGeneration,
 				message: "Task Pod placement has changed".into(),
+				call: None,
 			});
 		}
 		drop(stale);
@@ -79,6 +81,7 @@ impl Runtime {
 			return Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::PodUnavailable,
 				message: "Execution Pod is not running".into(),
+				call: None,
 			});
 		}
 		Ok(())
@@ -116,11 +119,13 @@ impl ExecutionPodRuntime for Runtime {
 	}
 	async fn refuse_command(&self, _: &str, _: &str, _: &str) -> PodResult<CommandRefusal> {
 		self.call("refuse_command");
-		self.refusal
-			.lock()
-			.unwrap()
-			.clone()
-			.ok_or_else(|| ExecutionPodError::Transport(Error::External("unreachable".into())))
+		self.refusal.lock().unwrap().clone().ok_or_else(|| {
+			ExecutionPodError::Transport(Error::upstream(
+				crate::upstream::Service::Runner,
+				"call Runner",
+				"unreachable",
+			))
+		})
 	}
 	async fn cancel_waiting(&self, _: &str, _: &str) -> PodResult<()> {
 		self.call("cancel_waiting");
@@ -190,6 +195,7 @@ impl ExecutionPodRuntime for Runtime {
 			.ok_or_else(|| ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::FileNotFound,
 				message: "No such file".into(),
+				call: None,
 			})?;
 		let start = (request.offset.unwrap_or(0) as usize).min(bytes.len());
 		let end = bytes.len().min(start + request.limit as usize);
@@ -337,7 +343,6 @@ pub(crate) fn context(runtime: Arc<Runtime>) -> PodContext {
 }
 
 struct Repository {
-	admission_enabled: bool,
 	operation: Mutex<PodOperation>,
 	runtime: Arc<Runtime>,
 	saves: Mutex<Vec<(String, String)>>,
@@ -346,10 +351,6 @@ struct Repository {
 }
 #[async_trait::async_trait]
 impl PodOperationRepository for Repository {
-	fn admission_enabled(&self) -> bool {
-		self.admission_enabled
-	}
-
 	async fn pending(&self) -> Result<Vec<Uuid>> {
 		Ok(vec![self.operation.lock().unwrap().id])
 	}
@@ -397,7 +398,6 @@ fn repository(operation: PodOperation) -> (Repository, Arc<Runtime>) {
 	let runtime = Arc::new(Runtime::default());
 	(
 		Repository {
-			admission_enabled: true,
 			operation: Mutex::new(operation),
 			runtime: runtime.clone(),
 			saves: Mutex::default(),
@@ -601,6 +601,7 @@ async fn node_cache_full_keeps_the_command_prepared_until_capacity_returns() {
 	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::NodeCacheFull,
 		message: "node cache full".into(),
+		call: None,
 	});
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	{
@@ -624,6 +625,7 @@ async fn a_stale_placement_waits_for_a_new_pod_and_then_ends_the_command_unsent(
 	let stale = || ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::StaleGeneration,
 		message: "Stopped Task Pod requires a new generation".into(),
+		call: None,
 	};
 	*runtime.ensure_error.lock().unwrap() = Some(stale());
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
@@ -651,6 +653,7 @@ async fn space_base_staging_waits_without_running_the_stale_placement_clock() {
 	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::SpaceBaseStaging,
 		message: "The Space Base is being sent to the Runner".into(),
+		call: None,
 	});
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	{
@@ -673,6 +676,7 @@ async fn a_stalled_space_base_transfer_ends_the_command_unsent() {
 	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::SpaceBaseStagingStalled,
 		message: "no progress".into(),
+		call: None,
 	});
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	let ended = repository.operation.lock().unwrap();
@@ -688,6 +692,7 @@ async fn admission_clears_what_the_command_waited_for() {
 	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::NodeCacheFull,
 		message: "node cache full".into(),
+		call: None,
 	});
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	assert!(
@@ -710,6 +715,7 @@ async fn a_full_queue_shows_its_reason_until_the_command_is_admitted() {
 		Err(ExecutionPodError::Remote {
 			code: ExecutionPodErrorCode::QueueFull,
 			message: message.into(),
+			call: None,
 		})
 	};
 	runtime.reply(queue_full("Scratch Space busy: 2/2 commands"));
@@ -739,6 +745,7 @@ async fn a_new_placement_within_the_wait_sends_the_command() {
 	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::StaleGeneration,
 		message: "Stopped Task Pod requires a new generation".into(),
+		call: None,
 	});
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	runtime.reply(Ok(reply("running")));
@@ -752,8 +759,10 @@ async fn a_new_placement_within_the_wait_sends_the_command() {
 #[tokio::test]
 async fn a_lost_submit_reply_is_resent_unchanged() {
 	let (repository, runtime) = repository(operation(SHELL, "prepared"));
-	runtime.reply(Err(ExecutionPodError::Transport(Error::External(
-		"connection reset".into(),
+	runtime.reply(Err(ExecutionPodError::Transport(Error::upstream(
+		crate::upstream::Service::Runner,
+		"call Runner",
+		"connection reset",
 	))));
 	assert!(drive(&repository, Uuid::from_u128(7)).await.is_err());
 	assert_eq!(repository.operation.lock().unwrap().state, "submitted");
@@ -772,6 +781,7 @@ async fn a_full_queue_keeps_the_operation_available_for_retry() {
 		Err(ExecutionPodError::Remote {
 			code: ExecutionPodErrorCode::QueueFull,
 			message: "too many commands".into(),
+			call: None,
 		})
 	};
 	runtime.reply(queue_full());
@@ -811,6 +821,7 @@ async fn a_missing_pod_is_ensured_again_before_resubmitting_the_same_command() {
 	runtime.reply(Err(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::PodUnavailable,
 		message: "Pod not ready".into(),
+		call: None,
 	}));
 	assert!(matches!(drive(&repository, id).await, Err(Error::Port(_))));
 	assert_eq!(
@@ -832,6 +843,7 @@ async fn a_pod_that_cannot_start_keeps_its_command_prepared() {
 	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::StartupFailed,
 		message: "image pull failed".into(),
+		call: None,
 	});
 	assert!(matches!(
 		drive(&repository, Uuid::from_u128(7)).await,
@@ -871,6 +883,7 @@ async fn a_stale_python_cell_reports_reset_without_effects() {
 	runtime.reply(Err(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::SessionReset,
 		message: "Rebuild the Python session before retrying.".into(),
+		call: None,
 	}));
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	let saved = repository.operation.lock().unwrap();
@@ -961,19 +974,21 @@ async fn a_command_still_running_while_cancelling_stays_cancelling() {
 	assert_eq!(repository.operation.lock().unwrap().state, "cancelling");
 }
 
+/// A Run that ended reports RUN_NOT_ACTIVE even when admission is also off.
 #[rstest::rstest]
-#[case::run_finished(true, true, "RUN_NOT_ACTIVE")]
-#[case::admission_disabled(false, false, "CAPABILITIES_DISABLED")]
+#[case::run_finished(true, false, "RUN_NOT_ACTIVE")]
+#[case::admission_disabled(false, true, "CAPABILITIES_DISABLED")]
+#[case::run_finished_with_admission_off(true, true, "RUN_NOT_ACTIVE")]
 #[tokio::test]
 async fn a_prepared_command_is_cancelled_without_the_runner(
 	#[case] run_finished: bool,
-	#[case] admission_enabled: bool,
+	#[case] admission_disabled: bool,
 	#[case] code: &str,
 ) {
 	let mut prepared = operation(SHELL, "prepared");
 	prepared.run_finished = run_finished;
-	let (mut repository, runtime) = repository(prepared);
-	repository.admission_enabled = admission_enabled;
+	prepared.admission_disabled = admission_disabled;
+	let (repository, runtime) = repository(prepared);
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	assert!(runtime.calls().is_empty());
 	let saved = repository.operation.lock().unwrap().clone();
@@ -1010,6 +1025,7 @@ async fn disabled_admission_cancels_an_unsent_command_without_the_runner() {
 	assert_eq!(saved.state, "cancelled");
 	assert_eq!(saved.result["error"]["code"], "CAPABILITIES_DISABLED");
 	assert_eq!(saved.result["effects_may_have_occurred"], false);
+	assert_eq!(saved.result["termination_confirmed"], true);
 }
 
 #[tokio::test]
@@ -1027,21 +1043,25 @@ fn unsent() -> (Repository, Arc<Runtime>) {
 	runtime.reply(Err(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::CommandNotFound,
 		message: "unknown".into(),
+		call: None,
 	}));
 	(repository, runtime)
 }
 
 #[rstest::rstest]
-#[case::cancelling("cancelling", true)]
-#[case::admission_disabled("submitted", false)]
+#[case::cancelling("cancelling", false)]
+#[case::admission_disabled("submitted", true)]
 #[tokio::test]
 async fn a_cancelled_command_the_runner_refused_never_ran(
 	#[case] state: &str,
-	#[case] admission_enabled: bool,
+	#[case] admission_disabled: bool,
 ) {
-	let (mut repository, runtime) = unsent();
-	repository.operation.lock().unwrap().state = state.into();
-	repository.admission_enabled = admission_enabled;
+	let (repository, runtime) = unsent();
+	{
+		let mut operation = repository.operation.lock().unwrap();
+		operation.state = state.into();
+		operation.admission_disabled = admission_disabled;
+	}
 	*runtime.refusal.lock().unwrap() = Some(CommandRefusal {
 		refused: true,
 		status: None,
@@ -1098,6 +1118,7 @@ async fn a_submit_of_a_refused_id_ends_cancelled_without_effects() {
 	runtime.reply(Err(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::CommandRefused,
 		message: "refused".into(),
+		call: None,
 	}));
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	let saved = repository.operation.lock().unwrap().clone();

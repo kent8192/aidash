@@ -18,9 +18,22 @@ async fn sandbox_cpu_and_memory_limits_are_enforced_under_load(
 	let command = "python - <<'PY'\nfrom pathlib import Path\nPath('before-memory-limit.txt').write_text('saved')\nchunks=[]\ntry:\n for i in range(80):\n  block=bytearray(64*1024*1024)\n  block[::4096]=bytes([1])*(len(block)//4096)\n  chunks.append(block)\nexcept MemoryError:\n raise SystemExit(17)\nraise RuntimeError('memory ceiling failed')\nPY";
 	let (status,op)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":cpu["revision"],"timeout_seconds":30,"command":command})).await;
 	assert_eq!(status, 200, "{op}");
-	let memory = operation_until(&c, run.id, "shell", &op["operation_id"], &["failed"]).await;
+	// Python's MemoryError (17) or a killed process (137) completes the command;
+	// when the memory cgroup kills the whole gVisor sandbox, the Runner records
+	// the OOM-killed Task Pod's command as failed with 137 (#1382).
+	let memory = operation_until(
+		&c,
+		run.id,
+		"shell",
+		&op["operation_id"],
+		&["completed", "failed"],
+	)
+	.await;
 	assert_eq!(memory["termination_confirmed"], true, "{memory}");
-	assert_ne!(memory["exit_code"], 0);
+	assert!(
+		matches!(memory["exit_code"].as_i64(), Some(17 | 137)),
+		"expected MemoryError or a killed process: {memory}"
+	);
 	assert!(
 		!memory["output"]
 			.as_str()
@@ -83,15 +96,38 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 		if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
 			continue;
 		}
-		let mut value: Value =
-			serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
+		let value: Value = serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
 		if value["scratch_space_id"] == json!(allocation) {
-			value["last_command_at"] = json!(chrono::Utc::now().timestamp() - 600);
-			found = Some((entry.path(), value));
+			found = Some(entry.path());
 			break;
 		}
 	}
-	let (path_on_disk, value) = found.expect("Task Pod journal for the assigned generation");
+	let path_on_disk = found.expect("Task Pod journal for the assigned generation");
+	let command_path = spaces
+		.parent()
+		.unwrap()
+		.join("execution-v2")
+		.join(format!("{}.json", op["operation_id"].as_str().unwrap()));
+	let command: Value = serde_json::from_slice(&std::fs::read(command_path).unwrap()).unwrap();
+	let terminal_at = command["terminal_at"].as_f64().expect("terminal command");
+	// The terminal receipt precedes the command future's final activity write.
+	// Age the journal only after that write, so it cannot undo the forced idle.
+	let mut value = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+		loop {
+			let value: Value =
+				serde_json::from_slice(&std::fs::read(&path_on_disk).unwrap()).unwrap();
+			if value["last_command_at"]
+				.as_f64()
+				.is_some_and(|last| last >= terminal_at)
+			{
+				break value;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("completed command must finish its idle activity update");
+	value["last_command_at"] = json!(chrono::Utc::now().timestamp() - 600);
 	let pod_uid = value["admitted_pod_uid"]
 		.as_str()
 		.expect("admitted Pod UID");
@@ -124,7 +160,12 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 		}
 	})
 	.await
-	.expect("idle monitor and lease reconciliation must retire the admitted Pod generation");
+	.unwrap_or_else(|error| {
+		panic!(
+			"idle monitor and lease reconciliation must retire the admitted Pod generation: {error}; journal: {}",
+			std::fs::read_to_string(&path_on_disk).unwrap()
+		)
+	});
 	let (status,reset)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":first["session_id"],"code":"raise RuntimeError('stale code executed')"})).await;
 	assert_eq!(status, 200, "{reset}");
 	let reset = operation_until(&c, run.id, "python", &reset["operation_id"], &["failed"]).await;
@@ -205,8 +246,16 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 ) {
 	let (c, run, worker) = Box::pin(runtime_fixture).await;
 	let stop = worker.stop.clone();
-	let (status,operation)=common::post(&c.app, &c.token, &format!("/api/executions/{}/shell",run.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"python -c 'import sys,time; sys.stdout.write(\"x\"*(10*1024*1024)); sys.stdout.flush(); time.sleep(30)'"})).await;
+	let (status,operation)=common::post(&c.app, &c.token, &format!("/api/executions/{}/shell",run.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"timeout_seconds":180,"command":"python -c 'import sys,time; sys.stdout.write(\"x\"*(10*1024*1024)); sys.stdout.flush(); time.sleep(120)'"})).await;
 	assert_eq!(status, 200, "{operation}");
+	operation_until(
+		&c,
+		run.id,
+		"shell",
+		&operation["operation_id"],
+		&["running"],
+	)
+	.await;
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
 	loop {
 		let (status, result) = common::post(
@@ -218,7 +267,12 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 		.await;
 		assert_eq!(status, 200, "{result}");
 		// A poll that saw no new output reports `output_unchanged` and no text.
-		let output = result["output"].as_str().unwrap_or_default();
+		let output = if result["output_unchanged"] == true {
+			assert!(result.get("output").is_none(), "{result}");
+			""
+		} else {
+			result["output"].as_str().expect("changed output")
+		};
 		assert!(output.len() <= 16384, "{result}");
 		// The Task Pod supervisor bounds the capture and reports truncation
 		// when the command ends; while it runs, a full poll window shows the
@@ -251,8 +305,29 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 	assert_eq!(result["termination_confirmed"], true);
 	assert_eq!(result["truncated"], true);
 	assert!(result["output"].as_str().unwrap().len() <= 16384);
-	// Task Pod output stays in the Runner's journal, bounded by the in-Pod
-	// supervisor (runner/test_execution_pod.py covers the byte limit).
+	// The in-Pod supervisor bounds the capture to the profile's output_bytes
+	// (runner/test_execution_pod.py covers the byte limit), and the Runner's
+	// terminal output is persisted in the operation result as `preview_bytes`.
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
+	let operation_id: Uuid = serde_json::from_value(operation["operation_id"].clone()).unwrap();
+	let persisted: Value = sqlx::query_scalar(
+		&Query::select()
+			.column(Alias::new("result"))
+			.from(Alias::new("core_operations"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(operation_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let captured = base64::Engine::decode(
+		&base64::engine::general_purpose::STANDARD,
+		persisted["preview_bytes"]
+			.as_str()
+			.expect("retained Pod output"),
+	)
+	.unwrap();
+	assert_eq!(captured.len(), 8 << 20);
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
 	c.close().await;
@@ -291,6 +366,7 @@ async fn disabled_admission_refuses_new_work_and_draining_preserves_saved_files(
 	let (status, denied) = common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"code":"raise RuntimeError('disabled work ran')"})).await;
 	assert_eq!(status, 409, "{denied}");
 	assert_eq!(denied["error"]["code"], "CAPABILITIES_DISABLED", "{denied}");
+	assert_eq!(denied["error"]["retryable"], false, "{denied}");
 	// The operational rollback drains existing work through the Runner.
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
 	c.task_pod_runner()
@@ -331,7 +407,7 @@ async fn profile_drift_still_cancels_an_active_operation(
 ) {
 	let (mut c, run, worker) = Box::pin(runtime_fixture).await;
 	let stop = worker.stop.clone();
-	let (status, operation) = common::post(&c.app, &c.token, &format!("/api/executions/{}/shell", run.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf started; sleep 30"}))
+	let (status, operation) = common::post(&c.app, &c.token, &format!("/api/executions/{}/shell", run.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"timeout_seconds":180,"command":"printf started; sleep 120"}))
 	.await;
 	assert_eq!(status, 200, "{operation}");
 	operation_until(
@@ -369,3 +445,5 @@ async fn profile_drift_still_cancels_an_active_operation(
 	worker.await.unwrap().unwrap();
 	c.close().await;
 }
+
+use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};

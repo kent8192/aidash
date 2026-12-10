@@ -24,7 +24,9 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 	}
 	if (reference.id.starts_with("aidash.") || reference.id.starts_with("provider.openrouter."))
 		&& let Some(expected) =
-			crate::bootstrap::pinned_system_declaration(&access.node_id, reference)?
+			crate::bootstrap::pinned_system_declarations(&access.node_id, reference)?
+				.into_iter()
+				.next()
 	{
 		if aidash_application::registry::system::is_preinstalled(&expected) {
 			let settings =

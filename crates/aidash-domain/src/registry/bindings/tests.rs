@@ -211,6 +211,31 @@ fn normalization_records_trusted_origins_and_keeps_required_tools() {
 	assert!(agent.normalize("aidash://node-a").is_err());
 }
 
+/// Each memory_mutate schema stays bindable after a newer one: 1.2.0 is the
+/// Topology's (#1271), 1.3.0 adds the versioned learning sources (#1205).
+#[test]
+fn memory_mutate_keeps_an_explicit_pin_on_each_earlier_schema() {
+	let node = "aidash://node-a";
+	let versions = |config: &AgentBindings| {
+		config
+			.normalize(node)
+			.unwrap()
+			.into_iter()
+			.filter(|b| b.binding.target.id == "aidash.memory_mutate")
+			.map(|b| b.binding.target.version)
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(versions(&agent()), ["1.3.0"]);
+	for version in ["1.0.0", "1.1.0", "1.2.0"] {
+		let mut config = agent();
+		config.bindings.push(Binding::tool(QualifiedRef {
+			version: version.into(),
+			..QualifiedRef::builtin(node, "memory_mutate")
+		}));
+		assert_eq!(versions(&config), [version]);
+	}
+}
+
 /// Saved 1.0.0 pins that resolve as 1.1.0 because that version only adds inputs.
 fn with_current_versions(mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
 	for item in &mut bindings {

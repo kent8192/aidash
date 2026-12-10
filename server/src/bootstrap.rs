@@ -121,14 +121,7 @@ async fn initialize_as(
 ) -> Result<Federation> {
 	// Native runserver/worker also need the application response logs. An
 	// embedding host's existing subscriber keeps ownership of logging.
-	let _ = tracing_subscriber::fmt()
-		.with_env_filter(
-			tracing_subscriber::EnvFilter::try_from_default_env()
-				.unwrap_or_else(|_| "aidash=info".into()),
-		)
-		.with_writer(std::io::stderr)
-		.with_ansi(false)
-		.try_init();
+	crate::telemetry::initialize();
 	let mut config = Config::from_settings(settings)?;
 	// Page reading is configured before registry validation reads which
 	// providers are available.
@@ -145,7 +138,6 @@ async fn initialize_as(
 		),
 		None => tracing::warn!("no Cache Salt Key configured; Native Runs will be rejected"),
 	}
-	crate::apps::execution::services::metrics::initialize_recorder()?;
 	let store = match database {
 		DatabaseSource::Process => {
 			let pools = ProcessPools::connect(&config.database_url).await?;
@@ -201,6 +193,7 @@ async fn initialize_as(
 				.map(|keys| keys as Arc<dyn aidash_application::federation::key::DeploymentKeys>),
 		})
 		.with_data_protection_floor(settings.deployment.floor())
+		.with_offering(settings.deployment.offering)
 		.with_test_limit_ceilings(settings.workbench_test_limits.ceilings()?)
 		.with_duties(settings.duties.poll()?)
 		.with_preview_limits(settings.preview_limits.limits()?)
@@ -908,7 +901,7 @@ impl RuntimeTasks {
 					},
 				)
 				.await
-				.map_err(|error| Error::External(error.to_string()))
+				.map_err(|error| Error::Unavailable(error.to_string()))
 		});
 		Ok(Self {
 			stopping,
@@ -922,7 +915,7 @@ impl RuntimeTasks {
 			.take()
 			.expect("supervisor is owned")
 			.await
-			.map_err(|error| Error::External(format!("runtime supervisor failed: {error}")))?
+			.map_err(|error| Error::Unavailable(format!("runtime supervisor failed: {error}")))?
 	}
 }
 
@@ -942,7 +935,7 @@ async fn runtime_task(
 		if error.is_database() {
 			error.into()
 		} else {
-			aidash_application::Error::External(error.to_string())
+			aidash_application::Error::Internal(error.to_string())
 		}
 	})
 }
@@ -960,7 +953,7 @@ mod database_failure_tests {
 		));
 		let result = runtime_task(async { Err(Error::Invalid("bad input".into())) }).await;
 		assert!(
-			matches!(result, Err(aidash_application::Error::External(message)) if message == "bad input")
+			matches!(result, Err(aidash_application::Error::Internal(message)) if message == "bad input")
 		);
 	}
 }
@@ -1223,15 +1216,6 @@ pub(crate) fn preinstalled_tool_options(
 	Ok(options.into_values().collect())
 }
 
-/// The first pinned declaration for `reference`; callers that must accept any
-/// compatible declaration use [`pinned_system_declarations`].
-pub(crate) fn pinned_system_declaration(
-	node: &str,
-	reference: &aidash_domain::registry::EntityRef,
-) -> Result<Option<aidash_domain::registry::Entry>> {
-	Ok(pinned_system_declarations(node, reference)?.into_iter().next())
-}
-
 pub(crate) fn pinned_system_declarations(
 	node: &str,
 	reference: &aidash_domain::registry::EntityRef,
@@ -1278,6 +1262,17 @@ impl aidash_application::ports::registry::CoreToolCatalog for NativeCoreToolCata
 			return Ok(());
 		}
 		let runtime = crate::capabilities::Runtime::from_env()?;
+		if descriptor.operation == aidash_domain::external_agent::TOOL
+			&& !runtime
+				.0
+				.runner
+				.as_ref()
+				.is_some_and(|runner| runner.external_agent_jobs)
+		{
+			return Err(aidash_application::Error::Invalid(
+				"PROVIDER_UNAVAILABLE: External Agent delegation requires a dedicated hosted job provider".into(),
+			));
+		}
 		if !runtime.0.admission
 			|| requires_runner(&descriptor.operation) && runtime.0.runner.is_none()
 		{
@@ -2378,6 +2373,8 @@ pub(crate) fn approval_scope<'a>(
 		store,
 		access,
 		run: None,
+		external_agent_approval: false,
+		external_agent_wait: None,
 	}
 }
 

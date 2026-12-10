@@ -29,6 +29,7 @@ import {
   unitAnchor,
 } from "./memory-view";
 import { MemoryImpactView } from "./memory-impact";
+import { MemoryLearning } from "./memory-learning";
 import { type Unconfirmed, unconfirmedFor } from "./unconfirmed";
 import { UnconfirmedNotice } from "./unconfirmed-notice";
 
@@ -454,6 +455,13 @@ export function MemoryThread({
           "プライベート記憶はこのThreadの論理Agentに属します。選択したUnitを公開すると共有記憶になります。",
         )}
       </Hint>
+      {tenant && (
+        <MemoryLearning
+          tenant={tenant}
+          thread={thread}
+          registry={data.registry}
+        />
+      )}
       <div className="grid items-end gap-3 sm:grid-cols-2 lg:grid-cols-3">
         <Field label={text("Memory bank", "記憶の所有者")}>
           <NativeSelect

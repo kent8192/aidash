@@ -177,6 +177,19 @@ pub trait ExecutionStore: Send + Sync {
 	/// accepted, in the same transaction. When the stale-input check rejects the
 	/// save, the pending attempt is closed as discarded instead.
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()>;
+	/// Closing Extraction keeps a prefix only for Runs whose Requester opted in.
+	async fn closing_prefix_enabled(&self, _run: &Run) -> Result<bool> {
+		Ok(false)
+	}
+	/// Retain the prefix of an accepted response until its closing job settles.
+	async fn retain_closing_prefix(
+		&self,
+		_run: &Run,
+		_attempt: InferenceAttemptId,
+		_request: aidash_domain::memory::closing::WireRequest,
+	) -> Result<()> {
+		Ok(())
+	}
 	/// Record a pending Inference Attempt and its `inference.started` marker under
 	/// the lease. Attempts still pending for this Run belong to a lost lease and are
 	/// first closed as interrupted with reason `lease_lost`.
@@ -359,7 +372,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// Atomically persists typed refusal state and removes only this attempt's STARTED row.
 	async fn connection_refused(&self, run: &Run, token: Uuid, key: &str) -> Result<()> {
 		let _ = (run, token, key);
-		Err(crate::Error::External(
+		Err(crate::Error::Unavailable(
 			"connection refusal checkpoint is unavailable".into(),
 		))
 	}
@@ -770,6 +783,11 @@ pub struct StartMemory {
 	pub content: Value,
 }
 
+pub struct ExternalAgentFindingsInput {
+	pub saved: Option<crate::external_agent::findings::Findings>,
+	pub evidence: Vec<crate::external_agent::findings::Evidence>,
+}
+
 /// Composition supplies concrete adapters without exposing their framework types.
 /// A native authority owns its policy scope for the complete step, suspends only
 /// around inference, and rechecks before provider output is accepted.
@@ -857,6 +875,24 @@ pub trait ExecutionEnvironment: Send + Sync {
 		Err(crate::Error::Invalid(
 			"operation polling is unavailable".into(),
 		))
+	}
+	async fn deliverable_correction(&self, _run: &Run, _task: &Task) -> Result<Option<Value>> {
+		Ok(None)
+	}
+	async fn external_agent_findings_input(
+		&self,
+		_run: &Run,
+		_target: deliverable::ExternalAgentFindingsRequest,
+	) -> Result<Option<ExternalAgentFindingsInput>> {
+		Ok(None)
+	}
+	async fn save_external_agent_findings(
+		&self,
+		_run: &Run,
+		_target: deliverable::ExternalAgentFindingsRequest,
+		findings: crate::external_agent::findings::Findings,
+	) -> Result<crate::external_agent::findings::Findings> {
+		Ok(findings)
 	}
 	fn binding_resolver(&self) -> &dyn super::bindings::BindingResolver;
 	/// Lists the remote servers of the Run's Agent Plugins and decides which tools the Run pins.

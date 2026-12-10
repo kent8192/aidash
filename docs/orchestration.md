@@ -200,11 +200,10 @@ reattachment, and any worker autoscaling remains bounded by that single Cluster
 Node's capacity. Deployments without shared RWO claims can scale worker Pods
 horizontally across Cluster Nodes.
 
-When `worker.metrics.enabled` or `worker.autoscaling.enabled` is true, worker
-Pods bind `AIDASH_METRICS_LISTEN=0.0.0.0:<port>` (`worker.metrics.port`, default
-`9090`), declare the `metrics` container port, and carry `prometheus.io/scrape`
-and `prometheus.io/port` annotations. Workers report Work Queue metrics including
-`aidash_work_queue_runnable_items` and `aidash_work_queue_active_concurrency`.
+Workers push their metrics over OTLP (ADR 0195) instead of serving
+`/metrics`, including `aidash_work_queue_runnable_items` and
+`aidash_work_queue_active_concurrency`. The worker HPA reads the Collector's
+Prometheus export through a Prometheus Adapter (see the chart README).
 With `worker.autoscaling.enabled=true`, Helm omits fixed `spec.replicas` on the
 worker workload, reserves PostgreSQL connection budget capacity up to
 `worker.autoscaling.maxReplicas` (default `8`), and renders an `autoscaling/v2`

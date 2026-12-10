@@ -954,7 +954,7 @@ impl Service {
 		let reader = self
 			.reader
 			.as_ref()
-			.ok_or_else(|| Error::External("Secret Store is not readable".into()))?;
+			.ok_or_else(|| Error::Unavailable("Secret Store is not readable".into()))?;
 		match reader.read(tenant, &row.secret_resource, &pinned).await {
 			Ok(value) => Ok(Resolved::Value(value)),
 			// A rejected pin is permanent; a store outage stays retryable.
@@ -1148,7 +1148,11 @@ impl Service {
 	pub async fn reconcile(&self) -> Result<usize> {
 		let result = self.reconcile_page(None).await?;
 		if result.failed != 0 {
-			return Err(Error::External("Tenant Secret cleanup is pending".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::SecretStore,
+				"clean up Tenant Secrets",
+				"Tenant Secret cleanup is pending",
+			));
 		}
 		Ok(result.cleaned)
 	}
@@ -1248,7 +1252,7 @@ impl SecretRouteSource for RefreshSource {
 			return Ok(first);
 		}
 		let service = self.service.upgrade().ok_or_else(|| {
-			Error::External("Tenant Secret broker routing is no longer available".into())
+			Error::Internal("Tenant Secret broker routing is no longer available".into())
 		})?;
 		// Keep the selected id across refreshes: a personal call must never re-resolve
 		// a shared name, or silently use a replacement created after deletion.

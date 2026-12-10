@@ -221,7 +221,7 @@ impl Executor<'_> {
 					let wire_started = tokio::time::Instant::now();
 					tokio::select! {
 						result = &mut future => break result,
-						_ = tokio::time::sleep(wire_remaining) => break (Err(Error::External("MCP request timed out".into())), None),
+						_ = tokio::time::sleep(wire_remaining) => break (Err(Error::upstream(aidash_application::upstream::Service::Mcp, "call tool", "MCP request timed out")), None),
 						Some(input) = inputs.recv() => {
 							wire_remaining = wire_remaining.saturating_sub(wire_started.elapsed());
 							let answer = self.mcp_live_input(run, token, &mut call, &checkpoint, input.id, input.request).await;

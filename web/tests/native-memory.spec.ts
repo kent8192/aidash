@@ -443,6 +443,67 @@ async function fixture(
   };
 }
 
+test("Built-in Memory opt-in displays a missing approval and requests it for the selected Agent", async ({
+  page,
+}) => {
+  await fixture(page, "en-US");
+  const luna = ref("memory-learning-luna");
+  const terra = ref("memory-learning-terra");
+  const initial = {
+    node: "acme",
+    revision: 0,
+    selection: null,
+    duty_id: null,
+    awaiting: [],
+  };
+  await page.route(
+    `**/api/threads/${thread}/memory/learning`,
+    async (route) => {
+      if (route.request().method() === "GET")
+        return route.fulfill({ json: initial });
+      const update = route.request().postDataJSON();
+      expect(update).toEqual({
+        expected_revision: 0,
+        selection: {
+          extraction_agent: luna,
+          consolidation_agent: terra,
+          route: { kind: "open_router" },
+          external_scopes: [],
+          historical_drive_versions: [2, 5],
+        },
+      });
+      return route.fulfill({
+        json: {
+          ...initial,
+          revision: 1,
+          selection: update.selection,
+          awaiting: [{ kind: "catalog_approval", root: luna }],
+        },
+      });
+    },
+  );
+  await page.route(
+    "**/api/authorization/acme/catalog/requests",
+    async (route) => {
+      expect(route.request().method()).toBe("POST");
+      expect(route.request().postDataJSON()).toMatchObject({
+        node: "acme",
+        root: luna,
+      });
+      return route.fulfill({ json: { state: "pending" } });
+    },
+  );
+
+  await page.reload();
+  await page.getByText("Background learning", { exact: true }).click();
+  await page.getByLabel("Earlier Drive versions").fill("2, 5");
+  await page.getByRole("button", { name: "Enable learning" }).click();
+  await expect(page.getByText("Catalog Approval required")).toBeVisible();
+  await page.getByRole("button", { name: "Request approval" }).click();
+  await expect(page.getByText("Approval requested.")).toBeVisible();
+  await expect(page.getByText("Catalog Approval required")).toBeVisible();
+});
+
 for (const locale of ["en-US", "ja-JP"] as const) {
   test(`recall and reflection respect the exact private and shared context cap (${locale})`, async ({
     page,

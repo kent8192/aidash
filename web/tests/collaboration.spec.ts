@@ -2923,6 +2923,17 @@ for (const collision of [false, true]) {
 
 const boundSpaceId = "11111111-1111-4111-8111-111111111111";
 const boundSpace = `/api/scratch-spaces/${boundSpaceId}`;
+// A named space's settings read the Threads that work in it (#724). These
+// tests are about the settings themselves, so the list is empty.
+const noScratchThreads = {
+  node_default: false,
+  cards: [],
+  next_cursor: null,
+  total: 0,
+  running_tasks: [],
+};
+// Deleting a named space also reads the Duties the delete would stop (#1377).
+const noScratchDuties = { duties: [], next_cursor: null, total: 0 };
 const namedSpace = {
   id: boundSpaceId,
   node: defaultNode.name,
@@ -2972,6 +2983,8 @@ test("Scratch Space shows Task layer usage, attributed changes and shared Pod re
   let cleared = false;
   await page.route("**/api/scratch-spaces**", (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/threads"))
+      return route.fulfill({ json: noScratchThreads });
     if (path.endsWith("/limits"))
       return route.fulfill({
         json: {
@@ -3067,6 +3080,8 @@ for (const locale of ["en-US", "ja-JP"] as const) {
     };
     await page.route("**/api/scratch-spaces**", (route) => {
       const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/threads"))
+        return route.fulfill({ json: noScratchThreads });
       if (path.endsWith("/limits")) return route.fulfill({ json: namedLimits });
       if (path === boundSpace) return route.fulfill({ json: space });
       return route.fulfill({ json: [space] });
@@ -3097,6 +3112,8 @@ for (const locale of ["en-US", "ja-JP"] as const) {
     const { errors } = await setup(page, { subject: true, locale });
     await page.route("**/api/scratch-spaces**", (route) => {
       const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/threads"))
+        return route.fulfill({ json: noScratchThreads });
       if (path === boundSpace) return route.fulfill({ json: namedSpace });
       if (path.endsWith("/limits")) return route.fulfill({ json: namedLimits });
       return route.fulfill({ json: [namedSpace] });
@@ -3137,6 +3154,8 @@ for (const locale of ["en-US", "ja-JP"] as const) {
     });
     await page.route("**/api/scratch-spaces**", async (route) => {
       const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/threads"))
+        return route.fulfill({ json: noScratchThreads });
       if (path.endsWith("/limits")) {
         await limitsHeld;
         return route.fulfill({ json: namedLimits });
@@ -3305,6 +3324,10 @@ for (const locale of ["en-US", "ja-JP"] as const) {
     };
     await page.route("**/api/scratch-spaces**", async (route) => {
       const url = new URL(route.request().url());
+      if (url.pathname.endsWith("/threads"))
+        return route.fulfill({ json: noScratchThreads });
+      if (url.pathname.endsWith("/duties"))
+        return route.fulfill({ json: noScratchDuties });
       if (url.pathname.endsWith("/limits"))
         return route.fulfill({
           json: {

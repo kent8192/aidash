@@ -917,6 +917,8 @@ export async function setup(
     }
     if (/^\/api\/executions\/[^/]+\/live-preview$/.test(path))
       return route.fulfill({ status: 404, json: { error: "not_found" } });
+    if (/^\/api\/executions\/[^/]+\/external-agent-history$/.test(path))
+      return route.fulfill({ json: { exchanges: [], next_before: null } });
     const run = data.runs.find(
       (value) => path === `/api/executions/${value.id}`,
     );

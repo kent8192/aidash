@@ -237,8 +237,10 @@ impl aidash_application::ports::blob_store::BlobStore for PausedBlobStore {
 		self.entered.notify_one();
 		self.resume.notified().await;
 		if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
-			return Err(aidash_application::Error::External(
-				"injected upload failure".into(),
+			return Err(aidash_application::Error::upstream(
+				aidash_application::upstream::Service::BlobStore,
+				"put blob",
+				"injected upload failure",
 			));
 		}
 		self.inner.put_if_absent(tenant, digest, size, input).await

@@ -97,6 +97,54 @@ async fn an_operation_wait_wakes_for_input_or_completion_unless_paused(
 }
 
 #[rstest]
+#[case::reset_known(false, Some(300), Some(300))]
+#[case::reset_unknown(false, None, None)]
+#[case::input_before_reset(true, Some(300), Some(0))]
+#[case::input_without_reset(true, None, Some(0))]
+#[tokio::test]
+async fn external_allowance_wait_uses_the_provider_reset_or_new_input(
+	now: DateTime<Utc>,
+	repository: Repository,
+	#[case] input: bool,
+	#[case] reset_in: Option<i64>,
+	#[case] expected_in: Option<i64>,
+) {
+	let mut row = raw(now);
+	row.metadata.phase = RunPhase::Waiting;
+	row.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
+			resets_at: reset_in.map(|seconds| now + chrono::Duration::seconds(seconds)),
+			resume: Box::new(aidash_domain::ToolCallState {
+				wait_result: Some(serde_json::json!({"status": "allowance_exhausted"})),
+				..Default::default()
+			}),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	assert!(
+		row.pending["requires"]
+			.as_array()
+			.unwrap()
+			.contains(&serde_json::json!(
+				PersistedCapability::ExternalAgentAllowanceWait
+			))
+	);
+	repository.0.input.store(input, Ordering::Release);
+	repository.0.operation_done.store(true, Ordering::Release);
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+	assert_eq!(
+		due(&mut scope, &row, now, repository.node_id())
+			.await
+			.unwrap(),
+		expected_in.map(|seconds| now + chrono::Duration::seconds(seconds))
+	);
+}
+
+#[rstest]
 #[case::input(true, None, Some(0))]
 #[case::task_finished(false, Some(2), Some(2))]
 #[case::no_change(false, None, Some(300))]
@@ -713,7 +761,7 @@ impl ActivationRepository for Repository {
 		assert_eq!(sequence, Some(11));
 		self.0.record(format!("quarantine:{}", reason.as_str()));
 		if self.0.quarantine_error.load(Ordering::Acquire) {
-			Err(crate::Error::External("storage unavailable".into()))
+			Err(crate::Error::Internal("storage unavailable".into()))
 		} else {
 			Ok(())
 		}

@@ -252,8 +252,8 @@ async fn broker_faults_keep_deployment_administrator_correlation_while_invalid_g
 				RefreshFailure::Unavailable(Error::BrokerUnavailable { correlation }),
 			) => assert_eq!(correlation.as_deref(), Some("correlation-canary")),
 			("connection_required", RefreshFailure::Terminal) => {}
-			("upstream_unreachable", RefreshFailure::Unavailable(Error::External(c))) => {
-				assert_eq!(c, "connection_unavailable")
+			("upstream_unreachable", RefreshFailure::Unavailable(Error::Upstream(c))) => {
+				assert_eq!(c.to_string(), "connection_unavailable")
 			}
 			(code, other) => panic!("unexpected classification for {code}: {other:?}"),
 		}

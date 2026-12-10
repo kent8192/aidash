@@ -8,7 +8,7 @@ use aidash_domain::{
 	registry::{
 		EntityRef, Entry,
 		bindings::{
-			DEFAULT_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS, SKILL_ASSET_READ,
+			DEFAULT_TOOLS, EXPLICIT_MEMORY_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS, SKILL_ASSET_READ,
 			pre_scratch_tool_version,
 		},
 	},
@@ -68,6 +68,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.iter()
 		.chain(DEFAULT_TOOLS)
 		.chain(EXPOSURE_TOOLS)
+		.chain(EXPLICIT_MEMORY_TOOLS)
 		.copied()
 		.chain([SKILL_ASSET_READ, TASK_ASSIGN, "setting_request"])
 		.chain(SUBNODE_TOOLS.iter().copied())
@@ -481,18 +482,31 @@ fn legacy_memory_and_skill_entries(
 	node: &str,
 ) -> Result<Vec<Entry>> {
 	let mut legacy = Vec::new();
-	for mut entry in entries(validation, node)? {
-		let (version, schema) = match entry.id.as_str() {
-			"aidash.memory_mutate" => (
-				"1.1.0",
-				include_str!("system/legacy/memory_mutate_1_1_0.json"),
-			),
-			"aidash.skill_read" => ("1.0.0", include_str!("system/legacy/skill_read_1_0_0.json")),
+	for entry in entries(validation, node)? {
+		// memory_mutate 1.2.0 is the Topology's (#1271); 1.3.0 added the
+		// versioned learning sources' Evidence kinds (#1205).
+		let archived: &[(&str, &str)] = match entry.id.as_str() {
+			"aidash.memory_mutate" => &[
+				(
+					"1.1.0",
+					include_str!("system/legacy/memory_mutate_1_1_0.json"),
+				),
+				(
+					"1.2.0",
+					include_str!("system/legacy/memory_mutate_1_2_0.json"),
+				),
+			],
+			"aidash.skill_read" => {
+				&[("1.0.0", include_str!("system/legacy/skill_read_1_0_0.json"))]
+			}
 			_ => continue,
 		};
-		entry.version = version.into();
-		entry.schema = serde_json::from_str(schema)?;
-		legacy.push(entry);
+		for (version, schema) in archived {
+			let mut old = entry.clone();
+			old.version = (*version).into();
+			old.schema = serde_json::from_str(schema)?;
+			legacy.push(old);
+		}
 	}
 	Ok(legacy)
 }
@@ -910,6 +924,7 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 				"aidash.subnode_task"
 					| "aidash.task_create"
 					| "aidash.task_delegate"
+					| "aidash.memory_mutate"
 					| "aidash.file_read"
 			)) || (reference.version == "1.3.0" && reference.id == "aidash.subnode_task")
 		|| (matches!(

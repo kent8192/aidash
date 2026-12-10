@@ -481,10 +481,7 @@ pub(super) async fn deliver_pending(f: &Federation) -> Result<bool> {
 /// the start or an unavailable peer, which would otherwise answer 409 or 500.
 /// A database outage already answers 503.
 pub(crate) fn sender_retries(error: &Error) -> bool {
-	matches!(
-		error,
-		Error::Conflict(_) | Error::External(_) | Error::Runner(_)
-	) && !super::duties::refused(error)
+	(matches!(error, Error::Conflict(_)) || error.is_external()) && !super::duties::refused(error)
 }
 
 /// What delivering an event did in the Requester's transaction.
@@ -746,7 +743,8 @@ async fn record(
 }
 
 /// Books the next event of a trigger for the Run's Task (#1011, decision B):
-/// that event wakes this Run instead of starting a new Task. Only a trigger of
+/// that event wakes this Run instead of starting a new Task. A team member
+/// books for the Conductor of its Card, which that event wakes (ADR 0176). Only a trigger of
 /// a Duty of the person at the root of the Run's chain may be booked, in that
 /// person's Tenant; a federated Run books none.
 pub async fn book(
@@ -785,13 +783,15 @@ pub async fn book(
 				.await?
 				.filter(|duty| duty.requester == person)
 				.ok_or_else(|| Error::NotFound("trigger not found".into()))?;
+			let (task, wake) =
+				repository::waking_run(&mut **tx, run.thread_id, run.task_id, run.id).await?;
 			repository::book(
 				&mut **tx,
 				&tenant,
 				duty.thread_id,
 				trigger,
-				run.task_id,
-				run.id,
+				task,
+				wake,
 				Utc::now(),
 			)
 			.await
@@ -828,7 +828,14 @@ mod tests {
 	/// A start that may pass answers 503; a definite refusal does not.
 	#[rstest]
 	#[case(Error::Conflict("authorization revision changed".into()), true)]
-	#[case(Error::External("peer unavailable".into()), true)]
+	#[case(
+		Error::upstream(
+			aidash_application::upstream::Service::Federation,
+			"call peer",
+			"peer unavailable"
+		),
+		true
+	)]
 	#[case(Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into()), false)]
 	#[case(Error::NotFound("webhook not found".into()), false)]
 	#[case(Error::Invalid("payload".into()), false)]

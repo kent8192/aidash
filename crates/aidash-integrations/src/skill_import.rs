@@ -2,6 +2,7 @@
 //! repository content or forwarding user-controlled URLs to arbitrary hosts.
 use crate::{Error, Result};
 use aidash_application::ports::registry::SkillSource;
+use aidash_application::upstream::Service;
 use aidash_domain::registry::skill_import::{
 	ImportRequest, ImportResult, ImportedSkill, validate_imported_instructions,
 };
@@ -161,7 +162,7 @@ pub(crate) fn client() -> Result<Client> {
 		.redirect(reqwest::redirect::Policy::none())
 		.user_agent(crate::USER_AGENT)
 		.build()
-		.map_err(|error| Error::External(error.to_string()))
+		.map_err(|error| Error::Internal(error.to_string()))
 }
 
 async fn bounded_get(client: &Client, url: &str, limit: usize) -> Result<Vec<u8>> {
@@ -184,11 +185,13 @@ pub(crate) async fn download(
 	limit: usize,
 	subject: &str,
 ) -> Result<Download> {
-	let mut response = client
-		.get(url)
-		.send()
-		.await
-		.map_err(|error| Error::External(format!("{subject} request failed: {error}")))?;
+	let mut response = client.get(url).send().await.map_err(|error| {
+		Error::upstream(
+			Service::Marketplace,
+			"fetch Skill source",
+			format!("{subject} request failed: {error}"),
+		)
+	})?;
 	if !response.status().is_success() {
 		return Err(Error::Invalid(format!(
 			"{subject} returned {} for this URL",
@@ -196,11 +199,13 @@ pub(crate) async fn download(
 		)));
 	}
 	let mut bytes = Vec::new();
-	while let Some(chunk) = response
-		.chunk()
-		.await
-		.map_err(|error| Error::External(error.to_string()))?
-	{
+	while let Some(chunk) = response.chunk().await.map_err(|error| {
+		Error::upstream(
+			Service::Marketplace,
+			"fetch Skill source",
+			error.to_string(),
+		)
+	})? {
 		if bytes.len() + chunk.len() > limit {
 			return Ok(Download::OverLimit);
 		}
@@ -339,10 +344,13 @@ async fn gh_api(
 		.spawn()
 		.map_err(|_| refusal.without_cli())?;
 	let mut output = Vec::new();
-	let stdout = child
-		.stdout
-		.take()
-		.ok_or_else(|| Error::External("GitHub CLI output unavailable".into()))?;
+	let stdout = child.stdout.take().ok_or_else(|| {
+		Error::upstream(
+			Service::Git,
+			"run GitHub request",
+			"GitHub CLI output unavailable",
+		)
+	})?;
 	// Failed ref probes include a small JSON error body even when the successful
 	// SHA response is limited to 128 bytes.
 	let read_limit = limit.max(512);
@@ -362,7 +370,7 @@ async fn gh_api(
 	let status = child
 		.wait()
 		.await
-		.map_err(|error| Error::External(error.to_string()))?;
+		.map_err(|error| Error::upstream(Service::Git, "run GitHub request", error.to_string()))?;
 	if !status.success() {
 		let body: serde_json::Value = serde_json::from_slice(&output).unwrap_or_default();
 		if matches!(body["status"].as_str(), Some("404" | "422"))
@@ -402,10 +410,13 @@ async fn api_get_with_accept(
 	{
 		response = response.bearer_auth(token);
 	}
-	let mut response = response
-		.send()
-		.await
-		.map_err(|error| Error::External(format!("GitHub request failed: {error}")))?;
+	let mut response = response.send().await.map_err(|error| {
+		Error::upstream(
+			Service::Git,
+			"run GitHub request",
+			format!("GitHub request failed: {error}"),
+		)
+	})?;
 	if matches!(
 		response.status(),
 		reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::UNPROCESSABLE_ENTITY
@@ -425,7 +436,7 @@ async fn api_get_with_accept(
 	while let Some(chunk) = response
 		.chunk()
 		.await
-		.map_err(|error| Error::External(error.to_string()))?
+		.map_err(|error| Error::upstream(Service::Git, "run GitHub request", error.to_string()))?
 	{
 		if bytes.len() + chunk.len() > limit {
 			return Err(Error::Invalid(
@@ -890,11 +901,13 @@ pub(crate) async fn resolve(source: Source, endpoints: &GitHubEndpoints) -> Resu
 		.pop_if_empty()
 		.push(&source.owner)
 		.push(&source.repo);
-	let response = client
-		.get(public_url)
-		.send()
-		.await
-		.map_err(|error| Error::External(format!("GitHub visibility check failed: {error}")))?;
+	let response = client.get(public_url).send().await.map_err(|error| {
+		Error::upstream(
+			Service::Git,
+			"run GitHub request",
+			format!("GitHub visibility check failed: {error}"),
+		)
+	})?;
 	if response.status() != reqwest::StatusCode::OK {
 		return Err(Error::Invalid(
 			"public GitHub repository was not found".into(),

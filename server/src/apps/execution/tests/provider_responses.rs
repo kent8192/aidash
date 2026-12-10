@@ -221,14 +221,14 @@ async fn plan_refusals_are_classified_for_the_run(
 		(401, _) => {
 			// One forced refresh, one retry with the refreshed token, then
 			// unavailability: OpenAI did not ask for a new sign-in.
-			assert!(matches!(result, Err(Error::External(_))), "{result:?}");
+			assert!(matches!(result, Err(Error::Upstream(_))), "{result:?}");
 			assert_eq!(reported, [Disposition::RefreshThenReconnect]);
 			assert_eq!(sent.len(), 2);
 			assert_eq!(sent[0].headers["authorization"], "Bearer plan-bearer-0");
 			assert_eq!(sent[1].headers["authorization"], "Bearer plan-bearer-1");
 		}
 		_ => {
-			assert!(matches!(result, Err(Error::External(_))), "{result:?}");
+			assert!(matches!(result, Err(Error::Upstream(_))), "{result:?}");
 			assert_eq!(sent.len(), 1, "the Run's recovery retries, not the adapter");
 		}
 	}
@@ -263,6 +263,6 @@ async fn a_refreshed_plan_token_completes_and_a_broken_connection_is_transient()
 	broken.handle(rest::post("/responses").network_error());
 	let (provider, access) = plan(&broken, false);
 	let result = provider.infer(request(), &NoProgress).await;
-	assert!(matches!(result, Err(Error::External(_))), "{result:?}");
+	assert!(matches!(result, Err(Error::Upstream(_))), "{result:?}");
 	assert!(access.reported.lock().unwrap().is_empty());
 }

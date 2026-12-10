@@ -103,6 +103,28 @@ impl RunInput {
 			.collect())
 	}
 
+	/// A message authored by the requester and already consumed by this Run.
+	pub(crate) async fn observed_requester_message(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		run: Uuid,
+		requester: &str,
+		observed_through: i64,
+		message: Uuid,
+	) -> Result<bool> {
+		let inputs = Self::objects()
+			.filter(Self::field_tenant().eq(tenant.to_owned()))
+			.filter(Self::field_run_id().eq(run))
+			.filter(Self::field_message_id().eq(Some(message)))
+			.filter(Self::field_sender().eq(requester.to_owned()))
+			.filter(Self::field_seq().lte(observed_through))
+			.limit(1)
+			.all_with_executor(tx)
+			.await
+			.map_err(FrameworkError::from)?;
+		Ok(!inputs.is_empty())
+	}
+
 	async fn with_budget(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,

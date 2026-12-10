@@ -26,7 +26,7 @@ impl BlobStore for MemoryBlobStore {
 		if let Some(existing) = self
 			.objects
 			.lock()
-			.map_err(|_| Error::External("blob lock poisoned".into()))?
+			.map_err(|_| Error::Internal("blob lock poisoned".into()))?
 			.get(&(tenant.to_owned(), digest))
 		{
 			return if existing.len() as u64 == size {
@@ -39,14 +39,14 @@ impl BlobStore for MemoryBlobStore {
 		input
 			.read_to_end(&mut bytes)
 			.await
-			.map_err(|e| Error::External(e.to_string()))?;
+			.map_err(|e| Error::Internal(e.to_string()))?;
 		if bytes.len() as u64 != size || Sha256::digest(&bytes).as_slice() != digest.as_bytes() {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
 		let mut objects = self
 			.objects
 			.lock()
-			.map_err(|_| Error::External("blob lock poisoned".into()))?;
+			.map_err(|_| Error::Internal("blob lock poisoned".into()))?;
 		use std::collections::hash_map::Entry;
 		match objects.entry((tenant.to_owned(), digest)) {
 			Entry::Occupied(_) => Ok(PutResult::AlreadyPresent),
@@ -66,7 +66,7 @@ impl BlobStore for MemoryBlobStore {
 		let objects = self
 			.objects
 			.lock()
-			.map_err(|_| Error::External("blob lock poisoned".into()))?;
+			.map_err(|_| Error::Internal("blob lock poisoned".into()))?;
 		let Some(bytes) = objects.get(&(tenant.to_owned(), digest)) else {
 			return Ok(None);
 		};
@@ -89,20 +89,20 @@ impl BlobStore for MemoryBlobStore {
 		Ok(self
 			.objects
 			.lock()
-			.map_err(|_| Error::External("blob lock poisoned".into()))?
+			.map_err(|_| Error::Internal("blob lock poisoned".into()))?
 			.contains_key(&(tenant.to_owned(), digest)))
 	}
 	async fn delete(&self, tenant: &str, digest: Digest) -> Result<()> {
 		self.objects
 			.lock()
-			.map_err(|_| Error::External("blob lock poisoned".into()))?
+			.map_err(|_| Error::Internal("blob lock poisoned".into()))?
 			.remove(&(tenant.to_owned(), digest));
 		Ok(())
 	}
 	async fn delete_tenant(&self, tenant: &str) -> Result<()> {
 		self.objects
 			.lock()
-			.map_err(|_| Error::External("blob lock poisoned".into()))?
+			.map_err(|_| Error::Internal("blob lock poisoned".into()))?
 			.retain(|(owner, _), _| owner != tenant);
 		Ok(())
 	}

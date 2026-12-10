@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 // See enterprise/LICENSE.
 
-//! GCIP transport adapters of Cloud and Dedicated. Signed client tokens authenticate; custom claims never authorize.
+//! GCaidash_application::upstream::Service::IdentityPlatform transport adapters of Cloud and Dedicated. Signed client tokens authenticate; custom claims never authorize.
 use aidash_domain::identity::dashboard::{AccountState, SignIn};
 use aidash_integrations::jwks::HttpSigningKeys;
 use aidash_integrations::jwks::SigningKeys;
@@ -18,18 +18,18 @@ pub const JWKS_URL: &str =
 	"https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
 pub const AUTH_CLOCK_SKEW_SECONDS: i64 = 30;
 
-/// The issuer of a GCIP Tenant's External Identities. The GCIP Tenant is part
-/// of it, so the same person in two GCIP Tenants is two External Identities.
+/// The issuer of a GCaidash_application::upstream::Service::IdentityPlatform Tenant's External Identities. The GCaidash_application::upstream::Service::IdentityPlatform Tenant is part
+/// of it, so the same person in two GCaidash_application::upstream::Service::IdentityPlatform Tenants is two External Identities.
 pub fn issuer(project: &str, tenant: &str) -> String {
 	format!("https://securetoken.google.com/{project}/tenants/{tenant}")
 }
 
-/// Whether `issuer` is a GCIP issuer of any project, configured or not.
+/// Whether `issuer` is a GCaidash_application::upstream::Service::IdentityPlatform issuer of any project, configured or not.
 pub fn is_issuer(issuer: &str) -> bool {
 	issuer.starts_with("https://securetoken.google.com/")
 }
 
-/// The GCIP Tenant of an issuer that [`issuer`] made for `project`.
+/// The GCaidash_application::upstream::Service::IdentityPlatform Tenant of an issuer that [`issuer`] made for `project`.
 pub fn tenant<'a>(project: &str, issuer: &'a str) -> Option<&'a str> {
 	issuer
 		.strip_prefix("https://securetoken.google.com/")?
@@ -41,13 +41,19 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
 	let mut bytes = Vec::new();
-	while let Some(chunk) = response
-		.chunk()
-		.await
-		.map_err(|_| Error::External("GCIP response unavailable".into()))?
-	{
+	while let Some(chunk) = response.chunk().await.map_err(|_| {
+		Error::upstream(
+			aidash_application::upstream::Service::IdentityPlatform,
+			"call",
+			"GCaidash_application::upstream::Service::IdentityPlatform response unavailable",
+		)
+	})? {
 		if bytes.len() + chunk.len() > 1_048_576 {
-			return Err(Error::External("GCIP response too large".into()));
+			return Err(Error::upstream(
+				aidash_application::upstream::Service::IdentityPlatform,
+				"call",
+				"GCaidash_application::upstream::Service::IdentityPlatform response too large",
+			));
 		}
 		bytes.extend_from_slice(&chunk);
 	}
@@ -151,15 +157,25 @@ impl AccessToken for ApplicationDefaultCredentials {
 		let provider = self
 			.provider
 			.get_or_try_init(|| async {
-				gcp_auth::provider()
-					.await
-					.map_err(|_| Error::External("GCIP credentials unavailable".into()))
+				gcp_auth::provider().await.map_err(|_| {
+					Error::upstream(
+						aidash_application::upstream::Service::IdentityPlatform,
+						"call",
+						"GCaidash_application::upstream::Service::IdentityPlatform credentials unavailable",
+					)
+				})
 			})
 			.await?;
 		let token = provider
 			.token(&["https://www.googleapis.com/auth/identitytoolkit"])
 			.await
-			.map_err(|_| Error::External("GCIP credentials unavailable".into()))?;
+			.map_err(|_| {
+				Error::upstream(
+					aidash_application::upstream::Service::IdentityPlatform,
+					"call",
+					"GCaidash_application::upstream::Service::IdentityPlatform credentials unavailable",
+				)
+			})?;
 		Ok(token.as_str().to_owned())
 	}
 }
@@ -191,9 +207,9 @@ impl aidash_application::ports::authorization::dashboard::AccountStatus for Acco
 		tokio::time::timeout(IO_TIMEOUT, async {
 			let token = self.credentials.token().await?;
 			let mut url = reqwest::Url::parse(&self.endpoint)
-				.map_err(|_| Error::Invalid("invalid GCIP API endpoint".into()))?;
+				.map_err(|_| Error::Invalid("invalid GCaidash_application::upstream::Service::IdentityPlatform API endpoint".into()))?;
 			url.path_segments_mut()
-				.map_err(|_| Error::Invalid("invalid GCIP API endpoint".into()))?
+				.map_err(|_| Error::Invalid("invalid GCaidash_application::upstream::Service::IdentityPlatform API endpoint".into()))?
 				.extend([
 					"v1",
 					"projects",
@@ -210,12 +226,12 @@ impl aidash_application::ports::authorization::dashboard::AccountStatus for Acco
 				.timeout(IO_TIMEOUT)
 				.send()
 				.await
-				.map_err(|_| Error::External("GCIP account status unavailable".into()))?;
+				.map_err(|_| Error::upstream(aidash_application::upstream::Service::IdentityPlatform, "call", "GCaidash_application::upstream::Service::IdentityPlatform account status unavailable"))?;
 			if !response.status().is_success() {
-				return Err(Error::External("GCIP account status unavailable".into()));
+				return Err(Error::upstream(aidash_application::upstream::Service::IdentityPlatform, "call", "GCaidash_application::upstream::Service::IdentityPlatform account status unavailable"));
 			}
 			let lookup: Lookup = serde_json::from_slice(&bounded_body(response).await?)
-				.map_err(|_| Error::External("GCIP account status unavailable".into()))?;
+				.map_err(|_| Error::upstream(aidash_application::upstream::Service::IdentityPlatform, "call", "GCaidash_application::upstream::Service::IdentityPlatform account status unavailable"))?;
 			if lookup.users.is_empty() {
 				return Ok(AccountState {
 					disabled: true,
@@ -223,12 +239,12 @@ impl aidash_application::ports::authorization::dashboard::AccountStatus for Acco
 				});
 			}
 			if lookup.users.len() != 1 {
-				return Err(Error::External("GCIP account status unavailable".into()));
+				return Err(Error::upstream(aidash_application::upstream::Service::IdentityPlatform, "call", "GCaidash_application::upstream::Service::IdentityPlatform account status unavailable"));
 			}
 			let user = &lookup.users[0];
 			if user.local_id != subject || user.tenant_id.as_deref().is_some_and(|id| id != tenant)
 			{
-				return Err(Error::External("GCIP account status unavailable".into()));
+				return Err(Error::upstream(aidash_application::upstream::Service::IdentityPlatform, "call", "GCaidash_application::upstream::Service::IdentityPlatform account status unavailable"));
 			}
 			let valid_since = user
 				.valid_since
@@ -238,7 +254,7 @@ impl aidash_application::ports::authorization::dashboard::AccountStatus for Acco
 						.parse::<i64>()
 						.ok()
 						.and_then(|value| DateTime::from_timestamp(value, 0))
-						.ok_or_else(|| Error::External("GCIP account status unavailable".into()))
+						.ok_or_else(|| Error::upstream(aidash_application::upstream::Service::IdentityPlatform, "call", "GCaidash_application::upstream::Service::IdentityPlatform account status unavailable"))
 				})
 				.transpose()?;
 			Ok(AccountState {
@@ -247,7 +263,7 @@ impl aidash_application::ports::authorization::dashboard::AccountStatus for Acco
 			})
 		})
 		.await
-		.map_err(|_| Error::External("GCIP account status unavailable".into()))?
+		.map_err(|_| Error::upstream(aidash_application::upstream::Service::IdentityPlatform, "call", "GCaidash_application::upstream::Service::IdentityPlatform account status unavailable"))?
 	}
 }
 

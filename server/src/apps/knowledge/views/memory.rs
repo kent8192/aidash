@@ -135,3 +135,43 @@ pub async fn assignment(
 ) -> ViewResult<Response> {
 	crate::http::json(service.assignment(actor, thread, task).await)
 }
+
+#[reinhardt::get(
+	"/api/threads/{thread}/memory/learning",
+	name = "memory-learning-read",
+	auth = "protected"
+)]
+pub(crate) async fn learning(
+	#[inject] runtime: crate::federation::Federation,
+	#[inject] actor: Actor,
+	Path(thread): Path<Uuid>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		crate::apps::knowledge::services::memory_learning::enrollment(
+			&runtime, actor, thread, None,
+		)
+		.await,
+	)
+}
+
+#[reinhardt::put(
+	"/api/threads/{thread}/memory/learning",
+	name = "memory-learning-update",
+	auth = "protected"
+)]
+pub(crate) async fn update_learning(
+	#[inject] runtime: crate::federation::Federation,
+	#[inject] actor: Actor,
+	Path(thread): Path<Uuid>,
+	Json(input): Json<crate::apps::knowledge::services::memory_learning::EnrollmentUpdate>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		crate::apps::knowledge::services::memory_learning::enrollment(
+			&runtime,
+			actor,
+			thread,
+			Some(input),
+		)
+		.await,
+	)
+}

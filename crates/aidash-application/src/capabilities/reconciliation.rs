@@ -42,6 +42,9 @@ async fn reconcile(
 	if !operation.active() {
 		return Ok(());
 	}
+	if operation.kind == aidash_domain::external_agent::TOOL {
+		return crate::external_agent::reconcile(scope, &run, operation).await;
+	}
 	if !operation.writer_matches(&area) {
 		return Err(Error::Forbidden);
 	}
@@ -62,9 +65,13 @@ async fn reconcile(
 		return scope.persist(&operation).await;
 	}
 	let health = scope.health(cancelling, false).await?;
-	let instance = health["instance"]
-		.as_str()
-		.ok_or_else(|| Error::External("invalid runner identity".into()))?;
+	let instance = health["instance"].as_str().ok_or_else(|| {
+		Error::upstream(
+			crate::upstream::Service::Runner,
+			"read runner identity",
+			"invalid runner identity",
+		)
+	})?;
 	let identity_changed = operation.runner_changed(instance, cancelling);
 	if identity_changed {
 		operation.state = "uncertain".into();
@@ -213,7 +220,7 @@ async fn reconcile(
 				operation.result["error"] = error;
 			}
 		}
-		_ => return Err(Error::External("invalid runner operation state".into())),
+		_ => return Err(Error::Internal("invalid runner operation state".into())),
 	}
 	scope.persist(&operation).await?;
 	scope

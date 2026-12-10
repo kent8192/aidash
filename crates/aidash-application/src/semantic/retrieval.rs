@@ -146,9 +146,10 @@ impl PreparedSearch {
 fn vector_outage(error: Error) -> Error {
 	match error {
 		Error::TemporaryDatabase(_) => error,
-		Error::RemoteSemantic(Failure::Unavailable) | Error::External(_) => {
-			Error::RemoteSemantic(Failure::Unavailable)
-		}
+		Error::RemoteSemantic(Failure::Unavailable)
+		| Error::Upstream(_)
+		| Error::Internal(_)
+		| Error::Unavailable(_) => Error::RemoteSemantic(Failure::Unavailable),
 		_ => Error::SemanticUnavailable,
 	}
 }

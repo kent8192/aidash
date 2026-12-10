@@ -323,7 +323,7 @@ impl Runtime {
 				}
 				Err(error) => {
 					contention.clear();
-					if matches!(error, aidash_application::Error::External(_)) {
+					if error.is_external() {
 						self.failed.store(true, Ordering::Release);
 					}
 					tracing::warn!(%error,"activation delivery deferred");

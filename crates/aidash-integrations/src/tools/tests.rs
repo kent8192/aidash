@@ -40,7 +40,7 @@ async fn web_fetch_retries_transient_statuses_and_reports_terminal_source_reject
 		assert!(
 			matches!(
 				web_fetch_response(response, &url).await,
-				Err(Error::External(_))
+				Err(Error::Upstream(_))
 			),
 			"HTTP {status} must remain on the worker retry path"
 		);
@@ -61,7 +61,7 @@ async fn native_http_dns_resolution_is_bounded_by_the_tool_deadline() {
 	let stalled =
 		std::future::pending::<std::io::Result<std::vec::IntoIter<std::net::SocketAddr>>>();
 	let error = resolve_within(deadline, stalled).await.unwrap_err();
-	assert!(matches!(error, Error::External(message) if message.contains("timed out")));
+	assert!(matches!(error, Error::Upstream(message) if message.to_string().contains("timed out")));
 	assert!(tokio::time::Instant::now() >= deadline);
 }
 
@@ -171,7 +171,7 @@ mod destinations {
 		}
 		let config = mcp(format!("{base}/200"));
 		let unreadable = transport.invoke(&config, json!({}), "key", None).await;
-		assert!(matches!(unreadable, Err(Error::External(_))));
+		assert!(matches!(unreadable, Err(Error::Upstream(_))));
 		let oversized_result = transport
 			.invoke(&mcp(format!("{base}/201")), json!({}), "key", None)
 			.await
@@ -183,14 +183,14 @@ mod destinations {
 		let wrong_id = transport
 			.invoke(&mcp(format!("{base}/203")), json!({}), "key", None)
 			.await;
-		assert!(matches!(wrong_id, Err(Error::External(_))));
+		assert!(matches!(wrong_id, Err(Error::Upstream(_))));
 		let intermediate = tokio::time::timeout(
 			Duration::from_secs(3),
 			transport.invoke(&mcp(format!("{base}/205")), json!({}), "key", None),
 		)
 		.await
 		.unwrap();
-		assert!(matches!(intermediate, Err(Error::External(_))));
+		assert!(matches!(intermediate, Err(Error::Upstream(_))));
 		let final_event = tokio::time::timeout(
 			Duration::from_secs(3),
 			transport.invoke(&mcp(format!("{base}/206")), json!({}), "key", None),
@@ -208,14 +208,14 @@ mod destinations {
 		)
 		.await
 		.unwrap();
-		assert!(matches!(wrong_event, Err(Error::External(_))));
+		assert!(matches!(wrong_event, Err(Error::Upstream(_))));
 		let control_event = tokio::time::timeout(
 			Duration::from_secs(3),
 			transport.invoke(&mcp(format!("{base}/208")), json!({}), "key", None),
 		)
 		.await
 		.unwrap();
-		assert!(matches!(control_event, Err(Error::External(_))));
+		assert!(matches!(control_event, Err(Error::Upstream(_))));
 		for status in [209, 210] {
 			let interrupted = tokio::time::timeout(
 				Duration::from_secs(10),
@@ -224,7 +224,7 @@ mod destinations {
 			.await
 			.unwrap();
 			assert!(
-				matches!(interrupted, Err(Error::External(_))),
+				matches!(interrupted, Err(Error::Upstream(_))),
 				"status {status}"
 			);
 		}
@@ -666,7 +666,7 @@ mod destinations {
 		let http_result = tools
 			.invoke(&http(format!("{base}/moved")), json!({}), "key", None)
 			.await;
-		assert!(matches!(http_result, Err(Error::External(_))));
+		assert!(matches!(http_result, Err(Error::Upstream(_))));
 		// Initialization failed before the MCP tools/call was sent.
 		let mcp_result = tools
 			.invoke(&mcp(format!("{base}/moved")), json!({}), "key", None)
@@ -965,7 +965,7 @@ async fn an_mcp_servers_read_only_hint_is_read_from_its_tool_list() {
 	let unreachable = "http://127.0.0.1:1/mcp";
 	assert!(matches!(
 		mcp_read_only_hint(&clients, &permitting([unreachable]), unreachable, "lookup").await,
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 	server.abort();
 	let _ = server.await;
@@ -1034,7 +1034,7 @@ async fn a_permitted_mcp_origin_follows_no_redirects() {
 			"lookup"
 		)
 		.await,
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 	server.abort();
 	let _ = server.await;
@@ -1288,7 +1288,7 @@ mod brokered {
 				),
 				"upstream_unreachable" | "rate_limited" => {
 					assert!(
-						matches!(&result, Err(Error::External(_))),
+						matches!(&result, Err(Error::Upstream(_))),
 						"{code}: {result:?}"
 					);
 				}

@@ -110,7 +110,14 @@ def convert(path, output, kind, page, options):
             finally:
                 document.close(True)
         finally:
+            # Wait for soffice to exit so it no longer writes into the profile
+            # directory the caller is about to delete.
             process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
 
 
 if __name__ == '__main__':

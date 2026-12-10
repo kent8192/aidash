@@ -81,7 +81,11 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		"file_search" | "file_read" | "apply_patch" | "attachment_copy" => "core.files@1",
 		"deliverable_note" => "core.deliverables@1",
 		"drive_publish" | "drive_publish_status" | "drive_search" | "drive_copy" => "core.drives@1",
-		"memory_mutate" | "memory_recall" | "memory_reflect" => "core.memory@1",
+		"memory_mutate"
+		| "memory_recall"
+		| "memory_reflect"
+		| "memory_repl"
+		| "memory_semantic_search" => "core.memory@1",
 		"journal_search" | "journal_read" | "journal_query" => "core.journal@1",
 		"document_read" | "document_create" | "document_poll" | "document_cancel" => {
 			"core.documents@1"
@@ -95,6 +99,7 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		"file_save" | "file_remove" | "file_copy" => "core.scratch@1",
 		"process_list" | "process_log" | "process_stop" => "core.processes@1",
 		"mcp_stdio" => "core.mcp_stdio@1",
+		crate::external_agent::TOOL => crate::external_agent::PROVIDER,
 		// The Agent Browser's tools and its handover (ADR 0163).
 		op if crate::browser::is_browser_tool(op) => crate::browser::PROVIDER,
 		"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
@@ -225,6 +230,7 @@ pub fn requires_runner(operation: &str) -> bool {
 				| "process_log"
 				| "process_stop"
 				| "mcp_stdio"
+				| crate::external_agent::TOOL
 		)
 }
 pub fn tier(operation: &str) -> Option<ToolTier> {
@@ -250,7 +256,7 @@ pub fn tier(operation: &str) -> Option<ToolTier> {
 					| "file_save" | "file_remove"
 					| "file_copy" | "process_list"
 					| "process_log" | "process_stop"
-					| "mcp_stdio"
+					| "mcp_stdio" | crate::external_agent::TOOL
 			) {
 			ToolTier::Sandboxed
 		} else {
@@ -504,7 +510,10 @@ pub fn memory_exclusion(
 	operation: &str,
 	memory_provider: bool,
 ) -> Result<Option<String>> {
-	if memory_provider || !crate::registry::bindings::MEMORY_TOOLS.contains(&operation) {
+	use crate::registry::bindings::{EXPLICIT_MEMORY_TOOLS, MEMORY_TOOLS};
+	if memory_provider
+		|| !(MEMORY_TOOLS.contains(&operation) || EXPLICIT_MEMORY_TOOLS.contains(&operation))
+	{
 		Ok(None)
 	} else if origin == crate::registry::bindings::BindingOrigin::Default {
 		Ok(Some("memory tools need a memory provider".into()))

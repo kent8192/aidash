@@ -101,6 +101,43 @@ fn compare_develop_builtin_declarations() {
 	);
 }
 
+/// The Topology's memory_mutate 1.2.0 (#1271) stays seeded beside 1.3.0,
+/// which adds the versioned learning sources' Evidence (#1205). Its archived
+/// schema is the one the Topology seeded, so a seeded Registry still matches.
+#[test]
+fn memory_mutate_archives_the_topology_schema_beside_the_learning_sources() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let current = entries(&validation, NODE)
+		.unwrap()
+		.into_iter()
+		.find(|entry| entry.id == "aidash.memory_mutate")
+		.unwrap();
+	let legacy = legacy_memory_and_skill_entries(&validation, NODE).unwrap();
+	let archived = |version: &str| {
+		legacy
+			.iter()
+			.find(|entry| entry.id == current.id && entry.version == version)
+			.unwrap_or_else(|| panic!("memory_mutate {version} is not archived"))
+	};
+	assert_eq!(current.version, "1.3.0");
+	let names_drive_files =
+		|schema: &serde_json::Value| schema.to_string().contains(r#""drive_file""#);
+	assert!(names_drive_files(&current.schema));
+	for version in ["1.1.0", "1.2.0"] {
+		let old = archived(version);
+		assert!(builtin_reference(&EntityRef {
+			id: old.id.clone(),
+			version: old.version.clone(),
+		}));
+		assert!(!names_drive_files(&old.schema), "{version}");
+		assert_eq!(
+			(&old.description, &old.config),
+			(&current.description, &current.config)
+		);
+	}
+	assert_ne!(archived("1.1.0").schema, archived("1.2.0").schema);
+}
+
 #[test]
 fn seed_orders_bundle_dependencies_before_the_bundle() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
@@ -202,6 +239,8 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 		REQUIRED_TOOLS.len()
 			+ DEFAULT_TOOLS.len()
 			+ EXPOSURE_TOOLS.len()
+			// Registered but never added to an existing default Binding (#1205).
+			+ EXPLICIT_MEMORY_TOOLS.len()
 			+ SUBNODE_TOOLS.len()
 			+ JOURNAL_TOOLS.len()
 			+ NODE_TOOLS.len()
@@ -602,6 +641,48 @@ async fn seeding_adds_the_default_embedding_to_every_registry_and_repeats_safely
 		seed(&mut writer, &validation, NODE).await,
 		Err(crate::Error::Conflict(_))
 	));
+}
+
+#[tokio::test]
+async fn preinstalled_office_skills_stay_out_of_the_system_catalog() {
+	use aidash_domain::registry::rules::skill_files;
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut writer = Writer::default();
+	crate::registry::office::preinstall(&mut writer)
+		.await
+		.unwrap();
+
+	for id in [
+		"anthropic-office.pptx",
+		"anthropic-office.docx",
+		"anthropic-office.xlsx",
+	] {
+		let entry = writer.definition(id, "1.0.0").await.unwrap();
+		assert_eq!(entry.kind, "skill");
+		assert_eq!(entry.config["license"], "Apache-2.0");
+		let files = skill_files(&entry).unwrap();
+		assert!(files.iter().any(|file| {
+			file.path == "LICENSE.txt"
+				&& file.content.contains("Apache License")
+				&& file.content.contains("Version 2.0")
+		}));
+		let reference = EntityRef {
+			id: entry.id.clone(),
+			version: entry.version.clone(),
+		};
+		assert!(!is_builtin(&entry));
+		assert!(!builtin_reference(&reference));
+		reject_owner_definition(&entry).unwrap();
+		writer.entries.remove(&(id.into(), "1.0.0".into()));
+	}
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	assert!(
+		!writer
+			.entries
+			.keys()
+			.any(|(id, _)| id.starts_with("anthropic-office."))
+	);
 }
 
 #[tokio::test]

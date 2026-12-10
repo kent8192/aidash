@@ -133,6 +133,17 @@ services:
         done
     volumes:
       - provider-credentials:/var/lib/aidash/provider-credentials
+  # Grafana, Tempo, Loki and Prometheus behind one OTLP endpoint (#1428). Open
+  # http://127.0.0.1:3000 (admin/admin) to read the backend's traces, logs and metrics.
+  otel-lgtm:
+    profiles: [dev]
+    image: grafana/otel-lgtm:0.42.0@sha256:4985d774edb38c05314eb517b929af7464340d8e025e4aff789d395ca74281f1
+    ports:
+      - "127.0.0.1:${AIDASH_GRAFANA_PORT:-3000}:3000"
+      - "127.0.0.1:${AIDASH_OTLP_GRPC_PORT:-4317}:4317"
+      - "127.0.0.1:${AIDASH_OTLP_HTTP_PORT:-4318}:4318"
+    volumes:
+      - otel-lgtm:/data
   backend:
     profiles: [dev]
     restart: unless-stopped
@@ -152,6 +163,8 @@ services:
       AIDASH_DEPLOYMENT_ID: ${AIDASH_DEPLOYMENT_ID:-aidash://node-a}
       AIDASH_ENDPOINT: ${AIDASH_ENDPOINT:-http://127.0.0.1:${AIDASH_BACKEND_PORT:-18080}}
       AIDASH_LISTEN: 0.0.0.0:8080
+      OTEL_SERVICE_NAME: aidash-server
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-lgtm:4318
       AIDASH_API_TOKEN: ${AIDASH_API_TOKEN:-local-development-token}
       AIDASH_MEMORY_RECOVERY_DIR: /var/lib/aidash/memory-recovery
       AIDASH_PROVIDER_CREDENTIAL_SETTINGS: /run/aidash/provider-credentials.json
@@ -177,6 +190,8 @@ services:
       activation-provision:
         condition: service_completed_successfully
       nats:
+        condition: service_started
+      otel-lgtm:
         condition: service_started
     healthcheck:
       test:
@@ -270,3 +285,4 @@ volumes:
   provider-credentials:
   capabilities:
   nats:
+  otel-lgtm:

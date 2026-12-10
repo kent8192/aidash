@@ -60,8 +60,10 @@ impl Store for FakeStore {
 	}
 	async fn create(&self, _tenant: &str, id: Uuid) -> Result<()> {
 		if self.fail_create {
-			return Err(aidash_application::Error::External(
-				"Secret Store unavailable".into(),
+			return Err(aidash_application::Error::upstream(
+				aidash_application::upstream::Service::SecretStore,
+				"create secret",
+				"Secret Store unavailable",
 			));
 		}
 		self.secrets
@@ -1382,6 +1384,17 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 	);
 	maintenance.maintenance =
 		Some(aidash_application::provider_access::MaintenancePurpose::MemoryIndexing);
+	// A maintenance pin other than the Tenant's current binding is refused (#1205).
+	assert_eq!(
+		access
+			.resolve(&maintenance, Provider::Openrouter.base_url(), &source)
+			.await
+			.unwrap_err()
+			.to_string(),
+		"forbidden"
+	);
+	// Without a pin, maintenance uses the Tenant's current binding.
+	maintenance.provider_credential_id = None;
 	assert!(
 		access
 			.resolve(&maintenance, Provider::Openrouter.base_url(), &source)
@@ -1940,12 +1953,12 @@ async fn postgres_store_reports_database_outages_as_retryable_and_rejections_as_
 			"{error:?}"
 		);
 	}
-	// Semantic indexing retries External failures; a database outage must not
+	// Semantic indexing retries outside failures; a database outage must not
 	// permanently fail indexing or execution work.
 	f.runtime.store.control_pool.close().await;
 	let error = store.read("alpha", &resource, &version).await.unwrap_err();
 	assert!(
-		matches!(error, aidash_application::Error::External(_)),
+		matches!(error, aidash_application::Error::Upstream(_)),
 		"{error:?}"
 	);
 }
@@ -3460,7 +3473,7 @@ async fn failed_subject_creates_preserve_the_operation_error_and_durable_allow_a
 		let error = failure.error;
 		if fail_store {
 			assert!(
-				matches!(error, aidash_server::Error::External(ref message) if message == "Secret Store unavailable")
+				matches!(error, aidash_server::Error::Upstream(ref failure) if failure.to_string() == "Secret Store unavailable")
 			);
 		} else {
 			assert!(

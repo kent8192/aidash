@@ -13,6 +13,94 @@
     "sse"
   ],
   "properties": {
+    "telemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "otlpEndpoint": { "type": "string", "pattern": "^(https?://.+)?$" },
+        "traceSampleRatio": {
+          "anyOf": [
+            { "type": "number", "minimum": 0, "maximum": 1 },
+            { "const": "" }
+          ]
+        },
+        "metricExportIntervalMs": {
+          "anyOf": [{ "type": "integer", "minimum": 1 }, { "const": "" }]
+        }
+      }
+    },
+    "otelCollector": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicas": { "type": "integer", "minimum": 1 },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["repository", "tag", "digest"],
+          "properties": {
+            "repository": { "type": "string", "minLength": 1 },
+            "tag": { "type": "string", "minLength": 1 },
+            "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+          }
+        },
+        "serviceAccount": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "annotations": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            }
+          }
+        },
+        "resourceDetectors": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "prometheusPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "metricsScrapeNamespaces": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "exporters": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "otlphttp": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "endpoint": { "type": "string" },
+                "headers": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" }
+                }
+              }
+            },
+            "googlecloud": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "project": { "type": "string" }
+              }
+            },
+            "prometheus": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "metricExpiration": { "type": "string", "minLength": 2 }
+              }
+            }
+          }
+        },
+        "resources": { "type": "object" }
+      }
+    },
     "executionAlerts": {
       "type": "object",
       "additionalProperties": false,
@@ -130,6 +218,28 @@
           "type": "object",
           "properties": {
             "uncertainRetentionSeconds": { "type": "integer", "minimum": 1 },
+            "externalAgentJobs": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "image": { "type": "string" },
+                "storageClassName": { "type": "string" },
+                "proxyIP": { "type": "string" },
+                "proxyPort": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535
+                },
+                "gatewayIP": { "type": "string" },
+                "gatewayPort": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 65535
+                },
+                "gatewayOrigin": { "type": "string" }
+              }
+            },
             "enabled": {
               "type": "boolean"
             },
@@ -433,14 +543,7 @@
           "required": ["slots"],
           "properties": {
             "slots": { "type": "integer", "minimum": 1, "maximum": 64 },
-            "metrics": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "enabled": { "type": "boolean" },
-                "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
-              }
-            },
+            "metrics": false,
             "autoscaling": {
               "type": "object",
               "additionalProperties": false,
@@ -448,7 +551,11 @@
                 "enabled": { "type": "boolean" },
                 "minReplicas": { "type": "integer", "minimum": 1 },
                 "maxReplicas": { "type": "integer", "minimum": 1 },
-                "targetRunnableItemsPerPod": { "type": "integer", "minimum": 1 }
+                "targetRunnableItemsPerPod": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "metricsPipelineManagedExternally": { "type": "boolean" }
               }
             }
           }

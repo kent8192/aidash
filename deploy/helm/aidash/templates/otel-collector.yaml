@@ -1,0 +1,139 @@
+{{- if .Values.otelCollector.enabled }}
+{{- $c := .Values.otelCollector -}}
+{{- $name := include "aidash.collectorName" . -}}
+{{- $config := include "aidash.collectorConfig" . -}}
+{{- $image := printf "%s:%s" $c.image.repository $c.image.tag -}}
+{{- with $c.image.digest -}}{{- $image = printf "%s:%s@%s" $c.image.repository $c.image.tag . -}}{{- end -}}
+{{- $labels := dict "app.kubernetes.io/name" "aidash" "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/component" "otel-collector" -}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels: {{ toYaml $labels | nindent 4 }}
+  {{- with $c.serviceAccount.annotations }}
+  annotations: {{ toYaml . | nindent 4 }}
+  {{- end }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  labels: {{ toYaml $labels | nindent 4 }}
+data:
+  config.yaml: |
+    {{- $config | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels: {{ toYaml $labels | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: otel-collector
+  ports:
+    - { name: otlp-grpc, port: 4317, targetPort: otlp-grpc }
+    - { name: otlp-http, port: 4318, targetPort: otlp-http }
+    {{- if $c.exporters.prometheus.enabled }}
+    - { name: prometheus, port: {{ $c.prometheusPort | int }}, targetPort: prometheus }
+    {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels: {{ toYaml $labels | nindent 4 }}
+spec:
+  replicas: {{ $c.replicas | int }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: otel-collector
+  template:
+    metadata:
+      labels: {{ toYaml $labels | nindent 8 }}
+      annotations:
+        checksum/config: {{ $config | sha256sum }}
+        {{- if $c.exporters.prometheus.enabled }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ $c.prometheusPort | int | quote }}
+        {{- end }}
+    spec:
+      hostNetwork: false
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with mergeOverwrite (deepCopy .Values.nodeSelector) .Values.environment.nodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with concat .Values.tolerations .Values.environment.tolerations }}
+      tolerations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: otel-collector
+          image: {{ $image | quote }}
+          args: ["--config=/etc/otelcol/config.yaml"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          ports:
+            - { name: otlp-grpc, containerPort: 4317 }
+            - { name: otlp-http, containerPort: 4318 }
+            {{- if $c.exporters.prometheus.enabled }}
+            - { name: prometheus, containerPort: {{ $c.prometheusPort | int }} }
+            {{- end }}
+            - { name: health, containerPort: 13133 }
+          readinessProbe: { httpGet: { path: /, port: health }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /, port: health }, periodSeconds: 10 }
+          resources: {{ toYaml $c.resources | nindent 12 }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/otelcol, readOnly: true }
+      volumes:
+        - name: config
+          configMap: { name: {{ $name }} }
+---
+# Workloads of this release send OTLP to the Collector. Prometheus reaches the
+# exporter port from the release's own Pods and otelCollector.metricsScrapeNamespaces.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: otel-collector
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name | quote }}
+      ports:
+        - { protocol: TCP, port: 4317 }
+        - { protocol: TCP, port: 4318 }
+    {{- if $c.exporters.prometheus.enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name | quote }}
+        {{- range $namespace := $c.metricsScrapeNamespaces }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $namespace | quote }}
+        {{- end }}
+      ports: [{ protocol: TCP, port: {{ $c.prometheusPort | int }} }]
+    {{- end }}
+{{- end }}

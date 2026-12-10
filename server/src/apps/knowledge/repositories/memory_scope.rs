@@ -29,11 +29,15 @@ fn automatic_changes(
 	source: &Evidence,
 	content: &[Content],
 ) -> Result<Vec<Change>> {
-	if !matches!(source, Evidence::JournalRange { .. }) {
+	let namespace = if matches!(source, Evidence::JournalRange { .. }) {
+		"offload-fact"
+	} else if source.is_versioned_learning_source() {
+		"source-fact"
+	} else {
 		return Err(Error::Invalid(
-			"automatic memory needs a Journal range".into(),
+			"automatic memory needs a direct input".into(),
 		));
-	}
+	};
 	let mut changes = Vec::with_capacity(content.len());
 	for (index, fact) in content.iter().enumerate() {
 		if fact.kind.derived() || !fact.evidence.contains(source) {
@@ -46,7 +50,7 @@ fn automatic_changes(
 		changes.push(Change::Add {
 			id: crate::semantic::native_memory::request_id(
 				operation,
-				&format!("offload-fact:{index}"),
+				&format!("{namespace}:{index}"),
 			)?,
 			content: fact,
 		});
@@ -99,7 +103,40 @@ impl Scope<'_, '_> {
 			mode,
 		)
 		.await?;
-		let units = self.visible_units(bank, units, false).await?;
+		let mut units = self.visible_units(bank, units, false).await?;
+		if self.start_keyword_scores.is_some()
+			&& let Some(run) = self.models.run
+		{
+			let requester: Option<String> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("root_subject"))
+					.from(Alias::new("authorization_execution"))
+					.and_where(Expr::col("run_id").eq(Expr::value(run)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **self.lease.tx())
+			.await?;
+			let filter = SourceFilter {
+				user: requester.clone(),
+				..Default::default()
+			};
+			let mut applicable = Vec::with_capacity(units.len());
+			for unit in units {
+				let eligible = unit.content.learning != Learning::Preference
+					|| (requester.is_some()
+						&& super::memory_reads::matches_filter(
+							self.lease,
+							&unit,
+							&filter,
+							self.models.policy.bounds.max_graph_visits,
+						)
+						.await?);
+				if eligible {
+					applicable.push(unit);
+				}
+			}
+			units = applicable;
+		}
 		let graph = if let Some(role) = &self.models.policy.embedding {
 			let embedding: EmbeddingConfig =
 				serde_json::from_value(self.models.role(role, "embedding")?.config.clone())?;
@@ -132,11 +169,20 @@ impl Scope<'_, '_> {
 			reader = super::memory_impact::run(self.lease, id)
 				.await?
 				.ok_or(Error::Forbidden)?;
-			match super::sharing::Reader::for_bank(self.lease, bank, &reader).await {
-				Ok(audience) => Some(audience),
+			let audience = match super::sharing::Reader::for_bank(self.lease, bank, &reader).await {
+				Ok(audience) => audience,
 				Err(Error::Forbidden) => return Ok(Vec::new()),
 				Err(error) => return Err(error.into()),
-			}
+			};
+			// A query that selected another Node reads that Node's shared
+			// banks (ADR 0196); the requester's Thread read still holds.
+			Some(if self.models.node_query {
+				audience
+					.with_published_node(self.lease, bank, &reader)
+					.await?
+			} else {
+				audience
+			})
 		} else {
 			None
 		};
@@ -379,6 +425,25 @@ impl Scope<'_, '_> {
 }
 #[async_trait]
 impl MemoryScope for Scope<'_, '_> {
+	async fn corrections(
+		&mut self,
+		units: &[Unit],
+	) -> aidash_application::Result<std::collections::BTreeSet<Uuid>> {
+		let mut ids = std::collections::BTreeSet::new();
+		for unit in units {
+			if super::memory_reads::is_corrected(
+				self.lease,
+				unit,
+				self.models.policy.bounds.max_graph_visits,
+			)
+			.await?
+			{
+				ids.insert(unit.id);
+			}
+		}
+		Ok(ids)
+	}
+
 	async fn authorize(
 		&mut self,
 		bank: &Bank,
@@ -408,6 +473,65 @@ impl MemoryScope for Scope<'_, '_> {
 	) -> aidash_application::Result<Snapshot> {
 		self.snapshot_mode(bank, limit, repository::ListMode::Recall)
 			.await
+	}
+	async fn lookup_snapshot(
+		&mut self,
+		bank: &Bank,
+		id: Uuid,
+		_limit: usize,
+	) -> aidash_application::Result<Snapshot> {
+		let selected = async {
+			let unit = units::load(self.lease, id, false)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			if &unit.bank != bank || !unit.visible() {
+				return Err(Error::Forbidden);
+			}
+			units::unexpired(self.lease, &unit).await?;
+			super::deletion_marks::require_read(self.lease, &unit).await?;
+			units::current_for_run(
+				self.lease,
+				bank.thread,
+				&unit.content.evidence,
+				self.models.policy.bounds.max_graph_visits,
+				self.models.run,
+			)
+			.await?;
+			Ok(unit)
+		}
+		.await;
+		let units = match selected {
+			Ok(unit) => vec![unit],
+			Err(Error::Forbidden | Error::Conflict(_)) => vec![],
+			Err(error) => return Err(error.into()),
+		};
+		// The requester and audience checks of every other snapshot (#1274).
+		let units = self.visible_units(bank, units, false).await?;
+		Ok(Snapshot {
+			units,
+			graph: vec![],
+			authority_revision: self.stamp(bank).await?,
+		})
+	}
+	async fn filter_sources(
+		&mut self,
+		units: &[Unit],
+		filter: &SourceFilter,
+	) -> aidash_application::Result<std::collections::BTreeSet<Uuid>> {
+		let mut selected = std::collections::BTreeSet::new();
+		for unit in units {
+			if super::memory_reads::matches_filter(
+				self.lease,
+				unit,
+				filter,
+				self.models.policy.bounds.max_graph_visits,
+			)
+			.await?
+			{
+				selected.insert(unit.id);
+			}
+		}
+		Ok(selected)
 	}
 	async fn dormant_snapshot(
 		&mut self,
@@ -519,9 +643,12 @@ impl MemoryScope for Scope<'_, '_> {
 		mutation: &Mutation,
 		bounds: &Bounds,
 	) -> aidash_application::Result<Vec<Unit>> {
-		repository::mutate_origin(self.lease, mutation, bounds, self.models.run)
-			.await
-			.map_err(Into::into)
+		if let Some(pin) = self.models.managed_pin() {
+			repository::mutate_versioned(self.lease, mutation, bounds, pin).await
+		} else {
+			repository::mutate_origin(self.lease, mutation, bounds, self.models.run).await
+		}
+		.map_err(Into::into)
 	}
 	async fn propose(
 		&mut self,
@@ -542,7 +669,13 @@ impl MemoryScope for Scope<'_, '_> {
 					bank: bank.clone(),
 					changes,
 				};
-				repository::mutate_origin(self.lease, &mutation, bounds, self.models.run).await?;
+				if run.is_versioned_learning_source() {
+					let pin = self.models.managed_pin().ok_or(Error::Forbidden)?;
+					repository::mutate_versioned(self.lease, &mutation, bounds, pin).await?;
+				} else {
+					repository::mutate_origin(self.lease, &mutation, bounds, self.models.run)
+						.await?;
+				}
 			}
 			return Ok(Vec::new());
 		}
@@ -673,14 +806,21 @@ impl MemoryScope for Scope<'_, '_> {
 #[cfg(test)]
 mod automatic_tests {
 	use super::*;
-	#[test]
-	fn offloaded_facts_are_recorded_directly_with_stable_provenance() {
-		let run = Uuid::now_v7();
-		let source = Evidence::JournalRange {
-			run_id: run,
-			from_seq: 2,
-			through_seq: 4,
-		};
+	#[rstest::rstest]
+	#[case::journal(Evidence::JournalRange {
+		run_id: Uuid::from_u128(1),
+		from_seq: 2,
+		through_seq: 4,
+	})]
+	#[case::file(Evidence::DriveFile {
+		file: aidash_domain::drive::FileEvidence {
+			drive_id: Uuid::from_u128(1),
+			version: 2,
+			entry_id: Uuid::from_u128(3),
+			digest: "ab".repeat(32),
+		},
+	})]
+	fn extracted_facts_are_recorded_directly_with_stable_provenance(#[case] source: Evidence) {
 		let fact = Content {
 			mental_model: None,
 			text: "A fact".into(),

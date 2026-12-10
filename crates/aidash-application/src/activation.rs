@@ -113,6 +113,13 @@ pub async fn due(
 				} else {
 					Some(*wake_at)
 				}
+			} else if let WaitingState::ExternalAgentAllowance { resets_at, resume } = wait.as_ref()
+			{
+				if scope.input_after(m.id, resume.included_input_seq).await? {
+					Some(now)
+				} else {
+					*resets_at
+				}
 			} else if let Some(id) = wait.request_id() {
 				if raw.context["binding_snapshot"]["remote"] == true {
 					// Home journals the answer. Poll it through the authorized worker
@@ -526,7 +533,11 @@ async fn quarantine(
 }
 
 pub fn unavailable() -> crate::Error {
-	crate::Error::External("activation broker unavailable".into())
+	crate::Error::upstream(
+		crate::upstream::Service::Nats,
+		"reach activation broker",
+		"activation broker unavailable",
+	)
 }
 
 #[cfg(test)]

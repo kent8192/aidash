@@ -260,14 +260,18 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0239_completion_attachment_limits"),
 	("execution", "0240_generation_actual_usage"),
 	("execution", "0241_generation_actual_usage_state"),
-	("execution", "0242_merge_topology_and_actual_usage"),
-	("execution", "0243_task_layer_sources"),
-	("execution", "0244_task_layer_release"),
-	("execution", "0245_task_capacity_waits"),
-	("execution", "0246_invocation_unrecorded"),
-	("execution", "0247_invocation_unrecorded_state"),
-	("execution", "0248_task_layer_unsaved"),
-	("execution", "0249_inference_attempt_throttle"),
+	("execution", "0242_external_agent_history"),
+	("execution", "0243_external_agent_history_state"),
+	("execution", "0244_external_agent_sign_in"),
+	("execution", "0245_external_agent_sign_in_state"),
+	("execution", "0246_merge_topology_and_actual_usage"),
+	("execution", "0247_task_layer_sources"),
+	("execution", "0248_task_layer_release"),
+	("execution", "0249_task_capacity_waits"),
+	("execution", "0250_invocation_unrecorded"),
+	("execution", "0251_invocation_unrecorded_state"),
+	("execution", "0252_task_layer_unsaved"),
+	("execution", "0253_inference_attempt_throttle"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -457,14 +461,18 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0239_completion_attachment_limits"),
 	("execution", "0240_generation_actual_usage"),
 	("execution", "0241_generation_actual_usage_state"),
-	("execution", "0242_merge_topology_and_actual_usage"),
-	("execution", "0243_task_layer_sources"),
-	("execution", "0244_task_layer_release"),
-	("execution", "0245_task_capacity_waits"),
-	("execution", "0246_invocation_unrecorded"),
-	("execution", "0247_invocation_unrecorded_state"),
-	("execution", "0248_task_layer_unsaved"),
-	("execution", "0249_inference_attempt_throttle"),
+	("execution", "0242_external_agent_history"),
+	("execution", "0243_external_agent_history_state"),
+	("execution", "0244_external_agent_sign_in"),
+	("execution", "0245_external_agent_sign_in_state"),
+	("execution", "0246_merge_topology_and_actual_usage"),
+	("execution", "0247_task_layer_sources"),
+	("execution", "0248_task_layer_release"),
+	("execution", "0249_task_capacity_waits"),
+	("execution", "0250_invocation_unrecorded"),
+	("execution", "0251_invocation_unrecorded_state"),
+	("execution", "0252_task_layer_unsaved"),
+	("execution", "0253_inference_attempt_throttle"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -637,14 +645,18 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0239_completion_attachment_limits"),
 	("execution", "0240_generation_actual_usage"),
 	("execution", "0241_generation_actual_usage_state"),
-	("execution", "0242_merge_topology_and_actual_usage"),
-	("execution", "0243_task_layer_sources"),
-	("execution", "0244_task_layer_release"),
-	("execution", "0245_task_capacity_waits"),
-	("execution", "0246_invocation_unrecorded"),
-	("execution", "0247_invocation_unrecorded_state"),
-	("execution", "0248_task_layer_unsaved"),
-	("execution", "0249_inference_attempt_throttle"),
+	("execution", "0242_external_agent_history"),
+	("execution", "0243_external_agent_history_state"),
+	("execution", "0244_external_agent_sign_in"),
+	("execution", "0245_external_agent_sign_in_state"),
+	("execution", "0246_merge_topology_and_actual_usage"),
+	("execution", "0247_task_layer_sources"),
+	("execution", "0248_task_layer_release"),
+	("execution", "0249_task_capacity_waits"),
+	("execution", "0250_invocation_unrecorded"),
+	("execution", "0251_invocation_unrecorded_state"),
+	("execution", "0252_task_layer_unsaved"),
+	("execution", "0253_inference_attempt_throttle"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -717,6 +729,10 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	// Its descendant also reverses before the Drive chain.
 	("knowledge", "0069_memory_request_scope"),
 	("knowledge", "0069_actual_model_usage"),
+	("knowledge", "0070_memory_learning_enrollments"),
+	("knowledge", "0071_closing_inference_prefixes"),
+	("knowledge", "0072_memory_deletion_replay_fences"),
+	("knowledge", "0073_merge_topology_and_memory_learning"),
 ];
 
 async fn history_size() -> usize {
@@ -809,10 +825,13 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0116_team_stop_tool"]);
+	assert_eq!(head("registry"), ["0117_merge_topology_and_memory_queries"]);
 	assert_eq!(head("identity"), ["0135_topology_max_rounds"]);
-	assert_eq!(head("execution"), ["0249_inference_attempt_throttle"]);
-	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
+	assert_eq!(head("execution"), ["0253_inference_attempt_throttle"]);
+	assert_eq!(
+		head("knowledge"),
+		["0073_merge_topology_and_memory_learning"]
+	);
 	assert_eq!(head("workspaces"), ["0095_drop_unreadable_topologies"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
@@ -825,7 +844,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		165
+		167
 	);
 	let tables = migrations
 		.iter()
@@ -1106,14 +1125,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0249_policy_probe")
+		.get_migration("execution", "0254_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0249_inference_attempt_throttle".to_owned()
+			"0253_inference_attempt_throttle".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -1282,14 +1301,18 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0239_completion_attachment_limits"),
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
-			("execution", "0242_merge_topology_and_actual_usage"),
-			("execution", "0243_task_layer_sources"),
-			("execution", "0244_task_layer_release"),
-			("execution", "0245_task_capacity_waits"),
-			("execution", "0246_invocation_unrecorded"),
-			("execution", "0247_invocation_unrecorded_state"),
-			("execution", "0248_task_layer_unsaved"),
-			("execution", "0249_inference_attempt_throttle"),
+			("execution", "0242_external_agent_history"),
+			("execution", "0243_external_agent_history_state"),
+			("execution", "0244_external_agent_sign_in"),
+			("execution", "0245_external_agent_sign_in_state"),
+			("execution", "0246_merge_topology_and_actual_usage"),
+			("execution", "0247_task_layer_sources"),
+			("execution", "0248_task_layer_release"),
+			("execution", "0249_task_capacity_waits"),
+			("execution", "0250_invocation_unrecorded"),
+			("execution", "0251_invocation_unrecorded_state"),
+			("execution", "0252_task_layer_unsaved"),
+			("execution", "0253_inference_attempt_throttle"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -1864,7 +1887,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		165
+		167
 	);
 }
 
@@ -3297,14 +3320,18 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0239_completion_attachment_limits"),
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
-			("execution", "0242_merge_topology_and_actual_usage"),
-			("execution", "0243_task_layer_sources"),
-			("execution", "0244_task_layer_release"),
-			("execution", "0245_task_capacity_waits"),
-			("execution", "0246_invocation_unrecorded"),
-			("execution", "0247_invocation_unrecorded_state"),
-			("execution", "0248_task_layer_unsaved"),
-			("execution", "0249_inference_attempt_throttle"),
+			("execution", "0242_external_agent_history"),
+			("execution", "0243_external_agent_history_state"),
+			("execution", "0244_external_agent_sign_in"),
+			("execution", "0245_external_agent_sign_in_state"),
+			("execution", "0246_merge_topology_and_actual_usage"),
+			("execution", "0247_task_layer_sources"),
+			("execution", "0248_task_layer_release"),
+			("execution", "0249_task_capacity_waits"),
+			("execution", "0250_invocation_unrecorded"),
+			("execution", "0251_invocation_unrecorded_state"),
+			("execution", "0252_task_layer_unsaved"),
+			("execution", "0253_inference_attempt_throttle"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6138,6 +6165,8 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0114_external_agent_kind"),
 	("registry", "0115_external_agent_kind_state"),
 	("registry", "0116_team_stop_tool"),
+	("registry", "0108_memory_query_descriptors"),
+	("registry", "0117_merge_topology_and_memory_queries"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -6162,14 +6191,18 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0239_completion_attachment_limits"),
 	("execution", "0240_generation_actual_usage"),
 	("execution", "0241_generation_actual_usage_state"),
-	("execution", "0242_merge_topology_and_actual_usage"),
-	("execution", "0243_task_layer_sources"),
-	("execution", "0244_task_layer_release"),
-	("execution", "0245_task_capacity_waits"),
-	("execution", "0246_invocation_unrecorded"),
-	("execution", "0247_invocation_unrecorded_state"),
-	("execution", "0248_task_layer_unsaved"),
-	("execution", "0249_inference_attempt_throttle"),
+	("execution", "0242_external_agent_history"),
+	("execution", "0243_external_agent_history_state"),
+	("execution", "0244_external_agent_sign_in"),
+	("execution", "0245_external_agent_sign_in_state"),
+	("execution", "0246_merge_topology_and_actual_usage"),
+	("execution", "0247_task_layer_sources"),
+	("execution", "0248_task_layer_release"),
+	("execution", "0249_task_capacity_waits"),
+	("execution", "0250_invocation_unrecorded"),
+	("execution", "0251_invocation_unrecorded_state"),
+	("execution", "0252_task_layer_unsaved"),
+	("execution", "0253_inference_attempt_throttle"),
 ];
 
 struct SourceLifetimeMigration {
@@ -6791,14 +6824,18 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0239_completion_attachment_limits"),
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
-			("execution", "0242_merge_topology_and_actual_usage"),
-			("execution", "0243_task_layer_sources"),
-			("execution", "0244_task_layer_release"),
-			("execution", "0245_task_capacity_waits"),
-			("execution", "0246_invocation_unrecorded"),
-			("execution", "0247_invocation_unrecorded_state"),
-			("execution", "0248_task_layer_unsaved"),
-			("execution", "0249_inference_attempt_throttle"),
+			("execution", "0242_external_agent_history"),
+			("execution", "0243_external_agent_history_state"),
+			("execution", "0244_external_agent_sign_in"),
+			("execution", "0245_external_agent_sign_in_state"),
+			("execution", "0246_merge_topology_and_actual_usage"),
+			("execution", "0247_task_layer_sources"),
+			("execution", "0248_task_layer_release"),
+			("execution", "0249_task_capacity_waits"),
+			("execution", "0250_invocation_unrecorded"),
+			("execution", "0251_invocation_unrecorded_state"),
+			("execution", "0252_task_layer_unsaved"),
+			("execution", "0253_inference_attempt_throttle"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6987,14 +7024,18 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0239_completion_attachment_limits"),
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
-			("execution", "0242_merge_topology_and_actual_usage"),
-			("execution", "0243_task_layer_sources"),
-			("execution", "0244_task_layer_release"),
-			("execution", "0245_task_capacity_waits"),
-			("execution", "0246_invocation_unrecorded"),
-			("execution", "0247_invocation_unrecorded_state"),
-			("execution", "0248_task_layer_unsaved"),
-			("execution", "0249_inference_attempt_throttle"),
+			("execution", "0242_external_agent_history"),
+			("execution", "0243_external_agent_history_state"),
+			("execution", "0244_external_agent_sign_in"),
+			("execution", "0245_external_agent_sign_in_state"),
+			("execution", "0246_merge_topology_and_actual_usage"),
+			("execution", "0247_task_layer_sources"),
+			("execution", "0248_task_layer_release"),
+			("execution", "0249_task_capacity_waits"),
+			("execution", "0250_invocation_unrecorded"),
+			("execution", "0251_invocation_unrecorded_state"),
+			("execution", "0252_task_layer_unsaved"),
+			("execution", "0253_inference_attempt_throttle"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7191,14 +7232,18 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0239_completion_attachment_limits"),
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
-			("execution", "0242_merge_topology_and_actual_usage"),
-			("execution", "0243_task_layer_sources"),
-			("execution", "0244_task_layer_release"),
-			("execution", "0245_task_capacity_waits"),
-			("execution", "0246_invocation_unrecorded"),
-			("execution", "0247_invocation_unrecorded_state"),
-			("execution", "0248_task_layer_unsaved"),
-			("execution", "0249_inference_attempt_throttle"),
+			("execution", "0242_external_agent_history"),
+			("execution", "0243_external_agent_history_state"),
+			("execution", "0244_external_agent_sign_in"),
+			("execution", "0245_external_agent_sign_in_state"),
+			("execution", "0246_merge_topology_and_actual_usage"),
+			("execution", "0247_task_layer_sources"),
+			("execution", "0248_task_layer_release"),
+			("execution", "0249_task_capacity_waits"),
+			("execution", "0250_invocation_unrecorded"),
+			("execution", "0251_invocation_unrecorded_state"),
+			("execution", "0252_task_layer_unsaved"),
+			("execution", "0253_inference_attempt_throttle"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7684,6 +7729,87 @@ async fn subnode_provider_migration_accepts_exact_builtin_descriptors_and_revers
 	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![connection]).await);
 }
 
+/// #1205: the server seeds `aidash.memory_repl` and
+/// `aidash.memory_semantic_search` on every start, including a fresh database.
+/// The descriptor validator must accept both, and reversing the migration must
+/// take the acceptance away again.
+#[rstest]
+#[tokio::test]
+async fn memory_query_descriptor_migration_accepts_both_tools_and_reverses(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let operations = ["memory_repl", "memory_semantic_search"];
+	for operation in operations {
+		let descriptor = serde_json::to_value(
+			aidash_domain::tool::providers::core_descriptor("aidash://fixture", operation).unwrap(),
+		)
+		.unwrap();
+		assert!(
+			contract_accepts(
+				&pool,
+				"aidash_descriptor_is_valid",
+				vec![descriptor.clone()]
+			)
+			.await,
+			"{operation}"
+		);
+		let mut wrong = descriptor;
+		wrong["provider"] = json!("core.files@1");
+		assert!(
+			!contract_accepts(&pool, "aidash_descriptor_is_valid", vec![wrong]).await,
+			"{operation}"
+		);
+	}
+	let recall = serde_json::to_value(
+		aidash_domain::tool::providers::core_descriptor("aidash://fixture", "memory_recall")
+			.unwrap(),
+	)
+	.unwrap();
+	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![recall.clone()]).await);
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.get_migration("registry", "0108_memory_query_descriptors")
+			.await
+			.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	for operation in operations {
+		let descriptor = serde_json::to_value(
+			aidash_domain::tool::providers::core_descriptor("aidash://fixture", operation).unwrap(),
+		)
+		.unwrap();
+		assert!(
+			!contract_accepts(
+				&pool,
+				"aidash_descriptor_is_valid",
+				vec![descriptor.clone()]
+			)
+			.await,
+			"{operation} before its migration"
+		);
+	}
+	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![recall.clone()]).await);
+	executor.apply_migrations(&[migration]).await.unwrap();
+	for operation in operations {
+		let descriptor = serde_json::to_value(
+			aidash_domain::tool::providers::core_descriptor("aidash://fixture", operation).unwrap(),
+		)
+		.unwrap();
+		assert!(
+			contract_accepts(&pool, "aidash_descriptor_is_valid", vec![descriptor]).await,
+			"{operation} after re-applying its migration"
+		);
+	}
+	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![recall]).await);
+}
+
 #[rstest]
 #[tokio::test]
 async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
@@ -7758,14 +7884,18 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0239_completion_attachment_limits"),
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
-			("execution", "0242_merge_topology_and_actual_usage"),
-			("execution", "0243_task_layer_sources"),
-			("execution", "0244_task_layer_release"),
-			("execution", "0245_task_capacity_waits"),
-			("execution", "0246_invocation_unrecorded"),
-			("execution", "0247_invocation_unrecorded_state"),
-			("execution", "0248_task_layer_unsaved"),
-			("execution", "0249_inference_attempt_throttle"),
+			("execution", "0242_external_agent_history"),
+			("execution", "0243_external_agent_history_state"),
+			("execution", "0244_external_agent_sign_in"),
+			("execution", "0245_external_agent_sign_in_state"),
+			("execution", "0246_merge_topology_and_actual_usage"),
+			("execution", "0247_task_layer_sources"),
+			("execution", "0248_task_layer_release"),
+			("execution", "0249_task_capacity_waits"),
+			("execution", "0250_invocation_unrecorded"),
+			("execution", "0251_invocation_unrecorded_state"),
+			("execution", "0252_task_layer_unsaved"),
+			("execution", "0253_inference_attempt_throttle"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -7883,14 +8013,18 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0239_completion_attachment_limits"),
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
-			("execution", "0242_merge_topology_and_actual_usage"),
-			("execution", "0243_task_layer_sources"),
-			("execution", "0244_task_layer_release"),
-			("execution", "0245_task_capacity_waits"),
-			("execution", "0246_invocation_unrecorded"),
-			("execution", "0247_invocation_unrecorded_state"),
-			("execution", "0248_task_layer_unsaved"),
-			("execution", "0249_inference_attempt_throttle"),
+			("execution", "0242_external_agent_history"),
+			("execution", "0243_external_agent_history_state"),
+			("execution", "0244_external_agent_sign_in"),
+			("execution", "0245_external_agent_sign_in_state"),
+			("execution", "0246_merge_topology_and_actual_usage"),
+			("execution", "0247_task_layer_sources"),
+			("execution", "0248_task_layer_release"),
+			("execution", "0249_task_capacity_waits"),
+			("execution", "0250_invocation_unrecorded"),
+			("execution", "0251_invocation_unrecorded_state"),
+			("execution", "0252_task_layer_unsaved"),
+			("execution", "0253_inference_attempt_throttle"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -7990,14 +8124,18 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0239_completion_attachment_limits"),
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
-			("execution", "0242_merge_topology_and_actual_usage"),
-			("execution", "0243_task_layer_sources"),
-			("execution", "0244_task_layer_release"),
-			("execution", "0245_task_capacity_waits"),
-			("execution", "0246_invocation_unrecorded"),
-			("execution", "0247_invocation_unrecorded_state"),
-			("execution", "0248_task_layer_unsaved"),
-			("execution", "0249_inference_attempt_throttle"),
+			("execution", "0242_external_agent_history"),
+			("execution", "0243_external_agent_history_state"),
+			("execution", "0244_external_agent_sign_in"),
+			("execution", "0245_external_agent_sign_in_state"),
+			("execution", "0246_merge_topology_and_actual_usage"),
+			("execution", "0247_task_layer_sources"),
+			("execution", "0248_task_layer_release"),
+			("execution", "0249_task_capacity_waits"),
+			("execution", "0250_invocation_unrecorded"),
+			("execution", "0251_invocation_unrecorded_state"),
+			("execution", "0252_task_layer_unsaved"),
+			("execution", "0253_inference_attempt_throttle"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -8097,14 +8235,18 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0239_completion_attachment_limits"),
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
-			("execution", "0242_merge_topology_and_actual_usage"),
-			("execution", "0243_task_layer_sources"),
-			("execution", "0244_task_layer_release"),
-			("execution", "0245_task_capacity_waits"),
-			("execution", "0246_invocation_unrecorded"),
-			("execution", "0247_invocation_unrecorded_state"),
-			("execution", "0248_task_layer_unsaved"),
-			("execution", "0249_inference_attempt_throttle"),
+			("execution", "0242_external_agent_history"),
+			("execution", "0243_external_agent_history_state"),
+			("execution", "0244_external_agent_sign_in"),
+			("execution", "0245_external_agent_sign_in_state"),
+			("execution", "0246_merge_topology_and_actual_usage"),
+			("execution", "0247_task_layer_sources"),
+			("execution", "0248_task_layer_release"),
+			("execution", "0249_task_capacity_waits"),
+			("execution", "0250_invocation_unrecorded"),
+			("execution", "0251_invocation_unrecorded_state"),
+			("execution", "0252_task_layer_unsaved"),
+			("execution", "0253_inference_attempt_throttle"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -8316,14 +8458,18 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0239_completion_attachment_limits"),
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
-			("execution", "0242_merge_topology_and_actual_usage"),
-			("execution", "0243_task_layer_sources"),
-			("execution", "0244_task_layer_release"),
-			("execution", "0245_task_capacity_waits"),
-			("execution", "0246_invocation_unrecorded"),
-			("execution", "0247_invocation_unrecorded_state"),
-			("execution", "0248_task_layer_unsaved"),
-			("execution", "0249_inference_attempt_throttle"),
+			("execution", "0242_external_agent_history"),
+			("execution", "0243_external_agent_history_state"),
+			("execution", "0244_external_agent_sign_in"),
+			("execution", "0245_external_agent_sign_in_state"),
+			("execution", "0246_merge_topology_and_actual_usage"),
+			("execution", "0247_task_layer_sources"),
+			("execution", "0248_task_layer_release"),
+			("execution", "0249_task_capacity_waits"),
+			("execution", "0250_invocation_unrecorded"),
+			("execution", "0251_invocation_unrecorded_state"),
+			("execution", "0252_task_layer_unsaved"),
+			("execution", "0253_inference_attempt_throttle"),
 		])
 		.await;
 
@@ -8450,14 +8596,18 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0239_completion_attachment_limits"),
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
-			("execution", "0242_merge_topology_and_actual_usage"),
-			("execution", "0243_task_layer_sources"),
-			("execution", "0244_task_layer_release"),
-			("execution", "0245_task_capacity_waits"),
-			("execution", "0246_invocation_unrecorded"),
-			("execution", "0247_invocation_unrecorded_state"),
-			("execution", "0248_task_layer_unsaved"),
-			("execution", "0249_inference_attempt_throttle"),
+			("execution", "0242_external_agent_history"),
+			("execution", "0243_external_agent_history_state"),
+			("execution", "0244_external_agent_sign_in"),
+			("execution", "0245_external_agent_sign_in_state"),
+			("execution", "0246_merge_topology_and_actual_usage"),
+			("execution", "0247_task_layer_sources"),
+			("execution", "0248_task_layer_release"),
+			("execution", "0249_task_capacity_waits"),
+			("execution", "0250_invocation_unrecorded"),
+			("execution", "0251_invocation_unrecorded_state"),
+			("execution", "0252_task_layer_unsaved"),
+			("execution", "0253_inference_attempt_throttle"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -9113,14 +9263,18 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0239_completion_attachment_limits"),
 			("execution", "0240_generation_actual_usage"),
 			("execution", "0241_generation_actual_usage_state"),
-			("execution", "0242_merge_topology_and_actual_usage"),
-			("execution", "0243_task_layer_sources"),
-			("execution", "0244_task_layer_release"),
-			("execution", "0245_task_capacity_waits"),
-			("execution", "0246_invocation_unrecorded"),
-			("execution", "0247_invocation_unrecorded_state"),
-			("execution", "0248_task_layer_unsaved"),
-			("execution", "0249_inference_attempt_throttle"),
+			("execution", "0242_external_agent_history"),
+			("execution", "0243_external_agent_history_state"),
+			("execution", "0244_external_agent_sign_in"),
+			("execution", "0245_external_agent_sign_in_state"),
+			("execution", "0246_merge_topology_and_actual_usage"),
+			("execution", "0247_task_layer_sources"),
+			("execution", "0248_task_layer_release"),
+			("execution", "0249_task_capacity_waits"),
+			("execution", "0250_invocation_unrecorded"),
+			("execution", "0251_invocation_unrecorded_state"),
+			("execution", "0252_task_layer_unsaved"),
+			("execution", "0253_inference_attempt_throttle"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -9528,7 +9682,7 @@ async fn unrecorded_calls_backfill_only_ended_runs_and_reverse(
 	// Arrange: the history before 0246, one ended and one live Run, each with a started call.
 	let fixture = fresh_database.await;
 	fixture
-		.migrate_excluding(&[("execution", "0246_invocation_unrecorded")])
+		.migrate_excluding(&[("execution", "0250_invocation_unrecorded")])
 		.await;
 	let tenant = "unrecorded";
 	fixture.tenant_root(tenant).await;
@@ -9600,16 +9754,19 @@ async fn unrecorded_calls_backfill_only_ended_runs_and_reverse(
 	executor
 		.rollback_migrations(&[
 			source
-				.get_migration("execution", "0248_task_layer_unsaved")
-				.get_migration("execution", "0249_inference_attempt_throttle")
+				.get_migration("execution", "0253_inference_attempt_throttle")
 				.await
 				.unwrap(),
 			source
-				.get_migration("execution", "0247_invocation_unrecorded_state")
+				.get_migration("execution", "0252_task_layer_unsaved")
 				.await
 				.unwrap(),
 			source
-				.get_migration("execution", "0246_invocation_unrecorded")
+				.get_migration("execution", "0251_invocation_unrecorded_state")
+				.await
+				.unwrap(),
+			source
+				.get_migration("execution", "0250_invocation_unrecorded")
 				.await
 				.unwrap(),
 		])

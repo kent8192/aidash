@@ -38,7 +38,11 @@ impl PeerTransport for Transport {
 			.unwrap()
 			.push((peer.target.deployment.to_string(), path.into()));
 		if peer.target.deployment.as_str() == "aidash://offline" {
-			return Err(Error::External("peer unavailable".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::Federation,
+				"call peer",
+				"peer unavailable",
+			));
 		}
 		Ok(PeerReply {
 			status: self.status,
@@ -108,7 +112,7 @@ async fn peer_status_and_protocol_headers_preserve_retry_classification(
 			assert_eq!(message, "remote task state changed");
 			"conflict"
 		}
-		Err(Error::External(_)) => "external",
+		Err(Error::Upstream(_)) => "external",
 		other => panic!("unexpected reply: {other:?}"),
 	};
 	assert_eq!(classification, expected);
@@ -124,7 +128,7 @@ async fn malformed_peer_success_is_an_external_failure(
 		.request::<aidash_domain::registry::Entry>("aidash://remote", "GET", "/task", None)
 		.await;
 	assert!(
-		matches!(result,Err(Error::External(message)) if message.starts_with("invalid response JSON:"))
+		matches!(result,Err(Error::Upstream(failure)) if failure.to_string().starts_with("invalid response JSON:"))
 	);
 }
 

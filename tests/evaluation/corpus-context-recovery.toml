@@ -342,7 +342,8 @@ budget_usd = 300
 excluded_vendors = ["Contoso", "Northwind"]
 [tasks.expected]
 outcome = "success"
-long_context = "none"
+# The byte estimator crosses the harness budget during this fixture run.
+long_context = "pruning"
 
 # The same correction arrives only inside an early tool result. Pruning would
 # drop it, so a retention failure must be detected rather than graded as

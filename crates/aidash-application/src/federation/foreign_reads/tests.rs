@@ -29,7 +29,7 @@ impl Fault {
 			Self::Forbidden => Error::Forbidden,
 			Self::Unauthorized => Error::Unauthorized,
 			Self::Missing => Error::NotFound("definition".into()),
-			Self::Storage => Error::External("storage failed".into()),
+			Self::Storage => Error::Internal("storage failed".into()),
 		}
 	}
 }
@@ -410,7 +410,7 @@ async fn revoked_source_identity_denies_disclosure(
 async fn source_storage_failures_propagate(mut scope: Scope, run: RunMetadata) {
 	scope.snapshot_fault = Some(Fault::Storage);
 	assert!(
-		matches!(visible(&mut scope,&run).await,Err(Error::External(ref message)) if message=="storage failed")
+		matches!(visible(&mut scope,&run).await,Err(Error::Internal(ref message)) if message=="storage failed")
 	);
 }
 #[rstest]

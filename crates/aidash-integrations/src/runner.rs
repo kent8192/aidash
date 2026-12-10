@@ -1,5 +1,6 @@
 //! Runner HTTP admits TLS, loopback, or an explicitly configured cluster Service,
 //! with rotating credentials, no proxy and endpoint-appropriate timeouts.
+use aidash_application::upstream::Service;
 use aidash_application::{
 	Error, Result,
 	ports::{Credentials, capabilities::runner::RunnerTransport},
@@ -77,15 +78,26 @@ impl RunnerHttp {
 impl RunnerTransport for RunnerHttp {
 	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
 		let (status, value) = self.raw_request(method, path, body).await?;
-		if status == reqwest::StatusCode::NOT_FOUND && path.starts_with("/v1/operations/") {
+		if status == reqwest::StatusCode::NOT_FOUND
+			&& (path.starts_with("/v1/operations/")
+				|| method == "GET" && path.starts_with("/v3/external-agent-jobs/"))
+		{
 			return Ok(json!({"status":"absent"}));
 		}
+		if status == reqwest::StatusCode::CONFLICT
+			&& method == "POST"
+			&& path.starts_with("/v3/external-agent-jobs/")
+			&& path.contains("/inputs/")
+			&& value["error"] == "FILE_CHANGED"
+		{
+			return Err(Error::Conflict("FILE_CHANGED".into()));
+		}
 		if !status.is_success() {
-			return Err(Error::External(format!(
-				"runner {}: {}",
-				status.as_u16(),
-				value["error"]
-			)));
+			return Err(Error::upstream(
+				Service::Runner,
+				"call Runner",
+				format!("runner {}: {}", status.as_u16(), value["error"]),
+			));
 		}
 		Ok(value)
 	}

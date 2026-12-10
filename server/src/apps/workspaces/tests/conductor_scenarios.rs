@@ -16,6 +16,17 @@ use std::{
 };
 use uuid::Uuid;
 
+// #1439: E2E coverage of conducted work, one file per topic. Each is a child
+// module so it reuses this harness (`super::Scenario`, `super::call`, ...).
+#[path = "conductor_e2e/duty_handoff.rs"]
+mod duty_handoff;
+#[path = "conductor_e2e/scaling.rs"]
+mod scaling;
+#[path = "conductor_e2e/stop_recovery.rs"]
+mod stop_recovery;
+#[path = "conductor_e2e/topology.rs"]
+mod topology;
+
 enum Start {
 	Design,
 	Configurator,
@@ -33,7 +44,39 @@ struct Scenario {
 	space: Option<Uuid>,
 	responses: Arc<Mutex<VecDeque<Value>>>,
 	requests: Arc<Mutex<Vec<Value>>>,
+	/// Answers a provider request before the script does; see `respond_with`.
+	responder: Responder,
 	_provider: TestServerGuard,
+}
+
+/// Chooses a reply from the request body, or `None` to fall back to the script.
+/// Concurrent Work Queue items reach the provider in no fixed order, so a test
+/// that runs several at once matches on the request instead of a FIFO script.
+type Responder = Arc<Mutex<Option<Box<dyn FnMut(&Value) -> Option<Value> + Send>>>>;
+
+/// A scripted provider failure instead of a message: answered with `status`
+/// and, when given, a Retry-After header in seconds.
+fn http_failure(status: u16, retry_after: Option<u64>) -> Value {
+	json!({"__http_status": status, "__retry_after": retry_after})
+}
+
+fn provider_reply(message: Value) -> reinhardt::Response {
+	if let Some(status) = message["__http_status"].as_u64() {
+		let status = http::StatusCode::from_u16(status as u16).unwrap();
+		let mut response = reinhardt::Response::new(status)
+			.with_json(&json!({"error":{"message":"scripted provider failure"}}))
+			.unwrap();
+		if let Some(seconds) = message["__retry_after"].as_u64() {
+			response = response.with_header("Retry-After", &seconds.to_string());
+		}
+		return response;
+	}
+	let finish = if message["tool_calls"].is_array() {
+		"tool_calls"
+	} else {
+		"stop"
+	};
+	reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":finish,"message":message}],"usage":{"prompt_tokens":12,"completion_tokens":5}})).unwrap()
 }
 
 fn say(text: &str) -> Value {
@@ -182,18 +225,32 @@ impl Scenario {
 	) -> Self {
 		let responses = Arc::new(Mutex::new(VecDeque::from(script)));
 		let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+		let responder: Responder = Arc::new(Mutex::new(None));
 		let capture = requests.clone();
 		let replies = responses.clone();
-		let router = StubRouter::new().route("/v1/chat/completions", http::Method::POST,
-			upstream_fixtures::reply(move |request: reinhardt::Request| {
-				capture.lock().unwrap().push(request.json().unwrap());
-				let response = replies.lock().unwrap().pop_front();
-				async move {
-					let Some(message) = response else { return reinhardt::Response::internal_server_error(); };
-					let finish = if message["tool_calls"].is_array() {"tool_calls"} else {"stop"};
-					reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":finish,"message":message}],"usage":{"prompt_tokens":12,"completion_tokens":5}})).unwrap()
-				}
-			})).into_server_router();
+		let chooser = responder.clone();
+		let router = StubRouter::new()
+			.route(
+				"/v1/chat/completions",
+				http::Method::POST,
+				upstream_fixtures::reply(move |request: reinhardt::Request| {
+					let body: Value = request.json().unwrap();
+					capture.lock().unwrap().push(body.clone());
+					let chosen = chooser
+						.lock()
+						.unwrap()
+						.as_mut()
+						.and_then(|choose| choose(&body));
+					let response = chosen.or_else(|| replies.lock().unwrap().pop_front());
+					async move {
+						let Some(message) = response else {
+							return reinhardt::Response::internal_server_error();
+						};
+						provider_reply(message)
+					}
+				}),
+			)
+			.into_server_router();
 		let provider = upstream_fixtures::upstream(Arc::new(router)).await;
 		let (mut policy, token) = common::bootstrap_subject(&runtime, &app, &provider.url).await;
 		policy["subjects"]["bob"] = json!({"kind":"user"});
@@ -310,8 +367,14 @@ impl Scenario {
 			space,
 			responses,
 			requests,
+			responder,
 			_provider: provider,
 		}
+	}
+
+	/// Let `choose` answer provider requests ahead of the script.
+	fn respond_with(&self, choose: impl FnMut(&Value) -> Option<Value> + Send + 'static) {
+		*self.responder.lock().unwrap() = Some(Box::new(choose));
 	}
 	async fn card(&self) -> Value {
 		let (status, card) = common::get(
@@ -629,7 +692,9 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 	};
 	for (discovery, expected_node) in [(local, json!(home)), (targeted, sibling["address"].clone())]
 	{
-		let agents = discovery["agents"].as_array().expect("Agent cards");
+		let agents = discovery["agents"]
+			.as_array()
+			.unwrap_or_else(|| panic!("Agent cards: {discovery}"));
 		assert!(
 			agents
 				.iter()
@@ -771,7 +836,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 				"human_request",
 				json!({"kind":"QUESTION","prompt":"Which edition?"}),
 			),
-			say("No errors found."),
+			call("work_return", json!({"content":"No errors found."})),
 			say("The report is correct."),
 			say(r#"{"verdict":"not_yet","reason":"Include the result."}"#),
 			say("The participant checked the report and found no errors."),
@@ -779,9 +844,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		],
 	)
 	.await;
-	let waiting = scenario
-		.advance_until(|r| r.recovery.handoff_task.is_some())
-		.await;
+	let waiting = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let checked = scenario.requests.lock().unwrap()[2]["messages"].to_string();
 	assert!(checked.contains("external_agent_unavailable"), "{checked}");
@@ -791,7 +854,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		"{checked_plan}"
 	);
 	let attempts = scenario.attempts().await;
-	let child = waiting.recovery.handoff_task.unwrap();
+	let child = waiting.recovery.team_tasks[0];
 	let nested = scenario
 		.runtime
 		.store
@@ -869,20 +932,25 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 			assert_eq!(status, 200, "{body}");
 			answered = true;
 		}
-		if active["participants"][0]["current_work"].is_null() {
+		let conductor = scenario
+			.runtime
+			.store
+			.run(&TEST_FIXTURE, scenario.run)
+			.await
+			.unwrap();
+		if !conductor.recovery.team_wait {
 			break;
 		}
+		assert_eq!(
+			scenario.attempts().await,
+			attempts,
+			"The Conductor inferred before its participant returned"
+		);
 		tick(&worker).await;
 	}
 	assert!(
 		answered,
 		"The participant question was not visible on the Card"
-	);
-	assert!(scenario.card().await["participants"][0]["current_work"].is_null());
-	assert_eq!(
-		scenario.attempts().await,
-		attempts,
-		"The Conductor inferred before its participant returned"
 	);
 	scenario.until(RunPhase::Completed).await;
 	let card = scenario.card().await;
@@ -1100,16 +1168,14 @@ async fn the_conducted_goal_uses_the_delegated_runs_shell_result(
 				"work_handoff",
 				json!({"instruction":"Run the verification."}),
 			),
-			say("Report verified."),
+			call("work_return", json!({"content":"Report verified."})),
 			say("The participant verified the report."),
 			say(r#"{"verdict":"met","reason":"The recorded verification succeeded."}"#),
 		],
 	)
 	.await;
-	let root = scenario
-		.advance_until(|run| run.recovery.handoff_task.is_some())
-		.await;
-	let child = root.recovery.handoff_task.unwrap();
+	let root = scenario.advance_until(|run| run.recovery.team_wait).await;
+	let child = root.recovery.team_tasks[0];
 	let store = &scenario.runtime.store;
 	let credential = common::issued_credential(store, "acme", "alice").await;
 	let credential_id: Uuid =
@@ -1997,16 +2063,15 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 		Start::Design,
 	)
 	.await;
-	scenario
-		.advance_until(|r| r.recovery.handoff_task.is_some())
-		.await;
+	scenario.advance_until(|r| r.recovery.team_wait).await;
 	let bob = common::issued_credential(&scenario.runtime.store, "acme", "bob").await;
 	let token = bob["token"].as_str().unwrap();
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
 	let mut pending = None;
-	for _ in 0..40 {
+	let mut idle = 0;
+	for _ in 0..80 {
 		let (status, page) = common::get(&scenario.app, token, "/api/human-requests").await;
 		assert_eq!(status, 200, "{page}");
 		if let Some(req) = page["items"]
@@ -2018,7 +2083,56 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 			pending = Some(req.clone());
 			break;
 		}
-		assert!(worker.worker_once().await.unwrap());
+		if worker.worker_once().await.unwrap() {
+			idle = 0;
+			continue;
+		}
+		// A member woken by its team notice may still be inside the scheduler's
+		// coalescing window, as `tick` allows for.
+		idle += 1;
+		if idle < 25 {
+			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+			continue;
+		}
+		{
+			let runs = scenario.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+			let last: Vec<_> = runs
+				.iter()
+				.map(|run| {
+					let tool = run.context.events().rev().find_map(|event| match event {
+						aidash_domain::context::ContextEvent::Tool { call, result } => {
+							Some((call.name.clone(), result.clone()))
+						}
+						_ => None,
+					});
+					let state: String = format!("{:?}", run.state).chars().take(400).collect();
+					(
+						run.agent_id.clone(),
+						run.phase(),
+						run.control,
+						tool,
+						state,
+						run.recovery.team_wait,
+					)
+				})
+				.collect();
+			let mut inputs = Vec::new();
+			for run in &runs {
+				let keys: Vec<_> = scenario
+					.runtime
+					.store
+					.run_inputs(&TEST_FIXTURE, run.id)
+					.await
+					.unwrap()
+					.into_iter()
+					.map(|input| (input.seq, input.idempotency_key))
+					.collect();
+				inputs.push((run.agent_id.clone(), run.observed_input_seq, keys));
+			}
+			panic!(
+				"no Run could step before the question reached the reviewer: {last:?} inputs {inputs:?}"
+			);
+		}
 	}
 	let req = pending.expect("the reviewer's inbox contains the worker's question");
 	assert_eq!(req["thread_id"], json!(scenario.thread));
@@ -2189,13 +2303,11 @@ async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(
 	)
 	.await;
 	assert!(scenario.card().await["topology"].is_null());
-	let run = scenario
-		.advance_until(|r| r.recovery.handoff_task.is_some())
-		.await;
+	let run = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let card = scenario.card().await;
 	assert_eq!(
 		card["participants"][0]["current_work"]["id"],
-		json!(run.recovery.handoff_task.unwrap())
+		json!(run.recovery.team_tasks[0])
 	);
 	assert_eq!(scenario.attempts().await, 1);
 	assert!(
@@ -2256,10 +2368,8 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 	assert_eq!(doc["entry_points"], doc["exit_points"]);
 	assert_eq!(doc["shape"]["one"], doc["participants"][0]["id"]);
 	assert!(team["participants"][0]["current_work"].is_null());
-	let root = scenario
-		.advance_until(|run| run.recovery.handoff_task.is_some())
-		.await;
-	let task = root.recovery.handoff_task.unwrap();
+	let root = scenario.advance_until(|run| run.recovery.team_wait).await;
+	let task = root.recovery.team_tasks[0];
 	let member = scenario
 		.runtime
 		.store
@@ -2321,13 +2431,11 @@ async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
 		Start::Conductor(document()),
 	)
 	.await;
-	let run = scenario
-		.advance_until(|r| r.recovery.handoff_task.is_some())
-		.await;
+	let run = scenario.advance_until(|r| r.recovery.team_wait).await;
 	assert_eq!(scenario.attempts().await, 2);
 	assert_eq!(
 		scenario.card().await["participants"][0]["current_work"]["id"],
-		json!(run.recovery.handoff_task.unwrap())
+		json!(run.recovery.team_tasks[0])
 	);
 	let requests = scenario.requests.lock().unwrap();
 	assert!(requests[1]["messages"].to_string().contains("report-team"));
@@ -2653,8 +2761,34 @@ async fn requester_confirms_only_the_exact_graph_edit(
 			common::awaited_tool_call(r).is_some() || r.phase() == RunPhase::Completed
 		})
 		.await;
-	assert_eq!(common::awaited_tool_call(&waiting).is_some(), alter);
-	assert_eq!(scenario.card().await["topology"].is_null(), alter);
+	let awaited = common::awaited_tool_call(&waiting);
+	assert_eq!(
+		awaited.is_some(),
+		alter,
+		"{:?}",
+		awaited.map(|(_, call)| (call.name, call.arguments))
+	);
+	let applied = waiting.context.events().find_map(|event| match event {
+		aidash_domain::context::ContextEvent::Tool { call, result }
+			if call.name == "topology_apply" =>
+		{
+			Some(result.clone())
+		}
+		_ => None,
+	});
+	// The exact document passes the request check. Its lone External Agent seat
+	// is then refused by name, since an External Agent works only as a Work
+	// Queue worker (#1384); before, the refusal came only at hand-over.
+	if alter {
+		assert!(scenario.card().await["topology"].is_null(), "{applied:?}");
+	} else {
+		assert!(
+			applied.as_ref().is_some_and(|r| r
+				.to_string()
+				.contains("can only work as a Work Queue worker")),
+			"{applied:?}"
+		);
+	}
 }
 
 #[rstest::rstest]
@@ -3642,16 +3776,14 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 				json!({"kind":"QUESTION","prompt":"Which edition?"}),
 			),
 			say("The team is still checking; dates are included."),
-			say("No errors found."),
+			call("work_return", json!({"content":"No errors found."})),
 			say("The participant checked the report and found no errors."),
 			say(r#"{"verdict":"met","reason":"The final answer includes the result."}"#),
 		],
 	)
 	.await;
-	let handed = scenario
-		.advance_until(|r| r.recovery.handoff_task.is_some())
-		.await;
-	let child = handed.recovery.handoff_task.unwrap();
+	let handed = scenario.advance_until(|r| r.recovery.team_wait).await;
+	let child = handed.recovery.team_tasks[0];
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
@@ -3666,6 +3798,7 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 		1
 	);
 	let before = scenario.attempts().await;
+	let sent = scenario.requests.lock().unwrap().len();
 
 	scenario.followup("Please also check the dates.").await;
 	for _ in 0..50 {
@@ -3678,10 +3811,24 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 	for _ in 0..5 {
 		tick(&worker).await;
 	}
+	let later: Vec<String> = scenario.requests.lock().unwrap()[sent..]
+		.iter()
+		.map(|request| {
+			let messages = request["messages"].as_array().cloned().unwrap_or_default();
+			let tail: String = messages
+				.iter()
+				.rev()
+				.take(2)
+				.map(Value::to_string)
+				.collect::<Vec<_>>()
+				.join(" | ");
+			tail.chars().take(600).collect()
+		})
+		.collect();
 	assert_eq!(
 		scenario.attempts().await,
 		before + 1,
-		"The person's message woke the Conductor other than once"
+		"The person's message woke the Conductor other than once: {later:#?}"
 	);
 	let run = scenario
 		.runtime
@@ -3689,12 +3836,18 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 		.run(&TEST_FIXTURE, scenario.run)
 		.await
 		.unwrap();
-	assert_eq!(run.phase(), RunPhase::Waiting);
 	assert_eq!(
-		run.recovery.handoff_task,
-		Some(child),
-		"The Conductor stopped waiting for the hand-over it still has out"
+		run.phase(),
+		RunPhase::Waiting,
+		"The Conductor stopped waiting for the Participant it still has at work"
 	);
+	let open = scenario
+		.runtime
+		.store
+		.task(&TEST_FIXTURE, child)
+		.await
+		.unwrap();
+	assert!(!open.status.is_terminal(), "{:?}", open.status);
 
 	let mut tx = scenario
 		.runtime
@@ -3728,7 +3881,7 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 	scenario.until(RunPhase::Completed).await;
 	let returned = scenario.requests.lock().unwrap().iter().any(|request| {
 		let messages = request["messages"].to_string();
-		messages.contains("work_return") && messages.contains("No errors found.")
+		messages.contains("No errors found.")
 	});
 	assert!(
 		returned,
@@ -4364,9 +4517,7 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 		],
 	)
 	.await;
-	let run = scenario
-		.advance_until(|r| r.recovery.handoff_task.is_some())
-		.await;
+	let run = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let results: Vec<String> = run
 		.context
 		.events()
@@ -4406,7 +4557,7 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 	let card = scenario.card().await;
 	assert_eq!(
 		card["participants"][0]["current_work"]["id"],
-		json!(run.recovery.handoff_task.unwrap())
+		json!(run.recovery.team_tasks[0])
 	);
 	assert!(
 		scenario
@@ -4466,6 +4617,7 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 			"completion_criteria": "The chapter summary cites its sections",
 			"source": {"items": ["ch-1", "ch-2"]},
 			"scaling": {"mode": "dynamic"},
+			"completion_criteria": "The chapter is summarized.",
 			"why": "One child Task per chapter"
 		}],
 		"threads": [],
@@ -4659,6 +4811,376 @@ async fn a_settled_team_completes_the_members_that_returned_their_work(
 	assert!(completed >= 1, "the member Task completed");
 }
 
+/// A one-Participant Topology runs as a team, so a Conductor can restart a
+/// stopped worker by applying the same document again: the old Task ends
+/// CANCELLED and a new Task takes the Participant's place (#1384 decision 11).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_one_participant_topology_restarts_its_stopped_worker(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = document();
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			call(
+				"topology_apply",
+				json!({"document":team.to_string(),"revision":1}),
+			),
+			call(
+				"work_handoff",
+				json!({"instruction":"Check the report again."}),
+			),
+			call("work_return", json!({"content":"Report checked."})),
+			say("The worker checked the report."),
+			say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
+		],
+	)
+	.await;
+	let first = scenario.advance_until(|r| r.recovery.team_wait).await;
+	let old_task = first.recovery.team_tasks[0];
+	let store = &scenario.runtime.store;
+	let old_run = store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == old_task)
+		.unwrap();
+	let (status, stopped) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/executions/{}/control", old_run.id),
+		json!({"action":"cancel"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{stopped}");
+	scenario
+		.followup("The worker stopped. Start it again.")
+		.await;
+	let second = scenario
+		.advance_until(|r| r.recovery.team_wait && r.recovery.team_tasks != [old_task])
+		.await;
+	let new_task = second.recovery.team_tasks[0];
+	assert_ne!(new_task, old_task);
+	let old = store.task(&TEST_FIXTURE, old_task).await.unwrap();
+	assert_eq!(old.status, aidash_domain::TaskStatus::Cancelled);
+	scenario.until(RunPhase::Completed).await;
+	assert!(scenario.responses.lock().unwrap().is_empty());
+}
+
+/// Live (#1384): on a cluster with real Task Pods, a restarted one-Participant
+/// worker continues in the stopped worker's Task Layer, so the file it wrote is
+/// still there. Run with `--features capability-runtime-tests` and a runner
+/// profile in `AIDASH_CAPABILITY_PROFILE`.
+#[cfg(feature = "capability-runtime-tests")]
+#[rstest::rstest]
+#[tokio::test]
+#[ignore = "#1425: the handed-over Layer's Pod ended lost and its pending checkpoint never settles"]
+async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// The `research` fixture binds no Shell, so the worker is an Agent version
+	// that binds it, registered as the Skill-author scenario does.
+	let mut team = document();
+	team["participants"][0]["agent"] = json!("shell-worker@1.0.0");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call(
+				"goal_propose",
+				json!({"goal":"Keep a file across a restart."}),
+			),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Write the file."})),
+			call(
+				"shell",
+				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf kept > carried.txt && sleep 600"}),
+			),
+			call(
+				"topology_apply",
+				json!({"document":team.to_string(),"revision":1}),
+			),
+			call("work_handoff", json!({"instruction":"Read the file."})),
+			call(
+				"shell",
+				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"cat carried.txt"}),
+			),
+			call(
+				"work_return",
+				json!({"content":"The file was still there."}),
+			),
+			say("The restarted worker found the file."),
+			say(r#"{"verdict":"met","reason":"The file carried over."}"#),
+		],
+	)
+	.await;
+	let store = &scenario.runtime.store;
+	register_shell_worker(&scenario).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, spaces) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/scratch-spaces?node={node}"),
+	)
+	.await;
+	assert_eq!(status, 200, "{spaces}");
+	let space = spaces
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|space| space["is_default"] == true)
+		.unwrap()
+		.clone();
+	let mut settings = space["settings"].clone();
+	let capacity = aidash_domain::scratch::execution_pod::PodCapacity::default();
+	// Room for a warm spare Pod beside the worker's, so the restarted worker's
+	// Pod never waits on the pool; this checks the Layer, not capacity.
+	settings["cpu_millis"] = json!(capacity.cpu_millis * 2);
+	settings["memory_bytes"] = json!(capacity.memory_bytes * 2);
+	settings["capacity_bytes"] = json!(capacity.storage_bytes * 2);
+	let (status, saved) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&format!(
+			"/api/scratch-spaces/{}/settings",
+			space["id"].as_str().unwrap()
+		),
+		json!({"revision":space["revision"],"settings":settings}),
+	)
+	.await;
+	assert_eq!(status, 200, "{saved}");
+	let (stop, receiver) = tokio::sync::watch::channel(false);
+	let operations = tokio::spawn(aidash_server::capabilities::operations::run(
+		store.clone(),
+		receiver,
+	));
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let pool = store.pool.fixture_driver();
+	// Real Pods take minutes to start, longer than `advance_until` allows.
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(900);
+	let first = loop {
+		let run = store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
+		if run.recovery.team_wait {
+			break run;
+		}
+		assert!(tokio::time::Instant::now() < deadline);
+		tick(&worker).await;
+	};
+	let old_task = first.recovery.team_tasks[0];
+	let old_run = store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == old_task)
+		.unwrap();
+	// Let the first worker start its command and write the file.
+	loop {
+		let state: Option<String> = sqlx::query_scalar(
+			"SELECT state FROM core_operations WHERE run_id = $1 AND kind = 'shell'",
+		)
+		.bind(old_run.id)
+		.fetch_optional(pool)
+		.await
+		.unwrap();
+		if state.as_deref() == Some("running") {
+			break;
+		}
+		if tokio::time::Instant::now() >= deadline {
+			let run = store.run(&TEST_FIXTURE, old_run.id).await.unwrap();
+			let last = run.context.events().rev().find_map(|event| match event {
+				aidash_domain::context::ContextEvent::Tool { call, result } => {
+					Some((call.name.clone(), result.clone()))
+				}
+				_ => None,
+			});
+			panic!(
+				"the first worker's command never ran: {state:?} {:?} {last:?} {:?}",
+				run.phase(),
+				run.error
+			);
+		}
+		tick(&worker).await;
+		tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+	}
+	tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+	let layer: Uuid = sqlx::query_scalar("SELECT id FROM execution_task_layers WHERE task_id = $1")
+		.bind(old_task)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	let (status, stopped) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/executions/{}/control", old_run.id),
+		json!({"action":"cancel"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{stopped}");
+	// The restart comes once the stopped worker's Pod has stopped, so its
+	// Layer is handed over at rest.
+	loop {
+		let state: Option<String> =
+			sqlx::query_scalar("SELECT state FROM execution_task_pods WHERE layer_id = $1")
+				.bind(layer)
+				.fetch_optional(pool)
+				.await
+				.unwrap();
+		// No Pod holds the Layer once its Pod has gone back to the pool.
+		if matches!(state.as_deref(), None | Some("stopped" | "lost")) {
+			eprintln!("old worker's Pod ended: {state:?}");
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the stopped worker's Pod never stopped: {state:?}"
+		);
+		tick(&worker).await;
+		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+	}
+	scenario
+		.followup("The worker stopped. Start it again.")
+		.await;
+	loop {
+		let run = store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
+		if run.phase() == RunPhase::Completed {
+			break;
+		}
+		assert!(
+			!run.phase().is_terminal(),
+			"{:?}: {:?}",
+			run.phase(),
+			run.error
+		);
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the restart never finished"
+		);
+		tick(&worker).await;
+		tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+	}
+	let owner: Uuid = sqlx::query_scalar("SELECT task_id FROM execution_task_layers WHERE id = $1")
+		.bind(layer)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	assert_ne!(owner, old_task, "the Layer stayed with the stopped Task");
+	let old = store.task(&TEST_FIXTURE, old_task).await.unwrap();
+	assert_eq!(old.status, aidash_domain::TaskStatus::Cancelled);
+	// The worker returns as soon as its read starts; the read itself runs once
+	// the new Task's Pod is placed on the handed-over Layer.
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+	let read = loop {
+		let (state, result): (String, serde_json::Value) = sqlx::query_as(
+			"SELECT state, result FROM core_operations WHERE kind = 'shell' AND input->>'command' = 'cat carried.txt'",
+		)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+		if matches!(
+			state.as_str(),
+			"completed" | "failed" | "cancelled" | "uncertain"
+		) {
+			break result;
+		}
+		if tokio::time::Instant::now() >= deadline {
+			let rows: Vec<(String,)> = sqlx::query_as(
+				"SELECT row_to_json(x)::text FROM (
+					SELECT 'checkpoint' AS kind, c.state, c.task_generation, c.pod_generation FROM execution_layer_checkpoints c WHERE c.layer_id = $1
+					UNION ALL SELECT 'pod', p.state, NULL, p.generation FROM execution_task_pods p WHERE p.layer_id = $1
+				) x",
+			)
+			.bind(layer)
+			.fetch_all(pool)
+			.await
+			.unwrap();
+			panic!("the restarted worker's read never ran: {state} {result} {rows:?}");
+		}
+		tick(&worker).await;
+		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+	};
+	assert!(
+		read.to_string().contains("kept"),
+		"the restarted worker did not find the carried file: {read}"
+	);
+	stop.send(true).unwrap();
+	operations.await.unwrap().unwrap();
+}
+
+/// Register `shell-worker@1.0.0`: the `research` fixture with Shell bound.
+#[cfg(feature = "capability-runtime-tests")]
+async fn register_shell_worker(scenario: &Scenario) {
+	let f = &scenario.runtime;
+	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
+	let mut policy: aidash_domain::policy::PolicyBundle =
+		serde_json::from_value(common::policy(f.config.deployment.as_str())).unwrap();
+	aidash_application::registry::system::install_subjects(&mut policy, &address);
+	let mut policy = json!(policy);
+	policy["subjects"][aidash_server::domain::qualified_agent(&address, "shell-worker", "1.0.0")] =
+		json!({"kind":"agent","node":address.node});
+	common::replace_policy(&f.store, "acme", policy).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut worker = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	worker.id = "shell-worker".into();
+	worker.binding_normalization = None;
+	// Shell comes with its poll and control operations: approve and bind the
+	// Deployment's sandboxed bundles, as the Execution Pod fixture does.
+	let validation = aidash_server::bootstrap::registry_validation_for(&f.store);
+	let offered: Vec<_> = aidash_application::registry::system::packages::offered(
+		&validation,
+		&validation,
+		f.config.deployment.as_str(),
+	)
+	.unwrap()
+	.into_iter()
+	.filter(|group| group.bundle.tags.iter().any(|tag| tag == "sandboxed"))
+	.collect();
+	let approvals: Vec<Value> = offered
+		.iter()
+		.flat_map(|group| std::iter::once(&group.bundle).chain(&group.operations))
+		.map(|entry| json!({"entry":{"id":entry.id,"version":entry.version},"enabled":true,"expected_revision":0,"scope":"node"}))
+		.collect();
+	let (status, approved) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node":address.node,"approvals":approvals}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	worker.config["bindings"] = json!(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{}})).collect::<Vec<_>>());
+	let entry = json!(worker);
+	let (status, registered) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/registry",
+		entry.clone(),
+	)
+	.await;
+	assert_eq!(status, 200, "{registered}");
+	let (status, approved) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node":address.node,"approvals":[{"entry":{"id":entry["id"],"version":entry["version"]},"expected_revision":0,"enabled":true}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+}
+
 /// Stopping a queued Task, or cancelling the Conductor Run that conducts it,
 /// closes its Work Queue: no item stays pending or running and every item Run
 /// is cancelled (#1408, #1396).
@@ -4707,6 +5229,7 @@ async fn stopping_a_queued_task_closes_its_work_queue(
 			"completion_criteria": "The chapter summary cites its sections",
 			"source": {"items": ["ch-1", "ch-2", "ch-3"]},
 			"scaling": {"mode": "dynamic"},
+			"completion_criteria": "The chapter is summarized.",
 			"why": "One child Task per chapter"
 		}],
 		"threads": [],

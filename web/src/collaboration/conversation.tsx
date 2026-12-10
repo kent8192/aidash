@@ -39,6 +39,7 @@ import { UnconfirmedNotice } from "../unconfirmed-notice";
 import { collaborationCopy } from "./copy";
 import { threadCopy } from "./thread-copy";
 import { senderLabel } from "./model";
+import { DeliverableCorrection } from "./deliverable-correction";
 import {
   mergeMessagePages,
   attachmentWarningKey,
@@ -620,6 +621,13 @@ function ConversationFeed({
                               </p>
                             ),
                           )}
+                          <DeliverableCorrection
+                            thread={thread}
+                            completion={message.id}
+                            versions={message.completion.deliverable.drive_versions.filter(
+                              (version) => version.paths.length > 0,
+                            )}
+                          />
                         </div>
                       )}
                       {entry.citations && entry.citations.length > 0 && (

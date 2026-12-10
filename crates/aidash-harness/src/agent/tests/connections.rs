@@ -490,7 +490,7 @@ async fn a_connection_success_checkpoint_failure_does_not_journal_the_result(mut
 	seed_refusal(&mut fixture.run);
 	*fixture.backend.0.failing_save.lock().unwrap() = Some("execution.mcp_checkpoint");
 	let error = advance_sources(&mut fixture).await.unwrap_err();
-	assert!(matches!(error, Error::External(ref message) if message == "save failed"));
+	assert!(matches!(error, Error::Unavailable(ref message) if message == "save failed"));
 	assert_eq!(tool.invocations(), 1);
 	assert!(
 		fixture

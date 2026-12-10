@@ -25,7 +25,7 @@ resource.setrlimit(resource.RLIMIT_NPROC, (request["processes"], request["proces
 environment = {key: value for key, value in os.environ.items() if key in {
     "PATH", "HOME", "LANG", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE",
     "MPLCONFIGDIR", "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
-    "UV_PYTHON_DOWNLOADS", "UV_PYTHON"
+    "UV_PYTHON_DOWNLOADS", "UV_PYTHON", "NODE_PATH"
 }}
 if request["kind"] in ("python", "journal"):
     if request["kind"] == "journal":

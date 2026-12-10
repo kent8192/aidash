@@ -59,6 +59,68 @@ fn foreign_facts_keep_their_admission_audience_and_duty() {
 }
 
 #[test]
+fn a_node_shared_fact_from_a_duty_stays_with_that_duty() {
+	let duty = Some(Uuid::new_v4());
+	let other = RecallAudience {
+		scope: SharingScope::Thread,
+		same_thread: false,
+		legacy_agent_sharing: false,
+		duty: None,
+	};
+	// Node sharing ignores the Tenant scope and the Agent...
+	assert!(other.permits_node_shared(None));
+	// ...but not the Duty that a source Run worked for.
+	assert!(!other.permits_node_shared(duty));
+	let peer = RecallAudience { duty, ..other };
+	assert!(peer.permits_node_shared(duty));
+	assert!(peer.permits_node_shared(None));
+	assert!(!peer.permits_node_shared(Some(Uuid::new_v4())));
+	assert!(
+		RecallAudience {
+			same_thread: true,
+			..other
+		}
+		.permits_node_shared(duty)
+	);
+}
+
+#[test]
+fn only_a_drive_file_has_no_source_thread_and_run_sources_name_their_run() {
+	let run = Uuid::new_v4();
+	let journal = Evidence::JournalRange {
+		run_id: run,
+		from_seq: 1,
+		through_seq: 1,
+	};
+	let result = Evidence::Run {
+		id: run,
+		revision: 1,
+		digest: "d".into(),
+	};
+	let message = Evidence::Message {
+		id: Uuid::new_v4(),
+		revision: 1,
+		digest: "d".into(),
+	};
+	let file = Evidence::DriveFile {
+		file: crate::drive::FileEvidence {
+			drive_id: Uuid::new_v4(),
+			version: 1,
+			entry_id: Uuid::new_v4(),
+			digest: "d".into(),
+		},
+	};
+	assert_eq!(journal.run_id(), Some(run));
+	assert_eq!(result.run_id(), Some(run));
+	assert_eq!(message.run_id(), None);
+	assert_eq!(file.run_id(), None);
+	assert!(file.threadless());
+	for source in [&journal, &result, &message] {
+		assert!(!source.threadless(), "{source:?}");
+	}
+}
+
+#[test]
 fn policy_accepts_agent_roles_without_embedding() {
 	let mut value: serde_json::Value = serde_json::from_str(include_str!(
 		"../../../../tests/fixtures/native_memory_policy_baseline.json"

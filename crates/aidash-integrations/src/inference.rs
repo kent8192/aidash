@@ -3,6 +3,7 @@ use crate::{Error, Result};
 use aidash_application::ports::{InferenceProgressSink, ModelProvider};
 use aidash_application::provider_access::{Context, Inference, Operation, ProviderAccess, Source};
 use aidash_application::route_refusal::{RouteReason, RouteRefusal};
+use aidash_application::upstream::Service;
 use aidash_domain::{
 	context::recovery::Failure,
 	model::ModelConfig,
@@ -293,8 +294,10 @@ async fn verified_media_routes(
 		.and_then(Value::as_array)
 		.filter(|_| !formats.is_empty());
 	if !formats.is_empty() && modalities.is_none() {
-		return Err(Error::External(
-			"OpenRouter model modalities unavailable".into(),
+		return Err(Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			"OpenRouter model modalities unavailable",
 		));
 	}
 	for part in &request.content_parts {
@@ -313,14 +316,26 @@ async fn verified_media_routes(
 	let endpoints = endpoints
 		.pointer("/data/endpoints")
 		.and_then(Value::as_array)
-		.ok_or_else(|| Error::External("OpenRouter endpoint list unavailable".into()))?;
+		.ok_or_else(|| {
+			Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"OpenRouter endpoint list unavailable",
+			)
+		})?;
 	let zdr = zdr
 		.as_ref()
 		.map(|body| {
 			body.get("data")
 				.and_then(Value::as_array)
 				.map(Vec::as_slice)
-				.ok_or_else(|| Error::External("OpenRouter ZDR endpoint list unavailable".into()))
+				.ok_or_else(|| {
+					Error::upstream(
+						Service::ModelProvider,
+						"call model provider",
+						"OpenRouter ZDR endpoint list unavailable",
+					)
+				})
 		})
 		.transpose()?;
 	// Evidence may have expired while the catalog requests were in flight.
@@ -624,6 +639,13 @@ impl ModelProvider for OpenRouterProvider {
 				body["stream"] = json!(true);
 				body["stream_options"] = json!({"include_usage": true});
 			}
+			let (body, session) = closing_replay(
+				&self.config,
+				aidash_domain::model::WireApi::Chat,
+				body,
+				session,
+				progress,
+			)?;
 			let access = self
 				.access
 				.resolve(
@@ -646,6 +668,12 @@ impl ModelProvider for OpenRouterProvider {
 			if !access.bearer.expose_secret().is_empty() {
 				call = call.bearer_auth(access.bearer.expose_secret());
 			}
+			progress.offer_request(
+				aidash_domain::model::WireApi::Chat,
+				&self.config.provider,
+				&body,
+				session.as_deref(),
+			);
 			let started = std::time::Instant::now();
 			let response = if streaming {
 				// Response headers are the first sign of life of a streamed call.
@@ -688,7 +716,13 @@ impl ModelProvider for OpenRouterProvider {
 			result
 		})
 		.await
-		.map_err(|_| Error::External("model inference timed out".into()))?
+		.map_err(|_| {
+			Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"model inference timed out",
+			)
+		})?
 		.map_err(|error| name_input_too_large(error, &self.config))
 	}
 }
@@ -726,6 +760,122 @@ pub(crate) fn routing_session(
 /// `reasoning` go only to OpenRouter. A Keyless (`openai_compatible`) endpoint
 /// receives only Chat Completions fields, with reasoning effort as the
 /// standard `reasoning_effort` (#1169).
+/// Reuse a Closing Extraction prefix only when routing, disclosure, and
+/// reasoning settings match the Duty's request. Otherwise send the request
+/// rebuilt from the Journal, and fall back to the ordinary provider path only
+/// when no rebuild is available (#1205 decisions 3 and the reasoning question).
+fn closing_replay(
+	config: &ModelConfig,
+	wire: aidash_domain::model::WireApi,
+	fallback: Value,
+	session: Option<String>,
+	progress: &dyn InferenceProgressSink,
+) -> Result<(Value, Option<String>)> {
+	let Some(replay) = progress.replay_request(wire, &config.provider, &config.model_id)? else {
+		return match progress.rebuilt_request(wire, &config.provider, &config.model_id)? {
+			Some(rebuilt) => Ok((rebuilt_body(rebuilt.body, &fallback), None)),
+			None => Ok((fallback, session)),
+		};
+	};
+	let same_requirements = [
+		"provider",
+		"transforms",
+		"plugins",
+		"reasoning",
+		"reasoning_effort",
+		"stream",
+		"stream_options",
+		"store",
+	]
+	.into_iter()
+	.all(|field| replay.body[field] == fallback[field]);
+	let local_tools = replay.body.get("tools").is_none_or(|value| {
+		value.as_array().is_some_and(|tools| {
+			tools
+				.iter()
+				.all(|tool| tool["type"].as_str() == Some("function"))
+		})
+	});
+	let within_output_bound = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+		.into_iter()
+		.all(|field| {
+			replay.body[field]
+				.as_u64()
+				.is_none_or(|value| value <= u64::from(config.provider_max_output_tokens))
+		});
+	if !same_requirements || !local_tools || !within_output_bound {
+		return match progress.rebuilt_request(wire, &config.provider, &config.model_id)? {
+			Some(rebuilt) => Ok((rebuilt_body(rebuilt.body, &fallback), None)),
+			None => Ok((fallback, session)),
+		};
+	}
+	Ok((replay.body, replay.session))
+}
+
+/// A request rebuilt from the retained Journal. It carries the original
+/// system prompt, tool definitions, messages and structured output, but no
+/// salt and no prompt-cache session, so it is sent without a cache hit
+/// (#1205 decision 3). Route controls still come from the request built for
+/// this call, which the provider requires.
+fn rebuilt_body(mut rebuilt: Value, fallback: &Value) -> Value {
+	for field in [
+		"model",
+		"max_tokens",
+		"max_completion_tokens",
+		"max_output_tokens",
+		"provider",
+		"transforms",
+		"plugins",
+		"reasoning",
+		"reasoning_effort",
+		"stream",
+		"stream_options",
+		"store",
+	] {
+		if let Some(value) = fallback.get(field) {
+			rebuilt[field] = value.clone();
+		}
+	}
+	rebuilt
+}
+
+/// Render the Closing Extraction request rebuilt from the Run's Journal. The
+/// returned body is complete: it holds the system prompt and its salt-free
+/// system text, every tool definition, the Journal messages and the appended
+/// extraction instruction. The caller sends it without a cache session.
+pub fn rebuilt_closing_body(
+	config: &ModelConfig,
+	request: &ModelRequest,
+	instruction: &str,
+) -> Result<Value> {
+	let mut body = match aidash_domain::provider::InputFormat::for_model(config) {
+		aidash_domain::provider::InputFormat::Chat => request_body(
+			config,
+			request,
+			vec![],
+			None,
+			None,
+			aidash_domain::data_protection::Requirement::None,
+		),
+		aidash_domain::provider::InputFormat::Responses => {
+			responses::request_body(config, request, None, None)?
+		}
+	};
+	let (field, appended) = if body["messages"].is_array() {
+		("messages", json!({"role":"user","content":instruction}))
+	} else {
+		(
+			"input",
+			json!({"role":"user","content":[{"type":"input_text","text":instruction}]}),
+		)
+	};
+	let items = body[field]
+		.as_array_mut()
+		.ok_or_else(|| Error::Invalid("rebuilt request has no messages".into()))?;
+	items.push(appended);
+	Ok(body)
+}
+
 fn request_body(
 	config: &ModelConfig,
 	request: &ModelRequest,
@@ -986,8 +1136,10 @@ async fn read_stream(
 			return parse_openai(&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?);
 		}
 		stream::MediaType::Other => {
-			return Err(Error::External(
-				"provider answered a streamed request with an unsupported content type".into(),
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"provider answered a streamed request with an unsupported content type",
 			));
 		}
 	}
@@ -1082,11 +1234,20 @@ pub(crate) fn response_provider_cost(event: &[u8]) -> Option<ProviderCost> {
 }
 
 pub fn parse_openai(body: &[u8]) -> Result<ModelResponse> {
-	let value: Value = serde_json::from_slice(body)
-		.map_err(|error| Error::External(format!("invalid response JSON: {error}")))?;
-	let choice = value
-		.pointer("/choices/0")
-		.ok_or_else(|| Error::External("provider returned no completion choice".into()))?;
+	let value: Value = serde_json::from_slice(body).map_err(|error| {
+		Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			format!("invalid response JSON: {error}"),
+		)
+	})?;
+	let choice = value.pointer("/choices/0").ok_or_else(|| {
+		Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			"provider returned no completion choice",
+		)
+	})?;
 	let message = &choice["message"];
 	let count = |pointer: &str| value.pointer(pointer).and_then(Value::as_u64);
 	let reported = ReportedUsage {
@@ -1123,8 +1284,10 @@ pub fn parse_openai(body: &[u8]) -> Result<ModelResponse> {
 		Some("length") => return terminal(Failure::OutputTruncated),
 		Some("content_filter") => return terminal(Failure::Refused),
 		_ => {
-			return Err(Error::External(
-				"provider returned an unexpected finish reason".into(),
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"provider returned an unexpected finish reason",
 			));
 		}
 	}
@@ -1147,27 +1310,33 @@ pub fn parse_openai(body: &[u8]) -> Result<ModelResponse> {
 					result.provider_activity.push(activity);
 					continue;
 				}
-				return Err(Error::External("unknown provider tool call".into()));
+				return Err(Error::upstream(
+					Service::ModelProvider,
+					"call model provider",
+					"unknown provider tool call",
+				));
 			}
 			// Argument text that is not a JSON object becomes a Rejected Call (#1193).
-			let text = call
-				.pointer("/function/arguments")
-				.and_then(Value::as_str)
-				.ok_or_else(|| Error::External("missing tool arguments".into()))?;
-			// Verification branch only (#1422): record calls that arrive empty.
-			if matches!(text.trim(), "" | "{}") {
-				tracing::warn!(tool = %field(&call["function"], "name")?, raw = %text, call = %call, "provider tool call arrived with empty arguments");
-			}
 			result.tool_calls.push(ToolCall::from_provider_text(
 				field(call, "id")?,
 				field(&call["function"], "name")?,
-				text,
+				call.pointer("/function/arguments")
+					.and_then(Value::as_str)
+					.ok_or_else(|| {
+						Error::upstream(
+							Service::ModelProvider,
+							"call model provider",
+							"missing tool arguments",
+						)
+					})?,
 			));
 		}
 	}
 	if (choice["finish_reason"] == "tool_calls") == result.tool_calls.is_empty() {
-		return Err(Error::External(
-			"provider finish reason does not match tool calls".into(),
+		return Err(Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			"provider finish reason does not match tool calls",
 		));
 	}
 	validate_response(&result)?;
@@ -1200,20 +1369,29 @@ fn provider_identity(value: &Value) -> Option<ProviderIdentity> {
 }
 
 fn field(v: &Value, key: &str) -> Result<String> {
-	v[key]
-		.as_str()
-		.map(str::to_owned)
-		.ok_or_else(|| Error::External(format!("provider omitted {key}")))
+	v[key].as_str().map(str::to_owned).ok_or_else(|| {
+		Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			format!("provider omitted {key}"),
+		)
+	})
 }
 fn validate_response(r: &ModelResponse) -> Result<()> {
 	let mut ids = std::collections::HashSet::new();
 	if r.text.is_empty() && r.tool_calls.is_empty() {
-		return Err(Error::External("empty model response".into()));
+		return Err(Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			"empty model response",
+		));
 	}
 	for c in &r.tool_calls {
 		if c.id.is_empty() || !ids.insert(&c.id) || !c.arguments.is_object() {
-			return Err(Error::External(
-				"invalid or duplicate model tool call".into(),
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"invalid or duplicate model tool call",
 			));
 		}
 	}

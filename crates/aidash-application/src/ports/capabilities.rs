@@ -24,6 +24,20 @@ pub trait OperationAdmissionScope<O: Send>: Send {
 	async fn active_run(&mut self) -> Result<Option<Uuid>>;
 	async fn require_write(&mut self) -> Result<()>;
 	async fn request_files(&mut self, run: Uuid) -> Result<Vec<MountedFile>>;
+	async fn resolve_external_material(
+		&mut self,
+		_source: aidash_domain::external_agent::Material,
+	) -> Result<crate::external_agent::ResolvedMaterial> {
+		Err(crate::Error::Forbidden)
+	}
+	async fn external_agent_continuation(
+		&mut self,
+		_exchange: Uuid,
+		_profile: &str,
+		_harness: &aidash_domain::external_agent::Harness,
+	) -> Result<crate::external_agent::Continuation> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn verified_health(&mut self, python: bool) -> Result<()>;
 	/// Whether the build admits another Sandboxed tool in the Run's Tenant.
 	async fn admit_sandboxed_tool(&mut self) -> Result<()>;

@@ -706,6 +706,25 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 		};
 		let mine = scope.subject().to_owned();
 		let administers = scope.administers().await?;
+		let edited = match &op {
+			Operation::Update(id, _) | Operation::Successor(id, _) | Operation::TakeOver(id) => {
+				Some(*id)
+			}
+			_ => None,
+		};
+		if let Some(id) = edited {
+			let tenant = tenant(scope.access);
+			if crate::apps::knowledge::repositories::memory_enrollment::managed_duty(
+				&mut *scope.access.tx,
+				&tenant,
+				id,
+			)
+			.await?
+			{
+				app::detail(&mut scope, id).await?;
+				return Err(Error::Conflict("Built-in Memory manages this Duty".into()));
+			}
+		}
 		Ok(match op {
 			Operation::Create(thread, definition) => {
 				let duty = app::register(&mut scope, thread, definition, Origin::Person).await?;
@@ -876,6 +895,18 @@ pub(crate) async fn start_with(
 	};
 	use aidash_application::threads::mutations::{self, ConductedAdmission};
 	use aidash_domain::run_state::WaitingState;
+	let duty_tenant = lease.access_mut().identity.tenant.clone();
+	if crate::apps::knowledge::repositories::memory_enrollment::managed_duty(
+		lease.tx(),
+		&duty_tenant,
+		duty.id,
+	)
+	.await?
+	{
+		return Err(Error::Conflict(
+			"Built-in Memory dispatches this Duty".into(),
+		));
+	}
 	let access = lease.access_mut();
 	access.require_thread(duty.thread_id, "thread.read").await?;
 	let place = Adapter {
@@ -1022,10 +1053,6 @@ pub(crate) async fn start_with(
 		conductor::Handoff::Duty {
 			goal: &goal,
 			script,
-			agent_model: definition
-				.agent
-				.as_ref()
-				.and(definition.task_model.as_ref()),
 		},
 		&thread.to_string(),
 	)
@@ -2107,7 +2134,14 @@ mod tests {
 	#[case(Error::Conflict("authorization revision changed".into()), false)]
 	#[case(Error::PolicyBusy { retry_after: 1 }, false)]
 	#[case(Error::RateLimited, false)]
-	#[case(Error::External("peer unavailable".into()), false)]
+	#[case(
+		Error::upstream(
+			aidash_application::upstream::Service::Federation,
+			"call peer",
+			"peer unavailable"
+		),
+		false
+	)]
 	fn only_a_definite_refusal_burns_a_tick(#[case] error: Error, #[case] recorded: bool) {
 		// Act
 		let miss = classify(&error);

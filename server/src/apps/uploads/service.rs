@@ -279,10 +279,13 @@ impl multipart::Assembly for PartCopy<'_> {
 		let mut buffer = vec![0; COPY_BYTES];
 		let mut copied = 0_u64;
 		loop {
-			let read = reader
-				.read(&mut buffer)
-				.await
-				.map_err(|error| aidash_application::Error::External(error.to_string()))?;
+			let read = reader.read(&mut buffer).await.map_err(|error| {
+				aidash_application::Error::upstream(
+					aidash_application::upstream::Service::BlobStore,
+					"read part",
+					error.to_string(),
+				)
+			})?;
 			if read == 0 {
 				return Ok(copied);
 			}
@@ -407,7 +410,7 @@ impl Refusal {
 			Self::Invalid(message) => Error::Invalid(message.clone()),
 			Self::Unprocessable(message) => Error::Unprocessable(message.clone()),
 			Self::NotFound(message) => Error::NotFound(message.clone()),
-			Self::Other(message) => Error::External(message.clone()),
+			Self::Other(message) => Error::Internal(message.clone()),
 		}
 	}
 }

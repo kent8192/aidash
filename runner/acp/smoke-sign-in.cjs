@@ -1,0 +1,148 @@
+// Run inside the built worker without network or user credentials.
+// Exercises OAuth loopback challenge capture and single-use callback injection
+// across Codex, Antigravity, and Claude Code without VNC, X11, or Chromium.
+const assert = require("node:assert/strict");
+const { spawn, spawnSync } = require("node:child_process");
+const { once } = require("node:events");
+const { setTimeout: pause } = require("node:timers/promises");
+
+const EXPECTED = {
+  codex: {
+    origin: "https://auth.openai.com",
+    path: "/oauth/authorize",
+    callbackHost: "127.0.0.1",
+    callbackPath: "/auth/callback",
+  },
+  antigravity: {
+    origin: "https://accounts.google.com",
+    path: "/o/oauth2/auth",
+    callbackHost: "localhost",
+    callbackPath: "/auth/callback",
+  },
+  claude_code: {
+    origin: "https://claude.com",
+    path: "/cai/oauth/authorize",
+    callbackHost: "localhost",
+    callbackPath: "/callback",
+  },
+};
+
+function runHelper(arg, input) {
+  return spawnSync(
+    "/usr/bin/python3",
+    ["/opt/aidash/account_sign_in.py", arg],
+    {
+      input: input === undefined ? undefined : JSON.stringify(input),
+      encoding: "utf8",
+      timeout: 5000,
+    },
+  );
+}
+
+async function waitForChallenge(worker) {
+  for (let i = 0; i < 120; i += 1) {
+    if (worker.exitCode !== null) {
+      throw Error("Sign-in worker exited before publishing an OAuth challenge");
+    }
+    const probe = runHelper("--read-challenge");
+    if (probe.status === 0) {
+      return JSON.parse(probe.stdout);
+    }
+    await pause(100);
+  }
+  throw Error("OAuth challenge was not published in time");
+}
+
+async function exercise(harness) {
+  const worker = spawn("/usr/bin/python3", ["/opt/aidash/account_sign_in.py"], {
+    env: {
+      ...process.env,
+      AIDASH_ACP_HTTPS_PROXY: "http://192.0.2.20:3128",
+    },
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  const exit = once(worker, "exit");
+  let output = "";
+  worker.stdout.setEncoding("utf8").on("data", (chunk) => (output += chunk));
+  worker.stdin.end(
+    JSON.stringify({
+      job: {
+        harness,
+        timeout_seconds: 25,
+        request: { operation: "authenticate" },
+      },
+    }),
+  );
+
+  try {
+    const challenge = await waitForChallenge(worker);
+    const expected = EXPECTED[harness];
+    assert.equal(challenge.flow, "loopback_redirect");
+    assert.equal(challenge.harness, harness);
+    assert.equal(challenge.callback_host, expected.callbackHost);
+    assert.equal(challenge.callback_path, expected.callbackPath);
+    assert.ok(
+      Number.isInteger(challenge.callback_port) &&
+        challenge.callback_port >= 1024 &&
+        challenge.callback_port <= 65535,
+    );
+    const authUrl = new URL(challenge.authorization_url);
+    assert.equal(authUrl.origin, expected.origin);
+    assert.equal(authUrl.pathname, expected.path);
+    const state = authUrl.searchParams.get("state");
+    assert.ok(state && state.length > 0);
+
+    const base = `http://${challenge.callback_host}:${challenge.callback_port}${challenge.callback_path}`;
+    for (const bad of [
+      `${base}?error=access_denied&state=wrong-state`,
+      `${base}?code=abc&error=access_denied&state=${encodeURIComponent(state)}`,
+      `${base}?code=abc&state=${encodeURIComponent(state)}&access_token=forbidden`,
+      `http://127.0.0.1:${challenge.callback_port}/wrong?error=access_denied&state=${encodeURIComponent(state)}`,
+    ]) {
+      const rejected = runHelper("--deliver-callback", { callback_url: bad });
+      assert.equal(
+        rejected.status,
+        3,
+        `expected invalid callback rejection for ${harness}: ${bad}`,
+      );
+    }
+
+    const validCallback = `${base}?error=access_denied&state=${encodeURIComponent(state)}`;
+    const delivered = runHelper("--deliver-callback", {
+      callback_url: validCallback,
+    });
+    assert.equal(
+      delivered.status,
+      0,
+      `callback delivery failed for ${harness}`,
+    );
+    assert.deepEqual(JSON.parse(delivered.stdout), { delivered: true });
+
+    // A second delivery must be rejected even if the process is still settling.
+    const replay = runHelper("--deliver-callback", {
+      callback_url: validCallback,
+    });
+    assert.notEqual(replay.status, 0);
+
+    const [code] = await exit;
+    assert.equal(code, 0);
+    const reply = JSON.parse(output);
+    assert.equal(reply.status, "failed");
+    assert.equal(reply.prompt_queued, false);
+    assert.deepEqual(reply.records, []);
+  } finally {
+    if (worker.exitCode === null) worker.kill();
+  }
+}
+
+(async () => {
+  for (const harness of ["codex", "antigravity", "claude_code"]) {
+    await exercise(harness);
+  }
+  console.log(
+    "The sign-in worker captured OAuth challenges and relayed loopback callbacks for codex, antigravity, and claude_code without VNC or Chromium.",
+  );
+})().catch((error) => {
+  console.error(error.message);
+  process.exitCode = 1;
+});

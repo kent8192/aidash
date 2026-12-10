@@ -185,7 +185,11 @@ impl Staging {
 			State::Running => return Ok(Status::Running),
 			State::Complete => Ok(Status::Complete),
 			State::Stalled => Ok(Status::Stalled),
-			State::Failed(message) => Err(Error::External(message)),
+			State::Failed(message) => Err(Error::upstream(
+				aidash_application::upstream::Service::Runner,
+				"stage Space Base",
+				message,
+			)),
 		};
 		if let Some(entry) = self.jobs.lock().expect("staging registry").remove(&key) {
 			entry.task.abort();

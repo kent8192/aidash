@@ -1316,3 +1316,68 @@ async fn rejected_file_arguments_get_a_page_or_an_actionable_scope_refusal() {
 		}
 	}
 }
+
+/// An Agent bound to `file_read` and to the Thread read that lets it select
+/// a Thread Attachment.
+fn attachment_fixture() -> (Scope, RunMetadata) {
+	let (mut scope, mut run, _) = invoke_fixture("file_read", json!({}));
+	let node = "aidash://local";
+	let operations = ["file_read", "thread_read"];
+	let mut agent = crate::test_support::agent("agent");
+	agent.config["bindings"] = json!(operations.map(|operation| crate::test_support::binding(
+		"tool",
+		node,
+		&format!("aidash.{operation}")
+	)));
+	let tools = operations
+		.iter()
+		.map(|operation| {
+			crate::test_support::entry(
+				&format!("aidash.{operation}"),
+				"tool",
+				json!(aidash_domain::tool::providers::core_descriptor(node, operation).unwrap()),
+			)
+		})
+		.collect();
+	scope.snapshot = Some(crate::test_support::resolve(node, &agent, false, tools));
+	run.agent_id = agent.id;
+	run.agent_version = agent.version;
+	(scope, run)
+}
+
+#[tokio::test]
+async fn an_attachment_is_not_selected_without_a_thread_attachment_read() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let result = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"attachment_id":Uuid::new_v4(),"representation":"page_image","page":1}),
+		"request",
+	)
+	.await;
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+}
+
+#[rstest::rstest]
+#[case::with_another_selector(
+	json!({"file_id":Uuid::new_v4(),"representation":"page_image","page":1}),
+	"provide only the attachment_id selector"
+)]
+#[case::as_text(
+	json!({"representation":"text"}),
+	"use page_image to open an attachment by location"
+)]
+#[tokio::test]
+async fn an_attachment_is_opened_only_as_one_page_image(
+	#[case] mut input: Value,
+	#[case] refusal: &str,
+) {
+	let (mut scope, run) = attachment_fixture();
+	input["attachment_id"] = json!(Uuid::new_v4());
+	let result = invoke(&mut scope, &run, "file_read", input, "request").await;
+	assert!(
+		matches!(&result, Err(Error::Invalid(message)) if message == refusal),
+		"{result:?}"
+	);
+}

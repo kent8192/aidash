@@ -118,9 +118,14 @@ impl AgentFlag {
 			}
 			Self::MemoryRead => {
 				config.memory.is_some()
-					&& ["memory_recall", "memory_reflect"]
-						.iter()
-						.any(|name| config.operations.contains(*name))
+					&& [
+						"memory_recall",
+						"memory_reflect",
+						"memory_repl",
+						"memory_semantic_search",
+					]
+					.iter()
+					.any(|name| config.operations.contains(*name))
 			}
 			Self::WorkspaceRetrieval => config.operations.contains("thread_read"),
 		}
@@ -135,6 +140,7 @@ pub enum CorePermission {
 	Skills,
 	Sharing,
 	Outbound,
+	ExternalAgent,
 }
 impl CorePermission {
 	pub fn permitted(self, config: &CoreCapabilities) -> bool {
@@ -146,6 +152,7 @@ impl CorePermission {
 			Self::Skills => config.skills,
 			Self::Sharing => config.sharing,
 			Self::Outbound => config.outbound || config.shell || config.python,
+			Self::ExternalAgent => config.external_agent,
 		}
 	}
 }
@@ -183,6 +190,7 @@ pub enum AuthorizationRequirement {
 		target: ResourceTarget,
 	},
 	LocalDelegation,
+	ExternalAgentDirection,
 	ConfiguredSkill,
 	AgentExecution {
 		node_id: String,
@@ -599,9 +607,20 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "capability_unload"
 		| "task_wait"
 		| "task_outcome" => ToolReach::Run,
-		"task_create" | "task_assign" | "deliverable_note" | "thread_message" | "thread_read"
-		| "thread_observe" | "thread_search" | "memory_recall" | "memory_reflect"
-		| "memory_mutate" | "file_share" | "attachment_copy" => ToolReach::HomeWorkspace,
+		"task_create"
+		| "task_assign"
+		| "deliverable_note"
+		| "thread_message"
+		| "thread_read"
+		| "thread_observe"
+		| "thread_search"
+		| "memory_recall"
+		| "memory_reflect"
+		| "memory_repl"
+		| "memory_semantic_search"
+		| "memory_mutate"
+		| "file_share"
+		| "attachment_copy" => ToolReach::HomeWorkspace,
 		// A remote Run discovers through its Home and hands a Task on through
 		// it: the Home serves both commands and grants every onward hop under
 		// the whole chain (#654, #1013), so they reach the Home's Thread.
@@ -647,7 +666,8 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "drive_search"
 		| "drive_copy"
 		| super::preinstalled::WEB_REQUEST_OPERATION
-		| "drive_publish_status" => ToolReach::Never,
+		| "drive_publish_status"
+		| crate::external_agent::TOOL => ToolReach::Never,
 		// The Agent Browser's screen is shown by this Node to the person asked, and a Saved
 		// Site Sign-in is never loaded for a Federation-delegated Run (ADR 0163, 0164).
 		op if crate::browser::is_browser_tool(op) => ToolReach::Never,
@@ -753,18 +773,21 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			auth.requirements
 				.push(resource("memory.write", "memory", Agent));
 		}
-		"memory_recall" | "memory_reflect" => {
+		"memory_recall" | "memory_reflect" | "memory_repl" | "memory_semantic_search" => {
 			auth.flag = Some(AgentFlag::MemoryRead);
 			auth.requirements.push(resource(
-				if name == "memory_recall" {
-					"memory.read"
-				} else {
+				if name == "memory_reflect" {
 					"memory.reflect"
+				} else {
+					"memory.read"
 				},
 				"memory",
 				Agent,
 			));
 			behavior.effect = ToolEffect::ReadOnly;
+			if matches!(name, "memory_repl" | "memory_semantic_search") {
+				contract.disclosure = DisclosureBoundary::Local;
+			}
 		}
 		"human_request" | "connection_request" | "setting_request" => {
 			auth.requirements
@@ -915,6 +938,14 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Unsafe;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
+		crate::external_agent::TOOL => {
+			auth.core = Some(CorePermission::ExternalAgent);
+			auth.requirements.push(ExternalAgentDirection);
+			behavior.continuation = Continuation::Operation;
+			behavior.effect = ToolEffect::Idempotent;
+			behavior.tool_call_approval = true;
+			contract.disclosure = DisclosureBoundary::External;
+		}
 		// The Agent Browser (ADR 0163): the forwarded Playwright tools act on pages in the Run's
 		// Execution Pod and never replay after an uncertain outcome, except for the ones that
 		// only read the page.
@@ -1026,6 +1057,8 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"thread_search",
 	"memory_recall",
 	"memory_reflect",
+	"memory_repl",
+	"memory_semantic_search",
 	"memory_mutate",
 	"file_share",
 	"attachment_copy",
@@ -1124,6 +1157,7 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"agent_create",
 	"generation_policy_set",
 	"node_registration",
+	crate::external_agent::TOOL,
 	// The Agent Browser (ADR 0163); `crate::browser::FORWARDED_TOOLS` plus its handover,
 	// checked by a test.
 	"browser_navigate",
@@ -1347,6 +1381,8 @@ mod tests {
 				"thread_search",
 				"memory_recall",
 				"memory_reflect",
+				"memory_repl",
+				"memory_semantic_search",
 				"memory_mutate",
 				"file_share",
 				"attachment_copy",
@@ -1447,6 +1483,7 @@ mod tests {
 				.chain([crate::browser::HANDOVER_TOOL])
 				.chain(crate::tool::configurator::TOOLS.iter().copied())
 				.chain(["goal_propose", "topology_search"])
+				.chain([crate::external_agent::TOOL])
 				.collect()
 			)
 		);

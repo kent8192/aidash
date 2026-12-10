@@ -1,5 +1,6 @@
 import { uploadFile } from "../uploads";
 import { ProviderToolActivity } from "../provider-tools";
+import { ExternalAgentHistory } from "./external-agent-history";
 import { SafetyStopPanel } from "./safety-stop";
 import { SettingRequest } from "./setting-request";
 import { ElicitationForm, elicitationMessage } from "./elicitation";
@@ -7,6 +8,7 @@ import { BrowserHandover } from "./browser-handover";
 import { ConnectionRequestActions } from "../connections/connection-actions";
 import { connectionAction } from "../notifications/connection";
 import { useTenantAdministration } from "../tenant-administration";
+import { ExternalAgentSignIn } from "./external-agent-sign-in";
 import { RunPlanUsage } from "../model-source";
 import { X } from "lucide-react";
 import { Button } from "../components/ui/button";
@@ -333,6 +335,7 @@ export function OperationsDialog({
                 discovery={discovery}
                 submit={submit}
                 visitChannel={visitChannel}
+                assignTask={(task) => open({ kind: "assign", task })}
               />
             )}
             {d.kind === "human" &&
@@ -351,6 +354,12 @@ export function OperationsDialog({
                   )
                 ) : request.kind === "BROWSER_HANDOVER" ? (
                   <BrowserHandover
+                    key={request.id}
+                    request={request}
+                    submit={submit}
+                  />
+                ) : request.kind === "EXTERNAL_AGENT_SIGN_IN" ? (
+                  <ExternalAgentSignIn
                     key={request.id}
                     request={request}
                     submit={submit}
@@ -628,6 +637,7 @@ function RunPanel({
   discovery,
   submit,
   visitChannel,
+  assignTask,
 }: {
   id: string;
   node: string;
@@ -635,6 +645,7 @@ function RunPanel({
   discovery?: Discovery;
   submit: Submit;
   visitChannel: (id: string) => void;
+  assignTask: (task: Task) => void;
 }) {
   const { t, locale } = useI18n();
   const copy = collaborationCopy[locale];
@@ -690,6 +701,15 @@ function RunPanel({
   // administrator may monitor the Run across its Deployment.
   const canAttach = run.home_node === data.node.id && !!mediaAccept;
   const terminal = ["COMPLETED", "FAILED", "CANCELLED"].includes(run.phase);
+  const followExternalAgent =
+    !terminal &&
+    (run.context?.binding_snapshot?.bindings.some(
+      (binding) =>
+        binding.excluded_reason == null &&
+        binding.definition.kind === "tool" &&
+        binding.definition.config.operation === "external_agent_delegate",
+    ) ??
+      false);
   const control = (action: "pause" | "resume" | "cancel") => {
     if (action === "cancel" && !window.confirm(t("confirmCancel"))) return;
     void submit(() => executionControl(id, { action }));
@@ -1067,6 +1087,18 @@ function RunPanel({
           </div>
         )}
       </Panel>
+      {home && data.access.kind === "subject" && (
+        <ExternalAgentHistory
+          run={id}
+          node={node}
+          follow={followExternalAgent}
+          extraction={
+            terminal
+              ? { run: id, thread: run.thread_id, assignTask }
+              : undefined
+          }
+        />
+      )}
       <ProviderToolActivity
         context={run.context}
         journal={query.data?.pages.flatMap(

@@ -845,6 +845,8 @@ async fn wait_for_memory_unit_projection(store: &Store, id: Uuid) {
 #[case::accepted_lease_lost("accepted_lease_lost")]
 #[case::recall_read_revoked("recall_read_revoked")]
 #[case::unrelated_bank_denied("unrelated_bank_denied")]
+#[case::node_published("node_published")]
+#[case::node_published_denied("node_published_denied")]
 #[tokio::test]
 async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 	#[future] database: DatabaseFixture,
@@ -879,7 +881,8 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		65_536,
 	)
 	.await;
-	let unrelated_bank_denied = delivery == "unrelated_bank_denied";
+	let shared_denied = matches!(delivery, "unrelated_bank_denied" | "node_published_denied");
+	let different_thread = matches!(delivery, "node_published" | "node_published_denied");
 	let primary = builtin_memory();
 	let agent_ref = reference("a");
 	let authorization = Authorization {
@@ -944,8 +947,22 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 	wait_for_memory_unit_projection(&store, id).await;
 
 	let shared_unit = Uuid::now_v7();
-	if unrelated_bank_denied {
+	let shared_thread = if different_thread {
+		store
+			.create_thread(
+				&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+				"alice",
+				"Published transport memory",
+			)
+			.await
+			.unwrap()
+			.id
+	} else {
+		thread
+	};
+	if shared_denied || different_thread {
 		let shared = Bank {
+			thread: shared_thread,
 			participant: None,
 			..participant.bank.clone()
 		};
@@ -1096,7 +1113,7 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		.into_iter()
 		.find(|run| run.task_id == task.id)
 		.unwrap();
-	if delivery == "unrelated_bank_denied" {
+	if shared_denied {
 		let mut denied = policy.clone();
 		denied["policies"].as_array_mut().unwrap().push(json!({
 			"id":"deny-unrelated-bank","effect":"deny","subjects":{"any":true},
@@ -1113,6 +1130,7 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 			.await
 			.unwrap();
 		let denied_bank = Bank {
+			thread: shared_thread,
 			participant: None,
 			..participant.bank.clone()
 		};
@@ -1145,11 +1163,9 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 			.history
 			.iter()
 			.filter_map(|entry| match &entry.event {
-				aidash_domain::context::ContextEvent::MemoryRecall {
-					sources,
-					unavailable: false,
-					..
-				} => Some(sources.as_slice()),
+				aidash_domain::context::ContextEvent::MemoryRecall { sources, .. } => {
+					Some(sources.as_slice())
+				}
 				_ => None,
 			})
 			.flatten()
@@ -1236,7 +1252,7 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		{
 			break;
 		}
-		if unrelated_bank_denied && !captured.lock().unwrap().is_empty() {
+		if (shared_denied || different_thread) && !captured.lock().unwrap().is_empty() {
 			break;
 		}
 		if (reflect && captured.lock().unwrap().len() > 1)
@@ -1252,7 +1268,7 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 			break;
 		}
 	}
-	if unrelated_bank_denied {
+	if shared_denied || different_thread {
 		let requests = captured.lock().unwrap().clone();
 		let accepted = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 		assert_eq!(
@@ -1269,15 +1285,12 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 			request.contains(primary_text),
 			"the selected fact must reach the model: {request}"
 		);
-		assert!(
-			!request.contains(shared_text),
-			"an unrelated denied bank must not be read: {request}"
-		);
 		assert_eq!(
-			requests[0]["snapshot"]["memory_recall"]["facts"][0]["id"],
-			json!(id)
+			request.contains(shared_text),
+			!shared_denied,
+			"only permitted Node-shared memory reaches inference: {request}"
 		);
-		let reads: Vec<Uuid> = aidash_server::database::native::query_scalar(
+		let mut reads: Vec<Uuid> = aidash_server::database::native::query_scalar(
 			&Query::select()
 				.column(Alias::new("unit_id"))
 				.from(Alias::new("memory_run_reads"))
@@ -1287,11 +1300,56 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		.scalar_all(f.store.pool.in_scope(&TEST_FIXTURE))
 		.await
 		.unwrap();
-		assert_eq!(reads, vec![id], "only the Run-start fact earns a full read");
+		reads.sort_unstable();
+		let mut expected = vec![id];
+		if !shared_denied {
+			expected.push(shared_unit);
+			expected.sort_unstable();
+		}
+		assert_eq!(reads, expected, "only delivered facts earn full reads");
 		drop(provider);
 		return;
 	}
-	if delivery == "commit_failure" || accepted_save_rejected {
+	if delivery == "commit_failure" {
+		// The Run-start recall never degrades (#1450): the injected commit failure
+		// is not transient, so it fails the Starting step and the Run, and the
+		// model is never called.
+		let frames = captured.lock().unwrap().clone();
+		assert!(frames.is_empty(), "the model must not run: {frames:?}");
+		let stored = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let reads: Vec<Uuid> = aidash_server::database::native::query_scalar(
+			&Query::select()
+				.column("unit_id")
+				.from("memory_run_reads")
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(f.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+		assert!(
+			reads.is_empty(),
+			"a rejected recall commit leaves no read: {reads:?}"
+		);
+		assert!(
+			!stored.context.history.iter().any(|entry| matches!(
+				entry.event,
+				aidash_domain::context::ContextEvent::MemoryRecall { .. }
+			)),
+			"a failed recall is not recorded as a recall"
+		);
+		assert!(
+			stored
+				.error
+				.as_deref()
+				.is_some_and(|error| error.contains("fixture context")),
+			"the injected recall failure must be observed: {:?}",
+			stored.error
+		);
+		drop(provider);
+		return;
+	}
+	if accepted_save_rejected {
 		let frames = captured.lock().unwrap().clone();
 		assert_eq!(frames.len(), 1, "the model was called exactly once");
 		let stored = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
@@ -1305,56 +1363,26 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		.scalar_all(f.store.pool.in_scope(&TEST_FIXTURE))
 		.await
 		.unwrap();
-		if delivery == "commit_failure" {
-			assert!(
-				reads.is_empty(),
-				"a rejected recall commit leaves no read: {reads:?}"
-			);
-			assert!(
-				stored.context.history.iter().any(|entry| matches!(
-					entry.event,
-					aidash_domain::context::ContextEvent::MemoryRecall {
-						unavailable: true,
-						..
-					}
-				)),
-				"the injected recall failure must be observed"
-			);
-		} else {
-			assert_eq!(
-				reads,
-				vec![id],
-				"the successful Run-start recall remains durable"
-			);
-		}
-		if accepted_save_rejected {
-			assert_eq!(
-				frames[0]["snapshot"]["memory_recall"]["facts"][0]["id"],
-				json!(id)
-			);
-			assert!(
-				stored.context.source_deliveries.is_empty(),
-				"a rejected model response adopts no source deliveries"
-			);
-			assert!(
-				!stored.context.history.iter().any(|entry| matches!(
-					entry.event,
-					aidash_domain::context::ContextEvent::Assistant { .. }
-				)),
-				"a rejected model response is not journaled"
-			);
-		} else {
-			assert_eq!(
-				frames[0]["snapshot"]["memory_recall"]["status"],
-				"unavailable"
-			);
-			assert!(
-				!frames[0].to_string().contains("Use the subway in Tokyo"),
-				"unavailable memory must not disclose its facts"
-			);
-			assert_eq!(stored.control, aidash_domain::RunControl::Active);
-			assert_eq!(stored.error, None, "optional recall must not stop the Run");
-		}
+		assert_eq!(
+			reads,
+			vec![id],
+			"the successful Run-start recall remains durable"
+		);
+		assert_eq!(
+			frames[0]["snapshot"]["memory_recall"]["facts"][0]["id"],
+			json!(id)
+		);
+		assert!(
+			stored.context.source_deliveries.is_empty(),
+			"a rejected model response adopts no source deliveries"
+		);
+		assert!(
+			!stored.context.history.iter().any(|entry| matches!(
+				entry.event,
+				aidash_domain::context::ContextEvent::Assistant { .. }
+			)),
+			"a rejected model response is not journaled"
+		);
 		if delivery == "accepted_save_failure" {
 			assert!(
 				stored
