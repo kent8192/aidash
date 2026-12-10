@@ -129,6 +129,10 @@ nothing keep the legacy bytes and stay claimable by every worker.
 `event_wait` covers operation and thread waits, a woken result awaiting
 delivery, and the retained thread event cursor and remote Task snapshot.
 
+`external_agent_allowance_wait` covers an External Agent delegation whose
+provider reported an exhausted subscription allowance. The Run can wake on
+new input or the reported reset. It resumes with the existing receipt.
+
 `outage_wait` covers a Run in an Outage Wait (ADR 0129): the `outage` wait reason and
 `RecoveryState.outage`, which keeps when the outage began across wake-ups so that the
 24-hour bound counts from the first failure. Roll out every worker before an outage

@@ -7,7 +7,7 @@ use aidash_domain::{
 		Judgment, OutcomeDeclaration, Verdict, VerdictRecord,
 		evidence::{Evidence, PublishAttempt, PublishFailure},
 	},
-	model_call::{Dispatch, Outcome, Purpose},
+	model_call::Purpose,
 	provider::{InputFormat, ModelContext, ModelRequest, ToolCall},
 	registry::EntityRef,
 	tool::ToolContract,
@@ -230,115 +230,30 @@ impl Executor<'_> {
 		answer: &str,
 		evidence: &Evidence,
 	) -> Result<(Judgment, EntityRef, Option<i64>)> {
-		let guard = self.environment.authority();
-		let store = self.environment.store();
 		let (reference, config) = self.judge_model(run, agent, goal).await?;
 		let transcript =
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())
 			})?;
 		let request = judge_request(goal, transcript, answer, &config, evidence)?;
-		let provider = self.environment.provider(config.clone())?;
-		if let Some(guard) = guard {
-			guard.inference().await?;
-		}
-		let attempt = Uuid::new_v4();
-		let dispatch = Dispatch::new(Purpose::GoalJudge, &request)?;
-		let reservation = match guard {
-			Some(guard) => guard.admit_inference(attempt, &request).await?,
-			None => None,
-		};
-		let dispatched = store
-			.record_usage_dispatch(
+		let (judgment, cost_nanocredits) = self
+			.infer_auxiliary(
 				run,
 				token,
-				&UsageDispatch {
-					attempt,
-					lease: token,
-					response_epoch: run.state.tool()?.response_epoch,
-					model_id: reference.id.clone(),
-					model_version: reference.version.clone(),
-					projection_version: request.context.projection_version().number(),
-					harness_contract: agent.harness_contract.number(),
-					upstream_model: config.model_id,
-					purpose: UsagePurpose::Auxiliary,
-					model_call: Some(dispatch),
-					requested_route: config
-						.provider_route
-						.as_ref()
-						.map(|route| route.tag.clone()),
-					estimate: request.request_estimate(),
-					shadow_estimates: Vec::new(),
-					calibration_sample: false,
-					cache_identity: None,
+				visibility,
+				super::auxiliary::Call {
+					reference: &reference,
+					config,
+					request,
+					purpose: Purpose::GoalJudge,
+					harness_contract: agent.harness_contract,
+					retry_key: None,
 				},
+				|text| Judgment::parse(text).ok(),
+				"The Goal judge returned invalid JSON",
 			)
-			.await;
-		if let Err(error) = dispatched {
-			if let Some(reservation) = reservation {
-				reservation.abort().await?;
-			}
-			return Err(error);
-		}
-		if let Some(guard) = guard {
-			guard.suspend().await?;
-		}
-		visibility.suspend().await?;
-		let recheck = async {
-			match guard {
-				Some(guard) => wait_for_inference_refusal(guard).await,
-				None => std::future::pending().await,
-			}
-		};
-		let result = tokio::select! {
-			biased;
-			interrupted = self.environment.wait_for_inference_interruption(run.id, run.included_input_seq()) => {
-				interrupted.and(Err(Error::TransactionPending))
-			}
-			error = recheck => Err(error),
-			result = provider.infer(request, &aidash_application::ports::NoProgress) => result,
-		};
-		if let Some(guard) = guard {
-			let suspended = guard.suspend().await;
-			if let Err(error) = suspended {
-				visibility.resume().await?;
-				return Err(error);
-			}
-		}
-		let parsed = result.as_ref().ok().and_then(|response| {
-			response
-				.tool_calls
-				.is_empty()
-				.then(|| Judgment::parse(&response.text))
-				.and_then(|result| result.ok())
-		});
-		let outcome = if result.is_ok() && parsed.is_none() {
-			Outcome::Failed
-		} else {
-			aidash_application::model_calls::outcome(&result)
-		};
-		let recorded = store
-			.complete_model_call(run, attempt, &usage_outcome(&result), outcome)
-			.await;
-		let resumed = visibility.resume().await;
-		if let Some(reservation) = reservation
-			&& let Some(response) = settled_usage(&result)
-		{
-			reservation.settle(response).await?;
-		}
-		resumed?;
-		recorded?;
-		if let Some(guard) = guard {
-			guard.resume().await?;
-		}
-		let response = result.map_err(Error::settled)?;
-		let judgment =
-			parsed.ok_or_else(|| Error::Invalid("The Goal judge returned invalid JSON".into()))?;
-		Ok((
-			judgment,
-			reference,
-			response.reported.cost.map(|cost| cost.nanocredits),
-		))
+			.await?;
+		Ok((judgment, reference, cost_nanocredits))
 	}
 }
 

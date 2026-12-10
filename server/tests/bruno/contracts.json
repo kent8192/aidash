@@ -27163,22 +27163,10 @@
                 "minimum": 1024,
                 "type": "integer"
               },
-              "max_output_tokens": {
-                "format": "int32",
-                "maximum": 8192,
-                "minimum": 64,
-                "type": "integer"
-              },
               "max_steps": {
                 "format": "int32",
                 "maximum": 64,
                 "minimum": 1,
-                "type": "integer"
-              },
-              "max_total_tokens": {
-                "format": "int32",
-                "maximum": 1000000,
-                "minimum": 256,
                 "type": "integer"
               },
               "payload_days": {
@@ -27200,8 +27188,6 @@
             "required": [
               "tenant",
               "max_input_bytes",
-              "max_output_tokens",
-              "max_total_tokens",
               "max_steps",
               "max_duration_secs",
               "max_concurrent",
@@ -27262,15 +27248,7 @@
                 "format": "int32",
                 "type": "integer"
               },
-              "max_output_tokens": {
-                "format": "int32",
-                "type": "integer"
-              },
               "max_steps": {
-                "format": "int32",
-                "type": "integer"
-              },
-              "max_total_tokens": {
                 "format": "int32",
                 "type": "integer"
               },
@@ -27281,8 +27259,6 @@
             },
             "required": [
               "max_input_bytes",
-              "max_output_tokens",
-              "max_total_tokens",
               "max_steps",
               "max_duration_secs",
               "max_concurrent",
@@ -27310,15 +27286,7 @@
                 "format": "int32",
                 "type": "integer"
               },
-              "max_output_tokens": {
-                "format": "int32",
-                "type": "integer"
-              },
               "max_steps": {
-                "format": "int32",
-                "type": "integer"
-              },
-              "max_total_tokens": {
                 "format": "int32",
                 "type": "integer"
               },
@@ -27339,8 +27307,6 @@
             "required": [
               "tenant",
               "max_input_bytes",
-              "max_output_tokens",
-              "max_total_tokens",
               "max_steps",
               "max_duration_secs",
               "max_concurrent",
@@ -27401,15 +27367,7 @@
                 "format": "int32",
                 "type": "integer"
               },
-              "max_output_tokens": {
-                "format": "int32",
-                "type": "integer"
-              },
               "max_steps": {
-                "format": "int32",
-                "type": "integer"
-              },
-              "max_total_tokens": {
                 "format": "int32",
                 "type": "integer"
               },
@@ -27420,8 +27378,6 @@
             },
             "required": [
               "max_input_bytes",
-              "max_output_tokens",
-              "max_total_tokens",
               "max_steps",
               "max_duration_secs",
               "max_concurrent",
@@ -27449,15 +27405,7 @@
                 "format": "int32",
                 "type": "integer"
               },
-              "max_output_tokens": {
-                "format": "int32",
-                "type": "integer"
-              },
               "max_steps": {
-                "format": "int32",
-                "type": "integer"
-              },
-              "max_total_tokens": {
                 "format": "int32",
                 "type": "integer"
               },
@@ -27478,8 +27426,6 @@
             "required": [
               "tenant",
               "max_input_bytes",
-              "max_output_tokens",
-              "max_total_tokens",
               "max_steps",
               "max_duration_secs",
               "max_concurrent",
@@ -31918,6 +31864,25 @@
                   }
                 },
                 "required": ["reason", "operation_id", "wake_at", "resume"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "The original exchange is complete. A reset time or newer input lets\nthe Run consider what to do with its receipt.",
+                "properties": {
+                  "reason": {
+                    "enum": ["external_agent_allowance"],
+                    "type": "string"
+                  },
+                  "resets_at": {
+                    "format": "date-time",
+                    "type": ["string", "null"]
+                  },
+                  "resume": {
+                    "$ref": "#/components/schemas/ToolCallState"
+                  }
+                },
+                "required": ["reason", "resets_at", "resume"],
                 "type": "object"
               },
               {
@@ -37085,6 +37050,25 @@
                   }
                 },
                 "required": ["reason", "operation_id", "wake_at", "resume"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "The original exchange is complete. A reset time or newer input lets\nthe Run consider what to do with its receipt.",
+                "properties": {
+                  "reason": {
+                    "enum": ["external_agent_allowance"],
+                    "type": "string"
+                  },
+                  "resets_at": {
+                    "format": "date-time",
+                    "type": ["string", "null"]
+                  },
+                  "resume": {
+                    "$ref": "#/components/schemas/ToolCallState"
+                  }
+                },
+                "required": ["reason", "resets_at", "resume"],
                 "type": "object"
               },
               {
@@ -43723,7 +43707,7 @@
             "description": "One entry of the owner's ChatGPT model list, offered to model pickers.",
             "properties": {
               "context_window": {
-                "description": "Context window and output limit for the Registry form. Values OpenAI's\nlist does not report come from [`DEFAULT_CONTEXT_WINDOW`] and\n[`DEFAULT_MAX_OUTPUT_TOKENS`], flagged by `defaulted`.",
+                "description": "Context window for the Registry form. `defaulted` indicates that the\nprovider omitted the window and [`DEFAULT_CONTEXT_WINDOW`] was used.",
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
@@ -50999,6 +50983,25 @@
               },
               {
                 "additionalProperties": false,
+                "description": "The original exchange is complete. A reset time or newer input lets\nthe Run consider what to do with its receipt.",
+                "properties": {
+                  "reason": {
+                    "enum": ["external_agent_allowance"],
+                    "type": "string"
+                  },
+                  "resets_at": {
+                    "format": "date-time",
+                    "type": ["string", "null"]
+                  },
+                  "resume": {
+                    "$ref": "#/components/schemas/ToolCallState"
+                  }
+                },
+                "required": ["reason", "resets_at", "resume"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "properties": {
                   "reason": {
                     "enum": ["dependencies"],
@@ -55751,6 +55754,25 @@
                   }
                 },
                 "required": ["reason", "operation_id", "wake_at", "resume"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "The original exchange is complete. A reset time or newer input lets\nthe Run consider what to do with its receipt.",
+                "properties": {
+                  "reason": {
+                    "enum": ["external_agent_allowance"],
+                    "type": "string"
+                  },
+                  "resets_at": {
+                    "format": "date-time",
+                    "type": ["string", "null"]
+                  },
+                  "resume": {
+                    "$ref": "#/components/schemas/ToolCallState"
+                  }
+                },
+                "required": ["reason", "resets_at", "resume"],
                 "type": "object"
               },
               {
@@ -67070,6 +67092,336 @@
       }
     },
     "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "external-agent-history",
+    "path": "/api/executions/{id}/external-agent-history",
+    "query_parameters": ["before"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ExternalAgentExchange": {
+            "properties": {
+              "adapter_version": {
+                "type": ["string", "null"]
+              },
+              "captured_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "delegation_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "exchange_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "first_response_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "harness": {
+                "type": ["string", "null"]
+              },
+              "history_recovery": {
+                "type": ["string", "null"]
+              },
+              "history_truncated": {
+                "type": "boolean"
+              },
+              "model": {
+                "type": ["string", "null"]
+              },
+              "previous_exchange_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "record_count": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "recovered": {
+                "type": "boolean"
+              },
+              "started_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "status": {
+                "type": ["string", "null"]
+              },
+              "stop_reason": {
+                "type": ["string", "null"]
+              },
+              "turn_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              }
+            },
+            "required": ["exchange_id", "captured_at", "record_count"],
+            "type": "object"
+          },
+          "ExternalAgentPage": {
+            "properties": {
+              "exchanges": {
+                "items": {
+                  "$ref": "#/components/schemas/ExternalAgentExchange"
+                },
+                "type": "array"
+              },
+              "next_before": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["exchanges", "next_before"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ExternalAgentPage"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/views/external_agent_history.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "external-agent-history-get",
+    "path": "/api/executions/{id}/external-agent-history/{exchange}",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ExternalAgentActorKind": {
+            "enum": ["external_agent"],
+            "type": "string"
+          },
+          "ExternalAgentExchangeDetail": {
+            "properties": {
+              "findings": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Findings"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "records": {
+                "items": {
+                  "$ref": "#/components/schemas/ExternalAgentRecord"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["records"],
+            "type": "object"
+          },
+          "ExternalAgentRecord": {
+            "additionalProperties": false,
+            "properties": {
+              "actor": {
+                "$ref": "#/components/schemas/ExternalAgentActorKind"
+              },
+              "method": {
+                "type": "string"
+              },
+              "observed_at_unix_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "payload": {},
+              "sequence": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "source": {
+                "$ref": "#/components/schemas/ExternalAgentSource"
+              }
+            },
+            "required": [
+              "actor",
+              "source",
+              "sequence",
+              "observed_at_unix_ms",
+              "session_id",
+              "method",
+              "payload"
+            ],
+            "type": "object"
+          },
+          "ExternalAgentSource": {
+            "enum": ["client", "live", "replayed"],
+            "type": "string"
+          },
+          "Finding2": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "$ref": "#/components/schemas/Kind2"
+              },
+              "records": {
+                "items": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "text", "records"],
+            "type": "object"
+          },
+          "Findings": {
+            "additionalProperties": false,
+            "properties": {
+              "items": {
+                "items": {
+                  "$ref": "#/components/schemas/Finding2"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["items"],
+            "type": "object"
+          },
+          "Kind2": {
+            "enum": ["decision", "source", "open_question"],
+            "type": "string"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ExternalAgentExchangeDetail"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/views/external_agent_history.rs",
+    "uuid_parameters": ["exchange", "id"]
+  },
+  {
+    "json": true,
+    "method": "PUT",
+    "name": "external-agent-history-put",
+    "path": "/api/executions/{id}/external-agent-history/{exchange}",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {},
+        "schema": {
+          "type": "null"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/views/external_agent_history.rs",
+    "uuid_parameters": ["exchange", "id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "external-agent-sign-in-challenge",
+    "path": "/api/human-requests/{id}/external-agent-sign-in",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "Challenge": {
+            "additionalProperties": false,
+            "description": "The live vendor OAuth challenge captured inside the isolated sign-in Pod\nand returned exclusively to the Run's requester.",
+            "properties": {
+              "authorization_url": {
+                "type": "string"
+              },
+              "callback_host": {
+                "type": "string"
+              },
+              "callback_path": {
+                "type": "string"
+              },
+              "callback_port": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "flow": {
+                "$ref": "#/components/schemas/SignInFlow"
+              },
+              "harness": {
+                "$ref": "#/components/schemas/Harness"
+              }
+            },
+            "required": [
+              "flow",
+              "harness",
+              "authorization_url",
+              "callback_host",
+              "callback_port",
+              "callback_path"
+            ],
+            "type": "object"
+          },
+          "Harness": {
+            "description": "The fixed set of account-backed harnesses supported by this tool.",
+            "enum": ["claude_code", "codex", "antigravity"],
+            "type": "string"
+          },
+          "SignInFlow": {
+            "description": "The sign-in challenge flow supported for an External Agent account.\nExplicit flow tagging lets future RFC 8628 Device Code or ACP Remote OAuth\nflows coexist without changing the boundary.",
+            "enum": ["loopback_redirect"],
+            "type": "string"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/Challenge"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/views/external_agent_sign_in.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "external-agent-sign-in-callback",
+    "path": "/api/human-requests/{id}/external-agent-sign-in/callback",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ExternalAgentSignInCallbackAccepted": {
+            "properties": {
+              "accepted": {
+                "type": "boolean"
+              }
+            },
+            "required": ["accepted"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ExternalAgentSignInCallbackAccepted"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/views/external_agent_sign_in.rs",
     "uuid_parameters": ["id"]
   }
 ]

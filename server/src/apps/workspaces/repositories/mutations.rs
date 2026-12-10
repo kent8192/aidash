@@ -1,7 +1,12 @@
 //! Native thread writes keep atomic storage operations in the existing Access transaction.
 use crate::{apps::identity::services::access::Access, store::Store};
 use aidash_application::{Result, ports::threads::mutations::ThreadMutations};
-use aidash_domain::{NewTask, Task, Thread, nodes::NodeName, policy::Resource};
+use aidash_domain::{
+	NewTask, Task, Thread,
+	deliverable::{CorrectionRequest, ExternalAgentFindingsRequest},
+	nodes::NodeName,
+	policy::Resource,
+};
 use async_trait::async_trait;
 use serde_json::Value;
 use uuid::Uuid;
@@ -99,10 +104,32 @@ impl ThreadMutations for NativeMutations<'_> {
 			.map_err(Into::into)
 	}
 	async fn related_tasks(&mut self, thread: Uuid, input: &NewTask) -> Result<()> {
-		self.access
-			.related_tasks(thread, input)
-			.await
-			.map_err(Into::into)
+		self.access.related_tasks(thread, input).await?;
+		let correction = CorrectionRequest::from_requirements(&input.requirements)?;
+		let extraction = ExternalAgentFindingsRequest::from_requirements(&input.requirements)?;
+		if (correction.is_some() || extraction.is_some())
+			&& (self.access.read_run.is_some()
+				|| self.access.read_grant.is_some()
+				|| !crate::apps::identity::repositories::approval_preferences::is_person(
+					&self.access.snapshot.bundle,
+					&self.access.identity.subject,
+				)) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		if let Some(correction) = correction {
+			super::corrections::source(self.access, thread, &correction).await?;
+			crate::apps::drives::repository::correction_files(self.access, &correction, None)
+				.await?;
+		}
+		if let Some(extraction) = extraction {
+			crate::apps::execution::services::external_agent_history::findings_source(
+				self.access,
+				thread,
+				extraction,
+			)
+			.await?;
+		}
+		Ok(())
 	}
 	async fn insert_task(
 		&mut self,
@@ -111,6 +138,15 @@ impl ThreadMutations for NativeMutations<'_> {
 		created_by: &str,
 		key: Option<&str>,
 	) -> Result<Task> {
+		if CorrectionRequest::from_requirements(&input.requirements)?.is_some()
+			|| ExternalAgentFindingsRequest::from_requirements(&input.requirements)?.is_some()
+		{
+			return self
+				.store
+				.create_cited_task_in(&mut self.access.tx, thread, input, created_by, key)
+				.await
+				.map_err(Into::into);
+		}
 		self.store
 			.create_task_in(&mut self.access.tx, thread, input, created_by, key)
 			.await

@@ -18,6 +18,9 @@ impl From<HumanRequestRecord> for HumanRequest {
 				HumanRequestKind::McpElicitation => "MCP_ELICITATION",
 				HumanRequestKind::SettingRequest => aidash_domain::setting_requests::KIND,
 				HumanRequestKind::BrowserHandover => aidash_domain::browser::HANDOVER_REQUEST_KIND,
+				HumanRequestKind::ExternalAgentSignIn => {
+					aidash_domain::external_agent::SIGN_IN_REQUEST_KIND
+				}
 				HumanRequestKind::McpConnection => {
 					aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND
 				}

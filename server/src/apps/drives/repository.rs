@@ -728,6 +728,52 @@ pub(crate) async fn published_versions(
 	Ok(publications)
 }
 
+pub(crate) async fn correction_files(
+	access: &mut Access,
+	request: &aidash_domain::deliverable::CorrectionRequest,
+	run: Option<&aidash_domain::Run>,
+) -> Result<Vec<aidash_domain::deliverable::CorrectionFile>> {
+	use aidash_domain::deliverable::CorrectionFile;
+	let tenant = access.identity.tenant.clone();
+	let mut files = Vec::new();
+	for selected in &request.drive_versions {
+		let query = select("drives", &tenant)
+			.and_where(col("id").eq(Expr::value(selected.drive_id)))
+			.to_owned();
+		let drive = rows::<Drive>(access.tx.as_mut(), &query)
+			.await?
+			.pop()
+			.ok_or_else(|| Error::NotFound("Correction Drive unavailable".into()))?;
+		let grant = grant(access, &NodeName::parse(&drive.node)?).await?;
+		let producer =
+			producer_run(access.tx.as_mut(), &tenant, drive.id, selected.version).await?;
+		for path in &selected.paths {
+			let entry = file(access, &drive, &grant, path, Some(selected.version)).await?;
+			if let Some(run) = run {
+				super::dependencies::record(
+					access,
+					run,
+					&drive,
+					path,
+					selected.version,
+					false,
+					std::slice::from_ref(&entry),
+				)
+				.await?;
+			}
+			files.push(CorrectionFile {
+				drive_id: drive.id,
+				node: drive.node.clone(),
+				version: selected.version,
+				path: entry.file.path,
+				digest: entry.file.digest,
+				producer_run: producer,
+			});
+		}
+	}
+	Ok(files)
+}
+
 pub(super) async fn producer_run(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,

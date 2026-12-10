@@ -1,0 +1,185 @@
+//! Requester-only OAuth loopback relay for External Agent sign-in (ADR 0187).
+
+use aidash_application::ports::{
+	authorization::ExecutionGrantRepository as _, capabilities::runner::RunnerTransport as _,
+};
+use aidash_domain::external_agent::{
+	ClaudeAuthMode, Harness, JOBS_PATH, SIGN_IN_REQUEST_KIND, SIGN_IN_SECONDS, TOOL,
+	sign_in::{Challenge, validate_callback_url, validate_challenge},
+};
+use chrono::{Duration, Utc};
+use reinhardt::db::orm::Model;
+use serde_json::json;
+use uuid::Uuid;
+
+use super::{
+	super::{
+		capabilities::models::CoreOperations,
+		models::HumanRequest,
+		serializers::external_agent_sign_in::{CallbackAccepted, CallbackInput, SignInChallenge},
+	},
+	human_interaction::{self, ExternalAgentSignInFacts},
+};
+use crate::{
+	Error, Result,
+	apps::identity::{
+		repositories::execution::Grants,
+		services::{access::Access, identity::Actor},
+	},
+	federation::Federation,
+};
+
+async fn authorize_request(
+	runtime: &Federation,
+	actor: Actor,
+	request_id: Uuid,
+) -> Result<ExternalAgentSignInFacts> {
+	let Actor::Subject(identity) = actor else {
+		return Err(Error::Forbidden);
+	};
+	let mut access = Access::begin(&runtime.store, &identity).await?;
+	let result = async {
+		let row = HumanRequest::read_in(access.tx.as_mut(), request_id, false)
+			.await?
+			.filter(|row| row.kind == SIGN_IN_REQUEST_KIND)
+			.ok_or_else(|| Error::NotFound("External Agent sign-in unavailable".into()))?;
+		let grant = Grants {
+			store: &runtime.store,
+		}
+		.grant(row.run_id)
+		.await?;
+		if grant
+			.filter(|grant| grant.tenant == identity.tenant)
+			.map(|grant| grant.root_subject)
+			.as_deref()
+			!= Some(identity.subject.as_str())
+		{
+			return Err(Error::Forbidden);
+		}
+		if row.response.is_some() {
+			return Err(Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ANSWERED".into()));
+		}
+		if Utc::now() >= row.created_at + Duration::seconds(SIGN_IN_SECONDS) {
+			return Err(Error::Conflict("EXTERNAL_AGENT_SIGN_IN_EXPIRED".into()));
+		}
+		let facts = human_interaction::external_agent_sign_in(&row.prompt)?;
+		require_sign_in_allowed(facts.harness, runtime.store.offering)?;
+		if facts.run_id != row.run_id.to_string() {
+			return Err(Error::Forbidden);
+		}
+		let operation = CoreOperations::objects()
+			.filter(CoreOperations::field_id().eq(facts.external_agent_operation))
+			.filter(CoreOperations::field_tenant().eq(&identity.tenant))
+			.filter(CoreOperations::field_run_id().eq(row.run_id))
+			.filter(CoreOperations::field_kind().eq(TOOL))
+			.filter(CoreOperations::field_state().eq("running"))
+			.all_with_executor(&mut **access.tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.pop()
+			.ok_or_else(|| Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()))?;
+		let state = &operation.result.0;
+		if aidash_application::external_agent::login_job(state) != Some(facts.external_agent_job)
+			|| state["login"]["request"] != json!(request_id)
+			|| !state["login"]["completed"].is_null()
+		{
+			return Err(Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()));
+		}
+		Ok(facts)
+	}
+	.await;
+	access.finish(result).await
+}
+
+async fn fetch_challenge(
+	runtime: &Federation,
+	facts: &ExternalAgentSignInFacts,
+) -> Result<Challenge> {
+	let runner = crate::bootstrap::operation_runner(&runtime.store)?;
+	let path = format!("{JOBS_PATH}/{}/auth", facts.external_agent_job);
+	let raw = runner
+		.request("GET", &path, None)
+		.await
+		.map_err(|error| match error {
+			aidash_application::Error::Conflict(_) => {
+				Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into())
+			}
+			_ => Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()),
+		})?;
+	let challenge: Challenge = serde_json::from_value(raw)
+		.map_err(|_| Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()))?;
+	validate_challenge(facts.harness, &challenge)
+		.map_err(|_| Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()))?;
+	Ok(challenge)
+}
+
+pub(crate) async fn challenge(
+	runtime: &Federation,
+	actor: Actor,
+	request_id: Uuid,
+) -> Result<SignInChallenge> {
+	let facts = authorize_request(runtime, actor, request_id).await?;
+	fetch_challenge(runtime, &facts).await
+}
+
+pub(crate) async fn deliver_callback(
+	runtime: &Federation,
+	actor: Actor,
+	request_id: Uuid,
+	input: CallbackInput,
+) -> Result<CallbackAccepted> {
+	let facts = authorize_request(runtime, actor, request_id).await?;
+	let challenge = fetch_challenge(runtime, &facts).await?;
+	validate_callback_url(&challenge, &input.callback_url)?;
+	let runner = crate::bootstrap::operation_runner(&runtime.store)?;
+	let path = format!("{JOBS_PATH}/{}/auth/callback", facts.external_agent_job);
+	let body = json!({ "callback_url": input.callback_url });
+	runner
+		.request("POST", &path, Some(&body))
+		.await
+		.map_err(|error| match error {
+			aidash_application::Error::Invalid(message) => Error::Invalid(message),
+			aidash_application::Error::Conflict(_) => {
+				Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into())
+			}
+			_ => Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()),
+		})?;
+	Ok(CallbackAccepted { accepted: true })
+}
+
+pub(crate) fn require_sign_in_allowed(
+	harness: Harness,
+	offering: aidash_domain::offering::Offering,
+) -> Result<()> {
+	if harness == Harness::ClaudeCode
+		&& ClaudeAuthMode::for_offering(offering) == ClaudeAuthMode::ApiKeyGateway
+	{
+		return Err(Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()));
+	}
+	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::require_sign_in_allowed;
+	use aidash_domain::{external_agent::Harness, offering::Offering};
+	use rstest::rstest;
+
+	#[rstest]
+	#[case(Harness::ClaudeCode, Offering::SelfHosted, true)]
+	#[case(Harness::ClaudeCode, Offering::Cloud, false)]
+	#[case(Harness::ClaudeCode, Offering::Dedicated, false)]
+	#[case(Harness::Codex, Offering::SelfHosted, true)]
+	#[case(Harness::Codex, Offering::Cloud, true)]
+	#[case(Harness::Codex, Offering::Dedicated, true)]
+	#[case(Harness::Antigravity, Offering::SelfHosted, true)]
+	#[case(Harness::Antigravity, Offering::Cloud, true)]
+	#[case(Harness::Antigravity, Offering::Dedicated, true)]
+	fn claude_oauth_sign_in_is_refused_on_cloud_and_dedicated(
+		#[case] harness: Harness,
+		#[case] offering: Offering,
+		#[case] allowed: bool,
+	) {
+		assert_eq!(require_sign_in_allowed(harness, offering).is_ok(), allowed);
+	}
+}

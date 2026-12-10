@@ -1,5 +1,14 @@
 # Aidash native migration history
 
+`execution/0244_external_agent_sign_in` (after `0243_external_agent_history_state`) adds `EXTERNAL_AGENT_SIGN_IN` to `human_requests_kind_check` for External Agent OAuth loopback-relay sign-in (ADR 0187). `execution/0245_external_agent_sign_in_state` records the matching `HumanRequestKind` model state.
+
+`execution/0242_external_agent_history` (after `0241_generation_actual_usage_state`) adds `external_agent_exchanges` for
+External Agent records captured via ACP. A composite foreign key keeps each
+exchange with its Run and cascades on Run deletion. The idempotency constraint
+allows one report per exchange ID within a Run. The forced Tenant policy uses
+a SQL asset because Reinhardt cannot express PostgreSQL row-level policies.
+`execution/0243_external_agent_history_state` records the ORM model.
+
 `knowledge/0062_thread_index_fallback` (after `knowledge/0061_keyless_openai_compatible`)
 adds `thread_index_fallback` to `memory_model_attempts` (#1132). The first
 required model attempt at each ordinal records whether optional Thread index

@@ -6,6 +6,7 @@ pub struct Receipt {
 	pub digest: String,
 	pub runner_instance: Option<String>,
 	pub uncertain: bool,
+	pub external_agent: bool,
 }
 /// Canonical JSON contains only the output retained by this exact runner
 /// operation. An ACK proves adoption of this snapshot, never mere termination.

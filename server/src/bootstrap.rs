@@ -190,6 +190,7 @@ async fn initialize_as(
 				.map(|keys| keys as Arc<dyn aidash_application::federation::key::DeploymentKeys>),
 		})
 		.with_data_protection_floor(settings.deployment.floor())
+		.with_offering(settings.deployment.offering)
 		.with_test_limit_ceilings(settings.workbench_test_limits.ceilings()?)
 		.with_duties(settings.duties.poll()?)
 		.with_preview_limits(settings.preview_limits.limits()?)
@@ -1160,6 +1161,17 @@ impl aidash_application::ports::registry::CoreToolCatalog for NativeCoreToolCata
 			return Ok(());
 		}
 		let runtime = crate::capabilities::Runtime::from_env()?;
+		if descriptor.operation == aidash_domain::external_agent::TOOL
+			&& !runtime
+				.0
+				.runner
+				.as_ref()
+				.is_some_and(|runner| runner.external_agent_jobs)
+		{
+			return Err(aidash_application::Error::Invalid(
+				"PROVIDER_UNAVAILABLE: External Agent delegation requires a dedicated hosted job provider".into(),
+			));
+		}
 		if !runtime.0.admission
 			|| requires_runner(&descriptor.operation) && runtime.0.runner.is_none()
 		{
@@ -2274,6 +2286,8 @@ pub(crate) fn approval_scope<'a>(
 		store,
 		access,
 		run: None,
+		external_agent_approval: false,
+		external_agent_wait: None,
 	}
 }
 

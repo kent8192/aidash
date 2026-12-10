@@ -435,6 +435,8 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(hpa['metrics'][0]['resource']['target']['averageUtilization'], 70)
         self.assertEqual(profiles, [profiles[0], profiles[0]])
         self.assertFalse(profiles[0]['in_process'])
+        self.assertEqual(profiles[0]['endpoint'], 'http://10.96.0.90:8950')
+        self.assertEqual(profiles[0]['tenant_endpoints'], {})
         self.assertEqual(profiles[0]['limits'], {'sent_bytes': 1 << 30, 'received_bytes': 1 << 30, 'requests': 1000})
         custom_egress = dict(execution['egress'], ipGroups={
             'dedicated': {'clusterIP': '10.96.0.91', 'tenants': ['acme']},
@@ -455,6 +457,8 @@ class ChartsTest(unittest.TestCase):
         for role in ('server', 'worker'):
             settings = json.loads(self.mounted(custom, role, 'AIDASH_CAPABILITY_PROFILE'))['egress']
             self.assertEqual(settings['tenant_groups'], {'acme': 'dedicated'})
+            self.assertEqual(settings['endpoint'], 'http://10.96.0.90:8950')
+            self.assertEqual(settings['tenant_endpoints'], {'acme': 'http://10.96.0.91:8950'})
         # Ten replicas in each of two groups reserve eighty connections apiece.
         work = select(custom, 'Deployment', '-aidash-worker')
         env = work['spec']['template']['spec']['containers'][0]['env']
@@ -467,6 +471,57 @@ class ChartsTest(unittest.TestCase):
             'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'app-sandbox'}},
             'podSelector': {'matchLabels': {'aidash-sandbox': 'true'}},
         })
+        self.assertNotIn({
+            'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'app-sandbox'}},
+            'podSelector': {'matchLabels': {'aidash-external-agent': 'true'}},
+        }, ingress['from'])
+
+    def test_external_agent_jobs_wires_gateway_from_egress_or_explicit_overrides(self):
+        acp = {'enabled': True, 'image': 'acp' + DIGEST, 'storageClassName': 'csi-rwop',
+               'proxyIP': '192.0.2.20', 'proxyPort': 3128}
+        execution = {'sandboxImage': 'sandbox' + DIGEST,
+                     'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST,
+                                'externalAgentJobs': acp},
+                     'guard': {'enabled': True, 'image': 'control' + DIGEST},
+                     'egress': {'enabled': True, 'clusterIP': '10.96.0.90', 'port': 8950,
+                                'ipGroups': {'dedicated': {'clusterIP': '10.96.0.91', 'tenants': ['acme']}}}}
+        objects = render(self.aidash, dict(self.base, execution=execution), 'app', namespace='tenant-app')
+        runner_profile = json.loads(select(objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])
+        self.assertEqual(runner_profile['runner']['external_agent_jobs'], {
+            'image': 'acp' + DIGEST,
+            'storage_class': 'csi-rwop',
+            'proxy_ip': '192.0.2.20',
+            'proxy_port': 3128,
+            'gateway_ip': '10.96.0.90',
+            'gateway_port': 8950,
+            'gateway_origin': 'http://10.96.0.90:8950',
+            'extra_gateways': [{
+                'ip': '10.96.0.91',
+                'port': 8950,
+                'origin': 'http://10.96.0.91:8950',
+            }],
+        })
+        egress_policy = select(objects, 'NetworkPolicy', '-egress-internal')['spec']
+        self.assertIn({
+            'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'app-sandbox'}},
+            'podSelector': {'matchLabels': {'aidash-external-agent': 'true'}},
+        }, egress_policy['ingress'][0]['from'])
+
+        explicit = dict(execution, egress={'enabled': False},
+                        runner={**execution['runner'], 'externalAgentJobs': {
+                            **acp, 'gatewayIP': '10.96.0.95', 'gatewayPort': 9000,
+                            'gatewayOrigin': 'http://10.96.0.95:9000',
+                        }})
+        explicit_objects = render(self.aidash, dict(self.base, execution=explicit), 'app', namespace='tenant-app')
+        explicit_profile = json.loads(select(explicit_objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])
+        self.assertEqual(explicit_profile['runner']['external_agent_jobs']['gateway_ip'], '10.96.0.95')
+        self.assertEqual(explicit_profile['runner']['external_agent_jobs']['gateway_port'], 9000)
+        self.assertEqual(explicit_profile['runner']['external_agent_jobs']['gateway_origin'], 'http://10.96.0.95:9000')
+
+        plain = dict(execution, egress={'enabled': False})
+        plain_objects = render(self.aidash, dict(self.base, execution=plain), 'app', namespace='tenant-app')
+        plain_profile = json.loads(select(plain_objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])
+        self.assertNotIn('gateway_ip', plain_profile['runner']['external_agent_jobs'])
 
     def test_egress_refuses_an_unconfigured_address_runner_or_managed_store(self):
         execution = {'sandboxImage': 'sandbox' + DIGEST,

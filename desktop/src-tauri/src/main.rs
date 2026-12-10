@@ -5,6 +5,7 @@ mod auth;
 mod credentials;
 #[cfg(feature = "e2e")]
 mod e2e;
+mod external_agent_sign_in;
 mod plan_connections;
 mod preview;
 mod profiles;
@@ -33,6 +34,7 @@ pub struct DesktopState {
 	generation: AtomicU64,
 	cancel: Notify,
 	plans: plan_connections::Relay,
+	external_agents: external_agent_sign_in::Relay,
 	client: reqwest::Client,
 }
 impl DesktopState {
@@ -47,6 +49,7 @@ impl DesktopState {
 		self.generation.fetch_add(1, Ordering::SeqCst);
 		self.cancel.notify_waiters();
 		self.plans.cancel_all();
+		self.external_agents.cancel_all();
 	}
 }
 #[tauri::command]
@@ -86,6 +89,38 @@ async fn plan_wait(
 #[tauri::command]
 async fn plan_cancel(state: State<'_, DesktopState>, id: String) -> Result<(), String> {
 	state.plans.cancel(&id);
+	Ok(())
+}
+#[tauri::command]
+async fn external_agent_sign_in_wait(
+	_app: tauri::AppHandle,
+	state: State<'_, DesktopState>,
+	id: String,
+	harness: String,
+	authorization_url: String,
+) -> Result<String, String> {
+	let generation = state.generation.load(Ordering::SeqCst);
+	let waiting = state
+		.external_agents
+		.prepare(&id, &harness, &authorization_url)
+		.await?;
+	state.current(generation)?;
+	#[cfg(feature = "e2e")]
+	let _fixture_browser = e2e::open_browser(waiting.authorization_url())?;
+	#[cfg(not(feature = "e2e"))]
+	_app.opener()
+		.open_url(waiting.authorization_url().as_str(), None::<&str>)
+		.map_err(|_| "Cannot open the system browser")?;
+	let callback = waiting.receive().await?;
+	state.current(generation)?;
+	Ok(callback)
+}
+#[tauri::command]
+async fn external_agent_sign_in_cancel(
+	state: State<'_, DesktopState>,
+	id: String,
+) -> Result<(), String> {
+	state.external_agents.cancel(&id);
 	Ok(())
 }
 /// Opens a Preview ticket in the system browser. Only HTTPS ticket URLs on the
@@ -474,6 +509,7 @@ fn main() {
 				generation: AtomicU64::new(0),
 				cancel: Notify::new(),
 				plans: plan_connections::Relay::default(),
+				external_agents: external_agent_sign_in::Relay::default(),
 				client: auth::client().map_err(std::io::Error::other)?,
 			});
 			let window =
@@ -499,6 +535,8 @@ fn main() {
 			plan_listen,
 			plan_wait,
 			plan_cancel,
+			external_agent_sign_in_wait,
+			external_agent_sign_in_cancel,
 			open_preview_url,
 			open_remote_preview
 		])

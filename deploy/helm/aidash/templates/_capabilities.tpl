@@ -19,6 +19,9 @@ install limits may not exceed maximum_seconds. */ -}}
 {{- $e := .Values.execution -}}
 {{- $maximum := int $e.limits.maximum_seconds -}}
 {{- $runner := dict "endpoint" (printf "http://%s-execution-runner.%s.svc.cluster.local:8949" .Release.Name .Release.Namespace) "token_env" "AIDASH_CORE_RUNNER_TOKEN" "image" $e.sandboxImage "runtime_class" (include "aidash.runtimeClassName" .) "namespace" (include "aidash.sandboxNamespace" .) -}}
+{{- with $e.runner.externalAgentJobs -}}
+{{- if .enabled -}}{{- $_ := set $runner "external_agent_jobs" true -}}{{- end -}}
+{{- end -}}
 {{- $profile := dict "admission" true "storage" (include "aidash.capabilityStorage" .) "operation_seconds" (min 120 $maximum) "runner" $runner -}}
 {{- if $e.egress.enabled -}}{{- $_ := set $profile "egress" (include "aidash.egressSettings" . | fromJson) -}}{{- end -}}
 {{- if .Values.preview.enabled -}}{{- $_ := set $profile "preview_port" (int .Values.preview.podPort) -}}{{- $_ := set $profile "preview_maximum_seconds" (int .Values.preview.limits.absolute_seconds) -}}{{- end -}}
@@ -112,8 +115,18 @@ install limits may not exceed maximum_seconds. */ -}}
 {{- $e := .Values.execution.egress -}}
 {{- if not (regexMatch "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$" $e.clusterIP) -}}{{ fail "execution.egress.clusterIP must be a reserved internal IPv4 Service IP" }}{{- end -}}
 {{- if not .Values.execution.runner.enabled -}}{{ fail "execution.egress requires execution.runner.enabled" }}{{- end -}}
+{{- $tenantGroups := include "aidash.egressTenantGroups" . | fromJson -}}
+{{- $tenantEndpoints := dict -}}
+{{- range $name, $group := $e.ipGroups -}}
+  {{- $groupEndpoint := printf "http://%s:%d" $group.clusterIP (int $e.port) -}}
+  {{- range $tenant := $group.tenants -}}
+    {{- $_ := set $tenantEndpoints $tenant $groupEndpoint -}}
+  {{- end -}}
+{{- end -}}
 {{- toJson (dict "listen" (printf "0.0.0.0:%d" (int $e.port)) "namespace" .Release.Namespace
   "pod_selector" (include "aidash.egressSelector" . | fromJson) "limits" $e.limits
   "in_process" false "memory_limit_bytes" 2147483648
-  "tenant_groups" (include "aidash.egressTenantGroups" . | fromJson)) -}}
+  "endpoint" (printf "http://%s:%d" $e.clusterIP (int $e.port))
+  "tenant_endpoints" $tenantEndpoints
+  "tenant_groups" $tenantGroups) -}}
 {{- end -}}

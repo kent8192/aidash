@@ -6,10 +6,14 @@ use crate::{
 };
 use aidash_application::{
 	Result,
-	ports::authorization::tools::{AgentToolRepository, AgentToolScope},
+	ports::authorization::{
+		records::ThreadRecordScope,
+		tools::{AgentToolRepository, AgentToolScope},
+	},
 };
 use aidash_domain::{
 	HumanRequest, Run, RunMetadata, Task,
+	external_agent::DirectionSource,
 	federation::tool_lists::{OwnedRemoteToolLists, ToolList},
 	nodes::{NodeAddress, registration::NodeRegistration},
 	policy::Resource,
@@ -100,6 +104,89 @@ impl Scope<'_> {
 }
 #[async_trait]
 impl AgentToolScope for Scope<'_> {
+	async fn external_agent_direction(
+		&mut self,
+		source: &DirectionSource,
+	) -> Result<Option<String>> {
+		use crate::apps::execution::{models::RunInput, repositories::operations::remote_tools};
+		let requester = self.access.identity.subject.clone();
+		if self.remote.is_some()
+			|| !super::approval_preferences::is_person(&self.access.snapshot.bundle, &requester)
+			|| remote_tools::is_remote_member(self.access.tx.as_mut(), self.run.id).await?
+		{
+			return Ok(None);
+		}
+		let id = match *source {
+			DirectionSource::CorrectionRequest => {
+				let thread = self.run.thread_id;
+				let mut scope = crate::bootstrap::run_visibility_scope(&mut self.access);
+				let resource = scope.thread(thread).await?;
+				scope.require(&resource, "thread.read").await?;
+				let Some(task) = scope.task_record(thread, self.run.task_id).await? else {
+					return Ok(None);
+				};
+				if task.created_by != requester || !scope.task_visible(&task).await? {
+					return Ok(None);
+				}
+				let Some(request) =
+					aidash_domain::deliverable::CorrectionRequest::from_requirements(
+						&task.requirements,
+					)?
+				else {
+					return Ok(None);
+				};
+				crate::apps::workspaces::repositories::corrections::source(
+					&mut self.access,
+					thread,
+					&request,
+				)
+				.await?;
+				return Ok(Some(task.description));
+			}
+			DirectionSource::ThreadMessage { id } => id,
+			DirectionSource::AgentInstruction => {
+				return self
+					.run
+					.context
+					.binding_snapshot
+					.as_deref()
+					.map(|snapshot| {
+						aidash_domain::registry::AgentConfig::from_snapshot(snapshot)
+							.map(|config| config.instructions)
+					})
+					.transpose()
+					.map_err(Into::into);
+			}
+		};
+		let tenant = self.access.identity.tenant.clone();
+		if !RunInput::observed_requester_message(
+			self.access.tx.as_mut(),
+			&tenant,
+			self.run.id,
+			&requester,
+			self.run.observed_input_seq,
+			id,
+		)
+		.await?
+		{
+			return Ok(None);
+		}
+		let thread = self.run.thread_id;
+		let mut scope = crate::bootstrap::run_visibility_scope(&mut self.access);
+		let resource = scope.thread(thread).await?;
+		scope.require(&resource, "thread.read").await?;
+		let Some(message) = scope.message_record(thread, id).await? else {
+			return Ok(None);
+		};
+		if message.sender != requester
+			|| message.run_id.is_some()
+			|| !scope.message_visible(&message).await?
+		{
+			return Ok(None);
+		}
+		Ok(Some(message.content))
+	}
+
 	async fn subnode_allowance(&mut self) -> Result<Option<aidash_domain::subnodes::Allowance>> {
 		use crate::apps::execution::models::subnodes::{SubnodeMemberRecord, SubnodeRecord};
 		use reinhardt::db::orm::Model;

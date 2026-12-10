@@ -1498,3 +1498,53 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 	.boxed()
 	.shared()
 }
+
+/// Patch a test fixture's JSON document without changing its unrelated fields.
+#[allow(dead_code)]
+pub fn fixture_json_set(
+	source: reinhardt::query::SimpleExpr,
+	path: &[&str],
+	value: Value,
+) -> reinhardt::query::SimpleExpr {
+	use reinhardt::query::{Expr, IntoIden, SimpleExpr};
+	let placeholders = vec!["?"; path.len()].join(", ");
+	let path = SimpleExpr::CustomWithExpr(
+		format!("ARRAY[{placeholders}]"),
+		path.iter()
+			.map(|key| Expr::value((*key).to_owned()).into())
+			.collect(),
+	);
+	SimpleExpr::FunctionCall(
+		"jsonb_set".into_iden(),
+		vec![source, path, Expr::value(value).into()],
+	)
+}
+
+#[allow(dead_code)]
+pub async fn update_fixture_pending(
+	tx: &mut aidash_server::database::native::Transaction,
+	run: Uuid,
+	pending: reinhardt::query::SimpleExpr,
+) {
+	use aidash_server::database::native;
+	use reinhardt::query::{
+		Expr, ExprTrait as _, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		SimpleExpr,
+	};
+	let worker = SimpleExpr::FunctionCall(
+		"set_config".into_iden(),
+		vec![
+			Expr::value("aidash.input_ledger_worker").into(),
+			Expr::value("true").into(),
+			Expr::value(true).into(),
+		],
+	);
+	let update = Query::update()
+		.table("task_executions")
+		.value_expr("pending", pending)
+		.and_where(Expr::col("id").eq(Expr::value(run)))
+		.and_where(worker.eq("true"))
+		.to_string(PostgresQueryBuilder);
+	let updated = native::query(&update).execute(&mut **tx).await.unwrap();
+	assert_eq!(updated.rows_affected(), 1);
+}

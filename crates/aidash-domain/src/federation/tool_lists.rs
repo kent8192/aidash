@@ -613,6 +613,7 @@ pub fn blocked_core_capabilities(block: &ToolList) -> Vec<&'static str> {
 			CorePermission::Skills => "skills",
 			CorePermission::Sharing => "sharing",
 			CorePermission::Outbound => "outbound",
+			CorePermission::ExternalAgent => "external_agent",
 		})
 		.collect();
 	flags.sort_unstable();

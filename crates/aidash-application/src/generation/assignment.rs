@@ -188,7 +188,7 @@ pub async fn assign_in_drafted(
 		}
 		return Err(Error::Conflict("task is already assigned".into()));
 	}
-	let mut search: Search = serde_json::from_value(task.requirements.clone())?;
+	let mut search: Search = aidash_domain::deliverable::search_requirements(&task.requirements)?;
 	search.kind = Some("agent".into());
 	let node = scope.thread_node(task.thread_id).await?;
 	for entry in scope.catalog(&search).await? {
@@ -416,7 +416,7 @@ pub async fn create_in_drafted(
 	validation: &DefinitionValidation,
 	draft: Option<&aidash_domain::generation::policy::Draft>,
 ) -> Result<Assignment> {
-	let search: Search = serde_json::from_value(task.requirements.clone())?;
+	let search: Search = aidash_domain::deliverable::search_requirements(&task.requirements)?;
 	if !policy.spec.enabled {
 		return Err(Error::Forbidden);
 	}

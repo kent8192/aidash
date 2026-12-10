@@ -69,6 +69,8 @@ pub struct RunnerProfile {
 	pub image: String,
 	pub runtime_class: String,
 	pub namespace: String,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub external_agent_jobs: bool,
 	#[serde(default)]
 	pub node_guard: Option<Vec<String>>,
 	#[serde(default)]
@@ -98,6 +100,12 @@ pub struct EgressSettings {
 	pub namespace: Option<String>,
 	#[serde(default)]
 	pub pod_selector: std::collections::BTreeMap<String, String>,
+	/// Cluster-internal origin (`http://<clusterIP>:<port>`) when running out-of-process.
+	#[serde(default)]
+	pub endpoint: Option<String>,
+	/// Optional per-Tenant gateway origins when dedicated Egress IP groups are configured.
+	#[serde(default)]
+	pub tenant_endpoints: std::collections::HashMap<String, String>,
 	pub listen: std::net::SocketAddr,
 	#[serde(default = "default_egress_in_process")]
 	pub in_process: bool,

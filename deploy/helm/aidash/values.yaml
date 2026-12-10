@@ -252,6 +252,18 @@ execution:
     enabled: false
     # Optional uncertain-output retention override in seconds; omitted uses the Runner default.
     # uncertainRetentionSeconds: 60
+    externalAgentJobs:
+      enabled: false
+      image: ""
+      # CSI storage class supporting ReadWriteOncePod access.
+      storageClassName: ""
+      # A dedicated HTTPS CONNECT proxy restricted to approved vendor hosts.
+      proxyIP: ""
+      proxyPort: 3128
+      # Optional internal gateway override; defaults to execution.egress when enabled.
+      gatewayIP: ""
+      gatewayPort: 0
+      gatewayOrigin: ""
     # Build from the trusted ref, never the deployed PR source.
     image: aidash-runner:0.1.0
     existingSecret: ""

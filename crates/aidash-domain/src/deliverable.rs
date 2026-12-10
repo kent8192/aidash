@@ -46,6 +46,118 @@ pub struct Deliverable {
 	pub outside_versions: Vec<OutsideVersion>,
 }
 
+/// A Task started to correct particular paths in a previous Deliverable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CorrectionRequest {
+	pub completion_message_id: Uuid,
+	pub drive_versions: Vec<DriveVersionRef>,
+}
+
+/// A currently readable file in the exact version a Correction Request cites.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CorrectionFile {
+	pub drive_id: Uuid,
+	pub node: String,
+	pub version: i64,
+	pub path: String,
+	pub digest: String,
+	#[serde(skip_serializing)]
+	pub producer_run: Option<Uuid>,
+}
+
+/// A person's explicit request to extract findings from a finished Run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalAgentFindingsRequest {
+	pub run_id: Uuid,
+	pub exchange_id: Uuid,
+}
+
+impl ExternalAgentFindingsRequest {
+	pub const REQUIREMENT: &str = "extract_external_agent_findings";
+
+	pub fn from_requirements(requirements: &serde_json::Value) -> crate::Result<Option<Self>> {
+		requirements
+			.get(Self::REQUIREMENT)
+			.map(|value| {
+				serde_json::from_value(value.clone())
+					.map_err(|error| crate::Error::Invalid(error.to_string()))
+			})
+			.transpose()
+	}
+}
+
+const CORRECTION: &str = "corrects_deliverable";
+
+impl CorrectionRequest {
+	pub fn from_requirements(requirements: &serde_json::Value) -> Result<Option<Self>> {
+		let Some(value) = requirements.get(CORRECTION) else {
+			return Ok(None);
+		};
+		let correction: Self = serde_json::from_value(value.clone())
+			.map_err(|error| Error::Invalid(error.to_string()))?;
+		if correction.drive_versions.is_empty() {
+			return Err(Error::Invalid(
+				"Select at least one Drive version to correct".into(),
+			));
+		}
+		let mut versions = std::collections::BTreeSet::new();
+		for version in &correction.drive_versions {
+			if version.paths.is_empty() || !versions.insert((version.drive_id, version.version)) {
+				return Err(Error::Invalid(
+					"Select paths in each unique Drive version to correct".into(),
+				));
+			}
+			let mut paths = std::collections::BTreeSet::new();
+			for path in &version.paths {
+				crate::registry::rules::validate_path(path)?;
+				if !paths.insert(path) {
+					return Err(Error::Invalid("Correction paths must be unique".into()));
+				}
+			}
+		}
+		Ok(Some(correction))
+	}
+
+	pub fn validate_source(&self, completion: &CompletionDetails) -> Result<()> {
+		let published = &completion.deliverable.drive_versions;
+		if self.drive_versions.iter().all(|selected| {
+			published.iter().any(|version| {
+				version.drive_id == selected.drive_id
+					&& version.version == selected.version
+					&& selected
+						.paths
+						.iter()
+						.all(|path| version.paths.contains(path))
+			})
+		}) {
+			Ok(())
+		} else {
+			Err(Error::Invalid(
+				"Correction paths must be in the selected Completion Message's Deliverable".into(),
+			))
+		}
+	}
+}
+
+/// Registry search criteria from a Task's requirements, excluding Task directives.
+pub fn search_requirements(requirements: &serde_json::Value) -> Result<crate::registry::Search> {
+	let correction = CorrectionRequest::from_requirements(requirements)?;
+	let extraction = ExternalAgentFindingsRequest::from_requirements(requirements)?;
+	if correction.is_some() && extraction.is_some() {
+		return Err(Error::Invalid(
+			"A findings extraction and a Correction Request require separate Tasks".into(),
+		));
+	}
+	let mut search = requirements.clone();
+	if let Some(fields) = search.as_object_mut() {
+		fields.remove(CORRECTION);
+		fields.remove(ExternalAgentFindingsRequest::REQUIREMENT);
+	}
+	serde_json::from_value(search).map_err(|error| Error::Invalid(error.to_string()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Completion {
@@ -138,5 +250,47 @@ impl crate::Run {
 			0 => format!("{}:complete", self.id),
 			attempt => format!("{}:complete:{attempt}", self.id),
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use serde_json::json;
+
+	#[test]
+	fn a_correction_only_selects_paths_in_the_exact_published_version() {
+		let drive = Uuid::new_v4();
+		let requirements = json!({
+			"corrects_deliverable": {
+				"completion_message_id": Uuid::new_v4(),
+				"drive_versions": [{"drive_id": drive, "version": 3, "paths": ["slides/deck.pptx"]}],
+			},
+		});
+		let request = CorrectionRequest::from_requirements(&requirements)
+			.unwrap()
+			.unwrap();
+		let mut completion = CompletionDetails {
+			task_id: Uuid::new_v4(),
+			verdict: None,
+			outcome: None,
+			outcome_reason: None,
+			attachments: Vec::new(),
+			deliverable: Deliverable {
+				drive_versions: vec![DriveVersionRef {
+					drive_id: drive,
+					version: 3,
+					paths: vec!["slides/deck.pptx".into(), "notes.md".into()],
+				}],
+				outside_versions: Vec::new(),
+			},
+		};
+		assert!(request.validate_source(&completion).is_ok());
+		assert!(search_requirements(&requirements).is_ok());
+		completion.deliverable.drive_versions[0].version = 4;
+		assert!(request.validate_source(&completion).is_err());
+		completion.deliverable.drive_versions[0].version = 3;
+		completion.deliverable.drive_versions[0].paths.remove(0);
+		assert!(request.validate_source(&completion).is_err());
 	}
 }
