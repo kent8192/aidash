@@ -289,6 +289,9 @@ dependencies = [
  "hkdf",
  "hmac 0.12.1",
  "http 1.5.0",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "icu_segmenter 2.3.0",
  "indexmap 2.14.2",
  "jsonschema",
@@ -334,6 +337,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "uuid",
+ "x509-parser",
  "zeroize",
 ]
 

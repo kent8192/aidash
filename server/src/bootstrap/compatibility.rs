@@ -12,6 +12,7 @@ use reinhardt::{InjectionContext, SingletonScope};
 use std::{sync::Arc, time::Duration};
 
 pub async fn migrate(settings: &ProjectSettings) -> Result<()> {
+	super::workload::prepare_migration(settings).await?;
 	let config = Config::from_settings(settings)?;
 	let tree = super::migrations::Tree::stage(
 		&super::build::current().migration_roots(&settings.core.base_dir),
@@ -37,7 +38,8 @@ pub async fn require_migrated(settings: &ProjectSettings) -> Result<()> {
 
 pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {
 	// The server's login cannot change the schema; `migrate` runs first as its owner.
-	require_migrated(&settings).await?;
+	let issuer = super::workload::start(&settings).await?;
+	super::workload::wait_for_database(&settings, &issuer).await?;
 	let address: std::net::SocketAddr = std::env::var("AIDASH_LISTEN")
 		.unwrap_or_else(|_| "127.0.0.1:8080".into())
 		.parse()

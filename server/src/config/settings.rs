@@ -74,8 +74,19 @@ use std::env;
 
 mod deployment;
 
+#[settings(fragment = true, section = "workload", validate = false)]
+pub struct WorkloadSettings {
+	#[setting(optional)]
+	pub issuer_file: String,
+}
+impl reinhardt::conf::settings::fragment::SettingsValidation for WorkloadSettings {
+	fn validate(&self, _: &Profile) -> reinhardt::conf::settings::validation::ValidationResult {
+		Ok(())
+	}
+}
+
 // Add fragments to extend settings: e.g. `#[settings(core: CoreSettings | cache: CacheSettings)]`
-#[settings(core: CoreSettings | contacts: ContactSettings | migrations: MigrationSettings | dashboard: DashboardSettings | kubernetes: KubernetesSettings | provider_credentials: ProviderCredentialSettings | cache_salt: CacheSaltSettings | keyless_endpoints: KeylessEndpointSettings | tenancy: TenancySettings | demo_data: DemoDataSettings | research_providers: ResearchProviderSettings | preview: PreviewSettings | preview_limits: PreviewLimitSettings | workbench_test_limits: WorkbenchTestLimitSettings | duties: DutySettings | deployment: DeploymentSettings | marketplace: MarketplaceSettings)]
+#[settings(core: CoreSettings | contacts: ContactSettings | migrations: MigrationSettings | dashboard: DashboardSettings | kubernetes: KubernetesSettings | provider_credentials: ProviderCredentialSettings | cache_salt: CacheSaltSettings | keyless_endpoints: KeylessEndpointSettings | tenancy: TenancySettings | demo_data: DemoDataSettings | research_providers: ResearchProviderSettings | preview: PreviewSettings | preview_limits: PreviewLimitSettings | workbench_test_limits: WorkbenchTestLimitSettings | duties: DutySettings | deployment: DeploymentSettings | marketplace: MarketplaceSettings | workload: WorkloadSettings)]
 pub struct ProjectSettings;
 
 /// Get settings based on environment variable
@@ -195,6 +206,7 @@ fn file_settings_builder(
                 // or Tenant Cache Salt.
                 .with_value("dashboard", serde_json::json!({}))
                 .with_value("kubernetes", serde_json::json!({}))
+                .with_value("workload", serde_json::json!({}))
                 .with_value("provider_credentials", serde_json::json!({}))
                 .with_value("cache_salt", serde_json::json!({}))
                 .with_value("keyless_endpoints", serde_json::json!({}))

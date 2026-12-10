@@ -1,4 +1,5 @@
 //! Bounded, read-only Kubernetes adapter with rotating service-account credentials.
+mod enrolment;
 use crate::{Error, Result};
 use aidash_application::ports::DeploymentObserver;
 use aidash_application::upstream::Service;

@@ -22,6 +22,7 @@ use tokio::{
 pub mod build;
 /// Assemble management adapters before any runtime settings are resolved.
 pub mod management;
+pub(crate) mod workload;
 
 pub fn management_commands() -> reinhardt::commands::CommandRegistry {
 	let mut registry = reinhardt::commands::CommandRegistry::new();

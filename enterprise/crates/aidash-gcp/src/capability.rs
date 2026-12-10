@@ -129,6 +129,40 @@ impl KmsTokenSigner {
 		})
 	}
 }
+impl KmsTokenSigner {
+	/// Cloud KMS returns a DER ECDSA signature for EC_SIGN_P256_SHA256.
+	pub async fn sign_workload_digest(&self, digest: &[u8; 32]) -> Result<Vec<u8>, SignError> {
+		#[derive(Deserialize)]
+		#[serde(rename_all = "camelCase")]
+		struct Signed {
+			name: String,
+			signature: String,
+			signature_crc32c: String,
+			verified_digest_crc32c: bool,
+		}
+		let token = self.tokens.token().await?;
+		let response = self
+			.client
+			.post(format!("{}/{}:asymmetricSign", self.base, self.kid))
+			.bearer_auth(token.expose_secret())
+			.json(&serde_json::json!({
+				"digest":{"sha256":STANDARD.encode(digest)},
+				"digestCrc32c":crc32c::crc32c(digest).to_string()
+			}))
+			.send()
+			.await
+			.map_err(|_| SignError)?;
+		let reply: Signed = bounded_json(response, 16384).await?;
+		let signature = STANDARD.decode(reply.signature).map_err(|_| SignError)?;
+		if !reply.verified_digest_crc32c
+			|| reply.name != self.kid
+			|| reply.signature_crc32c.parse::<u32>().ok() != Some(crc32c::crc32c(&signature))
+		{
+			return Err(SignError);
+		}
+		Ok(signature)
+	}
+}
 #[async_trait]
 impl TokenSigner for KmsTokenSigner {
 	fn kid(&self) -> &str {

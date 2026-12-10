@@ -52,6 +52,66 @@ impl Workload {
 	}
 }
 
+/// Identity assigned by provisioning. Server and migration span the Deployment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Binding")]
+pub struct WorkloadIdentity {
+	workload: Workload,
+	cell: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+	workload: Workload,
+	cell: Option<String>,
+}
+
+impl TryFrom<Binding> for WorkloadIdentity {
+	type Error = crate::Error;
+
+	fn try_from(binding: Binding) -> crate::Result<Self> {
+		Self::new(binding.workload, binding.cell)
+	}
+}
+
+impl WorkloadIdentity {
+	pub fn new(workload: Workload, cell: Option<String>) -> crate::Result<Self> {
+		if workload.may_use_root() != cell.is_none() {
+			return Err(crate::Error::Invalid(
+				"Workload has the wrong Cell scope".into(),
+			));
+		}
+		if let Some(name) = &cell
+			&& (name.is_empty()
+				|| name.len() > 63
+				|| name.starts_with('-')
+				|| name.ends_with('-')
+				|| !name
+					.bytes()
+					.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+		{
+			return Err(crate::Error::Invalid("invalid permanent Cell name".into()));
+		}
+		Ok(Self { workload, cell })
+	}
+
+	pub fn workload(&self) -> Workload {
+		self.workload
+	}
+	pub fn cell(&self) -> Option<&str> {
+		self.cell.as_deref()
+	}
+
+	pub fn dns_name(&self) -> String {
+		let role = self.workload.name();
+		match self.cell() {
+			Some(cell) => format!("{role}.{cell}.workload.aidash.internal"),
+			None => format!("{role}.workload.aidash.internal"),
+		}
+	}
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct CertificateValidity {
 	pub lifetime: TimeDelta,

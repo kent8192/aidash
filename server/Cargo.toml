@@ -27,6 +27,12 @@ name = "local-dev-db"
 path = "src/bin/local-dev-db.rs"
 
 [dependencies]
+rcgen = { version = "0.14", features = ["x509-parser"] }
+tokio-rustls = { version = "0.26", features = ["ring"] }
+x509-parser = { version = "0.18", features = ["verify"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 aes-gcm = "=0.10.3"
 hkdf = "=0.12.4"
 zeroize = "1.9"
@@ -149,8 +155,6 @@ reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "b19
   "e2e",
   "msw",
 ] }
-rcgen = "0.14"
-tokio-rustls = { version = "0.26", features = ["ring"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 flate2 = "1"
 # Test-only Provider Credential write port and fake-provider constructors
