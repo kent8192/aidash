@@ -910,7 +910,13 @@ async fn tenant_embedding_providers(
 		return Ok(Default::default());
 	}
 	// Share the lock a switch takes, so the pinned models are one generation.
-	lock_tenant(tx, tenant, LockType::KeyShare).await?;
+	match lock_tenant(tx, tenant, LockType::KeyShare).await {
+		Ok(()) => {}
+		// A Tenant without a row has no embedding settings to pin; the pins
+		// are optional, so this never refuses the Run.
+		Err(crate::Error::NotFound(_)) => return Ok(Default::default()),
+		Err(error) => return Err(error),
+	}
 	let settings = read(tx, tenant).await?;
 	let mut providers = std::collections::BTreeSet::new();
 	for reference in std::iter::once(&settings.active).chain(settings.pending.as_ref()) {
