@@ -177,7 +177,7 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown(
 			.fetch_one(store.pool.fixture_driver())
 			.await
 			.unwrap();
-	assert_eq!(key, (run.node.clone(), thread.id));
+	assert_eq!(key, (run.node.as_str().to_owned(), thread.id));
 
 	let expected = (
 		"completed".to_owned(),

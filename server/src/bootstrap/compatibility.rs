@@ -22,7 +22,7 @@ pub async fn migrate(settings: &ProjectSettings) -> Result<()> {
 		"migrations-dir".into(),
 		tree.path().to_string_lossy().into_owned(),
 	);
-	for (alias, url) in cell_databases(settings, config.database_url) {
+	for (alias, url) in cell_databases(settings, config.database_url)? {
 		context.set_option("database".into(), url);
 		super::migrations::run(&context)
 			.await
@@ -35,7 +35,7 @@ pub async fn migrate(settings: &ProjectSettings) -> Result<()> {
 pub async fn require_migrated(settings: &ProjectSettings) -> Result<()> {
 	let config = Config::from_settings(settings)?;
 	let roots = super::build::current().migration_roots(&settings.core.base_dir);
-	for (alias, url) in cell_databases(settings, config.database_url) {
+	for (alias, url) in cell_databases(settings, config.database_url)? {
 		super::migrations::require_current(&url, &roots)
 			.await
 			.map_err(|error| {
@@ -45,13 +45,13 @@ pub async fn require_migrated(settings: &ProjectSettings) -> Result<()> {
 	Ok(())
 }
 
-fn cell_databases(settings: &ProjectSettings, default_url: String) -> Vec<(&str, String)> {
+fn cell_databases(settings: &ProjectSettings, default_url: String) -> Result<Vec<(&str, String)>> {
 	let databases = &settings.core.databases;
 	let mut cells = vec![("default", default_url)];
-	for alias in super::migrations::cell_aliases(databases.keys()) {
+	for alias in super::migrations::cell_aliases(databases.keys())? {
 		cells.push((alias, databases[alias].to_url()));
 	}
-	cells
+	Ok(cells)
 }
 
 pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {

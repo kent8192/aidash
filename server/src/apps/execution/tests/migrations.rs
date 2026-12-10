@@ -540,6 +540,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0134_task_pod_capacity"),
 	("identity", "0135_topology_max_rounds"),
 	("identity", "0156_cell_directory"),
+	("identity", "0157_cell_names"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -830,7 +831,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0117_merge_topology_and_memory_queries"]);
-	assert_eq!(head("identity"), ["0156_cell_directory"]);
+	assert_eq!(head("identity"), ["0157_cell_names"]);
 	assert_eq!(head("execution"), ["0274_execution_cell_keys"]);
 	assert_eq!(
 		head("knowledge"),
@@ -1068,8 +1069,31 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	}
 
 	let pool = second.connection.clone().into_postgres().unwrap();
+	sqlx::query("INSERT INTO cell_directory_cells VALUES ('east-1')")
+		.execute(&pool)
+		.await
+		.unwrap();
+	for invalid in ["", "Upper", "a.b", "-east", "east-", &"a".repeat(64)] {
+		let error = sqlx::query("INSERT INTO cell_directory_cells VALUES ($1)")
+			.bind(invalid)
+			.execute(&pool)
+			.await
+			.unwrap_err();
+		assert_eq!(
+			error.as_database_error().unwrap().code().as_deref(),
+			Some("23514")
+		);
+	}
+	let rename = sqlx::query("UPDATE cell_directory_cells SET name='west-1' WHERE name='east-1'")
+		.execute(&pool)
+		.await
+		.unwrap_err();
+	assert_eq!(
+		rename.as_database_error().unwrap().code().as_deref(),
+		Some("23514")
+	);
 	let removed = sqlx::query(
-		"DELETE FROM reinhardt_migrations WHERE app='identity' AND name='0156_cell_directory'",
+		"DELETE FROM reinhardt_migrations WHERE app='identity' AND name='0157_cell_names'",
 	)
 	.execute(&pool)
 	.await

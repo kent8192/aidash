@@ -144,9 +144,9 @@ async fn initialize_as(
 			let mut store = Store::from_process_pools(pools, config.deployment.clone()).await?;
 			let databases = &settings.core.databases;
 			store.cells = Arc::new(crate::database::cells::Cells::new(
-				migrations::cell_aliases(databases.keys())
+				migrations::cell_aliases(databases.keys())?
 					.into_iter()
-					.map(|alias| (alias.to_owned(), databases[alias].to_url())),
+					.map(|alias| (alias["cell_".len()..].to_owned(), databases[alias].to_url())),
 			));
 			let scope = aidash_application::tenancy::TenancyScope::Deployment(
 				aidash_application::tenancy::DeploymentScopeReason::DeploymentAdministratorList,
