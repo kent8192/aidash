@@ -447,7 +447,8 @@ impl AgentBindings {
 				"workspace_read" if matches!(mode, 0 | 3 | 4 | 5) => &["1.0.0", "1.0.1", "1.1.0"],
 				"workspace_message" if matches!(mode, 0 | 5) => &["1.0.0", "1.0.1", "1.1.0"],
 				"workspace_search" if matches!(mode, 0 | 5) => &["1.0.0", "1.1.0"],
-				"file_read" | "file_search" | "attachment_copy" => &["1.0.0", "1.0.1"],
+				"file_read" => &["1.0.0", "1.0.1", "1.1.0", "1.2.0"],
+				"file_search" | "attachment_copy" => &["1.0.0", "1.0.1"],
 				"thread_read" | "thread_search" | "thread_message" => &["1.0.0"],
 				_ => &[],
 			};
@@ -692,9 +693,8 @@ impl QualifiedRef {
 			// tools; the versions before both are kept as legacy entries.
 			version: match operation {
 				"subnode_task" => "1.4.0",
-				"workspace_read" | "task_create" | "task_delegate" => "1.3.0",
-				"workspace_search" | "workspace_message" | "thread_read" | "file_read"
-				| "file_search" => "1.2.0",
+				"workspace_read" | "task_create" | "task_delegate" | "file_read" => "1.3.0",
+				"workspace_search" | "workspace_message" | "thread_read" | "file_search" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "memory_mutate" | "task_assign" | "workspace_wait"
 				| "duty_create" | "duty_update" => "1.1.0",

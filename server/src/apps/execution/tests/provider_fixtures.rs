@@ -80,7 +80,16 @@ async fn completion(
 		Reply::Delayed(release) => release.notified().await,
 		Reply::Completion | Reply::Final => {}
 	}
-	let choice = if respond_to_tools && body["tools"].is_array() {
+	let choice = if body
+		.pointer("/response_format/json_schema/name")
+		.and_then(Value::as_str)
+		== Some("external_agent_findings")
+	{
+		let content =
+			json!({"items":[{"kind":"decision","text":"Use the completed slides.","records":[2]}]})
+				.to_string();
+		json!({"finish_reason":"stop","message":{"content":content}})
+	} else if respond_to_tools && body["tools"].is_array() {
 		json!({"finish_reason":"tool_calls","message":{"content":null,"tool_calls":[{
 			"id":"call-1","type":"function","function":{"name":"read","arguments":"{\"path\":\"notes\"}"}
 		}]}})

@@ -84,14 +84,11 @@ fn validate_pending(document: &ReferenceDocument) -> Result<()> {
 	if !document.text.is_empty()
 		|| document.pages.is_some()
 		|| !document.bookmarks.is_empty()
-		|| !matches!(
-			document.media_type.as_str(),
-			"application/pdf"
-				| "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-				| "text/plain"
-		) {
+		|| document.media_type != "text/plain"
+			&& !crate::capabilities::extraction::visual_document(&document.media_type)
+	{
 		return Err(Error::Invalid(
-			"an uploaded reference document must be a PDF, an XLSX workbook or UTF-8 text".into(),
+			"an uploaded reference document must be PDF, DOCX, PPTX, XLSX or UTF-8 text".into(),
 		));
 	}
 	Ok(())
@@ -476,18 +473,17 @@ fn validate_text(d: &ReferenceDocument) -> Result<()> {
 	if d.name.contains('\0') || d.text.contains('\0') {
 		return Err(Error::Invalid("reference document names and text must not contain NUL characters; decode text as UTF-8 before upload".into()));
 	}
-	let pdf = d.media_type == "application/pdf";
+	let visual = d.media_type == "application/pdf"
+		|| (d.original.is_some()
+			&& crate::capabilities::extraction::visual_document(&d.media_type));
 	if d.name.trim().is_empty()
 		|| d.name.len() > 255
-		|| (!pdf && d.text.trim().is_empty())
-		|| !matches!(
-			d.media_type.as_str(),
-			"application/pdf"
-				| "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-				| "text/plain"
-		) {
+		|| (!visual && d.text.trim().is_empty())
+		|| d.media_type != "text/plain"
+			&& !crate::capabilities::extraction::visual_document(&d.media_type)
+	{
 		return Err(Error::Invalid(
-			"invalid or empty reference document: use a PDF, an XLSX workbook or UTF-8 text".into(),
+			"invalid or empty reference document: use PDF, DOCX, PPTX, XLSX or UTF-8 text".into(),
 		));
 	}
 	if d.bookmarks.iter().any(|bookmark| {

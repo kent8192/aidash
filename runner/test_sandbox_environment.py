@@ -22,6 +22,10 @@ class SandboxEnvironmentTest(unittest.TestCase):
         allowlist = environment_allowlist()
         self.assertTrue({"UV_PYTHON_DOWNLOADS", "UV_PYTHON"} <= allowlist)
 
+    def test_allowlist_passes_the_office_node_modules(self):
+        # The image's NODE_PATH lets Office Skill generators find their packages.
+        self.assertIn("NODE_PATH", environment_allowlist())
+
     def test_allowlist_excludes_credentials(self):
         for name in environment_allowlist():
             for marker in ("TOKEN", "SECRET", "PASSWORD", "KEY", "CREDENTIAL"):

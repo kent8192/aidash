@@ -116,6 +116,7 @@ impl ReceiptOutputScope for Scope<'_> {
 				digest: self.operation.digest.clone(),
 				runner_instance: self.operation.runner_instance.clone(),
 				uncertain: true,
+				external_agent: false,
 			},
 		) || current.area_id != self.operation.area_id
 			|| current.epoch != self.operation.epoch

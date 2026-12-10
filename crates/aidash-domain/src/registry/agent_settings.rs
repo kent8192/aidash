@@ -219,6 +219,7 @@ impl AgentConfig {
 			"apply_patch" => self.core_capabilities.patch = true,
 			"file_share" => self.core_capabilities.sharing = true,
 			"outbound_get" => self.core_capabilities.outbound = true,
+			crate::external_agent::TOOL => self.core_capabilities.external_agent = true,
 			_ => {}
 		}
 	}

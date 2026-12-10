@@ -340,6 +340,7 @@ for (const locale of ["en-US", "ja-JP"]) {
   test(`SVG agent graph fits labels in the current viewport using the keyboard in ${locale}`, async ({
     page,
   }) => {
+    await page.clock.install();
     if (locale === "ja-JP")
       await page.setViewportSize({ width: 390, height: 844 });
     const { errors, requests } = await setup(page, locale);
@@ -377,15 +378,24 @@ for (const locale of ["en-US", "ja-JP"]) {
       "/api/session",
       "/api/discover",
       "/api/events/stream",
+      "/api/capabilities/approvals",
       // Original references poll while their extraction runs.
       "/api/references",
     ]);
     const resourceRequests = () =>
       requests.filter((path) => !backgroundPaths.has(path));
     const requestCount = resourceRequests().length;
+    const approvalRequests = () =>
+      requests.filter((path) => path === "/api/capabilities/approvals");
+    const approvalCount = approvalRequests().length;
     await fit.focus();
     await fit.press("Space");
     await expectSvgFitted(canvas);
+    // Cross an inbox poll while measuring camera input, even on fast runners.
+    await page.clock.runFor(5000);
+    await expect
+      .poll(() => approvalRequests().length)
+      .toBeGreaterThan(approvalCount);
     const after = await graph.locator("[data-camera]").evaluate((element) => {
       const box = element.getBoundingClientRect();
       return {

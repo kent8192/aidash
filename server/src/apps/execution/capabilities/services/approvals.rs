@@ -77,11 +77,14 @@ pub(crate) async fn decide(
 	access: &mut Access,
 	id: Uuid,
 	input: ApprovalDecision,
-) -> Result<Value> {
+) -> Result<(
+	Value,
+	Option<crate::apps::execution::repositories::approvals::ExternalAgentWait>,
+)> {
 	let mut scope = crate::bootstrap::approval_scope(Some(store), access);
 	let result =
 		aidash_application::capabilities::approvals::decide(&mut scope, id, input.into()).await?;
-	Ok(result)
+	Ok((result, scope.external_agent_wait))
 }
 /// The kind of the approval record `id` names, among those a revocation can
 /// end: an outbound read and a Tool call approval.

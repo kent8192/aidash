@@ -272,3 +272,61 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 }
 
 mod final_completion;
+
+/// Lease renewal and expiry touch Pods by id. They must first wait for the Space
+/// lock that placement holds, otherwise a Pod row held here and a Space-wide row
+/// lock held there form a cycle (#1459).
+#[rstest::rstest]
+#[tokio::test]
+async fn lease_paths_take_the_space_lock_before_pod_rows(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let scope = db.tenant("acme").await;
+	let store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://pod-lock-order").unwrap(),
+	)
+	.await
+	.unwrap();
+	let space = Uuid::new_v4();
+	let mut seed = store.control_pool.begin(&scope).await.unwrap();
+	let pod = TaskPod::build()
+		.id(Uuid::new_v4())
+		.tenant("acme".to_owned())
+		.scratch_space_id(space)
+		.layer_id(None)
+		.task_id(None)
+		.generation(1)
+		.state("provisioning".to_owned())
+		.image("host/image".to_owned())
+		.cpu_millis(1000)
+		.memory_bytes(1 << 30)
+		.storage_bytes(0)
+		.lease_expires_at(Some(Utc::now()))
+		.last_active_at(Utc::now())
+		.finish();
+	TaskPod::objects()
+		.insert_with_executor(&mut *seed, &pod)
+		.await
+		.unwrap();
+	seed.commit().await.unwrap();
+
+	let mut placement = store.control_pool.begin(&scope).await.unwrap();
+	lock_space(&mut *placement, "acme", space).await.unwrap();
+	let mut lease = store.control_pool.begin(&scope).await.unwrap();
+	let pods = [pod];
+	{
+		let waiting = lock_pod_spaces(&mut *lease, &pods);
+		tokio::pin!(waiting);
+		// The Space lock is held, so the lease path must still be waiting. A slow
+		// machine can only make this check pass more easily, never fail it.
+		assert!(
+			tokio::time::timeout(std::time::Duration::from_millis(300), &mut waiting)
+				.await
+				.is_err()
+		);
+		placement.commit().await.unwrap();
+		waiting.await.unwrap();
+	}
+	lease.commit().await.unwrap();
+}
+mod stint_rebase;

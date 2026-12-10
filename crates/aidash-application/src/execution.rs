@@ -992,7 +992,15 @@ impl FrameworkResult {
 					output["status"].as_str(),
 					Some("prepared" | "submitted" | "running" | "cancelling")
 				);
-				let default_wait = if input["background"] == true { 0 } else { 300 };
+				let default_wait = if contract.authorization.requirements.contains(
+					&aidash_domain::tool::AuthorizationRequirement::ExternalAgentDirection,
+				) {
+					5
+				} else if input["background"] == true {
+					0
+				} else {
+					300
+				};
 				let seconds = i64::try_from(
 					input["wait_seconds"]
 						.as_u64()

@@ -5,3 +5,7 @@ pandas==3.0.6
 matplotlib==3.11.2
 openpyxl==3.1.5
 pypdf==6.19.0
+defusedxml==0.7.1
+lxml==6.2.1
+markitdown[docx,pptx,xlsx]==0.1.10
+python-pptx==1.0.2

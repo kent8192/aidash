@@ -1163,11 +1163,9 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 			.history
 			.iter()
 			.filter_map(|entry| match &entry.event {
-				aidash_domain::context::ContextEvent::MemoryRecall {
-					sources,
-					unavailable: false,
-					..
-				} => Some(sources.as_slice()),
+				aidash_domain::context::ContextEvent::MemoryRecall { sources, .. } => {
+					Some(sources.as_slice())
+				}
 				_ => None,
 			})
 			.flatten()
@@ -1312,7 +1310,46 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		drop(provider);
 		return;
 	}
-	if delivery == "commit_failure" || accepted_save_rejected {
+	if delivery == "commit_failure" {
+		// The Run-start recall never degrades (#1450): the injected commit failure
+		// is not transient, so it fails the Starting step and the Run, and the
+		// model is never called.
+		let frames = captured.lock().unwrap().clone();
+		assert!(frames.is_empty(), "the model must not run: {frames:?}");
+		let stored = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let reads: Vec<Uuid> = aidash_server::database::native::query_scalar(
+			&Query::select()
+				.column("unit_id")
+				.from("memory_run_reads")
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(f.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+		assert!(
+			reads.is_empty(),
+			"a rejected recall commit leaves no read: {reads:?}"
+		);
+		assert!(
+			!stored.context.history.iter().any(|entry| matches!(
+				entry.event,
+				aidash_domain::context::ContextEvent::MemoryRecall { .. }
+			)),
+			"a failed recall is not recorded as a recall"
+		);
+		assert!(
+			stored
+				.error
+				.as_deref()
+				.is_some_and(|error| error.contains("fixture context")),
+			"the injected recall failure must be observed: {:?}",
+			stored.error
+		);
+		drop(provider);
+		return;
+	}
+	if accepted_save_rejected {
 		let frames = captured.lock().unwrap().clone();
 		assert_eq!(frames.len(), 1, "the model was called exactly once");
 		let stored = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
@@ -1326,56 +1363,26 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		.scalar_all(f.store.pool.in_scope(&TEST_FIXTURE))
 		.await
 		.unwrap();
-		if delivery == "commit_failure" {
-			assert!(
-				reads.is_empty(),
-				"a rejected recall commit leaves no read: {reads:?}"
-			);
-			assert!(
-				stored.context.history.iter().any(|entry| matches!(
-					entry.event,
-					aidash_domain::context::ContextEvent::MemoryRecall {
-						unavailable: true,
-						..
-					}
-				)),
-				"the injected recall failure must be observed"
-			);
-		} else {
-			assert_eq!(
-				reads,
-				vec![id],
-				"the successful Run-start recall remains durable"
-			);
-		}
-		if accepted_save_rejected {
-			assert_eq!(
-				frames[0]["snapshot"]["memory_recall"]["facts"][0]["id"],
-				json!(id)
-			);
-			assert!(
-				stored.context.source_deliveries.is_empty(),
-				"a rejected model response adopts no source deliveries"
-			);
-			assert!(
-				!stored.context.history.iter().any(|entry| matches!(
-					entry.event,
-					aidash_domain::context::ContextEvent::Assistant { .. }
-				)),
-				"a rejected model response is not journaled"
-			);
-		} else {
-			assert_eq!(
-				frames[0]["snapshot"]["memory_recall"]["status"],
-				"unavailable"
-			);
-			assert!(
-				!frames[0].to_string().contains("Use the subway in Tokyo"),
-				"unavailable memory must not disclose its facts"
-			);
-			assert_eq!(stored.control, aidash_domain::RunControl::Active);
-			assert_eq!(stored.error, None, "optional recall must not stop the Run");
-		}
+		assert_eq!(
+			reads,
+			vec![id],
+			"the successful Run-start recall remains durable"
+		);
+		assert_eq!(
+			frames[0]["snapshot"]["memory_recall"]["facts"][0]["id"],
+			json!(id)
+		);
+		assert!(
+			stored.context.source_deliveries.is_empty(),
+			"a rejected model response adopts no source deliveries"
+		);
+		assert!(
+			!stored.context.history.iter().any(|entry| matches!(
+				entry.event,
+				aidash_domain::context::ContextEvent::Assistant { .. }
+			)),
+			"a rejected model response is not journaled"
+		);
 		if delivery == "accepted_save_failure" {
 			assert!(
 				stored

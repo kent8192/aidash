@@ -30,6 +30,18 @@ export const desktop = {
   planWait: (id: string, authorizationUrl: string) =>
     command<string>("plan_wait", { id, authorizationUrl }),
   planCancel: (id: string) => command<void>("plan_cancel", { id }),
+  externalAgentSignInWait: (
+    id: string,
+    harness: string,
+    authorizationUrl: string,
+  ) =>
+    command<string>("external_agent_sign_in_wait", {
+      id,
+      harness,
+      authorizationUrl,
+    }),
+  externalAgentSignInCancel: (id: string) =>
+    command<void>("external_agent_sign_in_cancel", { id }),
   openPreviewUrl: (url: string) => command<void>("open_preview_url", { url }),
   openRemotePreview: (run: string, target: Record<string, unknown>) =>
     command<void>("open_remote_preview", { run, target }),

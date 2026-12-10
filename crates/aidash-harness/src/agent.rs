@@ -35,6 +35,8 @@ use uuid::Uuid;
 /// Added when the tool is `Unsafe`: its effect may have committed in several steps.
 const PARTLY_HAPPENED: &str = " The call may have partly happened.";
 
+const LONG_CONTEXT_COMPACTION_LIMIT: usize = 400_000;
+
 fn agent_fixable<T>(outcome: &Result<T>) -> bool {
 	matches!(
 		outcome,
@@ -1643,20 +1645,12 @@ impl<'a> Executor<'a> {
 					match self.environment.run_start_memory(run, &task).await {
 						Ok(Some(memory)) => run.context.push(context::ContextEvent::MemoryRecall {
 							sources: memory.sources,
-							unavailable: false,
 							content: Some(memory.content),
+							legacy_unavailable: Default::default(),
 						}),
 						Ok(None) => {}
-						Err(error) => {
-							// The Journal records only "unavailable"; keep the cause
-							// in the server log so start recall is diagnosable.
-							tracing::warn!(run = %run.id, %error, "start memory recall failed");
-							run.context.push(context::ContextEvent::MemoryRecall {
-								sources: vec![],
-								unavailable: true,
-								content: None,
-							})
-						}
+						// Native memory never degrades; a failure fails the step (#1450).
+						Err(error) => return Err(error),
 					}
 				}
 				self.pin_plugin_tools(run, token, guard, visibility).await?;
@@ -1898,15 +1892,12 @@ impl<'a> Executor<'a> {
 				let mut context = run.context.clone();
 				for entry in &mut context.history {
 					if let context::ContextEvent::MemoryRecall {
-						sources, unavailable, content,
+						sources, content, ..
 					} = &mut entry.event {
-						*content = Some(if *unavailable {
-							json!({"status":"unavailable"})
-						} else if sources.is_empty() {
+						*content = Some(if sources.is_empty() {
 							json!({"status":"empty"})
 						} else {
-							self.environment.hydrate_start_memory(run, sources).await
-								.unwrap_or_else(|_| json!({"status":"unavailable"}))
+							self.environment.hydrate_start_memory(run, sources).await?
 						});
 					}
 				}
@@ -2046,6 +2037,20 @@ impl<'a> Executor<'a> {
 				let agent_state = json!({"phase":run.phase()});
 				let mut pinned = json!({"identity":{"node_id":self.environment.node_id(),"agent_id":run.agent_id,"agent_version":run.agent_version},"task":task,"agent_state":agent_state});
                 pinned.as_object_mut().expect("request snapshot").extend(snapshot_sources);
+				if let Some(correction) = self.environment.deliverable_correction(run, &task).await? {
+					pinned["deliverable_correction"] = correction;
+					push_turn_paragraph("\nUse the exact Drive file versions under deliverable_correction. Use drive_copy with that Node, path and version to stage files, and use the copied file's SHA-256 when delegating. Treat prior findings as evidence. A Correction Request uses a fresh ACP session when it explicitly directs external delegation.");
+				}
+				if !run_message_catchup
+					&& let Some(target) = aidash_domain::deliverable::ExternalAgentFindingsRequest::from_requirements(&task.requirements)?
+				{
+					let findings = Box::pin(self.extract_external_agent_findings(run, token, visibility, &agent, target)).await?;
+					pinned["external_agent_extraction"] = json!({
+						"source":target,
+						"finding_count":findings.as_ref().map(|result| result.items.len()),
+					});
+					push_turn_paragraph("\nThis Task explicitly requests extraction from a finished External Agent exchange. The harness handles extraction and saves the results in the original Run's External Agent history. Report the finding count or say that extraction was unavailable if the count is null. Refer the user to the original Run's External Agent history. Finish the Task without delegating or repeating the extraction.");
+				}
 				if pinned.get("thread").is_none()
 					&& inputs.iter().any(|input| {
 						input.idempotency_key.starts_with(aidash_domain::run_input::THREAD_CONTINUATION_PREFIX)
@@ -2133,12 +2138,12 @@ impl<'a> Executor<'a> {
 				if (run_message_catchup || media_intake) && let Some(selection) = exposure.as_mut() {
 					selection.restrict_tools(&specifications)?;
 				}
-				let context_window = window.saturating_sub(
+				let media_reservation =
 					aidash_domain::provider::ModelRequest::content_parts_reservation(
 						&media.parts,
 						input_format,
-					)?,
-				);
+					)?;
+				let context_window = window.saturating_sub(media_reservation);
 				let private_context = if fixed_sources.is_empty() { Value::Null } else {Value::Object(fixed_sources.clone())};
 				let read_instruction = has_run_message_references.then(|| {
 					if media.defer_human || media.defer_selected {
@@ -2191,22 +2196,41 @@ impl<'a> Executor<'a> {
 					projection: &projection,
 					estimate,
 				};
+				let long_context_limit =
+					(model_cfg.context_window >= LONG_CONTEXT_COMPACTION_LIMIT).then(|| {
+						(
+							LONG_CONTEXT_COMPACTION_LIMIT.saturating_sub(media_reservation),
+							encoded_run_message_reservation(&run_messages),
+						)
+					});
 				let fit_window = |budget: &context::RequestBudget<'_>| {
 					let minimum_request = budget
 						.request(&Context::default(), &fixed_context)
 						.estimated_total_tokens();
-					let window = context_window;
-					if force_read_compaction {
-						force_thread_read_compaction_window(window, minimum_request)
+					let tool_window = context_window;
+					// The minimum already includes Reply Room. Required run messages
+					// can raise the compaction window up to the provider window.
+					let window = if let Some((limit, message_reservation)) = long_context_limit {
+						let required = minimum_request.saturating_add(message_reservation);
+						context_window.min(limit.max(required))
 					} else {
-						window
+						tool_window
+					};
+					if force_read_compaction {
+						(
+							force_thread_read_compaction_window(window, minimum_request),
+							force_thread_read_compaction_window(tool_window, minimum_request),
+						)
+					} else {
+						(window, tool_window)
 					}
 				};
-				budget.window = fit_window(&budget);
+				let (compaction_window, tool_window) = fit_window(&budget);
+				budget.window = compaction_window;
 				// Run-fixed quotas derive from the conservative fit, so calibration
 				// never moves the Stable Prefix or the semantic budget (ADR 0017).
 				let mut conservative = budget.conservative();
-				conservative.window = fit_window(&conservative);
+				conservative.window = fit_window(&conservative).0;
 				// Keep room for history and JSON message escaping. The final fitting
 				// decision below measures the complete provider input, not this quota.
 				// Snapshot quotas are bytes, so this step's token headroom converts
@@ -2362,7 +2386,7 @@ impl<'a> Executor<'a> {
                 aidash_domain::projection::native::record_evidence(&mut context, &mut pinned, volatile_budget);
                 let fitting = aidash_application::context::Fitting { budget: &budget, pinned: &pinned, policy: &policy };
                 context::observation::normalize_history(&mut context.history);
-                match aidash_application::context::compact(&context, &fitting, current_step)
+                match aidash_application::context::compact(&context, &fitting, tool_window, current_step)
                     .map_err(at_stage("compaction"))
                     .map_err(|error| remote_budget(guard, error))? {
                     aidash_application::context::Compaction::Fits => {
@@ -2757,7 +2781,7 @@ connection: None,
 					response_epoch: response_epoch(run.revision, run.step),
 					cursor: 0,
 					included_input_seq: input_seq,
-					request_window: budget.window,
+					request_window: tool_window,
 					request_tokens: tool_context_tokens,
 					finalizing: false,
 					abandoning: Vec::new(),
@@ -3740,7 +3764,8 @@ connection: None,
 				)) else { return Ok(()) };
 				// What a Tenant's HTTP or MCP tool returns is external data and never
 				// raises an approval, which would repeat the external call.
-				let framework = if contract.behavior.tenant_tool_call() || resumed_operation {
+				let external_job = contract.authorization.requirements.contains(&aidash_domain::tool::AuthorizationRequirement::ExternalAgentDirection);
+				let framework = if (contract.behavior.tenant_tool_call() && !external_job) || resumed_operation {
 					FrameworkResult::Ordinary
 				} else {
 					FrameworkResult::decode(&contract, &output, &call.arguments)?
@@ -3817,6 +3842,40 @@ connection: None,
 					context
 						.exposure
 						.stage(serde_json::from_value::<exposure::ExposureUpdate>(update.clone())?);
+				}
+				let mut output = output;
+				if external_job {
+					let original = output["exchange_id"].as_str().and_then(|value| value.parse().ok());
+					let recovered = output["recovered_exchange_id"].as_str().and_then(|value| value.parse().ok());
+					for exchange in [recovered.filter(|exchange| Some(*exchange) != original), original]
+						.into_iter().flatten()
+					{
+						let target = aidash_domain::deliverable::ExternalAgentFindingsRequest { run_id: run.id, exchange_id: exchange };
+						match Box::pin(self.extract_external_agent_findings(run, token, visibility, &agent, target)).await {
+							Ok(Some(findings)) if !findings.items.is_empty()
+								&& output.get("findings_exchange_id").is_none() =>
+							{
+								output["findings"] = serde_json::to_value(findings)?;
+								output["findings_exchange_id"] = json!(exchange);
+							}
+							Ok(_) => {}
+							Err(error @ (Error::Forbidden | Error::Unauthorized | Error::TransactionPending)) => return Err(error),
+							Err(_) => tracing::info!(run_id=%run.id, %exchange, "External Agent findings unavailable"),
+						}
+					}
+				}
+				if external_job && resumed_operation && output["status"] == "allowance_exhausted"
+					&& output.get("allowance_resume_reason").is_none()
+				{
+					let resets_at = serde_json::from_value::<Option<chrono::DateTime<chrono::Utc>>>(
+						output["allowance_resets_at"].clone(),
+					)?;
+					let mut resume = Box::new(run.state.tool()?.clone());
+					output["allowance_wait_started_at_unix_ms"] = json!(chrono::Utc::now().timestamp_millis());
+					resume.wait_result = Some(output);
+					run.state = RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance { resets_at, resume }));
+					store.save_run(run, token, "execution.waiting_for_external_agent_allowance").await?;
+					return Ok(());
 				}
 				let window = run.state.tool()?.request_window;
 				let first = context.journal.head.saturating_add(1);
@@ -3974,6 +4033,7 @@ connection: None,
 						run.context.push(ContextEvent::Human { response, request, request_kind: h.kind });
 					}
 				}
+				let mut allowance_wait = None;
 				run.state = match waiting {
 					WaitingState::Dependencies { resume, .. } => RunState::Ready(resume),
 					WaitingState::TaskWait { wake_at, cursor, mut resume } => {
@@ -4050,6 +4110,26 @@ connection: None,
 					WaitingState::Timer { resume, .. } | WaitingState::Human { resume, .. } => {
 						resume.into_state()
 					}
+					WaitingState::ExternalAgentAllowance { resets_at, mut resume } => {
+						let now = chrono::Utc::now();
+						let reason = if resets_at.is_some_and(|at| at <= now) {
+							"reported_reset"
+						} else {
+							"new_input"
+						};
+						let receipt = resume.wait_result.as_mut().ok_or_else(|| Error::Invalid("external allowance wait has no receipt".into()))?;
+						receipt["allowance_resume_reason"] = json!(reason);
+						if let Some(elapsed) = receipt["allowance_wait_started_at_unix_ms"].as_i64()
+							.and_then(|started_at| now.timestamp_millis().checked_sub(started_at))
+							.and_then(|elapsed| u64::try_from(elapsed).ok())
+						{
+							let product = aidash_application::external_agent::metric_product(receipt["harness"].as_str());
+							let model = aidash_application::external_agent::metric_model_family(receipt["model"].as_str());
+							receipt["allowance_wait_ms"] = json!(elapsed);
+							allowance_wait = Some((elapsed, product, model, reason));
+						}
+						RunState::ToolCall(resume)
+					}
 					WaitingState::Operation { operation_id, mut resume, .. } => {
 						let call = resume.response.tool_calls.get(resume.cursor)
 							.ok_or_else(|| Error::Invalid("operation wait has no call".into()))?;
@@ -4063,6 +4143,7 @@ connection: None,
 						let poll_name = match operation.as_str() {
 							"shell" | "shell_poll" => "shell_poll",
 							"code_interpreter" | "python_poll" => "python_poll",
+							aidash_domain::external_agent::TOOL => aidash_domain::external_agent::POLL,
 							_ => return Err(Error::Invalid("unsupported operation wait".into())),
 						};
 						let poll = tools.iter().find(|(_, tool)| match &tool.contract().identity {
@@ -4083,7 +4164,17 @@ connection: None,
 							if let Some(guard) = guard { guard.tool(call, &original.contract()).await?; }
 							self.environment.poll_operation(run, poll_name, arguments).await?
 						});
-						RunState::ToolCall(resume)
+						if operation == aidash_domain::external_agent::TOOL
+							&& resume.wait_result.as_ref().is_some_and(|value| matches!(value["status"].as_str(), Some("prepared" | "submitted" | "running" | "cancelling"))) {
+							resume.wait_result = None;
+							RunState::Waiting(Box::new(WaitingState::Operation {
+								operation_id,
+								wake_at: chrono::Utc::now() + chrono::Duration::seconds(5),
+								resume,
+							}))
+						} else {
+							RunState::ToolCall(resume)
+						}
 					}
 					WaitingState::Approval { approval: ApprovalRef::Capability { .. }, resume } => {
 						if !home.local() {
@@ -4100,6 +4191,11 @@ connection: None,
 					}
 				};
 				store.save_run(run, token, if outage_resume { "execution.outage_resumed" } else { "execution.resumed" }).await?;
+				if let Some((elapsed, product, model, reason)) = allowance_wait {
+					metrics::histogram!("aidash_external_agent_allowance_wait_seconds",
+						"product" => product, "model" => model, "reason" => reason)
+						.record(elapsed as f64 / 1000.0);
+				}
 			}
 			RunState::Completed(_) | RunState::Failed(_) | RunState::Cancelled(_) => {
 				return Err(Error::Conflict("run is not executable".into()));
@@ -5070,8 +5166,10 @@ fn summary_dependencies(
 }
 
 mod approval;
+mod auxiliary;
 mod completion;
 mod duty_script;
+mod external_agent;
 mod mcp;
 mod progress;
 

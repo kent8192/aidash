@@ -164,6 +164,13 @@ spec:
           podSelector:
             matchExpressions: [{ key: aidash-canary, operator: Exists }]
         {{- end }}
+        {{- if .Values.execution.runner.externalAgentJobs.enabled }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ include "aidash.sandboxNamespace" . | quote }}
+          podSelector:
+            matchLabels: { aidash-external-agent: "true" }
+        {{- end }}
         - podSelector:
             matchLabels:
               app.kubernetes.io/instance: {{ .Release.Name | quote }}

@@ -29,6 +29,10 @@ pub const SANDBOXED_GROUPS: &[(&str, &[&str])] = &[
 	// Approving this group lets Agent Plugins' stdio MCP servers run in the
 	// Run's Execution Pod (ADR 0073).
 	("mcp_stdio", &["mcp_stdio"]),
+	(
+		aidash_domain::external_agent::GROUP,
+		&[aidash_domain::external_agent::TOOL],
+	),
 	// The Agent Browser (ADR 0163): the pinned Playwright MCP tools and the handover. Its
 	// bundle is `aidash.bundle.browser`. The names are `aidash_domain::browser::FORWARDED_TOOLS`
 	// and `HANDOVER_TOOL`, which a test compares.

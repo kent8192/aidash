@@ -86,6 +86,7 @@ pub struct Store {
 	pub(crate) scratch_upload_pool: Pool,
 	pub(crate) scratch_upload_slots: std::sync::Arc<tokio::sync::Semaphore>,
 	pub deployment: aidash_domain::nodes::DeploymentId,
+	pub offering: aidash_domain::offering::Offering,
 	pub semantic_client: reqwest::Client,
 	/// Model and embedding clients: `semantic_client` for Provider Catalog
 	/// endpoints and permitted private origins, a public-only one for every
@@ -613,6 +614,7 @@ impl Store {
 			scratch_upload_pool,
 			scratch_upload_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(SCRATCH_UPLOADS)),
 			deployment,
+			offering: aidash_domain::offering::Offering::SelfHosted,
 			semantic_client: provider_clients.direct.clone(),
 			provider_clients,
 			plugin_sessions: plugin_sessions(&keyless, &tool_clients),
@@ -694,6 +696,10 @@ impl Store {
 		floor: aidash_domain::data_protection::Floor,
 	) -> Self {
 		self.data_protection_floor = floor;
+		self
+	}
+	pub fn with_offering(mut self, offering: aidash_domain::offering::Offering) -> Self {
+		self.offering = offering;
 		self
 	}
 	pub fn with_capacity(mut self, capacity: aidash_domain::capacity::DeploymentCapacity) -> Self {
@@ -802,6 +808,7 @@ impl Store {
 			scratch_upload_pool: self.scratch_upload_pool.clone(),
 			scratch_upload_slots: self.scratch_upload_slots.clone(),
 			deployment: self.deployment.clone(),
+			offering: self.offering,
 			semantic_client: self.semantic_client.clone(),
 			provider_clients: self.provider_clients.clone(),
 			tool_clients: self.tool_clients.clone(),
@@ -881,6 +888,7 @@ impl Store {
 				.with_memory_recovery(self.control_pool.memory_recovery())
 				.with_dashboard_policy(self.control_pool.dashboard_policy()),
 			deployment: self.deployment.clone(),
+			offering: self.offering,
 			semantic_client: self.semantic_client.clone(),
 			provider_clients: self.provider_clients.clone(),
 			tool_clients: self.tool_clients.clone(),
@@ -1269,14 +1277,48 @@ impl Store {
 		key: Option<&str>,
 		duty: Option<DutyTaskStart>,
 	) -> Result<Task> {
+		if aidash_domain::deliverable::CorrectionRequest::from_requirements(&input.requirements)?
+			.is_some()
+			|| aidash_domain::deliverable::ExternalAgentFindingsRequest::from_requirements(
+				&input.requirements,
+			)?
+			.is_some()
+		{
+			return Err(Error::Forbidden);
+		}
+		self.insert_task_in(tx, thread, input, creator, key, duty)
+			.await
+	}
+
+	/// Workspace admission has checked the person's cited records in this transaction.
+	pub(crate) async fn create_cited_task_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		thread: Uuid,
+		input: &NewTask,
+		creator: &str,
+		key: Option<&str>,
+	) -> Result<Task> {
+		self.insert_task_in(tx, thread, input, creator, key, None)
+			.await
+	}
+
+	async fn insert_task_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		thread: Uuid,
+		input: &NewTask,
+		creator: &str,
+		key: Option<&str>,
+		duty: Option<DutyTaskStart>,
+	) -> Result<Task> {
 		nonempty(&input.title, "task title")?;
 		nonempty(&input.description, "task description")?;
 		aidash_domain::goal::validate_goal(input.goal.as_deref())?;
 		if !input.requirements.is_object() {
 			return Err(Error::Invalid("requirements must be an object".into()));
 		}
-		let _: Search = serde_json::from_value(input.requirements.clone())
-			.map_err(|e| Error::Invalid(e.to_string()))?;
+		aidash_domain::deliverable::search_requirements(&input.requirements)?;
 		// No Task commits into a Thread being deleted (#1008).
 		crate::apps::workspaces::models::Thread::lock_live(&mut **tx, thread).await?;
 		if input.goal.is_some() {
@@ -1601,7 +1643,8 @@ impl Store {
 	) -> Result<Task> {
 		super::node_cancellations::require_task_open(&mut **tx, task.id).await?;
 		let id = task.id;
-		let mut requirements: Search = serde_json::from_value(task.requirements.clone())?;
+		let mut requirements: Search =
+			aidash_domain::deliverable::search_requirements(&task.requirements)?;
 		requirements.kind = Some("agent".into());
 		if !requirements.matches(agent) {
 			return Err(Error::Invalid(
@@ -4173,7 +4216,7 @@ impl Store {
 		Ok(())
 	}
 
-	async fn human_request_in(
+	pub(crate) async fn human_request_in(
 		&self,
 		tx: &mut dyn TransactionExecutor,
 		run: &Run,

@@ -14,6 +14,7 @@ pub(crate) fn validate_request(kind: &str, prompt: &str, run: uuid::Uuid) -> Res
 			| "MCP_ELICITATION"
 			| "MCP_CONNECTION"
 			| "BROWSER_HANDOVER"
+			| "EXTERNAL_AGENT_SIGN_IN"
 	) {
 		return Err(Error::Invalid("unknown human request kind".into()));
 	}
@@ -25,6 +26,13 @@ pub(crate) fn validate_request(kind: &str, prompt: &str, run: uuid::Uuid) -> Res
 				"BROWSER_HANDOVER prompt names another Run".into(),
 			));
 		}
+	}
+	if kind == aidash_domain::external_agent::SIGN_IN_REQUEST_KIND
+		&& external_agent_sign_in(prompt)?.run_id != run.to_string()
+	{
+		return Err(Error::Invalid(
+			"EXTERNAL_AGENT_SIGN_IN prompt names another Run".into(),
+		));
 	}
 	Ok(())
 }
@@ -44,22 +52,41 @@ pub(crate) fn validate_prompt(prompt: &str) -> Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HandoverScreen {
 	pub run_id: String,
-	pub scratch_space_id: String,
+	pub scratch_space_id: uuid::Uuid,
 	pub screen_token: String,
 }
 
-/// Parse a `BROWSER_HANDOVER` prompt (`HandoverPrompt`).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct HandoverFacts {
+	pub reason: String,
+	pub run_id: String,
+	pub scratch_space_id: uuid::Uuid,
+	pub screen_token: String,
+}
+
+/// Non-secret routing metadata carried in an `EXTERNAL_AGENT_SIGN_IN` prompt
+/// (ADR 0187). The live OAuth authorization URL is never stored in the prompt;
+/// only the Run's requester may fetch it from the server.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExternalAgentSignInFacts {
+	pub reason: String,
+	pub run_id: String,
+	pub harness: aidash_domain::external_agent::Harness,
+	pub external_agent_operation: uuid::Uuid,
+	pub external_agent_job: uuid::Uuid,
+}
+
+/// Parse a `BROWSER_HANDOVER` prompt for an Agent Browser screen.
 pub(crate) fn handover_screen(prompt: &str) -> Result<HandoverScreen> {
 	let invalid = || Error::Invalid("BROWSER_HANDOVER prompt is invalid".into());
-	let facts: aidash_domain::browser::HandoverPrompt =
-		serde_json::from_str(prompt).map_err(|_| invalid())?;
+	let facts: HandoverFacts = serde_json::from_str(prompt).map_err(|_| invalid())?;
 	aidash_domain::browser::validate_reason(&facts.reason)?;
-	if facts.screen_token.len() < 16
+	if !(16..=128).contains(&facts.screen_token.len())
 		|| !facts
 			.screen_token
 			.bytes()
 			.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-		|| uuid::Uuid::parse_str(&facts.scratch_space_id).is_err()
 	{
 		return Err(invalid());
 	}
@@ -68,6 +95,22 @@ pub(crate) fn handover_screen(prompt: &str) -> Result<HandoverScreen> {
 		scratch_space_id: facts.scratch_space_id,
 		screen_token: facts.screen_token,
 	})
+}
+
+/// Parse an `EXTERNAL_AGENT_SIGN_IN` prompt.
+pub(crate) fn external_agent_sign_in(prompt: &str) -> Result<ExternalAgentSignInFacts> {
+	let invalid = || Error::Invalid("EXTERNAL_AGENT_SIGN_IN prompt is invalid".into());
+	let facts: ExternalAgentSignInFacts = serde_json::from_str(prompt).map_err(|_| invalid())?;
+	aidash_domain::browser::validate_reason(&facts.reason)?;
+	Ok(facts)
+}
+
+/// Whether an External Agent sign-in wait is still open.
+pub(crate) fn external_agent_sign_in_open(request: &HumanRequest, now: DateTime<Utc>) -> bool {
+	request.kind == aidash_domain::external_agent::SIGN_IN_REQUEST_KIND
+		&& request.response.is_none()
+		&& now
+			< request.created_at + Duration::seconds(aidash_domain::external_agent::SIGN_IN_SECONDS)
 }
 
 /// Whether a Browser Handover's wait is over without an answer: it lasts
@@ -166,6 +209,17 @@ pub(crate) fn answer(
 			return Err(Error::Conflict("BROWSER_HANDOVER_EXPIRED".into()));
 		}
 	}
+	if request.kind == aidash_domain::external_agent::SIGN_IN_REQUEST_KIND && actor != "system" {
+		if response != serde_json::json!({"done": false}) {
+			return Err(Error::Invalid(
+				"complete External Agent sign-in through the OAuth callback flow or decline with {\"done\": false}"
+					.into(),
+			));
+		}
+		if !external_agent_sign_in_open(request, Utc::now()) {
+			return Err(Error::Conflict("EXTERNAL_AGENT_SIGN_IN_EXPIRED".into()));
+		}
+	}
 	if request.kind == "MCP_ELICITATION" {
 		let prompt: Value = serde_json::from_str(&request.prompt)?;
 		let deadline: DateTime<Utc> = serde_json::from_value(prompt["answer_by"].clone())?;
@@ -234,6 +288,22 @@ mod tests {
 		assert!(validate_request("BROWSER_HANDOVER", &prompt(run), Uuid::new_v4()).is_err());
 		assert!(validate_request("BROWSER_HANDOVER", "{}", run).is_err());
 		assert!(handover_screen("not json").is_err());
+	}
+
+	#[test]
+	fn an_external_agent_sign_in_prompt_carries_only_routing_metadata() {
+		let run = Uuid::new_v4();
+		let facts = ExternalAgentSignInFacts {
+			reason: "Sign in to Antigravity using the account you want this Task to use.".into(),
+			run_id: run.to_string(),
+			harness: aidash_domain::external_agent::Harness::Antigravity,
+			external_agent_operation: Uuid::new_v4(),
+			external_agent_job: Uuid::new_v4(),
+		};
+		let prompt = serde_json::to_string(&facts).unwrap();
+		assert_eq!(external_agent_sign_in(&prompt).unwrap(), facts);
+		assert!(validate_request("EXTERNAL_AGENT_SIGN_IN", &prompt, run).is_ok());
+		assert!(validate_request("EXTERNAL_AGENT_SIGN_IN", &prompt, Uuid::new_v4()).is_err());
 	}
 
 	#[test]

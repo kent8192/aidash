@@ -70,13 +70,18 @@ pub enum Compaction {
 }
 
 /// Fit the request or plan the Summary Stage.
-pub fn compact(context: &Context, fitting: &Fitting<'_>, step: u32) -> Result<Compaction> {
+pub fn compact(
+	context: &Context,
+	fitting: &Fitting<'_>,
+	intake_window: usize,
+	step: u32,
+) -> Result<Compaction> {
 	// Recheck intake after recovery too: a crash may happen after the original
 	// was journaled but before its offloaded projection was saved.
 	let mut candidate = context.clone();
 	// Keep the reasoning mark of any placeholder this compaction may absorb (#942).
 	candidate.withhold_reasoning_after_withheld_results();
-	let mut batch = offload::intake(&mut candidate, fitting.budget.window, 1, step);
+	let mut batch = offload::intake(&mut candidate, intake_window, 1, step);
 	if fitting.fits(&candidate) {
 		if !batch.ranges.is_empty() {
 			candidate.compactions = candidate.compactions.saturating_add(1);
@@ -120,6 +125,12 @@ pub fn compact(context: &Context, fitting: &Fitting<'_>, step: u32) -> Result<Co
 		|value| fitting.size(value),
 	);
 	batch.ranges.extend(older.ranges);
+	// Keeping a larger arrival window can leave the newest turn too large
+	// even after older results have been offloaded.
+	if intake_window > fitting.budget.window && !fitting.fits(&candidate) {
+		let newest = offload::newest_results(&mut candidate, step, |value| fitting.fits(value));
+		batch.ranges.extend(newest.ranges);
+	}
 	if !batch.ranges.is_empty() || reasoning_dropped {
 		candidate.compactions = candidate.compactions.saturating_add(1);
 	}

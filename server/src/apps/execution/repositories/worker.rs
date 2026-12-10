@@ -575,11 +575,13 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			count: *count,
 			retry_after: *retry_after,
 		},
-		NativeError::External(_) | NativeError::InferenceStalled => ExecutionFailure::Inference {
-			transport: true,
-			status: None,
-			message: error.to_string(),
-		},
+		NativeError::External(_) | NativeError::Runner(_) | NativeError::InferenceStalled => {
+			ExecutionFailure::Inference {
+				transport: true,
+				status: None,
+				message: error.to_string(),
+			}
+		}
 		NativeError::ProviderRejected { status, .. } => ExecutionFailure::Inference {
 			transport: false,
 			status: Some(*status),
