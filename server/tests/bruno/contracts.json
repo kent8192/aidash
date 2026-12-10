@@ -856,6 +856,95 @@
               },
               {
                 "additionalProperties": false,
+                "description": "A Task's published Completion Message and its canonical outcome.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["deliverable"],
+                    "type": "string"
+                  },
+                  "revision": {
+                    "format": "int64",
+                    "type": "integer"
+                  }
+                },
+                "required": ["kind", "id", "revision", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A person's response to a Run's approval, confirmation or feedback request.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["human_response"],
+                    "type": "string"
+                  },
+                  "revision": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "run_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "id", "run_id", "revision", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A completed read-only invocation through an explicitly selected OAuth scope.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["external_call"],
+                    "type": "string"
+                  },
+                  "run_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "scope": {
+                    "$ref": "#/components/schemas/ExternalScope"
+                  }
+                },
+                "required": ["kind", "run_id", "key", "scope", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "file": {
+                    "$ref": "#/components/schemas/FileEvidence"
+                  },
+                  "kind": {
+                    "enum": ["drive_file"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "file"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "properties": {
                   "digest": {
                     "type": "string"
@@ -903,6 +992,44 @@
                 "type": "object"
               }
             ]
+          },
+          "ExternalScope": {
+            "additionalProperties": false,
+            "description": "One explicitly selected read-only Tool version over the Requester's own\nOAuth Connection. An unselected Connection never supplies intake.",
+            "properties": {
+              "connection": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "tool": {
+                "$ref": "#/components/schemas/EntityRef"
+              }
+            },
+            "required": ["tool", "connection"],
+            "type": "object"
+          },
+          "FileEvidence": {
+            "additionalProperties": false,
+            "description": "An immutable Drive snapshot member cited by Built-in Memory.",
+            "properties": {
+              "digest": {
+                "type": "string"
+              },
+              "drive_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "entry_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "version": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": ["drive_id", "version", "entry_id", "digest"],
+            "type": "object"
           },
           "GenerationAncestor": {
             "additionalProperties": false,
@@ -22860,6 +22987,95 @@
               },
               {
                 "additionalProperties": false,
+                "description": "A Task's published Completion Message and its canonical outcome.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["deliverable"],
+                    "type": "string"
+                  },
+                  "revision": {
+                    "format": "int64",
+                    "type": "integer"
+                  }
+                },
+                "required": ["kind", "id", "revision", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A person's response to a Run's approval, confirmation or feedback request.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["human_response"],
+                    "type": "string"
+                  },
+                  "revision": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "run_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "id", "run_id", "revision", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A completed read-only invocation through an explicitly selected OAuth scope.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["external_call"],
+                    "type": "string"
+                  },
+                  "run_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "scope": {
+                    "$ref": "#/components/schemas/ExternalScope"
+                  }
+                },
+                "required": ["kind", "run_id", "key", "scope", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "file": {
+                    "$ref": "#/components/schemas/FileEvidence"
+                  },
+                  "kind": {
+                    "enum": ["drive_file"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "file"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "properties": {
                   "digest": {
                     "type": "string"
@@ -22907,6 +23123,44 @@
                 "type": "object"
               }
             ]
+          },
+          "ExternalScope": {
+            "additionalProperties": false,
+            "description": "One explicitly selected read-only Tool version over the Requester's own\nOAuth Connection. An unselected Connection never supplies intake.",
+            "properties": {
+              "connection": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "tool": {
+                "$ref": "#/components/schemas/EntityRef"
+              }
+            },
+            "required": ["tool", "connection"],
+            "type": "object"
+          },
+          "FileEvidence": {
+            "additionalProperties": false,
+            "description": "An immutable Drive snapshot member cited by Built-in Memory.",
+            "properties": {
+              "digest": {
+                "type": "string"
+              },
+              "drive_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "entry_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "version": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": ["drive_id", "version", "entry_id", "digest"],
+            "type": "object"
           },
           "GenerationAncestor": {
             "additionalProperties": false,
@@ -33286,6 +33540,95 @@
               },
               {
                 "additionalProperties": false,
+                "description": "A Task's published Completion Message and its canonical outcome.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["deliverable"],
+                    "type": "string"
+                  },
+                  "revision": {
+                    "format": "int64",
+                    "type": "integer"
+                  }
+                },
+                "required": ["kind", "id", "revision", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A person's response to a Run's approval, confirmation or feedback request.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["human_response"],
+                    "type": "string"
+                  },
+                  "revision": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "run_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "id", "run_id", "revision", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A completed read-only invocation through an explicitly selected OAuth scope.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["external_call"],
+                    "type": "string"
+                  },
+                  "run_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "scope": {
+                    "$ref": "#/components/schemas/ExternalScope"
+                  }
+                },
+                "required": ["kind", "run_id", "key", "scope", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "file": {
+                    "$ref": "#/components/schemas/FileEvidence"
+                  },
+                  "kind": {
+                    "enum": ["drive_file"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "file"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "properties": {
                   "digest": {
                     "type": "string"
@@ -33505,9 +33848,47 @@
             ],
             "type": "object"
           },
+          "ExternalScope": {
+            "additionalProperties": false,
+            "description": "One explicitly selected read-only Tool version over the Requester's own\nOAuth Connection. An unselected Connection never supplies intake.",
+            "properties": {
+              "connection": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "tool": {
+                "$ref": "#/components/schemas/EntityRef"
+              }
+            },
+            "required": ["tool", "connection"],
+            "type": "object"
+          },
           "FailureTarget": {
             "enum": ["FAILED", "QUEUE_LIMIT", "CANCELLED"],
             "type": "string"
+          },
+          "FileEvidence": {
+            "additionalProperties": false,
+            "description": "An immutable Drive snapshot member cited by Built-in Memory.",
+            "properties": {
+              "digest": {
+                "type": "string"
+              },
+              "drive_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "entry_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "version": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": ["drive_id", "version", "entry_id", "digest"],
+            "type": "object"
           },
           "Finding": {
             "description": "A part of a plugin that was ignored or skipped, reported next to the accepted ones.",
@@ -37858,6 +38239,95 @@
               },
               {
                 "additionalProperties": false,
+                "description": "A Task's published Completion Message and its canonical outcome.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["deliverable"],
+                    "type": "string"
+                  },
+                  "revision": {
+                    "format": "int64",
+                    "type": "integer"
+                  }
+                },
+                "required": ["kind", "id", "revision", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A person's response to a Run's approval, confirmation or feedback request.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["human_response"],
+                    "type": "string"
+                  },
+                  "revision": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "run_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "id", "run_id", "revision", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A completed read-only invocation through an explicitly selected OAuth scope.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["external_call"],
+                    "type": "string"
+                  },
+                  "run_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "scope": {
+                    "$ref": "#/components/schemas/ExternalScope"
+                  }
+                },
+                "required": ["kind", "run_id", "key", "scope", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "file": {
+                    "$ref": "#/components/schemas/FileEvidence"
+                  },
+                  "kind": {
+                    "enum": ["drive_file"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "file"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "properties": {
                   "digest": {
                     "type": "string"
@@ -37905,6 +38375,44 @@
                 "type": "object"
               }
             ]
+          },
+          "ExternalScope": {
+            "additionalProperties": false,
+            "description": "One explicitly selected read-only Tool version over the Requester's own\nOAuth Connection. An unselected Connection never supplies intake.",
+            "properties": {
+              "connection": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "tool": {
+                "$ref": "#/components/schemas/EntityRef"
+              }
+            },
+            "required": ["tool", "connection"],
+            "type": "object"
+          },
+          "FileEvidence": {
+            "additionalProperties": false,
+            "description": "An immutable Drive snapshot member cited by Built-in Memory.",
+            "properties": {
+              "digest": {
+                "type": "string"
+              },
+              "drive_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "entry_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "version": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": ["drive_id", "version", "entry_id", "digest"],
+            "type": "object"
           },
           "History": {
             "properties": {
@@ -38813,6 +39321,18 @@
             "required": ["name", "category", "aliases"],
             "type": "object"
           },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
           "Evidence": {
             "oneOf": [
               {
@@ -38881,6 +39401,95 @@
               },
               {
                 "additionalProperties": false,
+                "description": "A Task's published Completion Message and its canonical outcome.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["deliverable"],
+                    "type": "string"
+                  },
+                  "revision": {
+                    "format": "int64",
+                    "type": "integer"
+                  }
+                },
+                "required": ["kind", "id", "revision", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A person's response to a Run's approval, confirmation or feedback request.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["human_response"],
+                    "type": "string"
+                  },
+                  "revision": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "run_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "id", "run_id", "revision", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A completed read-only invocation through an explicitly selected OAuth scope.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["external_call"],
+                    "type": "string"
+                  },
+                  "run_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "scope": {
+                    "$ref": "#/components/schemas/ExternalScope"
+                  }
+                },
+                "required": ["kind", "run_id", "key", "scope", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "file": {
+                    "$ref": "#/components/schemas/FileEvidence"
+                  },
+                  "kind": {
+                    "enum": ["drive_file"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "file"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "properties": {
                   "digest": {
                     "type": "string"
@@ -38928,6 +39537,44 @@
                 "type": "object"
               }
             ]
+          },
+          "ExternalScope": {
+            "additionalProperties": false,
+            "description": "One explicitly selected read-only Tool version over the Requester's own\nOAuth Connection. An unselected Connection never supplies intake.",
+            "properties": {
+              "connection": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "tool": {
+                "$ref": "#/components/schemas/EntityRef"
+              }
+            },
+            "required": ["tool", "connection"],
+            "type": "object"
+          },
+          "FileEvidence": {
+            "additionalProperties": false,
+            "description": "An immutable Drive snapshot member cited by Built-in Memory.",
+            "properties": {
+              "digest": {
+                "type": "string"
+              },
+              "drive_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "entry_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "version": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": ["drive_id", "version", "entry_id", "digest"],
+            "type": "object"
           },
           "Kind": {
             "enum": ["world", "experience", "observation", "mental_model"],
@@ -39276,6 +39923,18 @@
             "required": ["name", "category", "aliases"],
             "type": "object"
           },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
           "Evidence": {
             "oneOf": [
               {
@@ -39344,6 +40003,95 @@
               },
               {
                 "additionalProperties": false,
+                "description": "A Task's published Completion Message and its canonical outcome.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["deliverable"],
+                    "type": "string"
+                  },
+                  "revision": {
+                    "format": "int64",
+                    "type": "integer"
+                  }
+                },
+                "required": ["kind", "id", "revision", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A person's response to a Run's approval, confirmation or feedback request.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["human_response"],
+                    "type": "string"
+                  },
+                  "revision": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "run_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "id", "run_id", "revision", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A completed read-only invocation through an explicitly selected OAuth scope.",
+                "properties": {
+                  "digest": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["external_call"],
+                    "type": "string"
+                  },
+                  "run_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "scope": {
+                    "$ref": "#/components/schemas/ExternalScope"
+                  }
+                },
+                "required": ["kind", "run_id", "key", "scope", "digest"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "file": {
+                    "$ref": "#/components/schemas/FileEvidence"
+                  },
+                  "kind": {
+                    "enum": ["drive_file"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "file"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
                 "properties": {
                   "digest": {
                     "type": "string"
@@ -39391,6 +40139,44 @@
                 "type": "object"
               }
             ]
+          },
+          "ExternalScope": {
+            "additionalProperties": false,
+            "description": "One explicitly selected read-only Tool version over the Requester's own\nOAuth Connection. An unselected Connection never supplies intake.",
+            "properties": {
+              "connection": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "tool": {
+                "$ref": "#/components/schemas/EntityRef"
+              }
+            },
+            "required": ["tool", "connection"],
+            "type": "object"
+          },
+          "FileEvidence": {
+            "additionalProperties": false,
+            "description": "An immutable Drive snapshot member cited by Built-in Memory.",
+            "properties": {
+              "digest": {
+                "type": "string"
+              },
+              "drive_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "entry_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "version": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": ["drive_id", "version", "entry_id", "digest"],
+            "type": "object"
           },
           "Kind": {
             "enum": ["world", "experience", "observation", "mental_model"],
@@ -56520,6 +57306,11 @@
                 "type": "string"
               },
               {
+                "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
+                "enum": ["scratch_space_unusable"],
+                "type": "string"
+              },
+              {
                 "description": "The Tenant was deleted. A restore leaves it stopped.",
                 "enum": ["tenant_deleted"],
                 "type": "string"
@@ -56990,6 +57781,11 @@
                 "type": "string"
               },
               {
+                "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
+                "enum": ["scratch_space_unusable"],
+                "type": "string"
+              },
+              {
                 "description": "The Tenant was deleted. A restore leaves it stopped.",
                 "enum": ["tenant_deleted"],
                 "type": "string"
@@ -57457,6 +58253,11 @@
                 "type": "string"
               },
               {
+                "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
+                "enum": ["scratch_space_unusable"],
+                "type": "string"
+              },
+              {
                 "description": "The Tenant was deleted. A restore leaves it stopped.",
                 "enum": ["tenant_deleted"],
                 "type": "string"
@@ -57643,6 +58444,11 @@
               {
                 "description": "Its Thread was deleted.",
                 "enum": ["thread_deleted"],
+                "type": "string"
+              },
+              {
+                "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
+                "enum": ["scratch_space_unusable"],
                 "type": "string"
               },
               {
@@ -58093,6 +58899,11 @@
               {
                 "description": "Its Thread was deleted.",
                 "enum": ["thread_deleted"],
+                "type": "string"
+              },
+              {
+                "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
+                "enum": ["scratch_space_unusable"],
                 "type": "string"
               },
               {
@@ -58691,6 +59502,11 @@
                 "type": "string"
               },
               {
+                "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
+                "enum": ["scratch_space_unusable"],
+                "type": "string"
+              },
+              {
                 "description": "The Tenant was deleted. A restore leaves it stopped.",
                 "enum": ["tenant_deleted"],
                 "type": "string"
@@ -59155,6 +59971,11 @@
               {
                 "description": "Its Thread was deleted.",
                 "enum": ["thread_deleted"],
+                "type": "string"
+              },
+              {
+                "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
+                "enum": ["scratch_space_unusable"],
                 "type": "string"
               },
               {
@@ -59625,6 +60446,11 @@
                 "type": "string"
               },
               {
+                "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
+                "enum": ["scratch_space_unusable"],
+                "type": "string"
+              },
+              {
                 "description": "The Tenant was deleted. A restore leaves it stopped.",
                 "enum": ["tenant_deleted"],
                 "type": "string"
@@ -60092,6 +60918,11 @@
                 "type": "string"
               },
               {
+                "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
+                "enum": ["scratch_space_unusable"],
+                "type": "string"
+              },
+              {
                 "description": "The Tenant was deleted. A restore leaves it stopped.",
                 "enum": ["tenant_deleted"],
                 "type": "string"
@@ -60426,6 +61257,76 @@
     "responses": {
       "200": {
         "definitions": {
+          "EffectivePodCapacity": {
+            "properties": {
+              "capacity": {
+                "$ref": "#/components/schemas/PodCapacity"
+              },
+              "cpu_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              },
+              "memory_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              },
+              "storage_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              }
+            },
+            "required": [
+              "capacity",
+              "cpu_source",
+              "memory_source",
+              "storage_source"
+            ],
+            "type": "object"
+          },
+          "PodCapacity": {
+            "properties": {
+              "cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "storage_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["cpu_millis", "memory_bytes", "storage_bytes"],
+            "type": "object"
+          },
+          "PodCapacityOverride": {
+            "additionalProperties": false,
+            "properties": {
+              "cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "storage_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              }
+            },
+            "required": ["cpu_millis", "memory_bytes", "storage_bytes"],
+            "type": "object"
+          },
+          "PodCapacitySource": {
+            "enum": ["built_in", "deployment", "tenant"],
+            "type": "string"
+          },
           "PreinstalledTool": {
             "additionalProperties": false,
             "description": "A preinstalled tool a Tenant Administrator may disable or re-enable.",
@@ -60490,6 +61391,18 @@
                 "format": "int64",
                 "type": "integer"
               },
+              "task_pod": {
+                "$ref": "#/components/schemas/EffectivePodCapacity"
+              },
+              "task_pod_override": {
+                "$ref": "#/components/schemas/PodCapacityOverride"
+              },
+              "topology_max_rounds": {
+                "description": "The person-owned maximum `rounds` a Topology ring or loop may choose\n(ADR 0193); 32 until a person changes it.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "updated_at": {
                 "format": "date-time",
                 "type": ["string", "null"]
@@ -60501,6 +61414,9 @@
             "required": [
               "lease_recovery_limit",
               "archived_thread_retention_days",
+              "topology_max_rounds",
+              "task_pod",
+              "task_pod_override",
               "disabled_preinstalled_tools",
               "preinstalled_tools",
               "completion_attachment_files",
@@ -60529,6 +61445,76 @@
     "responses": {
       "200": {
         "definitions": {
+          "EffectivePodCapacity": {
+            "properties": {
+              "capacity": {
+                "$ref": "#/components/schemas/PodCapacity"
+              },
+              "cpu_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              },
+              "memory_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              },
+              "storage_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              }
+            },
+            "required": [
+              "capacity",
+              "cpu_source",
+              "memory_source",
+              "storage_source"
+            ],
+            "type": "object"
+          },
+          "PodCapacity": {
+            "properties": {
+              "cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "storage_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["cpu_millis", "memory_bytes", "storage_bytes"],
+            "type": "object"
+          },
+          "PodCapacityOverride": {
+            "additionalProperties": false,
+            "properties": {
+              "cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "storage_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              }
+            },
+            "required": ["cpu_millis", "memory_bytes", "storage_bytes"],
+            "type": "object"
+          },
+          "PodCapacitySource": {
+            "enum": ["built_in", "deployment", "tenant"],
+            "type": "string"
+          },
           "PreinstalledTool": {
             "additionalProperties": false,
             "description": "A preinstalled tool a Tenant Administrator may disable or re-enable.",
@@ -60593,6 +61579,18 @@
                 "format": "int64",
                 "type": "integer"
               },
+              "task_pod": {
+                "$ref": "#/components/schemas/EffectivePodCapacity"
+              },
+              "task_pod_override": {
+                "$ref": "#/components/schemas/PodCapacityOverride"
+              },
+              "topology_max_rounds": {
+                "description": "The person-owned maximum `rounds` a Topology ring or loop may choose\n(ADR 0193); 32 until a person changes it.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "updated_at": {
                 "format": "date-time",
                 "type": ["string", "null"]
@@ -60604,6 +61602,9 @@
             "required": [
               "lease_recovery_limit",
               "archived_thread_retention_days",
+              "topology_max_rounds",
+              "task_pod",
+              "task_pod_override",
               "disabled_preinstalled_tools",
               "preinstalled_tools",
               "completion_attachment_files",
@@ -62797,6 +63798,11 @@
                 "type": "string"
               },
               {
+                "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
+                "enum": ["scratch_space_unusable"],
+                "type": "string"
+              },
+              {
                 "description": "The Tenant was deleted. A restore leaves it stopped.",
                 "enum": ["tenant_deleted"],
                 "type": "string"
@@ -63371,6 +64377,11 @@
                 "type": "string"
               },
               {
+                "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
+                "enum": ["scratch_space_unusable"],
+                "type": "string"
+              },
+              {
                 "description": "The Tenant was deleted. A restore leaves it stopped.",
                 "enum": ["tenant_deleted"],
                 "type": "string"
@@ -63877,6 +64888,11 @@
               {
                 "description": "Its Thread was deleted.",
                 "enum": ["thread_deleted"],
+                "type": "string"
+              },
+              {
+                "description": "The named Scratch Space it works in was deleted, or its Requester may\nno longer use it (#1377). The reason names the space.",
+                "enum": ["scratch_space_unusable"],
                 "type": "string"
               },
               {
@@ -67111,6 +68127,41 @@
     "responses": {
       "200": {
         "definitions": {
+          "AcpItemMetadata": {
+            "description": "ACP-specific provenance retained in the aggregated Work Queue manifest (#1321's ACP delegation ADR + ADR 0193).",
+            "properties": {
+              "exchange_id": {
+                "type": "string"
+              },
+              "findings_ref": {
+                "type": ["string", "null"]
+              },
+              "harness": {
+                "type": "string"
+              },
+              "saved_files": {
+                "items": {
+                  "$ref": "#/components/schemas/FileDigest"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["exchange_id", "harness"],
+            "type": "object"
+          },
+          "AcpProfileKey": {
+            "description": "ACP External Agent profile concurrency contract (#1321's ACP delegation ADR + ADR 0193).",
+            "properties": {
+              "harness": {
+                "type": "string"
+              },
+              "requester": {
+                "type": "string"
+              }
+            },
+            "required": ["requester", "harness"],
+            "type": "object"
+          },
           "Board": {
             "additionalProperties": false,
             "properties": {
@@ -67191,6 +68242,23 @@
             "required": ["id", "version"],
             "type": "object"
           },
+          "FileDigest": {
+            "properties": {
+              "bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string"
+              }
+            },
+            "required": ["path", "sha256", "bytes"],
+            "type": "object"
+          },
           "Judgment": {
             "additionalProperties": false,
             "properties": {
@@ -67202,6 +68270,84 @@
               }
             },
             "required": ["verdict", "reason"],
+            "type": "object"
+          },
+          "Limit": {
+            "description": "One person-set limit, as the Graph View reads it back.",
+            "properties": {
+              "max_concurrency": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "queue": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "updated_by": {
+                "description": "The person who set it, as the Tenant's policy names them.",
+                "type": "string"
+              },
+              "why_limit": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "queue",
+              "max_concurrency",
+              "why_limit",
+              "revision",
+              "updated_by",
+              "updated_at"
+            ],
+            "type": "object"
+          },
+          "LoadBalancing": {
+            "additionalProperties": false,
+            "properties": {
+              "completion_criteria": {
+                "description": "What done means for an item of this queue; an item's own\n`completion_criteria` overrides it (#1403).",
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              },
+              "queue": {
+                "type": "string"
+              },
+              "scaling": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/QueueScaling"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "source": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/QueueSource"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "why": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["queue", "completion_criteria", "why"],
             "type": "object"
           },
           "Loop": {
@@ -67218,6 +68364,44 @@
               }
             },
             "required": ["body", "rounds"],
+            "type": "object"
+          },
+          "ManifestEntry": {
+            "properties": {
+              "acp": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AcpItemMetadata"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "child_task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "error": {
+                "type": ["string", "null"]
+              },
+              "item_id": {
+                "type": "string"
+              },
+              "output_dir": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/components/schemas/QueueItemStatus"
+              },
+              "summary": {
+                "type": ["string", "null"]
+              },
+              "wave": {
+                "type": "string"
+              }
+            },
+            "required": ["item_id", "wave", "status", "output_dir"],
             "type": "object"
           },
           "Mesh": {
@@ -67257,6 +68441,20 @@
             "required": ["members", "pairs"],
             "type": "object"
           },
+          "ParallelSpec": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/Shape"
+                },
+                "minItems": 2,
+                "type": "array"
+              },
+              {
+                "$ref": "#/components/schemas/QueuedShape"
+              }
+            ]
+          },
           "ParticipantWork": {
             "properties": {
               "id": {
@@ -67271,6 +68469,109 @@
               }
             },
             "required": ["id", "title", "status"],
+            "type": "object"
+          },
+          "QueueItemInput": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/QueueItemSpec"
+              }
+            ]
+          },
+          "QueueItemSpec": {
+            "additionalProperties": false,
+            "properties": {
+              "completion_criteria": {
+                "type": ["string", "null"]
+              },
+              "inputs": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "instruction": {
+                "type": "string"
+              },
+              "item_id": {
+                "type": "string"
+              }
+            },
+            "required": ["item_id", "instruction"],
+            "type": "object"
+          },
+          "QueueItemStatus": {
+            "enum": [
+              "pending",
+              "running",
+              "waiting_outage",
+              "needs_reconciliation",
+              "completed",
+              "failed",
+              "fold_conflict",
+              "cancelled"
+            ],
+            "type": "string"
+          },
+          "QueueScaling": {
+            "additionalProperties": false,
+            "description": "Host-managed dynamic scaling. The protective concurrency ceiling is not\npart of this contract: a person owns it per (Thread, queue) through the\nqueue limit control, and the Conductor never chooses it (ADR 0193).",
+            "properties": {
+              "mode": {
+                "$ref": "#/components/schemas/ScalingMode"
+              }
+            },
+            "required": ["mode"],
+            "type": "object"
+          },
+          "QueueSource": {
+            "anyOf": [
+              {
+                "properties": {
+                  "items": {
+                    "items": {
+                      "$ref": "#/components/schemas/QueueItemInput"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": ["items"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "manifest_path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["manifest_path"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "glob": {
+                    "type": "string"
+                  }
+                },
+                "required": ["glob"],
+                "type": "object"
+              }
+            ]
+          },
+          "QueuedShape": {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/components/schemas/Shape"
+              },
+              "queue": {
+                "type": "string"
+              }
+            },
+            "required": ["queue", "body"],
             "type": "object"
           },
           "Ring": {
@@ -67291,6 +68592,10 @@
             },
             "required": ["order", "rounds"],
             "type": "object"
+          },
+          "ScalingMode": {
+            "enum": ["dynamic"],
+            "type": "string"
           },
           "Shape": {
             "anyOf": [
@@ -67425,11 +68730,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "parallel": {
-                    "items": {
-                      "$ref": "#/components/schemas/Shape"
-                    },
-                    "minItems": 2,
-                    "type": "array"
+                    "$ref": "#/components/schemas/ParallelSpec"
                   },
                   "why": {
                     "maxLength": 500,
@@ -67492,6 +68793,43 @@
               }
             ]
           },
+          "SharedOutageHold": {
+            "description": "ADR 0184 Shared Outage hold (e.g. ACP subscription allowance exhaustion or provider outage).",
+            "properties": {
+              "dependency_scope": {
+                "type": "string"
+              },
+              "metered_fallback_forbidden": {
+                "description": "Exhausting a subscription allowance never authorizes metered billing or silent vendor switch.",
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "reset_at": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "dependency_scope",
+              "reason",
+              "metered_fallback_forbidden"
+            ],
+            "type": "object"
+          },
+          "SignInHold": {
+            "description": "Coalesced sign-in gate per `(requester, harness)`.",
+            "properties": {
+              "profile": {
+                "$ref": "#/components/schemas/AcpProfileKey"
+              },
+              "request_id": {
+                "type": "string"
+              }
+            },
+            "required": ["profile", "request_id"],
+            "type": "object"
+          },
           "Star": {
             "additionalProperties": false,
             "properties": {
@@ -67500,13 +68838,23 @@
               },
               "spokes": {
                 "items": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/StarSpoke"
                 },
                 "type": "array"
               }
             },
             "required": ["hub", "spokes"],
             "type": "object"
+          },
+          "StarSpoke": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/QueuedShape"
+              }
+            ]
           },
           "Substitute": {
             "additionalProperties": false,
@@ -67597,6 +68945,21 @@
                 },
                 "type": "array"
               },
+              "queue_limits": {
+                "description": "The person-owned queue limits, by queue, with the revision a client\nnames when it changes one (ADR 0193).",
+                "items": {
+                  "$ref": "#/components/schemas/Limit"
+                },
+                "type": "array"
+              },
+              "rounds_cap": {
+                "default": 0,
+                "description": "The person-owned maximum rounds a Topology ring or loop may choose\n(ADR 0193). The Graph View shows it and never raises it itself.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "task_plan": {},
               "thread_ids": {
                 "additionalProperties": {
                   "format": "uuid",
@@ -67613,6 +68976,12 @@
                     "type": "null"
                   }
                 ]
+              },
+              "work_queues": {
+                "items": {
+                  "$ref": "#/components/schemas/WorkQueueSummary"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -67620,7 +68989,8 @@
               "conductor",
               "topology",
               "can_write",
-              "participants"
+              "participants",
+              "rounds_cap"
             ],
             "type": "object"
           },
@@ -67719,6 +69089,12 @@
                 },
                 "type": "array"
               },
+              "load_balancing": {
+                "items": {
+                  "$ref": "#/components/schemas/LoadBalancing"
+                },
+                "type": "array"
+              },
               "participants": {
                 "items": {
                   "$ref": "#/components/schemas/TopologyParticipant"
@@ -67750,19 +69126,6 @@
             ],
             "type": "object"
           },
-          "TopologyDraft": {
-            "additionalProperties": false,
-            "properties": {
-              "instructions": {
-                "type": "string"
-              },
-              "policy": {
-                "type": "string"
-              }
-            },
-            "required": ["policy", "instructions"],
-            "type": "object"
-          },
           "TopologyParticipant": {
             "anyOf": [
               {
@@ -67777,38 +69140,20 @@
                   "model": {
                     "type": ["string", "null"]
                   },
-                  "role": {
-                    "maxLength": 2000,
-                    "type": "string"
-                  },
-                  "secrets": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
-                  "tools": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
                   "why": {
                     "maxLength": 500,
                     "minLength": 1,
                     "type": "string"
                   }
                 },
-                "required": ["agent", "id", "role", "why", "tools", "secrets"],
+                "required": ["agent", "id", "why"],
                 "type": "object"
               },
               {
                 "additionalProperties": false,
                 "properties": {
-                  "draft": {
-                    "$ref": "#/components/schemas/TopologyDraft"
+                  "external_agent": {
+                    "type": "string"
                   },
                   "id": {
                     "type": "string"
@@ -67816,31 +69161,13 @@
                   "model": {
                     "type": ["string", "null"]
                   },
-                  "role": {
-                    "maxLength": 2000,
-                    "type": "string"
-                  },
-                  "secrets": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
-                  "tools": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
                   "why": {
                     "maxLength": 500,
                     "minLength": 1,
                     "type": "string"
                   }
                 },
-                "required": ["draft", "id", "role", "why", "tools", "secrets"],
+                "required": ["external_agent", "id", "why"],
                 "type": "object"
               },
               {
@@ -67855,31 +69182,13 @@
                   "person": {
                     "type": "string"
                   },
-                  "role": {
-                    "maxLength": 2000,
-                    "type": "string"
-                  },
-                  "secrets": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
-                  "tools": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
                   "why": {
                     "maxLength": 500,
                     "minLength": 1,
                     "type": "string"
                   }
                 },
-                "required": ["person", "id", "role", "why", "tools", "secrets"],
+                "required": ["person", "id", "why"],
                 "type": "object"
               },
               {
@@ -67894,31 +69203,13 @@
                   "node": {
                     "type": "string"
                   },
-                  "role": {
-                    "maxLength": 2000,
-                    "type": "string"
-                  },
-                  "secrets": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
-                  "tools": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
                   "why": {
                     "maxLength": 500,
                     "minLength": 1,
                     "type": "string"
                   }
                 },
-                "required": ["node", "id", "role", "why", "tools", "secrets"],
+                "required": ["node", "id", "why"],
                 "type": "object"
               }
             ]
@@ -68068,6 +69359,112 @@
                 "type": "object"
               }
             ]
+          },
+          "WorkQueueSummary": {
+            "description": "Live summary exposed to Graph View / Card Topology API.",
+            "properties": {
+              "cancelled": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "circuit_broken": {
+                "type": "boolean"
+              },
+              "completed": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "current_concurrency": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "current_wave": {
+                "type": ["string", "null"]
+              },
+              "failed": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "fold_conflicts": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "items": {
+                "items": {
+                  "$ref": "#/components/schemas/ManifestEntry"
+                },
+                "type": "array"
+              },
+              "max_concurrency": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "outage_hold": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SharedOutageHold"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "pending": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "queue": {
+                "type": "string"
+              },
+              "running": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sign_in_hold": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SignInHold"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "total": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_outage": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "queue",
+              "current_wave",
+              "total",
+              "pending",
+              "running",
+              "waiting_outage",
+              "completed",
+              "failed",
+              "fold_conflicts",
+              "cancelled",
+              "current_concurrency",
+              "circuit_broken",
+              "items"
+            ],
+            "type": "object"
           }
         },
         "schema": {
@@ -68087,6 +69484,41 @@
     "responses": {
       "200": {
         "definitions": {
+          "AcpItemMetadata": {
+            "description": "ACP-specific provenance retained in the aggregated Work Queue manifest (#1321's ACP delegation ADR + ADR 0193).",
+            "properties": {
+              "exchange_id": {
+                "type": "string"
+              },
+              "findings_ref": {
+                "type": ["string", "null"]
+              },
+              "harness": {
+                "type": "string"
+              },
+              "saved_files": {
+                "items": {
+                  "$ref": "#/components/schemas/FileDigest"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["exchange_id", "harness"],
+            "type": "object"
+          },
+          "AcpProfileKey": {
+            "description": "ACP External Agent profile concurrency contract (#1321's ACP delegation ADR + ADR 0193).",
+            "properties": {
+              "harness": {
+                "type": "string"
+              },
+              "requester": {
+                "type": "string"
+              }
+            },
+            "required": ["requester", "harness"],
+            "type": "object"
+          },
           "Board": {
             "additionalProperties": false,
             "properties": {
@@ -68167,6 +69599,23 @@
             "required": ["id", "version"],
             "type": "object"
           },
+          "FileDigest": {
+            "properties": {
+              "bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string"
+              }
+            },
+            "required": ["path", "sha256", "bytes"],
+            "type": "object"
+          },
           "HistoryPage": {
             "properties": {
               "events": {
@@ -68202,6 +69651,84 @@
             "required": ["verdict", "reason"],
             "type": "object"
           },
+          "Limit": {
+            "description": "One person-set limit, as the Graph View reads it back.",
+            "properties": {
+              "max_concurrency": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "queue": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "updated_by": {
+                "description": "The person who set it, as the Tenant's policy names them.",
+                "type": "string"
+              },
+              "why_limit": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "queue",
+              "max_concurrency",
+              "why_limit",
+              "revision",
+              "updated_by",
+              "updated_at"
+            ],
+            "type": "object"
+          },
+          "LoadBalancing": {
+            "additionalProperties": false,
+            "properties": {
+              "completion_criteria": {
+                "description": "What done means for an item of this queue; an item's own\n`completion_criteria` overrides it (#1403).",
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              },
+              "queue": {
+                "type": "string"
+              },
+              "scaling": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/QueueScaling"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "source": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/QueueSource"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "why": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["queue", "completion_criteria", "why"],
+            "type": "object"
+          },
           "Loop": {
             "additionalProperties": false,
             "properties": {
@@ -68216,6 +69743,44 @@
               }
             },
             "required": ["body", "rounds"],
+            "type": "object"
+          },
+          "ManifestEntry": {
+            "properties": {
+              "acp": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AcpItemMetadata"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "child_task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "error": {
+                "type": ["string", "null"]
+              },
+              "item_id": {
+                "type": "string"
+              },
+              "output_dir": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/components/schemas/QueueItemStatus"
+              },
+              "summary": {
+                "type": ["string", "null"]
+              },
+              "wave": {
+                "type": "string"
+              }
+            },
+            "required": ["item_id", "wave", "status", "output_dir"],
             "type": "object"
           },
           "Mark": {
@@ -68297,6 +69862,20 @@
             "required": ["members", "pairs"],
             "type": "object"
           },
+          "ParallelSpec": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/Shape"
+                },
+                "minItems": 2,
+                "type": "array"
+              },
+              {
+                "$ref": "#/components/schemas/QueuedShape"
+              }
+            ]
+          },
           "ParticipantWork": {
             "properties": {
               "id": {
@@ -68311,6 +69890,109 @@
               }
             },
             "required": ["id", "title", "status"],
+            "type": "object"
+          },
+          "QueueItemInput": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/QueueItemSpec"
+              }
+            ]
+          },
+          "QueueItemSpec": {
+            "additionalProperties": false,
+            "properties": {
+              "completion_criteria": {
+                "type": ["string", "null"]
+              },
+              "inputs": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "instruction": {
+                "type": "string"
+              },
+              "item_id": {
+                "type": "string"
+              }
+            },
+            "required": ["item_id", "instruction"],
+            "type": "object"
+          },
+          "QueueItemStatus": {
+            "enum": [
+              "pending",
+              "running",
+              "waiting_outage",
+              "needs_reconciliation",
+              "completed",
+              "failed",
+              "fold_conflict",
+              "cancelled"
+            ],
+            "type": "string"
+          },
+          "QueueScaling": {
+            "additionalProperties": false,
+            "description": "Host-managed dynamic scaling. The protective concurrency ceiling is not\npart of this contract: a person owns it per (Thread, queue) through the\nqueue limit control, and the Conductor never chooses it (ADR 0193).",
+            "properties": {
+              "mode": {
+                "$ref": "#/components/schemas/ScalingMode"
+              }
+            },
+            "required": ["mode"],
+            "type": "object"
+          },
+          "QueueSource": {
+            "anyOf": [
+              {
+                "properties": {
+                  "items": {
+                    "items": {
+                      "$ref": "#/components/schemas/QueueItemInput"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": ["items"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "manifest_path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["manifest_path"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "glob": {
+                    "type": "string"
+                  }
+                },
+                "required": ["glob"],
+                "type": "object"
+              }
+            ]
+          },
+          "QueuedShape": {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/components/schemas/Shape"
+              },
+              "queue": {
+                "type": "string"
+              }
+            },
+            "required": ["queue", "body"],
             "type": "object"
           },
           "Ring": {
@@ -68331,6 +70013,10 @@
             },
             "required": ["order", "rounds"],
             "type": "object"
+          },
+          "ScalingMode": {
+            "enum": ["dynamic"],
+            "type": "string"
           },
           "Shape": {
             "anyOf": [
@@ -68465,11 +70151,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "parallel": {
-                    "items": {
-                      "$ref": "#/components/schemas/Shape"
-                    },
-                    "minItems": 2,
-                    "type": "array"
+                    "$ref": "#/components/schemas/ParallelSpec"
                   },
                   "why": {
                     "maxLength": 500,
@@ -68532,6 +70214,43 @@
               }
             ]
           },
+          "SharedOutageHold": {
+            "description": "ADR 0184 Shared Outage hold (e.g. ACP subscription allowance exhaustion or provider outage).",
+            "properties": {
+              "dependency_scope": {
+                "type": "string"
+              },
+              "metered_fallback_forbidden": {
+                "description": "Exhausting a subscription allowance never authorizes metered billing or silent vendor switch.",
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "reset_at": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "dependency_scope",
+              "reason",
+              "metered_fallback_forbidden"
+            ],
+            "type": "object"
+          },
+          "SignInHold": {
+            "description": "Coalesced sign-in gate per `(requester, harness)`.",
+            "properties": {
+              "profile": {
+                "$ref": "#/components/schemas/AcpProfileKey"
+              },
+              "request_id": {
+                "type": "string"
+              }
+            },
+            "required": ["profile", "request_id"],
+            "type": "object"
+          },
           "Star": {
             "additionalProperties": false,
             "properties": {
@@ -68540,13 +70259,23 @@
               },
               "spokes": {
                 "items": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/StarSpoke"
                 },
                 "type": "array"
               }
             },
             "required": ["hub", "spokes"],
             "type": "object"
+          },
+          "StarSpoke": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/QueuedShape"
+              }
+            ]
           },
           "Substitute": {
             "additionalProperties": false,
@@ -68637,6 +70366,21 @@
                 },
                 "type": "array"
               },
+              "queue_limits": {
+                "description": "The person-owned queue limits, by queue, with the revision a client\nnames when it changes one (ADR 0193).",
+                "items": {
+                  "$ref": "#/components/schemas/Limit"
+                },
+                "type": "array"
+              },
+              "rounds_cap": {
+                "default": 0,
+                "description": "The person-owned maximum rounds a Topology ring or loop may choose\n(ADR 0193). The Graph View shows it and never raises it itself.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "task_plan": {},
               "thread_ids": {
                 "additionalProperties": {
                   "format": "uuid",
@@ -68653,6 +70397,12 @@
                     "type": "null"
                   }
                 ]
+              },
+              "work_queues": {
+                "items": {
+                  "$ref": "#/components/schemas/WorkQueueSummary"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -68660,7 +70410,8 @@
               "conductor",
               "topology",
               "can_write",
-              "participants"
+              "participants",
+              "rounds_cap"
             ],
             "type": "object"
           },
@@ -68759,6 +70510,12 @@
                 },
                 "type": "array"
               },
+              "load_balancing": {
+                "items": {
+                  "$ref": "#/components/schemas/LoadBalancing"
+                },
+                "type": "array"
+              },
               "participants": {
                 "items": {
                   "$ref": "#/components/schemas/TopologyParticipant"
@@ -68790,19 +70547,6 @@
             ],
             "type": "object"
           },
-          "TopologyDraft": {
-            "additionalProperties": false,
-            "properties": {
-              "instructions": {
-                "type": "string"
-              },
-              "policy": {
-                "type": "string"
-              }
-            },
-            "required": ["policy", "instructions"],
-            "type": "object"
-          },
           "TopologyParticipant": {
             "anyOf": [
               {
@@ -68817,38 +70561,20 @@
                   "model": {
                     "type": ["string", "null"]
                   },
-                  "role": {
-                    "maxLength": 2000,
-                    "type": "string"
-                  },
-                  "secrets": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
-                  "tools": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
                   "why": {
                     "maxLength": 500,
                     "minLength": 1,
                     "type": "string"
                   }
                 },
-                "required": ["agent", "id", "role", "why", "tools", "secrets"],
+                "required": ["agent", "id", "why"],
                 "type": "object"
               },
               {
                 "additionalProperties": false,
                 "properties": {
-                  "draft": {
-                    "$ref": "#/components/schemas/TopologyDraft"
+                  "external_agent": {
+                    "type": "string"
                   },
                   "id": {
                     "type": "string"
@@ -68856,31 +70582,13 @@
                   "model": {
                     "type": ["string", "null"]
                   },
-                  "role": {
-                    "maxLength": 2000,
-                    "type": "string"
-                  },
-                  "secrets": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
-                  "tools": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
                   "why": {
                     "maxLength": 500,
                     "minLength": 1,
                     "type": "string"
                   }
                 },
-                "required": ["draft", "id", "role", "why", "tools", "secrets"],
+                "required": ["external_agent", "id", "why"],
                 "type": "object"
               },
               {
@@ -68895,31 +70603,13 @@
                   "person": {
                     "type": "string"
                   },
-                  "role": {
-                    "maxLength": 2000,
-                    "type": "string"
-                  },
-                  "secrets": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
-                  "tools": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
                   "why": {
                     "maxLength": 500,
                     "minLength": 1,
                     "type": "string"
                   }
                 },
-                "required": ["person", "id", "role", "why", "tools", "secrets"],
+                "required": ["person", "id", "why"],
                 "type": "object"
               },
               {
@@ -68934,31 +70624,13 @@
                   "node": {
                     "type": "string"
                   },
-                  "role": {
-                    "maxLength": 2000,
-                    "type": "string"
-                  },
-                  "secrets": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
-                  "tools": {
-                    "default": [],
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
                   "why": {
                     "maxLength": 500,
                     "minLength": 1,
                     "type": "string"
                   }
                 },
-                "required": ["node", "id", "role", "why", "tools", "secrets"],
+                "required": ["node", "id", "why"],
                 "type": "object"
               }
             ]
@@ -69108,6 +70780,112 @@
                 "type": "object"
               }
             ]
+          },
+          "WorkQueueSummary": {
+            "description": "Live summary exposed to Graph View / Card Topology API.",
+            "properties": {
+              "cancelled": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "circuit_broken": {
+                "type": "boolean"
+              },
+              "completed": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "current_concurrency": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "current_wave": {
+                "type": ["string", "null"]
+              },
+              "failed": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "fold_conflicts": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "items": {
+                "items": {
+                  "$ref": "#/components/schemas/ManifestEntry"
+                },
+                "type": "array"
+              },
+              "max_concurrency": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "outage_hold": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SharedOutageHold"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "pending": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "queue": {
+                "type": "string"
+              },
+              "running": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sign_in_hold": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SignInHold"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "total": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_outage": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "queue",
+              "current_wave",
+              "total",
+              "pending",
+              "running",
+              "waiting_outage",
+              "completed",
+              "failed",
+              "fold_conflicts",
+              "cancelled",
+              "current_concurrency",
+              "circuit_broken",
+              "items"
+            ],
+            "type": "object"
           }
         },
         "schema": {
@@ -69132,7 +70910,8 @@
               "message_id": {
                 "format": "uuid",
                 "type": "string"
-              }
+              },
+              "plan_review": {}
             },
             "required": ["message_id"],
             "type": "object"
@@ -70475,7 +72254,7 @@
                 "type": ["string", "null"]
               },
               "node": {
-                "type": "string"
+                "$ref": "#/components/schemas/NodeName"
               },
               "revision": {
                 "format": "int64",
@@ -70527,6 +72306,10 @@
             },
             "required": ["tool", "connection"],
             "type": "object"
+          },
+          "NodeName": {
+            "description": "The identifier Aidash assigns to a Node, in the same form as a Tenant name:\n`<adjective>-<noun>-<8 random characters>`. Unique within its Deployment,\nnever changed and never reused.",
+            "type": "string"
           },
           "Route": {
             "oneOf": [
@@ -70696,7 +72479,7 @@
                 "type": ["string", "null"]
               },
               "node": {
-                "type": "string"
+                "$ref": "#/components/schemas/NodeName"
               },
               "revision": {
                 "format": "int64",
@@ -70748,6 +72531,10 @@
             },
             "required": ["tool", "connection"],
             "type": "object"
+          },
+          "NodeName": {
+            "description": "The identifier Aidash assigns to a Node, in the same form as a Tenant name:\n`<adjective>-<noun>-<8 random characters>`. Unique within its Deployment,\nnever changed and never reused.",
+            "type": "string"
           },
           "Route": {
             "oneOf": [
@@ -70855,7 +72642,16 @@
           "ScratchThreadCard": {
             "description": "A Card that works in the Scratch Space.",
             "properties": {
+              "capacity_wait": {
+                "description": "Why a Task of this Card waits for room for its Task Pod, naming what\nholds the room (#1384 decision 10). The longest wait is shown.",
+                "type": ["string", "null"]
+              },
               "closed_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "closes_at": {
+                "description": "When a failed conducted Thread nobody writes in will close as\nabandoned. Set only within the notice period (#1271 decision 4).",
                 "format": "date-time",
                 "type": ["string", "null"]
               },
@@ -71390,6 +73186,84 @@
       }
     },
     "source": "server/src/apps/execution/views/external_agent_sign_in.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "PUT",
+    "name": "thread-queue-limit",
+    "path": "/api/threads/{id}/queues/{queue}/limit",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "Applied": {
+            "description": "What a write answered: the stored limit, or the cleared state.",
+            "properties": {
+              "limit": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Limit"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "`None` after a clear: the queue scales unbounded-but-scaled."
+              },
+              "revision": {
+                "description": "The revision the client should name next; 0 once cleared.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": ["limit", "revision"],
+            "type": "object"
+          },
+          "Limit": {
+            "description": "One person-set limit, as the Graph View reads it back.",
+            "properties": {
+              "max_concurrency": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "queue": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "updated_by": {
+                "description": "The person who set it, as the Tenant's policy names them.",
+                "type": "string"
+              },
+              "why_limit": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "queue",
+              "max_concurrency",
+              "why_limit",
+              "revision",
+              "updated_by",
+              "updated_at"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/Applied"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/management.rs",
     "uuid_parameters": ["id"]
   }
 ]

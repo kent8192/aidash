@@ -27,23 +27,20 @@ pub(super) fn migration() -> Migration {
 			interleave_in_parent: None,
 			partition: None,
 		})
-		// Reinhardt does not express PostgreSQL row security or partial indexes.
+		// These named indexes use PostgreSQL-specific definitions.
 		.add_operation(Operation::RunSQL {
 			sql: "
-ALTER TABLE duty_plan_waits ENABLE ROW LEVEL SECURITY;
-ALTER TABLE duty_plan_waits FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenant_isolation ON duty_plan_waits
-  USING ((SELECT public.aidash_deployment_scope()) OR tenant = (SELECT public.aidash_scope_tenant()))
-  WITH CHECK ((SELECT public.aidash_deployment_scope()) OR tenant = (SELECT public.aidash_scope_tenant()));
 CREATE INDEX duty_plan_waits_pending ON duty_plan_waits (tenant, duty_id, trigger_id) WHERE event_id IS NULL AND released_at IS NULL;
 CREATE INDEX duty_plan_waits_receiving_card ON duty_plan_waits (tenant, thread_id);
 ".into(),
 			reverse_sql: Some("
 DROP INDEX duty_plan_waits_receiving_card;
 DROP INDEX duty_plan_waits_pending;
-DROP POLICY tenant_isolation ON duty_plan_waits;
-ALTER TABLE duty_plan_waits NO FORCE ROW LEVEL SECURITY;
-ALTER TABLE duty_plan_waits DISABLE ROW LEVEL SECURITY;
 ".into()),
+		})
+		// PostgreSQL forced row-level security requires SQL.
+		.add_operation(Operation::RunSQL {
+			sql: include_str!("sql/forward/0086_duty_plan_waits.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0086_duty_plan_waits.sql").into()),
 		})
 }

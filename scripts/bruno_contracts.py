@@ -1022,6 +1022,15 @@ def render():
             add(endpoint, "A Topology Request requires a base revision and reason", 422,
                 path=uri, headers=SUBJECT, body="{}")
             continue
+        if route["name"] == "thread-queue-limit":
+            uri = path.replace("{id}", "{{thread_id}}").replace("{queue}", "missing")
+            body = '{"expected_revision":0}'
+            add(endpoint, "Anonymous queue limit edits are rejected", 401, path=uri, body=body)
+            add(endpoint, "A direct Thread does not have a Work Queue", 404,
+                path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "A queue ceiling must be positive", 400, path=uri, headers=SUBJECT,
+                body='{"expected_revision":0,"max_concurrency":0,"why_limit":"Protect capacity"}')
+            continue
         if route["name"] == "thread-topology":
             uri = path.replace("{id}", MISSING)
             add(endpoint, "Anonymous Card read is rejected", 401, path=uri)

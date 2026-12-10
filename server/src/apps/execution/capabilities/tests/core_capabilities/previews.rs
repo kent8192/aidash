@@ -563,10 +563,12 @@ async fn drive_browse_preserves_the_catalog_and_upload_access_when_usage_is_slow
 		&c.token,
 		"POST",
 		&format!("/api/executions/{}/files/search", run.id),
-		json!({"query":"report","mode":"literal","scope":"scratch"}),
+		// An unnamed search reads the Space Base without placing a Task Pod.
+		json!({"query":"report","mode":"literal","scope":"scratch","task":run.task_id}),
 	)
 	.await;
 	assert_eq!(status, 200, "{search}");
+	assert_eq!(search["read"]["source"], "own_task_layer");
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let drive = format!("/api/nodes/{node}/drive");
 	let upload =

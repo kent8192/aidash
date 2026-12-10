@@ -1307,6 +1307,13 @@ async fn a_worker_cannot_repeat_the_conductors_sibling_discovery(
 	// Arrange: the Conductor discovered an Agent on a sibling Node of the same
 	// Tenant, and the worker read the handoff Message that the Conductor produced.
 	let conductor = Uuid::new_v4();
+	let conductor_task = Uuid::new_v4();
+	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Plan','Plan','COMPLETED',1,'reader')")
+		.bind(conductor_task)
+		.bind(fixture.thread)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
 	let message = Uuid::new_v4();
 	let metadata = json!({
 		"id":"research","version":"1.0.0","kind":"agent",
@@ -1320,7 +1327,7 @@ async fn a_worker_cannot_repeat_the_conductors_sibling_discovery(
 	.unwrap();
 	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'conductor','1.0.0','COMPLETED',$6,1)")
 		.bind(conductor)
-		.bind(fixture.task)
+		.bind(conductor_task)
 		.bind(fixture.thread)
 		.bind(DEPLOYMENT)
 		.bind(DEPLOYMENT)
