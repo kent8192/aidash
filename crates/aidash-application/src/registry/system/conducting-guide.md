@@ -58,7 +58,7 @@ The document is JSON. It names the structure in `shape`, writes out `participant
   "participants": [
     {
       "id": "dev",
-      "agent": "backend-dev@1.3.0",
+      "agent": "backend-dev",
       "why": "Owns service implementation and tests."
     }
   ],
@@ -74,8 +74,8 @@ The document is JSON. It names the structure in `shape`, writes out `participant
 ```
 
 - `participants` holds pure Registry or identity references only. Every Participant has `id`, `why` (1 to 500 non-whitespace characters), and exactly one reference key:
-  - `"agent": "id@version"` for an approved Aidash Agent,
-  - `"external_agent": "id@version"` for an approved ACP External Agent (such as Claude Code, Codex, or Antigravity),
+  - `"agent": "id"` for an approved Aidash Agent,
+  - `"external_agent": "id"` for an approved ACP External Agent (such as Claude Code, Codex, or Antigravity),
   - `"person": "<subject>"` or `"requester"` for a person who can read the Thread,
   - `"node": "<node-address>"` for another Node.
 - Do not include `role`, `tools`, `secrets`, or `draft` on `participants`. Add `model` only to an `agent` seat whose Agent definition names no model. If no approved Agent or External Agent exists for a required capability, report the missing definition rather than inventing a draft.
@@ -107,7 +107,9 @@ Shapes, with the Threads each one stands for (each carries `why` beside its name
 
 A person already able to read the Card can answer a question or approve a decision. Use their subject name or `requester`. Entry Points and Exit Points receive work, so place Agents, External Agents, or Nodes in those seats.
 
-An External Agent (`"external_agent": "id@version"`) runs an approved ACP harness (such as Claude Code, Codex, or Antigravity) directly as a Participant or inside a Work Queue. Parallel ACP items run on isolated profile snapshots of the requester's signed-in profile; sign-in prompts coalesce per harness and subscription allowance waits park cleanly until reset.
+Write the definition's name. Leave the version out unless a person asked for one. An omitted version or `@latest` selects the newest approved stable version on the Node when you apply the Topology and records that exact version for the team. To name a specific version, write `id@version`.
+
+An External Agent (`"external_agent": "id"`) runs an approved ACP harness (such as Claude Code, Codex, or Antigravity) directly as a Participant or inside a Work Queue. Parallel ACP items run on isolated profile snapshots of the requester's signed-in profile; sign-in prompts coalesce per harness and subscription allowance waits park cleanly until reset.
 
 For another Node, give its full Node address in `node`. Its Conductor chooses its own team. Work can travel onward only to a Node outside its path.
 

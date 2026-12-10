@@ -796,7 +796,9 @@ fn resolve_participant_ref(
 		Participant::ExternalAgent { external_agent, .. } => external_agent.as_str(),
 		_ => return Err(Error::Forbidden),
 	};
-	super::reference(raw).ok_or(Error::Forbidden)
+	aidash_domain::registry::EntityRef::parse_short(raw)
+		.filter(|reference| !reference.is_latest())
+		.ok_or(Error::Forbidden)
 }
 
 fn item_task_instruction(

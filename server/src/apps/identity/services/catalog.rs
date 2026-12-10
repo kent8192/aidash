@@ -99,6 +99,22 @@ pub(crate) async fn entry(
 	.map_err(Into::into)
 }
 
+pub(crate) async fn resolve(
+	access: &mut Access,
+	reference: &EntityRef,
+	kind: &str,
+	action: &str,
+) -> Result<Entry> {
+	aidash_application::authorization::catalog::resolve(
+		&mut crate::bootstrap::catalog_scope(access),
+		reference,
+		kind,
+		action,
+	)
+	.await
+	.map_err(Into::into)
+}
+
 /// [`entry`] for a definition of an executing agent's Binding closure that
 /// only the closure agents `users` use directly.
 pub(crate) async fn closure_entry(

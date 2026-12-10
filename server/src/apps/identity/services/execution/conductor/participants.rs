@@ -1,6 +1,5 @@
 //! Resolve names under the authority of the person or policy the document names.
 use super::{Access, Error, Federation, Participant, Result, Rule, Violation};
-use crate::authorization::catalog;
 use aidash_domain::{nodes::NodeAddress, policy::SubjectKind};
 use uuid::Uuid;
 
@@ -168,30 +167,7 @@ pub(super) async fn check(
 				}
 			}
 		},
-		Participant::ExternalAgent { external_agent, .. } => {
-			let available = if let Some(ext_ref) = super::reference(external_agent) {
-				match catalog::entry(access, &ext_ref, "agent.execute").await {
-					Ok(entry) => entry.kind == "external_agent",
-					Err(
-						Error::NotFound(_)
-						| Error::Forbidden
-						| Error::AuthorityRefused(_)
-						| Error::Refused(_),
-					) => false,
-					Err(e) => return Err(e),
-				}
-			} else {
-				false
-			};
-			if !available {
-				issue(
-					"external_agent",
-					"external_agent_unavailable",
-					"Choose an approved External Agent version on this Node.",
-				);
-			}
-		}
-		Participant::Agent { .. } => {}
+		Participant::Agent { .. } | Participant::ExternalAgent { .. } => {}
 	}
 	Ok(())
 }
