@@ -876,25 +876,18 @@ async fn worker_continues_with_visible_subset_and_never_sends_denied_records(
 		)
 		.await
 		.unwrap();
-	assert_eq!(
-		common::post(
-			&app,
-			&token,
-			&format!("/api/threads/{thread}/channel-messages"),
-			json!({"content":"hidden-message","idempotency_key":uuid::Uuid::new_v4()})
-		)
-		.await
-		.0,
-		200
-	);
+	// Stage a historical Thread record. The composer also delivers new input
+	// to the active Run, which has its own authority boundary.
 	let hidden_message = f
 		.store
-		.snapshot(&TEST_FIXTURE, thread)
+		.message_record(
+			&TEST_FIXTURE,
+			thread,
+			"alice",
+			"hidden-message",
+			Some("hidden-message"),
+		)
 		.await
-		.unwrap()
-		.messages
-		.iter()
-		.find(|message| message.content == "hidden-message")
 		.unwrap()
 		.id;
 	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"hide-source","effect":"deny","subjects":{"ids":["alice"]},"actions":["message.read"],"resources":{"kinds":["message"],"ids":[source.id]}}));
