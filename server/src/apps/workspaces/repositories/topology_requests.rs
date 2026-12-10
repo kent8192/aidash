@@ -57,9 +57,12 @@ pub(crate) async fn post(
 	key: Uuid,
 	edit: EditRequest,
 ) -> Result<PostedRequest> {
-	let mut lease = Lease::begin_message_create(&f.store, actor, thread).await?;
-	let result = post_locked(f, &mut lease, thread, key, edit).await;
-	let posted = lease.finish(result).await?;
+	let posted = crate::apps::execution::models::subnode_journal::batch::retry(async || {
+		let mut lease = Lease::begin_message_create(&f.store, actor.clone(), thread).await?;
+		let result = post_locked(f, &mut lease, thread, key, &edit).await;
+		lease.finish(result).await
+	})
+	.await?;
 	f.notify.notify_waiters();
 	Ok(posted)
 }
@@ -69,7 +72,7 @@ async fn post_locked(
 	lease: &mut Lease,
 	thread: Uuid,
 	key: Uuid,
-	edit: EditRequest,
+	edit: &EditRequest,
 ) -> Result<PostedRequest> {
 	aidash_domain::nonempty(&edit.reason, "reason")?;
 	let document = serde_json::to_string(&edit.document)?;
@@ -100,7 +103,7 @@ async fn post_locked(
 			key,
 			&sender,
 			run.id,
-			edit.document,
+			edit.document.clone(),
 			&edit.reason,
 		)
 		.await?;

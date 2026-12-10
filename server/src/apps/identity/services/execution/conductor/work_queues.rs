@@ -44,6 +44,7 @@ use uuid::Uuid;
 const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 /// Dispatches of one item after which an infrastructure failure counts as a
 /// logical one, so an item that keeps failing for the same reason ends (#1403).
+#[cfg(test)]
 const MAX_ITEM_ATTEMPTS: u32 = 3;
 /// How long a settled item's Task tree stays in the response count, so the
 /// responses it gave just before settling still reach the next pass.
@@ -141,6 +142,39 @@ pub(crate) enum ItemOutcome {
 	},
 }
 
+impl From<ItemOutcome> for JournalOutcome {
+	fn from(outcome: ItemOutcome) -> Self {
+		match outcome {
+			ItemOutcome::Completed {
+				fold_conflict: Some(detail),
+				..
+			} => JournalOutcome::Conflict(detail),
+			ItemOutcome::Completed { summary, acp, .. } => {
+				JournalOutcome::Completed { summary, acp }
+			}
+			ItemOutcome::TransientFailure { error } => JournalOutcome::Retry(error),
+			ItemOutcome::LogicalFailure { error } => JournalOutcome::Failed(error),
+			ItemOutcome::AcpSignInRequired {
+				profile,
+				request_id,
+			} => JournalOutcome::SignIn {
+				profile,
+				request_id,
+			},
+			ItemOutcome::AcpAllowanceExhausted {
+				profile,
+				reset_at,
+				reason,
+			} => JournalOutcome::Outage {
+				profile,
+				reset_at,
+				reason,
+			},
+			ItemOutcome::AcpUnknownDisconnect { detail } => JournalOutcome::Reconcile(detail),
+		}
+	}
+}
+
 /// Result of settling one Work Queue item.
 #[derive(Clone, Debug)]
 pub(crate) struct SettleDecision {
@@ -177,137 +211,62 @@ impl WorkQueueRuntime {
 		self.state.summary()
 	}
 
-	/// Apply item settlement to the Work Queue state machine and emit Prometheus metrics.
-	pub(crate) fn on_item_settled(
+	#[cfg(test)]
+	fn on_item_settled(
 		&mut self,
-		item_id: &str,
+		item: &str,
 		outcome: ItemOutcome,
 		now: DateTime<Utc>,
 	) -> SettleDecision {
-		let queue = self.state.queue.clone();
-		let (child_task, attempts) = self
-			.state
-			.items
-			.get(item_id)
-			.map_or((None, 0), |item| (item.child_task_id, item.attempts));
-		// An item that keeps failing for infrastructure reasons ends instead of
-		// looping (#1403 decision 15).
-		let outcome = match outcome {
-			ItemOutcome::TransientFailure { error } if attempts >= MAX_ITEM_ATTEMPTS => {
-				ItemOutcome::LogicalFailure {
-					error: format!("Failed {attempts} times for infrastructure reasons: {error}"),
-				}
-			}
-			other => other,
-		};
-		let wave = self
-			.state
-			.items
-			.get(item_id)
-			.map(|item| item.wave.clone())
-			.or_else(|| self.state.current_wave.clone())
-			.unwrap_or_default();
-		let mut emit_sign_in_prompt = false;
-		let mut circuit_broken = false;
-
-		match outcome {
-			ItemOutcome::Completed {
-				summary: _,
-				fold_conflict: Some(conflict),
-				..
-			} => {
-				self.state.record_fold_conflict(item_id, conflict);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "fold_conflict"
-				)
-				.increment(1);
-			}
-			ItemOutcome::Completed {
-				summary,
-				fold_conflict: None,
-				acp,
-			} => {
-				self.state.record_success(item_id, summary, acp);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "completed"
-				)
-				.increment(1);
-			}
-			ItemOutcome::TransientFailure { error } => {
-				self.state.record_transient_failure(item_id, error);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "retried"
-				)
-				.increment(1);
-			}
-			ItemOutcome::LogicalFailure { error } => {
-				circuit_broken = self.state.record_logical_failure(item_id, error);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "failed"
-				)
-				.increment(1);
-			}
-			ItemOutcome::AcpSignInRequired {
-				profile,
-				request_id,
-			} => {
-				emit_sign_in_prompt = self
-					.state
-					.record_acp_sign_in_required(item_id, profile, request_id);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "waiting_sign_in"
-				)
-				.increment(1);
-			}
-			ItemOutcome::AcpAllowanceExhausted {
-				profile,
-				reset_at,
-				reason,
-			} => {
-				self.state
-					.record_acp_allowance_exhausted(item_id, &profile, reset_at, reason);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "waiting_outage"
-				)
-				.increment(1);
-			}
-			ItemOutcome::AcpUnknownDisconnect { detail } => {
-				self.state.record_acp_unknown_disconnect(item_id, detail);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "needs_reconciliation"
-				)
-				.increment(1);
-			}
+		let outcome = JournalOutcome::from(outcome);
+		let prior = self.state.sign_in_hold.clone();
+		let child = self.state.items[item].child_task_id;
+		outcome.settle_item(&mut self.state, item).unwrap();
+		if let Some(child) = child {
+			self.settled_trees.push((child, now));
 		}
-
-		if let Some(task) = child_task {
-			self.settled_trees.push((task, now));
-		}
-		emit_queue_gauges(&self.state);
-		let wave_completed = (!wave.is_empty() && self.state.wave_complete(&wave))
-			.then(|| self.state.manifest(&wave));
-		let should_dispatch_more = self.state.runnable_count() > 0;
-		SettleDecision {
-			wave_completed,
-			emit_sign_in_prompt,
-			circuit_broken,
-			should_dispatch_more,
-		}
+		settlement_effects(&self.state, item, &outcome, prior.as_ref())
 	}
+}
+
+fn settlement_effects(
+	queue: &WorkQueueState,
+	item: &str,
+	outcome: &JournalOutcome,
+	prior: Option<&aidash_domain::topology::work_queue::SignInHold>,
+) -> SettleDecision {
+	let record = &queue.items[item];
+	let status = match outcome {
+		JournalOutcome::Completed { .. } => "completed",
+		JournalOutcome::Conflict(_) => "fold_conflict",
+		JournalOutcome::Retry(_) if record.status != QueueItemStatus::Failed => "retried",
+		JournalOutcome::Retry(_) | JournalOutcome::Failed(_) => "failed",
+		JournalOutcome::SignIn { .. } => "waiting_sign_in",
+		JournalOutcome::Outage { .. } => "waiting_outage",
+		JournalOutcome::Reconcile(_) => "needs_reconciliation",
+	};
+	metrics::counter!("aidash_work_queue_items_total","queue"=>queue.queue.clone(),"status"=>status).increment(1);
+	emit_queue_gauges(queue);
+	SettleDecision {
+		emit_sign_in_prompt: matches!(outcome, JournalOutcome::SignIn { .. })
+			&& prior != queue.sign_in_hold.as_ref(),
+		circuit_broken: status == "failed" && queue.circuit_breaker.tripped,
+		wave_completed: queue
+			.wave_complete(&record.wave)
+			.then(|| queue.manifest(&record.wave)),
+		should_dispatch_more: queue.runnable_count() > 0,
+	}
+}
+
+fn sync_queue<'a>(saved: &'a mut Saved, name: &str) -> Result<&'a WorkQueueRuntime> {
+	let current = saved.state.queues.get(name).ok_or(Error::Forbidden)?;
+	let cached = saved.runtime.queues.get_mut(name).ok_or(Error::Forbidden)?;
+	cached.state.clone_from(&current.state);
+	cached.waiter.clone_from(&current.waiter);
+	cached.last_evaluated_at = current.last_evaluated_at;
+	cached.capacity_waiting = current.capacity_waiting;
+	cached.settled_trees.clone_from(&current.settled_trees);
+	Ok(cached)
 }
 
 pub(crate) fn emit_queue_gauges(state: &WorkQueueState) {
@@ -459,7 +418,7 @@ pub(crate) async fn enqueue(
 			JournalChange::Enqueued {
 				queue: queue_name.into(),
 				waiter: Some(caller.into()),
-				wave: wave.clone(),
+				wave,
 				items: specs.clone(),
 			},
 			format!("{key}:enqueue"),
@@ -470,30 +429,17 @@ pub(crate) async fn enqueue(
 	if let JournalChange::Refused(reason) = event.change {
 		return Ok(json!({"status":"refused","reason":format!("{reason:?}")}));
 	}
-	let entry_seat = {
-		let queue_rt = state
-			.runtime
-			.queues
-			.get_mut(queue_name)
-			.ok_or_else(|| Error::Invalid(format!("Unknown Work Queue {queue_name:?}.")))?;
-		queue_rt.waiter = Some(caller.to_owned());
-		let (wave_id, added) = queue_rt
-			.state
-			.enqueue_wave(wave, specs)
-			.map_err(Error::Invalid)?;
-		// Items start from the enqueuing Participant's Task Layer (#1386).
-		queue_rt.state.set_source_task(&added, run.task_id);
-		metrics::counter!(
-			"aidash_work_queue_items_total",
-			"queue" => queue_name.to_owned(),
-			"status" => "enqueued"
-		)
-		.increment(added.len() as u64);
-		emit_queue_gauges(&queue_rt.state);
-		(wave_id, added, queue_rt.slot.entries.iter().next().cloned())
-	};
-	let (wave_id, added, entry_id) = entry_seat;
-	let entry_id = entry_id.ok_or(Error::Forbidden)?;
+	let queue = sync_queue(state, queue_name)?;
+	let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
+	let wave_id = queue.state.current_wave.clone().ok_or(Error::Forbidden)?;
+	let entry_id = queue
+		.slot
+		.entries
+		.first()
+		.cloned()
+		.ok_or(Error::Forbidden)?;
+	metrics::counter!("aidash_work_queue_items_total","queue"=>queue_name.to_owned(),"status"=>"enqueued").increment(added.len() as u64);
+	emit_queue_gauges(&queue.state);
 	let dispatched = dispatch_queue_batch(
 		access,
 		f,
@@ -585,26 +531,11 @@ pub(crate) async fn handoff_sources(
 				format!("{key}:source:{queue_name}"),
 			)
 			.await?;
-		let (wave_id, added) = {
-			let queue_rt = state
-				.runtime
-				.queues
-				.get_mut(&queue_name)
-				.ok_or(Error::Forbidden)?;
-			queue_rt.waiter = None;
-			let (wave_id, added) = queue_rt
-				.state
-				.enqueue_wave(None, specs)
-				.map_err(Error::Invalid)?;
-			metrics::counter!(
-				"aidash_work_queue_items_total",
-				"queue" => queue_name.clone(),
-				"status" => "enqueued"
-			)
-			.increment(added.len() as u64);
-			emit_queue_gauges(&queue_rt.state);
-			(wave_id, added)
-		};
+		let queue = sync_queue(state, &queue_name)?;
+		let wave_id = queue.state.current_wave.clone().ok_or(Error::Forbidden)?;
+		let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
+		metrics::counter!("aidash_work_queue_items_total","queue"=>queue_name.clone(),"status"=>"enqueued").increment(added.len() as u64);
+		emit_queue_gauges(&queue.state);
 		let batch = dispatch_queue_batch(
 			access,
 			f,
@@ -686,21 +617,17 @@ async fn dispatch_queue_batch(
 		let queue_rt = state
 			.runtime
 			.queues
-			.get_mut(queue_name)
+			.get(queue_name)
 			.ok_or(Error::Forbidden)?;
-		let ids = queue_rt.state.next_dispatch_batch(DispatchAdmission {
+		let mut proposed = queue_rt.state.clone();
+		let ids = proposed.next_dispatch_batch(DispatchAdmission {
 			budget_refused,
 			capacity_waiting: queue_rt.capacity_waiting,
 			now,
 		});
-		// The first pass reads from the first dispatch, not from a fixed 5 s
-		// back, so the responses given before it still count.
-		if !ids.is_empty() {
-			queue_rt.last_evaluated_at.get_or_insert(now);
-		}
 		ids.into_iter()
 			.filter_map(|id| {
-				queue_rt.state.items.get(&id).map(|rec| SpawnItem {
+				proposed.items.get(&id).map(|rec| SpawnItem {
 					criteria: balancing.effective_criteria(&rec.spec).to_owned(),
 					id,
 					spec: rec.spec.clone(),
@@ -769,10 +696,6 @@ async fn dispatch_queue_batch(
 			)
 			.await?;
 		}
-		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
-			queue_rt.state.bind_child_task(&item_id, child_task_id);
-			emit_queue_gauges(&queue_rt.state);
-		}
 		taken.insert(item_id, child_task_id);
 		spawned.push(child_task_id);
 	}
@@ -793,6 +716,7 @@ async fn dispatch_queue_batch(
 		return Err(Error::Conflict(format!("Dispatch refused: {reason:?}")));
 	}
 
+	emit_queue_gauges(&sync_queue(state, queue_name)?.state);
 	Ok(spawned)
 }
 
@@ -1174,32 +1098,8 @@ pub(crate) async fn settle_in_tx(
 	};
 
 	let outcome = classify_outcome(completion);
-	let settled = match outcome.clone() {
-		ItemOutcome::Completed {
-			fold_conflict: Some(detail),
-			..
-		} => JournalOutcome::Conflict(detail),
-		ItemOutcome::Completed { summary, acp, .. } => JournalOutcome::Completed { summary, acp },
-		ItemOutcome::TransientFailure { error } => JournalOutcome::Retry(error),
-		ItemOutcome::LogicalFailure { error } => JournalOutcome::Failed(error),
-		ItemOutcome::AcpSignInRequired {
-			profile,
-			request_id,
-		} => JournalOutcome::SignIn {
-			profile,
-			request_id,
-		},
-		ItemOutcome::AcpAllowanceExhausted {
-			profile,
-			reset_at,
-			reason,
-		} => JournalOutcome::Outage {
-			profile,
-			reset_at,
-			reason,
-		},
-		ItemOutcome::AcpUnknownDisconnect { detail } => JournalOutcome::Reconcile(detail),
-	};
+	let settled = JournalOutcome::from(outcome);
+	let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
 	state
 		.change(
 			&mut **tx,
@@ -1207,21 +1107,15 @@ pub(crate) async fn settle_in_tx(
 				queue: queue_name.clone(),
 				item: item_id.clone(),
 				task: task.id,
-				outcome: settled,
+				outcome: settled.clone(),
 			},
 			format!("settled:{}", task.id),
 		)
 		.await?;
-	state.runtime.last_change_at = Some(chrono::Utc::now());
-	let (decision, waiter) = {
-		let queue_rt = state
-			.runtime
-			.queues
-			.get_mut(&queue_name)
-			.ok_or(Error::Forbidden)?;
-		let decision = queue_rt.on_item_settled(&item_id, outcome, Utc::now());
-		(decision, queue_rt.waiter.clone())
-	};
+	state.runtime.last_change_at = state.state.last_change_at;
+	let queue = sync_queue(&mut state, &queue_name)?;
+	let decision = settlement_effects(&queue.state, &item_id, &settled, prior_hold.as_ref());
+	let waiter = queue.waiter.clone();
 
 	store
 		.event(
