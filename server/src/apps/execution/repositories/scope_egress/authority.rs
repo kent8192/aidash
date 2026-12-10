@@ -1,108 +1,23 @@
-//! Per-process credentials bind a Tenant, Scratch Space and Run (ADR 0136).
-//! Preparation uses a distinct MAC domain. Run revocation and current Space
-//! authority are checked on every credential authentication.
+//! Random Run, Agent Browser and preparation credentials are checked against durable digests.
 use aidash_application::egress::{ExternalAdmission, ScopeAuthority, ScopeSettings};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::egress::{AllowedHosts, AnomalyRule, DailyBudget, ScopeId};
 use aidash_domain::scratch::{HostAllowlist, ScratchState};
 use async_trait::async_trait;
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use hmac::{Hmac, Mac};
-use secrecy::{ExposeSecret, SecretString};
-use sha2::Sha256;
 use uuid::Uuid;
 
-use crate::apps::execution::repositories::egress::{ServiceSecrets, runner_key};
+use crate::apps::execution::repositories::{
+	egress::ServiceSecrets, egress_credentials as credentials,
+};
 use crate::apps::identity::repositories::{node_deletions, tenant_deletions};
 use crate::apps::workspaces::repositories::scratch;
 use crate::config::ScratchOperatorPolicy;
 use crate::store::Store;
 
-const RUN_DOMAIN: &[u8] = b"aidash-run-egress-v1\0";
-const PREPARATION_DOMAIN: &[u8] = b"aidash-preparation-egress-v1\0";
-/// The Agent Browser's own credential (ADR 0163): same identity, distinct MAC
-/// domain and prefix, so it can never stand in for a Run credential.
-const BROWSER_DOMAIN: &[u8] = b"aidash-browser-egress-v1\0";
-const PREFIX: &str = "aidash-run-v1";
-const BROWSER_PREFIX: &str = "aidash-browser-v1";
-
-/// Whether an already authenticated credential is an Agent Browser's (ADR 0163). Its
-/// all-hosts choice comes from the credential; every other credential takes its hosts
-/// from the Scratch Space's live settings on each check.
 pub(crate) fn is_browser_credential(credential: &str) -> bool {
 	credential
-		.strip_prefix(BROWSER_PREFIX)
-		.is_some_and(|rest| rest.starts_with('.'))
-}
-
-/// What a verified credential was issued for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CredentialKind {
-	Run,
-	Preparation,
-	Browser,
-}
-
-fn scope_mac(key: &[u8], domain: &[u8], tenant: &str, space: Uuid, run: Uuid) -> Hmac<Sha256> {
-	let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC key");
-	mac.update(domain);
-	mac.update(&(tenant.len() as u64).to_be_bytes());
-	mac.update(tenant.as_bytes());
-	mac.update(space.as_bytes());
-	mac.update(run.as_bytes());
-	mac
-}
-fn issue(key: &[u8], domain: &[u8], tenant: &str, space: Uuid, run: Uuid) -> String {
-	let prefix = if domain == BROWSER_DOMAIN {
-		BROWSER_PREFIX
-	} else {
-		PREFIX
-	};
-	let signature = URL_SAFE_NO_PAD.encode(
-		scope_mac(key, domain, tenant, space, run)
-			.finalize()
-			.into_bytes(),
-	);
-	let tenant = URL_SAFE_NO_PAD.encode(tenant);
-	format!("{prefix}.{space}.{tenant}.{run}.{signature}")
-}
-/// Verify the entire identity before using any part of it.
-fn verify(key: &[u8], credential: &str) -> Option<(String, Uuid, Uuid, CredentialKind)> {
-	let mut parts = credential.split('.');
-	let (prefix, space, tenant, run, signature) = (
-		parts.next()?,
-		parts.next()?,
-		parts.next()?,
-		parts.next()?,
-		parts.next()?,
-	);
-	if (prefix != PREFIX && prefix != BROWSER_PREFIX) || parts.next().is_some() {
-		return None;
-	}
-	let space = Uuid::parse_str(space).ok()?;
-	let tenant = String::from_utf8(URL_SAFE_NO_PAD.decode(tenant).ok()?).ok()?;
-	let run = Uuid::parse_str(run).ok()?;
-	let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
-	// The prefix names the kind the credential claims; the MAC must agree.
-	let kind = if prefix == BROWSER_PREFIX {
-		scope_mac(key, BROWSER_DOMAIN, &tenant, space, run)
-			.verify_slice(&signature)
-			.ok()?;
-		CredentialKind::Browser
-	} else if scope_mac(key, RUN_DOMAIN, &tenant, space, run)
-		.verify_slice(&signature)
-		.is_ok()
-	{
-		CredentialKind::Run
-	} else if scope_mac(key, PREPARATION_DOMAIN, &tenant, space, run)
-		.verify_slice(&signature)
-		.is_ok()
-	{
-		CredentialKind::Preparation
-	} else {
-		return None;
-	};
-	Some((tenant, space, run, kind))
+		.split_once('.')
+		.is_some_and(|(kind, _)| kind == credentials::BROWSER)
 }
 
 /// Applies a Scratch Space's current settings under the operator's and Tenant's
@@ -111,8 +26,6 @@ pub struct ScratchAuthority {
 	store: Store,
 	policy: ScratchOperatorPolicy,
 	services: ServiceSecrets,
-	#[cfg(test)]
-	key: Option<SecretString>,
 }
 impl ScratchAuthority {
 	pub fn new(store: Store, policy: ScratchOperatorPolicy) -> Self {
@@ -120,68 +33,54 @@ impl ScratchAuthority {
 			services: ServiceSecrets::new(store.clone()),
 			store,
 			policy,
-			#[cfg(test)]
-			key: None,
 		}
 	}
 
-	#[cfg(test)]
-	pub(super) fn with_key(store: Store, policy: ScratchOperatorPolicy, key: &str) -> Self {
-		Self {
-			key: Some(SecretString::from(key.to_owned())),
-			..Self::new(store, policy)
-		}
-	}
-
-	fn key(&self) -> crate::Result<SecretString> {
-		#[cfg(test)]
-		if let Some(key) = &self.key {
-			return Ok(key.clone());
-		}
-		runner_key(&self.store)
-	}
-
-	/// Credential for an individual Run, passed only to its processes.
-	pub fn credential(&self, tenant: &str, space: Uuid, run: Uuid) -> crate::Result<String> {
-		Ok(issue(
-			self.key()?.expose_secret().as_bytes(),
-			RUN_DOMAIN,
+	async fn issue(
+		&self,
+		kind: &'static str,
+		tenant: &str,
+		space: Uuid,
+		owner: Uuid,
+	) -> crate::Result<String> {
+		let mut tx = self
+			.store
+			.pool
+			.begin(&TenancyScope::tenant(tenant)?)
+			.await?;
+		let credential = credentials::Owner {
+			kind,
 			tenant,
-			space,
-			run,
-		))
+			space: Some(space),
+			run: (kind != credentials::PREPARATION).then_some(owner),
+			id: owner,
+			subject: None,
+			expires: None,
+		}
+		.issue(&mut tx)
+		.await?;
+		tx.commit().await?;
+		Ok(credential)
 	}
-	/// Credential for a Run's Agent Browser (ADR 0163). It names the same Run,
-	/// but the Agent Browser may reach every host the Deployment and Tenant
-	/// allow, not only the Scratch Space's own list.
-	pub fn browser_credential(
+	pub async fn credential(&self, tenant: &str, space: Uuid, run: Uuid) -> crate::Result<String> {
+		self.issue(credentials::RUN, tenant, space, run).await
+	}
+	pub async fn browser_credential(
 		&self,
 		tenant: &str,
 		space: Uuid,
 		run: Uuid,
 	) -> crate::Result<String> {
-		Ok(issue(
-			self.key()?.expose_secret().as_bytes(),
-			BROWSER_DOMAIN,
-			tenant,
-			space,
-			run,
-		))
+		self.issue(credentials::BROWSER, tenant, space, run).await
 	}
-	/// Preparation identities cannot be substituted for Run credentials.
-	pub fn preparation_credential(
+	pub async fn preparation_credential(
 		&self,
 		tenant: &str,
 		space: Uuid,
 		operation: Uuid,
 	) -> crate::Result<String> {
-		Ok(issue(
-			self.key()?.expose_secret().as_bytes(),
-			PREPARATION_DOMAIN,
-			tenant,
-			space,
-			operation,
-		))
+		self.issue(credentials::PREPARATION, tenant, space, operation)
+			.await
 	}
 
 	async fn settings(
@@ -254,12 +153,14 @@ impl ScratchAuthority {
 #[async_trait]
 impl ScopeAuthority for ScratchAuthority {
 	async fn authenticate(&self, credential: &str) -> aidash_application::Result<ScopeSettings> {
-		let key = self.key().map_err(aidash_application::Error::from)?;
-		let Some((tenant, space, run, kind)) = verify(key.expose_secret().as_bytes(), credential)
-		else {
-			return Err(aidash_application::Error::Unauthorized);
-		};
-		let preparation = kind == CredentialKind::Preparation;
+		let record = credentials::lookup(&self.store, credential).await?;
+		let space = record
+			.space_id
+			.ok_or(aidash_application::Error::Unauthorized)?;
+		let tenant = record.tenant;
+		let run = record.owner_id;
+		let kind = record.kind;
+		let preparation = kind == credentials::PREPARATION;
 		let mut home_ceiling = None;
 		if !preparation {
 			use crate::apps::execution::capabilities::models::egress::RunRevocation;
@@ -298,7 +199,7 @@ impl ScopeAuthority for ScratchAuthority {
 			.ok_or(aidash_application::Error::Unauthorized)?;
 		settings.run_id = if preparation { None } else { Some(run) };
 		settings.allowed_hosts.home_ceiling = home_ceiling;
-		if kind == CredentialKind::Browser {
+		if kind == credentials::BROWSER {
 			// Any host the Agent Browser asks for, held to the Deployment's
 			// off-switch and the Tenant's explicit host list through
 			// `operator_allows_all` (ADR 0154, ADR 0163), the Home ceiling and
@@ -337,57 +238,5 @@ impl ScopeAuthority for ScratchAuthority {
 			.admit(scope, service, method, path, query_digest)
 			.await
 			.map_err(super::application_error)
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	#[test]
-	fn credential_binds_tenant_space_run_and_domain() {
-		let (space, run) = (Uuid::new_v4(), Uuid::new_v4());
-		let credential = issue(b"key", RUN_DOMAIN, "acme", space, run);
-		assert_eq!(
-			verify(b"key", &credential),
-			Some(("acme".into(), space, run, CredentialKind::Run))
-		);
-		assert!(verify(b"other", &credential).is_none());
-		let altered = credential.replace(&run.to_string(), &Uuid::new_v4().to_string());
-		assert!(verify(b"key", &altered).is_none());
-		let preparation = issue(b"key", PREPARATION_DOMAIN, "acme", space, run);
-		assert_ne!(credential, preparation);
-		assert_eq!(
-			verify(b"key", &preparation),
-			Some(("acme".into(), space, run, CredentialKind::Preparation))
-		);
-		assert!(verify(b"key", "aidash-scope-v1.old.space.signature").is_none());
-	}
-
-	#[test]
-	fn browser_credential_is_its_own_kind_and_cannot_be_relabelled() {
-		let (space, run) = (Uuid::new_v4(), Uuid::new_v4());
-		let browser = issue(b"key", BROWSER_DOMAIN, "acme", space, run);
-		assert!(browser.starts_with("aidash-browser-v1."));
-		assert!(is_browser_credential(&browser));
-		assert!(!is_browser_credential(&issue(
-			b"key", RUN_DOMAIN, "acme", space, run
-		)));
-		assert!(!is_browser_credential("aidash-browser-v10.x"));
-		assert_eq!(
-			verify(b"key", &browser),
-			Some(("acme".into(), space, run, CredentialKind::Browser))
-		);
-		assert!(verify(b"other", &browser).is_none());
-		let tampered = browser.replace(&run.to_string(), &Uuid::new_v4().to_string());
-		assert!(verify(b"key", &tampered).is_none());
-		// A Run or preparation credential relabelled as a browser one, or the
-		// reverse, fails its MAC.
-		let run_credential = issue(b"key", RUN_DOMAIN, "acme", space, run);
-		let relabelled = run_credential.replacen(PREFIX, BROWSER_PREFIX, 1);
-		assert!(verify(b"key", &relabelled).is_none());
-		let preparation = issue(b"key", PREPARATION_DOMAIN, "acme", space, run);
-		assert!(verify(b"key", &preparation.replacen(PREFIX, BROWSER_PREFIX, 1)).is_none());
-		let reverse = browser.replacen(BROWSER_PREFIX, PREFIX, 1);
-		assert!(verify(b"key", &reverse).is_none());
 	}
 }

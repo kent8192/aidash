@@ -83,6 +83,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "egress_scope_connections"
 		| "egress_scope_events"
 		| "egress_scope_refusals" => Node("node"),
+		"workload_egress_credentials" => Either("space_id",ScratchSpace,"run_id",Run),
 		"drives" => Node("node"),
 		"execution_layer_checkpoints" | "execution_space_base_versions" | "execution_space_base_blobs" | "execution_task_layers" | "execution_task_pods" => Link("scratch_space_id", ScratchSpace),
 		"drive_csv_keys" | "drive_entries" | "drive_versions" | "drive_trash" | "drive_jobs" | "drive_index_requests" => Link("drive_id", Drive),

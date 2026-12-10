@@ -1342,7 +1342,7 @@ class ChartsTest(unittest.TestCase):
         references = [variable['valueFrom']['secretKeyRef']['name']
                       for container in collector['initContainers'] + collector['containers']
                       for variable in container.get('env', []) if 'secretKeyRef' in variable.get('valueFrom', {})]
-        self.assertEqual(set(references), {'null'})
+        self.assertEqual(references, [])
         admission = next(value['data']['admission.conf'] for value in render(self.environment, values)
                          if value['kind'] == 'ConfigMap' and 'admission.conf' in value.get('data', {}))
         logs = [line.strip() for line in admission.splitlines() if line.strip().startswith('access_log')]
@@ -1372,27 +1372,31 @@ class ChartsTest(unittest.TestCase):
         job = select(render(self.environment, values), 'CronJob', '-activity')
         pod = job['spec']['jobTemplate']['spec']['template']['spec']
         self.assertIs(pod['automountServiceAccountToken'], False)
-        api = next(volume for volume in pod['volumes'] if 'projected' in volume)
+        api = next(volume for volume in pod['volumes'] if volume['name'] == 'api')
         sources = api['projected']['sources']
         self.assertEqual([next(iter(source)) for source in sources],
                          ['serviceAccountToken', 'configMap', 'downwardAPI'])
         account = '/var/run/secrets/kubernetes.io/serviceaccount'
-        (observer,), (collector,) = pod['initContainers'], pod['containers']
+        (enrol, observer), (collector,) = pod['initContainers'], pod['containers']
+        self.assertEqual(enrol['command'][-1], 'prepare')
+        self.assertIn('enrolment', [m['name'] for m in enrol['volumeMounts']])
         self.assertNotIn(api['name'], [mount['name'] for mount in observer['volumeMounts']])
         self.assertIn({'name': api['name'], 'mountPath': account, 'readOnly': True}, collector['volumeMounts'])
         # A failed observer must not fail the Pod: the collector still runs, finds no
         # database evidence and publishes its busy snapshot. Success is renamed whole.
         script = observer['command'][2]
         self.assertEqual(observer['command'][:2], ['sh', '-c'])
-        for status, published in ((1, False), (0, True)):
+        for released, status, published in ((False, 0, False), (True, 1, False), (True, 0, True)):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / 'bin').mkdir()
                 (root / 'snapshot').mkdir()
+                if released:
+                    (root / 'observe').touch()
                 fake = root / 'bin/aidash-infra-observer'
                 fake.write_text(f'#!/bin/sh\necho partial\nexit {status}\n')
                 fake.chmod(0o755)
-                result = subprocess.run(['sh', '-c', script.replace('/snapshot', str(root / 'snapshot'))],
+                result = subprocess.run(['sh', '-c', script.replace('/snapshot', str(root / 'snapshot')).replace('/run/aidash/workload', str(root))],
                                         env=dict(os.environ, PATH=f'{root / "bin"}:{os.environ["PATH"]}'))
                 self.assertEqual(result.returncode, 0)
                 self.assertEqual((root / 'snapshot/database.json').exists(), published)
@@ -1633,6 +1637,25 @@ class ActivityTest(unittest.TestCase):
                  last_work_completed=completion), {'inflight': 0, 'last_active': 0, 'closed': False},
             {'protocol': 'aidash-runner-activity/1', 'counts': {'runner': 0}}, previous, 10000)
 
+    def test_seal_release_names_its_own_job_and_requires_five_minutes(self):
+        job = 'seal-' + 'a' * 32
+        for released, remaining, expect in ((True, 300, True), (True, 299, False), (False, 3600, False)):
+            with self.subTest(released=released, remaining=remaining):
+                recorded = []
+                def request(_url, _token, recorded=recorded, released=released, **kwargs):
+                    if kwargs.get('method') == 'PATCH':
+                        recorded.append(json.loads(kwargs['data'])['data'])
+                    return {'data': {'released.' + (job if released else 'seal-b'): 'true'}}
+                with (patch.object(self.activity, 'configmap', return_value=('url', 'token', None)),
+                      patch.object(self.activity, 'request', request),
+                      patch.object(self.activity.time, 'monotonic', side_effect=[0, 1, 2, 481]),
+                      patch.object(self.activity.time, 'sleep'),
+                      patch.object(self.activity.time, 'time', return_value=100)):
+                    self.assertEqual(self.activity.await_release(job, 100 + remaining), expect)
+                self.assertEqual(recorded, [{'prepared.' + job: 'true'}])
+        with patch.object(self.activity, 'configmap', side_effect=AssertionError('minute Job does not wait')):
+            self.assertTrue(self.activity.await_release('env-environment-activity-123', self.activity.time.time() + 3600))
+
     def test_observation_gap_blocks_stop_and_renews_full_idle_interval(self):
         for previous in ({}, {'observed_at': 9700, 'last_active': 5000, 'busy': False}):
             result = self.combine(previous)
@@ -1662,9 +1685,10 @@ class ActivityTest(unittest.TestCase):
 
         environment = {'KUBERNETES_SERVICE_HOST': 'api', 'KUBERNETES_SERVICE_PORT': '443',
                        'ACTIVITY_CONFIGMAP': 'activity', 'EDGE_ACTIVITY_ENDPOINT': 'http://edge',
-                       'RUNNER_ENDPOINT': 'http://runner', 'AIDASH_CORE_RUNNER_TOKEN': 'x' * 32}
+                       'RUNNER_SERVICE': 'runner', 'WORKLOAD_CELL': 'default'}
         # The observer init container exited without writing /snapshot/database.json.
         with (patch.dict(os.environ, environment),
+              patch.object(Path, 'is_file', return_value=True),
               patch.object(self.activity, 'request', request),
               patch.object(self.activity.ssl, 'create_default_context'),
               patch.object(Path, 'read_text', return_value='value'),
@@ -1685,7 +1709,7 @@ class ActivityTest(unittest.TestCase):
                             'last_active': 5000, 'completed_transfers_digest': self.activity.digest([])})]
         environment = {'KUBERNETES_SERVICE_HOST': 'api', 'KUBERNETES_SERVICE_PORT': '443',
                        'ACTIVITY_CONFIGMAP': 'activity', 'EDGE_ACTIVITY_ENDPOINT': 'http://edge',
-                       'RUNNER_ENDPOINT': 'http://runner', 'AIDASH_CORE_RUNNER_TOKEN': 'x' * 32}
+                       'RUNNER_SERVICE': 'runner', 'WORKLOAD_CELL': 'default'}
         for conflicts, code in ((1, 409), (3, 409), (1, 500)):
             with self.subTest(conflicts=conflicts, code=code):
                 reads, patches = [], []
@@ -1707,8 +1731,10 @@ class ActivityTest(unittest.TestCase):
                     return {'inflight': 0, 'last_active': 0, 'closed': True}
 
                 with (patch.dict(os.environ, environment),
-                      patch.object(self.activity, 'request', request),
+                      patch.object(Path, 'is_file', return_value=True),
+              patch.object(self.activity, 'request', request),
                       patch.object(self.activity.ssl, 'create_default_context'),
+                      patch.object(self.activity, 'runner_activity', side_effect=lambda: request('https://runner/v1/activity')),
                       patch.object(self.activity.time, 'time', return_value=10000),
                       patch.object(Path, 'read_text', return_value='value'),
                       patch.object(Path, 'read_bytes', return_value=json.dumps(database).encode())):
@@ -1790,9 +1816,10 @@ class ActivityTest(unittest.TestCase):
 
         environment = {'KUBERNETES_SERVICE_HOST': 'api', 'KUBERNETES_SERVICE_PORT': '443',
                        'ACTIVITY_CONFIGMAP': 'activity', 'EDGE_ACTIVITY_ENDPOINT': 'http://edge',
-                       'RUNNER_ENDPOINT': 'http://runner', 'AIDASH_CORE_RUNNER_TOKEN': 'x' * 32}
+                       'RUNNER_SERVICE': 'runner', 'WORKLOAD_CELL': 'default'}
         database = dict(self.summary([]), protocol='aidash-infra-activity/1', counts={}, padding='x' * 70000)
         with (patch.dict(os.environ, environment),
+              patch.object(Path, 'is_file', return_value=True),
               patch.object(self.activity, 'request', request),
               patch.object(self.activity.ssl, 'create_default_context'),
               patch.object(Path, 'read_text', return_value='value'),

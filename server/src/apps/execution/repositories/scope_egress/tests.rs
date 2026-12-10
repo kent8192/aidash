@@ -363,12 +363,11 @@ impl BudgetRig {
 			.await
 			.unwrap();
 		let space = insert_space(&f, "acme", Default::default()).await;
-		let authority = Arc::new(ScratchAuthority::with_key(
+		let authority = Arc::new(ScratchAuthority::new(
 			f.store.clone(),
 			f.config.scratch_policy.clone(),
-			KEY,
 		));
-		let credential = authority.credential("acme", space, run).unwrap();
+		let credential = authority.credential("acme", space, run).await.unwrap();
 		let durable = DurableScopes::new(f.store.clone(), authority.clone());
 		let scope = durable.resolve(&credential).await.unwrap();
 		Self {
@@ -489,6 +488,7 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 	let credential = rig
 		.authority
 		.credential("acme", rig.space, rig.sibling)
+		.await
 		.unwrap();
 	let sibling = rig.durable.resolve(&credential).await.unwrap();
 	let result = rig.durable.admit_connection(&sibling).await;
@@ -1071,8 +1071,6 @@ async fn concurrent_first_admissions_of_a_day_write_no_counter_and_all_pass(
 	);
 }
 
-const KEY: &str = "scope-test-key";
-
 #[rstest::rstest]
 #[tokio::test]
 #[timeout(std::time::Duration::from_secs(180))]
@@ -1087,12 +1085,18 @@ async fn initialization_cache_is_bounded_and_evicted_scopes_keep_their_budget(
 		.unwrap();
 	tenant_roots::tenant_root(&federation, "acme").await;
 	let space = insert_space(&federation, "acme", Default::default()).await;
-	let authority = Arc::new(ScratchAuthority::with_key(
+	let authority = Arc::new(ScratchAuthority::new(
 		federation.store.clone(),
 		federation.config.scratch_policy.clone(),
-		KEY,
 	));
-	let credential = authority.credential("acme", space, Uuid::new_v4()).unwrap();
+	let credential = authority
+		.credential(
+			"acme",
+			space,
+			tenant_roots::egress_run(&federation.store, "acme").await,
+		)
+		.await
+		.unwrap();
 	let durable = DurableScopes::new(federation.store.clone(), authority);
 	let scope = durable.resolve(&credential).await.unwrap();
 	let day = Utc::now().date_naive();
@@ -1208,11 +1212,13 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 			.into(),
 	);
 	let space = insert_space(&federation, "acme", chosen).await;
-	let run_id = Uuid::new_v4();
+	let run_id = tenant_roots::egress_run(&federation.store, "acme").await;
 	let mut policy = federation.config.scratch_policy.clone();
-	let default_authority =
-		ScratchAuthority::with_key(federation.store.clone(), policy.clone(), KEY);
-	let credential = default_authority.credential("acme", space, run_id).unwrap();
+	let default_authority = ScratchAuthority::new(federation.store.clone(), policy.clone());
+	let credential = default_authority
+		.credential("acme", space, run_id)
+		.await
+		.unwrap();
 	let default_scope = default_authority.authenticate(&credential).await.unwrap();
 	assert!(
 		default_scope
@@ -1223,11 +1229,7 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 	policy
 		.tenant_hosts
 		.insert("acme".into(), vec!["registry.npmjs.org".into()]);
-	let authority = Arc::new(ScratchAuthority::with_key(
-		federation.store.clone(),
-		policy,
-		KEY,
-	));
+	let authority = Arc::new(ScratchAuthority::new(federation.store.clone(), policy));
 	let durable = DurableScopes::new(federation.store.clone(), authority.clone());
 
 	let resolved = durable.resolve(&credential).await.unwrap();
@@ -1248,13 +1250,7 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 	durable.admit_connection(&resolved).await.unwrap();
 	durable.check_active(&resolved, &credential).await.unwrap();
 
-	let foreign = ScratchAuthority::with_key(
-		federation.store.clone(),
-		federation.config.scratch_policy.clone(),
-		"another-key",
-	)
-	.credential("acme", space, Uuid::new_v4())
-	.unwrap();
+	let foreign = format!("{}x", credential);
 	assert!(matches!(
 		durable.resolve(&foreign).await,
 		Err(aidash_application::Error::Unauthorized)
@@ -1298,13 +1294,33 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 		durable.check_active(&resolved, &credential).await,
 		Err(aidash_application::Error::Forbidden)
 	));
-	let other = authority.credential("acme", space, Uuid::new_v4()).unwrap();
+	let other = authority
+		.credential(
+			"acme",
+			space,
+			tenant_roots::egress_run(&federation.store, "acme").await,
+		)
+		.await
+		.unwrap();
 	assert!(durable.resolve(&other).await.is_ok());
 	let preparation = authority
 		.preparation_credential("acme", space, run_id)
+		.await
 		.unwrap();
-	assert_eq!(durable.resolve(&preparation).await.unwrap().run_id, None);
+	assert!(matches!(
+		durable.resolve(&preparation).await,
+		Err(aidash_application::Error::Forbidden)
+	)); // No active preparation operation owns this ID.
 
+	sqlx::query("UPDATE task_executions SET phase='COMPLETED' WHERE id = $1")
+		.bind(run_id)
+		.execute(federation.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(matches!(
+		durable.resolve(&credential).await,
+		Err(aidash_application::Error::Forbidden)
+	));
 	delete_space(&federation, "acme", space).await;
 	assert!(matches!(
 		durable.resolve(&other).await,
@@ -1335,16 +1351,12 @@ async fn the_browser_credential_reaches_every_host_the_tenant_may_choose(
 		..Default::default()
 	};
 	let space = insert_space(&federation, "acme", chosen).await;
-	let run = Uuid::new_v4();
+	let run = tenant_roots::egress_run(&federation.store, "acme").await;
 	let reach = |scope: &ScopeSettings, host: &str| {
 		scope.allowed_hosts.permits(host, scope.operator_allows_all)
 	};
 	let durable_for = |policy| {
-		let authority = Arc::new(ScratchAuthority::with_key(
-			federation.store.clone(),
-			policy,
-			KEY,
-		));
+		let authority = Arc::new(ScratchAuthority::new(federation.store.clone(), policy));
 		(
 			authority.clone(),
 			DurableScopes::new(federation.store.clone(), authority),
@@ -1352,8 +1364,11 @@ async fn the_browser_credential_reaches_every_host_the_tenant_may_choose(
 	};
 
 	let (authority, durable) = durable_for(federation.config.scratch_policy.clone());
-	let browser = authority.browser_credential("acme", space, run).unwrap();
-	let run_credential = authority.credential("acme", space, run).unwrap();
+	let browser = authority
+		.browser_credential("acme", space, run)
+		.await
+		.unwrap();
+	let run_credential = authority.credential("acme", space, run).await.unwrap();
 	let resolved = durable.resolve(&browser).await.unwrap();
 	assert_eq!(resolved.run_id, Some(run));
 	assert!(reach(&resolved, "example.org"), "any host for the browser");
@@ -1375,7 +1390,10 @@ async fn the_browser_credential_reaches_every_host_the_tenant_may_choose(
 	let mut off = federation.config.scratch_policy.clone();
 	off.ceilings.all_hosts_allowed = false;
 	let (authority, durable) = durable_for(off);
-	let browser = authority.browser_credential("acme", space, run).unwrap();
+	let browser = authority
+		.browser_credential("acme", space, run)
+		.await
+		.unwrap();
 	let resolved = durable.resolve(&browser).await.unwrap();
 	assert!(!reach(&resolved, "example.org"));
 	assert!(reach(&resolved, "registry.npmjs.org"));
@@ -1386,18 +1404,15 @@ async fn the_browser_credential_reaches_every_host_the_tenant_may_choose(
 		.tenant_hosts
 		.insert("acme".into(), vec!["registry.npmjs.org".into()]);
 	let (authority, durable) = durable_for(listed);
-	let browser = authority.browser_credential("acme", space, run).unwrap();
+	let browser = authority
+		.browser_credential("acme", space, run)
+		.await
+		.unwrap();
 	let resolved = durable.resolve(&browser).await.unwrap();
 	assert!(!reach(&resolved, "example.org"));
 
-	// Another key's credential is refused.
-	let foreign = ScratchAuthority::with_key(
-		federation.store.clone(),
-		federation.config.scratch_policy.clone(),
-		"another-key",
-	)
-	.browser_credential("acme", space, run)
-	.unwrap();
+	// An unregistered digest is refused.
+	let foreign = format!("{}x", browser);
 	assert!(matches!(
 		durable.resolve(&foreign).await,
 		Err(aidash_application::Error::Unauthorized)
@@ -1450,16 +1465,15 @@ async fn a_spent_budget_refuses_an_external_service_request_before_its_record(
 	)
 	.await;
 	let durable_for = |store: Store| {
-		let authority = Arc::new(ScratchAuthority::with_key(
+		let authority = Arc::new(ScratchAuthority::new(
 			store.clone(),
 			federation.config.scratch_policy.clone(),
-			KEY,
 		));
 		(authority.clone(), DurableScopes::new(store, authority))
 	};
 	let (authority, durable) = durable_for(federation.store.clone());
-	let run = Uuid::new_v4();
-	let credential = authority.credential("acme", space, run).unwrap();
+	let run = tenant_roots::egress_run(&federation.store, "acme").await;
+	let credential = authority.credential("acme", space, run).await.unwrap();
 	let digest = "0".repeat(64);
 	let pool = federation.store.pool.fixture_driver();
 	// Every request record of the Run, and those never finished.
@@ -1478,7 +1492,7 @@ async fn a_spent_budget_refuses_an_external_service_request_before_its_record(
 	let mut profile = (*federation.store.capabilities.0).clone();
 	profile.runner = Some(
 		serde_json::from_value(serde_json::json!({
-			"endpoint": "http://127.0.0.1:9", "token_env": "AIDASH_SCOPE_EGRESS_TEST_TOKEN",
+			"endpoint": "http://127.0.0.1:9",
 			"image": format!("fixture@sha256:{}", "b".repeat(64)),
 			"runtime_class": "fixture", "namespace": "fixture",
 		}))
@@ -1578,12 +1592,18 @@ async fn deleting_the_tenant_or_the_node_closes_the_scope_credential_until_it_is
 		.unwrap();
 	tenant_roots::tenant_root(&federation, "acme").await;
 	let space = insert_space(&federation, "acme", Default::default()).await;
-	let authority = Arc::new(ScratchAuthority::with_key(
+	let authority = Arc::new(ScratchAuthority::new(
 		federation.store.clone(),
 		federation.config.scratch_policy.clone(),
-		KEY,
 	));
-	let credential = authority.credential("acme", space, Uuid::new_v4()).unwrap();
+	let credential = authority
+		.credential(
+			"acme",
+			space,
+			tenant_roots::egress_run(&federation.store, "acme").await,
+		)
+		.await
+		.unwrap();
 	let durable = DurableScopes::new(federation.store.clone(), authority);
 	let open = durable.resolve(&credential).await.unwrap();
 	let node = tenant_roots::fixture_node_name("acme").to_string();
@@ -1667,12 +1687,18 @@ async fn forwarded_bytes_count_for_the_scope_while_its_authority_is_refused(
 		..Default::default()
 	};
 	let space = insert_space(&federation, "acme", chosen).await;
-	let authority = Arc::new(ScratchAuthority::with_key(
+	let authority = Arc::new(ScratchAuthority::new(
 		federation.store.clone(),
 		federation.config.scratch_policy.clone(),
-		KEY,
 	));
-	let credential = authority.credential("acme", space, Uuid::new_v4()).unwrap();
+	let credential = authority
+		.credential(
+			"acme",
+			space,
+			tenant_roots::egress_run(&federation.store, "acme").await,
+		)
+		.await
+		.unwrap();
 	let durable = DurableScopes::new(federation.store.clone(), authority);
 	let open = durable.resolve(&credential).await.unwrap();
 	let day = Utc::now().date_naive();
@@ -1785,13 +1811,12 @@ async fn a_real_listener_records_host_connections_in_the_database(
 		.unwrap();
 	tenant_roots::tenant_root(&federation, "acme").await;
 	let space = insert_space(&federation, "acme", Default::default()).await;
-	let authority = Arc::new(ScratchAuthority::with_key(
+	let authority = Arc::new(ScratchAuthority::new(
 		federation.store.clone(),
 		federation.config.scratch_policy.clone(),
-		KEY,
 	));
-	let run_id = Uuid::new_v4();
-	let credential = authority.credential("acme", space, run_id).unwrap();
+	let run_id = tenant_roots::egress_run(&federation.store, "acme").await;
+	let credential = authority.credential("acme", space, run_id).await.unwrap();
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let address = listener.local_addr().unwrap();
 	let (stop, receiver) = tokio::sync::watch::channel(false);

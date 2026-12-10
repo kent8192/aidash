@@ -286,6 +286,7 @@ dependencies = [
  "ctor 0.6.3",
  "flate2",
  "futures-util",
+ "getrandom 0.4.3",
  "hkdf",
  "hmac 0.12.1",
  "http 1.5.0",

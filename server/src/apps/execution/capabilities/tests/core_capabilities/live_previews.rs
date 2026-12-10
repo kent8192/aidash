@@ -405,7 +405,7 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 	let mut profile = (*c.f.store.capabilities.0).clone();
 	profile.runner = Some(
 		serde_json::from_value(json!({
-			"endpoint": runner.url, "token_env": "AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+			"endpoint": runner.url,
 			"image": "stub", "runtime_class": "stub", "namespace": "stub",
 		}))
 		.unwrap(),
@@ -691,7 +691,7 @@ fn runner_store(c: &CoreFixture, runner: &MockServiceWorker) -> aidash_server::s
 	let mut profile = (*c.f.store.capabilities.0).clone();
 	profile.runner = Some(
 		serde_json::from_value(json!({
-			"endpoint": runner.url(), "token_env": "AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+			"endpoint": runner.url(),
 			"image": "stub", "runtime_class": "stub", "namespace": "stub",
 		}))
 		.unwrap(),

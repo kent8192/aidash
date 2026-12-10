@@ -226,3 +226,25 @@ pub struct RunRevocation {
 	#[field(null = true)]
 	pub stopped_at: Option<DateTime<Utc>>,
 }
+
+/// Credential verifier shared by the server/worker issuers and Egress gateway.
+#[model(app_label = "execution", table_name = "workload_egress_credentials")]
+#[derive(Serialize, Deserialize)]
+pub struct EgressCredential {
+	#[field(primary_key = true, field_type = "text")]
+	pub digest: String,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub kind: String,
+	#[field(null = true)]
+	pub space_id: Option<Uuid>,
+	#[field(null = true)]
+	pub run_id: Option<Uuid>,
+	#[field]
+	pub owner_id: Uuid,
+	#[field(field_type = "text", null = true)]
+	pub subject: Option<String>,
+	#[field(null = true)]
+	pub expires: Option<i64>,
+}

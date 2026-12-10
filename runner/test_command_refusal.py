@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from control import Handler
+from handler_fixture import Handler
 from execution_pod import ExecutionPodController, ExecutionPodError
 
 

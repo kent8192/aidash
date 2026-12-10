@@ -9179,7 +9179,7 @@ impl LateFiles {
 		let mut profile = (*rig.f.store.capabilities.0).clone();
 		profile.runner = Some(
 			serde_json::from_value(json!({
-				"endpoint":runner.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+				"endpoint":runner.url,
 				"image":"fixture","runtime_class":"fixture","namespace":"fixture"
 			}))
 			.unwrap(),

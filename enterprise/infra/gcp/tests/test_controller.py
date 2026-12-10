@@ -53,6 +53,7 @@ def descriptor(identity, broker=True, kid="version-1"):
 def seal(identity):
     return [
         ("admission", identity, "close"),
+        ("prepare_observation", identity), ("activity", identity),
         ("scale", identity, "server", 0),
         ("scale", identity, "worker", 0),
         ("observe", identity),
@@ -414,8 +415,22 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
             applies.append((deepcopy(managed["test"]), len(self.calls)))
             apply(managed, **kwargs)
 
-        with patch.object(self.cloud, "apply", side_effect=recorded_apply):
+        created = []
+        create = self.kube.create
+        def record_job(manifest):
+            if manifest["kind"] == "Job":
+                created.append(manifest)
+            create(manifest)
+        with patch.object(self.cloud, "apply", side_effect=recorded_apply), patch.object(self.kube, "create", record_job):
             self.reconcile()
+        issuer, migration = created
+        self.assertEqual(issuer["metadata"]["name"], controller.kube.BOOTSTRAP_ISSUER)
+        self.assertEqual(issuer["spec"]["activeDeadlineSeconds"], 3600)
+        pod = issuer["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "app-aidash-server")
+        self.assertEqual(pod["containers"][0]["args"], ["serve", "--issuer-only"])
+        self.assertEqual(migration["spec"]["template"]["spec"]["serviceAccountName"], "app-aidash-migration")
+        self.assertIsNone(self.kube.get("job", controller.kube.BOOTSTRAP_ISSUER, "aidash-test"))
         entry = self.store.state["environments"]["test"]
         self.assertEqual(entry["status"], "ready")
         events = [call for call in self.calls if call[0] in {"helm", "migrate", "admission"} or call[:3] == ("scale", "test", "server")]
@@ -666,7 +681,7 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
                     expected += seal("test") + [("apply", "all")] + unseal("develop") + unseal("test")
                 else:
                     # The expired seal cannot even start its own restore command.
-                    expected += seal("test")[:4] + unseal("develop")
+                    expected += seal("test")[:-1] + unseal("develop")
                 self.assertEqual(self.calls, expected)
                 self.assertEqual(self.cloud.brokers, brokers)
                 self.assertFalse(self.store.locked)
@@ -1729,7 +1744,7 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         # A Runner at zero or crash-looping reports `activity unavailable` forever.
         self.busy = True
         with patch.object(controller.time, "time", return_value=10000 + 3600), \
-                patch.object(controller.kube, "observe", side_effect=AssertionError("must not observe")):
+                patch.object(controller.kube, "drain_and_observe", side_effect=AssertionError("must not observe")):
             self.reconcile()
         self.assertFalse(self.cloud.managed["test"]["running"])
 

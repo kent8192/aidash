@@ -144,7 +144,7 @@ class FakeCluster:
             if key not in self.objects:
                 return None
             snapshot = self.results.pop(namespace, None) or self.snapshot(namespace)
-            return {"data": {"snapshot.json": json.dumps(snapshot)}}
+            return {"data": {**self.objects[key].get("data", {}), "snapshot.json": json.dumps(snapshot)}}
         if key[0] in {"deployment", "statefulset"} and key in self.objects:
             obj = deepcopy(self.objects[key])
             obj["status"] = {"readyReplicas": obj["spec"]["replicas"]}
@@ -171,6 +171,11 @@ class FakeCluster:
                     state = {"waiting": {"reason": "CrashLoopBackOff"}} if name in self.crashing else {"running": {}}
                     pods += [{"status": {"phase": "Running", "containerStatuses": [{"state": state}]}}] * obj["spec"]["replicas"]
             return pods
+        if kind == "job" and selector:
+            labels = dict(item.split("=", 1) for item in selector.split(","))
+            return [deepcopy(obj) for (other, scope, _), obj in self.objects.items()
+                    if other == kind and scope == namespace
+                    and labels.items() <= obj["metadata"].get("labels", {}).items()]
         if kind == "volumeattachment":
             result = []
             for volume, remaining in list(self.attached.items()):
@@ -203,7 +208,7 @@ class FakeCluster:
         key = self.key(manifest["kind"], metadata["name"], metadata.get("namespace"))
         if key in self.objects:
             raise RuntimeError("kubectl failed (exit 1); no private command output was logged")
-        if manifest["kind"] == "Job":
+        if manifest["kind"] == "Job" and metadata["name"] != "app-bootstrap-issuer":
             self.record("migrate", identity(metadata["namespace"]))
             manifest["status"] = {"succeeded": 1}
         elif manifest["kind"] == "PersistentVolumeClaim" and manifest["spec"]["storageClassName"]:
@@ -241,6 +246,10 @@ class FakeCluster:
         if key not in self.objects:
             raise RuntimeError("kubectl failed (exit 1); no private command output was logged")
         merge(self.objects[key], body)
+        if key[0] == "configmap":
+            for field, value in body.get("data", {}).items():
+                if field.startswith("released.") and value == "true":
+                    self.release_observation(namespace, field.removeprefix("released."))
 
     def scale(self, namespace, target, replicas):
         kind, name = target.split("/", 1)
@@ -290,6 +299,11 @@ class FakeCluster:
         return b""
 
     def job_from_cron(self, namespace, cronjob, name):
+        self.record("prepare_observation", identity(namespace))
+        self.put({"kind": "Job", "metadata": {"name": name, "namespace": namespace}})
+        self.objects[self.key("configmap", cronjob, namespace)].setdefault("data", {})["prepared." + name] = "true"
+
+    def release_observation(self, namespace, name):
         self.record("observe", identity(namespace))
         if self.on_observe:
             self.on_observe(namespace)

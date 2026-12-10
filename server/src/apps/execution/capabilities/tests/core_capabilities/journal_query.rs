@@ -18,11 +18,9 @@ fn runner_health(profile: &Profile) -> Value {
 
 fn set_runner(profile: &mut Profile, endpoint: &str) {
 	profile.runner = Some(
-		serde_json::from_value(
-			json!({"endpoint":endpoint,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+		serde_json::from_value(json!({"endpoint":endpoint,
 		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-		"runtime_class":"fixture","namespace":"fixture"}),
-		)
+		"runtime_class":"fixture","namespace":"fixture"}))
 		.unwrap(),
 	);
 }

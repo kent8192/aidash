@@ -26,6 +26,8 @@ struct Descriptor {
 	listen: SocketAddr,
 	root_certificate: PathBuf,
 	root_key: RootKey,
+	#[serde(default)]
+	infrastructure_dns: BTreeMap<String, String>,
 	material: PathBuf,
 	authentication: Authentication,
 }
@@ -214,6 +216,11 @@ pub(crate) async fn start(settings: &ProjectSettings) -> Result<Option<Server>> 
 		"tls.key",
 		key.serialize_pem().as_bytes(),
 	)?;
+	publish(
+		&issuer.config.material,
+		"ca.pem",
+		&std::fs::read(&issuer.config.root_certificate)?,
+	)?;
 	publish(&issuer.config.material, "tls.crt", cert.as_bytes())?;
 	let acceptor = tls(&cert, &key)?;
 	Ok(Some(Server(tokio::spawn(listener::serve(
@@ -249,6 +256,11 @@ pub(crate) async fn prepare_migration(settings: &ProjectSettings) -> Result<()> 
 		"tls.key",
 		key.serialize_pem().as_bytes(),
 	)?;
+	publish(
+		&issuer.config.material,
+		"ca.pem",
+		&std::fs::read(&issuer.config.root_certificate)?,
+	)?;
 	publish(&issuer.config.material, "tls.crt", cert.as_bytes())
 }
 
@@ -256,23 +268,55 @@ pub(crate) async fn wait_for_database(
 	settings: &ProjectSettings,
 	issuer: &Option<Server>,
 ) -> Result<()> {
-	loop {
-		match super::require_migrated(settings).await {
-			Err(Error::Unavailable(reason))
-				if issuer.is_some() && reason == "Failed to connect to PostgreSQL" =>
-			{
-				tracing::warn!("PostgreSQL unavailable, Workload issuer is serving");
-				tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-			}
-			result => return result,
-		}
+	if issuer.is_none() {
+		return super::require_migrated(settings).await;
 	}
+	let config = crate::config::Config::from_settings(settings)?;
+	let roots = super::build::current().migration_roots(&settings.core.base_dir);
+	wait_for_ledger(|| super::migrations::ledger_status(&config.database_url, &roots)).await
+}
+
+async fn wait_for_ledger<F: Future<Output = Result<super::migrations::LedgerStatus>>>(
+	mut inspect: impl FnMut() -> F,
+) -> Result<()> {
+	loop {
+		match inspect().await?.require_current() {
+			Ok(()) => return Ok(()),
+			Err(reason) => {
+				tracing::warn!(%reason, "Workload issuer is serving before application readiness")
+			}
+		}
+		tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+	}
+}
+
+pub(crate) async fn issuer_only(settings: &ProjectSettings) -> Result<()> {
+	let _issuer = start(settings)
+		.await?
+		.ok_or_else(|| invalid("issuer-only requires workload.issuer_file"))?;
+	reinhardt::server::server::shutdown::shutdown_signal().await;
+	Ok(())
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, IsCa};
+
+	#[tokio::test]
+	async fn server_leaves_issuer_phase_once_the_ledger_matches() {
+		use super::super::migrations::LedgerStatus;
+		let mut reports = [
+			LedgerStatus::DatabaseUnavailable,
+			LedgerStatus::Pending(1),
+			LedgerStatus::Current,
+		]
+		.into_iter();
+		wait_for_ledger(|| std::future::ready(Ok(reports.next().unwrap())))
+			.await
+			.unwrap();
+		assert!(reports.next().is_none());
+	}
 
 	#[tokio::test]
 	async fn only_the_bound_cell_and_workload_can_enrol_before_database_startup() {
@@ -292,6 +336,7 @@ mod tests {
 			material: path.into(),
 			root_certificate: path.join("root.pem"),
 			root_key: RootKey::File(path.join("root.key")),
+			infrastructure_dns: BTreeMap::new(),
 			authentication: Authentication::Compose {
 				keys: vec![StartKey {
 					file: path.join("worker"),
@@ -299,34 +344,6 @@ mod tests {
 				}],
 			},
 		};
-		let authority = Issuer::renew(&config).await.unwrap();
-		let kube = Kubernetes::new(Settings {
-			endpoint: String::new(),
-			namespace: String::new(),
-			release: String::new(),
-			ca_file: String::new(),
-			token_file: String::new(),
-		});
-		let issuer = Arc::new(Issuer {
-			config,
-			authority: Mutex::new(authority),
-			kube,
-		});
-		let key = KeyPair::generate().unwrap();
-		let (server, renew) = issuer.self_issue(Workload::Server, &key).await.unwrap();
-		let tls = tls(&server, &key).unwrap();
-		let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let address = socket.local_addr().unwrap();
-		let _task = Server(tokio::spawn(listener::serve(
-			socket, issuer, key, tls, renew,
-		)));
-		let host = "server.workload.aidash.internal";
-		let client = reqwest::Client::builder()
-			.no_proxy()
-			.resolve(host, address)
-			.add_root_certificate(reqwest::Certificate::from_pem(cert.pem().as_bytes()).unwrap())
-			.build()
-			.unwrap();
 		let mut csr = CertificateParams::default();
 		csr.distinguished_name = DistinguishedName::new();
 		let request = csr
@@ -334,25 +351,63 @@ mod tests {
 			.unwrap()
 			.pem()
 			.unwrap();
-		for (who, status) in [
-			(worker, 200),
-			(
-				WorkloadIdentity::new(Workload::Worker, Some("cell-a".into())).unwrap(),
-				403,
-			),
-			(WorkloadIdentity::new(Workload::Server, None).unwrap(), 403),
-		] {
-			let response = client
-				.post(format!("https://{host}:{}/v1/enrol", address.port()))
-				.bearer_auth(&token)
-				.json(&serde_json::json!({"identity":who,"csr":request}))
-				.send()
-				.await
+		// The same client key, CSR, binding and trust root survive the handover.
+		let mut last_issuer = None;
+		for _replica in 0..2 {
+			let authority = Issuer::renew(&config).await.unwrap();
+			let kube = Kubernetes::new(Settings {
+				endpoint: String::new(),
+				namespace: String::new(),
+				release: String::new(),
+				ca_file: String::new(),
+				token_file: String::new(),
+			});
+			let issuer = Arc::new(Issuer {
+				config: config.clone(),
+				authority: Mutex::new(authority),
+				kube,
+			});
+			let key = KeyPair::generate().unwrap();
+			let (server, renew) = issuer.self_issue(Workload::Server, &key).await.unwrap();
+			let tls = tls(&server, &key).unwrap();
+			let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let address = socket.local_addr().unwrap();
+			let _task = Server(tokio::spawn(listener::serve(
+				socket, issuer, key, tls, renew,
+			)));
+			let host = "server.workload.aidash.internal";
+			let client = reqwest::Client::builder()
+				.no_proxy()
+				.resolve(host, address)
+				.tls_certs_only([reqwest::Certificate::from_pem(cert.pem().as_bytes()).unwrap()])
+				.build()
 				.unwrap();
-			assert_eq!(response.status().as_u16(), status);
-			if status == 200 {
-				let chain = response.text().await.unwrap();
-				assert_eq!(CertificateDer::pem_slice_iter(chain.as_bytes()).count(), 2);
+			for (who, status) in [
+				(worker.clone(), 200),
+				(
+					WorkloadIdentity::new(Workload::Worker, Some("cell-a".into())).unwrap(),
+					403,
+				),
+				(WorkloadIdentity::new(Workload::Server, None).unwrap(), 403),
+			] {
+				let response = client
+					.post(format!("https://{host}:{}/v1/enrol", address.port()))
+					.bearer_auth(&token)
+					.json(&serde_json::json!({"identity":who,"csr":request}))
+					.send()
+					.await
+					.unwrap();
+				assert_eq!(response.status().as_u16(), status);
+				if status == 200 {
+					let chain = response.text().await.unwrap();
+					let certs = CertificateDer::pem_slice_iter(chain.as_bytes())
+						.collect::<std::result::Result<Vec<_>, _>>()
+						.unwrap();
+					assert_eq!(certs.len(), 2);
+					if let Some(previous) = last_issuer.replace(certs[1].clone()) {
+						assert_ne!(previous, certs[1]);
+					}
+				}
 			}
 		}
 	}

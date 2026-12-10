@@ -63,7 +63,6 @@ const BODY: &str = "body-canary-55d1ab";
 const BROKER_TOKEN: &str = "broker-route-token-canary-3e8f";
 /// The Runner key the credential is signed with comes from this variable, as
 /// `scripts/test-rust.sh` sets it.
-const RUNNER_TOKEN_ENV: &str = "AIDASH_COMMAND_CLEANUP_TEST_TOKEN";
 const MIB: usize = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -375,7 +374,7 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 	let mut profile = (*store.capabilities.0).clone();
 	profile.runner = Some(
 		serde_json::from_value(json!({
-			"endpoint":"http://127.0.0.1:1","token_env":RUNNER_TOKEN_ENV,
+			"endpoint":"http://127.0.0.1:1",
 			"image":format!("sandbox@sha256:{}", "a".repeat(64)),
 			"runtime_class":"fixture","namespace":"fixture"
 		}))
@@ -383,13 +382,10 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 	);
 	store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
 	let policy = f.runtime.config.scratch_policy.clone();
-	let run = Uuid::new_v4();
-	assert!(
-		std::env::var_os(RUNNER_TOKEN_ENV).is_some(),
-		"{RUNNER_TOKEN_ENV} must be set, as scripts/test-rust.sh sets it"
-	);
+	let run = endpoint_fixtures::egress_run(&store, TENANT).await;
 	let credential = ScratchAuthority::new(store.clone(), policy.clone())
 		.credential(TENANT, space, run)
+		.await
 		.unwrap();
 	Rig {
 		_fixture: f,

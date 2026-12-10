@@ -32,5 +32,5 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 # bucket (#394). Only these two files invalidate the downloaded layer.
 COPY gvisor.json gvisor_installer.py /opt/aidash/
 RUN python3 -I /opt/aidash/gvisor_installer.py bundle "${TARGETARCH}"
-COPY runner_log.py control.py external_agent_jobs.py external_agent_files.py node_guard.py node_cache.py base_transfer.py allocation_usage.py runner_journal.py task_pods.py execution_pod.py sandbox_v2.py system_changes.py helper_protocol.py helper_transport.py python_session.py mcp_session.py files_v2.py network_probe.py network_canary.py user_probe.py /opt/aidash/
+COPY runner_log.py workload_tls.py workload_enrol.py control.py external_agent_jobs.py external_agent_files.py node_guard.py node_cache.py base_transfer.py allocation_usage.py runner_journal.py task_pods.py execution_pod.py sandbox_v2.py system_changes.py helper_protocol.py helper_transport.py python_session.py mcp_session.py files_v2.py network_probe.py network_canary.py user_probe.py /opt/aidash/
 ENTRYPOINT ["python3", "-I", "/opt/aidash/control.py"]

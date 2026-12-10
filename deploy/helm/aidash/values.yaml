@@ -432,3 +432,14 @@ executionAlerts:
   enabled: false
 
 workloadServiceAccountAnnotations: {}
+
+# Root material is provisioned for the Deployment. Only server and migration
+# mount the private key. With KMS the descriptor names an immutable key version.
+workloadCertificates:
+  cell: default
+  rootKeySecret: workload-root-key
+  kmsVersion: ""
+  environmentRelease: ""
+  databaseName: aidash_a
+  postgresService: ""
+  natsService: ""

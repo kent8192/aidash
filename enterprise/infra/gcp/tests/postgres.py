@@ -118,14 +118,13 @@ def main():
         if "--memory-role-only" in sys.argv:
             print("memory recovery login: row locks allowed, mutations and privilege escalation refused")
             return
-        password = secrets.token_hex(32)
         environment = dict(
             os.environ,
             AIDASH_OBSERVER_TEST_DATABASE_URL=f"postgres://postgres@127.0.0.1:{port}/aidash_observer_test",
             # The deployed observer connects as its own role; the test applies
             # the controller's exact grants and observes through that role.
-            AIDASH_OBSERVER_TEST_ROLE_SQL=observer_sql(password, "aidash_observer_test"),
-            AIDASH_OBSERVER_TEST_ROLE_URL=f"postgres://{OBSERVER_ROLE}:{password}@127.0.0.1:{port}/aidash_observer_test",
+            AIDASH_OBSERVER_TEST_ROLE_SQL=observer_sql("aidash_observer_test"),
+            AIDASH_OBSERVER_TEST_ROLE_URL=f"postgres://{OBSERVER_ROLE}@127.0.0.1:{port}/aidash_observer_test",
         )
         subprocess.run(
             [

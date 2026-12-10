@@ -29,11 +29,12 @@ pub async fn migrate(settings: &ProjectSettings) -> Result<()> {
 /// Refuse to start against a database whose native history is not fully applied.
 pub async fn require_migrated(settings: &ProjectSettings) -> Result<()> {
 	let config = Config::from_settings(settings)?;
-	super::migrations::require_current(
+	super::migrations::ledger_status(
 		&config.database_url,
 		&super::build::current().migration_roots(&settings.core.base_dir),
 	)
-	.await
+	.await?
+	.require_current()
 }
 
 pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {

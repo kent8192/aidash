@@ -64,6 +64,9 @@ RUNNER = "deployment/app-execution-runner"
 EDGE = "deployment/env-environment-edge"
 STATEFULSETS = ("statefulset/env-environment-postgres", "statefulset/env-environment-nats")
 ACTIVITY = "env-environment-activity"
+BOOTSTRAP_ISSUER = "app-bootstrap-issuer"
+DRAIN_SECONDS = 300
+OBSERVATION_SECONDS = 180
 MEMORY_SCHEDULES = ("app-aidash-memory-backup", "app-aidash-memory-prune")
 # Controller-owned desired admission state, read by every edge at start. Never
 # rendered by a chart, so a Helm upgrade cannot reset it.
@@ -100,7 +103,7 @@ GCIP_KEYS = {
     "providers", "password_sign_up", "auth_helper", "sign_in_domains", "mfa_mandatory",
     "session_absolute_seconds", "session_idle_seconds",
 }
-IDENTITY_TOKENS = ("database", "api", "runner", "observer", "owner", "server", "memory-recovery")
+IDENTITY_TOKENS = ("database", "api", "runner", "owner", "server", "memory-recovery")
 # Migrations log in as the owner of every table. Servers and workers log in as a
 # role that holds only DML, so row-level security binds it (#262). The bootstrap
 # superuser (the "database" token) only provisions these roles and extensions.
@@ -212,7 +215,12 @@ class Cluster:
         )
 
     def job_from_cron(self, namespace, cronjob, name):
-        self.kubectl("create", "job", name, f"--from=cronjob/{cronjob}", "--namespace", namespace)
+        spec = self.get("cronjob", cronjob, namespace)["spec"]["jobTemplate"]["spec"]
+        # The scheduled minute Job has a 55-second deadline. An on-demand Job
+        # also waits for scheduling, enrolment, drain and controller release.
+        spec["activeDeadlineSeconds"] = DRAIN_SECONDS + 3 * OBSERVATION_SECONDS
+        self.create({"apiVersion": "batch/v1", "kind": "Job",
+                     "metadata": {"name": name, "namespace": namespace}, "spec": spec})
 
     def upgrade(self, namespace, release, chart, values):
         path = self.directory / f"{namespace}-{release}.values.json"
@@ -297,7 +305,8 @@ def wait_until(predicate, message, seconds=300, interval=5):
 def live_pods(cluster, namespace, selector=None):
     return [
         pod for pod in cluster.items("pods", namespace, selector)
-        if pod.get("status", {}).get("phase") not in {"Succeeded", "Failed"}
+        if pod.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/component") != "bootstrap-issuer"
+        and pod.get("status", {}).get("phase") not in {"Succeeded", "Failed"}
     ]
 
 
@@ -727,8 +736,6 @@ def materialize(cluster, identity, project, output, runtime):
     server = f"postgres://{SERVER_ROLE}:{tokens['server']}@env-environment-postgres:5432/{DATABASE}"
     # Only the migration Job receives the owner's login; servers never do.
     owner = f"postgres://{OWNER_ROLE}:{tokens['owner']}@env-environment-postgres:5432/{DATABASE}"
-    # The observer never receives the application's administrative login.
-    observer = f"postgres://{OBSERVER_ROLE}:{tokens['observer']}@env-environment-postgres:5432/{DATABASE}"
     values = dict(
         external,
         DATABASE_URL=server,
@@ -757,7 +764,6 @@ def materialize(cluster, identity, project, output, runtime):
         }),
         secret(namespace, "app-runner", {"AIDASH_CORE_RUNNER_TOKEN": tokens["runner"]}),
         secret(namespace, "env-postgres", {"POSTGRES_USER": "aidash", "POSTGRES_PASSWORD": tokens["database"], "POSTGRES_DB": DATABASE}),
-        secret(namespace, "env-activity", {"DATABASE_URL": observer, "AIDASH_CORE_RUNNER_TOKEN": tokens["runner"]}),
     ):
         cluster.apply(manifest)
     if common:
@@ -835,6 +841,7 @@ def app_values(cluster, identity, output, release, sha, settings):
         "image": {"repository": repository, "digest": digest},
         "deployment": {"id": "aidash://" + output["runtime_secret"], "endpoint": "https://" + output["hostname"],
                        "settings": deployment_settings(cluster, identity, settings.get("deployment", {"offering": "cloud"}))},
+        "workloadCertificates": {"environmentRelease": "env", "kmsVersion": output.get("workload_root_version", "")},
         "existingSecret": "app-runtime",
         "memoryRecovery": {
             "existingClaim": "memory-recovery",
@@ -905,8 +912,8 @@ def env_values(identity, output, release, settings):
         "activity": {
             "observerImage": image(release, "observer"),
             "collectorImage": image(release, "control"),
-            "existingSecret": "env-activity",
-            "runnerEndpoint": "http://app-execution-runner:8949",
+            "appRelease": "app",
+            "runnerService": "app-execution-runner",
         },
         **failover(identity),
     }
@@ -970,20 +977,30 @@ def idle_now(snapshot):
     )
 
 
-def observe(cluster, identity, since):
-    """Run the activity collector now; only a snapshot taken after `since` counts."""
+def drain_and_observe(cluster, identity):
+    """Enrol the named Job while the issuer is up, then release it after drain."""
     namespace = namespace_of(identity)
-    name = "seal-" + secrets.token_hex(4)
+    name = "seal-" + secrets.token_hex(16)
+    prepared, released = "prepared." + name, "released." + name
     cluster.job_from_cron(namespace, ACTIVITY, name)
     try:
-        if not wait_job(cluster, namespace, name, 180):
+        deadline = time.monotonic() + OBSERVATION_SECONDS
+        while (cluster.get("configmap", ACTIVITY, namespace) or {}).get("data", {}).get(prepared) != "true":
+            status = (cluster.get("job", name, namespace) or {}).get("status", {})
+            if status.get("failed") or status.get("succeeded") or time.monotonic() >= deadline:
+                return None
+            time.sleep(bounded_timeout(2))
+        drain(cluster, identity)
+        since = time.time()
+        cluster.patch("configmap", ACTIVITY, {"data": {released: "true"}}, namespace)
+        if not wait_job(cluster, namespace, name, OBSERVATION_SECONDS):
             return None
+        snapshot = activity(cluster, identity)
     finally:
         try:
             cluster.delete("job", name, namespace, timeout=60)
-        except Exception:
-            pass
-    snapshot = activity(cluster, identity)
+        finally:
+            cluster.patch("configmap", ACTIVITY, {"data": {prepared: None, released: None}}, namespace)
     if not isinstance(snapshot, dict) or not isinstance(snapshot.get("observed_at"), (int, float)):
         return None
     # A minute CronJob run can publish after this Job with evidence gathered
@@ -1000,7 +1017,7 @@ def drain(cluster, identity, workloads=(SERVER, WORKER), selector=WRITER_PODS):
     for workload in workloads:
         if exists(cluster, namespace, target(identity, workload)):
             cluster.scale(namespace, target(identity, workload), 0)
-    wait_until(lambda: not live_pods(cluster, namespace, selector), "Application Pods did not drain", 300)
+    wait_until(lambda: not live_pods(cluster, namespace, selector), "Application Pods did not drain", DRAIN_SECONDS)
 
 
 def egress_workloads(cluster, namespace):
@@ -1023,6 +1040,8 @@ def start_writers(cluster, identity):
         cluster.scale(namespace, target(identity, workload), WRITER_REPLICAS)
     for workload in (SERVER, WORKER):
         cluster.rollout(namespace, target(identity, workload))
+        if workload == SERVER:
+            delete_bootstrap_issuer(cluster, identity)
     for workload in egress_workloads(cluster, namespace):
         cluster.scale(namespace, workload, 1)
         cluster.rollout(namespace, workload)
@@ -1064,11 +1083,10 @@ def seal(cluster, identity, force=False, idle_only=False, keepalive_at=0):
         return True
     try:
         admission(cluster, identity, "close")
-        drain(cluster, identity)
         if force:
+            drain(cluster, identity)
             return True
-        since = time.time()
-        snapshot = observe(cluster, identity, since)
+        snapshot = drain_and_observe(cluster, identity)
         # A restarted edge may restore a stale `open` desired state; only an
         # observation proving the live gate closed may authorize the stop.
         idle = snapshot is not None and snapshot.get("edge_closed") is True and idle_now(snapshot)
@@ -1114,6 +1132,40 @@ def memory_schedules(cluster, identity, suspended):
             cluster.patch("cronjob", name, {"spec": {"suspend": suspended}}, namespace)
 
 
+def delete_bootstrap_issuer(cluster, identity):
+    namespace = namespace_of(identity)
+    if cluster.get("job", BOOTSTRAP_ISSUER, namespace) is not None:
+        cluster.delete("job", BOOTSTRAP_ISSUER, namespace)
+
+
+def start_bootstrap_issuer(cluster, identity):
+    namespace = namespace_of(identity)
+    delete_bootstrap_issuer(cluster, identity)
+    server = cluster.get(*target(identity, SERVER).split("/", 1), namespace)
+    template = deepcopy(server["spec"]["template"])
+    labels = {"app.kubernetes.io/instance": "app", "app.kubernetes.io/component": "bootstrap-issuer",
+              "aidash.run/workload-issuer": "app", "aidash.run/metadata-server": "allowed"}
+    spec = template["spec"]
+    spec["serviceAccountName"] = "app-aidash-server"
+    spec["restartPolicy"] = "Never"
+    spec.pop("affinity", None)
+    spec.pop("initContainers", None)
+    container = next(item for item in spec["containers"] if item["name"] == "aidash")
+    container["args"] = ["serve", "--issuer-only"]
+    for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
+        container.pop(probe, None)
+    container["readinessProbe"] = {"httpGet": {"path": "/ready", "port": 8081}, "periodSeconds": 5}
+    spec["containers"] = [container]
+    # No application PVC, recovery subPath or Pod co-location is needed for issuing.
+    spec["volumes"] = [v for v in spec.get("volumes", []) if "persistentVolumeClaim" not in v]
+    volumes = {v["name"] for v in spec["volumes"]}
+    container["volumeMounts"] = [v for v in container.get("volumeMounts", []) if v["name"] in volumes]
+    cluster.create({"apiVersion": "batch/v1", "kind": "Job",
+                    "metadata": {"name": BOOTSTRAP_ISSUER, "namespace": namespace, "labels": labels},
+                    "spec": {"activeDeadlineSeconds": 3600, "backoffLimit": 0,
+                             "template": {"metadata": {"labels": labels}, "spec": spec}}})
+
+
 def deploy(cluster, identity, output, release, sha, settings, demo_people=None, fork=False):
     """Install both releases with writers stopped, start dependencies, then migrate."""
     namespace = namespace_of(identity)
@@ -1124,6 +1176,7 @@ def deploy(cluster, identity, output, release, sha, settings, demo_people=None, 
     # backend Service name at start and crash-loops until that Service exists.
     cluster.upgrade(namespace, "app", APP_CHART, app_values(cluster, identity, output, release, sha, settings))
     cluster.upgrade(namespace, "env", ENV_CHART, env_values(identity, output, release, settings))
+    start_bootstrap_issuer(cluster, identity)
     for workload in (*STATEFULSETS, target(identity, EDGE)):
         cluster.scale(namespace, workload, 1)
     cluster.patch("cronjob", ACTIVITY, {"spec": {"suspend": False}}, namespace)
@@ -1314,16 +1367,14 @@ def database_roles(cluster, identity):
             time.sleep(1)
 
 
-def observer_sql(password, database=DATABASE):
+def observer_sql(database=DATABASE):
     """Idempotent SQL for the observer's login: SELECT on the tables it reads and
     pg_read_all_stats, nothing else. The tables must exist (after migration)."""
-    if not re.fullmatch(r"[0-9a-f]{64}", password):
-        raise Refused("Observer database token is invalid")
     return "\n".join((
         f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{OBSERVER_ROLE}')"
         f" THEN CREATE ROLE {OBSERVER_ROLE}; END IF; END $$;",
         f"ALTER ROLE {OBSERVER_ROLE} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION"
-        f" NOBYPASSRLS INHERIT PASSWORD '{password}';",
+        " NOBYPASSRLS INHERIT PASSWORD NULL;",
         f"GRANT CONNECT ON DATABASE {database} TO {OBSERVER_ROLE};",
         f"GRANT USAGE ON SCHEMA public TO {OBSERVER_ROLE};",
         f"GRANT SELECT ON TABLE {', '.join(OBSERVER_TABLES)} TO {OBSERVER_ROLE};",
@@ -1336,11 +1387,10 @@ def observer_role(cluster, identity):
     """Create or update the activity observer's login after migration.
 
     A compromised observer must not be able to change retained data, so it never
-    holds the application's administrative login. The SQL, including the
-    password, travels on stdin through the PostgreSQL container's local socket.
+    holds the application's administrative login. The role definition travels on stdin through the PostgreSQL container's local socket.
     """
     namespace = namespace_of(identity)
-    sql = observer_sql(identity_tokens(cluster, namespace)["observer"])
+    sql = observer_sql()
     cluster.exec(
         namespace, POSTGRES, "postgres", "sh", "-ec",
         'exec psql --no-psqlrc --quiet --single-transaction -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
@@ -1413,6 +1463,7 @@ def stop(cluster, identity):
     namespace = namespace_of(identity)
     if cluster.get("namespace", namespace) is None:
         return
+    delete_bootstrap_issuer(cluster, identity)
     desired_admission(cluster, namespace, "closed")
     memory_schedules(cluster, identity, True)
     if cluster.get("cronjob", ACTIVITY, namespace) is not None:

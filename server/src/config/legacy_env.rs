@@ -148,6 +148,9 @@ fn values_with_oidc(
 		preview.insert("in_process".into(), in_process);
 	}
 	let mut result = IndexMap::new();
+	if let Some(file) = read("AIDASH_WORKLOAD_ISSUER_FILE") {
+		result.insert("workload".into(), json!({"issuer_file": file}));
+	}
 	if !preview.is_empty() {
 		result.insert("preview".into(), Value::Object(preview));
 	}

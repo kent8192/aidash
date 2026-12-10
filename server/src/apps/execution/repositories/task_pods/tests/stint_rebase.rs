@@ -121,7 +121,6 @@ impl Rig {
 		profile.runner = Some(
 			serde_json::from_value(json!({
 				"endpoint": endpoint,
-				"token_env": "AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
 				"image": format!("sandbox@sha256:{}", "a".repeat(64)),
 				"runtime_class": "fixture",
 				"namespace": "fixture"

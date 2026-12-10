@@ -1460,7 +1460,7 @@ async fn run_with_shell_profile() {
 		&profile,
 		json!({
 			"admission":true,"storage":directory.path().join("storage"),
-			"runner":{"endpoint":"http://127.0.0.1:19999","token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+			"runner":{"endpoint":"http://127.0.0.1:19999",
 				"image":"stub","runtime_class":"stub","namespace":"stub"}
 		})
 		.to_string(),

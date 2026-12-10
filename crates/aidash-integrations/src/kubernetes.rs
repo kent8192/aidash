@@ -52,8 +52,8 @@ impl Kubernetes {
 								error.to_string(),
 							)
 						})?;
-					builder = builder.add_root_certificate(
-						reqwest::Certificate::from_pem(&ca).map_err(crate::http_error)?,
+					builder = builder.tls_certs_only(
+						reqwest::Certificate::from_pem_bundle(&ca).map_err(crate::http_error)?,
 					);
 				}
 				builder.build().map_err(crate::http_error)

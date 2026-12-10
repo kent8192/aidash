@@ -290,37 +290,11 @@ impl RunnerHttp {
 		deadline: Duration,
 		fence: Option<&aidash_domain::scratch::execution_pod::ExecutionFence>,
 	) -> Result<Value> {
-		let url = reqwest::Url::parse(&self.endpoint)
-			.map_err(|_| aidash_application::Error::Invalid("invalid runner endpoint".into()))?;
-		if url.scheme() != "https"
-			&& !(url.scheme() == "http"
-				&& url.host_str().is_some_and(|host| {
-					matches!(host, "127.0.0.1" | "[::1]") || host.ends_with(".svc.cluster.local")
-				})) {
-			return Err(aidash_application::Error::Invalid(
-				"runner transport requires TLS, loopback or a cluster Service".into(),
-			)
-			.into());
-		}
-		let token = self
-			.credentials
-			.resolve(&self.credential_env)
-			.map_err(|_| {
-				aidash_application::Error::Conflict(
-					"RUNTIME_UNAVAILABLE: runner credential unavailable".into(),
-				)
-			})?;
-		let client = reqwest::Client::builder()
-			.no_proxy()
-			.redirect(reqwest::redirect::Policy::none())
-			.build()
-			.map_err(crate::http_error)?;
+		let client = self.tls.client(&self.endpoint).await?;
 
 		let trace = crate::telemetry::traceparent();
 		let (status, value): (_, Value) = tokio::time::timeout(deadline, async {
-			let mut request = client
-				.post(format!("{}{path}", self.endpoint.trim_end_matches('/')))
-				.bearer_auth(token);
+			let mut request = client.post(format!("{}{path}", self.endpoint.trim_end_matches('/')));
 			if let Some(trace) = &trace {
 				request = request.header("traceparent", &trace.header);
 			}
@@ -683,8 +657,7 @@ impl RunnerHttp {
 		.collect();
 		let target = Target {
 			endpoint: self.endpoint.clone(),
-			credential_env: self.credential_env.clone(),
-			credentials: self.credentials.clone(),
+			tls: self.tls.clone(),
 			tenant: bound.tenant.clone(),
 			space: bound.placement.scratch_space_id,
 			blobs: bound.blobs.clone(),

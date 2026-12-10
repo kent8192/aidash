@@ -11,6 +11,8 @@ pub enum Workload {
 	EgressGateway,
 	PreviewGateway,
 	Migration,
+	MemoryRecovery,
+	Activity,
 	Postgres,
 	Nats,
 }
@@ -24,6 +26,8 @@ impl Workload {
 			Self::EgressGateway => "egress-gateway",
 			Self::PreviewGateway => "preview-gateway",
 			Self::Migration => "migration",
+			Self::MemoryRecovery => "memory-recovery",
+			Self::Activity => "activity",
 			Self::Postgres => "postgres",
 			Self::Nats => "nats",
 		}

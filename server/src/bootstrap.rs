@@ -2253,19 +2253,8 @@ pub(crate) fn operation_runner(store: &Store) -> Result<aidash_integrations::run
 		directory: Some(Arc::new(store.clone())),
 		placement: None,
 		endpoint: runner.endpoint.clone(),
-		credential_env: runner.token_env.clone(),
-		credentials: Arc::new(RunnerCredentials),
+		tls: Default::default(),
 	})
-}
-struct RunnerCredentials;
-impl aidash_application::ports::Credentials for RunnerCredentials {
-	fn resolve(&self, reference: &str) -> aidash_application::Result<String> {
-		std::env::var(reference).map_err(|_| {
-			aidash_application::Error::Conflict(
-				"RUNTIME_UNAVAILABLE: runner credential unavailable".into(),
-			)
-		})
-	}
 }
 pub(crate) fn runner_health_profile(
 	store: &Store,

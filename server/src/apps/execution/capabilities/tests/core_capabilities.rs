@@ -148,13 +148,6 @@ struct CoreFixture {
 impl CoreFixture {
 	#[cfg(feature = "capability-runtime-tests")]
 	fn task_pod_runner(&self) -> aidash_integrations::runner::RunnerHttp {
-		struct EnvironmentCredentials;
-		impl aidash_application::ports::Credentials for EnvironmentCredentials {
-			fn resolve(&self, reference: &str) -> aidash_application::Result<String> {
-				std::env::var(reference)
-					.map_err(|error| aidash_application::Error::Invalid(error.to_string()))
-			}
-		}
 		let store = &self.f.store;
 		let profile = store
 			.capabilities
@@ -166,8 +159,7 @@ impl CoreFixture {
 			directory: Some(Arc::new(store.clone())),
 			placement: None,
 			endpoint: profile.endpoint.clone(),
-			credential_env: profile.token_env.clone(),
-			credentials: Arc::new(EnvironmentCredentials),
+			tls: Default::default(),
 		}
 	}
 
@@ -200,13 +192,14 @@ impl CoreFixture {
 
 			for session in sessions {
 				let sid: Uuid = serde_json::from_value(session["session_id"].clone()).unwrap();
-				let reply: Value = self
-					.http_client
+				let reply: Value = aidash_integrations::runner::RunnerTls::default()
+					.client(&runner.endpoint)
+					.await
+					.unwrap()
 					.post(format!(
 						"{}/v1/sessions/{sid}/stop",
 						runner.endpoint.trim_end_matches('/')
 					))
-					.bearer_auth(std::env::var(&runner.token_env).unwrap())
 					.timeout(std::time::Duration::from_secs(60))
 					.send()
 					.await
@@ -328,7 +321,7 @@ fn core_runtime(
 		if let FixtureRunner::Stub(endpoint) = runner {
 			profile.runner = Some(
 				serde_json::from_value(json!({
-					"endpoint":endpoint.await,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+					"endpoint":endpoint.await,
 					"image":"stub","runtime_class":"stub","namespace":"stub",
 				}))
 				.unwrap(),

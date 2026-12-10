@@ -409,6 +409,12 @@ _Avoid_: Node name, display name
 A recorded decision to delete a Node. From that moment nobody can use the Node, and its running and queued work is cancelled rather than paused; it stops counting toward the Tenant's Node limit at once. Until its grace period ends, fixed when the deletion is recorded, its Tenant Administrators can restore it if the Tenant has room for it, which brings back its data and configuration under the Tenant's current policy but not cancelled work. Afterwards, or earlier when a Deployment Administrator purges it, its data is purged while its Node name stays retired. A Tenant's default Node and its last Node cannot be deleted.
 _Avoid_: Node removal, decommission, soft delete
 
+**Workload**:
+A running part of a Deployment with its own service identity. A Registry Component describes a capability. GCP Workload Identity grants access to Google Cloud resources.
+
+**Workload Certificate**:
+The short-lived certificate a Deployment issues to a Workload to authenticate its connections. For a Cell-bound Workload it identifies the Cell as well.
+
 **Deployment Key**:
 The signing key with which a Deployment vouches for its own Nodes in Federation. Its public part belongs to the Deployment's published identity. A Node Registration trusts the key it was registered with and follows each Key Rollover that key signs.
 _Avoid_: Peer Credential (removed), node key, federation secret

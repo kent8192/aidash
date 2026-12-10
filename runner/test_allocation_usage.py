@@ -18,7 +18,8 @@ import time
 import unittest
 import uuid
 from unittest.mock import Mock, patch
-from control import Runner, Rejected, save, ActivityAggregate, Handler
+from control import Runner, Rejected, save, ActivityAggregate
+from handler_fixture import Handler
 
 
 class AllocationUsageTest(unittest.TestCase):

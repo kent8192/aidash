@@ -62,13 +62,18 @@ def enrol(config, material, token, root, csr):
         raise ValueError('issued certificate does not match the local key')
     publish(material / 'ca.pem', root)
     publish(material / 'tls.crt', chain)
+    publish(material / 'expires_at', str(int(expiry)).encode())
     return expiry
+
+
+def new_request(material):
+    publish(material / 'tls.key', openssl('genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256'))
+    return openssl('req', '-new', '-key', material / 'tls.key', '-subj', '/')
 
 
 def run(config, child_args):
     material = Path(config['material'])
-    publish(material / 'tls.key', openssl('genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256'))
-    csr = openssl('req', '-new', '-key', material / 'tls.key', '-subj', '/')
+    csr = new_request(material)
     token_path = Path(config['token_file'])
     if config.get('compose'):
         start_key(token_path)
@@ -113,9 +118,22 @@ def run(config, child_args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('settings', type=Path)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--settings', type=Path)
+    source.add_argument('--workload')
+    parser.add_argument('--issuer')
+    parser.add_argument('--cell', default='default')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if not args.command:
+    command = args.command[1:] if args.command[:1] == ['--'] else args.command
+    if not command:
         parser.error('missing workload command')
-    raise SystemExit(run(json.loads(args.settings.read_text()), args.command))
+    if args.settings:
+        config = json.loads(args.settings.read_text())
+    else:
+        if not args.issuer:
+            parser.error('--workload requires --issuer')
+        config = {'material': '/run/aidash/workload', 'trust': '/run/aidash/trust/ca.pem',
+                  'token_file': '/run/aidash/enrolment/token', 'host': args.issuer,
+                  'identity': {'workload': args.workload, 'cell': args.cell}}
+    raise SystemExit(run(config, command))

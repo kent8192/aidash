@@ -130,16 +130,41 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 	Ok(())
 }
 
+pub(super) enum LedgerStatus {
+	Current,
+	DatabaseUnavailable,
+	UnknownHistory,
+	Pending(usize),
+}
+
+impl LedgerStatus {
+	pub fn require_current(self) -> Result<()> {
+		match self {
+			Self::Current => Ok(()),
+			Self::DatabaseUnavailable => {
+				Err(Error::Unavailable("Failed to connect to PostgreSQL".into()))
+			}
+			Self::UnknownHistory => Err(Error::Invalid(
+				"unknown migration history; restore a supported database before continuing".into(),
+			)),
+			Self::Pending(count) => Err(Error::Invalid(format!(
+				"{count} migrations are not applied; run `aidash migrate` as the database owner first"
+			))),
+		}
+	}
+}
+
 /// Confirm that every native migration is applied, without changing the schema.
 ///
 /// Servers, workers and maintenance commands log in as a role that cannot
 /// change the schema (#262), so only `aidash migrate`, run as the owner of
 /// every table, applies migrations.
 #[allow(clippy::disallowed_methods)] // Reads only the migration ledger.
-pub async fn require_current(url: &str, roots: &[PathBuf]) -> Result<()> {
-	let connection = DatabaseConnection::connect_postgres(url)
-		.await
-		.map_err(|_| Error::Unavailable("Failed to connect to PostgreSQL".into()))?;
+pub(super) async fn ledger_status(url: &str, roots: &[PathBuf]) -> Result<LedgerStatus> {
+	let connection = match DatabaseConnection::connect_postgres(url).await {
+		Ok(connection) => connection,
+		Err(_) => return Ok(LedgerStatus::DatabaseUnavailable),
+	};
 	let mut migrations = Vec::new();
 	for root in roots {
 		migrations.extend(
@@ -166,18 +191,20 @@ pub async fn require_current(url: &str, roots: &[PathBuf]) -> Result<()> {
 		.iter()
 		.map(|migration| (migration.app.as_str(), migration.name.as_str()))
 		.collect();
-	if migrations.is_empty() || !recorded.is_subset(&known) {
+	if migrations.is_empty() {
 		return Err(Error::Invalid(
-			"unknown migration history; restore a supported database before continuing".into(),
+			"Aidash migration sources are missing".into(),
 		));
 	}
-	let pending = known.difference(&recorded).count();
-	if pending > 0 {
-		return Err(Error::Invalid(format!(
-			"{pending} migrations are not applied; run `aidash migrate` as the database owner first"
-		)));
+	if !recorded.is_subset(&known) {
+		return Ok(LedgerStatus::UnknownHistory);
 	}
-	Ok(())
+	let pending = known.difference(&recorded).count();
+	Ok(if pending == 0 {
+		LedgerStatus::Current
+	} else {
+		LedgerStatus::Pending(pending)
+	})
 }
 
 /// One directory holding the apps of every migration root.

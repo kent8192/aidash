@@ -1438,7 +1438,12 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 	}));
 	let peer = upstream(Arc::new(router)).await;
 	let mut profile = (*f.store.capabilities.0).clone();
-	profile.runner = Some(serde_json::from_value(json!({"endpoint":peer.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN","image":"fixture","runtime_class":"fixture","namespace":"fixture"})).unwrap());
+	profile.runner = Some(
+		serde_json::from_value(
+			json!({"endpoint":peer.url,"image":"fixture","runtime_class":"fixture","namespace":"fixture"}),
+		)
+		.unwrap(),
+	);
 	f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
 	peer
 }

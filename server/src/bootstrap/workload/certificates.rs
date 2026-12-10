@@ -15,6 +15,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 pub(super) struct Authority {
 	signer: CertifiedIssuer<'static, KeyPair>,
 	pub schedule: CertificateSchedule,
+	service_names: std::collections::BTreeMap<String, String>,
 }
 
 struct RemoteRoot {
@@ -115,7 +116,11 @@ impl Authority {
 			.1
 			.verify_signature(Some(root.public_key()))
 			.map_err(invalid)?;
-		Ok(Self { signer, schedule })
+		Ok(Self {
+			signer,
+			schedule,
+			service_names: config.infrastructure_dns.clone(),
+		})
 	}
 
 	pub fn sign(
@@ -132,7 +137,19 @@ impl Authority {
 			.validity()
 			.chain(now, self.schedule.expires_at)
 			.map_err(invalid)?;
-		let mut leaf = params(vec![identity.dns_name()], now, schedule)?;
+		let name = identity.dns_name();
+		let mut names = vec![name.clone()];
+		if matches!(
+			identity.workload(),
+			aidash_domain::workload::Workload::Postgres | aidash_domain::workload::Workload::Nats
+		) && let Some(service) = self.service_names.get(&name)
+		{
+			if service.ends_with(".workload.aidash.internal") || service.contains('*') {
+				return Err(invalid("invalid infrastructure Service alias"));
+			}
+			names.push(service.clone());
+		}
+		let mut leaf = params(names, now, schedule)?;
 		if let Some(cell) = identity.cell() {
 			leaf.distinguished_name
 				.push(DnType::OrganizationalUnitName, cell);
