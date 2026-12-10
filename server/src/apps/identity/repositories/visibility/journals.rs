@@ -162,8 +162,9 @@ impl Reads<'_> {
 						.from_subquery(
 							Query::select()
 								.distinct()
+								// DISTINCT resolves an untyped literal to text, so the Run id is cast.
 								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
+									"(?::uuid)".to_owned(),
 									vec![Expr::value(query_bind_1.to_owned()).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
