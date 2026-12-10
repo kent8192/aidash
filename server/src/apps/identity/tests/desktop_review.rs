@@ -308,9 +308,16 @@ async fn host_token_retains_api_access_with_or_without_desktop_sign_in(
 	)
 	.await;
 	let app = fixture.app.clone();
+	// The administrator belongs to the issuer that sign-in is configured for, if any.
+	let issuer = fixture
+		.f
+		.config
+		.oidc
+		.as_ref()
+		.map_or("https://accounts.google.com", |oidc| &oidc.issuer);
 	let token = format!(
 		"Bearer {}",
-		common::administrator_token(&fixture.f.store.pool).await
+		common::administrator_token_for_issuer(&fixture.f.store.pool, issuer).await
 	);
 	let response = request(
 		&app,
