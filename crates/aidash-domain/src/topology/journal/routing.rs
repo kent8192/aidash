@@ -1,11 +1,45 @@
 use super::*;
 use crate::topology::{Participant, team};
 
+fn same_participant(first: &Participant, next: &Participant) -> bool {
+	match (first, next) {
+		(Participant::Agent { agent: a, .. }, Participant::Agent { agent: b, .. }) => a == b,
+		(Participant::Person { person: a, .. }, Participant::Person { person: b, .. }) => a == b,
+		(
+			Participant::ExternalAgent {
+				external_agent: a, ..
+			},
+			Participant::ExternalAgent {
+				external_agent: b, ..
+			},
+		) => a == b,
+		(
+			Participant::Node {
+				node: a, agent: x, ..
+			},
+			Participant::Node {
+				node: b, agent: y, ..
+			},
+		) => a == b && x == y,
+		_ => false,
+	}
+}
+
 impl State {
 	/// A replacement may reuse a Participant name. Only its current Task
 	/// (or a running item Task at this queue entry) may write under that name.
 	pub(super) fn authorize_sender(&self, event: &Event) -> Result<(), Refusal> {
 		let id = match &event.change {
+			Change::Routed(Route::PersonNote { from: Some(id), .. }) => {
+				return if event.sender_task.is_none()
+					&& self.document()?.participants.iter().any(
+						|p| matches!(p, Participant::Person { id: person, .. } if person == id),
+					) {
+					Ok(())
+				} else {
+					Err(Refusal::PersonRequired)
+				};
+			}
 			Change::Routed(
 				Route::Asked { from, .. }
 				| Route::Passed { from, .. }
@@ -141,6 +175,22 @@ impl State {
 			.revision
 			.checked_add(1)
 			.ok_or_else(|| invalid("Topology revision exhausted"))?;
+		if let Some(old) = self.topology.as_ref() {
+			let replaced = old
+				.document
+				.participants
+				.iter()
+				.filter(|first| {
+					!doc.participants
+						.iter()
+						.any(|next| first.id() == next.id() && same_participant(first, next))
+				})
+				.map(|member| member.id().to_owned())
+				.collect::<Vec<_>>();
+			for participant in replaced {
+				self.clear_send_history(&participant);
+			}
+		}
 		self.started_at.get_or_insert(now);
 		self.topology = Some(Box::new(applied.clone()));
 		Ok(())

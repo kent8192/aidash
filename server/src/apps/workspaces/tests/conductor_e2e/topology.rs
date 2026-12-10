@@ -2094,3 +2094,65 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 	}
 	assert!(scenario.card().await["send_holds"].is_null());
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn send_hold_refusal_does_not_publish_a_person_participants_message(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = star_team(&["b"], "Review the report.");
+	team["participants"][1] = json!({"id":"b","person":"requester","why":"Review progress"});
+	team["threads"][0]["ask"] = json!([]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			ask_user("Standing by."),
+		],
+	)
+	.await;
+	let card = tick_until(&scenario, |card| card["thread_ids"]["link-ab"].is_string()).await;
+	let room = card["thread_ids"]["link-ab"].as_str().unwrap();
+	let path = format!("/api/threads/{room}/channel-messages");
+	for turn in 1..=4 {
+		let (status, body) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&path,
+			json!({
+				"idempotency_key": Uuid::new_v4(), "content":"Checking progress.",
+			}),
+		)
+		.await;
+		if turn < 4 {
+			assert!((200..300).contains(&status), "{status}: {body}");
+		} else {
+			assert!((400..500).contains(&status), "{status}: {body}");
+			assert!(body.to_string().contains("send_held"), "{body}");
+		}
+	}
+	let (status, history) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{room}/message-history"),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	assert_eq!(
+		history["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|item| item["message"]["content"] == "Checking progress.")
+			.count(),
+		3
+	);
+
+	let card = scenario.card().await;
+	assert_eq!(card["send_holds"][0]["participant"], "b", "{card}");
+}

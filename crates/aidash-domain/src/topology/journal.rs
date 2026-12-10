@@ -55,6 +55,8 @@ pub struct Member {
 pub enum Route {
 	/// A person published this Message to a linked Thread under its write policy.
 	PersonNote {
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		from: Option<String>,
 		message: Uuid,
 		thread: String,
 		named: Vec<String>,

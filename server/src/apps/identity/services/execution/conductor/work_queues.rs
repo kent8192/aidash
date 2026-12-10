@@ -13,7 +13,9 @@ use crate::{
 	store::Store,
 };
 use aidash_application::ports::subnodes::ManageScope;
-use aidash_domain::topology::journal::{Change as JournalChange, Outcome as JournalOutcome};
+use aidash_domain::topology::journal::{
+	Change as JournalChange, Outcome as JournalOutcome, Refusal as JournalRefusal,
+};
 use aidash_domain::{
 	Run, Task,
 	budgets::Gate,
@@ -427,6 +429,9 @@ pub(crate) async fn enqueue(
 		)
 		.await?;
 	if let JournalChange::Refused(reason) = event.change {
+		if reason == JournalRefusal::SendHeld {
+			return Ok(teams::send_refusal(&reason));
+		}
 		return Ok(json!({"status":"refused","reason":format!("{reason:?}")}));
 	}
 	let queue = sync_queue(state, queue_name)?;

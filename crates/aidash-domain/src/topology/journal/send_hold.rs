@@ -87,15 +87,17 @@ fn send(change: &Change) -> Option<(&str, &'static str, &str, Option<String>)> {
 	Some(match change {
 		Change::Routed(Route::Asked { from, text, .. }) => (from, "ask", text, None),
 		Change::Routed(Route::Passed { from, text }) => (from, "pass", text, None),
-		Change::Routed(Route::Answered {
-			from,
-			text,
-			node_task: None,
-		}) => (from, "answer", text, None),
+		Change::Routed(Route::Answered { from, text, .. }) => (from, "answer", text, None),
 		Change::Routed(Route::NoteRead {
 			participant,
 			result: Some(text),
 		}) => (participant, "answer", text, Some("Conductor".into())),
+		Change::Routed(Route::PersonNote {
+			from: Some(from),
+			thread,
+			text,
+			..
+		}) => (from, "note", text, Some(format!("Thread {thread}"))),
 		Change::Routed(Route::Note {
 			from, thread, text, ..
 		}) => (from, "note", text, Some(format!("Thread {thread}"))),
@@ -133,10 +135,14 @@ impl State {
 			return Err(Refusal::PersonRequired);
 		}
 		let send = send(&event.change);
-		if send
+		let from = send
 			.as_ref()
-			.is_some_and(|(participant, ..)| self.send_holds.contains_key(*participant))
-		{
+			.map(|(participant, ..)| *participant)
+			.or(match &event.change {
+				Change::Enqueued { waiter, .. } => waiter.as_deref(),
+				_ => None,
+			});
+		if from.is_some_and(|id| self.send_holds.contains_key(id)) {
 			return Err(Refusal::SendHeld);
 		}
 		let notices = self.transition(&event.change, event.at)?;

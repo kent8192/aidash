@@ -373,6 +373,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 			(
 				None,
 				Change::Routed(Route::PersonNote {
+					from: None,
 					message: Uuid::new_v4(),
 					thread: "to-worker".into(),
 					named: vec![],
