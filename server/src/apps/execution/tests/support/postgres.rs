@@ -9,7 +9,7 @@ use reinhardt::test::testcontainers::{
 };
 use rstest::fixture;
 use sqlx::{ConnectOptions, Connection, PgPool};
-use std::path::PathBuf;
+use std::path::Path;
 use std::{sync::Arc, time::Duration};
 #[derive(Debug)]
 pub struct CertifiedPostgres {
@@ -118,13 +118,14 @@ pub struct FixtureDatabase {
 #[allow(dead_code)]
 pub fn with_login(url: &str, user: &str) -> String {
 	let url = reqwest::Url::parse(url).unwrap();
-	let file = PathBuf::from(
-		url.query_pairs()
-			.find(|(k, _)| k == "sslcert")
-			.unwrap()
-			.1
-			.into_owned(),
-	);
+	let certificate = url
+		.query_pairs()
+		.find(|(key, _)| key == "sslcert")
+		.expect("fixture database URL includes a client certificate")
+		.1
+		.into_owned();
+	// Pools reconstruct their URL with SQLx's display prefix on file inputs.
+	let file = Path::new(certificate.strip_prefix("file: ").unwrap_or(&certificate));
 	pki::database_url(url, file.parent().unwrap().parent().unwrap(), user)
 }
 
