@@ -5,6 +5,9 @@ use super::{
 	*,
 };
 use crate::database::native::Transaction;
+use aidash_application::ports::capabilities::execution_pod::{
+	ExecutionPodError, ExecutionPodErrorCode,
+};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::scratch::fold::children::{ChildConflict, diff};
 use aidash_domain::{
@@ -398,16 +401,46 @@ pub(super) async fn first(
 	patch(store, tx, layer, diff(&before, &view)).await
 }
 
+/// Shown when a Stint Rebase cannot confirm the layer is idle and is retried at the next Stint.
+pub(crate) const RUNNER_PIN_NOTICE: &str = "The Task is pinned to its previous Space Base because the Runner could not confirm the layer is idle.";
+
+/// Whether the Runner, not the database or the request, failed: it refused a placement it
+/// has not adopted, did not answer in time, or could not be reached.
+fn runner_side(error: &ExecutionPodError) -> bool {
+	use aidash_application::Error as Application;
+	match error {
+		ExecutionPodError::Remote { code, .. } => matches!(
+			code,
+			ExecutionPodErrorCode::StaleGeneration | ExecutionPodErrorCode::Timeout
+		),
+		ExecutionPodError::Transport(Application::Port(cause)) => {
+			cause.is::<aidash_application::ports::capabilities::execution_pod::RunnerTimeout>()
+		}
+		// `http_error` reports a failed connection or response as External.
+		ExecutionPodError::Transport(Application::External(_)) => true,
+		ExecutionPodError::Transport(_) => false,
+	}
+}
+
 pub(crate) async fn start(
 	store: &Store,
 	run: &Run,
 	tenant: &str,
 	stint: Uuid,
 ) -> Result<Vec<String>> {
+	start_task(store, run.task_id, tenant, stint).await
+}
+
+pub(super) async fn start_task(
+	store: &Store,
+	task_id: Uuid,
+	tenant: &str,
+	stint: Uuid,
+) -> Result<Vec<String>> {
 	let scope = TenancyScope::tenant(tenant)?;
 	let mut tx = store.control_pool.begin(&scope).await?;
 	let Some(mut layer) = TaskLayer::objects()
-		.filter(TaskLayer::field_task_id().eq(run.task_id))
+		.filter(TaskLayer::field_task_id().eq(task_id))
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
@@ -418,7 +451,7 @@ pub(crate) async fn start(
 	if layer.last_stint_id == Some(stint) {
 		return notices(&layer);
 	}
-	if inspection::task_info(&mut *tx, run.task_id, true)
+	if inspection::task_info(&mut *tx, task_id, true)
 		.await?
 		.is_some_and(|(_, s)| s.is_terminal())
 	{
@@ -456,19 +489,18 @@ pub(crate) async fn start(
 		let binding = pinned_placement(&mut *tx, &pod).await?;
 		let runner = crate::bootstrap::operation_runner(store)?;
 		if !matches!(pod.state.as_str(), "stopped" | "lost") {
-			if !runner
-				.quiesce_layer(&binding)
-				.await
-				.map_err(|e| Error::External(e.to_string()))?
-			{
-				notices.push("The Task is pinned to its previous Space Base while a command or Live preview uses the layer.".into());
-			} else {
-				end_incarnation(&mut *tx, &mut pod, "stopped").await?;
-				tx.commit().await?;
-				return Box::pin(start(store, run, tenant, stint)).await;
+			match runner.quiesce_layer(&binding).await {
+				Ok(true) => {
+					end_incarnation(&mut *tx, &mut pod, "stopped").await?;
+					tx.commit().await?;
+					return Box::pin(start_task(store, task_id, tenant, stint)).await;
+				}
+				Ok(false) => notices.push("The Task is pinned to its previous Space Base while a command or Live preview uses the layer.".into()),
+				Err(error) if runner_side(&error) => notices.push(RUNNER_PIN_NOTICE.into()),
+				Err(error) => return Err(Error::Runner(error)),
 			}
 		}
-		if notices.is_empty() {
+		let read = if notices.is_empty() {
 			let snapshot = Snapshot {
 				runner,
 				binding,
@@ -476,8 +508,22 @@ pub(crate) async fn start(
 			};
 			let observed = fold::effective_work(store, &mut tx, tenant, &snapshot).await;
 			let released = snapshot.release().await;
-			let (observed, special) = observed?;
-			released?;
+			let read = match observed {
+				Ok(read) => released.map(|()| read),
+				Err(error) => Err(error),
+			};
+			match read {
+				Ok(read) => Some(read),
+				Err(Error::Runner(error)) if runner_side(&error) => {
+					notices.push(RUNNER_PIN_NOTICE.into());
+					None
+				}
+				Err(error) => return Err(error),
+			}
+		} else {
+			None
+		};
+		if let Some((observed, special)) = read {
 			let old = files(store, tenant, &version(&mut tx, previous).await?).await?;
 			let new = files(store, tenant, &current).await?;
 			let lower = files(
