@@ -1541,7 +1541,7 @@ impl ExecutionEnvironment for Environment<'_> {
 			.ok_or(aidash_application::Error::Forbidden)?;
 		Ok(Some(
 			authority
-				.deliverable_correction(&self.federation, run, &request)
+				.deliverable_correction(self.federation, run, &request)
 				.await?,
 		))
 	}

@@ -3305,7 +3305,7 @@ async fn external_agent_gateway_validates_tokens_strips_headers_and_streams_via_
 		*seen_path.lock().unwrap(),
 		"/v1/forward/v1/messages?beta=true"
 	);
-	let hdrs = seen_headers.lock().unwrap();
+	let hdrs = seen_headers.lock().unwrap().clone();
 	assert!(
 		hdrs.iter()
 			.any(|(k, v)| k == "x-aidash-secret-call" && v == "fresh-broker-jwt-60s")

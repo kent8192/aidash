@@ -1352,6 +1352,7 @@ mod tests {
 				.chain(crate::browser::FORWARDED_TOOLS.iter().copied())
 				.chain([crate::browser::HANDOVER_TOOL])
 				.chain(crate::tool::configurator::TOOLS.iter().copied())
+				.chain([crate::external_agent::TOOL])
 				.collect()
 			)
 		);
