@@ -155,15 +155,19 @@ async fn open(
 	name: Option<&'static str>,
 	fair: bool,
 ) -> Result<Pool> {
-	let options =
-		limits::with_statement_limit(limits::with_server_keepalive(url.parse()?), statement_limit);
+	let options = limits::with_statement_limit(
+		limits::with_server_keepalive(super::workload::options(url)?),
+		statement_limit,
+	);
 	let pool = sqlx::postgres::PgPoolOptions::new()
 		.max_connections(max_connections)
 		.min_connections(1)
 		.acquire_timeout(fair_share::ACQUIRE_TIMEOUT)
 		.idle_timeout(Some(Duration::from_secs(10)))
-		.max_lifetime(Some(Duration::from_secs(30 * 60)))
-		.after_release(|connection, _| {
+		.max_lifetime(Some(Duration::from_secs(55 * 60)))
+		.after_connect(|c, _| Box::pin(super::workload::check(c)))
+		.before_acquire(|c, meta| Box::pin(super::workload::reusable(c, meta.age)))
+		.after_release(|connection, meta| {
 			Box::pin(async move {
 				// RESET ALL, unlike DISCARD ALL, keeps SQLx's cached prepared
 				// statements valid. It skips the active role, so a borrower's
@@ -177,7 +181,7 @@ async fn open(
 				})
 				.await
 				.map_err(|_| sqlx::Error::PoolTimedOut)??;
-				Ok(true)
+				super::workload::reusable(connection, meta.age).await
 			})
 		})
 		.connect_with(options)

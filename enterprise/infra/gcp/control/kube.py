@@ -1308,39 +1308,12 @@ LEGACY_OWNERSHIP_SQL = (
 PGROONGA_SQL = "CREATE EXTENSION IF NOT EXISTS pgroonga;\nSELECT pgroonga_command('io_flush');\n"
 
 
-def database_roles_sql(owner_password, server_password, database=DATABASE):
-    """Idempotent SQL for the owner and server logins, the database's ownership,
-    the superuser-only extensions and the server's default privileges."""
-    if not all(re.fullmatch(r"[0-9a-f]{64}", value) for value in (owner_password, server_password)):
-        raise Refused("Database role tokens are invalid")
-    lines = []
-    for role, password in ((OWNER_ROLE, owner_password), (SERVER_ROLE, server_password)):
-        lines += [
-            f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}')"
-            f" THEN CREATE ROLE {role}; END IF; END $$;",
-            f"ALTER ROLE {role} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION"
-            f" NOBYPASSRLS INHERIT PASSWORD '{password}';",
-        ]
-    return "\n".join((
-        *lines,
-        f"ALTER DATABASE {database} OWNER TO {OWNER_ROLE};",
-        "CREATE EXTENSION IF NOT EXISTS pg_jsonschema WITH SCHEMA public;",
-        "CREATE EXTENSION IF NOT EXISTS vector;",
-        # Default privileges apply only to objects the owner creates afterwards.
-        f"ALTER DEFAULT PRIVILEGES FOR ROLE {OWNER_ROLE} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {SERVER_ROLE};",
-        f"ALTER DEFAULT PRIVILEGES FOR ROLE {OWNER_ROLE} GRANT USAGE, SELECT ON SEQUENCES TO {SERVER_ROLE};",
-        "",
-    ))
-
-
 def database_roles(cluster, identity):
     """Provision the owner and server logins before the migration Job runs.
 
-    Passwords travel on stdin through the PostgreSQL container's local socket,
-    as the observer's do.
+    PostgreSQL's local administration socket is private to its container.
     """
     namespace = namespace_of(identity)
-    tokens = identity_tokens(cluster, namespace)
 
     def psql(sql, *options):
         return cluster.exec(
@@ -1354,7 +1327,7 @@ def database_roles(cluster, identity):
             "This Environment's database predates the owner and server roles (#262);"
             " destroy and recreate the Environment"
         )
-    psql(database_roles_sql(tokens["owner"], tokens["server"]), "--single-transaction")
+    psql("\\i /usr/local/share/aidash/workload-roles.sql\nCREATE EXTENSION IF NOT EXISTS pg_jsonschema WITH SCHEMA public;\nCREATE EXTENSION IF NOT EXISTS vector;", "--single-transaction")
     # A failed PGroonga start is remembered by its backend, so each attempt is a
     # new psql session; command output stays private, so every failure retries.
     for attempt in range(30):
@@ -1515,19 +1488,17 @@ def destroy(cluster, identity):
         cluster.delete("persistentvolume", name)
 
 
-def memory_role_sql(password, database=DATABASE):
+def memory_role_sql(database=DATABASE):
     """Read-only maintenance login, with column grants solely for FOR SHARE.
 
     PostgreSQL requires UPDATE privilege for row locks. A before-row trigger
     refuses every actual mutation by this login, including a no-op UPDATE.
     It owns no object, inherits no role, and cannot disable these owner guards.
     """
-    if not re.fullmatch(r"[0-9a-f]{64}", password):
-        raise Refused("Memory recovery database token is invalid")
     return f"""
 DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{MEMORY_ROLE}')
  THEN CREATE ROLE {MEMORY_ROLE}; END IF; END $$;
-ALTER ROLE {MEMORY_ROLE} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD '{password}';
+ALTER ROLE {MEMORY_ROLE} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD NULL;
 GRANT CONNECT ON DATABASE {database} TO {MEMORY_ROLE};
 GRANT USAGE ON SCHEMA public TO {MEMORY_ROLE};
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO {MEMORY_ROLE};
@@ -1559,4 +1530,4 @@ def memory_role(cluster, identity):
     namespace = namespace_of(identity)
     cluster.exec(namespace, POSTGRES, "postgres", "sh", "-ec",
                  'exec psql --no-psqlrc --quiet --single-transaction -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
-                 data=memory_role_sql(identity_tokens(cluster, namespace)["memory-recovery"]).encode())
+                 data=memory_role_sql().encode())

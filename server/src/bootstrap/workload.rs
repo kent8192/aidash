@@ -244,13 +244,13 @@ fn tls(cert: &str, key: &KeyPair) -> Result<TlsAcceptor> {
 	Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
-pub(crate) async fn prepare_migration(settings: &ProjectSettings) -> Result<()> {
+pub(crate) async fn prepare_migration(settings: &ProjectSettings) -> Result<Option<Server>> {
 	let Some(config) = descriptor(settings).await? else {
-		return Ok(());
+		return Ok(None);
 	};
 	let issuer = Issuer::load(config, settings).await?;
 	let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(invalid)?;
-	let (cert, _) = issuer.self_issue(Workload::Migration, &key).await?;
+	let (cert, mut renew) = issuer.self_issue(Workload::Migration, &key).await?;
 	publish(
 		&issuer.config.material,
 		"tls.key",
@@ -261,7 +261,25 @@ pub(crate) async fn prepare_migration(settings: &ProjectSettings) -> Result<()> 
 		"ca.pem",
 		&std::fs::read(&issuer.config.root_certificate)?,
 	)?;
-	publish(&issuer.config.material, "tls.crt", cert.as_bytes())
+	publish(&issuer.config.material, "tls.crt", cert.as_bytes())?;
+	Ok(Some(Server(tokio::spawn(async move {
+		loop {
+			tokio::time::sleep((renew - Utc::now()).to_std().unwrap_or_default()).await;
+			match issuer
+				.self_issue(Workload::Migration, &key)
+				.await
+				.and_then(|(cert, next)| {
+					publish(&issuer.config.material, "tls.crt", cert.as_bytes())?;
+					Ok(next)
+				}) {
+				Ok(next) => renew = next,
+				Err(error) => {
+					tracing::warn!(%error, "failed to renew migration certificate");
+					renew = Utc::now() + chrono::TimeDelta::seconds(30);
+				}
+			}
+		}
+	}))))
 }
 
 pub(crate) async fn wait_for_database(

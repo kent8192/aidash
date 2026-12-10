@@ -32,9 +32,16 @@ const SEAL_LEDGER: &str = "DO $$ DECLARE grantee text; BEGIN \
 /// or cancellation releases it; no session lock can leak into the pool.
 #[allow(clippy::disallowed_methods)] // The owner applies migrations; no Tenant data is read.
 pub async fn run(context: &CommandContext) -> Result<()> {
+	let settings = crate::config::startup::load_settings()?;
+	let _issuer = super::workload::prepare_migration(&settings).await?;
 	let url = context
 		.option("database")
 		.ok_or_else(|| Error::Invalid("migration database is required".into()))?;
+	if !crate::database::workload::reachable(url).await? {
+		return Err(Error::Unavailable(
+			"migration database is unreachable".into(),
+		));
+	}
 	let connection = DatabaseConnection::connect_postgres_or_create(url)
 		.await
 		.map_err(|_| {
@@ -115,6 +122,17 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 	// ledger, and the records of the migrations it applied, behind: seal it
 	// either way. A run killed outright is sealed by the next `migrate`. The
 	// migration's own error takes precedence over the seal's and the commit's.
+	let grants = if migrated.is_ok() && !context.has_option("plan") {
+		schema_lock
+			.execute(
+				include_str!("../../../deploy/postgres/gateway-grants.sql"),
+				Vec::new(),
+			)
+			.await
+			.map(|_| ())
+	} else {
+		Ok(())
+	};
 	let sealed = if context.has_option("plan") {
 		Ok(())
 	} else {
@@ -125,6 +143,7 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 	};
 	let committed = schema_lock.commit().await;
 	migrated?;
+	grants?;
 	sealed?;
 	committed?;
 	Ok(())
@@ -161,6 +180,9 @@ impl LedgerStatus {
 /// every table, applies migrations.
 #[allow(clippy::disallowed_methods)] // Reads only the migration ledger.
 pub(super) async fn ledger_status(url: &str, roots: &[PathBuf]) -> Result<LedgerStatus> {
+	if !crate::database::workload::reachable(url).await? {
+		return Ok(LedgerStatus::DatabaseUnavailable);
+	}
 	let connection = match DatabaseConnection::connect_postgres(url).await {
 		Ok(connection) => connection,
 		Err(_) => return Ok(LedgerStatus::DatabaseUnavailable),

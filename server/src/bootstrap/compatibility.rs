@@ -12,7 +12,6 @@ use reinhardt::{InjectionContext, SingletonScope};
 use std::{sync::Arc, time::Duration};
 
 pub async fn migrate(settings: &ProjectSettings) -> Result<()> {
-	super::workload::prepare_migration(settings).await?;
 	let config = Config::from_settings(settings)?;
 	let tree = super::migrations::Tree::stage(
 		&super::build::current().migration_roots(&settings.core.base_dir),
