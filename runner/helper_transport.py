@@ -5,7 +5,8 @@ from pathlib import Path
 import zlib
 
 ROOT = Path(__file__).resolve().parent
-MODULES = ('sandbox_v2', 'system_changes', 'execution_pod', 'pod_base', 'helper_protocol', 'files_v2', 'user_probe', 'network_probe')
+MODULES = ('sandbox_v2', 'system_changes', 'execution_pod', 'pod_base', 'helper_protocol',
+           'files_v2', 'user_probe', 'network_probe', 'runner_log')
 
 
 @lru_cache(maxsize=1)
