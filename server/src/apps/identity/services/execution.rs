@@ -3234,8 +3234,7 @@ impl Guard {
 			.await?
 			.ok_or(Error::Forbidden)?;
 		let fence = pod.runtime.execution_fence().ok_or(Error::Forbidden)?;
-		pod.runtime
-			.try_ensure(&pod.settings)
+		aidash_application::capabilities::pod::try_ensure_staged(&*pod.runtime, &pod.settings)
 			.await
 			.map_err(Error::from)?;
 		stint::mounted(store, tenant, fence).await?;

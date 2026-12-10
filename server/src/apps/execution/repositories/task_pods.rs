@@ -1000,7 +1000,9 @@ pub(crate) async fn wipe_thread(
 		settings.use_task_capacity(binding.capacity);
 		tx.commit().await?;
 		let writer = bound_runner(store, tenant, binding).await?;
-		writer.try_ensure(&settings).await.map_err(external)?;
+		aidash_application::capabilities::pod::try_ensure_staged(&writer, &settings)
+			.await
+			.map_err(external)?;
 		writer
 			.wipe_thread_layer(&settings, thread, ticket)
 			.await
