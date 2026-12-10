@@ -529,7 +529,7 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 			.collect::<Vec<_>>()
 	);
 	author.config["exposure"] = json!({
-		"version":"deferred@1","metadata_bytes":12288,"schema_bytes":12288,"skill_bytes":12288
+		"version":"deferred@1","metadata_bytes":12288,"schema_bytes":16384,"skill_bytes":12288
 	});
 	for entry in [
 		guide,
@@ -638,8 +638,12 @@ async fn a_conducted_skill_author_limited_to_shell_and_reads_loads_its_skill(#[f
 			.chain([guide])
 			.map(load),
 	);
-	let loaded = participant_tool_result(&p, &harness, "skill-author", "capability_load", 2).await;
-	assert_eq!(loaded["status"], "loaded", "{loaded}");
+	let loaded_aliases = ["shell", "file_read", guide["alias"].as_str().unwrap()];
+	for (index, alias) in loaded_aliases.into_iter().enumerate() {
+		let result =
+			participant_tool_result(&p, &harness, "skill-author", "capability_load", index).await;
+		assert_eq!(result["status"], "loaded", "{alias}: {result}");
+	}
 	p.runner.script([call(
 		"skill_asset_read",
 		json!({"alias":guide["alias"],"digest":guide["digest"],"path":"references/checklist.md"}),
@@ -660,10 +664,18 @@ async fn a_conducted_skill_author_limited_to_shell_and_reads_loads_its_skill(#[f
 				.contains("Check the supporting file before drafting.")
 		})
 		.unwrap_or_else(|| panic!("the loaded Skill never reached a request: {requests:?}"));
-	let tools = loaded_request["tools"].to_string();
-	assert!(tools.contains("shell"), "{loaded_request}");
-	assert!(tools.contains("file_read"), "{loaded_request}");
-	assert!(tools.contains("skill_asset_read"), "{loaded_request}");
+	let tools: Vec<&str> = loaded_request["tools"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|tool| tool["function"]["name"].as_str().unwrap())
+		.collect();
+	for expected in ["shell", "file_read", "skill_asset_read"] {
+		assert!(
+			tools.contains(&expected),
+			"{expected} was absent: {tools:?}"
+		);
+	}
 	for removed in [
 		"file_search",
 		"drive_search",
@@ -673,8 +685,8 @@ async fn a_conducted_skill_author_limited_to_shell_and_reads_loads_its_skill(#[f
 		"thread_observe",
 	] {
 		assert!(
-			!tools.contains(&format!("\"{removed}\"")),
-			"{removed} was offered: {loaded_request}"
+			!tools.contains(&removed),
+			"{removed} was offered: {tools:?}"
 		);
 	}
 	p.close().await;
