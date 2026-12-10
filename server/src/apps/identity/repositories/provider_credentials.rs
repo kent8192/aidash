@@ -202,7 +202,15 @@ pub async fn admit(
 	let selected = selected_providers(snapshot)?;
 	refuse_plans(&selected)?;
 	permit_selected(tx, tenant, floor, keyless, &selected).await?;
-	admit_providers(tx, run, tenant, selected.credentials, None, configured).await
+	admit_providers(
+		tx,
+		run,
+		tenant,
+		selected.credentials,
+		std::collections::BTreeSet::new(),
+		configured,
+	)
+	.await
 }
 
 /// How a path that admits a Run treats Plan Connection models.
@@ -485,7 +493,7 @@ async fn admit_providers(
 	run: Uuid,
 	tenant: &str,
 	providers: std::collections::BTreeSet<String>,
-	optional_embedding_provider: Option<String>,
+	optional_providers: std::collections::BTreeSet<String>,
 	configured: bool,
 ) -> crate::Result<()> {
 	use reinhardt::query::{Alias, IntoValue, OnConflict};
@@ -499,13 +507,15 @@ async fn admit_providers(
 			"Provider Credential admission requires a local Tenant".into(),
 		));
 	}
-	let optional_embedding_provider = optional_embedding_provider
-		.filter(|provider| configured && !tenant.is_empty() && !providers.contains(provider));
+	let optional_providers = optional_providers
+		.into_iter()
+		.filter(|provider| configured && !tenant.is_empty() && !providers.contains(provider))
+		.collect::<std::collections::BTreeSet<_>>();
 	for (provider, required) in providers
 		.into_iter()
 		.map(|provider| (provider, true))
 		.chain(
-			optional_embedding_provider
+			optional_providers
 				.into_iter()
 				.map(|provider| (provider, false)),
 		) {
@@ -802,7 +812,9 @@ impl AdmittedAccess {
 		let pin = pins
 			.into_iter()
 			.next()
-			.ok_or_else(|| Error::Invalid("Run has no admitted Provider Credential pin".into()))?;
+			.ok_or_else(|| Error::ProviderUnbound {
+				provider: provider.to_string(),
+			})?;
 		if !context.tenant.is_empty() && context.tenant != pin.tenant {
 			return Err(Error::Forbidden);
 		}
@@ -849,7 +861,7 @@ pub(crate) async fn admit_thread(
 		refuse_plans(&selected)?;
 	}
 	let mut providers = selected.credentials;
-	let mut optional_embedding_provider = None;
+	let mut optional_providers = std::collections::BTreeSet::new();
 	// Thread retrieval is another admitted provider consumer, even when the
 	// Agent's own Model uses an environment source. Lock the index generation
 	// with the Run admission so configuration cannot change while pins are made.
@@ -872,21 +884,52 @@ pub(crate) async fn admit_thread(
 			if built_in {
 				// New Tenants can admit Runs before connecting the default
 				// embedding provider. Searches still require an admitted pin.
-				optional_embedding_provider = Some(provider);
+				optional_providers.insert(provider);
 			} else {
 				providers.insert(provider);
 			}
 		}
 	}
-	admit_providers(
-		tx,
-		run,
-		&tenant,
-		providers,
-		optional_embedding_provider,
-		configured,
-	)
-	.await
+	// Drive search embeds its query with the Tenant Embedding Model, whatever
+	// the Agent's own model uses (#1476). The pending model is pinned too, so
+	// search keeps working if an Embedding Switch is promoted during the Run.
+	optional_providers.extend(tenant_embedding_providers(tx, &tenant).await?);
+	admit_providers(tx, run, &tenant, providers, optional_providers, configured).await
+}
+
+/// The Provider Credential providers of the Tenant's active and pending
+/// embedding models. A model that is not registered or has no Provider
+/// Credential contributes nothing.
+async fn tenant_embedding_providers(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> crate::Result<std::collections::BTreeSet<String>> {
+	use super::embedding_settings::{embedding_config, lock_tenant, read};
+	use reinhardt::query::LockType;
+	if tenant.is_empty() {
+		return Ok(Default::default());
+	}
+	// Share the lock a switch takes, so the pinned models are one generation.
+	lock_tenant(tx, tenant, LockType::KeyShare).await?;
+	let settings = read(tx, tenant).await?;
+	let mut providers = std::collections::BTreeSet::new();
+	for reference in std::iter::once(&settings.active).chain(settings.pending.as_ref()) {
+		match embedding_config(tx, tenant, reference).await {
+			Ok(config) => {
+				if let Some(provider) = config.provider_credential {
+					aidash_domain::provider_credentials::validate_source(
+						&config.endpoint,
+						&config.provider,
+						Some(&provider),
+					)?;
+					providers.insert(provider);
+				}
+			}
+			Err(crate::Error::NotFound(_)) => {}
+			Err(error) => return Err(error),
+		}
+	}
+	Ok(providers)
 }
 
 async fn permit_selected(

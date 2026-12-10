@@ -924,6 +924,175 @@ async fn lifecycle_api_uses_live_tenant_policy_and_never_persists_or_returns_key
 	assert!(!database.contains("authenticated Deployment Administrator authority"));
 }
 
+/// Drive search embeds with the Tenant Embedding Model whatever the Agent's own
+/// model uses, so admission pins that provider when the Tenant binds it, and
+/// the pending model's provider during an Embedding Switch (#1476).
+#[rstest]
+#[tokio::test]
+async fn tenant_embedding_provider_is_pinned_optionally_for_environment_model_admission(
+	#[future] endpoint: EndpointFixture,
+) {
+	use aidash_server::apps::identity::models::provider_credentials::RunProviderCredential as Pin;
+	use reinhardt::db::orm::Model;
+	let mut f = endpoint.await;
+	authorize_tenant(&f, "beta").await;
+	let service = Arc::new(Service {
+		repository: Arc::new(NativeRepository {
+			pool: f.runtime.store.control_pool.clone(),
+			node: f.runtime.store.deployment.to_string(),
+		}),
+		store: Arc::new(FakeStore::default()),
+		validator: Arc::new(Validator),
+		exchange: Arc::new(CodeIsKey),
+		fingerprint_key: "test-fingerprint-key-that-is-at-least-32-bytes".into(),
+		max_per_tenant: 20,
+		supplied_keys: false,
+	});
+	f.runtime.store.provider_credentials = Some(service.clone());
+	f.runtime.registry = f.runtime.registry.clone().with_provider_credentials(true);
+	let beta = aidash_domain::tenancy::TenantName::new("beta").unwrap();
+	for (kind, id, config) in [
+		(
+			"model",
+			"environment-agent-fixture-model",
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+		),
+		(
+			"agent",
+			"environment-agent",
+			json!({"model":{"id":"environment-agent-fixture-model","version":"1.0.0"},"instructions":"Embedding admission fixture","bindings":[],"remove_default":["file_search","file_read"]}),
+		),
+		(
+			"embedding",
+			"local-embedding",
+			json!({"provider":"openai_compatible","endpoint":"http://127.0.0.1:1/v1","model":"fixture","model_version":"1","dimensions":3}),
+		),
+		(
+			"embedding",
+			"openrouter-embedding",
+			json!({"provider":"openrouter","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","model":"fixture","model_version":"1","dimensions":3}),
+		),
+	] {
+		f.runtime.registry.register(&beta, serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Embedding admission fixture"},"config":config})).unwrap()).await.unwrap();
+	}
+	f.context.set_singleton(f.runtime.clone());
+	for id in ["environment-agent-fixture-model", "environment-agent"] {
+		endpoint_fixtures::approve(&f, "beta", id, "1.0.0").await;
+	}
+	let token = endpoint_fixtures::issued_credential(&f.runtime.store, "beta", "actor").await;
+	let actor = reinhardt::test::fixtures::api_client_from_url(&f.server.url);
+	actor
+		.set_header(
+			"Authorization",
+			&format!("Bearer {}", token["token"].as_str().unwrap()),
+		)
+		.await
+		.unwrap();
+	let thread = f
+		.runtime
+		.store
+		.create_thread(
+			&aidash_application::tenancy::TenancyScope::tenant("beta").unwrap(),
+			"actor",
+			"Drive search pins",
+		)
+		.await
+		.unwrap();
+	let local = json!({"id":"local-embedding","version":"1.0.0"});
+	let remote = json!({"id":"openrouter-embedding","version":"1.0.0"});
+	let select = async |active: &Value, pending: Option<&Value>| {
+		let pending = pending.map_or("NULL".to_owned(), |value| format!("'{value}'::jsonb"));
+		let mut tx = f.database.begin_fixture().await;
+		aidash_server::database::native::query(
+			"DELETE FROM tenant_embedding_settings WHERE tenant = 'beta'",
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		aidash_server::database::native::query(&format!("INSERT INTO tenant_embedding_settings (tenant, active, pending, revision, next_attempt) VALUES ('beta', '{active}'::jsonb, {pending}, 1, now())"))
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	};
+	// Admits one Run and returns the providers it pinned.
+	let admit = async || {
+		let task = f
+			.runtime
+			.store
+			.create_task(
+				&TEST_FIXTURE,
+				thread.id,
+				&aidash_domain::NewTask {
+					task_model: None,
+					title: "Drive search pins".into(),
+					description: "Env model, Tenant embedding".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: None,
+				},
+				"actor",
+				None,
+			)
+			.await
+			.unwrap();
+		let claim =
+			json!({"revision":task.revision,"agent":{"id":"environment-agent","version":"1.0.0"}});
+		assert_json(
+			actor
+				.post(&format!("/api/tasks/{}/claim", task.id), &claim, "json")
+				.await
+				.unwrap(),
+			200,
+		);
+		let run = f
+			.runtime
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.task_id == task.id)
+			.unwrap();
+		let mut tx = f.database.begin_fixture().await;
+		let pins = Pin::objects()
+			.filter(Pin::field_run_id().eq(run.id))
+			.all_with_executor(tx.as_mut())
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		pins.into_iter().map(|pin| pin.provider).collect::<Vec<_>>()
+	};
+	// Switch to a Provider Credential model in progress, nothing bound: the
+	// Run is still admitted, and holds no pin.
+	select(&local, Some(&remote)).await;
+	assert!(admit().await.is_empty());
+	let credential = service
+		.create(
+			"beta",
+			Uuid::now_v7(),
+			Provider::Openrouter,
+			"beta-embedding-provider-key-5678".into(),
+			"actor",
+		)
+		.await
+		.unwrap()
+		.provider_credential;
+	service
+		.bind("beta", Provider::Openrouter, credential.id, 0, "actor")
+		.await
+		.unwrap();
+	// The pending model's provider is pinned so a promotion mid-Run keeps search.
+	assert_eq!(admit().await, ["openrouter"]);
+	// An active keyless model needs no pin.
+	select(&local, None).await;
+	assert!(admit().await.is_empty());
+	// The active Provider Credential model is pinned.
+	select(&remote, None).await;
+	assert_eq!(admit().await, ["openrouter"]);
+}
+
 #[rstest]
 #[tokio::test]
 async fn thread_embedding_credential_is_pinned_with_environment_model_admission(
@@ -1419,7 +1588,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 			.await
 			.unwrap_err()
 			.to_string()
-			.contains("Run has no admitted Provider Credential pin")
+			.contains("PROVIDER_UNAVAILABLE")
 	);
 	context.tenant = "beta".into();
 	let rotated = service

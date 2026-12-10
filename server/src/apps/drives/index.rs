@@ -1041,25 +1041,34 @@ pub(super) async fn search(
 		query.and_where(db::col("node").eq(Expr::value(node)));
 	}
 	let drives = db::rows::<db::Drive>(access.tx.as_mut(), &query).await?;
-	let embedding = {
-		// Name and path search remains available if no model is configured yet.
-		match config(access.tx.as_mut(), &tenant).await {
-			Ok((key, config)) => {
-				let mut lease = crate::semantic::service::Lease::Inherited(access);
-				let vector = crate::semantic::service::embed(
-					store,
-					&mut lease,
-					run.thread_id,
-					&config,
-					&input.query,
-					aidash_domain::generation::embedding::Origin::Query(Some(run.id)),
-				)
-				.await?;
-				Some((key, vector))
+	// Name and path search remains available when semantic search cannot run;
+	// the result says why (#1476).
+	let (embedding, semantic) = match config(access.tx.as_mut(), &tenant).await {
+		Ok((key, config)) => {
+			let mut lease = crate::semantic::service::Lease::Inherited(access);
+			let embedded = crate::semantic::service::embed(
+				store,
+				&mut lease,
+				run.thread_id,
+				&config,
+				&input.query,
+				aidash_domain::generation::embedding::Origin::Query(Some(run.id)),
+			)
+			.await;
+			match embedded {
+				Ok(vector) => (
+					Some((key, vector)),
+					serde_json::json!({"state": "available"}),
+				),
+				// The Tenant had no binding for the provider at admission.
+				Err(Error::ProviderUnbound { .. }) => {
+					(None, unavailable("embedding_provider_unbound"))
+				}
+				Err(error) => return Err(error),
 			}
-			Err(Error::NotFound(_)) => None,
-			Err(error) => return Err(error),
 		}
+		Err(Error::NotFound(_)) => (None, unavailable("embedding_not_configured")),
+		Err(error) => return Err(error),
 	};
 	let query_lower = input.query.to_lowercase();
 	let mut hits = Vec::new();
@@ -1136,7 +1145,11 @@ pub(super) async fn search(
 	});
 	hits.truncate(limit);
 	db::record_reads(access, run, hits.iter().map(|hit| hit.entry)).await?;
-	Ok(serde_json::json!({"matches": hits}))
+	Ok(serde_json::json!({"matches": hits, "semantic": semantic}))
+}
+
+fn unavailable(reason: &str) -> serde_json::Value {
+	serde_json::json!({"state": "unavailable", "reason": reason})
 }
 
 fn cosine(left: &[f32], right: &[f32]) -> Option<f32> {
