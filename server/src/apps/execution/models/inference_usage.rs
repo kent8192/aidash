@@ -19,6 +19,8 @@ const DISPATCHED: &str = "dispatched";
 #[model(app_label = "execution", table_name = "inference_usage")]
 #[derive(Serialize, Deserialize)]
 pub struct InferenceUsage {
+	#[field(null = true)]
+	pub subnode_cost: Option<Json<serde_json::Value>>,
 	#[field(primary_key = true, field_type = "uuid")]
 	pub attempt_id: Uuid,
 	#[field(field_type = "text")]
@@ -175,6 +177,60 @@ impl InferenceUsage {
 		Ok(())
 	}
 
+	async fn subnode_cost(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		dispatch: &UsageDispatch,
+	) -> Result<Option<Json<serde_json::Value>>> {
+		use crate::database::native;
+		let row = native::query(
+			&Query::select()
+				.column(("task_executions", "task_id"))
+				.column(("tasks", "work_queue_item_task_id"))
+				.from("task_executions")
+				.inner_join(
+					"tasks",
+					Expr::col(("tasks", "id")).equals(("task_executions", "task_id")),
+				)
+				.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&mut *tx)
+		.await?;
+		let task: Uuid = row.try_get("task_id")?;
+		let item: Option<Uuid> = row.try_get("work_queue_item_task_id")?;
+		let (table, field, id) = match item {
+			Some(item) => ("subnode_journal_items", "child_task", item),
+			None => ("subnode_journal_participants", "member_task", task),
+		};
+		let Some(row) = native::query(
+			&Query::select()
+				.columns(["card", "participant"].map(Alias::new))
+				.from(Alias::new(table))
+				.and_where(Expr::col(field).eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut *tx)
+		.await?
+		else {
+			return Ok(None);
+		};
+		let charge = crate::apps::identity::repositories::budgets::charge_of(tx, run)
+			.await?
+			.ok_or_else(|| {
+				Error::Internal("Missing budget owner for Participant dispatch".into())
+			})?;
+		let cost = aidash_domain::topology::journal::CostAttribution {
+			requester: charge.root_subject,
+			card: row.try_get("card")?,
+			participant: row.try_get("participant")?,
+			model: aidash_domain::registry::EntityRef {
+				id: dispatch.model_id.clone(),
+				version: dispatch.model_version.clone(),
+			},
+		};
+		Ok(Some(Json(serde_json::to_value(cost)?)))
+	}
 	pub(crate) async fn insert_dispatch(
 		tx: &mut dyn TransactionExecutor,
 		tenant: String,
@@ -182,7 +238,12 @@ impl InferenceUsage {
 		model_call: Option<Uuid>,
 		dispatch: &UsageDispatch,
 	) -> Result<()> {
+		let attribution = match run {
+			Some(run) => Self::subnode_cost(tx, run, dispatch).await?,
+			None => None,
+		};
 		let record = Self::build()
+			.subnode_cost(attribution)
 			.tenant(tenant)
 			.attempt_id(dispatch.attempt)
 			.run_id(run)

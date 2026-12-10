@@ -28,6 +28,10 @@ pub struct JournalEvent {
 #[model(app_label = "execution", table_name = "subnode_journal_items")]
 #[derive(Serialize, Deserialize)]
 pub struct JournalItem {
+	#[field(null = true)]
+	pub child_task: Option<Uuid>,
+	#[field(field_type = "text", null = true)]
+	pub participant: Option<String>,
 	#[field(primary_key = true)]
 	pub subnode: Uuid,
 	#[field(field_type = "text")]
@@ -49,6 +53,8 @@ pub struct JournalItem {
 #[model(app_label = "execution", table_name = "subnode_journal_participants")]
 #[derive(Serialize, Deserialize)]
 pub struct JournalParticipant {
+	#[field(null = true)]
+	pub member_task: Option<Uuid>,
 	#[field(primary_key = true)]
 	pub subnode: Uuid,
 	#[field(field_type = "text")]
@@ -219,6 +225,7 @@ impl Stream {
 					.insert_with_executor(
 						tx,
 						&JournalParticipant {
+							member_task: after.members.get(id).map(|m| m.task),
 							subnode: self.subnode,
 							tenant: self.tenant.clone(),
 							node: self.node.clone(),
@@ -269,6 +276,16 @@ impl Stream {
 						.insert_with_executor(
 							tx,
 							&JournalItem {
+								child_task: item.child_task_id,
+								participant: after
+									.topology
+									.as_ref()
+									.and_then(|t| {
+										aidash_domain::topology::team::queued_slots(&t.document)
+											.into_iter()
+											.find(|s| &s.queue == name)
+									})
+									.and_then(|slot| slot.entries.into_iter().next()),
 								subnode: self.subnode,
 								tenant: self.tenant.clone(),
 								node: self.node.clone(),
