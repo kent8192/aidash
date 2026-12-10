@@ -534,7 +534,7 @@ async fn actor_from_headers_with_recheck(
 		BrowserOrigin {
 			identity_id: session.identity_id(),
 			mapping_id: Some(id),
-			session: http_session.clone(),
+			credential: OriginCredential::Session(http_session.clone()),
 		},
 	))
 }
@@ -1388,7 +1388,7 @@ impl BrowserOrigin {
 				if status.2.is_some() {
 					return Err(Error::Forbidden);
 				}
-				super::deployment_administrator_token::current(
+				crate::apps::identity::services::deployment_administrator_token::current(
 					tx,
 					hash,
 					self.identity_id,

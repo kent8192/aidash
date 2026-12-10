@@ -539,7 +539,7 @@ impl Invitations {
 				let preview = invitations::usable(tx, &input.tenant, &input.secret, false)
 					.await?
 					.ok_or_else(invalid_link)?;
-				let identity = holder.session.identity_id;
+				let identity = holder.identity_id;
 				let registration_id = Uuid::new_v4();
 				let groups = invitations::proposed(&preview);
 				// Reuse the one previously mapped subject, just as manual Rejoin
@@ -586,7 +586,7 @@ impl Invitations {
 				let invitation = invitations::usable(tx, &input.tenant, &input.secret, true)
 					.await?
 					.ok_or_else(invalid_link)?;
-				invitations::redeem(tx, invitation, &holder.session, registration_id).await
+				invitations::redeem(tx, invitation, holder.session()?, registration_id).await
 			})
 			.await?;
 		Ok(registration.contract())
@@ -608,7 +608,7 @@ impl Invitations {
 		subject: String,
 		groups: BTreeSet<String>,
 	) -> Result<Option<DashboardRegistrationRequest>> {
-		let identity = holder.session.identity_id;
+		let identity = holder.identity_id;
 		let decision = JoinDecision {
 			registration: registration_id,
 			identity,
@@ -625,7 +625,7 @@ impl Invitations {
 			.await?
 			.ok_or_else(invalid_link)?;
 		let registration =
-			invitations::redeem(tx, invitation, &holder.session, registration_id).await?;
+			invitations::redeem(tx, invitation, holder.session()?, registration_id).await?;
 		// A direct join is bound by the current Assignable Groups for every
 		// issuer, including Deployment Administrators.
 		let assignable =
