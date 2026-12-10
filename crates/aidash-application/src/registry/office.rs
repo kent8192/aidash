@@ -46,8 +46,8 @@ fn declarations() -> impl Iterator<Item = Entry> {
 			The upstream Skill directory is `{path}`. Resolve every relative Skill script, \
 			reference, or schema path below against that directory. Keep inputs, generated \
 			scripts, and outputs under the Scratch Space. Use the preinstalled Office \
-			dependencies. For Node generators use CommonJS and set \
-			`NODE_PATH=/opt/aidash/office/node_modules` on the command if needed. \
+			dependencies and do not run `npm install`. For Node generators use CommonJS; \
+			`NODE_PATH` already points to `/opt/aidash/office/node_modules`. \
 			Use the file delivery capability to attach the editable file and any verified \
 			proof. If the Skill directory is absent, report that the Scratch Space needs \
 			an execution image carrying this Office Skill revision.\n\n{upstream}"

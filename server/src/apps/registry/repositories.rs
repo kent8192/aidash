@@ -70,8 +70,8 @@ impl Registry {
 			None => validation,
 		}
 	}
-	/// Writes the built-in definitions into one Tenant's Registry, as Tenant
-	/// creation does.
+	/// Writes the built-in definitions into one Tenant's Registry. Tenant
+	/// creation also preinstalls the Office Skills, which this does not.
 	pub async fn seed(&self, tenant: &TenantName) -> Result<()> {
 		self.pool
 			.atomic(&scope(tenant), async |tx| {
