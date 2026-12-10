@@ -5,11 +5,32 @@ services:
     image: aidash-compose-postgres:17-pg-jsonschema-0.3.4
     # Two concurrent sixteen-Node cases use independent pools/databases.
     # pg_stat_statements measures actual SQL in SSE baseline/candidate windows.
+    entrypoint:
+      [
+        "/bin/bash",
+        "-ec",
+        'install -o postgres -m 0600 /fixture/tls.key /tmp/service.key && install -d -o postgres -m 0700 /tmp/aidash-fixture && install -o postgres -m 0600 /fixture/{ca.pem,tls.crt,hba,ident} /tmp/aidash-fixture/ && exec aidash-postgres-entrypoint "$$@"',
+        "--",
+      ]
+    volumes:
+      - ${AIDASH_TEST_PKI:?set AIDASH_TEST_PKI}/postgres:/fixture:ro
     command:
       [
         "postgres",
         "-c",
         "max_connections=600",
+        "-c",
+        "ssl=on",
+        "-c",
+        "ssl_cert_file=/tmp/aidash-fixture/tls.crt",
+        "-c",
+        "ssl_key_file=/tmp/service.key",
+        "-c",
+        "ssl_ca_file=/tmp/aidash-fixture/ca.pem",
+        "-c",
+        "hba_file=/tmp/aidash-fixture/hba",
+        "-c",
+        "ident_file=/tmp/aidash-fixture/ident",
         "-c",
         "shared_preload_libraries=pg_stat_statements,pgroonga_crash_safer",
       ]
@@ -19,10 +40,10 @@ services:
       target: runtime
     environment:
       POSTGRES_USER: aidash
-      POSTGRES_PASSWORD: aidash-test
+      POSTGRES_HOST_AUTH_METHOD: trust
       POSTGRES_DB: aidash_a
     ports:
-      - "127.0.0.1::5432"
+      - "127.0.0.1:${AIDASH_POSTGRES_PORT:-54370}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U aidash -d aidash_a"]
       interval: 1s
@@ -30,6 +51,9 @@ services:
       retries: 60
   nats:
     image: nats:2.12-alpine
-    command: ["-js", "-sd", "/data"]
+    user: "0:0"
+    command: ["-c", "/fixture/nats.conf"]
+    volumes:
+      - ${AIDASH_TEST_PKI:?set AIDASH_TEST_PKI}/nats:/fixture:ro
     ports:
-      - "127.0.0.1::4222"
+      - "127.0.0.1:${AIDASH_NATS_PORT:-42270}:4222"
