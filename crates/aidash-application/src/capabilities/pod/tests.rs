@@ -777,6 +777,8 @@ async fn a_command_of_a_finished_run_that_never_started_is_cancelled_without_the
 	let saved = repository.operation.lock().unwrap().clone();
 	assert_eq!(saved.state, "cancelled");
 	assert_eq!(saved.result["effects_may_have_occurred"], false);
+	assert_eq!(saved.result["termination_confirmed"], true);
+	assert_eq!(saved.result["error"]["code"], "RUN_NOT_ACTIVE");
 }
 
 /// The rollback contract: with admission off, reconciliation stops the
@@ -806,6 +808,7 @@ async fn disabled_admission_cancels_an_unsent_command_without_the_runner() {
 	assert_eq!(saved.state, "cancelled");
 	assert_eq!(saved.result["error"]["code"], "CAPABILITIES_DISABLED");
 	assert_eq!(saved.result["effects_may_have_occurred"], false);
+	assert_eq!(saved.result["termination_confirmed"], true);
 }
 
 #[tokio::test]
@@ -827,9 +830,22 @@ fn unsent() -> (Repository, Arc<Runtime>) {
 	(repository, runtime)
 }
 
+/// With admission off, a submitted command whose send is unconfirmed is
+/// stopped and refused like an explicit cancel, never sent again.
+#[rstest::rstest]
+#[case::cancelling("cancelling", false)]
+#[case::admission_disabled("submitted", true)]
 #[tokio::test]
-async fn a_cancelled_command_the_runner_refused_never_ran() {
+async fn a_cancelled_command_the_runner_refused_never_ran(
+	#[case] state: &str,
+	#[case] admission_disabled: bool,
+) {
 	let (repository, runtime) = unsent();
+	{
+		let mut operation = repository.operation.lock().unwrap();
+		operation.state = state.into();
+		operation.admission_disabled = admission_disabled;
+	}
 	*runtime.refusal.lock().unwrap() = Some(CommandRefusal {
 		refused: true,
 		status: None,
