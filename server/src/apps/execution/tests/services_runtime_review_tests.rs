@@ -115,6 +115,7 @@ async fn interruption_store(
 		admission: std::sync::Arc::new(aidash_application::usage::AlwaysAdmit),
 		provider_credentials: None,
 		tenant_secrets: None,
+		duty_webhook_secrets: None,
 		oauth_connections: None,
 		site_signins: None,
 		plan_connections: None,

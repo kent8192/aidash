@@ -10,9 +10,7 @@ use aidash_application::tenancy::TenancyScope;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, TimeDelta, Utc};
 use reinhardt::db::{backends::TransactionExecutor, orm::Model};
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use serde::Serialize;
 use uuid::Uuid;
 
