@@ -1,7 +1,7 @@
 //! Host issuance and HTTP validation of short-lived Deployment Administrator tokens.
 use super::oidc::{BrowserOrigin, deployment_administrator_grant, digest};
 use crate::apps::identity::models::{
-	database_time, deployment_administrator_tokens::DeploymentAdministratorToken,
+	byte_key::ByteKey, database_time, deployment_administrator_tokens::DeploymentAdministratorToken,
 };
 use crate::database::native::Pool;
 use crate::federation::Federation;
@@ -73,7 +73,7 @@ pub(crate) async fn origin(f: &Federation, token: &str) -> Result<BrowserOrigin>
 		.pool
 		.atomic(&TenancyScope::NoTenant, async |tx| {
 			let row = DeploymentAdministratorToken::objects()
-				.filter(DeploymentAdministratorToken::field_token_hash().eq(hash.clone().into()))
+				.filter(DeploymentAdministratorToken::field_token_hash().eq(ByteKey(hash.clone())))
 				.all_with_db(tx)
 				.await?
 				.pop()
