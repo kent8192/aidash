@@ -90,6 +90,7 @@ async fn interruption_store(
 		deployment: aidash_domain::nodes::DeploymentId::parse("aidash://interruption-poll-test")
 			.unwrap(),
 		offering: Default::default(),
+		standalone_gateway: false,
 		semantic_client: http_client.clone(),
 		provider_clients: crate::semantic::backend::clients().unwrap(),
 		tool_clients: tool_clients.clone(),
