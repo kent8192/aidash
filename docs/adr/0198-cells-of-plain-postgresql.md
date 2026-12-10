@@ -13,9 +13,19 @@ A caller uses the same Node-to-Node protocol across Cells.
 The Directory gives each Cell a permanent DNS-label name of at most 63
 characters, starting with `default` for the original Cell. Workload
 Certificates carry this name in the subject OU and a DNS SAN, without
-certificate name constraints. API servers and the migration Job have
-Deployment-wide reach. Workers, Runner, gateways, PostgreSQL and NATS
-belong to one Cell. Each Workload holds its own in-process pools per Cell.
+certificate name constraints. Each Cell's PostgreSQL accepts that Cell's
+certificate names and the Deployment-wide server and migration names.
+Only API servers and the migration Job read the Directory and hold
+in-process pools for several Cells. A worker, Runner, Preview gateway or
+Egress gateway connects to exactly one database, its own Cell's. NATS
+also belongs to one Cell.
+
+In phase 2 a Cell-bound Workload reads its Nodes, the move fence and the
+local copy of Tenant shared data from that Cell. It checks local ownership
+and the fence before accepting work. To reach another Node it uses the
+Node-to-Node protocol through a shared API server, which resolves the
+destination in the Directory. In a single-Cell installation the Directory
+and the `default` Cell share a database.
 
 **Pending owner confirmation.** Deployment-scoped identities, Deployment
 Administrator grants and Marketplace offerings without a Tenant live
