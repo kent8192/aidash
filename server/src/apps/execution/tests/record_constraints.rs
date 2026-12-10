@@ -1320,6 +1320,10 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 		json!({"capability":7}),
 		json!({"query":["text"]}),
 		json!({"model":{}}),
+		json!({"extract_external_agent_findings":null}),
+		json!({"extract_external_agent_findings":{"run_id":Uuid::new_v4()}}),
+		json!({"extract_external_agent_findings":{"run_id":Uuid::new_v4(),"exchange_id":7}}),
+		json!({"extract_external_agent_findings":{"run_id":Uuid::new_v4(),"exchange_id":Uuid::new_v4(),"extra":true}}),
 	] {
 		check_rejected(
 			update(
