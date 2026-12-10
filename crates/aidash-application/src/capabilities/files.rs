@@ -284,19 +284,39 @@ struct PodFileAccess {
 }
 
 impl PodFileAccess {
+	/// Settlement reads the Run's context again. When it moved while the Runner
+	/// read, no bytes are disclosed and the call names what moved, so the Agent
+	/// can submit the read again (#1483).
 	async fn recheck(&self, scope: &mut dyn FileScopePort, run: &RunMetadata) -> Result<Area> {
-		if scope.policy_revision() != self.policy_revision {
-			return Err(Error::Forbidden);
-		}
+		let moved = if scope.policy_revision() != self.policy_revision {
+			Some("the Tenant policy")
+		} else {
+			None
+		};
 		let area = scope.for_run(run).await?;
-		let pod = scope.recheck_pod(run).await?.ok_or(Error::Forbidden)?;
-		if pod.settings != self.pod.settings
-			|| pod.credential != self.pod.credential
-			|| area.id != self.area.id
-			|| area.generation != self.area.generation
-			|| area.epoch != self.area.epoch
-		{
-			return Err(Error::Forbidden);
+		let pod = scope.recheck_pod(run).await?;
+		let moved = moved.or(match &pod {
+			None => Some("the Run's Execution Pod"),
+			Some(pod) if !pod.settings.same_pod(&self.pod.settings) => {
+				Some("the Execution Pod settings")
+			}
+			Some(pod) if pod.credential != self.pod.credential => {
+				Some("the Execution Pod credential")
+			}
+			Some(_)
+				if area.id != self.area.id
+					|| area.generation != self.area.generation
+					|| area.epoch != self.area.epoch =>
+			{
+				Some("the Working Area")
+			}
+			Some(_) => None,
+		});
+		if let Some(moved) = moved {
+			tracing::warn!(run = %run.id, moved, "Scratch Space read withheld at settlement");
+			return Err(Error::Conflict(format!(
+				"SCRATCH_CONTEXT_CHANGED: {moved} changed while this read ran, so no content was returned. Submit the read again."
+			)));
 		}
 		Ok(area)
 	}
