@@ -23,7 +23,7 @@ impl Channels {
 	) -> Result<ChannelMessage> {
 		crate::http::validate(&input)?;
 		use crate::apps::execution::models::subnode_journal::batch;
-		let (message, delivered) = batch::retry(async || {
+		let (message, delivered) = batch::retry!(async {
 			let mut lease =
 				Lease::begin_message_create(&self.runtime.store, self.actor.clone(), thread)
 					.await?;

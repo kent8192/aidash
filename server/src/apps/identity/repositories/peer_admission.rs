@@ -1191,7 +1191,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 		let source = source.as_str();
 		let subject = admitted.subject().unwrap_or("");
 		let store = &self.runtime.store;
-		let activation = crate::apps::execution::models::subnode_journal::batch::transaction(
+		let activation = crate::apps::execution::models::subnode_journal::batch::transaction!(
 			&store.pool,
 			&TenancyScope::tenant(tenant)?,
 			async |tx| {
@@ -1285,7 +1285,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 	) -> Result<RunInspection> {
 		let store = &self.runtime.store;
 		let scope = store.run_tenancy(id).await?;
-		crate::apps::execution::models::subnode_journal::batch::transaction(
+		crate::apps::execution::models::subnode_journal::batch::transaction!(
 			&store.pool,
 			&scope,
 			async |tx| {

@@ -16,7 +16,7 @@ pub(super) async fn stream(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Re
 			.and_where(Expr::col("id").eq(Expr::value(thread)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(tx)
+	.fetch_one(&mut *tx)
 	.await?;
 	let local_card = row
 		.try_get::<Option<Uuid>>("card_thread_id")?

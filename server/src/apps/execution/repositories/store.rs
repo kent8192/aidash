@@ -2363,7 +2363,7 @@ impl Store {
 		remote_run_fence: Option<(Uuid, i64)>,
 		abandon: &[Uuid],
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
-		crate::apps::execution::models::subnode_journal::batch::transaction(
+		crate::apps::execution::models::subnode_journal::batch::transaction!(
 			&self.pool,
 			scope,
 			async |tx| {
@@ -4146,7 +4146,7 @@ impl Store {
 		id: Uuid,
 		action: RunControlAction,
 	) -> Result<RunInspection> {
-		let run = crate::apps::execution::models::subnode_journal::batch::transaction(
+		let run = crate::apps::execution::models::subnode_journal::batch::transaction!(
 			&self.pool,
 			scope,
 			async |tx| self.control_in(tx, id, action).await,

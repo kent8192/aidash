@@ -15,8 +15,7 @@ pub async fn activate(
 	requested: &Request,
 	validation: &DefinitionValidation,
 ) -> Result<()> {
-	crate::subnode_journal::retry(async || activate_once(repository, requested, validation).await)
-		.await
+	crate::subnode_journal::retry(|| activate_once(repository, requested, validation)).await
 }
 
 async fn activate_once(
@@ -114,10 +113,7 @@ pub async fn terminal(
 	status: &str,
 	reason: &str,
 ) -> Result<()> {
-	crate::subnode_journal::retry(async || {
-		terminal_once(repository, requested, status, reason).await
-	})
-	.await
+	crate::subnode_journal::retry(|| terminal_once(repository, requested, status, reason)).await
 }
 
 async fn terminal_once(

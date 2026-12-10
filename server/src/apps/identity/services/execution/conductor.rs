@@ -599,7 +599,7 @@ impl WorkerAuthority {
 	) -> Result<()> {
 		let mut access = self.access.write().await;
 		use crate::apps::execution::models::subnode_journal::batch;
-		batch::retry(async || {
+		batch::retry!(async {
 			let root = Self::visible_receiving_root(&mut access, run.id).await?;
 			// Same-Deployment peers share Message IDs, but each Thread owns its
 			// own Completion Message.
@@ -729,7 +729,7 @@ impl WorkerAuthority {
 		// nested tool transaction inherits its lock and admission set.
 		catalog::list_in(&mut lease, &Default::default()).await?;
 		use crate::apps::execution::models::subnode_journal::batch;
-		let result = batch::retry(async || {
+		let result = batch::retry!(async {
 			let mut access = Access::under_lease(&lease).await?;
 			batch::begin(&mut **access.tx).await?;
 			let received;

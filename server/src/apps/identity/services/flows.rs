@@ -267,7 +267,7 @@ impl TenantAdministrations {
 		.await;
 		access.finish(result).await?;
 		let scope = TenancyScope::tenant(&tenant)?;
-		let queued_running = crate::apps::execution::models::subnode_journal::batch::transaction(
+		let queued_running = crate::apps::execution::models::subnode_journal::batch::transaction!(
 			&f.store.pool,
 			&scope,
 			async |tx| {

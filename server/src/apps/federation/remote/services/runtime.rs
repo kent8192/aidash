@@ -641,12 +641,11 @@ impl Home {
 			.store
 			.pool
 			.atomic(&scope, async |tx| {
-				use reinhardt::db::orm::execution::convert_values;
 				use reinhardt::query::{
 					Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 				};
 				home_commands::require_in(tx, tenant.as_str(), &self.run, operation, data).await?;
-				let (sql, values) = Query::select()
+				let sql = Query::select()
 					.column(Alias::new("node"))
 					.expr_as(
 						Expr::cust("description -> 'node_handoff'"),
@@ -654,20 +653,12 @@ impl Home {
 					)
 					.from(Alias::new("authorization_remote_admissions"))
 					.and_where(Expr::col("id").eq(Expr::value(self.run.id)))
-					.build(PostgresQueryBuilder);
-				let row = reinhardt::db::backends::TransactionExecutor::fetch_optional(
-					tx,
-					&sql,
-					convert_values(values),
-				)
-				.await?
-				.ok_or(Error::Forbidden)?;
-				Ok((
-					row.get("node")
-						.map_err(reinhardt::core::exception::Error::from)?,
-					row.get("handoff")
-						.map_err(reinhardt::core::exception::Error::from)?,
-				))
+					.to_string(PostgresQueryBuilder);
+				let row = crate::database::native::query(&sql)
+					.fetch_optional(&mut *tx)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				Ok((row.try_get("node")?, row.try_get("handoff")?))
 			})
 			.await?;
 		Ok((

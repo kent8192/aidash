@@ -351,7 +351,7 @@ impl CollaborationManagement {
 		let f = self.runtime.clone();
 		use crate::apps::execution::models::subnode_journal::batch;
 		let operation_key = format!("person-limit:{}", Uuid::new_v4());
-		let applied = batch::retry(async || {
+		let applied = batch::retry!(async {
 			let mut lease = crate::apps::workspaces::access::Lease::begin(
 				&f.store,
 				actor.clone(),

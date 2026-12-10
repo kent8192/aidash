@@ -6,8 +6,8 @@ pub fn is_conflict(error: &crate::Error) -> bool {
 	matches!(error, crate::Error::ToolRetry { message, .. } if message == SEQUENCE_CONFLICT)
 }
 
-pub(crate) async fn retry<T>(
-	mut operation: impl AsyncFnMut() -> crate::Result<T>,
+pub(crate) async fn retry<T, F: Future<Output = crate::Result<T>>>(
+	mut operation: impl FnMut() -> F,
 ) -> crate::Result<T> {
 	for attempt in 1..=MAX_ATTEMPTS {
 		let result = operation().await;

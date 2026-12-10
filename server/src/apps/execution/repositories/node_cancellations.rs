@@ -494,7 +494,7 @@ async fn stop_generation(f: &Federation, job: &NodeCancellationJob) -> Result<bo
 async fn stop_run(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 	let scope = TenancyScope::tenant(&job.tenant)?;
 	let token = Uuid::new_v4();
-	let prepared = crate::apps::execution::models::subnode_journal::batch::transaction(
+	let prepared = crate::apps::execution::models::subnode_journal::batch::transaction!(
 		&f.store.pool,
 		&scope,
 		async |tx| {

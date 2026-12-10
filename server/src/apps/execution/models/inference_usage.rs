@@ -177,7 +177,7 @@ impl InferenceUsage {
 		Ok(())
 	}
 
-	async fn subnode_cost(
+	async fn attribute_to_subnode(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 		dispatch: &UsageDispatch,
@@ -239,7 +239,7 @@ impl InferenceUsage {
 		dispatch: &UsageDispatch,
 	) -> Result<()> {
 		let attribution = match run {
-			Some(run) => Self::subnode_cost(tx, run, dispatch).await?,
+			Some(run) => Self::attribute_to_subnode(tx, run, dispatch).await?,
 			None => None,
 		};
 		let record = Self::build()

@@ -297,7 +297,7 @@ fn candidates(access: &Access, node: &NodeName) -> reinhardt::query::SelectState
 }
 
 // The Conductor stage supplies the team for the latest Root Task here.
-fn root_has_team() -> reinhardt::query::SimpleExpr {
+fn root_has_team() -> Expr {
 	Expr::exists(
 		Query::select()
 			.expr(Expr::value(1))

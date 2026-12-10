@@ -10,7 +10,7 @@ tokio::task_local! {
 	static ROWS: RefCell<Vec<JournalEvent>>;
 }
 const CURSOR: &str = "aidash.subnode_append_cursor";
-use aidash_application::subnode_journal::{MAX_ATTEMPTS, SEQUENCE_CONFLICT};
+use aidash_application::subnode_journal::SEQUENCE_CONFLICT;
 
 pub(crate) fn conflict() -> Error {
 	Error::ToolRetry {
@@ -27,31 +27,42 @@ pub(crate) async fn scope<T>(future: impl Future<Output = T>) -> T {
 	ROWS.scope(RefCell::default(), future).await
 }
 /// Retry the operation that owns the transaction; each attempt gets a fresh batch.
-pub(crate) async fn retry<T>(mut operation: impl AsyncFnMut() -> Result<T>) -> Result<T> {
-	for attempt in 1..=MAX_ATTEMPTS {
-		let result = scope(operation()).await;
-		if attempt == MAX_ATTEMPTS || !result.as_ref().is_err_and(conflicted) {
-			return result;
+macro_rules! retry {
+	($work:expr) => {
+		async {
+			let mut attempt = 0;
+			loop {
+				attempt += 1;
+				let result =
+					$crate::apps::execution::models::subnode_journal::batch::scope($work).await;
+				if attempt == aidash_application::subnode_journal::MAX_ATTEMPTS
+					|| !result.as_ref().is_err_and(
+						$crate::apps::execution::models::subnode_journal::batch::conflicted,
+					) {
+					break result;
+				}
+			}
 		}
-	}
-	unreachable!()
+	};
 }
+pub(crate) use retry;
 
-pub(crate) async fn transaction<T>(
-	pool: &crate::database::native::Pool,
-	tenant: &aidash_application::tenancy::TenancyScope,
-	mut operation: impl AsyncFnMut(&mut crate::database::native::Transaction) -> Result<T>,
-) -> Result<T> {
-	retry(async || {
-		let mut tx = pool.begin(tenant).await?;
-		begin(&mut *tx).await?;
-		let value = operation(&mut tx).await?;
-		flush(&mut *tx).await?;
-		tx.commit().await?;
-		Ok(value)
-	})
-	.await
+macro_rules! transaction {
+	($pool:expr, $tenant:expr, async |$tx:ident| $body:expr $(,)?) => {
+		$crate::apps::execution::models::subnode_journal::batch::retry!(async {
+			use $crate::apps::execution::models::subnode_journal::batch;
+			let mut owner = $pool.begin($tenant).await?;
+			batch::begin(&mut *owner).await?;
+			let $tx = &mut owner;
+			let result: $crate::Result<_> = async { $body }.await;
+			let value = result?;
+			batch::flush(&mut *owner).await?;
+			owner.commit().await?;
+			Ok(value)
+		})
+	};
 }
+pub(crate) use transaction;
 
 pub(crate) async fn finish<T>(tx: &mut dyn TransactionExecutor, result: Result<T>) -> Result<T> {
 	let value = result?;

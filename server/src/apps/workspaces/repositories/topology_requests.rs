@@ -57,7 +57,7 @@ pub(crate) async fn post(
 	key: Uuid,
 	edit: EditRequest,
 ) -> Result<PostedRequest> {
-	let posted = crate::apps::execution::models::subnode_journal::batch::retry(async || {
+	let posted = crate::apps::execution::models::subnode_journal::batch::retry!(async {
 		let mut lease = Lease::begin_message_create(&f.store, actor.clone(), thread).await?;
 		let result = post_locked(f, &mut lease, thread, key, &edit).await;
 		lease.finish(result).await

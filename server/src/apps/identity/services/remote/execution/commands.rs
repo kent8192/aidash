@@ -9,7 +9,7 @@ pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> R
 		input.operation.as_str(),
 		"transition" | "run_message_terminal_transition" | "run_message_complete"
 	) {
-		batch::retry(async || handle_once(&f, &admitted, &input, true).await).await
+		batch::retry!(handle_once(&f, &admitted, &input, true)).await
 	} else {
 		handle_once(&f, &admitted, &input, false).await
 	}

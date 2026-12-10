@@ -277,7 +277,7 @@ pub(crate) async fn control(
 		return Err(Error::Forbidden);
 	};
 	use crate::apps::execution::models::subnode_journal::batch;
-	let result: RunManagement = batch::retry(async || {
+	let result: RunManagement = batch::retry!(async {
 		let mut access = Access::begin(&f.store, &identity).await?;
 		batch::begin(&mut **access.tx).await?;
 		let result = async {
