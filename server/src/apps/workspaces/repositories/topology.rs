@@ -117,6 +117,9 @@ pub(crate) struct CardTopology {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub thread_ids: Option<BTreeMap<String, Uuid>>,
 	pub participants: Vec<ParticipantActivity>,
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub send_holds: Vec<SendHoldView>,
+	pub can_lift_send_hold: bool,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub work_queues: Vec<aidash_domain::topology::work_queue::WorkQueueSummary>,
 	/// The person-owned queue limits, by queue, with the revision a client
@@ -129,6 +132,26 @@ pub(crate) struct CardTopology {
 	pub rounds_cap: u32,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub task_plan: Option<serde_json::Value>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct SendHoldView {
+	pub id: String,
+	pub participant: String,
+	pub reason: String,
+}
+
+pub(crate) async fn require_hold_person(access: &mut Access) -> Result<()> {
+	if access
+		.snapshot
+		.bundle
+		.subjects
+		.get(&access.identity.subject)
+		.is_none_or(|subject| subject.kind != aidash_domain::policy::SubjectKind::User)
+	{
+		return Err(Error::Forbidden);
+	}
+	crate::apps::identity::services::person::require_person(access).await
 }
 
 pub(super) fn root_execution(task: Uuid) -> reinhardt::query::SimpleExpr {
@@ -529,6 +552,8 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		conductor: None,
 		topology: None,
 		participants: vec![],
+		send_holds: vec![],
+		can_lift_send_hold: false,
 		work_queues: vec![],
 		queue_limits: vec![],
 		rounds_cap: aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32,
@@ -562,6 +587,24 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		cost_nanocredits: cost(access, root_runs.iter().map(|r| r.id).collect()).await?,
 	});
 	if let Some(team) = crate::authorization::execution::conductor::saved(access, id).await? {
+		card.send_holds = team
+			.send_holds()
+			.map(|hold| SendHoldView {
+				id: hold.id.to_string(),
+				participant: hold.participant.clone(),
+				reason: hold.reason.to_string(),
+			})
+			.collect();
+		if !card.send_holds.is_empty() && !task.status.is_terminal() {
+			match require_hold_person(access).await {
+				Ok(()) => {
+					let resource = access.task_resource(&task).await?;
+					card.can_lift_send_hold = access.decide_hint(&resource, "task.abandon").await?;
+				}
+				Err(Error::Forbidden | Error::Unauthorized) => {}
+				Err(error) => return Err(error),
+			}
+		}
 		let value = serde_json::to_value(team)?;
 		let saved: AppliedTeam = serde_json::from_value(value)?;
 		let mut links = BTreeMap::new();

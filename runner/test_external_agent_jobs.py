@@ -36,6 +36,10 @@ class Kubernetes:
         self.running = Event()
         self.stopped = Event()
         self.pause = False
+        self.permission_frames = []
+        self.permission_answers = []
+        self.answer_received = Event()
+        self.raised = Event()
         self.auth_challenge = None
         self.challenge_delivered = False
         self.delivered_callbacks = []
@@ -132,6 +136,41 @@ class Kubernetes:
             assert action == 'fetch'
             with external_agent_files.workspace_file(self.work, path) as stream:
                 assert external_agent_files.copy_exact(stream, destination, int(size)) == digest
+
+    def kube_stream(self, args, request, destination, relay, timeout=45):
+        """The streaming helper: the job line, then permission frames and answers."""
+        assert args[2] in self.pods and args[-4] == '/usr/local/bin/aidash-acp'
+        if len(request) > 1024 * 1024:
+            raise subprocess.CalledProcessError(1, args)
+        answers = []
+
+        def send(line):
+            answers.append(json.loads(line))
+            self.permission_answers.append(json.loads(line))
+            self.answer_received.set()
+
+        relay.opened(send)
+        try:
+            for frame in self.permission_frames:
+                line = json.dumps({'permission_request': frame}).encode() + b'\n'
+                parsed = relay.frame(line)
+                assert parsed is not None
+                relay.request(parsed)
+            if self.permission_frames:
+                self.raised.set()
+                # The harness blocks until the server answers, then ends.
+                self.answer_received.wait(3)
+            if self.pause:
+                for record in (queued_prompt(), first_reply()):
+                    destination.write(json.dumps(record).encode() + b'\n')
+                destination.write(b'{"actor":"external_agent"')
+                destination.flush()
+            result = self.kube(args, request, timeout=timeout, check=False)
+            if result.returncode:
+                raise subprocess.CalledProcessError(result.returncode, args)
+            destination.write(result.stdout)
+        finally:
+            relay.closed()
 
     def kube_json(self, args):
         return json.loads(self.kube(args).stdout)
@@ -533,3 +572,57 @@ def test_restart_fails_unstarted_gateway_job_cleanly_without_creating_pod(tmp_pa
     settled = terminal(lambda: jobs.status(operation))
     assert settled['status'] == 'failed'
     assert not kube.pods and not kube.executions
+
+
+def asked(request, path, wait=3):
+    """Poll the job until the Runner reports its pending permission requests."""
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        status, view = request('GET', path)
+        if view.get('permissions'):
+            return view['permissions']
+        time.sleep(.01)
+    pytest.fail('the Runner reported no permission request')
+
+
+def test_runner_reports_a_pending_permission_request_and_relays_the_answer_once(runner_endpoint):
+    kube, request = runner_endpoint
+    kube.permission_frames = [{'id': 'p1', 'kind': 'execute', 'title': 'cargo build',
+                               'locations': ['/work/Cargo.toml'], 'wait_seconds': 600}]
+    item = job()
+    path = '/' + item['operation_id']
+    assert request('POST', '', item)[0] == 200
+    [pending] = asked(request, path)
+    assert pending['id'] == 'p1' and pending['kind'] == 'execute' and pending['state'] == 'pending'
+    assert pending['locations'] == ['/work/Cargo.toml']
+    assert 'rawInput' not in pending
+    assert request('POST', path + '/permissions/p1', {'answer': 'allow_forever'})[0] == 400
+    assert request('POST', path + '/permissions/p1', {'answer': 'allow_once'})[0] == 200
+    assert kube.permission_answers == [{'permission_answer': {'id': 'p1', 'answer': 'allow_once'}}]
+    # A second answer to the same request, and an answer to an unknown one, are refused.
+    assert request('POST', path + '/permissions/p1', {'answer': 'reject_once'})[0] == 409
+    assert request('POST', path + '/permissions/other', {'answer': 'reject_once'})[0] == 409
+    settled = terminal(lambda: request('GET', path)[1])
+    assert settled['status'] == 'completed' and 'permissions' not in settled
+    assert len(kube.permission_answers) == 1
+
+
+def test_runner_refuses_an_answer_once_the_helper_has_ended(runner_endpoint):
+    kube, request = runner_endpoint
+    kube.permission_frames = [{'id': 'p1', 'kind': 'fetch', 'title': None, 'locations': [], 'wait_seconds': 5}]
+    kube.answer_received.set()
+    item = job()
+    path = '/' + item['operation_id']
+    assert request('POST', '', item)[0] == 200
+    terminal(lambda: request('GET', path)[1])
+    assert request('POST', path + '/permissions/p1', {'answer': 'allow_once'})[0] == 409
+    assert kube.permission_answers == []
+
+
+def test_runner_ignores_a_malformed_permission_frame():
+    from external_agent_jobs import PermissionRelay
+    assert PermissionRelay.frame(b'{"actor":"external_agent"}\n') is None
+    assert PermissionRelay.frame(b'{"permission_request":{"id":"bad id"}}\n') is None
+    assert PermissionRelay.frame(b'{"permission_request":{"id":"p1","kind":3,"wait_seconds":1}}\n') is None
+    assert PermissionRelay.frame(b'{"permission_request":{"id":"p1","kind":null,"wait_seconds":1}}\n') == {
+        'id': 'p1', 'kind': None, 'title': None, 'locations': [], 'wait_seconds': 1}

@@ -5219,11 +5219,20 @@ impl Store {
 		attempt: Uuid,
 		outcome: &aidash_domain::provider::usage::UsageOutcome,
 	) -> Result<bool> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let completed = InferenceUsage::complete(tx.as_mut(), run.id, attempt, outcome).await?;
-		tx.commit().await?;
-		Ok(completed)
+		crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&self.pool,
+			scope,
+			async |tx| {
+				let completed =
+					InferenceUsage::complete(&mut **tx, run.id, attempt, outcome).await?;
+				InferenceUsage::record_subnode_spend(self, &mut **tx, run.id, attempt, outcome)
+					.await?;
+				Ok(completed)
+			}
+		)
+		.await
 	}
+
 	pub(crate) async fn complete_model_call(
 		&self,
 		scope: &TenancyScope,
@@ -5232,21 +5241,28 @@ impl Store {
 		usage: &aidash_domain::provider::usage::UsageOutcome,
 		outcome: aidash_domain::model_call::Outcome,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if InferenceUsage::complete(tx.as_mut(), run.id, attempt, usage).await?
-			&& let Some(call) = InferenceUsage::model_call(tx.as_mut(), run.id, attempt).await?
-		{
-			super::model_calls::settle(
-				tx.as_mut(),
-				call,
-				Some(outcome),
-				super::model_calls::reported(usage),
-			)
-			.await?;
-		}
-		tx.commit().await?;
-		Ok(())
+		crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&self.pool,
+			scope,
+			async |tx| {
+				if InferenceUsage::complete(&mut **tx, run.id, attempt, usage).await?
+					&& let Some(call) =
+						InferenceUsage::model_call(&mut **tx, run.id, attempt).await?
+				{
+					super::model_calls::settle(
+						&mut **tx,
+						call,
+						Some(outcome),
+						super::model_calls::reported(usage),
+					)
+					.await?;
+				}
+				InferenceUsage::record_subnode_spend(self, &mut **tx, run.id, attempt, usage).await
+			}
+		)
+		.await
 	}
+
 	/// The newest Deployment-wide calibration samples of one key (ADR 0017).
 	pub async fn calibration_samples(
 		&self,

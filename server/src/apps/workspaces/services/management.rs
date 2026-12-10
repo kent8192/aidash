@@ -241,6 +241,44 @@ impl CollaborationManagement {
 }
 
 impl CollaborationManagement {
+	pub(crate) async fn lift_send_hold(
+		&self,
+		actor: Actor,
+		thread: Uuid,
+		hold: u64,
+	) -> Result<serde_json::Value> {
+		use crate::apps::execution::models::subnode_journal::batch;
+		use crate::apps::workspaces::repositories::{conducted, topology};
+		use crate::authorization::{access::Access, execution::conductor::journal};
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		batch::retry!(async {
+			let mut access = Access::begin(&self.runtime.store, &identity).await?;
+			batch::begin(&mut **access.tx).await?;
+			let result = async {
+				topology::require_hold_person(&mut access).await?;
+				let resource = access.thread(thread).await?;
+				access.context = resource.attributes.clone();
+				access.require(&resource, "thread.read").await?;
+				let task = conducted::latest_root(&mut access, thread)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				let resource = access.task_resource(&task).await?;
+				access.require(&resource, "task.read").await?;
+				access.require(&resource, "task.abandon").await?;
+				journal::lift_send_hold(&mut access, thread, hold).await?;
+				Ok(serde_json::json!({"lifted": true}))
+			}
+			.await;
+			let result = batch::finish(&mut **access.tx, result).await;
+			access.finish(result).await
+		})
+		.await
+	}
+}
+
+impl CollaborationManagement {
 	pub(crate) async fn kanban(
 		&self,
 		actor: Actor,

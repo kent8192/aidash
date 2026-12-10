@@ -45,6 +45,26 @@ Workers still cancel the Runs and confirm remote stops before releasing capacity
 Cost is attributed to the requester, Card, Participant and exact model. The
 requester's existing Budget pays for the operation.
 
+## Send Hold
+
+A Participant completes its third send with the same recipient, message kind
+and text after trimming surrounding whitespace. The Journal records the hold
+with that send and admits a notice to the Conductor in the same transaction.
+Other messages can occur between the matching sends. The next send is recorded
+and refused with `send_held`.
+
+Each reported Participant cost checks that Participant's total against five
+times the median among Participants with recorded spend. Three records for
+distinct Participants are required. An even-sized group uses the mean of the
+middle two costs. The comparison uses whole nanocredits and preserves a
+fractional median. The requester's Budget ledger continues to record spend
+under its own rules.
+
+The Conductor can stop the Task or replace the Participant. A person with the
+Task's abandon permission can lift a hold on the Thread. A lift records the
+person and clears the repeated-send counters. The next reported cost checks
+the accumulated spend again.
+
 ## Alternatives considered
 
 - Updating one JSON column under the Thread row lock serialized independent

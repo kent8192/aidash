@@ -13,7 +13,8 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Result,
 	ports::capabilities::reconciliation::{
-		Loaded, OperationReconciliationRepository, OperationReconciliationScope,
+		ExternalAgentPermission, Loaded, OperationReconciliationRepository,
+		OperationReconciliationScope, PermissionVerdict,
 	},
 };
 use aidash_domain::{
@@ -148,6 +149,61 @@ impl OperationReconciliationRepository for Repository<'_> {
 }
 #[async_trait]
 impl OperationReconciliationScope for Scope<'_> {
+	fn external_agent_permission_wait_seconds(&self) -> Option<u64> {
+		Some(self.store.capabilities.0.approval_seconds)
+	}
+	async fn external_agent_permission(
+		&mut self,
+		request: ExternalAgentPermission,
+	) -> Result<PermissionVerdict> {
+		use aidash_application::capabilities::approvals::{
+			ToolCallApproval, ToolCallRequest, ToolCallTarget, tool_call,
+		};
+		let run = self.run.clone().ok_or_else(|| {
+			aidash_application::Error::Internal("reconciliation scope loaded".into())
+		})?;
+		let area = self.area.as_ref().map(|area| area.id);
+		// The approval is the ordinary Tool call approval of the person the Run's
+		// chain starts at, naming the External Agent as the tool and the mapped
+		// Aidash action as its operation, so their Approval Rules and mode, the
+		// Thread's approval prompt and the approval record all apply unchanged.
+		let key = format!("{}:{}", request.job, request.request);
+		let tool = ToolCallTarget::Registry(aidash_domain::registry::EntityRef {
+			id: format!("external_agent.{}", request.harness),
+			version: "acp".into(),
+		});
+		let call = aidash_domain::provider::ToolCall {
+			id: key.clone(),
+			name: "external_agent_permission".into(),
+			arguments: json!({
+				"harness": request.harness, "kind": request.kind, "title": request.title,
+				"locations": request.locations, "job": request.job,
+			}),
+		};
+		let mut scope = crate::bootstrap::approval_scope(Some(self.store), &mut self.access);
+		scope.run = Some(Box::new(run.clone()));
+		let outcome = tool_call(
+			&mut scope,
+			&run.metadata(),
+			ToolCallRequest {
+				key,
+				tool,
+				operation: request.action.name().into(),
+				call,
+				area,
+				read_only: false,
+				host: None,
+				context_revision: None,
+				ask_person: !request.action.decidable_in_advance(),
+			},
+		)
+		.await?;
+		Ok(match outcome {
+			ToolCallApproval::Approved { .. } => PermissionVerdict::Allow,
+			ToolCallApproval::Pending { .. } => PermissionVerdict::Pending,
+			ToolCallApproval::Refused(_) => PermissionVerdict::Reject,
+		})
+	}
 	fn timeout_ceiling(&self, kind: &str) -> Option<u64> {
 		self.run
 			.as_ref()?

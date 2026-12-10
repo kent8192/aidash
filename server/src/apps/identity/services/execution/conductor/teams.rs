@@ -1412,6 +1412,37 @@ async fn deliver_local(
 	Ok(())
 }
 
+async fn notify_send_hold(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	event: &topology::journal::Event,
+) -> Result<()> {
+	if let Some(hold) = &event.send_hold {
+		let notice = hold.notice();
+		deliver_local(
+			access,
+			f,
+			event.sequence,
+			state,
+			notice,
+			"system",
+			NoticeOrigin::System,
+			format!("team-notice:send-hold:{}", event.dedup_key),
+		)
+		.await?;
+	}
+	Ok(())
+}
+
+pub(super) fn send_refusal(reason: &topology::journal::Refusal) -> Value {
+	if *reason == topology::journal::Refusal::SendHeld {
+		json!({"status":"refused","code":"send_held","reason":"send_held"})
+	} else {
+		json!({"status":"refused","code":"refused","reason":format!("{reason:?}")})
+	}
+}
+
 pub(super) async fn participate(
 	access: &mut Access,
 	f: &Federation,
@@ -1523,8 +1554,31 @@ pub(super) async fn participate(
 	if op == "work_return"
 		&& let Some(question) = input.get("question").filter(|value| !value.is_null())
 	{
-		let mut output = nodes::reply(access, run, question, text).await?;
-		output["team_wait"] = json!(true);
+		let target = question["task"]
+			.as_str()
+			.and_then(|id| Uuid::parse_str(id).ok())
+			.ok_or_else(|| Error::Invalid("question.task must name the Node Task".into()))?;
+		let (event, _) = state
+			.append(
+				&mut **access.tx,
+				JournalChange::NodeQuestionAnswered {
+					from: who.clone(),
+					question: target,
+					text: text.into(),
+				},
+				key.clone(),
+				Some(run.task_id),
+				chrono::Utc::now(),
+			)
+			.await?;
+		let output = if let JournalChange::Refused(reason) = &event.change {
+			send_refusal(reason)
+		} else {
+			let mut output = nodes::reply(access, run, question, text).await?;
+			output["team_wait"] = json!(true);
+			notify_send_hold(access, f, &mut state, &event).await?;
+			output
+		};
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,
 			&access.identity.tenant,
@@ -1543,18 +1597,23 @@ pub(super) async fn participate(
 		let proposal = Uuid::new_v5(&run.id, format!("plan-proposal:{key}").as_bytes());
 		let sender = run.executor_subject(f.config.deployment.as_str());
 		let reviewer = state.runtime.conductor.ok_or(Error::Forbidden)?;
-		let mut review = super::plan::propose(
-			access,
-			plan_root,
-			proposal,
-			&sender,
-			reviewer,
-			change.clone(),
-			text,
-		)
-		.await?;
-		if review["status"] == "reviewing" {
-			let (event, notices) = state
+		let held = state.state.send_holds.contains_key(&who);
+		let mut review = if held {
+			Value::Null
+		} else {
+			super::plan::propose(
+				access,
+				plan_root,
+				proposal,
+				&sender,
+				reviewer,
+				change.clone(),
+				text,
+			)
+			.await?
+		};
+		if held || review["status"] == "reviewing" {
+			let (event, mut notices) = state
 				.append(
 					&mut **access.tx,
 					JournalChange::Routed(Route::PlanProposed {
@@ -1567,6 +1626,12 @@ pub(super) async fn participate(
 					chrono::Utc::now(),
 				)
 				.await?;
+			if let JournalChange::Refused(reason) = &event.change {
+				review = send_refusal(reason);
+			}
+			if event.send_hold.is_some() {
+				notices.pop();
+			}
 			for notice in notices {
 				deliver_local(
 					access,
@@ -1583,9 +1648,12 @@ pub(super) async fn participate(
 				)
 				.await?;
 			}
+			notify_send_hold(access, f, &mut state, &event).await?;
 		}
-		review["team_wait"] = json!(true);
-		review["wait_seconds"] = json!(3600);
+		if review["status"] != "refused" {
+			review["team_wait"] = json!(true);
+			review["wait_seconds"] = json!(3600);
+		}
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,
 			&access.identity.tenant,
@@ -1647,6 +1715,11 @@ pub(super) async fn participate(
 		},
 		"work_return" if !state.runtime.work.unfinished(&who) => Route::NoteRead {
 			participant: who.clone(),
+			result: state
+				.document
+				.exit_points
+				.contains(&who)
+				.then(|| text.into()),
 		},
 		"work_return" => Route::Answered {
 			from: who.clone(),
@@ -1677,10 +1750,9 @@ pub(super) async fn participate(
 			chrono::Utc::now(),
 		)
 		.await?;
-	if let JournalChange::Refused(reason) = event.change {
-		let mut output =
-			json!({"status":"refused","code":"refused","reason":format!("{reason:?}")});
-		if matches!(reason,topology::journal::Refusal::Invalid(ref detail) if detail == topology::team::CIRCULAR_WAIT)
+	if let JournalChange::Refused(reason) = &event.change {
+		let mut output = send_refusal(reason);
+		if matches!(reason,topology::journal::Refusal::Invalid(detail) if detail == topology::team::CIRCULAR_WAIT)
 		{
 			let notice = format!(
 				"The ask from {who} to {to} on {written} would deadlock with outstanding work.",
@@ -1715,6 +1787,9 @@ pub(super) async fn participate(
 		)
 		.await?;
 		return Ok(output);
+	}
+	if event.send_hold.is_some() {
+		notices.pop();
 	}
 	if let Some(expected) = request {
 		let (message, _) = Message::append_caused(
@@ -1981,6 +2056,7 @@ pub(super) async fn participate(
 		&[],
 	)
 	.await?;
+	notify_send_hold(access, f, &mut state, &event).await?;
 	// A settled planned team has no work left to ask of its members: complete
 	// those parked after `work_return`, so the Conductor's wait sees the end
 	// (ADR 0195). Until then a member may be asked again and keeps waiting.
@@ -2066,9 +2142,10 @@ pub(crate) async fn requester_note(
 	f: &Federation,
 	root: Uuid,
 	message: &mut aidash_domain::Message,
-) -> Result<bool> {
+	posting: &str,
+) -> Result<Option<bool>> {
 	let Some(mut state) = saved(access, root).await? else {
-		return Ok(false);
+		return Ok(Some(false));
 	};
 	let Some((name, _)) = state
 		.runtime
@@ -2076,7 +2153,7 @@ pub(crate) async fn requester_note(
 		.iter()
 		.find(|(_, id)| **id == message.thread_id)
 	else {
-		return Ok(false);
+		return Ok(Some(false));
 	};
 	let resource = access.thread(root).await?;
 	let link = state
@@ -2092,15 +2169,42 @@ pub(crate) async fn requester_note(
 			return Err(Error::Forbidden);
 		}
 	}
+	let root_task =
+		crate::apps::workspaces::repositories::conducted::latest_root(access, root).await?;
+	let from = state.document.participants.iter().find_map(|p| match p {
+		Participant::Person { id, person, .. }
+			if (person == &message.sender
+				|| (person == "requester"
+					&& root_task
+						.as_ref()
+						.is_some_and(|root| root.created_by == message.sender)))
+				&& link.writers.contains(id) =>
+		{
+			Some(id.clone())
+		}
+		_ => None,
+	});
+	let held = from
+		.as_ref()
+		.is_some_and(|id| state.state.send_holds.contains_key(id));
+	if held {
+		// Undo the attempted composer post before appending the refusal.
+		access
+			.tx
+			.native_mut()
+			.rollback_to_savepoint(posting)
+			.await?;
+	}
 	let named = message
 		.content
 		.split(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | '-' | '_'))
 		.filter_map(|word| word.strip_prefix('@').map(str::to_owned))
 		.collect();
-	let (event, notices) = state
+	let (event, mut notices) = state
 		.append(
 			&mut **access.tx,
 			JournalChange::Routed(Route::PersonNote {
+				from,
 				message: message.id,
 				thread: name.clone(),
 				named,
@@ -2111,8 +2215,28 @@ pub(crate) async fn requester_note(
 			chrono::Utc::now(),
 		)
 		.await?;
+	if matches!(
+		&event.change,
+		JournalChange::Refused(topology::journal::Refusal::SendHeld)
+	) {
+		if !held {
+			// Replaying a refused key after a lift must not publish it.
+			access
+				.tx
+				.native_mut()
+				.rollback_to_savepoint(posting)
+				.await?;
+		}
+		return Ok(None);
+	}
+	if held {
+		return Err(Error::Conflict("The Thread post was rolled back".into()));
+	}
+	if event.send_hold.is_some() {
+		notices.pop();
+	}
 	Message::record_routing(&mut **access.tx, message, &event).await?;
-	let delivered = !notices.is_empty();
+	let delivered = !notices.is_empty() || event.send_hold.is_some();
 	for notice in notices {
 		let recipient = notice.recipient.as_ref().ok_or(Error::Forbidden)?;
 		let key = format!("team-person:{}:{recipient}", message.id);
@@ -2128,7 +2252,8 @@ pub(crate) async fn requester_note(
 		)
 		.await?;
 	}
-	Ok(delivered)
+	notify_send_hold(access, f, &mut state, &event).await?;
+	Ok(Some(delivered))
 }
 
 pub(crate) async fn request_message(
@@ -2387,8 +2512,8 @@ pub(crate) async fn returned(
 	{
 		return Ok(());
 	}
-	let notices = state
-		.change(
+	let (event, mut notices) = state
+		.append(
 			&mut **access.tx,
 			JournalChange::Routed(Route::Answered {
 				from: seat,
@@ -2396,9 +2521,25 @@ pub(crate) async fn returned(
 				text: text.into(),
 			}),
 			key.clone(),
+			None,
+			chrono::Utc::now(),
 		)
 		.await?;
-	let return_sequence = state.state.sequence;
+	let outcome = match &event.change {
+		JournalChange::Refused(reason) if *reason == topology::journal::Refusal::SendHeld => {
+			send_refusal(reason)
+		}
+		JournalChange::Refused(reason) => {
+			return Err(Error::Conflict(format!(
+				"Subnode transition refused: {reason:?}"
+			)));
+		}
+		_ => json!({"returned":true}),
+	};
+	if event.send_hold.is_some() {
+		notices.pop();
+	}
+	let return_sequence = event.sequence;
 	for (i, mut notice) in notices.into_iter().enumerate() {
 		if notice.recipient.is_none()
 			&& let Some(version) = version
@@ -2420,13 +2561,15 @@ pub(crate) async fn returned(
 		.await?;
 	}
 
+	notify_send_hold(access, f, &mut state, &event).await?;
+
 	SubnodeOperationReceipt::save(
 		&mut **access.tx,
 		&access.identity.tenant,
 		asking,
 		&key,
 		&signature,
-		json!({"returned":true}),
+		outcome,
 	)
 	.await?;
 	Ok(())

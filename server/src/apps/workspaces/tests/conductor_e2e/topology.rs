@@ -2216,3 +2216,142 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 	assert!(refused.card().await["topology"].is_null());
 	assert!(d.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = board_team(&["a", "b"], "Review the report.");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			ask_user("Standing by."),
+		],
+	)
+	.await;
+	let note = || {
+		call(
+			"write_note",
+			json!({"thread":"room","named":["b"],"content":"Same update."}),
+		)
+	};
+	script_participants_then(
+		&scenario,
+		vec![("a", (0..4).map(|_| note()).collect())],
+		vec![],
+		ask_user("Standing by."),
+	);
+	let card = tick_until(&scenario, |card| {
+		card["send_holds"][0]["participant"] == "a"
+	})
+	.await;
+	let id = card["send_holds"][0]["id"].as_str().unwrap();
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let mut received_count = 0;
+	for _ in 0..80 {
+		received_count = member_inputs(&scenario, "b")
+			.await
+			.iter()
+			.filter(|body| body.as_str() == "Same update.")
+			.count();
+		if received_count == 3 && requests_mentioning(&scenario, "send_held") > 0 {
+			break;
+		}
+		tick(&worker).await;
+	}
+	assert!(requests_mentioning(&scenario, "send_held") > 0);
+	assert_eq!(received_count, 3);
+	let conductor = scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	assert!(
+		conductor
+			.iter()
+			.any(|input| input.content.contains("3 identical note sends to b"))
+	);
+	assert_eq!(card["can_lift_send_hold"], true);
+	let path = format!(
+		"/api/threads/{}/topology/send-holds/{id}/lift",
+		scenario.thread
+	);
+	for _ in 0..2 {
+		let (status, body) = common::post(&scenario.app, &scenario.token, &path, json!({})).await;
+		assert_eq!(status, 200, "{body}");
+		assert_eq!(body["lifted"], true);
+	}
+	assert!(scenario.card().await["send_holds"].is_null());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn send_hold_refusal_does_not_publish_a_person_participants_message(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = star_team(&["b"], "Review the report.");
+	team["participants"][1] = json!({"id":"b","person":"requester","why":"Review progress"});
+	team["threads"][0]["ask"] = json!([]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			ask_user("Standing by."),
+		],
+	)
+	.await;
+	let card = tick_until(&scenario, |card| card["thread_ids"]["link-ab"].is_string()).await;
+	let room = card["thread_ids"]["link-ab"].as_str().unwrap();
+	let path = format!("/api/threads/{room}/channel-messages");
+	for turn in 1..=4 {
+		let (status, body) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&path,
+			json!({
+				"idempotency_key": Uuid::new_v4(), "content":"Checking progress.",
+			}),
+		)
+		.await;
+		if turn < 4 {
+			assert!((200..300).contains(&status), "{status}: {body}");
+		} else {
+			assert!((400..500).contains(&status), "{status}: {body}");
+			assert!(body.to_string().contains("send_held"), "{body}");
+		}
+	}
+	let (status, history) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{room}/message-history"),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	assert_eq!(
+		history["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|item| item["message"]["content"] == "Checking progress.")
+			.count(),
+		3
+	);
+
+	let card = scenario.card().await;
+	assert_eq!(card["send_holds"][0]["participant"], "b", "{card}");
+}

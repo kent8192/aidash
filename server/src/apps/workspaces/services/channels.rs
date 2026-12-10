@@ -51,6 +51,10 @@ impl Channels {
 						)
 						.await?
 					};
+				let posting = "subnode_channel_post";
+				if card.is_some() {
+					lease.tx().savepoint(posting).await?;
+				}
 				let (mut message, inserted) = posting::post(
 					&self.runtime.store,
 					Some(&self.runtime),
@@ -73,13 +77,17 @@ impl Channels {
 						&self.runtime,
 						card,
 						&mut message.message,
+						posting,
 					)
 					.await?
 				} else if let Some(root) = root.filter(|_| inserted) {
-					posting::deliver(&self.runtime, &mut lease, root, &message).await?
+					Some(posting::deliver(&self.runtime, &mut lease, root, &message).await?)
 				} else {
-					false
+					Some(false)
 				};
+				if card.is_some() {
+					lease.tx().release_savepoint(posting).await?;
+				}
 				Ok((message, delivered))
 			}
 			.await;
@@ -87,6 +95,9 @@ impl Channels {
 			lease.finish(result).await
 		})
 		.await?;
+		let Some(delivered) = delivered else {
+			return Err(crate::Error::Conflict("send_held".into()));
+		};
 		if delivered {
 			self.runtime.notify.notify_waiters();
 		}

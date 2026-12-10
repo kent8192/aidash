@@ -83,6 +83,8 @@
   "planProposal_withdrawn": "Withdrawn",
   "topNodeAgent": "Agent on this Node (optional)",
   "topFallbackModel": "Model for Agents without one",
+  "topSendHeld": "Sends held",
+  "topLiftSendHold": "Lift Send Hold",
   "topEdit": "Edit topology",
   "topDocument": "Topology document",
   "topSend": "Send Topology Request",

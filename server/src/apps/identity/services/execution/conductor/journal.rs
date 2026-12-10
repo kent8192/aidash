@@ -184,3 +184,111 @@ impl Saved {
 		Ok(notices)
 	}
 }
+
+pub(crate) async fn lift_send_hold(access: &mut Access, thread: Uuid, hold: u64) -> Result<()> {
+	let mut saved = saved(access, thread)
+		.await?
+		.ok_or_else(|| Error::NotFound("Send Hold".into()))?;
+	let key = format!("send-hold-lift:{hold}");
+	let by = journal::LiftBy::Person {
+		subject: access.identity.subject.clone(),
+	};
+	if saved.state.seen.contains_key(&key) {
+		return Ok(());
+	}
+	if !saved
+		.state
+		.send_holds
+		.values()
+		.any(|entry| entry.id == hold)
+	{
+		return Err(Error::NotFound("Send Hold".into()));
+	}
+	saved
+		.change(&mut **access.tx, Change::SendHoldLifted { hold, by }, key)
+		.await?;
+	Ok(())
+}
+
+/// Record the reported spend and its notification in the Usage Record transaction.
+pub(crate) async fn record_spend(
+	store: &crate::store::Store,
+	tx: &mut dyn TransactionExecutor,
+	attempt: Uuid,
+	attribution: &Value,
+	nanocredits: i64,
+) -> Result<()> {
+	let Some(thread) = attribution["subnode"]
+		.as_str()
+		.and_then(|id| Uuid::parse_str(id).ok())
+	else {
+		return Ok(());
+	};
+	let Some(mut state) = read(tx, thread).await? else {
+		return Ok(());
+	};
+	let participant = attribution["participant"]
+		.as_str()
+		.ok_or_else(|| Error::Internal("Missing Participant cost attribution".into()))?;
+	if state.state.stopped.is_some()
+		|| !state
+			.document
+			.participants
+			.iter()
+			.any(|member| member.id() == participant)
+		|| attribution["member_task"].as_str().is_some_and(|id| {
+			state
+				.state
+				.members
+				.get(participant)
+				.is_none_or(|member| Uuid::parse_str(id).ok() != Some(member.task))
+		}) {
+		return Ok(());
+	}
+	let (event, notices) = state
+		.append(
+			tx,
+			Change::CostRecorded {
+				participant: participant.into(),
+				nanocredits: u64::try_from(nanocredits)
+					.map_err(|_| Error::Internal("Negative Participant spend".into()))?,
+			},
+			format!("cost:{attempt}"),
+			None,
+			chrono::Utc::now(),
+		)
+		.await?;
+	for notice in notices {
+		use crate::apps::execution::models::RunInput;
+		let id = state.runtime.conductor.ok_or(Error::Forbidden)?;
+		let conductor = RunInput::locked_run(tx, id).await?;
+		let source = if conductor.is_local(store.deployment.as_str()) {
+			conductor.thread_id
+		} else {
+			native::query_scalar(
+				&Query::select()
+					.column("id")
+					.from("threads")
+					.and_where(Expr::col("incoming_admission").eq(Expr::value(id)))
+					.and_where(Expr::col("deleted_at").is_null())
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut *tx)
+			.await?
+		};
+		let key = format!("team-notice:send-hold:{thread}:{}", event.sequence);
+		let cause = state.cause_at(event.sequence);
+		let content = notice.messages.join("\n\n");
+		if crate::apps::execution::services::input_ledger::closing(&conductor) {
+			// A late provider report still contributes spend. The notice remains
+			// on the Thread if the original Conductor Run has already ended.
+			crate::apps::workspaces::models::Message::append_caused(
+				&mut *tx, source, "system", &content, &key, None, cause,
+			)
+			.await?;
+		} else {
+			work_queues::deliver_notice_in(store, tx, source, id, &content, key, cause).await?;
+		}
+	}
+	Ok(())
+}

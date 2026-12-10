@@ -265,7 +265,7 @@ async fn compare_projections(tx: &mut dyn TransactionExecutor, stream: &Stream) 
 async fn scripted_subnode_appends_rebuild_each_projection(
 	#[future(awt)] database: DatabaseFixture,
 ) {
-	use aidash_domain::topology::journal::{Refusal, Route, Stop};
+	use aidash_domain::topology::journal::{HoldReason, LiftBy, Refusal, Route, Stop};
 	let scope = database.tenant("acme").await;
 	let store = crate::store::Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
@@ -318,6 +318,57 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 				},
 			)
 		}));
+		let cost = |participant: &str, nanocredits| {
+			(
+				None,
+				Change::CostRecorded {
+					participant: participant.into(),
+					nanocredits,
+				},
+			)
+		};
+		script.extend([
+			cost("lead", 100),
+			cost("worker", 10),
+			cost("lead", 1),
+			cost("reviewer", 10),
+			cost("lead", 2),
+			(
+				Some("lead"),
+				Change::SendHoldLifted {
+					hold: 9,
+					by: LiftBy::Agent,
+				},
+			),
+			(
+				None,
+				Change::SendHoldLifted {
+					hold: 9,
+					by: LiftBy::Person {
+						subject: "alice".into(),
+					},
+				},
+			),
+		]);
+		let repeated = || {
+			Change::Routed(Route::PlanProposed {
+				from: "lead".into(),
+				proposal: Uuid::new_v4(),
+				reason: "Review the same proposal".into(),
+			})
+		};
+		let repeated_hold = script.len() as u64 + 3;
+		script.extend((0..4).map(|_| (Some("lead"), repeated())));
+		script.push((
+			None,
+			Change::SendHoldLifted {
+				hold: repeated_hold,
+				by: LiftBy::Person {
+					subject: "alice".into(),
+				},
+			},
+		));
+		script.push((Some("lead"), repeated()));
 		let handoff = || {
 			Change::Routed(Route::HandedOff {
 				text: "Review".into(),
@@ -348,6 +399,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 			(
 				None,
 				Change::Routed(Route::PersonNote {
+					from: None,
 					message: Uuid::new_v4(),
 					thread: "to-worker".into(),
 					named: vec![],
@@ -396,8 +448,17 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 			),
 		]);
 		for (i, (actor, change)) in script.into_iter().enumerate() {
-			let refused =
-				matches!(&change,Change::Routed(Route::Asked{thread,..}) if thread=="absent");
+			let sequence = i as u64 + 1;
+			let refused = match &change {
+				Change::Routed(Route::Asked { thread, .. }) if thread == "absent" => {
+					Some(Refusal::Unlinked)
+				}
+				Change::SendHoldLifted {
+					by: LiftBy::Agent, ..
+				} => Some(Refusal::PersonRequired),
+				_ if sequence == repeated_hold + 1 => Some(Refusal::SendHeld),
+				_ => None,
+			};
 			let mut tx = pool.begin(&scope).await.unwrap();
 			batch::scope(async {
 				batch::begin(&mut *tx).await.unwrap();
@@ -421,15 +482,48 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 					tx.release_savepoint("discard_proposal").await.unwrap();
 					assert!(stream.rows(&mut *tx).await.unwrap().is_empty());
 				}
-				let Append::Written(event, _) = stream
+				let Append::Written(event, notices) = stream
 					.append(&mut *tx, command(format!("step-{i}")), None)
 					.await
 					.unwrap()
 				else {
 					panic!("unexpected replay")
 				};
-				if refused {
-					assert!(matches!(event.change, Change::Refused(Refusal::Unlinked)))
+				if let Change::CostRecorded { nanocredits, .. } = &event.change {
+					if *nanocredits == 2 {
+						let hold = event
+							.send_hold
+							.as_ref()
+							.expect("third spending Participant enables Hold");
+						assert_eq!(
+							hold.reason,
+							HoldReason::BudgetBurn {
+								spend: 103,
+								median_low: 10,
+								median_high: 10,
+								spending_participants: 3,
+							}
+						);
+						assert_eq!(notices.len(), 1);
+						assert!(notices[0].recipient.is_none());
+					} else {
+						assert!(event.send_hold.is_none());
+						assert!(notices.is_empty());
+					}
+				}
+				if sequence == repeated_hold {
+					assert!(matches!(
+						event.send_hold.as_ref().map(|hold| &hold.reason),
+						Some(HoldReason::IdenticalSends { count: 3, .. })
+					));
+					assert_eq!(notices.len(), 2, "the third send and the Conductor notice");
+				}
+				if sequence == repeated_hold + 3 {
+					assert!(event.send_hold.is_none(), "the lift resets the count");
+				}
+				if let Some(refusal) = refused {
+					assert!(matches!(event.change, Change::Refused(reason) if reason == refusal));
+					assert!(notices.is_empty());
 				} else {
 					assert!(
 						!matches!(event.change, Change::Refused(_)),

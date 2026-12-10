@@ -57,6 +57,12 @@ pub(crate) struct Saved {
 	pub runtime: teams::Runtime,
 }
 
+impl Saved {
+	pub(crate) fn send_holds(&self) -> impl Iterator<Item = &topology::journal::SendHold> {
+		self.state.send_holds.values()
+	}
+}
+
 pub(crate) async fn saved(access: &mut Access, thread: Uuid) -> Result<Option<Saved>> {
 	journal::read(&mut **access.tx, thread).await
 }

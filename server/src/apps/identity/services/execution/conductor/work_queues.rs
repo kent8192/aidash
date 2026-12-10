@@ -13,7 +13,9 @@ use crate::{
 	store::Store,
 };
 use aidash_application::ports::subnodes::ManageScope;
-use aidash_domain::topology::journal::{Change as JournalChange, Outcome as JournalOutcome};
+use aidash_domain::topology::journal::{
+	Change as JournalChange, Outcome as JournalOutcome, Refusal as JournalRefusal,
+};
 use aidash_domain::{
 	Run, Task,
 	budgets::Gate,
@@ -427,6 +429,9 @@ pub(crate) async fn enqueue(
 		)
 		.await?;
 	if let JournalChange::Refused(reason) = event.change {
+		if reason == JournalRefusal::SendHeld {
+			return Ok(teams::send_refusal(&reason));
+		}
 		return Ok(json!({"status":"refused","reason":format!("{reason:?}")}));
 	}
 	let queue = sync_queue(state, queue_name)?;
@@ -1224,19 +1229,19 @@ async fn deliver_manifest_in(
 
 /// Put a system notice into `root_thread_id` and admit it to the input ledger
 /// of `run_id`, which a team wait treats as a reason to wake.
-async fn deliver_notice_in(
+pub(super) async fn deliver_notice_in(
 	store: &Store,
-	tx: &mut crate::database::native::Transaction,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	root_thread_id: Uuid,
 	run_id: Uuid,
 	content: &str,
 	key: String,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let _receiver = RunInput::locked_run(&mut **tx, run_id).await?;
+	let _receiver = RunInput::locked_run(&mut *tx, run_id).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let (message, _) = Message::append_caused(
-		&mut **tx,
+		&mut *tx,
 		root_thread_id,
 		"system",
 		content,
@@ -1246,7 +1251,7 @@ async fn deliver_notice_in(
 	)
 	.await?;
 	RunInput::team_message(
-		&mut **tx,
+		&mut *tx,
 		store.deployment.as_str(),
 		run_id,
 		&message,
@@ -1255,7 +1260,7 @@ async fn deliver_notice_in(
 	)
 	.await?;
 	crate::apps::identity::models::AuthorizationRunRead::record_sources(
-		&mut **tx,
+		&mut *tx,
 		run_id,
 		message.thread_id,
 		&[("message".into(), message.id)],

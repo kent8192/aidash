@@ -151,6 +151,8 @@ export type Snapshot = {
   } | null;
   topology: { revision: number; document: Topology } | null;
   participants: MemberState[];
+  send_holds?: { id: string; participant: string; reason: string }[];
+  can_lift_send_hold?: boolean;
   work_queues?: WorkQueueSummary[];
   queue_limits?: QueueLimit[];
   /// The Tenant's person-owned ceiling on a ring or loop's rounds (ADR 0193).
@@ -163,6 +165,11 @@ const base = (id: string) =>
   "/api/threads/" + encodeURIComponent(id) + "/topology";
 export const readTopology = (id: string, signal?: AbortSignal) =>
   apiFetch<Snapshot>(base(id), { signal });
+export const liftSendHold = (id: string, hold: string) =>
+  apiFetch<{ lifted: boolean }>(
+    base(id) + "/send-holds/" + encodeURIComponent(hold) + "/lift",
+    { method: "POST" },
+  );
 export type MarkKind =
   | "topology_update"
   | "task_plan_revision"

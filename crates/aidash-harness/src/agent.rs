@@ -3655,6 +3655,7 @@ connection: None,
 										page_reading.then(|| aidash_application::research::page_host(&call.arguments)).flatten()
 									},
 									context_revision: (page_reading || contract.is_web_request()).then_some(run.observed_input_seq),
+									ask_person: false,
 						};
 						let mut outcome = tool_step!(*call, guard.tool_call_approval(run, request.clone()));
 						if let ToolCallApproval::Pending { approval_id, .. } = outcome {
