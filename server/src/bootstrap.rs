@@ -488,10 +488,14 @@ impl RuntimeTasks {
 		}
 		if let Some(provider_credentials) = federation.store.provider_credentials.clone() {
 			let mut stopping = receiver.clone();
+			let connections = event_streams
+				.as_ref()
+				.and(federation.store.oauth_connections.clone());
 			tasks.spawn_service(
 				"provider credential reconciliation",
 				runtime_task(async move {
 					let mut cursor = None;
+					let mut connection_cursor = None;
 					loop {
 						if *stopping.borrow() {
 							return Ok(());
@@ -509,6 +513,22 @@ impl RuntimeTasks {
 							Err(_) => tracing::warn!(
 								"Provider Credential reconciliation inventory unavailable"
 							),
+						}
+						if let Some(connections) = &connections {
+							match connections.prune_page(connection_cursor).await {
+								Ok(page) => {
+									connection_cursor = page.next;
+									if page.failed != 0 {
+										tracing::warn!(
+											failed = page.failed,
+											"OAuth Connection cleanup is pending"
+										);
+									}
+								}
+								Err(_) => {
+									tracing::warn!("OAuth Connection cleanup inventory unavailable")
+								}
+							}
 						}
 						tokio::select! { _=stopping.changed()=>{}, _=tokio::time::sleep(Duration::from_secs(60))=>{} }
 					}

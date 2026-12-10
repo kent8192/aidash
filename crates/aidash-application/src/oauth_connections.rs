@@ -149,6 +149,11 @@ pub trait Scope: Send {
 pub trait Repository: Send + Sync {
 	async fn begin(&self, owner: &Owner) -> Result<Box<dyn Scope>>;
 	async fn owners(&self, tenant: &str) -> Result<Vec<Owner>>;
+	async fn prune_candidates(
+		&self,
+		after: Option<Uuid>,
+		limit: usize,
+	) -> Result<Vec<OAuthConnection>>;
 	async fn dynamic_client(
 		&self,
 		tenant: &str,
@@ -717,7 +722,7 @@ impl Service {
 			.route(&row.tenant, row.id, numeric_pin(&row.pinned_version)?, call)
 			.await?;
 		scope.commit().await?;
-		self.prune(&row).await?;
+
 		Ok(route)
 	}
 
@@ -851,7 +856,7 @@ impl Service {
 				let _ = calls.revoke(&owner.tenant, row.id, &receipt.version).await;
 				return Err(e);
 			}
-			self.prune(&row).await?;
+
 			self.repository
 				.answer_requests(&owner, &row.resource)
 				.await?;
@@ -922,7 +927,7 @@ impl Service {
 			let _ = self.tokens.revoke(&server, &client, &token).await;
 			return Err(e);
 		}
-		self.prune(&row).await?;
+
 		self.repository
 			.answer_requests(&owner, &row.resource)
 			.await?;
@@ -940,65 +945,79 @@ impl Service {
 			.map_err(|_| unavailable())?;
 		serde_json::from_str(secret.expose_secret()).map_err(|_| unavailable())
 	}
-	async fn prune(&self, row: &OAuthConnection) -> Result<()> {
+	/// Scan one page from the server's credential reconciliation pass.
+	pub async fn prune_page(
+		&self,
+		after: Option<Uuid>,
+	) -> Result<crate::provider_credentials::Reconciliation> {
+		use crate::provider_credentials::{RECONCILIATION_BATCH_SIZE, Reconciliation};
+		let rows = self
+			.repository
+			.prune_candidates(after, RECONCILIATION_BATCH_SIZE)
+			.await?;
+		let next = if rows.len() == RECONCILIATION_BATCH_SIZE {
+			rows.last().map(|row| row.id)
+		} else {
+			None
+		};
+		let mut result = Reconciliation {
+			next,
+			cleaned: 0,
+			failed: 0,
+		};
+		for row in rows {
+			match self.prune(&row).await {
+				Ok(true) => result.cleaned += 1,
+				Ok(false) => {}
+				Err(_) => result.failed += 1,
+			}
+		}
+		Ok(result)
+	}
+
+	async fn prune(&self, candidate: &OAuthConnection) -> Result<bool> {
 		let owner = Owner {
-			tenant: row.tenant.clone(),
-			subject: row.subject.clone(),
+			tenant: candidate.tenant.clone(),
+			subject: candidate.subject.clone(),
 		};
 		let mut scope = self.repository.begin(&owner).await?;
-		if !scope
-			.list()
-			.await?
-			.iter()
-			.any(|r| r.id == row.id && r.revision == row.revision)
-		{
-			return scope.commit().await;
-		}
+		let Some(row) = scope.list().await?.into_iter().find(|row| {
+			row.id == candidate.id
+				&& row.revision == candidate.revision
+				&& row.state == ConnectionState::Active
+				&& row.pinned_version == candidate.pinned_version
+		}) else {
+			scope.commit().await?;
+			return Ok(false);
+		};
+		let current = numeric_pin(&row.pinned_version)?;
 		let versions = self
 			.store
 			.versions(&row.tenant, &row.secret_resource)
 			.await?;
-		if self.calls.is_some() {
-			let current = numeric_pin(&row.pinned_version)?;
-			for pin in versions {
-				let candidate = numeric_pin(&pin)?;
-				// A newer broker version can be the receipt of a refresh whose
-				// database commit was lost. A delayed cleanup must retain it.
-				if candidate.len() < current.len()
-					|| (candidate.len() == current.len() && candidate < current)
-				{
-					gone(self.store.destroy(&row.tenant, &pin).await)?;
-				}
-			}
-			return scope.commit().await;
+		// A newer version can be an uncommitted refresh intent or receipt. Only
+		// the route's recovery protocol can resolve it. Keep the whole journal.
+		if !versions.contains(&row.pinned_version) {
+			scope.commit().await?;
+			return Ok(false);
 		}
-		let base = Intent {
-			connection: row.id,
-			revision: row.revision,
-			pin: row.pinned_version.clone(),
-		};
-		// A later caller may have refreshed this same pin after our commit.
-		// Never let delayed cleanup erase that caller's uncertainty evidence.
+		let mut older = Vec::new();
 		for pin in &versions {
-			if pin == &row.pinned_version {
-				continue;
-			}
-			match self.read(row, pin).await? {
-				Journal::Intent { refresh_intent } if refresh_intent == base => {
-					return scope.commit().await;
+			let version = numeric_pin(pin)?;
+			match (version.len(), version).cmp(&(current.len(), current)) {
+				std::cmp::Ordering::Greater => {
+					scope.commit().await?;
+					return Ok(false);
 				}
-				Journal::Tokens(s) if s.replacement.as_ref() == Some(&base) => {
-					return scope.commit().await;
-				}
-				_ => {}
+				std::cmp::Ordering::Less => older.push(pin),
+				std::cmp::Ordering::Equal => {}
 			}
 		}
-		for pin in versions {
-			if pin != row.pinned_version {
-				gone(self.store.destroy(&row.tenant, &pin).await)?;
-			}
+		for pin in &older {
+			gone(self.store.destroy(&row.tenant, pin).await)?;
 		}
-		scope.commit().await
+		scope.commit().await?;
+		Ok(!older.is_empty())
 	}
 	/// A durable intent is never replayed after an uncertain refresh. A receipt
 	/// written before a database commit can instead finish that exact rotation.
@@ -1112,7 +1131,7 @@ impl Service {
 			.is_none_or(|t| t > Utc::now() + Duration::seconds(60))
 		{
 			scope.commit().await?;
-			self.prune(&row).await?;
+
 			return Ok(Bearer {
 				connection: row.id,
 				access_token: old.access_token.into(),
@@ -1224,7 +1243,7 @@ impl Service {
 		row.revision += 1;
 		scope.save_refresh(&row).await?;
 		scope.commit().await?;
-		self.prune(&row).await?;
+
 		Ok(Bearer {
 			connection: row.id,
 			access_token: stored.access_token.into(),

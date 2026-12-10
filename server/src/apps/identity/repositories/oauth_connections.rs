@@ -101,6 +101,30 @@ impl Repository for NativeRepository {
 			owner: owner.clone(),
 		}))
 	}
+	async fn prune_candidates(
+		&self,
+		after: Option<Uuid>,
+		limit: usize,
+	) -> Result<Vec<OAuthConnection>> {
+		let scope = TenancyScope::Deployment(DeploymentScopeReason::CredentialReconcile);
+		let mut tx = self.pool.begin(&scope).await?.into_executor().await?;
+		let mut query = Record::objects()
+			.filter(Record::field_state().eq("active"))
+			.order_by(&["id"])
+			.limit(limit.clamp(
+				1,
+				aidash_application::provider_credentials::RECONCILIATION_BATCH_SIZE,
+			));
+		if let Some(id) = after {
+			query = query.filter(Record::field_id().gt(id));
+		}
+		let rows = query
+			.all_with_executor(tx.as_mut())
+			.await
+			.map_err(framework)?;
+		tx.commit().await.map_err(crate::Error::from)?;
+		rows.into_iter().map(contract).collect()
+	}
 	async fn owners(&self, tenant: &str) -> Result<Vec<Owner>> {
 		let mut tx = self
 			.pool
