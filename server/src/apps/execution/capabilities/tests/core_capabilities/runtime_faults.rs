@@ -18,18 +18,22 @@ async fn sandbox_cpu_and_memory_limits_are_enforced_under_load(
 	let command = "python - <<'PY'\nfrom pathlib import Path\nPath('before-memory-limit.txt').write_text('saved')\nchunks=[]\ntry:\n for i in range(80):\n  block=bytearray(64*1024*1024)\n  block[::4096]=bytes([1])*(len(block)//4096)\n  chunks.append(block)\nexcept MemoryError:\n raise SystemExit(17)\nraise RuntimeError('memory ceiling failed')\nPY";
 	let (status,op)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":cpu["revision"],"timeout_seconds":30,"command":command})).await;
 	assert_eq!(status, 200, "{op}");
-	// The kernel may kill only the Python process (the shell completes with exit
-	// 137) or the whole Pod (the command fails); both enforce the ceiling.
+	// Python's MemoryError (17) or a killed process (137) completes the command;
+	// when the memory cgroup kills the whole gVisor sandbox, the Runner records
+	// the OOM-killed Task Pod's command as failed with 137 (#1382).
 	let memory = operation_until(
 		&c,
 		run.id,
 		"shell",
 		&op["operation_id"],
-		&["failed", "completed"],
+		&["completed", "failed"],
 	)
 	.await;
 	assert_eq!(memory["termination_confirmed"], true, "{memory}");
-	assert_ne!(memory["exit_code"], 0);
+	assert!(
+		matches!(memory["exit_code"].as_i64(), Some(17 | 137)),
+		"expected MemoryError or a killed process: {memory}"
+	);
 	assert!(
 		!memory["output"]
 			.as_str()
@@ -242,7 +246,6 @@ async fn shell_output_saturation_is_bounded_and_control_stays_usable(
 	let stop = worker.stop.clone();
 	let (status,operation)=common::post(&c.app, &c.token, &format!("/api/executions/{}/shell",run.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"timeout_seconds":180,"command":"python -c 'import sys,time; sys.stdout.write(\"x\"*(10*1024*1024)); sys.stdout.flush(); time.sleep(120)'"})).await;
 	assert_eq!(status, 200, "{operation}");
-	// The first command provisions the Task Pod; start the output deadline once it runs.
 	operation_until(
 		&c,
 		run.id,

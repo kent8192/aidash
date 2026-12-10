@@ -483,6 +483,15 @@ impl PodOperationRepository for Repository<'_> {
 			tx.commit().await?;
 			return Ok(false);
 		}
+		// A late refusal may update a pending dispatch. Once the durable
+		// pending flag has cleared, the same refusal cannot re-arm it.
+		if expected == "submitted"
+			&& result["dispatch_pending"] == true
+			&& prior["dispatch_pending"] != true
+		{
+			tx.commit().await?;
+			return Ok(false);
+		}
 		let mut result = result.clone();
 		if let Some(since) = prior["admission_wait_since"].as_f64() {
 			result["admission_wait_since"] = serde_json::json!(since);
