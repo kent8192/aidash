@@ -32,6 +32,38 @@ def select(objects, kind, suffix):
     return next(value for value in objects if value['kind'] == kind and value['metadata']['name'].endswith(suffix))
 
 
+class RetainedDatabaseTest(unittest.TestCase):
+    def test_roles_are_prepared_over_a_private_socket_before_first_retained_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'PG_VERSION').write_text('17')
+            official = root / 'docker-entrypoint.sh'
+            official.write_text("""#!/usr/bin/env bash
+docker_temp_server_start() { echo private-start >> "$PGDATA/log"; }
+docker_temp_server_stop() { echo private-stop >> "$PGDATA/log"; }
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then echo serve >> "$PGDATA/log"; fi
+""")
+            official.chmod(0o755)
+            role_script = ROOT / 'deploy/postgres/init-roles.sh'
+            entrypoint = (ROOT / 'deploy/postgres/entrypoint.sh').read_text().replace(
+                '/usr/local/bin/docker-entrypoint.sh', str(official)
+            ).replace('/docker-entrypoint-initdb.d/02-roles.sh', str(role_script))
+            psql = root / 'psql'
+            psql.write_text("""#!/usr/bin/env bash
+case "$*" in
+  *--set=application_db=*) echo aidash_a ;;
+  *workload-roles.sql*) echo roles >> "$PGDATA/log" ;;
+esac
+""")
+            psql.chmod(0o755)
+            env = {**os.environ, 'PGDATA': tmp, 'POSTGRES_DB': 'aidash_a',
+                   'POSTGRES_USER': 'aidash', 'PATH': f"{tmp}:{os.environ['PATH']}"}
+            for _ in range(2):
+                subprocess.run(['bash', '-c', entrypoint, 'entrypoint', 'postgres'], env=env, check=True)
+            self.assertEqual((root / 'log').read_text().splitlines(),
+                             ['private-start', 'roles', 'private-stop', 'serve', 'serve'])
+
+
 class ChartsTest(unittest.TestCase):
     aidash = 'deploy/helm/aidash'
     environment = 'enterprise/infra/gcp/helm/environment'
