@@ -1045,14 +1045,18 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	let first = fresh_database.await;
 	let second = second.await;
 	let directory = first.directory.path();
-	let mut migrate = deployment_command(&first.url, directory);
+	let first_db =
+		postgres::prepare_database(&first.url, "cell_test", postgres::PgroongaRecovery::Off).await;
+	let second_db =
+		postgres::prepare_database(&second.url, "cell_test", postgres::PgroongaRecovery::Off).await;
+	let mut migrate = deployment_command(&first_db.owner_url, directory);
 	let second_url = reqwest::Url::parse(&second.url).unwrap();
 	let cell_settings = format!(
-		"[core.databases.cell_second]\nengine='postgresql'\nhost='{}'\nport={}\nname='aidash'\nuser='{}'\npassword='{}'\n",
+		"[core.databases.cell_second]\nengine='postgresql'\nhost='{}'\nport={}\nname='cell_test'\nuser='{}'\npassword='{}'\n",
 		second_url.host_str().unwrap(),
 		second_url.port().unwrap(),
-		postgres::ADMIN.0,
-		postgres::ADMIN.1,
+		postgres::OWNER.0,
+		postgres::OWNER.1,
 	);
 	std::fs::write(directory.join("settings/container.toml"), cell_settings).unwrap();
 	let migrated = migrate.arg("migrate").output().await.unwrap();
@@ -1061,14 +1065,77 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		"{}",
 		String::from_utf8_lossy(&migrated.stderr)
 	);
-	for db in [&first, &second] {
-		let pool = db.connection.clone().into_postgres().unwrap();
+	for db in [&first_db, &second_db] {
+		let pool = PgPool::connect(&db.owner_url).await.unwrap();
 		let count: i64 = sqlx::query_scalar("SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='node_names' AND column_name='cell'")
 			.fetch_one(&pool).await.unwrap();
 		assert_eq!(count, 1);
 	}
 
-	let pool = second.connection.clone().into_postgres().unwrap();
+	let pool = PgPool::connect(&second_db.owner_url).await.unwrap();
+	let source_pool = PgPool::connect(&first_db.owner_url).await.unwrap();
+	let node = aidash_domain::nodes::NodeName::derived("cell-probe").to_string();
+	for db in [&pool, &source_pool] {
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(db)
+			.await
+			.unwrap();
+		sqlx::query("INSERT INTO tenants (name,label,created_at,created_by_kind) VALUES ('acme', 'Acme',now(),'deployment_administrator') ON CONFLICT DO NOTHING")
+			.execute(&mut *tx).await.unwrap();
+		sqlx::query("INSERT INTO node_names (name,tenant,created_at) VALUES ($1,'acme',now())")
+			.bind(&node)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&source_pool)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO authorization_bundles (tenant,revision,document) VALUES ('acme',1,$1) ON CONFLICT DO NOTHING")
+		.bind(json!({"tenant":"acme","subjects":{},"policies":[]})).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO nodes(name,tenant,label,is_default,created_at,created_by_kind) VALUES ($1,'acme','Source',false,now(),'deployment_administrator')")
+		.bind(&node).execute(&mut *tx).await.unwrap();
+	let space = Uuid::new_v4();
+	sqlx::query("INSERT INTO scratch_spaces(id,tenant,node,name,creator,state,is_default,created_at,last_used_at) VALUES ($1,'acme',$2,'Node Scratch Space','','active',true,now(),now())")
+		.bind(space).bind(&node).execute(&mut *tx).await.unwrap();
+	let thread = Uuid::new_v4();
+	sqlx::query("INSERT INTO threads(id,tenant,node,scratch_space_id,title,created_by,created_at,revision) VALUES ($1,'acme',$2,$3,'Cell copy','alice',now(),0)")
+		.bind(thread).bind(&node).bind(space).execute(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+
+	let command = |action: &str| {
+		let mut cmd = deployment_command(&first_db.owner_url, directory);
+		cmd.args([
+			action, "--tenant", "acme", "--node", &node, "--source", "default", "--target",
+			"second",
+		]);
+		if action == "stage-node-copy" {
+			cmd.arg("--writers-fenced");
+		}
+		cmd
+	};
+	for action in ["stage-node-copy", "check-node-copy"] {
+		let output = command(action).output().await.unwrap();
+		assert!(
+			output.status.success(),
+			"{}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+		assert!(String::from_utf8_lossy(&output.stdout).contains("\"table\":\"threads\""));
+	}
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let changed = sqlx::query("UPDATE threads SET title='changed' WHERE id=$1")
+		.bind(thread)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(changed.rows_affected(), 1);
+	tx.commit().await.unwrap();
+	let check = command("check-node-copy").output().await.unwrap();
+	assert!(!check.status.success());
+	assert!(String::from_utf8_lossy(&check.stderr).contains("Node copy differs"));
 	sqlx::query("INSERT INTO cell_directory_cells VALUES ('east-1')")
 		.execute(&pool)
 		.await
@@ -1099,16 +1166,11 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	.await
 	.unwrap();
 	assert_eq!(removed.rows_affected(), 1);
-	let mut server = deployment_command(&first.url, directory);
-	let result = tokio::time::timeout(
-		Duration::from_secs(60),
-		server
-			.args(["runserver", "127.0.0.1:0", "--noreload"])
-			.output(),
-	)
-	.await
-	.unwrap()
-	.unwrap();
+	let mut server = deployment_command(&first_db.owner_url, directory);
+	let result = tokio::time::timeout(Duration::from_secs(60), server.arg("server").output())
+		.await
+		.unwrap()
+		.unwrap();
 	assert!(!result.status.success());
 	let error = String::from_utf8_lossy(&result.stderr);
 	assert!(

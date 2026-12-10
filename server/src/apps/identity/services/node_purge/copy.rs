@@ -1,6 +1,8 @@
 //! Compare the Node-owned projection in two independently migrated databases.
 //! Both reads take a repeatable snapshot. Run with writers drained for a
 //! cutover comparison. Only counts and digests leave the database sessions.
+mod stage;
+
 use super::{Owners, owners, roles, rows};
 use crate::apps::identity::models::AuthorizationBundle;
 use crate::database::{
@@ -90,28 +92,42 @@ async fn digest(
 	})
 }
 
-pub(crate) struct Check;
+pub(crate) enum Command {
+	Check,
+	Stage,
+}
 #[async_trait::async_trait]
-impl CapabilityCommand for Check {
+impl CapabilityCommand for Command {
 	fn cli(&self) -> clap::Command {
-		clap::Command::new("check-node-copy")
-			.about("Compare a drained Node's owned rows across two Cells")
-			.args(
-				["tenant", "node", "source", "target"]
-					.map(|name| clap::Arg::new(name).long(name).required(true)),
-			)
+		let cmd = match self {
+			Self::Check => clap::Command::new("check-node-copy")
+				.about("Compare a drained Node's owned rows across two Cells"),
+			Self::Stage => clap::Command::new("stage-node-copy")
+				.about("Stage and verify a Node; retain its original placement")
+				.arg(
+					clap::Arg::new("writers-fenced")
+						.long("writers-fenced")
+						.required(true)
+						.action(clap::ArgAction::SetTrue)
+						.help("All source and destination writers have been stopped"),
+				),
+		};
+		cmd.args(
+			["tenant", "node", "source", "target"]
+				.map(|name| clap::Arg::new(name).long(name).required(true)),
+		)
 	}
 	fn requirements(&self, _: &clap::ArgMatches) -> Vec<CapabilityRequirement> {
 		Vec::new()
 	}
 	async fn execute(&self, args: &clap::ArgMatches, _: &CapabilityContext) -> CommandResult<()> {
-		check(args)
+		check(args, matches!(self, Self::Stage))
 			.await
 			.map_err(|error| CommandError::ExecutionError(error.to_string()))
 	}
 }
 
-async fn check(args: &clap::ArgMatches) -> Result<()> {
+async fn check(args: &clap::ArgMatches, stage: bool) -> Result<()> {
 	let arg = |name| {
 		args.get_one::<String>(name)
 			.expect("required argument")
@@ -159,6 +175,15 @@ async fn check(args: &clap::ArgMatches) -> Result<()> {
 	let snapshot = AuthorizationBundle::lock_snapshot(&mut *left, tenant, false).await?;
 	let mut owner = owners(tenant, node.as_str(), &snapshot);
 	roles::resolve(&mut *left, &config.deployment, &mut owner).await?;
+	if stage {
+		let root = selection("nodes", &owner)?.expect("Node root selector");
+		if digest(&mut *left, "nodes", root.clone()).await?.rows != 1 {
+			return Err(Error::NotFound("source Node".into()));
+		}
+		if digest(&mut *right, "nodes", root).await?.rows == 0 {
+			stage::transfer(&mut *left, &mut *right, &owner).await?;
+		}
+	}
 	let mut target_owner = owners(tenant, node.as_str(), &snapshot);
 	roles::resolve(&mut *right, &config.deployment, &mut target_owner).await?;
 	let mut equal = true;
@@ -178,10 +203,10 @@ async fn check(args: &clap::ArgMatches) -> Result<()> {
 			serde_json::json!({"table":table.name,"source":src,"target":dst})
 		);
 	}
-	right.commit().await?;
-	left.commit().await?;
 	if !equal {
 		return Err(Error::Conflict("Node copy differs".into()));
 	}
+	left.commit().await?;
+	right.commit().await?;
 	Ok(())
 }
