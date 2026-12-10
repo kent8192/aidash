@@ -130,6 +130,9 @@ use Classification::{DeploymentWide, TenantOwned};
 /// Every table the Community migrations create, grouped by app.
 pub const TABLES: &[Table] = &[
 	// execution
+	table("execution", "subnode_journal_events", TenantOwned),
+	table("execution", "subnode_journal_items", TenantOwned),
+	table("execution", "subnode_journal_participants", TenantOwned),
 	table("execution", "drive_job_blobs", TenantOwned),
 	table("execution", "drive_read_dependencies", TenantOwned),
 	table("execution", "drive_snapshot_pins", TenantOwned),
