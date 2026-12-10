@@ -139,6 +139,8 @@ pub struct DynamicClient {
 pub trait Scope: Send {
 	async fn list(&mut self) -> Result<Vec<OAuthConnection>>;
 	async fn save(&mut self, row: &OAuthConnection) -> Result<()>;
+	/// Persist only an existing connection's refresh receipt or terminal state.
+	async fn save_refresh(&mut self, row: &OAuthConnection) -> Result<()>;
 	async fn delete(&mut self, id: Uuid) -> Result<()>;
 	async fn cancel_attempts(&mut self, resource: Option<&str>) -> Result<()>;
 	async fn commit(self: Box<Self>) -> Result<()>;
@@ -694,13 +696,13 @@ impl Service {
 				Ok(receipt) => {
 					let requested = row.scopes.clone();
 					apply_receipt(&mut row, &receipt, &requested)?;
-					scope.save(&row).await?;
+					scope.save_refresh(&row).await?;
 				}
 				Err(RefreshFailure::Terminal) => {
 					row.state = ConnectionState::NeedsReconnection;
 					row.updated_at = Utc::now();
 					row.revision += 1;
-					scope.save(&row).await?;
+					scope.save_refresh(&row).await?;
 					scope.commit().await?;
 					return Err(required());
 				}
@@ -1034,12 +1036,12 @@ impl Service {
 			row.scopes = s.scope;
 			row.updated_at = Utc::now();
 			row.revision += 1;
-			scope.save(row).await?;
+			scope.save_refresh(row).await?;
 		} else if intent {
 			row.state = ConnectionState::NeedsReconnection;
 			row.updated_at = Utc::now();
 			row.revision += 1;
-			scope.save(row).await?;
+			scope.save_refresh(row).await?;
 		}
 		Ok(changed)
 	}
@@ -1120,7 +1122,7 @@ impl Service {
 			row.state = ConnectionState::NeedsReconnection;
 			row.updated_at = Utc::now();
 			row.revision += 1;
-			scope.save(&row).await?;
+			scope.save_refresh(&row).await?;
 			scope.commit().await?;
 			return Err(required());
 		};
@@ -1168,7 +1170,7 @@ impl Service {
 				row.state = ConnectionState::NeedsReconnection;
 				row.updated_at = Utc::now();
 				row.revision += 1;
-				scope.save(&row).await?;
+				scope.save_refresh(&row).await?;
 				scope.commit().await?;
 				return Err(required());
 			}
@@ -1220,7 +1222,7 @@ impl Service {
 		row.scopes = stored.scope.clone();
 		row.updated_at = Utc::now();
 		row.revision += 1;
-		scope.save(&row).await?;
+		scope.save_refresh(&row).await?;
 		scope.commit().await?;
 		self.prune(&row).await?;
 		Ok(Bearer {

@@ -200,6 +200,38 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 	let grants = include_str!("../../../../../deploy/postgres/gateway-grants.sql")
 		.replace("public.", "lock_fixture.");
 	owner.execute(grants.as_str()).await.unwrap();
+	// The Egress refresh can persist a receipt for an existing connection in its Tenant.
+	let mut refresh = egress.begin().await.unwrap();
+	refresh
+		.execute("SET LOCAL aidash.scope='tenant'; SET LOCAL aidash.tenant='local'")
+		.await
+		.unwrap();
+	let updated = sqlx::query("UPDATE lock_fixture.oauth_connections SET pinned_version='v2', scopes=ARRAY['read'], access_expires_at=now(), state='active', updated_at=now(), revision=2 WHERE tenant='local' AND id='00000000-0000-0000-0000-000000000001'").execute(&mut *refresh).await.unwrap();
+	assert_eq!(updated.rows_affected(), 1);
+	refresh.rollback().await.unwrap();
+	for target in ["public.oauth_connections", "lock_fixture.oauth_connections"] {
+		refused(
+			&egress,
+			"tenant",
+			&format!("INSERT INTO {target} DEFAULT VALUES"),
+			"42501",
+		)
+		.await;
+		refused(
+			&egress,
+			"tenant",
+			&format!("UPDATE {target} SET subject='another owner' WHERE false"),
+			"42501",
+		)
+		.await;
+		refused(
+			&egress,
+			"tenant",
+			&format!("DELETE FROM {target} WHERE false"),
+			"42501",
+		)
+		.await;
+	}
 	for &(table, function, _) in CASES {
 		let call = function.replace("ID", ID);
 		let set = matches!(

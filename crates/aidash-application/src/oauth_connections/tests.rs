@@ -40,6 +40,23 @@ impl Scope for Lease {
 		self.data.rows.insert(r.id, r.clone());
 		Ok(())
 	}
+	async fn save_refresh(&mut self, row: &OAuthConnection) -> Result<()> {
+		let existing = self
+			.data
+			.rows
+			.get_mut(&row.id)
+			.filter(|existing| {
+				existing.tenant == self.owner.tenant && existing.subject == self.owner.subject
+			})
+			.ok_or(Error::Forbidden)?;
+		existing.state = row.state;
+		existing.pinned_version.clone_from(&row.pinned_version);
+		existing.scopes.clone_from(&row.scopes);
+		existing.access_expires_at = row.access_expires_at;
+		existing.updated_at = row.updated_at;
+		existing.revision = row.revision;
+		Ok(())
+	}
 	async fn delete(&mut self, id: Uuid) -> Result<()> {
 		self.data.rows.remove(&id);
 		Ok(())

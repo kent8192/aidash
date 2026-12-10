@@ -5,6 +5,7 @@ DECLARE g record;
 BEGIN
   FOR g IN SELECT * FROM (VALUES
     ('aidash_egress', 'SELECT', ARRAY['reinhardt_migrations','workload_egress_credentials','scratch_spaces','scratch_space_settings','scratch_space_members','tenant_deletions','node_deletions','egress_run_revocations','subnodes','authorization_remote_admissions','core_operations','registry','authorization_catalog','marketplace_plugin_recalls','agent_plugin_copies','authorization_execution','authorization_bundles','budgets','budget_lineage','threads']),
+    ('aidash_egress', 'SELECT, UPDATE (pinned_version, scopes, access_expires_at, state, updated_at, revision)', ARRAY['oauth_connections']),
     ('aidash_egress', 'SELECT, INSERT', ARRAY['egress_scope_refusals','egress_scope_events','events']),
     ('aidash_egress', 'SELECT, INSERT, UPDATE', ARRAY['egress_requests','egress_scope_state','egress_scope_daily']),
     ('aidash_egress', 'SELECT, INSERT, UPDATE, DELETE', ARRAY['egress_scope_connections']),
