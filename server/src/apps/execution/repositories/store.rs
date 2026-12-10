@@ -815,6 +815,7 @@ impl Store {
 			.connect_with(self.pool.connect_options().as_ref().clone())
 			.await?;
 		Ok(Self {
+			cells: self.cells.clone(),
 			pool: Pool::from(pool)
 				.with_memory_recovery(self.pool.memory_recovery())
 				.with_dashboard_policy(self.pool.dashboard_policy()),
@@ -895,6 +896,7 @@ impl Store {
 			.await?
 			.into();
 		Ok(Self {
+			cells: self.cells.clone(),
 			pool: Pool::from(pool)
 				.with_memory_recovery(self.pool.memory_recovery())
 				.with_dashboard_policy(self.pool.dashboard_policy()),
