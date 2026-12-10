@@ -534,6 +534,8 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			}
 		},
 		NativeError::MemoryClosed => ExecutionFailure::ServiceOutage(MEMORY.into()),
+		// A missing binding at admission does not heal while the Run waits.
+		NativeError::ProviderUnbound { .. } => ExecutionFailure::Other(error.to_string()),
 		NativeError::BudgetExhausted { stop, message } => ExecutionFailure::Budget {
 			stop: *stop,
 			message: message.clone(),

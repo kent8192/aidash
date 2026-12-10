@@ -216,6 +216,7 @@ async fn remote_history_references_can_span_multiple_inference_pages(
 	let (_, _token, handoff) =
 		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let run = handoff.agent_run;
+	let initial = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
 	let mut history = Vec::new();
 	for index in 0..20 {
 		let key = format!("human:{}:{}", run.id, Uuid::new_v4());
@@ -237,8 +238,17 @@ async fn remote_history_references_can_span_multiple_inference_pages(
 		.await
 		.expect("pageable references are not subject to one aggregate page cap");
 	let inputs = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
-	assert_eq!(inputs.len(), history.len());
-	assert!(inputs.iter().all(|input| input.reference_only));
+	assert_eq!(inputs.len(), initial.len() + history.len());
+	for (key, message) in &history {
+		assert!(
+			inputs.iter().any(|input| {
+				input.idempotency_key == *key
+					&& input.message_id == Some(message.id)
+					&& input.reference_only
+			}),
+			"missing history reference {key}"
+		);
+	}
 	let new_key = format!("human:{}:{}", run.id, Uuid::new_v4());
 	f.store
 		.accept_run_message(

@@ -1,3 +1,4 @@
+import { defaultExecutionSettings } from "./registry-fixture";
 import { expect, test, type Page } from "@playwright/test";
 import { installBearerDashboard } from "./auth-fixture";
 import {
@@ -90,19 +91,7 @@ async function setup(page: Page, actions: string[]) {
     if (path === "/api/tenants/alpha/org-chart")
       return route.fulfill({ json: emptyOrgChart });
     if (path === "/api/tenants/alpha/execution-settings")
-      return route.fulfill({
-        json: {
-          lease_recovery_limit: 5,
-          archived_thread_retention_days: 30,
-          disabled_preinstalled_tools: [],
-          preinstalled_tools: [],
-          completion_attachment_files: 10,
-          completion_attachment_bytes: 10_000_000,
-          revision: 0,
-          updated_at: null,
-          updated_by: null,
-        },
-      });
+      return route.fulfill({ json: defaultExecutionSettings });
     if (path === "/api/tenants/alpha/embedding-settings")
       return route.fulfill({
         json: {
@@ -341,8 +330,7 @@ test("Tenant Administrator can disable and re-enable Preinstalled tools in Execu
   page,
 }) => {
   let settings = {
-    lease_recovery_limit: 5,
-    archived_thread_retention_days: 30,
+    ...defaultExecutionSettings,
     disabled_preinstalled_tools: [] as string[],
     preinstalled_tools: [
       {
@@ -356,11 +344,6 @@ test("Tenant Administrator can disable and re-enable Preinstalled tools in Execu
         description: "Search the web with Exa",
       },
     ],
-    completion_attachment_files: 10,
-    completion_attachment_bytes: 10_000_000,
-    revision: 0,
-    updated_at: null as string | null,
-    updated_by: null as string | null,
   };
   await setup(page, ["tenant.update"]);
   await page.route("**/api/tenants/alpha/execution-settings", async (route) => {

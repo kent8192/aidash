@@ -567,7 +567,7 @@ async fn lease_paths_take_the_space_lock_before_pod_rows(#[future] database: Dat
 		.image("host/image".to_owned())
 		.cpu_millis(1000)
 		.memory_bytes(1 << 30)
-		.storage_bytes(0)
+		.storage_bytes(20 << 30)
 		.lease_expires_at(Some(Utc::now()))
 		.last_active_at(Utc::now())
 		.finish();

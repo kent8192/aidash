@@ -62,7 +62,10 @@ fn openapi_describes_authenticated_management_routes_and_streams(document: Value
 		("/api/tasks/{task}/remote-executions", "get"),
 		("/api/tasks/{task}/remote-grants/{id}/messages", "post"),
 	] {
-		assert!(document["paths"][path][method].is_object());
+		assert!(
+			document["paths"][path][method].is_object(),
+			"{method} {path}"
+		);
 	}
 	for retired in [
 		"/api/federation/graph",

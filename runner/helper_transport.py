@@ -5,10 +5,8 @@ from pathlib import Path
 import zlib
 
 ROOT = Path(__file__).resolve().parent
-# Every local module a bundled module imports must be bundled too (#1480):
-# the Pod has no other copy of the runner.
-MODULES = ('sandbox_v2', 'system_changes', 'execution_pod', 'pod_base', 'helper_protocol', 'files_v2', 'user_probe',
-           'network_probe', 'runner_log')
+MODULES = ('sandbox_v2', 'system_changes', 'execution_pod', 'pod_base', 'helper_protocol',
+           'files_v2', 'user_probe', 'network_probe', 'runner_log')
 
 
 @lru_cache(maxsize=1)
