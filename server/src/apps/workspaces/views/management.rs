@@ -223,7 +223,9 @@ pub async fn topology_history(
 pub async fn lift_send_hold(
 	#[inject] service: Depends<CollaborationManagement>,
 	#[inject] actor: Actor,
-	Path((id, hold)): Path<(Uuid, u64)>,
+	Path((id, hold)): Path<(Uuid, i64)>,
 ) -> ViewResult<Response> {
+	// A negative id names no hold: 0 is never assigned, so it is refused as unknown.
+	let hold = u64::try_from(hold).unwrap_or(0);
 	crate::http::json(service.lift_send_hold(actor, id, hold).await)
 }

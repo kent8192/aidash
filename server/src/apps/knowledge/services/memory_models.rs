@@ -1307,7 +1307,9 @@ impl Models {
 						&mut **tx,
 						run,
 						model_call.id,
-						&aidash_application::model_calls::usage(&response),
+						&aidash_domain::provider::usage::UsageOutcome::Completed(
+							response.reported.clone(),
+						),
 					)
 					.await?;
 				}

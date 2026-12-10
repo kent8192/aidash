@@ -820,6 +820,7 @@ impl Store {
 				.with_dashboard_policy(self.pool.dashboard_policy()),
 			control_pool: self.control_pool.clone(),
 			process_recovery_pool: None,
+			cells: self.cells.clone(),
 			restoration_pool: self.restoration_pool.clone(),
 			scratch_upload_pool: self.scratch_upload_pool.clone(),
 			scratch_upload_slots: self.scratch_upload_slots.clone(),
@@ -899,6 +900,7 @@ impl Store {
 				.with_memory_recovery(self.pool.memory_recovery())
 				.with_dashboard_policy(self.pool.dashboard_policy()),
 			process_recovery_pool: None,
+			cells: self.cells.clone(),
 			restoration_pool: self.restoration_pool.clone(),
 			scratch_upload_pool: self.scratch_upload_pool.clone(),
 			scratch_upload_slots: self.scratch_upload_slots.clone(),
