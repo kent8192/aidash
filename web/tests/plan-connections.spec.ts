@@ -19,7 +19,7 @@ const metadata = {
 async function setup(
   page: Page,
   options: {
-    enabled?: boolean;
+    unavailable?: "forbidden_by_deployment" | "needs_postgres_secret_store";
     state?: string;
     connected?: boolean;
     admin?: boolean;
@@ -168,7 +168,11 @@ async function setup(
         return route.fulfill({ json: { revoked: false } });
       }
       return route.fulfill({
-        json: { enabled: options.enabled ?? true, connection },
+        json: {
+          enabled: !options.unavailable,
+          unavailable: options.unavailable,
+          connection,
+        },
       });
     }
     if (path.endsWith("/org-chart"))
@@ -232,12 +236,29 @@ test("personal connect pastes a single-use callback, clears it and disconnects b
   ).toEqual({ expected_revision: 4 });
 });
 
+test("a Self-hosted subject sees why a PostgreSQL Store is needed", async ({
+  page,
+}) => {
+  await setup(page, { unavailable: "needs_postgres_secret_store" });
+  await expect(
+    page
+      .getByText("Plan Connections need the PostgreSQL Secret Store.")
+      .first(),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Connect ChatGPT" }),
+  ).toHaveCount(0);
+});
+
 test("configuration disablement keeps personal status and disconnect without connect", async ({
   page,
 }) => {
-  await setup(page, { connected: true, enabled: false });
+  await setup(page, {
+    connected: true,
+    unavailable: "forbidden_by_deployment",
+  });
   await expect(
-    page.getByText("Plan usage is disabled on this deployment.").first(),
+    page.getByText("This Deployment forbids Plan Connections").first(),
   ).toBeVisible();
   await expect(page.getByText("Connected", { exact: true })).toBeVisible();
   await expect(

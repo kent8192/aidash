@@ -18,6 +18,9 @@ pub struct DeploymentSettings {
 	/// Minimum Data Protection Level for every Tenant on this Deployment.
 	#[setting(default = "aidash_domain::data_protection::Level::LOWEST", leaf)]
 	pub data_protection_floor: aidash_domain::data_protection::Level,
+	/// Forbid Plan Connections for all Tenants on Self-hosted.
+	#[setting(default = "false")]
+	pub forbid_plan_connections: bool,
 	/// Origins of models hosted by this Deployment, not merely network-permitted.
 	#[setting(default = "Vec::new()", leaf)]
 	pub hosted_model_origins: Vec<String>,
@@ -205,6 +208,14 @@ impl fmt::Debug for DeploymentSettings {
 }
 
 impl DeploymentSettings {
+	pub fn floor(&self) -> aidash_domain::data_protection::Floor {
+		aidash_domain::data_protection::Floor {
+			level: self.data_protection_floor,
+			forbid_plan_connections: self.offering == Offering::SelfHosted
+				&& self.forbid_plan_connections,
+		}
+	}
+
 	/// The Deployment-wide capacity values (#1168).
 	pub fn capacity(&self) -> crate::Result<aidash_domain::capacity::DeploymentCapacity> {
 		let capacity = aidash_domain::capacity::DeploymentCapacity {

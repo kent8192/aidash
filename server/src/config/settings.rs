@@ -55,7 +55,6 @@ use crate::apps::execution::serializers::{
 };
 use crate::apps::identity::serializers::demo_data_settings::DemoDataSettings;
 use crate::apps::identity::serializers::keyless_endpoints::KeylessEndpointSettings;
-use crate::apps::identity::serializers::plan_connections::PlanConnectionSettings;
 use crate::apps::identity::serializers::provider_credentials::ManagedSource;
 use crate::apps::identity::serializers::provider_credentials::Settings as ProviderCredentialSettings;
 use crate::apps::identity::serializers::settings::DashboardSettings;
@@ -76,7 +75,7 @@ use std::env;
 mod deployment;
 
 // Add fragments to extend settings: e.g. `#[settings(core: CoreSettings | cache: CacheSettings)]`
-#[settings(core: CoreSettings | contacts: ContactSettings | migrations: MigrationSettings | dashboard: DashboardSettings | kubernetes: KubernetesSettings | provider_credentials: ProviderCredentialSettings | cache_salt: CacheSaltSettings | keyless_endpoints: KeylessEndpointSettings | tenancy: TenancySettings | demo_data: DemoDataSettings | plan_connections: PlanConnectionSettings | research_providers: ResearchProviderSettings | preview: PreviewSettings | preview_limits: PreviewLimitSettings | workbench_test_limits: WorkbenchTestLimitSettings | duties: DutySettings | deployment: DeploymentSettings | marketplace: MarketplaceSettings)]
+#[settings(core: CoreSettings | contacts: ContactSettings | migrations: MigrationSettings | dashboard: DashboardSettings | kubernetes: KubernetesSettings | provider_credentials: ProviderCredentialSettings | cache_salt: CacheSaltSettings | keyless_endpoints: KeylessEndpointSettings | tenancy: TenancySettings | demo_data: DemoDataSettings | research_providers: ResearchProviderSettings | preview: PreviewSettings | preview_limits: PreviewLimitSettings | workbench_test_limits: WorkbenchTestLimitSettings | duties: DutySettings | deployment: DeploymentSettings | marketplace: MarketplaceSettings)]
 pub struct ProjectSettings;
 
 /// Get settings based on environment variable
@@ -158,7 +157,9 @@ fn managed_settings_builder(
 ) -> SettingsBuilder {
 	let builder = file_settings_builder(profile, base_dir, settings_dir);
 	let builder = if let Some(path) = managed {
-		builder.add_source(ManagedSource::new(path))
+		builder
+			.add_source(crate::apps::identity::serializers::provider_credentials::ResetManagedStore)
+			.add_source(ManagedSource::new(path))
 	} else {
 		builder
 	};
@@ -200,7 +201,6 @@ fn file_settings_builder(
                 // The Offering supplies each Tenancy Rule left out.
                 .with_value("tenancy", serde_json::json!({}))
                 .with_value("demo_data", serde_json::json!({}))
-                .with_value("plan_connections", serde_json::json!({}))
                 .with_value("research_providers", serde_json::json!({}))
                 .with_value("workbench_test_limits", serde_json::json!({}))
                 .with_value("duties", serde_json::json!({}))
@@ -291,19 +291,51 @@ mod tests {
 			let resolved = build();
 			let settings = resolved.settings();
 			assert_eq!(settings.deployment.offering, offering);
+			assert!(!settings.deployment.floor().forbid_plan_connections);
 			let rules = settings.tenancy.rules(settings.deployment.offering);
 			assert_eq!(rules.personal_tenants, offering == Offering::Cloud);
 			assert_eq!(rules.tenant_creation, offering == Offering::Cloud);
 			std::fs::write(
 				directory.path().join("local.toml"),
-				"[tenancy]\npersonal_tenants = false\ntenant_creation = true\ncreation_total = 3\n",
+				"[deployment]\nforbid_plan_connections = true\n[tenancy]\npersonal_tenants = false\ntenant_creation = true\ncreation_total = 3\n",
 			)
 			.unwrap();
 			let resolved = build();
+			assert_eq!(
+				resolved
+					.settings()
+					.deployment
+					.floor()
+					.forbid_plan_connections,
+				offering == Offering::SelfHosted
+			);
 			let rules = resolved.settings().tenancy.rules(offering);
 			assert!(!rules.personal_tenants);
 			assert!(rules.tenant_creation);
 			assert_eq!(rules.creation_total, 3);
+		}
+	}
+
+	#[rstest::rstest]
+	fn obsolete_plan_connections_table_is_rejected_at_startup(
+		#[from(managed_fixture)] directory: tempfile::TempDir,
+	) {
+		let check = || {
+			let scoped = file_settings_builder("local", directory.path(), directory.path())
+				.build_scoped()
+				.unwrap();
+			crate::bootstrap::build::Build::COMMUNITY.check(&scoped)
+		};
+		std::fs::write(directory.path().join("local.toml"), "").unwrap();
+		check().unwrap();
+		for legacy in ["[plan_connections]", "[plan_connections]\nenabled = false"] {
+			std::fs::write(directory.path().join("local.toml"), legacy).unwrap();
+			assert!(
+				check()
+					.unwrap_err()
+					.to_string()
+					.contains("[plan_connections] was removed")
+			);
 		}
 	}
 
@@ -545,6 +577,7 @@ mod tests {
 			else {
 				panic!("managed Cloud settings must select an Enterprise Store");
 			};
+			assert!(store.get("master_key").is_none());
 			assert_eq!(store["byok_project_id"], "aidash-byok-fixture");
 			assert_eq!(store["environment_id"], "pr-42");
 			let key = credentials.fingerprint_key.as_ref().unwrap();

@@ -5,6 +5,31 @@ const REDIRECT: &str = "http://127.0.0.1:43123/auth/callback";
 const OWNER: Uuid = Uuid::from_u128(0xa);
 const OTHER: Uuid = Uuid::from_u128(0xb);
 
+#[test]
+fn unavailable_reasons_read_as_guidance_and_keep_their_codes() {
+	for (reason, code, next_step) in [
+		(
+			Unavailable::NeedsPostgresSecretStore,
+			"needs_postgres_secret_store",
+			"PostgreSQL Secret Store",
+		),
+		(
+			Unavailable::ForbiddenByDeployment,
+			"forbidden_by_deployment",
+			"This Deployment forbids",
+		),
+	] {
+		assert!(
+			reason.to_string().contains(next_step),
+			"{reason}: the message names the next step"
+		);
+		assert_eq!(
+			serde_json::to_value(reason).unwrap(),
+			serde_json::json!(code)
+		);
+	}
+}
+
 fn connection(state: State) -> PlanConnection {
 	let now = Utc::now();
 	PlanConnection {

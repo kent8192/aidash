@@ -43473,10 +43473,25 @@
               "enabled": {
                 "description": "Whether this Deployment lets its subjects connect a ChatGPT plan.",
                 "type": "boolean"
+              },
+              "unavailable": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlanConnectionUnavailable"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": ["enabled", "connection"],
             "type": "object"
+          },
+          "PlanConnectionUnavailable": {
+            "description": "Why a Plan Connection cannot serve a call. Messages name the owner's next\nstep and never carry OpenAI's own text.",
+            "enum": ["needs_postgres_secret_store", "forbidden_by_deployment"],
+            "type": "string"
           },
           "Provider": {
             "description": "Catalog IDs are portable; Provider Credential and Plan Connection IDs never\nenter Registry configuration.",
@@ -48728,6 +48743,9 @@
               "deployment_floor": {
                 "$ref": "#/components/schemas/Level"
               },
+              "deployment_forbids_plan_connections": {
+                "type": "boolean"
+              },
               "effective": {
                 "$ref": "#/components/schemas/DataProtection"
               },
@@ -48740,7 +48758,13 @@
                 "type": "integer"
               }
             },
-            "required": ["revision", "policy", "effective", "deployment_floor"],
+            "required": [
+              "revision",
+              "policy",
+              "effective",
+              "deployment_floor",
+              "deployment_forbids_plan_connections"
+            ],
             "type": "object"
           }
         },
@@ -48816,6 +48840,9 @@
               "deployment_floor": {
                 "$ref": "#/components/schemas/Level"
               },
+              "deployment_forbids_plan_connections": {
+                "type": "boolean"
+              },
               "effective": {
                 "$ref": "#/components/schemas/DataProtection"
               },
@@ -48828,7 +48855,13 @@
                 "type": "integer"
               }
             },
-            "required": ["revision", "policy", "effective", "deployment_floor"],
+            "required": [
+              "revision",
+              "policy",
+              "effective",
+              "deployment_floor",
+              "deployment_forbids_plan_connections"
+            ],
             "type": "object"
           }
         },

@@ -203,12 +203,20 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
   await openManagement();
   const target = page.locator(`[data-lifecycle-node="${fixture.target}"]`);
   const mutation = (node: string, action: string) =>
-    page.waitForResponse(
-      (response) =>
-        new URL(response.url()).pathname ===
-          `${tenantPath}/${node}/${action}` &&
-        response.request().method() === "POST",
-    );
+    page
+      .waitForResponse(
+        (response) =>
+          new URL(response.url()).pathname ===
+            `${tenantPath}/${node}/${action}` &&
+          response.request().method() === "POST",
+      )
+      // Playwright discards a page response's body once the page navigates or
+      // renders again. Read it as soon as the response arrives, before the
+      // caller clicks through to the next view.
+      .then(async (response) => ({
+        response,
+        body: (await response.json()) as NodeRecord,
+      }));
   const administer = async (node: string, action: string, data?: object) => {
     const response = await request.post(`${tenantPath}/${node}/${action}`, {
       headers: tenantAdministrator,
@@ -298,8 +306,8 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
     .getByRole("button", { name: "Purge Node permanently", exact: true })
     .click();
   const accepted = await purging;
-  expect(accepted.status()).toBe(200);
-  const requested: NodeRecord = await accepted.json();
+  expect(accepted.response.status()).toBe(200);
+  const requested = accepted.body;
   expect(requested.state).toBe("deleting");
   expect(requested.deletion!.id).toBe(secondDeletion.deletion!.id);
   expect(requested.deletion!.purge_after).toBe(

@@ -82,7 +82,9 @@ metadataServerEgress:
 # refresh and revoke at /v1/connections/* and pinned bearer forwarding at
 # /v1/forward; there is no additional service or setting.
 providerCredentials:
-  settings: null
+  # The postgres preset takes both keys from existingSecret or each role's override.
+  # An explicit descriptor replaces the preset as a whole.
+  settings: postgres
 # Managed public GCIP fragment {dashboard: {gcip: {...}}} for AIDASH_GCIP_SETTINGS;
 # public_origin must equal deployment.endpoint. null renders nothing.
 gcip:

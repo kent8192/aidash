@@ -274,7 +274,8 @@ impl MemoryStore {
 struct Parts {
 	openai: FakeOpenAi,
 	store: Arc<MemoryStore>,
-	enabled: bool,
+	deployment_forbids: bool,
+	postgres: bool,
 	authorization: Option<Arc<dyn Authorization>>,
 }
 impl Default for Parts {
@@ -282,7 +283,8 @@ impl Default for Parts {
 		Self {
 			openai: FakeOpenAi::default(),
 			store: Arc::default(),
-			enabled: true,
+			deployment_forbids: false,
+			postgres: true,
 			authorization: None,
 		}
 	}
@@ -292,9 +294,16 @@ fn parts() -> Parts {
 	Parts::default()
 }
 #[rstest::fixture]
+fn storeless_parts() -> Parts {
+	Parts {
+		postgres: false,
+		..Parts::default()
+	}
+}
+#[rstest::fixture]
 fn disabled_parts() -> Parts {
 	Parts {
-		enabled: false,
+		deployment_forbids: true,
 		..Parts::default()
 	}
 }
@@ -404,19 +413,21 @@ fn plan_runtime(
 		.replace("alpha", 0, policy, "deployment_administrator")
 		.await
 		.unwrap();
-		f.store.plan_connections = Some(Arc::new(Service {
-			repository: Arc::new(NativeRepository {
-				pool: f.store.control_pool.clone(),
-				node: f.store.deployment.to_string(),
-			}),
-			store: parts.store.clone(),
-			reader: parts.store.clone(),
-			authorization: parts
-				.authorization
-				.unwrap_or_else(|| Arc::new(parts.openai.clone())),
-		}));
-		f.store.plan_connections_enabled = parts.enabled;
-		f.registry = f.registry.clone().with_plan_connections(parts.enabled);
+		f.store.plan_connections = parts.postgres.then(|| {
+			Arc::new(Service {
+				repository: Arc::new(NativeRepository {
+					pool: f.store.control_pool.clone(),
+					node: f.store.deployment.to_string(),
+				}),
+				store: parts.store.clone(),
+				reader: parts.store.clone(),
+				authorization: parts
+					.authorization
+					.unwrap_or_else(|| Arc::new(parts.openai.clone())),
+			})
+		});
+		f.store.data_protection_floor.forbid_plan_connections = parts.deployment_forbids;
+		f.registry = f.registry.clone().with_plan_connections(parts.postgres);
 		owner
 	}
 	.boxed()
@@ -893,13 +904,15 @@ async fn turning_plan_connections_off_keeps_status_and_disconnect(
 		.unwrap();
 	let status = json_body(&send(&fixture, "browser-a", &context, "GET", PLAN, Value::Null).await);
 	assert_eq!(status["enabled"], false);
+	assert_eq!(status["unavailable"], "forbidden_by_deployment");
 	assert_eq!(status["connection"]["state"], "active");
 	for (method, path) in [
 		("POST", format!("{PLAN}/authorizations")),
 		("GET", format!("{PLAN}/models")),
 	] {
 		let response = send(&fixture, "browser-a", &context, method, &path, json!({})).await;
-		assert_eq!(response.status(), 404, "{method} {path}");
+		assert_eq!(response.status(), 409, "{method} {path}");
+		assert_eq!(json_body(&response)["code"], "forbidden_by_deployment");
 	}
 	// Owners can still end their grant here.
 	let disconnected = send(
@@ -1494,7 +1507,7 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 				"alpha",
 				&snapshot,
 				false,
-				aidash_domain::data_protection::Level::LOWEST,
+				aidash_domain::data_protection::Floor::default(),
 				&Default::default(),
 			)
 			.await,
@@ -1522,6 +1535,44 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 	access.check(&context, endpoint, &source).await.unwrap();
 	let resolved = access.resolve(&context, endpoint, &source).await.unwrap();
 	assert_eq!(resolved.bearer.expose_secret(), "plan-access-1");
+	// The same pinned Run after a restart with a different Deployment policy or Store.
+	for (has_store, reason) in [
+		(
+			true,
+			aidash_domain::plan_connections::Unavailable::ForbiddenByDeployment,
+		),
+		(
+			false,
+			aidash_domain::plan_connections::Unavailable::NeedsPostgresSecretStore,
+		),
+	] {
+		let mut store = f.store.clone();
+		store.data_protection_floor.forbid_plan_connections = has_store;
+		if !has_store {
+			store.plan_connections = None;
+		}
+		let mut tx = store
+			.control_pool
+			.begin(&TenancyScope::tenant("alpha").unwrap())
+			.await
+			.unwrap();
+		let result = admit(
+			tx.as_mut(),
+			&store,
+			&grant(Uuid::new_v4(), "alice"),
+			&snapshot,
+			false,
+		)
+		.await;
+		assert!(
+			matches!(result, Err(aidash_server::Error::Plan(Failure::Unavailable(actual))) if actual == reason)
+		);
+		drop(tx);
+		let access = AdmittedAccess { store };
+		assert!(
+			matches!(access.resolve(&context, endpoint, &source).await, Err(Error::Plan(Failure::Unavailable(actual))) if actual == reason)
+		);
+	}
 	// A rejected access token forces one refresh.
 	assert!(
 		access
@@ -1796,34 +1847,30 @@ async fn context_header(fixture: &Fixture, subject: &str) -> String {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn servers_without_a_postgres_store_refuse_to_enable_plan_connections(
+async fn without_a_postgres_store_plan_status_explains_the_refusal(
+	#[from(storeless_parts)] parts: Parts,
 	#[future(awt)]
-	#[from(common::runtime)]
-	runtime: common::RuntimeFixture,
+	#[from(plan_application)]
+	#[with(parts.clone())]
+	application: common::ApplicationFixture,
 ) {
-	use aidash_server::apps::identity::serializers::{
-		plan_connections::PlanConnectionSettings, provider_credentials::Settings,
-	};
-	let (mut f, url, schema) = runtime.parts();
-	let enabled: PlanConnectionSettings = serde_json::from_value(json!({"enabled": true})).unwrap();
-	let disabled: PlanConnectionSettings = serde_json::from_value(json!({})).unwrap();
-	assert!(!disabled.enabled);
-	let dir = tempfile::tempdir().unwrap();
-	let fingerprint = dir.path().join("fingerprint");
-	std::fs::write(&fingerprint, "fingerprint-root-at-least-32-bytes-159").unwrap();
-	let none: Settings = serde_json::from_value(json!({})).unwrap();
-	let cloud: Settings = serde_json::from_value(json!({"fingerprint_key":{"file":fingerprint},"store":{"kind":"secret_manager","byok_project_id":"fixture-byok","environment_id":"local"}})).unwrap();
-	for settings in [&none, &cloud] {
-		let error =
-			aidash_server::bootstrap::configure_plan_connections(&mut f.store, settings, &enabled)
-				.unwrap_err();
-		assert!(error.to_string().contains("PostgreSQL Secret Store"));
-		aidash_server::bootstrap::configure_plan_connections(&mut f.store, settings, &disabled)
-			.unwrap();
-		assert!(f.store.plan_connections.is_none());
-		assert!(!f.store.plan_connections_enabled);
+	let fixture = Fixture::new(application, parts);
+	let (_, context) = map(&fixture, "browser-a", "alice").await;
+	let response = send(&fixture, "browser-a", &context, "GET", PLAN, Value::Null).await;
+	assert_eq!(response.status(), 200);
+	assert_eq!(
+		json_body(&response),
+		json!({"enabled":false, "connection":null,"unavailable":"needs_postgres_secret_store"})
+	);
+	for (method, path) in [
+		("POST", format!("{PLAN}/authorizations")),
+		("GET", format!("{PLAN}/models")),
+	] {
+		let response = send(&fixture, "browser-a", &context, method, &path, json!({})).await;
+		assert_eq!(response.status(), 409);
+		assert_eq!(json_body(&response)["code"], "needs_postgres_secret_store");
 	}
-	common::cleanup(f, &url, &schema).await;
+	fixture.cleanup().await;
 }
 
 #[path = "plan_connections/journey.rs"]

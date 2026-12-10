@@ -9,9 +9,7 @@ use crate::apps::identity::serializers::plan_connections::{
 	Complete, Completed, Disconnect, Models, Start, Started, Status,
 };
 use crate::{Error, Result, authorization::identity::Actor, federation::Federation};
-use aidash_application::plan_connections::{
-	self as application, Disconnection, Owner, Pending, Service,
-};
+use aidash_application::plan_connections::{self as application, Disconnection, Owner, Pending};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::plan_connections::{self as domain, PASTE_PORT};
 use aidash_domain::provider_credentials::Provider;
@@ -19,7 +17,6 @@ use chrono::{Duration, Utc};
 use http::HeaderMap;
 use reinhardt::{Response, injectable};
 use secrecy::{ExposeSecret, SecretString};
-use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct PlanConnections {
@@ -64,21 +61,6 @@ fn actor_label(origin: &BrowserOrigin) -> String {
 }
 
 impl PlanConnections {
-	fn service(&self) -> Result<&Arc<Service>> {
-		self.runtime.store.plan_connections.as_ref().ok_or_else(|| {
-			Error::NotFound("Plan Connections are not enabled on this Deployment".into())
-		})
-	}
-	/// New authorizations and model lists need the capability turned on.
-	fn enabled(&self) -> Result<&Arc<Service>> {
-		if !self.runtime.store.plan_connections_enabled {
-			return Err(Error::NotFound(
-				"Plan Connections are not enabled on this Deployment".into(),
-			));
-		}
-		self.service()
-	}
-
 	pub(crate) async fn status(
 		&self,
 		actor: Actor,
@@ -92,8 +74,10 @@ impl PlanConnections {
 			Some(service) => service.status(&owner).await?,
 			None => None,
 		};
+		let unavailable = self.runtime.store.plan_service().err();
 		Ok(Status {
-			enabled: self.runtime.store.plan_connections_enabled,
+			enabled: unavailable.is_none(),
+			unavailable,
 			connection,
 		})
 	}
@@ -112,7 +96,11 @@ impl PlanConnections {
 	) -> Result<Response> {
 		let provider = plan_provider(&provider)?;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
-		let service = self.enabled()?;
+		let service = self
+			.runtime
+			.store
+			.plan_service()
+			.map_err(domain::Failure::from)?;
 		let origin = origin.ok_or(Error::Forbidden)?;
 		let context = headers
 			.get("x-aidash-context")
@@ -164,7 +152,11 @@ impl PlanConnections {
 	) -> Result<Response> {
 		let provider = plan_provider(&provider)?;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
-		let service = self.enabled()?;
+		let service = self
+			.runtime
+			.store
+			.plan_service()
+			.map_err(domain::Failure::from)?;
 		let origin = origin.ok_or(Error::Forbidden)?;
 		let state = callback_state(&input.callback_url)?;
 		let pending =
@@ -216,7 +208,13 @@ impl PlanConnections {
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
 		let origin = origin.ok_or(Error::Forbidden)?;
 		Ok(self
-			.service()?
+			.runtime
+			.store
+			.plan_connections
+			.as_ref()
+			.ok_or(domain::Failure::Unavailable(
+				domain::Unavailable::NeedsPostgresSecretStore,
+			))?
 			.disconnect(&owner, input.expected_revision, &actor_label(&origin))
 			.await?)
 	}
@@ -231,7 +229,11 @@ impl PlanConnections {
 	) -> Result<Models> {
 		plan_provider(&provider)?;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
-		let service = self.enabled()?;
+		let service = self
+			.runtime
+			.store
+			.plan_service()
+			.map_err(domain::Failure::from)?;
 		Ok(Models {
 			models: service.models(&owner).await?,
 		})

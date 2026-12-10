@@ -176,8 +176,12 @@ class ChartsTest(unittest.TestCase):
                 'tenant_secret_broker': None,
             }
         }
-        for role in ('server', 'worker'):
-            self.assertEqual(json.loads(self.mounted(objects, role, 'AIDASH_PROVIDER_CREDENTIAL_SETTINGS')), expected)
+        for rendered in (objects, render(self.aidash, self.base)):
+            for role in ('server', 'worker'):
+                self.assertEqual(json.loads(self.mounted(rendered, role, 'AIDASH_PROVIDER_CREDENTIAL_SETTINGS')), expected)
+        with self.assertRaises(subprocess.CalledProcessError) as refusal:
+            render(self.aidash, dict(self.base, existingSecret='', server={'existingSecret': 'server-only'}))
+        self.assertNotEqual(refusal.exception.returncode, 0)
         for store in ({'kind': 'postgres', 'master_key': {'value': 'plaintext'}},
                       {'kind': 'postgres', 'master_key': {'env': 'OTHER_KEY'}}):
             values['providerCredentials']['settings']['store'] = store
@@ -561,10 +565,11 @@ class ChartsTest(unittest.TestCase):
         # A Secret Manager Store may stay store-only when no broker and no egress.
         store_only = dict(descriptor, broker=None, tenant_secret_broker=None)
         render(self.aidash, dict(self.base, providerCredentials={'settings': store_only}))
-        # Unset settings add nothing.
+        # The default PostgreSQL Store is mounted alongside optional GCIP settings.
         names = [item['name'] for item in select(render(self.aidash, self.base), 'Deployment', '-aidash-server')
                  ['spec']['template']['spec']['containers'][0]['env']]
-        self.assertFalse({'AIDASH_PROVIDER_CREDENTIAL_SETTINGS', 'AIDASH_GCIP_SETTINGS'} & set(names))
+        self.assertIn('AIDASH_PROVIDER_CREDENTIAL_SETTINGS', names)
+        self.assertNotIn('AIDASH_GCIP_SETTINGS', names)
         for helper in ('firebase', 'public_origin'):
             selected = {'dashboard': {'gcip': dict(gcip, auth_helper=helper)}}
             rendered = render(self.aidash, dict(values, gcip={'settings': selected}))

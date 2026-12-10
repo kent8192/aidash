@@ -177,6 +177,29 @@ impl PlanConnection {
 	Copy,
 	PartialEq,
 	Eq,
+	Serialize,
+	Deserialize,
+	schemars::JsonSchema,
+	thiserror::Error,
+)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "PlanConnectionUnavailable")]
+pub enum Unavailable {
+	#[error(
+		"Plan Connections need the PostgreSQL Secret Store on this Deployment; \
+		 ask whoever runs it to configure one"
+	)]
+	NeedsPostgresSecretStore,
+	#[error("This Deployment forbids Plan Connections")]
+	ForbiddenByDeployment,
+}
+
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
 	thiserror::Error,
 	Serialize,
 	Deserialize,
@@ -185,6 +208,8 @@ impl PlanConnection {
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "PlanConnectionFailure")]
 pub enum Failure {
+	#[error(transparent)]
+	Unavailable(#[from] Unavailable),
 	#[error(
 		"the subject that started this Run has no usable ChatGPT Plan Connection; connect your ChatGPT plan in personal settings"
 	)]

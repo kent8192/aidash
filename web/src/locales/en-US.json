@@ -1004,6 +1004,8 @@
   "nodeStorageDedicated": "Dedicated meters and reports usage under your contract until physical purge. This view does not calculate a storage charge.",
   "nodeStorageOfferingUnknown": "Current Offering is unavailable. This view cannot determine the applicable storage charge. Files remain stored until physical purge.",
   "nodeStorageExemption": "Node deletion does not change the applicable storage billing rules. If the Tenant itself is deleted, its existing storage exemption still applies.",
+  "planNeedsPostgres": "Plan Connections need the PostgreSQL Secret Store.",
+  "deploymentForbidsPlanConnections": "This Deployment forbids Plan Connections",
   "planConnections": "Plan Connections",
   "keylessEndpointHelp": "Keyless endpoints receive no credential. Review the endpoint and its data retention policy before use. Enter the model's maximum output and verify its context window.",
   "toolOAuthScopes": "Declared OAuth scopes (space separated)",

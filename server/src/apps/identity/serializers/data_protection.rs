@@ -10,6 +10,7 @@ pub struct Settings {
 	pub policy: DataProtection,
 	pub effective: DataProtection,
 	pub deployment_floor: Level,
+	pub deployment_forbids_plan_connections: bool,
 }
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "DataProtectionImpact")]

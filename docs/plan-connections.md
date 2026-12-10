@@ -6,26 +6,18 @@ provide a Tenant-wide credential, an Aidash sign-in method or a fallback for
 OpenRouter. Cloud and Dedicated Plan Connections remain disabled pending
 [OpenAI's hosted-app approval](https://github.com/kent8192/aidash/issues/248).
 
-## Enable and connect
+## Connect a ChatGPT plan
 
-Configure the [PostgreSQL Provider Credential Store](provider-credentials.md)
-with a Master Key and independent fingerprint key, then opt in:
+On Self-hosted, configuring the encrypted PostgreSQL Secret Store makes Plan
+Connections available. Supply its Master Key and independent fingerprint key.
+Whoever operates the host can read the Plan Tokens it holds. Without this Store,
+personal settings show `needs_postgres_secret_store`.
 
-```toml
-[plan_connections]
-enabled = true
-```
-
-The default is `false`. A Secret Manager Store cannot enable this Self-hosted
-path. Whoever runs the Deployment's host can technically read the Plan Tokens
-it holds. PostgreSQL encrypts them at rest; that does not protect them from the
-host that has the Master Key. Enabling this setting accepts that boundary.
-
-For Cloud or Dedicated upgrades, remove an existing
-`[plan_connections] enabled = true` setting or set it to `false`. Those builds
-now refuse startup with plan usage enabled, including with a PostgreSQL Store,
-and omit the Plan Connection routes from their API and OpenAPI contract. Use the
-Self-hosted Offering for the supported plan flow until #248 is approved.
+Remove the obsolete `[plan_connections]` table before upgrading. To forbid
+plan usage across every Tenant, set `forbid_plan_connections = true` under
+`[deployment]` and restart the server and workers. Settings then show
+`forbidden_by_deployment`. Owners retain their connections and can disconnect.
+Cloud and Dedicated expose no Plan Connection routes.
 
 Sign in as the subject that will own the connection and open personal ChatGPT
 plan settings in the current Tenant. Connect opens OpenAI's consent screen.
@@ -87,9 +79,8 @@ including their scheduled, event-triggered and local child Runs. It serves the
 owner's Tenant across Nodes of this Deployment. It does not serve federated
 Runs, Tenant maintenance or delegation rooted at a service subject.
 
-Context compaction remains separate: a Run that compacts sends the relevant
-history to OpenRouter using the Tenant's OpenRouter binding. Connecting a
-ChatGPT plan does not supply that binding or change its data handling.
+During compaction, the Summary Stage uses the Agent's own model (ADR 0125).
+A Tenant with only a ChatGPT Plan Connection can compact without an OpenRouter binding.
 
 ## Usage, failures and lifecycle
 
@@ -111,8 +102,8 @@ recovered safely, the connection needs reconnection. Aidash does not replay an
 old grant indefinitely. Interrupted locally durable replacements must be
 recovered before another refresh or disconnect completes.
 
-Disabling plan usage stops new authorizations, model discovery, admission and
-calls. Existing owners can still inspect and disconnect their connections.
+Disabling plan usage stops new authorizations, model discovery, Run admission and
+subsequent model calls. The Registry continues to accept plan model definitions. Existing owners can still inspect and disconnect their connections.
 Identity disablement pauses eligibility. Removing the owner's Mapping, leaving
 the Tenant or deleting the Tenant retires its connection. Restoring a deleted
 Tenant requires a new connection. A Run admitted before disconnection fails at

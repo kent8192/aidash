@@ -556,6 +556,7 @@ async fn operation_until(
 		if wanted.contains(&result["status"].as_str().unwrap()) {
 			return result;
 		}
+		// Every terminal status not wanted fails now instead of at the deadline.
 		assert!(
 			!matches!(
 				result["status"].as_str(),

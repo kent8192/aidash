@@ -171,7 +171,7 @@ pub async fn egress_gateway(settings: ProjectSettings) -> Result<()> {
 	let pool = crate::database::runtime::connect_egress(&config.database_url).await?;
 	let mut store = crate::store::Store::from_gateway_pool(pool, config.deployment.clone())
 		.await?
-		.with_data_protection_floor(settings.deployment.data_protection_floor)
+		.with_data_protection_floor(settings.deployment.floor())
 		.with_capacity(settings.deployment.capacity()?);
 	super::configure_provider_credentials(&mut store, &settings.provider_credentials).await?;
 	super::configure_tenant_secrets(

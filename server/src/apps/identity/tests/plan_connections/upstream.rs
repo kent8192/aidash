@@ -155,11 +155,12 @@ async fn chatgpt_plan_models_refresh_once_and_disconnect_revokes_the_rotated_gra
 	)
 	.await;
 	assert_eq!(models.status(), 200, "{}", models.text());
+	// The provider's reported output maximum is kept as is, and a model that
+	// reports none is not offered (#1210).
 	assert_eq!(
 		json_body(&models)["models"],
 		json!([
-			{"slug":"gpt-wire","display_name":"gpt-wire","context_window":4096,"max_output_tokens":4096,"defaulted":false},
-			{"slug":"gpt-default","display_name":"gpt-default","context_window":128000,"max_output_tokens":16384,"defaulted":true}
+			{"slug":"gpt-wire","display_name":"gpt-wire","context_window":4096,"max_output_tokens":8192,"defaulted":false}
 		])
 	);
 	let token_calls = upstream.calls_to("/token").all();

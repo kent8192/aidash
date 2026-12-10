@@ -97,9 +97,10 @@ unavailable.
 
 [ChatGPT Plan Connections](plan-connections.md) belong to one subject, use
 `plan_connection: "chatgpt"` in model configurations and remain separate from a
-Tenant's Provider Credential Binding. They are available only on opted-in
-Self-hosted Deployments with the PostgreSQL Store; Cloud and Dedicated support
-is deferred to #248 pending hosted-app approval.
+Tenant's Provider Credential Binding. Self-hosted Deployments with a PostgreSQL
+Store offer them by default. A Deployment may forbid their use across all
+Tenants. Cloud and Dedicated support is deferred to #248 pending hosted-app
+approval.
 
 ## Supplied keys on Self-hosted
 

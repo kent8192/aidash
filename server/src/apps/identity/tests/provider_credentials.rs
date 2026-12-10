@@ -1317,7 +1317,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 			"beta",
 			&snapshot,
 			true,
-			aidash_domain::data_protection::Level::LOWEST,
+			aidash_domain::data_protection::Floor::default(),
 			&Default::default()
 		)
 		.await
@@ -1341,7 +1341,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		"beta",
 		&snapshot,
 		true,
-		aidash_domain::data_protection::Level::LOWEST,
+		aidash_domain::data_protection::Floor::default(),
 		&Default::default(),
 	)
 	.await
@@ -1453,7 +1453,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		"beta",
 		&snapshot,
 		true,
-		aidash_domain::data_protection::Level::LOWEST,
+		aidash_domain::data_protection::Floor::default(),
 		&Default::default(),
 	)
 	.await
@@ -1571,7 +1571,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 			"beta",
 			&snapshot,
 			true,
-			aidash_domain::data_protection::Level::LOWEST,
+			aidash_domain::data_protection::Floor::default(),
 			&Default::default()
 		)
 		.await
@@ -1595,7 +1595,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 			"beta",
 			&snapshot,
 			true,
-			aidash_domain::data_protection::Level::LOWEST,
+			aidash_domain::data_protection::Floor::default(),
 			&Default::default()
 		)
 		.await
@@ -1610,7 +1610,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 			"beta",
 			&snapshot,
 			false,
-			aidash_domain::data_protection::Level::LOWEST,
+			aidash_domain::data_protection::Floor::default(),
 			&Default::default()
 		)
 		.await

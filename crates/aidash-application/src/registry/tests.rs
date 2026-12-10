@@ -1154,7 +1154,7 @@ async fn plan_models_need_enabled_plan_connections_and_plan_usage_limits() {
 				.validate_in(&entry, local)
 				.unwrap_err()
 				.to_string()
-				.contains("Plan Connections are not enabled")
+				.contains("PostgreSQL Secret Store")
 		);
 		let enabled = validation().with_plan_connections(true);
 		enabled.validate_in(&entry, local).unwrap();

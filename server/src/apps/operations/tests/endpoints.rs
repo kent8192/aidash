@@ -173,20 +173,6 @@ async fn startup_refuses_unavailable_secret_stores_before_serving(
 	let fingerprint = directory.path().join("fingerprint");
 	std::fs::write(&fingerprint, "test-only-fingerprint-with-at-least-32-bytes").unwrap();
 	let mut settings = crate::endpoint::settings_for(&db.url);
-	settings.plan_connections.enabled = true;
-	let reason = bootstrap::initialize(&context, &settings, db.connection.clone())
-		.await
-		.err()
-		.expect("no PostgreSQL Secret Store");
-	assert!(
-		reason
-			.to_string()
-			.contains("Plan Connections need a PostgreSQL Secret Store"),
-		"{reason}"
-	);
-	assert!(context.get_singleton::<Federation>().is_none());
-
-	settings.plan_connections.enabled = false;
 	let default_credentials = settings.provider_credentials.clone();
 	settings.provider_credentials.fingerprint_key =
 		Some(serde_json::from_value(json!({"file":fingerprint})).unwrap());
@@ -210,6 +196,7 @@ async fn startup_refuses_unavailable_secret_stores_before_serving(
 		.await
 		.unwrap();
 	assert!(started.store.capability_issuer.is_none());
+	assert!(started.store.plan_connections.is_none());
 	assert!(context.get_singleton::<Federation>().is_some());
 }
 

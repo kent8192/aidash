@@ -15,7 +15,12 @@ type Policy = {
   forbid_plan_connections: boolean;
   forbid_keyless_endpoints: boolean;
 };
-type Settings = { policy: Policy; effective: Policy; deployment_floor: Level };
+type Settings = {
+  policy: Policy;
+  effective: Policy;
+  deployment_floor: Level;
+  deployment_forbids_plan_connections: boolean;
+};
 type Affected = { id: string; version: string | null; reason: string };
 type Impact = {
   effective: Policy;
@@ -73,10 +78,13 @@ function PolicyForm({
   settings: Settings;
   canUpdate: boolean;
 }) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const ja = locale === "ja-JP";
   const client = useQueryClient();
-  const [policy, setPolicy] = useState(settings.effective);
+  const [policy, setPolicy] = useState({
+    ...settings.effective,
+    forbid_plan_connections: settings.policy.forbid_plan_connections,
+  });
   const url = `/api/tenants/${encodeURIComponent(tenant)}/data-protection`;
   const send = (method: string, body: Policy) => ({
     method,
@@ -195,7 +203,11 @@ function PolicyForm({
         <label className="flex gap-2 text-sm">
           <input
             type="checkbox"
-            checked={policy.forbid_plan_connections}
+            checked={
+              settings.deployment_forbids_plan_connections ||
+              policy.forbid_plan_connections
+            }
+            disabled={settings.deployment_forbids_plan_connections}
             onChange={(event) => {
               setConfirmed(false);
               setPolicy({
@@ -208,6 +220,9 @@ function PolicyForm({
             ? "ChatGPT サブスクリプション（Plan Connection）を禁止する"
             : "Forbid ChatGPT subscriptions (Plan Connections)"}
         </label>
+        {settings.deployment_forbids_plan_connections && (
+          <Hint>{t("deploymentForbidsPlanConnections")}</Hint>
+        )}
         <Hint>
           {ja
             ? "ChatGPT サインインには API の ZDR 契約が適用されません。個人プランでは、本人がオプトアウトしない限り内容が学習に使われる場合があります。Plan Connection が内容を運んだ Run には記録が残ります。"

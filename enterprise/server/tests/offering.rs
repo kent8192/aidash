@@ -48,34 +48,13 @@ fn the_cloud_and_dedicated_offerings_pass_the_build_check() {
 	for offering in ["cloud", "dedicated"] {
 		let output = serve(
 			offering,
-			&format!("[deployment]\noffering = \"{offering}\"\n"),
+			&format!("[deployment]\noffering = \"{offering}\"\nforbid_plan_connections = true\n"),
 		);
 		let stderr = String::from_utf8_lossy(&output.stderr);
 		// The empty settings fail only at the next step, resolving `[core]`.
 		assert!(!stderr.contains("does not run"), "{offering}: {stderr}");
 		assert!(
 			stderr.contains("missing required field `secret_key`"),
-			"{offering}: {stderr}"
-		);
-	}
-}
-
-#[test]
-fn hosted_plan_enablement_is_refused_even_with_a_postgres_store() {
-	for offering in ["cloud", "dedicated"] {
-		let output = serve(
-			&format!("{offering}-plan"),
-			&format!(
-				"[deployment]\noffering = \"{offering}\"\n\
-				 [plan_connections]\nenabled = true\n\
-				 [provider_credentials.store]\nkind = \"postgres\"\n\
-				 master_key = {{ env = \"UNAVAILABLE_PLAN_MASTER_KEY\" }}\n"
-			),
-		);
-		let stderr = String::from_utf8_lossy(&output.stderr);
-		assert!(!output.status.success());
-		assert!(
-			stderr.contains("hosted Plan Connections are disabled pending OpenAI approval (#248)"),
 			"{offering}: {stderr}"
 		);
 	}

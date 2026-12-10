@@ -12,8 +12,7 @@ pub(in crate::apps::execution) async fn request_files(
 }
 
 /// Run the complete capability set for callers that own a single lifecycle.
-/// Includes Task Pod lease renewal and Stint-end checkpoints. Production
-/// supervises the same loops separately in bootstrap.
+/// Production supervises each loop separately in bootstrap.
 pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> Result<()> {
 	use aidash_application::ports::capabilities::processing::CapabilityBackgroundJobs as _;
 	let repository = crate::bootstrap::operation_processing_repository(&store);
@@ -35,62 +34,6 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 		Box::pin(jobs.reclamation(stopping)),
 	)
 	.map_err(crate::Error::from)?;
-	Ok(())
-}
-
-pub(crate) async fn task_pod_leases(
-	store: &Store,
-	mut stopping: tokio::sync::watch::Receiver<bool>,
-) -> aidash_application::Result<()> {
-	if store.capabilities.0.runner.is_none() {
-		return Ok(());
-	}
-	let mut passes = aidash_runtime::background::Passes::new(
-		"task-pod-leases",
-		std::time::Duration::from_secs(5),
-	);
-	while !*stopping.borrow() {
-		passes
-			.run(async {
-				if let Err(error) =
-					crate::apps::execution::repositories::task_pods::maintain(store).await
-				{
-					tracing::warn!(%error, "Task Pod lease reconciliation failed");
-				}
-				Ok(())
-			})
-			.await;
-		passes.pause(&mut stopping).await;
-	}
-	Ok(())
-}
-
-pub(crate) async fn task_layer_checkpoints(
-	store: &Store,
-	mut stopping: tokio::sync::watch::Receiver<bool>,
-) -> aidash_application::Result<()> {
-	if store.capabilities.0.runner.is_none() {
-		return Ok(());
-	}
-	let mut passes = aidash_runtime::background::Passes::new(
-		"task-layer-checkpoints",
-		std::time::Duration::from_secs(2),
-	);
-	while !*stopping.borrow() {
-		passes
-			.run(async {
-				use crate::apps::execution::repositories::task_pods;
-				if let Err(error) = task_pods::checkpoints::deliver(store).await {
-					tracing::warn!(%error, "Task Layer checkpoints reconciliation failed");
-				}
-				if let Err(error) = task_pods::cleanup::deliver(store).await {
-					tracing::warn!(%error, "Ended Task Layer cleanup failed");
-				}
-				Ok(())
-			})
-			.await;
-		passes.pause(&mut stopping).await;
-	}
 	Ok(())
 }
 
@@ -118,6 +61,65 @@ pub(crate) async fn read_recheck_maintenance(
 				crate::apps::workspaces::repositories::scratch::wipe_pending_thread(store)
 					.await
 					.map_err(Into::into)
+			}) => {}
+		}
+		passes.pause(&mut stopping).await;
+	}
+	Ok(())
+}
+
+pub(crate) async fn task_pod_leases(
+	store: &Store,
+	mut stopping: tokio::sync::watch::Receiver<bool>,
+) -> aidash_application::Result<()> {
+	if store.capabilities.0.runner.is_none() {
+		return Ok(());
+	}
+	let mut passes = aidash_runtime::background::Passes::new(
+		"task-pod-leases",
+		std::time::Duration::from_secs(5),
+	);
+	while !*stopping.borrow() {
+		tokio::select! {
+			_ = stopping.changed() => break,
+			() = passes.run(async {
+				if let Err(error) =
+					crate::apps::execution::repositories::task_pods::maintain(store).await
+				{
+					tracing::warn!(%error, "Task Pod lease reconciliation failed");
+				}
+				Ok(())
+			}) => {}
+		}
+		passes.pause(&mut stopping).await;
+	}
+	Ok(())
+}
+
+pub(crate) async fn task_layer_checkpoints(
+	store: &Store,
+	mut stopping: tokio::sync::watch::Receiver<bool>,
+) -> aidash_application::Result<()> {
+	use crate::apps::execution::repositories::task_pods::{checkpoints, cleanup};
+
+	if store.capabilities.0.runner.is_none() {
+		return Ok(());
+	}
+	let mut passes = aidash_runtime::background::Passes::new(
+		"task-layer-checkpoints",
+		std::time::Duration::from_secs(2),
+	);
+	while !*stopping.borrow() {
+		tokio::select! {
+			_ = stopping.changed() => break,
+			() = passes.run(async {
+				if let Err(error) = checkpoints::deliver(store).await {
+					tracing::warn!(%error, "Task Layer checkpoints reconciliation failed");
+				}
+				if let Err(error) = cleanup::deliver(store).await {
+					tracing::warn!(%error, "Ended Task Layer cleanup failed");
+				}
+				Ok(())
 			}) => {}
 		}
 		passes.pause(&mut stopping).await;

@@ -56,24 +56,48 @@ fn the_floor_and_the_chain_only_ever_raise_the_level() {
 		forbid_keyless_endpoints: false,
 	};
 	for policies in [[open, strict], [strict, open]] {
-		let combined = DataProtection::combine(policies, Level::LOWEST);
+		let combined = DataProtection::combine(policies, Floor::default());
 		assert_eq!(combined.level, Level::SafetyRetention);
 		assert!(combined.forbid_plan_connections);
 		assert!(!combined.forbid_keyless_endpoints);
 	}
 	assert_eq!(
-		DataProtection::combine([open], Level::ZeroDataRetention).level,
+		DataProtection::combine(
+			[open],
+			Floor {
+				level: Level::ZeroDataRetention,
+				..Default::default()
+			}
+		)
+		.level,
 		Level::ZeroDataRetention
 	);
 	assert_eq!(
-		DataProtection::combine([strict], Level::NoTraining).level,
+		DataProtection::combine(
+			[strict],
+			Floor {
+				level: Level::NoTraining,
+				..Default::default()
+			}
+		)
+		.level,
 		Level::SafetyRetention
 	);
 	assert_eq!(
-		DataProtection::combine([], Level::LOWEST),
+		DataProtection::combine([], Floor::default()),
 		DataProtection::default()
 	);
-	let remote = DataProtection::combine([open, DataProtection::strictest()], Level::LOWEST);
+	assert!(
+		DataProtection::combine(
+			[open],
+			Floor {
+				forbid_plan_connections: true,
+				..Default::default()
+			}
+		)
+		.forbid_plan_connections
+	);
+	let remote = DataProtection::combine([open, DataProtection::strictest()], Floor::default());
 	assert_eq!(remote, DataProtection::strictest());
 }
 

@@ -45,6 +45,14 @@ COPY server/settings/base.example.toml /app/server/settings/base.toml
 # Aidash's Environments run the Cloud Offering; a Dedicated Deployment
 # overrides the setting.
 RUN sed -i '/^\[core\]$/a base_dir = "/app/server"' /app/server/settings/base.toml && \
+    sed -i \
+        -e '/^\[provider_credentials\]$/d' \
+        -e '/^\[provider_credentials\.store\]$/d' \
+        -e '/^fingerprint_key = { env = "AIDASH_PROVIDER_FINGERPRINT_KEY" }$/d' \
+        -e '/^master_key = { env = "AIDASH_PROVIDER_STORE_MASTER_KEY" }$/d' \
+        -e '/^kind = "postgres"$/d' \
+        /app/server/settings/base.toml && \
+    ! grep -qE '^\[provider_credentials(\.|\])|^master_key = ' /app/server/settings/base.toml && \
     sed -i 's/^offering = "self-hosted"$/offering = "cloud"/' /app/server/settings/base.toml && \
     grep -qx 'offering = "cloud"' /app/server/settings/base.toml
 COPY --from=web /build/enterprise/web/dist /app/web

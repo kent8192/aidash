@@ -1004,6 +1004,8 @@
   "nodeStorageDedicated": "Dedicated では物理的な消去まで、契約に従って使用量を計測・報告します。この画面ではストレージ料金を計算しません。",
   "nodeStorageOfferingUnknown": "現在の Offering を取得できないため、適用されるストレージ料金は判断できません。ファイルは物理的な消去まで保存されます。",
   "nodeStorageExemption": "Node の削除では、適用されるストレージの課金ルールは変わりません。テナント自体を削除した場合は、既存のストレージ免除が引き続き適用されます。",
+  "planNeedsPostgres": "Plan 接続には PostgreSQL Secret Store が必要です。",
+  "deploymentForbidsPlanConnections": "この Deployment では Plan 接続が禁止されています。",
   "planConnections": "Plan 接続",
   "keylessEndpointHelp": "Keyless エンドポイントには認証情報を送信しません。利用前にエンドポイントとデータ保持方針を確認してください。モデルの最大出力トークン数を入力し、コンテキスト上限を確認してください。",
   "toolOAuthScopes": "宣言する OAuth スコープ（空白区切り）",

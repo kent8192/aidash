@@ -26,6 +26,21 @@ impl Level {
 	pub const NEW_TENANT: Self = Self::NoTraining;
 }
 
+/// Static restrictions shared by every Tenant on a Deployment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Floor {
+	pub level: Level,
+	pub forbid_plan_connections: bool,
+}
+impl Default for Floor {
+	fn default() -> Self {
+		Self {
+			level: Level::LOWEST,
+			forbid_plan_connections: false,
+		}
+	}
+}
+
 /// The Tenant policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -117,8 +132,9 @@ impl DataProtection {
 	pub fn validate(self) -> Result<()> {
 		Ok(())
 	}
-	pub fn with_floor(mut self, floor: Level) -> Self {
-		self.level = self.level.max(floor);
+	pub fn with_floor(mut self, floor: Floor) -> Self {
+		self.level = self.level.max(floor.level);
+		self.forbid_plan_connections |= floor.forbid_plan_connections;
 		self
 	}
 	/// The policy of a call made for no Tenant: `zdr: true`, which is what
@@ -137,7 +153,7 @@ impl DataProtection {
 		}
 	}
 	/// An empty chain is the default Tenant. No Tenant can weaken another one's promise.
-	pub fn combine(policies: impl IntoIterator<Item = Self>, floor: Level) -> Self {
+	pub fn combine(policies: impl IntoIterator<Item = Self>, floor: Floor) -> Self {
 		let mut policies = policies.into_iter();
 		let Some(mut combined) = policies.next() else {
 			return Self::default().with_floor(floor);

@@ -32,6 +32,16 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 COLLECTION = ROOT / "server/tests/bruno"
 
 
+def bruno_base_settings():
+    """Run the missing-Store scenarios with the Self-hosted example's other settings."""
+    example = (ROOT / "server/settings/base.example.toml").read_text()
+    sections = re.split(r"(?m)(?=^\[)", example)
+    return "".join(
+        section for section in sections
+        if not section.startswith(("[provider_credentials]", "[provider_credentials."))
+    )
+
+
 def inventory_difference(required, observed):
     """Only registered method/path multiplicities enter failure diagnostics."""
     def entries(counter):
@@ -517,15 +527,10 @@ def main():
             deployment_administrator = secrets.token_urlsafe(32)
             settings = private / "settings"
             settings.mkdir()
-            template = (
-                (ROOT / "server/settings/base.example.toml")
-                .read_text()
-                .replace(
-                    "allowed_hosts = []", 'allowed_hosts = ["127.0.0.1", "localhost"]'
-                )
+            (settings / "base.toml").write_text(bruno_base_settings())
+            (settings / "local.toml").write_text(
+                '[core]\nallowed_hosts = ["127.0.0.1", "localhost"]\n'
             )
-            (settings / "base.toml").write_text(template)
-            (settings / "local.toml").write_text("")
             web = private / "web"
             web.mkdir()
             (web / "index.html").write_text(

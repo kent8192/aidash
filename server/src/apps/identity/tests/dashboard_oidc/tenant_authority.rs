@@ -2903,7 +2903,7 @@ async fn configurator_reports_data_protection_floor(
 	let t = Team::new(
 		runtime
 			.map(|mut r| {
-				r.federation.store.data_protection_floor =
+				r.federation.store.data_protection_floor.level =
 					aidash_domain::data_protection::Level::NoTraining;
 				r
 			})
