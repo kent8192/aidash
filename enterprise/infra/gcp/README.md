@@ -268,16 +268,15 @@ GCIP runtime fragment. Retain existing Terraform-owned GCIP pools and their user
 during cutover. Random preview origins retain their current managed GCIP path.
 Auth/Marketplace remain independent image/chart releases outside Cloud's bundle.
 
-The controller generates private database/API/Runner/observer keys once into the
-namespace's `aidash-identity` Secret and never regenerates them (a key added later
-is generated once for existing Environments); callers cannot
-override these or the node identity through runtime JSON. The activity observer
-connects as its own `aidash_observer` PostgreSQL role, never the application's
-administrative `aidash` login. After every migration (and on every settings
-reload) the controller creates or updates that role through the PostgreSQL
-container's local socket, with SQL and password on stdin: `LOGIN` only, `SELECT`
-on exactly the tables the observer queries, and `pg_read_all_stats`, without
-which `pg_stat_activity` would hide other sessions' in-flight work. Terraform creates secret
+Each Environment provisions a Workload Certificate root through `workload_roots`.
+The environment output carries its public certificate and immutable P-256 KMS version.
+Server and migration use the authorized Google service account. The issuer-only bootstrap
+Job starts before dependencies and is removed once an ordinary server is ready. The activity
+Job's Cell-bound certificate maps solely to `aidash_observer`. The controller provisions
+its existing SELECT grants and `pg_read_all_stats` through PostgreSQL's local peer socket.
+The observer enrols before the writer drain and reads activity only after its named release.
+The backup and prune Jobs enrol as `memory-recovery` and retain the bounded recovery role.
+Terraform creates secret
 metadata only. The controller uploads an initial secret version via stdin, reads
 the allowlisted keys (`AIDASH_OIDC_*`, `AIDASH_SECRET_*`,
 `AIDASH_PROVIDER_FINGERPRINT_KEY`) and materializes the `app-runtime` Kubernetes

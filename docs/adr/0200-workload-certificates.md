@@ -30,3 +30,23 @@ For a seal, the controller closes admission and creates one observation Job. Tha
 The ordinary server starts its issuer before checking the database. It checks the schema every five seconds while PostgreSQL is unreachable or the ledger differs. The application remains unready during this phase.
 
 GKE keeps writers at zero through migration. A bounded Job runs the server image as the server ServiceAccount with `serve --issuer-only`. It serves enrolment without opening a database or broker connection. PostgreSQL, NATS and the Runner can enrol before migration. The migration Job self-issues from the root. Once the ordinary server is ready, the controller removes the bootstrap Job. The two replicas can overlap because each issuing key chains to the same root. The bootstrap Job is excluded from writer and activity counts and expires after one hour.
+
+## Replacing the root
+
+Run `python3 scripts/rotate-workload-root.py` with the phase, `--previous old.pem`
+and `--replacement new.pem`. Use `--namespace NS --release RELEASE --kubeconfig PATH`
+for Kubernetes, or `--bundle PATH` on the writable public trust volume for a file installation.
+
+1. Run `stage`. Both roots are trusted and the old one still signs. Check that each
+   running Workload's material directory contains the two roots before activation.
+2. Run `activate` with `--new-key FILE --key-secret NAME` on Kubernetes, or
+   `--new-key FILE --key-file PATH` on the file installation. For a KMS issuer
+   supply `--kms-version VERSION`. Keep the release values and provisioning source
+   synchronized with the new version and bundle before the next deployment.
+   The issuer detects the updated root, checks its signature, and self-issues.
+   Enrolled Workloads observe the changed trust bundle and enrol immediately.
+3. Verify every running leaf against the new root and its presented intermediate,
+   including the PostgreSQL and NATS server leaves. Then run `finish` to withdraw
+   the old root. Pods that were stopped enrol at their next start.
+
+The emergency recovery target is ten minutes. It requires timing a live Deployment.

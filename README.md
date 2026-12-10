@@ -488,12 +488,16 @@ The PostgreSQL image supplies the `pg_jsonschema` library. Native history create
 
 ### Database roles
 
-Aidash uses two PostgreSQL logins, so that row-level security can bind the server (#223):
+Each Workload logs in with its own certificate. Migration maps to `aidash_owner`,
+which owns the tables. Server and worker map to separate logins that inherit the
+`aidash_dml` group's table and sequence grants. The gateways receive the grants
+for their own queries. PostgreSQL maps the full distinguished name, including the
+Cell for Cell-bound identities. Runtime connections verify the server's certificate
+and require PostgreSQL to report certificate authentication in `SYSTEM_USER`.
 
-- `aidash_owner` runs migrations and owns every table. Only `aidash migrate` and other one-off maintenance commands use it.
-- `aidash_server` is the login of servers and workers. It is `NOSUPERUSER NOBYPASSRLS` and holds `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the owner's tables and use of its sequences, through default privileges. It never receives `TRUNCATE`, which skips row-level security.
-
-Servers and workers (`serve`, `server`, `worker`, `runserver` and `runworker`) refuse to start when their login is a superuser, has `BYPASSRLS` or owns any database object, and they no longer apply migrations: they start only once `aidash migrate` has applied every migration. A PostgreSQL superuser provisions the roles once: it creates them, makes `aidash_owner` own the database, creates the `pg_jsonschema`, `vector` and `pgroonga` extensions, and grants the default privileges. The bundled PostgreSQL image does this on a new data directory when `AIDASH_OWNER_PASSWORD` and `AIDASH_SERVER_PASSWORD` are set, as Compose and the local Kubernetes manifests do; `deploy/postgres/init-roles.sh` lists the statements for other servers. A Compose volume created before these roles must be recreated with `docker compose down -v`.
+On a fresh database the bundled image creates passwordless roles and installs
+`pg_jsonschema`, `vector` and `pgroonga`. The migration Job runs before application
+readiness. See the [external database setup and startup order](docs/orchestration.md).
 
 ## CI and coverage
 

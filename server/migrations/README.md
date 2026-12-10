@@ -665,21 +665,14 @@ The forward and backward SQL assets from `registry/0008_provider_descriptors` to
 1. Stop new writes and request graceful shutdown of every old server and worker.
    Wait for drain, then back up their database and retain the old binaries.
 2. Provision a separate empty PostgreSQL 17 database with the `pg_jsonschema` 0.3.4
-   library available. As a superuser, create the `aidash_owner` and
-   `aidash_server` logins, make `aidash_owner` own the database, create the
-   `pg_jsonschema`, `vector` and `pgroonga` extensions, and grant `aidash_server`
-   default privileges on the owner's tables and sequences, as
-   `deploy/postgres/init-roles.sh` does. Neither login is a superuser or has
-   `BYPASSRLS`. Configure all new replicas to use that database, the
-   `aidash_server` login and the same pinned image; servers and workers refuse
-   to start as a superuser, a `BYPASSRLS` role or an owner of database objects.
-   For a non-Compose database, run `aidash setup-roles --superuser-url <url>`
-   once to create the roles, database ownership, default privileges and
-   extensions. Save
-   the printed URLs securely; existing roles retain their passwords unless
-   `--owner-password` or `--server-password` is supplied. The PostgreSQL image
-   or package must provide the extensions; `local-dev-db` and `migrate` check
-   for `pg_jsonschema` 0.3.4.
+   library available. Apply the local administration steps in
+   `deploy/postgres/init-roles.sh` and `deploy/postgres/workload-roles.sql` to set up
+   the owner, the server/worker DML group, the gateway roles and the extensions.
+   Configure the full-DN certificate map for this Cell. The migration Job receives
+   the owner's login. Each runtime receives its own certificate and login.
+   For external PostgreSQL, `aidash setup-roles --superuser-url <url>` provisions
+   the roles, ownership, default privileges and extensions. Configure TLS and
+   the certificate map on that database before starting workloads.
 3. Run the native migration command once as `aidash_owner`. Inspect `showmigrations` and verify
    replay, schema constraints, and configured Federation and identity settings before
    accepting writes.
