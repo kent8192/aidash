@@ -1726,7 +1726,9 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 				store.control_pool.clone(),
 				secrecy::SecretString::from("1f".repeat(32)),
 				Vec::new(),
-			).await.unwrap(),
+			)
+			.await
+			.unwrap(),
 		));
 		// A digest lock protects one database. Independent databases using the
 		// same Tenant and digest must not publish or reclaim each other's bytes.

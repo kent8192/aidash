@@ -6,7 +6,10 @@ pub async fn administrator_token(pool: &aidash_server::database::native::Pool) -
 	administrator_token_for_issuer(pool, "https://accounts.google.com").await
 }
 
-pub async fn administrator_token_for_issuer(pool: &aidash_server::database::native::Pool, issuer: &str) -> String {
+pub async fn administrator_token_for_issuer(
+	pool: &aidash_server::database::native::Pool,
+	issuer: &str,
+) -> String {
 	let identity = Uuid::new_v4();
 	let db = pool.fixture_driver();
 	sqlx::query("INSERT INTO dashboard_identities (id, issuer, subject, last_valid_at) VALUES ($1, $2, $3, clock_timestamp())")

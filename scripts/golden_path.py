@@ -1003,7 +1003,7 @@ def main():
         manage = pathlib.Path(args.binary).resolve().parent / "manage"
         for base, node, database, port in [(base_a, node_a, db_a, port_a), (base_b, node_b, db_b, port_b)]:
             environment = node_env(node, database, port, SERVER_LOGIN)
-            identity = administrator_identity(lambda sql: psql(database, sql), environment["AIDASH_OIDC_ISSUER"])
+            identity = administrator_identity(lambda sql, database=database: psql(database, sql), environment["AIDASH_OIDC_ISSUER"])
             administrator_tokens[base] = issue_administrator(manage, identity, environment, ROOT)
         issue_a = host_credential_issuer(manage, node_env(node_a, db_a, port_a, SERVER_LOGIN))
         issue_b = host_credential_issuer(manage, node_env(node_b, db_b, port_b, SERVER_LOGIN))

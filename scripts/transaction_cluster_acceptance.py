@@ -526,7 +526,7 @@ class Cluster:
         images = [(pod["metadata"]["name"], [c.get("imageID") for c in pod.get("status", {}).get("containerStatuses", [])]) for pod in self.pods("role")]
         (self.directory / "images.json").write_text(json.dumps(images, indent=2))
         for node in range(count):
-            def execute(sql):
+            def execute(sql, node=node):
                 self.kube("exec", "postgres-0", "--", "psql", "-U", "aidash", "-d", f"tx_{node}",
                           "-v", "ON_ERROR_STOP=1", "-c", sql)
             issuer = oidc_environment(self.issuer, BROWSER_ORIGIN)["AIDASH_OIDC_ISSUER"]
