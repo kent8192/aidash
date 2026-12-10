@@ -29,7 +29,7 @@ pub fn describe_scratch_paths(
 			}
 			"In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
 		}
-		("aidash.file_read", "1.0.1" | "1.1.0" | "1.2.0") => {
+		("aidash.file_read", "1.0.1" | "1.1.0" | "1.2.0" | "1.3.0") => {
 			"For Scratch Space text, give a path relative to /scratch (also mounted at /work)."
 		}
 		("aidash.file_search", "1.0.1" | "1.1.0" | "1.2.0") => {
@@ -277,7 +277,24 @@ impl ToolBehavior {
 				output["selection"].clone(),
 			)
 			.ok()
-			.filter(|selection| input["page"].as_u64() == Some(u64::from(selection.page)))
+			.filter(|selection| {
+				input["page"]
+					.as_u64()
+					.or_else(|| input["visual"]["cell_range"].as_str().map(|_| 1))
+					== Some(u64::from(selection.page))
+					&& serde_json::from_value::<
+						Option<crate::capabilities::extraction::VisualOptions>,
+					>(input["visual"].clone())
+					.is_ok_and(|visual| {
+						visual.unwrap_or_default() == selection.visual.clone().unwrap_or_default()
+					}) && input["attachment_id"]
+					== serde_json::json!(
+						selection
+							.thread_attachment
+							.as_ref()
+							.map(|item| item.attachment_id)
+					)
+			})
 			.map(ModelMedia::PageImage);
 		}
 		if self.yields_model_media

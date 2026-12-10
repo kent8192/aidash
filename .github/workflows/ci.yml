@@ -580,9 +580,9 @@ jobs:
         with:
           python-version: "3.12"
       # pypdf and openpyxl let test_extract.py generate and extract a 600-page PDF (#1168).
-      - run: python3 -m pip install pytest==8.3.5 pypdf==6.19.0 openpyxl==3.1.5
+      - run: python3 -m pip install pytest==8.3.5 pypdf==6.19.0 openpyxl==3.1.5 python-pptx==1.0.2 python-docx==1.2.0
       # poppler-utils (pdftoppm, pdfinfo) lets test_render.py draw page images (#1168).
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils libreoffice-writer libreoffice-impress libreoffice-calc python3-uno
       - run: python3 -m pytest -q runner
       # Chart invariants render through Helm and parse the manifests with PyYAML.
       - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1

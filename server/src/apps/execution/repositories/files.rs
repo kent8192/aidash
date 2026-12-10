@@ -429,11 +429,68 @@ impl FileScopePort for Scope<'_> {
 			size: row.size,
 		}))
 	}
+	async fn attachment_page(
+		&mut self,
+		id: Uuid,
+		expected: Option<&str>,
+		target: &aidash_domain::capabilities::extraction::PageTarget,
+	) -> Result<Value> {
+		use crate::apps::execution::capabilities::services::extraction;
+		use crate::apps::workspaces::models::channel_attachments::ChannelAttachment;
+		use aidash_domain::media::{PageImageSelection, ThreadAttachmentSelection};
+		let store = self.store.ok_or_else(missing)?;
+		let run = self.run.ok_or(Error::Forbidden)?;
+		if !run.is_local(store.deployment.as_str()) {
+			return Err(Error::Forbidden);
+		}
+		let record = self
+			.access
+			.tool_thread_record(run.thread_id, run.thread_id, "attachment", id)
+			.await?;
+		let row = ChannelAttachment::state_in(&mut **self.access.tx, run.thread_id, id)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		let message_id = row.message_id.ok_or(Error::Forbidden)?;
+		if record["message_id"] != serde_json::json!(message_id)
+			|| record["sha256"] != row.sha256
+			|| expected.is_some_and(|d| d != row.sha256)
+		{
+			return Err(Error::Conflict("FILE_CHANGED".into()));
+		}
+		let size = u64::try_from(row.size_bytes)
+			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		let tenant = self.access.identity.tenant.clone();
+		let mut source = extraction::BlobSource::new(store, &tenant, &row.sha256, size).await?;
+		if row.object_id.is_none() {
+			source.legacy_content(row.content.ok_or(Error::Forbidden)?)?;
+		}
+		let view = extraction::render_page(store, self.access, &mut source, target).await?;
+		let mut result =
+			aidash_application::capabilities::files::document_view(target, view, |page_image| {
+				PageImageSelection {
+					page_image,
+					page: target.page,
+					source_path: row.filename.clone(),
+					visual: (target.visual != Default::default()).then(|| target.visual.clone()),
+					source_digest: row.sha256.clone(),
+					drive_entry: None,
+					reference_document: None,
+					thread_attachment: Some(ThreadAttachmentSelection {
+						attachment_id: id,
+						message_id,
+						expected_digest: row.sha256,
+						wav: false,
+					}),
+				}
+			});
+		result["metadata"] = record["attachment"].clone();
+		Ok(result)
+	}
 	async fn render_page(
 		&mut self,
 		file: &MountedFile,
-		page: u32,
-	) -> Result<aidash_domain::capabilities::extraction::RenderedPage> {
+		page: &aidash_domain::capabilities::extraction::PageTarget,
+	) -> Result<aidash_domain::capabilities::extraction::PageView> {
 		use crate::apps::execution::capabilities::services::extraction;
 		let store = self.store.ok_or_else(missing)?;
 		let row: FileEntry = file.clone().into();
@@ -450,10 +507,10 @@ impl FileScopePort for Scope<'_> {
 	async fn render_reference_document_page(
 		&mut self,
 		file: &MountedFile,
-		page: u32,
+		page: &aidash_domain::capabilities::extraction::PageTarget,
 	) -> Result<(
 		aidash_domain::registry::DocumentOriginal,
-		aidash_domain::capabilities::extraction::RenderedPage,
+		aidash_domain::capabilities::extraction::PageView,
 	)> {
 		use crate::apps::execution::capabilities::services::extraction;
 		let store = self.store.ok_or_else(missing)?;
