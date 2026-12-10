@@ -1645,15 +1645,12 @@ impl<'a> Executor<'a> {
 					match self.environment.run_start_memory(run, &task).await {
 						Ok(Some(memory)) => run.context.push(context::ContextEvent::MemoryRecall {
 							sources: memory.sources,
-							unavailable: false,
 							content: Some(memory.content),
+							legacy_unavailable: Default::default(),
 						}),
 						Ok(None) => {}
-						Err(_) => run.context.push(context::ContextEvent::MemoryRecall {
-							sources: vec![],
-							unavailable: true,
-							content: None,
-						}),
+						// Native memory never degrades; a failure fails the step (#1450).
+						Err(error) => return Err(error),
 					}
 				}
 				self.pin_plugin_tools(run, token, guard, visibility).await?;
@@ -1895,15 +1892,12 @@ impl<'a> Executor<'a> {
 				let mut context = run.context.clone();
 				for entry in &mut context.history {
 					if let context::ContextEvent::MemoryRecall {
-						sources, unavailable, content,
+						sources, content, ..
 					} = &mut entry.event {
-						*content = Some(if *unavailable {
-							json!({"status":"unavailable"})
-						} else if sources.is_empty() {
+						*content = Some(if sources.is_empty() {
 							json!({"status":"empty"})
 						} else {
-							self.environment.hydrate_start_memory(run, sources).await
-								.unwrap_or_else(|_| json!({"status":"unavailable"}))
+							self.environment.hydrate_start_memory(run, sources).await?
 						});
 					}
 				}
