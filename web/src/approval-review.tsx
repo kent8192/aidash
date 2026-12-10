@@ -17,6 +17,7 @@ import type {
   ApprovalReview,
   CatalogApprovalRequestView,
   CatalogRestriction,
+  RequestEntityRef,
   ReviewItem,
 } from "./generated/models";
 import { ApiError } from "./transport";
@@ -353,7 +354,7 @@ export function ApprovalReviewPanel({
           ]),
         ),
       );
-      const optionsFor = (reference: { id: string; version: string }) => {
+      const optionsFor = (reference: RequestEntityRef) => {
         const item = current.items.find(
           (candidate) =>
             candidate.reference.id === reference.id &&
