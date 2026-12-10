@@ -857,6 +857,7 @@ def main():
             proxy.start()
         browser_report = logs / "browser-report.json"
         browser_env = {**os.environ, "PLAYWRIGHT_JSON_OUTPUT_FILE": str(browser_report), "AIDASH_E2E_URL": base_a, "AIDASH_E2E_REMOTE_URL": base_b, "AIDASH_E2E_KEYLESS_PORTS": ",".join(map(str, browser_provider_ports)), "AIDASH_E2E_KEYLESS_UPSTREAMS": keyless_upstreams.name, "AIDASH_E2E_TOKEN": tokens[base_a], "AIDASH_E2E_TENANT": tenant_a, "AIDASH_E2E_SUBJECT": "alice", **host_issuer_env(pathlib.Path(args.binary).resolve().parent / "manage", node_env(node_a, db_a, port_a, SERVER_LOGIN))}
+        browser_env["AIDASH_E2E_DEPLOYMENT_ADMINISTRATOR_TOKEN"] = administrator_tokens[base_a]
         lifecycle_stop = threading.Event()
         lifecycle_errors = []
         lifecycle_thread = None

@@ -2,6 +2,8 @@
 // rstest injects each fixture as its own argument, and the attribute does not
 // reach the function the #[fixture] macro generates.
 #![allow(clippy::too_many_arguments)]
+#[path = "administrator.rs"]
+mod administrator;
 use crate::deployment::deployment_command;
 use crate::native_database::{DatabaseFixture, database};
 use crate::otlp::OtlpReceiver;
@@ -166,14 +168,22 @@ async fn native_process(
 		"native manage process did not become ready: {}",
 		fixture.log()
 	);
-	fixture
-		.client
-		.set_header(
-			"Authorization",
-			"Bearer native-command-test-deployment-administrator",
-		)
-		.await
-		.unwrap();
+	if !worker {
+		let issuer = if profile == "oidc" {
+			"https://identity.example"
+		} else {
+			"https://accounts.google.com"
+		};
+		let pool = fixture.database.pool().await;
+		let token = administrator::administrator_token_for_issuer(&pool, issuer).await;
+		pool.close().await;
+		fixture
+			.client
+			.set_header("Authorization", &format!("Bearer {token}"))
+			.await
+			.unwrap();
+	}
+
 	fixture
 }
 

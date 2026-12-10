@@ -219,13 +219,13 @@ def main():
         after = api_request(base_a, f"/api/threads/{thread}", token=token)
         assert {t["id"] for t in after["tasks"]} == {t["id"] for t in snapshot["tasks"]}
         assert {message["id"] for message in completion_messages(after)} == {message["id"] for message in completion_messages(snapshot)}
-        observation = api_request(base_a, "/api/deployment")
+        observation = api_request(base_a, "/api/deployment", token=admin_token)
         assert observation["enabled"] and observation["namespace"] == namespace
         assert next(d for d in observation["deployments"] if d["role"] == "worker")["ready"] == 3
         assert all(p["name"].startswith("ops-a-") for p in observation["pods"])
         if args.dashboard:
             # The Helm public Service selects frontend Pods; its port-forward is already in bases.
-            subprocess.run(["node", "web/scripts/inspect-deployment.mjs"], cwd=ROOT, env={**env, "AIDASH_E2E_URL": base_a}, check=True)
+            subprocess.run(["node", "web/scripts/inspect-deployment.mjs"], cwd=ROOT, env={**env, "AIDASH_E2E_URL": base_a, "AIDASH_E2E_DEPLOYMENT_ADMINISTRATOR_TOKEN": admin_token}, check=True)
         kube("scale", "deployment/ops-a-aidash-worker", "--replicas=0")
         wait_for(lambda: not json.loads(kube("get", "pods", "-l", "app.kubernetes.io/instance=ops-a,app.kubernetes.io/component=worker", "-o", "json"))["items"], timeout=60, label="graceful stop")
         kube("scale", "deployment/ops-a-aidash-worker", "--replicas=1")
