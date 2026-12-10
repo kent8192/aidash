@@ -77,6 +77,8 @@ pub enum Route {
 	},
 	NoteRead {
 		participant: String,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		result: Option<String>,
 	},
 	HandedOff {
 		text: String,

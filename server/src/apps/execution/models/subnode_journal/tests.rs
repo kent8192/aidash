@@ -265,7 +265,7 @@ async fn compare_projections(tx: &mut dyn TransactionExecutor, stream: &Stream) 
 async fn scripted_subnode_appends_rebuild_each_projection(
 	#[future(awt)] database: DatabaseFixture,
 ) {
-	use aidash_domain::topology::journal::{Refusal, Route, Stop};
+	use aidash_domain::topology::journal::{HoldReason, LiftBy, Refusal, Route, Stop};
 	let scope = database.tenant("acme").await;
 	let store = crate::store::Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
@@ -318,6 +318,31 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 				},
 			)
 		}));
+		let cost = |participant: &str, nanocredits| {
+			(
+				None,
+				Change::CostRecorded {
+					participant: participant.into(),
+					nanocredits,
+				},
+			)
+		};
+		script.extend([
+			cost("lead", 100),
+			cost("worker", 10),
+			cost("lead", 1),
+			cost("reviewer", 10),
+			cost("lead", 2),
+			(
+				None,
+				Change::SendHoldLifted {
+					hold: 9,
+					by: LiftBy::Person {
+						subject: "alice".into(),
+					},
+				},
+			),
+		]);
 		let handoff = || {
 			Change::Routed(Route::HandedOff {
 				text: "Review".into(),
@@ -421,13 +446,35 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 					tx.release_savepoint("discard_proposal").await.unwrap();
 					assert!(stream.rows(&mut *tx).await.unwrap().is_empty());
 				}
-				let Append::Written(event, _) = stream
+				let Append::Written(event, notices) = stream
 					.append(&mut *tx, command(format!("step-{i}")), None)
 					.await
 					.unwrap()
 				else {
 					panic!("unexpected replay")
 				};
+				if let Change::CostRecorded { nanocredits, .. } = &event.change {
+					if *nanocredits == 2 {
+						let hold = event
+							.send_hold
+							.as_ref()
+							.expect("third spending Participant enables Hold");
+						assert_eq!(
+							hold.reason,
+							HoldReason::BudgetBurn {
+								spend: 103,
+								median_low: 10,
+								median_high: 10,
+								spending_participants: 3,
+							}
+						);
+						assert_eq!(notices.len(), 1);
+						assert!(notices[0].recipient.is_none());
+					} else {
+						assert!(event.send_hold.is_none());
+						assert!(notices.is_empty());
+					}
+				}
 				if refused {
 					assert!(matches!(event.change, Change::Refused(Refusal::Unlinked)))
 				} else {

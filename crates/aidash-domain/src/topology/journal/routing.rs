@@ -19,7 +19,7 @@ impl State {
 					..
 				},
 			) => from,
-			Change::Routed(Route::NoteRead { participant }) => participant,
+			Change::Routed(Route::NoteRead { participant, .. }) => participant,
 			Change::NodeQuestionAnswered { from, .. } => from,
 			Change::Enqueued {
 				waiter: Some(from), ..
@@ -161,7 +161,7 @@ impl State {
 			| Route::Passed { from, .. }
 			| Route::Answered { from, .. }
 			| Route::Note { from, .. } => Some(from),
-			Route::NoteRead { participant } | Route::NodeBound { participant, .. } => {
+			Route::NoteRead { participant, .. } | Route::NodeBound { participant, .. } => {
 				Some(participant)
 			}
 		};
@@ -224,7 +224,7 @@ impl State {
 				recipient: None,
 				messages: vec![format!("Topology Request {message} from {from}: {reason}")],
 			}]),
-			Route::NoteRead { participant } => {
+			Route::NoteRead { participant, .. } => {
 				if self.work.unfinished(participant) {
 					return Err(invalid("Participant still has work to return"));
 				}

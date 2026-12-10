@@ -1417,11 +1417,9 @@ async fn notify_send_hold(
 	f: &Federation,
 	state: &mut Saved,
 	event: &topology::journal::Event,
-	notices: &mut Vec<Notice>,
 ) -> Result<()> {
-	if event.send_hold.is_some()
-		&& let Some(notice) = notices.pop()
-	{
+	if let Some(hold) = &event.send_hold {
+		let notice = hold.notice();
 		deliver_local(
 			access,
 			f,
@@ -1560,7 +1558,7 @@ pub(super) async fn participate(
 			.as_str()
 			.and_then(|id| Uuid::parse_str(id).ok())
 			.ok_or_else(|| Error::Invalid("question.task must name the Node Task".into()))?;
-		let (event, mut notices) = state
+		let (event, _) = state
 			.append(
 				&mut **access.tx,
 				JournalChange::NodeQuestionAnswered {
@@ -1578,7 +1576,7 @@ pub(super) async fn participate(
 		} else {
 			let mut output = nodes::reply(access, run, question, text).await?;
 			output["team_wait"] = json!(true);
-			notify_send_hold(access, f, &mut state, &event, &mut notices).await?;
+			notify_send_hold(access, f, &mut state, &event).await?;
 			output
 		};
 		SubnodeOperationReceipt::save(
@@ -1631,7 +1629,9 @@ pub(super) async fn participate(
 			if let JournalChange::Refused(reason) = &event.change {
 				review = send_refusal(reason);
 			}
-			notify_send_hold(access, f, &mut state, &event, &mut notices).await?;
+			if event.send_hold.is_some() {
+				notices.pop();
+			}
 			for notice in notices {
 				deliver_local(
 					access,
@@ -1648,6 +1648,7 @@ pub(super) async fn participate(
 				)
 				.await?;
 			}
+			notify_send_hold(access, f, &mut state, &event).await?;
 		}
 		if review["status"] != "refused" {
 			review["team_wait"] = json!(true);
@@ -1714,6 +1715,11 @@ pub(super) async fn participate(
 		},
 		"work_return" if !state.runtime.work.unfinished(&who) => Route::NoteRead {
 			participant: who.clone(),
+			result: state
+				.document
+				.exit_points
+				.contains(&who)
+				.then(|| text.into()),
 		},
 		"work_return" => Route::Answered {
 			from: who.clone(),
@@ -1782,7 +1788,9 @@ pub(super) async fn participate(
 		.await?;
 		return Ok(output);
 	}
-	notify_send_hold(access, f, &mut state, &event, &mut notices).await?;
+	if event.send_hold.is_some() {
+		notices.pop();
+	}
 	if let Some(expected) = request {
 		let (message, _) = Message::append_caused(
 			&mut **access.tx,
@@ -2048,6 +2056,7 @@ pub(super) async fn participate(
 		&[],
 	)
 	.await?;
+	notify_send_hold(access, f, &mut state, &event).await?;
 	// A settled planned team has no work left to ask of its members: complete
 	// those parked after `work_return`, so the Conductor's wait sees the end
 	// (ADR 0195). Until then a member may be asked again and keeps waiting.

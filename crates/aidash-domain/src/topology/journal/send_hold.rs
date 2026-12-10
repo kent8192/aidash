@@ -92,6 +92,10 @@ fn send(change: &Change) -> Option<(&str, &'static str, &str, Option<String>)> {
 			text,
 			node_task: None,
 		}) => (from, "answer", text, None),
+		Change::Routed(Route::NoteRead {
+			participant,
+			result: Some(text),
+		}) => (participant, "answer", text, Some("Conductor".into())),
 		Change::Routed(Route::Note {
 			from, thread, text, ..
 		}) => (from, "note", text, Some(format!("Thread {thread}"))),
