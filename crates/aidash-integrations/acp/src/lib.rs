@@ -411,6 +411,11 @@ pub async fn exchange_with_gateway(
 	});
 	let updates = Arc::clone(&observations);
 	let permissions = Arc::clone(&observations);
+	// A follow-up prompt may restore its session through `session/load`. The
+	// earlier exchanges already hold that history, so only a history-only
+	// recovery records what the agent replays; otherwise the replay would use up
+	// this exchange's record budget before the prompt runs.
+	let records_replay = matches!(request, Request::RecoverHistory { .. });
 
 	let builder = Client
 		.v1()
@@ -426,7 +431,9 @@ pub async fn exchange_with_gateway(
 				} else {
 					UpdateSource::Live
 				};
-				if let Some(payload) = update_payload(&notification.update, replayed) {
+				if (records_replay || !replayed)
+					&& let Some(payload) = update_payload(&notification.update, replayed)
+				{
 					updates.sequence.emit(
 						&updates.observe,
 						&notification.session_id,

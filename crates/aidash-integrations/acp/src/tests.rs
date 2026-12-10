@@ -424,6 +424,68 @@ async fn follows_up_in_the_restored_session_and_waits_for_cancellation_acknowled
 }
 
 #[tokio::test]
+async fn a_follow_up_restored_by_load_records_only_its_own_turn() {
+	let (client, agent) = tokio::io::duplex(8192);
+	let (stdout, stdin) = split(client);
+	let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+	let requester = exchange(
+		stdin,
+		stdout,
+		PathBuf::from("/work"),
+		Request::Prompt {
+			session: Some("slide-session".into()),
+			text: "Update slide three".into(),
+			model: None,
+		},
+		Duration::from_secs(5),
+		CancellationToken::new(),
+		move |event| events.send(event).unwrap(),
+	);
+	let agent = async {
+		let mut agent = Agent::new(agent);
+		let initialize = agent.receive().await;
+		agent
+			.reply(
+				&initialize,
+				json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}),
+			)
+			.await;
+		let load = agent.receive().await;
+		assert_eq!(load["method"], "session/load");
+		// The earlier exchange's history comes back before the follow-up runs.
+		agent
+			.update(
+				"slide-session",
+				json!({
+					"sessionUpdate": "user_message_chunk",
+					"content": {"type": "text", "text": "Draft slide three"}
+				}),
+			)
+			.await;
+		agent.reply(&load, json!({})).await;
+		let prompt = agent.receive().await;
+		assert_eq!(prompt["method"], "session/prompt");
+		agent
+			.reply(&prompt, json!({"stopReason": "end_turn"}))
+			.await;
+	};
+	let (result, ()) = tokio::join!(requester, agent);
+	assert_eq!(result, Ok(Outcome::Prompt(StopReason::EndTurn)));
+	let mut records = Vec::new();
+	while let Ok(event) = observed.try_recv() {
+		if let TurnEvent::ExternalAgent(record) = event {
+			records.push(record);
+		}
+	}
+	assert!(!records.is_empty());
+	assert!(
+		records
+			.iter()
+			.all(|record| record.source != RecordSource::Replayed)
+	);
+}
+
+#[tokio::test]
 async fn unsupported_restoration_does_not_open_a_replacement_session() {
 	let (client, agent) = tokio::io::duplex(8192);
 	let (stdout, stdin) = split(client);
