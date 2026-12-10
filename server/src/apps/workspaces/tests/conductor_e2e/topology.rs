@@ -1963,6 +1963,45 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 		let runs = b.store.runs(&TEST_FIXTURE).await.unwrap();
 		if let Some(run) = runs.iter().find(|run| run.agent_id == "research") {
 			assert_eq!(run.agent_version, "1.0.0");
+			let mut receiver_tx = b.store.pool.fixture_driver().begin().await.unwrap();
+			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+				.execute(&mut *receiver_tx)
+				.await
+				.unwrap();
+			let handoff: Value = sqlx::query_scalar(
+				"SELECT description->'node_handoff' FROM authorization_remote_admissions WHERE id=$1",
+			)
+			.bind(run.id)
+			.fetch_one(&mut *receiver_tx)
+			.await
+			.unwrap();
+			receiver_tx.commit().await.unwrap();
+			assert_eq!(handoff["trace_id"], json!(scenario.thread));
+			let mut home_tx = scenario
+				.runtime
+				.store
+				.pool
+				.fixture_driver()
+				.begin()
+				.await
+				.unwrap();
+			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+				.execute(&mut *home_tx)
+				.await
+				.unwrap();
+			let cause: Value = sqlx::query_scalar(
+				"SELECT event FROM subnode_journal_events WHERE subnode=$1 AND sequence=$2 AND dedup_key=$3",
+			)
+			.bind(scenario.thread)
+			.bind(handoff["causing_event"].as_i64().unwrap())
+			.bind(handoff["dedup_key"].as_str().unwrap())
+			.fetch_one(&mut *home_tx)
+			.await
+			.unwrap();
+			home_tx.commit().await.unwrap();
+			assert!(cause["change"]["routed"].get("handed_off").is_some());
+			assert_eq!(cause["trace_id"], handoff["trace_id"]);
+
 			assert_eq!(
 				scenario.card().await["topology"]["document"]["participants"][0]["agent"],
 				"research@1.0.0"

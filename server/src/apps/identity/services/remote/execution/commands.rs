@@ -26,6 +26,22 @@ async fn handle_once(
 	let node = &admitted.sender.to_string();
 	let (mut access, description) =
 		super::super::description_lease_mode(f, node, input.grant_id, true).await?;
+	let supplied = (
+		input.causing_event,
+		input.dedup_key.as_deref(),
+		input.trace_id,
+	);
+	if supplied != (None, None, None)
+		&& !description.node_handoff.as_ref().is_some_and(|route| {
+			supplied
+				== (
+					route.causing_event,
+					route.dedup_key.as_deref(),
+					route.trace_id,
+				)
+		}) {
+		return access.finish(Err(crate::Error::Forbidden)).await;
+	}
 	if journal {
 		batch::begin(&mut **access.tx).await?;
 	}

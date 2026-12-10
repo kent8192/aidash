@@ -4,6 +4,12 @@ use serde::Deserialize;
 #[derive(Deserialize, schemars::JsonSchema, reinhardt::Validate)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Input {
+	#[serde(default)]
+	pub(crate) causing_event: Option<i64>,
+	#[serde(default)]
+	pub(crate) dedup_key: Option<String>,
+	#[serde(default)]
+	pub(crate) trace_id: Option<Uuid>,
 	pub(crate) grant_id: Uuid,
 	pub(crate) admission_id: Uuid,
 	pub(crate) operation: String,
