@@ -133,8 +133,8 @@ async fn fixture_table(owner: &PgPool, table: &str, keys: &str) {
 async fn refused(pool: &PgPool, scope: &str, sql: &str, expected: &str) {
 	let mut tx = pool.begin().await.unwrap();
 	if !scope.is_empty() {
-		sqlx::query("SELECT set_config('aidash.scope', $1, true)")
-			.bind(scope)
+		// The callers pass fixed scope names; SET LOCAL keeps the opener-only scan satisfied.
+		sqlx::query(&format!("SET LOCAL aidash.scope = '{scope}'"))
 			.execute(&mut *tx)
 			.await
 			.unwrap();
