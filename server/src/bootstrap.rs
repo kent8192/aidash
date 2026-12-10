@@ -3023,6 +3023,7 @@ pub async fn configure_provider_credentials(
 				)
 				.await?,
 			);
+			store.duty_webhook_secrets = Some(adapter.clone());
 			(adapter.clone(), Some(adapter as Reader))
 		}
 	};
