@@ -22,8 +22,8 @@ use uuid::Uuid;
 pub(crate) enum Creator {
 	/// A Tenant Creator: the External Identity receives the first Mapping.
 	Identity(Uuid),
-	/// A Deployment Administrator, through the bearer token (no identity) or a
-	/// browser session. Nobody is mapped into the new Tenant.
+	/// A named Deployment Administrator using a Host Access token or browser session.
+	/// Nobody is mapped into the new Tenant.
 	DeploymentAdministrator(Uuid),
 	/// Host Access bootstraps administration.
 	HostAccess,
@@ -47,7 +47,9 @@ impl Creator {
 	fn revision_actor(self) -> String {
 		match self {
 			Self::Identity(identity) => format!("oidc:{identity}"),
-			Self::DeploymentAdministrator(_) => "deployment_administrator".into(),
+			Self::DeploymentAdministrator(identity) => {
+				format!("deployment_administrator:oidc:{identity}")
+			}
 			Self::HostAccess => "host_access".into(),
 		}
 	}

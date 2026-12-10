@@ -564,6 +564,7 @@ async fn an_event_a_team_member_booked_wakes_the_conductor(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	enable_duty_webhooks(&fixture.application).await;
 	let team = saved_team(&fixture).await;
 	let duty = team.duty(json!({})).await;
 	let (status, trigger) = common::post(

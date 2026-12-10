@@ -146,6 +146,13 @@ pub trait Extension: Sync + std::fmt::Debug {
 	) -> crate::Result<Option<Arc<dyn aidash_application::connection_calls::ConnectionCalls>>> {
 		Ok(None)
 	}
+	fn managed_webhook_secrets(
+		&self,
+		_store: &serde_json::Map<String, serde_json::Value>,
+		_tenant_secret_broker: Option<&serde_json::Value>,
+	) -> crate::Result<Option<Arc<dyn aidash_application::duties::ManagedWebhookSecrets>>> {
+		Ok(None)
+	}
 
 	/// The Deployment Key in the Cloud KMS key version `[deployment.key] kms`
 	/// names, with its public key already fetched.

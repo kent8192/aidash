@@ -350,7 +350,13 @@ async fn deployment_administrators_create_tenants_under_assigned_names(
 		.await;
 	assert_eq!(status, 403, "{refused}");
 	let revisions = d.revisions(&name).await;
-	assert_eq!(revisions[0]["actor"], "deployment_administrator");
+	assert_eq!(
+		revisions[0]["actor"],
+		format!(
+			"deployment_administrator:oidc:{}",
+			d.host_token().await.identity_id
+		)
+	);
 	let (status, tenants) = d
 		.as_deployment_administrator("GET", "/api/tenants", Value::Null)
 		.await;

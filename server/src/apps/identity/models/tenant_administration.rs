@@ -30,7 +30,7 @@ use uuid::Uuid;
 /// Who decided a Registration Request or disabled a Mapping.
 #[derive(Clone)]
 pub(crate) enum AdministrationActor {
-	/// A browser session holding an enabled Deployment Administrator grant.
+	/// A named person holding an enabled Deployment Administrator grant.
 	DeploymentAdministrator {
 		identity: Uuid,
 	},

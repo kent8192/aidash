@@ -515,6 +515,7 @@ impl Harness {
 				secret_prefix: "aidash-test-tsec-".into(),
 				audience: AUDIENCE.into(),
 				issuers: BTreeMap::from([(KID.into(), "aidash-server".into())]),
+				webhook_issuers: BTreeMap::from([(KID.into(), "aidash-server".into())]),
 				requests_per_second: 100.0,
 				burst: 100,
 				timeout: Duration::from_secs(5),

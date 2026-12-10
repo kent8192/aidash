@@ -27,8 +27,9 @@ locals {
   // Each public key names the issuer its tokens must carry. Both the server and
   // the worker may mint Tenant Secret tokens, so one issuer string cannot cover
   // both keys.
+  primary_issuers = { for v, k in data.google_kms_crypto_key_version.verification : "${var.signing_key_id}/cryptoKeyVersions/${v}" => var.issuer }
   secret_call_issuers = merge(
-    { for v, k in data.google_kms_crypto_key_version.verification : "${var.signing_key_id}/cryptoKeyVersions/${v}" => var.issuer },
+    local.primary_issuers,
     { for v, k in data.google_kms_crypto_key_version.secondary_verification : "${var.secondary_signing_key_id}/cryptoKeyVersions/${v}" => var.secondary_issuer },
   )
 }
@@ -87,10 +88,11 @@ resource "google_cloud_run_v2_service" "broker" {
             AIDASH_BROKER_TIMEOUT_SECS        = tostring(local.broker_deadline_secs)
           },
           local.tenant_secret_role ? {
-            AIDASH_BROKER_ROLE          = "tenant-secrets"
-            AIDASH_TENANT_SECRET_PREFIX = var.secret_prefix
-            AIDASH_SECRET_CALL_AUDIENCE = local.audience
-            AIDASH_SECRET_CALL_ISSUERS  = jsonencode(local.secret_call_issuers)
+            AIDASH_BROKER_ROLE            = "tenant-secrets"
+            AIDASH_TENANT_SECRET_PREFIX   = var.secret_prefix
+            AIDASH_SECRET_CALL_AUDIENCE   = local.audience
+            AIDASH_SECRET_CALL_ISSUERS    = jsonencode(local.secret_call_issuers)
+            AIDASH_WEBHOOK_VERIFY_ISSUERS = jsonencode(local.primary_issuers)
             } : {
             AIDASH_PROVIDER_CREDENTIAL_PREFIX = var.secret_prefix
             AIDASH_CAPABILITY_ISSUER          = var.issuer

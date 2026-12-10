@@ -452,7 +452,11 @@ pub(crate) async fn save(
 	domain(row)
 }
 
-pub(crate) async fn delete(tx: &mut dyn TransactionExecutor, tenant: &str, id: Uuid) -> Result<()> {
+pub(crate) async fn delete(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+) -> Result<Vec<Uuid>> {
 	let Some(row) = record(tx, tenant, id, true).await? else {
 		return Err(Error::NotFound("duty not found".into()));
 	};
@@ -463,6 +467,7 @@ pub(crate) async fn delete(tx: &mut dyn TransactionExecutor, tenant: &str, id: U
 	// Ticks go with their Duty through the cascading key; its Budgets go
 	// too, while its spend stays in the ledger (#1012).
 	crate::apps::identity::repositories::budgets::delete_for_duty(tx, tenant, row.id).await?;
+	let mut webhooks = Vec::new();
 	for trigger in super::duty_events::triggers(tx, tenant, id).await? {
 		if matches!(
 			trigger.kind,
@@ -472,13 +477,14 @@ pub(crate) async fn delete(tx: &mut dyn TransactionExecutor, tenant: &str, id: U
 				tx, trigger.id,
 			)
 			.await?;
+			webhooks.push(trigger.id);
 		}
 	}
 	DutyRecord::objects()
 		.delete_with_executor(tx, row.id)
 		.await
 		.map_err(framework)?;
-	Ok(())
+	Ok(webhooks)
 }
 
 /// Keep the creating flow's link to Tasks that outlive their Duty. Older

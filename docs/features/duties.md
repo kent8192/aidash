@@ -89,8 +89,9 @@ Besides its time trigger, a Duty wakes on the triggers its Requester adds with
   secret per trigger. A Requester uses `POST /api/duties/{id}/triggers/{trigger}/replace-secret`
   to replace that trigger's signing secret at the same URL. The response shows
   the new secret once. Existing webhook triggers need this replacement after
-  upgrading. This operation currently requires the PostgreSQL Secret Store. A trigger
-  takes each delivery once: for seven days the same body, or the same
+  upgrading. Self-hosted verifies in the encrypted PostgreSQL Secret Store.
+  Cloud and Dedicated verify through the Tenant Secret broker and return a
+  retryable 503 if it is unavailable. A trigger takes each delivery once: for seven days the same body, or the same
   `X-GitHub-Delivery`, `X-Aidash-Delivery` or `X-Request-Id`, is answered 200
   with the first delivery's receipt and starts nothing. The delivery id is
   not signed, so the body decides: a sender whose events can repeat their

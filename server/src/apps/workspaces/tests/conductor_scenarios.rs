@@ -199,11 +199,9 @@ impl Scenario {
 		script: Vec<Value>,
 		topology: Start,
 	) -> Self {
-		let mut runtime = Federation::inject(&fixture.application.context)
+		let runtime = Federation::inject(&fixture.application.context)
 			.await
 			.unwrap();
-		common::configure_webhook_store(&mut runtime).await;
-		fixture.application.context.set_singleton(runtime.clone());
 		Self::open_on(
 			runtime,
 			fixture.application.clone(),
@@ -3450,6 +3448,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 ) {
 	use aidash_server::authorization::services::execution::StepAuthority;
 
+	enable_duty_webhooks(&fixture.application).await;
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -4161,11 +4160,9 @@ async fn saved_team(fixture: &common::ApplicationFixture) -> SavedTeam {
 		)
 		.into_server_router();
 	let provider = upstream_fixtures::upstream(Arc::new(router)).await;
-	let mut runtime = Federation::inject(&fixture.application.context)
+	let runtime = Federation::inject(&fixture.application.context)
 		.await
 		.unwrap();
-	common::configure_webhook_store(&mut runtime).await;
-	fixture.application.context.set_singleton(runtime.clone());
 	let app = fixture.application.clone();
 	let (_, token, origin_task) = common::bootstrap(&runtime, &app, &provider.url).await;
 	let origin = runtime
@@ -4391,6 +4388,12 @@ async fn a_duty_sets_its_approval_mode_on_every_member_thread_of_a_saved_team(
 	}
 }
 
+async fn enable_duty_webhooks(app: &common::TestApplication) {
+	let mut runtime = Federation::inject(&app.context).await.unwrap();
+	common::configure_webhook_store(&mut runtime).await;
+	app.context.set_singleton(runtime);
+}
+
 /// Sends a signed webhook body to the trigger's URL.
 async fn send_event(
 	app: &common::TestApplication,
@@ -4436,6 +4439,9 @@ async fn a_watcher_or_router_on_a_saved_team_dispatches_exactly_once(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	if role == "router" {
+		enable_duty_webhooks(&fixture.application).await;
+	}
 	let team = saved_team(&fixture).await;
 	let driver = team.runtime.store.pool.fixture_driver();
 	let script = json!({"language":"python","source":"print('[]')"});
