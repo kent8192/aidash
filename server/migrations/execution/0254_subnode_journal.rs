@@ -37,6 +37,9 @@ ColumnDefinition::new("record", FieldType::Jsonb).with_not_null(true),
 ], constraints: vec![Constraint::PrimaryKey {name: "subnode_journal_participants_pk".into(), columns: vec!["subnode".into(), "participant".into()]},
 Constraint::ForeignKey {name:"subnode_journal_participants_thread_fk".into(), columns:vec!["tenant".into(),"subnode".into()], referenced_table:"threads".into(), referenced_columns:vec!["tenant".into(),"id".into()], on_delete:ForeignKeyAction::Cascade,on_update:ForeignKeyAction::NoAction,deferrable:None},
 ],without_rowid:None,interleave_in_parent:None,partition:None})
+.add_operation(Operation::AddColumn {table:"messages".into(),column:ColumnDefinition::new("causing_event",FieldType::BigInteger), mysql_options:None})
+.add_operation(Operation::AddColumn {table:"messages".into(),column:ColumnDefinition::new("dedup_key",FieldType::Text), mysql_options:None})
+.add_operation(Operation::AddColumn {table:"messages".into(),column:ColumnDefinition::new("trace_id",FieldType::Uuid), mysql_options:None})
 // Forced PostgreSQL row-level policies require DDL.
 .add_operation(Operation::RunSQL {sql:include_str!("sql/forward/0254_subnode_journal.sql").into(),reverse_sql:Some(include_str!("sql/backward/0254_subnode_journal.sql").into())})
 }

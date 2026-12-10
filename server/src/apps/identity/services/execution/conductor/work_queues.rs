@@ -1277,6 +1277,7 @@ pub(crate) async fn settle_in_tx(
 					"{}plan-task:{name}:finished",
 					aidash_domain::run_input::TEAM_NOTICE_PREFIX
 				),
+				state.cause(),
 			)
 			.await?;
 		}
@@ -1313,7 +1314,16 @@ async fn deliver_manifest_in(
 		manifest.queue,
 		manifest.wave
 	);
-	deliver_notice_in(store, tx, root_thread_id, run_id, &content, key).await
+	deliver_notice_in(
+		store,
+		tx,
+		root_thread_id,
+		run_id,
+		&content,
+		key,
+		state.cause(),
+	)
+	.await
 }
 
 /// Put a system notice into `root_thread_id` and admit it to the input ledger
@@ -1325,11 +1335,20 @@ async fn deliver_notice_in(
 	run_id: Uuid,
 	content: &str,
 	key: String,
+	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
 	let _receiver = RunInput::locked_run(&mut **tx, run_id).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
-	let (message, _) =
-		Message::append_keyed(&mut **tx, root_thread_id, "system", content, &key, None).await?;
+	let (message, _) = Message::append_caused(
+		&mut **tx,
+		root_thread_id,
+		"system",
+		content,
+		&key,
+		None,
+		cause,
+	)
+	.await?;
 	RunInput::team_message(
 		&mut **tx,
 		store.deployment.as_str(),

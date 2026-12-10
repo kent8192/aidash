@@ -28,6 +28,12 @@ pub(super) fn executor() -> EntityRef {
 }
 
 pub(super) async fn arrival(access: &mut Access, thread: Uuid) -> Result<Option<NodeHandoff>> {
+	arrival_in(&mut **access.tx, thread).await
+}
+pub(super) async fn arrival_in(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	thread: Uuid,
+) -> Result<Option<NodeHandoff>> {
 	let description: Option<Value> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("description"))
@@ -43,7 +49,7 @@ pub(super) async fn arrival(access: &mut Access, thread: Uuid) -> Result<Option<
 			)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **access.tx)
+	.scalar_optional(tx)
 	.await?;
 	description
 		.map(|v| serde_json::from_value(v["node_handoff"].clone()))
@@ -152,6 +158,7 @@ pub(super) async fn handoff(
 	seat: &str,
 	revision: i64,
 	inputs: &[ConfirmedInput],
+	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<(Task, TaskModel)> {
 	let model = inspect(access, f, run, target).await?;
 	let plan_root;
@@ -172,6 +179,11 @@ pub(super) async fn handoff(
 	let mut route =
 		NodeHandoff::to_node(prior.as_ref(), source.clone(), target.clone(), run.id, goal)?;
 	route.inputs = inputs.to_vec();
+	if let Some((sequence, key, trace)) = cause {
+		route.causing_event = Some(sequence);
+		route.dedup_key = Some(key.into());
+		route.trace_id = Some(trace);
+	}
 	route.validate(&source, target, Some(goal))?;
 	let input = NewTask {
 		task_model: Some(model.clone()),

@@ -21,6 +21,13 @@ use uuid::Uuid;
 #[model(app_label = "workspaces", table_name = "messages")]
 #[derive(Serialize, Deserialize)]
 pub struct Message {
+	#[field(null = true)]
+	pub causing_event: Option<i64>,
+	#[field(null = true, field_type = "text")]
+	pub dedup_key: Option<String>,
+	#[field(null = true)]
+	pub trace_id: Option<Uuid>,
+
 	#[field(primary_key = true)]
 	pub id: uuid::Uuid,
 	#[field(field_type = "text")]
@@ -174,6 +181,17 @@ impl Message {
 		key: &str,
 		run: Option<Uuid>,
 	) -> Result<(MessageContract, bool)> {
+		Self::append_caused(tx, thread, sender, content, key, run, None).await
+	}
+	pub(crate) async fn append_caused(
+		tx: &mut dyn TransactionExecutor,
+		thread: Uuid,
+		sender: &str,
+		content: &str,
+		key: &str,
+		run: Option<Uuid>,
+		cause: Option<(i64, &str, Uuid)>,
+	) -> Result<(MessageContract, bool)> {
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("messages"))
 			.columns([
@@ -184,6 +202,9 @@ impl Message {
 				Alias::new("idempotency_key"),
 				Alias::new("run_id"),
 				Alias::new("tenant"),
+				Alias::new("causing_event"),
+				Alias::new("dedup_key"),
+				Alias::new("trace_id"),
 			])
 			.values_expr(vec![
 				Expr::value(Uuid::new_v4()).into(),
@@ -193,6 +214,9 @@ impl Message {
 				Expr::value(key).into(),
 				Expr::value(run).into(),
 				crate::database::scope::tenant_of("threads", "id", thread),
+				Expr::value(cause.map(|c| c.0)).into(),
+				Expr::value(cause.map(|c| c.1.to_owned())).into(),
+				Expr::value(cause.map(|c| c.2)).into(),
 			])
 			.expect("one value per column")
 			.on_conflict(
@@ -237,6 +261,10 @@ impl crate::database::Record for Message {
 	fn decode(row: &crate::database::native::Row) -> crate::Result<Self> {
 		Ok(Self {
 			id: row.try_get("id")?,
+			causing_event: row.try_get("causing_event")?,
+			dedup_key: row.try_get("dedup_key")?,
+			trace_id: row.try_get("trace_id")?,
+
 			reopen_status: row.try_get("reopen_status")?,
 			tenant: row.try_get("tenant")?,
 			thread_id: row.try_get("thread_id")?,

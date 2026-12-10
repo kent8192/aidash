@@ -7,6 +7,13 @@ use uuid::Uuid;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeHandoff {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub causing_event: Option<i64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub dedup_key: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub trace_id: Option<Uuid>,
+
 	pub path: Vec<NodeAddress>,
 	pub asking_run: Uuid,
 	pub goal: String,
@@ -64,6 +71,9 @@ impl NodeHandoff {
 		};
 		path.push(target.clone());
 		let handoff = Self {
+			causing_event: None,
+			dedup_key: None,
+			trace_id: None,
 			path,
 			asking_run,
 			goal: goal.into(),

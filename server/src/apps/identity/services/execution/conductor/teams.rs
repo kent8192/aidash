@@ -1111,6 +1111,7 @@ async fn deliver(
 				who,
 				state.revision,
 				node_inputs,
+				state.cause(),
 			)
 			.await?;
 			state
@@ -1344,8 +1345,16 @@ async fn deliver_local(
 		NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, ..) => Some(run),
 		_ => None,
 	};
-	let (message, inserted) =
-		Message::append_keyed(&mut **access.tx, source, sender, &content, &key, publisher).await?;
+	let (message, inserted) = Message::append_caused(
+		&mut **access.tx,
+		source,
+		sender,
+		&content,
+		&key,
+		publisher,
+		state.cause(),
+	)
+	.await?;
 	if inserted && let NoticeOrigin::Requester(original) = origin {
 		crate::apps::workspaces::models::ChannelAttachment::copy_message(
 			&mut **access.tx,
@@ -1594,7 +1603,7 @@ pub(super) async fn participate(
 		}
 	}
 	let request = if op == "topology_request" {
-		let (message, _) = Message::append_keyed(
+		let (message, _) = Message::append_caused(
 			&mut **access.tx,
 			run.thread_id,
 			&run.metadata()
@@ -1602,6 +1611,7 @@ pub(super) async fn participate(
 			text,
 			&format!("team-request:{key}"),
 			Some(run.id),
+			state.cause(),
 		)
 		.await?;
 		f.store
@@ -1789,13 +1799,14 @@ pub(super) async fn participate(
 		} else {
 			format!("team-result:{key}")
 		};
-		let (message, _) = Message::append_keyed(
+		let (message, _) = Message::append_caused(
 			&mut **access.tx,
 			run.thread_id,
 			&sender,
 			text,
 			&publication_key,
 			Some(run.id),
+			state.cause(),
 		)
 		.await?;
 		crate::store::Store::insert_output_in(
@@ -1896,7 +1907,7 @@ pub(super) async fn participate(
 		}
 	}
 	for thread in posts.into_keys() {
-		let (message, _) = Message::append_keyed(
+		let (message, _) = Message::append_caused(
 			&mut **access.tx,
 			thread,
 			&run.metadata()
@@ -1904,6 +1915,7 @@ pub(super) async fn participate(
 			text,
 			&format!("team-post:{key}:{thread}"),
 			Some(run.id),
+			state.cause(),
 		)
 		.await?;
 		crate::store::Store::insert_output_in(

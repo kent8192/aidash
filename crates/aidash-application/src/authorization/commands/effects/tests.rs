@@ -1111,6 +1111,9 @@ async fn audit_effects_bind_the_saved_task_grant_and_admission_without_protected
 async fn history_rechecks_disclosure_for_every_stored_message(mut scope: Scope) {
 	scope.history = (10..12)
 		.map(|id| Message {
+			causing_event: None,
+			dedup_key: None,
+			trace_id: None,
 			id: Uuid::from_u128(id),
 			thread_id: scope.task.thread_id,
 			sender: "human@aidash://peer".into(),

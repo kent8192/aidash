@@ -18,12 +18,17 @@ pub(super) async fn stream(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Re
 	)
 	.fetch_one(tx)
 	.await?;
+	let local_card = row
+		.try_get::<Option<Uuid>>("card_thread_id")?
+		.unwrap_or(thread);
+	let trace = nodes::arrival_in(tx, local_card)
+		.await?
+		.and_then(|route| route.trace_id)
+		.unwrap_or(local_card);
 	Ok(Stream {
 		tenant: row.try_get("tenant")?,
 		node: row.try_get("node")?,
-		card: row
-			.try_get::<Option<Uuid>>("card_thread_id")?
-			.unwrap_or(thread),
+		card: trace,
 		subnode: thread,
 	})
 }
@@ -112,6 +117,16 @@ pub(crate) async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Resu
 }
 
 impl Saved {
+	pub(super) fn cause(&self) -> Option<(i64, &str, Uuid)> {
+		let seq = self.state.sequence;
+		let key = self
+			.state
+			.seen
+			.iter()
+			.find_map(|(k, n)| (*n == seq).then_some(k.as_str()))?;
+		Some((i64::try_from(seq).ok()?, key, self.state.trace_id?))
+	}
+
 	pub(crate) async fn append(
 		&mut self,
 		tx: &mut dyn TransactionExecutor,
