@@ -767,16 +767,28 @@ async fn a_command_still_running_while_cancelling_stays_cancelling() {
 	assert_eq!(repository.operation.lock().unwrap().state, "cancelling");
 }
 
+/// A Run that ended reports RUN_NOT_ACTIVE even when admission is also off.
+#[rstest::rstest]
+#[case::run_finished(true, false, "RUN_NOT_ACTIVE")]
+#[case::admission_disabled(false, true, "CAPABILITIES_DISABLED")]
+#[case::run_finished_with_admission_off(true, true, "RUN_NOT_ACTIVE")]
 #[tokio::test]
-async fn a_command_of_a_finished_run_that_never_started_is_cancelled_without_the_runner() {
+async fn a_prepared_command_is_cancelled_without_the_runner(
+	#[case] run_finished: bool,
+	#[case] admission_disabled: bool,
+	#[case] code: &str,
+) {
 	let mut prepared = operation(SHELL, "prepared");
-	prepared.run_finished = true;
+	prepared.run_finished = run_finished;
+	prepared.admission_disabled = admission_disabled;
 	let (repository, runtime) = repository(prepared);
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	assert!(runtime.calls().is_empty());
 	let saved = repository.operation.lock().unwrap().clone();
 	assert_eq!(saved.state, "cancelled");
 	assert_eq!(saved.result["effects_may_have_occurred"], false);
+	assert_eq!(saved.result["termination_confirmed"], true);
+	assert_eq!(saved.result["error"]["code"], code);
 }
 
 /// The rollback contract: with admission off, reconciliation stops the
@@ -827,9 +839,20 @@ fn unsent() -> (Repository, Arc<Runtime>) {
 	(repository, runtime)
 }
 
+#[rstest::rstest]
+#[case::cancelling("cancelling", false)]
+#[case::admission_disabled("submitted", true)]
 #[tokio::test]
-async fn a_cancelled_command_the_runner_refused_never_ran() {
+async fn a_cancelled_command_the_runner_refused_never_ran(
+	#[case] state: &str,
+	#[case] admission_disabled: bool,
+) {
 	let (repository, runtime) = unsent();
+	{
+		let mut operation = repository.operation.lock().unwrap();
+		operation.state = state.into();
+		operation.admission_disabled = admission_disabled;
+	}
 	*runtime.refusal.lock().unwrap() = Some(CommandRefusal {
 		refused: true,
 		status: None,

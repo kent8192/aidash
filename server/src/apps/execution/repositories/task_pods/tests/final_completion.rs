@@ -140,7 +140,7 @@ impl Family {
 	}
 }
 
-async fn running(
+pub(super) async fn running(
 	store: &Store,
 	scope: &TenancyScope,
 	thread: Uuid,

@@ -175,7 +175,7 @@ async fn authority_withdrawal_before_dispatch_leaves_the_execution_scope_usable(
 #[rstest::fixture]
 async fn extraction_queue_fixture(
 	#[future] capability_fixture: CoreFixture,
-) -> (CoreFixture, String) {
+) -> (CoreFixture, String, Vec<u8>) {
 	let mut c = Box::pin(capability_fixture).await;
 	// Distinct content per file: the same content would return one Reference.
 	let original = |index: usize| format!("%PDF-private original {index}").into_bytes();
@@ -191,12 +191,13 @@ async fn extraction_queue_fixture(
 		.await;
 		assert_eq!(status, 200, "{credential}");
 		let token = credential["token"].as_str().unwrap();
+		let bytes = original(index);
 		let (status, added) = tus_reference(
 			&c.app,
 			token,
 			&format!("record-{index}.txt"),
 			"text/plain",
-			&original(index),
+			&bytes,
 		)
 		.await;
 		assert_eq!(status, 200, "{added}");
@@ -206,41 +207,22 @@ async fn extraction_queue_fixture(
 			id,
 			path,
 			credential["credential"]["id"].as_str().unwrap().to_owned(),
+			bytes,
 		));
 	}
-	// Revoke the credentials of the actual first scheduling batch without
-	// rewriting/reordering its reference rows. The ninth upload stays valid.
-	let first: Vec<Uuid> = sqlx::query_scalar(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("core_records"))
-			.and_where(Expr::col(Alias::new("kind")).eq("reference"))
-			.and_where(Expr::col(Alias::new("state")).eq("extracting"))
-			.limit(8)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(first.len(), 8);
-	let last = uploads
-		.iter()
-		.find(|(id, _, _)| !first.contains(id))
-		.unwrap()
-		.1
-		.clone();
-	for (id, _, credential) in uploads {
-		if first.contains(&id) {
-			let (status, revoked) = common::BrowserMapping::new(&c.f, "acme", "alice")
-				.await
-				.send(
-					"POST",
-					&format!("/api/authorization/acme/credentials/{credential}/revoke"),
-					json!({}),
-				)
-				.await;
-			assert_eq!(status, 200, "{revoked}");
-		}
+	// Extraction scans ascending Reference IDs in batches of eight.
+	uploads.sort_unstable_by_key(|(id, _, _, _)| *id);
+	let (_, path, _, expected_bytes) = uploads.pop().unwrap();
+	for (_, _, credential, _) in uploads {
+		let (status, revoked) = common::BrowserMapping::new(&c.f, "acme", "alice")
+			.await
+			.send(
+				"POST",
+				&format!("/api/authorization/acme/credentials/{credential}/revoke"),
+				json!({}),
+			)
+			.await;
+		assert_eq!(status, 200, "{revoked}");
 	}
 	// Valid undispatched work can finish rollback without a runtime. Stale
 	// credentials must not monopolize the first eight extraction queue slots.
@@ -248,7 +230,7 @@ async fn extraction_queue_fixture(
 	profile.admission = false;
 	c.f.store.capabilities = Runtime::new(profile).unwrap();
 	c.app.context.set_singleton(c.f.clone());
-	(c, last)
+	(c, path, expected_bytes)
 }
 
 #[rstest::rstest]
@@ -256,9 +238,9 @@ async fn extraction_queue_fixture(
 async fn stale_extraction_credentials_do_not_starve_later_uploads(
 	#[future]
 	#[from(running_extraction_queue_fixture)]
-	extraction_queue_fixture: (CoreFixture, String, CapabilityWorker),
+	extraction_queue_fixture: (CoreFixture, String, Vec<u8>, CapabilityWorker),
 ) {
-	let (c, path, worker) = Box::pin(extraction_queue_fixture).await;
+	let (c, path, expected_bytes, worker) = Box::pin(extraction_queue_fixture).await;
 	let stop = worker.stop.clone();
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
 	let finished = loop {
@@ -287,8 +269,8 @@ async fn stale_extraction_credentials_do_not_starve_later_uploads(
 	assert_eq!(status, 200, "{original}");
 	assert_eq!(
 		STANDARD.decode(original["data"].as_str().unwrap()).unwrap(),
-		b"%PDF-private original 8",
-		"the last of the nine uploads"
+		expected_bytes,
+		"the original bytes of the Reference outside the first extraction batch"
 	);
 	c.close().await;
 }
@@ -423,10 +405,10 @@ async fn running_withdrawn_operation_fixture(
 
 #[rstest::fixture]
 async fn running_extraction_queue_fixture(
-	#[future] extraction_queue_fixture: (CoreFixture, String),
+	#[future] extraction_queue_fixture: (CoreFixture, String, Vec<u8>),
 	worker_control: WorkerControl,
-) -> (CoreFixture, String, CapabilityWorker) {
-	let (c, path) = Box::pin(extraction_queue_fixture).await;
+) -> (CoreFixture, String, Vec<u8>, CapabilityWorker) {
+	let (c, path, expected_bytes) = Box::pin(extraction_queue_fixture).await;
 	let worker = CapabilityWorker {
 		stop: worker_control.stop,
 		handle: tokio::spawn(aidash_server::capabilities::operations::run(
@@ -434,7 +416,7 @@ async fn running_extraction_queue_fixture(
 			worker_control.receiver,
 		)),
 	};
-	(c, path, worker)
+	(c, path, expected_bytes, worker)
 }
 
 #[rstest::rstest]

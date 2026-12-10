@@ -787,6 +787,10 @@ _Avoid_: Context (unqualified), saved context, prompt history
 The versioned rule, fixed with a Run's Binding snapshot, that decides how an oversized Context Projection is reduced: first by Offloaded Results, then by the Summary Stage, and the Run pauses only when neither makes the request fit. No model decides what is kept.
 _Avoid_: Compaction settings, compactor config
 
+**Compaction Threshold**:
+The Request Estimate above which a Run reduces its Context Projection. The estimate includes Reply Room, and the threshold can rise to fit required request content within the model's context window.
+_Avoid_: Model context window, provider token count
+
 **Reply Room**:
 The part of the context window compaction keeps free for the model’s reply. It is a quarter of the window, up to the model’s maximum output. The reply can use all the space the input leaves.
 
@@ -1183,6 +1187,10 @@ _Avoid_: sandbox, overlay, working copy, Working Area (removed), scratch directo
 **Space Base** (#1240):
 The content of a Scratch Space that every Task in it sees, read-only: what completed Tasks Folded there, on top of the Space's image. A Task sees the version that was current when it started, and takes in newer changes it did not touch itself at the start of each Stint.
 _Avoid_: shared directory, base image (the image alone), snapshot (fine in prose)
+
+**Stint Rebase** (#1426):
+Taking newer Space Base changes into a Task Layer at the start of a Stint. When it cannot run, the Task stays pinned to its previous Space Base and the Rebase is retried at the next Stint. Fold is the opposite direction: a completed Task's changes going into the Space Base.
+_Avoid_: stint fold
 
 **Shared Directory** (#1240):
 The directory of a Scratch Space (`/work/shared`) that Tasks choose to write when they mean to share something, such as a common clone or tool. What a Task writes there reaches the Space Base when the Task completes, and the last Task to complete wins; it is never shared while Tasks run.
