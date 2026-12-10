@@ -175,6 +175,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "decision_evidence"
 		| "generation_usage"
 		| "human_requests"
+	| "external_agent_exchanges"
 		| "inference_attempts"
 		| "invocations"
 		| "run_inputs"

@@ -173,6 +173,7 @@ pub const TABLES: &[Table] = &[
 	table("execution", "agent_plugin_data", TenantOwned),
 	table("execution", "egress_scope_events", TenantOwned),
 	table("execution", "egress_scope_refusals", TenantOwned),
+	table("execution", "external_agent_exchanges", TenantOwned),
 	table("execution", "core_quotas", TenantOwned),
 	// The Deployment's row and Deployment Administrators' per-Tenant overrides (#1168).
 	named("execution", "core_capacity_limits"),
