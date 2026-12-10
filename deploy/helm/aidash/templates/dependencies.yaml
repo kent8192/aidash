@@ -1,0 +1,117 @@
+{{- $settings := .Values.workloadCertificates -}}
+{{- if not $settings.environmentRelease -}}
+{{- range $role := list "postgres" "nats" }}
+{{- if not (index $settings (printf "%sService" $role)) }}
+{{- $name := printf "%s-%s" $.Release.Name $role }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: {{ $name }} }
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata: { name: {{ $name }} }
+spec:
+  clusterIP: None
+  selector: { app.kubernetes.io/instance: {{ $.Release.Name | quote }}, aidash.run/dependency: {{ $role }} }
+  ports: [{ name: client, port: {{ ternary 5432 4222 (eq $role "postgres") }} }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: {{ $name }} }
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  updateStrategy: { type: RollingUpdate }
+  selector:
+    matchLabels: { app.kubernetes.io/instance: {{ $.Release.Name | quote }}, aidash.run/dependency: {{ $role }} }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/instance: {{ $.Release.Name | quote }}, aidash.run/dependency: {{ $role }} }
+    spec:
+      hostNetwork: false
+      serviceAccountName: {{ $name }}
+      securityContext: { fsGroup: 10001 }
+      {{- with $.Values.image.pullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        {{- include "aidash.materialVolumes" $ | nindent 8 }}
+        - {{ include "aidash.enrolmentVolume" $ | nindent 10 | trim }}
+      containers:
+        - name: {{ $role }}
+          image: {{ index $settings (printf "%sImage" $role) | quote }}
+          env:
+            - { name: AIDASH_CELL, value: {{ $settings.cell | quote }} }
+            - { name: AIDASH_ISSUER_HOST, value: {{ printf "%s-workload-issuer" $.Release.Name | quote }} }
+            - { name: AIDASH_DEPLOYMENT_ID, value: {{ $.Values.deployment.id | quote }} }
+            - { name: AIDASH_ACTIVATION_NAMESPACE, value: {{ $.Values.activation.namespace | quote }} }
+            {{- if eq $role "postgres" }}
+            - { name: POSTGRES_USER, value: aidash }
+            - { name: POSTGRES_DB, value: {{ $settings.databaseName | quote }} }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+            {{- end }}
+          {{- if eq $role "postgres" }}
+          args: ["-c", {{ printf "max_connections=%s" (include "aidash.databaseMaxConnections" $) | quote }}, "-c", {{ printf "shared_buffers=%dMB" (int $.Values.database.sharedBuffersMiB) | quote }}]
+          {{- end }}
+          ports: [{ name: client, containerPort: {{ ternary 5432 4222 (eq $role "postgres") }} }]
+          readinessProbe: { tcpSocket: { port: client } }
+          volumeMounts:
+            {{- include "aidash.materialMounts" $ | nindent 12 }}
+            - {{ include "aidash.enrolmentMount" $ | nindent 14 | trim }}
+            - { name: data, mountPath: {{ ternary "/var/lib/postgresql/data" "/data" (eq $role "postgres") }} }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: {{ index $settings (printf "%sSize" $role) | quote }} } }
+{{- if $.Values.highAvailability.enabled }}
+---
+{{ include "aidash.highAvailability" (dict "name" $name "seconds" $.Values.highAvailability.afterNodeUnreachableSeconds) }}
+{{- end }}
+{{- end }}
+{{- end }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ printf "%s-migrate-%d" .Release.Name .Release.Revision }}
+spec:
+  backoffLimit: 8
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels: { app.kubernetes.io/instance: {{ .Release.Name | quote }}, app.kubernetes.io/component: migration, aidash.run/metadata-server: allowed }
+    spec:
+      hostNetwork: false
+      serviceAccountName: {{ .Release.Name }}-aidash-migration
+      securityContext: { fsGroup: 10001 }
+      restartPolicy: Never
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        {{- include "aidash.materialVolumes" . | nindent 8 }}
+        - { name: issuer, configMap: { name: {{ .Release.Name }}-workload-issuer } }
+        {{- if not $settings.kmsVersion }}
+        - { name: root, secret: { secretName: {{ $settings.rootKeySecret | quote }} } }
+        {{- end }}
+      containers:
+        - name: migration
+          image: {{ ternary (printf "%s@%s" .Values.image.repository .Values.image.digest) (printf "%s:%s" .Values.image.repository .Values.image.tag) (ne .Values.image.digest "") | quote }}
+          command: [sh, -ec, "aidash migrate && aidash activation-provision"]
+          envFrom: [{ secretRef: { name: {{ .Values.server.existingSecret | default .Values.existingSecret | quote }} } }]
+          env:
+            - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" . "role" "aidash_owner") | quote }} }
+            - { name: NATS_URL, value: {{ include "aidash.workloadNatsURL" . | quote }} }
+            - { name: AIDASH_DEPLOYMENT_ID, value: {{ .Values.deployment.id | quote }} }
+            - { name: AIDASH_ACTIVATION_NAMESPACE, value: {{ .Values.activation.namespace | quote }} }
+            - { name: AIDASH_WORKLOAD_ISSUER_FILE, value: /run/aidash/issuer/issuer.json }
+          volumeMounts:
+            {{- include "aidash.materialMounts" . | nindent 12 }}
+            - { name: issuer, mountPath: /run/aidash/issuer, readOnly: true }
+            {{- if not $settings.kmsVersion }}
+            - { name: root, mountPath: /run/aidash/root, readOnly: true }
+            {{- end }}
+{{- end }}

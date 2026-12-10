@@ -203,6 +203,7 @@ spec:
             - secretRef: { name: {{ $secret | quote }} }
           env:
             - { name: AIDASH_DEPLOYMENT_ID, value: {{ $id | quote }} }
+            - { name: NATS_URL, value: {{ include "aidash.workloadNatsURL" $ | quote }} }
             - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $ "role" (printf "aidash_%s" $role)) | quote }} }
             - { name: AIDASH_SHARED_TASK_PODS_ALLOWED, value: {{ $.Values.execution.pods.allowSharedTaskPods | quote }} }
             {{- if $.Values.memoryRecovery.protection.required }}

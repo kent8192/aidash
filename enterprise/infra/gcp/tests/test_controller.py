@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backup
 import controller
 from cloud import Terraform as NativeTerraform, operation_budget
-from kubefake import PROJECT, FakeCluster
+from kubefake import PROJECT, WORKLOAD_ROOT, FakeCluster
 from policy import IMAGE_KINDS, Refused, transition
 
 
@@ -169,7 +169,7 @@ class CloudFixture:
             key: dict(
                 namespace="aidash-" + key,
                 hostname=f"{key}.aidash.run",
-                runtime_secret=key,
+                runtime_secret=key, workload_root=WORKLOAD_ROOT,
                 server_service_account=f"{key}-server@{PROJECT}.iam.gserviceaccount.com",
                 egress_service_account=f"{key}-egress@{PROJECT}.iam.gserviceaccount.com",
                 worker_service_account=f"{key}-worker@{PROJECT}.iam.gserviceaccount.com",
@@ -455,10 +455,11 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         runtime = self.kube.secret("aidash-test", "app-runtime")
         tokens = self.kube.secret("aidash-test", "aidash-identity")
         # Servers log in as the role row-level security binds, never as the superuser.
-        self.assertEqual(runtime["DATABASE_URL"], f"postgres://aidash_server:{tokens['server']}@env-environment-postgres:5432/aidash_a")
+        self.assertNotIn("DATABASE_URL", runtime)
         self.assertEqual(runtime["AIDASH_OIDC_PUBLIC_ORIGIN"], "https://test.aidash.run")
-        self.assertNotIn(tokens["database"], json.dumps(list(self.kube.releases.values())))
-        self.assertEqual(self.kube.secret("aidash-test", "env-postgres")["POSTGRES_PASSWORD"], tokens["database"])
+        self.assertEqual(set(tokens), {"api"})
+        self.assertEqual(app["workloadCertificates"]["kmsVersion"], WORKLOAD_ROOT["kms_version"])
+        self.assertIsNone(self.kube.get("secret", "env-postgres", "aidash-test"))
         # Retained identity is generated once and never regenerated.
         self.request(action="resume", sha="b" * 40)
         self.reconcile()

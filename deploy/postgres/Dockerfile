@@ -74,6 +74,7 @@ FROM extensions AS runtime
 COPY scripts/init-db.sql /docker-entrypoint-initdb.d/01-databases.sql
 COPY --chmod=0755 deploy/postgres/init-roles.sh /docker-entrypoint-initdb.d/02-roles.sh
 RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl && rm -rf /var/lib/apt/lists/*
+RUN install -d -o 10001 -g 10001 /run/aidash/trust
 COPY runner/workload_enrol.py /opt/aidash/workload_enrol.py
 COPY deploy/postgres/start.py /opt/aidash/postgres.py
 COPY deploy/postgres/workload-roles.sql /usr/local/share/aidash/workload-roles.sql

@@ -3,7 +3,6 @@
 # See enterprise/LICENSE.
 
 {{- $name := include "environment.name" . -}}
-{{- $secret := required "postgres.existingSecret is required" .Values.postgres.existingSecret -}}
 {{- $memory := .Values.postgres.resources.limits.memory | toString -}}
 {{- if not (regexMatch "^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+|[KMGTPE]i|[numkMGTPE])?$" $memory) -}}
   {{- fail "postgres.resources.limits.memory must be a positive Kubernetes memory quantity" -}}
@@ -28,6 +27,11 @@
 {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString $settings.image)) -}}{{ fail (printf "%s.image must be pinned by digest: it runs with the retained %s volume" $role $role) }}{{- end }}
 ---
 apiVersion: v1
+kind: ServiceAccount
+metadata: { name: {{ $name }}-{{ $role }} }
+automountServiceAccountToken: false
+---
+apiVersion: v1
 kind: Service
 metadata:
   name: {{ $name }}-{{ $role }}
@@ -50,6 +54,15 @@ spec:
     metadata:
       labels: { aidash.run/dependency: {{ $role }}, app.kubernetes.io/instance: {{ $.Release.Name | quote }} }
     spec:
+      serviceAccountName: {{ $name }}-{{ $role }}
+      securityContext: { fsGroup: 10001 }
+      volumes:
+        - { name: workload, emptyDir: { medium: Memory } }
+        - { name: workload-trust, configMap: { name: app-workload-trust } }
+        - name: enrolment
+          projected:
+            sources:
+              - serviceAccountToken: { path: token, audience: {{ printf "aidash-workload-issuer:%s:app" $.Release.Namespace | quote }}, expirationSeconds: 600 }
       hostNetwork: false
       automountServiceAccountToken: false
       nodeSelector: {{ toYaml $.Values.nodeSelector | nindent 8 }}
@@ -60,22 +73,30 @@ spec:
           image: {{ $settings.image | quote }}
           ports: [{ name: client, containerPort: {{ ternary 5432 4222 (eq $role "postgres") }} }]
           resources: {{ toYaml $settings.resources | nindent 12 }}
+          volumeMounts:
+            - { name: workload, mountPath: /run/aidash/workload }
+            - { name: workload-trust, mountPath: /run/aidash/trust, readOnly: true }
+            - { name: enrolment, mountPath: /run/aidash/enrolment, readOnly: true }
+            - { name: data, mountPath: {{ ternary "/var/lib/postgresql/data" "/data" (eq $role "postgres") }} }
+          env:
+            - { name: AIDASH_ISSUER_HOST, value: app-workload-issuer }
+            - { name: AIDASH_DEPLOYMENT_ID, value: {{ $.Values.deploymentId | quote }} }
+            {{- if eq $role "postgres" }}
+            - { name: POSTGRES_USER, value: aidash }
+            - { name: POSTGRES_DB, value: aidash_a }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+            {{- end }}
           {{- if eq $role "postgres" }}
-          envFrom: [{ secretRef: { name: {{ $secret | quote }} } }]
           args:
             - "-c"
             - {{ printf "shared_buffers=%dMB" $sharedMiB | quote }}
             - "-c"
             - {{ printf "max_connections=%d" $maxConnections | quote }}
-          env: [{ name: PGDATA, value: /var/lib/postgresql/data/pgdata }]
           readinessProbe:
             exec: { command: [sh, -ec, 'pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'] }
             periodSeconds: 5
-          volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }]
           {{- else }}
-          args: [-js, -sd, /data]
           readinessProbe: { tcpSocket: { port: client }, periodSeconds: 5 }
-          volumeMounts: [{ name: data, mountPath: /data }]
           {{- end }}
   volumeClaimTemplates:
     - metadata:

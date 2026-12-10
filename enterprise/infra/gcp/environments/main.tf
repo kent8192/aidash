@@ -50,6 +50,7 @@ output "environments" {
     node_pool              = m.node_pool
     hostname               = m.hostname
     runtime_secret         = m.runtime_secret
+    workload_root          = lookup(var.workload_roots, id, null)
     server_service_account = m.server_service_account
     worker_service_account = m.worker_service_account
     egress_service_account = m.egress_service_account
@@ -70,3 +71,12 @@ output "managed_configuration" {
 
 output "byok_project_id" { value = var.byok_project_id }
 output "secret_prefix" { value = { for id, m in module.environment : id => m.secret_prefix } }
+
+# Server and migration KSAs use this one GSA. Worker, gateways and node GSAs
+# have no signing permission on the Workload root.
+resource "google_kms_crypto_key_iam_member" "workload_signer" {
+  for_each      = { for id, root in var.workload_roots : id => root if contains(keys(module.environment), id) }
+  crypto_key_id = split("/cryptoKeyVersions/", each.value.kms_version)[0]
+  role          = "roles/cloudkms.signer"
+  member        = "serviceAccount:${module.environment[each.key].server_service_account}"
+}

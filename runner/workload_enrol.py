@@ -35,6 +35,8 @@ def openssl(*args, data=None):
 def start_key(path):
     key = secrets.token_hex(32)
     publish(path, key.encode())
+    # The issuer has a read-only mount of this per-Workload volume and a different UID.
+    path.chmod(0o644)
     return key
 
 

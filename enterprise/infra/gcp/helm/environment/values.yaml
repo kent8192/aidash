@@ -30,6 +30,7 @@ tolerations:
 # policy when both are installed in one namespace.
 metadataServerEgress:
   enabled: true
+deploymentId: aidash://default
 storage:
   # Cluster-wide Retain/WaitForFirstConsumer class ensured by the lifecycle controller.
   className: aidash-retain

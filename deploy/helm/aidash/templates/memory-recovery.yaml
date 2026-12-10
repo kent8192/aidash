@@ -2,7 +2,7 @@
 {{- $gcip := "" -}}
 {{- if not (kindIs "invalid" .Values.gcip.settings) -}}{{- $gcip = include "aidash.gcip" . -}}{{- end -}}
 {{- if $p.required -}}
-{{- if or (empty .Values.memoryRecovery.existingClaim) (empty $p.historyBucket) (empty $p.archiveBucket) (empty $p.existingSecret) -}}
+{{- if or (empty .Values.memoryRecovery.existingClaim) (empty $p.historyBucket) (empty $p.archiveBucket) -}}
 {{- fail "protected memory requires a ledger claim, distinct history/archive buckets and a maintenance Secret" -}}
 {{- end -}}
 {{- if eq $p.historyBucket $p.archiveBucket -}}{{ fail "memory history and body archives require separate buckets" }}{{- end -}}
@@ -81,8 +81,6 @@ spec:
                 - {{ ternary "backup-all" "prune-remote" (eq $role "backup") }}
                 - --directory
                 - {{ $root.Values.memoryRecovery.directory | quote }}
-              envFrom:
-                - secretRef: { name: {{ $p.existingSecret | quote }} }
               env:
                 - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $root "role" "aidash_memory_recovery") | quote }} }
                 - { name: AIDASH_DEPLOYMENT_ID, value: {{ $root.Values.deployment.id | quote }} }

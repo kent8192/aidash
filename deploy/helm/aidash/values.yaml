@@ -293,7 +293,6 @@ execution:
     # Build from the trusted ref, never the deployed PR source.
     image: aidash-runner:0.1.0
     existingSecret: ""
-    tokenKey: AIDASH_CORE_RUNNER_TOKEN
     # A NetworkPolicy admits Runner :8949 only from this release's server,
     # worker and migration Pods plus these same-namespace Pod label sets.
     ingress:
@@ -436,6 +435,10 @@ workloadServiceAccountAnnotations: {}
 # Root material is provisioned for the Deployment. Only server and migration
 # mount the private key. With KMS the descriptor names an immutable key version.
 workloadCertificates:
+  postgresImage: aidash-postgres:17-pg-jsonschema-0.3.4
+  natsImage: aidash-nats:2.12.15
+  postgresSize: 10Gi
+  natsSize: 2Gi
   cell: default
   rootKeySecret: workload-root-key
   kmsVersion: ""

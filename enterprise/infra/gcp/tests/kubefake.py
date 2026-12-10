@@ -11,6 +11,8 @@ import json
 from cloud import bounded_timeout
 
 PROJECT = "aidash-fixture"
+WORKLOAD_ROOT = {"kms_version": "projects/fixture/locations/us/keyRings/workload/cryptoKeys/root/cryptoKeyVersions/1",
+                 "certificate_pem": "fixture-public-root"}
 KINDS = {
     "persistentvolume": "pv", "persistentvolumes": "pv",
     "persistentvolumeclaim": "pvc", "persistentvolumeclaims": "pvc",
@@ -275,7 +277,7 @@ class FakeCluster:
                 step = "legacy_ownership"
             elif "pgroonga" in sql:
                 step = "pgroonga"
-            elif "aidash_owner" in sql:
+            elif "workload-roles.sql" in sql:
                 step = "database_roles"
             else:
                 step = "observer_role"

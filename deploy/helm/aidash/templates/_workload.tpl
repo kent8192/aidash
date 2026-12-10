@@ -148,3 +148,9 @@ readOnly: true
 {{- $service := default (printf "%s-postgres.%s.svc" $prefix .root.Release.Namespace) $config.postgresService -}}
 {{- printf "postgres://%s@%s:5432/%s?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key" .role $service $config.databaseName -}}
 {{- end -}}
+
+{{- define "aidash.workloadNatsURL" -}}
+{{- $settings := .Values.workloadCertificates -}}
+{{- $prefix := ternary (printf "%s-environment" $settings.environmentRelease) .Release.Name (ne $settings.environmentRelease "") -}}
+{{- printf "tls://%s:4222" (default (printf "%s-nats.%s.svc" $prefix .Release.Namespace) $settings.natsService) -}}
+{{- end -}}

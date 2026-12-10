@@ -37,10 +37,8 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 	let url = context
 		.option("database")
 		.ok_or_else(|| Error::Invalid("migration database is required".into()))?;
-	if !crate::database::workload::reachable(url).await? {
-		return Err(Error::Unavailable(
-			"migration database is unreachable".into(),
-		));
+	while !crate::database::workload::reachable(url).await? {
+		tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 	}
 	let connection = DatabaseConnection::connect_postgres_or_create(url)
 		.await

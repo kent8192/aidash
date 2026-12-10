@@ -7,7 +7,6 @@
 
 import os
 from pathlib import Path
-import secrets
 import subprocess
 import sys
 import time
@@ -52,8 +51,8 @@ def check_memory_role(container):
             raise AssertionError(f"memory login boundary: {sql!r}: {result.stderr}")
         return result.stdout.strip()
     psql("CREATE TABLE memory_role_fixture (id integer PRIMARY KEY, body text); INSERT INTO memory_role_fixture VALUES (1, 'retained');")
-    psql(memory_role_sql(secrets.token_hex(32), database))
-    psql(memory_role_sql(secrets.token_hex(32), database))  # idempotent grants and guards
+    psql(memory_role_sql(database))
+    psql(memory_role_sql(database))  # idempotent grants and guards
     assert psql("BEGIN; SELECT body FROM memory_role_fixture FOR SHARE; COMMIT;", MEMORY_ROLE).splitlines()[1] == "retained"
     for statement in ("UPDATE memory_role_fixture SET id = id", "UPDATE memory_role_fixture SET body = 'rewritten'",
                       "DELETE FROM memory_role_fixture", "INSERT INTO memory_role_fixture VALUES (2, 'added')",

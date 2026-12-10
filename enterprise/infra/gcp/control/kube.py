@@ -103,7 +103,7 @@ GCIP_KEYS = {
     "providers", "password_sign_up", "auth_helper", "sign_in_domains", "mfa_mandatory",
     "session_absolute_seconds", "session_idle_seconds",
 }
-IDENTITY_TOKENS = ("database", "api", "runner", "owner", "server", "memory-recovery")
+IDENTITY_TOKENS = ("api",)
 # Migrations log in as the owner of every table. Servers and workers log in as a
 # role that holds only DML, so row-level security binds it (#262). The bootstrap
 # superuser (the "database" token) only provisions these roles and extensions.
@@ -367,13 +367,9 @@ def identity_tokens(cluster, namespace):
             name: secrets.token_hex(32) for name in IDENTITY_TOKENS
         }, environment=False))
         value = cluster.get("secret", "aidash-identity", namespace)
-    tokens = {key: base64.b64decode(data).decode() for key, data in value["data"].items()}
-    missing = [name for name in IDENTITY_TOKENS if name not in tokens]
-    if missing:
-        # An Environment created before a token existed gains it once; existing
-        # tokens are kept. The resourceVersion precondition makes a concurrent
-        # addition fail instead of being replaced.
-        tokens.update({name: secrets.token_hex(32) for name in missing})
+    tokens = {name: base64.b64decode(value["data"][name]).decode() if name in value["data"]
+              else secrets.token_hex(32) for name in IDENTITY_TOKENS}
+    if set(value["data"]) != set(tokens):
         manifest = secret(namespace, "aidash-identity", tokens, environment=False)
         manifest["metadata"]["resourceVersion"] = value["metadata"]["resourceVersion"]
         cluster.apply(manifest)
@@ -732,17 +728,14 @@ def materialize(cluster, identity, project, output, runtime):
     if gcip is None and (not external.get("AIDASH_OIDC_CLIENT_ID") or not external.get("AIDASH_OIDC_CLIENT_SECRET")):
         raise Refused("Google OAuth client configuration is required")
     provider = provider_settings(output.get("provider_credentials"), external)
+    root = output.get("workload_root") or {}
+    if not root.get("kms_version") or not root.get("certificate_pem"):
+        raise Refused("Provision the Environment's Workload root certificate and immutable KMS key version before deploy")
+    cluster.apply({"apiVersion": "v1", "kind": "ConfigMap",
+                   "metadata": {"name": "app-workload-trust", "namespace": namespace},
+                   "data": {"ca.pem": root["certificate_pem"]}})
     tokens = identity_tokens(cluster, namespace)
-    server = f"postgres://{SERVER_ROLE}:{tokens['server']}@env-environment-postgres:5432/{DATABASE}"
-    # Only the migration Job receives the owner's login; servers never do.
-    owner = f"postgres://{OWNER_ROLE}:{tokens['owner']}@env-environment-postgres:5432/{DATABASE}"
-    values = dict(
-        external,
-        DATABASE_URL=server,
-        NATS_URL="nats://env-environment-nats:4222",
-        AIDASH_API_TOKEN=tokens["api"],
-        AIDASH_CORE_RUNNER_TOKEN=tokens["runner"],
-    )
+    values = dict(external, AIDASH_API_TOKEN=tokens["api"])
     if identity != PRODUCTION:
         # Every non-production pod reads this Secret through `envFrom`, and the
         # migration Job copies the server template. Enabling it here reaches
@@ -755,15 +748,6 @@ def materialize(cluster, identity, project, output, runtime):
         values.update(AIDASH_OIDC_ISSUER="https://accounts.google.com", AIDASH_OIDC_PUBLIC_ORIGIN="https://" + output["hostname"])
     for manifest in (
         secret(namespace, "app-runtime", values),
-        secret(namespace, "app-migration", {"DATABASE_URL": owner}),
-        secret(namespace, "app-memory-recovery", {
-            "DATABASE_URL": f"postgres://{MEMORY_ROLE}:{tokens['memory-recovery']}@env-environment-postgres:5432/{DATABASE}",
-            # Native settings require a Node token and derive a framework key
-            # from it. This isolated value is never admitted by any server.
-            "AIDASH_API_TOKEN": hashlib.sha256(("aidash-memory-maintenance:" + tokens["memory-recovery"]).encode()).hexdigest(),
-        }),
-        secret(namespace, "app-runner", {"AIDASH_CORE_RUNNER_TOKEN": tokens["runner"]}),
-        secret(namespace, "env-postgres", {"POSTGRES_USER": "aidash", "POSTGRES_PASSWORD": tokens["database"], "POSTGRES_DB": DATABASE}),
     ):
         cluster.apply(manifest)
     if common:
@@ -834,14 +818,13 @@ def app_values(cluster, identity, output, release, sha, settings):
         if not all(protection.get(key) for key in ("history_bucket", "archive_bucket", "backup_service_account", "prune_service_account")):
             raise Refused("Home ledger protection infrastructure is incomplete")
         recovery.update(historyBucket=protection["history_bucket"], archiveBucket=protection["archive_bucket"],
-                        existingSecret="app-memory-recovery",
                         backupServiceAccount={"annotations": {"iam.gke.io/gcp-service-account": protection["backup_service_account"]}},
                         pruneServiceAccount={"annotations": {"iam.gke.io/gcp-service-account": protection["prune_service_account"]}})
     return {
         "image": {"repository": repository, "digest": digest},
         "deployment": {"id": "aidash://" + output["runtime_secret"], "endpoint": "https://" + output["hostname"],
                        "settings": deployment_settings(cluster, identity, settings.get("deployment", {"offering": "cloud"}))},
-        "workloadCertificates": {"environmentRelease": "env", "kmsVersion": output.get("workload_root_version", "")},
+        "workloadCertificates": {"environmentRelease": "env", "kmsVersion": output["workload_root"]["kms_version"]},
         "existingSecret": "app-runtime",
         "memoryRecovery": {
             "existingClaim": "memory-recovery",
@@ -879,7 +862,7 @@ def app_values(cluster, identity, output, release, sha, settings):
             # retained like every other Environment disk and deleted only by destroy.
             # The activity collector reads /v1/activity; nothing else outside the
             # application may connect to the Runner.
-            "runner": {"enabled": True, "image": control, "existingSecret": "app-runner",
+            "runner": {"enabled": True, "image": control,
                        "ingress": {"podSelectors": [{"aidash.run/activity": "env"}]},
                        "journal": {"storageClassName": journal_class}},
             "egress": egress(identity, settings["provider"], output),
@@ -895,7 +878,8 @@ def env_values(identity, output, release, settings):
     return {
         "nodeSelector": selector,
         "tolerations": tolerations,
-        "postgres": {"image": image(release, "postgres"), "existingSecret": "env-postgres"},
+        "postgres": {"image": image(release, "postgres")},
+        "deploymentId": "aidash://" + output["runtime_secret"],
         "nats": {"image": image(release, "nats")},
         "edge": {
             "hostname": output["hostname"],
@@ -1219,7 +1203,8 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False):
             mount["mountPath"] = RECOVERY_ROOT
     # The Job, unlike the server, logs in as the owner of every table.
     container["env"] = [item for item in container.get("env", []) if item["name"] != "DATABASE_URL"] + [
-        {"name": "DATABASE_URL", "valueFrom": {"secretKeyRef": {"name": "app-migration", "key": "DATABASE_URL"}}},
+        {"name": "DATABASE_URL", "value": f"postgres://aidash_owner@env-environment-postgres.{namespace}.svc:5432/{DATABASE}"
+         "?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key"},
     ]
     container["command"] = ["/bin/sh", "-ec"]
     container["args"] = [
@@ -1243,8 +1228,7 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False):
     # template keeps the required co-location term for the shared RWO claims;
     # with the writers at zero the Job Pod can only satisfy it by matching it.
     labels = {"app.kubernetes.io/instance": "app", "app.kubernetes.io/component": "migration"}
-    if any(item.get("name") == "AIDASH_MEMORY_RECOVERY_REQUIRED" and item.get("value") == "true" for item in container.get("env", [])):
-        labels["aidash.run/metadata-server"] = "allowed"
+    labels["aidash.run/metadata-server"] = "allowed"
     if template.get("metadata", {}).get("labels", {}).get("aidash.run/co-located") == "true":
         labels["aidash.run/co-located"] = "true"
     # An interrupted reconciliation can leave its Job running. A second one would
@@ -1390,6 +1374,7 @@ def reload(cluster, identity, output, settings):
     for role in ("server", "worker"):
         values.setdefault(role, {})["replicas"] = 0
     cluster.upgrade(namespace, "app", APP_CHART, values)
+    start_bootstrap_issuer(cluster, identity)
     stop_egress(cluster, namespace)
     cluster.scale(namespace, target(identity, RUNNER), 1)
     cluster.rollout(namespace, target(identity, RUNNER))
