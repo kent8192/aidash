@@ -227,6 +227,7 @@ export function ExternalAgentHistory({
               exchange={latest}
               path={path}
               node={node}
+              follow={follow}
               extraction={extraction}
             />
           );
@@ -252,6 +253,7 @@ export function ExternalAgentHistory({
                   exchange={exchange}
                   path={path}
                   node={node}
+                  follow={follow}
                   extraction={extraction}
                   grouped
                 />
@@ -286,12 +288,14 @@ function ExchangeHistory({
   exchange,
   path,
   node,
+  follow,
   extraction,
   grouped = false,
 }: {
   exchange: Exchange;
   path: string;
   node: string;
+  follow: boolean;
   extraction?: Extraction;
   grouped?: boolean;
 }) {
@@ -317,8 +321,12 @@ function ExchangeHistory({
     queryKey: ["external-agent-exchange", node, url],
     queryFn: ({ signal }) => apiFetch<ExchangeDetail>(url, { signal }),
     enabled: open && exchange.record_count > 0,
+    // Findings can be saved while the Run is still live, so poll an open
+    // exchange until they arrive whenever the Run is followed or finished.
     refetchInterval: (query) =>
-      open && extraction && !query.state.data?.findings ? 15_000 : false,
+      open && (follow || extraction) && !query.state.data?.findings
+        ? 15_000
+        : false,
     retry: false,
   });
   const date = exchange.started_at ?? exchange.captured_at;
