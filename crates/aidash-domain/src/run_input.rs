@@ -12,6 +12,10 @@ pub const NODE_QUESTION_PREFIX: &str = "node-handoff-question:";
 /// A team notice wakes a waiting receiver. Context is read on its next working turn.
 pub const TEAM_NOTICE_PREFIX: &str = "team-notice:";
 pub const TEAM_CONTEXT_PREFIX: &str = "team-context:";
+/// The published message of a file exchange on a Topology Thread.
+pub const TEAM_FILE_EXCHANGE_SUFFIX: &str = ":exchange-files";
+/// An already published result explicitly delivered to a planned Task.
+pub const CONFIRMED_PLAN_INPUT_PREFIX: &str = "team-notice:confirmed-plan-input:";
 
 /// An ongoing Task's input bound to an existing composer message.
 pub const CHANNEL_MESSAGE_PREFIX: &str = "channel-message:";
@@ -44,6 +48,26 @@ impl RunInput {
 		self.idempotency_key.starts_with(CHANNEL_MESSAGE_PREFIX)
 			|| self.idempotency_key.starts_with(THREAD_CONTINUATION_PREFIX)
 	}
+
+	/// Match a message returned by the authorized Home read to this input. An
+	/// explicitly delivered result or file exchange keeps its source Thread.
+	pub fn binds_message(&self, run_thread: Uuid, message: &crate::Message) -> bool {
+		if self.message_id != Some(message.id) || self.content != message.content {
+			return false;
+		}
+		if message.thread_id == run_thread {
+			return true;
+		}
+		let key = self.idempotency_key.as_str();
+		self.is_data
+			&& (key == format!("{CONFIRMED_PLAN_INPUT_PREFIX}{}", message.id)
+				|| key.starts_with(TEAM_NOTICE_PREFIX)
+					&& key.ends_with(TEAM_FILE_EXCHANGE_SUFFIX)
+					&& message.idempotency_key.as_deref() == Some(key))
+	}
 }
 
 pub mod remote;
+
+#[cfg(test)]
+mod tests;

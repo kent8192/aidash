@@ -1961,8 +1961,7 @@ impl<'a> Executor<'a> {
 					let record = home.read_record("message", &id.to_string()).await?;
 					let cited = cited_versions(&record);
 					let message: Message = serde_json::from_value(record)?;
-					if message.thread_id != run.thread_id || message.content != input.content
-					{
+					if !input.binds_message(run.thread_id, &message) {
 						return Err(Error::Conflict("run input message binding changed".into()));
 					}
 					if *reference_only {
