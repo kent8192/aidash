@@ -382,29 +382,49 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 			let refused =
 				matches!(&change,Change::Routed(Route::Asked{thread,..}) if thread=="absent");
 			let mut tx = pool.begin(&scope).await.unwrap();
-			let command = Command {
-				sender_task: actor.map(|id| tasks[id]),
-				expected_sequence: i as u64,
-				cause: (i > 0).then_some(i as u64),
-				dedup_key: format!("step-{i}"),
-				trace_id: card,
-				at: chrono::Utc::now(),
-				change,
-			};
-			let Append::Written(event, _) = stream.append(&mut *tx, command, None).await.unwrap()
-			else {
-				panic!("unexpected replay")
-			};
-			if refused {
-				assert!(matches!(event.change, Change::Refused(Refusal::Unlinked)))
-			} else {
-				assert!(
-					!matches!(event.change, Change::Refused(_)),
-					"step {i}: {:?}",
-					event.change
-				);
-			}
-			tx.commit().await.unwrap();
+			batch::scope(async {
+				batch::begin(&mut *tx).await.unwrap();
+				let command = |key: String| Command {
+					sender_task: actor.map(|id| tasks[id]),
+					expected_sequence: i as u64,
+					cause: (i > 0).then_some(i as u64),
+					dedup_key: key,
+					trace_id: card,
+					at: chrono::Utc::now(),
+					change: change.clone(),
+				};
+				if i == 0 {
+					tx.savepoint("discard_proposal").await.unwrap();
+					stream
+						.append(&mut *tx, command("discard".into()), None)
+						.await
+						.unwrap();
+					assert_eq!(stream.rows(&mut *tx).await.unwrap().len(), 1);
+					tx.rollback_to_savepoint("discard_proposal").await.unwrap();
+					tx.release_savepoint("discard_proposal").await.unwrap();
+					assert!(stream.rows(&mut *tx).await.unwrap().is_empty());
+				}
+				let Append::Written(event, _) = stream
+					.append(&mut *tx, command(format!("step-{i}")), None)
+					.await
+					.unwrap()
+				else {
+					panic!("unexpected replay")
+				};
+				if refused {
+					assert!(matches!(event.change, Change::Refused(Refusal::Unlinked)))
+				} else {
+					assert!(
+						!matches!(event.change, Change::Refused(_)),
+						"step {i}: {:?}",
+						event.change
+					);
+				}
+				assert_eq!(stream.committed(&mut *tx).await.unwrap().len(), i);
+				batch::flush(&mut *tx).await.unwrap();
+				tx.commit().await.unwrap();
+			})
+			.await;
 			let mut tx = pool.begin(&scope).await.unwrap();
 			compare_projections(&mut *tx, &stream).await;
 			tx.commit().await.unwrap();
