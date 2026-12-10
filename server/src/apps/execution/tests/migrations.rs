@@ -856,7 +856,10 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0117_merge_topology_and_memory_queries"]);
 	assert_eq!(head("identity"), ["0178_merge_discovery_reads"]);
-	assert_eq!(head("execution"), ["0286_merge_collaboration_execution_heads"]);
+	assert_eq!(
+		head("execution"),
+		["0286_merge_collaboration_execution_heads"]
+	);
 	assert_eq!(
 		head("knowledge"),
 		["0073_merge_topology_and_memory_learning"]
@@ -1377,7 +1380,10 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("execution".to_owned(), "0286_merge_collaboration_execution_heads".to_owned())]
+		vec![(
+			"execution".to_owned(),
+			"0286_merge_collaboration_execution_heads".to_owned()
+		)]
 	);
 	assert!(generated.operations.is_empty());
 }
