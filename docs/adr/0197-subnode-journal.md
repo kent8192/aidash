@@ -4,6 +4,64 @@ status: accepted
 
 # A Subnode Journal records the life of one team
 
+## Decision
+
+Append one stream per Subnode. The Journal event is also the message delivered
+to the next Participant or Node. It carries a sequence starting at one, the
+optional causing sequence, a de-duplication key and the Card's trace ID. The
+server supplies event times and identifiers. A Topology apply records resolved
+versions, including pre-releases when requested exactly, and the bindings
+selected for this team.
+
+The domain admits a proposed transition against the folded state and its
+applied Topology. It reuses the existing rules for asks, waits, pass pairs,
+round budgets, fan-out, join wakes and queue dispatch. A refusal has its own
+event and advances the stream. A repeated command key retrieves the original
+receipt. An item settlement names the child Task that took the item. A retry
+claims it with a fresh Task ID. A send outside a written link is refused at
+the Journal write. The tool Guard and Egress retain their checks.
+
+Append with Reinhardt ORM under a unique (Subnode, sequence) constraint. Commit
+the event, item and Participant projections and delivery/receipt records together.
+After a conflicting append, load the winning events and check the original
+command's preconditions. Preserve the Task and Run identity from the initiating
+operation across retries. Replay the stream in sequence. Its unique event key
+makes a repeated delivery harmless, even after later events have arrived.
+
+A Task Plan entry reads finished when every routed piece and queue item has
+ended. Empty work satisfies that condition. Materialize a declarative source
+wave in the transaction that starts the entry. A parent stop reaches each
+child Journal. The logical stop closes queues and ends held work immediately.
+Workers still cancel the Runs and confirm remote stops before releasing capacity.
+Cost is attributed to the requester, Card, Participant and exact model. The
+requester's existing Budget pays for the operation.
+
+## Alternatives considered
+
+- Updating one JSON column under the Thread row lock serialized independent
+  teams and erased the sequence of decisions. Diagnosing a late write needed
+  the history that the latest document had overwritten.
+- An in-process actor per Card would need ownership transfer on failover and
+  a durable protocol for concurrent writers in different replicas.
+- An event-sourcing crate would introduce a second persistence abstraction
+  alongside Reinhardt for a stream that needs one conditional append.
+- A durable-execution engine would introduce another scheduler and recovery
+  protocol alongside existing Task, Run and delivery machinery.
+
+## Verification
+
+Five proptests and five named stateright properties check terminal work, sole
+holder and stale writes, parent stop, plan completion, and duplicate delivery.
+The model runs the public decision and fold transitions with four Participants
+in a star, three queue items and two independent stop requests. Either stop can
+be delivered first, while the hub asks or answers and the queue dispatches,
+settles or retries items. Every retry receives a fresh child Task. The model
+also tries the previous Task on each retry and stale writes after reassignment.
+
+The single-threaded debug build explored 17,953 distinct states in 15.292 s
+on the development host on 2026-12-10. The test has a ten-minute deadline.
+The existing foundation CI partition discovers this Cargo test target.
+
 ## Transition inventory for the server adapter
 
 Audited on `e8608e3f5a`. The names below are in
