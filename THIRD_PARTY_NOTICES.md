@@ -10,6 +10,19 @@ lines descend from a file recorded as adapted. **Content** means that the file
 was found by comparing it with the upstream source. **Copy** means that the
 file is an upstream file itself, unchanged apart from compression.
 
+## Anthropic Office Skills
+
+- Source: <https://github.com/anthropics/skills>
+- Revision: `6e83444ffacecd38b93d1be8381967de84a427f6`
+- License: Apache-2.0, in [LICENSE.txt](third_party/anthropic-office-skills/LICENSE.txt)
+- Upstream attributions: [THIRD_PARTY_NOTICES.md](third_party/anthropic-office-skills/THIRD_PARTY_NOTICES.md)
+
+`runner/office/anthropic-skills.tar.gz` contains upstream `skills/docx`,
+`skills/pptx`, and `skills/xlsx` verbatim, with their individual license files
+and the upstream notices (copy). The Markdown bodies embedded by the Registry
+are the same upstream `SKILL.md` files (copy). Aidash adds a Scratch Space
+execution preface when it constructs the Registry definitions.
+
 ## Hindsight
 
 - Source: <https://github.com/vectorize-io/hindsight>
