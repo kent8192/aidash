@@ -1381,3 +1381,70 @@ async fn an_attachment_is_opened_only_as_one_page_image(
 		"{result:?}"
 	);
 }
+
+/// A Scratch read is prepared against a Pod context built while placing, which
+/// carries the Tenant's Task capacity, and settled against one rebuilt without
+/// placing, which does not. The read is the same Pod's, so it settles (#1483).
+#[tokio::test]
+async fn a_scratch_read_settles_when_only_the_placement_input_differs() {
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("shared/drive/book.pdf", b"%PDF-1.7");
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let mut placed = context(runtime.clone());
+	placed.settings.task_capacity = Some(placed.settings.capacity());
+	scope.pod = Some(placed);
+	let Invocation::Pod(call) = super::invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"path":"shared/drive/book.pdf","representation":"metadata"}),
+		"test",
+	)
+	.await
+	.unwrap() else {
+		panic!("expected a Scratch Space request")
+	};
+	let completed = call.execute(&run).await.unwrap();
+	scope.pod = Some(context(runtime));
+	let page = completed
+		.settle(&mut scope, &run, "file_read", "test")
+		.await
+		.unwrap()
+		.result;
+	assert_eq!(page["metadata"]["size"], 8);
+}
+
+/// When the Pod really changed while the Runner read, nothing is disclosed and
+/// the refusal names what moved instead of a bare `forbidden` (#1483).
+#[tokio::test]
+async fn a_scratch_read_names_what_moved_before_settlement() {
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("notes.md", b"notes");
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	scope.pod = Some(context(runtime.clone()));
+	let Invocation::Pod(call) = super::invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"path":"notes.md"}),
+		"test",
+	)
+	.await
+	.unwrap() else {
+		panic!("expected a Scratch Space request")
+	};
+	let completed = call.execute(&run).await.unwrap();
+	let mut resized = context(runtime);
+	resized.settings.memory_bytes += 1;
+	scope.pod = Some(resized);
+	let refused = completed
+		.settle(&mut scope, &run, "file_read", "test")
+		.await
+		.err()
+		.expect("a moved Pod is refused");
+	assert!(
+		matches!(&refused, Error::Conflict(message)
+			if message.starts_with("SCRATCH_CONTEXT_CHANGED: the Execution Pod settings")),
+		"{refused:?}"
+	);
+}
