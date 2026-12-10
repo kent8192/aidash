@@ -1202,12 +1202,15 @@ _Avoid_: Workspace, goal, project
 The team that carries out a Task, with Participants linked by Threads as its Topology specifies. Under ADR 0177, each Task with its own deliverable and completion criteria can have its own team, including within a larger Root Task. The Conductor stands outside the team and creates or changes it. It has no leader. An Agent Participant uses the capabilities of its Agent version under the authority inherited from the requester. It is not a Node: it has no identity or address of its own.
 _Avoid_: team (unqualified), sub-Node, child Node, Crew
 
+**Subnode Journal** (ADR 0197):
+The ordered history of one Subnode. It records who joined or left, how work moved and ended, which Topology applied, and which requests the team refused. The Task Plan reads the team's progress from that history.
+
 **Topology** (from stage 1 for one Agent; star and chain from stage 2; the other shapes, compositions, and Work Queues from stage 3; ADR 0193):
 The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, its Entry Points and Exit Points, and any Work Queues bound inside its shape with matching `load_balancing` declarations. The Conductor writes it as one document, which names a shape and also writes the structure out, and the host validates the whole document.
 _Avoid_: shape (one part of it), team structure, Graph View (the picture of it), Cluster Node topology
 
 **Work Queue** (ADR 0193, #1403):
-A named queue bound to a position in a Topology's shape whose structured Task items run as independent child Tasks. It is not a shape: it appears only as the value of `parallel` or as a `star` spoke, and the structure is the shape around it. Its concurrency grows with healthy model responses and shrinks on congestion signals, never on how items turn out. Each item succeeds when its Goal is met, taken from the item's own Completion Criteria or else the queue's, and completed items Fold their Task Layers before a combined manifest returns. A stopped Card's queues close and dispatch nothing new.
+A named queue bound to a position in a Topology's shape whose structured Task items run as independent child Tasks. It is not a shape: it appears only as the value of `parallel` or as a `star` spoke, and the structure is the shape around it. Its concurrency grows with healthy model responses and shrinks on congestion signals, never on how items turn out. Each item succeeds when its Goal is met, taken from the item's own Completion Criteria or else the queue's, and completed items Fold their Task Layers before a combined manifest returns. A stopped Subnode's queues close and dispatch nothing new.
 _Avoid_: Worker Pool, Batch, Job Queue
 
 **External Agent** (the ACP delegation ADR proposed in #1321, ADR 0193):
