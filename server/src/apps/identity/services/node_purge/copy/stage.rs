@@ -85,7 +85,7 @@ pub(super) async fn transfer(
 			)
 			.await?;
 		let catalog = format!(
-			"SELECT tgname::text AS trigger FROM pg_trigger WHERE tgrelid='public.{name}'::regclass AND NOT tgisinternal AND tgenabled='O'"
+			"SELECT tgname::text AS trigger FROM pg_trigger WHERE tgrelid='public.{name}'::regclass AND NOT tgisinternal AND tgenabled='O' AND tgname <> 'atomic_write_guard'"
 		);
 		for row in target.fetch_all(&catalog, vec![]).await? {
 			let trigger = identifier(

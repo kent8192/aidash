@@ -163,7 +163,23 @@ async fn check(args: &clap::ArgMatches, stage: bool) -> Result<()> {
 	let target = open(&target).await?;
 	let mut left = source.begin_serializable(&scope).await?;
 	let mut right = target.begin_serializable(&scope).await?;
+	// Host names, login roles and URL spellings do not identify a physical database.
+	// Two concurrent sessions in one database cannot both own this lock.
+	let probe = uuid::Uuid::new_v4().as_u64_pair().1 as i64;
 	for tx in [&mut left, &mut right] {
+		let acquired = tx
+			.fetch_one(
+				"SELECT pg_try_advisory_xact_lock($1) AS acquired",
+				vec![QueryValue::Int(probe)],
+			)
+			.await?
+			.get::<bool>("acquired")
+			.map_err(reinhardt::core::exception::Error::from)?;
+		if !acquired {
+			return Err(Error::Invalid(
+				"source and target must be independent databases".into(),
+			));
+		}
 		rows::coverage(&mut **tx).await?;
 		tx.execute("SET LOCAL TIME ZONE 'UTC'", vec![]).await?;
 		tx.execute("SET LOCAL DateStyle = 'ISO, YMD'", vec![])
