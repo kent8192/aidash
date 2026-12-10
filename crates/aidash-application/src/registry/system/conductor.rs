@@ -115,6 +115,22 @@ mod tests {
 	use super::*;
 	use aidash_domain::tool::conductor::PREVIOUS_VERSION;
 
+	/// The inline JSON that follows `marker` in the current guide, up to its closing backtick.
+	fn guide_example(marker: &str) -> &'static str {
+		let guide = include_str!("conducting-guide-0.1.4.txt");
+		let start = guide.find(marker).expect("the guide shows this example") + marker.len();
+		let rest = &guide[start..];
+		&rest[..rest.find('`').expect("the example ends with a backtick")]
+	}
+
+	#[test]
+	fn the_guide_examples_parse_as_the_documents_they_show() {
+		let change = guide_example("in an `operation` field: `");
+		serde_json::from_str::<aidash_domain::topology::task_plan::Change>(change).unwrap();
+		let source = guide_example("For example: `\"source\": ");
+		serde_json::from_str::<aidash_domain::topology::QueueSource>(source).unwrap();
+	}
+
 	#[test]
 	fn page_reading_is_deferred_and_the_existing_guide_stays_resident() {
 		let [guide, agent] = definitions("aidash://test").unwrap();

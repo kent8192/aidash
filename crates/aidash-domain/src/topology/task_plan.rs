@@ -1,17 +1,18 @@
 //! The proposed Tasks under one Root Task (ADR 0177).
 use super::{MAX_DOCUMENT_BYTES, Rule, Topology, Violation};
 use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskPlan {
 	pub tasks: Vec<PlannedTask>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlannedTask {
 	pub id: String,
@@ -35,7 +36,7 @@ pub struct PlannedTask {
 	pub dependencies: Vec<TaskDependency>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DutyObservation {
 	pub condition: String,
@@ -51,7 +52,7 @@ impl DutyObservation {
 	}
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskDependency {
 	pub producer: String,
@@ -62,21 +63,21 @@ pub struct TaskDependency {
 	pub version: Option<Uuid>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Confirmation {
 	Conductor,
 	ExitPoint(String),
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
 	pub revision: u64,
 	pub operations: Vec<Operation>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
 	Append {
@@ -408,9 +409,10 @@ impl ActivePlan {
 	}
 }
 
-/// Decode a Task plan. A plan whose Topologies do not fit their schema names
-/// each misplaced field under `/tasks/<index>/topology`, as a lone Topology
-/// would: serde alone reports only that an untagged choice did not match.
+/// Decode a Task plan. A plan that does not fit its derived schema names each
+/// misplaced field, such as `/tasks/<index>/deliverable` or a field under
+/// `/tasks/<index>/topology`: serde alone reports only the first problem, or
+/// that an untagged choice did not match.
 pub fn decode(input: &str) -> Result<TaskPlan, Vec<Violation>> {
 	if input.len() > MAX_DOCUMENT_BYTES {
 		return Err(vec![Violation::new(
@@ -424,16 +426,8 @@ pub fn decode(input: &str) -> Result<TaskPlan, Vec<Violation>> {
 		let mut violations = Vec::new();
 		if error.is_data()
 			&& let Ok(value) = serde_json::from_str::<serde_json::Value>(input)
-			&& let Some(tasks) = value.get("tasks").and_then(serde_json::Value::as_array)
 		{
-			for (index, task) in tasks.iter().enumerate() {
-				if let Some(topology) = task.get("topology").filter(|t| !t.is_null()) {
-					violations.extend(super::form::explain(topology).into_iter().map(|mut v| {
-						v.path = format!("/tasks/{index}/topology{}", v.path);
-						v
-					}));
-				}
-			}
+			violations = super::form::TASK_PLAN.explain(&value);
 		}
 		if violations.is_empty() {
 			violations.push(Violation::new(
@@ -445,6 +439,17 @@ pub fn decode(input: &str) -> Result<TaskPlan, Vec<Violation>> {
 		}
 		violations
 	})
+}
+
+/// The JSON Schema a Task plan is checked against, derived from [`TaskPlan`].
+pub fn schema() -> &'static serde_json::Value {
+	super::form::TASK_PLAN.schema()
+}
+
+/// The JSON Schema of the `{revision, operations}` document `task_plan_apply`
+/// takes, derived from [`Change`].
+pub fn change_schema() -> &'static serde_json::Value {
+	super::form::CHANGE.schema()
 }
 
 /// Check containment and dependencies independently. Containment determines

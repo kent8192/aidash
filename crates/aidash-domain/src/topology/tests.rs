@@ -674,3 +674,17 @@ fn task_plans_name_the_fields_of_their_malformed_topologies() {
 	let e = task_plan::decode(r#"{"tasks":[{"id":"t"}]}"#).unwrap_err();
 	has(&e, Rule::Form, "task_plan_document", "");
 }
+
+#[test]
+fn zz_schema_sizes() {
+	for (name, schema) in [
+		("topology", schema()),
+		("task_plan", task_plan::schema()),
+		("change", task_plan::change_schema()),
+	] {
+		eprintln!(
+			"SIZE {name} {}",
+			serde_json::to_string(schema).unwrap().len()
+		);
+	}
+}
