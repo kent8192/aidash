@@ -70,6 +70,9 @@ pub async fn connect_with(
 	url: &str,
 	configure: impl FnOnce(ConnectOptions) -> ConnectOptions,
 ) -> Result<Client> {
+	// Other dependencies enable a second rustls provider, so the process default is not
+	// chosen automatically. Installing the same one twice is harmless.
+	let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
 	let used = std::sync::atomic::AtomicBool::new(false);
 	let one_connection = ConnectOptions::with_auth_callback(move |_| {
 		let first = !used.swap(true, std::sync::atomic::Ordering::AcqRel);
