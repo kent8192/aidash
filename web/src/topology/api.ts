@@ -1,5 +1,6 @@
 // Replace these wire adapters with the generated clients when the web OpenAPI export includes them.
 import { apiFetch } from "../transport";
+import { tenantConductorModelUpdate } from "../generated/aidash";
 import type { TaskModel } from "../generated/models";
 import type { Topology } from "./document";
 export type Activity = "awake" | "asleep" | "waiting_on_person" | "failed";
@@ -268,12 +269,10 @@ const modelPath = (tenant: string) =>
   "/api/tenants/" + encodeURIComponent(tenant) + "/conductor-model";
 export const readDefault = (tenant: string, signal: AbortSignal) =>
   apiFetch<{ task_model: TaskModel | null }>(modelPath(tenant), { signal });
-export const writeDefault = (tenant: string, model: TaskModel | null) =>
-  apiFetch(modelPath(tenant), {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ task_model: model }),
-  });
+export const writeDefault = (
+  tenant: string,
+  model: Parameters<typeof tenantConductorModelUpdate>[1]["task_model"],
+) => tenantConductorModelUpdate(tenant, { task_model: model });
 export const saveDraft = (
   id: string,
   revision: number,

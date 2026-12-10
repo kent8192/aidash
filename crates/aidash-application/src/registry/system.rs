@@ -32,6 +32,7 @@ pub fn install_subjects(
 		aidash_domain::identity::tenant_administration::default_agent_groups(bundle);
 	for (agent, version) in [
 		(conductor::ID, conductor::VERSION),
+		(conductor::ID, conductor::REGISTRY_VERSION),
 		(conductor::ID, conductor::RESEARCH_VERSION),
 		(conductor::ID, conductor::TOPOLOGY_VERSION),
 	]
@@ -576,18 +577,26 @@ fn legacy_agent_discovery_entries(
 	validation: &DefinitionValidation,
 	node: &str,
 ) -> Result<Vec<Entry>> {
-	let mut old = entries(validation, node)?;
-	old.retain_mut(|entry| {
-		if entry.id != "aidash.agent_discover" {
-			return false;
-		}
-		entry.version = "1.1.0".into();
-		if let Some(properties) = entry.schema["properties"].as_object_mut() {
-			properties.remove("node");
-		}
-		true
-	});
-	Ok(old)
+	let Some(mut targeted) = entries(validation, node)?
+		.into_iter()
+		.find(|entry| entry.id == "aidash.agent_discover")
+	else {
+		return Ok(Vec::new());
+	};
+	targeted.version = "1.2.0".into();
+	targeted.description.insert("en".into(), "Find local and federated agents by query, capability, tag, language or model. Choose an exact node_id, entity id and version from these results.".into());
+	targeted.schema["properties"]["node"]["description"] = json!(
+		"For a Conductor, scope this lookup to a full Node address. Omit to search the current Node."
+	);
+	if let Some(properties) = targeted.schema["properties"].as_object_mut() {
+		properties.remove("skill");
+	}
+	let mut previous = targeted.clone();
+	previous.version = "1.1.0".into();
+	if let Some(properties) = previous.schema["properties"].as_object_mut() {
+		properties.remove("node");
+	}
+	Ok(vec![targeted, previous])
 }
 
 /// Keep the original fixed-length Goal tool schemas available to pinned
@@ -618,6 +627,10 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 	declared.extend(configurator::definitions(node)?);
 	declared.extend(agents::definitions(node)?);
 	declared.extend(conductor::definitions(node)?);
+	declared.extend(conductor::definitions_for_version(
+		node,
+		conductor::REGISTRY_VERSION,
+	)?);
 	declared.extend(conductor::definitions_for_version(
 		node,
 		conductor::RESEARCH_VERSION,
@@ -799,6 +812,10 @@ pub async fn seed(
 		.chain(configurator::definitions(node)?)
 		.chain(agents::definitions(node)?)
 		.chain(conductor::definitions(node)?)
+		.chain(conductor::definitions_for_version(
+			node,
+			conductor::REGISTRY_VERSION,
+		)?)
 		.chain(conductor::definitions_for_version(
 			node,
 			conductor::RESEARCH_VERSION,

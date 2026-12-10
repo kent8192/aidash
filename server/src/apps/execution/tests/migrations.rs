@@ -556,6 +556,8 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0157_cell_names"),
 	("identity", "0176_deployment_administrator_tokens"),
 	("identity", "0177_merge_cells_and_administrator_tokens"),
+	("identity", "0146_run_only_discovery_reads"),
+	("identity", "0178_merge_discovery_reads"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -853,7 +855,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0117_merge_topology_and_memory_queries"]);
-	assert_eq!(head("identity"), ["0177_merge_cells_and_administrator_tokens"]);
+	assert_eq!(head("identity"), ["0178_merge_discovery_reads"]);
 	assert_eq!(head("execution"), ["0286_merge_collaboration_execution_heads"]);
 	assert_eq!(
 		head("knowledge"),

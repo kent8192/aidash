@@ -788,6 +788,7 @@ impl Builtin {
 					&mut search.language,
 					&mut search.tag,
 					&mut search.model,
+					&mut search.skill,
 				] {
 					*filter = filter.take().filter(|value| !value.trim().is_empty());
 				}
@@ -1269,8 +1270,8 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "agent_discover",
 			contract: aidash_domain::tool::builtin_contract("agent_discover")
 				.expect("declared builtin"),
-			description: "Find local and federated agents by query, capability, tag, language or model. Choose an exact node_id, entity id and version from these results.",
-			schema: json!({"type":"object","properties":{"capability":string,"language":string,"tag":string,"model":string,"query":string,"node":{"type":"string","description":"For a Conductor, scope this lookup to a full Node address. Omit to search the current Node."}},"additionalProperties":false}),
+			description: "Find local and federated agents by query, capability, skill, tag, language or model. Choose a node_id and Agent id from these results.",
+			schema: json!({"type":"object","properties":{"capability":string,"skill":string,"language":string,"tag":string,"model":string,"query":string,"node":{"type":"string","description":"For a Conductor, scope this lookup to a full Node address. Omit to search the current Node and every routed Node."}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "task_create",

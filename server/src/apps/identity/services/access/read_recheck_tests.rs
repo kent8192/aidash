@@ -1291,39 +1291,41 @@ async fn a_finished_python_cell_leaves_its_session_in_read_recheck(
 	assert!(targets.contains(&Target::RevokedRun(fixture.run)));
 }
 
-/// The Conductor's unrelated sibling-Node discovery is part of the provenance a
-/// worker inherits through the message it reads. When the worker may not repeat
-/// that discovery, the Read Recheck still refuses its command (#1331).
+/// A handoff carries its Message provenance. The producer's discovery is
+/// checked only when the producer itself resumes (#1468 decision 12).
 #[rstest]
 #[tokio::test]
-async fn a_worker_cannot_repeat_the_conductors_sibling_discovery(
+async fn a_worker_keeps_its_command_after_the_conductor_discovers_a_sibling(
 	#[future] database: DatabaseFixture,
 ) {
 	use aidash_application::ports::capabilities::read_recheck::{
 		Outcome, ReadRecheckRepository, Target,
 	};
+	use aidash_application::ports::federation::registry_reads::RemoteReads;
 	let fixture = fixture(database.await, 1).await;
 	// Arrange: the Conductor discovered an Agent on a sibling Node of the same
 	// Tenant, and the worker read the handoff Message that the Conductor produced.
 	let conductor = Uuid::new_v4();
+	let conductor_task = Uuid::new_v4();
 	let message = Uuid::new_v4();
-	let metadata = json!({
+	let entity = serde_json::from_value(json!({
 		"id":"research","version":"1.0.0","kind":"agent",
 		"name":{"en":"Research"},"description":{"en":"fixture"},
 		"schema":{},"config":{}
-	});
-	let pending = aidash_domain::run_state::encode(
-		&aidash_domain::run_state::RunState::Completed(aidash_domain::run_state::TerminalState {}),
-		&aidash_domain::run_state::RecoveryState::default(),
-	)
+	}))
 	.unwrap();
-	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'conductor','1.0.0','COMPLETED',$6,1)")
-		.bind(conductor)
-		.bind(fixture.task)
+	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Conductor','Handoff','COMPLETED',1,'reader')")
+		.bind(conductor_task)
 		.bind(fixture.thread)
-		.bind(DEPLOYMENT)
-		.bind(DEPLOYMENT)
-		.bind(pending)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) SELECT $1,tenant,$2,thread_id,node,home_node,$3,$4,phase,pending,revision FROM task_executions WHERE id=$5")
+		.bind(conductor)
+		.bind(conductor_task)
+		.bind(aidash_domain::tool::conductor::ID)
+		.bind(aidash_domain::tool::conductor::VERSION)
+		.bind(fixture.run)
 		.execute(fixture.driver())
 		.await
 		.unwrap();
@@ -1340,14 +1342,21 @@ async fn a_worker_cannot_repeat_the_conductors_sibling_discovery(
 		.execute(fixture.driver())
 		.await
 		.unwrap();
-	sqlx::query("INSERT INTO authorization_run_remote_reads (run_id,tenant,node_id,entry_id,entry_version,digest,metadata,same_tenant) VALUES ($1,'acme',$2,'research','1.0.0',$3,$4,true)")
-		.bind(conductor)
-		.bind("aidash://sibling-fixture/sibling")
-		.bind(crate::registry::digest(&metadata))
-		.bind(&metadata)
-		.execute(fixture.driver())
+	let sibling = aidash_domain::nodes::NodeAddress::derived(DEPLOYMENT, "sibling").to_string();
+	let mut producer = fixture.access().await;
+	producer.read_run = Some(conductor);
+	producer
+		.track_discovery(
+			&[crate::federation::DiscoveredAgent {
+				node_id: sibling.clone(),
+				entity,
+			}],
+			&[sibling].into_iter().collect(),
+			true,
+		)
 		.await
 		.unwrap();
+	producer.finish(Ok(())).await.unwrap();
 	let mut tx = fixture
 		.store
 		.pool
@@ -1367,6 +1376,18 @@ async fn a_worker_cannot_repeat_the_conductors_sibling_discovery(
 	fixture
 		.set_policy(1, Some(("helper", "federation.discover")))
 		.await;
+	let mut access = fixture.access().await;
+	access.subjects.push("helper".into());
+	assert_eq!(
+		access
+			.rechecking(conductor)
+			.remote_reads(conductor)
+			.await
+			.unwrap(),
+		RemoteReads::Unconfirmed,
+		"the recorded discovery still gates its own Run"
+	);
+	access.finish(Ok(())).await.unwrap();
 
 	// Act: the Read Recheck of the worker's running command.
 	let (operation, _) = running_targets(&fixture).await;
@@ -1374,25 +1395,11 @@ async fn a_worker_cannot_repeat_the_conductors_sibling_discovery(
 		store: &fixture.store,
 	};
 	let target = Target::Operation(operation);
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
-
-	// Assert: the refusal is durable before the Runner answers, and the command
-	// is withdrawn without its effects.
-	assert!(
-		repository.stop_refused(target).await.is_err(),
-		"no Runner is configured"
-	);
-	let (reason, _) = sqlx::query_as::<_, (String, Option<chrono::DateTime<chrono::Utc>>)>(
-		"SELECT reason, stopped_at FROM egress_run_revocations WHERE run_id = $1",
-	)
-	.bind(fixture.run)
-	.fetch_one(fixture.driver())
-	.await
-	.unwrap();
-	assert_eq!(reason, "read_refused");
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	repository.maintain_read_recheck_targets().await.unwrap();
 	let (state, result) = operation_state(&fixture, operation).await;
-	assert_eq!(state, "withdrawn");
-	assert_eq!(result["error"], "AUTHORITY_WITHDRAWN");
+	assert_eq!(state, "prepared");
+	assert_eq!(result, json!({}));
 }
 
 #[rstest]

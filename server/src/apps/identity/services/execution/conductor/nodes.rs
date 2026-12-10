@@ -67,6 +67,7 @@ pub(super) async fn inspect(
 ) -> Result<Inspection> {
 	let dest = target.to_string();
 	let resource = access.resource("node", &dest, json!({"remote_node":dest}));
+	access.require(&resource, "federation.discover").await?;
 	access.require(&resource, "federation.execute").await?;
 	let reg = crate::apps::identity::repositories::node_registrations::get(
 		access.tx.as_mut(),
@@ -175,6 +176,11 @@ pub(super) async fn handoff(
 	agent: Option<&EntityRef>,
 ) -> Result<(Task, Option<TaskModel>)> {
 	let model = inspect(access, f, run, target, agent).await?.task_model;
+	if let Some(agent) = agent
+		&& !peer::discovery::visible_agent(f, access, run.node.clone(), target, agent).await?
+	{
+		return Err(Error::Forbidden);
+	}
 	let plan_root;
 	let goal_task = if root.goal.is_some() {
 		root

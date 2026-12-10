@@ -325,41 +325,47 @@ pub(crate) async fn discover_for(
 ) -> Result<Vec<Entry>> {
 	let mut access = access(&f, &admitted).await?;
 	let result = async {
-		let node = crate::apps::identity::repositories::nodes::get(
-			&mut *access.tx,
-			admitted.tenant.as_str(),
-			admitted.receiver.node.as_str(),
-		)
-		.await?;
-		let resource = access.resource(
-			"node",
-			node.name.as_str(),
-			json!({"label":node.label,"default":node.default}),
-		);
-		access.require(&resource, "federation.discover").await?;
 		let block = sender_block(&mut access, &admitted).await?;
-		let mut search = input.search;
-		search.kind = Some("agent".into());
-		let mut visible = vec![];
-		for mut entry in catalog::list_in(&mut access, &search)
-			.await?
-			.into_iter()
-			.filter(discovery::discoverable)
-		{
-			if access
-				.decide(&catalog::resource(&access, &entry), "agent.execute")
-				.await?
-			{
-				if let Some(block) = &block {
-					hide_blocked_tools(&mut access, &mut entry, block).await;
-				}
-				visible.push(entry);
-			}
-		}
-		Ok(visible)
+		discovery_cards(
+			&mut access,
+			&admitted.receiver.node,
+			&input.search,
+			block.as_ref(),
+		)
+		.await
 	}
 	.await;
 	access.finish(result).await
+}
+
+/// Build cards with the receiving Node's approval and discovery policy.
+async fn discovery_cards(
+	access: &mut Access,
+	receiver: &aidash_domain::nodes::NodeName,
+	search: &Search,
+	block: Option<&aidash_domain::federation::tool_lists::ToolList>,
+) -> Result<Vec<Entry>> {
+	let resource = access.node_resource(receiver).await?;
+	access.require(&resource, "federation.discover").await?;
+	let mut search = search.clone();
+	search.kind = Some("agent".into());
+	let mut visible = vec![];
+	for mut entry in catalog::list_in(access, &search)
+		.await?
+		.into_iter()
+		.filter(discovery::discoverable)
+	{
+		if access
+			.decide(&catalog::resource(access, &entry), "agent.execute")
+			.await?
+		{
+			if let Some(block) = block {
+				hide_blocked_tools(access, &mut entry, block).await;
+			}
+			visible.push(entry);
+		}
+	}
+	Ok(visible)
 }
 
 /// The Federation Tool Block this Node keeps for the sender, or `None` for a sender of this

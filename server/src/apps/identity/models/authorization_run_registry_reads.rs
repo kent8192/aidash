@@ -17,6 +17,8 @@ pub struct AuthorizationRunRegistryRead {
 	pub entry_id: String,
 	#[field(primary_key = true, field_type = "text")]
 	pub entry_version: String,
+	#[field(default = false)]
+	pub run_only: bool,
 }
 
 impl AuthorizationRunRegistryRead {}

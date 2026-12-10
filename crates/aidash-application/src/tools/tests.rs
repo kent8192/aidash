@@ -679,7 +679,8 @@ async fn agent_discovery_ignores_blank_filters(
 	#[case] expected_query: Option<&str>,
 ) {
 	let tool = builtins().remove("agent_discover").unwrap();
-	let input = json!({"query":query,"capability":"","language":"","tag":" ","model":""});
+	let input =
+		json!({"query":query,"capability":"","language":"","tag":" ","model":"","skill":" "});
 	let context = ToolContext {
 		run: &fixture.run,
 		operations: &fixture.operations,
@@ -691,6 +692,7 @@ async fn agent_discovery_ignores_blank_filters(
 	assert!(search.language.is_none());
 	assert!(search.tag.is_none());
 	assert!(search.model.is_none());
+	assert!(search.skill.is_none());
 	assert_eq!(
 		*fixture.operations.calls.lock().unwrap(),
 		["agent.discover"]
@@ -703,7 +705,7 @@ fn conducted_discovery_offers_filters_that_registry_search_accepts() {
 	let spec = tool.declaration();
 	let filters = spec.parameters["properties"].as_object().unwrap();
 	assert!(!filters.is_empty());
-	assert!(!filters.contains_key("skill"));
+	assert!(filters.contains_key("skill"));
 	for field in filters.keys() {
 		let input = json!({(field):"example"});
 		super::check_call_arguments("test", &spec.parameters, &input).unwrap();
