@@ -450,6 +450,50 @@ class Runner(AllocationJournal):
         return subprocess.run(self.command + arguments, stdin=source or subprocess.DEVNULL, stdout=destination or subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, env=self.environment, timeout=timeout, check=True)
 
+    def kube_stream(self, arguments, request, destination, relay, timeout=45):
+        """Run the fixed ACP helper with stdin kept open after the job line.
+
+        Every stdout line goes to `destination` except permission requests,
+        which go to `relay.request(frame)`. `relay.opened(send)` hands over the
+        function that writes one answer line to the helper's stdin, and
+        `relay.closed()` is called when the helper ends.
+        """
+        proc = subprocess.Popen(self.command + arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, env=self.environment)
+        stdin_lock = threading.Lock()
+
+        def send(line):
+            with stdin_lock:
+                proc.stdin.write(line + b'\n')
+                proc.stdin.flush()
+
+        watchdog = threading.Timer(timeout, proc.kill)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            relay.opened(send)
+            send(request)
+            for line in iter(lambda: proc.stdout.readline(8 * 1048576 + 1), b''):
+                frame = relay.frame(line)
+                if frame is None:
+                    destination.write(line)
+                else:
+                    relay.request(frame)
+            proc.wait()
+        finally:
+            watchdog.cancel()
+            relay.closed()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for stream in (proc.stdin, proc.stdout):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if proc.returncode:
+            raise subprocess.CalledProcessError(proc.returncode, arguments)
+
     def kube_json(self, arguments, data=None):
         return json.loads(self.kube(arguments, data).stdout)
 
@@ -1989,7 +2033,7 @@ class Handler(BaseHTTPRequestHandler):
                 return jobs.input_chunk(operation, file_id, offset, data)
             if self.command == 'GET' and transfer_kind == 'artifacts':
                 return jobs.output_chunk(operation, file_id, offset)
-        match = re.fullmatch(r'/v3/external-agent-jobs/([0-9a-f-]{36})(/cancel|/ack|/auth|/auth/callback|/start)?', path)
+        match = re.fullmatch(r'/v3/external-agent-jobs/([0-9a-f-]{36})(/cancel|/ack|/auth|/auth/callback|/start|/permissions/[0-9A-Za-z_-]{1,64})?', path)
         if match:
             if self.command == 'GET' and match[2] is None:
                 return jobs.status(match[1])
@@ -2001,6 +2045,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise Rejected(413, 'External Agent callback request limit')
                 payload = json.loads(self.rfile.read(size))
                 return jobs.deliver_auth_callback(match[1], payload.get('callback_url'))
+            if self.command == 'POST' and match[2] and match[2].startswith('/permissions/'):
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= 4096:
+                    raise Rejected(413, 'External Agent permission answer limit')
+                payload = json.loads(self.rfile.read(size))
+                return jobs.answer_permission(match[1], match[2][len('/permissions/'):], payload.get('answer'))
             if self.command == 'POST' and match[2] == '/start':
                 return jobs.commit_inputs(match[1])
             if self.command == 'POST' and match[2] == '/cancel':

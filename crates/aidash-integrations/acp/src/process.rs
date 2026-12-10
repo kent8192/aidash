@@ -16,8 +16,8 @@ use tokio::{process::Command, time::Instant};
 
 pub use crate::GatewayConfig;
 use crate::{
-	AuthenticationMethod, CancellationToken, ExternalAgentRecord, Outcome, Request, StopReason,
-	TurnError, TurnEvent, capture::CapturedHistory, exchange_with_gateway,
+	AuthenticationMethod, CancellationToken, ExternalAgentRecord, Outcome, PermissionBroker,
+	Request, StopReason, TurnError, TurnEvent, capture::CapturedHistory, exchange_with_permissions,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -63,6 +63,21 @@ pub struct Job {
 	pub request: JobRequest,
 	#[serde(default)]
 	pub gateway: Option<GatewayConfig>,
+	/// The longest one permission request waits for an answer. The server sets
+	/// it from the longest a person has to answer an approval; absent means ten
+	/// minutes. The job's own deadline cuts it shorter.
+	#[serde(default)]
+	pub permission_wait_seconds: Option<u64>,
+}
+
+/// How long a permission request waits when the server names no limit.
+pub const DEFAULT_PERMISSION_WAIT: Duration = Duration::from_secs(600);
+
+impl Job {
+	pub fn permission_wait(&self) -> Duration {
+		self.permission_wait_seconds
+			.map_or(DEFAULT_PERMISSION_WAIT, Duration::from_secs)
+	}
 }
 
 #[derive(Deserialize)]
@@ -240,6 +255,18 @@ pub async fn run_observed(
 	cancel: CancellationToken,
 	accepted: impl Fn(&ExternalAgentRecord) + Send + Sync + 'static,
 ) -> Result<Reply, ProcessError> {
+	run_with_permissions(mounts, job, cancel, accepted, None).await
+}
+
+/// As [`run_observed`], asking `permissions` about each permission request of
+/// the root session. Without one, every request is rejected.
+pub async fn run_with_permissions(
+	mounts: Mounts<'_>,
+	job: Job,
+	cancel: CancellationToken,
+	accepted: impl Fn(&ExternalAgentRecord) + Send + Sync + 'static,
+	permissions: Option<Arc<dyn PermissionBroker>>,
+) -> Result<Reply, ProcessError> {
 	if !matches!(job.timeout_seconds, 1..=3_600) {
 		return Err(ProcessError::InvalidDeadline);
 	}
@@ -324,12 +351,13 @@ pub async fn run_observed(
 		let stdout = child.stdout.take().expect("piped adapter stdout");
 		let observed_history = Arc::clone(&history);
 		let observed_progress = Arc::clone(&progress);
-		let result = exchange_with_gateway(
+		let result = exchange_with_permissions(
 			stdin,
 			stdout,
 			work,
 			job.request.into_request(job.harness),
 			job.gateway,
+			permissions,
 			deadline.saturating_duration_since(Instant::now()),
 			cancel,
 			move |event| {
