@@ -120,6 +120,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "duty_triggers"
 		| "duty_events"
 		| "duty_bookings"
+		| "task_plan_revisions"
 		| "messages"
 		| "conversations"
 		| "channel_attachments"
@@ -138,6 +139,8 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"duty_script_versions" | "duty_script_runs" | "duty_deliveries" | "duty_pending_events" => {
 			Link("duty_id", Duty)
 		}
+		"task_plan_node_stops" => Link("card_id", Thread),
+		"duty_plan_waits" => Either("thread_id", Thread, "duty_id", Duty),
 		"core_operations" => Link("area_id", Area),
 		"core_runs" | "egress_run_revocations" | "stints" => Link("run_id", Run),
 		"model_calls" => Node("node"),
