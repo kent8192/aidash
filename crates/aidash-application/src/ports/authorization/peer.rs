@@ -42,6 +42,10 @@ pub trait PeerInspectionScope: Send {
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
 	async fn generation(&mut self, source: &str, input: &InspectInput) -> Result<Option<Value>>;
 	async fn entry(&mut self, reference: &EntityRef, action: &str) -> Result<Entry>;
+	async fn latest_agent(&mut self, _reference: &EntityRef) -> Result<EntityRef> {
+		Err(crate::Error::Forbidden)
+	}
+
 	/// [`Self::entry`] for a closure definition that only the closure agents
 	/// `users` use directly, so its Catalog Approval restriction applies to them.
 	async fn closure_entry(

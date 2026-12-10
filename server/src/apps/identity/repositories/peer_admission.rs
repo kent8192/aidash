@@ -217,6 +217,16 @@ where
 		}
 		Ok(selected)
 	}
+	async fn latest_agent(&mut self, reference: &EntityRef) -> Result<EntityRef> {
+		let selected = crate::authorization::catalog::resolve(
+			&mut self.access,
+			reference,
+			"agent",
+			"agent.execute",
+		)
+		.await?;
+		Ok(EntityRef::from(&selected))
+	}
 	async fn receiver_resource(&mut self) -> Result<Resource> {
 		self.access
 			.node_resource(&self.receiver)

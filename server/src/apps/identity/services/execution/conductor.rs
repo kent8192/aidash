@@ -755,12 +755,18 @@ impl WorkerAuthority {
 		let mut failed_dispatches = Vec::new();
 		for dispatch in dispatches {
 			let node = dispatch["node"].as_str().ok_or(Error::Forbidden)?;
-			let model = serde_json::from_value(dispatch["model"].clone())?;
+			let model: Option<TaskModel> = serde_json::from_value(dispatch["model"].clone())?;
+			let agent = dispatch
+				.get("agent")
+				.cloned()
+				.map(serde_json::from_value)
+				.transpose()?
+				.unwrap_or_else(nodes::executor);
 			let child = serde_json::from_value(dispatch["task_id"].clone())?;
 			if run.is_local(f.config.deployment.as_str()) {
 				drop(lease);
 				let delegated = self
-					.delegate_selected(f, run, child, node, &nodes::executor(), Some(&model))
+					.delegate_selected(f, run, child, node, &agent, model.as_ref())
 					.await;
 				match delegated {
 					Err(
@@ -796,9 +802,9 @@ impl WorkerAuthority {
 					&repository,
 					child,
 					node,
-					&nodes::executor(),
+					&agent,
 					true,
-					Some(&model),
+					model.as_ref(),
 				)
 				.await;
 				let (fresh, _) =

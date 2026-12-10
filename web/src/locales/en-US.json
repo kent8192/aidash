@@ -28,7 +28,7 @@
   "topDesign": "Let the Conductor design the team",
   "topModel": "Conductor model (optional)",
   "topDefaultModel": "Default Conductor model in Tenant settings",
-  "topBoth": "Enter both a model ID and a version.",
+  "topBoth": "Enter a model ID to set its version.",
   "topModelId": "Conductor model ID",
   "topModelVersion": "Conductor model version",
   "topMembers": "Participants",

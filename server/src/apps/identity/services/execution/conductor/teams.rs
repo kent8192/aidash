@@ -494,10 +494,10 @@ pub(super) async fn conduct(
 			.check_replacement(&doc)
 			.map_err(|reason| Error::Conflict(reason.into()))?;
 		for seat in &state.document.participants {
-			if let Participant::Node { id, node, .. } = seat
+			if let Participant::Node { id, node, agent, .. } = seat
 				&& runtime.work.unfinished(id)
 				&& !doc.participants.iter().any(
-					|p| matches!(p,Participant::Node{id:next,node:target,..} if next==id && target==node),
+					|p| matches!(p,Participant::Node{id:next,node:target,agent:executor,..} if next==id && target==node && executor==agent),
 				) {
 				return Err(Error::Conflict(
 					"A Node with unfinished work cannot be replaced.".into(),
@@ -1009,10 +1009,18 @@ async fn deliver(
 	let mut dispatch = vec![];
 	for (i, notice) in notices.into_iter().enumerate() {
 		if let Some(who) = &notice.recipient
-			&& let Some(Participant::Node { node, .. }) =
+			&& let Some(Participant::Node { node, agent, .. }) =
 				state.document.participants.iter().find(|p| p.id() == who)
 		{
 			let target = aidash_domain::nodes::NodeAddress::parse(node)?;
+			let agent = agent
+				.as_deref()
+				.map(|name| {
+					EntityRef::parse_short(name)
+						.filter(|reference| !reference.is_latest())
+						.ok_or(Error::Forbidden)
+				})
+				.transpose()?;
 			let request = format!("team-node:{}:{key}:{i}", sender.id);
 			let (task, model) = nodes::handoff(
 				access,
@@ -1025,6 +1033,7 @@ async fn deliver(
 				who,
 				state.revision,
 				node_inputs,
+				agent.as_ref(),
 			)
 			.await?;
 			state
@@ -1033,7 +1042,7 @@ async fn deliver(
 				.bind_node(who, task.id)
 				.map_err(refusal)?;
 			state.runtime.node_tasks.insert(task.id, who.clone());
-			dispatch.push(json!({"task_id":task.id,"node":target,"model":model}));
+			dispatch.push(json!({"task_id":task.id,"node":target,"model":model,"agent":agent.unwrap_or_else(nodes::executor)}));
 			continue;
 		}
 		let linked_exchange = exchange.and_then(|exchange| {

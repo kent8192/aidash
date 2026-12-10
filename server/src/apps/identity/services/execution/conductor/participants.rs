@@ -92,7 +92,7 @@ pub(super) type Live<'a> = Option<(&'a Federation, &'a aidash_domain::Run)>;
 pub(super) async fn check(
 	access: &mut Access,
 	live: Live<'_>,
-	p: &Participant,
+	p: &mut Participant,
 	i: usize,
 	violations: &mut Vec<Violation>,
 ) -> Result<()> {
@@ -122,12 +122,23 @@ pub(super) async fn check(
 				}
 			}
 		}
-		Participant::Node { node, .. } => match (NodeAddress::parse(node), live) {
+		Participant::Node { node, agent, .. } => match (NodeAddress::parse(node), live) {
 			(Err(_), _) => issue(
 				"node",
 				"invalid_node",
 				"Name the receiving Node by its full Node address.",
 			),
+			(Ok(_), _)
+				if agent.as_deref().is_some_and(|name| {
+					aidash_domain::registry::EntityRef::parse_short(name).is_none()
+				}) =>
+			{
+				issue(
+					"agent",
+					"invalid_agent_reference",
+					"Name an Agent, optionally with @version.",
+				);
+			}
 			(Ok(_), None) => {}
 			(Ok(address), Some((f, run)))
 				if address == f.config.deployment.node(run.node.clone()) =>
@@ -147,8 +158,46 @@ pub(super) async fn check(
 						"Work cannot return to a Node it has passed through.",
 					);
 				} else {
-					match super::nodes::inspect(access, f, run, &target).await {
+					let selected = agent
+						.as_deref()
+						.and_then(aidash_domain::registry::EntityRef::parse_short);
+					let result =
+						super::nodes::inspect(access, f, run, &target, selected.as_ref()).await;
+					match result {
+						Ok(inspection) if selected.is_some() => {
+							let exact = inspection.binding_snapshot.agent.local();
+							if super::super::super::peer::discovery::visible_agent(
+								f,
+								access,
+								run.node.clone(),
+								&target,
+								&exact,
+							)
+							.await?
+							{
+								*agent = Some(super::format_reference(&exact));
+							} else {
+								issue(
+									"agent",
+									"node_agent_unavailable",
+									"Choose an Agent visible and usable on this Node.",
+								);
+							}
+						}
 						Ok(_) => (),
+						Err(
+							Error::Forbidden
+							| Error::Refused(_)
+							| Error::AuthorityRefused(_)
+							| Error::RemoteExecutionRefused(_)
+							| Error::NodeUnreachable { .. }
+							| Error::FederationDisabled
+							| Error::NotFound(_),
+						) if selected.is_some() => issue(
+							"agent",
+							"node_agent_unavailable",
+							"Choose an Agent visible and usable on this Node.",
+						),
 						Err(
 							Error::Forbidden
 							| Error::Refused(_)

@@ -440,7 +440,7 @@ pub fn note_recipients(
 		.collect())
 }
 
-/// These operations can delegate beyond a conducted team's written pairs.
+/// A Participant finds partners through a Topology Request and works through the team's written pairs.
 pub fn prohibited_tool(name: &str) -> bool {
 	name.starts_with("subnode_")
 		|| matches!(
@@ -449,6 +449,7 @@ pub fn prohibited_tool(name: &str) -> bool {
 				| "task_create"
 				| "task_delegate"
 				| "task_assign"
+				| "agent_discover"
 				| "workspace_message"
 				| "thread_message"
 		)

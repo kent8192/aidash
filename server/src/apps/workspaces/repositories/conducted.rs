@@ -423,7 +423,11 @@ pub(crate) async fn receive(
 ) -> Result<()> {
 	use aidash_application::threads::mutations;
 	use aidash_domain::NewTask;
-	let Some(handoff) = &description.node_handoff else {
+	let Some(handoff) = description
+		.node_handoff
+		.as_ref()
+		.filter(|handoff| handoff.agent.is_none())
+	else {
 		return Ok(());
 	};
 	if received_root(access, admission).await?.is_some() {
