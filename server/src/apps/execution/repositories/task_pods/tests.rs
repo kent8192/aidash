@@ -554,8 +554,17 @@ async fn lease_paths_take_the_space_lock_before_pod_rows(#[future] database: Dat
 	)
 	.await
 	.unwrap();
-	let space = Uuid::new_v4();
 	let mut seed = store.control_pool.begin(&scope).await.unwrap();
+	let space = crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("scratch_spaces")
+			.and_where(Expr::col("is_default").eq(true))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *seed)
+	.await
+	.unwrap();
 	let pod = TaskPod::build()
 		.id(Uuid::new_v4())
 		.tenant("acme".to_owned())
@@ -567,7 +576,7 @@ async fn lease_paths_take_the_space_lock_before_pod_rows(#[future] database: Dat
 		.image("host/image".to_owned())
 		.cpu_millis(1000)
 		.memory_bytes(1 << 30)
-		.storage_bytes(0)
+		.storage_bytes(20 << 30)
 		.lease_expires_at(Some(Utc::now()))
 		.last_active_at(Utc::now())
 		.finish();

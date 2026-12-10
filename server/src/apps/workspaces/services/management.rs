@@ -195,7 +195,15 @@ impl CollaborationManagement {
 		headers: HeaderMap,
 		input: NewTask,
 	) -> Result<Task> {
-		if input.parent_id.is_none() {
+		// Direct Threads can still start a cited extraction from completed Run
+		// history. The repository checks the source and enforces the sole Root
+		// Task of a conducted Thread.
+		if input.parent_id.is_none()
+			&& aidash_domain::deliverable::ExternalAgentFindingsRequest::from_requirements(
+				&input.requirements,
+			)?
+			.is_none()
+		{
 			return Err(Error::Invalid(
 				"A top-level Thread starts from a request, not from a Root Task.".into(),
 			));

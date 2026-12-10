@@ -2189,30 +2189,23 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 	.await
 	.unwrap();
 
-	d.script(|_, context| {
-		if events(context).is_empty() {
-			Reply::Call(
-				"capability_load",
-				json!({"alias":"aidash.skill-creator@1.0.0","digest":"bogus"}),
-			)
-		} else {
-			Reply::Text("Refused as expected.")
-		}
+	d.script(|_, context| match events(context).len() {
+		0 => Reply::Call("capability_search", json!({"query":"skill creator"})),
+		1 => Reply::Call(
+			"capability_load",
+			json!({"alias":"aidash.skill-creator@1.0.0","digest":"bogus"}),
+		),
+		_ => Reply::Text("Refused as expected."),
 	});
 	let finished = d.drive(handoff.agent_run.id).await;
-	let requests = d.requests();
+	let context = durable(&finished);
+	assert_eq!(results(&context, "capability_search").len(), 1);
+	assert!(found(&context).iter().all(|entry| entry["kind"] != "skill"));
+	let loaded = results(&context, "capability_load");
+	assert_eq!(loaded.len(), 1);
 	assert!(
-		!tool_names(&requests[0]).contains("capability_load")
-			&& !tool_names(&requests[0]).contains("skill_asset_read"),
-		"participant without bound skills must not see skill support tools: {:?}",
-		tool_names(&requests[0])
-	);
-	assert!(
-		finished.phase() != RunPhase::Completed
-			|| durable(&finished)["history"]
-				.to_string()
-				.contains("unavailable"),
-		"unbound capability_load must be refused"
+		loaded[0]["error"].is_string(),
+		"unbound capability_load must be refused: {loaded:?}"
 	);
 	d.close().await;
 }

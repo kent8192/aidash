@@ -168,6 +168,9 @@ async fn context(
 		placement_tx.commit().await?;
 		return Err(error);
 	};
+	// The requested capacity is used only to select a new placement. Compare
+	// the placed settings on both dispatch and settlement.
+	settings.task_capacity = None;
 	settings.use_task_capacity(binding.capacity);
 	placement_tx.commit().await?;
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());

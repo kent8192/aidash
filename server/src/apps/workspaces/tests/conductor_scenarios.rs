@@ -89,6 +89,44 @@ fn call(name: &str, args: Value) -> Value {
 		"function":{"name":name,"arguments":args.to_string()}}]})
 }
 
+fn root_tool_result<'a>(run: &'a Run, name: &str) -> Option<&'a Value> {
+	run.context.events().rev().find_map(|event| match event {
+		aidash_domain::context::ContextEvent::Tool { call, result } if call.name == name => {
+			Some(result)
+		}
+		_ => None,
+	})
+}
+
+fn script_plan_participant(scenario: &Scenario, content: &'static str, result: Option<&str>) {
+	let mut payload = json!({"content":content});
+	if let Some(result) = result {
+		payload["result"] = json!(result);
+	}
+	let mut returned = false;
+	let responses = scenario.responses.clone();
+	scenario.respond_with(move |request| {
+		let participant = request["tools"].as_array().is_some_and(|tools| {
+			tools
+				.iter()
+				.any(|tool| tool["function"]["name"] == "work_return")
+		});
+		if participant {
+			if std::mem::replace(&mut returned, true) {
+				Some(say(content))
+			} else {
+				Some(call("work_return", payload.clone()))
+			}
+		} else if responses.lock().unwrap().is_empty() {
+			// The Conductor may wake on the result before the test supplies the
+			// next plan revision. Keep its model script valid in that interval.
+			Some(call("task_plan_read", json!({})))
+		} else {
+			None
+		}
+	});
+}
+
 fn document() -> Value {
 	json!({"participants":[{"id":"worker","agent":"research@1.0.0","why":"standard"}],
 		"shape":{"one":"worker","why":"standard"},"threads":[],"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"})
@@ -598,29 +636,17 @@ async fn load_agent_discovery(scenario: &Scenario) {
 		.unwrap()
 		.push_back(call("capability_search", json!({"query":"agent_discover"})));
 	let run = scenario
-		.advance_until(|run| {
-			run.context.events().any(|event| {
-				matches!(event,
-				aidash_domain::context::ContextEvent::Tool { call, .. }
-					if call.name == "capability_search")
-			})
-		})
+		.advance_until(|run| root_tool_result(run, "capability_search").is_some())
 		.await;
-	let discovery_tool = run
-		.context
-		.events()
-		.find_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result }
-				if call.name == "capability_search" =>
-			{
-				result["results"]
-					.as_array()?
-					.iter()
-					.find(|item| item["alias"] == "agent_discover")
-			}
-			_ => None,
+	let search = root_tool_result(&run, "capability_search").unwrap();
+	let discovery_tool = search["results"]
+		.as_array()
+		.and_then(|results| {
+			results
+				.iter()
+				.find(|item| item["alias"] == "agent_discover")
 		})
-		.expect("agent_discover appears in the Conductor capability search");
+		.unwrap_or_else(|| panic!("Agent discovery missing from {search}"));
 	scenario.responses.lock().unwrap().push_back(call(
 		"capability_load",
 		json!({"alias":discovery_tool["alias"],"digest":discovery_tool["digest"]}),
@@ -634,6 +660,8 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	use aidash_domain::run_input::TEAM_NOTICE_PREFIX;
+
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
 	let (status, sibling) = admin
@@ -774,15 +802,24 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 	assert_eq!(cards[0]["entity"]["id"], "sibling-specialist");
 	assert_eq!(cards[0]["node_id"], sibling["address"]);
 	assert_eq!(scenario.card().await["topology"]["revision"], 1);
+	let store = &scenario.runtime.store;
+	let runs = store.runs(&TEST_FIXTURE).await.unwrap();
+	let member = runs
+		.iter()
+		.find(|run| run.agent_id == "research")
+		.expect("the applied Topology parks its Participant");
+	// MERGE NOTE: the base harness parks a Participant as soon as the Topology
+	// is applied, so a Run with this Agent no longer proves the handoff went
+	// through. The handoff itself is the Conductor's Team Notice, which the
+	// sibling search must not prevent (#1468 Q87, ADR 0201).
+	let handoff_notice = format!("{TEAM_NOTICE_PREFIX}{}:", scenario.run);
 	assert!(
-		scenario
-			.runtime
-			.store
-			.runs(&TEST_FIXTURE)
+		store
+			.run_inputs(&TEST_FIXTURE, member.id)
 			.await
 			.unwrap()
 			.iter()
-			.any(|run| run.agent_id == "research"),
+			.any(|input| input.idempotency_key.starts_with(&handoff_notice)),
 		"The sibling search must not prevent the local handoff."
 	);
 }
@@ -1493,16 +1530,10 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			"id":"intake","deliverable":"The unshared receipt version records 900 yen.","completion_criteria":"Return the signed receipt.",
 			"topology":document()
 		}}]});
-		script.extend([
-			call("task_plan_apply", json!({"document":local.to_string()})),
-			call(
-				"work_return",
-				json!({
-					"content":"The signed receipt version records 120 yen.",
-					"result":"signed receipt"
-				}),
-			),
-		]);
+		script.push(call(
+			"task_plan_apply",
+			json!({"document":local.to_string()}),
+		));
 	} else if planned {
 		let change = json!({
 			"revision":0,"operations":[{"operation":"append","task":{
@@ -1539,6 +1570,14 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		Start::Design,
 	)
 	.await;
+	if with_input {
+		script_plan_participant(
+			&scenario,
+			"The signed receipt version records 120 yen.",
+			Some("signed receipt"),
+		);
+	}
+
 	// The receiving Conductor needs its own scripted queue: the two Nodes'
 	// model requests must not consume each other's responses.
 	let receiver_responses = Arc::new(Mutex::new(VecDeque::<Value>::new()));
@@ -2057,6 +2096,13 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				returned = true;
 				break;
 			}
+			let receiving = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+			assert!(
+				!receiving.phase().is_terminal(),
+				"the asking member receives the Node's final result: {:?}, {:?}, inbox {inbox:?}",
+				receiving.phase(),
+				receiving.error,
+			);
 			// Completion can make several sequential peer requests in one step.
 			// Other coverage tests can keep the runner busy during those requests,
 			// so allow a slow hosted runner to finish the whole step.
@@ -3759,13 +3805,10 @@ async fn a_planned_local_participant_receives_only_the_confirmed_result(
 		vec![
 			call("goal_propose", json!({"goal":"Verify the signed amount."})),
 			call("task_plan_apply", json!({"document":first.to_string()})),
-			call(
-				"work_return",
-				json!({"content":original,"result":"signed report"}),
-			),
 		],
 	)
 	.await;
+	script_plan_participant(&scenario, original, Some("signed report"));
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
@@ -4860,10 +4903,10 @@ async fn a_settled_team_completes_the_members_that_returned_their_work(
 		vec![
 			call("goal_propose", json!({"goal":"Report the amount."})),
 			call("task_plan_apply", json!({"document":plan.to_string()})),
-			call("work_return", json!({"content":"The amount is 120 yen."})),
 		],
 	)
 	.await;
+	script_plan_participant(&scenario, "The amount is 120 yen.", None);
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
@@ -4879,18 +4922,24 @@ async fn a_settled_team_completes_the_members_that_returned_their_work(
 		assert!(tokio::time::Instant::now() < deadline, "{thread}");
 		tick(&worker).await;
 	};
-	let open: Vec<String> = sqlx::query_scalar(
-		"SELECT tk.status::text FROM tasks tk JOIN threads t ON t.id = tk.thread_id \
-		 WHERE t.card_thread_id = $1 AND tk.status NOT IN ('COMPLETED','FAILED','CANCELLED','ABANDONED')",
-	)
-	.bind(card)
-	.fetch_all(store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert!(
-		open.is_empty(),
-		"a Finished Task has no open member Task: {open:?}"
-	);
+	loop {
+		let open: Vec<String> = sqlx::query_scalar(
+			"SELECT tk.status::text FROM tasks tk JOIN threads t ON t.id = tk.thread_id \
+			 WHERE t.card_thread_id = $1 AND tk.status NOT IN ('COMPLETED','FAILED','CANCELLED','ABANDONED')",
+		)
+		.bind(card)
+		.fetch_all(store.pool.fixture_driver())
+		.await
+		.unwrap();
+		if open.is_empty() {
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the returned members did not finish their final turn: {open:?}"
+		);
+		tick(&worker).await;
+	}
 	let completed: i64 = sqlx::query_scalar(
 		"SELECT count(*) FROM tasks tk JOIN threads t ON t.id = tk.thread_id \
 		 WHERE t.card_thread_id = $1 AND tk.status = 'COMPLETED'",

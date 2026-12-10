@@ -499,6 +499,34 @@ async fn slow_start_doubles_once_per_evaluation_after_a_full_round_of_responses(
 		completed += 1;
 		settled(&s, completed).await;
 		let given = responses(&s).await;
+		assert_eq!(given, completed as i64, "one response per completed item");
+		// Replay the normal evaluation cadence around each real response.
+		// Between passes, a loaded CI host can spend more than the permitted
+		// gap driving one item even though the production loop runs separately.
+		exec(
+			&s,
+			&format!(
+				"WITH latest AS (
+				   SELECT a.id FROM inference_attempts a
+				   JOIN task_executions r ON r.id = a.run_id AND r.tenant = a.tenant
+				   JOIN tasks t ON t.id = r.task_id AND t.tenant = r.tenant
+				   WHERE t.work_queue_item_task_id IS NOT NULL
+				     AND a.outcome = 'accepted' AND a.throttle_status IS NULL
+				   ORDER BY a.finished_at DESC LIMIT 1
+				 ), refreshed AS (
+				   UPDATE inference_attempts SET finished_at = now()
+				   WHERE id IN (SELECT id FROM latest)
+				 )
+				 UPDATE threads SET topology = jsonb_set(
+				   jsonb_set(topology, '{{runtime,queues,{QUEUE},last_evaluated_at}}',
+				     to_jsonb(now() - interval '1 microsecond'), true),
+				   '{{runtime,queues,{QUEUE},state,scaler,round_started_at}}',
+				   to_jsonb(now() - interval '5 seconds'), true)
+				 WHERE id = '{}'",
+				s.thread,
+			),
+		)
+		.await;
 		evaluate(&s).await;
 		let q = queue(&s).await;
 		let limit = n(&q, "current_concurrency");

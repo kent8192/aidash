@@ -419,16 +419,12 @@ fn not_started(state: &State) -> Vec<String> {
 		.collect()
 }
 
-/// The wait logic's view of a Conductor Run's Task Plan; `None` when `run` is
-/// not the Conductor Run of a Thread that has one.
+/// The wait logic's view of the Task Plan on the Conductor's local Card.
 pub(crate) async fn activity(
 	tx: &mut dyn TransactionExecutor,
-	run: &Run,
+	thread: Uuid,
 ) -> Result<Option<PlanActivity>> {
-	if run.agent_id != aidash_domain::tool::conductor::ID {
-		return Ok(None);
-	}
-	let state = read(tx, run.thread_id).await?;
+	let state = read(tx, thread).await?;
 	if state.plan.entries.is_empty() {
 		return Ok(None);
 	}

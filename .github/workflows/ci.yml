@@ -589,7 +589,10 @@ jobs:
       # python-docx, python-pptx and reportlab let test_documents.py create Office/PDF files (#1354).
       - run: python3 -m pip install pytest==8.3.5 pypdf==6.19.0 openpyxl==3.1.5 python-docx==1.2.0 python-pptx==1.0.2 reportlab==4.4.10
       # poppler-utils (pdftoppm, pdfinfo) lets test_render.py draw page images (#1168).
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils libreoffice-writer libreoffice-impress libreoffice-calc python3-uno
+      - run: |
+          scripts/configure-ci-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils libreoffice-writer libreoffice-impress libreoffice-calc python3-uno
       - run: python3 -m pytest -q runner
       - name: Build and exercise the External Agent OAuth sign-in worker
         run: |
