@@ -636,6 +636,8 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	use aidash_domain::run_input::TEAM_NOTICE_PREFIX;
+
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -712,9 +714,11 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 			json!({"alias": discover["alias"], "digest": discover["digest"]}),
 		),
 		call("agent_discover", json!({})),
-		call("agent_discover", json!({"node":sibling["address"]})),
 		call("goal_propose", json!({"goal":"Check the report."})),
 		call("topology_apply", json!({"document":document().to_string()})),
+		// Acquire the incompatible read after the team is formed so the test
+		// reaches the handoff check with a saved Topology.
+		call("agent_discover", json!({"node":sibling["address"]})),
 		call("work_handoff", json!({"instruction":"Check the report."})),
 		call(
 			"human_request",
@@ -765,16 +769,21 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 		"The Conductor must explain the incompatible read before handoff."
 	);
 	assert_eq!(scenario.card().await["topology"]["revision"], 1);
+	let store = &scenario.runtime.store;
+	let runs = store.runs(&TEST_FIXTURE).await.unwrap();
+	let member = runs
+		.iter()
+		.find(|run| run.agent_id == "research")
+		.expect("the applied Topology parks its Participant");
+	assert_eq!(member.phase(), RunPhase::Waiting);
 	assert!(
-		scenario
-			.runtime
-			.store
-			.runs(&TEST_FIXTURE)
+		store
+			.run_inputs(&TEST_FIXTURE, member.id)
 			.await
 			.unwrap()
 			.iter()
-			.all(|run| run.agent_id != "research"),
-		"The incompatible handoff started a worker."
+			.all(|input| !input.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)),
+		"The incompatible handoff delivered work to the parked Participant."
 	);
 }
 
