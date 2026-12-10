@@ -118,7 +118,8 @@ pub(crate) async fn reachable(url: &str) -> Result<bool> {
 		Err(_) | Ok(Err(sqlx::Error::Io(_))) => Ok(false),
 		Ok(Err(sqlx::Error::Database(error)))
 			if error.code().is_some_and(|code| {
-				matches!(code.as_ref(), "57P03" | "3D000")
+				code.starts_with("08")
+					|| matches!(code.as_ref(), "57P01" | "57P02" | "57P03" | "3D000")
 					|| code == "28000" && error.message().ends_with("does not exist")
 			}) =>
 		{

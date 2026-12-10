@@ -227,13 +227,22 @@ pub(super) async fn ledger_status(url: &str, roots: &[PathBuf]) -> Result<Ledger
 	}
 	let applied = DatabaseMigrationRecorder::new(connection.clone())
 		.get_applied_migrations_if_present()
-		.await
-		.map_err(|error| Error::Unavailable(error.to_string()))?;
+		.await;
 	connection
 		.into_postgres()
 		.expect("a PostgreSQL connection")
 		.close()
 		.await;
+	let applied = match applied {
+		Ok(records) => records,
+		Err(error) => {
+			let error = ledger_read_error(error);
+			if error.is_transient_database() {
+				return Ok(LedgerStatus::DatabaseUnavailable);
+			}
+			return Err(error);
+		}
+	};
 	let known: HashSet<_> = migrations
 		.iter()
 		.map(|migration| (migration.app_label.as_str(), migration.name.as_str()))
@@ -256,6 +265,18 @@ pub(super) async fn ledger_status(url: &str, roots: &[PathBuf]) -> Result<Ledger
 	} else {
 		LedgerStatus::Pending(pending)
 	})
+}
+
+fn ledger_read_error(error: reinhardt::db::migrations::MigrationError) -> Error {
+	use reinhardt::db::migrations::MigrationError;
+	match error {
+		MigrationError::SqlError(error) => Error::from(error),
+		MigrationError::DatabaseError(error) => {
+			Error::from(reinhardt::core::exception::Error::from(error))
+		}
+		MigrationError::FrameworkError(error) => Error::from(error),
+		error => Error::Unavailable(error.to_string()),
+	}
 }
 
 /// One directory holding the apps of every migration root.
