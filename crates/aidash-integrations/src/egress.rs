@@ -1507,7 +1507,9 @@ async fn forward_service(
 	};
 	let brokered = hop.is_some();
 	let server_hop = hop.as_ref().is_some_and(|hop| hop.server);
-	let upstream_url = hop.as_ref().map_or(service_url, |hop| hop.target.clone());
+	let upstream_url = hop
+		.as_ref()
+		.map_or(service_url.clone(), |hop| hop.target.clone());
 	let connection = request
 		.headers()
 		.get("connection")
