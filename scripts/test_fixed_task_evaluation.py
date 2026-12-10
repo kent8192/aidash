@@ -1007,7 +1007,8 @@ class CacheReuseTest(unittest.TestCase):
 
     def test_local_usage_reader_filters_run_and_never_passes_url_as_argument(self):
         run_id = str(uuid.uuid4())
-        url = "postgresql://reader:secret@127.0.0.1:54391/bench"
+        url = ("postgresql://reader@127.0.0.1:54391/bench?sslmode=verify-full"
+               "&sslrootcert=/pki/ca.pem&sslcert=/pki/tls.crt&sslkey=/pki/tls.key")
         with mock.patch.object(cli.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, '{"purpose":"main"}\n', '')) as execute:
             result = cli.local_usage_reader_for(url)(run_id)
         self.assertEqual(result, [{"purpose": "main"}])
@@ -1016,12 +1017,18 @@ class CacheReuseTest(unittest.TestCase):
         self.assertIn(run_id, kwargs["input"])
         self.assertIn("WHERE run_id", kwargs["input"])
         # psql does not expand a URL given through PGDATABASE, so the parts travel separately.
-        self.assertEqual({k: kwargs["env"][k] for k in ("PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE")},
-                         {"PGHOST": "127.0.0.1", "PGPORT": "54391", "PGUSER": "reader", "PGPASSWORD": "secret",
+        self.assertEqual({k: kwargs["env"][k] for k in ("PGHOST", "PGPORT", "PGUSER", "PGSSLKEY", "PGSSLCERT", "PGSSLROOTCERT", "PGSSLMODE", "PGDATABASE")},
+                         {"PGHOST": "127.0.0.1", "PGPORT": "54391", "PGUSER": "reader", "PGSSLKEY": "/pki/tls.key",
+                          "PGSSLCERT": "/pki/tls.crt", "PGSSLROOTCERT": "/pki/ca.pem", "PGSSLMODE": "verify-full",
                           "PGDATABASE": "bench"})
         self.assertNotIn("secret", " ".join(args[0]))
         with self.assertRaises(ValueError):
             cli.local_usage_reader_for("postgresql://remote.example/db")
+        with self.assertRaises(ValueError):
+            cli.local_usage_reader_for("postgresql://reader:secret@127.0.0.1/bench")
+        with self.assertRaises(ValueError):
+            cli.local_usage_reader_for(url.replace("verify-full", "disable"))
+
 
     def test_fixture_ledger_endpoint_defaults_to_the_tool_endpoint_and_stays_on_loopback(self):
         # The backend reaches the fixture as host.docker.internal; the evaluator on the host may not (#942).
@@ -1034,7 +1041,8 @@ class CacheReuseTest(unittest.TestCase):
                 cli.fixture_ledger_endpoint(tool, unsafe)
 
     def test_local_usage_reader_can_use_bench_container_psql(self):
-        url = "postgresql://reader:secret@127.0.0.1:54391/bench"
+        url = ("postgresql://reader@127.0.0.1:54391/bench?sslmode=verify-full"
+               "&sslrootcert=/pki/ca.pem&sslcert=/pki/tls.crt&sslkey=/pki/tls.key")
         results = [subprocess.CompletedProcess([], 0, "127.0.0.1:54391\n", ""),
                    subprocess.CompletedProcess([], 0, "", "")]
         with mock.patch.object(cli.subprocess, "run", side_effect=results) as execute:
@@ -1042,10 +1050,11 @@ class CacheReuseTest(unittest.TestCase):
         args, kwargs = execute.call_args
         self.assertEqual(args[0][:3], ["docker", "exec", "-i"])
         self.assertNotIn(url, args[0])
-        self.assertEqual({k: kwargs["env"][k] for k in ("PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE")},
-                         {"PGHOST": "127.0.0.1", "PGPORT": "5432", "PGUSER": "reader", "PGPASSWORD": "secret",
+        self.assertEqual({k: kwargs["env"][k] for k in ("PGHOST", "PGPORT", "PGUSER", "PGSSLKEY", "PGSSLCERT", "PGSSLROOTCERT", "PGSSLMODE", "PGDATABASE")},
+                         {"PGHOST": "127.0.0.1", "PGPORT": "5432", "PGUSER": "reader", "PGSSLKEY": "/pki/tls.key",
+                          "PGSSLCERT": "/pki/tls.crt", "PGSSLROOTCERT": "/pki/ca.pem", "PGSSLMODE": "verify-full",
                           "PGDATABASE": "bench"})
-        for name in ("PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE"):
+        for name in ("PGHOST", "PGPORT", "PGUSER", "PGSSLKEY", "PGSSLCERT", "PGSSLROOTCERT", "PGSSLMODE", "PGDATABASE"):
             self.assertIn(name, args[0])
         self.assertNotIn("secret", " ".join(args[0]))
 
@@ -3013,12 +3022,12 @@ class EvidenceCommandTest(unittest.TestCase):
 
 class DeterministicTest(unittest.TestCase):
     def run_failing_setup(self, failure, source_identity=None):
-        """Run the deterministic command until `docker run` raises `failure`; return status, manifest, commands."""
+        """Run the deterministic command until fixture Compose startup raises `failure`; return status, manifest, commands."""
         commands = []
 
         def fake_checked(command, **_):
             commands.append(list(command))
-            if command[:2] == ["docker", "run"]:
+            if command[:2] == ["docker", "compose"] and "up" in command:
                 raise failure
             if "diagnostics" in command:
                 return json.dumps({"inference_usage": "SELECT 1"})
@@ -3034,7 +3043,7 @@ class DeterministicTest(unittest.TestCase):
                 skip_rust_evidence=True, evidence_timeout=1.0, execution_seed=181)
             identity = mock.patch.object(evaluation, "source_identity", side_effect=source_identity) \
                 if source_identity else contextlib.nullcontext()
-            with mock.patch.object(cli, "checked", side_effect=fake_checked), identity, \
+            with mock.patch.object(cli, "checked", side_effect=fake_checked), mock.patch.object(cli, "prepare_services"), identity, \
                     mock.patch.object(cli.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
                     mock.patch.object(cli, "DEFAULT_OUTPUT", Path(directory)), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -3162,7 +3171,7 @@ class RedactionTest(unittest.TestCase):
         error = subprocess.CalledProcessError(2, ["docker", "exec", "-e", "PGPASSWORD=pw-12345"],
                                               stderr="psql: error: password=pw-12345 rejected\n")
         with mock.patch.object(cli.subprocess, "run", side_effect=error):
-            read = cli.usage_reader_for("pg", "db", "pw-12345", "select 1")
+            read = cli.usage_reader_for("pg", "db", "select 1")
             with self.assertRaises(RuntimeError) as raised:
                 read("00000000-0000-0000-0000-000000000000")
         self.assertNotIn("pw-12345", str(raised.exception))
@@ -3175,7 +3184,7 @@ class RedactionTest(unittest.TestCase):
             calls.append(kwargs.get("timeout"))
             raise subprocess.TimeoutExpired(command, kwargs["timeout"])
         with mock.patch.object(cli.subprocess, "run", side_effect=stalled):
-            read = cli.usage_reader_for("pg", "db", "pw-12345", "select 1")
+            read = cli.usage_reader_for("pg", "db", "select 1")
             with self.assertRaisesRegex(RuntimeError, "timed out") as raised:
                 read("00000000-0000-0000-0000-000000000000")
         self.assertEqual(calls, [cli.USAGE_READ_TIMEOUT])

@@ -41,6 +41,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from workload_fixture import prepare_services, issuer_environment
 from administrator_fixture import administrator_identity, issue_administrator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -49,8 +50,6 @@ from fixed_task_fixture import Fixture  # noqa: E402
 import fixed_task_runner as runner  # noqa: E402
 
 ROOT = evaluation.ROOT
-POSTGRES_IMAGE = "aidash-postgres:17-pg-jsonschema-0.3.4"
-NATS_IMAGE = "nats:2.12-alpine"
 DEFAULT_OUTPUT = ROOT / "private/evaluation"
 # A deployed source fingerprint: a git commit (abbreviated or full) or a SHA-256, lowercase hexadecimal.
 SERVER_REVISION = re.compile(r"[0-9a-f]{7,64}")
@@ -185,17 +184,23 @@ def free_port():
 
 
 @contextlib.contextmanager
-def container(name, image, arguments, environment=None):
-    """A disposable container owned by this invocation; removed even on failure."""
-    command = ["docker", "run", "-d", "--rm", "--name", name, "--label", "aidash.evaluation=fixed-task"]
-    for key, value in (environment or {}).items():
-        command += ["-e", f"{key}={value}"]
-    checked(command + arguments[0] + [image] + arguments[1])
-    CLEANUP.append(lambda: subprocess.run(["docker", "rm", "-f", name], capture_output=True))
+def certified_services(directory, tag):
+    """Start one isolated fixture project on dynamic loopback ports."""
+    prepare_services(directory)
+    env = {**os.environ, "AIDASH_TEST_PKI": str(directory), "AIDASH_POSTGRES_PORT": "0",
+           "AIDASH_NATS_PORT": "0", "AIDASH_FIXTURE_DATABASE": "aidash_evaluation"}
+    compose = ["docker", "compose", "-f", str(ROOT / "tests/fixtures/compose.yaml"), "-p", "aidash-fte-" + tag]
+
+    def cleanup():
+        subprocess.run(compose + ["down", "-v"], env=env, capture_output=True)
+
+    CLEANUP.append(cleanup)
     try:
-        yield name
+        checked(compose + ["up", "--build", "-d", "--wait", "postgres", "nats"], env=env)
+        yield tuple(checked(compose + ["ps", "-q", role], env=env).strip() for role in ("postgres", "nats"))
     finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        cleanup()
+        CLEANUP.remove(cleanup)
 
 
 def published_port(name, port):
@@ -277,15 +282,20 @@ def fixture_ledger_endpoint(fixture_endpoint, override):
 def local_usage_reader_for(database_url, container=None):
     """Read only the specified Run from a loopback PostgreSQL bench using psql."""
     parsed = urllib.parse.urlsplit(database_url)
-    if parsed.scheme not in ("postgres", "postgresql") or parsed.hostname not in ("localhost", "127.0.0.1", "::1") or parsed.query or parsed.fragment:
-        raise ValueError("usage database must be a loopback PostgreSQL URL without query parameters")
-    command = ["psql", "--no-psqlrc", "--tuples-only", "--no-align", "--set", "ON_ERROR_STOP=1"]
-    # psql reads PGDATABASE as a bare database name and does not expand a URL there, so pass each part separately.
-    # Credentials stay in the environment and never appear in an argument list.
+    if (parsed.scheme not in ("postgres", "postgresql") or parsed.hostname not in ("localhost", "127.0.0.1", "::1")
+            or parsed.password is not None or parsed.fragment):
+        raise ValueError("usage database requires a certificate-authenticated loopback PostgreSQL URL")
+    options = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
+    tls = dict(options)
+    files = {"sslcert": "PGSSLCERT", "sslkey": "PGSSLKEY", "sslrootcert": "PGSSLROOTCERT"}
+    if (len(options) != len(tls) or set(tls) != set(files) | {"sslmode"} or tls["sslmode"] != "verify-full"
+            or not all(Path(tls[name]).is_absolute() for name in files)):
+        raise ValueError("usage database requires verify-full and absolute sslcert, sslkey and sslrootcert paths")
+    command = ["psql", "--no-password", "--no-psqlrc", "--tuples-only", "--no-align", "--set", "ON_ERROR_STOP=1"]
     connection = {"PGHOST": parsed.hostname, "PGPORT": str(parsed.port or 5432),
-                  "PGUSER": urllib.parse.unquote(parsed.username or ""),
-                  "PGPASSWORD": urllib.parse.unquote(parsed.password or ""),
-                  "PGDATABASE": urllib.parse.unquote(parsed.path.lstrip("/"))}
+                  "PGUSER": urllib.parse.unquote(parsed.username or ""), "PGSSLMODE": "verify-full",
+                  "PGDATABASE": urllib.parse.unquote(parsed.path.lstrip("/")),
+                  **{variable: tls[key] for key, variable in files.items()}}
     if container:
         try:
             port = subprocess.run(["docker", "port", container, "5432/tcp"], text=True, capture_output=True,
@@ -318,7 +328,7 @@ def local_usage_reader_for(database_url, container=None):
     return read
 
 
-def usage_reader_for(postgres, database, password, query):
+def usage_reader_for(postgres, database, query):
     """Read one Run's Usage Records from the disposable database.
 
     The query selects every record of this invocation's own database, so it
@@ -326,14 +336,14 @@ def usage_reader_for(postgres, database, password, query):
     """
     def read(run_id):
         try:
-            output = checked(["docker", "exec", "-i", "-e", f"PGPASSWORD={password}", postgres, "psql", "-U", "aidash",
+            output = checked(["docker", "exec", "-i", postgres, "psql", "-U", "aidash",
                               "-d", database, "-tA", "-v", "ON_ERROR_STOP=1"], input=query + ";\n",
                              timeout=USAGE_READ_TIMEOUT)
         except subprocess.CalledProcessError as error:
             # The message lands in runs[].error: keep the exit status and a redacted stderr tail only.
             tail = " | ".join((error.stderr or "").strip().splitlines()[-3:])
             raise RuntimeError("usage record read failed (exit "
-                               f"{error.returncode}): {evaluation.redact_secrets(tail, password)[:300]}") from None
+                               f"{error.returncode}): {evaluation.redact_secrets(tail)[:300]}") from None
         except subprocess.TimeoutExpired:
             # A stalled Docker or PostgreSQL must not hold the worker forever; the Run records the failure.
             raise RuntimeError(f"usage record read timed out after {USAGE_READ_TIMEOUT}s") from None
@@ -573,15 +583,11 @@ def run_deterministic(args, binary_directory):
     for planned in planned_runs:
         planned["corpus"] = corpus
     checked(["docker", "info", "--format", "{{.ServerVersion}}"])
-    if subprocess.run(["docker", "image", "inspect", POSTGRES_IMAGE], capture_output=True).returncode != 0:
-        # The PostgreSQL image carries the native extensions; build it from compose.yaml.
-        checked(["docker", "compose", "build", "postgres"], cwd=ROOT)
     binary = pin_binary(Path(args.binary).resolve(strict=True) if args.binary else build_manage(), binary_directory)
     query = json.loads(checked([str(binary), "diagnostics", "evaluation"], cwd=ROOT / "server",
                                env={"PATH": os.environ["PATH"], "TOKIO_WORKER_THREADS": "2"}))["inference_usage"]
     tag = secrets.token_hex(6)
     prefix = "fte" + tag[:6]
-    password = secrets.token_urlsafe(24)
     output = Path(args.output) if args.output else DEFAULT_OUTPUT / f"deterministic-{tag}.json"
     try:
         reservation = evaluation.reserve_exclusive(output)
@@ -609,16 +615,8 @@ def run_deterministic(args, binary_directory):
         fixture_url = f"http://127.0.0.1:{server.server_port}"
         with tempfile.TemporaryDirectory(prefix="aidash-fixed-task-") as private_path, contextlib.ExitStack() as stack:
             private = Path(private_path)
-            postgres = stack.enter_context(container(f"aidash-fte-{tag}-pg", POSTGRES_IMAGE, (
-                ["-p", "127.0.0.1::5432"], ["postgres", "-c", "max_connections=200"]),
-                # The image's init script creates the owner and server roles (#262).
-                {"POSTGRES_USER": "aidash", "POSTGRES_PASSWORD": password, "POSTGRES_DB": "aidash_evaluation",
-                 "AIDASH_OWNER_PASSWORD": password, "AIDASH_SERVER_PASSWORD": password}))
-            nats = stack.enter_context(container(f"aidash-fte-{tag}-nats", NATS_IMAGE,
-                                                 (["-p", "127.0.0.1::4222"], ["-js"])))
-            wait(lambda: subprocess.run(["docker", "exec", postgres, "pg_isready", "-h", "127.0.0.1", "-U", "aidash",
-                                         "-d", "aidash_evaluation"], capture_output=True).returncode == 0, 120,
-                 "PostgreSQL")
+            fixture_root = private / "fixture-certificates"
+            postgres, nats = stack.enter_context(certified_services(fixture_root, tag))
             print("evaluation: disposable PostgreSQL and NATS ready", flush=True)
             port = free_port()
             base = f"http://127.0.0.1:{port}"
@@ -632,9 +630,10 @@ def run_deterministic(args, binary_directory):
                 "REINHARDT_ENV": "local",
                 "REINHARDT_SETTINGS_DIR": str(settings_directory(private, secrets.token_hex(32))),
                 # Servers log in as the role row-level security binds; setup below as the owner.
-                "DATABASE_URL": f"postgres://aidash_server:{urllib.parse.quote(password, safe='')}@127.0.0.1:"
-                                f"{published_port(postgres, 5432)}/aidash_evaluation",
-                "NATS_URL": f"nats://127.0.0.1:{published_port(nats, 4222)}", "AIDASH_DEPLOYMENT_ID": node_id,
+                "DATABASE_URL": f"postgres://aidash_server@127.0.0.1:"
+                                f"{published_port(postgres, 5432)}/aidash_evaluation?sslmode=verify-full",
+                **issuer_environment(fixture_root, private / "server-material"),
+                "NATS_URL": f"tls://127.0.0.1:{published_port(nats, 4222)}", "AIDASH_DEPLOYMENT_ID": node_id,
                 "AIDASH_ENDPOINT": base, "AIDASH_LISTEN": f"127.0.0.1:{port}",
                 "AIDASH_PROVIDER_STORE_MASTER_KEY": secrets.token_hex(32),
                 "AIDASH_PROVIDER_FINGERPRINT_KEY": secrets.token_hex(32),
@@ -650,8 +649,8 @@ def run_deterministic(args, binary_directory):
             # schema exists and before any bank is created (docs/memory-recovery.md).
             recovery = private / "memory-recovery"
             environment["AIDASH_MEMORY_RECOVERY_DIR"] = str(recovery)
-            owner = dict(environment, DATABASE_URL=environment["DATABASE_URL"].replace(
-                "postgres://aidash_server:", "postgres://aidash_owner:", 1))
+            owner = dict(environment, **issuer_environment(fixture_root, private / "migration-material"), DATABASE_URL=environment["DATABASE_URL"].replace(
+                "postgres://aidash_server@", "postgres://aidash_owner@", 1))
             with open(log_directory / "setup.log", "wb") as setup:
                 for command in (["migrate"], ["memory-recovery", "init-if-missing", "--directory", str(recovery)]):
                     subprocess.run([str(binary), *command], cwd=ROOT, env=owner, stdout=setup, stderr=setup,
@@ -696,7 +695,7 @@ def run_deterministic(args, binary_directory):
             if registration_errors and not args.allow_unavailable_arms:
                 # An arm the corpus marks available was rejected: a harness regression, not an absent feature.
                 error = unavailable_arms_error(registration_errors)
-            usage = usage_reader_for(postgres, "aidash_evaluation", password, query)
+            usage = usage_reader_for(postgres, "aidash_evaluation", query)
             # Runs are independent (own Thread, Task and fixture probe state), so up to
             # --parallel of them share the Node's worker slots. Results keep plan order.
             jobs = [(repeat, planned) for planned, repeat in evaluation.execution_schedule(
@@ -1060,7 +1059,7 @@ def main(argv=None):
     usage_url = live_command.add_mutually_exclusive_group()
     usage_url.add_argument("--usage-database-url", help="local bench PostgreSQL URL for read-only Run usage (requires psql); do not use production")
     usage_url.add_argument("--usage-database-url-env", help="environment variable holding the local bench URL (keeps credentials out of command arguments)")
-    live_command.add_argument("--usage-psql-container", help="use psql in this local PostgreSQL container; its published port must match the URL")
+    live_command.add_argument("--usage-psql-container", help="use psql inside this local container with the specified certificate files and matching published port")
     live_command.add_argument("--tenant", required=True)
     live_command.add_argument("--token-env", default="AIDASH_EVALUATION_TOKEN", help="Variable containing a Host Access token for a Deployment Administrator")
     live_command.add_argument("--subject-token-env", default="AIDASH_EVALUATION_SUBJECT_TOKEN",
