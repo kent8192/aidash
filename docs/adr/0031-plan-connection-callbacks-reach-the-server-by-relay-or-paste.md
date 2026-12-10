@@ -1,5 +1,7 @@
 # Plan Connection callbacks reach the server by desktop relay or a pasted callback URL
 
+The browser path is superseded by ADR 0201: the server now receives the callback on its own loopback, and the paste is kept only as a fallback.
+
 Decided on 2026-10-13 (#159). Sign in with ChatGPT's plan-usage flow accepts only an HTTP loopback callback on `127.0.0.1`, where only the port may vary, so the callback reaches the machine running the browser, not a remote Self-hosted server. The server still runs the flow: it creates and keeps the `state`, the `nonce` and the PKCE verifier, and it alone exchanges the code and writes Plan Tokens to the Provider Credential Store. The callback URL (code, `state` and the issued `client_id`) reaches the server in one of two ways. The desktop client listens on a free loopback port and relays it over its authenticated session. Or a browser-only user copies the failed `127.0.0.1` URL from the address bar into the dashboard. Both deliver to the same endpoint, which accepts the URL only for the pending authorization of the same browser or desktop session.
 
 ## Considered Options

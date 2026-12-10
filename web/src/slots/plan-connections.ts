@@ -4,6 +4,7 @@ import {
   planConnectionDisconnect,
   planAuthorizationStart,
   planAuthorizationComplete,
+  planAuthorizationReceived,
   planConnectionModels,
 } from "../generated/aidash";
 
@@ -26,6 +27,8 @@ export const planConnectionApi: PlanConnectionApi = {
       input,
       options,
     ),
+  received: (tenant, options) =>
+    planAuthorizationReceived(encodeURIComponent(tenant), "chatgpt", options),
   disconnect: (tenant, input, options) =>
     planConnectionDisconnect(
       encodeURIComponent(tenant),
