@@ -327,12 +327,7 @@ async fn unsettled_queues(tx: &mut dyn TransactionExecutor, state: &State) -> Re
 			&& let Some(subnode) = state.subnodes.get(id)
 		{
 			let team = read_team(tx, *subnode).await?;
-			if team
-				.state
-				.queues
-				.values()
-				.any(|q| q.state.items.values().any(|i| !i.status.is_terminal()))
-			{
+			if team.state.has_unfinished_items() {
 				return Ok(true);
 			}
 		}

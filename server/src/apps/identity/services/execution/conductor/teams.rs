@@ -1,5 +1,4 @@
-//! Conductor-owned team state. A root lock covers document replacement,
-//! routing, publication and admission to the receivers' input ledgers.
+//! Apply Subnode Journal decisions and deliver their notices to the recipients.
 use super::*;
 use crate::apps::execution::models::RunInput;
 use crate::apps::execution::models::subnodes::SubnodeOperationReceipt;

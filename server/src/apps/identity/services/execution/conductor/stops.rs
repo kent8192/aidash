@@ -160,20 +160,14 @@ pub(crate) async fn team_running(access: &mut Access, thread: Uuid) -> Result<bo
 	if !team.is_team() || team.runtime.stopped.is_some() {
 		return Ok(false);
 	}
-	let open_items = team
-		.runtime
-		.queues
-		.values()
-		.flat_map(|queue| queue.state.items.values())
-		.any(|item| !item.status.is_terminal());
-	Ok(open_items
+	Ok(team.state.has_unfinished_items()
 		|| !unended_runs(&mut **access.tx, &team.runtime)
 			.await?
 			.is_empty())
 }
 
 /// Close the Work Queues of the teams a Conductor Run conducts when that Run
-/// is cancelled: its own Thread's team and every Task Plan Card. Returns the
+/// is cancelled: its own Thread's team and every planned Subnode. Returns the
 /// child Tasks of the items that were under way, whose Runs the caller
 /// cancels (#1396).
 pub(crate) async fn close_for_cancelled_run(

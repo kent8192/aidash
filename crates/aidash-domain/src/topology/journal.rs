@@ -354,11 +354,17 @@ impl State {
 	}
 
 	pub fn finished(&self) -> bool {
-		self.work.is_empty()
-			&& self
-				.queues
+		self.work.is_empty() && !self.has_unfinished_items()
+	}
+
+	pub fn has_unfinished_items(&self) -> bool {
+		self.queues.values().any(|queue| {
+			queue
+				.state
+				.items
 				.values()
-				.all(|q| q.state.items.values().all(|i| i.status.is_terminal()))
+				.any(|item| !item.status.is_terminal())
+		})
 	}
 
 	fn document(&self) -> Result<&Topology, Refusal> {
