@@ -394,7 +394,7 @@ One running Aidash installation with its own identity, Deployment Key and databa
 _Avoid_: node (now a Tenant's agent hub), instance, server, cluster
 
 **Cell**:
-A group of PostgreSQL databases, NATS and the workers that serve the Nodes placed there. Each Node lives in one Cell. Each Tenant has a home Cell for its shared data.
+A PostgreSQL group together with NATS and the workers that serve the Nodes placed there. Each Node lives in one Cell. Each Tenant has a home Cell for its shared data.
 
 **Cell Directory**:
 The Deployment-wide record of the home Cell of each Tenant and the Cell of each Node.
