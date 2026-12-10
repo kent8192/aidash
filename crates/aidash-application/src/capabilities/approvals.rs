@@ -1254,9 +1254,10 @@ pub async fn tool_call(
 	// A tool grant outlives new user input: the tool's destination is fixed by
 	// the Tenant, not chosen from the conversation. Page reading's host is
 	// chosen from it, so its grant ends at the next user input (#987).
-	let direct = direct && !requester_only;
+	let direct = direct && !requester_only && !request.ask_person;
 	let grant = scope.grants(run.id).await?.into_iter().find(|g| {
 		!requester_only
+			&& !request.ask_person
 			&& grants(g, CALL_UNAPPROVED)
 			&& g.data["targets"]
 				.as_array()
@@ -1285,7 +1286,11 @@ pub async fn tool_call(
 		Advice::Ask
 	} else {
 		let name = tool_rule_target(&request.tool.id(), &request.operation);
-		advise(scope, run, ApprovalKind::ToolCall, &name, &target).await?
+		match advise(scope, run, ApprovalKind::ToolCall, &name, &target).await? {
+			// What has no Aidash equivalent is never given in advance (#1468).
+			Advice::Approve { .. } | Advice::Judge if request.ask_person => Advice::Ask,
+			advice => advice,
+		}
 	};
 	let state = approvals::requested_state(direct, grant.is_some(), approvable);
 	let state = advice.state("approved").unwrap_or(state);

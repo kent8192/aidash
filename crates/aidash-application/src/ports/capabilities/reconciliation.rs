@@ -13,6 +13,29 @@ use aidash_domain::{
 use async_trait::async_trait;
 use serde_json::Value;
 use uuid::Uuid;
+/// A request of an External Agent harness for permission, as its Runner reports it.
+#[derive(Debug, Clone)]
+pub struct ExternalAgentPermission {
+	pub job: Uuid,
+	/// The harness's own request id, unique within the job.
+	pub request: String,
+	pub harness: String,
+	pub kind: Option<String>,
+	pub title: Option<String>,
+	pub locations: Vec<String>,
+	pub action: aidash_domain::external_agent::permission::PermissionAction,
+}
+
+/// What the requesting person's Approval Mode and Approval Rules (or the person,
+/// asked) decided. Only `Allow` lets the harness proceed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionVerdict {
+	Allow,
+	Reject,
+	/// A person has yet to answer the approval prompt.
+	Pending,
+}
+
 pub struct Loaded {
 	pub run: RunMetadata,
 	pub area: Area,
@@ -86,6 +109,21 @@ pub trait OperationReconciliationScope: Send {
 		_operation: Uuid,
 	) -> Result<Option<crate::external_agent::ExternalAgentGateway>> {
 		Ok(None)
+	}
+	/// Decide an External Agent harness's permission request as Aidash's own
+	/// equivalent action is decided for the Run's person, asking them when their
+	/// mode and rules leave it to them. An implementation that cannot decide
+	/// rejects.
+	async fn external_agent_permission(
+		&mut self,
+		_request: ExternalAgentPermission,
+	) -> Result<PermissionVerdict> {
+		Ok(PermissionVerdict::Reject)
+	}
+	/// The longest one permission request waits for an answer: the native
+	/// approval expiry, which the job's own deadline cuts shorter.
+	fn external_agent_permission_wait_seconds(&self) -> Option<u64> {
+		None
 	}
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()>;
 }
