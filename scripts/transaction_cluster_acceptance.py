@@ -22,6 +22,7 @@ import urllib.error
 import urllib.request
 import uuid
 
+from administrator_fixture import administrator_command, administrator_identity, token_from_output
 from oidc_fixture import Issuer, generate_key, oidc_environment, relay_container, tenant_administrator
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -104,7 +105,8 @@ class Cluster:
         self.directory = ROOT / "private" / "transaction-acceptance" / self.namespace
         self.directory.mkdir(parents=True)
         self.env = {**os.environ, "KUBECONFIG": str(pathlib.Path(args.kubeconfig).resolve())}
-        self.token = uuid.uuid4().hex
+        self.database_password = uuid.uuid4().hex
+        self.administrator_tokens = {}
         # The PostgreSQL image's init script creates both logins (#262):
         # migrations run as the owner, servers and workers as the server role.
         self.owner_password = uuid.uuid4().hex
@@ -249,7 +251,7 @@ class Cluster:
         session = self.administrators.get(node)
         if session is None:
             self.reach_issuer()
-            session = tenant_administrator(self.forward(node), BROWSER_ORIGIN, self.issuer, self.token,
+            session = tenant_administrator(self.forward(node), BROWSER_ORIGIN, self.issuer, self.administrator_tokens[node],
                                            self.nodes[node]["tenant"], ADMINISTRATOR, groups=["administrators"])
             self.administrators[node] = session
         # A rollout replaces the Node's port-forward; the session cookie stays valid.
@@ -359,10 +361,10 @@ class Cluster:
             raise
 
     def api(self, node, path, body=None, token=None):
-        """Call Node `node` with the api_token, or with a Subject Credential's `token`."""
+        """Call Node `node` with the Host Access token, or with a Subject Credential's `token`."""
         request = urllib.request.Request(self.forward(node) + path,
             data=None if body is None else json.dumps(body).encode(),
-            headers={"Authorization": f"Bearer {token or self.token}", "Content-Type": "application/json"})
+            headers={"Authorization": f"Bearer {token or self.administrator_tokens[node]}", "Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(request, timeout=10) as response:
                 return response.status, json.load(response)
@@ -380,7 +382,7 @@ class Cluster:
     def issue_credential(self, node, tenant, subject):
         """A Tenant's Subject Credential, minted on the host (#484).
 
-        A Deployment Administrator holds no Tenant authority, so the api_token
+        A Deployment Administrator holds no Tenant authority, so the Host Access token
         cannot issue one over HTTP: the command opens the Node's database with
         the server's own settings. The credentials are issued once, before the
         case loop, so they must outlive the whole run: a lifecycle or coordinator
@@ -398,7 +400,7 @@ class Cluster:
     def admit_members(self, count):
         """Give each Tenant a `MEMBER` with a host-issued Subject Credential.
 
-        The api_token still replaces a Tenant's policy. The bundle keeps
+        The Host Access token still replaces a Tenant's policy. The bundle keeps
         `ADMINISTRATOR`, whom approving the Tenant Administrator created.
         Node 0's `MEMBER` submits every transaction, so each other Node's
         Tenant Administrator maps it to that Node's `PEER_SUBJECT`: a
@@ -461,7 +463,7 @@ class Cluster:
             "mixed_version": "not tested; requires a distinct compatible runtime pair"}, indent=2))
         postgres = {"name": "postgres", "image": self.args.postgres_image, "imagePullPolicy": "IfNotPresent",
             "args": ["-c", "max_connections=600"], "env": [{"name": "POSTGRES_USER", "value": "aidash"},
-            {"name": "POSTGRES_PASSWORD", "value": self.token}, {"name": "POSTGRES_DB", "value": "aidash_a"},
+            {"name": "POSTGRES_PASSWORD", "value": self.database_password}, {"name": "POSTGRES_DB", "value": "aidash_a"},
             {"name": "AIDASH_OWNER_PASSWORD", "value": self.owner_password},
             {"name": "AIDASH_SERVER_PASSWORD", "value": self.server_password}],
             "ports": [{"containerPort": 5432}], "volumeMounts": [{"name": "data", "mountPath": "/var/lib/postgresql/data"}],
@@ -488,7 +490,7 @@ class Cluster:
             self.provision_database(node)
             self.apply({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": f"tx-{node}"},
                 "stringData": {"DATABASE_URL": self.login_url("server", node),
-                "AIDASH_API_TOKEN": self.token, **oidc_environment(self.issuer, BROWSER_ORIGIN, idle_seconds=86400)}})
+                "REINHARDT_SECRET_KEY": uuid.uuid4().hex + uuid.uuid4().hex, **oidc_environment(self.issuer, BROWSER_ORIGIN, idle_seconds=86400)}})
             self.provision_deployment_key(node)
             self.start_migration(node)
         # Servers and workers start only once every migration is applied.
@@ -523,6 +525,15 @@ class Cluster:
             self.ready(node)
         images = [(pod["metadata"]["name"], [c.get("imageID") for c in pod.get("status", {}).get("containerStatuses", [])]) for pod in self.pods("role")]
         (self.directory / "images.json").write_text(json.dumps(images, indent=2))
+        for node in range(count):
+            def execute(sql, node=node):
+                self.kube("exec", "postgres-0", "--", "psql", "-U", "aidash", "-d", f"tx_{node}",
+                          "-v", "ON_ERROR_STOP=1", "-c", sql)
+            issuer = oidc_environment(self.issuer, BROWSER_ORIGIN)["AIDASH_OIDC_ISSUER"]
+            identity = administrator_identity(execute, issuer)
+            issued = self.kube("exec", f"deployment/tx-{node}-server", "--", "manage",
+                               *administrator_command(identity))
+            self.administrator_tokens[node] = token_from_output(issued.stdout)
         # Each Deployment has one Tenant, and its default Node is what a transaction names.
         for node in range(count):
             tenant = self.api(node, "/api/tenants", {"label": f"tx-{node}"})[1]["name"]

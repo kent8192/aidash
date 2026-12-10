@@ -6,6 +6,7 @@
 
 import base64
 import json
+import hashlib
 import os
 from pathlib import Path
 import stat
@@ -139,7 +140,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
         tokens = self.cluster.secret("aidash-pr-2", "aidash-identity")
         self.assertIsNone(self.cluster.get("secret", "env-activity", "aidash-pr-2"))
         self.assertIsNone(self.cluster.get("secret", "app-runner", "aidash-pr-2"))
-        self.assertEqual(set(tokens), {"api"})
+        self.assertEqual(set(tokens), {"framework"})
 
     def test_common_auth_materializes_only_cloud_credentials_and_private_tls_files(self):
         runtime = {
@@ -210,7 +211,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
     def test_observer_never_receives_the_application_database_login(self):
         self.materialize(RUNTIME)
         tokens = self.cluster.secret("aidash-pr-2", "aidash-identity")
-        self.assertEqual(set(tokens), {"api"})
+        self.assertEqual(set(tokens), {"framework"})
         for name in ("app-runner", "app-memory-recovery", "env-activity", "app-migration", "env-postgres"):
             self.assertIsNone(self.cluster.get("secret", name, "aidash-pr-2"))
         self.assertNotIn("DATABASE_URL", self.cluster.secret("aidash-pr-2", "app-runtime"))
@@ -230,7 +231,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
         with patch.object(self.cluster, "apply", recorded_apply):
             self.materialize(RUNTIME)
         tokens = self.cluster.secret("aidash-pr-2", "aidash-identity")
-        self.assertEqual(tokens, {"api": existing["api"]})
+        self.assertEqual(tokens, {"framework": hashlib.sha256(("aidash-framework:" + existing["api"]).encode()).hexdigest()})
         identity_update = next(m for m in applied if m["metadata"]["name"] == "aidash-identity")
         self.assertEqual(identity_update["metadata"]["resourceVersion"], "7")
 
@@ -287,7 +288,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
         gcip = {"project_id": PROJECT, "web_api_key": "public", "public_origin": "https://pr-2.aidash.run", "tenant_bindings": {}}
         for runtime in [
             dict(RUNTIME, DATABASE_URL="postgres://elsewhere"),
-            dict(RUNTIME, AIDASH_API_TOKEN="forged"),
+            dict(RUNTIME, REINHARDT_SECRET_KEY="forged"),
             {"AIDASH_OIDC_CLIENT_ID": "client"},
             dict(RUNTIME, dashboard={"gcip": gcip}),
             {"dashboard": {"gcip": dict(gcip, public_origin="https://other.aidash.run")}},

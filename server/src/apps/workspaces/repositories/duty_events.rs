@@ -107,6 +107,26 @@ pub(crate) async fn triggers(
 		.collect()
 }
 
+pub(crate) async fn lock_webhook(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+	trigger: Uuid,
+) -> Result<Option<DutyTrigger>> {
+	DutyTriggerRecord::objects()
+		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyTriggerRecord::field_duty_id().eq(duty))
+		.filter(DutyTriggerRecord::field_id().eq(trigger))
+		.filter(DutyTriggerRecord::field_kind().eq("webhook"))
+		.select_for_update()
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map(trigger_of)
+		.transpose()
+}
+
 /// Deletes one trigger of `duty`; its bookings go with it. Whether it existed.
 pub(crate) async fn delete_trigger(
 	tx: &mut dyn TransactionExecutor,
@@ -142,6 +162,8 @@ pub(crate) async fn delete_trigger(
 	)
 	.execute(&mut *tx)
 	.await?;
+	crate::apps::identity::repositories::secret_store::PostgresStore::delete_webhook(tx, trigger)
+		.await?;
 	Ok(true)
 }
 

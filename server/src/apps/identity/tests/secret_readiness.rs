@@ -450,7 +450,7 @@ async fn agent_readiness_never_reads_another_tenants_secret(#[future] endpoint: 
 			"{}/api/registry/research/1.0.0/secret-readiness",
 			f.server.url
 		))
-		.bearer_auth(&f.runtime.config.api_token)
+		.bearer_auth(&endpoint_fixtures::administrator_token(&f.runtime.store.pool).await)
 		.send()
 		.await
 		.unwrap();

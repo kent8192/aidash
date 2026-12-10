@@ -253,6 +253,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "dashboard_mappings"
 		| "bootstrap_deployment_administrator_reservations"
 		| "dashboard_deployment_administrator_grants"
+		| "deployment_administrator_tokens"
 		| "dashboard_registration_requests"
 		| "dashboard_sessions"
 		| "demo_data_loads"

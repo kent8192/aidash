@@ -80,7 +80,7 @@ impl Process {
 					.unwrap()[0]
 					.to_string(),
 			)
-			.env("AIDASH_API_TOKEN", &f.config.api_token)
+
 			.env("NATS_URL", &f.config.nats_url)
 			.env("AIDASH_ACTIVATION_NAMESPACE", schema)
 			.env("AIDASH_ACTIVATION_BOOTSTRAP", "false")
@@ -1623,7 +1623,7 @@ async fn child_runtime(
 			endpoint: "http://127.0.0.1:8080".into(),
 			database_url: database,
 			nats_url: "nats://127.0.0.1:1".into(),
-			api_token: "fixture".into(),
+
 			web_dir: "web/dist".into(),
 			lease_seconds: 30,
 			tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
@@ -1980,7 +1980,7 @@ fn initial_command(
 					.unwrap()[0]
 					.to_string(),
 			)
-			.env("AIDASH_API_TOKEN", &f.config.api_token)
+
 			.env("NATS_URL", &f.config.nats_url)
 			.env("AIDASH_ACTIVATION_NAMESPACE", schema)
 			.env("AIDASH_ACTIVATION_BOOTSTRAP", "false")
@@ -2210,7 +2210,7 @@ fn initial_environment(
 			);
 		settings.deployment.id = f.config.deployment.to_string();
 		settings.deployment.endpoint = f.config.endpoint.clone();
-		settings.deployment.api_token = f.config.api_token.clone();
+
 		settings.deployment.nats_url = f.config.nats_url.clone();
 		settings.deployment.web_dir = f.config.web_dir.clone();
 		settings.deployment.background_enabled = true;

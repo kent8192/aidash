@@ -718,7 +718,13 @@ async fn tenant_identity_keys_approval_display_and_status_revocation_are_distinc
 	);
 	let rejected = browser()
 		.post(app.url(&path))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.json(&json!({"tenant":"other","subject":"alice"}))
 		.send()
 		.await
@@ -727,7 +733,13 @@ async fn tenant_identity_keys_approval_display_and_status_revocation_are_distinc
 	let _ = sign_in(&app, "pool-b", "Other").await;
 	let identities: Value = browser()
 		.get(app.url("/api/dashboard/identities"))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.send()
 		.await
 		.unwrap()
@@ -746,9 +758,13 @@ async fn tenant_identity_keys_approval_display_and_status_revocation_are_distinc
 	let identity_id = registration["identity_id"].as_str().unwrap();
 	let identity_path = format!("/api/dashboard/identities/{identity_id}");
 	let get_identity = || {
-		browser()
-			.get(app.url(&identity_path))
-			.bearer_auth(&f.config.api_token)
+		browser().get(app.url(&identity_path)).bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 	};
 	let view: Value = get_identity().send().await.unwrap().json().await.unwrap();
 	assert_eq!(view["display_name"], "Changed");
@@ -760,7 +776,13 @@ async fn tenant_identity_keys_approval_display_and_status_revocation_are_distinc
 	assert_eq!(
 		browser()
 			.post(app.url(reject_path))
-			.bearer_auth(&f.config.api_token)
+			.bearer_auth(
+				&common::administrator_token_for_issuer(
+					&f.store.pool,
+					"https://securetoken.google.com/fixture-project"
+				)
+				.await
+			)
 			.send()
 			.await
 			.unwrap()
@@ -1032,7 +1054,13 @@ async fn a_pending_request_is_not_reused_once_its_pool_is_bound_to_another_tenan
 	.await;
 	let restored = browser()
 		.post(moved.url(format!("/api/dashboard/identities/{id}/restore")))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.send()
 		.await
 		.unwrap();
@@ -1093,7 +1121,13 @@ async fn removing_binding_disables_a_fresh_identity_at_its_next_boundary(
 	);
 	let identities: Value = browser()
 		.get(changed.url("/api/dashboard/identities"))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.send()
 		.await
 		.unwrap()
@@ -1202,7 +1236,13 @@ async fn removed_binding_login_disables_an_inactive_identity_and_its_existing_au
 			"/api/dashboard/registrations/{}/approve",
 			registration["id"].as_str().unwrap()
 		)))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.json(&json!({"tenant":"acme","subject":"alice"}))
 		.send()
 		.await
@@ -1212,7 +1252,13 @@ async fn removed_binding_login_disables_an_inactive_identity_and_its_existing_au
 		.post(app.url(format!(
 			"/api/dashboard/identities/{identity}/deployment-administrator-grant"
 		)))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.json(&json!({"enabled":true,"expected_revision":0}))
 		.send()
 		.await
@@ -1282,7 +1328,7 @@ async fn removed_binding_login_disables_an_inactive_identity_and_its_existing_au
 		let mut settings = common::settings_for(&url);
 		settings.deployment.id = f.config.deployment.to_string();
 		settings.deployment.endpoint = f.config.endpoint.clone();
-		settings.deployment.api_token = f.config.api_token.clone();
+
 		// Only the Enterprise build's own settings source carries the GCIP
 		// settings, as the managed file of a Cloud Environment does.
 		let managed = tempfile::NamedTempFile::new().unwrap();
@@ -1417,7 +1463,13 @@ async fn approved_mapping_cannot_cross_the_bound_tenant_at_a_request_boundary(
 	);
 	let approved = browser()
 		.post(app.url(path))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.json(&json!({"tenant":"acme","subject":"alice"}))
 		.send()
 		.await
@@ -1471,7 +1523,13 @@ async fn approved_mapping_cannot_cross_the_bound_tenant_at_a_request_boundary(
 			"/api/dashboard/registrations/{}/approve",
 			registration["id"].as_str().unwrap()
 		)))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.json(&json!({"tenant":"acme","subject":"alice"}))
 		.send();
 	assert_eq!(
@@ -1584,7 +1642,13 @@ async fn replacement_registration_keeps_freshly_authenticated_display_attributes
 	);
 	let view: Value = browser()
 		.get(app.url(&path))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.send()
 		.await
 		.unwrap()
@@ -1610,7 +1674,13 @@ async fn replacement_registration_keeps_freshly_authenticated_display_attributes
 	assert_eq!(expired["status"], "expired");
 	let view: Value = browser()
 		.get(app.url(path))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.send()
 		.await
 		.unwrap()
@@ -1672,7 +1742,13 @@ async fn expired_registration_clears_unmapped_display_attributes(
 	);
 	let view: Value = browser()
 		.get(app.url(path))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.send()
 		.await
 		.unwrap()
@@ -1711,7 +1787,13 @@ async fn deployment_administrator_get(
 ) -> Value {
 	let response = browser()
 		.get(app.url(path))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.send()
 		.await
 		.unwrap();
@@ -1925,7 +2007,13 @@ async fn display_erasure_is_permanent_and_keeps_the_identity_authority(
 			"/api/dashboard/registrations/{}/approve",
 			registration["id"].as_str().unwrap()
 		)))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.json(&json!({"tenant":"acme","subject":"alice"}))
 		.send()
 		.await
@@ -1946,7 +2034,13 @@ async fn display_erasure_is_permanent_and_keeps_the_identity_authority(
 	let erase = || {
 		browser()
 			.post(app.url(format!("{path}/display-erasure")))
-			.bearer_auth(&f.config.api_token)
+			.bearer_auth(
+				&common::administrator_token_for_issuer(
+					&f.store.pool,
+					"https://securetoken.google.com/fixture-project",
+				)
+				.await,
+			)
 			.send()
 	};
 	let erased = erase().await.unwrap();
@@ -2003,7 +2097,13 @@ async fn display_erasure_is_permanent_and_keeps_the_identity_authority(
 				"/api/dashboard/identities/{}/display-erasure",
 				uuid::Uuid::new_v4()
 			)))
-			.bearer_auth(&f.config.api_token)
+			.bearer_auth(
+				&common::administrator_token_for_issuer(
+					&f.store.pool,
+					"https://securetoken.google.com/fixture-project"
+				)
+				.await
+			)
 			.send()
 			.await
 			.unwrap()
@@ -2112,7 +2212,13 @@ async fn bearer_deployment_administrator_rejects_a_request_after_dashboard_sign_
 			"/api/dashboard/registrations/{}/reject",
 			registration["id"].as_str().unwrap()
 		)))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.send()
 		.await
 		.unwrap();
@@ -2237,7 +2343,13 @@ async fn mapped_browser(
 			"/api/dashboard/registrations/{}/approve",
 			registration["id"].as_str().unwrap()
 		)))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.json(&json!({"tenant":org,"subject":subject}))
 		.send()
 		.await
@@ -2450,7 +2562,13 @@ async fn tenant_administrator_cannot_read_or_approve_across_tenants(
 	assert_eq!(
 		browser()
 			.get(app.url("/api/tenants/acme/registrations"))
-			.bearer_auth(&f.config.api_token)
+			.bearer_auth(
+				&common::administrator_token_for_issuer(
+					&f.store.pool,
+					"https://securetoken.google.com/fixture-project"
+				)
+				.await
+			)
 			.send()
 			.await
 			.unwrap()
@@ -2508,7 +2626,13 @@ async fn tenant_administrator_confers_only_assignable_groups_and_is_audited(
 	let carol_mapping: Value = approved.json().await.unwrap();
 	let snapshot: Value = browser()
 		.get(app.url("/api/authorization/acme"))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.send()
 		.await
 		.unwrap()
@@ -2751,7 +2875,13 @@ async fn tenant_administrator_approval_evaluates_requested_groups(
 	}
 	let snapshot: Value = browser()
 		.get(app.url("/api/authorization/acme"))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.send()
 		.await
 		.unwrap()
@@ -3340,7 +3470,13 @@ async fn an_identity_whose_pool_changes_between_shared_and_bound_waits_for_a_res
 	.await;
 	let restored = browser()
 		.post(bound.url(format!("/api/dashboard/identities/{id}/restore")))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(
+			&common::administrator_token_for_issuer(
+				&f.store.pool,
+				"https://securetoken.google.com/fixture-project",
+			)
+			.await,
+		)
 		.send()
 		.await
 		.unwrap();
@@ -3416,7 +3552,7 @@ async fn start(
 	let mut settings = common::settings_for(url);
 	settings.deployment.id = f.config.deployment.to_string();
 	settings.deployment.endpoint = f.config.endpoint.clone();
-	settings.deployment.api_token = f.config.api_token.clone();
+
 	let managed = tempfile::NamedTempFile::new().unwrap();
 	std::fs::write(
 		managed.path(),

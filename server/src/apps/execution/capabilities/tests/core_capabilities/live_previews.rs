@@ -95,7 +95,10 @@ async fn missing_runs_and_administrator_refusals_are_distinct(
 	#[future] capability_fixture: CoreFixture,
 ) {
 	let c = capability_fixture.await;
-	for (token, expected) in [(&c.token, 404), (&c.f.config.api_token, 403)] {
+	for (token, expected) in [
+		(&c.token, 404),
+		(&common::administrator_token(&c.f.store.pool).await, 403),
+	] {
 		for (method, suffix) in [("GET", ""), ("POST", "/stop")] {
 			let (status, body) = request(
 				&c.app,

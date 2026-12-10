@@ -289,7 +289,7 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 			.unwrap();
 	let (status, body) = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":policy_revision,"bundle":policy}),

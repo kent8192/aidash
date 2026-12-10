@@ -30,8 +30,6 @@ use uuid::Uuid;
 /// Who decided a Registration Request or disabled a Mapping.
 #[derive(Clone)]
 pub(crate) enum AdministrationActor {
-	/// The deployment's Deployment Administrator bearer token.
-	DeploymentAdministratorBearer,
 	/// A browser session holding an enabled Deployment Administrator grant.
 	DeploymentAdministrator {
 		identity: Uuid,
@@ -78,7 +76,6 @@ impl AdministrationActor {
 	/// Retains the existing `decision_actor` format of Registration Requests.
 	pub(crate) fn decision_actor(&self) -> String {
 		match self {
-			Self::DeploymentAdministratorBearer => "deployment-administrator-bearer".into(),
 			Self::DeploymentAdministrator { identity } => format!("oidc:{identity}"),
 			Self::TenantAdministrator(administrator) => {
 				if let Some(caller) =
@@ -109,7 +106,6 @@ impl AdministrationActor {
 
 	fn parts(&self) -> (&'static str, Option<Uuid>, Option<Uuid>) {
 		match self {
-			Self::DeploymentAdministratorBearer => ("deployment_administrator", None, None),
 			Self::DeploymentAdministrator { identity } => {
 				("deployment_administrator", Some(*identity), None)
 			}

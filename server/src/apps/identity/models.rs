@@ -49,6 +49,7 @@ pub use dashboard_logout_tokens::DashboardLogoutToken;
 mod dashboard_mappings;
 pub use dashboard_mappings::DashboardMapping;
 mod dashboard_deployment_administrator_grants;
+pub(crate) mod deployment_administrator_tokens;
 pub use dashboard_deployment_administrator_grants::DashboardDeploymentAdministratorGrant;
 mod dashboard_registration_requests;
 pub use dashboard_registration_requests::DashboardRegistrationRequest;

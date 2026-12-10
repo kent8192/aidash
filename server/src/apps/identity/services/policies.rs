@@ -2392,11 +2392,8 @@ impl PolicyAdministration {
 		}
 		let warnings = PolicyWarning::for_bundle(&input.bundle);
 		let snapshot = if matches!(actor, Actor::DeploymentAdministrator) {
-			// A browser session records which Deployment Administrator replaced it.
-			let revision_actor = match &origin {
-				Some(origin) => format!("deployment_administrator:oidc:{}", origin.identity_id),
-				None => "deployment_administrator".to_owned(),
-			};
+			let origin = origin.as_ref().ok_or(Error::Forbidden)?;
+			let revision_actor = format!("deployment_administrator:oidc:{}", origin.identity_id);
 			// A Tenant without a root record is refused with 404: only the Tenant
 			// creation API makes Tenants (ADR 0050).
 			control_service(f.clone())

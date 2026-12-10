@@ -85,7 +85,7 @@ nodes:
         for kind, name, data in [
             ('ConfigMap', args.name + '-workload-trust', {'ca.pem': root.decode()}),
             ('Secret', 'workload-root-key', {'root.key': base64.b64encode(signing_key).decode()}),
-            ('Secret', 'runtime', {'AIDASH_API_TOKEN': base64.b64encode(secrets.token_bytes(32).hex().encode()).decode()})
+            ('Secret', 'runtime', {'REINHARDT_SECRET_KEY': base64.b64encode(secrets.token_bytes(32).hex().encode()).decode()})
         ]:
             run(kube + ['create', '-f', '-'], json.dumps({'apiVersion': 'v1', 'kind': kind,
                 'metadata': {'name': name, 'namespace': namespace}, 'data': data}).encode())

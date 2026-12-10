@@ -60655,7 +60655,7 @@
                 "type": ["string", "null"]
               },
               "secret": {
-                "description": "The webhook's signing secret, shown once when it is created.",
+                "description": "The webhook's signing secret, shown once on creation or replacement.",
                 "type": ["string", "null"]
               },
               "url": {
@@ -60718,7 +60718,7 @@
                 "type": ["string", "null"]
               },
               "secret": {
-                "description": "The webhook's signing secret, shown once when it is created.",
+                "description": "The webhook's signing secret, shown once on creation or replacement.",
                 "type": ["string", "null"]
               },
               "url": {
@@ -60768,6 +60768,66 @@
         },
         "schema": {
           "$ref": "#/components/schemas/DeletedView"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/duty_events.rs",
+    "uuid_parameters": ["id", "trigger"]
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "duty-webhook-replace-secret",
+    "path": "/api/duties/{id}/triggers/{trigger}/replace-secret",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TriggerView": {
+            "description": "A Duty Trigger as its Duty's page shows it.",
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "created_by": {
+                "type": "string"
+              },
+              "duty_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "node_id": {
+                "description": "Where another Node sends a `node_event` trigger's events: the Duty's\nNode, which a sender names with the trigger's id (#1013).",
+                "type": ["string", "null"]
+              },
+              "secret": {
+                "description": "The webhook's signing secret, shown once on creation or replacement.",
+                "type": ["string", "null"]
+              },
+              "url": {
+                "description": "Where a webhook trigger receives events.",
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "id",
+              "duty_id",
+              "created_at",
+              "created_by",
+              "url",
+              "secret",
+              "node_id"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TriggerView"
         }
       }
     },

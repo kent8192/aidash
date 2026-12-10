@@ -457,7 +457,7 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         # Servers log in as the role row-level security binds, never as the superuser.
         self.assertNotIn("DATABASE_URL", runtime)
         self.assertEqual(runtime["AIDASH_OIDC_PUBLIC_ORIGIN"], "https://test.aidash.run")
-        self.assertEqual(set(tokens), {"api"})
+        self.assertEqual(set(tokens), {"framework"})
         self.assertEqual(app["workloadCertificates"]["kmsVersion"], WORKLOAD_ROOT["kms_version"])
         self.assertIsNone(self.kube.get("secret", "env-postgres", "aidash-test"))
         # Retained identity is generated once and never regenerated.

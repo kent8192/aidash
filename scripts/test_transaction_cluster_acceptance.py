@@ -220,7 +220,7 @@ class TenantAdministratorTests(unittest.TestCase):
         cluster = object.__new__(Cluster)
         cluster.administrators = {}
         cluster.nodes = {0: {"tenant": "tenant-0"}}
-        cluster.token = "deployment-administrator"
+        cluster.administrator_tokens = {0: "deployment-administrator"}
         cluster.issuer = Mock(issuer="http://127.0.0.1:4100/issuer")
         cluster.reach_issuer = Mock()
         cluster.forward = Mock(side_effect=["http://127.0.0.1:5000", "http://127.0.0.1:5000", "http://127.0.0.1:5001"])
@@ -328,7 +328,7 @@ class PortForwardTests(unittest.TestCase):
         self.cluster.directory = pathlib.Path(self.directory.name)
         self.cluster.namespace = "test"
         self.cluster.env = os.environ.copy()
-        self.cluster.token = "test-token"
+        self.cluster.administrator_tokens = {0: "test-token"}
         self.cluster.forwards = {}
         self.cluster.forward_lock = threading.RLock()
         self.cluster.pods = Mock(return_value=[self.pod("current")])

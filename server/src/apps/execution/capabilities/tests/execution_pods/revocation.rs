@@ -61,7 +61,7 @@ async fn a_revoked_run_is_stopped_in_the_pod_and_starts_nothing_new(
 	}));
 	let (status, body) = request(
 		&p.app,
-		&p.f.config.api_token,
+		&common::administrator_token(&p.f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":2,"bundle":policy}),

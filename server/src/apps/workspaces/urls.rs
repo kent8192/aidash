@@ -44,6 +44,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(duty_events::create)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(duty_events::replace_secret)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(duty_events::remove)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(duty_events::events)

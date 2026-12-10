@@ -27,7 +27,6 @@ name = "local-dev-db"
 path = "src/bin/local-dev-db.rs"
 
 [dependencies]
-getrandom = "0.4"
 rcgen = { version = "0.14", features = ["x509-parser"] }
 tokio-rustls = { version = "0.26", features = ["ring"] }
 x509-parser = { version = "0.18", features = ["verify"] }
@@ -92,6 +91,7 @@ async-trait = "0.1.89"
 async-nats = "0.46"
 async-stream = "0.3"
 base64 = "0.22"
+getrandom = "0.3"
 futures-util = "0.3"
 jsonschema = { version = "0.33", default-features = false }
 jsonwebtoken = { version = "11.1", default-features = false, features = [

@@ -16,12 +16,14 @@ struct World {
 	run: Uuid,
 	receiver: Uuid,
 	subject: String,
+	administrator_token: String,
 	_runtime: common::RuntimeFixture,
 }
 
 async fn world(fixture: common::ApplicationFixture) -> World {
 	let (f, _, _) = fixture.runtime.parts();
 	let app = fixture.application.clone();
+	let administrator_token = common::administrator_token(&f.store.pool).await;
 	let subject = common::tenant_token(&f.store, "acme").await;
 	common::tenant_root(&f, "other").await;
 	let acme = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
@@ -89,13 +91,14 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		run: run.id,
 		receiver: receiver.id,
 		subject,
+		administrator_token,
 		_runtime: fixture.runtime,
 	}
 }
 
 impl World {
 	fn administrator(&self) -> &str {
-		&self.f.config.api_token
+		&self.administrator_token
 	}
 
 	async fn get(&self, token: &str, run: Uuid, query: &str) -> (u16, Value) {

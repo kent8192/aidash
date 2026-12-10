@@ -4,8 +4,13 @@ use futures_util::{
 	FutureExt,
 	future::{BoxFuture, Shared},
 };
+#[path = "administrator.rs"]
+mod administrator;
 #[path = "browser_context.rs"]
 mod browser_context;
+#[allow(unused_imports)]
+pub use administrator::administrator_token;
+
 #[path = "settings.rs"]
 mod settings;
 #[path = "tenant_roots.rs"]
@@ -130,7 +135,10 @@ fn endpoint_client(
 			client
 				.set_header(
 					"Authorization",
-					&format!("Bearer {}", endpoint_runtime.await.runtime.config.api_token),
+					&format!(
+						"Bearer {}",
+						administrator_token(&endpoint_runtime.await.runtime.store.pool).await
+					),
 				)
 				.await
 				.unwrap();

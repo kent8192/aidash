@@ -56,9 +56,7 @@ async fn a_catalog_admission_does_not_cross_nodes_in_one_transaction(
 				"acme",
 				"Second",
 				false,
-				crate::apps::identity::repositories::tenants::Creator::DeploymentAdministrator(
-					None,
-				),
+				crate::apps::identity::repositories::tenants::Creator::HostAccess,
 			)
 			.await
 		})

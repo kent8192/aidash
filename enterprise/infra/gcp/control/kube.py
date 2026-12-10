@@ -103,7 +103,7 @@ GCIP_KEYS = {
     "providers", "password_sign_up", "auth_helper", "sign_in_domains", "mfa_mandatory",
     "session_absolute_seconds", "session_idle_seconds",
 }
-IDENTITY_TOKENS = ("api",)
+IDENTITY_TOKENS = ("framework",)
 # Migrations log in as the owner of every table. Servers and workers log in as a
 # role that holds only DML, so row-level security binds it (#262). The bootstrap
 # superuser (the "database" token) only provisions these roles and extensions.
@@ -367,9 +367,16 @@ def identity_tokens(cluster, namespace):
             name: secrets.token_hex(32) for name in IDENTITY_TOKENS
         }, environment=False))
         value = cluster.get("secret", "aidash-identity", namespace)
-    tokens = {name: base64.b64decode(value["data"][name]).decode() if name in value["data"]
-              else secrets.token_hex(32) for name in IDENTITY_TOKENS}
-    if set(value["data"]) != set(tokens):
+    data = value["data"]
+    if "framework" in data:
+        framework = base64.b64decode(data["framework"]).decode()
+    elif "api" in data:
+        legacy = base64.b64decode(data["api"]).decode()
+        framework = hashlib.sha256(f"aidash-framework:{legacy}".encode()).hexdigest()
+    else:
+        framework = secrets.token_hex(32)
+    tokens = {"framework": framework}
+    if set(data) != set(tokens):
         manifest = secret(namespace, "aidash-identity", tokens, environment=False)
         manifest["metadata"]["resourceVersion"] = value["metadata"]["resourceVersion"]
         cluster.apply(manifest)
@@ -735,7 +742,7 @@ def materialize(cluster, identity, project, output, runtime):
                    "metadata": {"name": "app-workload-trust", "namespace": namespace},
                    "data": {"ca.pem": root["certificate_pem"]}})
     tokens = identity_tokens(cluster, namespace)
-    values = dict(external, AIDASH_API_TOKEN=tokens["api"])
+    values = dict(external, REINHARDT_SECRET_KEY=tokens["framework"])
     if identity != PRODUCTION:
         # Every non-production pod reads this Secret through `envFrom`, and the
         # migration Job copies the server template. Enabling it here reaches

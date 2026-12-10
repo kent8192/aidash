@@ -122,7 +122,7 @@ async fn eligible_approver_is_rechecked_and_preserves_the_original_requester(
 		assert_eq!(
 			common::post(
 				&c.app,
-				&c.f.config.api_token,
+				&common::administrator_token(&c.f.store.pool).await,
 				"/api/authorization/acme",
 				json!({"expected_revision":4,"bundle":c.policy})
 			)

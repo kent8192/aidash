@@ -245,6 +245,11 @@ pub async fn set_peer_mapping(
 	}
 }
 
+#[path = "administrator.rs"]
+mod administrator;
+#[allow(unused_imports)]
+pub use administrator::{administrator_token, administrator_token_for_issuer};
+
 /// A Deployment Administrator acting through a browser session, in an
 /// application whose browser sign-in is on (#484).
 #[allow(dead_code)] // Only refusal regressions build a browser administrator.
@@ -1026,7 +1031,7 @@ async fn bootstrap_environment(
 	read_only_tool: bool,
 	policy: Value,
 ) -> (Value, String) {
-	let deployment_administrator = &f.config.api_token;
+	let deployment_administrator = &administrator_token(&f.store.pool).await;
 	tenant_root(f, "acme").await;
 	// A fixture that already wrote the Tenant's policy, such as a federated
 	// pair, is replaced at the revision it holds.
@@ -1470,7 +1475,7 @@ pub fn native_process_environment(
 		);
 	settings.deployment.id = f.config.deployment.to_string();
 	settings.deployment.endpoint = f.config.endpoint.clone();
-	settings.deployment.api_token = f.config.api_token.clone();
+
 	settings.deployment.nats_url = f.config.nats_url.clone();
 	settings.deployment.web_dir = f.config.web_dir.clone();
 	settings.deployment.background_enabled = true;
@@ -1689,6 +1694,20 @@ pub fn execution_database(
 	.shared()
 }
 
+/// Install the PostgreSQL Secret Store only for suites that exercise webhooks.
+#[allow(dead_code)]
+pub async fn configure_webhook_store(f: &mut Federation) {
+	f.store.duty_webhook_secrets = Some(Arc::new(
+		aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
+			f.store.control_pool.clone(),
+			secrecy::SecretString::from("1f".repeat(32)),
+			Vec::new(),
+		)
+		.await
+		.unwrap(),
+	));
+}
+
 #[fixture]
 pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client) -> RuntimeFuture {
 	async move {
@@ -1739,7 +1758,7 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 				endpoint: "http://localhost:8080".into(),
 				database_url: database.url.clone(),
 				nats_url: database.environment.nats_url.clone(),
-				api_token: "deployment-administrator-execution-fixture".into(),
+
 				web_dir: "web/dist".into(),
 				lease_seconds: 30,
 				tenancy: aidash_domain::identity::tenancy::TenancyRules::of(

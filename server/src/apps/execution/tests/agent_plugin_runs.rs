@@ -230,7 +230,7 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 		// HTTP routes resolve the runtime the application injects.
 		app.context.set_singleton(f.clone());
 	}
-	let deployment_administrator = &f.config.api_token;
+	let deployment_administrator = &common::administrator_token(&f.store.pool).await;
 	let (status, snapshot) = request(
 		&app,
 		deployment_administrator,
@@ -1252,7 +1252,10 @@ async fn a_paused_or_cancelled_run_ends_its_retained_sessions_after_control_comm
 				)
 				.header(
 					"Authorization",
-					format!("Bearer {}", world.f.config.api_token),
+					format!(
+						"Bearer {}",
+						common::administrator_token(&world.f.store.pool).await
+					),
 				)
 				.header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
 				.json(&json!({

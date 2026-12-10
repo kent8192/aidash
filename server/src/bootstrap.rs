@@ -70,6 +70,9 @@ pub fn management_commands() -> reinhardt::commands::CommandRegistry {
 		crate::apps::identity::services::subject_credential_command::Command,
 	));
 	registry.register_capability(Box::new(
+		crate::apps::identity::services::deployment_administrator_token::Command,
+	));
+	registry.register_capability(Box::new(
 		crate::apps::identity::services::provider_credential_command::Command,
 	));
 	registry.register_capability(Box::new(
@@ -3024,6 +3027,7 @@ pub async fn configure_provider_credentials(
 				)
 				.await?,
 			);
+			store.duty_webhook_secrets = Some(adapter.clone());
 			(adapter.clone(), Some(adapter as Reader))
 		}
 	};

@@ -200,11 +200,7 @@ async fn scheduled_backup_revalidates_subject_authority_with_the_actual_read_onl
 				"DATABASE_URL",
 				job.pool.connect_options().to_url_lossy().as_str(),
 			)
-			.env("AIDASH_DEPLOYMENT_ID", job.deployment.as_str())
-			.env(
-				"AIDASH_API_TOKEN",
-				"isolated-maintenance-validation-token-with-no-server-authority",
-			);
+			.env("AIDASH_DEPLOYMENT_ID", job.deployment.as_str());
 		if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
 			command.env("LLVM_PROFILE_FILE", profile);
 		}

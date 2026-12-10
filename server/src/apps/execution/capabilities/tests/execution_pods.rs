@@ -155,7 +155,7 @@ fn pod(
 		policy["subjects"]["bob"] = json!({"kind":"user"});
 		let (status, response) = request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy.clone()}),

@@ -33,15 +33,28 @@ pub(crate) const WEBHOOK_PREFIX: &str = "/hooks/duties/";
 /// Events a Duty's page shows.
 const EVENT_HISTORY: u32 = 50;
 
-/// The signing secret of a webhook trigger, derived from the Deployment's API
-/// token, so no secret is stored; replacing the token replaces every webhook
-/// secret.
-pub(crate) fn webhook_secret(f: &Federation, trigger: Uuid) -> String {
-	let mut mac = Hmac::<Sha256>::new_from_slice(f.config.api_token.as_bytes())
-		.expect("HMAC accepts every key length");
-	mac.update(b"aidash-duty-webhook/v1\0");
-	mac.update(trigger.as_bytes());
-	hex(&mac.finalize().into_bytes())
+fn webhook_store(
+	f: &Federation,
+) -> Result<&crate::apps::identity::repositories::secret_store::PostgresStore> {
+	f.store.duty_webhook_secrets.as_deref().ok_or_else(|| {
+		Error::Unavailable("Duty webhooks require a Secret Store that can verify signatures".into())
+	})
+}
+
+async fn replace_secret(
+	f: &Federation,
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	trigger: Uuid,
+) -> Result<String> {
+	let store = webhook_store(f)?;
+	let mut bytes = [0; 32];
+	getrandom::fill(&mut bytes).map_err(|error| Error::Unavailable(error.to_string()))?;
+	let secret = hex(&bytes);
+	store
+		.replace_webhook(tx, tenant, trigger, &secret.clone().into())
+		.await?;
+	Ok(secret)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -81,7 +94,7 @@ pub struct TriggerView {
 	pub trigger: DutyTrigger,
 	/// Where a webhook trigger receives events.
 	pub url: Option<String>,
-	/// The webhook's signing secret, shown once when it is created.
+	/// The webhook's signing secret, shown once on creation or replacement.
 	pub secret: Option<String>,
 	/// Where another Node sends a `node_event` trigger's events: the Duty's
 	/// Node, which a sender names with the trigger's id (#1013).
@@ -93,15 +106,16 @@ pub(crate) enum Operation {
 	Create(Uuid, TriggerKind),
 	List(Uuid),
 	Delete(Uuid, Uuid),
+	ReplaceSecret(Uuid, Uuid),
 	Events(Uuid),
 }
 
-fn view(f: &Federation, trigger: DutyTrigger, secret: bool, node: &str) -> TriggerView {
+fn view(f: &Federation, trigger: DutyTrigger, secret: Option<String>, node: &str) -> TriggerView {
 	let webhook = matches!(trigger.kind, TriggerKind::Webhook);
 	let node_event = matches!(trigger.kind, TriggerKind::NodeEvent { .. });
 	TriggerView {
 		url: webhook.then(|| format!("{}{WEBHOOK_PREFIX}{}", f.config.endpoint, trigger.id)),
-		secret: (webhook && secret).then(|| webhook_secret(f, trigger.id)),
+		secret,
 		node_id: node_event.then(|| node.to_owned()),
 		trigger,
 	}
@@ -181,7 +195,12 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					setup.register(scope.access, duty.id, trigger.id).await?;
 				}
 				let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
-				Ok(serde_json::to_value(view(f, trigger, true, &node))?)
+				let secret = if matches!(trigger.kind, TriggerKind::Webhook) {
+					Some(replace_secret(f, &mut *scope.access.tx, &tenant, trigger.id).await?)
+				} else {
+					None
+				};
+				Ok(serde_json::to_value(view(f, trigger, secret, &node))?)
 			}
 			Operation::List(id) => {
 				let detail = app::detail(&mut scope, id).await?;
@@ -191,9 +210,19 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				Ok(serde_json::to_value(
 					triggers
 						.into_iter()
-						.map(|trigger| view(f, trigger, false, &node))
+						.map(|trigger| view(f, trigger, None, &node))
 						.collect::<Vec<_>>(),
 				)?)
+			}
+			Operation::ReplaceSecret(id, trigger) => {
+				let duty = app::editable(&mut scope, id).await?;
+				let trigger =
+					repository::lock_webhook(&mut *scope.access.tx, &tenant, duty.id, trigger)
+						.await?
+						.ok_or_else(|| Error::NotFound("webhook not found".into()))?;
+				let secret = replace_secret(f, &mut *scope.access.tx, &tenant, trigger.id).await?;
+				let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
+				Ok(serde_json::to_value(view(f, trigger, Some(secret), &node))?)
 			}
 			Operation::Delete(id, trigger) => {
 				let duty = app::editable(&mut scope, id).await?;
@@ -256,7 +285,9 @@ pub(crate) async fn receive(
 		return Err(Error::NotFound("webhook not found".into()));
 	};
 	if !matches!(trigger.kind, TriggerKind::Webhook)
-		|| !signature_valid(&webhook_secret(f, trigger.id), body, signature)
+		|| !webhook_store(f)?
+			.verify_webhook(&tenant, trigger.id, body, signature)
+			.await?
 	{
 		return Err(Error::NotFound("webhook not found".into()));
 	}

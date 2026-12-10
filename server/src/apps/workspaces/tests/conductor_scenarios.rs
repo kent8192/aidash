@@ -199,9 +199,11 @@ impl Scenario {
 		script: Vec<Value>,
 		topology: Start,
 	) -> Self {
-		let runtime = Federation::inject(&fixture.application.context)
+		let mut runtime = Federation::inject(&fixture.application.context)
 			.await
 			.unwrap();
+		common::configure_webhook_store(&mut runtime).await;
+		fixture.application.context.set_singleton(runtime.clone());
 		Self::open_on(
 			runtime,
 			fixture.application.clone(),
@@ -651,7 +653,7 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 	);
 	let (status, current) = common::get(
 		&scenario.app,
-		&scenario.runtime.config.api_token,
+		&common::administrator_token(&scenario.runtime.store.pool).await,
 		"/api/authorization/acme",
 	)
 	.await;
@@ -4136,9 +4138,11 @@ async fn saved_team(fixture: &common::ApplicationFixture) -> SavedTeam {
 		)
 		.into_server_router();
 	let provider = upstream_fixtures::upstream(Arc::new(router)).await;
-	let runtime = Federation::inject(&fixture.application.context)
+	let mut runtime = Federation::inject(&fixture.application.context)
 		.await
 		.unwrap();
+	common::configure_webhook_store(&mut runtime).await;
+	fixture.application.context.set_singleton(runtime.clone());
 	let app = fixture.application.clone();
 	let (_, token, origin_task) = common::bootstrap(&runtime, &app, &provider.url).await;
 	let origin = runtime
