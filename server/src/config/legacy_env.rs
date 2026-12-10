@@ -187,11 +187,12 @@ fn values(read: impl Fn(&str) -> Option<String>) -> Result<IndexMap<String, Valu
 }
 
 fn database(value: &str) -> Result<Value, SourceError> {
-	let invalid = || SourceError::Parse("DATABASE_URL must be a PostgreSQL URL".into());
-	let url = reqwest::Url::parse(value).map_err(|_| invalid())?;
-	if !matches!(url.scheme(), "postgres" | "postgresql") || url.fragment().is_some() {
-		return Err(invalid());
-	}
+	let invalid = || {
+		SourceError::Parse(
+			"DATABASE_URL must use PostgreSQL certificate authentication with verify-full".into(),
+		)
+	};
+	let url = crate::database::workload::certificate_address(value).map_err(|_| invalid())?;
 	let decode = |value: &str| {
 		percent_encoding::percent_decode_str(value)
 			.decode_utf8()
@@ -207,7 +208,6 @@ fn database(value: &str) -> Result<Value, SourceError> {
 		"engine": "postgresql",
 		"name": url.path().strip_prefix('/').unwrap_or(url.path()),
 		"user": if url.username().is_empty() { None } else { Some(decode(url.username())?) },
-		"password": url.password().map(decode).transpose()?,
 		"host": url.host_str(),
 		"port": url.port(),
 		"options": options,
@@ -330,7 +330,7 @@ mod tests {
 		#[case] expected: &str,
 	) {
 		// Arrange: compose the same native database settings used by CLI/runtime.
-		let input = format!("postgres://fixture:p%40ss@localhost:5433/{path}?sslmode=require");
+		let input = format!("postgres://fixture@localhost:5433/{path}?sslmode=verify-full");
 		let composed: reinhardt::conf::settings::DatabaseConfig =
 			serde_json::from_value(database(&input).unwrap()).unwrap();
 
@@ -344,17 +344,18 @@ mod tests {
 	}
 
 	#[rstest::rstest]
-	fn deployment_variables_preserve_database_credentials_and_options() {
+	fn deployment_variables_preserve_workload_login_and_options() {
 		let data = values(|name| match name {
-            "DATABASE_URL" => Some("postgres://user:p%40ss@localhost:5433/aidash?sslmode=require&application_name=worker".into()),
+            "DATABASE_URL" => Some("postgres://aidash_worker@localhost:5433/aidash?sslmode=verify-full&application_name=worker".into()),
             "AIDASH_DEPLOYMENT_ID" => Some("aidash://test".into()),
             "AIDASH_WORKER_SLOTS" => Some("2".into()),
             _ => None,
         }).unwrap();
 		let db = &data["core"]["databases"]["default"];
-		assert_eq!(db["password"], "p@ss");
+		assert!(db.get("password").is_none());
+		assert_eq!(db["user"], "aidash_worker");
 		assert_eq!(db["port"], 5433);
-		assert_eq!(db["options"]["sslmode"], "require");
+		assert_eq!(db["options"]["sslmode"], "verify-full");
 		assert_eq!(db["options"]["application_name"], "worker");
 		assert_eq!(data["deployment"]["worker_count"], "2");
 		assert!(!data.contains_key("dashboard"));
@@ -527,10 +528,17 @@ mod tests {
 
 	#[rstest::rstest]
 	fn invalid_database_urls_do_not_expose_credentials() {
-		let error = database("https://secret:password@example.test/database").unwrap_err();
-		assert_eq!(
-			error.to_string(),
-			"Parse error: DATABASE_URL must be a PostgreSQL URL"
-		);
+		for value in [
+			"https://secret:password@example.test/database",
+			"postgres://worker:password@example.test/database",
+			"postgres://worker@example.test/database?password=hidden",
+			"postgres://worker@example.test/database?ssl-mode=disable",
+		] {
+			let error = database(value).unwrap_err();
+			assert_eq!(
+				error.to_string(),
+				"Parse error: DATABASE_URL must use PostgreSQL certificate authentication with verify-full"
+			);
+		}
 	}
 }

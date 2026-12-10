@@ -229,7 +229,7 @@ fn access() -> Access {
 		last_policy_explicit_deny: false,
 		decision_serial: 0,
 		pool: sqlx::postgres::PgPoolOptions::new()
-			.connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+			.connect_lazy("postgres://unused@127.0.0.1:1/unused")
 			.unwrap()
 			.into(),
 		read_run: None,
@@ -845,7 +845,7 @@ async fn finishing_a_compound_check_bounds_audit_round_trips(
 #[tokio::test]
 async fn catalog_admissions_end_with_their_transaction_or_a_savepoint_rollback() {
 	let pool: Pool = sqlx::postgres::PgPoolOptions::new()
-		.connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+		.connect_lazy("postgres://unused@127.0.0.1:1/unused")
 		.unwrap()
 		.into();
 	let admission = CatalogAdmission {
@@ -950,7 +950,7 @@ async fn node_liveness_is_rechecked_after_a_savepoint_rollback(
 #[tokio::test]
 async fn thread_owner_cache_respects_lock_strength_and_savepoint_rollback() {
 	let pool: Pool = sqlx::postgres::PgPoolOptions::new()
-		.connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+		.connect_lazy("postgres://unused@127.0.0.1:1/unused")
 		.unwrap()
 		.into();
 	let probe = crate::database::native::probe::SavepointProbe::default();

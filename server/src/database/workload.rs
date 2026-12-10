@@ -16,19 +16,29 @@ pub(crate) fn require_single_database(
 	Ok(())
 }
 
+/// Apply the same credential and TLS policy when reading settings and opening a connection.
+pub(crate) fn certificate_address(value: &str) -> Result<reqwest::Url> {
+	let invalid =
+		|| Error::Invalid("PostgreSQL requires certificate authentication with verify-full".into());
+	let address = reqwest::Url::parse(value).map_err(|_| invalid())?;
+	if !matches!(address.scheme(), "postgres" | "postgresql")
+		|| address.password().is_some()
+		|| address.fragment().is_some()
+		|| address.query_pairs().any(|(key, value)| {
+			matches!(key.as_ref(), "password" | "sslpassword" | "passfile")
+				|| matches!(key.as_ref(), "sslmode" | "ssl-mode") && value != "verify-full"
+		}) {
+		return Err(invalid());
+	}
+	Ok(address)
+}
+
 /// Reinhardt creates its own migration connections from a URL. Give it the
 /// same file-backed TLS options as the application pools.
 fn verified_options(url: &str) -> Result<(String, PathBuf)> {
 	let invalid =
 		|| Error::Invalid("PostgreSQL requires certificate authentication with verify-full".into());
-	let mut address = reqwest::Url::parse(url).map_err(|_| invalid())?;
-	if !matches!(address.scheme(), "postgres" | "postgresql")
-		|| address.password().is_some()
-		|| address.query_pairs().any(|(k, v)| {
-			matches!(k.as_ref(), "password" | "sslpassword") || k == "sslmode" && v != "verify-full"
-		}) {
-		return Err(invalid());
-	}
+	let mut address = certificate_address(url)?;
 	let mut paths = std::collections::BTreeMap::new();
 	for (key, value) in address.query_pairs() {
 		if matches!(key.as_ref(), "sslrootcert" | "sslcert" | "sslkey")

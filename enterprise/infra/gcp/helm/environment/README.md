@@ -17,11 +17,12 @@ Stopping retains disks; only an explicitly authorized destroy deletes them.
 Thirty-second not-ready/unreachable tolerations accelerate eviction; reattachment
 is asynchronous and this single-primary profile has a recovery pause.
 
-Supply `postgres.existingSecret` with `POSTGRES_USER`, `POSTGRES_DB` and
-`POSTGRES_PASSWORD`. This superuser only provisions the `aidash_owner` and
-`aidash_server` logins and the extensions before migration; the migration Job
-logs in as `aidash_owner` and the servers as `aidash_server`. Provision/migrate the application and activation transport
-before opening edge admission. Set immutable image digests in deployment values.
+The PostgreSQL Pod provisions roles and extensions in `aidash_a` through its
+local peer-authenticated bootstrap login. Each Workload connects over verified
+TLS with its own certificate. The migration Job maps to `aidash_owner`; the
+server maps to `aidash_server`. During deployment the issuer-only Job serves
+enrolment while PostgreSQL, NATS and Runner start. Migrate the application and
+provision activation before opening edge admission. Set immutable image digests in deployment values.
 Build `edge.Dockerfile` from the trusted ref for Nginx/Lua, and use the same trusted
 ref for chart files, the observer, activity collector, Runner, guard and installer.
 Their trust boundary is independent of any deployed fork PR source.
