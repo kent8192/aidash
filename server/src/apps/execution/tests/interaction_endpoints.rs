@@ -231,7 +231,12 @@ async fn external_agent_history_round_trips_under_run_visibility(
 		reader
 			.post(
 				"/api/threads",
-				&json!({"title":"Outside the source Thread"}),
+				&json!({
+					"title":"Outside the source Thread",
+					"request":"Use this separate Thread",
+					"target_kind":"node",
+					"target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"},
+				}),
 				"json",
 			)
 			.await
