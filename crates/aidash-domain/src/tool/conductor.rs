@@ -1,6 +1,7 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
-pub const VERSION: &str = "0.1.4";
+pub const VERSION: &str = "0.1.5";
+pub const RESEARCH_VERSION: &str = "0.1.4";
 pub const TOPOLOGY_VERSION: &str = "0.1.3";
 pub const TASK_PLAN_TOOLS: &[&str] = &[
 	"task_plan_read",
@@ -13,13 +14,18 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 5] = [
+pub const SUPPORTED_VERSIONS: [&str; 6] = [
 	VERSION,
+	RESEARCH_VERSION,
 	TOPOLOGY_VERSION,
 	HANDOFF_VERSION,
 	PLANNING_VERSION,
 	PREVIOUS_VERSION,
 ];
+
+pub fn has_research_tools(version: &str) -> bool {
+	matches!(version, VERSION | RESEARCH_VERSION)
+}
 
 pub fn supports_version(version: &str) -> bool {
 	SUPPORTED_VERSIONS.contains(&version)
@@ -163,7 +169,7 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 	if agent == ID {
 		supports_version(version)
 			&& (allows(operation)
-				|| (version == VERSION
+				|| (has_research_tools(version)
 					&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
 						|| operation == crate::registry::bindings::SKILL_ASSET_READ)))
 	} else {
@@ -184,7 +190,7 @@ pub fn permits_tool(
 	}
 	match descriptor.preinstalled_effect() {
 		Some(effect) => {
-			version == VERSION
+			has_research_tools(version)
 				&& descriptor.tier != super::providers::ToolTier::Provider
 				&& effect == super::ToolEffect::ReadOnly
 				&& contract.behavior.effect == super::ToolEffect::ReadOnly

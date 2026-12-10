@@ -62,7 +62,8 @@ pub(super) async fn inspect(
 	f: &Federation,
 	source: &Run,
 	target: &NodeAddress,
-) -> Result<TaskModel> {
+	agent: Option<&EntityRef>,
+) -> Result<Inspection> {
 	let dest = target.to_string();
 	let resource = access.resource("node", &dest, json!({"remote_node":dest}));
 	access.require(&resource, "federation.execute").await?;
@@ -73,14 +74,20 @@ pub(super) async fn inspect(
 		target,
 	)
 	.await?
-	.filter(|r| r.enabled)
-	.ok_or(Error::Forbidden)?;
+	.filter(|r| r.enabled);
+	if agent.is_none() && reg.is_none() {
+		return Err(Error::Forbidden);
+	}
+	let selected = agent.cloned().unwrap_or_else(executor);
 	let input = InspectInput {
 		task_id: None,
 		task_model: None,
-		agent: executor(),
+		agent: selected.clone(),
 		requirements: Default::default(),
-		tool_request: Some(reg.tool_request.tools),
+		tool_request: Some(
+			reg.map(|registration| registration.tool_request.tools)
+				.unwrap_or_default(),
+		),
 	};
 	let sender = aidash_domain::federation::route::Sender {
 		node: Some(source.node.clone()),
@@ -95,13 +102,18 @@ pub(super) async fn inspect(
 		&serde_json::to_value(input)?,
 	)
 	.await?;
+	let exact = inspection.binding_snapshot.agent.local();
 	if inspection.node_id != dest
-		|| inspection.binding_snapshot.agent.local() != executor()
+		|| exact.id != selected.id
+		|| (selected.is_latest()
+			&& aidash_domain::registry::newest_stable([exact.version.as_str()]).is_empty())
+		|| (!selected.is_latest() && exact.version != selected.version)
 		|| !inspection.binding_snapshot.remote
+		|| (agent.is_none() && inspection.task_model.is_none())
 	{
 		return Err(Error::Forbidden);
 	}
-	inspection.task_model.ok_or(Error::Forbidden)
+	Ok(inspection)
 }
 
 /// Pin only records from the confirmed messages, without journaling a read for
@@ -159,8 +171,9 @@ pub(super) async fn handoff(
 	revision: i64,
 	inputs: &[ConfirmedInput],
 	cause: Option<(i64, &str, Uuid)>,
-) -> Result<(Task, TaskModel)> {
-	let model = inspect(access, f, run, target).await?;
+	agent: Option<&EntityRef>,
+) -> Result<(Task, Option<TaskModel>)> {
+	let model = inspect(access, f, run, target, agent).await?.task_model;
 	let plan_root;
 	let goal_task = if root.goal.is_some() {
 		root
@@ -184,9 +197,10 @@ pub(super) async fn handoff(
 		route.dedup_key = Some(key.into());
 		route.trace_id = Some(trace);
 	}
+	route.agent = agent.cloned();
 	route.validate(&source, target, Some(goal))?;
 	let input = NewTask {
-		task_model: Some(model.clone()),
+		task_model: model.clone(),
 		title: root.title.clone(),
 		description: instruction.into(),
 		goal: Some(goal.into()),

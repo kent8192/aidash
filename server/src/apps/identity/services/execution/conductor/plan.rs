@@ -1142,13 +1142,13 @@ async fn apply_next_group(
 	let mut violations = Vec::new();
 	for id in transition.admit.iter().chain(&transition.reconfigure) {
 		let task = &transition.plan.entries[id].task;
-		let topology = task.topology.as_ref().ok_or(Error::Forbidden)?;
+		let mut topology = task.topology.clone().ok_or(Error::Forbidden)?;
 		let previous = if let Some(card) = state.cards.get(id) {
 			Some(read_team(&mut **access.tx, *card).await?)
 		} else {
 			None
 		};
-		let (errors, team) = check(access, &f.store, topology, Some((f, run))).await?;
+		let (errors, team) = check(access, &f.store, &mut topology, Some((f, run))).await?;
 		violations.extend(errors.into_iter().map(|mut error| {
 			error.path = format!("/tasks/{id}/topology{}", error.path);
 			error
@@ -1163,10 +1163,7 @@ async fn apply_next_group(
 		} else {
 			Vec::new()
 		};
-		checked.insert(
-			id,
-			(topology.clone(), team, messages, node_inputs, previous),
-		);
+		checked.insert(id, (topology, team, messages, node_inputs, previous));
 	}
 	if !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
@@ -1204,10 +1201,11 @@ async fn apply_next_group(
 	let root_context = access.context.clone();
 	let root_subjects = access.subjects.clone();
 	let mut dispatch = Vec::new();
-	for (id, (document, team, messages, node_inputs, previous)) in checked {
+	for (id, (mut document, team, messages, node_inputs, previous)) in checked {
 		access.context.clone_from(&root_context);
 		access.subjects.clone_from(&root_subjects);
 		let entry = state.plan.entries.get_mut(id).ok_or(Error::Forbidden)?;
+		entry.task.topology = Some(document.clone());
 		let card = if let Some(card) = state.cards.get(id) {
 			teams::lock_root(access, *card).await?;
 			crate::apps::workspaces::repositories::conducted::latest_root(access, *card)
@@ -1247,7 +1245,7 @@ async fn apply_next_group(
 			);
 		}
 		let team_document = read_team(&mut **access.tx, card.thread_id).await?;
-		let (errors, workers) = check(access, &f.store, &document, Some((f, run))).await?;
+		let (errors, workers) = check(access, &f.store, &mut document, Some((f, run))).await?;
 		if !errors.is_empty() {
 			return Err(Error::Refused(json!(errors).to_string()));
 		}

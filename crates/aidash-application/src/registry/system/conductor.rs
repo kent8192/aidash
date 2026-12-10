@@ -3,7 +3,7 @@ use aidash_domain::registry::{
 	Entry,
 	bindings::{QualifiedRef, builtin_agents},
 };
-pub use aidash_domain::tool::conductor::{ID, TOPOLOGY_VERSION, VERSION};
+pub use aidash_domain::tool::conductor::{ID, RESEARCH_VERSION, TOPOLOGY_VERSION, VERSION};
 use aidash_domain::{
 	exposure::ExposurePolicy,
 	tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, TOOLS},
@@ -18,6 +18,13 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
 	let guide_text = include_str!("conducting-guide.md");
 	let mut instructions = if version == VERSION {
+		include_str!("conducting-guide-0.1.4.txt")
+			.replace("pass its exact id and version as saved_topology", "pass its id as saved_topology")
+			.replace("version written `id@version`", "by its Registry name")
+			.replace("`id@version`", "`id`")
+			.replace("Its Conductor chooses its model and team.", "With `node` alone, its Conductor chooses its model and team. Add `agent` beside `node` to name one Agent that Node shows as visible.")
+			.replace("## Check before you create", include_str!("conducting-registry-selection.md").trim_end())
+	} else if version == RESEARCH_VERSION {
 		include_str!("conducting-guide-0.1.4.txt").to_owned()
 	} else if matches!(
 		version,
@@ -54,7 +61,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	} else {
 		guide_text.to_owned()
 	};
-	if version == VERSION {
+	if aidash_domain::tool::conductor::has_research_tools(version) {
 		instructions.push_str(include_str!("conducting-request-research.md"));
 	}
 	let guide = json!({"id":GUIDE,"kind":"skill","version":version,
@@ -66,7 +73,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	];
 	let mut exposure = ExposurePolicy::Legacy;
 	let mut plan_tools: &[&str] = &[];
-	if version == VERSION {
+	if aidash_domain::tool::conductor::has_research_tools(version) {
 		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
 			skill_bytes: 50_000,
 			..Default::default()
@@ -84,8 +91,11 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 		);
 	}
 	for &name in TOOLS.iter().chain(plan_tools) {
-		let mut binding =
-			json!({"kind":"tool","target":QualifiedRef::builtin(node,name),"alias":name});
+		let mut target = QualifiedRef::builtin(node, name);
+		if name == "goal_propose" && version != VERSION {
+			target.version = "1.1.0".into();
+		}
+		let mut binding = json!({"kind":"tool","target":target,"alias":name});
 		if exposure.is_deferred() {
 			binding["exposure"] = json!("eager");
 		}
@@ -118,13 +128,13 @@ mod tests {
 	#[test]
 	fn page_reading_is_deferred_and_the_existing_guide_stays_resident() {
 		let [guide, agent] = definitions("aidash://test").unwrap();
-		assert_eq!(
+		assert!(
 			guide.config["instructions"]
 				.as_str()
 				.unwrap()
-				.strip_suffix(include_str!("conducting-request-research.md")),
-			Some(include_str!("conducting-guide-0.1.4.txt"))
+				.contains(include_str!("conducting-registry-selection.md").trim_end())
 		);
+
 		assert_eq!(agent.config["exposure"]["version"], "deferred@1");
 		assert_eq!(agent.config["bindings"][0]["exposure"], "eager");
 		assert_eq!(
@@ -220,6 +230,7 @@ mod tests {
 		let [planning, planning_agent] = definitions_for_version(node, PLANNING_VERSION).unwrap();
 		let [handoff, handoff_agent] = definitions_for_version(node, HANDOFF_VERSION).unwrap();
 		let [revised, revised_agent] = definitions_for_version(node, TOPOLOGY_VERSION).unwrap();
+		let [research, research_agent] = definitions_for_version(node, RESEARCH_VERSION).unwrap();
 		let [current, current_agent] = definitions(node).unwrap();
 		assert_eq!(
 			previous.config["instructions"],
@@ -242,7 +253,7 @@ mod tests {
 		assert!(!text.contains("Start from one Agent"));
 		assert!(text.contains("## Write the Topology document"));
 		assert_eq!(
-			current.config["instructions"].as_str().unwrap(),
+			research.config["instructions"].as_str().unwrap(),
 			format!(
 				"{}{}",
 				include_str!("conducting-guide-0.1.4.txt"),
@@ -254,6 +265,7 @@ mod tests {
 			(planning, planning_agent),
 			(handoff, handoff_agent),
 			(revised, revised_agent),
+			(research, research_agent),
 			(current, current_agent),
 		] {
 			assert_eq!(

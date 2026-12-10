@@ -966,7 +966,7 @@ pub(crate) async fn start_with(
 	}
 	let access = lease.access_mut();
 	let document = match &definition.saved_topology {
-		Some(reference) => conductor::pin(access, f, thread, reference).await?,
+		Some(reference) => conductor::pin(access, f, thread, reference).await?.0,
 		None => {
 			conductor::agent_document(
 				access,
@@ -986,7 +986,7 @@ pub(crate) async fn start_with(
 	)
 	.await?
 	.or_else(|| definition.task_model.clone());
-	let model = if let Some(model) = model {
+	let mut model = if let Some(model) = model {
 		model
 	} else {
 		let agent = catalog::entry(
@@ -1005,6 +1005,7 @@ pub(crate) async fn start_with(
 			reasoning_effort: None,
 		}
 	};
+	catalog::pin_task_model(access, &mut model).await?;
 	let goal = definition.invocation_goal();
 	let task_request = format!("{}\n\nProcedure: {}", description, definition.procedure);
 	access.require_thread(thread, "task.create").await?;
@@ -1277,8 +1278,11 @@ async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 			let tenant: String = row.try_get("tenant")?;
 			let route: NodeHandoff = serde_json::from_value(row.try_get("node_handoff")?)?;
 			let target = route.path.last().ok_or(Error::Forbidden)?.to_string();
-			let selection: aidash_domain::TaskModel =
-				serde_json::from_value(row.try_get("task_model")?)?;
+			let selection: Option<aidash_domain::TaskModel> = row
+				.try_get::<Option<Value>>("task_model")?
+				.map(serde_json::from_value)
+				.transpose()?;
+			let executor = route.agent.as_ref().unwrap_or(&executor);
 			let run = f
 				.store
 				.run(&TenancyScope::tenant(&tenant)?, route.asking_run)
@@ -1305,9 +1309,9 @@ async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 				&repository,
 				child,
 				&target,
-				&executor,
+				executor,
 				true,
-				Some(&selection),
+				selection.as_ref(),
 			)
 			.await?;
 			f.notify.notify_waiters();

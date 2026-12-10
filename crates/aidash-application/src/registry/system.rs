@@ -32,6 +32,7 @@ pub fn install_subjects(
 		aidash_domain::identity::tenant_administration::default_agent_groups(bundle);
 	for (agent, version) in [
 		(conductor::ID, conductor::VERSION),
+		(conductor::ID, conductor::RESEARCH_VERSION),
 		(conductor::ID, conductor::TOPOLOGY_VERSION),
 	]
 	.into_iter()
@@ -548,6 +549,29 @@ fn legacy_conducted_tool_entries(
 	Ok(entries)
 }
 
+/// Preserve the declaration used by Conductors that required an exact saved Topology.
+fn legacy_exact_topology_goal_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
+	let mut previous = entries(validation, node)?;
+	previous.retain_mut(|entry| {
+		if entry.id != "aidash.goal_propose" {
+			return false;
+		}
+		entry.version = "1.1.0".into();
+		entry.description.insert(
+			"en".into(),
+			"Propose the completion conditions for this Root Task. Use null or omit saved_topology unless selecting an exact result from topology_search.".into(),
+		);
+		let selector = &mut entry.schema["properties"]["saved_topology"]["anyOf"][0];
+		selector["properties"]["version"] = json!({"type":"string","minLength":1,"pattern":"^[0-9]+[.][0-9]+[.][0-9]+"});
+		selector["required"] = json!(["id","version"]);
+		true
+	});
+	Ok(previous)
+}
+
 fn legacy_agent_discovery_entries(
 	validation: &DefinitionValidation,
 	node: &str,
@@ -596,6 +620,10 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 	declared.extend(conductor::definitions(node)?);
 	declared.extend(conductor::definitions_for_version(
 		node,
+		conductor::RESEARCH_VERSION,
+	)?);
+	declared.extend(conductor::definitions_for_version(
+		node,
 		conductor::TOPOLOGY_VERSION,
 	)?);
 	declared.extend(skills::definitions()?);
@@ -620,6 +648,7 @@ pub fn pinned_declarations(
 		.chain(legacy_task_model_entries(validation, node)?)
 		.chain(legacy_memory_and_skill_entries(validation, node)?)
 		.chain(legacy_conducted_tool_entries(validation, node)?)
+		.chain(legacy_exact_topology_goal_entries(validation, node)?)
 		.chain(legacy_agent_discovery_entries(validation, node)?)
 		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
@@ -760,6 +789,7 @@ pub async fn seed(
 		.chain(legacy_task_model_entries(validation, node)?)
 		.chain(legacy_memory_and_skill_entries(validation, node)?)
 		.chain(legacy_conducted_tool_entries(validation, node)?)
+		.chain(legacy_exact_topology_goal_entries(validation, node)?)
 		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?)
@@ -769,6 +799,10 @@ pub async fn seed(
 		.chain(configurator::definitions(node)?)
 		.chain(agents::definitions(node)?)
 		.chain(conductor::definitions(node)?)
+		.chain(conductor::definitions_for_version(
+			node,
+			conductor::RESEARCH_VERSION,
+		)?)
 		.chain(conductor::definitions_for_version(
 			node,
 			conductor::TOPOLOGY_VERSION,

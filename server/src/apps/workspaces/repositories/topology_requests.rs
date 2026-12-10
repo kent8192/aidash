@@ -307,13 +307,16 @@ fn adds_authority(
 			.iter()
 			.any(|previous| match (previous, participant) {
 				(
-					Participant::Node { id, node, .. },
+					Participant::Node {
+						id, node, agent, ..
+					},
 					Participant::Node {
 						id: next,
 						node: target,
+						agent: next_agent,
 						..
 					},
-				) => id == next && node == target,
+				) => id == next && node == target && agent == next_agent,
 				(
 					Participant::ExternalAgent {
 						id, external_agent, ..

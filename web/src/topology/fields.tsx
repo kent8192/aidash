@@ -298,13 +298,13 @@ export function StructureFields({
     } as Member);
   };
   const memberValue = (member: Member) =>
-    "agent" in member
-      ? member.agent
-      : "external_agent" in member
-        ? member.external_agent
-        : "person" in member
-          ? member.person
-          : member.node;
+    "node" in member
+      ? member.node
+      : "agent" in member
+        ? member.agent
+        : "external_agent" in member
+          ? member.external_agent
+          : member.person;
   return (
     <details className="rounded border p-2">
       <summary>{t("topStructure")}</summary>
@@ -355,7 +355,14 @@ export function StructureFields({
               value={memberValue(p)}
               save={(v) => saveMember({ ...p, [memberKind(p)]: v })}
             />
-            {"agent" in p && (
+            {"node" in p && (
+              <TextField
+                label={t("topNodeAgent")}
+                value={p.agent ?? ""}
+                save={(v) => saveMember({ ...p, agent: v || undefined })}
+              />
+            )}
+            {"agent" in p && !("node" in p) && (
               <TextField
                 label={t("topFallbackModel")}
                 value={p.model ?? ""}

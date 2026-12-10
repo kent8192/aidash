@@ -650,6 +650,7 @@ fn attachment_selection_tool(identity: &QualifiedRef, narrow: &Narrowing, node: 
 pub struct QualifiedRef {
 	pub registry_deployment: String,
 	pub id: String,
+	#[serde(default = "super::latest_version")]
 	pub version: String,
 }
 /// The immutable revisions published before Working Area file access was retired.
@@ -703,10 +704,10 @@ impl QualifiedRef {
 				"workspace_read" | "task_create" | "task_delegate" | "memory_mutate"
 				| "file_read" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_search"
-				| "duty_create" | "duty_update" | "agent_discover" => "1.2.0",
+				| "duty_create" | "duty_update" | "agent_discover" | "goal_propose" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "skill_read" | "goal_propose" | "work_handoff" => "1.1.0",
+				| "skill_read" | "work_handoff" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),

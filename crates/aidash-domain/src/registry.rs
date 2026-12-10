@@ -42,7 +42,57 @@ pub struct Entry {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct EntityRef {
 	pub id: String,
+	/// Omit to select the newest stable version usable at the admission boundary.
+	#[serde(default = "latest_version")]
 	pub version: String,
+}
+
+pub const LATEST: &str = "latest";
+
+pub(crate) fn latest_version() -> String {
+	LATEST.into()
+}
+
+impl EntityRef {
+	pub fn is_latest(&self) -> bool {
+		self.version == LATEST
+	}
+
+	/// The short form used in a Topology: `id`, `id@latest`, or `id@version`.
+	pub fn parse_short(text: &str) -> Option<Self> {
+		let (id, version) = text.split_once('@').unwrap_or((text, LATEST));
+		(!id.is_empty() && (version == LATEST || semver::Version::parse(version).is_ok())).then(
+			|| Self {
+				id: id.into(),
+				version: version.into(),
+			},
+		)
+	}
+}
+
+impl From<&Entry> for EntityRef {
+	fn from(entry: &Entry) -> Self {
+		Self {
+			id: entry.id.clone(),
+			version: entry.version.clone(),
+		}
+	}
+}
+
+/// SemVer precedence for implicit selection. For equal precedence, use the
+/// complete version as a deterministic tie-breaker for build metadata.
+pub fn newest_stable<'a>(versions: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+	let mut stable = versions
+		.into_iter()
+		.filter_map(|version| {
+			let parsed = semver::Version::parse(version).ok()?;
+			parsed.pre.is_empty().then_some((parsed, version))
+		})
+		.collect::<Vec<_>>();
+	stable.sort_unstable_by(|(left, _), (right, _)| {
+		right.cmp_precedence(left).then_with(|| right.cmp(left))
+	});
+	stable.into_iter().map(|(_, version)| version).collect()
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]

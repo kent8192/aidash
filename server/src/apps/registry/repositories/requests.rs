@@ -11,7 +11,7 @@ use aidash_application::{
 		RegistrationScope,
 	},
 };
-use aidash_domain::registry::Entry;
+use aidash_domain::registry::{EntityRef, Entry};
 use async_trait::async_trait;
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::orm::Model;
@@ -59,6 +59,13 @@ impl TenantRegistration<'_> {
 
 #[async_trait]
 impl DefinitionLookup for TenantRegistration<'_> {
+	async fn latest_version(&mut self, reference: &EntityRef, kind: &str) -> Result<String> {
+		let entry =
+			crate::authorization::catalog::resolve(self.access, reference, kind, "registry.read")
+				.await?;
+		Ok(entry.version)
+	}
+
 	async fn definition(&mut self, id: &str, version: &str) -> Result<Entry> {
 		SqlScope(&mut self.access.tx).definition(id, version).await
 	}
@@ -119,6 +126,10 @@ impl DefinitionWriter for TenantRegistration<'_> {
 
 #[async_trait]
 impl RegistrationScope for TenantRegistration<'_> {
+	async fn replay_selectors(&mut self, entry: &Entry, key: Uuid) -> Result<Option<Entry>> {
+		self.replay(entry, key).await
+	}
+
 	async fn assign_id(&mut self, entry: &mut Entry, key: Option<Uuid>) -> Result<()> {
 		let request = serde_json::to_value(&*entry)?;
 		if entry.id.is_empty() {

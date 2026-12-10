@@ -2412,12 +2412,19 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 }
 
 #[rstest::rstest]
+#[case::exact(Some("1.0.0"))]
+#[case::omitted(None)]
 #[tokio::test]
 async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
+	#[case] version: Option<&str>,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	let mut chosen = json!({"id":"report-team"});
+	if let Some(version) = version {
+		chosen["version"] = json!(version);
+	}
 	let scenario = Scenario::start(
 		&fixture,
 		false,
@@ -2425,7 +2432,7 @@ async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
 			call("topology_search", json!({"query":"standard"})),
 			call(
 				"goal_propose",
-				json!({"goal":"Explain the report.","saved_topology":{"id":"report-team","version":"1.0.0"}}),
+				json!({"goal":"Explain the report.","saved_topology":chosen}),
 			),
 		],
 		Start::Conductor(document()),
