@@ -24,6 +24,7 @@ pub mod approval_preferences;
 pub mod bootstrap_command;
 pub(crate) mod configurator;
 pub mod demo_data;
+pub mod deployment_administrator_token;
 pub mod embedding_settings_command;
 pub mod invitations;
 pub mod node_registrations;

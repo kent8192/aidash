@@ -10,6 +10,10 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+x509-parser = "0.18"
+rcgen = { version = "0.14", optional = true }
+tokio-rustls = { version = "0.26", features = ["ring"], optional = true }
+tempfile = { version = "3", optional = true }
 reinhardt = { workspace = true, features = ["grpc-tls"], optional = true }
 prost = { version = "0.14", optional = true }
 tonic-prost = { version = "0.14", optional = true }
@@ -123,7 +127,7 @@ cloud-adapters = [
 authentication = ["dep:reinhardt", "dep:prost", "dep:tonic-prost"]
 # Fake-provider constructors for tests (ADR 0006). Production dependencies never
 # enable it.
-test-support = []
+test-support = ["dep:rcgen", "dep:tokio-rustls", "dep:tempfile"]
 
 [dev-dependencies]
 aidash-application = { workspace = true, features = ["test-support"] }
@@ -133,7 +137,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
   "fmt",
 ] }
 rcgen = "0.14"
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", features = ["ring"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 # The live Token Encoding checks count requests (ADR 0017).
 aidash-domain = { workspace = true, features = ["token-encodings"] }

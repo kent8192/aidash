@@ -55,8 +55,10 @@ EXPOSE 8080
 # Compose uses this smaller image for the backend development service. The
 # frontend runs separately, so editing Rust does not rebuild the web bundle.
 FROM debian:bookworm-slim AS dev-backend
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl python3 openssl && \
     rm -rf /var/lib/apt/lists/*
+COPY runner/workload_enrol.py deploy/workload/compose-issuer.py /opt/aidash/
+RUN mkdir -p /run/aidash/root /run/aidash/trust /run/aidash/workload && chown -R 10001:10001 /run/aidash
 COPY --from=rust /out/aidash /usr/local/bin/aidash
 COPY --from=rust /out/manage /usr/local/bin/manage
 COPY --from=rust /out/local-dev-db /usr/local/bin/local-dev-db
@@ -74,8 +76,10 @@ CMD ["serve"]
 
 FROM debian:bookworm-slim AS runtime
 LABEL org.opencontainers.image.licenses="Apache-2.0"
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3 openssl && \
     rm -rf /var/lib/apt/lists/*
+COPY runner/workload_enrol.py deploy/workload/compose-issuer.py /opt/aidash/
+RUN mkdir -p /run/aidash/root /run/aidash/trust /run/aidash/workload && chown -R 10001:10001 /run/aidash
 COPY --from=rust /out/aidash /usr/local/bin/aidash
 COPY --from=rust /out/manage /usr/local/bin/manage
 COPY server/migrations /app/server/migrations

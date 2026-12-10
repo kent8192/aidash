@@ -7,7 +7,7 @@
 //! leases of the Space's Task Pods, so a large blob never outlasts them.
 use aidash_application::{
 	Error, Result,
-	ports::{Credentials, blob_store::BlobStore},
+	ports::blob_store::BlobStore,
 	scratch::space_base::{TaskPodDirectory, read_manifest},
 };
 use aidash_domain::{
@@ -62,8 +62,7 @@ impl Default for StagingConfig {
 #[derive(Clone)]
 pub(super) struct Target {
 	pub endpoint: String,
-	pub credential_env: String,
-	pub credentials: Arc<dyn Credentials>,
+	pub tls: super::RunnerTls,
 	pub tenant: String,
 	pub space: Uuid,
 	pub blobs: Arc<dyn BlobStore>,
@@ -129,13 +128,8 @@ impl Staging {
 	/// `Complete`, `Stalled` or failed job is forgotten as it is reported, so the
 	/// next call starts a fresh one.
 	pub(super) async fn status(&self, target: &Target, versions: &[Version]) -> Result<Status> {
-		let base = checked_endpoint(&target.endpoint)?;
-		target
-			.credentials
-			.resolve(&target.credential_env)
-			.map_err(|_| {
-				Error::Conflict("RUNTIME_UNAVAILABLE: runner credential unavailable".into())
-			})?;
+		let base = target.endpoint.trim_end_matches('/').to_owned();
+		target.tls.client(&target.endpoint).await?;
 		let key: Key = (
 			base.clone(),
 			target.tenant.clone(),
@@ -204,21 +198,6 @@ impl Staging {
 }
 
 /// The transport rule of every Runner route: TLS, loopback or a cluster Service.
-fn checked_endpoint(endpoint: &str) -> Result<String> {
-	let url = reqwest::Url::parse(endpoint)
-		.map_err(|_| Error::Invalid("invalid runner endpoint".into()))?;
-	if url.scheme() != "https"
-		&& !(url.scheme() == "http"
-			&& url.host_str().is_some_and(|host| {
-				matches!(host, "127.0.0.1" | "[::1]") || host.ends_with(".svc.cluster.local")
-			})) {
-		return Err(Error::Invalid(
-			"runner transport requires TLS, loopback or a cluster Service".into(),
-		));
-	}
-	Ok(endpoint.trim_end_matches('/').to_owned())
-}
-
 struct Head {
 	offset: u64,
 	length: Option<u64>,
@@ -280,7 +259,7 @@ struct Worker {
 	target: Target,
 	base: String,
 	versions: Vec<Version>,
-	client: reqwest::Client,
+
 	last_progress: Instant,
 	last_extend: Option<Instant>,
 }
@@ -292,11 +271,6 @@ impl Worker {
 			target,
 			base,
 			versions,
-			client: reqwest::Client::builder()
-				.no_proxy()
-				.redirect(reqwest::redirect::Policy::none())
-				.build()
-				.expect("static client configuration"),
 			last_progress: Instant::now(),
 			last_extend: None,
 		}
@@ -420,18 +394,14 @@ impl Worker {
 		)
 	}
 
-	fn token(&self) -> Option<String> {
-		self.target
-			.credentials
-			.resolve(&self.target.credential_env)
-			.ok()
-	}
-
 	async fn head(&self, digest: Digest) -> Option<Head> {
 		let response = self
-			.client
+			.target
+			.tls
+			.client(&self.target.endpoint)
+			.await
+			.ok()?
 			.head(self.url(digest))
-			.bearer_auth(self.token()?)
 			.header("Tus-Resumable", TUS_VERSION)
 			.timeout(self.config.request_timeout)
 			.send()
@@ -464,9 +434,12 @@ impl Worker {
 		body: Vec<u8>,
 	) -> Option<u16> {
 		let mut request = self
-			.client
+			.target
+			.tls
+			.client(&self.target.endpoint)
+			.await
+			.ok()?
 			.patch(self.url(digest))
-			.bearer_auth(self.token()?)
 			.header("Tus-Resumable", TUS_VERSION)
 			.header("Content-Type", OFFSET_STREAM)
 			.header("Upload-Offset", head.offset)

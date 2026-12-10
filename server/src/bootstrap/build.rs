@@ -55,6 +55,17 @@ pub struct Build {
 /// Community never names them (ADR 0032).
 #[async_trait::async_trait]
 pub trait Extension: Sync + std::fmt::Debug {
+	/// Sign a SHA-256 digest with the configured P-256 Workload root key.
+	async fn sign_workload_digest(
+		&self,
+		_version: &str,
+		_digest: &[u8; 32],
+	) -> crate::Result<Vec<u8>> {
+		Err(crate::Error::Invalid(
+			"Cloud KMS requires the Enterprise build".into(),
+		))
+	}
+
 	/// Settings sources the build adds, such as managed settings files.
 	fn settings(
 		&self,

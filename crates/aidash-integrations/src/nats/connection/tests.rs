@@ -1,21 +1,28 @@
-//! Unit tests for services::bus::connection.
 use super::*;
 
-#[rstest::rstest]
-fn transport_addresses_and_errors_do_not_disclose_url_credentials() {
+#[test]
+fn requires_tls_and_refuses_url_credentials_without_disclosing_them() {
 	for url in [
-		"nats://fixture:secret%40value@localhost:4222",
-		"nats://fixture-token@localhost:4222",
+		"nats://localhost:4222",
+		"tls://localhost:4222?workload_dir=relative",
+		"tls://localhost:4222?password=secret",
+		"tls://localhost:4222?workload_dir=/tmp&workload_dir=/tmp",
+		"tls://user:secret@localhost:4222",
+		"tls://secret@localhost:4222",
 	] {
-		let (address, _) = options(url, ConnectOptions::new()).unwrap();
-		assert_eq!(address, "nats://localhost:4222");
+		let message = options(url, ConnectOptions::new()).unwrap_err().to_string();
+		assert!(!message.contains("secret"));
 	}
-	let error = options(
-		"nats://fixture:secret%FF@localhost:4222",
-		ConnectOptions::new(),
-	)
-	.unwrap_err()
-	.to_string();
-	assert!(!error.contains("secret"));
-	assert!(!error.contains("fixture"));
+	assert!(verified_address("tls://nats:4222").is_ok());
+	assert!(
+		(Duration::from_secs(2400)..=Duration::from_secs(3300)).contains(&connection_lifetime())
+	);
+}
+
+#[test]
+fn certificate_directory_is_removed_from_the_broker_address() {
+	let (address, directory) =
+		verified_address("tls://nats:4222?workload_dir=%2Ftmp%2Fworkload").unwrap();
+	assert_eq!(address.as_str(), "tls://nats:4222");
+	assert_eq!(directory, std::path::Path::new("/tmp/workload"));
 }

@@ -188,7 +188,7 @@ async fn set_policy(
 			.unwrap();
 	let (status, body) = request(
 		app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":revision,"bundle":policy}),
@@ -365,11 +365,9 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 	let runner = upstream_fixtures::upstream(std::sync::Arc::new(router)).await;
 	profile.admission = true;
 	profile.runner = Some(
-		serde_json::from_value(
-			json!({"endpoint":runner.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+		serde_json::from_value(json!({"endpoint":runner.url,
 		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-		"runtime_class":"fixture","namespace":"fixture"}),
-		)
+		"runtime_class":"fixture","namespace":"fixture"}))
 		.unwrap(),
 	);
 	rig.f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
@@ -1248,11 +1246,9 @@ async fn member_journal_query_rechecks_the_creator_journal_it_read(
 	let runner = upstream_fixtures::upstream(std::sync::Arc::new(router)).await;
 	profile.admission = true;
 	profile.runner = Some(
-		serde_json::from_value(
-			json!({"endpoint":runner.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+		serde_json::from_value(json!({"endpoint":runner.url,
 		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-		"runtime_class":"fixture","namespace":"fixture"}),
-		)
+		"runtime_class":"fixture","namespace":"fixture"}))
 		.unwrap(),
 	);
 	rig.f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();

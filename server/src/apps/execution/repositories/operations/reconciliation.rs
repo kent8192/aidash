@@ -427,7 +427,6 @@ impl OperationReconciliationScope for Scope<'_> {
 		use aidash_domain::external_agent::{
 			CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, GATEWAY_HEADER, TOOL,
 		};
-		use secrecy::ExposeSecret as _;
 		let tenant = self.access.identity.tenant.clone();
 		let subject = self.access.identity.subject.clone();
 		let tenant_secrets = self.store.tenant_secrets.as_ref().ok_or_else(|| {
@@ -450,19 +449,23 @@ impl OperationReconciliationScope for Scope<'_> {
 		let origin = crate::apps::execution::repositories::egress::external_agent_gateway_origin(
 			self.store, &tenant,
 		)?;
-		let key = crate::apps::execution::repositories::egress::runner_key(self.store)?;
 		let timeout = self
 			.timeout_ceiling(TOOL)
 			.unwrap_or(self.store.capabilities.0.maximum_seconds)
 			.clamp(1, 3600);
 		let exp = chrono::Utc::now().timestamp() + i64::try_from(timeout).unwrap_or(3600) + 120;
 		let token = crate::apps::execution::repositories::egress::mint_gateway_token(
-			key.expose_secret().as_bytes(),
+			&mut self.access.tx,
 			operation,
+			self.run
+				.as_ref()
+				.ok_or(aidash_application::Error::Forbidden)?
+				.id,
 			&tenant,
 			&subject,
 			exp,
-		)?;
+		)
+		.await?;
 		Ok(Some(
 			aidash_application::external_agent::ExternalAgentGateway {
 				base_url: format!("{origin}/v3/external-agent-gateway/{operation}"),

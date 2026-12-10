@@ -33,9 +33,6 @@ pub struct DeploymentSettings {
 	pub id: String,
 	#[setting(required)]
 	pub endpoint: String,
-	#[setting(required)]
-	#[validate(length(min = 16))]
-	pub api_token: String,
 	#[setting(default = "String::from(\"nats://127.0.0.1:4222\")")]
 	pub nats_url: String,
 	#[setting(default = "String::from(\"../web/dist\")")]
@@ -321,8 +318,7 @@ mod tests {
 
 	fn settings(extra: serde_json::Value) -> DeploymentSettings {
 		let mut value = json!({
-			"id": "aidash://test", "endpoint": "http://localhost",
-			"api_token": "0123456789abcdef"
+			"id": "aidash://test", "endpoint": "http://localhost"
 		});
 		value
 			.as_object_mut()

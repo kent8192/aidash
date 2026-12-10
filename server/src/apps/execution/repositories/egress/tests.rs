@@ -41,7 +41,7 @@ fn tenant_secrets(
 		store: encrypted.clone(),
 		reader: Some(encrypted),
 		calls,
-		fingerprint_key: "tenant-secret-fingerprint-fixture-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-fingerprint-fixture-32-bytes".into()),
 		max_per_tenant: 64,
 	})
 }
@@ -240,6 +240,7 @@ async fn lowered_egress_limits_are_reflected_in_settings_and_task_instructions(
 	Arc::make_mut(&mut f.store.capabilities.0).egress = Some(
 		serde_json::from_value(json!({
 			"listen": "127.0.0.1:0",
+			"in_process": false,
 			"limits": Limits { received_bytes: 4095, ..Limits::default() },
 		}))
 		.unwrap(),
@@ -600,10 +601,9 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 ) {
 	use crate::apps::execution::capabilities::models::CoreOperations;
 	use crate::apps::execution::repositories::egress::{
-		admit_external_agent_gateway, external_agent_gateway_active, mint_gateway_token, runner_key,
+		admit_external_agent_gateway, external_agent_gateway_active, mint_gateway_token,
 	};
 	use aidash_domain::external_agent::{CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, TOOL};
-	use secrecy::ExposeSecret as _;
 
 	let database = database.await;
 	let context = reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();
@@ -617,7 +617,6 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 	profile.runner = Some(
 		serde_json::from_value(json!({
 			"endpoint": "http://127.0.0.1:9",
-			"token_env": "PATH",
 			"image": format!("fixture@sha256:{}", "b".repeat(64)),
 			"runtime_class": "fixture",
 			"namespace": "fixture",
@@ -668,7 +667,7 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 	f.store.tenant_secrets = Some(secrets);
 
 	let op_id = Uuid::new_v4();
-	let run_id = Uuid::new_v4();
+	let run_id = tenant_roots::egress_run(&f.store, "acme").await;
 	let mut tx = f
 		.store
 		.pool
@@ -701,12 +700,11 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 		.insert_with_executor(&mut *tx, &op)
 		.await
 		.unwrap();
-	tx.commit().await.unwrap();
-
-	let key = runner_key(&f.store).unwrap();
 	let exp = Utc::now().timestamp() + 300;
-	let token =
-		mint_gateway_token(key.expose_secret().as_bytes(), op_id, "acme", "alice", exp).unwrap();
+	let token = mint_gateway_token(&mut tx, op_id, run_id, "acme", "alice", exp)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
 
 	// 1. Valid running operation admits and mints a fresh broker route for personal secret.
 	let admission = admit_external_agent_gateway(&f.store, op_id, &token, "POST", "v1/messages")

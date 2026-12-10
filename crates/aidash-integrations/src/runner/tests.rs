@@ -12,28 +12,16 @@ use axum::{
 	routing::{get, post},
 };
 use rstest::rstest;
-use std::sync::RwLock;
-struct Keys(RwLock<Option<String>>);
-impl Credentials for Keys {
-	fn resolve(&self, reference: &str) -> Result<String> {
-		assert_eq!(reference, "RUNNER_KEY");
-		self.0
-			.read()
-			.unwrap()
-			.clone()
-			.ok_or_else(|| Error::Invalid("fixture unavailable".into()))
-	}
-}
 struct Server(tokio::task::JoinHandle<()>);
 impl Drop for Server {
 	fn drop(&mut self) {
 		self.0.abort();
 	}
 }
-async fn fixture() -> (Server, RunnerHttp, Arc<Keys>) {
+async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 	let app = Router::new()
         .route("/v2/commands/submit", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
-            assert_eq!(headers["authorization"], "Bearer before-rotation");
+            assert!(!headers.contains_key("authorization"));
             assert_eq!(body["scratch_space_id"], "space-a");
             assert_eq!(body["run_id"], "run-a");
             assert_eq!(body["background"], true);
@@ -49,7 +37,7 @@ async fn fixture() -> (Server, RunnerHttp, Arc<Keys>) {
 			"/reply",
 			post(|headers: HeaderMap, Json(body): Json<Value>| async move {
 				Json(
-					json!({"authorization":headers["authorization"].to_str().unwrap(),"body":body}),
+					json!({"authorization":headers.contains_key("authorization"),"body":body}),
 				)
 			}),
 		)
@@ -94,13 +82,12 @@ async fn fixture() -> (Server, RunnerHttp, Arc<Keys>) {
 	let server = Server(tokio::spawn(async move {
 		axum::serve(listener, app).await.unwrap()
 	}));
-	let keys = Arc::new(Keys(RwLock::new(Some("before-rotation".into()))));
+	let keys = fixture::Fixture::new(&endpoint).await;
 	let client = RunnerHttp {
 		directory: None,
 		placement: None,
-		endpoint,
-		credential_env: "RUNNER_KEY".into(),
-		credentials: keys.clone(),
+		endpoint: keys.endpoint.clone(),
+		tls: keys.tls(),
 	};
 	(server, client, keys)
 }
@@ -119,12 +106,12 @@ async fn pod_timeout_remains_a_transport_error_with_route_and_deadline() {
 	let _server = Server(tokio::spawn(async move {
 		axum::serve(listener, app).await.unwrap()
 	}));
+	let secure = fixture::Fixture::new(&endpoint).await;
 	let client = RunnerHttp {
 		directory: None,
 		placement: None,
-		endpoint,
-		credential_env: "RUNNER_KEY".into(),
-		credentials: Arc::new(Keys(RwLock::new(Some("before-rotation".into())))),
+		endpoint: secure.endpoint.clone(),
+		tls: secure.tls(),
 	};
 	let error = client
 		.mcp_call(&McpCallRequest {
@@ -150,19 +137,16 @@ async fn payload_bearer_header_and_per_request_credential_rotation_are_preserved
 		.request("POST", "/reply", Some(&json!({"revision":1})))
 		.await
 		.unwrap();
-	*keys.0.write().unwrap() = Some("after-rotation".into());
+	keys.renew();
 	let second = client
 		.request("POST", "/reply", Some(&json!({"revision":2})))
 		.await
 		.unwrap();
-	assert_eq!(
-		first,
-		json!({"authorization":"Bearer before-rotation","body":{"revision":1}})
-	);
-	assert_eq!(
-		second,
-		json!({"authorization":"Bearer after-rotation","body":{"revision":2}})
-	);
+	assert_eq!(first, json!({"authorization":false,"body":{"revision":1}}));
+	assert_eq!(second, json!({"authorization":false,"body":{"revision":2}}));
+	let peers = keys.peers();
+	assert_eq!(peers.len(), 2);
+	assert_ne!(peers[0], peers[1]);
 }
 #[rstest]
 #[tokio::test]
@@ -221,7 +205,7 @@ async fn oversized_runner_response_is_rejected_before_json_decoding() {
 #[tokio::test]
 async fn missing_credentials_keep_the_existing_runtime_unavailable_error() {
 	let (_server, client, keys) = fixture().await;
-	*keys.0.write().unwrap() = None;
+	std::fs::remove_file(keys.tls().directory.join("tls.key")).unwrap();
 	assert!(
 		matches!(client.request("GET","/v1/health",None).await,Err(Error::Conflict(message)) if message=="RUNTIME_UNAVAILABLE: runner credential unavailable")
 	);
@@ -236,11 +220,10 @@ async fn non_tls_non_loopback_endpoints_are_rejected_before_any_request(#[case] 
 		directory: None,
 		placement: None,
 		endpoint: endpoint.into(),
-		credential_env: "RUNNER_KEY".into(),
-		credentials: Arc::new(Keys(RwLock::new(None))),
+		tls: Default::default(),
 	};
 	assert!(
-		matches!(client.request("GET","/v1/health",None).await,Err(Error::Invalid(message)) if message=="runner transport requires TLS, loopback or a cluster Service")
+		matches!(client.request("GET","/v1/health",None).await,Err(Error::Invalid(message)) if message=="Runner requires its Cell's HTTPS Workload endpoint")
 	);
 }
 
@@ -249,9 +232,8 @@ async fn the_configured_cluster_runner_requires_a_credential_before_connecting()
 	let client = RunnerHttp {
 		directory: None,
 		placement: None,
-		endpoint: "http://app-execution-runner.application.svc.cluster.local:8949".into(),
-		credential_env: "RUNNER_KEY".into(),
-		credentials: Arc::new(Keys(RwLock::new(None))),
+		endpoint: "https://runner.default.workload.aidash.internal:8949".into(),
+		tls: Default::default(),
 	};
 	assert!(matches!(client.request("GET", "/v1/health", None).await,
 		Err(Error::Conflict(message)) if message.starts_with("RUNTIME_UNAVAILABLE:")));
@@ -305,12 +287,12 @@ async fn execution_pod_v2_transports_process_credentials_and_file_bytes() {
 	let _server = Server(tokio::spawn(async move {
 		axum::serve(listener, app).await.unwrap()
 	}));
+	let secure = fixture::Fixture::new(&endpoint).await;
 	let client = RunnerHttp {
 		directory: None,
 		placement: None,
-		endpoint,
-		credential_env: "RUNNER_KEY".into(),
-		credentials: Arc::new(Keys(RwLock::new(Some("before-rotation".into())))),
+		endpoint: secure.endpoint.clone(),
+		tls: secure.tls(),
 	};
 	let session = client
 		.python_start(&PythonStartRequest {
@@ -369,12 +351,12 @@ async fn execution_pod_routes_exchange_their_v2_wire_contracts() {
 	let _server = Server(tokio::spawn(async move {
 		axum::serve(listener, app).await.unwrap()
 	}));
+	let secure = fixture::Fixture::new(&endpoint).await;
 	let client = RunnerHttp {
 		directory: None,
 		placement: None,
-		endpoint,
-		credential_env: "RUNNER_KEY".into(),
-		credentials: Arc::new(Keys(RwLock::new(Some("before-rotation".into())))),
+		endpoint: secure.endpoint.clone(),
+		tls: secure.tls(),
 	};
 	let log: LogRequest = serde_json::from_value(
 		json!({"operation_id":"op","stream":"stderr","offset":null,"limit":4}),
@@ -453,12 +435,12 @@ async fn prune_reports_a_missing_layer_volume_as_already_gone() {
 	let _server = Server(tokio::spawn(async move {
 		axum::serve(listener, app).await.unwrap()
 	}));
+	let secure = fixture::Fixture::new(&endpoint).await;
 	let client = RunnerHttp {
 		directory: None,
 		placement: None,
-		endpoint,
-		credential_env: "RUNNER_KEY".into(),
-		credentials: Arc::new(Keys(RwLock::new(Some("before-rotation".into())))),
+		endpoint: secure.endpoint.clone(),
+		tls: secure.tls(),
 	};
 	let placement = TaskPlacement {
 		fence: ExecutionFence {

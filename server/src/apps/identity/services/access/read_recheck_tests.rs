@@ -49,7 +49,6 @@ impl Fixture {
 		profile.runner = Some(
 			serde_json::from_value(json!({
 				"endpoint": endpoint,
-				"token_env": "AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
 				"image": format!("sandbox@sha256:{}", "a".repeat(64)),
 				"runtime_class": "fixture",
 				"namespace": "fixture"
@@ -1892,7 +1891,7 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 		endpoint: String::new(),
 		database_url: fixture._database.url.clone(),
 		nats_url: String::new(),
-		api_token: String::new(),
+
 		web_dir: String::new(),
 		lease_seconds: 30,
 		tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
@@ -2646,10 +2645,7 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 ) {
 	use aidash_application::{
 		capabilities::read_recheck::{self, Schedule},
-		ports::{
-			Credentials,
-			capabilities::read_recheck::{ReadRecheckRepository, Target},
-		},
+		ports::capabilities::read_recheck::{ReadRecheckRepository, Target},
 	};
 	use aidash_integrations::runner::RunnerHttp;
 	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
@@ -2658,12 +2654,6 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 		atomic::{AtomicUsize, Ordering},
 	};
 
-	struct Keys;
-	impl Credentials for Keys {
-		fn resolve(&self, _: &str) -> aidash_application::Result<String> {
-			Ok("runner-key".into())
-		}
-	}
 	let fixture = fixture(database.await, 1).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	sqlx::query("UPDATE task_executions SET home_node = $1 WHERE id = $2")
@@ -2723,12 +2713,12 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 			}),
 	);
 	server.start().await;
+	let secure = aidash_integrations::runner::fixture::Fixture::new(&server.url()).await;
 	let runner = RunnerHttp {
 		directory: None,
 		placement: None,
-		endpoint: server.url(),
-		credential_env: "test".into(),
-		credentials: Arc::new(Keys),
+		endpoint: secure.endpoint.clone(),
+		tls: secure.tls(),
 	};
 	let stop = || {
 		crate::apps::execution::repositories::operations::stop_pending_run_with_runner(

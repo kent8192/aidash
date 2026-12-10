@@ -31,7 +31,10 @@ URI and S256 PKCE verifier. No application endpoint or repository is mocked.
 From the workspace root, after the implementation is ready for verification:
 
 ```bash
-docker compose up -d --wait postgres nats
+export COMPOSE_FILE=tests/fixtures/compose.yaml COMPOSE_PROJECT_NAME=aidash-bruno
+export AIDASH_TEST_PKI="$(mktemp -d)"
+python3 scripts/workload_fixture.py "$AIDASH_TEST_PKI"
+docker compose up --build -d --wait postgres nats
 npm exec --yes --package=@usebruno/cli@3.1.3 -- scripts/test-bruno-api.sh
 ```
 
@@ -44,14 +47,13 @@ python3 scripts/test-bruno-api.py \
   --postgres-port 54370
 ```
 
-The existing container must have the project's `pg_jsonschema` extension and the
-`aidash_owner` and `aidash_server` logins that `deploy/postgres/init-roles.sh`
-creates. Migrations run as `aidash_owner` and the servers log in as
-`aidash_server`; set `AIDASH_BRUNO_OWNER_PASSWORD` and
-`AIDASH_BRUNO_SERVER_PASSWORD` when their passwords differ from the Compose
-defaults. `--nats-url` selects the existing test NATS endpoint. The harness creates
-and removes only its own uniquely named databases and child processes; it
-leaves the shared services running.
+The fixture PostgreSQL service maps the server and migration certificates to
+`aidash_server` and `aidash_owner`. Each native process reads the disposable
+root in `AIDASH_TEST_PKI` and issues its own leaf. The PostgreSQL and NATS
+containers each receive their service certificate and public trust bundle.
+`--nats-url` selects the TLS broker address. Each run removes its own database
+and child processes. When finished with the fixture, run
+`docker compose down -v` and remove its temporary certificate directory.
 
 The `aidash` compatibility executable can also be supplied with `--binary`;
 both entry points use the same Reinhardt command registry and bootstrap.

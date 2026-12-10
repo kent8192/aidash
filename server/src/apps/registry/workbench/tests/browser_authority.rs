@@ -106,7 +106,7 @@ async fn test_approval_belongs_to_its_starter_and_current_policy(
 		assert_eq!(
 			request(
 				&wb.app,
-				&wb.f.config.api_token,
+				&common::administrator_token(&wb.f.store.pool).await,
 				"POST",
 				"/api/authorization/acme",
 				json!({"expected_revision":revision,"bundle":bundle})
@@ -239,7 +239,7 @@ async fn test_approval_belongs_to_its_starter_and_current_policy(
 				assert_eq!(
 					request(
 						&wb.app,
-						&wb.f.config.api_token,
+						&common::administrator_token(&wb.f.store.pool).await,
 						"POST",
 						"/api/authorization/acme",
 						json!({"expected_revision":revision,"bundle":bundle})
@@ -268,7 +268,7 @@ async fn test_approval_belongs_to_its_starter_and_current_policy(
 				assert_eq!(
 					request(
 						&wb.app,
-						&wb.f.config.api_token,
+						&common::administrator_token(&wb.f.store.pool).await,
 						"POST",
 						"/api/authorization/acme",
 						json!({"expected_revision":revision,"bundle":bundle})
@@ -298,7 +298,7 @@ async fn test_approval_belongs_to_its_starter_and_current_policy(
 				assert_eq!(
 					request(
 						&wb.app,
-						&wb.f.config.api_token,
+						&common::administrator_token(&wb.f.store.pool).await,
 						"POST",
 						"/api/authorization/acme",
 						json!({"expected_revision":revision,"bundle":bundle})
@@ -380,7 +380,7 @@ async fn test_approval_belongs_to_its_starter_and_current_policy(
 /// A call that needs an approval has nobody to ask under an API token, or in a
 /// session that recorded no starter. It is denied and no request is written.
 #[rstest::rstest]
-#[case::api_token(false)]
+#[case::host_token(false)]
 #[case::no_starter_recorded(true)]
 #[tokio::test]
 async fn a_call_needing_approval_without_a_starter_is_denied_unasked(

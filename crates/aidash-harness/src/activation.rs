@@ -69,7 +69,7 @@ impl Runtime {
 				_ = stopped(&mut stopping) => break,
 			};
 			match result {
-				Ok(broker) => {
+				Ok(mut broker) => {
 					backoff = Duration::from_millis(500);
 					self.failed.store(false, Ordering::Release);
 					self.progress.store(false, Ordering::Release);
@@ -83,6 +83,7 @@ impl Runtime {
 					);
 					let mut observation = Instant::now();
 					let mut publish_after = Instant::now();
+					let mut retry_rotation = Instant::now();
 					let mut position = None;
 					let mut position_read = Instant::now();
 					let mut status_after = Instant::now();
@@ -100,6 +101,18 @@ impl Runtime {
 							|| !broker.connected()
 						{
 							break;
+						}
+						if broker.rotation_due() && Instant::now() >= retry_rotation {
+							match self.connector.connect().await {
+								Ok(replacement) => {
+									self.broker.send_replace(Some(replacement.clone()));
+									broker = replacement;
+								}
+								Err(error) => {
+									tracing::warn!(%error, "activation certificate rotation pending");
+									retry_rotation = Instant::now() + Duration::from_secs(30);
+								}
+							}
 						}
 						if Instant::now() >= status_after {
 							// Without a fresh position no message is treated as lost;

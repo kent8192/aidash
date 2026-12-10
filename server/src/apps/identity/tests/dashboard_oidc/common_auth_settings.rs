@@ -53,7 +53,7 @@ fn configuration(temp_dir: tempfile::TempDir) -> Configuration {
 	std::fs::write(&certificate_file, certificate.pem()).unwrap();
 	std::fs::write(&key_file, key.serialize_pem()).unwrap();
 	// This is the existing DefaultSource fixture; parsing it opens no database.
-	let mut settings = common::settings_for("postgresql://fixture:fixture@127.0.0.1:1/unused");
+	let mut settings = common::settings_for("postgresql://fixture@127.0.0.1:1/unused");
 	settings.deployment.offering = Offering::Cloud;
 	settings.dashboard = serde_json::from_value(json!({
 		"oidc": {"issuer":ISSUER,"client_id":"cloud","client_secret":"settings-fixture-client-secret",
@@ -214,7 +214,7 @@ async fn common_composition_requires_explicit_sources_and_valid_bound_tenants(
 #[case::dedicated(Offering::Dedicated)]
 #[case::self_hosted(Offering::SelfHosted)]
 fn no_common_configuration_preserves_independent_deployment_startup(#[case] offering: Offering) {
-	let mut settings = common::settings_for("postgresql://fixture:fixture@127.0.0.1:1/unused");
+	let mut settings = common::settings_for("postgresql://fixture@127.0.0.1:1/unused");
 	settings.deployment.offering = offering;
 	let runtime = Config::from_settings(&settings).unwrap();
 	assert!(runtime.common_auth.is_none());

@@ -103,6 +103,7 @@ fn resource_id(resource: &str) -> Result<()> {
 		.or_else(|| resource.strip_prefix("aidash-store/tenant-secrets/"))
 		.or_else(|| resource.strip_prefix("aidash-store/oauth-clients/"))
 		.or_else(|| resource.strip_prefix("aidash-store/site-signins/"))
+		.or_else(|| resource.strip_prefix("aidash-store/duty-webhooks/"))
 		.and_then(|s| Uuid::parse_str(s).ok())
 		.filter(|id| id.get_version_num() == 7);
 	if id.is_none() {
@@ -122,11 +123,77 @@ fn version_id(value: &str) -> Result<(&str, i64)> {
 		.ok_or_else(|| invalid("invalid Secret Store version"))?;
 	Ok((resource, n))
 }
+fn webhook_resource(trigger: Uuid) -> String {
+	format!("aidash-store/duty-webhooks/{trigger}")
+}
+
 impl PostgresStore {
+	/// Replace one trigger's secret on the transaction holding the trigger.
+	pub(crate) async fn replace_webhook(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		trigger: Uuid,
+		secret: &SecretString,
+	) -> Result<()> {
+		let resource = webhook_resource(trigger);
+		Self::delete_webhook(tx, trigger).await?;
+		Self::insert_resource(tx, tenant, resource.clone()).await?;
+		self.add_version_in(tx, tenant, &resource, secret).await?;
+		Ok(())
+	}
+
+	pub(crate) async fn delete_webhook(
+		tx: &mut dyn TransactionExecutor,
+		trigger: Uuid,
+	) -> Result<()> {
+		Resource::objects()
+			.delete_with_executor(tx, webhook_resource(trigger))
+			.await
+			.map_err(db_error)?;
+		Ok(())
+	}
+
+	pub(crate) async fn verify_webhook(
+		&self,
+		tenant: &str,
+		trigger: Uuid,
+		body: &[u8],
+		signature: Option<&str>,
+	) -> Result<bool> {
+		let resource = webhook_resource(trigger);
+		match self
+			.read_pinned(tenant, &resource, &format!("{resource}/versions/1"))
+			.await
+		{
+			Ok(secret) => Ok(
+				crate::apps::workspaces::services::duty_events::signature_valid(
+					secret.expose_secret(),
+					body,
+					signature,
+				),
+			),
+			Err(ReadFailure::Rejected("missing version")) => Ok(false),
+			Err(_) => Err(Error::upstream(
+				aidash_application::upstream::Service::SecretStore,
+				"verify a Duty webhook",
+				"Secret Store is unavailable",
+			)),
+		}
+	}
 	/// Registers one empty resource of any namespace for `tenant`.
 	async fn create_resource(&self, tenant: &str, resource: String) -> Result<()> {
 		resource_id(&resource)?;
 		let mut tx = self.begin_tenant(tenant).await?;
+		Self::insert_resource(tx.as_mut(), tenant, resource).await?;
+		tx.commit().await.map_err(db_error)
+	}
+
+	async fn insert_resource(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		resource: String,
+	) -> Result<()> {
 		let row = Resource::build()
 			.resource(resource)
 			.tenant(tenant.to_owned())
@@ -134,10 +201,62 @@ impl PostgresStore {
 			.created_at(Utc::now())
 			.finish();
 		Resource::objects()
-			.insert_with_executor(tx.as_mut(), &row)
+			.insert_with_executor(tx, &row)
 			.await
 			.map_err(db_error)?;
-		tx.commit().await.map_err(db_error)
+		Ok(())
+	}
+	async fn add_version_in(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		resource: &str,
+		key_material: &SecretString,
+	) -> Result<String> {
+		let rows = Resource::objects()
+			.filter(Resource::field_resource().eq(resource))
+			.select_for_update()
+			.all_with_executor(tx)
+			.await
+			.map_err(db_error)?;
+		let mut row = rows
+			.into_iter()
+			.next()
+			.ok_or_else(|| invalid("Secret Store resource is missing"))?;
+		if row.tenant != tenant {
+			return Err(invalid("Secret Store Tenant mismatch"));
+		}
+		let n = row.next_version;
+		row.next_version = n
+			.checked_add(1)
+			.ok_or_else(|| invalid("Secret Store version counter exhausted"))?;
+		Resource::objects()
+			.save_with_executor(tx, &row)
+			.await
+			.map_err(db_error)?;
+		let (nonce, ciphertext) = self.keys[&self.current]
+			.seal(
+				key_material.expose_secret().as_bytes(),
+				&version_aad(tenant, resource, n),
+			)
+			.map_err(|_| invalid("Secret Store encryption failed"))?;
+		let row = Version::build()
+			.resource(resource.to_owned())
+			.version(n)
+			.tenant(tenant.to_owned())
+			.key_id(self.current.clone())
+			.algorithm(ALGORITHM)
+			.nonce(nonce)
+			.ciphertext(ciphertext)
+			.state("enabled")
+			.created_at(Utc::now())
+			.disabled_at(None)
+			.finish();
+		Version::objects()
+			.insert_with_executor(tx, &row)
+			.await
+			.map_err(db_error)?;
+		Ok(format!("{resource}/versions/{n}"))
 	}
 	pub async fn new(
 		pool: crate::database::native::Pool,
@@ -509,51 +628,11 @@ impl Store for PostgresStore {
 	) -> Result<String> {
 		resource_id(resource)?;
 		let mut tx = self.begin_tenant(tenant).await?;
-		let rows = Resource::objects()
-			.filter(Resource::field_resource().eq(resource))
-			.select_for_update()
-			.all_with_executor(tx.as_mut())
-			.await
-			.map_err(db_error)?;
-		let mut row = rows
-			.into_iter()
-			.next()
-			.ok_or_else(|| invalid("Secret Store resource is missing"))?;
-		if row.tenant != tenant {
-			return Err(invalid("Secret Store Tenant mismatch"));
-		}
-		let n = row.next_version;
-		row.next_version = n
-			.checked_add(1)
-			.ok_or_else(|| invalid("Secret Store version counter exhausted"))?;
-		Resource::objects()
-			.save_with_executor(tx.as_mut(), &row)
-			.await
-			.map_err(db_error)?;
-		let (nonce, ciphertext) = self.keys[&self.current]
-			.seal(
-				key_material.expose_secret().as_bytes(),
-				&version_aad(tenant, resource, n),
-			)
-			.map_err(|_| invalid("Secret Store encryption failed"))?;
-		let row = Version::build()
-			.resource(resource.to_owned())
-			.version(n)
-			.tenant(tenant.to_owned())
-			.key_id(self.current.clone())
-			.algorithm(ALGORITHM)
-			.nonce(nonce)
-			.ciphertext(ciphertext)
-			.state("enabled")
-			.created_at(Utc::now())
-			.disabled_at(None)
-			.finish();
-		Version::objects()
-			.insert_with_executor(tx.as_mut(), &row)
-			.await
-			.map_err(db_error)?;
+		let version = self
+			.add_version_in(tx.as_mut(), tenant, resource, key_material)
+			.await?;
 		tx.commit().await.map_err(db_error)?;
-		Ok(format!("{resource}/versions/{n}"))
+		Ok(version)
 	}
 	async fn versions(&self, tenant: &str, resource: &str) -> Result<Vec<String>> {
 		resource_id(resource)?;

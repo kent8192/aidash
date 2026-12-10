@@ -1,10 +1,11 @@
 //! Authentication and transaction visibility at the HTTP boundary.
+use super::deployment_administrator_token;
 use super::http_auth::{InboundCall, bearer, browser_deployment_administrator_allowed};
 use crate::apps::identity::models::DashboardRegistrationRequest;
 use crate::{
 	Error, Result,
 	authorization::{Authorization, identity::Actor},
-	config::{PROTOCOL_VERSION, same_secret},
+	config::PROTOCOL_VERSION,
 	dashboard_auth,
 	database::visibility::VisibilityEpoch,
 	federation::Federation,
@@ -73,7 +74,7 @@ impl AccessBoundary {
 	}
 	/// A Tenant route: only a Tenant Subject (browser Mapping or Subject
 	/// Credential) is admitted. A Deployment Administrator, whether a browser
-	/// grant context or the shared `api_token` bearer, is refused with 403
+	/// grant context or a Host Access token, is refused with 403
 	/// before the handler runs, so Tenant content never reaches it (#484, #301).
 	pub fn authenticated() -> Self {
 		Self {
@@ -147,7 +148,19 @@ impl AccessBoundary {
 		let token = bearer(&request.headers);
 		let actor = if let Some(caller) = request.extensions.get::<super::configurator::Caller>() {
 			Actor::Subject(caller.identity)
-		} else if token.is_some_and(|token| same_secret(token, &runtime.config.api_token)) {
+		} else if let Some(token) =
+			token.filter(|token| deployment_administrator_token::recognizes(token))
+		{
+			let origin = deployment_administrator_token::origin(runtime, token).await?;
+			// Preserve the former bearer route policy. The browser has its own
+			// write allowlist because it acts in an interactive context.
+			if !matches!(
+				self.requirement,
+				Requirement::Administered | Requirement::DeploymentAdministrator
+			) {
+				return Err(Error::Forbidden);
+			}
+			request.extensions.insert(origin);
 			Actor::DeploymentAdministrator
 		} else if request.headers.contains_key(AUTHORIZATION)
 			&& crate::apps::identity::repositories::desktop::access_token(&request.headers)

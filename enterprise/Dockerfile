@@ -34,8 +34,9 @@ RUN npm run build
 
 FROM debian:bookworm-slim AS runtime
 LABEL org.opencontainers.image.licenses="BUSL-1.1"
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3 openssl && \
     rm -rf /var/lib/apt/lists/*
+COPY runner/workload_enrol.py /opt/aidash/workload_enrol.py
 COPY --from=rust /out/aidash /usr/local/bin/aidash
 COPY --from=rust /out/manage /usr/local/bin/manage
 COPY server/migrations /app/server/migrations

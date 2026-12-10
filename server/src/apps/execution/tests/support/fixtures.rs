@@ -143,9 +143,11 @@ mod environment;
 pub use environment::TEST_BOUND;
 #[allow(unused_imports)] // Sixteen-Node acceptance cases need a separate connection budget.
 pub use environment::isolated_test_environment;
+#[allow(unused_imports)] // Process-level SSE scenarios control a certified broker.
+pub use environment::nats::{CertifiedNats, certified_nats};
 use environment::postgres;
 #[allow(unused_imports)] // Only fault-injection suites change the schema.
-pub use environment::postgres::{admin_pool, owner_pool};
+pub use environment::postgres::{admin_pool, owner_pool, with_login};
 pub use environment::{TestEnvironment, test_environment};
 #[path = "application.rs"]
 mod application;
@@ -244,6 +246,11 @@ pub async fn set_peer_mapping(
 		}
 	}
 }
+
+#[path = "administrator.rs"]
+mod administrator;
+#[allow(unused_imports)]
+pub use administrator::{administrator_token, administrator_token_for_issuer};
 
 /// A Deployment Administrator acting through a browser session, in an
 /// application whose browser sign-in is on (#484).
@@ -1026,7 +1033,7 @@ async fn bootstrap_environment(
 	read_only_tool: bool,
 	policy: Value,
 ) -> (Value, String) {
-	let deployment_administrator = &f.config.api_token;
+	let deployment_administrator = &administrator_token(&f.store.pool).await;
 	tenant_root(f, "acme").await;
 	// A fixture that already wrote the Tenant's policy, such as a federated
 	// pair, is replaced at the revision it holds.
@@ -1447,31 +1454,60 @@ pub async fn bootstrap_conducted(
 	(policy, token, handoff)
 }
 
+#[path = "process_authority.rs"]
+mod process_authority;
+
 /// Explicit native process settings for the fixture's isolated database.
 #[allow(dead_code)]
 pub fn native_process_environment(
 	f: &Federation,
 	database_url: &str,
 	directory: &std::path::Path,
+	mode: &str,
 	worker_count: usize,
 ) -> Vec<(&'static str, String)> {
-	let mut settings = settings_for(database_url);
-	let database = reqwest::Url::parse(database_url).unwrap();
-	settings
-		.core
-		.databases
-		.get_mut("default")
-		.unwrap()
-		.options
-		.extend(
-			database
-				.query_pairs()
-				.map(|(key, value)| (key.to_string(), value.to_string())),
-		);
+	let server = match mode {
+		"server" => true,
+		"worker" | "runworker" => false,
+		other => panic!("unsupported fixture process {other}"),
+	};
+	let mut broker = reqwest::Url::parse(&f.config.nats_url).unwrap();
+	let (database, mut env) = if server {
+		(
+			database_url.to_owned(),
+			process_authority::environment(database_url, directory),
+		)
+	} else {
+		let database = with_login(database_url, "aidash_worker");
+		let identity = process_authority::certificate_directory(&database).unwrap();
+		let broker_identity = broker
+			.query_pairs()
+			.find(|(key, _)| key == "workload_dir")
+			.map(|(_, path)| {
+				std::path::Path::new(path.as_ref())
+					.parent()
+					.unwrap()
+					.join("worker")
+			});
+		if let Some(worker) = broker_identity {
+			broker.set_query(None);
+			broker
+				.query_pairs_mut()
+				.append_pair("workload_dir", &worker.to_string_lossy());
+		}
+		(
+			database,
+			vec![(
+				"AIDASH_WORKLOAD_DIR",
+				identity.to_string_lossy().into_owned(),
+			)],
+		)
+	};
+	let mut settings = settings_for(&database);
 	settings.deployment.id = f.config.deployment.to_string();
 	settings.deployment.endpoint = f.config.endpoint.clone();
-	settings.deployment.api_token = f.config.api_token.clone();
-	settings.deployment.nats_url = f.config.nats_url.clone();
+
+	settings.deployment.nats_url = broker.to_string();
 	settings.deployment.web_dir = f.config.web_dir.clone();
 	settings.deployment.background_enabled = true;
 	settings.deployment.worker_count = worker_count;
@@ -1488,7 +1524,9 @@ pub fn native_process_environment(
 		.socket_addrs(|| None)
 		.unwrap();
 	assert_eq!(listen.len(), 1, "fixture must advertise one local listener");
-	vec![
+	env.extend([
+		("DATABASE_URL", database),
+		("NATS_URL", broker.to_string()),
 		// Multi-process fixtures need bounded executors even on high-core hosts.
 		("TOKIO_WORKER_THREADS", "2".into()),
 		(
@@ -1497,7 +1535,8 @@ pub fn native_process_environment(
 		),
 		("REINHARDT_ENV", "container".into()),
 		("AIDASH_LISTEN", listen[0].to_string()),
-	]
+	]);
+	env
 }
 #[allow(dead_code)]
 pub fn native_process_args(_f: &Federation, mode: &str) -> Vec<String> {
@@ -1689,6 +1728,20 @@ pub fn execution_database(
 	.shared()
 }
 
+/// Install the PostgreSQL Secret Store only for suites that exercise webhooks.
+#[allow(dead_code)]
+pub async fn configure_webhook_store(f: &mut Federation) {
+	f.store.duty_webhook_secrets = Some(Arc::new(
+		aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
+			f.store.control_pool.clone(),
+			secrecy::SecretString::from("1f".repeat(32)),
+			Vec::new(),
+		)
+		.await
+		.unwrap(),
+	));
+}
+
 #[fixture]
 pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client) -> RuntimeFuture {
 	async move {
@@ -1739,7 +1792,7 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 				endpoint: "http://localhost:8080".into(),
 				database_url: database.url.clone(),
 				nats_url: database.environment.nats_url.clone(),
-				api_token: "deployment-administrator-execution-fixture".into(),
+
 				web_dir: "web/dist".into(),
 				lease_seconds: 30,
 				tenancy: aidash_domain::identity::tenancy::TenancyRules::of(

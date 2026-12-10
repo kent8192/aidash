@@ -173,6 +173,7 @@ pub const TABLES: &[Table] = &[
 	audit("execution", "egress_usage_daily"),
 	table("execution", "egress_scope_connections", TenantOwned),
 	table("execution", "egress_run_revocations", TenantOwned),
+	table("execution", "workload_egress_credentials", TenantOwned),
 	table("execution", "agent_plugin_data", TenantOwned),
 	table("execution", "egress_scope_events", TenantOwned),
 	table("execution", "egress_scope_refusals", TenantOwned),
@@ -303,6 +304,11 @@ pub const TABLES: &[Table] = &[
 	table(
 		"identity",
 		"bootstrap_deployment_administrator_reservations",
+		DeploymentWide,
+	),
+	table(
+		"identity",
+		"deployment_administrator_tokens",
 		DeploymentWide,
 	),
 	// Deployment Administrator grants

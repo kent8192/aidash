@@ -234,7 +234,7 @@ spec:
 {{- if $e.runner.enabled }}
 {{- $image := required "execution.sandboxImage must be digest pinned" $e.sandboxImage -}}
 {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" $image) -}}{{ fail "execution.sandboxImage must be digest pinned" }}{{- end }}
-{{- $secret := required "execution.runner.existingSecret is required" $e.runner.existingSecret }}
+
 {{- $_ := required "execution.runner requires capabilities.storage.existingClaim: the application capability profile keeps its objects there" .Values.capabilities.storage.existingClaim }}
 ---
 apiVersion: v1
@@ -362,7 +362,7 @@ metadata:
   name: {{ $name }}-profile
 data:
   profile.json: |-
-    {{- $runner := dict "journal" "/var/lib/aidash/journal" "namespace" $sandbox "image" $image "runtime_class" $runtime "kubectl" "/usr/local/bin/kubectl" "listen_host" "0.0.0.0" "listen_port" 8949 "token_env" "AIDASH_CORE_RUNNER_TOKEN" "node_selector" $selector "tolerations" $tolerations "node_guard" (dict "namespace" $trusted "selector" (printf "aidash.run/guard=%s" .Release.Name) "container" "guard" "command" (list "python3" "-I" "/opt/aidash/node_guard.py")) }}
+    {{- $runner := dict "journal" "/var/lib/aidash/journal" "namespace" $sandbox "image" $image "runtime_class" $runtime "kubectl" "/usr/local/bin/kubectl" "listen_host" "0.0.0.0" "listen_port" 8949 "node_selector" $selector "tolerations" $tolerations "node_guard" (dict "namespace" $trusted "selector" (printf "aidash.run/guard=%s" .Release.Name) "container" "guard" "command" (list "python3" "-I" "/opt/aidash/node_guard.py")) }}
     {{- if hasKey $e.runner "uncertainRetentionSeconds" }}{{- $_ := set $runner "uncertain_retention_seconds" $e.runner.uncertainRetentionSeconds }}{{- end }}
     {{- with $e.runner.externalAgentJobs }}
     {{- if .enabled }}
@@ -470,14 +470,13 @@ spec:
         - name: runner
           image: {{ $e.runner.image | quote }}
           imagePullPolicy: {{ $e.imagePullPolicy }}
-          command: [python3, -I, /opt/aidash/control.py]
+          command: {{ include "aidash.enrolCommand" (dict "root" $ "role" "runner") }}
+          args: [python3, -I, /opt/aidash/control.py]
           env:
             - { name: AIDASH_CAPABILITY_PROFILE, value: /etc/aidash/profile.json }
             {{- if $e.pods.enabled }}
             - { name: AIDASH_EXECUTION_POD_CONFIG, value: /etc/aidash/execution-pods.json }
             {{- end }}
-            - name: AIDASH_CORE_RUNNER_TOKEN
-              valueFrom: { secretKeyRef: { name: {{ $secret | quote }}, key: {{ $e.runner.tokenKey | quote }} } }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -485,11 +484,17 @@ spec:
           ports: [{ name: http, containerPort: 8949 }]
           resources: {{ toYaml $e.runner.resources | nindent 12 }}
           startupProbe: { tcpSocket: { port: http }, periodSeconds: 5, failureThreshold: 120 }
-          readinessProbe: { tcpSocket: { port: http }, periodSeconds: 5 }
+          readinessProbe:
+            {{- include "aidash.workloadReady" 8949 | nindent 12 }}
+            periodSeconds: 5
           volumeMounts:
+            {{- include "aidash.materialMounts" $ | nindent 12 }}
+            - {{ include "aidash.enrolmentMount" $ | nindent 14 | trim }}
             - { name: profile, mountPath: /etc/aidash, readOnly: true }
             - { name: journal, mountPath: /var/lib/aidash/journal }
       volumes:
+        {{- include "aidash.materialVolumes" $ | nindent 8 }}
+        - {{ include "aidash.enrolmentVolume" $ | nindent 10 | trim }}
         - { name: profile, configMap: { name: {{ $name }}-profile } }
         - name: journal
           persistentVolumeClaim:

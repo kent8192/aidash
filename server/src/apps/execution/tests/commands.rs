@@ -200,7 +200,6 @@ async fn activation_provision_uses_composed_target_without_unrelated_runtime_set
 id = "aidash://file-target"
 nats_url = "{configured_url}"
 endpoint = "${{UNAVAILABLE_ENDPOINT}}"
-api_token = "${{UNAVAILABLE_API_TOKEN}}"
 [core]
 secret_key = "${{UNAVAILABLE_CORE_SECRET}}"
 "#
@@ -215,7 +214,9 @@ secret_key = "${{UNAVAILABLE_CORE_SECRET}}"
 			..Default::default()
 		},
 	);
-	let nats = async_nats::connect(&url).await.unwrap();
+	let nats = aidash_integrations::nats::connection::connect(&url)
+		.await
+		.unwrap();
 	let jetstream = async_nats::jetstream::new(nats);
 	for binary in [env!("CARGO_BIN_EXE_manage"), env!("CARGO_BIN_EXE_aidash")] {
 		let mut command = Command::new(binary);

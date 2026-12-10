@@ -23,14 +23,14 @@ profile = json.loads(profile_path.read_text())
 runner = profile.get('runner')
 if not runner or not profile.get('admission'):
     raise SystemExit('The runtime test gate requires an enabled, isolated runner profile.')
-if os.environ.get('AIDASH_RUNNER_TOKEN_FILE'):
-    os.environ[runner['token_env']] = open(os.environ['AIDASH_RUNNER_TOKEN_FILE']).read().strip()
-token = os.environ.get(runner['token_env'])
-if not token:
-    raise SystemExit('Set the runner token environment variable or AIDASH_RUNNER_TOKEN_FILE; do not put a token in the profile.')
+sys.path.insert(0, 'scripts')
+from workload_fixture import client as workload_client
+os.environ.setdefault('AIDASH_WORKLOAD_DIR', str(profile_path.parent / 'server'))
+os.environ.setdefault('AIDASH_RUNNER_CONNECT_HOST', '127.0.0.1')
+client = workload_client(pathlib.Path(os.environ['AIDASH_WORKLOAD_DIR']))
 def health_check():
-    request = urllib.request.Request(runner['endpoint'].rstrip('/') + '/v1/health', headers={'Authorization': 'Bearer ' + token})
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10) as reply:
+    request = urllib.request.Request(runner['endpoint'].rstrip('/') + '/v1/health')
+    with client.open(request, timeout=10) as reply:
         health = json.load(reply)
     if not health.get('verified') or not health.get('python_verified') or health.get('image') != runner['image']:
         raise SystemExit('The runner has not passed isolation and physical writer-freeze admission.')
@@ -39,9 +39,8 @@ def health_check():
 if not enterprise:
     print(json.dumps(health_check(), sort_keys=True), flush=True)
     if sys.argv[1:] == ['--core-capabilities']:
-        request = urllib.request.Request(runner['endpoint'].rstrip('/') + '/v3/health',
-                                         headers={'Authorization': 'Bearer ' + token})
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10) as reply:
+        request = urllib.request.Request(runner['endpoint'].rstrip('/') + '/v3/health')
+        with client.open(request, timeout=10) as reply:
             health = json.load(reply)
         if health.get('protocol') != 'aidash-runner/3':
             raise SystemExit(f"Unexpected Task Pod health protocol {health.get('protocol')!r}")

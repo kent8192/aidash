@@ -7,8 +7,10 @@ use futures_util::{
 use postgres::{PostgresFuture, postgres_container};
 use reinhardt::query::QueryStatementBuilder as _;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
-use reinhardt::test::fixtures::nats_container as native_nats_container;
-use reinhardt::test::testcontainers::{ContainerAsync, GenericImage};
+#[path = "nats.rs"]
+pub(super) mod nats;
+use nats::{CertifiedNats, certified_nats};
+
 pub type EnvironmentFuture = Shared<BoxFuture<'static, Arc<TestEnvironment>>>;
 use sqlx::Connection;
 use std::{
@@ -49,8 +51,8 @@ pub const TEST_BOUND: Duration = Duration::from_secs(600);
 /// Testcontainers cleanup.
 #[derive(Debug)]
 pub struct TestEnvironment {
-	_postgres: ContainerAsync<GenericImage>,
-	_nats: ContainerAsync<GenericImage>,
+	_postgres: postgres::CertifiedPostgres,
+	_nats: CertifiedNats,
 	pub database_url: String,
 	#[allow(dead_code)] // NATS-only command targets do not consume the application broker URL.
 	pub nats_url: String,
@@ -59,8 +61,12 @@ pub struct TestEnvironment {
 impl TestEnvironment {
 	#[allow(dead_code)]
 	pub async fn restart_database(&self) {
-		self._postgres.stop_with_timeout(Some(1)).await.unwrap();
-		self._postgres.start().await.unwrap();
+		self._postgres
+			.container
+			.stop_with_timeout(Some(1))
+			.await
+			.unwrap();
+		self._postgres.container.start().await.unwrap();
 		let ready = tokio::time::timeout(Duration::from_secs(60), async {
 			loop {
 				if let Ok(pool) = sqlx::postgres::PgPoolOptions::new()
@@ -178,18 +184,15 @@ impl TestEnvironment {
 }
 
 /// Adapt the native Send JetStream fixture to the shared environment tuple.
-pub type NatsFuture = BoxFuture<'static, (ContainerAsync<GenericImage>, String)>;
+pub type NatsFuture = BoxFuture<'static, (CertifiedNats, String)>;
 #[rstest::fixture]
 pub fn nats_container(
-	#[from(native_nats_container)] native_nats: impl std::future::Future<
-		Output = (ContainerAsync<GenericImage>, u16, String),
-	> + Send
-	+ 'static,
+	#[from(certified_nats)] certified_nats: impl Future<Output = CertifiedNats> + Send + 'static,
 ) -> NatsFuture {
-	// reinhardt-web#6705 fixes the native future Send contract tracked in #6702.
 	Box::pin(async move {
-		let (nats, _port, nats_url) = native_nats.await;
-		(nats, nats_url)
+		let server = certified_nats.await;
+		let url = server.url("server");
+		(server, url)
 	})
 }
 

@@ -14,26 +14,52 @@ pub(crate) async fn get(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 ) -> Result<(SharingScope, i64)> {
-	native::query(
-		&Query::select()
-			.column(Alias::new("name"))
-			.from(Alias::new("tenants"))
-			.and_where(Expr::col("name").eq(tenant))
-			.lock(LockType::KeyShare)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut *tx)
-	.await?;
-	let row = native::query(
-		&Query::select()
-			.columns(["scope", "revision"].map(Alias::new))
-			.from(Alias::new("memory_tenant_scope"))
-			.and_where(Expr::col("tenant").eq(tenant))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(tx)
-	.await?;
+	read_sharing(tx, tenant, false).await
+}
+
+pub(crate) async fn for_lease(
+	lease: &mut super::access::Lease<'_>,
+	tenant: &str,
+) -> Result<(SharingScope, i64)> {
+	let direct = crate::database::gateway_locks::deployment(lease.tx());
+	read_sharing(&mut **lease.tx(), tenant, direct).await
+}
+
+async fn read_sharing(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	direct: bool,
+) -> Result<(SharingScope, i64)> {
+	let mut tenants = Query::select();
+	tenants
+		.column(Alias::new("name"))
+		.from(Alias::new("tenants"))
+		.and_where(Expr::col("name").eq(tenant));
+	if direct {
+		tenants.lock(LockType::KeyShare);
+	} else if !crate::database::gateway_locks::found(tx, "public.aidash_lock_tenant()", vec![])
+		.await?
+	{
+		return Err(Error::NotFound("tenant".into()));
+	}
+	native::query(&tenants.to_string(PostgresQueryBuilder))
+		.fetch_one(&mut *tx)
+		.await?;
+	let mut settings = Query::select();
+	settings
+		.columns(["scope", "revision"].map(Alias::new))
+		.from(Alias::new("memory_tenant_scope"))
+		.and_where(Expr::col("tenant").eq(tenant));
+	if direct {
+		settings.lock(LockType::Share);
+	} else if !crate::database::gateway_locks::found(tx, "public.aidash_lock_sharing()", vec![])
+		.await?
+	{
+		settings.and_where(Expr::value(false));
+	}
+	let row = native::query(&settings.to_string(PostgresQueryBuilder))
+		.fetch_optional(tx)
+		.await?;
 	match row {
 		Some(row) => Ok((
 			from_stored(&row.try_get::<String>("scope")?)?,
@@ -180,7 +206,7 @@ impl<'a> Reader<'a> {
 		let (scope, revision) = if local {
 			(SharingScope::default(), 0)
 		} else {
-			get(&mut **lease.tx(), &bank.tenant).await?
+			for_lease(lease, &bank.tenant).await?
 		};
 		let duty: Option<Uuid> = if local {
 			None

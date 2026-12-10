@@ -845,7 +845,7 @@ async fn cleanup_runner_with_discard(
 	);
 	let guard = upstream_fixtures::upstream(Arc::new(router)).await;
 	let mut profile = (*c.f.store.capabilities.0).clone();
-	profile.runner = Some(serde_json::from_value(json!({"endpoint":guard.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN","image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","runtime_class":"fixture","namespace":"fixture"})).unwrap());
+	profile.runner = Some(serde_json::from_value(json!({"endpoint":guard.url,"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","runtime_class":"fixture","namespace":"fixture"})).unwrap());
 	c.f.store.capabilities = Runtime::new(profile).unwrap();
 	(guard, confirmed, requests, instance)
 }

@@ -30,6 +30,7 @@ impl EventBus {
 					)
 				})??;
 				tokio::select! {
+					_ = tokio::time::sleep(aidash_integrations::nats::connection::connection_lifetime()) => Ok(()),
 					result = bus.publisher(f.clone()) => result,
 					result = bus.consumer(f.clone()) => result,
 				}
@@ -88,6 +89,3 @@ impl EventBus {
 		}
 	}
 }
-#[path = "bus/connection.rs"]
-mod connection;
-pub(crate) use connection::options as connection_options;

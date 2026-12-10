@@ -1,6 +1,8 @@
 //! Use the shipped settings and migrations from an isolated deployment directory.
 use std::{fs, path::Path};
 use tokio::process::Command;
+#[path = "process_authority.rs"]
+mod authority;
 
 pub fn deployment_command(database_url: &str, directory: &Path) -> Command {
 	deployment_command_excluding(database_url, directory, &[])
@@ -70,10 +72,7 @@ pub fn deployment_command_excluding(
 		.env("DATABASE_URL", database_url)
 		.env("AIDASH_DEPLOYMENT_ID", "aidash://manage-fixture")
 		.env("AIDASH_ENDPOINT", "http://127.0.0.1:0")
-		.env(
-			"AIDASH_API_TOKEN",
-			"native-command-test-deployment-administrator",
-		)
+
 		// The shipped sample enables the PostgreSQL Secret Store, so a process
 		// that starts from it needs both keys the sample names.
 		.env(
@@ -87,6 +86,7 @@ pub fn deployment_command_excluding(
 		.env("RUST_BACKTRACE", "0")
 		.current_dir(directory)
 		.kill_on_drop(true);
+	command.envs(authority::environment(database_url, directory));
 	command
 }
 

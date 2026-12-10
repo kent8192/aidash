@@ -43,7 +43,7 @@ fn runner_profile() {
 			json!({
 				"admission":true, "storage":root.join("storage"),
 				"outbound_origins":["https://example.com"],
-				"runner":{"endpoint":"http://127.0.0.1:19999","token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+				"runner":{"endpoint":"http://127.0.0.1:19999",
 					"image":"stub","runtime_class":"stub","namespace":"stub"},
 			})
 			.to_string(),
@@ -98,7 +98,7 @@ fn pod_runtime(
 		};
 		profile.runner = Some(
 			serde_json::from_value(json!({
-				"endpoint":runner_endpoint.await,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+				"endpoint":runner_endpoint.await,
 				"image":"stub","runtime_class":"stub","namespace":"stub",
 			}))
 			.unwrap(),
@@ -155,7 +155,7 @@ fn pod(
 		policy["subjects"]["bob"] = json!({"kind":"user"});
 		let (status, response) = request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy.clone()}),

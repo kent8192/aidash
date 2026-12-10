@@ -26,7 +26,7 @@ test("Community has no sign-in page for a GCIP provider and loads no GCIP code",
 test("Community's account menu has no two-step verification entry", async ({
   page,
 }) => {
-  await installBearerDashboard(page, "acceptance-access-token", {
+  await installBearerDashboard(page, "mock-dashboard-token", {
     tenant: "acme",
     name: "alice",
   });

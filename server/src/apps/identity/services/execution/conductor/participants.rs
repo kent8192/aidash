@@ -61,7 +61,7 @@ async fn reader(access: &mut Access, thread: Uuid, person: &str) -> Result<bool>
 		Err(error) => return Err(error),
 	}
 	let owner = crate::apps::identity::repositories::visibility::threads::locked_thread_owner(
-		&mut **access.tx,
+		&mut access.tx,
 		&access.identity.tenant,
 		thread,
 		&subject,

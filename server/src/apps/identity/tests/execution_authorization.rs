@@ -316,7 +316,7 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let deployment_administrator = &f.config.api_token;
+	let deployment_administrator = &common::administrator_token(&f.store.pool).await;
 	let agent_subject = qualified_agent(
 		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
 		"skilled",
@@ -479,7 +479,7 @@ async fn scoped_worker_preserves_pending_tool_across_revocation_and_resumes_with
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -510,7 +510,7 @@ async fn scoped_worker_preserves_pending_tool_across_revocation_and_resumes_with
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":2,"bundle":policy})
@@ -550,7 +550,7 @@ async fn scoped_worker_preserves_pending_tool_across_revocation_and_resumes_with
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":3,"bundle":policy})
@@ -710,7 +710,7 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/other",
 			json!({"expected_revision":0,"bundle":other})
@@ -977,7 +977,7 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":snapshot.revision,"bundle":policy})
@@ -1165,7 +1165,7 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -1563,7 +1563,7 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	// (ADR 0101), which names the Tenant and the Run's current control revision.
 	let (status, facts) = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"GET",
 		&format!("/api/executions/{}/management?tenant=acme", child_run.id),
 		Value::Null,
@@ -1576,7 +1576,13 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 			"POST".parse().unwrap(),
 			&format!("/api/executions/{}/management", child_run.id),
 		)
-		.header("Authorization", format!("Bearer {}", f.config.api_token))
+		.header(
+			"Authorization",
+			format!(
+				"Bearer {}",
+				common::administrator_token(&f.store.pool).await
+			),
+		)
 		.header("Idempotency-Key", Uuid::new_v4().to_string())
 		.json(&json!({
 			"tenant": "acme",
@@ -1777,7 +1783,7 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 	// still persist its result and release the lease using its separate pool.
 	for _ in 0..11 {
 		let app = app.clone();
-		let deployment_administrator = f.config.api_token.clone();
+		let deployment_administrator = common::administrator_token(&f.store.pool).await;
 		let policy = policy.clone();
 		replacements.spawn(async move {
 			request(
@@ -1876,7 +1882,7 @@ async fn scoped_delegation_requires_permission_before_atomic_admission(
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -2067,7 +2073,7 @@ async fn the_state_run_window_stops_at_denied_runs_and_stream_cursor_skips_denie
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -2372,7 +2378,7 @@ async fn a_delegation_naming_a_task_the_run_cannot_read_is_rejected_and_its_deni
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -2495,7 +2501,7 @@ async fn a_policy_denied_delegation_pauses_the_run_naming_the_tool_and_the_check
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -5005,7 +5011,7 @@ async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
 	let app = fixture.application;
 	let (mut policy, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let target = NodeName::derived("acme");
-	let admin = &f.config.api_token;
+	let admin = &common::administrator_token(&f.store.pool).await;
 	let (status, sibling) = common::administer_node(
 		&f,
 		"acme",
@@ -5248,7 +5254,7 @@ async fn catalog_restrictions_are_persisted_with_their_history_and_fenced_by_rev
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let deployment_administrator = f.config.api_token.clone();
+	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let agent = json!({"id":"research","version":"1.0.0"});
 	// Give the Tenant one Assignable Group a restriction may name.
@@ -5367,7 +5373,7 @@ async fn an_agent_version_restriction_admits_only_the_named_run_starter(
 	let app = fixture.application;
 	let (mut policy, alice, task_id) =
 		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
-	let deployment_administrator = f.config.api_token.clone();
+	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	policy["subjects"]["bob"] = json!({"kind":"user"});
 	assert_eq!(
 		request(
@@ -5561,7 +5567,7 @@ async fn approval_review_reports_readiness_and_hides_unreadable_dependencies(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let deployment_administrator = f.config.api_token.clone();
+	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let path =
 		format!("/api/authorization/acme/catalog/review?node={node}&entry=agent/research@1.0.0");
@@ -5635,7 +5641,7 @@ async fn approval_review_creates_root_agent_with_selected_groups(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let admin = f.config.api_token.clone();
+	let admin = common::administrator_token(&f.store.pool).await;
 	policy["groups"] = json!({"members":{"assignable":true}, "operators":{"assignable":true}});
 	let (status, body) = request(
 		&app,
@@ -5865,7 +5871,7 @@ async fn approval_review_submission_fences_stale_authority_and_approves_a_subset
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let deployment_administrator = f.config.api_token.clone();
+	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let model = json!({"id":"model","version":"1.0.0"});
 
@@ -6270,7 +6276,7 @@ async fn catalog_request_creation_needs_read_is_idempotent_and_refuses_a_ready_r
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let deployment_administrator = f.config.api_token.clone();
+	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let request_body = json!({"node":node,"root":{"id":"research","version":"1.0.0"},
 		"reason":"Please review the writer"});
@@ -6503,7 +6509,7 @@ async fn catalog_request_decline_and_withdraw_respect_authority_and_pending_visi
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let deployment_administrator = f.config.api_token.clone();
+	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	for id in ["model", "http"] {
 		assert_eq!(
@@ -6690,7 +6696,7 @@ async fn catalog_request_is_fulfilled_by_the_review_and_grants_nothing_before_it
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let deployment_administrator = f.config.api_token.clone();
+	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	assert_eq!(
 		request(
@@ -7368,7 +7374,7 @@ impl SubnodeRig {
 		}
 		let (status, body) = request(
 			app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy}),
@@ -7747,7 +7753,7 @@ async fn task_delegate_explains_a_policy_denial_for_the_runs_own_task(
 	}));
 	let (status, body) = request(
 		&fixture.application,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":2,"bundle":policy}),
@@ -9179,7 +9185,7 @@ impl LateFiles {
 		let mut profile = (*rig.f.store.capabilities.0).clone();
 		profile.runner = Some(
 			serde_json::from_value(json!({
-				"endpoint":runner.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+				"endpoint":runner.url,
 				"image":"fixture","runtime_class":"fixture","namespace":"fixture"
 			}))
 			.unwrap(),

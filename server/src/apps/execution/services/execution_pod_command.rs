@@ -281,7 +281,6 @@ async fn ensure_output(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use aidash_application::ports::Credentials;
 	use aidash_integrations::runner::RunnerHttp;
 	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 	use serde_json::{Value, json};
@@ -289,13 +288,6 @@ mod tests {
 		Arc,
 		atomic::{AtomicUsize, Ordering},
 	};
-
-	struct Keys;
-	impl Credentials for Keys {
-		fn resolve(&self, _: &str) -> aidash_application::Result<String> {
-			Ok("runner-key".into())
-		}
-	}
 
 	#[test]
 	fn settings_use_current_limits_and_never_round_cpu_above_the_space_limit() {
@@ -399,12 +391,12 @@ mod tests {
 				}),
 		);
 		server.start().await;
+		let secure = aidash_integrations::runner::fixture::Fixture::new(&server.url()).await;
 		let runner = RunnerHttp {
 			directory: None,
 			placement: None,
-			endpoint: server.url(),
-			credential_env: "test".into(),
-			credentials: Arc::new(Keys),
+			endpoint: secure.endpoint.clone(),
+			tls: secure.tls(),
 		};
 		let settings = ExecutionPodSettings {
 			fallback_images: Vec::new(),

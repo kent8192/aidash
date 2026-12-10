@@ -41,14 +41,17 @@ impl Cells {
 		if cell == "default" {
 			return Ok(directory.clone());
 		}
-		let (url, pools) = self.groups.get(&cell).ok_or_else(|| {
-			Error::Unavailable("Cell has no configured PostgreSQL endpoint".into())
-		})?;
-		let pool = pools.get_or_try_init(|| ProcessPools::connect(url)).await?;
+		let pool = self.named(&cell).await?;
 		Ok(pool
 			.work
 			.clone()
 			.with_dashboard_policy(directory.dashboard_policy()))
+	}
+	pub(crate) async fn named(&self, cell: &str) -> Result<&ProcessPools> {
+		let (url, pools) = self.groups.get(cell).ok_or_else(|| {
+			Error::Unavailable("Cell has no configured PostgreSQL endpoint".into())
+		})?;
+		pools.get_or_try_init(|| ProcessPools::connect(url)).await
 	}
 }
 

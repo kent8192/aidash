@@ -8,6 +8,8 @@ composition, authorization, cookies, CSRF, persistence and migrations are real.
 import argparse
 from collections import Counter
 from bruno_contracts import load_manifest, inventory, render
+from administrator_fixture import administrator_identity, issue_administrator
+from workload_fixture import issuer_environment
 from oidc_fixture import IdentityProvider, checked, oidc_environment
 import contextlib
 import hashlib
@@ -93,9 +95,9 @@ def database(args, name):
             input=(
                 "CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector; "
                 "ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner "
-                "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_server; "
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_dml; "
                 "ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner "
-                "GRANT USAGE, SELECT ON SEQUENCES TO aidash_server;"
+                "GRANT USAGE, SELECT ON SEQUENCES TO aidash_dml;"
             ).encode(),
             cwd=ROOT,
         )
@@ -126,13 +128,7 @@ def database(args, name):
 
 def login_url(role, database, args):
     """The fixture database URL for one of the roles Compose's init script creates."""
-    password = os.environ.get(
-        f"AIDASH_BRUNO_{role.upper()}_PASSWORD", f"aidash-{role}-local"
-    )
-    return (
-        f"postgres://aidash_{role}:{urllib.parse.quote(password, safe='')}"
-        f"@127.0.0.1:{args.postgres_port}/{database}"
-    )
+    return f"postgres://aidash_{role}@127.0.0.1:{args.postgres_port}/{database}?sslmode=verify-full"
 
 
 def migrate(binary, environment, log):
@@ -467,7 +463,7 @@ def main():
         "--nats-url",
         default=os.environ.get(
             "NATS_URL",
-            f"nats://127.0.0.1:{os.environ.get('AIDASH_NATS_PORT', '42270')}",
+            f"tls://127.0.0.1:{os.environ.get('AIDASH_NATS_PORT', '42270')}",
         ),
     )
     parser.add_argument(
@@ -476,12 +472,7 @@ def main():
     args = parser.parse_args()
     # Servers no longer log in as the bootstrap user (#262); a password set only
     # for that user would otherwise be ignored and fail later as an auth error.
-    if "AIDASH_BRUNO_POSTGRES_PASSWORD" in os.environ:
-        raise SystemExit(
-            "AIDASH_BRUNO_POSTGRES_PASSWORD is no longer read; set "
-            "AIDASH_BRUNO_OWNER_PASSWORD and AIDASH_BRUNO_SERVER_PASSWORD for the "
-            "aidash_owner and aidash_server logins instead"
-        )
+    fixture_root = pathlib.Path(os.environ["AIDASH_TEST_PKI"]).resolve(strict=True)
     binary = args.binary.resolve(strict=True)
     cli = shutil.which(args.cli)
     if cli is None:
@@ -524,7 +515,6 @@ def main():
                 port = listener.getsockname()[1]
             base = f"http://127.0.0.1:{port}"
             browser_origin = f"https://127.0.0.1:{port}"
-            deployment_administrator = secrets.token_urlsafe(32)
             settings = private / "settings"
             settings.mkdir()
             (settings / "base.toml").write_text(bruno_base_settings())
@@ -549,10 +539,11 @@ def main():
                     "REINHARDT_SETTINGS_DIR": str(settings),
                     "DATABASE_URL": login_url("server", database_name, args),
                     "NATS_URL": args.nats_url,
+                    **issuer_environment(fixture_root, private / "server-material"),
                     "AIDASH_DEPLOYMENT_ID": node_id,
                     "AIDASH_ENDPOINT": base,
                     "AIDASH_LISTEN": f"127.0.0.1:{port}",
-                    "AIDASH_API_TOKEN": deployment_administrator,
+                    "REINHARDT_SECRET_KEY": secrets.token_hex(32),
                     "AIDASH_API_RATE_BURST": "10000",
                     "AIDASH_WEB_DIR": str(web),
                     **oidc_environment(provider, browser_origin),
@@ -561,7 +552,8 @@ def main():
             environment["NO_PROXY"] = environment["no_proxy"] = "127.0.0.1,localhost"
             migrate(
                 binary,
-                dict(environment, DATABASE_URL=login_url("owner", database_name, args)),
+                dict(environment, **issuer_environment(fixture_root, private / "migration-material"),
+                     DATABASE_URL=login_url("owner", database_name, args)),
                 private / "migrate.log",
             )
             child = resources.enter_context(
@@ -597,6 +589,7 @@ def main():
                 stream_env = {
                     **environment,
                     "AIDASH_LISTEN": f"127.0.0.1:{stream_port}",
+                    **issuer_environment(fixture_root, private / "stream-material"),
                     "AIDASH_ENDPOINT": stream_base,
                 }
 
@@ -613,6 +606,14 @@ def main():
                 stream_factories.append(start_stream)
                 stream_bases.append(stream_base)
             control = resources.enter_context(StreamController(stream_factories))
+            prefix = (["docker", "exec", "-i", args.postgres_container] if args.postgres_container
+                      else ["docker", "compose", "exec", "-T", "postgres"])
+            identity = administrator_identity(
+                lambda sql: checked([*prefix, "psql", "-U", args.postgres_user, "-d",
+                                     database_name, "-v", "ON_ERROR_STOP=1", "-c", sql], cwd=ROOT),
+                environment["AIDASH_OIDC_ISSUER"],
+            )
+            deployment_administrator = issue_administrator(manage, identity, environment, ROOT)
             tenant = create_tenant(base, deployment_administrator, "bruno-" + run_id)
             # The Deployment Administrator writes a bootstrap policy (revision 1
             # to 2) that lets alice read the Tenant's Nodes and revoke

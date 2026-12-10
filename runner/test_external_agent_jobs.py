@@ -13,7 +13,7 @@ import time
 
 import pytest
 
-from control import Handler
+from handler_fixture import Handler
 import external_agent_files
 from external_agent_jobs import ExternalAgentJobs
 from runner_journal import save

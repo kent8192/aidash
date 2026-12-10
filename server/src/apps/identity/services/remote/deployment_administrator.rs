@@ -61,7 +61,13 @@ pub(crate) async fn thread_tenant(connection: &mut Transaction, thread: Uuid) ->
 	let owner: String = crate::database::native::query_scalar(&query)
 		.scalar_one(&mut *connection)
 		.await?;
-	tenant(&mut **connection, &owner).await
+	if crate::database::gateway_locks::deployment(connection) {
+		crate::authorization::Authorization::load_with_mode(connection, &owner, false)
+			.await
+			.map(drop)
+	} else {
+		tenant(&mut **connection, &owner).await
+	}
 }
 
 async fn deleted_threads(connection: &mut Transaction, threads: &[Uuid]) -> Result<BTreeSet<Uuid>> {

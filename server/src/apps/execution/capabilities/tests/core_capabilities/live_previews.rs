@@ -95,7 +95,10 @@ async fn missing_runs_and_administrator_refusals_are_distinct(
 	#[future] capability_fixture: CoreFixture,
 ) {
 	let c = capability_fixture.await;
-	for (token, expected) in [(&c.token, 404), (&c.f.config.api_token, 403)] {
+	for (token, expected) in [
+		(&c.token, 404),
+		(&common::administrator_token(&c.f.store.pool).await, 403),
+	] {
 		for (method, suffix) in [("GET", ""), ("POST", "/stop")] {
 			let (status, body) = request(
 				&c.app,
@@ -405,7 +408,7 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 	let mut profile = (*c.f.store.capabilities.0).clone();
 	profile.runner = Some(
 		serde_json::from_value(json!({
-			"endpoint": runner.url, "token_env": "AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+			"endpoint": runner.url,
 			"image": "stub", "runtime_class": "stub", "namespace": "stub",
 		}))
 		.unwrap(),
@@ -691,7 +694,7 @@ fn runner_store(c: &CoreFixture, runner: &MockServiceWorker) -> aidash_server::s
 	let mut profile = (*c.f.store.capabilities.0).clone();
 	profile.runner = Some(
 		serde_json::from_value(json!({
-			"endpoint": runner.url(), "token_env": "AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+			"endpoint": runner.url(),
 			"image": "stub", "runtime_class": "stub", "namespace": "stub",
 		}))
 		.unwrap(),

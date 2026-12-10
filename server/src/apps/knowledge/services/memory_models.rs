@@ -111,7 +111,7 @@ async fn shared_bank_reader(
 		return Ok(true);
 	}
 	Ok(
-		crate::apps::knowledge::repositories::sharing::get(&mut **lease.tx(), &bank.tenant)
+		crate::apps::knowledge::repositories::sharing::for_lease(lease, &bank.tenant)
 			.await?
 			.0 == SharingScope::TenantAgent,
 	)

@@ -74,8 +74,19 @@ use std::env;
 
 mod deployment;
 
+#[settings(fragment = true, section = "workload", validate = false)]
+pub struct WorkloadSettings {
+	#[setting(optional)]
+	pub issuer_file: String,
+}
+impl reinhardt::conf::settings::fragment::SettingsValidation for WorkloadSettings {
+	fn validate(&self, _: &Profile) -> reinhardt::conf::settings::validation::ValidationResult {
+		Ok(())
+	}
+}
+
 // Add fragments to extend settings: e.g. `#[settings(core: CoreSettings | cache: CacheSettings)]`
-#[settings(core: CoreSettings | contacts: ContactSettings | migrations: MigrationSettings | dashboard: DashboardSettings | kubernetes: KubernetesSettings | provider_credentials: ProviderCredentialSettings | cache_salt: CacheSaltSettings | keyless_endpoints: KeylessEndpointSettings | tenancy: TenancySettings | demo_data: DemoDataSettings | research_providers: ResearchProviderSettings | preview: PreviewSettings | preview_limits: PreviewLimitSettings | workbench_test_limits: WorkbenchTestLimitSettings | duties: DutySettings | deployment: DeploymentSettings | marketplace: MarketplaceSettings)]
+#[settings(core: CoreSettings | contacts: ContactSettings | migrations: MigrationSettings | dashboard: DashboardSettings | kubernetes: KubernetesSettings | provider_credentials: ProviderCredentialSettings | cache_salt: CacheSaltSettings | keyless_endpoints: KeylessEndpointSettings | tenancy: TenancySettings | demo_data: DemoDataSettings | research_providers: ResearchProviderSettings | preview: PreviewSettings | preview_limits: PreviewLimitSettings | workbench_test_limits: WorkbenchTestLimitSettings | duties: DutySettings | deployment: DeploymentSettings | marketplace: MarketplaceSettings | workload: WorkloadSettings)]
 pub struct ProjectSettings;
 
 /// Get settings based on environment variable
@@ -125,7 +136,7 @@ fn settings_builder() -> Result<SettingsBuilder, BuildError> {
 	let extension = crate::bootstrap::build::current().extension;
 
 	// Presence inspection does not interpolate unselected runtime credentials.
-	let configured = extension
+	let scoped = extension
 		.settings(managed_settings_builder(
 			&profile_str,
 			&base_dir,
@@ -134,8 +145,16 @@ fn settings_builder() -> Result<SettingsBuilder, BuildError> {
 			deployment.as_deref(),
 		))
 		.add_source(HighPriorityEnvSource::new().with_prefix("REINHARDT_"))
-		.build_scoped()?
-		.has_path(&["dashboard", "oidc"]);
+		.build_scoped()?;
+	if env::var_os("AIDASH_API_TOKEN").is_some()
+		|| env::var_os("REINHARDT_DEPLOYMENT__API_TOKEN").is_some()
+		|| scoped.has_path(&["deployment", "api_token"])
+	{
+		return Err(BuildError::Validation(
+			"AIDASH_API_TOKEN and deployment.api_token were removed. Sign in as a Deployment Administrator or use manage issue-deployment-administrator-token --identity <UUID> from the host.".into(),
+		));
+	}
+	let configured = scoped.has_path(&["dashboard", "oidc"]);
 	Ok(extension
 		.settings(managed_settings_builder(
 			&profile_str,
@@ -195,6 +214,7 @@ fn file_settings_builder(
                 // or Tenant Cache Salt.
                 .with_value("dashboard", serde_json::json!({}))
                 .with_value("kubernetes", serde_json::json!({}))
+                .with_value("workload", serde_json::json!({}))
                 .with_value("provider_credentials", serde_json::json!({}))
                 .with_value("cache_salt", serde_json::json!({}))
                 .with_value("keyless_endpoints", serde_json::json!({}))
@@ -251,15 +271,10 @@ mod tests {
 	#[rstest::fixture]
 	fn managed_fixture(temp_dir: tempfile::TempDir) -> tempfile::TempDir {
 		let directory = temp_dir;
-		let source = include_str!("../../settings/base.example.toml")
-			.replace(
-				"[core]\n",
-				"[core]\nsecret_key = \"isolated-settings-test-secret-0123456789\"\n",
-			)
-			.replace(
-				"[deployment]\n",
-				"[deployment]\napi_token = \"isolated-settings-test-deployment-administrator-0123456789\"\n",
-			);
+		let source = include_str!("../../settings/base.example.toml").replace(
+			"[core]\n",
+			"[core]\nsecret_key = \"isolated-settings-test-secret-0123456789\"\n",
+		);
 		std::fs::write(directory.path().join("base.toml"), source).unwrap();
 		directory
 	}
@@ -394,7 +409,7 @@ mod tests {
 		assert!(resolved.settings().deployment.key.is_none());
 		for invalid in [
 			serde_json::json!({"deployment": {"offering": "cloud"}, "core": {}}),
-			serde_json::json!({"deployment": {"offering": "cloud", "api_token": "override"}}),
+			serde_json::json!({"deployment": {"offering": "cloud", "endpoint": "override"}}),
 			serde_json::json!({"deployment": {"offering": "cloud", "key": {"kms": "projects/p/cryptoKeyVersions/latest"}}}),
 			serde_json::json!({"deployment": {"offering": "cloud", "key": {"file": "/key"}}}),
 			serde_json::json!({"deployment": {"offering": "cloud", "key": {"kms": descriptor["deployment"]["key"]["kms"], "extra": true}}}),
@@ -672,15 +687,10 @@ mod tests {
 	#[rstest::fixture]
 	fn profile_files(temp_dir: tempfile::TempDir) -> tempfile::TempDir {
 		let directory = temp_dir;
-		let source = include_str!("../../settings/base.example.toml")
-			.replace(
-				"[core]\n",
-				"[core]\nsecret_key = \"isolated-settings-test-secret-0123456789\"\n",
-			)
-			.replace(
-				"[deployment]\n",
-				"[deployment]\napi_token = \"isolated-settings-test-deployment-administrator-0123456789\"\n",
-			);
+		let source = include_str!("../../settings/base.example.toml").replace(
+			"[core]\n",
+			"[core]\nsecret_key = \"isolated-settings-test-secret-0123456789\"\n",
+		);
 		std::fs::write(directory.path().join("base.toml"), source).unwrap();
 		std::fs::write(
 			directory.path().join("local.toml"),
@@ -714,15 +724,10 @@ mod tests {
 	fn cache_salt_keys_load_from_interpolated_toml() {
 		// Arrange: the documented example plus one interpolated Cache Salt Key.
 		let directory = tempfile::tempdir().unwrap();
-		let base = include_str!("../../settings/base.example.toml")
-			.replace(
-				"[core]\n",
-				"[core]\nsecret_key = 'isolated-settings-test-secret-0123456789'\n",
-			)
-			.replace(
-				"[deployment]\n",
-				"[deployment]\napi_token = 'isolated-settings-test-deployment-administrator-0123456789'\n",
-			);
+		let base = include_str!("../../settings/base.example.toml").replace(
+			"[core]\n",
+			"[core]\nsecret_key = 'isolated-settings-test-secret-0123456789'\n",
+		);
 		std::fs::write(
 			directory.path().join("base.toml"),
 			format!(
@@ -745,15 +750,10 @@ mod tests {
 	#[rstest::rstest]
 	fn omitted_cache_salt_leaves_only_legacy_runs() {
 		let directory = tempfile::tempdir().unwrap();
-		let base = include_str!("../../settings/base.example.toml")
-			.replace(
-				"[core]\n",
-				"[core]\nsecret_key = 'isolated-settings-test-secret-0123456789'\n",
-			)
-			.replace(
-				"[deployment]\n",
-				"[deployment]\napi_token = 'isolated-settings-test-deployment-administrator-0123456789'\n",
-			);
+		let base = include_str!("../../settings/base.example.toml").replace(
+			"[core]\n",
+			"[core]\nsecret_key = 'isolated-settings-test-secret-0123456789'\n",
+		);
 		std::fs::write(directory.path().join("base.toml"), base).unwrap();
 		let settings = file_settings_builder("local", directory.path(), directory.path())
 			.build_pending_composed::<ProjectSettings>()

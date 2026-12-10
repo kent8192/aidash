@@ -244,6 +244,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]
@@ -287,9 +288,13 @@ dependencies = [
  "ctor 0.6.3",
  "flate2",
  "futures-util",
+ "getrandom 0.3.4",
  "hkdf",
  "hmac 0.12.1",
  "http 1.5.0",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "icu_segmenter 2.3.0",
  "indexmap 2.14.2",
  "jsonschema",
@@ -335,6 +340,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "uuid",
+ "x509-parser",
  "zeroize",
 ]
 

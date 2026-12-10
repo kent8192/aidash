@@ -346,8 +346,20 @@ async fn only_a_deployment_administrator_purges_a_deleted_tenant_at_once(
 
 	// A Deployment Administrator skips the grace period; the Tenant is purged
 	// shortly after and can no longer be restored.
-	let (status, deletion) = d
-		.as_deployment_administrator("POST", &path, Value::Null)
+	let operator = d.person("tenant-purge-operator").await;
+	let issued = d.issue_host_token(&operator).await;
+	let (status, body) = d
+		.as_person(
+			&operator,
+			"POST",
+			&path,
+			Some("deployment_administrator"),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 403, "{body}");
+	let (status, deletion, _) = d
+		.send("POST", &path, None, None, Some(&issued.token), Value::Null)
 		.await;
 	assert_eq!(status, 200, "{deletion}");
 	let purge_after: chrono::DateTime<chrono::Utc> =

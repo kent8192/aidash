@@ -158,12 +158,21 @@ impl AuthorizationBundle {
 		tenant: &str,
 		lock: LockType,
 	) -> Result<Snapshot> {
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.columns(["revision", "document"].map(Alias::new))
 			.from(Alias::new(Self::table_name()))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.lock(lock)
-			.build(PostgresQueryBuilder);
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)));
+		if matches!(lock, LockType::Share) {
+			if !crate::database::gateway_locks::found(tx, "public.aidash_lock_policy()", vec![])
+				.await?
+			{
+				return Err(Error::NotFound("authorization policy".into()));
+			}
+		} else {
+			query.lock(lock);
+		}
+		let (sql, values) = query.build(PostgresQueryBuilder);
 		let row = tx
 			.fetch_optional(&sql, convert_values(values))
 			.await?
@@ -295,19 +304,26 @@ impl AuthorizationCredential {
 			.ok_or(Error::Unauthorized)?;
 		let parent: Option<Uuid> = QueryRow::from_backend_row(row).get("parent_id");
 		if let Some(parent) = parent {
+			if !crate::database::gateway_locks::found(
+				tx,
+				"public.aidash_lock_credential(?, ?, ?)",
+				vec![
+					Expr::value(parent).into(),
+					Expr::value(subject).into(),
+					Expr::value(true).into(),
+				],
+			)
+			.await?
+			{
+				return Err(Error::CredentialUnauthorized(
+					crate::error::CredentialReason::ParentEnded,
+				));
+			}
 			let (sql, values) = Query::select()
 				.column(Alias::new("id"))
 				.from(Alias::new(Self::table_name()))
 				.and_where(Expr::col("id").eq(Expr::value(parent)))
-				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(Expr::col("subject").eq(subject.to_owned()))
-				.and_where(Expr::col("parent_id").is_null())
-				.and_where(Expr::col("revoked_at").is_null())
-				.and_where(Expr::col("expires_at").gt(SimpleExpr::FunctionCall(
-					"clock_timestamp".into_iden(),
-					vec![],
-				)))
-				.lock(LockType::Share)
+				.and_where(Expr::col("tenant").eq(tenant))
 				.build(PostgresQueryBuilder);
 			tx.fetch_optional(&sql, convert_values(values))
 				.await?
@@ -437,6 +453,20 @@ impl AuthorizationCredential {
 		subject: &str,
 		policy: Option<&aidash_application::ports::authorization::dashboard::AccountPolicy>,
 	) -> Result<()> {
+		if !crate::database::gateway_locks::found(
+			tx,
+			"public.aidash_lock_credential(?, ?, ?)",
+			vec![
+				Expr::value(id).into(),
+				Expr::value(subject).into(),
+				Expr::value(false).into(),
+			],
+		)
+		.await?
+		{
+			Self::explain_ended(tx, id, tenant, subject).await?;
+			return Err(Error::Unauthorized);
+		}
 		let (sql, values) = Query::select()
 			.columns(["id", "mapping_id"].map(Alias::new))
 			.from(Alias::new(Self::table_name()))
@@ -448,7 +478,6 @@ impl AuthorizationCredential {
 				"clock_timestamp".into_iden(),
 				vec![],
 			)))
-			.lock(LockType::Share)
 			.build(PostgresQueryBuilder);
 		let Some(credential) = tx.fetch_optional(&sql, convert_values(values)).await? else {
 			Self::explain_ended(tx, id, tenant, subject).await?;
@@ -458,6 +487,19 @@ impl AuthorizationCredential {
 		let issued_through: Option<Uuid> =
 			serde_json::from_value(credential["mapping_id"].clone())?;
 		Self::lock_parent(tx, id, tenant, subject).await?;
+		let (function, key) = match issued_through {
+			Some(mapping) => ("public.aidash_lock_mapping(?)", mapping),
+			None => ("public.aidash_lock_credential_mapping(?)", id),
+		};
+		if !crate::database::gateway_locks::found(tx, function, vec![Expr::value(key).into()])
+			.await?
+		{
+			return if issued_through.is_some() {
+				Err(Error::Forbidden)
+			} else {
+				Ok(())
+			};
+		}
 		let (sql, values) = Query::select()
 			.columns(["identity_id", "enabled", "tenant"].map(Alias::new))
 			.from(Alias::new(DashboardMapping::table_name()))
@@ -465,7 +507,6 @@ impl AuthorizationCredential {
 				Some(mapping) => Expr::col("id").eq(Expr::value(mapping)),
 				None => Expr::col("credential_id").eq(Expr::value(id)),
 			})
-			.lock(LockType::Share)
 			.build(PostgresQueryBuilder);
 		if let Some(mapping) = tx.fetch_optional(&sql, convert_values(values)).await? {
 			if !mapping

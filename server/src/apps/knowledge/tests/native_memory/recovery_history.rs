@@ -200,11 +200,7 @@ async fn scheduled_backup_revalidates_subject_authority_with_the_actual_read_onl
 				"DATABASE_URL",
 				job.pool.connect_options().to_url_lossy().as_str(),
 			)
-			.env("AIDASH_DEPLOYMENT_ID", job.deployment.as_str())
-			.env(
-				"AIDASH_API_TOKEN",
-				"isolated-maintenance-validation-token-with-no-server-authority",
-			);
+			.env("AIDASH_DEPLOYMENT_ID", job.deployment.as_str());
 		if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
 			command.env("LLVM_PROFILE_FILE", profile);
 		}
@@ -231,32 +227,28 @@ async fn scheduled_backup_revalidates_subject_authority_with_the_actual_read_onl
 
 /// Real controller-owned database boundary shared by Subject and Run-origin archive tests.
 pub(super) async fn read_only_job(store: &Store, directory: &std::path::Path) -> Store {
-	use sqlx::Executor as _;
-	// Exercise the exact controller-managed login/guards, not a test approximation.
-	// DDL exception: role grants and trigger/function definitions are not Query operations.
-	let ddl = std::process::Command::new("python3").current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
-		.args(["-c", "import sys; sys.path.insert(0, 'enterprise/infra/gcp/control'); from kube import memory_role_sql; print(memory_role_sql('3' * 64))"])
-		.output().unwrap();
-	assert!(ddl.status.success());
-	let ddl = String::from_utf8(ddl.stdout).unwrap().replace(
-		"GRANT CONNECT ON DATABASE aidash_a",
-		&format!(
-			"GRANT CONNECT ON DATABASE {}",
-			store.pool.connect_options().get_database().unwrap()
-		),
+	use sqlx::{ConnectOptions as _, Executor as _};
+	let options = store.pool.connect_options();
+	let database = options.get_database().unwrap();
+	let ddl = std::process::Command::new("python3")
+        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
+        .args(["-c", "import sys; sys.path.insert(0, 'enterprise/infra/gcp/control'); from kube import memory_role_sql; print(memory_role_sql(sys.argv[1]))", database])
+        .output().unwrap();
+	assert!(
+		ddl.status.success(),
+		"{}",
+		String::from_utf8_lossy(&ddl.stderr)
 	);
-	let owner_pool = crate::native_database::admin_pool(store.pool.fixture_driver()).await;
-	owner_pool.execute(ddl.as_str()).await.unwrap();
-	let options = store
-		.pool
-		.connect_options()
-		.as_ref()
-		.clone()
-		.username("aidash_memory_recovery")
-		.password(&"3".repeat(64));
+	let ddl = String::from_utf8(ddl.stdout).unwrap();
+	let admin = crate::native_database::admin_pool(store.pool.fixture_driver()).await;
+	admin.execute(ddl.as_str()).await.unwrap();
+	let url = crate::native_database::with_login(
+		options.to_url_lossy().as_str(),
+		"aidash_memory_recovery",
+	);
 	let pool = sqlx::postgres::PgPoolOptions::new()
 		.max_connections(8)
-		.connect_with(options)
+		.connect(&url)
 		.await
 		.unwrap();
 	let mut job = Store::from_pool(pool, store.deployment.clone())

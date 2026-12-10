@@ -2,6 +2,8 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "support/deployment.rs"]
 mod deployment;
+#[path = "gateway_row_locks.rs"]
+mod gateway_row_locks;
 use aidash_server::apps::workspaces::models::Thread;
 use deployment::{deployment_command, deployment_command_excluding};
 use reinhardt::db::backends::DatabaseConnection as BackendConnection;
@@ -18,7 +20,7 @@ use reinhardt::test::fixtures::temp_dir;
 #[path = "support/postgres.rs"]
 mod postgres;
 use postgres::postgres_container;
-use reinhardt::test::testcontainers::{ContainerAsync, GenericImage};
+
 use rstest::{fixture, rstest};
 use serde_json::json;
 use sqlx::PgPool;
@@ -27,7 +29,6 @@ use std::{
 	fs::File,
 	path::PathBuf,
 	process::Stdio,
-	sync::Arc,
 	time::Duration,
 };
 use tempfile::TempDir;
@@ -275,6 +276,9 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0254_subnode_journal"),
 	("execution", "0274_execution_cell_keys"),
 	("execution", "0275_merge_subnode_journal_and_cells"),
+	("execution", "0284_workload_egress_credentials"),
+	("execution", "0285_gateway_row_locks"),
+	("execution", "0286_merge_collaboration_execution_heads"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -479,6 +483,9 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0254_subnode_journal"),
 	("execution", "0274_execution_cell_keys"),
 	("execution", "0275_merge_subnode_journal_and_cells"),
+	("execution", "0284_workload_egress_credentials"),
+	("execution", "0285_gateway_row_locks"),
+	("execution", "0286_merge_collaboration_execution_heads"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -545,6 +552,8 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0135_topology_max_rounds"),
 	("identity", "0156_cell_directory"),
 	("identity", "0157_cell_names"),
+	("identity", "0176_deployment_administrator_tokens"),
+	("identity", "0177_merge_cells_and_administrator_tokens"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -668,6 +677,9 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0254_subnode_journal"),
 	("execution", "0274_execution_cell_keys"),
 	("execution", "0275_merge_subnode_journal_and_cells"),
+	("execution", "0284_workload_egress_credentials"),
+	("execution", "0285_gateway_row_locks"),
+	("execution", "0286_merge_collaboration_execution_heads"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -837,8 +849,8 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0117_merge_topology_and_memory_queries"]);
-	assert_eq!(head("identity"), ["0157_cell_names"]);
-	assert_eq!(head("execution"), ["0275_merge_subnode_journal_and_cells"]);
+	assert_eq!(head("identity"), ["0177_merge_cells_and_administrator_tokens"]);
+	assert_eq!(head("execution"), ["0286_merge_collaboration_execution_heads"]);
 	assert_eq!(
 		head("knowledge"),
 		["0073_merge_topology_and_memory_learning"]
@@ -1020,12 +1032,12 @@ struct MigrationFixture {
 	connection: BackendConnection,
 	url: String,
 	directory: TempDir,
-	_container: ContainerAsync<GenericImage>,
+	_container: postgres::CertifiedPostgres,
 }
 
 #[fixture]
 async fn fresh_database(
-	#[future] postgres_container: (ContainerAsync<GenericImage>, Arc<PgPool>, u16, String),
+	#[future] postgres_container: postgres::PostgresInstance,
 	temp_dir: TempDir,
 ) -> MigrationFixture {
 	let (container, pool, _, url) = postgres_container.await;
@@ -1056,13 +1068,14 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	let second_db =
 		postgres::prepare_database(&second.url, "cell_test", postgres::PgroongaRecovery::Off).await;
 	let mut migrate = deployment_command(&first_db.owner_url, directory);
-	let second_url = reqwest::Url::parse(&second.url).unwrap();
+	let second_url = reqwest::Url::parse(&second_db.owner_url).unwrap();
+	let options: std::collections::BTreeMap<_, _> = second_url.query_pairs().into_owned().collect();
 	let cell_settings = format!(
-		"[core.databases.cell_second]\nengine='postgresql'\nhost='{}'\nport={}\nname='cell_test'\nuser='{}'\npassword='{}'\n",
+		"[core.databases.cell_second]\nengine='postgresql'\nhost='{}'\nport={}\nname='cell_test'\nuser='{}'\n\n[core.databases.cell_second.options]\n{}",
 		second_url.host_str().unwrap(),
 		second_url.port().unwrap(),
-		postgres::OWNER.0,
-		postgres::OWNER.1,
+		postgres::OWNER,
+		toml::to_string(&options).unwrap(),
 	);
 	std::fs::write(directory.join("settings/container.toml"), cell_settings).unwrap();
 	let migrated = migrate.arg("migrate").output().await.unwrap();
@@ -1233,16 +1246,28 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	.unwrap();
 	assert_eq!(removed.rows_affected(), 1);
 	let mut server = deployment_command(&first_db.owner_url, directory);
-	let result = tokio::time::timeout(Duration::from_secs(60), server.arg("server").output())
-		.await
-		.unwrap()
+	let log_path = directory.join("issuer-before-ready.log");
+	let diagnostics = std::fs::File::create(&log_path).unwrap();
+	let mut child = server
+		.arg("server")
+		.env("RUST_LOG", "warn")
+		.stdout(diagnostics.try_clone().unwrap())
+		.stderr(diagnostics)
+		.spawn()
 		.unwrap();
-	assert!(!result.status.success());
-	let error = String::from_utf8_lossy(&result.stderr);
-	assert!(
-		error.contains("cell_second") && error.contains("1 migrations are not applied"),
-		"{error}"
-	);
+	tokio::time::timeout(Duration::from_secs(60), async {
+		loop {
+			let log = std::fs::read_to_string(&log_path).unwrap();
+			assert!(child.try_wait().unwrap().is_none(), "issuer exited: {log}");
+			if log.contains("cell_second") && log.contains("1 migrations are not applied") {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.expect("issuer stays available while reporting the lagging Cell");
+	child.kill().await.unwrap();
 }
 
 #[rstest]
@@ -1341,15 +1366,12 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0276_policy_probe")
+		.get_migration("execution", "0287_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"execution".to_owned(),
-			"0275_merge_subnode_journal_and_cells".to_owned()
-		)]
+		vec![("execution".to_owned(), "0286_merge_collaboration_execution_heads".to_owned())]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -1532,6 +1554,9 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0254_subnode_journal"),
 			("execution", "0274_execution_cell_keys"),
 			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -2722,26 +2747,22 @@ async fn preprovisioned_extension_allows_database_scoped_migrations(
 	// create objects only in its database and has no superuser privileges.
 	let fixture = fresh_database.await;
 	let admin = PgPool::connect(&fixture.url).await.unwrap();
-	let role = format!("scoped_{}", Uuid::new_v4().simple());
+	let role = "scoped_fixture";
 	sqlx::raw_sql("CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector; CREATE EXTENSION pgroonga;")
 		.execute(&admin)
 		.await
 		.unwrap();
 	// Role administration has no application-schema builder; fixture ownership
 	// and its database are bounded by the Testcontainers guard, including panic.
-	sqlx::query(&format!(
-		"CREATE ROLE {role} LOGIN PASSWORD 'fixture-scoped-password'"
-	))
-	.execute(&admin)
-	.await
-	.unwrap();
+	sqlx::query(&format!("CREATE ROLE {role} LOGIN"))
+		.execute(&admin)
+		.await
+		.unwrap();
 	sqlx::query(&format!("GRANT CREATE ON SCHEMA public TO {role}"))
 		.execute(&admin)
 		.await
 		.unwrap();
-	let mut url = reqwest::Url::parse(&fixture.url).unwrap();
-	url.set_username(&role).unwrap();
-	url.set_password(Some("fixture-scoped-password")).unwrap();
+	let url = postgres::with_login(&fixture.url, role);
 	let context = migration_context(url.as_str());
 	// Act: run the exact native bootstrap twice under the scoped role.
 	aidash_server::bootstrap::migrations::run(&context)
@@ -3554,6 +3575,9 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0254_subnode_journal"),
 			("execution", "0274_execution_cell_keys"),
 			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6428,6 +6452,9 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0254_subnode_journal"),
 	("execution", "0274_execution_cell_keys"),
 	("execution", "0275_merge_subnode_journal_and_cells"),
+	("execution", "0284_workload_egress_credentials"),
+	("execution", "0285_gateway_row_locks"),
+	("execution", "0286_merge_collaboration_execution_heads"),
 ];
 
 struct SourceLifetimeMigration {
@@ -7064,6 +7091,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0254_subnode_journal"),
 			("execution", "0274_execution_cell_keys"),
 			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7267,6 +7297,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0254_subnode_journal"),
 			("execution", "0274_execution_cell_keys"),
 			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7478,6 +7511,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0254_subnode_journal"),
 			("execution", "0274_execution_cell_keys"),
 			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8133,6 +8169,9 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0254_subnode_journal"),
 			("execution", "0274_execution_cell_keys"),
 			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -8265,6 +8304,9 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0254_subnode_journal"),
 			("execution", "0274_execution_cell_keys"),
 			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -8379,6 +8421,9 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0254_subnode_journal"),
 			("execution", "0274_execution_cell_keys"),
 			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -8493,6 +8538,9 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0254_subnode_journal"),
 			("execution", "0274_execution_cell_keys"),
 			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -8719,6 +8767,9 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0254_subnode_journal"),
 			("execution", "0274_execution_cell_keys"),
 			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
 		])
 		.await;
 
@@ -8860,6 +8911,9 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0254_subnode_journal"),
 			("execution", "0274_execution_cell_keys"),
 			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -9530,6 +9584,9 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0254_subnode_journal"),
 			("execution", "0274_execution_cell_keys"),
 			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
 		])
 		.await;
 	let tenant = "call-owner";

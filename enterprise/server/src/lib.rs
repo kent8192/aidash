@@ -33,6 +33,22 @@ pub struct Adapters;
 
 #[async_trait::async_trait]
 impl Extension for Adapters {
+	async fn sign_workload_digest(
+		&self,
+		version: &str,
+		digest: &[u8; 32],
+	) -> aidash_server::Result<Vec<u8>> {
+		use aidash_gcp::capability::KmsTokenSigner;
+		let unavailable =
+			|_| aidash_server::Error::Unavailable("Workload root KMS signer unavailable".into());
+		let tokens = MetadataTokenSource::new().map_err(unavailable)?;
+		KmsTokenSigner::new(version.to_owned(), Arc::new(tokens))
+			.map_err(unavailable)?
+			.sign_workload_digest(digest)
+			.await
+			.map_err(unavailable)
+	}
+
 	fn settings(
 		&self,
 		builder: reinhardt::conf::settings::builder::SettingsBuilder,

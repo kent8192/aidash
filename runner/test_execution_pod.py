@@ -794,7 +794,7 @@ class ExecutionPodHttpTest(unittest.TestCase):
         import threading
         from http.server import ThreadingHTTPServer
         from types import SimpleNamespace
-        from control import Handler
+        from handler_fixture import Handler
         from execution_pod import ExecutionPodController
 
         class Backend:
@@ -831,7 +831,7 @@ class ExecutionPodHttpTest(unittest.TestCase):
         from http.server import ThreadingHTTPServer
         from types import SimpleNamespace
         from unittest.mock import Mock
-        from control import Handler
+        from handler_fixture import Handler
         from execution_pod import ExecutionPodError
         pods = SimpleNamespace(ensure=Mock(side_effect=ExecutionPodError('pod_updating', 'retry shortly')))
         from task_pod_fixtures import settings_for_task

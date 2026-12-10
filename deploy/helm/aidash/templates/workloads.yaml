@@ -64,6 +64,8 @@
 stages them under the temp directory, and the migration Job copies this template. */ -}}
 {{- $mounts := list (dict "name" "tmp" "mountPath" "/tmp") -}}
 {{- $volumes := list (dict "name" "tmp" "emptyDir" (dict "sizeLimit" "64Mi")) -}}
+{{- $mounts = append $mounts (include "aidash.enrolmentMount" . | fromYaml) -}}
+{{- $volumes = append $volumes (include "aidash.enrolmentVolume" . | fromYaml) -}}
 {{- if $commonAuth -}}
 {{- $mounts = append $mounts (dict "name" "common-auth" "mountPath" "/run/auth-tls" "readOnly" true) -}}
 {{- $mounts = append $mounts (dict "name" "common-auth" "mountPath" "/app/server/settings/managed-common-auth.toml" "subPath" "settings.toml" "readOnly" true) -}}
@@ -101,6 +103,20 @@ stages them under the temp directory, and the migration Job copies this template
 {{- end -}}
 {{- range $role := list "server" "worker" }}
 {{- $settings := index $.Values $role }}
+{{- $volumes := deepCopy $volumes }}
+{{- $mounts := deepCopy $mounts }}
+{{- $mounts = append $mounts (dict "name" "workload" "mountPath" "/run/aidash/workload") }}
+{{- $volumes = append $volumes (dict "name" "workload" "emptyDir" (dict "medium" "Memory")) }}
+{{- $mounts = append $mounts (dict "name" "workload-trust" "mountPath" "/run/aidash/trust" "readOnly" true) }}
+{{- $volumes = append $volumes (dict "name" "workload-trust" "configMap" (dict "name" (printf "%s-workload-trust" $.Release.Name))) }}
+{{- if eq $role "server" }}
+{{- $mounts = append $mounts (dict "name" "issuer" "mountPath" "/run/aidash/issuer" "readOnly" true) }}
+{{- $volumes = append $volumes (dict "name" "issuer" "configMap" (dict "name" (printf "%s-workload-issuer" $.Release.Name))) }}
+{{- if not $.Values.workloadCertificates.kmsVersion }}
+{{- $mounts = append $mounts (dict "name" "workload-root" "mountPath" "/run/aidash/root" "readOnly" true) }}
+{{- $volumes = append $volumes (dict "name" "workload-root" "secret" (dict "secretName" $.Values.workloadCertificates.rootKeySecret)) }}
+{{- end }}
+{{- end }}
 {{- $secret := required (printf "%s.existingSecret or existingSecret is required" $role) ($settings.existingSecret | default $.Values.existingSecret) }}
 {{- /* Autoscaled workers export every 15 s unless telemetry.metricExportIntervalMs says otherwise, so the HPA sees backlog changes quickly. */}}
 {{- $exportInterval := $.Values.telemetry.metricExportIntervalMs | default (ternary 15000 "" (and (eq $role "worker") $.Values.worker.autoscaling.enabled)) }}
@@ -140,6 +156,9 @@ spec:
         app.kubernetes.io/name: aidash
         app.kubernetes.io/instance: {{ $.Release.Name }}
         app.kubernetes.io/component: {{ $role }}
+        {{- if eq $role "server" }}
+        aidash.run/workload-issuer: {{ $.Release.Name | quote }}
+        {{- end }}
         # The only Pods the metadata-server egress policy leaves alone (see README).
         aidash.run/metadata-server: allowed
         {{- if $colocated }}
@@ -148,15 +167,13 @@ spec:
     spec:
       hostNetwork: false
       serviceAccountName: {{ $name }}-{{ $role }}
-      automountServiceAccountToken: {{ and $.Values.observability.enabled (eq $role "server") }}
+      automountServiceAccountToken: {{ eq $role "server" }}
       terminationGracePeriodSeconds: {{ $.Values.terminationGracePeriodSeconds }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
-        {{- if $colocated }}
         fsGroup: 10001
-        {{- end }}
         seccompProfile: { type: RuntimeDefault }
       {{- with $.Values.image.pullSecrets }}
       imagePullSecrets: {{ toYaml . | nindent 8 }}
@@ -172,7 +189,12 @@ spec:
         - name: aidash
           image: {{ $image | quote }}
           imagePullPolicy: {{ $.Values.image.pullPolicy }}
-          args: [{{ $role | quote }}]
+          {{- if eq $role "worker" }}
+          command: {{ include "aidash.enrolCommand" (dict "root" $ "role" $role) }}
+          args: [aidash, worker]
+          {{- else }}
+          args: [server]
+          {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -181,6 +203,8 @@ spec:
             - secretRef: { name: {{ $secret | quote }} }
           env:
             - { name: AIDASH_DEPLOYMENT_ID, value: {{ $id | quote }} }
+            - { name: NATS_URL, value: {{ include "aidash.workloadNatsURL" $ | quote }} }
+            - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $ "role" (printf "aidash_%s" $role)) | quote }} }
             - { name: AIDASH_SHARED_TASK_PODS_ALLOWED, value: {{ $.Values.execution.pods.allowSharedTaskPods | quote }} }
             {{- if $.Values.memoryRecovery.protection.required }}
             - { name: AIDASH_MEMORY_RECOVERY_REQUIRED, value: "true" }
@@ -216,9 +240,7 @@ spec:
             {{- end }}
             {{- if $profile }}
             - { name: AIDASH_CAPABILITY_PROFILE, value: /etc/aidash/capability-profile/profile.json }
-            # The same token the Runner verifies; the profile's token_env names it.
-            - name: AIDASH_CORE_RUNNER_TOKEN
-              valueFrom: { secretKeyRef: { name: {{ $runner.existingSecret | quote }}, key: {{ $runner.tokenKey | quote }} } }
+            - { name: AIDASH_RUNNER_CONNECT_HOST, value: {{ $.Release.Name }}-execution-runner }
             {{- end }}
             {{- if $providerCredentials }}
             - { name: AIDASH_PROVIDER_CREDENTIAL_SETTINGS, value: /etc/aidash/provider-credentials/settings.json }
@@ -238,7 +260,8 @@ spec:
             - { name: AIDASH_LISTEN, value: "0.0.0.0:8080" }
             - { name: AIDASH_PROBE_LISTEN, value: "0.0.0.0:8081" }
             {{- include "aidash.telemetryEnv" (dict "root" $ "service" (printf "aidash-%s" $role) "metricExportIntervalMs" $exportInterval) | nindent 12 }}
-            {{- if and $.Values.observability.enabled (eq $role "server") }}
+            {{- if eq $role "server" }}
+            - { name: AIDASH_WORKLOAD_ISSUER_FILE, value: /run/aidash/issuer/issuer.json }
             - name: AIDASH_KUBERNETES_NAMESPACE
               valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
             - { name: AIDASH_KUBERNETES_RELEASE, value: {{ $.Release.Name | quote }} }
@@ -249,7 +272,11 @@ spec:
             - { name: http, containerPort: 8080 }
             {{- end }}
           startupProbe:
+            {{- if eq $role "server" }}
+            tcpSocket: { port: 8443 }
+            {{- else }}
             httpGet: { path: /live, port: probes }
+            {{- end }}
             periodSeconds: 2
             failureThreshold: 150
           readinessProbe:
@@ -258,7 +285,11 @@ spec:
             timeoutSeconds: 3
             failureThreshold: 2
           livenessProbe:
+            {{- if eq $role "server" }}
+            tcpSocket: { port: 8443 }
+            {{- else }}
             httpGet: { path: /live, port: probes }
+            {{- end }}
             periodSeconds: 10
             timeoutSeconds: 2
           resources: {{ toYaml $settings.resources | nindent 12 }}
@@ -318,6 +349,7 @@ spec:
     - name: http
       port: 8080
       targetPort: http
+    - { name: attachment, port: 8444, targetPort: 8444 }
 {{- with .Values.backendIngress.podSelectors }}
 ---
 # Only the listed same-namespace Pods (and this release's frontend) reach the API.

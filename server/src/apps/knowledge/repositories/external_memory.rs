@@ -120,23 +120,30 @@ async fn require_connection(
 	declared_scopes: Option<&[String]>,
 ) -> Result<()> {
 	let row = native::query(
-		&Query::select()
-			.columns(
-				[
-					"subject",
-					"resource",
-					"scopes",
-					"refresh_expires_at",
-					"access_expires_at",
-				]
-				.map(Alias::new),
-			)
-			.from(Alias::new("oauth_connections"))
-			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.and_where(Expr::col("state").eq("active"))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+		&crate::database::gateway_locks::select(
+			&mut access.tx,
+			Query::select()
+				.columns(
+					[
+						"subject",
+						"resource",
+						"scopes",
+						"refresh_expires_at",
+						"access_expires_at",
+					]
+					.map(Alias::new),
+				)
+				.from(Alias::new("oauth_connections"))
+				.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("state").eq("active"))
+				.to_owned(),
+			LockType::Share,
+			"public.aidash_lock_oauth_connection(?)",
+			vec![Expr::value(id).into()],
+		)
+		.await?
+		.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut *access.tx)
 	.await?
@@ -172,14 +179,21 @@ pub(crate) async fn source(
 	key: &str,
 ) -> Result<(Evidence, String)> {
 	let invocation = native::query(
-		&Query::select()
-			.columns(["run_id", "tool", "result", "connection_id"].map(Alias::new))
-			.from(Alias::new("invocations"))
-			.and_where(Expr::col("idempotency_key").eq(key))
-			.and_where(Expr::col("status").eq("COMPLETED"))
-			.and_where(Expr::col("connection_id").is_not_null())
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+		&crate::database::gateway_locks::select(
+			lease.tx(),
+			Query::select()
+				.columns(["run_id", "tool", "result", "connection_id"].map(Alias::new))
+				.from(Alias::new("invocations"))
+				.and_where(Expr::col("idempotency_key").eq(key))
+				.and_where(Expr::col("status").eq("COMPLETED"))
+				.and_where(Expr::col("connection_id").is_not_null())
+				.to_owned(),
+			LockType::Share,
+			"public.aidash_lock_external_invocation(?)",
+			vec![Expr::value(key).into()],
+		)
+		.await?
+		.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut **lease.tx())
 	.await?

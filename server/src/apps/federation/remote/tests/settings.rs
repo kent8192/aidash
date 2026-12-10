@@ -9,11 +9,11 @@ fn settings_source() -> Value {
 	json!({
 		"core":{"secret_key":"test-settings-key", "databases":{"default":{
 			"engine":"postgresql", "name":"fixture", "host":"localhost",
-			"user":"fixture", "password":"fixture", "port":5432
+			"user":"fixture", "port":5432
 		}}},
 		"contacts":{}, "migrations":{}, "dashboard":{}, "kubernetes":{}, "provider_credentials":{}, "cache_salt":{}, "keyless_endpoints":{}, "tenancy":{}, "plan_connections":{}, "workbench_test_limits":{}, "deployment":{},
 		"node":{"node_id":"aidash://test-settings", "endpoint":"http://localhost",
-			"api_token":"test-only-deployment-administrator-secret"}
+			}
 	})
 }
 
@@ -41,7 +41,7 @@ fn settings_defaults_and_runtime_share_the_native_database(settings_source: Valu
 	assert_eq!(runtime.node_id, "aidash://test-settings");
 	assert_eq!(
 		runtime.database_url,
-		"postgresql://fixture:fixture@localhost:5432/fixture"
+		"postgresql://fixture@localhost:5432/fixture"
 	);
 	assert_eq!(runtime.lease_seconds, 30);
 	assert_eq!(settings.deployment.worker_count, 64);
@@ -53,7 +53,6 @@ fn settings_defaults_and_runtime_share_the_native_database(settings_source: Valu
 }
 
 #[rstest]
-#[case("api_token", json!("short"))]
 #[case("node_id", json!("wrong://node"))]
 #[case("endpoint", json!("file:///etc/passwd"))]
 #[case("lease_seconds", json!(2))]
