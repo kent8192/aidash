@@ -95,9 +95,7 @@ impl Model for JournalModel {
 		for (k, i) in q.items.values().enumerate() {
 			if i.status == Status::Running {
 				out.push(Action::End(k));
-				if i.attempts == 1 {
-					out.push(Action::Retry(k));
-				}
+				out.push(Action::Retry(k));
 			}
 		}
 		for (k, stage) in w.stops.iter().enumerate() {
@@ -129,7 +127,27 @@ impl Model for JournalModel {
 					text: "reviewed".into(),
 				})
 			}
-			Action::Take => take(&w.state),
+			Action::Take => {
+				let batch = take(&w.state);
+				if let Change::Taken { tasks, .. } = &batch {
+					for id in tasks.keys() {
+						if let Some(old_task) = w.state.queues["q"].state.items[id].child_task_id {
+							let mut reused = batch.clone();
+							if let Change::Taken { tasks, .. } = &mut reused {
+								tasks.insert(id.clone(), old_task);
+							}
+							w.revived |= !matches!(
+								decide(&w.state, command(&w.state, reused)),
+								Ok(Decision::Refused {
+									reason: Refusal::DuplicateTask,
+									..
+								})
+							);
+						}
+					}
+				}
+				batch
+			}
 			Action::End(i) | Action::Retry(i) => {
 				let item = &w.state.queues["q"].state.items[&i.to_string()];
 				settle(
@@ -229,11 +247,12 @@ impl Model for JournalModel {
 			Property::<Self>::always("finished_exactly_when_all_items_ended", |_, w| {
 				w.state.finished()
 					== (w.holder.is_none()
-						&& w.state.queues["q"]
-							.state
-							.items
-							.values()
-							.all(|i| matches!(i.status, Status::Completed | Status::Cancelled)))
+						&& w.state.queues["q"].state.items.values().all(|i| {
+							matches!(
+								i.status,
+								Status::Completed | Status::Cancelled | Status::Failed
+							)
+						}))
 			}),
 			Property::<Self>::always("duplicate_delivery_is_idempotent", |_, w| {
 				!w.duplicate_changed

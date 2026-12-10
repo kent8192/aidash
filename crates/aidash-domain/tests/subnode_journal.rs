@@ -311,3 +311,18 @@ fn replacement_refuses_the_old_member_task_even_at_the_current_sequence() {
 	));
 	accept(&mut s, answer);
 }
+
+#[test]
+fn participant_stop_cancels_its_queued_children_and_preserves_finished_results() {
+	let (mut state, _) = setup(3);
+	let batch = take(&state);
+	accept(&mut state, batch);
+	accept(&mut state, settle(0, task(0, 1), done()));
+	accept(&mut state, stop(Stop::Participant("a".into())));
+	let queue = &state.queues["q"].state;
+	assert_eq!(queue.items["0"].status, Status::Completed);
+	assert_eq!(queue.items["1"].status, Status::Cancelled);
+	assert_eq!(queue.items["2"].status, Status::Cancelled);
+	assert!(!state.members["b"].stopped);
+	assert!(state.finished());
+}

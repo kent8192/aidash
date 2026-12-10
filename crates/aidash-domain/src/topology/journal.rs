@@ -501,6 +501,15 @@ impl State {
 				}
 				self.inactive_participants.insert(id.clone());
 				if let Some(m) = self.members.get_mut(id) {
+					for queue in self.queues.values_mut() {
+						for item in
+							queue.state.items.values_mut().filter(|i| {
+								i.source_task_id == Some(m.task) && !i.status.is_terminal()
+							}) {
+							item.status = QueueItemStatus::Cancelled;
+							item.error = Some(reason.into());
+						}
+					}
 					m.stopped = true;
 					m.pending.clear();
 				}
