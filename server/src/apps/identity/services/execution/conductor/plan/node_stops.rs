@@ -14,7 +14,7 @@ const JOBS: &str = "task_plan_node_stops";
 pub(crate) async fn enqueue(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	card: Uuid,
+	subnode: Uuid,
 	conductor: Uuid,
 	tasks: impl Iterator<Item = Uuid>,
 ) -> Result<()> {
@@ -37,7 +37,7 @@ pub(crate) async fn enqueue(
 		query.values_panic([
 			Expr::value(task),
 			Expr::value(tenant),
-			Expr::value(card),
+			Expr::value(subnode),
 			Expr::value(conductor),
 			Expr::value(chrono::Utc::now()),
 		]);
@@ -123,7 +123,7 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 	.columns(&["task_id", "tenant", "card_id", "conductor_run_id"])
 	.fetch_all(f.store.pool.in_scope(&scope))
 	.await?;
-	for (task, tenant, card, conductor) in jobs {
+	for (task, tenant, subnode, conductor) in jobs {
 		let scope = TenancyScope::tenant(&tenant)?;
 		let reserved = native::query(
 			&Query::update()
@@ -142,7 +142,7 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 		if reserved.rows_affected() == 0 {
 			continue;
 		}
-		if let Err(error) = settle(f, &scope, &tenant, task, card, conductor).await {
+		if let Err(error) = settle(f, &scope, &tenant, task, subnode, conductor).await {
 			tracing::warn!(%task, %error, "Task Plan Node stop remains queued");
 		}
 	}
@@ -154,7 +154,7 @@ async fn settle(
 	scope: &TenancyScope,
 	tenant: &str,
 	task_id: Uuid,
-	card: Uuid,
+	subnode: Uuid,
 	conductor: Uuid,
 ) -> Result<()> {
 	let mut tx = f.store.pool.begin(scope).await?;
@@ -182,7 +182,7 @@ async fn settle(
 		tx.commit().await?;
 		return Ok(());
 	};
-	let recorded_card: Option<Uuid> = native::query_scalar(
+	let recorded_subnode: Option<Uuid> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("node_handoff_card_id"))
 			.from(Alias::new("tasks"))
@@ -191,7 +191,7 @@ async fn settle(
 	)
 	.scalar_one(&mut *tx)
 	.await?;
-	if recorded_card != Some(card) {
+	if recorded_subnode != Some(subnode) {
 		return Err(Error::Forbidden);
 	}
 
@@ -264,7 +264,8 @@ async fn settle(
 				.execute(&mut **tx)
 				.await?;
 				if confirmed.rows_affected() == 1 {
-					if let Some(mut subnode) = super::super::journal::read(&mut **tx, card).await?
+					if let Some(mut subnode) =
+						super::super::journal::read(&mut **tx, subnode).await?
 						&& subnode.state.pending_node_stops.contains(&task_id)
 					{
 						subnode

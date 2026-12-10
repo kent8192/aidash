@@ -111,7 +111,7 @@ pub(super) async fn root_is_open(access: &mut Access, root: Uuid) -> Result<bool
 	.is_some())
 }
 
-pub(super) async fn parent_card(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
+pub(super) async fn parent_thread(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
 	native::query_scalar::<Option<Uuid>>(
 		&Query::select()
 			.column(Alias::new("card_thread_id"))
@@ -124,13 +124,13 @@ pub(super) async fn parent_card(access: &mut Access, thread: Uuid) -> Result<Opt
 	.map(Option::flatten)
 }
 
-/// The recorded source and the Cards enclosing it. Use only during a proof
+/// The recorded source and its enclosing Threads. Use only during a proof
 /// of an explicitly selected record so the producer's journal can be checked.
 pub(crate) async fn delivery_proof_threads(access: &mut Access, source: Uuid) -> Result<Vec<Uuid>> {
 	let mut threads = vec![source];
-	if let Some(card) = parent_card(access, source).await? {
-		threads.push(card);
-		if let Some(root) = parent_card(access, card).await? {
+	if let Some(parent) = parent_thread(access, source).await? {
+		threads.push(parent);
+		if let Some(root) = parent_thread(access, parent).await? {
 			threads.push(root);
 		}
 	}
@@ -144,7 +144,7 @@ pub(crate) async fn node_input_admission(
 	access: &mut Access,
 	run: &aidash_domain::RunMetadata,
 ) -> Result<Option<Uuid>> {
-	let Some(card) = parent_card(access, run.thread_id).await? else {
+	let Some(card) = parent_thread(access, run.thread_id).await? else {
 		return Ok(None);
 	};
 	let Some(state) = saved(access, card).await? else {
@@ -176,7 +176,7 @@ async fn link(
 	access: &mut Access,
 	f: &Federation,
 	run: &Run,
-	card: Uuid,
+	subnode: Uuid,
 	name: &str,
 ) -> Result<Uuid> {
 	let id = Uuid::new_v4();
@@ -199,7 +199,7 @@ async fn link(
 				title: name,
 				scratch_space_id: scratch,
 				created_by: &subject,
-				card_thread_id: Some(card),
+				card_thread_id: Some(subnode),
 			},
 		)
 		.await?;
@@ -1417,10 +1417,10 @@ pub(super) async fn participate(
 	input: Value,
 	key: &str,
 ) -> Result<Value> {
-	let root = parent_card(access, run.thread_id)
+	let root = parent_thread(access, run.thread_id)
 		.await?
 		.ok_or(Error::Forbidden)?;
-	let plan_root = parent_card(access, root).await?;
+	let plan_root = parent_thread(access, root).await?;
 	if let Some(plan_root) = plan_root {
 		require_open_root(access, plan_root).await?;
 	}
@@ -2127,7 +2127,7 @@ pub(crate) async fn requester_note(
 
 pub(crate) async fn request_message(
 	access: &mut Access,
-	card: Uuid,
+	subnode: Uuid,
 	message_id: Uuid,
 ) -> Result<Option<aidash_domain::Message>> {
 	let message: Option<aidash_domain::Message> = crate::database::query_as(
@@ -2142,13 +2142,13 @@ pub(crate) async fn request_message(
 	let Some(message) = message else {
 		return Ok(None);
 	};
-	if message.thread_id != card {
+	if message.thread_id != subnode {
 		let child: Option<Uuid> = native::query_scalar(
 			&Query::select()
 				.column(Alias::new("id"))
 				.from(Alias::new("threads"))
 				.and_where(Expr::col("id").eq(Expr::value(message.thread_id)))
-				.and_where(Expr::col("card_thread_id").eq(Expr::value(card)))
+				.and_where(Expr::col("card_thread_id").eq(Expr::value(subnode)))
 				.and_where(Expr::col("deleted_at").is_null())
 				.to_string(PostgresQueryBuilder),
 		)
@@ -2173,10 +2173,10 @@ pub(crate) async fn request_message(
 	if exists.is_none() {
 		return Ok(None);
 	}
-	// The inherited lease normally reaches only the Card. Check this request
+	// The inherited lease normally reaches only the Subnode Thread. Check this request
 	// in its verified child Thread while retaining message and provenance checks.
 	let context = access.context.clone();
-	if message.thread_id != card {
+	if message.thread_id != subnode {
 		access.context["subnode_read_threads"] = json!([message.thread_id]);
 	}
 	let visible: Result<bool> = async {
@@ -2348,7 +2348,7 @@ pub(crate) async fn returned(
 	let root = if let Some(card) = associated {
 		card
 	} else {
-		parent_card(access, child.thread_id)
+		parent_thread(access, child.thread_id)
 			.await?
 			.unwrap_or(child.thread_id)
 	};

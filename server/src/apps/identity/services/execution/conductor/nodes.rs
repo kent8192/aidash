@@ -179,7 +179,7 @@ pub(super) async fn handoff(
 	let goal_task = if root.goal.is_some() {
 		root
 	} else {
-		let planner = super::teams::parent_card(access, root.thread_id)
+		let planner = super::teams::parent_thread(access, root.thread_id)
 			.await?
 			.ok_or(Error::Forbidden)?;
 		plan_root = crate::apps::workspaces::repositories::conducted::latest_root(access, planner)

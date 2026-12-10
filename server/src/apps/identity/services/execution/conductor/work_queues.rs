@@ -1159,7 +1159,7 @@ pub(crate) async fn settle_in_tx(
 	if state.runtime.stopped.is_none()
 		&& teams::is_settled(&state)
 		&& let Some(conductor) = state.runtime.conductor
-		&& let Some(name) = plan::card_name(&mut **tx, conductor, root_thread_id).await?
+		&& let Some(name) = plan::subnode_name(&mut **tx, conductor, root_thread_id).await?
 	{
 		teams::complete_returned_members(store, tx, &mut state, None).await?;
 		if state.runtime.members.is_empty() {

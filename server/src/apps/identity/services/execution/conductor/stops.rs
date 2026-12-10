@@ -199,7 +199,7 @@ pub(crate) async fn close_for_cancelled_run(
 	};
 	let reason = "The Conductor Run was cancelled.";
 	let mut tasks = Vec::new();
-	let threads = std::iter::once(thread).chain(plan::card_threads(&mut *tx, thread).await?);
+	let threads = std::iter::once(thread).chain(plan::subnode_threads(&mut *tx, thread).await?);
 	for thread in threads.collect::<Vec<_>>() {
 		if let Some(mut subnode) = super::journal::read(tx, thread).await?
 			&& subnode.state.stopped.is_none()
