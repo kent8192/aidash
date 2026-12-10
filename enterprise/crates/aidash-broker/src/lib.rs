@@ -29,6 +29,7 @@ use tokio::time::Instant;
 pub mod connection;
 mod policy;
 pub mod tenant_secret;
+mod webhook;
 
 const REQUEST_LIMIT: usize = 1024 * 1024;
 // The application's 8 MiB raw-media allowance expands to about 11 MiB in base64.

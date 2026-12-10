@@ -8,6 +8,7 @@ pub mod deployment_key;
 pub mod issuer;
 pub mod secret_calls;
 pub mod secret_issuer;
+pub mod webhooks;
 use aidash_capability::{
 	KeyMaterialError, KeyMaterialSource, SignError, TokenSigner, tenant_secret::SealedSecretSource,
 };
@@ -202,6 +203,11 @@ impl KeyMaterialSource for SecretManagerKeyMaterialSource {
 	async fn access(&self, secret: &str, version: &str) -> Result<SecretString, KeyMaterialError> {
 		let id = secret
 			.strip_prefix(&self.resource_prefix)
+			.map(|suffix| {
+				suffix
+					.strip_prefix(aidash_capability::webhook::SECRET_PREFIX)
+					.unwrap_or(suffix)
+			})
 			.and_then(|id| uuid::Uuid::parse_str(id).ok());
 		if id.is_none_or(|id| id.is_nil()) || !numeric_version(version) {
 			return Err(KeyMaterialError::Unavailable);

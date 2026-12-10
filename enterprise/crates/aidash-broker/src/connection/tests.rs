@@ -79,6 +79,7 @@ impl Fixture {
 			secret_prefix: "aidash-dev-tsec-".into(),
 			audience: "dev-tsec".into(),
 			issuers: BTreeMap::from([("key".into(), "server".into())]),
+			webhook_issuers: BTreeMap::from([("key".into(), "server".into())]),
 			requests_per_second: 100.,
 			burst: 100,
 			timeout: Duration::from_secs(10),

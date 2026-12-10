@@ -16,6 +16,35 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+/// A managed Secret Store writes webhook secrets and delegates verification to
+/// the Tenant Secret broker. The application never reads the payload back.
+#[async_trait]
+pub trait ManagedWebhookSecrets: Send + Sync {
+	async fn add_version(
+		&self,
+		tenant: &str,
+		trigger: Uuid,
+		secret: &secrecy::SecretString,
+	) -> Result<String>;
+	async fn disable(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()>;
+	async fn retire_older(
+		&self,
+		tenant: &str,
+		trigger: Uuid,
+		version: &str,
+		previous: Option<&str>,
+	) -> Result<()>;
+	async fn verify(
+		&self,
+		tenant: &str,
+		trigger: Uuid,
+		version: &str,
+		body: &[u8],
+		signature: Option<&str>,
+	) -> Result<bool>;
+	async fn delete(&self, tenant: &str, trigger: Uuid) -> Result<()>;
+}
+
 /// Which Duties a list shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Listing {
