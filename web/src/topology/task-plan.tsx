@@ -1,7 +1,7 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactElement, RefCallback } from "react";
 import { useI18n } from "../ui";
-import { sendRequest, type PlannedTask, type TaskPlanSnapshot } from "./api";
+import { sendRequest, type TaskPlanSnapshot } from "./api";
 import { TopologyPicture } from "./picture";
 
 import {
