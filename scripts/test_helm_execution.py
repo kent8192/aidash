@@ -528,7 +528,7 @@ class ChartsTest(unittest.TestCase):
         self.assertTrue(issuer['selector'].items() <= server['metadata']['labels'].items())
         jobs = [o for o in objects if o['kind'] == 'Job']
         self.assertEqual(len(jobs), 1)
-        self.assertIn('aidash migrate && aidash activation-provision', jobs[0]['spec']['template']['spec']['containers'][0]['command'])
+        self.assertIn('aidash migrate && aidash activation-provision', jobs[0]['spec']['template']['spec']['containers'][0]['args'])
         for role in ('postgres', 'nats'):
             dependency = select(objects, 'StatefulSet', '-' + role)['spec']
             self.assertEqual(dependency['replicas'], 1)

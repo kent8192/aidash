@@ -92,10 +92,20 @@ def run(config, child_args):
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, stop)
     next_attempt = expiry = 0
+    trust = b""
     while not stopping:
         if child is not None and child.poll() is not None:
             return child.returncode
         now = time.time()
+        try:
+            current_root = Path(config['trust']).read_bytes()
+            if current_root != trust:
+                publish(material / 'ca.pem', current_root)
+                trust, next_attempt = current_root, 0
+                if child is not None and role in {'postgres', 'nats'}:
+                    child.send_signal(signal.SIGHUP)
+        except OSError:
+            pass
         if now >= next_attempt:
             try:
                 expiry = enrol(config, material, token_path.read_text().strip(), Path(config['trust']).read_bytes(), csr)

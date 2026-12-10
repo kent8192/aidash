@@ -1,32 +1,60 @@
 //! Workload connections always authenticate through the Deployment trust root.
 use crate::{Error, Result};
-use sqlx::{
-	Connection, PgConnection,
-	postgres::{PgConnectOptions, PgSslMode},
-};
+use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
 use std::{path::PathBuf, time::Duration};
 
-pub(crate) fn options(url: &str) -> Result<PgConnectOptions> {
+/// Cell-bound processes have one endpoint, named default in their own settings.
+pub(crate) fn require_single_database(
+	settings: &crate::config::settings::ProjectSettings,
+) -> Result<()> {
+	let databases = &settings.core.databases;
+	if databases.len() != 1 || !databases.contains_key("default") {
+		return Err(Error::Invalid(
+			"a Cell-bound Workload requires exactly its own core.databases.default".into(),
+		));
+	}
+	Ok(())
+}
+
+/// Reinhardt creates its own migration connections from a URL. Give it the
+/// same file-backed TLS options as the application pools.
+pub(crate) fn verified_url(url: &str) -> Result<String> {
 	let invalid =
 		|| Error::Invalid("PostgreSQL requires certificate authentication with verify-full".into());
-	let address = reqwest::Url::parse(url).map_err(|_| invalid())?;
+	let mut address = reqwest::Url::parse(url).map_err(|_| invalid())?;
 	if !matches!(address.scheme(), "postgres" | "postgresql")
 		|| address.password().is_some()
-		|| address
-			.query_pairs()
-			.any(|(k, v)| k == "password" || k == "sslmode" && v != "verify-full")
-	{
+		|| address.query_pairs().any(|(k, v)| {
+			matches!(k.as_ref(), "password" | "sslpassword") || k == "sslmode" && v != "verify-full"
+		}) {
 		return Err(invalid());
 	}
 	let dir = std::env::var_os("AIDASH_WORKLOAD_DIR")
 		.map(PathBuf::from)
 		.unwrap_or_else(|| PathBuf::from("/run/aidash/workload"));
-	Ok(url
-		.parse::<PgConnectOptions>()?
-		.ssl_mode(PgSslMode::VerifyFull)
-		.ssl_root_cert(dir.join("ca.pem"))
-		.ssl_client_cert(dir.join("tls.crt"))
-		.ssl_client_key(dir.join("tls.key")))
+	let options = address
+		.query_pairs()
+		.filter(|(key, _)| {
+			!matches!(
+				key.as_ref(),
+				"sslmode" | "sslrootcert" | "sslcert" | "sslkey"
+			)
+		})
+		.map(|(k, v)| (k.into_owned(), v.into_owned()))
+		.collect::<Vec<_>>();
+	address.set_query(None);
+	address
+		.query_pairs_mut()
+		.extend_pairs(options)
+		.append_pair("sslmode", "verify-full")
+		.append_pair("sslrootcert", &dir.join("ca.pem").to_string_lossy())
+		.append_pair("sslcert", &dir.join("tls.crt").to_string_lossy())
+		.append_pair("sslkey", &dir.join("tls.key").to_string_lossy());
+	Ok(address.to_string())
+}
+
+pub(crate) fn options(url: &str) -> Result<PgConnectOptions> {
+	Ok(verified_url(url)?.parse()?)
 }
 
 /// PostgreSQL 17 reports the authentication method of this physical session.
@@ -80,4 +108,30 @@ pub(crate) async fn reusable(
 		.fetch_one(c)
 		.await?;
 	Ok(age < Duration::from_secs(2400 + jitter as u64))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	#[test]
+	fn validates_postgres_authentication_before_trying_the_network() {
+		for url in [
+			"postgres://worker:secret@localhost/db",
+			"postgres://worker@localhost/db?password=secret",
+			"postgres://worker@localhost/db?sslmode=prefer",
+		] {
+			assert!(verified_url(url).is_err());
+		}
+		let verified =
+			verified_url("postgres://worker@localhost/db?application_name=worker").unwrap();
+		let url = reqwest::Url::parse(&verified).unwrap();
+		assert!(
+			url.query_pairs()
+				.any(|(k, v)| k == "sslmode" && v == "verify-full")
+		);
+		assert!(
+			url.query_pairs()
+				.any(|(k, v)| k == "application_name" && v == "worker")
+		);
+	}
 }

@@ -147,6 +147,7 @@ pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {
 /// A standalone Preview gateway: its own process and workload, sharing only the
 /// database, the capability storage and the preview domain with the API server.
 pub async fn preview_gateway(settings: ProjectSettings) -> Result<()> {
+	crate::database::workload::require_single_database(&settings)?;
 	require_migrated(&settings).await?;
 	let config = Config::from_settings(&settings)?;
 	let preview = config.preview.clone().ok_or_else(|| {
@@ -190,6 +191,7 @@ pub async fn preview_gateway(settings: ProjectSettings) -> Result<()> {
 
 /// Run only the Execution Pod proxy and its process metrics on a shared pool of eight.
 pub async fn egress_gateway(settings: ProjectSettings) -> Result<()> {
+	crate::database::workload::require_single_database(&settings)?;
 	require_migrated(&settings).await?;
 	let config = Config::from_settings(&settings)?;
 	let pool = crate::database::runtime::connect_egress(&config.database_url).await?;

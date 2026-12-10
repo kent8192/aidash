@@ -955,6 +955,9 @@ impl reinhardt::commands::CapabilityCommand for Command {
 	) -> reinhardt::commands::CommandResult<()> {
 		let result: Result<()> = async {
 			let settings = crate::config::startup::load_settings()?;
+            if matches!(matches.subcommand_name(), Some("backup-all" | "prune-remote")) {
+                crate::database::workload::require_single_database(&settings)?;
+            }
 			// Recovery never changes the schema; `migrate` runs first as its owner.
 			crate::bootstrap::require_migrated(&settings).await?;
 			let config = crate::config::Config::from_settings(&settings)?;

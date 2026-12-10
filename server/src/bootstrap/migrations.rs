@@ -64,6 +64,8 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 	let url = context
 		.option("database")
 		.ok_or_else(|| Error::Invalid("migration database is required".into()))?;
+	let verified = crate::database::workload::verified_url(url)?;
+	let url = verified.as_str();
 	while !crate::database::workload::reachable(url).await? {
 		tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 	}
@@ -135,6 +137,7 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 		refuse_fake_baseline_rollback(context, &applied, &migrations)?;
 	}
 	let mut native = context.clone();
+	native.set_option("database".into(), verified);
 	native.set_option(
 		"migrations-dir".into(),
 		directory.to_string_lossy().into_owned(),
@@ -205,6 +208,8 @@ impl LedgerStatus {
 /// every table, applies migrations.
 #[allow(clippy::disallowed_methods)] // Reads only the migration ledger.
 pub(super) async fn ledger_status(url: &str, roots: &[PathBuf]) -> Result<LedgerStatus> {
+	let verified = crate::database::workload::verified_url(url)?;
+	let url = verified.as_str();
 	if !crate::database::workload::reachable(url).await? {
 		return Ok(LedgerStatus::DatabaseUnavailable);
 	}

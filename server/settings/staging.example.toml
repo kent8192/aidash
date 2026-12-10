@@ -16,7 +16,6 @@
 # port = 5432
 # name = "server_staging"
 # user = "server_user"
-# password = "uncomment-this-line-and-replace-with-db-password"
 
 # [static]
 # url = "https://cdn-staging.example.com/static/"

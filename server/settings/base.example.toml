@@ -36,7 +36,6 @@ host = "localhost"
 port = 5432
 name = "server_db"
 user = "postgres"
-# password = "uncomment-this-line-and-replace-with-db-password"
 
 # Optional recipients for administrator and manager notifications.
 [contacts]
@@ -66,7 +65,7 @@ offering = "self-hosted"
 id = "aidash://local"
 endpoint = "http://127.0.0.1:8000"
 # api_token = "set-a-random-deployment-administrator-token-at-least-16-characters"
-nats_url = "nats://127.0.0.1:4222"
+nats_url = "tls://nats.default.workload.aidash.internal:4222"
 web_dir = "../web/dist"
 lease_seconds = 30
 # An upper bound on worker slots. Step Admission decides how many steps run at

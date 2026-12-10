@@ -353,7 +353,7 @@ defaults to `http://127.0.0.1:8080` outside Compose.
 Compose creates `aidash_a`, `aidash_b`, and `aidash_test`. Deployment B needs its own database, identity and port:
 
 ```sh
-DATABASE_URL=postgres://aidash_server:aidash-server-local@127.0.0.1:54370/aidash_b \
+DATABASE_URL=postgres://aidash_server@127.0.0.1:54370/aidash_b \
 AIDASH_DEPLOYMENT_ID=aidash://node-b \
 AIDASH_ENDPOINT=http://127.0.0.1:8081 \
 AIDASH_LISTEN=127.0.0.1:8081 \

@@ -30,6 +30,9 @@ services:
       context: .
       target: dev-backend
       args: { CARGO_PROFILE: dev }
+    env_file:
+      - path: .env
+        required: false
     environment:
       AIDASH_WORKLOAD_ISSUER_FILE: /run/aidash/issuer.json
       AIDASH_DEPLOYMENT_ID: ${AIDASH_DEPLOYMENT_ID:-aidash://node-a}
@@ -58,6 +61,7 @@ services:
     environment:
       AIDASH_ENROLMENT: compose
       AIDASH_ISSUER_HOST: backend
+      AIDASH_ACTIVATION_NAMESPACE: ${AIDASH_ACTIVATION_NAMESPACE:-default}
       AIDASH_DEPLOYMENT_ID: ${AIDASH_DEPLOYMENT_ID:-aidash://node-a}
     ports:
       - "127.0.0.1:${AIDASH_NATS_PORT:-42270}:4222"

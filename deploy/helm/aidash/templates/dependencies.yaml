@@ -93,6 +93,9 @@ spec:
       {{- end }}
       volumes:
         {{- include "aidash.materialVolumes" . | nindent 8 }}
+        {{- if .Values.memoryRecovery.existingClaim }}
+        - { name: recovery, persistentVolumeClaim: { claimName: {{ .Values.memoryRecovery.existingClaim | quote }} } }
+        {{- end }}
         - { name: issuer, configMap: { name: {{ .Release.Name }}-workload-issuer } }
         {{- if not $settings.kmsVersion }}
         - { name: root, secret: { secretName: {{ $settings.rootKeySecret | quote }} } }
@@ -100,7 +103,13 @@ spec:
       containers:
         - name: migration
           image: {{ ternary (printf "%s@%s" .Values.image.repository .Values.image.digest) (printf "%s:%s" .Values.image.repository .Values.image.tag) (ne .Values.image.digest "") | quote }}
-          command: [sh, -ec, "aidash migrate && aidash activation-provision"]
+          command: [sh, -ec]
+          args:
+            - >-
+              aidash migrate && aidash activation-provision
+              {{- if .Values.memoryRecovery.existingClaim }}
+              && aidash memory-recovery init-if-missing --directory {{ printf "/recovery/%s" .Values.memoryRecovery.subPath | squote }}
+              {{- end }}
           envFrom: [{ secretRef: { name: {{ .Values.server.existingSecret | default .Values.existingSecret | quote }} } }]
           env:
             - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" . "role" "aidash_owner") | quote }} }
@@ -110,6 +119,9 @@ spec:
             - { name: AIDASH_WORKLOAD_ISSUER_FILE, value: /run/aidash/issuer/issuer.json }
           volumeMounts:
             {{- include "aidash.materialMounts" . | nindent 12 }}
+            {{- if .Values.memoryRecovery.existingClaim }}
+            - { name: recovery, mountPath: /recovery }
+            {{- end }}
             - { name: issuer, mountPath: /run/aidash/issuer, readOnly: true }
             {{- if not $settings.kmsVersion }}
             - { name: root, mountPath: /run/aidash/root, readOnly: true }

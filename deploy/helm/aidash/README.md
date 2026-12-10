@@ -597,7 +597,7 @@ guest/resource limits (without the Runner-only `host_tasks`), stores objects in
 `capabilities.storage.existingClaim` (required), caps the operation and install
 limits at `maximum_seconds`, and names the `<release>-execution-runner:8949`
 endpoint, Execution Pod image, RuntimeClass and sandbox namespace. Server and
-worker read `AIDASH_CORE_RUNNER_TOKEN` from the Runner's own Secret key.
+worker verify the Runner's Cell DNS name and present their Workload Certificates.
 
 The profile keeps guest `processes=128` (16 to 4096, the application capability
 profile's range). The Sentry's own host threads share `pids.max` with the guest
