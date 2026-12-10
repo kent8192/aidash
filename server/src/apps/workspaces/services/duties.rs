@@ -966,7 +966,7 @@ pub(crate) async fn start_with(
 	}
 	let access = lease.access_mut();
 	let document = match &definition.saved_topology {
-		Some(reference) => conductor::pin(access, f, thread, reference).await?,
+		Some(reference) => conductor::pin(access, f, thread, reference).await?.0,
 		None => {
 			conductor::agent_document(
 				access,

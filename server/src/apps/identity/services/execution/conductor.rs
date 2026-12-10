@@ -556,7 +556,7 @@ pub(crate) async fn pin(
 	f: &Federation,
 	thread: Uuid,
 	reference: &EntityRef,
-) -> Result<Topology> {
+) -> Result<(Topology, EntityRef)> {
 	let entry = catalog::resolve(access, reference, "topology", "registry.read").await?;
 	let reference = EntityRef::from(&entry);
 	let doc = validated_document(access, &f.store, &reference).await?;
@@ -572,7 +572,7 @@ pub(crate) async fn pin(
 	)
 	.execute(&mut **access.tx)
 	.await?;
-	Ok(doc)
+	Ok((doc, reference))
 }
 
 impl WorkerAuthority {
@@ -905,16 +905,21 @@ async fn invoke(
 			.as_str()
 			.ok_or_else(|| Error::Invalid("A Goal is required".into()))?;
 		if let Some(choice) = input.get("saved_topology").filter(|value| !value.is_null()) {
+			let reference: EntityRef = serde_json::from_value(choice.clone())?;
 			if let Some(existing) = &selected {
-				if existing != choice {
+				let matches =
+					serde_json::from_value::<EntityRef>(existing.clone()).is_ok_and(|pinned| {
+						pinned.id == reference.id
+							&& (reference.is_latest() || pinned.version == reference.version)
+					});
+				if !matches {
 					return Err(Error::Refused(
 						"The requester already chose this Thread's Topology.".into(),
 					));
 				}
 			} else {
-				let reference: EntityRef = serde_json::from_value(choice.clone())?;
-				pin(access, f, run.thread_id, &reference).await?;
-				selected = Some(serde_json::to_value(reference)?);
+				let (_, pinned) = pin(access, f, run.thread_id, &reference).await?;
+				selected = Some(serde_json::to_value(pinned)?);
 			}
 		}
 		let (detail, _) = goals::change(

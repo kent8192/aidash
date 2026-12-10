@@ -19,6 +19,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	let guide_text = include_str!("conducting-guide.md");
 	let mut instructions = if version == VERSION {
 		include_str!("conducting-guide-0.1.4.txt")
+			.replace("pass its exact id and version as saved_topology", "pass its id as saved_topology")
 			.replace("version written `id@version`", "by its Registry name")
 			.replace("`id@version`", "`id`")
 			.replace("Its Conductor chooses its model and team.", "With `node` alone, its Conductor chooses its model and team. Add `agent` beside `node` to name one Agent that Node shows as visible.")
@@ -90,8 +91,11 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 		);
 	}
 	for &name in TOOLS.iter().chain(plan_tools) {
-		let mut binding =
-			json!({"kind":"tool","target":QualifiedRef::builtin(node,name),"alias":name});
+		let mut target = QualifiedRef::builtin(node, name);
+		if name == "goal_propose" && version != VERSION {
+			target.version = "1.1.0".into();
+		}
+		let mut binding = json!({"kind":"tool","target":target,"alias":name});
 		if exposure.is_deferred() {
 			binding["exposure"] = json!("eager");
 		}
