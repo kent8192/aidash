@@ -49,7 +49,7 @@ pub const TEST_BOUND: Duration = Duration::from_secs(600);
 /// Testcontainers cleanup.
 #[derive(Debug)]
 pub struct TestEnvironment {
-	_postgres: ContainerAsync<GenericImage>,
+	_postgres: postgres::CertifiedPostgres,
 	_nats: ContainerAsync<GenericImage>,
 	pub database_url: String,
 	#[allow(dead_code)] // NATS-only command targets do not consume the application broker URL.
@@ -59,8 +59,12 @@ pub struct TestEnvironment {
 impl TestEnvironment {
 	#[allow(dead_code)]
 	pub async fn restart_database(&self) {
-		self._postgres.stop_with_timeout(Some(1)).await.unwrap();
-		self._postgres.start().await.unwrap();
+		self._postgres
+			.container
+			.stop_with_timeout(Some(1))
+			.await
+			.unwrap();
+		self._postgres.container.start().await.unwrap();
 		let ready = tokio::time::timeout(Duration::from_secs(60), async {
 			loop {
 				if let Ok(pool) = sqlx::postgres::PgPoolOptions::new()

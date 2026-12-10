@@ -124,7 +124,11 @@ def run(config, child_args):
                 expiry = enrol(config, material, token_path.read_text().strip(), Path(config['trust']).read_bytes(), csr)
                 next_attempt = expiry - margin
                 if child is None:
-                    child = subprocess.Popen(child_args)
+                    child_env = os.environ.copy()
+                    if role in {'preview-gateway', 'egress-gateway'}:
+                        # These processes expose no API session or transaction issuer.
+                        child_env['REINHARDT_SECRET_KEY'] = secrets.token_hex(32)
+                    child = subprocess.Popen(child_args, env=child_env)
                 elif role in {'postgres', 'nats'}:
                     child.send_signal(signal.SIGHUP)
             except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as exc:

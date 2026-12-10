@@ -212,7 +212,7 @@ impl Access {
 		let binding = if self.state_binding_exists(run.id) == Some(false) {
 			None
 		} else {
-			crate::apps::knowledge::repositories::bindings::load(&mut **self.tx, &run).await?
+			crate::apps::knowledge::repositories::bindings::load(&mut self.tx, &run).await?
 		};
 		let id = if let Some(binding) = binding {
 			attributes["participant_id"] = serde_json::json!(binding.bank.participant);

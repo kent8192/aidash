@@ -145,7 +145,7 @@ pub use environment::TEST_BOUND;
 pub use environment::isolated_test_environment;
 use environment::postgres;
 #[allow(unused_imports)] // Only fault-injection suites change the schema.
-pub use environment::postgres::{admin_pool, owner_pool};
+pub use environment::postgres::{admin_pool, owner_pool, with_login};
 pub use environment::{TestEnvironment, test_environment};
 #[path = "application.rs"]
 mod application;

@@ -61,8 +61,6 @@ const HEADER: &str = "header-canary-0b77d1";
 const POD_AUTHORIZATION: &str = "pod-authorization-canary-c5e1";
 const BODY: &str = "body-canary-55d1ab";
 const BROKER_TOKEN: &str = "broker-route-token-canary-3e8f";
-/// The Runner key the credential is signed with comes from this variable, as
-/// `scripts/test-rust.sh` sets it.
 const MIB: usize = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -238,8 +236,7 @@ impl SecretCalls for Broker {
 struct Rig {
 	/// Keep the endpoint and its database alive for the gateway's lifetime.
 	_fixture: EndpointFixture,
-	/// The gateway's Store: the API's, with a Runner whose key signs proxy
-	/// credentials.
+	/// Every gateway database handle uses its own certificate and role.
 	store: Store,
 	policy: aidash_server::config::ScratchOperatorPolicy,
 	secrets: Arc<SecretService>,
@@ -260,6 +257,24 @@ fn space_settings(daily_received_bytes: Option<u64>) -> ScratchSettings {
 		daily_received_bytes,
 		..Default::default()
 	}
+}
+
+async fn secret_service(store: &Store) -> Arc<SecretService> {
+	let encrypted = Arc::new(
+		PostgresStore::new(store.control_pool.clone(), "44".repeat(32).into(), vec![])
+			.await
+			.unwrap(),
+	);
+	Arc::new(SecretService {
+		repository: Arc::new(NativeRepository {
+			pool: store.control_pool.clone(),
+		}),
+		store: encrypted.clone(),
+		reader: Some(encrypted),
+		calls: None,
+		fingerprint_key: "egress-gateway-fixture-fingerprint-32-bytes".into(),
+		max_per_tenant: 64,
+	})
 }
 
 /// A Tenant whose Scratch Space allows the test hosts and the `maps` External
@@ -289,25 +304,7 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 			"localhost".to_owned(),
 		],
 	);
-	let encrypted = Arc::new(
-		PostgresStore::new(
-			f.runtime.store.control_pool.clone(),
-			"44".repeat(32).into(),
-			vec![],
-		)
-		.await
-		.unwrap(),
-	);
-	let secrets = Arc::new(SecretService {
-		repository: Arc::new(NativeRepository {
-			pool: f.runtime.store.control_pool.clone(),
-		}),
-		store: encrypted.clone(),
-		reader: Some(encrypted),
-		calls: None,
-		fingerprint_key: "egress-gateway-fixture-fingerprint-32-bytes".into(),
-		max_per_tenant: 64,
-	});
+	let secrets = secret_service(&f.runtime.store).await;
 	secrets
 		.put(
 			TENANT,
@@ -370,23 +367,23 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 	assert_eq!(status, 200, "{created}");
 	let space = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
 
-	let mut store = f.runtime.store.clone();
-	let mut profile = (*store.capabilities.0).clone();
-	profile.runner = Some(
-		serde_json::from_value(json!({
-			"endpoint":"http://127.0.0.1:1",
-			"image":format!("sandbox@sha256:{}", "a".repeat(64)),
-			"runtime_class":"fixture","namespace":"fixture"
-		}))
-		.unwrap(),
-	);
-	store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
 	let policy = f.runtime.config.scratch_policy.clone();
-	let run = endpoint_fixtures::egress_run(&store, TENANT).await;
-	let credential = ScratchAuthority::new(store.clone(), policy.clone())
+	let run = endpoint_fixtures::egress_run(&f.runtime.store, TENANT).await;
+	let credential = ScratchAuthority::new(f.runtime.store.clone(), policy.clone())
 		.credential(TENANT, space, run)
 		.await
 		.unwrap();
+	let pool = sqlx::PgPool::connect(&native_database::with_login(
+		&f.database.url,
+		"aidash_egress",
+	))
+	.await
+	.unwrap();
+	let mut store = Store::from_pool(pool, f.runtime.store.deployment.clone())
+		.await
+		.unwrap();
+	let secrets = secret_service(&store).await;
+	store.tenant_secrets = Some(secrets.clone());
 	Rig {
 		_fixture: f,
 		store,
@@ -486,7 +483,7 @@ impl Rig {
 	}
 
 	fn pool(&self) -> &sqlx::PgPool {
-		self.store.pool.fixture_driver()
+		self._fixture.runtime.store.pool.fixture_driver()
 	}
 
 	async fn revoke(&self) {

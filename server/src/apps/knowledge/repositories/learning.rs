@@ -127,7 +127,7 @@ pub(crate) async fn input(
 	if run.home_node != bank.home {
 		return Err(Error::Forbidden);
 	}
-	let binding = super::bindings::load(&mut **lease.tx(), &run.metadata())
+	let binding = super::bindings::load(lease.tx(), &run.metadata())
 		.await?
 		.ok_or(Error::Forbidden)?;
 	if binding.bank != *bank {
@@ -343,13 +343,20 @@ pub(super) async fn human_response(
 	id: uuid::Uuid,
 ) -> Result<(aidash_domain::HumanRequest, String)> {
 	let record: aidash_domain::HumanRequest = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("human_requests"))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+		&crate::database::gateway_locks::select(
+			lease.tx(),
+			Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("human_requests"))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.to_owned(),
+			LockType::Share,
+			"public.aidash_lock_human_response(?, ?)",
+			vec![Expr::value(id).into(), Expr::value(thread).into()],
+		)
+		.await?
+		.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut **lease.tx())
 	.await?

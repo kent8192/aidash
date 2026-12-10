@@ -16,7 +16,8 @@ pub fn settings_for(database_url: &str) -> ProjectSettings {
 						"databases":{"default":{
 							"engine":"postgresql", "name":url.path().trim_start_matches('/'),
 							"host":url.host_str().unwrap(), "port":url.port().unwrap(),
-							"user":url.username(), "password":url.password().unwrap_or_default()
+							"user":url.username(), "password":url.password(),
+							"options":url.query_pairs().into_owned().collect::<std::collections::BTreeMap<_,_>>()
 						}}
 					}),
 				)
@@ -49,17 +50,8 @@ pub fn settings_for(database_url: &str) -> ProjectSettings {
 		.expect("valid native endpoint settings")
 }
 
-/// Serialize only disposable fixture settings for child processes. Reinhardt
-/// deliberately redacts SecretString during ordinary serialization; restore
-/// these local database passwords explicitly inside the RAII-owned directory.
-#[allow(dead_code)] // Only process integration targets write settings files.
+/// Serialize the disposable certificate file references for child processes.
+#[allow(dead_code)]
 pub fn process_settings(settings: &ProjectSettings) -> String {
-	let mut source = toml::Value::try_from(settings).unwrap();
-	for (name, database) in &settings.core.databases {
-		if let Some(password) = &database.password {
-			source["core"]["databases"][name]["password"] =
-				toml::Value::String(password.expose_secret().to_owned());
-		}
-	}
-	toml::to_string(&source).unwrap()
+	toml::to_string(settings).unwrap()
 }

@@ -339,7 +339,7 @@ pub(crate) async fn wait_for_database(
 		for (alias, url) in &cells {
 			let status = super::migrations::ledger_status(url, &roots).await?;
 			if !matches!(status, super::migrations::LedgerStatus::Current) {
-				tracing::debug!(database = alias, "waiting for Cell database");
+				tracing::warn!(database = alias, ?status, "waiting for Cell database");
 				return Ok(status);
 			}
 		}

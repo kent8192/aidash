@@ -1,5 +1,5 @@
 //! Native migration and HTTP launch paths used by the compatibility binary.
-use super::{DatabaseSource, ProcessRole, RuntimeTasks, initialize_as, initialize_process};
+use super::{ProcessRole, RuntimeTasks, initialize_process};
 use crate::apps::execution::services::accept::ListenerAcceptFailures;
 use crate::apps::execution::services::lifecycle::{ProbeServer, ProcessLifecycle};
 use crate::{
@@ -12,6 +12,7 @@ use reinhardt::{InjectionContext, SingletonScope};
 use std::{sync::Arc, time::Duration};
 
 pub async fn migrate(settings: &ProjectSettings) -> Result<()> {
+	let _issuer = super::workload::prepare_migration(settings).await?;
 	let config = Config::from_settings(settings)?;
 	let tree = super::migrations::Tree::stage(
 		&super::build::current().migration_roots(&settings.core.base_dir),
@@ -60,6 +61,7 @@ pub(super) fn cell_databases(
 
 pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {
 	// The server's login cannot change the schema; `migrate` runs first as its owner.
+	crate::telemetry::initialize();
 	let issuer = super::workload::start(&settings).await?;
 	super::workload::wait_for_database(&settings, &issuer).await?;
 	let address: std::net::SocketAddr = std::env::var("AIDASH_LISTEN")
@@ -153,17 +155,29 @@ pub async fn preview_gateway(settings: ProjectSettings) -> Result<()> {
 	let preview = config.preview.clone().ok_or_else(|| {
 		Error::Invalid("preview.domain is required for the preview-gateway role".into())
 	})?;
-	let context = Arc::new(InjectionContext::builder(SingletonScope::new()).build());
+	crate::telemetry::initialize();
 	let coordinator = ShutdownCoordinator::new(Duration::from_secs(20));
 	let mut stopped = coordinator.subscribe();
-	ProcessLifecycle::register(&context, coordinator.clone());
-	let federation = initialize_as(
-		&context,
-		&settings,
-		DatabaseSource::Preview,
-		ProcessRole::Serve,
-	)
-	.await?;
+	let pool = crate::database::runtime::connect_preview(&config.database_url).await?;
+	let store = crate::store::Store::from_gateway_pool(pool, config.deployment.clone())
+		.await?
+		.with_dashboard_policy(config.dashboard_policy())
+		.with_preview_limits(settings.preview_limits.limits()?)
+		.with_preview(Some(preview.domain.clone()), Some(preview.pod_port))
+		.with_capacity(settings.deployment.capacity()?);
+	let federation = crate::federation::Federation {
+		registry: crate::registry::Registry::new(store.pool.clone(), &store.deployment)?,
+		store,
+		config,
+		client: reqwest::Client::builder()
+			.timeout(Duration::from_secs(120))
+			.connect_timeout(Duration::from_secs(10))
+			.redirect(reqwest::redirect::Policy::none())
+			.build()?,
+		sandbox: Default::default(),
+		notify: Default::default(),
+	}
+	.bind_in_process();
 	let listener = tokio::net::TcpListener::bind(preview.listen).await?;
 	let authority = Arc::new(crate::apps::execution::repositories::previews::Gateway {
 		store: federation.store.clone(),

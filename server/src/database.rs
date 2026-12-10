@@ -4,6 +4,7 @@ pub mod authority_change;
 pub(crate) mod cells;
 pub mod classification;
 pub(crate) mod fair_share;
+pub(crate) mod gateway_locks;
 pub mod limits;
 pub mod native;
 pub mod policy;

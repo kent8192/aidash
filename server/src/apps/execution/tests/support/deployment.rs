@@ -84,6 +84,32 @@ pub fn deployment_command_excluding(
 		.env("RUST_BACKTRACE", "0")
 		.current_dir(directory)
 		.kill_on_drop(true);
+	if let Some(cert) = reqwest::Url::parse(database_url).ok().and_then(|url| {
+		url.query_pairs()
+			.find(|(key, _)| key == "sslcert")
+			.map(|(_, path)| std::path::PathBuf::from(path.into_owned()))
+	}) {
+		let identity = cert.parent().unwrap();
+		let material = tempfile::Builder::new()
+			.prefix("workload-")
+			.tempdir_in(directory)
+			.unwrap()
+			.keep();
+		let issuer = material.join("issuer.json");
+		fs::write(
+			&issuer,
+			serde_json::to_vec(&serde_json::json!({
+				"listen": "127.0.0.1:0", "root_certificate": identity.join("ca.pem"),
+				"root_key": {"file": identity.parent().unwrap().join("root.key")},
+				"material": material, "authentication": {"kind":"compose", "keys":[]}
+			}))
+			.unwrap(),
+		)
+		.unwrap();
+		command
+			.env("AIDASH_WORKLOAD_ISSUER_FILE", issuer)
+			.env("AIDASH_WORKLOAD_DIR", material);
+	}
 	command
 }
 

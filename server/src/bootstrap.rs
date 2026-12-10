@@ -95,7 +95,6 @@ pub enum ProcessRole {
 
 enum DatabaseSource {
 	Process,
-	Preview,
 	Provided(BackendConnection),
 }
 
@@ -169,10 +168,6 @@ async fn initialize_as(
 			.await?;
 			tx.commit().await?;
 			store
-		}
-		DatabaseSource::Preview => {
-			let pool = crate::database::runtime::connect_preview(&config.database_url).await?;
-			Store::from_gateway_pool(pool, config.deployment.clone()).await?
 		}
 		DatabaseSource::Provided(connection) => {
 			let pool = connection

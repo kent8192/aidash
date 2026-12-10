@@ -99,7 +99,7 @@ fn owned_rows(rows: Vec<(String, Option<Uuid>, bool, Uuid)>) -> Vec<(Uuid, Threa
 /// The same live ownership row used by ordinary Thread reads, in the
 /// caller's transaction. Requester proofs do not reuse a worker's cache.
 pub(crate) async fn locked_thread_owner(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	id: Uuid,
 	subject: &str,
@@ -107,8 +107,15 @@ pub(crate) async fn locked_thread_owner(
 	let mut query = owner_query(subject);
 	query
 		.and_where(Expr::col("thread_id").eq(Expr::value(id)))
-		.and_where(Expr::col("tenant").eq(tenant))
-		.lock(LockType::Share);
+		.and_where(Expr::col("tenant").eq(tenant));
+	let query = crate::database::gateway_locks::select(
+		tx,
+		query,
+		LockType::Share,
+		"public.aidash_lock_thread_owner(?, ?)",
+		vec![Expr::value(id).into(), Expr::value(subject).into()],
+	)
+	.await?;
 	Ok(
 		crate::database::native::query_as::<(String, Option<Uuid>, bool)>(
 			&query.to_string(PostgresQueryBuilder),
@@ -151,7 +158,17 @@ impl ThreadResourceScope for Reads<'_> {
 					),
 			);
 			if lock {
-				query.lock(LockType::Share);
+				query = crate::database::gateway_locks::select(
+					&mut self.access.tx,
+					query,
+					LockType::Share,
+					"public.aidash_lock_thread_owner(?, ?)",
+					vec![
+						Expr::value(id).into(),
+						Expr::value(&self.access.identity.subject).into(),
+					],
+				)
+				.await?;
 			}
 			let owner = crate::database::native::query_as::<(String, Option<Uuid>, bool)>(
 				&query.to_string(PostgresQueryBuilder),
@@ -178,7 +195,7 @@ impl ThreadAuthorityScope for Reads<'_> {
 			return Ok(Some(owner));
 		}
 		let owner = locked_thread_owner(
-			&mut **self.access.tx,
+			&mut self.access.tx,
 			&self.access.identity.tenant,
 			id,
 			&self.access.identity.subject,
