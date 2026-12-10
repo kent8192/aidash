@@ -8,6 +8,9 @@ use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
+	/// Authenticated local Task on Participant writes.
+	#[serde(default)]
+	pub sender_task: Option<Uuid>,
 	pub sequence: u64,
 	pub cause: Option<u64>,
 	pub dedup_key: String,
@@ -48,6 +51,19 @@ pub struct Member {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Route {
+	Progress {
+		from: String,
+		result: String,
+		text: String,
+	},
+	TopologyRequested {
+		from: String,
+		message: Uuid,
+		reason: String,
+	},
+	NoteRead {
+		participant: String,
+	},
 	HandedOff {
 		text: String,
 	},
@@ -112,6 +128,13 @@ pub enum Stop {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Change {
+	MemberTaskEnded {
+		participant: String,
+		task: Uuid,
+	},
+	QueuesClosed {
+		reason: String,
+	},
 	TopologyApplied(Box<AppliedTopology>),
 	ParticipantJoined {
 		participant: String,
@@ -213,7 +236,8 @@ pub struct State {
 	pub used_tasks: BTreeSet<Uuid>,
 	pub started_at: Option<DateTime<Utc>>,
 	pub last_change_at: Option<DateTime<Utc>>,
-	pub seen: BTreeSet<String>,
+	pub seen: BTreeMap<String, u64>,
+	pub trace_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -231,6 +255,8 @@ use super::team::Notice;
 
 /// A writer keeps the sequence observed when its command was authorized.
 pub struct Command {
+	/// The initiating Task, retained across optimistic retries.
+	pub sender_task: Option<Uuid>,
 	pub expected_sequence: u64,
 	pub cause: Option<u64>,
 	pub dedup_key: String,
@@ -248,10 +274,12 @@ pub enum Decision {
 /// The Topology is the last resolved document in state, or the document
 /// supplied by TopologyApplied. Refusals are appendable at the current head.
 pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
-	if state.seen.contains(&command.dedup_key) {
+	state.check_identity(command.trace_id, &command.dedup_key)?;
+	if state.seen.contains_key(&command.dedup_key) {
 		return Ok(Decision::Duplicate);
 	}
 	let mut event = Event {
+		sender_task: command.sender_task,
 		sequence: state
 			.sequence
 			.checked_add(1)
@@ -265,7 +293,9 @@ pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
 	let result = if state.sequence != command.expected_sequence {
 		Err(Refusal::StaleHolder)
 	} else {
-		state.clone().transition(&event.change, event.at)
+		state
+			.authorize_sender(&event)
+			.and_then(|()| state.clone().transition(&event.change, event.at))
 	};
 	Ok(match result {
 		Ok(notices) => Decision::Accepted { event, notices },
@@ -281,28 +311,45 @@ pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
 pub fn fold<'a>(events: impl IntoIterator<Item = &'a Event>) -> Result<State, Refusal> {
 	let mut state = State::default();
 	for event in events {
-		state.apply(event)?;
+		state.append(event)?;
 	}
 	Ok(state)
 }
 
 impl State {
 	pub fn apply(&mut self, event: &Event) -> Result<(), Refusal> {
-		if event.sequence <= self.sequence && self.seen.contains(&event.dedup_key) {
+		let mut next = self.clone();
+		next.append(event)?;
+		*self = next;
+		Ok(())
+	}
+
+	fn check_identity(&self, trace: Uuid, key: &str) -> Result<(), Refusal> {
+		if self.trace_id.is_some_and(|id| id != trace) || key.trim().is_empty() {
+			return Err(Refusal::Invalid(
+				"Expected the Card trace and a nonempty deduplication key".into(),
+			));
+		}
+		Ok(())
+	}
+
+	fn append(&mut self, event: &Event) -> Result<(), Refusal> {
+		self.check_identity(event.trace_id, &event.dedup_key)?;
+		if self.seen.get(&event.dedup_key) == Some(&event.sequence) {
 			return Ok(());
 		}
 		if self.sequence.checked_add(1) != Some(event.sequence)
-			|| self.seen.contains(&event.dedup_key)
+			|| self.seen.contains_key(&event.dedup_key)
 		{
 			return Err(Refusal::Invalid(
 				"Non-contiguous or conflicting Journal event".into(),
 			));
 		}
-		let mut next = self.clone();
-		next.transition(&event.change, event.at)?;
-		next.sequence = event.sequence;
-		next.seen.insert(event.dedup_key.clone());
-		*self = next;
+		self.authorize_sender(event)?;
+		self.transition(&event.change, event.at)?;
+		self.trace_id = Some(event.trace_id);
+		self.sequence = event.sequence;
+		self.seen.insert(event.dedup_key.clone(), event.sequence);
 		Ok(())
 	}
 
@@ -340,6 +387,24 @@ impl State {
 		use Change::*;
 		match change {
 			Refused(_) => return Ok(vec![]),
+			MemberTaskEnded { participant, task } => {
+				let m = self
+					.members
+					.get_mut(participant)
+					.ok_or(Refusal::UnknownParticipant)?;
+				if m.task != *task {
+					return Err(Refusal::StaleHolder);
+				}
+				m.stopped = true;
+				m.pending.clear();
+				self.inactive_participants.insert(participant.clone());
+				self.work.withdraw(participant);
+			}
+			QueuesClosed { reason } => {
+				for q in self.queues.values_mut() {
+					q.state.close(reason);
+				}
+			}
 			NodeStopRequested { task } | NodeStopConfirmed { task } => {
 				if !self.node_tasks.contains_key(task) {
 					return Err(Refusal::UnknownItem);
@@ -348,6 +413,7 @@ impl State {
 					self.pending_node_stops.insert(*task);
 				} else {
 					self.pending_node_stops.remove(task);
+					self.node_tasks.remove(task);
 				}
 			}
 			_ if self.stopped.is_some() => return Err(Refusal::Stopped),

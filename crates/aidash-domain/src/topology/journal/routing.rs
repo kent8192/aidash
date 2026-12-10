@@ -2,12 +2,68 @@ use super::*;
 use crate::topology::{Participant, team};
 
 impl State {
+	/// A replacement may reuse a Participant name. Only its current Task
+	/// (or a running item Task at this queue entry) may write under that name.
+	pub(super) fn authorize_sender(&self, event: &Event) -> Result<(), Refusal> {
+		let id = match &event.change {
+			Change::Routed(
+				Route::Asked { from, .. }
+				| Route::Passed { from, .. }
+				| Route::Note { from, .. }
+				| Route::Progress { from, .. }
+				| Route::TopologyRequested { from, .. }
+				| Route::Answered {
+					from,
+					node_task: None,
+					..
+				},
+			) => from,
+			Change::Routed(Route::NoteRead { participant }) => participant,
+			Change::Enqueued {
+				waiter: Some(from), ..
+			} => from,
+			_ => return Ok(()),
+		};
+		if self.stopped.is_some() {
+			return Err(Refusal::Stopped);
+		}
+		let doc = self.document()?;
+		let participant = doc
+			.participants
+			.iter()
+			.find(|p| p.id() == id)
+			.ok_or(Refusal::Unlinked)?;
+		if matches!(participant, Participant::Person { .. }) {
+			return Ok(());
+		}
+		let task = event.sender_task.ok_or(Refusal::StaleHolder)?;
+		if self
+			.members
+			.get(id)
+			.is_some_and(|m| !m.stopped && m.task == task)
+		{
+			return Ok(());
+		}
+		let current = team::queued_slots(doc).iter().any(|slot| {
+			slot.entries.contains(id)
+				&& self.queues.get(&slot.queue).is_some_and(|q| {
+					q.state.items.values().any(|i| {
+						i.status == QueueItemStatus::Running && i.child_task_id == Some(task)
+					})
+				})
+		});
+		current.then_some(()).ok_or(Refusal::StaleHolder)
+	}
+
 	pub(super) fn replace(
 		&mut self,
 		applied: &AppliedTopology,
 		now: DateTime<Utc>,
 	) -> Result<(), Refusal> {
 		let doc = &applied.document;
+		if let Some(v) = crate::topology::validate(doc, &crate::topology::STAGE_THREE).first() {
+			return Err(Refusal::Invalid(v.message.clone()));
+		}
 		for p in &doc.participants {
 			let reference = match p {
 				Participant::Agent { agent, .. } => Some(agent.as_str()),
@@ -95,11 +151,15 @@ impl State {
 		let doc = &self.topology.as_ref().ok_or(Refusal::Unlinked)?.document;
 		let from = match route {
 			Route::HandedOff { .. } => None,
-			Route::Asked { from, .. }
+			Route::Progress { from, .. }
+			| Route::TopologyRequested { from, .. }
+			| Route::Asked { from, .. }
 			| Route::Passed { from, .. }
 			| Route::Answered { from, .. }
 			| Route::Note { from, .. } => Some(from),
-			Route::NodeBound { participant, .. } => Some(participant),
+			Route::NoteRead { participant } | Route::NodeBound { participant, .. } => {
+				Some(participant)
+			}
 		};
 		let active = |id: &str| {
 			doc.participants.iter().any(|p| p.id() == id)
@@ -109,6 +169,29 @@ impl State {
 			return Err(Refusal::Unlinked);
 		}
 		let notices = match route {
+			Route::Progress { result, .. } => {
+				if result.trim().is_empty() {
+					return Err(invalid("Name the result to confirm while work continues"));
+				}
+				self.last_change_at = Some(now);
+				Ok(vec![])
+			}
+			Route::TopologyRequested {
+				from,
+				message,
+				reason,
+			} => Ok(vec![Notice {
+				recipient: None,
+				messages: vec![format!("Topology Request {message} from {from}: {reason}")],
+			}]),
+			Route::NoteRead { participant } => {
+				if self.work.unfinished(participant) {
+					return Err(invalid("Participant still has work to return"));
+				}
+				self.member(participant)?.returned = true;
+				self.last_change_at = Some(now);
+				Ok(vec![])
+			}
 			Route::HandedOff { text } => {
 				let queued = team::queued_slots(doc)
 					.into_iter()
@@ -148,11 +231,20 @@ impl State {
 				node_task,
 				text,
 			} => {
+				if !self.work.unfinished(from) {
+					return Err(Refusal::StaleHolder);
+				}
 				let result = match node_task {
+					Some(task) if self.pending_node_stops.contains(task) => {
+						return Err(Refusal::Stopped);
+					}
 					Some(task) => self.work.answer_node(doc, from, *task, text),
 					None => self.work.answer(doc, from, text),
 				};
 				if result.is_ok() {
+					if let Some(task) = node_task {
+						self.node_tasks.remove(task);
+					}
 					if let Some(m) = self.members.get_mut(from) {
 						m.returned = true;
 					}

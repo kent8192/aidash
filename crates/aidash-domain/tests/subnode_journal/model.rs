@@ -11,6 +11,8 @@ use std::{
 #[derive(Clone, Debug)]
 struct World {
 	state: State,
+	/// Outstanding ordinary work, alongside the three independent queue items.
+	holder: Option<&'static str>,
 	/// Two independent cancellation requests can arrive before either delivery.
 	/// 0 = unsent, 1 = in flight, 2 = delivered.
 	stops: [u8; 2],
@@ -31,6 +33,9 @@ impl World {
 			self.state.stopped.is_some(),
 			q.stopped,
 			self.stops,
+			self.holder,
+			self.state.finished(),
+			self.state.members.values().all(|m| m.stopped),
 			self.revived,
 			self.duplicate_changed,
 		)
@@ -48,6 +53,8 @@ impl Hash for World {
 }
 #[derive(Debug, Clone, PartialEq)]
 enum Action {
+	Ask(&'static str),
+	Answer,
 	Take,
 	End(usize),
 	Retry(usize),
@@ -59,8 +66,16 @@ impl Model for JournalModel {
 	type State = World;
 	type Action = Action;
 	fn init_states(&self) -> Vec<World> {
+		let mut state = setup(3).0;
+		accept(
+			&mut state,
+			Change::Routed(Route::HandedOff {
+				text: "review".into(),
+			}),
+		);
 		vec![World {
-			state: setup(3).0,
+			state,
+			holder: Some("a"),
 			stops: [0, 0],
 			revived: false,
 			duplicate_changed: false,
@@ -68,6 +83,12 @@ impl Model for JournalModel {
 	}
 	fn actions(&self, w: &World, out: &mut Vec<Action>) {
 		let q = &w.state.queues["q"].state;
+		if w.holder.is_some() {
+			out.push(Action::Answer);
+		}
+		if w.holder == Some("a") {
+			out.extend([Action::Ask("b"), Action::Ask("c")]);
+		}
 		if q.runnable_count() > 0 {
 			out.push(Action::Take);
 		}
@@ -90,6 +111,24 @@ impl Model for JournalModel {
 	fn next_state(&self, old: &World, act: Action) -> Option<World> {
 		let mut w = old.clone();
 		let change = match act {
+			Action::Ask(to) => {
+				w.holder = Some(to);
+				Change::Routed(Route::Asked {
+					from: "a".into(),
+					to: to.into(),
+					thread: format!("a-{to}"),
+					text: "review".into(),
+				})
+			}
+			Action::Answer => {
+				let from = w.holder.unwrap();
+				w.holder = (from != "a").then_some("a");
+				Change::Routed(Route::Answered {
+					from: from.into(),
+					node_task: None,
+					text: "reviewed".into(),
+				})
+			}
 			Action::Take => take(&w.state),
 			Action::End(i) | Action::Retry(i) => {
 				let item = &w.state.queues["q"].state.items[&i.to_string()];
@@ -109,6 +148,9 @@ impl Model for JournalModel {
 			}
 			Action::DeliverStop(k) => {
 				w.stops[k] = 2;
+				if k == 0 {
+					w.holder = None;
+				}
 				stop(if k == 0 { Stop::Parent } else { item_scope(1) })
 			}
 		};
@@ -136,6 +178,26 @@ impl Model for JournalModel {
 			),
 			Property::<Self>::always("one_holder_and_stale_holder_write_refused", |_, w| {
 				let mut holders = std::collections::BTreeSet::new();
+				if w.state.stopped.is_none()
+					&& ["b", "c"]
+						.into_iter()
+						.filter(|id| Some(*id) != w.holder)
+						.any(|id| {
+							let change = Change::Routed(Route::Answered {
+								from: id.into(),
+								node_task: None,
+								text: "stale".into(),
+							});
+							!matches!(
+								decide(&w.state, command(&w.state, change)),
+								Ok(Decision::Refused {
+									reason: Refusal::StaleHolder,
+									..
+								})
+							)
+						}) {
+					return false;
+				}
 				w.state.queues["q"]
 					.state
 					.items
@@ -166,11 +228,12 @@ impl Model for JournalModel {
 			}),
 			Property::<Self>::always("finished_exactly_when_all_items_ended", |_, w| {
 				w.state.finished()
-					== w.state.queues["q"]
-						.state
-						.items
-						.values()
-						.all(|i| matches!(i.status, Status::Completed | Status::Cancelled))
+					== (w.holder.is_none()
+						&& w.state.queues["q"]
+							.state
+							.items
+							.values()
+							.all(|i| matches!(i.status, Status::Completed | Status::Cancelled)))
 			}),
 			Property::<Self>::always("duplicate_delivery_is_idempotent", |_, w| {
 				!w.duplicate_changed

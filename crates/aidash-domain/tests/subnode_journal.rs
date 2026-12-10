@@ -11,7 +11,13 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 fn command(state: &State, change: Change) -> Command {
+	let actor = match &change {
+		Change::Routed(Route::Asked { from, .. } | Route::Answered { from, .. }) => Some(from),
+		Change::Enqueued { waiter, .. } => waiter.as_ref(),
+		_ => None,
+	};
 	Command {
+		sender_task: actor.and_then(|id| state.members.get(id)).map(|m| m.task),
 		expected_sequence: state.sequence,
 		cause: state.sequence.checked_sub(1).map(|_| state.sequence),
 		dedup_key: format!("event-{}", state.sequence + 1),
@@ -37,8 +43,21 @@ fn accept(state: &mut State, change: Change) -> Event {
 fn setup(count: usize) -> (State, Vec<Event>) {
 	let members = ["a", "b", "c", "d"];
 	let agents = members.map(|id| json!({"id":id,"agent":"worker@1.0.0","why":"review"}));
-	let links=members.windows(2).map(|pair|json!({"id":pair.join("-"),"participants":pair,"writers":pair,"ask":[],"pass":[pair],"why":"review"})).collect::<Vec<_>>();
-	let topology = json!({"participants":agents,"shape":{"parallel":{"queue":"q","body":{"chain":members,"why":"review"}},"why":"review"},"threads":links,"entry_points":["a"],"exit_points":["d"],"why_entry_exit":"review","load_balancing":[{"queue":"q","source":{"glob":"*.txt"},"completion_criteria":"reviewed","why":"review"}]});
+	let links = members[1..]
+		.iter()
+		.map(|id| {
+			json!({
+				"id":format!("a-{id}"), "participants":["a",id], "writers":["a",id],
+				"ask":[["a",id]], "pass":[], "why":"review"
+			})
+		})
+		.collect::<Vec<_>>();
+	let topology = json!({
+		"participants":agents,
+		"shape":{"star":{"hub":"a","spokes":["b","c",{"queue":"q","body":{"one":"d","why":"review"}}]},"why":"review"},
+		"threads":links, "entry_points":["a"], "exit_points":["a"], "why_entry_exit":"review",
+		"load_balancing":[{"queue":"q","completion_criteria":"reviewed","why":"review"}]
+	});
 	let doc = topology::parse(&topology.to_string(), &topology::STAGE_THREE).unwrap();
 	let mut state = State::default();
 	let mut events = vec![accept(
@@ -66,7 +85,7 @@ fn setup(count: usize) -> (State, Vec<Event>) {
 fn enqueue(first: usize, count: usize) -> Change {
 	Change::Enqueued {
 		queue: "q".into(),
-		waiter: None,
+		waiter: Some("a".into()),
 		wave: None,
 		items: (first..first + count)
 			.map(|i| QueueItemSpec {
@@ -198,4 +217,97 @@ proptest! {
 		events.push(events[index].clone());
 		prop_assert_eq!(value(&fold(&events).unwrap()),expected);
 	}
+}
+
+#[test]
+fn admission_and_serialized_replay_use_the_applied_topology() {
+	let (mut s, mut events) = setup(1);
+	events.push(accept(
+		&mut s,
+		Change::Routed(Route::HandedOff {
+			text: "review".into(),
+		}),
+	));
+	let denied = Change::Routed(Route::Asked {
+		from: "a".into(),
+		to: "c".into(),
+		thread: "a-b".into(),
+		text: "question".into(),
+	});
+	let (refused, reason) = step(&mut s, denied);
+	assert_eq!(reason, Some(Refusal::Unlinked));
+	events.push(refused);
+	let ask = Change::Routed(Route::Asked {
+		from: "a".into(),
+		to: "b".into(),
+		thread: "a-b".into(),
+		text: "question".into(),
+	});
+	let Decision::Accepted { event, notices } = decide(&s, command(&s, ask)).unwrap() else {
+		panic!("linked ask was refused")
+	};
+	assert_eq!(notices[0].recipient.as_deref(), Some("b"));
+	assert_eq!(notices[0].messages, ["question"]);
+	s.apply(&event).unwrap();
+	events.push(event);
+	let stored: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
+	assert_eq!(value(&fold(&stored).unwrap()), value(&s));
+	assert!(!s.finished());
+	let mut unresolved = s.topology.clone().unwrap();
+	if let topology::Participant::Agent { agent, .. } = &mut unresolved.document.participants[0] {
+		*agent = "worker@latest".into();
+	}
+	assert_eq!(
+		step(&mut s, Change::TopologyApplied(unresolved)).1,
+		Some(Refusal::UnresolvedVersion)
+	);
+}
+
+#[test]
+fn replacement_refuses_the_old_member_task_even_at_the_current_sequence() {
+	let (mut s, _) = setup(1);
+	let old = s.members["b"].task;
+	accept(
+		&mut s,
+		Change::ParticipantLeft {
+			participant: "b".into(),
+		},
+	);
+	accept(
+		&mut s,
+		Change::ParticipantJoined {
+			participant: "b".into(),
+			task: Uuid::from_u128(77),
+		},
+	);
+	accept(
+		&mut s,
+		Change::Routed(Route::HandedOff {
+			text: "review".into(),
+		}),
+	);
+	accept(
+		&mut s,
+		Change::Routed(Route::Asked {
+			from: "a".into(),
+			to: "b".into(),
+			thread: "a-b".into(),
+			text: "review".into(),
+		}),
+	);
+	let answer = Change::Routed(Route::Answered {
+		from: "b".into(),
+		node_task: None,
+		text: "done".into(),
+	});
+	let mut stale = command(&s, answer.clone());
+	stale.sender_task = Some(old);
+	assert!(matches!(
+		decide(&s, stale),
+		Ok(Decision::Refused {
+			reason: Refusal::StaleHolder,
+			..
+		})
+	));
+	accept(&mut s, answer);
 }
