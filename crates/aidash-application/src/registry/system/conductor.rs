@@ -140,7 +140,7 @@ mod tests {
 			guide.config["instructions"]
 				.as_str()
 				.unwrap()
-				.contains(include_str!("conducting-registry-selection.md").trim_end())
+				.contains("Leave the Node out to search every Node you can reach.")
 		);
 
 		assert_eq!(agent.config["exposure"]["version"], "deferred@1");
@@ -239,6 +239,7 @@ mod tests {
 		let [handoff, handoff_agent] = definitions_for_version(node, HANDOFF_VERSION).unwrap();
 		let [revised, revised_agent] = definitions_for_version(node, TOPOLOGY_VERSION).unwrap();
 		let [research, research_agent] = definitions_for_version(node, RESEARCH_VERSION).unwrap();
+		let [registry, registry_agent] = definitions_for_version(node, REGISTRY_VERSION).unwrap();
 		let [current, current_agent] = definitions(node).unwrap();
 		assert_eq!(
 			previous.config["instructions"],
@@ -268,12 +269,19 @@ mod tests {
 				include_str!("conducting-request-research.md")
 			)
 		);
+		assert!(
+			registry.config["instructions"]
+				.as_str()
+				.unwrap()
+				.contains(include_str!("conducting-registry-selection.md").trim_end())
+		);
 		for (guide, agent) in [
 			(previous, previous_agent),
 			(planning, planning_agent),
 			(handoff, handoff_agent),
 			(revised, revised_agent),
 			(research, research_agent),
+			(registry, registry_agent),
 			(current, current_agent),
 		] {
 			assert_eq!(
