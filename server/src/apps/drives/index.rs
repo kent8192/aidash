@@ -1041,12 +1041,15 @@ pub(super) async fn search(
 		query.and_where(db::col("node").eq(Expr::value(node)));
 	}
 	let drives = db::rows::<db::Drive>(access.tx.as_mut(), &query).await?;
+	// Rig patch (#1476): a Run admitted without the embedding provider's pin,
+	// such as one on a Plan Connection model, falls back to name and path search.
+	let mut semantic_unavailable = false;
 	let embedding = {
 		// Name and path search remains available if no model is configured yet.
 		match config(access.tx.as_mut(), &tenant).await {
 			Ok((key, config)) => {
 				let mut lease = crate::semantic::service::Lease::Inherited(access);
-				let vector = crate::semantic::service::embed(
+				match crate::semantic::service::embed(
 					store,
 					&mut lease,
 					run.thread_id,
@@ -1054,8 +1057,17 @@ pub(super) async fn search(
 					&input.query,
 					aidash_domain::generation::embedding::Origin::Query(Some(run.id)),
 				)
-				.await?;
-				Some((key, vector))
+				.await
+				{
+					Ok(vector) => Some((key, vector)),
+					Err(Error::Invalid(message))
+						if message.contains("no admitted Provider Credential pin") =>
+					{
+						semantic_unavailable = true;
+						None
+					}
+					Err(error) => return Err(error),
+				}
 			}
 			Err(Error::NotFound(_)) => None,
 			Err(error) => return Err(error),
@@ -1136,6 +1148,12 @@ pub(super) async fn search(
 	});
 	hits.truncate(limit);
 	db::record_reads(access, run, hits.iter().map(|hit| hit.entry)).await?;
+	if semantic_unavailable {
+		return Ok(serde_json::json!({
+			"matches": hits,
+			"semantic": "unavailable: this Run holds no embedding provider pin; only names and paths were matched",
+		}));
+	}
 	Ok(serde_json::json!({"matches": hits}))
 }
 
