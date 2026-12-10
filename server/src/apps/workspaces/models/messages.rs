@@ -12,7 +12,7 @@ use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{Model, QueryRow};
 use reinhardt::model;
 use reinhardt::query::{
-	Alias, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -185,6 +185,28 @@ impl Message {
 	}
 	pub(crate) fn keyed_id(thread: Uuid, key: &str) -> Uuid {
 		Uuid::new_v5(&thread, key.as_bytes())
+	}
+
+	/// Attach the routing decision to a Message just posted through the Thread API.
+	pub(crate) async fn record_routing(
+		tx: &mut dyn TransactionExecutor,
+		message: &mut MessageContract,
+		event: &aidash_domain::topology::journal::Event,
+	) -> Result<()> {
+		let sequence = i64::try_from(event.sequence)
+			.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?;
+		let (sql, values) = Query::update()
+			.table(Alias::new("messages"))
+			.value(Alias::new("causing_event"), sequence)
+			.value(Alias::new("dedup_key"), event.dedup_key.clone())
+			.value(Alias::new("trace_id"), event.trace_id)
+			.and_where(Expr::col("id").eq(Expr::value(message.id)))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+		message.causing_event = Some(sequence);
+		message.dedup_key = Some(event.dedup_key.clone());
+		message.trace_id = Some(event.trace_id);
+		Ok(())
 	}
 
 	pub(crate) async fn append_caused(

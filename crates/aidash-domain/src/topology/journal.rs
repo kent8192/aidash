@@ -51,6 +51,18 @@ pub struct Member {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Route {
+	/// A person published this Message to a linked Thread under its write policy.
+	PersonNote {
+		message: Uuid,
+		thread: String,
+		named: Vec<String>,
+		text: String,
+	},
+	PlanProposed {
+		from: String,
+		proposal: Uuid,
+		reason: String,
+	},
 	Progress {
 		from: String,
 		result: String,

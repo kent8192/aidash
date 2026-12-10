@@ -72,7 +72,7 @@ impl Channels {
 						lease.access_mut(),
 						&self.runtime,
 						card,
-						&message.message,
+						&mut message.message,
 					)
 					.await?
 				} else if let Some(root) = root.filter(|_| inserted) {

@@ -345,6 +345,23 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 			})
 		};
 		script.extend([
+			(
+				None,
+				Change::Routed(Route::PersonNote {
+					message: Uuid::new_v4(),
+					thread: "to-worker".into(),
+					named: vec![],
+					text: "Update the review".into(),
+				}),
+			),
+			(
+				Some("lead"),
+				Change::Routed(Route::PlanProposed {
+					from: "lead".into(),
+					proposal: Uuid::new_v4(),
+					reason: "Review the plan".into(),
+				}),
+			),
 			(None, handoff()),
 			(Some("lead"), ask("absent")),
 			(Some("lead"), ask("to-worker")),

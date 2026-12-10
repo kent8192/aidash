@@ -11,6 +11,7 @@ impl State {
 				| Route::Passed { from, .. }
 				| Route::Note { from, .. }
 				| Route::Progress { from, .. }
+				| Route::PlanProposed { from, .. }
 				| Route::TopologyRequested { from, .. }
 				| Route::Answered {
 					from,
@@ -151,8 +152,9 @@ impl State {
 	) -> Result<Vec<Notice>, Refusal> {
 		let doc = &self.topology.as_ref().ok_or(Refusal::Unlinked)?.document;
 		let from = match route {
-			Route::HandedOff { .. } => None,
+			Route::HandedOff { .. } | Route::PersonNote { .. } => None,
 			Route::Progress { from, .. }
+			| Route::PlanProposed { from, .. }
 			| Route::TopologyRequested { from, .. }
 			| Route::Asked { from, .. }
 			| Route::Passed { from, .. }
@@ -177,6 +179,42 @@ impl State {
 				self.last_change_at = Some(now);
 				Ok(vec![])
 			}
+			Route::PersonNote {
+				thread,
+				named,
+				text,
+				..
+			} => {
+				let link = doc
+					.threads
+					.iter()
+					.find(|link| &link.id == thread)
+					.ok_or(Refusal::Unlinked)?;
+				let recipients = link.participants.iter().filter(|id| {
+					let wake = match &link.wake {
+						None | Some(crate::topology::Wake::All) => true,
+						Some(crate::topology::Wake::Named) => named.contains(id),
+						Some(crate::topology::Wake::Moderator(moderator)) => moderator == *id,
+					};
+					wake && self.members.contains_key(*id)
+				});
+				Ok(recipients
+					.map(|id| Notice {
+						recipient: Some(id.clone()),
+						messages: vec![text.clone()],
+					})
+					.collect())
+			}
+			Route::PlanProposed {
+				from,
+				proposal,
+				reason,
+			} => Ok(vec![Notice {
+				recipient: None,
+				messages: vec![format!(
+					"Task Plan proposal {proposal} from {from}.\n\n{reason}"
+				)],
+			}]),
 			Route::TopologyRequested {
 				from,
 				message,

@@ -1292,6 +1292,10 @@ enum NoticeOrigin<'a> {
 	System,
 }
 
+#[expect(
+	clippy::too_many_arguments,
+	reason = "The cause names the originating Journal event across the entire fan-out"
+)]
 async fn deliver_local(
 	access: &mut Access,
 	f: &Federation,
@@ -1550,25 +1554,35 @@ pub(super) async fn participate(
 		)
 		.await?;
 		if review["status"] == "reviewing" {
-			deliver_local(
-				access,
-				f,
-				state.state.sequence,
-				&mut state,
-				Notice {
-					recipient: None,
-					messages: vec![format!(
-						"Task Plan proposal {proposal} from {who}.\n\n{text}"
-					)],
-				},
-				&sender,
-				NoticeOrigin::Run(run.id),
-				format!(
-					"{}plan:{proposal}",
-					aidash_domain::run_input::TEAM_NOTICE_PREFIX
-				),
-			)
-			.await?;
+			let (event, notices) = state
+				.append(
+					&mut **access.tx,
+					JournalChange::Routed(Route::PlanProposed {
+						from: who.clone(),
+						proposal,
+						reason: text.into(),
+					}),
+					key.clone(),
+					Some(run.task_id),
+					chrono::Utc::now(),
+				)
+				.await?;
+			for notice in notices {
+				deliver_local(
+					access,
+					f,
+					event.sequence,
+					&mut state,
+					notice,
+					&sender,
+					NoticeOrigin::Run(run.id),
+					format!(
+						"{}plan:{proposal}",
+						aidash_domain::run_input::TEAM_NOTICE_PREFIX
+					),
+				)
+				.await?;
+			}
 		}
 		review["team_wait"] = json!(true);
 		review["wait_seconds"] = json!(3600);
@@ -2051,7 +2065,7 @@ pub(crate) async fn requester_note(
 	access: &mut Access,
 	f: &Federation,
 	root: Uuid,
-	message: &aidash_domain::Message,
+	message: &mut aidash_domain::Message,
 ) -> Result<bool> {
 	let Some(mut state) = saved(access, root).await? else {
 		return Ok(false);
@@ -2078,50 +2092,43 @@ pub(crate) async fn requester_note(
 			return Err(Error::Forbidden);
 		}
 	}
-	let mentions: std::collections::BTreeSet<_> = message
+	let named = message
 		.content
 		.split(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | '-' | '_'))
-		.filter_map(|word| word.strip_prefix('@'))
+		.filter_map(|word| word.strip_prefix('@').map(str::to_owned))
 		.collect();
-	let recipients = match &link.wake {
-		None | Some(topology::Wake::All) => link.participants.clone(),
-		Some(topology::Wake::Moderator(id)) => vec![id.clone()],
-		Some(topology::Wake::Named) => link
-			.participants
-			.iter()
-			.filter(|id| mentions.contains(id.as_str()))
-			.cloned()
-			.collect(),
-	};
-	for id in &recipients {
-		if !state.runtime.members.contains_key(id) {
-			continue;
-		}
+	let (event, notices) = state
+		.append(
+			&mut **access.tx,
+			JournalChange::Routed(Route::PersonNote {
+				message: message.id,
+				thread: name.clone(),
+				named,
+				text: message.content.clone(),
+			}),
+			format!("person-note:{}", message.id),
+			None,
+			chrono::Utc::now(),
+		)
+		.await?;
+	Message::record_routing(&mut **access.tx, message, &event).await?;
+	let delivered = !notices.is_empty();
+	for notice in notices {
+		let recipient = notice.recipient.as_ref().ok_or(Error::Forbidden)?;
+		let key = format!("team-person:{}:{recipient}", message.id);
 		deliver_local(
 			access,
 			f,
-			state.state.sequence,
+			event.sequence,
 			&mut state,
-			Notice {
-				recipient: Some(id.clone()),
-				messages: vec![message.content.clone()],
-			},
+			notice,
 			&message.sender,
 			NoticeOrigin::Requester(message),
-			format!("team-person:{}:{id}", message.id),
+			key,
 		)
 		.await?;
-		if let Some(receiver) = state.runtime.members.get(id).and_then(|m| m.run) {
-			crate::apps::identity::models::AuthorizationRunRead::record_sources(
-				&mut **access.tx,
-				receiver,
-				message.thread_id,
-				&[("message".into(), message.id)],
-			)
-			.await?;
-		}
 	}
-	Ok(!recipients.is_empty())
+	Ok(delivered)
 }
 
 pub(crate) async fn request_message(
