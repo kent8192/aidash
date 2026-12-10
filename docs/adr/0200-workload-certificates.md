@@ -1,5 +1,5 @@
 ---
-status: accepted, with two Workload identities pending owner confirmation (Q91)
+status: accepted
 ---
 
 # 0200. Each Workload proves its identity with a short-lived certificate
@@ -10,6 +10,10 @@ Each issuer keeps its own 24-hour issuing key in memory and renews it with 12 ho
 
 ## Cell boundaries
 
+Owner decision Q86 makes the API server shared across the Deployment. A Cell-bound Workload receives its own Cell database. Only the server and migration have access to the Cell Directory and multiple Cell databases.
+
+Owner decision Q92 assigns secret attachment to the application server on self-hosted installations and to the broker on Cloud and Dedicated. Egress owns admission, limits and recording. The self-hosted server authenticates Egress by Workload Certificate, checks the destination, attaches the Tenant Secret or OAuth credential and streams the upstream response. The server owns the encrypted store and OAuth recovery and refresh writes. If the attacher cannot serve the request, the gateway returns a broker-unavailable failure. Secret-free requests follow the ordinary Egress path.
+
 The issuer derives the Workload and permanent Cell name from a provisioned binding. Kubernetes validates a fresh projected token with TokenReview for the issuer's audience on every enrolment. Compose gives each starting Workload its own random enrolment key. A leaf request contains a signed public key. A request for a different binding fails.
 
 The subject contains the Workload as its CN. A Cell-bound identity also has the Cell as its OU and a DNS SAN of `<workload>.<cell>.workload.aidash.internal`. Deployment-wide server and migration identities omit the Cell. The issuing CA carries no name constraints. No Cell worker, gateway, Runner or maintenance process receives a signing key.
@@ -18,7 +22,7 @@ PostgreSQL checks the full DN against its Cell's login map. NATS maps DNS names 
 
 ## Managed maintenance identities
 
-**Pending owner confirmation (Q91).** Alongside server, worker, Runner, Egress gateway, Preview gateway and migration, the managed environment uses two additional Cell-bound identities.
+**Owner decision Q91.** Alongside server, worker, Runner, Egress gateway, Preview gateway and migration, the managed environment uses two additional Cell-bound identities.
 
 - `memory-recovery` backs up and prunes through `aidash_memory_recovery`. Its column grants allow the existing row locks, and the guard trigger prevents data changes.
 - `activity` reads the database as `aidash_observer` and calls `GET /v1/activity` on the Runner. Its permissions include neither NATS nor other Runner routes. The database statistics grant stays on the observer role.
