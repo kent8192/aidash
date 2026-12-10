@@ -211,9 +211,11 @@ where
 	}
 	async fn conductor_model(&mut self) -> Result<Option<aidash_domain::TaskModel>> {
 		let tenant = self.access.identity.tenant.clone();
-		super::conductor_model::read(&mut **self.access.tx, &tenant)
-			.await
-			.map_err(Into::into)
+		let mut selected = super::conductor_model::read(&mut **self.access.tx, &tenant).await?;
+		if let Some(model) = &mut selected {
+			crate::authorization::catalog::pin_task_model(&mut self.access, model).await?;
+		}
+		Ok(selected)
 	}
 	async fn receiver_resource(&mut self) -> Result<Resource> {
 		self.access

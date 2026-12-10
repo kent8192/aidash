@@ -36,6 +36,18 @@ pub trait CoreToolCatalog: Send + Sync {
 #[async_trait]
 pub trait DefinitionLookup: Send {
 	async fn definition(&mut self, id: &str, version: &str) -> Result<Entry>;
+	/// Resolve a new definition's selector under the writing Node's Catalog.
+	async fn latest_version(
+		&mut self,
+		reference: &aidash_domain::registry::EntityRef,
+		_kind: &str,
+	) -> Result<String> {
+		Err(crate::Error::Invalid(format!(
+			"{}@latest must be resolved on its writing Node",
+			reference.id
+		)))
+	}
+
 	/// The documents of a private Source that keep its Runs from starting:
 	/// still being extracted or cancelled (#1168). A lookup that stores no
 	/// extractions has none.
@@ -104,6 +116,11 @@ pub trait DefinitionWriter: DefinitionLookup {
 #[async_trait]
 pub trait RegistrationScope: DefinitionWriter {
 	async fn assign_id(&mut self, entry: &mut Entry, key: Option<Uuid>) -> Result<()>;
+	/// A saved result for this exact selector request, before selecting again.
+	async fn replay_selectors(&mut self, _entry: &Entry, _key: Uuid) -> Result<Option<Entry>> {
+		Ok(None)
+	}
+
 	/// Whether the requester may create this definition or version in its
 	/// Tenant (`registry.create`), decided in the same transaction as the write.
 	async fn authorize(&mut self, entry: &Entry) -> Result<()>;

@@ -986,7 +986,7 @@ pub(crate) async fn start_with(
 	)
 	.await?
 	.or_else(|| definition.task_model.clone());
-	let model = if let Some(model) = model {
+	let mut model = if let Some(model) = model {
 		model
 	} else {
 		let agent = catalog::entry(
@@ -1005,6 +1005,7 @@ pub(crate) async fn start_with(
 			reasoning_effort: None,
 		}
 	};
+	catalog::pin_task_model(access, &mut model).await?;
 	let goal = definition.invocation_goal();
 	let task_request = format!("{}\n\nProcedure: {}", description, definition.procedure);
 	access.require_thread(thread, "task.create").await?;

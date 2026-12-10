@@ -650,6 +650,7 @@ fn attachment_selection_tool(identity: &QualifiedRef, narrow: &Narrowing, node: 
 pub struct QualifiedRef {
 	pub registry_deployment: String,
 	pub id: String,
+	#[serde(default = "super::latest_version")]
 	pub version: String,
 }
 /// The immutable revisions published before Working Area file access was retired.
