@@ -103,7 +103,6 @@ async fn admit(
 	settings(scope, run).await?;
 	let binding = scope.binding_snapshot()?.operation(name)?.clone();
 	if binding.identity.registry_deployment != scope.local_node() {
-		tracing::warn!(target: "rig_1483", tool = name, run = %run.id, "file call refused: binding registry node is not local");
 		return Err(Error::Forbidden);
 	}
 	let current = scope
@@ -170,7 +169,7 @@ pub async fn invoke(
 			unfolded,
 		} = scope.scratch_source(run, named.as_deref()).await?
 		{
-			scope.authorize(&area, "file.read").await.inspect_err(|e| tracing::warn!(target: "rig_1483", run = %run.id, error = %e, "scratch read refused: file.read authorization"))?;
+			scope.authorize(&area, "file.read").await?;
 			let limits = scope.limits()?;
 			let mut value = if name == "file_read" {
 				pod_files::read(&context, parse(input)?, limits.read_bytes).await
@@ -369,11 +368,11 @@ async fn prepare_pod_file(
 ) -> Result<Prepared<PodFile>> {
 	Ok(Prepared::Call(match name {
 		"file_read" => {
-			scope.authorize(area, "file.read").await.inspect_err(|e| tracing::warn!(target: "rig_1483", run = %run.id, error = %e, "pod file refused: file.read authorization"))?;
+			scope.authorize(area, "file.read").await?;
 			PodFile::Read(parse(input.clone())?, scope.limits()?.read_bytes)
 		}
 		"file_search" => {
-			scope.authorize(area, "file.read").await.inspect_err(|e| tracing::warn!(target: "rig_1483", run = %run.id, error = %e, "pod file refused: file.read authorization"))?;
+			scope.authorize(area, "file.read").await?;
 			PodFile::Search(parse(input.clone())?, scope.limits()?)
 		}
 		"apply_patch" => {
