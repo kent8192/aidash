@@ -68,12 +68,21 @@ fn egress_isolation_at_server_start(
 	#[case] store: bool,
 	#[case] permitted: bool,
 ) {
-	let mut value = chart_profile();
-	if let Some(setting) = in_process {
-		value["egress"] = json!({"listen":"127.0.0.1:8950", "in_process":setting});
-	}
+	let value = match in_process {
+		Some(setting) => {
+			let mut value = chart_profile();
+			value["egress"] = json!({"listen":"127.0.0.1:8950", "in_process":setting});
+			value
+		}
+		// Exactly the capability profile in docker compose --profile dev config.
+		None => json!({"admission":true,"storage":"/var/lib/aidash/capabilities"}),
+	};
 	let runtime =
 		crate::capabilities::Runtime::new(serde_json::from_value(value).unwrap()).unwrap();
+	assert_eq!(
+		runtime.0.egress.as_ref().map(|gateway| gateway.in_process),
+		in_process
+	);
 	let result = runtime.require_egress_isolation(store);
 	assert_eq!(result.is_ok(), permitted);
 	if let Err(error) = result {
