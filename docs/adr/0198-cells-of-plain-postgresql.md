@@ -15,7 +15,7 @@ characters, starting with `default` for the original Cell. Workload
 Certificates carry this name in the subject OU and a DNS SAN, without
 certificate name constraints. Each Cell's PostgreSQL accepts that Cell's
 certificate names and the Deployment-wide server and migration names.
-Only API servers and the migration Job read the Directory and hold
+Only the Deployment's shared API servers and its migration Job read the Directory and hold
 in-process pools for several Cells. A worker, Runner, Preview gateway or
 Egress gateway connects to exactly one database, its own Cell's. NATS
 also belongs to one Cell.
@@ -27,10 +27,10 @@ Node-to-Node protocol through a shared API server, which resolves the
 destination in the Directory. In a single-Cell installation the Directory
 and the `default` Cell share a database.
 
-**Pending owner confirmation.** Deployment-scoped identities, Deployment
-Administrator grants and Marketplace offerings without a Tenant live
-beside the Cell Directory in the Deployment-wide database. Each database
-keeps its own migration ledger. This amends the scope of decision 23.
+Under decision 23, the Deployment-wide database holds the Cell Directory
+and records that belong to no Tenant. These include Deployment-scoped
+identities, Deployment Administrator grants and Marketplace offerings
+without a Tenant. Each database keeps its own migration ledger.
 
 People, policies, approvals and Registry data have a single authority in the
 Tenant's home Cell. A Node keeps its Threads, Runs, work queues and memory
