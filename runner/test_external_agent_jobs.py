@@ -294,6 +294,14 @@ def test_utf8_prompt_uses_the_worker_byte_budget(runner_endpoint):
     assert kube.executions[0][1] == item['job']
 
 
+def test_a_lone_surrogate_is_refused_as_a_bad_request(runner_endpoint):
+    kube, request = runner_endpoint
+    item = job()
+    item['job']['request']['text'] = '\ud800'
+    assert request('POST', '', item)[0] == 400
+    assert kube.executions == []
+
+
 def test_same_profile_waits_for_retirement_and_queued_jobs_can_cancel(runner_endpoint):
     kube, request = runner_endpoint
     kube.pause = True

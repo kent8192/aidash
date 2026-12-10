@@ -177,7 +177,12 @@ def validate_request(request, gateway_origin=None):
         if harness != 'claude_code' or call['operation'] not in ('prompt', 'recover_history'):
             raise Rejected(400, 'gateway is only supported for Claude Code prompt and history jobs')
         _validate_gateway(job['gateway'], gateway_origin=gateway_origin)
-    if len(worker_input(job)) > MAX_REQUEST:
+    try:
+        size = len(worker_input(job))
+    except UnicodeEncodeError:
+        # A lone surrogate decodes from JSON but cannot reach the worker as UTF-8.
+        raise Rejected(400, 'ACP job text must be valid Unicode') from None
+    if size > MAX_REQUEST:
         raise Rejected(413, 'ACP job size limit')
     selected = request.get('files', [])
     if selected and call['operation'] != 'prompt':
@@ -735,7 +740,7 @@ class ExternalAgentJobs:
             elif record['status'] == 'starting':
                 try:
                     outcome = self.dispatch(record)
-                except (KeyError, RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+                except (KeyError, RuntimeError, ValueError, OSError, Rejected, subprocess.SubprocessError):
                     dispatched = self.read(operation)['status'] == 'dispatching'
                     outcome = {'status': 'uncertain' if dispatched else 'failed',
                                'error': 'ACP dispatch interrupted' if dispatched else 'ACP sandbox unavailable'}
