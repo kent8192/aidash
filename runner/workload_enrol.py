@@ -125,6 +125,8 @@ def run(config, child_args):
                 next_attempt = expiry - margin
                 if child is None:
                     child_env = os.environ.copy()
+                    if role == 'egress-gateway':
+                        child_env.setdefault('AIDASH_SECRET_ATTACHER_HOST', config['host'])
                     if role in {'preview-gateway', 'egress-gateway'}:
                         # These processes expose no API session or transaction issuer.
                         child_env['REINHARDT_SECRET_KEY'] = secrets.token_hex(32)

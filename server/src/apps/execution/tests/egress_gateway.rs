@@ -13,6 +13,8 @@
 mod endpoint_fixtures;
 #[path = "support/native_database.rs"]
 mod native_database;
+#[path = "support/secret_attachment.rs"]
+mod secret_attachment;
 
 use aidash_application::tenant_secrets::{
 	Put, SecretCallGrant, SecretCalls, SecretRoute, Service as SecretService,
@@ -379,7 +381,7 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 	))
 	.await
 	.unwrap();
-	let store = Store::from_pool(pool, f.runtime.store.deployment.clone())
+	let store = Store::from_gateway_pool(pool.into(), f.runtime.store.deployment.clone())
 		.await
 		.unwrap();
 	Rig {
@@ -394,6 +396,7 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 }
 
 struct Gateway {
+	attacher: Option<tokio::task::JoinHandle<()>>,
 	address: SocketAddr,
 	stop: tokio::sync::watch::Sender<bool>,
 	task: tokio::task::JoinHandle<aidash_integrations::Result<()>>,
@@ -408,6 +411,9 @@ impl Gateway {
 	async fn stop(self) {
 		self.stop.send(true).unwrap();
 		self.task.await.unwrap().unwrap();
+		if let Some(task) = self.attacher {
+			task.abort();
+		}
 	}
 }
 
@@ -434,6 +440,7 @@ impl Rig {
 			stopping,
 		));
 		Gateway {
+			attacher: None,
 			address,
 			stop,
 			task,
@@ -451,14 +458,21 @@ impl Rig {
 				.collect::<HashMap<_, _>>(),
 			roots: vec![ca.to_vec()],
 		};
+		let (settings, attacher) = secret_attachment::listen(
+			&self._fixture.database.url,
+			self._fixture.runtime.clone(),
+			&upstreams,
+		)
+		.await;
 		let task = tokio::spawn(serve_with_test_upstreams(
 			listener,
 			self.scopes(),
-			GatewaySettings::default(),
+			settings,
 			stopping,
 			upstreams,
 		));
 		Gateway {
+			attacher: Some(attacher),
 			address,
 			stop,
 			task,
@@ -1202,6 +1216,9 @@ async fn a_revoked_run_cuts_its_external_service_response(#[future] endpoint: En
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sealed_secret_is_attached_by_the_broker_route(#[future] endpoint: EndpointFixture) {
 	let mut rig = rig(endpoint.await, space_settings(None)).await;
+	rig.store = rig
+		.store
+		.with_offering(aidash_domain::offering::Offering::Cloud);
 	let pki = pki();
 	let worker = MockServiceWorker::new();
 	worker.handle(
@@ -1265,4 +1282,78 @@ async fn a_sealed_secret_is_attached_by_the_broker_route(#[future] endpoint: End
 	rig.assert_no_record_holds(&[BROKER_TOKEN, QUERY, POD_AUTHORIZATION, SECRET])
 		.await;
 	worker.verify();
+}
+
+#[rstest]
+#[timeout(TEST_BOUND)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn egress_has_no_store_access_and_requires_the_server_for_secret_calls(
+	#[future] endpoint: EndpointFixture,
+) {
+	let rig = rig(endpoint.await, space_settings(None)).await;
+	assert!(rig.store.tenant_secrets.is_none() && rig.store.oauth_connections.is_none());
+	for table in [
+		"credential_store_resources",
+		"credential_store_versions",
+		"credential_store_keys",
+	] {
+		for privilege in [
+			"SELECT",
+			"INSERT",
+			"UPDATE",
+			"DELETE",
+			"TRUNCATE",
+			"REFERENCES",
+			"TRIGGER",
+		] {
+			let granted: bool =
+				sqlx::query_scalar("SELECT has_table_privilege(current_user, $1, $2)")
+					.bind(table)
+					.bind(privilege)
+					.fetch_one(rig.store.pool.driver())
+					.await
+					.unwrap();
+			assert!(!granted, "Egress has {privilege} on {table}");
+		}
+	}
+	let pki = pki();
+	let upstream = TlsUpstream::start(pki.server.clone()).await;
+	let mut gateway = rig
+		.gateway(&[(SERVICE_HOST, upstream.address)], &pki.ca)
+		.await;
+	let client = rig.client(&gateway, &pki.ca);
+	let url = format!(
+		"http://{}/{SERVICE}/tiles/1",
+		aidash_domain::egress::SERVICES_HOST
+	);
+	rig.secrets
+		.put(
+			TENANT,
+			SECRET_NAME,
+			Put {
+				expected_revision: 1,
+				value: None,
+				hosts: Some(vec![FORBIDDEN_HOST.into()]),
+			},
+			"alice",
+		)
+		.await
+		.unwrap();
+	let refused = client.get(&url).send().await.unwrap();
+	assert_eq!(refused.status(), 424);
+	assert_eq!(
+		refused.json::<Value>().await.unwrap()["error"],
+		"secret_unavailable"
+	);
+	let server = gateway.attacher.take().unwrap();
+	server.abort();
+	assert!(server.await.unwrap_err().is_cancelled());
+	let unavailable = client.get(&url).send().await.unwrap();
+	assert_eq!(unavailable.status(), 503);
+	assert_eq!(
+		unavailable.json::<Value>().await.unwrap()["error"],
+		"broker_unavailable"
+	);
+	assert!(upstream.requests().is_empty());
+	gateway.stop().await;
 }

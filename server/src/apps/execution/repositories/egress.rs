@@ -6,6 +6,7 @@
 //! boundary (ADR 0136). A service is usable when it is on the Scratch Space and
 //! a Catalog Approval for the Space's Node, limited to no subjects or Agents,
 //! covers one of its versions; the newest such version is used.
+pub(crate) mod attachment;
 use super::super::capabilities::models::egress::{RequestRecord, RunRevocation};
 use crate::apps::identity::models::AuthorizationCatalog;
 use crate::apps::identity::repositories::{node_deletions, tenant_deletions};
@@ -192,6 +193,19 @@ pub(crate) async fn admit_external_agent_gateway(
 		return Err(aidash_application::Error::Forbidden);
 	}
 	require_active_external_agent_operation(store, operation_id, &tenant, Some(&subject)).await?;
+	if store.server_attaches_secrets() {
+		return Ok(ExternalAgentGatewayAdmission {
+			operation_id,
+			tenant,
+			expires_at: chrono::DateTime::from_timestamp(exp, 0).ok_or(Error::Forbidden)?,
+			destination: store.keyless.destination(CLAUDE_API_ORIGIN)?,
+			credential: None,
+			attach: Attach::Header {
+				name: "x-api-key".into(),
+			},
+			route: None,
+		});
+	}
 	let tenant_secrets = store
 		.tenant_secrets
 		.as_ref()
@@ -626,7 +640,9 @@ impl ServiceSecrets {
 		)
 		.await?;
 		let key = format!("{service}@{}", entry.version);
-		let (credential, route, secret) = if let Some(resource) = &definition.oauth_connection {
+		let (credential, route, secret) = if store.server_attaches_secrets() {
+			(None, None, None)
+		} else if let Some(resource) = &definition.oauth_connection {
 			match self
 				.connection_material(&mut tx, &scope.id, run, resource, &definition)
 				.await

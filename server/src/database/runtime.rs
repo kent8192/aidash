@@ -20,6 +20,7 @@ use sqlx::Executor as _;
 use std::time::Duration;
 
 /// Each API or worker process constructs one set and clones the pool handles.
+#[derive(Clone)]
 pub(crate) struct ProcessPools {
 	pub work: Pool,
 	pub control: Pool,

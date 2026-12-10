@@ -799,8 +799,17 @@ class ChartsTest(unittest.TestCase):
         postgres = {'fingerprint_key': {'env': 'AIDASH_PROVIDER_FINGERPRINT_KEY'},
                     'store': {'kind': 'postgres', 'master_key': {'env': 'AIDASH_PROVIDER_STORE_MASTER_KEY'}},
                     'broker': None, 'tenant_secret_broker': None}
-        # Self-hosted reads Tenant Secrets directly, so egress needs no broker.
-        render(self.aidash, dict(self.base, execution=execution, providerCredentials={'settings': postgres}))
+        for descriptor in (postgres, 'postgres'):
+            objects = render(self.aidash, dict(self.base, execution=execution, providerCredentials={'settings': descriptor}))
+            spec = select(objects, 'Deployment', '-egress')['spec']['template']['spec']
+            self.assertFalse(any(v['name'] == 'provider-credentials' for v in spec['volumes']))
+            env = {e['name']: e for e in spec['containers'][0]['env']}
+            for name in ('AIDASH_PROVIDER_STORE_MASTER_KEY', 'AIDASH_PROVIDER_CREDENTIAL_SETTINGS'):
+                self.assertNotIn(name, env)
+            self.assertTrue(env['AIDASH_SECRET_ATTACHER_HOST']['value'].endswith('-backend'))
+            service = select(objects, 'Service', '-backend')['spec']
+            self.assertEqual(service['selector']['app.kubernetes.io/component'], 'server')
+            self.assertIn(8444, [p['port'] for p in service['ports']])
         store = {'kind': 'secret_manager', 'byok_project_id': 'aidash-byok-1', 'environment_id': 'pr-1'}
         tenant = {'endpoint': 'https://tenant-broker.run.app', 'issuer': 'aidash-server',
                   'audience': 'pr-1-tsec', 'kid': 'server-key-1'}

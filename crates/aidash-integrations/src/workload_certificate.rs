@@ -40,3 +40,44 @@ pub fn current() -> Result<()> {
 		.map_err(|_| Error::Conflict("Workload Certificate unavailable".into()))?;
 	require_current(&chain)
 }
+
+pub(crate) async fn http_client(
+	directory: &std::path::Path,
+	host: &str,
+	port: u16,
+	connect_host: Option<&str>,
+) -> Result<reqwest::Client> {
+	let unavailable =
+		|_| Error::Conflict("RUNTIME_UNAVAILABLE: Workload certificate unavailable".into());
+	let trust = tokio::fs::read(directory.join("ca.pem"))
+		.await
+		.map_err(unavailable)?;
+	let mut pem = tokio::fs::read(directory.join("tls.crt"))
+		.await
+		.map_err(unavailable)?;
+	crate::workload_certificate::require_current(&pem)?;
+	pem.extend(
+		tokio::fs::read(directory.join("tls.key"))
+			.await
+			.map_err(unavailable)?,
+	);
+	let mut builder = reqwest::Client::builder()
+		.no_proxy()
+		.https_only(true)
+		.redirect(reqwest::redirect::Policy::none())
+		.tls_certs_only(reqwest::Certificate::from_pem_bundle(&trust).map_err(crate::http_error)?)
+		.identity(reqwest::Identity::from_pem(&pem).map_err(crate::http_error)?);
+	if let Some(route) = connect_host {
+		let addresses = tokio::net::lookup_host((route, port))
+			.await
+			.map_err(unavailable)?
+			.collect::<Vec<_>>();
+		if addresses.is_empty() {
+			return Err(Error::Invalid(
+				"Workload service address is unavailable".into(),
+			));
+		}
+		builder = builder.resolve_to_addrs(host, &addresses);
+	}
+	builder.build().map_err(crate::http_error)
+}

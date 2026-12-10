@@ -1,5 +1,6 @@
 //! The HTTPS issuer owns no database connection. Provisioning binds the authenticated
 //! ServiceAccount or Compose start key to the only identity it may request.
+pub(super) mod attachment;
 mod certificates;
 mod listener;
 

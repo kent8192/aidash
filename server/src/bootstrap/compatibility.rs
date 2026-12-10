@@ -82,6 +82,7 @@ pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {
 		},
 	)
 	.await?;
+	let _attacher = super::workload::attachment::start(&settings, &federation).await?;
 	let protection =
 		reinhardt::Depends::<crate::http::Protection>::resolve_from_registry(&context, true)
 			.await
@@ -210,6 +211,14 @@ fn configure_egress_broker(
 	settings: &crate::apps::identity::serializers::provider_credentials::Settings,
 ) -> Result<()> {
 	use crate::apps::identity::serializers::provider_credentials::StoreConfig;
+	if store.server_attaches_secrets() {
+		if std::env::var_os("AIDASH_PROVIDER_STORE_MASTER_KEY").is_some()
+			|| settings.store.is_some()
+		{
+			return Err(Error::Invalid("self-hosted Egress uses the server for secret attachment; remove the store configuration and key from the gateway".into()));
+		}
+		return Ok(());
+	}
 	let Some(StoreConfig::Enterprise(fields)) = &settings.store else {
 		return Ok(());
 	};

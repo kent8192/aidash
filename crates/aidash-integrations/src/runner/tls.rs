@@ -40,41 +40,12 @@ impl RunnerTls {
 		{
 			return Err(invalid());
 		}
-		let unavailable =
-			|_| Error::Conflict("RUNTIME_UNAVAILABLE: Workload certificate unavailable".into());
-		let trust = tokio::fs::read(self.directory.join("ca.pem"))
-			.await
-			.map_err(unavailable)?;
-		let mut pem = tokio::fs::read(self.directory.join("tls.crt"))
-			.await
-			.map_err(unavailable)?;
-		crate::workload_certificate::require_current(&pem)?;
-		pem.extend(
-			tokio::fs::read(self.directory.join("tls.key"))
-				.await
-				.map_err(unavailable)?,
-		);
-		let mut builder = reqwest::Client::builder()
-			.no_proxy()
-			.https_only(true)
-			.redirect(reqwest::redirect::Policy::none())
-			.tls_certs_only(
-				reqwest::Certificate::from_pem_bundle(&trust).map_err(crate::http_error)?,
-			)
-			.identity(reqwest::Identity::from_pem(&pem).map_err(crate::http_error)?);
-		if let Some(route) = &self.connect_host {
-			let addresses = tokio::net::lookup_host((
-				route.as_str(),
-				url.port_or_known_default().unwrap_or(443),
-			))
-			.await
-			.map_err(unavailable)?
-			.collect::<Vec<_>>();
-			if addresses.is_empty() {
-				return Err(invalid());
-			}
-			builder = builder.resolve_to_addrs(host, &addresses);
-		}
-		builder.build().map_err(crate::http_error)
+		crate::workload_certificate::http_client(
+			&self.directory,
+			host,
+			url.port_or_known_default().unwrap_or(443),
+			self.connect_host.as_deref(),
+		)
+		.await
 	}
 }

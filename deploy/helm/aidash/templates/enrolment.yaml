@@ -33,7 +33,8 @@ metadata: { name: {{ .Release.Name }}-workload-issuer }
 spec:
   publishNotReadyAddresses: true
   selector: { aidash.run/workload-issuer: {{ .Release.Name | quote }} }
-  ports: [{ name: enrolment, port: 8443, targetPort: 8443 }]
+  ports:
+    - { name: enrolment, port: 8443, targetPort: 8443 }
 {{- if .Values.backendIngress.podSelectors }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -45,6 +46,9 @@ spec:
   ingress:
     - from: [{ podSelector: {} }]
       ports: [{ port: 8443, protocol: TCP }]
+    - from:
+        - podSelector: { matchLabels: {{ include "aidash.egressSelector" . }} }
+      ports: [{ port: 8444, protocol: TCP }]
 {{- end }}
 ---
 apiVersion: v1

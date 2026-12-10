@@ -92,6 +92,7 @@ pub struct Store {
 	pub(crate) scratch_upload_slots: std::sync::Arc<tokio::sync::Semaphore>,
 	pub deployment: aidash_domain::nodes::DeploymentId,
 	pub offering: aidash_domain::offering::Offering,
+	standalone_gateway: bool,
 	pub semantic_client: reqwest::Client,
 	/// Model and embedding clients: `semantic_client` for Provider Catalog
 	/// endpoints and permitted private origins, a public-only one for every
@@ -557,7 +558,7 @@ impl Store {
 		.await
 	}
 
-	pub(crate) async fn from_gateway_pool(
+	pub async fn from_gateway_pool(
 		pool: Pool,
 		deployment: aidash_domain::nodes::DeploymentId,
 	) -> Result<Self> {
@@ -573,6 +574,7 @@ impl Store {
 		// Standalone gateways share one pool across all handles, including
 		// derived runtimes. They do not run the execution worker.
 		store.process_recovery_pool = Some(store.pool.clone());
+		store.standalone_gateway = true;
 		Ok(store)
 	}
 
@@ -623,6 +625,7 @@ impl Store {
 			scratch_upload_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(SCRATCH_UPLOADS)),
 			deployment,
 			offering: aidash_domain::offering::Offering::SelfHosted,
+			standalone_gateway: false,
 			semantic_client: provider_clients.direct.clone(),
 			provider_clients,
 			plugin_sessions: plugin_sessions(&keyless, &tool_clients),
@@ -710,6 +713,9 @@ impl Store {
 	) -> Self {
 		self.data_protection_floor = floor;
 		self
+	}
+	pub(crate) fn server_attaches_secrets(&self) -> bool {
+		self.standalone_gateway && self.offering == aidash_domain::offering::Offering::SelfHosted
 	}
 	pub fn with_offering(mut self, offering: aidash_domain::offering::Offering) -> Self {
 		self.offering = offering;
@@ -830,6 +836,7 @@ impl Store {
 			scratch_upload_slots: self.scratch_upload_slots.clone(),
 			deployment: self.deployment.clone(),
 			offering: self.offering,
+			standalone_gateway: self.standalone_gateway,
 			semantic_client: self.semantic_client.clone(),
 			provider_clients: self.provider_clients.clone(),
 			tool_clients: self.tool_clients.clone(),
@@ -914,6 +921,7 @@ impl Store {
 				.with_dashboard_policy(self.control_pool.dashboard_policy()),
 			deployment: self.deployment.clone(),
 			offering: self.offering,
+			standalone_gateway: self.standalone_gateway,
 			semantic_client: self.semantic_client.clone(),
 			provider_clients: self.provider_clients.clone(),
 			tool_clients: self.tool_clients.clone(),

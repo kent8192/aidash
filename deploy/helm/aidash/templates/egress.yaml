@@ -4,7 +4,7 @@
 {{- $_ := include "aidash.egressSettings" . -}}
 {{- $profile := include "aidash.capabilityProfile" . -}}
 {{- $provider := "" -}}
-{{- if not (kindIs "invalid" .Values.providerCredentials.settings) -}}
+{{- if and (kindIs "map" .Values.providerCredentials.settings) (eq (get (.Values.providerCredentials.settings.store | default dict) "kind") "secret_manager") -}}
 {{- $provider = include "aidash.providerCredentials" . -}}
 {{- end -}}
 {{- $app := printf "%s-aidash" .Release.Name -}}
@@ -88,6 +88,7 @@ spec:
           env:
             - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $ "role" "aidash_egress") | quote }} }
             - { name: AIDASH_DEPLOYMENT_ID, value: {{ $.Values.deployment.id | quote }} }
+            - { name: AIDASH_SECRET_ATTACHER_HOST, value: {{ printf "%s-backend" $.Release.Name | quote }} }
             - { name: AIDASH_EGRESS_IP_GROUP, value: {{ $group | quote }} }
             - { name: AIDASH_CAPABILITY_PROFILE, value: /etc/aidash/capability-profile/profile.json }
             {{- include "aidash.telemetryEnv" (dict "root" $ "service" "aidash-egress" "metricExportIntervalMs" $.Values.telemetry.metricExportIntervalMs) | nindent 12 }}

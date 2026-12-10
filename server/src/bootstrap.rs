@@ -23,6 +23,7 @@ pub mod build;
 /// Assemble management adapters before any runtime settings are resolved.
 pub mod management;
 pub(crate) mod workload;
+pub use workload::attachment::serve as serve_secret_attachment;
 
 pub fn management_commands() -> reinhardt::commands::CommandRegistry {
 	let mut registry = reinhardt::commands::CommandRegistry::new();
@@ -344,6 +345,7 @@ impl EgressGateway {
 				.with_prices(config.egress_prices),
 			),
 			settings: aidash_integrations::egress::GatewaySettings {
+				attacher: Default::default(),
 				memory_limit_bytes: egress.memory_limit_bytes,
 				group,
 				tenant_groups: egress.tenant_groups.clone(),
@@ -394,6 +396,9 @@ impl RuntimeTasks {
 			&& let Some(egress) = &federation.store.capabilities.0.egress
 			&& egress.in_process
 		{
+			if federation.store.offering == aidash_domain::offering::Offering::SelfHosted {
+				return Err(Error::Invalid("self-hosted Egress requires the separate egress-gateway Workload and in_process=false".into()));
+			}
 			let gateway = EgressGateway::bind(&federation.store, &federation.config, None).await?;
 			tasks.spawn_service(
 				"egress gateway",
