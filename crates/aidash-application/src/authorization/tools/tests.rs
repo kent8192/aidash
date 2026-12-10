@@ -521,6 +521,8 @@ impl AgentToolScope for Scope<'_> {
 			description: String::new(),
 			status: TaskStatus::Open,
 			goal: None,
+			outcome: None,
+			outcome_reason: None,
 			requirements: json!({}),
 			owner: None,
 			created_by: "saved creator".into(),

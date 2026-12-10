@@ -89,13 +89,14 @@ pub struct PodOperation {
 	pub run_finished: bool,
 	/// Cancellation was requested or completed. Background work stops too.
 	pub run_cancelled: bool,
+	/// The Deployment restarted with capability admission off (the rollback
+	/// contract): reconciliation stops this active operation.
+	pub admission_disabled: bool,
 }
 
 /// The capability worker's view of Pod operations. Every call commits on its own.
 #[async_trait]
 pub trait PodOperationRepository: Send + Sync {
-	fn admission_enabled(&self) -> bool;
-
 	/// Active Pod operations, oldest update first, at most a small batch.
 	async fn pending(&self) -> Result<Vec<Uuid>>;
 	async fn load(&self, id: Uuid) -> Result<PodOperation>;

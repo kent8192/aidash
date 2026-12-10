@@ -177,7 +177,7 @@ fn declared_mixed_sources_place_independently_and_defaults_keep_request_bytes() 
 			window: 100_000,
 			instructions: "trusted instructions",
 			tools: &[],
-			max_output_tokens: 128,
+			reply_room: 128,
 			projection: &projection,
 			estimate: crate::provider::estimate::EstimateSnapshot::conservative(0),
 		};
@@ -285,7 +285,7 @@ fn final_budget_drops_optional_envelopes_without_treating_equal_history_as_deliv
 			window: 12_000,
 			instructions: "trusted instructions",
 			tools: &[],
-			max_output_tokens: 128,
+			reply_room: 128,
 			projection: &projection,
 			estimate: crate::provider::estimate::EstimateSnapshot::conservative(0),
 		};

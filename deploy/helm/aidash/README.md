@@ -63,7 +63,13 @@ renders a NetworkPolicy so that only the listed same-namespace Pods (for example
 `{aidash.run/edge: env}`) and this release's frontend reach the server on 8080;
 any other Pod in that range then cannot claim a client address.
 
-`providerCredentials.settings` takes the managed Provider Credential descriptor
+The default `providerCredentials.settings: postgres` uses the encrypted PostgreSQL
+Store. Provision independent `AIDASH_PROVIDER_STORE_MASTER_KEY` and
+`AIDASH_PROVIDER_FINGERPRINT_KEY` entries in the Secret named by
+`existingSecret`, or in both role-specific Secrets. The chart requires a Secret
+reference for each role. Self-hosted subjects can then connect a ChatGPT plan.
+
+As an override, `providerCredentials.settings` takes the managed Provider Credential descriptor
 `{fingerprint_key, store, broker, tenant_secret_broker}`, never key material. The
 chart validates it (a Secret Manager Store with its BYOK project and Environment,
 the fingerprint key referenced as `AIDASH_PROVIDER_FINGERPRINT_KEY`, and any

@@ -77,7 +77,7 @@ async fn existing_provider_reloads_each_send_and_refuses_a_model_absent_from_the
 		endpoint,
 		signed: Mutex::new(vec![]),
 	});
-	let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","provider_credential":"openrouter","endpoint":"https://openrouter.ai/api/v1","model_id":"vendor/model","context_window":8192,"max_output_tokens":256,"modalities":["text"],"cost":{},"streaming":false})).unwrap();
+	let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","provider_credential":"openrouter","endpoint":"https://openrouter.ai/api/v1","model_id":"vendor/model","context_window":8192,"provider_max_output_tokens":256,"modalities":["text"],"cost":{},"streaming":false})).unwrap();
 	config.wire_api = wire_api;
 	let tenant = format!("current-policy-{wire_api:?}");
 	let provider = crate::inference::provider(
@@ -239,7 +239,7 @@ async fn provider_tools_reload_current_policy_and_refuse_every_level_above_no_re
 	let _server = Server(tokio::spawn(async move {
 		axum::serve(listener, app).await.unwrap();
 	}));
-	let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","provider_credential":"openrouter","endpoint":"https://openrouter.ai/api/v1","model_id":"vendor/model","context_window":8192,"max_output_tokens":256,"modalities":["text"],"cost":{},"streaming":false})).unwrap();
+	let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","provider_credential":"openrouter","endpoint":"https://openrouter.ai/api/v1","model_id":"vendor/model","context_window":8192,"provider_max_output_tokens":256,"modalities":["text"],"cost":{},"streaming":false})).unwrap();
 	config.wire_api = wire_api;
 	let provider = crate::inference::provider(
 		crate::semantic::clients().unwrap(),

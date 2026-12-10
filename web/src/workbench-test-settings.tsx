@@ -19,8 +19,6 @@ import { Alert, Check, Hint, Loading } from "./components/patterns";
 
 const LIMITS = [
   "max_input_bytes",
-  "max_output_tokens",
-  "max_total_tokens",
   "max_steps",
   "max_duration_secs",
   "max_concurrent",
@@ -30,8 +28,6 @@ const LIMITS = [
 
 const MINIMUMS: TestLimitCeilings = {
   max_input_bytes: 1024,
-  max_output_tokens: 64,
-  max_total_tokens: 256,
   max_steps: 1,
   max_duration_secs: 5,
   max_concurrent: 1,

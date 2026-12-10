@@ -14,6 +14,10 @@ pub struct CapacityLimitsInput {
 	/// The largest Scratch Space capacity a Tenant may set, in bytes.
 	#[serde(default)]
 	pub scratch_capacity_bytes: Option<u64>,
+	#[serde(default)]
+	pub completion_attachment_files: Option<u64>,
+	#[serde(default)]
+	pub completion_attachment_bytes: Option<u64>,
 	/// The revision this change was made against; 0 when there is no row yet.
 	pub expected_revision: i64,
 }
@@ -25,6 +29,8 @@ pub struct CapacityLimitsRow {
 	pub tenant: Option<String>,
 	pub retained_bytes: Option<u64>,
 	pub scratch_capacity_bytes: Option<u64>,
+	pub completion_attachment_files: Option<u64>,
+	pub completion_attachment_bytes: Option<u64>,
 	/// 0 while nothing is stored.
 	pub revision: i64,
 }
@@ -37,6 +43,8 @@ pub struct CapacityLimitsList {
 	/// `[deployment] scratch_capacity_bytes`, used when no row sets a Scratch
 	/// Space ceiling.
 	pub file_scratch_capacity_bytes: Option<u64>,
+	pub file_completion_attachment_files: u64,
+	pub file_completion_attachment_bytes: u64,
 }
 
 /// `DELETE /api/capacity-limits/tenants/{tenant}`: the Tenant follows the

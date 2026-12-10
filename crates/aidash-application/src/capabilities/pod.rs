@@ -566,25 +566,24 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 		}
 		return Ok(());
 	}
-	let admission_enabled = repository.admission_enabled();
-	if operation.state == "prepared" && !admission_enabled {
-		let mut result = refused(
-			&operation,
-			"CAPABILITIES_DISABLED",
-			"Capability admission is disabled.",
-		);
-		result["termination_confirmed"] = json!(true);
-		repository
-			.save(operation.id, "prepared", "cancelled", &result)
-			.await?;
-		return Ok(());
-	}
-	if operation.state == "prepared" && (operation.run_finished || operation.run_cancelled) {
-		let mut result = refused(
-			&operation,
-			"RUN_NOT_ACTIVE",
-			"The Run finished before the command started.",
-		);
+	if operation.state == "prepared"
+		&& (operation.run_finished || operation.run_cancelled || operation.admission_disabled)
+	{
+		let mut result = if operation.admission_disabled
+			&& !(operation.run_finished || operation.run_cancelled)
+		{
+			refused(
+				&operation,
+				"CAPABILITIES_DISABLED",
+				"Capability admission was turned off before the command started.",
+			)
+		} else {
+			refused(
+				&operation,
+				"RUN_NOT_ACTIVE",
+				"The Run finished before the command started.",
+			)
+		};
 		result["termination_confirmed"] = json!(true);
 		repository
 			.save(operation.id, "prepared", "cancelled", &result)
@@ -727,16 +726,17 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 		}
 		"submitted"
 			if dispatch_pending
-				&& admission_enabled
 				&& !operation.run_finished
-				&& !operation.run_cancelled =>
+				&& !operation.run_cancelled
+				&& !operation.admission_disabled =>
 		{
 			submit(repository, &operation, &context).await
 		}
 		"cancelling" | "submitted" | "running" => {
-			let stopping = !admission_enabled
-				|| operation.state == "cancelling"
+			// Admission turned off stops active work too (the rollback contract).
+			let stopping = operation.state == "cancelling"
 				|| operation.run_cancelled
+				|| operation.admission_disabled
 				|| (operation.run_finished && operation.input["background"] != true);
 			if operation.run_cancelled {
 				context

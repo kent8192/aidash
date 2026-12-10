@@ -189,7 +189,8 @@ class CampaignBoundaryTest(unittest.TestCase):
                 for name in settings["corpus_models"]:
                     ref = f"{route}-{name}@1.0.0"
                     mapping[name] = ref
-                    models[ref] = dict(self.corpus["models"][name], provider="openrouter",
+                    models[ref] = dict(context_window=self.corpus["models"][name]["context_window"],
+                        provider_max_output_tokens=self.corpus["models"][name]["max_output_tokens"], provider="openrouter",
                         provider_credential="openrouter", provider_route={"tag": settings["provider_tag"]},
                         model_id=settings["upstream_model"], reasoning_effort="medium",
                         request_estimator="bytes", cache_mode=settings["cache_mode"])

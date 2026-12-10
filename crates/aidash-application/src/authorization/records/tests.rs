@@ -44,6 +44,8 @@ fn scope() -> Scope {
 			description: "description".into(),
 			status: TaskStatus::Open,
 			goal: None,
+			outcome: None,
+			outcome_reason: None,
 			requirements: json!({}),
 			owner: None,
 			created_by: "saved-author".into(),
@@ -237,6 +239,8 @@ impl ChildSummaryScope for Scope {
 			.filter(|row| after.is_none_or(|after| row.0 > after))
 			.take(100)
 			.map(|row| ChildTaskRecord {
+				outcome: None,
+				outcome_reason: None,
 				revision: 0,
 				id: row.0,
 				title: format!("task {}", row.0),

@@ -45,20 +45,6 @@ fn exact_provider(description: &Description, usage: &Usage) -> Result<()> {
 			{
 				return Err(Error::Forbidden);
 			}
-			// The signed operation does not identify a bank. Enforce every
-			// matching bank's cap until that boundary carries an exact bank.
-			let cap = native
-				.banks
-				.iter()
-				.filter(|bank| bank.roles.contains(&usage.provider))
-				.map(|bank| bank.max_model_tokens)
-				.min()
-				.ok_or(Error::Forbidden)?;
-			if usage.reserved_tokens <= 0
-				|| !usize::try_from(usage.reserved_tokens).is_ok_and(|amount| amount <= cap)
-			{
-				return Err(Error::RemoteSemantic(Failure::Allowance));
-			}
 		}
 		Purpose::Embedding => {
 			let Binding::RequiredHome { embedding, .. } = &description.semantic else {
@@ -99,26 +85,6 @@ fn exact_provider(description: &Description, usage: &Usage) -> Result<()> {
 				|| usage.provider.configuration_digest
 					!= aidash_domain::registry::rules::digest(&definition.metadata.config)
 			{
-				return Err(Error::Forbidden);
-			}
-			let config: aidash_domain::model::ModelConfig =
-				aidash_domain::model::ModelConfig::from_stored(definition.metadata.config.clone())?;
-			let valid = if usage.purpose == Purpose::Summary {
-				let policy = aidash_domain::context::policy::Effective::of(None);
-				let max = policy.summary_tokens(config.context_window).map(|tokens| {
-					tokens.min(config.provider_max_output_tokens.unwrap_or(u32::MAX))
-				});
-				let output = usage
-					.reserved_tokens
-					.checked_sub(config.context_window as i64);
-				output.is_some_and(|output| {
-					output > 0 && max.is_some_and(|max| output <= i64::from(max))
-				})
-			} else {
-				usage.reserved_tokens
-					== (config.context_window + config.output_token_limit() as usize) as i64
-			};
-			if !valid {
 				return Err(Error::Forbidden);
 			}
 		}
@@ -196,8 +162,6 @@ pub async fn reserve(
 				|| operation.grant_id != input.usage.grant_id
 				|| operation.admission_id != input.usage.admission_id
 				|| operation.home_node != source
-				|| (input.usage.purpose == Purpose::Embedding
-					&& input.usage.reserved_tokens != (operation.query.len() + 1024) as i64)
 			{
 				return Err(Error::Forbidden);
 			}
@@ -278,10 +242,8 @@ pub async fn finalize(
 	if input.usage.dispatcher_node != aidash_domain::nodes::deployment_of(source) {
 		return Err(Error::Forbidden);
 	}
-	match settlement::finalize(repository, &input.usage, &input.result).await {
-		Ok(()) | Err(Error::RemoteSemantic(Failure::ProviderContract)) => Ok(true),
-		Err(error) => Err(error),
-	}
+	settlement::finalize(repository, &input.usage, &input.result).await?;
+	Ok(true)
 }
 
 pub struct Admission<'a> {
@@ -289,7 +251,6 @@ pub struct Admission<'a> {
 	pub attempt: Uuid,
 	pub purpose: Purpose,
 	pub input_digest: String,
-	pub amount: i64,
 }
 
 /// The caller suspends its worker lease before any Home RPC. Local reservation
@@ -363,7 +324,6 @@ pub async fn admit(
 			purpose: request.purpose,
 			provider,
 			input_digest: request.input_digest,
-			reserved_tokens: request.amount,
 		},
 		boundary: json!(StepBoundary {
 			step: run.step,

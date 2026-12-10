@@ -25,32 +25,20 @@ impl Budget {
 	fn new(bounds: &Bounds) -> Self {
 		Self(Allowance {
 			calls: bounds.max_model_calls,
-			tokens: bounds.max_model_tokens,
-			cost_micros: bounds.max_cost_micros,
 		})
 	}
 	fn allowance(&self) -> Result<Allowance> {
-		if self.0.calls == 0 || self.0.tokens == 0 || self.0.cost_micros == 0 {
+		if self.0.calls == 0 {
 			return Err(Error::Invalid("memory model budget exhausted".into()));
 		}
 		Ok(self.0)
 	}
-	fn charge(&mut self, usage: Usage) -> Result<()> {
+	fn charge(&mut self) -> Result<()> {
 		self.0.calls = self
 			.0
 			.calls
 			.checked_sub(1)
 			.ok_or_else(|| Error::Invalid("memory model call budget exceeded".into()))?;
-		self.0.tokens = self
-			.0
-			.tokens
-			.checked_sub(usage.tokens)
-			.ok_or_else(|| Error::Invalid("memory model token budget exceeded".into()))?;
-		self.0.cost_micros = self
-			.0
-			.cost_micros
-			.checked_sub(usage.cost_micros)
-			.ok_or_else(|| Error::Invalid("memory model cost budget exceeded".into()))?;
 		Ok(())
 	}
 }
@@ -154,7 +142,7 @@ impl Engine<'_> {
 				budget.allowance()?,
 			)
 			.await?;
-		budget.charge(output.usage)?;
+		budget.charge()?;
 		let admitted = output.output.admit(evidence, &self.policy.bounds)?;
 		for dropped in &admitted.dropped {
 			tracing::warn!(
@@ -325,7 +313,7 @@ impl Engine<'_> {
 					budget.allowance()?,
 				)
 				.await?;
-			budget.charge(output.usage)?;
+			budget.charge()?;
 			output.output
 		} else {
 			scope
@@ -367,7 +355,7 @@ impl Engine<'_> {
 				budget.allowance()?,
 			)
 			.await?;
-		budget.charge(selection.usage)?;
+		budget.charge()?;
 		let selected = consolidation::select(
 			&mandatory,
 			&candidates,
@@ -469,7 +457,7 @@ impl Engine<'_> {
 				budget.allowance()?,
 			)
 			.await?;
-		budget.charge(result.usage)?;
+		budget.charge()?;
 		let mut content = result.output;
 		content.validate(&self.policy.bounds)?;
 		if content.kind != kind
@@ -559,7 +547,7 @@ impl Engine<'_> {
 			.await
 		{
 			Ok(Some(output)) => {
-				budget.charge(output.usage)?;
+				budget.charge()?;
 				if output.output.len() > limit
 					|| output.output.iter().any(|id| !allowed.contains(id))
 				{
@@ -660,7 +648,7 @@ impl Engine<'_> {
 					budget.allowance()?,
 				)
 				.await?;
-			budget.charge(output.usage)?;
+			budget.charge()?;
 			output.output
 		} else if self.policy.thread_index_embedding {
 			// Boxed: recall runs deep inside worker turns, and this optional
@@ -721,18 +709,14 @@ impl Engine<'_> {
 		let allowance = if uses_model {
 			budget.allowance()?
 		} else {
-			Allowance {
-				calls: 0,
-				tokens: 0,
-				cost_micros: 0,
-			}
+			Allowance { calls: 0 }
 		};
 		let ranked = self
 			.models
 			.rerank(&self.policy.reranker, &query.text, &candidates, allowance)
 			.await?;
 		if uses_model {
-			budget.charge(ranked.usage)?;
+			budget.charge()?;
 		} else if ranked.usage.tokens != 0 || ranked.usage.cost_micros != 0 {
 			return Err(Error::Invalid("local reranker reported model usage".into()));
 		}
@@ -885,7 +869,7 @@ impl Engine<'_> {
 					budget.allowance()?,
 				)
 				.await?;
-			budget.charge(output.usage)?;
+			budget.charge()?;
 			match output.output {
 				ReflectStep::Answer { reflection } => {
 					if reflection.text.trim().is_empty()

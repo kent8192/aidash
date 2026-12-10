@@ -180,7 +180,7 @@ class RemoteMemory(Cluster):
             # administrator writes the Peer Mapping, through a browser Mapping (#484).
             peer = self.issue_credential(node, self.tenants[node], PEER_SUBJECT)
             self.ok(self.administer(node, f"/api/authorization/{self.tenants[node]}/peer-mappings", {"node": self.nodes[node]["node"], "source_node": self.nodes[1 - node]["address"], "source_subject": "alice", "credential_id": peer["credential"]["id"], "enabled": True, "expected_revision": 0}))
-            self.register(node, "model", "model", {"provider": "openai_compatible", "model_id": "fixture", "endpoint": "http://provider:8080/v1", "context_window": 128000, "max_output_tokens": 4096, "modalities": ["text"], "cost": {}})
+            self.register(node, "model", "model", {"provider": "openai_compatible", "model_id": "fixture", "endpoint": "http://provider:8080/v1", "context_window": 128000, "provider_max_output_tokens": 4096, "modalities": ["text"], "cost": {}})
             self.register(node, "memory", "home-memory", {"schema_version": 1, "source": {"adapter": "semantic_memory"}})
             self.register(node, "agent", "research", {"model": {"id": "model", "version": "1.0.0"}, "instructions": "Use approved Home memory", "bindings": [{"kind": "memory", "target": {"registry_deployment": f"aidash://tx-{node:02}", "id": "home-memory", "version": "1.0.0"}, "narrow": {}}], "remove_default": []})
         self.embedding = {"provider": "openai_compatible", "endpoint": "http://provider:8080/v1", "model": "home-vector", "model_version": "1", "dimensions": 3}
@@ -255,7 +255,7 @@ class RemoteMemory(Cluster):
         child_policy = "remote-child" + policy_suffix
         capability = "unique-parent-specialist" + policy_suffix
         common = {"enabled": True, "permissions": {"roles": [], "groups": [], "attributes": {}}, "approval_required": False,
-                  "limits": {"max_agents": 4, "max_concurrent": 4, "max_depth": 4, "token_budget": 4000000, "tokens_per_agent": 800000, "lifetime_seconds": 3600}}
+                  "limits": {"max_agents": 4, "max_concurrent": 4, "max_depth": 4, "lifetime_seconds": 3600}}
         parent = copy.deepcopy(common)
         parent["template"] = copy.deepcopy(self.entries[0]["research"])
         parent["template"]["capabilities"] = [capability]
@@ -357,7 +357,7 @@ class RemoteMemory(Cluster):
             assert next(u for u in usage if u["attempt_id"] == old["attempt_id"])["state"] == "RESERVED"
             assert len(usage) == 3 and sum(u["state"] == "SETTLED" for u in usage) == 2, usage
             budget = next(b for b in final[node]["budgets"] if b["request_id"] == usage[0]["request_id"])
-            assert budget["used_tokens"] >= old["reserved_tokens"] + 3 and budget["embedding_calls"] >= 2, budget
+            assert budget["used_tokens"] >= 3 and budget["embedding_calls"] >= 2, budget
         record["completed"] = final
         self.ok(self.user(0, f"/api/threads/{thread}/semantic/entries/{source['id']}", {"expected_revision": source["revision"]}, "DELETE"))
         assert self.user(0, f"/api/tasks/{task}/remote-grants/{grant}/semantic")[0] == 403

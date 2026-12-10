@@ -951,7 +951,7 @@ async fn thread_embedding_credential_is_pinned_with_environment_model_admission(
 		(
 			"model",
 			"environment-agent-fixture-model",
-			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"agent",
@@ -1151,7 +1151,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		max_per_tenant: 20,
 		supplied_keys: false,
 	});
-	let model: aidash_server::registry::Entry = serde_json::from_value(json!({"id":"tenant-model","version":"1.0.0","kind":"model","name":{"en":"Tenant model"},"description":{"en":"Tenant model"},"config":{"provider":"openrouter","model_id":"test/model","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
+	let model: aidash_server::registry::Entry = serde_json::from_value(json!({"id":"tenant-model","version":"1.0.0","kind":"model","name":{"en":"Tenant model"},"description":{"en":"Tenant model"},"config":{"provider":"openrouter","model_id":"test/model","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
 	assert!(
 		f.runtime
 			.registry
@@ -1212,7 +1212,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 	// Leave enough fixture headroom for the built-in catalog so this request
 	// exercises credential admission rather than the independent input bound.
 	assert_json(actor.put("/api/workbench/test-limits/beta", &json!({
-		"tenant":"beta","max_input_bytes":1000000,"max_output_tokens":1024,"max_total_tokens":1000000,
+		"tenant":"beta","max_input_bytes":1000000,
 		"max_steps":4,"max_duration_secs":30,"max_concurrent":1,"payload_days":1,"incident_evidence_days":1
 	}), "json").await.unwrap(),200);
 	let sandbox_path = format!(
@@ -1317,7 +1317,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 			"beta",
 			&snapshot,
 			true,
-			aidash_domain::data_protection::Level::LOWEST,
+			aidash_domain::data_protection::Floor::default(),
 			&Default::default()
 		)
 		.await
@@ -1341,7 +1341,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		"beta",
 		&snapshot,
 		true,
-		aidash_domain::data_protection::Level::LOWEST,
+		aidash_domain::data_protection::Floor::default(),
 		&Default::default(),
 	)
 	.await
@@ -1453,7 +1453,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		"beta",
 		&snapshot,
 		true,
-		aidash_domain::data_protection::Level::LOWEST,
+		aidash_domain::data_protection::Floor::default(),
 		&Default::default(),
 	)
 	.await
@@ -1571,7 +1571,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 			"beta",
 			&snapshot,
 			true,
-			aidash_domain::data_protection::Level::LOWEST,
+			aidash_domain::data_protection::Floor::default(),
 			&Default::default()
 		)
 		.await
@@ -1595,7 +1595,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 			"beta",
 			&snapshot,
 			true,
-			aidash_domain::data_protection::Level::LOWEST,
+			aidash_domain::data_protection::Floor::default(),
 			&Default::default()
 		)
 		.await
@@ -1610,7 +1610,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 			"beta",
 			&snapshot,
 			false,
-			aidash_domain::data_protection::Level::LOWEST,
+			aidash_domain::data_protection::Floor::default(),
 			&Default::default()
 		)
 		.await

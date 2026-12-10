@@ -144,6 +144,7 @@ fn summary(open: u64, failed: bool, unassigned: Vec<UnassignedTask>) -> ChildTas
 		open_tasks: open,
 		unassigned,
 		terminal_fingerprint: [0; 16],
+		declared_outcomes: Vec::new(),
 	}
 }
 

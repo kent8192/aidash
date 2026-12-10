@@ -10,8 +10,6 @@ pub struct GenerationBudget {
 	pub request_id: uuid::Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub token_limit: i64,
 	#[field(default = 0)]
 	pub used_tokens: i64,
 	#[field(default = 0)]

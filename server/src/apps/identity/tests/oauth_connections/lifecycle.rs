@@ -1068,7 +1068,7 @@ async fn a_tool_scoped_start_is_bounded_by_the_tool_and_registers_only_when_perm
 		"id":"not-a-tool","version":"1.0.0","kind":"model",
 		"name":{"en":"Model"},"description":{"en":"not a tool"},
 		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1",
-			"context_window":8192,"max_output_tokens":4096,"modalities":["text"],"cost":{}}
+			"context_window":8192,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
 	t.f.registry.register(&tenant, model).await.unwrap();

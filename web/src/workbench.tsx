@@ -200,8 +200,6 @@ type TestSession = {
 type TestProfile = { id: string; revision: number; enabled: boolean };
 type TestLimits = {
   max_input_bytes: number;
-  max_output_tokens: number;
-  max_total_tokens: number;
   max_steps: number;
   max_duration_secs: number;
   max_concurrent: number;
@@ -1470,11 +1468,6 @@ export function Workbench({
             [
               [ja ? "ステップ" : "Steps", testLimits.max_steps],
               [ja ? "秒" : "Seconds", testLimits.max_duration_secs],
-              [
-                ja ? "出力token" : "Output tokens",
-                testLimits.max_output_tokens,
-              ],
-              [ja ? "累計token" : "Total tokens", testLimits.max_total_tokens],
               [ja ? "同時実行" : "Concurrent", testLimits.max_concurrent],
               [ja ? "保存日数" : "Days retained", testLimits.payload_days],
             ] as const

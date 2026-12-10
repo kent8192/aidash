@@ -91,6 +91,8 @@ fn task() -> Task {
 		description: "invalid producer context".into(),
 		status: TaskStatus::Running,
 		goal: None,
+		outcome: None,
+		outcome_reason: None,
 		requirements: json!({}),
 		owner: Some("agent".into()),
 		created_by: "requester".into(),

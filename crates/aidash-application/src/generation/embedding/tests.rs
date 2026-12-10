@@ -182,6 +182,8 @@ async fn overlapping_origins_validate_every_lease_and_charge_one_ancestor_union(
 		}
 	} else {
 		let receipt = result.unwrap().unwrap();
+		// Each unique ancestor is charged one embedding call; no token amount is
+		// reserved before the provider reports actual usage (#1210).
 		assert_eq!(
 			world
 				.0
@@ -192,13 +194,13 @@ async fn overlapping_origins_validate_every_lease_and_charge_one_ancestor_union(
 				.values()
 				.copied()
 				.collect::<Vec<_>>(),
-			vec![1030; 3]
+			vec![1; 3]
 		);
 		receipt.settle(Some(2)).await.unwrap();
 		let state = world.0.lock().unwrap();
 		assert_eq!(
 			state.ledger.balances.values().copied().collect::<Vec<_>>(),
-			vec![2; 3]
+			vec![1; 3]
 		);
 		assert_eq!(state.ledger.attempts.len(), 3);
 		assert_eq!(
@@ -343,20 +345,15 @@ impl GenerationEmbeddingRepository for Repository {
 }
 #[async_trait]
 impl GenerationEmbeddingSession for Session {
-	async fn charge(&mut self, request: Uuid, amount: i64) -> Result<()> {
+	async fn charge(&mut self, request: Uuid) -> Result<()> {
 		point(&self.world, format!("charge:{}", request.as_u128())).await?;
-		*self.ledger.balances.get_mut(&request).unwrap() += amount;
+		*self.ledger.balances.get_mut(&request).unwrap() += 1;
 		Ok(())
 	}
 	async fn reserve(&mut self, request: Uuid, attempt: &Attempt) -> Result<()> {
 		point(&self.world, format!("reserve:{}", request.as_u128())).await?;
 		self.ledger.attempts.insert(request, attempt.clone());
 		self.ledger.reports.insert(request, None);
-		Ok(())
-	}
-	async fn refund(&mut self, request: Uuid, amount: i64) -> Result<()> {
-		point(&self.world, format!("refund:{}", request.as_u128())).await?;
-		*self.ledger.balances.get_mut(&request).unwrap() -= amount;
 		Ok(())
 	}
 	async fn report(&mut self, request: Uuid, attempt: Uuid, reported: Option<i64>) -> Result<()> {
@@ -424,18 +421,13 @@ async fn authority_and_all_ancestors_commit_before_returning_a_receipt(
 	#[case] origin: Origin,
 ) {
 	let _receipt = reserve_from(&world, origin).await.unwrap().unwrap();
-	assert_settled(&world, 1030, None, 1);
+	assert_settled(&world, 1, None, 1);
 	let state = world.0.lock().unwrap();
 	let first = &state.ledger.attempts[&Uuid::from_u128(11)];
 	assert_eq!(first, &state.ledger.attempts[&Uuid::from_u128(22)]);
 	assert_eq!(
-		(
-			first.thread,
-			first.origin,
-			first.request_bytes,
-			first.amount
-		),
-		(Uuid::from_u128(3), origin, 6, 1030)
+		(first.thread, first.origin, first.request_bytes),
+		(Uuid::from_u128(3), origin, 6)
 	);
 	assert_eq!(
 		(&*first.provider.id, &*first.provider.version),
@@ -627,30 +619,18 @@ async fn rejected_authority_or_provider_pins_never_charge_ancestors(
 }
 
 #[rstest]
-#[case(None, 1030, None, false)]
-#[case(Some(0), 1030, Some(0), false)]
-#[case(Some(10), 10, Some(10), false)]
-#[case(Some(1030), 1030, Some(1030), false)]
-#[case(Some(1031), 1030, Some(1031), true)]
-#[case(Some(u64::MAX), 1030, None, true)]
+#[case(None, None)]
+#[case(Some(10), Some(10))]
+#[case(Some(1031), Some(1031))]
+#[case(Some(u64::MAX), None)]
 #[tokio::test]
-async fn settlement_commits_reports_even_when_usage_exceeds_the_receipt(
+async fn settlement_records_reported_usage(
 	world: World,
 	#[case] reported: Option<u64>,
-	#[case] balance: i64,
 	#[case] stored: Option<i64>,
-	#[case] exceeded: bool,
 ) {
-	let receipt = receipt(&world).await;
-	let result = receipt.settle(reported).await;
-	if exceeded {
-		assert!(
-			matches!(result,Err(Error::Invalid(message)) if message=="embedding usage exceeded reserved input limits")
-		);
-	} else {
-		result.unwrap();
-	}
-	assert_settled(&world, balance, stored, 2);
+	receipt(&world).await.settle(reported).await.unwrap();
+	assert_settled(&world, 1, stored, 2);
 }
 
 #[rstest]
@@ -672,9 +652,7 @@ async fn reservation_faults_roll_back_every_ancestor(world: World, #[case] fault
 
 #[rstest]
 #[case("begin")]
-#[case("refund:11")]
 #[case("report:11")]
-#[case("refund:22")]
 #[case("report:22")]
 #[case("commit")]
 #[tokio::test]
@@ -688,7 +666,7 @@ async fn settlement_faults_keep_the_original_charge_and_unreported_receipt(
 		receipt.settle(Some(10)).await,
 		Err(Error::External(_))
 	));
-	assert_settled(&world, 1030, None, 1);
+	assert_settled(&world, 1, None, 1);
 }
 
 #[rstest]
@@ -718,6 +696,6 @@ async fn cancelled_settlement_retains_the_durable_charge(world: World, #[case] p
 		assert!(futures_util::poll!(&mut future).is_pending());
 		assert_eq!(world.0.lock().unwrap().active, 1);
 	}
-	assert_settled(&world, 1030, None, 1);
+	assert_settled(&world, 1, None, 1);
 	assert_eq!(world.0.lock().unwrap().calls.last().unwrap(), "rollback");
 }

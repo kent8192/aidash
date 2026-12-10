@@ -19,9 +19,8 @@ pub trait GenerationEmbeddingAuthority: Send {
 /// Dropping a session rolls back every provisional ancestor charge or report.
 #[async_trait]
 pub trait GenerationEmbeddingSession: Send {
-	async fn charge(&mut self, request: Uuid, amount: i64) -> Result<()>;
+	async fn charge(&mut self, request: Uuid) -> Result<()>;
 	async fn reserve(&mut self, request: Uuid, attempt: &Attempt) -> Result<()>;
-	async fn refund(&mut self, request: Uuid, amount: i64) -> Result<()>;
 	async fn report(&mut self, request: Uuid, attempt: Uuid, reported: Option<i64>) -> Result<()>;
 	async fn commit(self: Box<Self>) -> Result<()>;
 }

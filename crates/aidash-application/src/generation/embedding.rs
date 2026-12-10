@@ -5,7 +5,7 @@ use crate::{
 	ports::generation::embedding::{GenerationEmbeddingAuthority, GenerationEmbeddingRepository},
 };
 use aidash_domain::{
-	generation::embedding::{self, Attempt},
+	generation::embedding::Attempt,
 	registry::EntityRef,
 	semantic::{EmbeddingConfig, EmbeddingInput},
 };
@@ -18,7 +18,6 @@ pub struct Reservation {
 	repository: Arc<dyn GenerationEmbeddingRepository>,
 	requests: Vec<Uuid>,
 	attempt: Uuid,
-	amount: i64,
 }
 
 /// An authority-checked input to a single atomic reservation; callers cannot mint it.
@@ -31,20 +30,12 @@ pub struct Approved {
 impl Reservation {
 	/// Consuming a receipt prevents the same response from refunding twice.
 	pub async fn settle(self, reported: Option<u64>) -> Result<()> {
-		let accounting = embedding::accounting(self.amount, reported);
+		let reported = reported.and_then(|n| i64::try_from(n).ok());
 		let mut transaction = self.repository.begin().await?;
 		for request in self.requests {
-			transaction.refund(request, accounting.refund).await?;
-			transaction
-				.report(request, self.attempt, accounting.reported)
-				.await?;
+			transaction.report(request, self.attempt, reported).await?;
 		}
 		transaction.commit().await?;
-		if accounting.exceeded {
-			return Err(Error::Invalid(
-				"embedding usage exceeded reserved input limits".into(),
-			));
-		}
 		Ok(())
 	}
 }
@@ -135,7 +126,6 @@ pub async fn reserve_approved(
 		return Ok(None);
 	};
 	let requests: Vec<_> = requests.into_iter().collect();
-	let amount = input.reservation_amount()?;
 	let request_bytes = i64::try_from(input.byte_len())
 		.map_err(|_| Error::Invalid("embedding input reservation overflow".into()))?;
 	let attempt = Attempt {
@@ -144,11 +134,10 @@ pub async fn reserve_approved(
 		origin,
 		provider: reference,
 		request_bytes,
-		amount,
 	};
 	let mut transaction = repository.begin().await?;
 	for request in &requests {
-		transaction.charge(*request, amount).await?;
+		transaction.charge(*request).await?;
 		transaction.reserve(*request, &attempt).await?;
 	}
 	transaction.commit().await?;
@@ -156,7 +145,6 @@ pub async fn reserve_approved(
 		repository,
 		requests,
 		attempt: attempt.id,
-		amount,
 	}))
 }
 

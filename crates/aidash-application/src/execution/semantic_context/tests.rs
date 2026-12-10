@@ -70,6 +70,8 @@ fn task() -> Task {
 		description: "description".into(),
 		status: TaskStatus::Open,
 		goal: None,
+		outcome: None,
+		outcome_reason: None,
 		requirements: json!({}),
 		owner: None,
 		created_by: "deployment_administrator".into(),

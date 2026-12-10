@@ -180,7 +180,7 @@ pub enum Error {
 	ProviderRejected { status: u16, reason: String },
 	/// A Plan Connection could not serve a call (ADR 0007); never retried.
 	#[error("{0}")]
-	Plan(aidash_domain::plan_connections::Failure),
+	Plan(#[from] aidash_domain::plan_connections::Failure),
 	/// A streamed provider response stopped producing data. Retryable like a
 	/// provider transport timeout.
 	#[error("model provider stream stalled")]
@@ -328,7 +328,8 @@ impl Error {
 						Failure::UsageLimit => StatusCode::TOO_MANY_REQUESTS,
 						Failure::Unsupported(_) => StatusCode::BAD_REQUEST,
 						Failure::Misconfigured => StatusCode::BAD_GATEWAY,
-						Failure::NotConnected
+						Failure::Unavailable(_)
+						| Failure::NotConnected
 						| Failure::NotAdmitted
 						| Failure::NeedsReconnection
 						| Failure::Ineligible
@@ -396,6 +397,9 @@ impl Error {
 			}
 		};
 		let mut envelope = match &self {
+			Self::Plan(aidash_domain::plan_connections::Failure::Unavailable(reason)) => {
+				json!({"error": message, "code": reason})
+			}
 			Self::MediaDecoderBusy => json!({"error": message, "code": "media_decoder_busy"}),
 			Self::MediaDecodeTimeout => json!({"error": message, "code": "media_decode_timeout"}),
 			Self::PodOutage(outage) => json!({"error":message,"code":outage.code.to_string()}),

@@ -147,7 +147,7 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 		"1.0.0",
 		json!({"provider": "openai_compatible", "model_id": "fixture",
 			"endpoint": "https://compatible.example/v1", "context_window": 65536,
-			"max_output_tokens": 4096, "modalities": ["text"], "cost": {},
+			"provider_max_output_tokens": 4096, "modalities": ["text"], "cost": {},
 			"projection_versions": ["native"]}),
 	);
 	pinned_model["kind"] = json!("model");
@@ -671,7 +671,7 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 			"1.0.0",
 			json!({"provider": "openai_compatible", "model_id": "fixture",
 				"endpoint": "https://compatible.example/v1", "context_window": 65536,
-				"max_output_tokens": 4096, "modalities": ["text"], "cost": {}}),
+				"provider_max_output_tokens": 4096, "modalities": ["text"], "cost": {}}),
 		),
 		definition(
 			"agent",
@@ -762,7 +762,7 @@ async fn catalog_carry_over_reports_each_changed_consent_surface(
 			version,
 			json!({"provider": "openai_compatible", "model_id": "fixture",
 				"endpoint": endpoint, "context_window": 65536,
-				"max_output_tokens": 4096, "modalities": ["text"], "cost": {}}),
+				"provider_max_output_tokens": 4096, "modalities": ["text"], "cost": {}}),
 		)
 	};
 	let tool = |endpoint: &str, replay: &str, secret_owner: Option<&str>, version: &str| {

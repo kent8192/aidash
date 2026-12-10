@@ -177,6 +177,29 @@ impl PlanConnection {
 	Copy,
 	PartialEq,
 	Eq,
+	Serialize,
+	Deserialize,
+	schemars::JsonSchema,
+	thiserror::Error,
+)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "PlanConnectionUnavailable")]
+pub enum Unavailable {
+	#[error(
+		"Plan Connections need the PostgreSQL Secret Store on this Deployment; \
+		 ask whoever runs it to configure one"
+	)]
+	NeedsPostgresSecretStore,
+	#[error("This Deployment forbids Plan Connections")]
+	ForbiddenByDeployment,
+}
+
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
 	thiserror::Error,
 	Serialize,
 	Deserialize,
@@ -185,6 +208,8 @@ impl PlanConnection {
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "PlanConnectionFailure")]
 pub enum Failure {
+	#[error(transparent)]
+	Unavailable(#[from] Unavailable),
 	#[error(
 		"the subject that started this Run has no usable ChatGPT Plan Connection; connect your ChatGPT plan in personal settings"
 	)]
@@ -445,17 +470,14 @@ pub struct PlanModel {
 	/// Sent as `model`.
 	pub slug: String,
 	pub display_name: String,
-	/// Context window and output limit for the Registry form. Values OpenAI's
-	/// list does not report come from [`DEFAULT_CONTEXT_WINDOW`] and
-	/// [`DEFAULT_MAX_OUTPUT_TOKENS`], flagged by `defaulted`.
+	/// Context window for the Registry form. `defaulted` indicates that the
+	/// provider omitted the window and [`DEFAULT_CONTEXT_WINDOW`] was used.
 	pub context_window: usize,
 	pub max_output_tokens: u32,
 	pub defaulted: bool,
 }
-/// Conservative limits for a model whose list entry reports none. An
-/// administrator reviews them in the Registry form before registering.
+/// Context window used when a listed model omits it.
 pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
-pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 16_384;
 
 #[cfg(test)]
 mod tests;

@@ -28,16 +28,29 @@ fn spec() -> Spec {
         "template": {"id":"template", "version":"1.0.0", "kind":"agent", "name":{"en":"Template"}, "description":{"en":""},
             "config":{"bindings":[],"remove_default":[],"model":{"id":"model","version":"1.0.0"},"instructions":"Do useful work."}},
         "permissions":{"roles":["role"], "groups":["group"], "attributes":{"team":"research"}},
-        "limits":{"max_agents":5, "max_concurrent":2, "max_depth":2, "token_budget":1000000, "tokens_per_agent":500000, "lifetime_seconds":600},
+        "limits":{"max_agents":5, "max_concurrent":2, "max_depth":2, "lifetime_seconds":600},
         "approval_required":true
     })).unwrap()
+}
+#[rstest]
+fn a_saved_spec_keeps_generation_limits_without_legacy_reservations(spec: Spec) {
+	let mut saved = serde_json::to_value(&spec).unwrap();
+	saved["limits"]["token_budget"] = json!(16_384);
+	saved["limits"]["tokens_per_agent"] = json!(4_096);
+	let loaded: Spec = serde_json::from_value(saved).unwrap();
+	assert_eq!(loaded.limits.max_agents, Some(5));
+	assert_eq!(loaded.limits.max_concurrent, Some(2));
+	assert_eq!(
+		serde_json::to_value(loaded).unwrap(),
+		serde_json::to_value(spec).unwrap()
+	);
 }
 fn bundle() -> Value {
 	json!({"tenant":"tenant", "roles":{"role":{}}, "groups":{"group":{}}, "subjects":{}, "policies":[]})
 }
 fn model() -> Value {
 	json!({"id":"model", "version":"1.0.0", "kind":"model", "name":{"en":"Model"}, "description":{"en":""},
-        "config":{"provider":"openai_compatible", "model_id":"fixture", "endpoint":"https://provider.invalid", "context_window":4096, "max_output_tokens":1024, "modalities":["text"], "cost":{}}})
+        "config":{"provider":"openai_compatible", "model_id":"fixture", "endpoint":"https://provider.invalid", "context_window":4096, "provider_max_output_tokens":1024, "modalities":["text"], "cost":{}}})
 }
 fn policy(id: &str, revision: i64, spec: Spec) -> Policy {
 	Policy {
@@ -46,7 +59,6 @@ fn policy(id: &str, revision: i64, spec: Spec) -> Policy {
 		revision,
 		spec,
 		generated_count: 2,
-		allocated_tokens: 10000,
 		allocated_embedding_calls: 4,
 	}
 }
@@ -570,12 +582,8 @@ async fn listing_keeps_order_and_shared_authority_while_filtering_subjects(spec:
 	assert!(!repo.calls().contains(&"load:tenant:b:false".into()));
 	for policy in policies {
 		assert_eq!(
-			(
-				policy.generated_count,
-				policy.allocated_tokens,
-				policy.allocated_embedding_calls
-			),
-			(2, 10000, 4)
+			(policy.generated_count, policy.allocated_embedding_calls),
+			(2, 4)
 		);
 	}
 }
@@ -590,8 +598,6 @@ async fn cross_tenant_listing_preserves_discovery_order_but_never_acquires_autho
 #[case("max_agents", 0)]
 #[case("max_concurrent", 6)]
 #[case("max_depth", 0)]
-#[case("token_budget", 1000000000001_i64)]
-#[case("tokens_per_agent", 1000001)]
 #[case("lifetime_seconds", 0)]
 fn bounded_generation_limits_reject_each_excess(
 	mut spec: Spec,
@@ -606,33 +612,7 @@ fn bounded_generation_limits_reject_each_excess(
 		matches!(validate(&validation,&spec,&serde_json::from_value(bundle()).unwrap()),Err(Error::Invalid(message)) if message=="invalid generation limits")
 	);
 }
-/// Token limits are optional like the other limits (#1012 decision 41): a
-/// policy without them has none, and Budgets limit its spend. A token budget
-/// still needs the per-agent limit it is reserved by.
-#[rstest]
-#[case::neither(None, None, true)]
-#[case::per_agent_only(None, Some(5_000_000), true)]
-#[case::both(Some(10_000_000), Some(5_000_000), true)]
-#[case::budget_without_per_agent(Some(10_000_000), None, false)]
-fn token_limits_are_optional(
-	mut spec: Spec,
-	validation: DefinitionValidation,
-	#[case] budget: Option<i64>,
-	#[case] per_agent: Option<i64>,
-	#[case] valid: bool,
-) {
-	// Arrange
-	spec.limits.token_budget = budget;
-	spec.limits.tokens_per_agent = per_agent;
-	// Act
-	let result = validate(
-		&validation,
-		&spec,
-		&serde_json::from_value(bundle()).unwrap(),
-	);
-	// Assert
-	assert_eq!(result.is_ok(), valid, "{result:?}");
-}
+
 #[rstest]
 #[case("role", "generated role does not exist")]
 #[case("group", "generated group does not exist")]
@@ -677,10 +657,9 @@ fn policy_permissions_and_private_reference_boundary_remain_strict(
 }
 #[rstest]
 #[case::kind(true, "generation component must be a model")]
-#[case::budget(false, "agent token allowance is smaller than one model reservation")]
 #[tokio::test]
-async fn approved_component_kind_and_model_reservation_are_checked_before_cas(
-	mut spec: Spec,
+async fn approved_component_kind_is_checked_before_cas(
+	spec: Spec,
 	validation: DefinitionValidation,
 	#[case] wrong_kind: bool,
 	#[case] message: &str,
@@ -693,8 +672,6 @@ async fn approved_component_kind_and_model_reservation_are_checked_before_cas(
 			.approved
 			.get_mut(&("model".into(), "1.0.0".into()))
 			.unwrap()["kind"] = json!("tool");
-	} else {
-		spec.limits.tokens_per_agent = Some(5119);
 	}
 	assert!(
 		matches!(set(&repo,"tenant","policy",0,&spec,&validation).await,Err(Error::Invalid(actual)) if actual==message)

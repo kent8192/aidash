@@ -63,8 +63,6 @@ pub(super) fn bounds() -> Bounds {
 		max_results: 4,
 		max_context_tokens: 8192,
 		max_model_calls: 4,
-		max_model_tokens: 8192,
-		max_cost_micros: 10000,
 		max_retries: 2,
 		max_call_seconds: 30,
 	}
@@ -255,7 +253,7 @@ async fn setup_endpoint_policy_with_window(
 		(
 			"model",
 			"m",
-			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,"context_window":context_window,"max_output_tokens":8192,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,"context_window":context_window,"provider_max_output_tokens":8192,"reasoning_effort":"high","modalities":["text"],"cost":{}}),
 		),
 		(
 			"embedding",

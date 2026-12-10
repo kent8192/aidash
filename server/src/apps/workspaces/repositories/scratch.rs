@@ -1162,7 +1162,7 @@ impl ScratchServices for NativeScratchServices<'_> {
 			..Default::default()
 		};
 		ceilings.capacity_bytes = crate::apps::execution::repositories::capacity_limits::effective(
-			access.tx.native_mut(),
+			&mut **access.tx.native_mut(),
 			&tenant,
 			&file,
 		)

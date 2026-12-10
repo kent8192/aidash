@@ -36,7 +36,6 @@ impl Record for Request {
 			status: row.try_get("status")?,
 			reason: row.try_get("reason")?,
 			depth: row.try_get("depth")?,
-			token_limit: row.try_get("token_limit")?,
 			quota_released: row.try_get("quota_released")?,
 			expires_at: row.try_get("expires_at")?,
 			created_at: row.try_get("created_at")?,
@@ -60,7 +59,6 @@ impl Record for History {
 impl Record for Usage {
 	fn decode(row: &Row) -> crate::Result<Self> {
 		Ok(Self {
-			token_limit: row.try_get("token_limit")?,
 			used_tokens: row.try_get("used_tokens")?,
 			inference_attempts: row.try_get("inference_attempts")?,
 			embedding_calls: row.try_get("embedding_calls")?,

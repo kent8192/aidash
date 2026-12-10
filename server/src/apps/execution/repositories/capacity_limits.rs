@@ -4,6 +4,7 @@
 use crate::apps::execution::capabilities::models::capacity_limits::DEPLOYMENT_ROW;
 use crate::{Error, Result};
 use aidash_domain::capacity::{CapacityLimits, DeploymentCapacity};
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
@@ -12,29 +13,50 @@ fn bytes(value: Option<i64>) -> Option<u64> {
 	value.and_then(|bytes| u64::try_from(bytes).ok())
 }
 
+/// `(tenant, retained_bytes, scratch_capacity_bytes, completion_attachment_files,
+/// completion_attachment_bytes)` as stored.
+type StoredRow = (String, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+
 /// The Deployment's row and the Tenant's override, as stored.
 pub(crate) async fn stored(
-	tx: &mut crate::database::native::Transaction,
+	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 ) -> Result<(CapacityLimits, CapacityLimits)> {
-	let rows: Vec<(String, Option<i64>, Option<i64>)> = crate::database::native::query_as(
+	let rows: Vec<StoredRow> = crate::database::native::query_as(
 		&Query::select()
-			.columns(["tenant", "retained_bytes", "scratch_capacity_bytes"].map(Alias::new))
+			.columns(
+				[
+					"tenant",
+					"retained_bytes",
+					"scratch_capacity_bytes",
+					"completion_attachment_files",
+					"completion_attachment_bytes",
+				]
+				.map(Alias::new),
+			)
 			.from(Alias::new("core_capacity_limits"))
 			.and_where(
 				Expr::col(Alias::new("tenant")).is_in([DEPLOYMENT_ROW, tenant].map(Expr::value)),
 			)
 			.to_string(PostgresQueryBuilder),
 	)
-	.columns(&["tenant", "retained_bytes", "scratch_capacity_bytes"])
-	.fetch_all(&mut **tx)
+	.columns(&[
+		"tenant",
+		"retained_bytes",
+		"scratch_capacity_bytes",
+		"completion_attachment_files",
+		"completion_attachment_bytes",
+	])
+	.fetch_all(tx)
 	.await?;
 	let mut deployment = CapacityLimits::default();
 	let mut own = CapacityLimits::default();
-	for (row, retained, scratch) in rows {
+	for (row, retained, scratch, attachments, attachment_bytes) in rows {
 		let limits = CapacityLimits {
 			retained_bytes: bytes(retained),
 			scratch_capacity_bytes: bytes(scratch),
+			completion_attachment_files: bytes(attachments),
+			completion_attachment_bytes: bytes(attachment_bytes),
 		};
 		if row == DEPLOYMENT_ROW {
 			deployment = limits;
@@ -48,7 +70,7 @@ pub(crate) async fn stored(
 /// What applies to `tenant`: its override, then the Deployment's row, then
 /// the `[deployment]` file. Unset means no limit.
 pub(crate) async fn effective(
-	tx: &mut crate::database::native::Transaction,
+	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	file: &DeploymentCapacity,
 ) -> Result<CapacityLimits> {
@@ -73,6 +95,8 @@ fn row(model: &CoreCapacityLimits) -> CapacityLimitsRow {
 		tenant: (model.tenant != DEPLOYMENT_ROW).then(|| model.tenant.clone()),
 		retained_bytes: bytes(model.retained_bytes),
 		scratch_capacity_bytes: bytes(model.scratch_capacity_bytes),
+		completion_attachment_files: bytes(model.completion_attachment_files),
+		completion_attachment_bytes: bytes(model.completion_attachment_bytes),
 		revision: model.revision,
 	}
 }
@@ -105,6 +129,8 @@ pub(crate) async fn list(store: &Store, actor: &Actor) -> Result<CapacityLimitsL
 		tenant: None,
 		retained_bytes: None,
 		scratch_capacity_bytes: None,
+		completion_attachment_files: None,
+		completion_attachment_bytes: None,
 		revision: 0,
 	};
 	let mut tenants = Vec::new();
@@ -119,6 +145,8 @@ pub(crate) async fn list(store: &Store, actor: &Actor) -> Result<CapacityLimitsL
 		deployment,
 		tenants,
 		file_scratch_capacity_bytes: store.capacity.scratch_capacity_bytes,
+		file_completion_attachment_files: store.capacity.completion_attachment_files,
+		file_completion_attachment_bytes: store.capacity.completion_attachment_bytes,
 	})
 }
 
@@ -133,6 +161,8 @@ pub(crate) async fn set(
 	let limits = CapacityLimits {
 		retained_bytes: input.retained_bytes,
 		scratch_capacity_bytes: input.scratch_capacity_bytes,
+		completion_attachment_files: input.completion_attachment_files,
+		completion_attachment_bytes: input.completion_attachment_bytes,
 	};
 	limits.validate()?;
 	let key = match tenant {
@@ -163,6 +193,8 @@ pub(crate) async fn set(
 		.tenant(key.to_owned())
 		.retained_bytes(limits.retained_bytes.map(|bytes| bytes as i64))
 		.scratch_capacity_bytes(limits.scratch_capacity_bytes.map(|bytes| bytes as i64))
+		.completion_attachment_files(limits.completion_attachment_files.map(|value| value as i64))
+		.completion_attachment_bytes(limits.completion_attachment_bytes.map(|value| value as i64))
 		.revision(input.expected_revision + 1)
 		.updated_at(chrono::Utc::now())
 		.finish();

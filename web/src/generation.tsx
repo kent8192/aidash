@@ -62,7 +62,6 @@ import type {
 import type { State, Task } from "./types";
 import { useTaskModel } from "./task-model-fields";
 import { entityRef, type Submit } from "./forms";
-import { tokenLimitLabel } from "./generation-limits";
 
 const key = (reference: EntityRef) => `${reference.id}@${reference.version}`;
 const localized = (
@@ -246,10 +245,6 @@ export function GenerationPage({ data }: { data: State }) {
                         <Metric
                           label={t("generationCount")}
                           value={`${policy.generated_count} / ${policy.spec.limits.max_agents ?? t("generationNoLimit")}`}
-                        />
-                        <Metric
-                          label={t("generationAllocated")}
-                          value={`${policy.allocated_tokens.toLocaleString(locale)} / ${policy.spec.limits.token_budget?.toLocaleString(locale) ?? t("generationNoLimit")}`}
                         />
                         <Metric
                           label={t("generationEmbeddingBudget")}
@@ -472,18 +467,10 @@ function PolicyEditor({
   const embeddings = entries.filter((entry) => entry.kind === "embedding");
   const models = entries.filter((entry) => entry.kind === "model");
   const modelEntry = models.find((entry) => key(entry) === model);
-  const window = Number(modelEntry?.config.context_window ?? 0);
-  const minTokens = window
-    ? window + Math.min(4096, Math.max(256, Math.floor(window / 8)))
-    : 1;
-  // Count, concurrency, depth, lifetime and tokens are optional and uncapped
-  // (#1012); a blank token field means no token limit, and Budgets limit spend.
   const limits: {
     max_agents?: number | null;
     max_concurrent?: number | null;
     max_depth?: number | null;
-    token_budget?: number | null;
-    tokens_per_agent?: number | null;
     lifetime_seconds?: number | null;
   } = initial?.limits ?? {};
   const optional = (value: string) =>
@@ -568,8 +555,6 @@ function PolicyEditor({
           max_agents: optional(text("max_agents")),
           max_concurrent: optional(text("max_concurrent")),
           max_depth: optional(text("max_depth")),
-          token_budget: optional(text("token_budget")),
-          tokens_per_agent: optional(text("tokens_per_agent")),
           lifetime_seconds: optional(text("lifetime_seconds")),
         },
       });
@@ -678,15 +663,6 @@ function PolicyEditor({
           </Field>
           <p className="text-xs leading-relaxed text-muted-foreground">
             {t("generationModelHelp")}
-            {window > 0 && (
-              <>
-                {" "}
-                {t("generationMinReservation")}:{" "}
-                <span className="font-mono tabular text-foreground">
-                  {minTokens.toLocaleString(locale)}
-                </span>
-              </>
-            )}
           </p>
         </div>
         <AgentBindings
@@ -868,20 +844,6 @@ function PolicyEditor({
                 false,
               ],
               ["max_depth", "generationMaxDepth", 1, undefined, false],
-              [
-                "token_budget",
-                "generationTokenBudget",
-                1,
-                1000000000000,
-                false,
-              ],
-              [
-                "tokens_per_agent",
-                "generationTokensPerAgent",
-                minTokens,
-                1000000000000,
-                false,
-              ],
               ["lifetime_seconds", "generationLifetime", 1, undefined, false],
             ] as const
           ).map(([name, label, min, max, required]) => (
@@ -1083,7 +1045,7 @@ function RequestDetail({
           <MetricRow compact columns={4} className="border-y">
             <Metric
               label={t("generationUsedTokens")}
-              value={`${usage.data.used_tokens.toLocaleString(locale)} / ${tokenLimitLabel(usage.data.token_limit, locale, t("generationNoLimit"))}`}
+              value={usage.data.used_tokens.toLocaleString(locale)}
             />
             <Metric
               label={t("generationInferenceAttempts")}

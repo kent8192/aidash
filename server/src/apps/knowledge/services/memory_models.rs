@@ -58,8 +58,6 @@ pub(crate) struct Models {
 pub(crate) struct Reservation {
 	id: Uuid,
 	prior_attempts: Vec<Uuid>,
-	tokens: usize,
-	cost: u64,
 }
 enum Prepared<T> {
 	AtCapacity,
@@ -126,18 +124,6 @@ fn extraction_context(
 /// endpoints that do not enforce `response_format`.
 fn extraction_schema() -> Value {
 	extraction::Extraction::response_format()["json_schema"]["schema"].clone()
-}
-
-/// Input bytes of one extraction request apart from the escaped text itself:
-/// a request for `text` counts this plus the JSON-escaped length of `text`.
-pub(crate) fn extraction_overhead(
-	evidence: &[Evidence],
-	mode: extraction::Mode,
-	bounds: &Bounds,
-) -> Result<usize> {
-	Ok(EXTRACTION_INSTRUCTION.len()
-		+ serde_json::to_string(&extraction_context("", evidence, mode, bounds))?.len()
-		+ serde_json::to_string(&extraction::Extraction::response_format())?.len())
 }
 
 impl Models {
@@ -292,7 +278,15 @@ impl Models {
 							&& d.identity.registry_deployment == snapshot.agent.registry_deployment
 					})
 					.ok_or(Error::Forbidden)?;
-				agent_entry = Some(entry.definition.clone());
+				let mut model = entry.definition.clone();
+				if let Some(effort) = snapshot
+					.task_model
+					.as_ref()
+					.and_then(|selection| selection.reasoning_effort)
+				{
+					model.config["reasoning_effort"] = json!(effort);
+				}
+				agent_entry = Some(model);
 				agent_model = config.model;
 			}
 			crate::authorization::execution::access_for_run(store, &record.metadata(), true).await?
@@ -476,14 +470,6 @@ impl Models {
 						Alias::new("calls"),
 						Expr::col("calls").sub(Expr::value(1_i64)),
 					)
-					.value_expr(
-						Alias::new("tokens"),
-						Expr::col("tokens").sub(Expr::value(reservation.tokens as i64)),
-					)
-					.value_expr(
-						Alias::new("cost_micros"),
-						Expr::col("cost_micros").sub(Expr::value(reservation.cost as i64)),
-					)
 					.and_where(Expr::col("id").eq(Expr::value(self.operation)))
 					.to_string(PostgresQueryBuilder),
 			)
@@ -495,26 +481,20 @@ impl Models {
 	}
 
 	pub fn role(&self, reference: &EntityRef, kind: &str) -> Result<&Entry> {
-		self.roles
+		self.agent_entry
 			.iter()
-			.chain(self.agent_entry.iter())
+			.chain(self.roles.iter())
 			.find(|e| e.id == reference.id && e.version == reference.version && e.kind == kind)
 			.ok_or(Error::Forbidden)
 	}
-	/// Reserving the maximum before I/O keeps crashes and incomplete usage charged.
+	/// Persist the attempt and call count before dispatch so a retry can identify prior work.
 	async fn prepare<T: DeserializeOwned>(
 		&self,
 		step: ModelStep,
 		request: &Value,
-		tokens: usize,
-		cost: u64,
 		allowance: Allowance,
 	) -> Result<Prepared<T>> {
-		if tokens == 0
-			|| tokens > allowance.tokens
-			|| cost > allowance.cost_micros
-			|| allowance.calls == 0
-		{
+		if allowance.calls == 0 {
 			return Err(match step {
 				ModelStep::ThreadIndexEmbedding => Error::SemanticUnavailable,
 				ModelStep::Required => {
@@ -742,23 +722,8 @@ impl Models {
 			.try_get::<i64>("calls")?
 			.checked_add(1)
 			.ok_or_else(|| Error::Invalid("memory call overflow".into()))?;
-		let total_tokens = op
-			.try_get::<i64>("tokens")?
-			.checked_add(tokens as i64)
-			.ok_or_else(|| Error::Invalid("memory token overflow".into()))?;
-		let total_cost = op
-			.try_get::<i64>("cost_micros")?
-			.checked_add(
-				i64::try_from(cost).map_err(|_| Error::Invalid("memory cost overflow".into()))?,
-			)
-			.ok_or_else(|| Error::Invalid("memory cost overflow".into()))?;
-		// Durable totals span every Retry Cycle: a manual retry renews the retry
-		// ledger, never the operation's call, token and cost budgets.
 		let bounds = &self.policy.bounds;
-		if calls > bounds.max_model_calls as i64
-			|| total_tokens > bounds.max_model_tokens as i64
-			|| total_cost > bounds.max_cost_micros as i64
-		{
+		if calls > bounds.max_model_calls as i64 {
 			return Err(Error::RemoteSemantic(
 				crate::semantic::remote::Failure::DurableMemoryBudget,
 			));
@@ -767,8 +732,6 @@ impl Models {
 			&Query::update()
 				.table(Alias::new("memory_model_operations"))
 				.value_expr(Alias::new("calls"), Expr::value(calls))
-				.value_expr(Alias::new("tokens"), Expr::value(total_tokens))
-				.value_expr(Alias::new("cost_micros"), Expr::value(total_cost))
 				.and_where(Expr::col("id").eq(Expr::value(self.operation)))
 				.to_string(PostgresQueryBuilder),
 		)
@@ -783,8 +746,6 @@ impl Models {
 						"id",
 						"operation_id",
 						"source_run_ids",
-						"reserved_tokens",
-						"reserved_cost_micros",
 						"ordinal",
 						"thread_index_fallback",
 						"cycle",
@@ -802,16 +763,14 @@ impl Models {
 						.expr(Expr::value(id))
 						.expr(Expr::value(self.operation))
 						.expr(Expr::value(source_run_ids))
-						.expr(Expr::value(tokens as i64))
-						.expr(Expr::value(cost as i64))
 						.expr(Expr::value(ordinal))
 						// The first attempt fixes the decision for this ordinal.
 						.expr(Expr::value(thread_index_fallback && last.is_none()))
 						.expr(Expr::value(self.cycle))
 						.expr(Expr::value(digest))
 						.expr(Expr::value("pending"))
-						.expr(Expr::value(tokens as i64))
-						.expr(Expr::value(cost as i64))
+						.expr(Expr::value(0_i64))
+						.expr(Expr::value(0_i64))
 						.expr(Expr::value(Utc::now()))
 						.expr(crate::database::scope::tenant_of(
 							"memory_model_operations",
@@ -829,21 +788,13 @@ impl Models {
 			.iter()
 			.map(|attempt| attempt.try_get("id"))
 			.collect::<std::result::Result<Vec<_>, _>>()?;
-		Ok(Prepared::Reserved(Reservation {
-			id,
-			prior_attempts,
-			tokens,
-			cost,
-		}))
+		Ok(Prepared::Reserved(Reservation { id, prior_attempts }))
 	}
 	pub async fn settle<T: Serialize>(
 		&self,
 		reservation: Reservation,
 		output: &Produced<T>,
 	) -> Result<()> {
-		if output.usage.tokens > reservation.tokens || output.usage.cost_micros > reservation.cost {
-			return Err(Error::SemanticUnavailable);
-		}
 		let mut tx = self
 			.store
 			.control_pool
@@ -881,22 +832,23 @@ impl Models {
 			}
 			return tx.commit().await;
 		}
-		if attempt.try_get::<String>("state")? != "pending"
-			|| attempt.try_get::<i64>("tokens")? != reservation.tokens as i64
-			|| attempt.try_get::<i64>("cost_micros")? != reservation.cost as i64
-		{
+		if attempt.try_get::<String>("state")? != "pending" {
 			return Err(Error::Conflict("memory attempt reservation changed".into()));
 		}
 		let tokens = op
 			.try_get::<i64>("tokens")?
-			.checked_sub((reservation.tokens - output.usage.tokens) as i64)
+			.checked_add(
+				i64::try_from(output.usage.tokens).map_err(|_| Error::SemanticUnavailable)?,
+			)
 			.filter(|value| *value >= 0)
-			.ok_or_else(|| Error::Invalid("memory token settlement underflow".into()))?;
+			.ok_or_else(|| Error::Invalid("memory token settlement overflow".into()))?;
 		let cost = op
 			.try_get::<i64>("cost_micros")?
-			.checked_sub((reservation.cost - output.usage.cost_micros) as i64)
+			.checked_add(
+				i64::try_from(output.usage.cost_micros).map_err(|_| Error::SemanticUnavailable)?,
+			)
 			.filter(|value| *value >= 0)
-			.ok_or_else(|| Error::Invalid("memory cost settlement underflow".into()))?;
+			.ok_or_else(|| Error::Invalid("memory cost settlement overflow".into()))?;
 		native::query(
 			&Query::update()
 				.table(Alias::new("memory_model_operations"))
@@ -911,6 +863,20 @@ impl Models {
 			&Query::update()
 				.table(Alias::new("memory_model_attempts"))
 				.value_expr(Alias::new("state"), Expr::value("complete"))
+				.value_expr(
+					Alias::new("tokens"),
+					Expr::value(
+						i64::try_from(output.usage.tokens)
+							.map_err(|_| Error::SemanticUnavailable)?,
+					),
+				)
+				.value_expr(
+					Alias::new("cost_micros"),
+					Expr::value(
+						i64::try_from(output.usage.cost_micros)
+							.map_err(|_| Error::SemanticUnavailable)?,
+					),
+				)
 				.value_expr(
 					Alias::new("output"),
 					Expr::value(serde_json::to_value(output)?),
@@ -957,24 +923,8 @@ impl Models {
 		purpose: MaintenancePurpose,
 	) -> Result<Produced<T>> {
 		let config: ModelConfig =
-			ModelConfig::from_stored(self.role(reference, "model")?.config.clone())?
-				.for_memory_role();
-		let format_bytes = match &response_format {
-			Some(format) => serde_json::to_string(format)?.len(),
-			None => 0,
-		};
-		let input = instruction
-			.len()
-			.checked_add(serde_json::to_string(&context)?.len())
-			.and_then(|input| input.checked_add(format_bytes))
-			.ok_or_else(|| Error::Invalid("memory input overflow".into()))?;
-		let output =
-			(config.output_token_limit() as usize).min(allowance.tokens.saturating_sub(input));
-		if output == 0 {
-			return Err(Error::Invalid(
-				"memory model input leaves no response allowance".into(),
-			));
-		}
+			ModelConfig::from_stored(self.role(reference, "model")?.config.clone())?;
+		let output = config.provider_max_output_tokens as usize;
 		let mut request = ModelRequest {
 			provider_tools: vec![],
 			instructions: instruction.into(),
@@ -992,8 +942,7 @@ impl Models {
 			input_format: InputFormat::for_model(&config),
 			estimate: Default::default(),
 		};
-		let output = request.fit_output(config.context_window, output)?;
-		let charge = rate.charge(input as u64, output as u64)?;
+		request.fit_output(config.context_window, output)?;
 
 		self.require_origins(Some(reference)).await?;
 		// Keep the existing operation replay key across the wire representation change.
@@ -1006,13 +955,7 @@ impl Models {
 		let identity = json!({"role":reference,"request":identity});
 		let replay_key = aidash_domain::registry::rules::digest(&identity);
 		let reservation = match self
-			.prepare::<T>(
-				ModelStep::Required,
-				&identity,
-				input + output,
-				charge,
-				allowance,
-			)
+			.prepare::<T>(ModelStep::Required, &identity, allowance)
 			.await?
 		{
 			Prepared::Cached(output) => return Ok(output),
@@ -1031,19 +974,11 @@ impl Models {
 				Ok((owner, charge))
 			})
 			.await?;
-		let origin = self
-			.reserve_model(reservation.id, input, output as u32)
-			.await?;
+		let attribution = self.model_attribution(reservation.id).await?;
 		let remote = if let Some(origin) = &self.remote {
 			Some(
-				super::remote_memory_models::reserve(
-					self,
-					origin,
-					reference,
-					reservation.id,
-					input + output,
-				)
-				.await?,
+				super::remote_memory_models::reserve(self, origin, reference, reservation.id)
+					.await?,
 			)
 		} else {
 			None
@@ -1134,19 +1069,22 @@ impl Models {
 				Ok(())
 			})
 			.await;
+		// A truncated or refused answer can carry billable terminal usage.
+		if let Some(observed) = observed {
+			if let Some(attribution) = attribution {
+				attribution.settle(observed).await?;
+			}
+			if let Some(remote) = remote {
+				remote
+					.settle(
+						observed.usage_complete.then_some(
+							observed.input_tokens.saturating_add(observed.output_tokens),
+						),
+					)
+					.await?;
+			}
+		}
 		let response = response?;
-		if let Some(origin) = origin {
-			origin.settle(&response).await?;
-		}
-		if let Some(remote) = remote {
-			remote
-				.settle(
-					response
-						.usage_complete
-						.then_some(response.input_tokens.saturating_add(response.output_tokens)),
-				)
-				.await?;
-		}
 		recorded?;
 		self.require_origins(Some(reference)).await?;
 		if !response.tool_calls.is_empty() {
@@ -1154,19 +1092,10 @@ impl Models {
 				"memory role returned undeclared tools".into(),
 			));
 		}
-		let usage = if response.usage_complete {
-			Usage {
-				tokens: usize::try_from(
-					response.input_tokens.saturating_add(response.output_tokens),
-				)
+		let usage = Usage {
+			tokens: usize::try_from(response.input_tokens.saturating_add(response.output_tokens))
 				.map_err(|_| Error::SemanticUnavailable)?,
-				cost_micros: rate.charge(response.input_tokens, response.output_tokens)?,
-			}
-		} else {
-			Usage {
-				tokens: input + output,
-				cost_micros: charge,
-			}
+			cost_micros: rate.charge(response.input_tokens, response.output_tokens)?,
 		};
 		let output = Produced {
 			output: serde_json::from_str::<T>(&response.text).map_err(|_| {
@@ -1229,8 +1158,6 @@ impl Models {
 		text: &str,
 		allowance: Allowance,
 	) -> Result<Produced<Vec<f32>>> {
-		let tokens = text.len();
-		let charge = self.policy.prices.embedding.charge(tokens as u64, 0)?;
 		self.require_origins(None).await?;
 		let optional = reference.is_none();
 		let step = if optional {
@@ -1238,10 +1165,7 @@ impl Models {
 		} else {
 			ModelStep::Required
 		};
-		let reservation = match self
-			.prepare::<Vec<f32>>(step, &request, tokens, charge, allowance)
-			.await?
-		{
+		let reservation = match self.prepare::<Vec<f32>>(step, &request, allowance).await? {
 			Prepared::Cached(output) => return Ok(output),
 			Prepared::Reserved(reservation) => reservation,
 			Prepared::AtCapacity if optional => {
@@ -1271,14 +1195,8 @@ impl Models {
 		let remote = if let Some(origin) = &self.remote {
 			let reference = reference.ok_or(Error::SemanticUnavailable)?;
 			Some(
-				super::remote_memory_models::reserve(
-					self,
-					origin,
-					reference,
-					reservation.id,
-					tokens,
-				)
-				.await?,
+				super::remote_memory_models::reserve(self, origin, reference, reservation.id)
+					.await?,
 			)
 		} else {
 			None
@@ -1326,7 +1244,7 @@ impl Models {
 		if output.vector.len() != config.dimensions {
 			return Err(Error::SemanticUnavailable);
 		}
-		let used = output.tokens.unwrap_or(tokens as u64);
+		let used = output.tokens.unwrap_or(0);
 		let result = Produced {
 			output: output.vector,
 			usage: Usage {

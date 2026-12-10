@@ -76,8 +76,8 @@ async fn invalid_test_limits_leave_the_saved_tenant_policy_unchanged(
 	let app = endpoint.await;
 	let alice = subject(&app, "alice", _credential_client_0.await).await;
 	let path = "/api/workbench/test-limits/endpoint";
-	let valid = json!({"tenant":"endpoint","max_input_bytes":4096,"max_output_tokens":128,
-		"max_total_tokens":512,"max_steps":4,"max_duration_secs":30,"max_concurrent":1,
+	let valid = json!({"tenant":"endpoint","max_input_bytes":4096,
+		"max_steps":4,"max_duration_secs":30,"max_concurrent":1,
 		"payload_days":7,"incident_evidence_days":14});
 	assert_json(alice.put(path, &valid, "json").await.unwrap(), 200);
 	for (field, rejected) in [
@@ -90,7 +90,7 @@ async fn invalid_test_limits_leave_the_saved_tenant_policy_unchanged(
 		assert_json(alice.put(path, &invalid, "json").await.unwrap(), 400);
 	}
 	let mut invalid = valid;
-	invalid["max_output_tokens"] = json!(1024);
+	invalid["max_steps"] = json!(0);
 	assert_json(alice.put(path, &invalid, "json").await.unwrap(), 400);
 	let saved = app
 		.database
@@ -104,8 +104,6 @@ async fn invalid_test_limits_leave_the_saved_tenant_policy_unchanged(
 	assert_eq!(saved.max_input_bytes, 4096);
 	assert_eq!(saved.max_steps, 4);
 	assert_eq!(saved.max_concurrent, 1);
-	assert_eq!(saved.max_output_tokens, 128);
-	assert_eq!(saved.max_total_tokens, 512);
 }
 
 #[rstest]

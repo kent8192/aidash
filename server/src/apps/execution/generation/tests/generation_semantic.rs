@@ -302,7 +302,7 @@ async fn generated_embeddings_are_pinned_reserved_and_limited_with_reported_usag
 	assert_eq!(usage["embedding_call_limit"], 2);
 	assert_eq!(
 		usage["used_tokens"], 28,
-		"two embedding and inference results refund only verified unused tokens"
+		"two embedding and inference results add their reported tokens"
 	);
 	aidash_server::generation::provision::reconcile(&fixture.f)
 		.await
@@ -314,14 +314,14 @@ async fn generated_embeddings_are_pinned_reserved_and_limited_with_reported_usag
 	)
 	.await;
 	assert_eq!(policies[0]["allocated_embedding_calls"], 2);
-	assert_eq!(policies[0]["allocated_tokens"], 28);
+	assert!(policies[0].get("allocated_tokens").is_none());
 	fixture.dispose().await;
 }
 
 #[rstest::rstest]
 #[tokio::test]
 #[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
-async fn missing_embedding_usage_retains_input_reservation_and_expired_agents_make_no_call(
+async fn missing_embedding_usage_records_no_tokens_and_expired_agents_make_no_call(
 	#[future(awt)]
 	#[from(semantic_fixture)]
 	#[with(Some(1), None, false, false)]
@@ -333,21 +333,9 @@ async fn missing_embedding_usage_retains_input_reservation_and_expired_agents_ma
 ) {
 	let fixture = semantic_fixture_1;
 	fixture.drive_with_new_queries().await;
-	let reserved: i64 = sqlx::query_scalar(
-		&reinhardt::query::Query::select()
-			.expr(reinhardt::query::SimpleExpr::from(
-				reinhardt::query::Expr::col(reinhardt::query::Alias::new("reserved_tokens")),
-			))
-			.from(reinhardt::query::Alias::new("generation_embedding_usage"))
-			.limit(1)
-			.to_string(reinhardt::query::PostgresQueryBuilder),
-	)
-	.fetch_one(fixture.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
 	let usage = fixture.usage().await;
 	assert_eq!(usage["embedding_calls"], 1);
-	assert_eq!(usage["used_tokens"], reserved + 12);
+	assert_eq!(usage["used_tokens"], 12);
 	assert_eq!(fixture.embeddings.load(Ordering::SeqCst), 2);
 	fixture.dispose().await;
 	let fixture = semantic_fixture_2;
@@ -536,13 +524,10 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 	.await
 	.expect("concurrent indexers must not deadlock the durable reservation");
 	assert_eq!(fixture.embeddings.load(Ordering::SeqCst), 3);
-	let (reserved, reported): (i64, Option<i64>) = {
+	let reported: Option<i64> = {
 		let query_bind_1 = entry;
-		sqlx::query_as(
+		sqlx::query_scalar(
 			&reinhardt::query::Query::select()
-				.expr(reinhardt::query::SimpleExpr::from(
-					reinhardt::query::Expr::col(reinhardt::query::Alias::new("reserved_tokens")),
-				))
 				.expr(reinhardt::query::SimpleExpr::from(
 					reinhardt::query::Expr::col(reinhardt::query::Alias::new("reported_tokens")),
 				))
@@ -558,7 +543,7 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 	}
 	.unwrap();
 	assert_eq!(reported, None);
-	assert_eq!(fixture.usage().await["used_tokens"], reserved + 14);
+	assert_eq!(fixture.usage().await["used_tokens"], 14);
 	fixture.response_mode.store(0, Ordering::SeqCst);
 	{
 		let query_bind_1 = entry;
@@ -703,39 +688,10 @@ async fn background_indexing_uses_generated_authority_and_checks_expiry_before_h
 }
 
 #[rstest::rstest]
-#[tokio::test]
-#[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
-async fn excessive_embedding_usage_retains_reservation_and_prevents_inference(
-	#[future(awt)]
-	#[from(semantic_fixture)]
-	#[with(Some(2), Some(1_000_000), false, false)]
-	semantic_fixture_1: Fixture,
-) {
-	let fixture = semantic_fixture_1;
-	fixture.drive().await;
-	let reserved: i64 = sqlx::query_scalar(
-		&reinhardt::query::Query::select()
-			.expr(reinhardt::query::SimpleExpr::from(
-				reinhardt::query::Expr::col(reinhardt::query::Alias::new("reserved_tokens")),
-			))
-			.from(reinhardt::query::Alias::new("generation_embedding_usage"))
-			.to_string(reinhardt::query::PostgresQueryBuilder),
-	)
-	.fetch_one(fixture.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(fixture.embeddings.load(Ordering::SeqCst), 2);
-	assert_eq!(fixture.inference.load(Ordering::SeqCst), 0);
-	assert_eq!(fixture.usage().await["used_tokens"], reserved);
-	fixture.dispose().await;
-}
-
-#[rstest::rstest]
 #[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
 #[case("unapproved")]
 #[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
 #[case("approved")]
-#[case("token_exhausted")]
 #[tokio::test]
 async fn nested_embeddings_intersect_pinned_providers_and_charge_each_ancestor(
 	#[case] case: &str,
@@ -858,27 +814,6 @@ async fn nested_embeddings_intersect_pinned_providers_and_charge_each_ancestor(
 	aidash_server::generation::provision::reconcile(&fixture.f)
 		.await
 		.unwrap();
-	if case == "token_exhausted" {
-		{
-			let query_bind_1 = parent["id"].as_str().unwrap().parse::<Uuid>().unwrap();
-			sqlx::query(
-				&reinhardt::query::Query::update()
-					.table(reinhardt::query::Alias::new("generation_budgets"))
-					.value_expr(
-						reinhardt::query::Alias::new("used_tokens"),
-						reinhardt::query::Expr::cust("token_limit - 1"),
-					)
-					.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
-						"(request_id = ?)".to_owned(),
-						vec![reinhardt::query::Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.execute(fixture.f.store.pool.fixture_driver())
-			.await
-		}
-		.unwrap();
-	}
 	fixture.drive_with_new_queries().await;
 	assert_eq!(
 		fixture.embeddings.load(Ordering::SeqCst),
@@ -903,13 +838,7 @@ async fn nested_embeddings_intersect_pinned_providers_and_charge_each_ancestor(
 	);
 	assert_eq!(
 		fixture.usage().await["used_tokens"],
-		if approved {
-			14
-		} else if case == "token_exhausted" {
-			399999
-		} else {
-			0
-		}
+		if approved { 14 } else { 0 }
 	);
 	fixture.dispose().await;
 }
@@ -1005,18 +934,7 @@ async fn killed_embedding_worker_retains_uncertain_usage_and_restart_reserves_a_
 		worker.log()
 	);
 	drop(worker); // Real SIGKILL, before the provider returns usage or a vector.
-	let reserved: i64 = sqlx::query_scalar(
-		&reinhardt::query::Query::select()
-			.expr(reinhardt::query::SimpleExpr::from(
-				reinhardt::query::Expr::col(reinhardt::query::Alias::new("reserved_tokens")),
-			))
-			.from(reinhardt::query::Alias::new("generation_embedding_usage"))
-			.to_string(reinhardt::query::PostgresQueryBuilder),
-	)
-	.fetch_one(fixture.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(fixture.usage().await["used_tokens"], reserved);
+	assert_eq!(fixture.usage().await["used_tokens"], 0);
 	assert_eq!(fixture.usage().await["embedding_calls"], 1);
 	fixture.response_mode.store(0, Ordering::SeqCst);
 	sqlx::query(
@@ -1069,7 +987,7 @@ async fn killed_embedding_worker_retains_uncertain_usage_and_restart_reserves_a_
 	assert_eq!(fixture.embeddings.load(Ordering::SeqCst), 3);
 	assert_eq!(fixture.inference.load(Ordering::SeqCst), 1);
 	assert_eq!(fixture.usage().await["embedding_calls"], 2);
-	assert_eq!(fixture.usage().await["used_tokens"], reserved + 14);
+	assert_eq!(fixture.usage().await["used_tokens"], 14);
 	let attempts: (i64, i64) = sqlx::query_as(
 		&reinhardt::query::Query::select()
 			.expr(reinhardt::query::Expr::cust("COUNT(*)"))
@@ -1089,8 +1007,8 @@ use reinhardt::query::QueryStatementBuilder as _;
 #[rstest::rstest]
 #[case("current")]
 #[case("expired")]
-#[case("exhausted")]
 #[case("expires_during_call")]
+#[case("truncated")]
 #[tokio::test]
 async fn native_maintenance_retains_generated_origin_budgets_and_rechecks_expiry(
 	#[case] mode: &str,
@@ -1107,6 +1025,8 @@ async fn native_maintenance_retains_generated_origin_budgets_and_rechecks_expiry
 	let _source = fixture.remember().await;
 	if mode == "expires_during_call" {
 		fixture.response_mode.store(3, Ordering::SeqCst);
+	} else if mode == "truncated" {
+		fixture.response_mode.store(4, Ordering::SeqCst);
 	}
 	let before = fixture.usage().await["used_tokens"].as_i64().unwrap();
 	if mode == "expired" {
@@ -1123,17 +1043,6 @@ async fn native_maintenance_retains_generated_origin_budgets_and_rechecks_expiry
 		.await
 		.unwrap();
 	}
-	if mode == "exhausted" {
-		sqlx::query(
-			&Query::update()
-				.table(Alias::new("generation_budgets"))
-				.value_expr(Alias::new("used_tokens"), Expr::col("token_limit"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(fixture.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	}
 	tokio::time::timeout(
 		std::time::Duration::from_secs(10),
 		semantic::worker::sweep(&fixture.f.store),
@@ -1143,7 +1052,10 @@ async fn native_maintenance_retains_generated_origin_budgets_and_rechecks_expiry
 	.unwrap();
 	assert_eq!(
 		fixture.derivations.load(Ordering::SeqCst),
-		usize::from(matches!(mode, "current" | "expires_during_call")),
+		usize::from(matches!(
+			mode,
+			"current" | "expires_during_call" | "truncated"
+		)),
 		"{mode}"
 	);
 	let state: String = sqlx::query_scalar(
@@ -1170,6 +1082,14 @@ async fn native_maintenance_retains_generated_origin_budgets_and_rechecks_expiry
 			1,
 			"completed work is idempotent"
 		);
+	} else if mode == "truncated" {
+		let after = fixture.usage().await["used_tokens"].as_i64().unwrap();
+		assert_eq!(
+			after,
+			before + 4,
+			"a truncated derivation still reports two tokens alongside the embedding"
+		);
+		assert_ne!(state, "complete");
 	} else {
 		assert!(
 			matches!(state.as_str(), "blocked" | "failed"),
@@ -1182,7 +1102,6 @@ async fn native_maintenance_retains_generated_origin_budgets_and_rechecks_expiry
 #[rstest::rstest]
 #[case("current")]
 #[case("expired")]
-#[case("exhausted")]
 #[tokio::test]
 #[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
 async fn native_shared_synthesis_preserves_published_origins_and_unions_nested_budgets(
@@ -1401,18 +1320,6 @@ async fn native_shared_synthesis_preserves_published_origins_and_unions_nested_b
 					chrono::Utc::now() - chrono::Duration::seconds(1),
 				)
 				.and_where(Expr::col("id").eq(Expr::value(child_request)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(fixture.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	}
-	if mode == "exhausted" {
-		sqlx::query(
-			&Query::update()
-				.table(Alias::new("generation_budgets"))
-				.value_expr(Alias::new("used_tokens"), Expr::col("token_limit"))
-				.and_where(Expr::col("request_id").eq(Expr::value(child_request)))
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(fixture.f.store.pool.fixture_driver())
@@ -2163,7 +2070,7 @@ fn semantic_router(
 		remember,
 		advance_query,
 		derivations,
-		maintenance_origins,
+		maintenance_origins: _,
 		embedding_started,
 	} = _state;
 	async move {let f = runtime.await.federation;
@@ -2177,7 +2084,6 @@ let embedding_calls = embeddings.clone();
 
 		let derived_calls = derivations.clone();
 
-		let expected_origins = maintenance_origins.clone();
 		let derivation_mode = response_mode.clone();
 		let model_pool = f.store.pool.fixture_driver().clone();
 
@@ -2194,8 +2100,6 @@ let embedding_calls = embeddings.clone();
                     if before > 0 && allowance.is_some() && input["input"] != "A car carries passengers." {
                         let attempts: i64 = sqlx::query_scalar(&reinhardt::query::Query::select().expr(reinhardt::query::Expr::cust("COUNT(*)")).from(reinhardt::query::Alias::new("generation_embedding_usage")).to_string(reinhardt::query::PostgresQueryBuilder)).fetch_one(&pool).await.unwrap();
                         assert!(attempts > 0, "the attempt must be durable before HTTP");
-                        let charged: i64 = sqlx::query_scalar(&reinhardt::query::Query::select().expr(reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col(reinhardt::query::Alias::new("used_tokens")))).from(reinhardt::query::Alias::new("generation_budgets")).limit(1).to_string(reinhardt::query::PostgresQueryBuilder)).fetch_one(&pool).await.unwrap();
-                        assert!(charged >= 1024, "input tokens must be reserved before HTTP");
                     }
                     if mode.load(Ordering::SeqCst) == 1 {
                         return reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE);
@@ -2214,20 +2118,20 @@ let embedding_calls = embeddings.clone();
                 let derived = derived_calls.clone();
                 let mode = derivation_mode.clone();
                 let pool = model_pool.clone();
-                let expected_origins = expected_origins.clone();
                 async move {
                     if let Some(context) = standalone_derivation(&input)
                         && context.get("units").is_some() {
                         use aidash_domain::memory::{Content, Unit, Verification};
-                        use reinhardt::query::{Alias, Expr, ExprTrait, Func, PostgresQueryBuilder, Query, QueryStatementBuilder};
-                        let attempts = Query::select().column(Alias::new("id")).from(Alias::new("memory_model_attempts")).and_where(Expr::col("state").eq("pending")).to_owned();
-                        let reservations: i64 = sqlx::query_scalar(&Query::select().expr(Func::count(Expr::col("attempt_id").into())).from(Alias::new("generation_usage")).and_where(Expr::col("attempt_id").in_subquery(attempts)).and_where(Expr::col("reported_tokens").is_null()).and_where(Expr::col("reserved_tokens").gt(0)).to_string(PostgresQueryBuilder)).fetch_one(&pool).await.unwrap();
-                        assert_eq!(reservations, expected_origins.load(Ordering::SeqCst) as i64, "maintenance must retain every durable origin reservation before HTTP");
+                        use reinhardt::query::{Alias, PostgresQueryBuilder, Query, QueryStatementBuilder};
+
                         derived.fetch_add(1, Ordering::SeqCst);
                         if mode.load(Ordering::SeqCst) == 3 {
                             sqlx::query(&Query::update().table(Alias::new("generation_requests")).value(Alias::new("expires_at"),chrono::Utc::now()-chrono::Duration::seconds(1)).to_string(PostgresQueryBuilder)).execute(&pool).await.unwrap();
                         }
 
+                        if mode.load(Ordering::SeqCst) == 4 {
+                            return reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":"length","message":{"role":"assistant","content":"Incomplete"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).unwrap();
+                        }
                         let units: Vec<Unit> = serde_json::from_value(context["units"].clone()).unwrap();
                         let mut result: Content = units[0].content.clone();
                         result.kind = serde_json::from_value(context["kind"].clone()).unwrap();
@@ -2346,7 +2250,7 @@ mod semantic_fixture_composition {
 		// every Agent has Built-in Memory, which recalls its Thread bank once at
 		// Run start, so the template binds no memory provider or memory Source.
 		template["config"]["bindings"] = json!([]);
-		let spec = json!({"enabled":true,"template":template,"permissions":{"roles":[],"groups":[],"attributes":{}},"approval_required":false,"limits":{"max_agents":2,"max_concurrent":2,"max_depth":2,"token_budget":1000000,"tokens_per_agent":400000,"lifetime_seconds":3600},"embedding":allowance.map(|calls| json!({"provider":{"id":"embedding","version":"1.0.0"},"calls_per_agent":calls,"call_budget":calls*2}))});
+		let spec = json!({"enabled":true,"template":template,"permissions":{"roles":[],"groups":[],"attributes":{}},"approval_required":false,"limits":{"max_agents":2,"max_concurrent":2,"max_depth":2,"lifetime_seconds":3600},"embedding":allowance.map(|calls| json!({"provider":{"id":"embedding","version":"1.0.0"},"calls_per_agent":calls,"call_budget":calls*2}))});
 		let (status, response) = common::post(&app, &token, "/api/generation/acme/policies/semantic", json!({"expected_revision":0,"spec":spec}))
 		.await;
 		assert_eq!(status, 200, "{response}");

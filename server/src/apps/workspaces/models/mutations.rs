@@ -137,7 +137,16 @@ impl Task {
 			.ok_or_else(|| Error::Conflict("task has no owner".into()))?;
 		let completion =
 			aidash_domain::deliverable::Completion::new(task.id, key, text.to_owned(), None);
-		let message = Message::append_completion(tx, task, sender, key, None, &completion).await?;
+		let message = Message::append_completion(
+			tx,
+			task,
+			sender,
+			key,
+			None,
+			&completion,
+			&Default::default(),
+		)
+		.await?;
 		// Do not rewrite topology columns: graph writers take a separate lock.
 		let (sql, values) = Query::update()
 			.table(Alias::new(Self::table_name()))

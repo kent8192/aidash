@@ -57,8 +57,6 @@ pub struct TestSession {
 pub struct TestLimits {
 	pub tenant: String,
 	pub max_input_bytes: i32,
-	pub max_output_tokens: i32,
-	pub max_total_tokens: i32,
 	pub max_steps: i32,
 	pub max_duration_secs: i32,
 	pub max_concurrent: i32,
@@ -84,8 +82,6 @@ pub struct TenantTestLimits {
 #[serde(deny_unknown_fields)]
 pub struct TestLimitCeilings {
 	pub max_input_bytes: i32,
-	pub max_output_tokens: i32,
-	pub max_total_tokens: i32,
 	pub max_steps: i32,
 	pub max_duration_secs: i32,
 	pub max_concurrent: i32,
@@ -94,10 +90,8 @@ pub struct TestLimitCeilings {
 }
 
 /// The smallest and largest value of each Test Limit, in field order.
-const RANGES: [(&str, i32, i32); 8] = [
+const RANGES: [(&str, i32, i32); 6] = [
 	("max_input_bytes", 1024, 1_000_000),
-	("max_output_tokens", 64, 8192),
-	("max_total_tokens", 256, 1_000_000),
 	("max_steps", 1, 64),
 	("max_duration_secs", 5, 900),
 	("max_concurrent", 1, 32),
@@ -109,20 +103,16 @@ impl TestLimitCeilings {
 	/// The largest values a Tenant may set at all; the default ceilings.
 	pub const MAXIMA: Self = Self {
 		max_input_bytes: RANGES[0].2,
-		max_output_tokens: RANGES[1].2,
-		max_total_tokens: RANGES[2].2,
-		max_steps: RANGES[3].2,
-		max_duration_secs: RANGES[4].2,
-		max_concurrent: RANGES[5].2,
-		payload_days: RANGES[6].2,
-		incident_evidence_days: RANGES[7].2,
+		max_steps: RANGES[1].2,
+		max_duration_secs: RANGES[2].2,
+		max_concurrent: RANGES[3].2,
+		payload_days: RANGES[4].2,
+		incident_evidence_days: RANGES[5].2,
 	};
 
-	fn values(&self) -> [i32; 8] {
+	fn values(&self) -> [i32; 6] {
 		[
 			self.max_input_bytes,
-			self.max_output_tokens,
-			self.max_total_tokens,
 			self.max_steps,
 			self.max_duration_secs,
 			self.max_concurrent,
@@ -161,14 +151,8 @@ impl TestLimitCeilings {
 	/// The limits that apply: stored values above a ceiling the Deployment
 	/// lowered later are cut to it, and the output stays within the total.
 	pub fn effective(&self, limits: TestLimits) -> TestLimits {
-		let max_total_tokens = limits.max_total_tokens.min(self.max_total_tokens);
 		TestLimits {
 			max_input_bytes: limits.max_input_bytes.min(self.max_input_bytes),
-			max_output_tokens: limits
-				.max_output_tokens
-				.min(self.max_output_tokens)
-				.min(max_total_tokens),
-			max_total_tokens,
 			max_steps: limits.max_steps.min(self.max_steps),
 			max_duration_secs: limits.max_duration_secs.min(self.max_duration_secs),
 			max_concurrent: limits.max_concurrent.min(self.max_concurrent),
@@ -187,11 +171,9 @@ impl Default for TestLimitCeilings {
 	}
 }
 
-fn limit_values(limits: &TestLimits) -> [i32; 8] {
+fn limit_values(limits: &TestLimits) -> [i32; 6] {
 	[
 		limits.max_input_bytes,
-		limits.max_output_tokens,
-		limits.max_total_tokens,
 		limits.max_steps,
 		limits.max_duration_secs,
 		limits.max_concurrent,
@@ -227,7 +209,6 @@ pub fn validate_limits(value: &TestLimits) -> crate::Result<()> {
 		.iter()
 		.zip(limit_values(value))
 		.any(|((_, min, max), value)| !(*min..=*max).contains(&value))
-		|| value.max_total_tokens < value.max_output_tokens
 	{
 		return Err(crate::Error::Invalid(
 			"test limits are outside the supported ranges".into(),

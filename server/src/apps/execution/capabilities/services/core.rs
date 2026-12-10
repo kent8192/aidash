@@ -145,7 +145,6 @@ impl Runtime {
 		}
 		if !(1..=30 * 86_400).contains(&profile.mcp.human_wait_seconds)
 			|| !(1..=100).contains(&profile.mcp.continuation_sends)
-			|| !(1..=1_000_000).contains(&profile.mcp.sampling_tokens)
 			|| !profile.storage.is_absolute()
 			|| profile.storage.parent().is_none()
 			|| profile.working_bytes == 0

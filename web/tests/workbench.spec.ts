@@ -108,8 +108,6 @@ async function editableDrafts(
       return route.fulfill({
         json: {
           max_input_bytes: 20000,
-          max_output_tokens: 2048,
-          max_total_tokens: 16384,
           max_steps: 12,
           max_duration_secs: 60,
           max_concurrent: 2,
@@ -347,8 +345,6 @@ for (const [viewport, locale] of [
         return route.fulfill({
           json: {
             max_input_bytes: 20000,
-            max_output_tokens: 2048,
-            max_total_tokens: 16384,
             max_steps: 12,
             max_duration_secs: 60,
             max_concurrent: 2,
@@ -1495,8 +1491,6 @@ test("Tenant test settings enforce field minima and require a rules array before
     tenant: "acme",
     revision: 1,
     max_input_bytes: 4096,
-    max_output_tokens: 128,
-    max_total_tokens: 512,
     max_steps: 4,
     max_duration_secs: 30,
     max_concurrent: 1,
@@ -1511,8 +1505,6 @@ test("Tenant test settings enforce field minima and require a rules array before
         ceilings: {
           ...limits,
           max_input_bytes: 1000000,
-          max_output_tokens: 8192,
-          max_total_tokens: 1000000,
           max_steps: 64,
           max_duration_secs: 900,
           max_concurrent: 32,
@@ -1537,8 +1529,6 @@ test("Tenant test settings enforce field minima and require a rules array before
     .click();
   for (const [label, minimum] of [
     ["Input bytes", 1024],
-    ["Output tokens per call", 64],
-    ["Total tokens", 256],
     ["Seconds per test", 5],
   ] as const) {
     const input = page.getByLabel(label, { exact: true });

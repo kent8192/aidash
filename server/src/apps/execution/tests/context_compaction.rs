@@ -127,7 +127,7 @@ impl LongRun {
 		let app = common::application(f.clone()).await;
 		let (mut policy, token, task) = common::bootstrap(&f, &app, &endpoint).await;
 		let mut config = json!({"provider":"openai_compatible","model_id":"fixture-small",
-			"endpoint":format!("{endpoint}/v1"),"context_window":WINDOW,"max_output_tokens":1024,
+			"endpoint":format!("{endpoint}/v1"),"context_window":WINDOW,"provider_max_output_tokens":1024,
 			"modalities":["text"],"cost":{},"streaming":false});
 		if let Some(credentials) = &credentials {
 			credentials.connect("acme").await;

@@ -189,7 +189,7 @@ class Experiment:
 def model_config(model, fixture_url, name):
     config = {"provider": "openai_compatible", "model_id": model["model_id"], "endpoint": fixture_url + "/v1",
               "context_window": model["context_window"],
-              "max_output_tokens": model["max_output_tokens"], "modalities": ["text"], "cost": {},
+              "provider_max_output_tokens": model["max_output_tokens"], "modalities": ["text"], "cost": {},
               "request_estimator": "bytes",
               "reasoning_effort": "medium"}
     return config
@@ -684,7 +684,7 @@ def memory_policy(roles, variant):
         "bounds": {"max_unit_bytes": 8192, "max_input_bytes": 8192, "max_units": 16, "max_candidates": 8,
                    "max_entities": 8, "max_evidence": 8, "max_links": 8, "max_graph_hops": 3,
                    "max_graph_visits": 32, "max_results": 4, "max_context_tokens": 8192, "max_model_calls": 4,
-                   "max_model_tokens": 8192, "max_cost_micros": 10000, "max_retries": 2, "max_call_seconds": 30},
+                   "max_retries": 2, "max_call_seconds": 30},
         "semantic_link_min_similarity_millionths": 700000, "learn_from_runs": False, "maintain_observations": False,
         "refresh_mental_models": False}}
     if variant.get("decay"):
@@ -764,8 +764,7 @@ def run_memory_scenario(api, token, thread, provider, bank, scenario):
 # ------------------------------------------------------------ live tier
 
 
-# crates/aidash-domain/src/context/policy.rs: MAX_SUMMARY_TOKENS and DEFAULT_SUMMARY_CALLS.
-MAX_SUMMARY_TOKENS = 4096
+# crates/aidash-domain/src/context/policy.rs: DEFAULT_SUMMARY_CALLS.
 DEFAULT_SUMMARY_CALLS = 8
 
 
@@ -779,20 +778,11 @@ def run_worst_case(task, corpus, model_config, price, auxiliary=None):
     steps = task.get("max_steps", corpus["max_steps"])
     prompt_rate = max(price["input_nanocredits_per_token"], price["cache_write_nanocredits_per_token"])
     per_attempt = (model_config["context_window"] * prompt_rate
-                   + model_config["max_output_tokens"] * price["output_nanocredits_per_token"])
+                   + model_config["provider_max_output_tokens"] * price["output_nanocredits_per_token"])
     main = steps * PROVIDER_ATTEMPTS_PER_STEP * per_attempt
-    # Every Agent may spend its Summary calls (eight by default) on its own model.
-    # Reserve them even when the Run never needs the Summary Stage. The harness
-    # sizes a Summary's output by the policy and window, not by the ordinary
-    # max_output_tokens: min(summary.max_tokens, window / 8, provider limit).
     policy_summary = (task.get("context_policy") or {}).get("summary") or {}
-    summary_tokens = min(policy_summary.get("max_tokens", MAX_SUMMARY_TOKENS),
-                         model_config["context_window"] // 8,
-                         model_config.get("provider_max_output_tokens") or float("inf"))
-    per_summary = (model_config["context_window"] * prompt_rate
-                   + summary_tokens * price["output_nanocredits_per_token"])
     summary_calls = policy_summary.get("call_budget", DEFAULT_SUMMARY_CALLS)
-    summary = summary_calls * PROVIDER_ATTEMPTS_PER_STEP * per_summary
+    summary = summary_calls * PROVIDER_ATTEMPTS_PER_STEP * per_attempt
     return main + summary + (auxiliary or {}).get("worst_case_nanocredits", 0)
 
 

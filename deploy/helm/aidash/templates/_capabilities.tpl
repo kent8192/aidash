@@ -28,12 +28,18 @@ install limits may not exceed maximum_seconds. */ -}}
 {{- /* Managed Provider Credential descriptor, validated as the GCP host did. */ -}}
 {{- define "aidash.providerCredentials" -}}
 {{- $d := .Values.providerCredentials.settings -}}
+{{- if eq (toJson $d) `"postgres"` -}}
+{{- $d = dict "fingerprint_key" (dict "env" "AIDASH_PROVIDER_FINGERPRINT_KEY") "store" (dict "kind" "postgres" "master_key" (dict "env" "AIDASH_PROVIDER_STORE_MASTER_KEY")) "broker" nil "tenant_secret_broker" nil -}}
+{{- end -}}
 {{- $invalid := "providerCredentials.settings must be a managed Provider Credential descriptor {fingerprint_key, store, broker, tenant_secret_broker}" -}}
 {{- if or (not (kindIs "map" $d)) (ne (keys $d | sortAlpha | join ",") "broker,fingerprint_key,store,tenant_secret_broker") -}}{{ fail $invalid }}{{- end -}}
 {{- $store := $d.store -}}
 {{- if not (kindIs "invalid" $store) -}}
 {{- if and (kindIs "map" $store) (eq (toJson $store.kind) "\"postgres\"") -}}
 {{- if or (ne (keys $store | sortAlpha | join ",") "kind,master_key") (ne (toJson $store.master_key) (toJson (dict "env" "AIDASH_PROVIDER_STORE_MASTER_KEY"))) -}}{{ fail "providerCredentials.settings.store must reference AIDASH_PROVIDER_STORE_MASTER_KEY for a PostgreSQL Store" }}{{- end -}}
+{{- range $role := list "server" "worker" -}}
+{{- if not (or (index $.Values $role).existingSecret $.Values.existingSecret) -}}{{ fail (printf "the PostgreSQL Store needs %s.existingSecret or existingSecret referencing a Secret with AIDASH_PROVIDER_STORE_MASTER_KEY and AIDASH_PROVIDER_FINGERPRINT_KEY" $role) }}{{- end -}}
+{{- end -}}
 {{- if not (kindIs "invalid" $d.broker) -}}{{ fail "A PostgreSQL Store cannot configure a Credential Broker" }}{{- end -}}
 {{- if not (kindIs "invalid" $d.tenant_secret_broker) -}}{{ fail "A PostgreSQL Store cannot configure a Tenant Secret Broker" }}{{- end -}}
 {{- else -}}

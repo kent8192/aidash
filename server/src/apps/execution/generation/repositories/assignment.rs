@@ -132,7 +132,6 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 		let id = *id;
 		let task_id = task.id;
 		let policy_id = policy.id.as_str();
-		let limits = &policy.spec.limits;
 		let status = *status;
 		let reason = *reason;
 		let depth = *depth;
@@ -152,7 +151,6 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 			let query_bind_13 = status;
 			let query_bind_14 = reason;
 			let query_bind_15 = depth;
-			let query_bind_16 = limits.agent_token_limit();
 			let query_bind_17 = creation.lifetime_seconds;
 			let query_bind_19 = creation.foreign_intent.clone();
 			let deployment = self.runtime.config.deployment.as_str();
@@ -200,7 +198,6 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 						reinhardt::query::Alias::new("status"),
 						reinhardt::query::Alias::new("reason"),
 						reinhardt::query::Alias::new("depth"),
-						reinhardt::query::Alias::new("token_limit"),
 						reinhardt::query::Alias::new("expires_at"),
 						reinhardt::query::Alias::new("home_node"),
 						reinhardt::query::Alias::new("node"),
@@ -271,10 +268,6 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 								vec![Expr::value(query_bind_15.to_owned()).into()],
 							))
 							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_16.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
 								"(CLOCK_TIMESTAMP() + MAKE_INTERVAL(secs => ?))".to_owned(),
 								vec![Expr::value(query_bind_17.to_owned()).into()],
 							))
@@ -304,11 +297,9 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 	) -> aidash_application::Result<()> {
 		let access = &mut *self.access;
 		let policy_id = policy.id.as_str();
-		let limits = &policy.spec.limits;
 
 		let query_bind_1 = &access.identity.tenant;
 		let query_bind_2 = policy_id;
-		let query_bind_3 = limits.reserved_tokens();
 		let query_bind_5 = allowances.embedding_calls;
 		crate::database::native::query(
 			&reinhardt::query::Query::update()
@@ -316,13 +307,6 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 				.value_expr(
 					reinhardt::query::Alias::new("generated_count"),
 					reinhardt::query::Expr::cust("generated_count + 1"),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("allocated_tokens"),
-					SimpleExpr::CustomWithExpr(
-						"(allocated_tokens + ?)".to_owned(),
-						vec![Expr::value(query_bind_3.to_owned()).into()],
-					),
 				)
 				.value_expr(
 					reinhardt::query::Alias::new("allocated_embedding_calls"),
@@ -348,21 +332,17 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 	async fn budget(
 		&mut self,
 		id: Uuid,
-		policy: &Policy,
 		allowances: &Allowances,
 	) -> aidash_application::Result<()> {
 		let access = &mut *self.access;
-		let limits = &policy.spec.limits;
 
 		let query_bind_1 = id;
-		let query_bind_2 = limits.agent_token_limit();
 		let query_bind_4 = allowances.embedding_calls;
 		crate::database::native::query(
 			&reinhardt::query::Query::insert()
 				.into_table(reinhardt::query::Alias::new("generation_budgets"))
 				.columns([
 					reinhardt::query::Alias::new("request_id"),
-					reinhardt::query::Alias::new("token_limit"),
 					reinhardt::query::Alias::new("embedding_call_limit"),
 					reinhardt::query::Alias::new("tenant"),
 				])
@@ -371,10 +351,6 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 						.expr(SimpleExpr::CustomWithExpr(
 							"(?)".to_owned(),
 							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
 						))
 						.expr(SimpleExpr::CustomWithExpr(
 							"(?)".to_owned(),
@@ -822,10 +798,9 @@ impl GenerationCreationScope for Session {
 	async fn budget(
 		&mut self,
 		id: Uuid,
-		policy: &Policy,
 		allowances: &Allowances,
 	) -> aidash_application::Result<()> {
-		self.scope().budget(id, policy, allowances).await
+		self.scope().budget(id, allowances).await
 	}
 	async fn history(
 		&mut self,

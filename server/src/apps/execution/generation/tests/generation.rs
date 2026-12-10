@@ -29,7 +29,7 @@ async fn definition(app: &common::TestApplication, token: &str) -> Value {
 	.await;
 	template["id"] = json!("research-template");
 	template["capabilities"] = json!(["special.research"]);
-	json!({"enabled":true,"template":template,"permissions":{"roles":[],"groups":[],"attributes":{"team":"research"}},"approval_required":true,"limits":{"max_agents":4,"max_concurrent":2,"max_depth":2,"token_budget":800000,"tokens_per_agent":200000,"lifetime_seconds":3600}})
+	json!({"enabled":true,"template":template,"permissions":{"roles":[],"groups":[],"attributes":{"team":"research"}},"approval_required":true,"limits":{"max_agents":4,"max_concurrent":2,"max_depth":2,"lifetime_seconds":3600}})
 }
 
 #[rstest::rstest]
@@ -112,7 +112,7 @@ async fn generation_policy_is_revisioned_and_requests_reserve_deduplicated_quota
 	)
 	.await;
 	assert_eq!(policies[0]["generated_count"], 1);
-	assert_eq!(policies[0]["allocated_tokens"], 200000);
+	assert!(policies[0].get("allocated_tokens").is_none());
 	assert!(
 		f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty(),
 		"approval must precede activation"
@@ -308,7 +308,7 @@ async fn approval_activation_and_stop_are_atomic_and_audited(
 		Value::Null,
 	)
 	.await;
-	assert_eq!(policies[0]["allocated_tokens"], 0);
+	assert!(policies[0].get("allocated_tokens").is_none());
 	assert_eq!(policies[0]["generated_count"], 1);
 	let (status, history) = request(
 		&app,
@@ -463,7 +463,7 @@ async fn generated_agent_completes_with_pinned_definition_and_refunds_unused_all
 		Value::Null,
 	)
 	.await;
-	assert_eq!(policies[0]["allocated_tokens"], 140);
+	assert!(policies[0].get("allocated_tokens").is_none());
 	let (_, jobs) = request(
 		&app,
 		&token,
@@ -505,7 +505,7 @@ async fn generated_agent_completes_with_pinned_definition_and_refunds_unused_all
 	assert_eq!(status, 200);
 	assert_eq!(
 		usage,
-		json!({"token_limit":200000,"used_tokens":140,"inference_attempts":1,"embedding_call_limit":0,"embedding_calls":0})
+		json!({"used_tokens":140,"inference_attempts":1,"embedding_call_limit":0,"embedding_calls":0})
 	);
 	assert_eq!(jobs[0]["id"], job["id"]);
 	assert_eq!(
@@ -763,7 +763,6 @@ async fn concurrent_requests_obey_quota_and_denial_releases_it_once(
 	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let mut spec = definition(&app, &token).await;
 	spec["limits"]["max_concurrent"] = json!(1);
-	spec["limits"]["token_budget"] = json!(200000);
 	assert_eq!(
 		request(
 			&app,
@@ -839,7 +838,7 @@ async fn concurrent_requests_obey_quota_and_denial_releases_it_once(
 	)
 	.await;
 	assert_eq!(policies[0]["generated_count"], 2);
-	assert_eq!(policies[0]["allocated_tokens"], 200000);
+	assert!(policies[0].get("allocated_tokens").is_none());
 	cleanup(f, &url, &schema).await;
 }
 
@@ -1042,85 +1041,7 @@ async fn revoked_requester_cannot_activate_and_failed_admission_leaves_no_agent(
 		Value::Null,
 	)
 	.await;
-	assert_eq!(policies[0]["allocated_tokens"], 0);
-	cleanup(f, &url, &schema).await;
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn missing_usage_keeps_reservation_and_stops_before_another_model_call(
-	#[future(awt)]
-	#[from(provider_3)]
-	fixture: Provider3Fixture,
-) {
-	let (f, url, schema) = fixture.application.runtime.parts();
-	let app = fixture.application.application;
-	let server = fixture.server;
-	let endpoint = server.url.clone();
-	let calls = fixture.calls;
-	let (_, token, _) = bootstrap(&f, &app, &endpoint).await;
-	let mut spec = definition(&app, &token).await;
-	spec["approval_required"] = json!(false);
-	assert_eq!(
-		request(
-			&app,
-			&token,
-			"POST",
-			"/api/generation/acme/policies/research",
-			json!({"expected_revision":0,"spec":spec})
-		)
-		.await
-		.0,
-		200
-	);
-	let task = missing_task(&app, &token).await;
-	assert_eq!(
-		request(
-			&app,
-			&token,
-			"POST",
-			&format!("/api/generation/acme/tasks/{task}/assign"),
-			json!({"policy_id":"research","reason":"bounded work"})
-		)
-		.await
-		.0,
-		200
-	);
-	aidash_server::generation::provision::reconcile(&f)
-		.await
-		.unwrap();
-	let worker = aidash_server::harness::Harness {
-		federation: f.clone(),
-	};
-	// Failure delivery is scheduled by wake_at and compared with PostgreSQL's
-	// clock. Allow concurrent fixture I/O while waiting for the durable transition.
-	let run = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-		loop {
-			worker.worker_once().await.unwrap();
-			let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
-			if run.phase().as_str() == "FAILED" {
-				break run;
-			}
-			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.unwrap();
-	assert_eq!(run.phase().as_str(), "FAILED");
-	assert_eq!(calls.load(Ordering::SeqCst), 1);
-	aidash_server::generation::provision::reconcile(&f)
-		.await
-		.unwrap();
-	let (_, policies) = request(
-		&app,
-		&token,
-		"GET",
-		"/api/generation/acme/policies",
-		Value::Null,
-	)
-	.await;
-	assert_eq!(policies[0]["allocated_tokens"], 132096);
-	drop(server);
+	assert!(policies[0].get("allocated_tokens").is_none());
 	cleanup(f, &url, &schema).await;
 }
 
@@ -1467,24 +1388,17 @@ async fn expiration_cancels_generated_run_before_any_provider_call(
 		Value::Null,
 	)
 	.await;
-	assert_eq!(policies[0]["allocated_tokens"], 0);
+	assert!(policies[0].get("allocated_tokens").is_none());
 	cleanup(f, &url, &schema).await;
 }
 
 /// A policy without token limits (#1012 decision 41) reserves nothing for its
-/// agent, so neither the stop's release nor the late settlement of the call
-/// in flight gives tokens back to it; a bounded policy keeps what the call
-/// used.
 #[rstest::rstest]
-#[case::bounded(true, 20)]
-#[case::without_token_limits(false, 0)]
 #[tokio::test]
 async fn stop_commits_during_inflight_inference_and_discards_its_result(
 	#[future(awt)]
 	#[from(provider_5)]
 	fixture: Provider5Fixture,
-	#[case] token_limits: bool,
-	#[case] allocated: i64,
 ) {
 	let (f, url, schema) = fixture.application.runtime.parts();
 	let app = fixture.application.application;
@@ -1495,11 +1409,6 @@ async fn stop_commits_during_inflight_inference_and_discards_its_result(
 	let (_, token, _) = bootstrap(&f, &app, &endpoint).await;
 	let mut spec = definition(&app, &token).await;
 	spec["approval_required"] = json!(false);
-	if !token_limits {
-		let limits = spec["limits"].as_object_mut().unwrap();
-		limits.remove("token_budget");
-		limits.remove("tokens_per_agent");
-	}
 	assert_eq!(
 		request(
 			&app,
@@ -1532,10 +1441,7 @@ async fn stop_commits_during_inflight_inference_and_discards_its_result(
 		Value::Null,
 	)
 	.await;
-	assert_eq!(
-		policies[0]["allocated_tokens"],
-		if token_limits { 200000 } else { 0 }
-	);
+	assert!(policies[0].get("allocated_tokens").is_none());
 	let worker = aidash_server::harness::Harness {
 		federation: f.clone(),
 	};
@@ -1555,7 +1461,7 @@ async fn stop_commits_during_inflight_inference_and_discards_its_result(
 	.fetch_one(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert_eq!(used, 132096, "reserve must commit before provider I/O");
+	assert_eq!(used, 0, "no tokens are charged before provider I/O");
 	let stop_app = app.clone();
 	let stop_token = token.clone();
 	let path = format!(
@@ -1607,7 +1513,7 @@ async fn stop_commits_during_inflight_inference_and_discards_its_result(
 		Value::Null,
 	)
 	.await;
-	assert_eq!(policies[0]["allocated_tokens"], allocated);
+	assert!(policies[0].get("allocated_tokens").is_none());
 	drop(server);
 	cleanup(f, &url, &schema).await;
 }
@@ -1687,16 +1593,15 @@ async fn atomic_commit_discards_generated_output_but_settles_its_usage(
 	assert_eq!(current.phase().as_str(), "THINKING");
 	assert!(current.recovery.retry.is_some());
 	assert!(json!(current.state)["data"].get("response").is_none());
-	let (reserved, reported): (i64, Option<i64>) = sqlx::query_as(
+	let reported: Option<i64> = sqlx::query_scalar(
 		&Query::select()
-			.columns(["reserved_tokens", "reported_tokens"].map(Alias::new))
+			.column(Alias::new("reported_tokens"))
 			.from(Alias::new("generation_usage"))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_one(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert_eq!(reserved, 132096);
 	assert_eq!(reported, Some(12));
 	let used: i64 = sqlx::query_scalar(
 		&Query::select()
@@ -1707,7 +1612,7 @@ async fn atomic_commit_discards_generated_output_but_settles_its_usage(
 	.fetch_one(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert_eq!(used, 12, "stale output must refund unused reserved tokens");
+	assert_eq!(used, 12, "stale output still records reported usage");
 	// Await persisted retry eligibility instead of assuming a fixed sleep crosses
 	// the deadline measured by PostgreSQL's clock.
 	tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -1816,7 +1721,7 @@ async fn matching_ordinary_agent_is_reused_without_generation_or_quota(
 	)
 	.await;
 	assert_eq!(policies[0]["generated_count"], 0);
-	assert_eq!(policies[0]["allocated_tokens"], 0);
+	assert!(policies[0].get("allocated_tokens").is_none());
 	cleanup(f, &url, &schema).await;
 }
 
@@ -2004,9 +1909,8 @@ async fn policy_history_constraint_failure_rolls_back_revision_and_preserves_ret
 #[rstest::rstest]
 #[case("max_agents")]
 #[case("max_concurrent")]
-#[case("token_budget")]
 #[tokio::test]
-async fn count_concurrency_and_total_token_limits_are_independent(
+async fn count_and_concurrency_limits_are_independent(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -2016,7 +1920,7 @@ async fn count_concurrency_and_total_token_limits_are_independent(
 	let app = fixture.application;
 	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let mut spec = definition(&app, &token).await;
-	spec["limits"][limit] = json!(if limit == "token_budget" { 200000 } else { 1 });
+	spec["limits"][limit] = json!(1);
 	if limit == "max_agents" {
 		spec["limits"]["max_concurrent"] = json!(1);
 	}
@@ -2080,7 +1984,7 @@ async fn count_concurrency_and_total_token_limits_are_independent(
 		count, 1,
 		"rejected request must leave no partial definition"
 	);
-	spec["limits"][limit] = json!(if limit == "token_budget" { 400000 } else { 2 });
+	spec["limits"][limit] = json!(2);
 	assert_eq!(
 		request(
 			&app,
@@ -2313,7 +2217,6 @@ async fn generation_visibility_paginates_and_cannot_override_later_event_ownersh
 				"status",
 				"reason",
 				"depth",
-				"token_limit",
 				"expires_at",
 				"node",
 				"home_node",
@@ -2543,61 +2446,6 @@ fn provider_2(
 		Provider2Fixture {
 			application: application.await,
 			server: server.await,
-		}
-	}
-	.boxed()
-}
-
-#[rstest::fixture]
-fn provider_3_calls() -> Arc<std::sync::atomic::AtomicUsize> {
-	Arc::new(AtomicUsize::new(0))
-}
-
-#[rstest::fixture]
-fn provider_3_router(
-	#[from(provider_3_calls)] calls: Arc<std::sync::atomic::AtomicUsize>,
-) -> upstream_fixtures::RouterFuture {
-	async move {
-
-
-
-	let count = calls.clone();
-	let server=reinhardt::test::stub::StubRouter::new()
-.route("/v1/chat/completions", http::Method::POST, reply(move |_request: reinhardt::Request| {let count=count.clone();async move {
-        count.fetch_add(1,Ordering::SeqCst);
-        reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"observe","type":"function","function":{"name":"workspace_observe","arguments":"{}"}}]}}],"usage":{"completion_tokens":1}})).unwrap()
-    }})).into_server_router();
-
-
-
-Arc::new(server) }.boxed().shared()
-}
-
-struct Provider3Fixture {
-	application: common::ApplicationFixture,
-	server: Arc<reinhardt::test::fixtures::server::TestServerGuard>,
-	calls: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-#[rstest::fixture]
-fn provider_3(
-	#[from(provider_3_calls)] calls: Arc<std::sync::atomic::AtomicUsize>,
-	#[from(common::runtime)] _runtime: common::RuntimeFuture,
-	#[from(provider_3_router)]
-	#[with(calls.clone())]
-	_router: upstream_fixtures::RouterFuture,
-	#[from(async_upstream)]
-	#[with(_router.clone())]
-	server: upstream_fixtures::UpstreamFuture,
-	#[from(common::native_application)]
-	#[with(Default::default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), _runtime.clone())]
-	application: common::ApplicationFuture,
-) -> BoxFuture<'static, Provider3Fixture> {
-	async move {
-		Provider3Fixture {
-			application: application.await,
-			server: server.await,
-			calls,
 		}
 	}
 	.boxed()
@@ -3026,7 +2874,7 @@ async fn node_deletion_settles_generation_once_after_restore(
 		Value::Null,
 	)
 	.await;
-	assert_eq!(policies[0]["allocated_tokens"], 200000);
+	assert!(policies[0].get("allocated_tokens").is_none());
 	let sibling_job = jobs
 		.as_array()
 		.unwrap()
@@ -3174,71 +3022,5 @@ async fn deployment_administrators_cannot_read_write_or_control_agent_generation
 	)
 	.await;
 	assert_eq!(status, 403, "{response}");
-	cleanup(f, &url, &schema).await;
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn generated_agent_budget_includes_the_models_full_output_limit(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
-	let (f, url, schema) = fixture.runtime.parts();
-	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let mut spec = definition(&app, &token).await;
-	spec["approval_required"] = json!(false);
-	spec["limits"]["token_budget"] = json!(2_000_000);
-	let (status, body) = request(
-		&app,
-		&token,
-		"POST",
-		"/api/generation/acme/policies/research",
-		json!({"expected_revision":0,"spec":spec}),
-	)
-	.await;
-	assert_eq!(status, 200, "{body}");
-	let model = json!({
-		"id":"large-output-model","version":"1.0.0","kind":"model",
-		"name":{"en":"Large output model"},"description":{"en":"Budget fixture"},
-		"capabilities":[],"languages":["en"],"tags":[],
-		"schema":{"type":"object"},
-		"config":{"provider":"openai_compatible","model_id":"google/gemini-3.8-flash",
-			"endpoint":"https://openrouter.ai/api/v1","context_window":1048576,"max_output_tokens":65536,
-			"modalities":["text"],"cost":{}}
-	});
-	let (status, body) = request(&app, &token, "POST", "/api/registry", model).await;
-	assert_eq!(status, 200, "{body}");
-	let (status, body) = request(
-		&app,
-		&token,
-		"POST",
-		"/api/authorization/acme/catalog",
-		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"large-output-model","version":"1.0.0"},"expected_revision":0,"enabled":true}),
-	)
-	.await;
-	assert_eq!(status, 200, "{body}");
-	spec["template"]["config"]["model"] = json!({"id":"large-output-model","version":"1.0.0"});
-	spec["limits"]["tokens_per_agent"] = json!(1_114_111);
-	let (status, _) = request(
-		&app,
-		&token,
-		"POST",
-		"/api/generation/acme/policies/research",
-		json!({"expected_revision":1,"spec":spec}),
-	)
-	.await;
-	assert_ne!(status, 200);
-	spec["limits"]["tokens_per_agent"] = json!(1_114_112);
-	let (status, body) = request(
-		&app,
-		&token,
-		"POST",
-		"/api/generation/acme/policies/research",
-		json!({"expected_revision":1,"spec":spec}),
-	)
-	.await;
-	assert_eq!(status, 200, "{body}");
 	cleanup(f, &url, &schema).await;
 }

@@ -230,8 +230,7 @@ async fn multiple_private_sources_share_one_flat_prompt_document_list(
 	let expected = scope
 		.validation()
 		.bound_prompt_headroom(&snapshot, &context)
-		.unwrap()
-		.saturating_sub(MIN_CONTEXT_RESERVE);
+		.unwrap();
 	scope.trace.lock().unwrap().clear();
 	assert_eq!(request(&scope, &run).await.unwrap(), expected);
 	assert_eq!(

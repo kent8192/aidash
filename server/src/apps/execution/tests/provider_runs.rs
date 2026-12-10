@@ -1,11 +1,11 @@
 //! Model provider failures as a Run meets them: the worker calls a fake
 //! OpenRouter-compatible endpoint, and the Run's recovery is read back from
-//! PostgreSQL. Transient inference failures retry the same step. Rate limits
-//! and gateway outages use the shared dependency schedule.
+//! PostgreSQL. Provider unavailability and rate limits wait on a shared
+//! retry; other transient failures keep the Run's bounded local retry.
 use crate::common;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::{
-	domain::{Run, RunPhase},
+	domain::{Run, RunPhase, RunState, WaitingState},
 	federation::Federation,
 	harness::Harness,
 };
@@ -165,9 +165,8 @@ impl Scenario {
 	}
 }
 
-/// Every retryable failure is retried on the same step after 2, 4, 8, 16 and
-/// 32 seconds, and the sixth
-/// failure fails the Run with the provider's safe reason.
+/// Failures outside a shared Provider outage retry the same step five times,
+/// then fail the Run with the provider's safe reason.
 #[rstest::rstest]
 #[case::server_error(Answer::Status(500))]
 #[case::timeout(Answer::Status(408))]
@@ -184,7 +183,11 @@ async fn retryable_provider_failures_back_off_five_times_then_fail_the_run(
 		let before = chrono::Utc::now();
 		let run = s.step_to(attempt as usize).await;
 		let after = chrono::Utc::now();
-		assert_eq!(s.sent(), attempt as usize, "{failure:?} attempt {attempt}");
+		assert_eq!(
+			s.sent(),
+			attempt as usize,
+			"{failure:?} attempt {attempt}: {run:?}"
+		);
 		let retry = run
 			.recovery
 			.retry
@@ -228,27 +231,32 @@ async fn retryable_provider_failures_back_off_five_times_then_fail_the_run(
 	s.cleanup().await;
 }
 
-/// Rated or unavailable providers park the Run behind an elected shared retry.
+/// The elected Run retries a shared Provider outage with the published
+/// backoff. Retry-After is a lower bound, and the outage pauses at 24 hours.
 #[rstest::rstest]
-#[case::unavailable(Answer::Status(503), "unavailable")]
-#[case::rate_limited(Answer::Limited, "rate_limit")]
+#[case::overloaded(Answer::Status(503), "unavailable", 0)]
+#[case::rate_limited(Answer::Limited, "rate_limit", 600)]
 #[tokio::test]
-async fn shared_provider_outages_back_off_then_pause(
+async fn a_shared_provider_outage_retries_until_the_bound(
 	#[case] failure: Answer,
-	#[case] expected_cause: &str,
+	#[case] reason: &str,
+	#[case] minimum_seconds: i64,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	use aidash_domain::{RunControl, RunState, WaitingState};
 	let s = Scenario::new(fixture, failure).await;
-	for attempt in 1..=5 {
+	for attempt in 1..=6_u32 {
 		let before = chrono::Utc::now();
-		let run = s.step_to(attempt).await;
+		let mut run = s.step_to(attempt as usize).await;
 		let after = chrono::Utc::now();
-		assert_eq!(s.sent(), attempt);
+		assert_eq!(
+			s.sent(),
+			attempt as usize,
+			"{failure:?} attempt {attempt}: {run:?}"
+		);
 		let RunState::Waiting(wait) = &run.state else {
-			panic!("expected dependency wait: {run:?}");
+			panic!("the provider retry must wait: {run:?}");
 		};
 		let WaitingState::Outage {
 			service,
@@ -257,22 +265,35 @@ async fn shared_provider_outages_back_off_then_pause(
 			..
 		} = wait.as_ref()
 		else {
-			panic!("expected a Provider Outage Wait: {run:?}");
+			panic!("expected a Provider Outage Wait: {wait:?}");
 		};
 		assert_eq!(service, "Provider");
-		assert_eq!(cause.as_deref(), Some(expected_cause));
-		assert_eq!(run.control, RunControl::Active);
+		assert_eq!(cause.as_deref(), Some(reason));
+		assert_eq!(run.control.as_str(), "ACTIVE");
 		assert!(run.lease_owner.is_none());
 		assert!(run.recovery.retry.is_none());
-		let seconds = 1_i64 << attempt;
-		assert!(*wake_at >= before + chrono::Duration::milliseconds(seconds * 800));
-		assert!(*wake_at <= after + chrono::Duration::milliseconds(seconds * 1200));
-		common::advance_dependency_wait(&s.f, &run, attempt == 5).await;
+		let seconds = if attempt <= 5 {
+			2_i64.pow(attempt)
+		} else {
+			300
+		};
+		let minimum = chrono::Duration::seconds(minimum_seconds);
+		let lower = minimum.max(chrono::Duration::milliseconds(seconds * 800));
+		let upper = minimum.max(chrono::Duration::milliseconds(seconds * 1200));
+		assert!(
+			(before + lower..=after + upper).contains(wake_at),
+			"{run:?}"
+		);
+		if minimum_seconds > 0 {
+			s.step().await;
+			assert_eq!(s.sent(), attempt as usize, "no probe before Retry-After");
+		}
+		common::advance_provider_retry(&s.f.store, &mut run, attempt == 6).await;
 	}
-	let run = s.step_to(6).await;
-	assert_eq!(s.sent(), 6);
-	assert_eq!(run.control, RunControl::Paused, "{run:?}");
-	assert!(run.error.unwrap_or_default().contains(expected_cause));
+	let run = s.step_to(7).await;
+	assert_eq!(s.sent(), 7);
+	assert_eq!(run.control.as_str(), "PAUSED", "{run:?}");
+	assert!(run.lease_owner.is_none());
 	s.cleanup().await;
 }
 
@@ -287,10 +308,10 @@ async fn a_provider_that_recovers_within_the_retries_completes_the_run(
 ) {
 	let s = Scenario::new(fixture, Answer::Status(502)).await;
 	for attempt in 1..=2 {
-		let run = s.step_to(attempt).await;
-		assert_eq!(s.sent(), attempt);
-		assert_eq!(run.phase(), RunPhase::Waiting, "{run:?}");
-		common::advance_dependency_wait(&s.f, &run, false).await;
+		let mut run = s.step_to(attempt).await;
+		assert_eq!(s.sent(), attempt, "{run:?}");
+		assert!(matches!(&run.state, RunState::Waiting(_)), "{run:?}");
+		common::advance_provider_retry(&s.f.store, &mut run, false).await;
 	}
 	s.answer(Answer::Complete);
 	let mut run = s.step().await;
@@ -468,7 +489,7 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 	let model = json!({"id":"responses-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Responses model"},"description":{"en":"Responses route"},
 		"config":{"provider":"openrouter","model_id":"vendor/responses","endpoint":"https://openrouter.ai/api/v1",
-			"provider_credential":"openrouter","wire_api":"responses","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}});
+			"provider_credential":"openrouter","wire_api":"responses","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
 	start_agent(&f, &app, &token, model, "responses-agent").await;
 	let worker = Harness {
 		federation: f.for_workers().await.unwrap(),
@@ -589,7 +610,7 @@ async fn provider_credential_calls_follow_the_tenants_data_protection_level(
 	let model = json!({"id":"byok-model","version":"1.0.0","kind":"model",
 		"name":{"en":"BYOK model"},"description":{"en":"Provider Credential route"},
 		"config":{"provider":"openrouter","model_id":"vendor/byok","endpoint":"https://openrouter.ai/api/v1",
-			"provider_credential":"openrouter","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}});
+			"provider_credential":"openrouter","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
 	let worker = Harness {
 		federation: f.for_workers().await.unwrap(),
 	};

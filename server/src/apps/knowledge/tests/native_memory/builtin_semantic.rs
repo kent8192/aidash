@@ -62,7 +62,8 @@ fn builtin_semantic_router(
 					let reflections = reflections.clone();
 					let replay = replay_reflection.load(Ordering::SeqCst);
 					async move {
-						let call = reflections.fetch_add(1, Ordering::SeqCst);
+						assert_eq!(request["reasoning_effort"], "high");
+                        let call = reflections.fetch_add(1, Ordering::SeqCst);
 						if replay && call == 0 {
 							return reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE);
 						}

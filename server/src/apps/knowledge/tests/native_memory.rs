@@ -1463,7 +1463,7 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 #[tokio::test]
 async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results(
 	#[future] database: DatabaseFixture,
-	mut bounds: Bounds,
+	bounds: Bounds,
 
 	#[future(awt)]
 	#[from(learning_rejects_uncertain_effects_and_reads_complete_canonical_results_provider)]
@@ -1479,7 +1479,6 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	// This fixture includes complete journal bodies and the structured extraction
 	// schema. Admission still fails explicitly if their whole request exceeds
 	// the pinned allowance; do not rely on a truncated journal to make it fit.
-	bounds.max_model_tokens = 32_768;
 	let (store, registry, thread) =
 		setup_endpoint_flags(&database, bounds, &endpoint, (true, false, false)).await;
 

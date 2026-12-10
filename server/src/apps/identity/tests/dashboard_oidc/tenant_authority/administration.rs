@@ -22,7 +22,7 @@ async fn members_read_tenant_limits_and_only_an_authorized_mapping_can_change_th
 		"id":model["id"],"version":model["version"],"kind":"model",
 		"name":{"en":"Goal judge"},"description":{"en":"Judge fixture"},
 		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1",
-			"context_window":262144,"max_output_tokens":4096,"modalities":["text"],"cost":{}}
+			"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
 	t.d.federation

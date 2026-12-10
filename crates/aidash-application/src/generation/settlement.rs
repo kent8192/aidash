@@ -3,10 +3,7 @@ use crate::{
 	Error, Result,
 	ports::generation::settlement::{GenerationSettlementRepository, GenerationSettlementScope},
 };
-use aidash_domain::{
-	generation::remote::{Attempt, Finalization, Settlement, Usage},
-	semantic::Failure,
-};
+use aidash_domain::generation::remote::{Attempt, Finalization, Settlement, Usage};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -28,8 +25,7 @@ pub(super) fn attempt_result(saved: Attempt, digest: &str) -> Result<Option<Valu
 	Ok(saved.result)
 }
 
-/// Unknown or excessive usage keeps its reservation. Report contract failure
-/// only after the exact terminal decision and every local charge are durable.
+/// Record the reported usage and terminal decision in the same transaction.
 pub async fn finalize(
 	repository: &dyn GenerationSettlementRepository,
 	usage: &Usage,
@@ -37,13 +33,15 @@ pub async fn finalize(
 ) -> Result<()> {
 	usage.validate()?;
 	let digest = usage.digest()?;
-	let decision = result.accounting(usage.reserved_tokens);
+	let decision = result.accounting();
+	if decision.reported.is_some_and(|tokens| tokens < 0) {
+		return Err(Error::Invalid(
+			"reported token usage must be nonnegative".into(),
+		));
+	}
 	let mut scope = repository.begin().await?;
 	finalize_in(scope.as_mut(), usage, result, &digest, &decision).await?;
 	scope.commit().await?;
-	if decision.provider_contract_violated {
-		return Err(Error::RemoteSemantic(Failure::ProviderContract));
-	}
 	Ok(())
 }
 
@@ -71,29 +69,20 @@ async fn finalize_in(
 			continue;
 		}
 		if scope
-			.refund_budget(
+			.record_usage(
 				row.request_id,
-				decision.refund,
+				decision.reported.unwrap_or(0),
 				usage.purpose,
 				decision.release_call,
 			)
 			.await? != 1
 		{
-			return Err(Error::Conflict(
-				"provider refund exceeds committed reservation".into(),
-			));
+			return Err(Error::Conflict("generation usage record is missing".into()));
 		}
 		let job = scope.request(row.request_id).await?;
-		// An unbounded request reserved no tokens of its policy, so none go
-		// back to it; a released embedding call still does (#1012).
 		if job.quota_released
 			&& scope
-				.refund_policy(
-					&job,
-					job.policy_refund(decision.refund),
-					usage.purpose,
-					decision.release_call,
-				)
+				.refund_policy(&job, usage.purpose, decision.release_call)
 				.await? != 1
 		{
 			return Err(Error::Conflict(

@@ -8,11 +8,19 @@ fn plan_model(modalities: &[&str]) -> ModelConfig {
 		"endpoint": "https://api.openai.com/v1",
 		"plan_connection": "chatgpt",
 		"context_window": 128000,
-		"max_output_tokens": 16384,
+		"provider_max_output_tokens": 16384,
 		"modalities": modalities,
 		"cost": {},
 	}))
 	.unwrap()
+}
+
+#[test]
+fn reply_room_is_a_quarter_window_bounded_by_provider_output() {
+	let mut model = plan_model(&["text"]);
+	assert_eq!(model.reply_room(model.context_window), 16_384);
+	model.context_window = 32_000;
+	assert_eq!(model.reply_room(model.context_window), 8_000);
 }
 
 /// A plan model has no OpenRouter routes; its declared image modality is
@@ -181,6 +189,7 @@ fn openrouter_model(wire_api: Option<&str>) -> ModelConfig {
 		"provider":"openrouter","model_id":"vendor/model",
 		"endpoint":"https://openrouter.ai/api/v1",
 		"provider_credential":"openrouter","context_window":8192,
+		"provider_max_output_tokens": 1024,
 		"modalities":["text"],"cost":{}
 	});
 	if let Some(wire_api) = wire_api {
@@ -327,6 +336,7 @@ fn cached_model(model_id: &str, cache_mode: Option<&str>) -> ModelConfig {
 		"model_id": model_id,
 		"endpoint": "https://openrouter.ai/api/v1",
 		"context_window": 100_000,
+		"provider_max_output_tokens": 1024,
 		"modalities": ["text"],
 		"cost": {},
 	});
@@ -407,42 +417,13 @@ fn metric_family_stays_bounded(#[case] model_id: &str, #[case] family: &str) {
 	assert_eq!(cached_model(model_id, None).metric_family(), family);
 }
 
-/// #1122: a memory role call lowers a configured reasoning effort above
-/// `low` to `low`, so its typed JSON fits the model's output limit, and never
-/// sends a level the configuration did not choose below `low` (a Plan model
-/// may reject `minimal`). The output limit itself is untouched.
-#[rstest::rstest]
-#[case::unset(None, None)]
-#[case::none(Some(ReasoningEffort::None), Some(ReasoningEffort::None))]
-#[case::minimal(Some(ReasoningEffort::Minimal), Some(ReasoningEffort::Minimal))]
-#[case::low(Some(ReasoningEffort::Low), Some(ReasoningEffort::Low))]
-#[case::medium(Some(ReasoningEffort::Medium), Some(ReasoningEffort::Low))]
-#[case::high(Some(ReasoningEffort::High), Some(ReasoningEffort::Low))]
-#[case::xhigh(Some(ReasoningEffort::Xhigh), Some(ReasoningEffort::Low))]
-#[case::max(Some(ReasoningEffort::Max), Some(ReasoningEffort::Low))]
-fn memory_roles_reason_at_most_low(
-	#[case] configured: Option<ReasoningEffort>,
-	#[case] expected: Option<ReasoningEffort>,
-) {
-	// Arrange
-	let mut config = plan_model(&["text"]);
-	config.reasoning_effort = configured;
-	config.max_output_tokens = Some(1024);
-
-	// Act
-	let role = config.for_memory_role();
-
-	// Assert
-	assert_eq!(role.reasoning_effort, expected);
-	assert_eq!(role.output_token_limit(), 1024);
-}
-
 fn grant_model(provider: &str, credential: bool, cache_mode: Option<&str>) -> ModelConfig {
 	let mut value = json!({
 		"provider": provider,
 		"model_id": "anthropic/claude-sonnet-4.6",
 		"endpoint": "https://openrouter.ai/api/v1",
 		"context_window": 32768,
+		"provider_max_output_tokens": 1024,
 		"modalities": ["text"],
 		"cost": {},
 	});
@@ -509,6 +490,7 @@ fn stored_keyless_openrouter_models_read_as_openai_compatible() {
 			"model_id": "anthropic/claude-fixture",
 			"endpoint": "https://example.com/v1",
 			"context_window": 128000,
+			"provider_max_output_tokens": 1024,
 			"modalities": ["text"],
 			"cache_mode": "explicit",
 			"cost": {},
@@ -526,4 +508,35 @@ fn stored_keyless_openrouter_models_read_as_openai_compatible() {
 	assert!(!keyless.accepts_cache_breakpoints());
 	let granted = ModelConfig::from_stored(stored(Some(("provider_credential", "openrouter"))));
 	assert_eq!(granted.unwrap().provider, "openrouter");
+}
+
+#[test]
+fn stored_models_keep_the_best_known_provider_maximum() {
+	for (legacy, provider, expected) in [
+		(Some(1024), None, 1024),
+		(Some(1024), Some(8192), 8192),
+		(None, None, 2048),
+	] {
+		let mut config = json!({
+			"provider": "openai_compatible",
+			"model_id": "fixture",
+			"endpoint": "https://provider.invalid/v1",
+			"context_window": 16384,
+			"provider_max_output_tokens": provider,
+			"modalities": ["text"],
+			"cost": {}
+		});
+		if let Some(legacy) = legacy {
+			config["max_output_tokens"] = json!(legacy);
+		}
+		assert!(serde_json::from_value::<ModelConfig>(config.clone()).is_err());
+		let admitted = ModelConfig::from_stored(config).unwrap();
+		assert_eq!(admitted.provider_max_output_tokens, expected);
+		assert!(
+			serde_json::to_value(admitted)
+				.unwrap()
+				.get("max_output_tokens")
+				.is_none()
+		);
+	}
 }

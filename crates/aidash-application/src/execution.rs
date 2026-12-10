@@ -13,8 +13,6 @@ pub const POST_TOOL_CONTEXT_RESERVE: usize = 4096;
 
 pub const TOOL_EVENT_RESERVE: usize = 512;
 
-pub const RUN_MESSAGE_SUMMARY_OUTPUT_LIMIT: u32 = 2048;
-
 #[derive(Clone, Copy)]
 pub struct ThreadReadFitBudget {
 	pub requested: usize,
@@ -117,13 +115,6 @@ pub fn run_message_page(
 		entries.push((index, reference_only));
 	}
 	Ok(RunMessagePage { entries, has_more })
-}
-
-pub fn request_context_window(window: usize, minimum_request: usize) -> usize {
-	let available = window.saturating_sub(minimum_request);
-	let reserve =
-		POST_TOOL_CONTEXT_RESERVE.min(available.saturating_sub(context::MIN_CONTEXT_RESERVE) / 4);
-	window.saturating_sub(reserve.saturating_mul(2))
 }
 
 pub fn message_read_range(event: &ContextEvent) -> Option<(Uuid, usize, usize, usize)> {

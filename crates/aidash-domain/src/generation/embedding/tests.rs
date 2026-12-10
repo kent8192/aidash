@@ -22,26 +22,3 @@ fn largest_representable_reservation_does_not_wrap() {
 	let bytes = (i64::MAX as usize).saturating_sub(1024);
 	assert_eq!(reservation_amount(bytes).unwrap(), bytes as i64 + 1024);
 }
-
-#[rstest]
-#[case(None, None, 0, false)]
-#[case(Some(0), Some(0), 0, false)]
-#[case(Some(10), Some(10), 1020, false)]
-#[case(Some(1030), Some(1030), 0, false)]
-#[case(Some(1031), Some(1031), 0, true)]
-#[case(Some(u64::MAX), None, 0, true)]
-fn only_positive_bounded_usage_refunds_the_reservation(
-	#[case] reported: Option<u64>,
-	#[case] stored: Option<i64>,
-	#[case] refund: i64,
-	#[case] exceeded: bool,
-) {
-	assert_eq!(
-		accounting(1030, reported),
-		Accounting {
-			reported: stored,
-			refund,
-			exceeded
-		}
-	);
-}

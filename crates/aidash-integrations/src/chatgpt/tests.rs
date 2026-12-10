@@ -351,7 +351,7 @@ async fn revocations_send_the_refresh_token_and_client() {
 }
 
 #[tokio::test]
-async fn model_lists_keep_listed_entries_and_default_missing_limits() {
+async fn model_lists_require_reported_output_and_default_missing_context() {
 	let (authorization, seen, _server) = fake(
 		(StatusCode::OK, tokens(domain::SCOPES)),
 		StatusCode::OK,
@@ -360,7 +360,8 @@ async fn model_lists_keep_listed_entries_and_default_missing_limits() {
 			json!({"models":[
 				{"slug":"gpt-fixture","display_name":"GPT Fixture","visibility":"list","context_window":400000,"max_output_tokens":128000},
 				{"slug":"gpt-hidden","display_name":"Hidden","visibility":"hide"},
-				{"slug":"gpt-mini","visibility":"list"},
+				{"slug":"unknown-output","visibility":"list"},
+				{"slug":"gpt-mini","visibility":"list","max_output_tokens":8192},
 				{"slug":"bad/../slug","display_name":"Bad","visibility":"list"}
 			]}),
 		),
@@ -385,7 +386,7 @@ async fn model_lists_keep_listed_entries_and_default_missing_limits() {
 				slug: "gpt-mini".into(),
 				display_name: "gpt-mini".into(),
 				context_window: DEFAULT_CONTEXT_WINDOW,
-				max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+				max_output_tokens: 8192,
 				defaulted: true,
 			},
 		]

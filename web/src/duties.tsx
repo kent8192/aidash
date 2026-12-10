@@ -853,10 +853,10 @@ function DutyEditor({
           onChange={(event) => set("procedure", event.target.value)}
         />
       </Field>
+      <Hint>{t("taskGoalCommands")}</Hint>
       <Field label={t("taskGoal")}>
         <Textarea
           rows={3}
-          maxLength={4000}
           value={form.goal}
           onChange={(event) => set("goal", event.target.value)}
         />

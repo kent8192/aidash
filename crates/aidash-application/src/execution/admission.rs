@@ -1,12 +1,10 @@
-//! Provider admission preserves the original accounting mode and remote request identity.
+//! Capture local usage attribution or authorize a remote provider call.
 use crate::{Result, ports::execution::admission::InferenceAdmissionRepository};
 use aidash_domain::provider::ModelRequest;
 use uuid::Uuid;
-pub async fn reserve<R: Send>(
+pub async fn admit<R: Send>(
 	repository: &dyn InferenceAdmissionRepository<R>,
 	attempt: Uuid,
-	window: usize,
-	output: u32,
 	request: &ModelRequest,
 ) -> Result<Option<R>> {
 	if repository.remote() {
@@ -15,14 +13,13 @@ pub async fn reserve<R: Send>(
 			.admit_remote(
 				attempt,
 				request.inference_digest(),
-				(window + output as usize) as i64,
 				request.response_format.as_ref()
 					== Some(&aidash_domain::context::summary::SummaryContent::response_format()),
 			)
 			.await?;
 		return Ok(Some(reservation));
 	}
-	repository.reserve_local(attempt, window, output).await
+	repository.local_attribution(attempt).await
 }
 #[cfg(test)]
 mod tests;

@@ -21,9 +21,8 @@ pub(crate) mod settlement;
 
 pub(crate) mod reservation;
 
-pub(crate) mod inference;
-
 pub(crate) mod embedding;
+pub(crate) mod inference;
 
 pub(crate) mod protocol;
 

@@ -31,7 +31,7 @@ async fn fixture(app: &EndpointFixture) -> (Arc<APIClient>, String) {
 			"domain-duty-model",
 			json!({"provider": "openai_compatible", "model_id": "fixture",
 				"endpoint": "https://compatible.example/v1", "context_window": 65536,
-				"max_output_tokens": 4096, "modalities": ["text"], "cost": {}}),
+				"provider_max_output_tokens": 4096, "modalities": ["text"], "cost": {}}),
 		),
 		definition(
 			"agent",
@@ -178,7 +178,7 @@ async fn duty_edits_are_validated_whole_and_state_changes_follow_the_requester(
 			json!({"watcher": {"script": {"language": "python", "source": "print('[]')"}, "every_seconds": 30}}),
 			"a Watcher runs every 60 seconds to one year",
 		),
-		(json!({"goal": "  "}), "Goal must contain 1"),
+		(json!({"goal": "  "}), "Goal must contain text"),
 	] {
 		refused(&client, &path, &with(&base, overrides), reason).await;
 	}

@@ -314,14 +314,19 @@ async fn prepare(
 		instructions,
 		context: ModelContext::native_data(&data),
 		tools: tool_specs,
-		max_output_tokens: (limits.max_output_tokens as u32).min(model_config.output_token_limit()),
+		max_output_tokens: model_config.provider_max_output_tokens,
 		input_format: InputFormat::for_model(&model_config),
 		..Default::default()
 	};
 	let serialized_bytes = request.model_input_body()?.to_string().len();
 	if serialized_bytes > limits.max_input_bytes as usize
-		|| request.estimated_total_tokens() > model_config.context_window
-		|| request.estimated_total_tokens() > limits.max_total_tokens as usize
+		|| request
+			.clone()
+			.fit_output(
+				model_config.context_window,
+				model_config.provider_max_output_tokens as usize,
+			)
+			.is_err()
 	{
 		return Err(Error::Invalid(
 			"test input exceeds configured or model context limits".into(),

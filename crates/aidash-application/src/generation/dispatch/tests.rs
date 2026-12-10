@@ -62,7 +62,6 @@ fn input() -> Input {
 				configuration_digest: format!("sha256:{}", "b".repeat(64)),
 			},
 			input_digest: format!("sha256:{}", "c".repeat(64)),
-			reserved_tokens: 4096,
 		},
 		boundary: json!({"step": 7}),
 	}
@@ -333,7 +332,7 @@ async fn preparation_rejects_changed_binding_without_commit(
 		"digest" => previous.digest = "changed".into(),
 		"boundary" => previous.boundary = json!({"step":8}),
 		"peer" => previous.peer_node = "aidash://other".into(),
-		"usage" => previous.usage["reserved_tokens"] = json!(1),
+		"usage" => previous.usage["input_digest"] = json!("different"),
 		_ => unreachable!(),
 	}
 	repository.0.lock().unwrap().record = Some(previous);

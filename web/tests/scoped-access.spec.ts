@@ -134,7 +134,7 @@ test("subject dashboard completes a conversation and clears expired access", asy
           model_id: "fixture",
           endpoint: `${providerOrigin}/v1`,
           context_window: 128000,
-          max_output_tokens: 4096,
+          provider_max_output_tokens: 4096,
           modalities: ["text"],
           cost: {},
         },

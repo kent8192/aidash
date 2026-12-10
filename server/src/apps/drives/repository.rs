@@ -867,3 +867,58 @@ impl aidash_application::deliverables::DeliverablePort for Deliverables<'_> {
 			.collect())
 	}
 }
+
+pub(crate) async fn published_files(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	task: Uuid,
+) -> Result<Vec<aidash_domain::goal::evidence::PublishedFile>> {
+	use aidash_domain::goal::evidence::PublishedFile;
+	let mut query = Query::select();
+	let entries = Alias::new("drive_entries");
+	let versions = Alias::new("drive_versions");
+	query
+		.columns(
+			["path", "size", "digest", "added_in_version"]
+				.map(|name| (entries.clone(), Alias::new(name))),
+		)
+		.from(entries.clone())
+		.inner_join(
+			versions.clone(),
+			Condition::all()
+				.add(
+					Expr::col((entries.clone(), Alias::new("tenant")))
+						.equals((versions.clone(), Alias::new("tenant"))),
+				)
+				.add(
+					Expr::col((entries.clone(), Alias::new("drive_id")))
+						.equals((versions.clone(), Alias::new("drive_id"))),
+				)
+				.add(
+					Expr::col((entries.clone(), Alias::new("added_in_version")))
+						.equals((versions.clone(), Alias::new("version"))),
+				),
+		)
+		.and_where(Expr::col((versions.clone(), Alias::new("tenant"))).eq(tenant))
+		.and_where(Expr::col((versions.clone(), Alias::new("task_id"))).eq(Expr::value(task)))
+		.order_by((versions.clone(), Alias::new("created_at")), Order::Desc)
+		.order_by((versions, Alias::new("version")), Order::Desc)
+		.order_by((entries, Alias::new("path")), Order::Asc);
+	#[derive(Deserialize)]
+	struct Published {
+		path: String,
+		size: u64,
+		digest: String,
+		added_in_version: i64,
+	}
+	Ok(rows::<Published>(tx, &query)
+		.await?
+		.into_iter()
+		.map(|entry| PublishedFile {
+			path: entry.path,
+			bytes: entry.size,
+			version: entry.added_in_version,
+			digest: entry.digest.chars().take(12).collect(),
+		})
+		.collect())
+}

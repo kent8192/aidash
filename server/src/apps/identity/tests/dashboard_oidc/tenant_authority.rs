@@ -1144,7 +1144,7 @@ async fn data_protection_settings_are_tenant_admin_only_and_apply_before_the_nex
 		let entry = aidash_server::apps::registry::models::Definition::build()
 			.tenant(team.tenant.clone()).id("private-model").version("1.0.0")
 			.kind(serde_json::from_value(json!("model"))?)
-			.metadata(Json(json!({"id":"private-model","version":"1.0.0","kind":"model","name":{"en":"Private model"},"description":{"en":"Keyless policy fixture"},"config":{"provider":"openai_compatible","model_id":"vendor/model","endpoint":"https://keyless.example/v1","context_window":8192,"modalities":["text"],"cost":{}}}))).finish();
+			.metadata(Json(json!({"id":"private-model","version":"1.0.0","kind":"model","name":{"en":"Private model"},"description":{"en":"Keyless policy fixture"},"config":{"provider":"openai_compatible","model_id":"vendor/model","endpoint":"https://keyless.example/v1","context_window":8192,"provider_max_output_tokens": 1024,"modalities":["text"],"cost":{}}}))).finish();
 		aidash_server::apps::registry::models::Definition::objects().insert_with_executor(tx, &entry).await.map_err(reinhardt::core::exception::Error::from)?;
 		Ok(())
 	}).await.unwrap();
@@ -2171,7 +2171,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		"name":{"en":"Test model"},"description":{"en":"Worker fixture"},
 		// #1275: the Configurator's tools no longer fit a 128k window.
 		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,
-			"context_window":262144,"max_output_tokens":4096,"modalities":["text"],"cost":{}}
+			"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
 	let model = json!({"id":entry.id,"version":entry.version});
@@ -2767,7 +2767,7 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 		(
 			"model",
 			"reporter-model",
-			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"agent",
@@ -2903,7 +2903,7 @@ async fn configurator_reports_data_protection_floor(
 	let t = Team::new(
 		runtime
 			.map(|mut r| {
-				r.federation.store.data_protection_floor =
+				r.federation.store.data_protection_floor.level =
 					aidash_domain::data_protection::Level::NoTraining;
 				r
 			})

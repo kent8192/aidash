@@ -26,14 +26,6 @@ impl AgentTestLimit {
 				Alias::new("max_input_bytes"),
 				Expr::value(limits.max_input_bytes),
 			)
-			.value_expr(
-				Alias::new("max_output_tokens"),
-				Expr::value(limits.max_output_tokens),
-			)
-			.value_expr(
-				Alias::new("max_total_tokens"),
-				Expr::value(limits.max_total_tokens),
-			)
 			.value_expr(Alias::new("max_steps"), Expr::value(limits.max_steps))
 			.value_expr(
 				Alias::new("max_duration_secs"),

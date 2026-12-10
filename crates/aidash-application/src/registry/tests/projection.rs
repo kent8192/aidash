@@ -7,7 +7,7 @@ const NODE: &str = "aidash://test";
 /// An OpenRouter route with its Provider Credential: only such a route takes
 /// cache breakpoints, so the caching rules below need one (#1169).
 fn model_config() -> Value {
-	json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1","context_window":32768,"max_output_tokens":4096,"modalities":["text"],"cost":{}})
+	json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}})
 }
 
 /// The Registry validation of a Deployment with a Provider Secret Store, which
@@ -88,13 +88,13 @@ async fn new_agents_require_canonical_model_configuration(validation: Definition
 
 /// Current serializations with no Projection Version selected.
 const LEGACY_AGENT: &str = r#"{"model":{"id":"model","version":"1.0.0"},"instructions":"execute","bindings":[],"remove_default":[]}"#;
-const LEGACY_MODEL: &str = r#"{"provider":"openai_compatible","model_id":"vendor/model","endpoint":"https://model.example.test","reasoning_effort":null,"context_window":32768,"max_output_tokens":4096,"modalities":["text"],"media_routes":[],"cost":{}}"#;
+const LEGACY_MODEL: &str = r#"{"provider":"openai_compatible","model_id":"vendor/model","endpoint":"https://model.example.test","reasoning_effort":null,"context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"media_routes":[],"cost":{}}"#;
 
 #[rstest]
 fn definitions_without_projection_fields_keep_their_bytes_and_resolve_as_native() {
 	// Arrange
 	let agent = agent_config(None);
-	let model = json!({"provider":"openai_compatible","model_id":"vendor/model","endpoint":"https://model.example.test","context_window":32768,"max_output_tokens":4096,"modalities":["text"],"cost":{}});
+	let model = json!({"provider":"openai_compatible","model_id":"vendor/model","endpoint":"https://model.example.test","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}});
 	// Act
 	let agent_bindings: AgentBindings = serde_json::from_value(agent).unwrap();
 	let model_bindings: ModelConfig = serde_json::from_value(model).unwrap();

@@ -127,6 +127,10 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	"registry.0074_remove_research_providers forward",
 	"registry.0083_keyless_openai_compatible backward",
 	"registry.0083_keyless_openai_compatible forward",
+	// #1210 backfills the required provider maximum on stored model rows while
+	// the Marketplace fence is disabled, as 0054 and 0083 do.
+	"registry.0106_reply_room backward",
+	"registry.0106_reply_room forward",
 	"workspaces.0021_conversation_scratch_space forward",
 	"workspaces.0024_workspace_scratch_space forward",
 	"workspaces.0033_duty_checks backward",

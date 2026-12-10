@@ -197,6 +197,7 @@ pub(crate) fn request_body(
 	// Plan usage requires both; neither is configurable (ADR 0007).
 	body["store"] = json!(false);
 	body["stream"] = json!(true);
+	body["max_output_tokens"] = json!(request.max_output_tokens);
 	// With `store: false` the provider keeps no reasoning item, so a replayed
 	// item is usable only with its encrypted content, which the provider
 	// returns only when asked (#942). A route with passback off replays none.
@@ -339,13 +340,6 @@ impl ResponsesProvider {
 		deadline: std::time::Duration,
 		stall: std::time::Duration,
 	) -> Result<ModelResponse> {
-		// The output limit is enforced locally: plan usage ignores
-		// `max_output_tokens` (to verify, #159).
-		if request.max_output_tokens > self.config.output_token_limit() {
-			return Err(Error::Invalid(
-				"plan inference exceeds the configured output limit".into(),
-			));
-		}
 		for part in &request.content_parts {
 			let modality = match part {
 				ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => "image",
@@ -402,10 +396,7 @@ impl ResponsesProvider {
 			metrics::histogram!("aidash_model_response_headers_seconds")
 				.record(started.elapsed().as_secs_f64());
 			if response.status().is_success() {
-				let result = within_output_cap(
-					read_stream(response, progress, stall, false).await,
-					request.max_output_tokens,
-				);
+				let result = read_stream(response, progress, stall, false).await;
 				// A rejected bearer reported after the stream opened still
 				// needs its refresh or reconnection. Progress was shown, so
 				// this call is not replayed; a refreshed token serves the
@@ -463,13 +454,6 @@ impl ResponsesProvider {
 		deadline: std::time::Duration,
 		stall: std::time::Duration,
 	) -> Result<ModelResponse> {
-		if self.config.provider_credential.is_some()
-			&& request.max_output_tokens > self.config.output_token_limit()
-		{
-			return Err(Error::Invalid(
-				"BYOK inference exceeds the configured output limit".into(),
-			));
-		}
 		for part in &request.content_parts {
 			let modality = match part {
 				ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => Some("image"),
@@ -572,9 +556,7 @@ impl ResponsesProvider {
 		metrics::histogram!("aidash_model_response_headers_seconds")
 			.record(started.elapsed().as_secs_f64());
 		if !response.status().is_success() {
-			let status = response.status().as_u16();
-			let body = crate::response::json::<Value>(response, 16_384).await.ok();
-			return Err(super::rejection(status, body.as_ref(), &self.config));
+			return Err(super::model_rejection(response, &self.config).await);
 		}
 		let result = if streaming {
 			read_stream(response, progress, stall, true).await
@@ -641,35 +623,6 @@ fn record_token_metrics(result: &Result<ModelResponse>, family: &'static str) {
 				.increment(tokens);
 			}
 		}
-	}
-}
-
-/// Plan usage ignores `max_output_tokens`, so the limit is enforced on the
-/// reported output: a longer response is never acted on, and only its usage
-/// settles the call.
-pub(crate) fn within_output_cap(result: Result<ModelResponse>, cap: u32) -> Result<ModelResponse> {
-	let (mut response, truncated) = match result {
-		Ok(response) => (response, false),
-		Err(Error::TerminalResponse(ContextFailure::OutputTruncated, response)) => {
-			(*response, true)
-		}
-		Err(error) => return Err(error),
-	};
-	let exceeded = response
-		.reported
-		.output_tokens
-		.is_some_and(|n| n > u64::from(cap));
-	if exceeded {
-		response.text.clear();
-		response.tool_calls.clear();
-	}
-	if truncated || exceeded {
-		Err(Error::TerminalResponse(
-			ContextFailure::OutputTruncated,
-			Box::new(response),
-		))
-	} else {
-		Ok(response)
 	}
 }
 

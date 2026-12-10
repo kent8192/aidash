@@ -3,10 +3,14 @@
 use super::*;
 use aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT;
 use aidash_domain::{
-	goal::{Judgment, Verdict, VerdictRecord},
+	goal::{
+		Judgment, OutcomeDeclaration, Verdict, VerdictRecord,
+		evidence::{Evidence, PublishAttempt, PublishFailure},
+	},
 	model_call::{Dispatch, Outcome, Purpose},
-	provider::{InputFormat, ModelContext, ModelRequest},
+	provider::{InputFormat, ModelContext, ModelRequest, ToolCall},
 	registry::EntityRef,
+	tool::ToolContract,
 };
 
 impl Executor<'_> {
@@ -23,6 +27,7 @@ impl Executor<'_> {
 
 	/// Outer `None` means this step saved a continuation. Inner `None`
 	/// means the Task has no Goal and may complete.
+	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn judge_goal(
 		&self,
 		run: &mut Run,
@@ -31,8 +36,10 @@ impl Executor<'_> {
 		home: &dyn ExecutionHome,
 		visibility: &mut dyn ExecutionVisibility,
 		answer: &str,
+		evidence: &Evidence,
+		goal: Option<String>,
 	) -> Result<Option<Option<Judgment>>> {
-		let Some(goal) = home.task().await?.goal else {
+		let Some(goal) = goal else {
 			return Ok(Some(None));
 		};
 		let guard = self.environment.authority();
@@ -48,10 +55,37 @@ impl Executor<'_> {
 				last.run_id == run.id && last.response_epoch == epoch && last.goal == goal
 			})
 			.cloned();
-		if record.is_none() {
+		if record.is_none()
+			&& let Some(reason) = evidence.veto()
+		{
+			match self.judge_model(run, agent, &goal).await {
+				Ok(_) => {
+					record = Some(VerdictRecord {
+						run_id: run.id,
+						response_epoch: epoch,
+						goal: goal.clone(),
+						judgment: Judgment {
+							verdict: Verdict::NotYet,
+							reason,
+						},
+						model: None,
+						cost_nanocredits: None,
+						judged_at: chrono::Utc::now(),
+					});
+				}
+				Err(
+					error @ (Error::BudgetExhausted { .. }
+					| Error::Forbidden
+					| Error::Unauthorized
+					| Error::TransactionPending),
+				) => return Err(error),
+				Err(error) => last_error = Some(error),
+			}
+		}
+		if record.is_none() && last_error.is_none() {
 			for _ in 0..2 {
 				match self
-					.call_goal_judge(run, token, agent, visibility, &goal, answer)
+					.call_goal_judge(run, token, agent, visibility, &goal, answer, evidence)
 					.await
 				{
 					Ok((judgment, model, cost_nanocredits)) => {
@@ -60,7 +94,7 @@ impl Executor<'_> {
 							response_epoch: epoch,
 							goal: goal.clone(),
 							judgment,
-							model,
+							model: Some(model),
 							cost_nanocredits,
 							judged_at: chrono::Utc::now(),
 						});
@@ -72,6 +106,12 @@ impl Executor<'_> {
 						| Error::Unauthorized
 						| Error::TransactionPending),
 					) => return Err(error),
+					// The elected Provider probe owns the retry schedule for this Run.
+					Err(Error::Port(source))
+						if source.is::<aidash_application::recovery::DependencyWait>() =>
+					{
+						return Err(Error::Port(source));
+					}
 					Err(error) => last_error = Some(error),
 				}
 			}
@@ -107,9 +147,14 @@ impl Executor<'_> {
 				progress.consecutive_not_yet += 1;
 			}
 			let reason = record.judgment.reason.clone();
+			let source = if record.model.is_none() {
+				"Aidash"
+			} else {
+				"The Goal judge"
+			};
 			progress.last = Some(Box::new(record));
 			record_model_turn(run, answer, &[])?;
-			let instruction = format!("The Goal is not yet met. Judge guidance: {reason}");
+			let instruction = format!("The Goal is not yet met. {source}: {reason}");
 			run.context.push(ContextEvent::GoalFeedback { instruction });
 			if run.context.goal_judging.consecutive_not_yet < 3 {
 				run.step += 1;
@@ -118,14 +163,14 @@ impl Executor<'_> {
 				return Ok(None);
 			}
 			format!(
-				"The Goal judge returned not yet met three times without an intervening tool call. {reason}\nPlease clarify the Goal or advise how to proceed."
+				"The Goal was judged not yet met three times without an intervening tool call. {reason}\nPlease clarify the Goal or advise how to proceed."
 			)
 		} else {
 			let detail = last_error
 				.map(|error| error.to_string())
 				.unwrap_or_default();
 			format!(
-				"The Goal judge could not give a verdict after retrying. {detail}\nPlease advise how to proceed."
+				"The Goal judge could not give a verdict. {detail}\nPlease advise how to proceed."
 			)
 		};
 		if let Some(guard) = guard {
@@ -150,18 +195,12 @@ impl Executor<'_> {
 		Ok(None)
 	}
 
-	#[allow(clippy::too_many_arguments)]
-	async fn call_goal_judge(
+	async fn judge_model(
 		&self,
 		run: &Run,
-		token: Uuid,
 		agent: &ExecutionAgent,
-		visibility: &mut dyn ExecutionVisibility,
 		goal: &str,
-		answer: &str,
-	) -> Result<(Judgment, EntityRef, Option<i64>)> {
-		let guard = self.environment.authority();
-		let store = self.environment.store();
+	) -> Result<(EntityRef, ModelConfig)> {
 		let definition = match self.environment.goal_judge_model(run).await? {
 			Some(definition) => definition,
 			None => {
@@ -175,14 +214,30 @@ impl Executor<'_> {
 			id: definition.id,
 			version: definition.version,
 		};
-		let mut config = ModelConfig::from_stored(definition.config)?;
-		let output = config.output_token_limit().min(2048);
-		config.max_output_tokens = Some(output);
+		let config = ModelConfig::from_stored(definition.config)?;
+		aidash_domain::goal::validate_goal_window(goal, config.context_window)?;
+		Ok((reference, config))
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	async fn call_goal_judge(
+		&self,
+		run: &Run,
+		token: Uuid,
+		agent: &ExecutionAgent,
+		visibility: &mut dyn ExecutionVisibility,
+		goal: &str,
+		answer: &str,
+		evidence: &Evidence,
+	) -> Result<(Judgment, EntityRef, Option<i64>)> {
+		let guard = self.environment.authority();
+		let store = self.environment.store();
+		let (reference, config) = self.judge_model(run, agent, goal).await?;
 		let transcript =
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())
 			})?;
-		let request = judge_request(goal, transcript, answer, output, &config)?;
+		let request = judge_request(goal, transcript, answer, &config, evidence)?;
 		let provider = self.environment.provider(config.clone())?;
 		if let Some(guard) = guard {
 			guard.inference().await?;
@@ -190,18 +245,7 @@ impl Executor<'_> {
 		let attempt = Uuid::new_v4();
 		let dispatch = Dispatch::new(Purpose::GoalJudge, &request)?;
 		let reservation = match guard {
-			Some(guard) => {
-				guard
-					.reserve_inference(
-						attempt,
-						request
-							.estimated_total_tokens()
-							.saturating_sub(output as usize),
-						output,
-						&request,
-					)
-					.await?
-			}
+			Some(guard) => guard.admit_inference(attempt, &request).await?,
 			None => None,
 		};
 		let dispatched = store
@@ -306,10 +350,12 @@ pub(super) fn judge_request(
 	goal: &str,
 	transcript: &ModelContext,
 	answer: &str,
-	output: u32,
 	config: &ModelConfig,
+	evidence: &Evidence,
 ) -> Result<ModelRequest> {
-	let build = |omitted: usize, attachments: bool| {
+	let deliverable = evidence.deliverable_block()?;
+	let commands = evidence.command_block();
+	let build = |omitted: usize, attachments: bool, output: u32| {
 		let mut transcript = transcript.clone();
 		let mut omitted_attachments = 0;
 		if let ModelContext::Native(native) = &mut transcript {
@@ -321,6 +367,8 @@ pub(super) fn judge_request(
 		}
 		let mut data = json!({
 			"goal": goal,
+			"aidash_deliverable_record": deliverable,
+			"aidash_captured_shell_results": commands,
 			"transcript": {"context": transcript, "answer": answer},
 		});
 		if omitted > 0 || omitted_attachments > 0 {
@@ -337,31 +385,87 @@ pub(super) fn judge_request(
 		}
 	};
 	let window = config.context_window;
-	let full = build(0, true);
-	if full.ensure_fits(window).is_ok() {
-		return Ok(full);
-	}
+	let fit_output = |mut request: ModelRequest| {
+		request.fit_output(window, config.provider_max_output_tokens as usize)?;
+		Ok(request)
+	};
 	let history = match transcript {
 		ModelContext::Native(native) => native.history.len(),
 		ModelContext::Sampling(_) => 0,
 	};
-	// Leaving out more messages never makes the request larger, so search for the fewest.
-	for attachments in [true, false] {
-		if build(history, attachments).ensure_fits(window).is_err() {
-			continue;
+	// Prefer Reply Room by trimming optional material. If the mandatory input
+	// needs part of that room, fit the call with whatever output space remains.
+	for reserve in [config.reply_room(window).max(1), 1] {
+		let full = build(0, true, reserve);
+		if full.ensure_fits(window).is_ok() {
+			return fit_output(full);
 		}
-		let (mut fits, mut low) = (history, 0);
-		while low < fits {
-			let middle = low + (fits - low) / 2;
-			if build(middle, attachments).ensure_fits(window).is_ok() {
-				fits = middle;
-			} else {
-				low = middle + 1;
+		for attachments in [true, false] {
+			if build(history, attachments, reserve)
+				.ensure_fits(window)
+				.is_err()
+			{
+				continue;
 			}
+			let (mut fits, mut low) = (history, 0);
+			while low < fits {
+				let middle = low + (fits - low) / 2;
+				if build(middle, attachments, reserve)
+					.ensure_fits(window)
+					.is_ok()
+				{
+					fits = middle;
+				} else {
+					low = middle + 1;
+				}
+			}
+			return fit_output(build(fits, attachments, reserve));
 		}
-		return Ok(build(fits, attachments));
 	}
-	// Not even the Goal and the answer fit: report the full request's own error.
-	full.ensure_fits(window)?;
-	Ok(full)
+	fit_output(build(history, false, 1))
+}
+
+/// Keep outcomes and failures outside model history so context compaction cannot erase them.
+pub(super) fn record_completion_tool(
+	context: &mut Context,
+	contract: &ToolContract,
+	call: &ToolCall,
+	output: &Value,
+) {
+	if contract.behavior.tenant_tool_call() {
+		return;
+	}
+	let operation = match &contract.identity {
+		ToolIdentity::Builtin(name) => name.strip_prefix("builtin:"),
+		ToolIdentity::Descriptor(reference) => reference.id.strip_prefix("aidash."),
+		_ => None,
+	};
+	if operation == Some("task_outcome")
+		&& let Ok(declaration) = serde_json::from_value::<OutcomeDeclaration>(output.clone())
+		&& declaration.validate().is_ok()
+	{
+		context.task_outcome = Some(declaration);
+	}
+	if operation == Some("drive_publish")
+		&& output["job_id"].is_null()
+		&& let Some(destination) = call.arguments["destination"].as_str()
+		&& let Some(error) = output.get("error").filter(|error| !error.is_null())
+	{
+		let message = error
+			.as_str()
+			.or_else(|| error["message"].as_str())
+			.unwrap_or("Drive publication failed");
+		let code = error["code"]
+			.as_str()
+			.or_else(|| error["kind"].as_str())
+			.unwrap_or("drive_publish_failed");
+		context.publish_failures.push(PublishAttempt {
+			destination: destination.trim_matches('/').to_owned(),
+			at: chrono::Utc::now(),
+			failure: Some(PublishFailure {
+				code: code.to_owned(),
+				message: message.chars().take(300).collect(),
+			}),
+		});
+	}
 }

@@ -189,7 +189,7 @@ async fn initialize_as(
 			keys: keys
 				.map(|keys| keys as Arc<dyn aidash_application::federation::key::DeploymentKeys>),
 		})
-		.with_data_protection_floor(settings.deployment.data_protection_floor)
+		.with_data_protection_floor(settings.deployment.floor())
 		.with_test_limit_ceilings(settings.workbench_test_limits.ceilings()?)
 		.with_duties(settings.duties.poll()?)
 		.with_preview_limits(settings.preview_limits.limits()?)
@@ -203,11 +203,7 @@ async fn initialize_as(
 		);
 	store.http_services = Arc::downgrade(context.singleton_scope());
 	configure_provider_credentials(&mut store, &settings.provider_credentials).await?;
-	configure_plan_connections(
-		&mut store,
-		&settings.provider_credentials,
-		&settings.plan_connections,
-	)?;
+	configure_plan_connections(&mut store, &settings.provider_credentials)?;
 	build::current().extension.install(&mut store)?;
 	config.tier_limits = build::current().extension.tier_limits(&store)?;
 	store.schedule_tier = config.tier_limits.clone();
@@ -223,7 +219,7 @@ async fn initialize_as(
 	let registry = Registry::new(store.pool.clone(), &store.deployment)?
 		.with_keyless_origins(store.keyless.clone())
 		.with_provider_credentials(store.provider_credentials.is_some())
-		.with_plan_connections(store.plan_connections_enabled && store.plan_connections.is_some())
+		.with_plan_connections(store.plan_connections.is_some())
 		.with_tenant_secrets(store.tenant_secrets.is_some());
 	registry.seed_system().await?;
 	let client = reqwest::Client::builder()
@@ -681,10 +677,12 @@ impl RuntimeTasks {
 			)),
 		);
 		if recovery_runtime.store.capabilities.0.runner.is_some() {
-			let store = recovery_runtime.store.clone();
-			let stopping = receiver.clone();
+			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			tasks.spawn_service("Task Pod leases", async move {
-				crate::capabilities::operations::task_pod_leases(&store, stopping).await
+				crate::apps::execution::capabilities::services::operations::task_pod_leases(
+					&store, stopping,
+				)
+				.await
 			});
 			let store = recovery_runtime.store.clone();
 			tasks.spawn_service(
@@ -707,10 +705,12 @@ impl RuntimeTasks {
 					},
 				)),
 			);
-			let store = recovery_runtime.store.clone();
-			let stopping = receiver.clone();
+			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			tasks.spawn_service("Task Layer checkpoints", async move {
-				crate::capabilities::operations::task_layer_checkpoints(&store, stopping).await
+				crate::apps::execution::capabilities::services::operations::task_layer_checkpoints(
+					&store, stopping,
+				)
+				.await
 			});
 		}
 		let retention = recovery_runtime.store.clone();
@@ -1075,11 +1075,8 @@ pub fn registry_validation() -> aidash_application::registry::DefinitionValidati
 			.as_ref()
 			.is_some_and(|s| s.provider_credentials.store.is_some()),
 	)
-	// Startup refuses `enabled` without a PostgreSQL Store; checking both
-	// keeps a management command from admitting what the server would not.
 	.with_plan_connections(settings.as_ref().is_some_and(|s| {
-		s.plan_connections.enabled
-			&& build::offering() == aidash_domain::offering::Offering::SelfHosted
+		s.deployment.offering == aidash_domain::offering::Offering::SelfHosted
 			&& matches!(s.provider_credentials.store, Some(StoreConfig::Postgres { .. }))
 	}))
 	// A PostgreSQL Store reads Tenant Secrets locally; an Enterprise Store
@@ -1101,7 +1098,7 @@ pub fn registry_validation_for(
 	registry_validation()
 		.with_keyless_origins(store.keyless.clone())
 		.with_provider_credentials(store.provider_credentials.is_some())
-		.with_plan_connections(store.plan_connections_enabled && store.plan_connections.is_some())
+		.with_plan_connections(store.plan_connections.is_some())
 		.with_tenant_secrets(store.tenant_secrets.is_some())
 		.with_preview_available(store.preview_domain.is_some())
 		.with_egress_limits(
@@ -2963,28 +2960,16 @@ pub async fn configure_provider_credentials(
 	Ok(())
 }
 
-/// Plan Tokens live only in a PostgreSQL Secret Store (ADR 0008):
-/// Cloud and Dedicated wait for OpenAI's approval of a hosted flow (#248), so a
-/// server refuses their enablement at the settings boundary regardless of its
-/// Store. Self-hosted also refuses enablement without a PostgreSQL Store.
-/// The service exists whenever the Store could hold Plan Tokens, so owners
-/// can still read and disconnect their connections
-/// after `enabled` is turned off (ADR 0007).
+/// Install the Self-hosted service wherever PostgreSQL can hold Plan Tokens.
 pub fn configure_plan_connections(
 	store: &mut Store,
 	credentials: &crate::apps::identity::serializers::provider_credentials::Settings,
-	settings: &crate::apps::identity::serializers::plan_connections::PlanConnectionSettings,
 ) -> Result<()> {
 	use crate::apps::identity::serializers::provider_credentials::StoreConfig;
 	let postgres = matches!(credentials.store, Some(StoreConfig::Postgres { .. }));
-	if settings.enabled && !postgres {
-		return Err(Error::Invalid(
-			"Plan Connections need a PostgreSQL Secret Store; \
-			 turn off [plan_connections] enabled"
-				.into(),
-		));
+	if build::offering() != aidash_domain::offering::Offering::SelfHosted {
+		return Ok(());
 	}
-	store.plan_connections_enabled = settings.enabled;
 	let (Some(credentials), Some(reader), true) = (
 		store.provider_credentials.as_ref(),
 		store.provider_key_material_reader.clone(),
@@ -3005,9 +2990,6 @@ pub fn configure_plan_connections(
 			aidash_integrations::semantic::client()?,
 		)),
 	}));
-	if settings.enabled {
-		tracing::info!("Plan Connections enabled");
-	}
 	Ok(())
 }
 

@@ -201,6 +201,7 @@ dependencies = [
  "ignore",
  "jsonschema",
  "psl",
+ "pulldown-cmark",
  "regex",
  "ruzstd",
  "schemars 1.2.2",

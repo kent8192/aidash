@@ -43,8 +43,6 @@ pub struct GenerationEmbeddingUsage {
 	pub provider_version: String,
 	#[field]
 	pub request_bytes: i64,
-	#[field]
-	pub reserved_tokens: i64,
 	#[field(null = true)]
 	pub reported_tokens: Option<i64>,
 	#[field]

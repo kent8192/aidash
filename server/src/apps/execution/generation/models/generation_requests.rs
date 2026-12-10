@@ -65,8 +65,6 @@ pub struct GenerationRequest {
 	pub reason: String,
 	#[field]
 	pub depth: i32,
-	#[field]
-	pub token_limit: i64,
 	#[field(default = false)]
 	pub quota_released: bool,
 	#[field]
@@ -126,7 +124,6 @@ impl GenerationRequest {
 				.map_err(|error| Error::External(error.to_string()))?,
 			reason: self.reason,
 			depth: self.depth,
-			token_limit: self.token_limit,
 			quota_released: self.quota_released,
 			expires_at: self.expires_at,
 			created_at: self.created_at,

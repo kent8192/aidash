@@ -5,7 +5,7 @@ use aidash_domain::projection::native::NativeContext;
 #[case("none", json!({"enabled": false}))]
 #[case("medium", json!({"effort": "medium"}))]
 fn openrouter_reasoning_request_shape(#[case] effort: &str, #[case] expected: Value) {
-	let config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"fixture","endpoint":"https://openrouter.ai/api/v1","context_window":62000,"max_output_tokens":1024,"modalities":["text"],"cost":{},"reasoning_effort":effort})).unwrap();
+	let config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"fixture","endpoint":"https://openrouter.ai/api/v1","context_window":62000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{},"reasoning_effort":effort})).unwrap();
 	let body = request_body(
 		&config,
 		&ModelRequest::default(),
@@ -18,7 +18,7 @@ fn openrouter_reasoning_request_shape(#[case] effort: &str, #[case] expected: Va
 }
 
 fn body_for(provider: &str, effort: &str) -> Value {
-	let config: ModelConfig = serde_json::from_value(json!({"provider":provider,"model_id":"openai/gpt-6","endpoint":"https://openrouter.ai/api/v1","context_window":62000,"max_output_tokens":1024,"modalities":["text"],"cost":{},"reasoning_effort":effort,"cache_mode":"none"})).unwrap();
+	let config: ModelConfig = serde_json::from_value(json!({"provider":provider,"model_id":"openai/gpt-6","endpoint":"https://openrouter.ai/api/v1","context_window":62000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{},"reasoning_effort":effort,"cache_mode":"none"})).unwrap();
 	let request = ModelRequest {
 		instructions: "Be brief".into(),
 		disable_provider_transforms: true,
@@ -241,7 +241,7 @@ fn provider_proven_overflow_is_typed(#[case] status: u16, #[case] body: Value) {
 }
 /// The model a rejected call was sent to, with or without a Provider Credential.
 fn rejecting_model(byok: bool) -> ModelConfig {
-	let mut config = json!({"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1","context_window":100000,"max_output_tokens":1000,"modalities":["text"],"cost":{}});
+	let mut config = json!({"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1","context_window":100000,"provider_max_output_tokens":1000,"modalities":["text"],"cost":{}});
 	if byok {
 		config["provider_credential"] = json!("openrouter");
 	}
@@ -372,7 +372,7 @@ mod exact_routes {
 			axum::serve(listener, app).await.unwrap()
 		}));
 		let now = chrono::Utc::now();
-		let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"vendor/model","endpoint":endpoint,"context_window":8192,"modalities":["text","image"],"cost":{},"streaming":false})).unwrap();
+		let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"vendor/model","endpoint":endpoint,"context_window":8192,"provider_max_output_tokens": 1024,"modalities":["text","image"],"cost":{},"streaming":false})).unwrap();
 		config.provider_route = Some(ProviderRouteEvidence {
 			tag: "fixture/variant/us".into(),
 			source: "administrator approval".into(),
@@ -455,7 +455,7 @@ mod exact_routes {
 			axum::serve(listener, app).await.unwrap()
 		}));
 		let now = chrono::Utc::now();
-		let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"vendor/model","endpoint":endpoint,"context_window":8192,"modalities":["text","image"],"cost":{},"streaming":false})).unwrap();
+		let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"vendor/model","endpoint":endpoint,"context_window":8192,"provider_max_output_tokens": 1024,"modalities":["text","image"],"cost":{},"streaming":false})).unwrap();
 		if media {
 			config.media_routes = vec![MediaRouteEvidence {
 				tag: "fixture/us".into(),
@@ -545,7 +545,7 @@ mod exact_routes {
 			axum::serve(listener, app).await.unwrap()
 		}));
 		let now = chrono::Utc::now();
-		let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"vendor/model","endpoint":endpoint,"context_window":8192,"modalities":["text","image"],"cost":{},"streaming":false})).unwrap();
+		let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"vendor/model","endpoint":endpoint,"context_window":8192,"provider_max_output_tokens": 1024,"modalities":["text","image"],"cost":{},"streaming":false})).unwrap();
 		config.provider_route = pinned.map(|(tag, verified, expires)| ProviderRouteEvidence {
 			tag: tag.into(),
 			source: "approval".into(),
@@ -740,7 +740,7 @@ mod exact_routes {
 			axum::serve(listener, app).await.unwrap()
 		}));
 		let now = chrono::Utc::now();
-		let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"vendor/model","endpoint":endpoint,"context_window":8192,"modalities":["text"],"cost":{},"streaming":false})).unwrap();
+		let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"vendor/model","endpoint":endpoint,"context_window":8192,"provider_max_output_tokens": 1024,"modalities":["text"],"cost":{},"streaming":false})).unwrap();
 		config.provider_route = Some(ProviderRouteEvidence {
 			tag: "fixture/us".into(),
 			source: "approval".into(),
@@ -906,10 +906,6 @@ fn explicit_cache_settlement_charges_prompt_and_completion_once(
 	#[case] total: i64,
 ) {
 	let response = parse(completion(usage)).unwrap();
-	let accounting = aidash_domain::generation::inference::accounting(8192, &response);
-	assert_eq!(accounting.reported, Some(total));
-	assert_eq!(accounting.refund, 8192 - total);
-	assert!(!accounting.exceeded);
 	assert_eq!(
 		aidash_domain::generation::inference::complete_reported_usage(&response),
 		Some(total)
@@ -934,7 +930,7 @@ fn only_context_policy_requests_disable_openrouter_transforms(
 ) {
 	let config: ModelConfig = serde_json::from_value(json!({
 		"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1",
-		"context_window":8192,"modalities":["text"],"cost":{}
+		"context_window":8192,"provider_max_output_tokens": 1024,"modalities":["text"],"cost":{}
 	}))
 	.unwrap();
 	let request = ModelRequest {
@@ -1022,6 +1018,7 @@ mod cache_salt {
 				"model_id": model_id,
 				"endpoint": self.endpoint,
 				"context_window": 100_000,
+				"provider_max_output_tokens": 1024,
 				"modalities": ["text"],
 				"cost": {},
 
@@ -1320,6 +1317,7 @@ mod cache_salt {
 			"model_id": "anthropic/claude-fixture",
 			"endpoint": upstream.endpoint,
 			"context_window": 100_000,
+			"provider_max_output_tokens": 1024,
 			"modalities": ["text"],
 			"cost": {},
 			"cache_mode": "explicit",
@@ -1765,7 +1763,7 @@ async fn provider_tools_transport_sends_only_pinned_entries_and_signs_the_same_c
 		if matches!(kind, "openrouter:advisor" | "openrouter:subagent") {
 			pinned.binding.parameters["model"] = json!("vendor/fixed-child");
 		}
-		let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"openai/gpt-4.1","endpoint":"https://openrouter.ai/api/v1","context_window":100000,"max_output_tokens":1000,"modalities":["text"],"cost":{},"streaming":false})).unwrap();
+		let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"openai/gpt-4.1","endpoint":"https://openrouter.ai/api/v1","context_window":100000,"provider_max_output_tokens":1000,"modalities":["text"],"cost":{},"streaming":false})).unwrap();
 		config.wire_api = wire_api;
 		let provider = provider(
 			test_clients(),
@@ -1873,7 +1871,7 @@ fn chat_reasoning_details_are_captured_and_sent_back_unchanged() {
 		)),
 		..Default::default()
 	};
-	let config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"fixture","endpoint":"https://openrouter.ai/api/v1","context_window":62000,"modalities":["text"],"cost":{}})).unwrap();
+	let config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"fixture","endpoint":"https://openrouter.ai/api/v1","context_window":62000,"provider_max_output_tokens": 1024,"modalities":["text"],"cost":{}})).unwrap();
 	let sent = request_body(&config, &request, vec![], None, None, Default::default());
 	let assistant = sent["messages"]
 		.as_array()

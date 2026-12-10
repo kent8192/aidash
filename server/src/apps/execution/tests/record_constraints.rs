@@ -16,7 +16,7 @@ fn model() -> Entry {
 		"name":{"en":"Test model"}, "description":{"en":"Fixture"},
 		"config":{"provider":"openai_compatible", "model_id":"vendor/model",
 			"endpoint":"http://localhost:9999/v1",
-			"context_window":4096, "max_output_tokens":1024, "modalities":["text"], "cost":{}}
+			"context_window":4096, "provider_max_output_tokens":1024, "modalities":["text"], "cost":{}}
 	}))
 	.unwrap()
 }
@@ -218,9 +218,13 @@ async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_l
 		("reasoning_passback", json!(true)),
 		("provider_max_output_tokens", json!(1)),
 		("provider_max_output_tokens", json!(4_294_967_295_u64)),
-		("provider_max_output_tokens", Value::Null),
 	];
 	let refused = [
+		(
+			"provider_max_output_tokens",
+			Value::Null,
+			"registry_model_output_spec",
+		),
 		("wire_api", json!("completions"), "registry_model_wire_api"),
 		("wire_api", json!(true), "registry_model_wire_api"),
 		(
@@ -340,10 +344,6 @@ async fn registry_constraints_reject_invalid_models_without_application_validati
 		("context_window", json!(0)),
 		("context_window", json!(2048.5)),
 		("context_window", json!("4096")),
-		("max_output_tokens", json!(0)),
-		("max_output_tokens", json!(4097)),
-		("max_output_tokens", json!(4096.5)),
-		("max_output_tokens", json!("4096")),
 		("modalities", json!(["audio"])),
 		("reasoning_effort", json!("extreme")),
 	] {
@@ -432,7 +432,7 @@ async fn registry_constraints_reject_invalid_models_without_application_validati
 		.unwrap();
 	let mut bounded = good.clone();
 	bounded["id"] = json!("bounded-output-model");
-	bounded["config"]["max_output_tokens"] = json!(4096);
+	bounded["config"]["provider_max_output_tokens"] = json!(4096);
 	insert_entry(f.store.pool.fixture_driver(), &bounded)
 		.await
 		.unwrap();

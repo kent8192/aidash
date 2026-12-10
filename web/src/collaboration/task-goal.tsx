@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { Hint } from "../components/patterns";
 import { Button } from "../components/ui/button";
 import { Textarea } from "../components/ui/textarea";
 import type { Submit } from "../forms";
@@ -28,7 +29,8 @@ export function TaskGoal({
   const detail = history.data;
   const last = detail?.verdicts.at(-1);
   const resume =
-    task.status === "FAILED" && last?.judgment.verdict === "impossible";
+    task.status === "FAILED" &&
+    (task.outcome === "could_not" || last?.judgment.verdict === "impossible");
   const canEdit =
     editable &&
     (resume ||
@@ -40,6 +42,23 @@ export function TaskGoal({
         <p className="whitespace-pre-wrap text-sm">
           {goal ?? (ja ? "ゴール未設定" : "No Goal set")}
         </p>
+        {task.outcome && (
+          <div className="grid gap-1 text-sm">
+            <span>
+              {ja ? "Agent の申告" : "Agent outcome"} ·{" "}
+              {task.outcome === "could_not"
+                ? ja
+                  ? "実行できなかった"
+                  : "Could not"
+                : ja
+                  ? "実行した"
+                  : "Done"}
+            </span>
+            {task.outcome_reason && (
+              <p className="whitespace-pre-wrap">{task.outcome_reason}</p>
+            )}
+          </div>
+        )}
         {history.isError && (
           <p role="status" className="text-xs text-faint">
             {ja
@@ -71,12 +90,12 @@ export function TaskGoal({
               });
             }}
           >
+            <Hint>{t("taskGoalCommands")}</Hint>
             <Field label={t("taskGoal")}>
               <Textarea
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
                 required={resume}
-                maxLength={4000}
                 rows={4}
               />
             </Field>
@@ -116,15 +135,19 @@ export function TaskGoal({
                     {new Date(verdict.judged_at).toLocaleString(locale)}
                   </time>
                   <span>
-                    {verdict.model.id}@{verdict.model.version}
+                    {verdict.model
+                      ? `${verdict.model.id}@${verdict.model.version}`
+                      : "Aidash"}
                   </span>
-                  <span>
-                    {verdict.cost_nanocredits == null
-                      ? ja
-                        ? "費用不明"
-                        : "Cost unreported"
-                      : `${(verdict.cost_nanocredits / 1_000_000_000).toLocaleString(locale, { maximumFractionDigits: 9 })} credits`}
-                  </span>
+                  {verdict.model && (
+                    <span>
+                      {verdict.cost_nanocredits == null
+                        ? ja
+                          ? "費用不明"
+                          : "Cost unreported"
+                        : `${(verdict.cost_nanocredits / 1_000_000_000).toLocaleString(locale, { maximumFractionDigits: 9 })} credits`}
+                    </span>
+                  )}
                 </div>
                 <p className="whitespace-pre-wrap text-sm">
                   {verdict.judgment.reason}

@@ -81,8 +81,7 @@ impl BackgroundExtraction for OffloadQueue {
 					&policy.bounds,
 				)
 				.await?;
-				let parts =
-					super::super::learning::offload_parts(&text, &proof, &policy.bounds)?.len();
+				let parts = super::super::learning::offload_parts(&text, &policy.bounds).len();
 				// One job per part, so each extraction has its own model allowance.
 				for part in 0..parts {
 					let key = if part == 0 {

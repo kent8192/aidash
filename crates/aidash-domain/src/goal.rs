@@ -6,18 +6,81 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const MAX_GOAL_CHARACTERS: usize = 4_000;
+pub mod evidence;
+
 pub const MAX_REASON_CHARACTERS: usize = 2_000;
 
 pub fn validate_goal(goal: Option<&str>) -> Result<()> {
-	if let Some(goal) = goal
-		&& (goal.trim().is_empty() || goal.chars().count() > MAX_GOAL_CHARACTERS)
-	{
-		return Err(Error::Invalid(
-			"Goal must contain 1–4,000 characters".into(),
-		));
+	if goal.is_some_and(|goal| goal.trim().is_empty()) {
+		return Err(Error::Invalid("Goal must contain text".into()));
 	}
 	Ok(())
+}
+
+pub fn validate_goal_window(goal: &str, context_window: usize) -> Result<()> {
+	let limit = context_window / 10;
+	let estimate = crate::context::estimated_tokens(goal);
+	if estimate > limit {
+		return Err(Error::Invalid(format!(
+			"Goal estimates at {estimate} tokens, exceeding the judge model limit of {limit} tokens (10% of its context window)"
+		)));
+	}
+	Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskOutcome {
+	Done,
+	CouldNot,
+}
+
+impl TaskOutcome {
+	pub fn from_stored(value: &str) -> Option<Self> {
+		match value {
+			"done" => Some(Self::Done),
+			"could_not" => Some(Self::CouldNot),
+			_ => None,
+		}
+	}
+
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Done => "done",
+			Self::CouldNot => "could_not",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OutcomeDeclaration {
+	pub outcome: TaskOutcome,
+	#[schemars(length(max = 2000))]
+	pub reason: Option<String>,
+}
+
+impl OutcomeDeclaration {
+	pub fn validate(&self) -> Result<()> {
+		if self.outcome == TaskOutcome::CouldNot
+			&& self
+				.reason
+				.as_deref()
+				.is_none_or(|reason| reason.trim().is_empty())
+		{
+			return Err(Error::Invalid("could_not requires a reason".into()));
+		}
+		if self
+			.reason
+			.as_ref()
+			.is_some_and(|reason| reason.chars().count() > MAX_REASON_CHARACTERS)
+		{
+			return Err(Error::Invalid(
+				"Outcome reason can contain at most 2,000 characters".into(),
+			));
+		}
+		Ok(())
+	}
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -70,7 +133,7 @@ pub struct VerdictRecord {
 	pub response_epoch: i64,
 	pub goal: String,
 	pub judgment: Judgment,
-	pub model: EntityRef,
+	pub model: Option<EntityRef>,
 	pub cost_nanocredits: Option<i64>,
 	pub judged_at: DateTime<Utc>,
 }
@@ -99,9 +162,9 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn goal_limits_count_unicode_characters() {
-		assert!(validate_goal(Some(&"界".repeat(4_000))).is_ok());
-		assert!(validate_goal(Some(&"界".repeat(4_001))).is_err());
+	fn goal_limit_uses_the_token_estimate_and_model_window() {
+		assert!(validate_goal_window("界", 30).is_ok());
+		assert!(validate_goal_window("界", 29).is_err());
 		assert!(validate_goal(None).is_ok());
 	}
 

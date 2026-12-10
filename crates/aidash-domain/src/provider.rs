@@ -719,14 +719,8 @@ impl ModelRequest {
 	pub fn ensure_fits(&self, window: usize) -> Result<()> {
 		self.ensure_fits_with_parts(window, &self.content_parts)
 	}
-	/// Reserve at most `cap` output tokens and at most what the context
-	/// window leaves after the request's input and framing, under the same
-	/// estimate [`Self::ensure_fits`] checks. A model whose output limit is
-	/// close to its context window would otherwise reserve the whole window
-	/// for output and be refused before any provider I/O (#1122). The result
-	/// depends only on the request, the window and the cap, so a caller's
-	/// replay key stays stable. Returns the reservation, or an error when the
-	/// input alone leaves no room for a response.
+	/// Fit the provider's maximum output to the space left after the estimated input.
+	/// Sampling also supplies the MCP server's requested maximum.
 	pub fn fit_output(&mut self, window: usize, cap: usize) -> Result<usize> {
 		self.max_output_tokens = 0;
 		// Surface an oversized or malformed input with the estimator's own error.

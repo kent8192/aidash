@@ -409,7 +409,11 @@
     },
     "providerCredentials": {
       "type": "object",
-      "properties": { "settings": { "type": ["object", "null"] } }
+      "properties": {
+        "settings": {
+          "oneOf": [{ "const": "postgres" }, { "type": ["object", "null"] }]
+        }
+      }
     },
     "gcip": {
       "type": "object",

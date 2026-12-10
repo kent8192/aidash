@@ -15,6 +15,9 @@ use aidash_domain::agent_plugin::{self, AgentPluginRef, PLUGIN_SCHEMA, PluginFil
 use aidash_domain::identity::tenancy::{ADMINISTRATORS, MEMBERS, initial_policy};
 use aidash_domain::policy::{Policy, ResourceSelector, Subject, SubjectKind, SubjectSelector};
 use aidash_domain::tenancy::TenantName;
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
 use reinhardt::test::APIClient;
 use reinhardt::test::fixtures::api_client_from_url;
 use rstest::rstest;
@@ -91,7 +94,7 @@ async fn credential(fixture: &EndpointFixture, tenant: &str, subject: &str) -> A
 
 fn model(id: &str) -> Value {
 	json!({"id":id,"version":"1.0.0","kind":"model","name":{"en":id},"description":{"en":"Acceptance"},"schema":{},
-		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}})
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}})
 }
 fn agent(id: &str, version: &str, model: &str) -> Value {
 	json!({"id":id,"version":version,"kind":"agent","name":{"en":id},"description":{"en":"Acceptance"},"schema":{},
@@ -131,6 +134,85 @@ async fn all_versions(client: &APIClient, path: &str) -> Value {
 }
 fn approval(id: &str, version: &str, enabled: bool) -> Value {
 	json!({"entry":{"id":id,"version":version},"enabled":enabled,"expected_revision":0})
+}
+
+#[rstest]
+#[tokio::test]
+async fn registry_versions_skips_retired_kinds_without_removing_them(
+	#[future] endpoint: EndpointFixture,
+) {
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	let (status, body) = register(&owner, &model("current-fixture")).await;
+	assert_eq!(status, 200, "{body}");
+	let db = fixture.runtime.store.pool.fixture_driver();
+
+	// Install a historical row before restoring the upgrade's NOT VALID check.
+	let database_owner = native_database::owner_pool(db).await;
+	let mut seed = aidash_server::database::scope::begin_fixture_deployment(&database_owner)
+		.await
+		.unwrap();
+	sqlx::query("ALTER TABLE public.registry DROP CONSTRAINT registry_active_kind")
+		.execute(&mut *seed)
+		.await
+		.unwrap();
+	let retired = Query::insert()
+		.into_table(Alias::new("registry"))
+		.columns(["tenant", "id", "version", "kind", "metadata"].map(Alias::new))
+		.values_expr(vec![
+			Expr::value("acme").into(),
+			Expr::value("retired-fixture").into(),
+			Expr::value("1.0.0").into(),
+			Expr::value("decider").into(),
+			Expr::value(json!({
+				"id":"retired-fixture", "version":"1.0.0", "kind":"decider",
+				"name":{"en":"Historical fixture"}, "description":{"en":"Upgrade fixture"},
+				"schema":{}, "config":{}
+			}))
+			.into(),
+		])
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	assert_eq!(
+		sqlx::query(&retired)
+			.execute(&mut *seed)
+			.await
+			.unwrap()
+			.rows_affected(),
+		1
+	);
+	sqlx::query(include_str!(
+		"../../../../migrations/registry/sql/forward/0100_registry_kind_check.sql"
+	))
+	.execute(&mut *seed)
+	.await
+	.unwrap();
+	seed.commit().await.unwrap();
+
+	let versions = all_versions(&owner, &versions_path("acme")).await;
+	let entries = versions["versions"].as_array().unwrap();
+	assert!(
+		entries
+			.iter()
+			.any(|version| version["entry"]["id"] == "current-fixture")
+	);
+	assert!(
+		entries
+			.iter()
+			.all(|version| version["entry"]["id"] != "retired-fixture")
+	);
+	let historical_kind = Query::select()
+		.column(Alias::new("kind"))
+		.from(Alias::new("registry"))
+		.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+		.and_where(Expr::col(Alias::new("id")).eq("retired-fixture"))
+		.to_string(PostgresQueryBuilder);
+	let kind: String = sqlx::query_scalar(&historical_kind)
+		.fetch_one(db)
+		.await
+		.unwrap();
+	assert_eq!(kind, "decider");
 }
 
 async fn register(client: &APIClient, entry: &Value) -> (u16, Value) {

@@ -2078,7 +2078,7 @@ def check_matched_live_models(corpus, planned, mapping, models, *, execution_est
         reference = mapping[name]
         config = models[reference]
         for field in ("context_window", "max_output_tokens"):
-            if config[field] != corpus["models"][name][field]:
+            if config["provider_max_output_tokens" if field == "max_output_tokens" else field] != corpus["models"][name][field]:
                 raise GuardRefusal(f"model {reference} {field} must match frozen corpus model {name} "
                                    f"({corpus['models'][name][field]})")
         if config.get("request_estimator") != execution_estimator:
@@ -2108,7 +2108,7 @@ def check_live_models(models):
     for model_ref, config in models.items():
         if not isinstance(config, dict):
             raise GuardRefusal(f"model {model_ref} has no configuration object")
-        for field in ("context_window", "max_output_tokens"):
+        for field in ("context_window", "provider_max_output_tokens"):
             if not positive_int(config.get(field)):
                 raise GuardRefusal(f"model {model_ref} needs a positive integer {field}; spend reservations "
                                    "are computed from it")

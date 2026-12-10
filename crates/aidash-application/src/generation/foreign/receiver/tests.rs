@@ -63,6 +63,8 @@ fn repository() -> Repository {
 		description: "Work".into(),
 		status: TaskStatus::Open,
 		goal: None,
+		outcome: None,
+		outcome_reason: None,
 		requirements: json!({}),
 		owner: None,
 		created_by: "root".into(),
@@ -107,7 +109,6 @@ fn repository() -> Repository {
 		revision: 7,
 		spec: serde_json::from_value(test_support::specification()).unwrap(),
 		generated_count: 0,
-		allocated_tokens: 0,
 		allocated_embedding_calls: 0,
 	};
 	Repository(Arc::new(Mutex::new(World {

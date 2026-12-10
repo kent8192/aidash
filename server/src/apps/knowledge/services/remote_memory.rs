@@ -176,7 +176,6 @@ pub(crate) async fn bind(
 			bank,
 			provider: descriptor(deployment, &definition)?,
 			roles,
-			max_model_tokens: policy.bounds.max_model_tokens,
 			max_context_tokens: tokens.min(policy.bounds.max_context_tokens),
 			cache_max_age_seconds: u64::from(policy.retention.model_result_days) * 86_400,
 			cache_max_attempts: policy.bounds.max_retries,

@@ -5,9 +5,7 @@ use aidash_application::{
 	Error, Result,
 	plan_connections::{Authorization, ExchangeRequest, Issued, RefreshFailure},
 };
-use aidash_domain::plan_connections::{
-	self as domain, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, PlanModel,
-};
+use aidash_domain::plan_connections::{self as domain, DEFAULT_CONTEXT_WINDOW, PlanModel};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use jsonwebtoken::{Algorithm, Validation, decode, decode_header};
@@ -392,15 +390,13 @@ struct ListedModel {
 }
 
 /// Models offered to pickers: `visibility == "list"` entries in the order
-/// OpenAI returned them. Limits OpenAI does not report are filled with
-/// conservative defaults and flagged for the administrator.
+/// OpenAI returned them, with a reported output maximum.
 fn listed(list: ModelList) -> Vec<PlanModel> {
 	list.models
 		.into_iter()
 		.filter(|model| model.visibility.as_deref() == Some("list"))
 		.filter(|model| aidash_domain::provider_credentials::validate_model_id(&model.slug).is_ok())
-		.take(MAX_MODELS)
-		.map(|model| {
+		.filter_map(|model| {
 			let context_window = model
 				.context_window
 				.and_then(|tokens| usize::try_from(tokens).ok())
@@ -408,13 +404,10 @@ fn listed(list: ModelList) -> Vec<PlanModel> {
 			let max_output_tokens = model
 				.max_output_tokens
 				.and_then(|tokens| u32::try_from(tokens).ok())
-				.filter(|tokens| *tokens > 0);
-			let defaulted = context_window.is_none() || max_output_tokens.is_none();
+				.filter(|tokens| *tokens > 0)?;
+			let defaulted = context_window.is_none();
 			let context_window = context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW);
-			let max_output_tokens = max_output_tokens
-				.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
-				.min(u32::try_from(context_window).unwrap_or(u32::MAX));
-			PlanModel {
+			Some(PlanModel {
 				display_name: model
 					.display_name
 					.filter(|name| !name.trim().is_empty() && name.len() <= 256)
@@ -423,8 +416,9 @@ fn listed(list: ModelList) -> Vec<PlanModel> {
 				context_window,
 				max_output_tokens,
 				defaulted,
-			}
+			})
 		})
+		.take(MAX_MODELS)
 		.collect()
 }
 

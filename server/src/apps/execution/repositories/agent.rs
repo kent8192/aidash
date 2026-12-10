@@ -146,6 +146,8 @@ impl ExecutionStore for RunStore {
 						generation,
 						task_id: Uuid::nil(),
 						status: "duty_event".into(),
+						outcome: None,
+						outcome_reason: None,
 						duty_event: Some(duty_event),
 					});
 				}
@@ -159,10 +161,24 @@ impl ExecutionStore for RunStore {
 				})?;
 			let task_id = Uuid::parse_str(id)
 				.map_err(|_| aidash_application::Error::Invalid("invalid thread task".into()))?;
+			let task =
+				crate::apps::workspaces::repositories::goals::task(&mut *tx, task_id, false).await;
+			let (outcome, outcome_reason) = match task {
+				Ok(task)
+					if task.status.as_str() == status
+						&& matches!(status, "FAILED" | "COMPLETED") =>
+				{
+					(task.outcome, task.outcome_reason)
+				}
+				Ok(_) | Err(crate::Error::Forbidden) => (None, None),
+				Err(error) => return Err(error.into()),
+			};
 			events.push(ThreadEvent {
 				generation,
 				task_id,
 				status: status.to_owned(),
+				outcome,
+				outcome_reason,
 				duty_event: None,
 			});
 		}
@@ -986,15 +1002,13 @@ impl ExecutionAuthority for Authority<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn reserve_inference(
+	async fn admit_inference(
 		&self,
 		token: Uuid,
-		window: usize,
-		output: u32,
 		request: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>> {
 		self.guard
-			.reserve_inference(&self.federation.store, token, window, output, request)
+			.admit_inference(&self.federation.store, token, request)
 			.await
 			.map(|value| {
 				value.map(|reservation| {
@@ -1430,6 +1444,21 @@ impl ExecutionEnvironment for Environment<'_> {
 		}
 
 		Ok(())
+	}
+	async fn goal_evidence(
+		&self,
+		run: &Run,
+		goal: Option<&str>,
+		attachments: &[String],
+	) -> Result<aidash_domain::goal::evidence::Evidence> {
+		super::goal_evidence::collect(
+			&self.federation.store,
+			&self.run_store.scope,
+			run,
+			goal,
+			attachments,
+		)
+		.await
 	}
 	async fn goal_judge_model(&self, run: &Run) -> Result<Option<Entry>> {
 		use crate::apps::identity::repositories::goal_judge;

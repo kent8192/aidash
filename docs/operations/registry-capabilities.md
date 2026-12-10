@@ -580,11 +580,7 @@ Late answers are rejected atomically under the request lock.
 
 The capability profile (`AIDASH_CAPABILITY_PROFILE`) accepts an optional `mcp`
 object. Defaults are `human_wait_seconds: 604800` (7 days: the Stint sleeps while
-a person answers), `continuation_sends: 10`, and
-`sampling_tokens: 4096`. Human waiting is cumulative across all inputs and rounds
-of one logical call and is also capped by `approval_seconds`; sampling output is
-further capped by the Run model's output limit. Supported Deployment ranges are
-1-2592000 seconds (30 days), 1-100 continuation sends, and 1-1,000,000 sampling tokens. Initial
+a person answers) and `continuation_sends: 10`. Human waiting is cumulative across all inputs and rounds of one logical call and is capped by `approval_seconds`. Sampling honours the MCP server’s `maxTokens`, the provider maximum and remaining context space, with reasoning disabled. The supported Deployment ranges are 1–2592000 seconds and 1–100 continuation sends. Initial
 requests do not count as continuations; state-only continuation rounds do.
 Exhaustion produces `MCP_CONTINUATION_LIMIT` and an `mcp.input_failed` event.
 
@@ -735,8 +731,6 @@ refused. Whoever runs the Deployment sets the ceilings in
 | Setting                  | Default | Bounds                                           |
 | ------------------------ | ------- | ------------------------------------------------ |
 | `max_input_bytes`        | 1000000 | Test input bytes                                 |
-| `max_output_tokens`      | 8192    | Output tokens per model call                     |
-| `max_total_tokens`       | 1000000 | Tokens across the test                           |
 | `max_steps`              | 64      | Model steps of a Workbench test (Runs have none) |
 | `max_duration_secs`      | 900     | Seconds per test                                 |
 | `max_concurrent`         | 32      | Tests running at once for one Tenant             |

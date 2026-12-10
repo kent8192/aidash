@@ -735,7 +735,7 @@ async fn execute(
 				let text =
 					super::learning::offloaded_range(scope.lease, bank, &proof, &policy.bounds)
 						.await?;
-				let parts = super::learning::offload_parts(&text, &proof, &policy.bounds)?;
+				let parts = super::learning::offload_parts(&text, &policy.bounds);
 				// The Journal range is immutable, so its split is the one enqueued.
 				let text = parts
 					.get(*part)

@@ -20,6 +20,11 @@ impl From<TaskRecord> for Task {
 			)
 			.expect("matching task state variants"),
 			goal: record.goal,
+			outcome: record
+				.outcome
+				.as_deref()
+				.and_then(aidash_domain::goal::TaskOutcome::from_stored),
+			outcome_reason: record.outcome_reason,
 			requirements: record.requirements.into_inner(),
 			owner: record.owner,
 			created_by: record.created_by,

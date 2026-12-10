@@ -53,33 +53,6 @@ fn entry(id: &str, kind: &str, config: Value) -> Entry {
 	.unwrap()
 }
 
-#[rstest]
-#[case::ordinary(Purpose::Inference, None, 63024, true)]
-#[case::ordinary_over_budget(Purpose::Inference, None, 66096, false)]
-#[case::summary(Purpose::Summary, None, 66096, true)]
-#[case::summary_over_budget(Purpose::Summary, None, 66097, false)]
-#[case::summary_provider_cap(Purpose::Summary, Some(2048), 64048, true)]
-#[case::summary_above_provider_cap(Purpose::Summary, Some(2048), 64049, false)]
-fn home_bounds_summary_reservations_with_the_builtin_policy(
-	world: World,
-	#[case] purpose: Purpose,
-	#[case] provider_limit: Option<u32>,
-	#[case] amount: i64,
-	#[case] accepted: bool,
-) {
-	let mut state = world.0.lock().unwrap();
-	let definition = &mut state.description.inspection.definitions[0];
-	definition.metadata.config["context_window"] = json!(62000);
-	if let Some(limit) = provider_limit {
-		definition.metadata.config["provider_max_output_tokens"] = json!(limit);
-	}
-	let config_digest = aidash_domain::registry::rules::digest(&definition.metadata.config);
-	let mut usage = state.input.usage.clone();
-	usage.provider.configuration_digest = config_digest;
-	usage.purpose = purpose;
-	usage.reserved_tokens = amount;
-	assert_eq!(exact_provider(&state.description, &usage).is_ok(), accepted);
-}
 fn reference(id: &str) -> EntityRef {
 	EntityRef {
 		id: id.into(),
@@ -132,7 +105,7 @@ fn world() -> World {
 		"model",
 		json!({"provider":"openai_compatible","model_id":"fixture",
         "endpoint":"https://provider.example/v1","context_window":4096,
-        "max_output_tokens":1024,"modalities":["text"],"cost":{}}),
+        "provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}),
 	);
 	let provider = |node: &str, definition: &Entry| Provider {
 		node_id: node.into(),
@@ -160,6 +133,8 @@ fn world() -> World {
 			description: "Work".into(),
 			status: TaskStatus::Running,
 			goal: None,
+			outcome: None,
+			outcome_reason: None,
 			requirements: json!({}),
 			owner: None,
 			created_by: "creator".into(),
@@ -214,7 +189,6 @@ fn world() -> World {
 			purpose: Purpose::Inference,
 			provider: provider("aidash://executor", &model),
 			input_digest: digest(),
-			reserved_tokens: 5120,
 		},
 		boundary: json!({"step":run.step}),
 	};
@@ -317,7 +291,6 @@ impl World {
 		input.usage.provider = (**embedding).clone();
 		input.usage.dispatcher_node = state.run.home_node.clone();
 		input.usage.input_digest = operation.digest().unwrap();
-		input.usage.reserved_tokens = (operation.query.len() + 1024) as i64;
 		input.boundary = json!(operation);
 		input
 	}
@@ -594,7 +567,6 @@ fn exact_inference_provider_pins_and_maximum_allowance_are_enforced(world: World
 #[case("entry")]
 #[case("definition_digest")]
 #[case("configuration_digest")]
-#[case("allowance")]
 fn each_inference_binding_change_is_forbidden(world: World, #[case] changed: &str) {
 	let state = world.0.lock().unwrap();
 	let mut usage = state.input.usage.clone();
@@ -603,7 +575,6 @@ fn each_inference_binding_change_is_forbidden(world: World, #[case] changed: &st
 		"entry" => usage.provider.entry.version = "2.0.0".into(),
 		"definition_digest" => usage.provider.digest = "wrong".into(),
 		"configuration_digest" => usage.provider.configuration_digest = "wrong".into(),
-		"allowance" => usage.reserved_tokens -= 1,
 		_ => panic!("case"),
 	}
 	assert!(matches!(
@@ -660,7 +631,6 @@ async fn inference_reservation_verifies_the_peer_before_any_local_charge(world: 
 async fn summary_reservation_follows_the_inference_authority_path(world: World) {
 	let mut input = world.input();
 	input.usage.purpose = Purpose::Summary;
-	input.usage.reserved_tokens = 4096 + 512;
 	let receipts = reserve(&world, "aidash://executor", input).await.unwrap();
 	assert_eq!(receipts.len(), 1);
 	assert_eq!(
@@ -679,7 +649,6 @@ async fn summary_reservation_follows_the_inference_authority_path(world: World) 
 #[tokio::test]
 async fn embedding_reservation_verifies_the_exact_utf8_body_without_a_callback(world: World) {
 	let input = world.embedding_input();
-	assert_eq!(input.usage.reserved_tokens, 1030);
 	reserve(&world, "aidash://home", input).await.unwrap();
 	assert_eq!(
 		world.events(),
@@ -692,7 +661,6 @@ async fn embedding_reservation_verifies_the_exact_utf8_body_without_a_callback(w
 #[case("admission")]
 #[case("home")]
 #[case("digest")]
-#[case("allowance")]
 #[tokio::test]
 async fn embedding_body_mismatch_rolls_back_before_local_charge(world: World, #[case] field: &str) {
 	let mut input = world.embedding_input();
@@ -702,7 +670,6 @@ async fn embedding_body_mismatch_rolls_back_before_local_charge(world: World, #[
 		"admission" => input.boundary["admission_id"] = json!(Uuid::from_u128(999)),
 		"home" => input.boundary["home_node"] = json!("aidash://other"),
 		"digest" => input.usage.input_digest = format!("sha256:{}", "b".repeat(64)),
-		"allowance" => input.usage.reserved_tokens -= 1,
 		_ => panic!("case"),
 	}
 	if field != "digest" {
@@ -861,7 +828,6 @@ async fn admit_fixture(world: &World) -> Result<Input> {
 			attempt: input.usage.attempt_id,
 			purpose: input.usage.purpose,
 			input_digest: input.usage.input_digest,
-			amount: input.usage.reserved_tokens,
 		},
 	)
 	.await
@@ -963,67 +929,6 @@ async fn cancellation_during_home_rpc_leaves_recoverable_preparation(world: Worl
 			.iter()
 			.any(|event| event == "worker" || event == "dispatch.finalize")
 	);
-}
-
-#[rstest]
-#[case(1024, true)]
-#[case(1025, false)]
-fn shared_memory_role_uses_the_smallest_bank_allowance(
-	world: World,
-	#[case] amount: i64,
-	#[case] accepted: bool,
-) {
-	use aidash_domain::semantic::remote::{NativeBank, NativeBinding, NativeRequest};
-	let state = world.0.lock().unwrap();
-	let mut description = state.description.clone();
-	let Binding::RequiredHome {
-		embedding, native, ..
-	} = &mut description.semantic
-	else {
-		unreachable!()
-	};
-	let provider = (**embedding).clone();
-	let bank = aidash_domain::memory::Bank {
-		home: description.source_node.clone(),
-		tenant: "tenant".into(),
-		thread: state.run.thread_id,
-		participant: Some(Uuid::from_u128(501)),
-	};
-	let policy = reference("memory-policy");
-	let lower = NativeBank {
-		bank: bank.clone(),
-		provider: provider.clone(),
-		roles: vec![provider.clone()],
-		max_model_tokens: 1024,
-		max_context_tokens: 1024,
-		cache_max_age_seconds: 60,
-		cache_max_attempts: 2,
-	};
-	let mut higher = lower.clone();
-	higher.bank.participant = None;
-	higher.max_model_tokens = 8192;
-	*native = Some(Box::new(NativeBinding {
-		selection: NativeRequest {
-			participant: bank.participant.unwrap(),
-			expected_revision: 1,
-			provider: policy.clone(),
-		},
-		generation: None,
-		participant: aidash_domain::memory::Binding {
-			bank,
-			participant_revision: 1,
-			agent: reference("agent"),
-			provider: policy,
-		},
-		agent: provider.clone(),
-		banks: vec![higher, lower],
-	}));
-	let mut usage = state.input.usage.clone();
-	usage.purpose = Purpose::Memory;
-	usage.provider = provider;
-	usage.dispatcher_node = description.source_node.clone();
-	usage.reserved_tokens = amount;
-	assert_eq!(exact_provider(&description, &usage).is_ok(), accepted);
 }
 
 /// A reuse step's admission input: the fixture's input citing `CITED`.

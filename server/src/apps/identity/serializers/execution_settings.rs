@@ -10,6 +10,10 @@ pub struct TenantExecutionSettings {
 	/// Consecutive Lease Recoveries before a Crash Loop Failure: 1 to 20, 5 by
 	/// default.
 	pub lease_recovery_limit: u32,
+	/// Effective maximum files per Completion Message.
+	pub completion_attachment_files: u64,
+	/// Effective maximum total bytes per Completion Message.
+	pub completion_attachment_bytes: u64,
 	pub revision: i64,
 	pub updated_at: Option<DateTime<Utc>>,
 	pub updated_by: Option<String>,
@@ -24,12 +28,20 @@ pub struct TenantExecutionSettingsUpdate {
 	pub expected_revision: i64,
 }
 
-impl From<crate::apps::identity::repositories::execution_settings::Stored>
-	for TenantExecutionSettings
-{
-	fn from(stored: crate::apps::identity::repositories::execution_settings::Stored) -> Self {
+impl TenantExecutionSettings {
+	pub(crate) fn from_stored(
+		stored: crate::apps::identity::repositories::execution_settings::Stored,
+		limits: aidash_domain::capacity::CapacityLimits,
+		file: &aidash_domain::capacity::DeploymentCapacity,
+	) -> Self {
 		Self {
 			lease_recovery_limit: stored.lease_recovery_limit,
+			completion_attachment_files: limits
+				.completion_attachment_files
+				.unwrap_or(file.completion_attachment_files),
+			completion_attachment_bytes: limits
+				.completion_attachment_bytes
+				.unwrap_or(file.completion_attachment_bytes),
 			revision: stored.revision,
 			updated_at: stored.updated_at,
 			updated_by: stored.updated_by,

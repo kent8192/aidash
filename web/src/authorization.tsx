@@ -1,3 +1,4 @@
+import { CompletionAttachmentLimits } from "./completion-attachment-limits";
 import type { State } from "./types";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
@@ -397,6 +398,9 @@ function TenantAuthorization({
           canRead
           canRevoke
         />
+      )}
+      {current && access.deploymentAdministrator && (
+        <CompletionAttachmentLimits tenant={tenant} />
       )}
       <>
         {current && !access.deploymentAdministrator && (

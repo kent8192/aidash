@@ -725,9 +725,9 @@ async fn generated_native_remote_context_has_fresh_home_identity_and_committed_o
 		p.native.as_ref().unwrap()["shared"]
 	);
 	for node in [&p.a, &p.b] {
-		let usage: Vec<(String, i64, Option<i64>)> = sqlx::query_as(
+		let usage: Vec<(String, Option<i64>)> = sqlx::query_as(
 			&Query::select()
-				.columns(["state", "reserved_tokens", "reported_tokens"].map(Alias::new))
+				.columns(["state", "reported_tokens"].map(Alias::new))
 				.from(Alias::new("generation_remote_usage"))
 				.and_where(Expr::col("grant_id").eq(Expr::value(p.grant)))
 				.and_where(Expr::col("purpose").eq("memory"))
@@ -744,9 +744,7 @@ async fn generated_native_remote_context_has_fresh_home_identity_and_committed_o
 		assert!(
 			usage
 				.iter()
-				.all(|(state, reserved, reported)| state == "SETTLED"
-					&& *reserved > 0
-					&& *reported == Some(1)),
+				.all(|(state, reported)| state == "SETTLED" && *reported == Some(1)),
 			"{usage:?}"
 		);
 	}

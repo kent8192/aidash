@@ -78,7 +78,7 @@ fn budget(window: usize) -> RequestBudget<'static> {
 		window,
 		instructions: "Work on the task",
 		tools: &[],
-		max_output_tokens: 256,
+		reply_room: 256,
 		projection: &NATIVE,
 		estimate: Default::default(),
 	}

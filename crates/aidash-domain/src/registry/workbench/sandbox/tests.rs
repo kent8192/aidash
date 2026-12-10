@@ -7,8 +7,6 @@ fn limits() -> TestLimits {
 	TestLimits {
 		tenant: "tenant".into(),
 		max_input_bytes: 1024,
-		max_output_tokens: 64,
-		max_total_tokens: 1_000_000,
 		max_steps: 1,
 		max_duration_secs: 5,
 		max_concurrent: 1,
@@ -59,8 +57,6 @@ fn previous() -> TestSession {
 
 #[rstest]
 #[case("max_input_bytes", 1024, 1_000_000)]
-#[case("max_output_tokens", 64, 8192)]
-#[case("max_total_tokens", 256, 1_000_000)]
 #[case("max_steps", 1, 64)]
 #[case("max_duration_secs", 5, 900)]
 #[case("max_concurrent", 1, 32)]
@@ -86,19 +82,6 @@ fn execution_and_retention_limits_keep_the_original_inclusive_bounds(
 			"{field}={value}"
 		);
 	}
-}
-
-#[rstest]
-fn output_budget_cannot_exceed_total_budget_even_when_each_field_is_in_range() {
-	let mut value = limits();
-	value.max_output_tokens = 1024;
-	value.max_total_tokens = 256;
-	assert_eq!(
-		validate_limits(&value),
-		Err(crate::Error::Invalid(
-			"test limits are outside the supported ranges".into()
-		))
-	);
 }
 
 #[rstest]
@@ -216,7 +199,6 @@ fn the_default_ceilings_are_the_largest_values_a_tenant_may_set() {
 	ceilings.validate().unwrap();
 	let mut largest = limits();
 	largest.max_input_bytes = 1_000_000;
-	largest.max_output_tokens = 8192;
 	largest.max_steps = 64;
 	largest.max_duration_secs = 900;
 	largest.max_concurrent = 32;
@@ -254,26 +236,15 @@ fn a_value_above_a_ceiling_is_refused_by_name() {
 #[test]
 fn a_lowered_ceiling_cuts_stored_values_and_keeps_the_output_within_the_total() {
 	let ceilings = TestLimitCeilings {
-		max_total_tokens: 512,
 		max_concurrent: 1,
 		..TestLimitCeilings::MAXIMA
 	};
 	let stored = TestLimits {
-		max_output_tokens: 2048,
-		max_total_tokens: 16384,
 		max_concurrent: 4,
 		revision: 3,
 		..limits()
 	};
 	let effective = ceilings.effective(stored);
-	assert_eq!(
-		(
-			effective.max_output_tokens,
-			effective.max_total_tokens,
-			effective.max_concurrent,
-			effective.revision,
-		),
-		(512, 512, 1, 3)
-	);
+	assert_eq!((effective.max_concurrent, effective.revision,), (1, 3));
 	validate_limits(&effective).unwrap();
 }

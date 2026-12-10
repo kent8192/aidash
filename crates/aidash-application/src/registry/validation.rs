@@ -39,7 +39,7 @@ enum EndpointRefusal {
 #[derive(Clone)]
 pub struct DefinitionValidation {
 	provider_credentials_enabled: bool,
-	plan_connections_enabled: bool,
+	plan_store_available: bool,
 	/// A Tenant chooses its tool endpoints, so they follow the Keyless endpoint
 	/// rule (ADR 0036, #376). Without origins, only public addresses pass.
 	keyless: KeylessAccess,
@@ -81,7 +81,7 @@ impl DefinitionValidation {
 	pub fn new(core_tools: Arc<dyn CoreToolCatalog>) -> Self {
 		Self {
 			provider_credentials_enabled: false,
-			plan_connections_enabled: false,
+			plan_store_available: false,
 			keyless: KeylessAccess::default(),
 			tenant_secrets_enabled: false,
 			preview_available: false,
@@ -182,10 +182,9 @@ impl DefinitionValidation {
 		self.provider_credentials_enabled = configured;
 		self
 	}
-	/// Plan Connections are enabled only on Self-hosted Deployments that
-	/// turned them on in their settings (ADR 0007).
-	pub fn with_plan_connections(mut self, enabled: bool) -> Self {
-		self.plan_connections_enabled = enabled;
+	/// A Self-hosted PostgreSQL Store can hold Plan Tokens even while use is forbidden.
+	pub fn with_plan_connections(mut self, store_available: bool) -> Self {
+		self.plan_store_available = store_available;
 		self
 	}
 	/// Tenant Secrets exist wherever the Secret Store can hold them: a
@@ -209,9 +208,9 @@ impl DefinitionValidation {
 		if catalog.is_some() && !self.provider_credentials_enabled {
 			return Err(Error::Invalid("Secret Store is not configured".into()));
 		}
-		if plan.is_some() && !self.plan_connections_enabled {
+		if plan.is_some() && !self.plan_store_available {
 			return Err(Error::Invalid(
-				"Plan Connections are not enabled on this Deployment".into(),
+				"Plan Connections need a Self-hosted PostgreSQL Secret Store".into(),
 			));
 		}
 		Ok(())
@@ -237,7 +236,7 @@ impl DefinitionValidation {
 			if model.provider_credential.is_some() && !self.provider_credentials_enabled {
 				return Ok(false);
 			}
-			if model.plan_connection.is_some() && !self.plan_connections_enabled {
+			if model.plan_connection.is_some() && !self.plan_store_available {
 				return Ok(false);
 			}
 		}
@@ -370,15 +369,11 @@ impl DefinitionValidation {
 				if m.provider != provider
 					|| m.model_id.trim().is_empty()
 					|| m.context_window < 2048
-					|| (local && m.max_output_tokens.is_none())
-					|| m.max_output_tokens
-						.is_some_and(|tokens| tokens == 0 || tokens as usize > m.context_window)
-					|| m.provider_max_output_tokens
-						.is_some_and(|tokens| tokens == 0 || tokens as usize > m.context_window)
+					|| m.provider_max_output_tokens == 0
 					|| !m.modalities.iter().any(|m| m == "text")
 				{
 					return Err(Error::Invalid(
-					"model requires openrouter with provider_credential, chatgpt with plan_connection or openai_compatible for a Keyless endpoint, model_id, text modality, context_window >= 2048 and a valid max_output_tokens value"
+					"model requires openrouter with provider_credential, chatgpt with plan_connection or openai_compatible for a Keyless endpoint, model_id, text modality, context_window >= 2048 and a valid provider_max_output_tokens value"
 						.into(),
 				));
 				}
@@ -671,7 +666,7 @@ impl DefinitionValidation {
 		);
 		aidash_domain::context::request_context_budget(
 			model.context_window,
-			model.output_token_limit(),
+			model.reply_room(model.context_window),
 			&instructions,
 			&specifications,
 			private_context,
@@ -776,7 +771,7 @@ impl DefinitionValidation {
 				.saturating_sub(selection.usage.skill_bytes);
 		aidash_domain::context::request_context_budget(
 			model.context_window,
-			model.output_token_limit(),
+			model.reply_room(model.context_window),
 			&instructions,
 			&exposed,
 			private_context,
@@ -786,7 +781,6 @@ impl DefinitionValidation {
 			aidash_domain::provider::estimate::EstimateSnapshot::default(),
 		)?
 		.checked_sub(reserve)
-		.filter(|remaining| *remaining >= aidash_domain::context::MIN_CONTEXT_RESERVE)
 		.ok_or_else(|| {
 			Error::Invalid(
 				"deferred@1 exposure budgets cannot fit the model window with output and context reserves"

@@ -51,7 +51,6 @@ pub struct NativeBank {
 	pub bank: crate::memory::Bank,
 	pub provider: Provider,
 	pub roles: Vec<Provider>,
-	pub max_model_tokens: usize,
 	pub max_context_tokens: usize,
 	/// Home's pinned retention for disposable receiver quotations.
 	pub cache_max_age_seconds: u64,
@@ -377,7 +376,6 @@ mod native_tool_tests {
 			bank,
 			provider: provider(),
 			roles: vec![],
-			max_model_tokens: 1,
 			max_context_tokens: 1,
 			cache_max_age_seconds: 1,
 			cache_max_attempts: 1,

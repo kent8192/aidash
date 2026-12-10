@@ -55,7 +55,6 @@ pub struct Usage {
 	pub purpose: Purpose,
 	pub provider: Provider,
 	pub input_digest: String,
-	pub reserved_tokens: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,7 +148,6 @@ impl Usage {
 		]
 		.iter()
 		.any(Uuid::is_nil)
-			|| !(1..=1_000_000_000_000_i64).contains(&self.reserved_tokens)
 			|| !valid_digest(&self.input_digest)
 			|| self.dispatcher_node != self.provider.node_id
 		{
@@ -188,29 +186,21 @@ pub enum Finalization {
 pub struct Settlement {
 	pub state: &'static str,
 	pub reported: Option<i64>,
-	pub refund: i64,
 	pub release_call: bool,
-	pub provider_contract_violated: bool,
 }
 
 impl Finalization {
-	pub fn accounting(&self, reserved_tokens: i64) -> Settlement {
+	pub fn accounting(&self) -> Settlement {
 		match self {
 			Self::Aborted {} => Settlement {
 				state: "RELEASED",
 				reported: None,
-				refund: reserved_tokens,
 				release_call: true,
-				provider_contract_violated: false,
 			},
 			Self::Settled { reported } => Settlement {
 				state: "SETTLED",
 				reported: *reported,
-				refund: reported
-					.filter(|tokens| *tokens > 0 && *tokens <= reserved_tokens)
-					.map_or(0, |tokens| reserved_tokens - tokens),
 				release_call: false,
-				provider_contract_violated: reported.is_some_and(|tokens| tokens > reserved_tokens),
 			},
 		}
 	}

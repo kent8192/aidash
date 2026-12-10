@@ -10,10 +10,7 @@ pub struct AgentTestLimit {
 	pub tenant: String,
 	#[field(default = 40000)]
 	pub max_input_bytes: i32,
-	#[field(default = 2048)]
-	pub max_output_tokens: i32,
-	#[field(default = 32768)]
-	pub max_total_tokens: i32,
+
 	#[field(default = 12)]
 	pub max_steps: i32,
 	#[field(default = 60)]

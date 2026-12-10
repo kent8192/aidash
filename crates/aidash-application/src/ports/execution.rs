@@ -21,6 +21,8 @@ pub struct ThreadEvent {
 	pub generation: i64,
 	pub task_id: Uuid,
 	pub status: String,
+	pub outcome: Option<aidash_domain::goal::TaskOutcome>,
+	pub outcome_reason: Option<String>,
 	/// A Duty event delivered to this Run, which booked it (#1011): its
 	/// trigger and content, given to the model as data.
 	pub duty_event: Option<serde_json::Value>,
@@ -681,11 +683,9 @@ pub trait ExecutionAuthority: Send + Sync {
 		messages: &[(i64, Uuid, usize)],
 		model: &ModelConfig,
 	) -> Result<HumanMediaBatch>;
-	async fn reserve_inference(
+	async fn admit_inference(
 		&self,
 		token: Uuid,
-		window: usize,
-		output: u32,
 		request: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>>;
 	async fn suspend(&self) -> Result<()>;
@@ -777,6 +777,23 @@ pub trait ExecutionEnvironment: Send + Sync {
 		_attachments: &[String],
 	) -> Result<()> {
 		Ok(())
+	}
+	async fn goal_evidence(
+		&self,
+		run: &Run,
+		goal: Option<&str>,
+		_attachments: &[String],
+	) -> Result<aidash_domain::goal::evidence::Evidence> {
+		Ok(aidash_domain::goal::evidence::Evidence {
+			publishes: run.context.publish_failures.iter().rev().cloned().collect(),
+			commands: goal
+				.map(aidash_domain::goal::evidence::named_commands)
+				.unwrap_or_default()
+				.into_iter()
+				.map(|command| (command, None))
+				.collect(),
+			..Default::default()
+		})
 	}
 	async fn goal_judge_model(&self, _run: &Run) -> Result<Option<Entry>> {
 		Ok(None)

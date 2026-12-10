@@ -1,4 +1,4 @@
-//! Local quota and Home protocol adapters retain the same worker scope and reservation types.
+//! Inference admission and usage attribution under the current execution authority.
 use crate::{
 	Error, Result as NativeResult,
 	apps::identity::services::access::Access,
@@ -20,7 +20,7 @@ pub(crate) struct Admissions<'a> {
 	pub(crate) remote: Option<&'a Federation>,
 	pub(crate) access: &'a Arc<RwLock<Access>>,
 	pub(crate) run: &'a Run,
-	/// Home admission purpose; local reservations always charge model tokens.
+	/// Home admission purpose; local calls capture their generated ancestors.
 	pub(crate) purpose: Purpose,
 }
 #[async_trait]
@@ -43,7 +43,6 @@ impl InferenceAdmissionRepository<InferenceReservation> for Admissions<'_> {
 		&self,
 		attempt: Uuid,
 		digest: String,
-		units: i64,
 		summary: bool,
 	) -> Result<InferenceReservation> {
 		let federation = self.remote.ok_or(Error::Forbidden)?;
@@ -57,29 +56,16 @@ impl InferenceAdmissionRepository<InferenceReservation> for Admissions<'_> {
 				self.purpose
 			},
 			digest,
-			units,
 		)
 		.await
 		.map(|reservation| InferenceReservation::Remote(Box::new(reservation)))
 		.map_err(Into::into)
 	}
-	async fn reserve_local(
-		&self,
-		attempt: Uuid,
-		window: usize,
-		output: u32,
-	) -> Result<Option<InferenceReservation>> {
+	async fn local_attribution(&self, attempt: Uuid) -> Result<Option<InferenceReservation>> {
 		let mut access = self.access.write().await;
-		crate::generation::budget::reserve(
-			&mut access,
-			self.store,
-			self.run.id,
-			attempt,
-			window,
-			output,
-		)
-		.await
-		.map(|reservation| reservation.map(InferenceReservation::Local))
-		.map_err(Into::into)
+		crate::generation::budget::capture(&mut access, self.store, self.run.id, attempt)
+			.await
+			.map(|reservation| reservation.map(InferenceReservation::Local))
+			.map_err(Into::into)
 	}
 }

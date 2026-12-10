@@ -21,13 +21,14 @@ const METADATA_BYTES: usize = 16384;
 // that its discoverable tool schemas exceed the exposure budget.
 const SCHEMA_BYTES: usize = 6144;
 const SKILL_BYTES: usize = 2048;
-const MANDATORY: [&str; 7] = [
+const MANDATORY: [&str; 8] = [
 	"capability_describe",
 	"capability_load",
 	"capability_search",
 	"capability_unload",
 	"human_request",
 	"skill_asset_read",
+	"task_outcome",
 	"thread_read",
 ];
 const EAGER: &str = "plugin_0";

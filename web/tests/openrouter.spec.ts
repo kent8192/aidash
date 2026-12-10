@@ -238,7 +238,7 @@ test("searches and selects a model without credential input", async ({
     provider_credential: "openrouter",
     reasoning_effort: "high",
     context_window: 65536,
-    max_output_tokens: 65536,
+    provider_max_output_tokens: 65536,
     cost: { input_per_million: 1, output_per_million: 3, currency: "USD" },
   });
   await expect(dialog).not.toBeVisible();
@@ -514,7 +514,7 @@ test("provider-first selection discovers personal plan models and submits an exp
     .selectOption("gpt-plan-fixture");
   await expect(
     dialog.getByText(
-      "プロバイダが上限を返さなかったため、暫定値を表示しています。登録前に確認してください。",
+      "プロバイダがコンテキスト上限を返さなかったため、暫定値を表示しています。登録前に確認してください。",
     ),
   ).toBeVisible();
   await expect(dialog.getByLabel("コンテキスト上限")).toHaveValue("128000");
@@ -535,7 +535,7 @@ test("provider-first selection discovers personal plan models and submits an exp
     endpoint: "https://api.openai.com/v1",
     model_id: "gpt-plan-fixture",
     context_window: 128000,
-    max_output_tokens: 16384,
+    provider_max_output_tokens: 16384,
     cost: {},
   });
   expect(config).not.toHaveProperty("provider_credential");
@@ -565,6 +565,7 @@ test("switching to a Keyless endpoint discards a provider catalog selection", as
   await dialog
     .getByLabel("プロバイダーのモデルID", { exact: true })
     .fill("local-model");
+  await dialog.getByLabel("最大出力トークン数").fill("16384");
   const submitted = page.waitForRequest(
     (request) =>
       new URL(request.url()).pathname === "/api/registry" &&
@@ -637,7 +638,9 @@ test("Plan configuration disablement blocks model registration until enabled", a
   await dialog.getByLabel("名前").fill("Disabled Plan");
   await dialog.getByLabel("説明").fill("Registration must remain blocked");
   await dialog.getByLabel("コンテキスト上限").fill("128000");
-  await dialog.getByLabel("最大出力トークン数").fill("16384");
+  // The selected Plan model's provider maximum stays imported while Plan
+  // disablement clears the model selection and blocks registration (#1210).
+  await expect(dialog.getByLabel("最大出力トークン数")).toHaveValue("16384");
   await dialog
     .getByRole("button", { name: "エンティティを登録", exact: true })
     .click();
@@ -647,7 +650,7 @@ test("Plan configuration disablement blocks model registration until enabled", a
   expect(submitted).toBe(false);
 });
 
-test("registers a manually entered Plan slug without a connection using disclosed code defaults", async ({
+test("requires a connected catalog to register a Plan model", async ({
   page,
 }) => {
   let discoveries = 0;
@@ -673,38 +676,10 @@ test("registers a manually entered Plan slug without a connection using disclose
   await dialog
     .getByLabel("プロバイダー", { exact: true })
     .selectOption("chatgpt");
-  await dialog
-    .getByLabel("プロバイダーのモデルID", { exact: true })
-    .fill("gpt-manual-fixture");
   await expect(
-    dialog.getByText(
-      "コードで定義した既定値です。プロバイダが返した値・確認した値ではありません。登録前にモデルの上限を確認してください。",
-    ),
-  ).toBeVisible();
-  await expect(dialog.getByLabel("コンテキスト上限")).toHaveValue("128000");
-  await expect(dialog.getByLabel("最大出力トークン数")).toHaveValue("16384");
+    dialog.getByLabel("プロバイダーのモデルID", { exact: true }),
+  ).toBeDisabled();
+  await expect(dialog.getByLabel("最大出力トークン数")).toHaveValue("");
   await expect(dialog.getByText("未接続", { exact: true })).toBeVisible();
-  await dialog
-    .getByLabel("説明")
-    .fill(
-      "Metadata only; execution still requires an eligible personal connection",
-    );
-  const submitted = page.waitForRequest(
-    (request) =>
-      new URL(request.url()).pathname === "/api/registry" &&
-      request.method() === "POST",
-  );
-  await dialog
-    .getByRole("button", { name: "エンティティを登録", exact: true })
-    .click();
-  const config = (await submitted).postDataJSON().config;
-  expect(config).toMatchObject({
-    provider: "chatgpt",
-    plan_connection: "chatgpt",
-    model_id: "gpt-manual-fixture",
-    context_window: 128000,
-    max_output_tokens: 16384,
-  });
-  expect(config).not.toHaveProperty("provider_credential");
   expect(discoveries).toBe(0);
 });

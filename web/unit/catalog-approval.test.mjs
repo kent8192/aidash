@@ -56,7 +56,7 @@ test("dependencies follow the definitions each kind names", () => {
         model: ref("model"),
         context_policy: {
           version: "context-recovery/1",
-          summary: { max_tokens: 1024 },
+          summary: { call_budget: 2 },
         },
         bindings: [{ kind: "tool", target: ref("search") }, null],
       },

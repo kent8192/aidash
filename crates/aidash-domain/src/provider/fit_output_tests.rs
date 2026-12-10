@@ -7,7 +7,7 @@ fn model(context_window: usize, max_output_tokens: u32) -> ModelConfig {
 		"model_id": "fixture/model",
 		"endpoint": "https://openrouter.ai/api/v1",
 		"context_window": context_window,
-		"max_output_tokens": max_output_tokens,
+		"provider_max_output_tokens": max_output_tokens,
 		"modalities": ["text"],
 		"cost": {},
 	}))
@@ -41,7 +41,7 @@ fn output_is_clamped_to_the_context_window() {
 	let config = model(32_768, 32_768);
 	let context = json!({"journal": "x".repeat(2_000)});
 	let mut request = request(&config, &context);
-	let cap = config.output_token_limit() as usize;
+	let cap = config.provider_max_output_tokens as usize;
 
 	// Act
 	let output = request.fit_output(config.context_window, cap).unwrap();

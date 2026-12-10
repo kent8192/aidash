@@ -478,10 +478,8 @@ impl Executor<'_> {
 					.get_for_run(run, &call.agent.model.id, &call.agent.model.version)
 					.await?;
 				let model = super::run_model_config(run, model_entry.config)?;
-				let sample = SamplingRequest::parse(
-					&request.params,
-					limits.sampling_tokens.min(model.output_token_limit()),
-				)?;
+				let sample =
+					SamplingRequest::parse(&request.params, model.provider_max_output_tokens)?;
 				if let Some(saved) = self
 					.environment
 					.store()
@@ -630,7 +628,7 @@ impl Executor<'_> {
 		call: &mut Call<'_>,
 		key: &str,
 		sample: SamplingRequest,
-		model: ModelConfig,
+		mut model: ModelConfig,
 	) -> Result<Value> {
 		let store = self.environment.store();
 		let input = serde_json::to_value(&sample)?;
@@ -647,7 +645,8 @@ impl Executor<'_> {
 			return sampled(value);
 		}
 		call.guard.inference().await?;
-		let request = ModelRequest {
+		model.reasoning_effort = Some(aidash_domain::model::ReasoningEffort::None);
+		let mut request = ModelRequest {
 			instructions: sample.system_prompt,
 			input_format: aidash_domain::provider::InputFormat::for_model(&model),
 			context: ModelContext::Sampling(SamplingContext {
@@ -658,7 +657,7 @@ impl Executor<'_> {
 			..Default::default()
 		};
 		request
-			.ensure_fits(model.context_window)
+			.fit_output(model.context_window, sample.max_tokens as usize)
 			.map_err(|_| Error::Invalid("MCP_SAMPLING_REQUEST_LIMIT".into()))?;
 		let model_call = aidash_domain::model_call::Dispatch::new(
 			aidash_domain::model_call::Purpose::McpSampling,
@@ -667,25 +666,7 @@ impl Executor<'_> {
 		.with_retry_key(key);
 		let provider = self.environment.provider(model.clone())?;
 		let attempt = InferenceAttemptId::new();
-		let input_reservation = request
-			.estimated_total_tokens()
-			.saturating_sub(sample.max_tokens as usize);
-		let reservation = match call
-			.guard
-			.reserve_inference(attempt.0, input_reservation, sample.max_tokens, &request)
-			.await
-		{
-			Ok(reservation) => reservation,
-			Err(Error::Invalid(message))
-				if message == aidash_domain::generation::inference::TOKEN_BUDGET_EXHAUSTED =>
-			{
-				store
-					.invocation_finish(run, token, key, &json!({"mcp_error":"budget"}))
-					.await?;
-				return Err(Error::Invalid("MCP_SAMPLING_BUDGET".into()));
-			}
-			Err(error) => return Err(error),
-		};
+		let reservation = call.guard.admit_inference(attempt.0, &request).await?;
 		let dispatched = store
 			.record_usage_dispatch(
 				run,

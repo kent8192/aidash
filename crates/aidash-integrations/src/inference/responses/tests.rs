@@ -24,7 +24,7 @@ impl InferenceProgressSink for Recorder {
 fn config() -> ModelConfig {
 	serde_json::from_value(json!({
 		"provider":"chatgpt","model_id":"gpt-fixture","endpoint":"https://api.openai.com/v1",
-		"plan_connection":"chatgpt","context_window":128000,"max_output_tokens":16384,
+		"plan_connection":"chatgpt","context_window":128000,"provider_max_output_tokens":16384,
 		"modalities":["text","image"],"cost":{},"reasoning_effort":"high"
 	}))
 	.unwrap()
@@ -100,7 +100,7 @@ fn plan_keeps_its_request_bytes_and_ignores_openrouter_only_events_and_usage() {
 	let body = request_body(&config(), &request(), Some("salt-line\n"), None).unwrap();
 	assert_eq!(
 		body.to_string(),
-		r#"{"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"salt-line\nBe precise.","type":"input_text"}],"role":"developer"},{"content":[{"text":"{\"task\":\"summarize\"}","type":"input_text"}],"role":"user"}],"instructions":"","model":"gpt-fixture","reasoning":{"effort":"high"},"store":false,"stream":true,"tools":[{"description":"Tools of this Aidash agent.","name":"aidash","tools":[{"description":"Search the thread","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"},"type":"function"}],"type":"namespace"}]}"#
+		r#"{"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"salt-line\nBe precise.","type":"input_text"}],"role":"developer"},{"content":[{"text":"{\"task\":\"summarize\"}","type":"input_text"}],"role":"user"}],"instructions":"","max_output_tokens":4096,"model":"gpt-fixture","reasoning":{"effort":"high"},"store":false,"stream":true,"tools":[{"description":"Tools of this Aidash agent.","name":"aidash","tools":[{"description":"Search the thread","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"},"type":"function"}],"type":"namespace"}]}"#
 	);
 	let mut terminal = completed_event(
 		json!([{"type":"message","content":[{"type":"output_text","text":"complete"}]}]),
@@ -177,9 +177,8 @@ fn requests_carry_the_projected_context_without_server_state() {
 	assert_eq!(body["text"]["format"]["strict"], true);
 	assert!(body["text"]["format"]["schema"].is_object());
 	assert_eq!(body["reasoning"], json!({"effort":"high"}));
-	// Parameters plan usage ignores are never sent; the limit is local.
+	assert_eq!(body["max_output_tokens"], request.max_output_tokens);
 	for absent in [
-		"max_output_tokens",
 		"temperature",
 		"top_p",
 		"previous_response_id",
@@ -540,43 +539,6 @@ fn namespaced_tool_calls_keep_the_aidash_tool_name() {
 fn streamed_context_overflow_keeps_its_classification(#[case] event: Value) {
 	let (result, _) = assemble(&sse(&[event]));
 	assert!(matches!(result, Err(Error::ContextOverflow)), "{result:?}");
-}
-
-/// Plan usage ignores the request's output limit; a response that reports
-/// more output than requested is never acted on, but its usage still settles.
-#[rstest::rstest]
-#[case::completed(false)]
-#[case::incomplete(true)]
-fn responses_beyond_the_requested_output_are_not_acted_on(#[case] incomplete: bool) {
-	let mut event = completed_event(json!([
-		{"type":"message","content":[{"type":"output_text","text":"Looking."}]},
-		{"type":"function_call","call_id":"call_1","name":"search","arguments":"{}"}
-	]));
-	if incomplete {
-		event["type"] = json!("response.incomplete");
-		event["response"]["status"] = json!("incomplete");
-		event["response"]["incomplete_details"] = json!({"reason":"max_output_tokens"});
-	}
-	let stream = sse(&[event]);
-	let (result, _) = assemble(&stream);
-	let response = result
-		.as_ref()
-		.unwrap_or_else(|error| error.terminal_usage().expect("a truncated completion"));
-	let output = response.reported.output_tokens.unwrap();
-	let capped = u32::try_from(output).unwrap();
-	let within = within_output_cap(assemble(&stream).0, capped);
-	assert_eq!(within.is_err(), incomplete);
-	let response = within
-		.as_ref()
-		.unwrap_or_else(|error| error.terminal_usage().expect("a truncated completion"));
-	assert_eq!(response.text, "Looking.");
-	match within_output_cap(result, capped - 1) {
-		Err(Error::TerminalResponse(ContextFailure::OutputTruncated, usage)) => {
-			assert!(usage.tool_calls.is_empty() && usage.text.is_empty());
-			assert_eq!(usage.reported.output_tokens, Some(output));
-		}
-		other => panic!("{other:?}"),
-	}
 }
 
 #[test]
@@ -1236,17 +1198,6 @@ async fn usage_limits_fail_without_a_retry_and_ineligible_plans_are_reported() {
 	);
 }
 
-#[tokio::test]
-async fn requests_beyond_the_configured_output_limit_are_refused_locally() {
-	let (plan, _) = provider("http://127.0.0.1:9", true);
-	let mut request = request();
-	request.max_output_tokens = 16_385;
-	assert!(matches!(
-		plan.infer(request, &Recorder::default()).await,
-		Err(Error::Invalid(_))
-	));
-}
-
 mod openrouter {
 	use super::*;
 	use aidash_application::provider_access::ProviderAccess;
@@ -1287,7 +1238,7 @@ mod openrouter {
 			"provider":"openrouter","model_id":"vendor/model",
 			"endpoint":"https://openrouter.ai/api/v1",
 			"provider_credential":"openrouter","wire_api":"responses",
-			"context_window":100_000,"max_output_tokens":512,
+			"context_window":100_000,"provider_max_output_tokens":512,
 			"modalities":["text","image"],"cost":{},
 			"streaming":streaming,"reasoning_effort":"high"
 		}))

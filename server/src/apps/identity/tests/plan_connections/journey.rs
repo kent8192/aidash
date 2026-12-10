@@ -136,7 +136,7 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 		"id":"journey-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Native plan model"},"description":{"en":"Admission journey"},
 		"config":{"provider":"chatgpt","model_id":"gpt-5.5","endpoint":"https://api.openai.com/v1",
-			"plan_connection":"chatgpt","context_window":128000,"max_output_tokens":1024,
+			"plan_connection":"chatgpt","context_window":128000,"provider_max_output_tokens":1024,
 			"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
@@ -469,7 +469,7 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 		"id":"allowance-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Plan model"},"description":{"en":"Allowance journey"},
 		"config":{"provider":"chatgpt","model_id":model_id,"endpoint":"https://api.openai.com/v1",
-			"plan_connection":"chatgpt","context_window":128000,"max_output_tokens":1024,
+			"plan_connection":"chatgpt","context_window":128000,"provider_max_output_tokens":1024,
 			"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
@@ -536,21 +536,22 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 		started_at,
 		wake_at,
 		cadence,
-		cause,
 		..
 	} = wait.as_ref()
 	else {
 		panic!("the Run must wait out the allowance: {run:?}");
 	};
-	assert_eq!(service, "Provider");
-	assert_eq!(cause.as_deref(), Some("plan_allowance"));
-	assert!(matches!(cadence, OutageCadence::Service), "{run:?}");
-	let hour = (*wake_at - *started_at).num_minutes();
-	assert!((60..=72).contains(&hour), "next check after {hour} minutes");
+	assert_eq!(service, "ChatGPT plan usage limit");
+	assert!(matches!(cadence, OutageCadence::PlanAllowance), "{run:?}");
+	let delay = *wake_at - *started_at;
+	assert!(
+		(chrono::Duration::hours(1)..=chrono::Duration::minutes(72)).contains(&delay),
+		"next check after {delay}"
+	);
 	assert_eq!(run.control.as_str(), "ACTIVE");
 	assert!(run.lease_owner.is_none(), "{run:?}");
 	let error = run.error.clone().unwrap_or_default();
-	assert!(error.contains("plan_allowance"), "{error}");
+	assert!(error.contains("usage limit"), "{error}");
 	assert!(!error.contains("limit detail"), "{error}");
 	worker.worker_once().await.unwrap();
 	assert_eq!(
@@ -562,7 +563,7 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 	// Advance the persisted wait to its next check. In the second case,
 	// advance to the last scheduled check, 24 hours after the first refusal.
 	exhausted.store(!recovers, std::sync::atomic::Ordering::SeqCst);
-	common::advance_dependency_wait(&fixture.f, &run, !recovers).await;
+	common::advance_provider_retry(&fixture.f.store, &mut run, !recovers).await;
 	for _ in 0..10 {
 		run = run_of().await;
 		if run.phase() == RunPhase::Completed || run.control == RunControl::Paused {
@@ -581,7 +582,7 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 		);
 		assert!(run.lease_owner.is_none(), "{run:?}");
 		let notification_count: i64 = sqlx::query_scalar(
-			"SELECT count(*) FROM events WHERE kind = 'execution.service_unavailable' AND data->>'run_id' = $1",
+			"SELECT count(*) FROM events WHERE kind = 'execution.plan_allowance_exhausted' AND data->>'run_id' = $1",
 		)
 		.bind(run.id.to_string())
 		.fetch_one(fixture.f.store.pool.fixture_driver())

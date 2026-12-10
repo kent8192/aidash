@@ -177,12 +177,10 @@ impl Models {
 		}
 		Ok(())
 	}
-	pub(super) async fn reserve_model(
+	pub(super) async fn model_attribution(
 		&self,
 		attempt: Uuid,
-		input: usize,
-		output: u32,
-	) -> Result<Option<crate::generation::budget::Reservation>> {
+	) -> Result<Option<crate::generation::budget::Attribution>> {
 		let mut authorities = self.inference.lock().await;
 		authorities.require_leases()?;
 		let Some(run) = self.run.or_else(|| authorities.runs.first().copied()) else {
@@ -194,15 +192,7 @@ impl Models {
 			.filter(|origin| origin.run.is_some())
 			.map(|origin| &mut origin.access)
 			.collect();
-		crate::generation::budget::reserve_many(
-			&mut accesses,
-			&self.store,
-			run,
-			attempt,
-			input,
-			output,
-		)
-		.await
+		crate::generation::budget::capture_many(&mut accesses, &self.store, run, attempt).await
 	}
 	pub(super) async fn reserve_embedding(
 		&self,

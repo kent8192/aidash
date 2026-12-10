@@ -33,6 +33,7 @@ import {
 } from "../catalog-requests";
 import { approvalCopy } from "../approval-settings-copy";
 import { DeploymentPage } from "../deployment";
+import { CompletionAttachmentLimits } from "../completion-attachment-limits";
 import { UsagePanel } from "@slots/usage";
 import {
   Alert,
@@ -607,6 +608,7 @@ export function Configuration({
           {section === "deployment" && deploymentAdministrator && (
             <>
               <DeploymentPage />
+              <CompletionAttachmentLimits />
               <SafetyStopPanel />
               <UsagePanel />
             </>

@@ -59,6 +59,7 @@ async fn a_store_hands_the_deployment_capacity_to_its_object_runtime(
 		search_seconds: 7,
 		object_storage_full_percent: 80,
 		scratch_capacity_bytes: Some(1 << 40),
+		..Default::default()
 	};
 	let store = interruption_store.with_capacity(capacity);
 	assert_eq!(store.capacity, capacity);
@@ -95,7 +96,7 @@ async fn interruption_store(
 		browser_sessions: Default::default(),
 		keyless,
 		egress: Default::default(),
-		data_protection_floor: aidash_domain::data_protection::Level::LOWEST,
+		data_protection_floor: aidash_domain::data_protection::Floor::default(),
 		test_limit_ceilings: Default::default(),
 		duty_poll: std::time::Duration::from_secs(15),
 		schedule_tier: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
@@ -115,7 +116,6 @@ async fn interruption_store(
 		oauth_connections: None,
 		site_signins: None,
 		plan_connections: None,
-		plan_connections_enabled: false,
 		provider_key_material_reader: None,
 		capability_issuer: None,
 		http_services: Default::default(),

@@ -24,10 +24,7 @@ pub struct TestLimits {
 	pub tenant: String,
 	#[validate(range(min = 1024, max = 1000000))]
 	pub max_input_bytes: i32,
-	#[validate(range(min = 64, max = 8192))]
-	pub max_output_tokens: i32,
-	#[validate(range(min = 256, max = 1000000))]
-	pub max_total_tokens: i32,
+
 	#[validate(range(min = 1, max = 64))]
 	pub max_steps: i32,
 	#[validate(range(min = 5, max = 900))]
@@ -46,8 +43,6 @@ pub struct TestLimits {
 crate::native_record!(TestLimits {
 	tenant,
 	max_input_bytes,
-	max_output_tokens,
-	max_total_tokens,
 	max_steps,
 	max_duration_secs,
 	max_concurrent,
@@ -82,8 +77,6 @@ impl From<TestLimits> for aidash_domain::registry::workbench::sandbox::TestLimit
 		Self {
 			tenant: value.tenant,
 			max_input_bytes: value.max_input_bytes,
-			max_output_tokens: value.max_output_tokens,
-			max_total_tokens: value.max_total_tokens,
 			max_steps: value.max_steps,
 			max_duration_secs: value.max_duration_secs,
 			max_concurrent: value.max_concurrent,
@@ -99,8 +92,6 @@ impl From<aidash_domain::registry::workbench::sandbox::TestLimits> for TestLimit
 		Self {
 			tenant: value.tenant,
 			max_input_bytes: value.max_input_bytes,
-			max_output_tokens: value.max_output_tokens,
-			max_total_tokens: value.max_total_tokens,
 			max_steps: value.max_steps,
 			max_duration_secs: value.max_duration_secs,
 			max_concurrent: value.max_concurrent,

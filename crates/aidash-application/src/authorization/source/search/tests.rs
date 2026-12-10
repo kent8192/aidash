@@ -806,7 +806,6 @@ impl NativeFixture {
 				bank: bank.clone(),
 				provider: provider.clone(),
 				roles: vec![],
-				max_model_tokens: 8192,
 				max_context_tokens: 8192,
 				cache_max_age_seconds: 60,
 				cache_max_attempts: 2,

@@ -74,6 +74,13 @@ pub fn deployment_command_excluding(
 			"AIDASH_API_TOKEN",
 			"native-command-test-deployment-administrator",
 		)
+		// The shipped sample enables the PostgreSQL Secret Store, so a process
+		// that starts from it needs both keys the sample names.
+		.env(
+			"AIDASH_PROVIDER_FINGERPRINT_KEY",
+			"deployment-fixture-fingerprint-key-of-32-bytes",
+		)
+		.env("AIDASH_PROVIDER_STORE_MASTER_KEY", "1f".repeat(32))
 		.env("NATS_URL", "nats://127.0.0.1:0")
 		.env("AIDASH_BACKGROUND_ENABLED", "false")
 		.env("AIDASH_WORKER_COUNT", "1")

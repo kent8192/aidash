@@ -197,7 +197,7 @@ pub enum Error {
 	/// A Plan Connection could not serve a call (ADR 0007). Never retried as
 	/// transport and never answered by a Provider Credential.
 	#[error("{0}")]
-	Plan(aidash_domain::plan_connections::Failure),
+	Plan(#[from] aidash_domain::plan_connections::Failure),
 	/// Provider-proven Context Overflow. Only this enters compact-and-retry.
 	#[error("the provider reported that the request exceeded its context window")]
 	ContextOverflow,

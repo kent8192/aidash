@@ -26,6 +26,8 @@ fn snapshot(rows: usize) -> ThreadSnapshot {
 				description: "\0".repeat(512),
 				status: crate::TaskStatus::Running,
 				goal: None,
+				outcome: None,
+				outcome_reason: None,
 				requirements: json!({}),
 				owner: Some("\0".repeat(256)),
 				created_by: "subject".into(),

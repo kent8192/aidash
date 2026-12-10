@@ -217,7 +217,7 @@ mod tests {
 	fn fixture() -> (Entry, HashMap<(String, String), Entry>) {
 		let mut agent: Entry = serde_json::from_value(json!({"id":"agent", "version":"1.0.0", "kind":"agent", "name":{"en":"Agent"}, "description":{"en":"Agent"}, "schema":{}, "config":{"instructions":"Work", "model":{"id":"model", "version":"1.0.0"}}})).unwrap();
 		agent.normalize_agent("aidash://local").unwrap();
-		let model: Entry = serde_json::from_value(json!({"id":"model", "version":"1.0.0", "kind":"model", "name":{"en":"Model"}, "description":{"en":"Model"}, "schema":{}, "config":{"provider":"openai_compatible", "model_id":"example", "endpoint":"https://example.com", "context_window":128000, "modalities":["text","image","audio"], "media_routes":[{"tag":"route", "formats":["image/png", "wav"], "source":"fixture", "verified_at":Utc::now()-Duration::hours(1), "expires_at":Utc::now()+Duration::hours(1)}], "cost":{}}})).unwrap();
+		let model: Entry = serde_json::from_value(json!({"id":"model", "version":"1.0.0", "kind":"model", "name":{"en":"Model"}, "description":{"en":"Model"}, "schema":{}, "config":{"provider":"openai_compatible", "model_id":"example", "endpoint":"https://example.com", "context_window":128000, "provider_max_output_tokens": 1024, "modalities":["text","image","audio"], "media_routes":[{"tag":"route", "formats":["image/png", "wav"], "source":"fixture", "verified_at":Utc::now()-Duration::hours(1), "expires_at":Utc::now()+Duration::hours(1)}], "cost":{}}})).unwrap();
 		(
 			agent,
 			[((model.id.clone(), model.version.clone()), model)].into(),

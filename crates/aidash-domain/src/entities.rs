@@ -243,8 +243,12 @@ pub struct Task {
 	pub title: String,
 	pub description: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	#[schemars(length(max = 4000))]
+	/// Write commands that must run as inline code spans in backticks.
 	pub goal: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub outcome: Option<crate::goal::TaskOutcome>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub outcome_reason: Option<String>,
 	pub status: TaskStatus,
 
 	pub requirements: Value,
@@ -259,6 +263,14 @@ pub struct Task {
 	pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+pub struct ChildOutcome {
+	pub task_id: Uuid,
+	pub status: TaskStatus,
+	pub outcome: crate::goal::TaskOutcome,
+	pub outcome_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct ChildTaskSummary {
 	pub has_pending: bool,
@@ -270,6 +282,8 @@ pub struct ChildTaskSummary {
 	#[serde(with = "fingerprint_hex")]
 	#[schemars(with = "String")]
 	pub terminal_fingerprint: [u8; 16],
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub declared_outcomes: Vec<ChildOutcome>,
 }
 
 mod fingerprint_hex {
@@ -346,7 +360,7 @@ pub struct NewTask {
 	pub title: String,
 	pub description: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	#[schemars(length(max = 4000))]
+	/// Write commands that must run as inline code spans in backticks.
 	pub goal: Option<String>,
 	#[serde(default = "empty_object")]
 	pub requirements: Value,

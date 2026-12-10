@@ -138,6 +138,7 @@ dependencies = [
  "jsonschema",
  "proptest",
  "psl",
+ "pulldown-cmark 0.13.4",
  "regex",
  "rstest",
  "ruzstd",

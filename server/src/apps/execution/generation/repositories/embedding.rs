@@ -145,8 +145,8 @@ impl GenerationEmbeddingRepository for NativeEmbeddingRepository {
 }
 #[async_trait]
 impl GenerationEmbeddingSession for Session {
-	async fn charge(&mut self, request: Uuid, amount: i64) -> Result<()> {
-		GenerationBudget::charge_embedding(self.transaction.as_mut(), request, amount)
+	async fn charge(&mut self, request: Uuid) -> Result<()> {
+		GenerationBudget::charge_embedding(self.transaction.as_mut(), request)
 			.await
 			.map_err(Into::into)
 	}
@@ -165,18 +165,15 @@ impl GenerationEmbeddingSession for Session {
 			purpose,
 			provider: &attempt.provider,
 			request_bytes: attempt.request_bytes,
-			amount: attempt.amount,
 		};
 		GenerationEmbeddingUsage::reserve(self.transaction.as_mut(), request, &usage)
 			.await
 			.map_err(Into::into)
 	}
-	async fn refund(&mut self, request: Uuid, amount: i64) -> Result<()> {
-		GenerationBudget::refund(self.transaction.as_mut(), request, amount)
-			.await
-			.map_err(Into::into)
-	}
 	async fn report(&mut self, request: Uuid, attempt: Uuid, reported: Option<i64>) -> Result<()> {
+		if let Some(tokens) = reported {
+			GenerationBudget::record_tokens(self.transaction.as_mut(), request, tokens).await?;
+		}
 		GenerationEmbeddingUsage::report(self.transaction.as_mut(), request, attempt, reported)
 			.await
 			.map_err(Into::into)

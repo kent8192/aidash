@@ -34,8 +34,7 @@ fn config(
 		stream_stall_timeout_secs: None,
 		reasoning_effort: None,
 		context_window: 128000,
-		max_output_tokens: Some(65536),
-		provider_max_output_tokens: None,
+		provider_max_output_tokens: 65536,
 		modalities: vec!["text".into()],
 		media_routes: vec![],
 		cost: json!({}),
@@ -50,18 +49,18 @@ fn config(
 fn model_configuration_uses_the_catalog_limit_and_preserves_legacy_records() {
 	let selected: ModelConfig = serde_json::from_value(json!({
 		"provider":"openai_compatible", "model_id":"google/gemini-3.8-flash",
-		"endpoint":"https://openrouter.ai/api/v1", "context_window":1048576, "max_output_tokens":65536,
+		"endpoint":"https://openrouter.ai/api/v1", "context_window":1048576, "provider_max_output_tokens":65536,
 		"modalities":["text"], "cost":{}
 	}))
 	.unwrap();
-	assert_eq!(selected.output_token_limit(), 65536);
+	assert_eq!(selected.provider_max_output_tokens, 65536);
 
-	let legacy: ModelConfig = serde_json::from_value(json!({
-		"provider":"openai_compatible", "model_id":"vendor/legacy",
-		"endpoint":"https://openrouter.ai/api/v1", "context_window":128000, "modalities":["text"], "cost":{}
-	}))
-	.unwrap();
-	assert_eq!(legacy.output_token_limit(), 4096);
+	let mut missing = json!(selected);
+	missing
+		.as_object_mut()
+		.unwrap()
+		.remove("provider_max_output_tokens");
+	assert!(serde_json::from_value::<ModelConfig>(missing).is_err());
 }
 
 #[rstest::rstest]
@@ -72,16 +71,17 @@ fn local_model_registration_requires_a_valid_catalog_output_limit() {
 		"config":config("openai_compatible","https://openrouter.ai/api/v1".into())
 	}))
 	.unwrap();
-	validate(&entry).unwrap();
-	entry.config["max_output_tokens"] = json!(0);
-	assert!(validate(&entry).is_err());
-	entry.config["max_output_tokens"] = json!(131072);
+	for maximum in [1, 65536, 128000, 131072] {
+		entry.config["provider_max_output_tokens"] = json!(maximum);
+		validate(&entry).unwrap();
+	}
+	entry.config["provider_max_output_tokens"] = json!(0);
 	assert!(validate(&entry).is_err());
 	entry
 		.config
 		.as_object_mut()
 		.unwrap()
-		.remove("max_output_tokens");
+		.remove("provider_max_output_tokens");
 	assert!(validate(&entry).is_err());
 }
 
@@ -148,7 +148,7 @@ async fn openrouter_enforces_zdr_and_preserves_reasoning_tools_and_usage(
 	] {
 		let mut model_config = config("openrouter", endpoint.clone());
 		model_config.reasoning_effort = effort;
-		let max_output_tokens = model_config.output_token_limit();
+		let max_output_tokens = model_config.provider_max_output_tokens;
 		let model = fixture_provider(client.clone(), model_config).unwrap();
 		for with_tools in [true, false] {
 			let response = model

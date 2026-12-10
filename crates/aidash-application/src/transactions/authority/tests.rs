@@ -185,6 +185,8 @@ impl TransactionAuthorityScope for Scope {
 			description: String::new(),
 			status: aidash_domain::TaskStatus::Claimed,
 			goal: None,
+			outcome: None,
+			outcome_reason: None,
 			requirements: json!({}),
 			owner: Some("agent".into()),
 			created_by: "root".into(),

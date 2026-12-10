@@ -5,6 +5,7 @@ use reinhardt::db::associations::ForeignKeyField;
 use crate::apps::execution::models::event_records;
 use crate::apps::workspaces::serializers::entities::Message as MessageContract;
 use crate::{Error, Result};
+use aidash_domain::deliverable::{Completion, CompletionDetails};
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
@@ -46,7 +47,38 @@ pub struct Message {
 	pub completion: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct StoredCompletion {
+	#[serde(flatten)]
+	details: CompletionDetails,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	harness_failure: Option<String>,
+}
+
 impl Message {
+	pub(crate) fn into_completion(self, task_id: Uuid) -> Result<Completion> {
+		let stored = self
+			.completion
+			.ok_or_else(|| Error::Conflict("Message is not a Completion Message".into()))?;
+		let StoredCompletion {
+			details,
+			harness_failure,
+		} = serde_json::from_value(stored.0)?;
+		if details.task_id != task_id {
+			return Err(Error::Conflict("Completion belongs to another Task".into()));
+		}
+		Ok(Completion {
+			message_id: self.id,
+			text: self.content,
+			verdict: details.verdict,
+			outcome: details.outcome,
+			outcome_reason: details.outcome_reason,
+			harness_failure,
+			attachments: details.attachments,
+			deliverable: details.deliverable,
+		})
+	}
+
 	pub(crate) async fn append_completion(
 		tx: &mut dyn TransactionExecutor,
 		task: &aidash_domain::Task,
@@ -54,12 +86,19 @@ impl Message {
 		key: &str,
 		run: Option<Uuid>,
 		completion: &aidash_domain::deliverable::Completion,
+		file: &aidash_domain::capacity::DeploymentCapacity,
 	) -> Result<MessageContract> {
-		let details = aidash_domain::deliverable::CompletionDetails {
+		let details = CompletionDetails {
 			task_id: task.id,
 			verdict: completion.verdict.clone(),
+			outcome: completion.outcome,
+			outcome_reason: completion.outcome_reason.clone(),
 			attachments: completion.attachments.clone(),
 			deliverable: completion.deliverable.clone(),
+		};
+		let stored = StoredCompletion {
+			details,
+			harness_failure: completion.harness_failure.clone(),
 		};
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("messages"))
@@ -84,7 +123,7 @@ impl Message {
 				Expr::value(key).into(),
 				Expr::value(run).into(),
 				crate::database::scope::tenant_of("threads", "id", task.thread_id),
-				Expr::value(serde_json::to_value(details)?).into(),
+				Expr::value(serde_json::to_value(stored)?).into(),
 			])
 			.expect("one value per column")
 			.returning_all()
@@ -98,6 +137,7 @@ impl Message {
 			message.id,
 			sender,
 			&completion.attachments,
+			file,
 		)
 		.await?;
 		event_records::append(

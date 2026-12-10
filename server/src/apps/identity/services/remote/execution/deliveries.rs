@@ -119,7 +119,6 @@ fn repository<'a>(
 	admitted: &Admitted,
 	grant: Uuid,
 	description: Description,
-	completion: bool,
 ) -> transfer::Repository<'a> {
 	let node = admitted.receiver.node.clone();
 	let address = f.config.deployment.node(node.clone()).to_string();
@@ -129,7 +128,6 @@ fn repository<'a>(
 		address,
 		grant,
 		description,
-		completion,
 	}
 }
 
@@ -154,7 +152,7 @@ pub(crate) async fn prepare(
 	key(&input.key)?;
 	let tool = input.purpose.tool();
 	let admission = admit(&f, &admitted, input.grant_id, input.admission_id, tool).await?;
-	deliveries::check_manifest(&input.purpose, &input.files)?;
+	let bytes = deliveries::check_manifest(&input.purpose, &input.files)?;
 	let id = delivery::delivery_id(input.admission_id, &input.key);
 	let digest = delivery::input_digest(
 		input.grant_id,
@@ -173,27 +171,33 @@ pub(crate) async fn prepare(
 			}
 			existing
 		}
-		None => delivery::description(
-			id,
-			digest.clone(),
-			&input.files,
-			Parties {
-				source_node: node.clone(),
-				tenant: admission.tenant,
-				subject: admission.subject,
-				agent: admission.agent,
-				target: admission.target,
-			},
-			chrono::Utc::now() + chrono::Duration::seconds(admission.staging_seconds),
-		),
+		None => {
+			if tool == "completion_attachments" {
+				use crate::apps::execution::repositories::capacity_limits;
+				let scope = aidash_application::tenancy::TenancyScope::tenant(&admission.tenant)?;
+				let mut tx = f.store.pool.begin(&scope).await?;
+				let limits =
+					capacity_limits::effective(&mut *tx, &admission.tenant, &f.store.capacity)
+						.await?;
+				limits.check_completion_attachments(input.files.len(), bytes)?;
+				tx.commit().await?;
+			}
+			delivery::description(
+				id,
+				digest.clone(),
+				&input.files,
+				Parties {
+					source_node: node.clone(),
+					tenant: admission.tenant,
+					subject: admission.subject,
+					agent: admission.agent,
+					target: admission.target,
+				},
+				chrono::Utc::now() + chrono::Duration::seconds(admission.staging_seconds),
+			)
+		}
 	};
-	let repository = repository(
-		&f,
-		&admitted,
-		input.grant_id,
-		description,
-		tool == "completion_attachments",
-	);
+	let repository = repository(&f, &admitted, input.grant_id, description);
 	receiver::require_admission(&repository)?;
 	receiver::prepare(
 		&repository,
@@ -228,13 +232,7 @@ pub(crate) async fn chunk(
 		.ok_or_else(|| crate::Error::NotFound("transfer unavailable".into()))?;
 	let digest = description.input_digest.clone();
 	let node = admitted.sender.to_string();
-	let repository = repository(
-		&f,
-		&admitted,
-		input.grant_id,
-		description,
-		input.tool == "completion_attachments",
-	);
+	let repository = repository(&f, &admitted, input.grant_id, description);
 	receiver::require_admission(&repository)?;
 	receiver::chunk(
 		&repository,
@@ -275,13 +273,7 @@ pub(crate) async fn commit(
 		return Err(crate::Error::Forbidden);
 	}
 	let node = admitted.sender.to_string();
-	let repository = repository(
-		&f,
-		&admitted,
-		input.grant_id,
-		description,
-		tool == "completion_attachments",
-	);
+	let repository = repository(&f, &admitted, input.grant_id, description);
 	receiver::require_admission(&repository)?;
 	let identity = Identity {
 		transfer_id: id,

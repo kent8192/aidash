@@ -17,6 +17,7 @@ const dataProtectionPolicy = {
 const dataProtection = {
   policy: dataProtectionPolicy,
   effective: dataProtectionPolicy,
+  deployment_forbids_plan_connections: false,
   deployment_floor: "no_restriction",
 };
 const dataProtectionImpact = {
@@ -1409,3 +1410,44 @@ for (const role of ["administrator", "member", "node administrator"] as const) {
     }
   });
 }
+
+test("the Deployment locks plan usage while the Tenant can edit its other settings", async ({
+  page,
+}) => {
+  await setup(page, {
+    locale: "en-US",
+    subject: true,
+    tenantActions: ["policy.read", "policy.update"],
+  });
+  const settings = {
+    ...dataProtection,
+    effective: { ...dataProtectionPolicy, forbid_plan_connections: true },
+    deployment_forbids_plan_connections: true,
+  };
+  await page.route("**/api/tenants/acme/data-protection", (route) =>
+    route.fulfill({ json: settings }),
+  );
+  await page.route("**/api/tenants/acme/data-protection/impact", (route) =>
+    route.fulfill({ json: dataProtectionImpact }),
+  );
+  await page.goto("/trust?view=authorization");
+  const plans = page.getByRole("checkbox", {
+    name: "Forbid ChatGPT subscriptions (Plan Connections)",
+  });
+  await expect(plans).toBeChecked();
+  await expect(plans).toBeDisabled();
+  await expect(
+    page.getByText("This Deployment forbids Plan Connections"),
+  ).toBeVisible();
+  const keyless = page.getByRole("checkbox", { name: /Forbid.*Keyless/i });
+  await keyless.check();
+  const form = keyless.locator("xpath=ancestor::fieldset/parent::*");
+  const saving = page.waitForRequest(
+    (req) => req.method() === "PUT" && req.url().endsWith("/data-protection"),
+  );
+  await form.getByRole("button", { name: "Save", exact: true }).click();
+  expect((await saving).postDataJSON()).toMatchObject({
+    forbid_keyless_endpoints: true,
+    forbid_plan_connections: false,
+  });
+});

@@ -2512,7 +2512,7 @@ async fn semantic_query_policy_agrees_including_implicit_defaults(
 async fn provider_tools_bind_pinned_caps_and_only_loaded_tools_reach_requests() {
 	use aidash_domain::tool::provider_tools;
 	let mut catalog = Catalog::new();
-	let model = json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"openai/gpt-4.1","endpoint":"https://openrouter.ai/api/v1","context_window":100000,"modalities":["text"],"cost":{}});
+	let model = json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"openai/gpt-4.1","endpoint":"https://openrouter.ai/api/v1","context_window":100000,"provider_max_output_tokens": 1024,"modalities":["text"],"cost":{}});
 	catalog.insert(entry("model", "model", model.clone()));
 	let declaration = provider_tools::declaration("openrouter:web_search").unwrap();
 	let descriptor = ToolDescriptor {
@@ -2564,7 +2564,7 @@ async fn provider_tools_bind_pinned_caps_and_only_loaded_tools_reach_requests() 
 	let budget = aidash_domain::context::RequestBudget {
 		instructions: "Test",
 		tools: &specs,
-		max_output_tokens: 100,
+		reply_room: 100,
 		window: 100000,
 		projection: &projection,
 		input_format: Default::default(),

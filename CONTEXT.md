@@ -196,7 +196,7 @@ The provider-hosted consent through which a Tenant obtains a Provider Credential
 _Avoid_: Key upload, key entry, connect flow
 
 **Plan Connection**:
-One subject's grant, obtained through Sign in with ChatGPT, that lets Runs whose delegation chain starts at that subject draw on that person's ChatGPT plan allowance, in any Node of the subject's Tenant. It belongs to one subject in one Tenant, is never shared with other subjects, never serves a Run that arrived through Federation or Tenant maintenance, and is not a Provider Credential. A subject that more than one External Identity is mapped to cannot hold one, and only the External Identity that connected it may use it. No Data Protection Level governs it; a Tenant may forbid Plan Connections, and then no Run whose delegation chain carries that Tenant's content uses one, nor does a chain that includes a Tenant on another Deployment.
+One subject's grant, obtained through Sign in with ChatGPT, that lets Runs whose delegation chain starts at that subject draw on that person's ChatGPT plan allowance, in any Node of the subject's Tenant. It belongs to one subject in one Tenant, is never shared with other subjects, never serves a Run that arrived through Federation or Tenant maintenance, and is not a Provider Credential. A subject that more than one External Identity is mapped to cannot hold one, and only the External Identity that connected it may use it. No Data Protection Level governs it; a Tenant may forbid Plan Connections, and then no Run whose delegation chain carries that Tenant's content uses one, nor does a chain that includes a Tenant on another Deployment. A Deployment may forbid Plan Connections for every Tenant on it.
 _Avoid_: ChatGPT credential, subscription key, ChatGPT login
 
 **Plan Token**:
@@ -698,7 +698,7 @@ Optional Workspace semantic context that a local Run step went without, wholly o
 _Avoid_: Fallback, skipped context, partial context
 
 **Retry Cycle**:
-The span of one semantic operation between authorized manual retries of its Run. Its retry ledger bounds automatic retries only within the current Retry Cycle; memoized results and the operation's durable call, token and cost budgets span every cycle.
+The span of one semantic operation between authorized manual retries of its Run. Its retry ledger bounds automatic retries only within the current Retry Cycle; memoized results and the operation's durable call budget span every cycle.
 _Avoid_: resume count, retry round, cycle (unqualified)
 
 **Cache Mode**:
@@ -724,7 +724,7 @@ _Avoid_: usage (unqualified), billing record
 ### Inference
 
 **Inference Attempt**:
-One provider call, owned by exactly one Stint (for a step of its Run) or one Model Call. It has a public identifier that is separate from the worker's lease token, owns one usage reservation, and is settled at most once. A retry or a re-execution under a new lease is a new Inference Attempt of the same owner.
+One provider call, owned by exactly one Stint (for a step of its Run) or one Model Call. It has a public identifier that is separate from the worker's lease token, has one Usage Record, and is settled at most once. A retry or a re-execution under a new lease is a new Inference Attempt of the same owner.
 _Avoid_: attempt (unqualified), request, claim
 
 **Model Call**:
@@ -786,6 +786,9 @@ _Avoid_: Context (unqualified), saved context, prompt history
 **Context Policy**:
 The versioned rule, fixed with a Run's Binding snapshot, that decides how an oversized Context Projection is reduced: first by Offloaded Results, then by the Summary Stage, and the Run pauses only when neither makes the request fit. No model decides what is kept.
 _Avoid_: Compaction settings, compactor config
+
+**Reply Room**:
+The part of the context window compaction keeps free for the model’s reply. It is a quarter of the window, up to the model’s maximum output. The reply can use all the space the input leaves.
 
 **Summary Stage**:
 The pipeline step that folds older Context Journal events into the Execution Summary with the Agent's own model, once Offloaded Results are not enough. Goal, people's words and tool outcomes are copied from the Context Journal rather than written by the model; an item without support is dropped, and an item of the previous summary is never dropped.
@@ -1097,12 +1100,16 @@ The order in which a model resolves conflicting directions: the Harness Contract
 _Avoid_: priority, override order, trust order
 
 **Goal**:
-The completion condition of one Task, supplied by its requester, its Duty's procedure or the Agent that created it. When the Agent stops with an answer, the Goal judge returns met, not yet met or impossible. A Task without a Goal completes when its Agent says it is done.
+The completion condition of one Task, supplied by its requester, its Duty's procedure or the Agent that created it. Required shell commands appear as inline code spans in backticks. Aidash checks the publications and newest matching command results when the Agent stops. If those checks pass and the Agent did not declare `could_not`, the Goal judge uses the Aidash record and the transcript to return met, not yet met or impossible.
 _Avoid_: Completion Condition, Duty Goal, Completion Policy, acceptance criteria
 
 **Completion Message**:
-The Thread message that records a Task's final answer, its verdict when it had a Goal, and its Deliverable. The Task posts it after a met or impossible verdict, or when its Agent finishes a Task that has no Goal.
+The Thread message that records a Task's final answer, Deliverable, any declared outcome and reason, and any terminal Goal verdict. A `could_not` declaration produces a Completion Message with the Agent's reason.
 _Avoid_: completion report, Report, artifact, result message
+
+**Agent-declared outcome**:
+The Agent's optional declaration of `done` or `could_not` for its Task. The last declaration applies when the Agent stops. A `could_not` declaration includes a reason and fails the Task without a judge call. The Task lifecycle records Harness failures, Budget stops, and human waits independently of the declaration.
+_Avoid_: status, Goal verdict
 
 **Outside Version**:
 One exact version of something kept outside Aidash, such as a commit, a document revision or a sent message, that a Deliverable names. Aidash records it without asking the outside system whether it exists.

@@ -25,7 +25,7 @@ fn pending(value: serde_json::Value) -> aidash_domain::ToolCallState {
 fn media_model() -> aidash_domain::model::ModelConfig {
 	serde_json::from_value(json!({
 		"provider":"openai_compatible", "model_id":"fixture", "endpoint":"https://example.com",
-		"context_window":128000, "max_output_tokens":4096,
+		"context_window":128000, "provider_max_output_tokens":4096,
 		"modalities":["text","image","audio"], "cost":{},
 		"media_routes":[
 			{"tag":"fixture/png", "formats":["image/png", "wav"],
@@ -252,14 +252,6 @@ fn selected_audio_must_fit_the_model_context_before_tool_completion() {
 
 #[rstest::rstest]
 
-fn small_context_windows_keep_their_available_budget() {
-	assert!(super::request_context_window(2048, 1500) >= 1500);
-	assert!(super::request_context_window(4096, 3000) >= 3000);
-	assert!(super::request_context_window(32_000, 4000) < 32_000);
-}
-
-#[rstest::rstest]
-
 fn discarded_response_keeps_a_fresh_effect_namespace_at_the_step_limit() {
 	let last_step = 63;
 	let old_response = super::response_epoch(20, last_step);
@@ -339,17 +331,7 @@ fn uninformed_responses_may_only_read_required_unread_messages() {
 #[rstest::rstest]
 
 fn tight_windows_leave_room_for_the_pinned_thread_context() {
-	for slack in [2048, 4096, 8192] {
-		let minimum_request = 20_000;
-		let request_window =
-			super::request_context_window(minimum_request + slack, minimum_request);
-		let remaining = request_window.saturating_sub(minimum_request);
-		assert!(
-			remaining >= aidash_domain::context::MIN_CONTEXT_RESERVE,
-			"slack {slack} consumed the admission reserve"
-		);
-
-		let snapshot_budget = remaining / 4;
+	for snapshot_budget in [512, 1024, 2048] {
 		let mut pinned = serde_json::json!({
 			"identity":{"node_id":"node-1","agent_id":"agent-1","agent_version":"1"},
 			"task":{"id":"00000000-0000-0000-0000-000000000001","title":"task"},
@@ -514,7 +496,7 @@ fn thread_read_chunks_fit_remaining_complete_request_budget() {
 	)
 	.unwrap();
 	let window = 100_000;
-	let request_window = super::request_context_window(window, 4_000);
+	let request_window = window - 8192;
 	let allowed = request_window - 2 * super::TOOL_EVENT_RESERVE;
 	let request_tokens = request_window - 4_000;
 	let chars = super::fit_thread_read_chars(
@@ -584,8 +566,7 @@ fn thread_read_fit_uses_the_persisted_request_window() {
 		16000,
 	)
 	.unwrap();
-	let hard_window = 32_000;
-	let request_window = super::request_context_window(hard_window, 8_000);
+	let request_window = 24_000;
 	let request_tokens = request_window - 2_000;
 	let chars = super::fit_thread_read_chars(
 		&context,

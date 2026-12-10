@@ -24,10 +24,10 @@ impl TenantAdministrations {
 		let floor = self.runtime.store.data_protection_floor;
 		if let Some(Update { policy, .. }) = &update {
 			policy.validate()?;
-			if policy.level < floor {
+			if policy.level < floor.level {
 				return Err(Error::Invalid(format!(
-					"Data Protection Level {:?} is below the Deployment floor {floor:?}",
-					policy.level
+					"Data Protection Level {:?} is below the Deployment floor {:?}",
+					policy.level, floor.level
 				)));
 			}
 		}
@@ -78,7 +78,8 @@ impl TenantAdministrations {
 					revision: revision + u64::from(writing),
 					policy,
 					effective: policy.with_floor(floor),
-					deployment_floor: floor,
+					deployment_floor: floor.level,
+					deployment_forbids_plan_connections: floor.forbid_plan_connections,
 				})
 			})
 			.await;

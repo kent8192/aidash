@@ -1246,6 +1246,16 @@ impl Runtime {
 		entry: &FileEntry,
 		offset: u64,
 	) -> Result<Vec<u8>> {
+		self.read_range(access, entry, offset, 4 << 20).await
+	}
+
+	pub(crate) async fn read_range(
+		&self,
+		access: &mut Access,
+		entry: &FileEntry,
+		offset: u64,
+		limit: u64,
+	) -> Result<Vec<u8>> {
 		if offset > entry.size {
 			return Err(Error::Invalid("INVALID_READ_RANGE".into()));
 		}
@@ -1258,7 +1268,7 @@ impl Runtime {
 			.digest
 			.parse()
 			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-		let end = offset.saturating_add(4 << 20).min(entry.size);
+		let end = offset.saturating_add(limit).min(entry.size);
 		let mut reader = self
 			.blob_store()
 			.await?
@@ -1339,7 +1349,7 @@ async fn retained_limit(
 	tenant: &str,
 ) -> Result<Option<i64>> {
 	// Tenant storage has no `[deployment]` file value; only the rows set it.
-	let limits = super::capacity_limits::effective(tx, tenant, &Default::default()).await?;
+	let limits = super::capacity_limits::effective(&mut **tx, tenant, &Default::default()).await?;
 	Ok(limits
 		.retained_bytes
 		.map(|bytes| i64::try_from(bytes).unwrap_or(i64::MAX)))

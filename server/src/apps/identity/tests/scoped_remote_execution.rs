@@ -1410,7 +1410,7 @@ async fn native_remote_fixture(
         "embedding":reference("home-embedding"),"reranker":reference("native-reranker"),"tokenizer":reference("native-tokenizer"),
         "prices":{"extraction":zero,"derivation":zero,"reflection":zero,"embedding":zero,"reranker":zero},
         "retention":{"unit_max_age_days":null,"candidate_days":7,"history_days":30,"history_versions":16,"model_result_days":7,"backup_days":7,"purge_after_seconds":60,"purge_batch":32,"max_unit_records":128,"max_model_operations":1024},
-        "bounds":{"max_unit_bytes":8192,"max_input_bytes":8192,"max_units":16,"max_candidates":8,"max_entities":8,"max_evidence":8,"max_links":8,"max_graph_hops":3,"max_graph_visits":32,"max_results":4,"max_context_tokens":8192,"max_model_calls":4,"max_model_tokens":8192,"max_cost_micros":10000,"max_retries":2,"max_call_seconds":30},
+        "bounds":{"max_unit_bytes":8192,"max_input_bytes":8192,"max_units":16,"max_candidates":8,"max_entities":8,"max_evidence":8,"max_links":8,"max_graph_hops":3,"max_graph_visits":32,"max_results":4,"max_context_tokens":8192,"max_model_calls":4,"max_retries":2,"max_call_seconds":30},
         "semantic_link_min_similarity_millionths":700000,"learn_from_runs":false,"maintain_observations":false,"refresh_mental_models":false}});
 	policy["policy"]["bounds"]["max_graph_visits"] = json!(graph_visits);
 	if large_graph {
@@ -6369,7 +6369,7 @@ async fn prepare_generated_pair(
 		None
 	};
 	let model_descriptor = descriptor(b.config.deployment.as_str(), &model);
-	let common = json!({"enabled":true,"permissions":{"roles":[],"groups":[],"attributes":{}},"approval_required":false,"limits":{"max_agents":4,"max_concurrent":4,"max_depth":4,"token_budget":4000000,"tokens_per_agent":800000,"lifetime_seconds":3600}});
+	let common = json!({"enabled":true,"permissions":{"roles":[],"groups":[],"attributes":{}},"approval_required":false,"limits":{"max_agents":4,"max_concurrent":4,"max_depth":4,"lifetime_seconds":3600}});
 	let mut parent_spec = common.clone();
 	parent_spec["template"] = parent_template;
 	if semantic {
@@ -6835,9 +6835,9 @@ async fn foreign_preparation_termination_releases_unused_allocations_once(
 	}
 	.unwrap();
 	assert_eq!(state, (expected.into(), true, None));
-	let budgets: (i64, i64) = sqlx::query_as(
+	let budgets: i64 = sqlx::query_scalar(
 		&Query::select()
-			.columns(["allocated_tokens", "allocated_embedding_calls"].map(Alias::new))
+			.column(Alias::new("allocated_embedding_calls"))
 			.from(Alias::new("generation_policies"))
 			.and_where(Expr::cust("tenant='acme' AND id='remote-child'"))
 			.to_string(PostgresQueryBuilder),
@@ -6846,8 +6846,7 @@ async fn foreign_preparation_termination_releases_unused_allocations_once(
 	.await
 	.unwrap();
 	assert_eq!(
-		budgets,
-		(0, 0),
+		budgets, 0,
 		"only unused allocations are released, exactly once"
 	);
 	let (status, _) = request(
@@ -7043,14 +7042,12 @@ async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_all
 		}
 	}
 	for node in [&pair.a, &pair.b] {
-		let usage: Vec<(String, String, i64, Option<i64>)> = {
+		let usage: Vec<(String, String, Option<i64>)> = {
 			let query_bind_1 = pair.grant;
 			let query_bind_2 = pair.admission;
 			sqlx::query_as(
 				&Query::select()
-					.columns(
-						["purpose", "state", "reserved_tokens", "reported_tokens"].map(Alias::new),
-					)
+					.columns(["purpose", "state", "reported_tokens"].map(Alias::new))
 					.from(Alias::new("generation_remote_usage"))
 					.and_where(SimpleExpr::CustomWithExpr(
 						"(grant_id=? AND admission_id=?)".to_owned(),
@@ -7085,10 +7082,10 @@ async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_all
 		assert_eq!(finalized, 2, "each owner retains a terminal attempt fence");
 		assert_eq!(usage[0].0, "embedding");
 		assert_eq!(usage[0].1, "SETTLED");
-		assert_eq!(usage[0].3, Some(1));
+		assert_eq!(usage[0].2, Some(1));
 		assert_eq!(usage[1].0, "inference");
 		assert_eq!(usage[1].1, "SETTLED");
-		assert_eq!(usage[1].3, Some(2));
+		assert_eq!(usage[1].2, Some(2));
 		let budget: (i64, i64) = sqlx::query_as(
 			&Query::select()
 				.columns(["used_tokens", "embedding_calls"].map(Alias::new))
@@ -7141,75 +7138,6 @@ async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_all
 		assert_eq!(usage["inference_attempts"], 1);
 	}
 	pair.close().await;
-}
-
-#[rstest::rstest]
-#[case(-1)]
-#[case(1)]
-#[tokio::test]
-async fn embedding_callback_rejects_a_nonexact_reservation(
-	#[future(awt)]
-	#[with(true, true)]
-	scoped_pair: Pair,
-	#[case] delta: i64,
-) {
-	let p = scoped_pair;
-	for _ in 0..4 {
-		p.step().await;
-		if !p.requests.lock().await.is_empty() {
-			break;
-		}
-	}
-	let (mut usage, boundary): (Value, Value) = sqlx::query_as(
-		&Query::select()
-			.columns(["usage", "boundary"].map(Alias::new))
-			.from(Alias::new("generation_remote_dispatches"))
-			.and_where(Expr::cust("usage->>'purpose'='embedding'"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(p.a.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	let exact = boundary["query"].as_str().unwrap().len() as i64 + 1024;
-	assert_eq!(usage["reserved_tokens"], exact);
-	usage["reserved_tokens"] = json!(exact + delta);
-	usage["attempt_id"] = json!(Uuid::new_v4());
-	let response = common::peering::signed(
-		&p.a.client,
-		&p.b.config.endpoint,
-		"/scoped/usage/reserve",
-		(&p.a, &common::default_node(&p.a.store, "acme").await),
-		&common::default_node(&p.b.store, "acme").await,
-		"",
-		&json!({"usage":usage,"boundary":boundary}),
-	)
-	.await
-	.send()
-	.await
-	.unwrap();
-	assert_eq!(response.status(), 403, "{}", response.text().await.unwrap());
-	let count: i64 = {
-		let query_bind_1 = usage["attempt_id"]
-			.as_str()
-			.unwrap()
-			.parse::<Uuid>()
-			.unwrap();
-		sqlx::query_scalar(
-			&Query::select()
-				.expr(Expr::cust("COUNT(*)"))
-				.from(Alias::new("generation_remote_usage"))
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(attempt_id=?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(p.b.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
-	assert_eq!(count, 0, "rejected callbacks must not debit an ancestor");
-	p.close().await;
 }
 
 #[rstest::rstest]
@@ -8741,11 +8669,9 @@ async fn process_sigkill_preserves_remote_receipt_and_uncertain_origin_charges(
 		"persisted receipt replay must not embed the same boundary again"
 	);
 	for node in [&p.a, &p.b] {
-		let usages: Vec<(Uuid, String, i64, Option<i64>)> = sqlx::query_as(
+		let usages: Vec<(Uuid, String, Option<i64>)> = sqlx::query_as(
 			&Query::select()
-				.columns(
-					["attempt_id", "state", "reserved_tokens", "reported_tokens"].map(Alias::new),
-				)
+				.columns(["attempt_id", "state", "reported_tokens"].map(Alias::new))
 				.from(Alias::new("generation_remote_usage"))
 				.and_where(Expr::cust("purpose='inference'"))
 				.to_string(PostgresQueryBuilder),
@@ -8756,10 +8682,10 @@ async fn process_sigkill_preserves_remote_receipt_and_uncertain_origin_charges(
 		assert_eq!(usages.len(), 2);
 		let old = usages.iter().find(|usage| usage.0 == old_attempt).unwrap();
 		assert_eq!(old.1, "RESERVED");
-		assert_eq!(old.3, None);
+		assert_eq!(old.2, None);
 		let new = usages.iter().find(|usage| usage.0 != old_attempt).unwrap();
 		assert_eq!(new.1, "SETTLED");
-		assert_eq!(new.3, Some(2));
+		assert_eq!(new.2, Some(2));
 		let used: i64 = sqlx::query_scalar(
 			&Query::select()
 				.column(Alias::new("used_tokens"))
@@ -8769,11 +8695,7 @@ async fn process_sigkill_preserves_remote_receipt_and_uncertain_origin_charges(
 		.fetch_one(node.store.pool.fixture_driver())
 		.await
 		.unwrap();
-		assert_eq!(
-			used,
-			old.2 + 3,
-			"uncertain input remains charged at every origin owner"
-		);
+		assert_eq!(used, 3, "only reported usage is charged at each origin");
 	}
 	let state: String = {
 		let query_bind_1 = old_attempt;
@@ -8798,7 +8720,7 @@ async fn process_sigkill_preserves_remote_receipt_and_uncertain_origin_charges(
 #[rstest::rstest]
 #[case("missing_usage", false)]
 #[case("malformed_usage", false)]
-#[case("overreported_usage", true)]
+#[case("overreported_usage", false)]
 #[case("wrong_model", true)]
 #[case("wrong_dimensions", true)]
 #[case("oversized_response", true)]
@@ -8843,7 +8765,11 @@ async fn generated_remote_embedding_validates_contract_and_retains_uncertain_cha
 	}
 	let calls = p.semantic.as_ref().unwrap().requests.lock().await;
 	assert_eq!(calls.len(), 5);
-	let reserved = calls.last().unwrap()["input"].as_str().unwrap().len() as i64 + 1024;
+	let embedding_tokens = if fault == "overreported_usage" {
+		99999999
+	} else {
+		0
+	};
 	drop(calls);
 	for node in [&p.a, &p.b] {
 		let budget: (i64, i64) = sqlx::query_as(
@@ -8857,7 +8783,7 @@ async fn generated_remote_embedding_validates_contract_and_retains_uncertain_cha
 		.unwrap();
 		assert_eq!(
 			budget,
-			(reserved + if rejected { 0 } else { 2 }, 1),
+			(embedding_tokens + if rejected { 0 } else { 2 }, 1),
 			"{fault} {}",
 			node.config.deployment
 		);
@@ -8867,7 +8793,6 @@ async fn generated_remote_embedding_validates_contract_and_retains_uncertain_cha
 
 #[rstest::rstest]
 #[case("receiver_calls")]
-#[case("home_tokens")]
 #[case("home_catalog")]
 #[case("receiver_expiry")]
 #[tokio::test]
@@ -8879,22 +8804,14 @@ async fn generated_remote_prerequisites_stop_before_embedding_dispatch(
 ) {
 	let p = scoped_pair;
 	match fault {
-		"receiver_calls" | "home_tokens" => {
-			let (node, column) = if fault == "receiver_calls" {
-				(&p.b, "embedding_call_limit")
-			} else {
-				(&p.a, "token_limit")
-			};
+		"receiver_calls" => {
 			sqlx::query(
 				&Query::update()
 					.table(Alias::new("generation_budgets"))
-					.value(
-						Alias::new(column),
-						if fault == "home_tokens" { 1 } else { 0 },
-					)
+					.value(Alias::new("embedding_call_limit"), 0)
 					.to_string(PostgresQueryBuilder),
 			)
-			.execute(node.store.pool.fixture_driver())
+			.execute(p.b.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		}

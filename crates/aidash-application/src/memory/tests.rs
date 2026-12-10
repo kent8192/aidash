@@ -63,8 +63,6 @@ fn policy() -> Policy {
 			max_results: 4,
 			max_context_tokens: 4096,
 			max_model_calls: 4,
-			max_model_tokens: 8192,
-			max_cost_micros: 1000,
 			max_retries: 2,
 			max_call_seconds: 30,
 		},
@@ -471,8 +469,6 @@ async fn semantic_consolidation_shares_its_synthesis_budget_and_rechecks_sources
 		.unwrap();
 	assert_eq!(result.units, snapshot);
 	assert_eq!(result.allowance.calls, 1);
-	assert_eq!(result.allowance.tokens, p.bounds.max_model_tokens - 2);
-	assert_eq!(result.allowance.cost_micros, p.bounds.max_cost_micros - 2);
 	scope.stale = true;
 	assert!(matches!(
 		engine.consolidate(&mut scope, &trigger, &snapshot).await,

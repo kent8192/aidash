@@ -1104,6 +1104,15 @@ async fn ninety_documents_register_and_a_run_finds_a_passage_within_budget(
 
 	assert_eq!(status, 200);
 	assert_eq!(added["references"].as_array().unwrap().len(), 90);
+	// Refill the actor's request bucket after the bulk upload before measuring
+	// the subsequent registration, Run start, and searches.
+	let protection = aidash_server::http::Settings::default();
+	tokio::time::sleep(
+		protection
+			.actor_period
+			.saturating_mul(protection.actor_burst),
+	)
+	.await;
 	bind_agent(&mut c, &[("whole-project", added["references"].clone())]).await;
 	let started_at = std::time::Instant::now();
 	let (status, started) = start(&c, &token, c.task).await;

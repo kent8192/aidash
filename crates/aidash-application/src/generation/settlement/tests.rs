@@ -3,6 +3,7 @@ use crate::{
 	generation::test_support,
 	ports::generation::settlement::{GenerationSettlementScope, GenerationSettlementSession},
 };
+use aidash_domain::semantic::Failure;
 use aidash_domain::{
 	generation::{
 		remote::{Attempt, Purpose, ReservedCharge},
@@ -34,7 +35,6 @@ fn usage() -> Usage {
 			configuration_digest: format!("sha256:{}", "b".repeat(64)),
 		},
 		input_digest: format!("sha256:{}", "c".repeat(64)),
-		reserved_tokens: 100,
 	}
 }
 struct State {
@@ -159,7 +159,7 @@ impl GenerationSettlementScope for Session {
 		assert_eq!(digest, self.state.lock().unwrap().attempt.digest);
 		Ok(self.rows.clone())
 	}
-	async fn refund_budget(
+	async fn record_usage(
 		&mut self,
 		id: Uuid,
 		tokens: i64,
@@ -188,14 +188,13 @@ impl GenerationSettlementScope for Session {
 	async fn refund_policy(
 		&mut self,
 		job: &Request,
-		tokens: i64,
 		purpose: Purpose,
 		release_call: bool,
 	) -> Result<u64> {
 		point(&self.state, "policy").await?;
 		assert!(job.quota_released);
 		self.effects.push(format!(
-			"policy:{}:{tokens}:{}:{release_call}",
+			"policy:{}:0:{}:{release_call}",
 			job.id,
 			purpose.name()
 		));
@@ -229,32 +228,22 @@ impl GenerationSettlementScope for Session {
 }
 
 #[rstest]
-#[case(Finalization::Aborted {}, 100, true, None, false)]
-#[case(Finalization::Settled { reported: None }, 0, false, None, false)]
-#[case(Finalization::Settled { reported: Some(0) }, 0, false, Some(0), false)]
-#[case(Finalization::Settled { reported: Some(-1) }, 0, false, Some(-1), false)]
-#[case(Finalization::Settled { reported: Some(40) }, 60, false, Some(40), false)]
-#[case(Finalization::Settled { reported: Some(100) }, 0, false, Some(100), false)]
-#[case(Finalization::Settled { reported: Some(101) }, 0, false, Some(101), true)]
+#[case(Finalization::Aborted {}, 0, true, None)]
+#[case(Finalization::Settled { reported: None }, 0, false, None)]
+#[case(Finalization::Settled { reported: Some(0) }, 0, false, Some(0))]
+#[case(Finalization::Settled { reported: Some(40) }, 40, false, Some(40))]
+#[case(Finalization::Settled { reported: Some(100) }, 100, false, Some(100))]
+#[case(Finalization::Settled { reported: Some(101) }, 101, false, Some(101))]
 #[tokio::test]
-async fn bounded_accounting_is_atomic_for_active_and_released_quota(
+async fn reported_usage_is_atomic_for_active_and_released_quota(
 	repository: Repository,
 	usage: Usage,
 	#[case] result: Finalization,
 	#[case] refund: i64,
 	#[case] release_call: bool,
 	#[case] reported: Option<i64>,
-	#[case] violated: bool,
 ) {
-	let actual = finalize(&repository, &usage, &result).await;
-	if violated {
-		assert!(matches!(
-			actual,
-			Err(Error::RemoteSemantic(Failure::ProviderContract))
-		));
-	} else {
-		actual.unwrap();
-	}
+	finalize(&repository, &usage, &result).await.unwrap();
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.attempt.result, Some(json!(result)));
 	let expected_state = if release_call { "RELEASED" } else { "SETTLED" };
@@ -273,10 +262,7 @@ async fn bounded_accounting_is_atomic_for_active_and_released_quota(
 				"budget:{}:{refund}:inference:{release_call}",
 				Uuid::from_u128(22)
 			),
-			format!(
-				"policy:{}:{refund}:inference:{release_call}",
-				Uuid::from_u128(22)
-			),
+			format!("policy:{}:0:inference:{release_call}", Uuid::from_u128(22)),
 			format!(
 				"settle:{}:{expected_state}:{reported:?}",
 				Uuid::from_u128(22)
@@ -292,45 +278,6 @@ async fn bounded_accounting_is_atomic_for_active_and_released_quota(
 		]
 	);
 	assert_eq!(state.active, 0);
-}
-
-/// A released request without a token limit reserved nothing of its policy:
-/// its settlement refunds the request's own budget and gives no tokens back
-/// to the policy (#1012 decision 41).
-#[rstest]
-#[tokio::test]
-async fn an_unbounded_released_request_refunds_no_policy_tokens(
-	repository: Repository,
-	usage: Usage,
-) {
-	// Arrange
-	repository.0.lock().unwrap().jobs[1].token_limit =
-		aidash_domain::generation::policy::UNBOUNDED_TOKENS;
-	// Act
-	finalize(
-		&repository,
-		&usage,
-		&Finalization::Settled { reported: Some(40) },
-	)
-	.await
-	.unwrap();
-	// Assert
-	let state = repository.0.lock().unwrap();
-	assert!(
-		state.committed.contains(&format!(
-			"budget:{}:60:inference:false",
-			Uuid::from_u128(22)
-		)),
-		"{:?}",
-		state.committed
-	);
-	assert!(
-		state
-			.committed
-			.contains(&format!("policy:{}:0:inference:false", Uuid::from_u128(22))),
-		"{:?}",
-		state.committed
-	);
 }
 
 #[rstest]
@@ -353,7 +300,7 @@ async fn abort_preserves_purpose_for_each_atomic_call_refund(
 		.iter()
 		.filter(|effect| effect.starts_with("budget:") || effect.starts_with("policy:"))
 	{
-		assert!(effect.ends_with(&format!(":100:{}:true", purpose.name())));
+		assert!(effect.ends_with(&format!(":0:{}:true", purpose.name())));
 	}
 	assert_eq!(state.attempt.result, Some(json!({"state":"aborted"})));
 }
@@ -371,10 +318,7 @@ async fn budget_refund_requires_exactly_one_row(
 	let error = finalize(&repository, &usage, &Finalization::Aborted {})
 		.await
 		.unwrap_err();
-	assert_eq!(
-		error.to_string(),
-		"provider refund exceeds committed reservation"
-	);
+	assert_eq!(error.to_string(), "generation usage record is missing");
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.calls, ["begin", "lock", "rows", "budget", "rollback"]);
 	assert!(state.committed.is_empty());
@@ -475,7 +419,7 @@ async fn exact_replay_never_refunds_twice(
 	usage: Usage,
 	#[case] result: Finalization,
 ) {
-	let decision = result.accounting(usage.reserved_tokens);
+	let decision = result.accounting();
 	{
 		let mut state = repository.0.lock().unwrap();
 		state.attempt.result = Some(json!(result));
@@ -485,14 +429,7 @@ async fn exact_replay_never_refunds_twice(
 		}
 	}
 	let actual = finalize(&repository, &usage, &result).await;
-	if decision.provider_contract_violated {
-		assert!(matches!(
-			actual,
-			Err(Error::RemoteSemantic(Failure::ProviderContract))
-		));
-	} else {
-		actual.unwrap();
-	}
+	actual.unwrap();
 	let state = repository.0.lock().unwrap();
 	assert_eq!(
 		state.calls,

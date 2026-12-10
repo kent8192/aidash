@@ -195,17 +195,15 @@ impl GenerationReservationSession for Session {
 		let tx = &mut self.transaction;
 		let mut q = Query::update();
 		q.table(Alias::new("generation_budgets"))
-			.value_expr(Alias::new("used_tokens"), Expr::cust("used_tokens+$2"))
-			.and_where(Expr::cust(
-				"request_id=$1 AND token_limit-used_tokens >= $2",
-			));
+			.and_where(Expr::cust("request_id=$1"));
 		if let Some((counter, limit)) = counter(usage.purpose) {
 			q.value_expr(Alias::new(counter), Expr::cust(format!("{counter}+1")))
 				.and_where(Expr::cust(format!("{counter} < {limit}")));
+		} else {
+			return Ok(1);
 		}
 		let changed = crate::database::native::query(&q.to_string(PostgresQueryBuilder))
 			.bind(job.id)
-			.bind(usage.reserved_tokens)
 			.execute(&mut **tx)
 			.await?;
 		Ok(changed.rows_affected())
@@ -225,7 +223,6 @@ impl GenerationReservationSession for Session {
 						"admission_id",
 						"purpose",
 						"digest",
-						"reserved_tokens",
 						"tenant",
 					]
 					.map(Alias::new),
@@ -240,7 +237,6 @@ impl GenerationReservationSession for Session {
 						.expr(Expr::cust("$6"))
 						.expr(Expr::cust("$7"))
 						.expr(Expr::cust("$8"))
-						.expr(Expr::cust("$9"))
 						.expr(crate::database::scope::tenant())
 						.to_owned(),
 				)
@@ -254,7 +250,6 @@ impl GenerationReservationSession for Session {
 		.bind(usage.admission_id)
 		.bind(usage.purpose.name())
 		.bind(digest)
-		.bind(usage.reserved_tokens)
 		.execute(&mut **tx)
 		.await?;
 		Ok(())

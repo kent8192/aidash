@@ -10,12 +10,11 @@ test("same-name generation policies stay distinguishable without showing IDs", a
     tenant: "acme",
     revision: 1,
     generated_count: 0,
-    allocated_tokens: 0,
     allocated_embedding_calls: 0,
     spec: {
       enabled: true,
       template: { name: { en: "Shared policy" } },
-      limits: { max_agents: 2, token_budget: 1000 },
+      limits: { max_agents: 2 },
     },
   });
   await page.route("**/api/generation/acme/policies", (route) =>

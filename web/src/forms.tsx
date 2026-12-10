@@ -222,14 +222,16 @@ export function RequestForm({
       </form.Field>
       <form.Field name="goal">
         {(field) => (
-          <Field label={t("taskGoal")}>
-            <Textarea
-              value={field.state.value}
-              onChange={(event) => field.handleChange(event.target.value)}
-              maxLength={4000}
-              rows={3}
-            />
-          </Field>
+          <>
+            <Hint>{t("taskGoalCommands")}</Hint>
+            <Field label={t("taskGoal")}>
+              <Textarea
+                value={field.state.value}
+                onChange={(event) => field.handleChange(event.target.value)}
+                rows={3}
+              />
+            </Field>
+          </>
         )}
       </form.Field>
       <form.Field name="target">
@@ -448,8 +450,9 @@ export function TaskForm({
             : "Unable to load tasks."}
         </p>
       )}
+      <Hint>{t("taskGoalCommands")}</Hint>
       <Field label={t("taskGoal")}>
-        <Textarea name="goal" maxLength={4000} rows={3} />
+        <Textarea name="goal" rows={3} />
       </Field>
       <Field label={t("requirements")}>
         <Textarea
@@ -545,7 +548,9 @@ export function EntityForm({
                       endpoint: s("endpoint"),
                       reasoning_effort: s("reasoning_effort") || null,
                       context_window: Number(s("context_window")),
-                      max_output_tokens: Number(s("max_output_tokens")),
+                      provider_max_output_tokens: Number(
+                        s("provider_max_output_tokens"),
+                      ),
                       modalities: JSON.parse(s("modalities")),
                       media_routes: JSON.parse(s("media_routes") || "[]"),
                       cost: JSON.parse(s("cost")),
@@ -867,11 +872,10 @@ export function EntityForm({
                     </Field>
                     <Field label={t("modelMaxOutputTokens")}>
                       <Input
-                        name="max_output_tokens"
+                        name="provider_max_output_tokens"
                         type="number"
                         min={1}
                         required
-                        defaultValue={16384}
                       />
                     </Field>
                   </div>

@@ -1,17 +1,12 @@
-//! Local inference retains the original ORM methods and their transaction executor.
-use crate::apps::execution::generation::models::{
-	GenerationBudget, GenerationPolicy, GenerationRequest, GenerationUsage,
-};
+//! Attribute provider-reported usage to the generated ancestors of a Run.
+use crate::apps::execution::generation::models::GenerationUsage;
 use crate::{Error, authorization::access::Access};
 use aidash_application::tenancy::TenancyScope;
 use aidash_application::{
 	Result,
-	ports::generation::inference::{
-		GenerationInferenceAuthority, GenerationInferenceRepository, GenerationInferenceSession,
-	},
+	ports::generation::inference::{GenerationInferenceAuthority, GenerationInferenceRepository},
 };
 use async_trait::async_trait;
-use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
@@ -42,64 +37,27 @@ impl GenerationInferenceAuthority for NativeInferenceAuthority<'_> {
 }
 pub(crate) struct NativeInferenceRepository {
 	pub pool: crate::database::native::Pool,
-	/// The Tenant scope of the requests this repository reserves.
+	/// The Tenant scope of the generated requests receiving usage.
 	pub scope: TenancyScope,
 	pub node_id: String,
-}
-struct Session {
-	transaction: Box<dyn TransactionExecutor>,
 }
 #[async_trait]
 impl GenerationInferenceRepository for NativeInferenceRepository {
 	fn node_id(&self) -> &str {
 		&self.node_id
 	}
-	async fn begin(&self) -> Result<Box<dyn GenerationInferenceSession>> {
-		Ok(Box::new(Session {
-			transaction: self.pool.begin(&self.scope).await?.into_executor().await?,
-		}))
-	}
-}
-#[async_trait]
-impl GenerationInferenceSession for Session {
-	async fn charge(&mut self, request: Uuid, amount: i64) -> Result<()> {
-		GenerationBudget::charge_inference(self.transaction.as_mut(), request, amount)
-			.await
-			.map_err(Into::into)
-	}
-	async fn reserve(
-		&mut self,
-		request: Uuid,
-		attempt: Uuid,
+	async fn record(
+		&self,
+		requests: &[Uuid],
 		run: Uuid,
-		amount: i64,
+		attempt: Uuid,
+		reported: Option<i64>,
 	) -> Result<()> {
-		GenerationUsage::reserve(self.transaction.as_mut(), request, attempt, run, amount)
-			.await
-			.map_err(Into::into)
-	}
-	async fn refund(&mut self, request: Uuid, amount: i64) -> Result<()> {
-		GenerationBudget::refund(self.transaction.as_mut(), request, amount)
-			.await
-			.map_err(Into::into)
-	}
-	async fn released_policy(&mut self, request: Uuid) -> Result<Option<(String, String, i64)>> {
-		GenerationRequest::released_policy(self.transaction.as_mut(), request)
-			.await
-			.map_err(Into::into)
-	}
-	async fn refund_allocated(&mut self, tenant: &str, policy: &str, amount: i64) -> Result<()> {
-		GenerationPolicy::refund_allocated(self.transaction.as_mut(), tenant, policy, amount)
-			.await
-			.map_err(Into::into)
-	}
-	async fn report(&mut self, request: Uuid, attempt: Uuid, reported: Option<i64>) -> Result<()> {
-		GenerationUsage::report(self.transaction.as_mut(), request, attempt, reported)
-			.await
-			.map_err(Into::into)
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		self.transaction.commit().await.map_err(Error::from)?;
+		let mut tx = self.pool.begin(&self.scope).await?.into_executor().await?;
+		for request in requests {
+			GenerationUsage::record(tx.as_mut(), *request, attempt, run, reported).await?;
+		}
+		tx.commit().await.map_err(Error::from)?;
 		Ok(())
 	}
 }

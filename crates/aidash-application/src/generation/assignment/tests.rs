@@ -84,6 +84,8 @@ impl Scope {
 				description: "Do work".into(),
 				status: TaskStatus::Open,
 				goal: None,
+				outcome: None,
+				outcome_reason: None,
 				requirements: json!({}),
 				owner: None,
 				created_by: "alice".into(),
@@ -100,7 +102,6 @@ impl Scope {
 				revision: 7,
 				spec: serde_json::from_value(test_support::specification()).unwrap(),
 				generated_count: 0,
-				allocated_tokens: 0,
 				allocated_embedding_calls: 0,
 			},
 			chain: vec!["alice".into()],
@@ -289,7 +290,6 @@ impl GenerationCreationScope for Scope {
 		job.status = input.status.into();
 		job.reason = input.reason.into();
 		job.depth = input.depth;
-		job.token_limit = input.policy.spec.limits.agent_token_limit();
 		job.foreign_intent = input.foreign_intent.clone();
 		if let Some(intent) = &input.foreign_intent {
 			job.home_node = intent["home_node"].as_str().unwrap().into();
@@ -302,21 +302,17 @@ impl GenerationCreationScope for Scope {
 	}
 	async fn allocate(
 		&mut self,
-		policy: &Policy,
+		_policy: &Policy,
 		allowances: &aidash_domain::generation::policy::Allowances,
 	) -> Result<()> {
 		self.point("allocate").await?;
-		self.effects.push(format!(
-			"allocate:{}:{}",
-			policy.spec.limits.reserved_tokens(),
-			allowances.embedding_calls
-		));
+		self.effects
+			.push(format!("allocate:{}", allowances.embedding_calls));
 		Ok(())
 	}
 	async fn budget(
 		&mut self,
 		id: Uuid,
-		_policy: &Policy,
 		allowances: &aidash_domain::generation::policy::Allowances,
 	) -> Result<()> {
 		assert_eq!(id, Uuid::from_u128(1));
@@ -484,7 +480,6 @@ async fn local_creation_locks_before_reservation_and_notifies_after_commit(
 	);
 	assert_eq!(job.status, "PENDING_APPROVAL");
 	assert_eq!(job.depth, 1);
-	assert_eq!(job.token_limit, 200000);
 	assert_eq!(job.agent_id, "generated-00000000000000000000000000000001");
 	assert_eq!(job.definition["tags"], json!(["generated"]));
 	let state = repo.scope.state.lock().unwrap();
@@ -501,7 +496,7 @@ async fn local_creation_locks_before_reservation_and_notifies_after_commit(
 		state.effects,
 		[
 			"insert",
-			"allocate:200000:0",
+			"allocate:0",
 			"budget:0",
 			"history:PENDING_APPROVAL",
 			"event"
@@ -1070,8 +1065,6 @@ async fn approval_free_policy_is_queued_and_generated_tag_is_not_duplicated(
 #[case("count")]
 #[case("concurrency")]
 #[case("depth")]
-#[case("tokens")]
-#[case("tokens_overflow")]
 #[case("embedding")]
 #[case("embedding_overflow")]
 #[tokio::test]
@@ -1089,8 +1082,6 @@ async fn each_quota_limit_is_independent_and_prevents_insert(
 		"count" => scope.policy.generated_count = 4,
 		"concurrency" => scope.active = 2,
 		"depth" => scope.depth = Some(2),
-		"tokens" => scope.policy.allocated_tokens = 600001,
-		"tokens_overflow" => scope.policy.allocated_tokens = i64::MAX,
 		"embedding" | "embedding_overflow" => {
 			scope.policy.spec.embedding = Some(Embedding {
 				provider,

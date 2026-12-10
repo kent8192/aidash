@@ -1,6 +1,9 @@
 //! References published with the final message of a Task.
 
-use crate::{Error, Result, goal::Judgment};
+use crate::{
+	Error, Result,
+	goal::{Judgment, TaskOutcome, Verdict},
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -49,12 +52,29 @@ pub struct Completion {
 	pub message_id: Uuid,
 	pub text: String,
 	pub verdict: Option<Judgment>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub outcome: Option<TaskOutcome>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub outcome_reason: Option<String>,
+	/// Why Aidash itself ended the Task as failed, when the Agent declared
+	/// nothing or `could_not`. The Agent's `outcome` is kept as declared.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub harness_failure: Option<String>,
 	/// Thread Attachment IDs owned by this message.
 	pub attachments: Vec<Uuid>,
 	pub deliverable: Deliverable,
 }
 
 impl Completion {
+	pub fn failed(&self) -> bool {
+		self.harness_failure.is_some()
+			|| self.outcome == Some(TaskOutcome::CouldNot)
+			|| self
+				.verdict
+				.as_ref()
+				.is_some_and(|judgment| judgment.verdict == Verdict::Impossible)
+	}
+
 	pub fn message_id(task: Uuid, attempt: &str) -> Uuid {
 		Uuid::new_v5(&task, attempt.as_bytes())
 	}
@@ -64,6 +84,9 @@ impl Completion {
 			message_id: Self::message_id(task, attempt),
 			text,
 			verdict,
+			outcome: None,
+			outcome_reason: None,
+			harness_failure: None,
 			attachments: Vec::new(),
 			deliverable: Deliverable::default(),
 		}
@@ -74,12 +97,13 @@ impl Completion {
 pub struct CompletionDetails {
 	pub task_id: Uuid,
 	pub verdict: Option<Judgment>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub outcome: Option<TaskOutcome>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub outcome_reason: Option<String>,
 	pub attachments: Vec<Uuid>,
 	pub deliverable: Deliverable,
 }
-
-pub const MAX_COMPLETION_ATTACHMENTS: usize = 256;
-pub const MAX_COMPLETION_ATTACHMENT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// The working model may return this object instead of an unstructured final answer.
 #[derive(Debug, Clone, Deserialize)]
@@ -96,11 +120,6 @@ impl Answer {
 			attachments: Vec::new(),
 		});
 		let mut unique = std::collections::BTreeSet::new();
-		if answer.attachments.len() > MAX_COMPLETION_ATTACHMENTS {
-			return Err(Error::Invalid(
-				"A Completion Message can attach at most 256 files".into(),
-			));
-		}
 		for path in &answer.attachments {
 			crate::registry::rules::validate_path(path)?;
 			if !unique.insert(path) {

@@ -18,6 +18,9 @@ pub struct DeploymentSettings {
 	/// Minimum Data Protection Level for every Tenant on this Deployment.
 	#[setting(default = "aidash_domain::data_protection::Level::LOWEST", leaf)]
 	pub data_protection_floor: aidash_domain::data_protection::Level,
+	/// Forbid Plan Connections for all Tenants on Self-hosted.
+	#[setting(default = "false")]
+	pub forbid_plan_connections: bool,
 	/// Origins of models hosted by this Deployment, not merely network-permitted.
 	#[setting(default = "Vec::new()", leaf)]
 	pub hosted_model_origins: Vec<String>,
@@ -65,6 +68,12 @@ pub struct DeploymentSettings {
 	/// Tenant through the API, which comes first (#1168 decision 4).
 	#[setting(default = "None", leaf)]
 	pub scratch_capacity_bytes: Option<u64>,
+	/// Maximum file count of one Completion Message, before tenant overrides.
+	#[serde(default = "default_completion_attachment_files")]
+	pub completion_attachment_files: u64,
+	/// Maximum total bytes of one Completion Message, before tenant overrides.
+	#[serde(default = "default_completion_attachment_bytes")]
+	pub completion_attachment_bytes: u64,
 	/// How long one file search slice runs before it returns what it found so
 	/// far with a cursor (#1168 decision 10).
 	#[setting(default = "5")]
@@ -199,12 +208,22 @@ impl fmt::Debug for DeploymentSettings {
 }
 
 impl DeploymentSettings {
+	pub fn floor(&self) -> aidash_domain::data_protection::Floor {
+		aidash_domain::data_protection::Floor {
+			level: self.data_protection_floor,
+			forbid_plan_connections: self.offering == Offering::SelfHosted
+				&& self.forbid_plan_connections,
+		}
+	}
+
 	/// The Deployment-wide capacity values (#1168).
 	pub fn capacity(&self) -> crate::Result<aidash_domain::capacity::DeploymentCapacity> {
 		let capacity = aidash_domain::capacity::DeploymentCapacity {
 			search_seconds: self.file_search_seconds,
 			object_storage_full_percent: self.object_storage_full_percent,
 			scratch_capacity_bytes: self.scratch_capacity_bytes,
+			completion_attachment_files: self.completion_attachment_files,
+			completion_attachment_bytes: self.completion_attachment_bytes,
 		};
 		capacity
 			.validate()
@@ -279,6 +298,14 @@ impl DeploymentSettings {
 				.map_err(aidash_application::Error::from)?,
 		)
 	}
+}
+
+fn default_completion_attachment_files() -> u64 {
+	aidash_domain::capacity::DEFAULT_COMPLETION_ATTACHMENT_FILES
+}
+
+fn default_completion_attachment_bytes() -> u64 {
+	aidash_domain::capacity::DEFAULT_COMPLETION_ATTACHMENT_BYTES
 }
 
 #[cfg(test)]

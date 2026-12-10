@@ -29,6 +29,8 @@ fn task(value: u128) -> Task {
 		description: "description".into(),
 		status: TaskStatus::Open,
 		goal: None,
+		outcome: None,
+		outcome_reason: None,
 		requirements: json!({}),
 		owner: None,
 		created_by: "saved-author".into(),

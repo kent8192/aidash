@@ -222,10 +222,6 @@ fn usage_query() -> String {
 	Query::select()
 		.expr(SimpleExpr::from(Expr::col((
 			Alias::new("b"),
-			Alias::new("token_limit"),
-		))))
-		.expr(SimpleExpr::from(Expr::col((
-			Alias::new("b"),
 			Alias::new("used_tokens"),
 		))))
 		.expr(SimpleExpr::from(Expr::col((

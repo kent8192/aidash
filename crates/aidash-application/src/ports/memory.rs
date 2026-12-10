@@ -162,8 +162,6 @@ pub trait MemoryScope: Send {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Allowance {
 	pub calls: usize,
-	pub tokens: usize,
-	pub cost_micros: u64,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Usage {

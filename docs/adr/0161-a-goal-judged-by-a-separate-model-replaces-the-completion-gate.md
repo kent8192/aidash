@@ -43,3 +43,43 @@ and the Completion Message back to the requesting side.
 Task detail exposes the Goal edits and verdict history with model, time and
 reported cost. The judge has only transcript evidence. A Goal can tell the
 working Agent what evidence to obtain and present in its transcript.
+
+## Amendment: Agent outcomes and system evidence (#1190, 2026-12-02)
+
+An Agent can declare `done` or `could_not` with `task_outcome`. It can change
+its declaration until it stops. A `could_not` declaration requires a reason
+of up to 2,000 characters and fails the Task without a judge call. The
+Completion Message includes the reason. The requester can rewrite the Goal
+and resume the same execution, including a failed Task that had no Goal.
+Questions about decisions or permissions use the existing human wait.
+Harness errors, limits and Budget stops still apply. An absent declaration
+allows normal completion only after the Harness's checks succeed.
+
+Aidash gives the judge the published Drive paths with byte counts, versions
+and 12-character digest prefixes, failed publishes with their destinations,
+codes and messages of up to 300 characters, Completion attachment names and
+byte counts, and Outside Versions. Each list holds up to 100 entries, newest
+first. The whole record fits in 16 KiB and counts omitted entries. A Goal names
+required commands in inline code spans. Run each named command in its own shell
+call with the full command written in the Goal. Aidash uses the newest shell call
+whose entire command matches the span, ignoring surrounding whitespace. It
+presents up to eight commands with exit codes and verbatim output. If output exceeds 16 KiB, Aidash keeps 8 KiB from each end
+and marks the cut. These facts take precedence over claims in the transcript.
+
+A publish failure without a later success at the same destination, a required
+command that never ran, and a nonzero result from the newest matching command
+each produce a system `not_yet` verdict before Aidash spends a judge call.
+These verdicts count toward the existing three-in-a-row pause. For Tasks
+without Goals, an unresolved publish failure fails the Task. The judge treats
+a confirmed missing required resource as impossible. Conflicting instructions
+in the request alone do not make a Goal impossible.
+
+The Goal limit is 10% of the configured judge model's context window using
+Aidash's token estimate. The working model supplies the window when there is
+no judge. If neither model is known while an open Task is written, the check
+runs when an Agent is admitted. If the judge changes and an existing Goal
+no longer fits, the Task pauses through the judge-failure path. Completion
+attachment limits protect stored bytes and attachment records. The defaults
+are 256 files and 4 GiB per Completion Message. Deployment Administrators can
+set the Deployment defaults and Tenant overrides through the capacity limit
+settings. Scratch Space command slots retain their existing limits.

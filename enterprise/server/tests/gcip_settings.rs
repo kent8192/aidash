@@ -40,6 +40,11 @@ fn managed_gcip_settings_are_validated_at_startup() {
 		.env("REINHARDT_ENV", "local")
 		.env("REINHARDT_SETTINGS_DIR", settings.path())
 		.env("AIDASH_GCIP_SETTINGS", &managed)
+		.env(
+			"AIDASH_PROVIDER_FINGERPRINT_KEY",
+			"gcip-fixture-fingerprint-key-of-32-bytes",
+		)
+		.env("AIDASH_PROVIDER_STORE_MASTER_KEY", "1f".repeat(32))
 		.env("DATABASE_URL", "postgres://aidash@127.0.0.1:1/unreachable")
 		.output()
 		.unwrap();
@@ -119,6 +124,11 @@ fn managed_direct_gcip_cannot_be_combined_with_another_sign_in(
 		.env("REINHARDT_ENV", "local")
 		.env("REINHARDT_SETTINGS_DIR", directory.path())
 		.env("AIDASH_GCIP_SETTINGS", managed)
+		.env(
+			"AIDASH_PROVIDER_FINGERPRINT_KEY",
+			"gcip-fixture-fingerprint-key-of-32-bytes",
+		)
+		.env("AIDASH_PROVIDER_STORE_MASTER_KEY", "1f".repeat(32))
 		.env("DATABASE_URL", "postgres://fixture@127.0.0.1:1/unreachable")
 		.output()
 		.unwrap();

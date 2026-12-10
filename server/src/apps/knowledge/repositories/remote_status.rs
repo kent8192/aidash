@@ -25,14 +25,13 @@ use uuid::Uuid;
 #[derive(Debug)]
 struct AllowanceRow {
 	pub request_id: Uuid,
-	pub token_limit: i64,
 	pub used_tokens: i64,
 	pub embedding_call_limit: i64,
 	pub embedding_calls: i64,
 }
 crate::native_record!(AllowanceRow {
 	request_id,
-	token_limit,
+
 	used_tokens,
 	embedding_call_limit,
 	embedding_calls,
@@ -42,7 +41,6 @@ impl From<AllowanceRow> for Allowance {
 	fn from(row: AllowanceRow) -> Self {
 		Self {
 			request_id: row.request_id,
-			token_limit: row.token_limit,
 			used_tokens: row.used_tokens,
 			embedding_call_limit: row.embedding_call_limit,
 			embedding_calls: row.embedding_calls,

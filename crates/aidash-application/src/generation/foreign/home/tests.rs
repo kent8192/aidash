@@ -91,6 +91,8 @@ fn repository() -> Repository {
 		description: "Work".into(),
 		status: TaskStatus::Open,
 		goal: None,
+		outcome: None,
+		outcome_reason: None,
 		requirements: json!({}),
 		owner: None,
 		created_by: "root".into(),

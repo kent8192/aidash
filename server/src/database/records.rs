@@ -53,6 +53,7 @@ record!(
 		title,
 		description,
 		goal,
+		outcome_reason,
 		requirements,
 		owner,
 		created_by,
@@ -63,7 +64,12 @@ record!(
 		revision,
 		created_at
 	},
-	status = |row| text(row, "status")
+	status = |row| text(row, "status"),
+	outcome = |row: &PgRow| serde_json::from_value(
+		row.try_get::<Option<String>>("outcome")?
+			.map_or(serde_json::Value::Null, serde_json::Value::String)
+	)
+	.map_err(Error::from)
 );
 record!(Event {
 	sequence,

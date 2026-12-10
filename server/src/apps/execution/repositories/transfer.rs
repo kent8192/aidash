@@ -38,7 +38,6 @@ pub(crate) struct Repository<'a> {
 	pub(crate) address: String,
 	pub(crate) grant: Uuid,
 	pub(crate) description: Description,
-	pub(crate) completion: bool,
 }
 
 struct Scope<'a> {
@@ -92,16 +91,6 @@ impl ReceiverRepository for Repository<'_> {
 	}
 
 	fn limits(&self) -> ManifestLimits {
-		if self.completion {
-			use aidash_domain::deliverable::{
-				MAX_COMPLETION_ATTACHMENT_BYTES, MAX_COMPLETION_ATTACHMENTS,
-			};
-			return ManifestLimits {
-				files: MAX_COMPLETION_ATTACHMENTS,
-				file_bytes: MAX_COMPLETION_ATTACHMENT_BYTES,
-				bytes: MAX_COMPLETION_ATTACHMENT_BYTES,
-			};
-		}
 		ManifestLimits::STORAGE_BOUND
 	}
 

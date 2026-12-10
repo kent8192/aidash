@@ -494,7 +494,7 @@ fn native_estimate_counts_the_complete_request_near_the_window(#[case] turns: u3
 		window,
 		instructions: "Do the task",
 		tools: &tools,
-		max_output_tokens: 4096,
+		reply_room: 4096,
 		projection: &scope,
 		estimate: Default::default(),
 	};
@@ -928,10 +928,9 @@ async fn native_summaries_continue_the_main_request_with_its_reasoning(mut fixtu
 		serde_json::to_value(configs.last().unwrap().reasoning_effort).unwrap(),
 		json!("medium")
 	);
-	assert!(summary.max_output_tokens > 1024);
 	assert_eq!(
-		configs.last().unwrap().max_output_tokens,
-		Some(summary.max_output_tokens)
+		configs.last().unwrap().provider_max_output_tokens,
+		summary.max_output_tokens
 	);
 }
 

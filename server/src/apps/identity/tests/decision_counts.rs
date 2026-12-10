@@ -243,8 +243,9 @@ async fn one_worker_boundary_writes_the_registry_read_rows_it_wrote_before(
 	// 56 with Node Drives (#1019): drive_search and deliverable_note replace the
 	// artifact tool, one more default tool.
 	// 58 with drive_copy (#1176), one more default tool.
+	// 60 with task_outcome (#1190), the required outcome declaration.
 	assert!(
-		total <= 58,
+		total <= 60,
 		"a boundary writes no more than before: {total} {written:?}"
 	);
 	assert!(total > 0, "the boundary decided nothing");

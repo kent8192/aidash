@@ -185,7 +185,6 @@ pub struct PendingGeneration {
 	pub requested_agent_id: String,
 	pub requested_agent_version: String,
 	pub definition: serde_json::Value,
-	pub token_limit: i64,
 	pub depth: i32,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -215,7 +214,6 @@ impl PendingAction {
 					&& request.policy_revision >= 0
 					&& !request.requested_agent_id.is_empty()
 					&& !request.requested_agent_version.is_empty()
-					&& request.token_limit > 0
 					&& request.depth >= 0
 					&& request.definition.is_object()
 			}

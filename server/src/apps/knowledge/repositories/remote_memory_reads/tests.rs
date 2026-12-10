@@ -111,7 +111,6 @@ async fn node_purge_source_record_retains_tenant_existence_and_historical_revisi
 			bank: bank.clone(),
 			provider,
 			roles: vec![],
-			max_model_tokens: 128,
 			max_context_tokens: 128,
 			cache_max_age_seconds: 60,
 			cache_max_attempts: 2,

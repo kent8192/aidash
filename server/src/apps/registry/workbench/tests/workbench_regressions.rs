@@ -184,7 +184,7 @@ fn workbench(
 			(
 				"fixture-model",
 				"model",
-				json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":65536,"max_output_tokens":2048,"modalities":["text"],"cost":{}}),
+				json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":65536,"provider_max_output_tokens":2048,"modalities":["text"],"cost":{}}),
 			),
 			(
 				"fixture-tool",
@@ -390,37 +390,44 @@ async fn registration_omits_private_source_after_documents_are_removed(
 #[case(json!({"prompt_tokens":30}))]
 #[case(json!({"completion_tokens":5}))]
 #[tokio::test]
-async fn incomplete_usage_blocks_test_before_tool_or_second_inference(
+async fn incomplete_usage_is_recorded_without_blocking_the_test(
 	#[future(awt)] workbench: Workbench,
 	#[case] usage: Value,
 ) {
+	// #1210 removed Workbench token limits and reservations, so incomplete
+	// provider usage no longer verifies or blocks anything: the call, its tool
+	// result and the following inference proceed, and the shortfall is recorded.
 	let wb = workbench;
 	*wb.responses.lock().await = VecDeque::from([
 		json!({"choices":[{"finish_reason":"tool_calls","message":{"content":"","tool_calls":[{"id":"call-1","function":{"name":"plugin_0","arguments":"{}"}}]}}],"usage":usage}),
 		json!({"choices":[{"finish_reason":"stop","message":{"content":"Complete"}}],"usage":{"prompt_tokens":30,"completion_tokens":5}}),
 	]);
 	let session = wb.finished(json!({"expected_revision":1,"message":"Use the tool","fixtures":{"plugin_0":{"status":"success","response":{"ok":true}}}})).await;
-	assert_eq!(session["status"], "blocked", "session: {session}");
+	assert_eq!(session["status"], "completed", "session: {session}");
 	assert_eq!(session["usage"]["usage_complete"], false);
-	assert!(session["error"].as_str().unwrap().contains("usage"));
-	assert_eq!(session["tool_calls"], json!([]));
-	assert_eq!(wb.hits.load(Ordering::SeqCst), 1);
+	assert!(session["error"].is_null(), "session: {session}");
+	let tool_calls = session["tool_calls"].as_array().unwrap();
+	assert_eq!(tool_calls.len(), 1, "session: {session}");
+	assert_eq!(tool_calls[0]["name"], "plugin_0");
+	assert_eq!(tool_calls[0]["outcome"], "simulated");
+	assert_eq!(wb.hits.load(Ordering::SeqCst), 2);
 	let calls: Vec<(String, Option<uuid::Uuid>, Option<uuid::Uuid>, String)> = sqlx::query_as(
 		"SELECT m.node, m.run_id, m.stint_id, m.outcome
 		 FROM model_calls m JOIN inference_usage u ON u.model_call_id = m.id AND u.stint_id IS NULL
-		 WHERE m.tenant = 'acme' AND m.purpose = 'workbench_test'",
+		 WHERE m.tenant = 'acme' AND m.purpose = 'workbench_test'
+		 ORDER BY m.started_at, m.id",
 	)
 	.fetch_all(wb.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert_eq!(
-		calls,
-		[(
-			aidash_domain::nodes::NodeName::derived("acme").to_string(),
-			None,
-			None,
-			"accepted".into()
-		)]
+	assert_eq!(calls.len(), 2, "calls: {calls:?}");
+	assert!(
+		calls.iter().all(|(node, run, stint, outcome)| node
+			== &aidash_domain::nodes::NodeName::derived("acme").to_string()
+			&& run.is_none()
+			&& stint.is_none()
+			&& outcome == "accepted"),
+		"calls: {calls:?}"
 	);
 
 	wb.cleanup().await;

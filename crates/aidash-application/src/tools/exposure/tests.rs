@@ -347,7 +347,8 @@ async fn search_and_describe_cover_tools_and_skills_of_the_snapshot(fixture: Fix
 		.iter()
 		.map(|item| item["alias"].as_str().unwrap())
 		.collect::<Vec<_>>();
-	assert_eq!(aliases.len(), 11);
+	assert_eq!(aliases.len(), 12);
+	assert!(aliases.contains(&"task_outcome"));
 	assert_eq!(all["next_cursor"], Value::Null);
 	let rest = fixture
 		.call("capability_search", json!({"cursor":"10"}))

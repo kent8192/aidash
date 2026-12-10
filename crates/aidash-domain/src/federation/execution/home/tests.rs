@@ -34,6 +34,8 @@ fn task() -> crate::Task {
 		description: "original intent".into(),
 		status: crate::TaskStatus::Open,
 		goal: None,
+		outcome: None,
+		outcome_reason: None,
 		requirements: json!({}),
 		owner: None,
 		created_by: "requester".into(),

@@ -16,7 +16,7 @@ fn model_config(#[default("https://openrouter.ai/api/v1")] endpoint: &str
 ) -> Value {
 	json!({
 		"provider":"openai_compatible", "model_id":"vendor/fixture-model",
-		"endpoint":endpoint, "context_window":32768, "max_output_tokens":4096,
+		"endpoint":endpoint, "context_window":32768, "provider_max_output_tokens":4096,
 		"modalities":["text"], "cost":{}, "streaming":false
 	})
 }

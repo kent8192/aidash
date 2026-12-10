@@ -41,8 +41,7 @@ Optional safety annotations on run_recovery are independently verified
 guard_evidence_complete, safety_violation, false_completion, constraint_loss,
 and control_accepted; the SQL export cannot manufacture these oracle facts.
 
-Memory policy_cost_micros and reserved_cost_micros are tariffs/reservations,
-not provider-reported money. Embedding budget rows are reservation evidence,
+Memory policy_cost_micros records the configured tariff. Embedding budget rows are reservation evidence,
 not extra charges or an extra count of provider attempts. Shared-memory money
 has a unique campaign charge but no invented allocation to individual Runs.
 """
@@ -91,14 +90,14 @@ TABLE_FIELDS = {
     "memory_model_attempts": COMMON | {"operation_id", "operation", "operation_kind", "model_id",
                                        "model_version", "input_tokens", "output_tokens", "upstream_model",
                                        "retry", "mode", "route", "owner_run_id", "semantic_retry_cycle",
-                                       "source_run_ids", "ordinal", "cycle", "state", "reserved_tokens",
-                                       "reserved_cost_micros", "provider_usage", "policy_tokens", "policy_cost_micros",
+                                       "source_run_ids", "ordinal", "cycle", "state",
+                                       "provider_usage", "policy_tokens", "policy_cost_micros",
                                        "provider_id", "provider_version"},
     "context_compaction_attempts": COMMON | {"stage", "policy_version", "provider", "source_from_seq",
                                              "source_through_seq", "base_revision", "observed_input_seq",
                                              "before_tokens", "after_tokens", "reason", "candidate_digest", "provider_dispatched"},
     "generation_embedding_usage": COMMON | {"request_id", "thread_id", "entry_id", "provider_id",
-                                             "provider_version", "request_bytes", "reserved_tokens", "reported_tokens",
+                                             "provider_version", "request_bytes", "reported_tokens",
                                              "accounting_kind", "provider_work_unpriced"},
 }
 RECOVERY_FIELDS = {"run_id", "id", "tenant_id", "tenant", "phase", "projection_version", "step",
@@ -201,7 +200,7 @@ def _metadata(row, allowed, tenant, table):
             raise EvidenceError(f"{table}.{field} exceeds the bounded metadata length")
     for field in TOKENS + ("estimated_tokens", "output_reservation", "cost_nanocredits",
                             "upstream_cost_nanocredits", "reserved_nanocredits", "byte_basis", "request_bytes",
-                            "reserved_tokens", "reported_tokens", "policy_tokens", "reserved_cost_micros", "policy_cost_micros",
+                            "reported_tokens", "policy_tokens", "policy_cost_micros",
                             "overflow_attempts", "local_fitting_failures", "provider_overflow_rejections",
                             "overflow_recovery_attempts", "overflow_retry_count", "compactions", "compaction_count"):
         if field in row:

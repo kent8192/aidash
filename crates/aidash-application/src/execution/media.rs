@@ -1,7 +1,6 @@
 //! Ordered media batches preserve message boundaries, integrity, budgets and exact route approval.
 use crate::{
 	Error, Result,
-	generation::inference::Reservation,
 	ports::execution::{
 		HumanMediaBatch,
 		media::{AuthorizedMediaScope, MediaAttachments},
@@ -254,7 +253,10 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 				bytes,
 			)?);
 		}
-		if let Err(error) = Reservation::check_request_with_parts(*headroom, &request, &proposed) {
+		if let Err(error) = request
+			.ensure_fits_with_parts(*headroom, &proposed)
+			.map_err(Error::from)
+		{
 			accepted.truncate(old_len);
 			if through_seq.is_none() {
 				return Err(error);

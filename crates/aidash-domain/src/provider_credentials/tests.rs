@@ -40,7 +40,7 @@ fn model_and_embedding_configurations_reject_environment_keys() {
 	// ADR 0006: no model-provider configuration can name an environment key.
 	let model = serde_json::json!({
 		"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1",
-		"credential_env":"AIDASH_SECRET_OPENROUTER","context_window":1000,"modalities":["text"],"cost":{}
+		"credential_env":"AIDASH_SECRET_OPENROUTER","context_window":1000,"provider_max_output_tokens": 1024,"modalities":["text"],"cost":{}
 	});
 	assert!(serde_json::from_value::<crate::model::ModelConfig>(model.clone()).is_err());
 	let mut keyless = model;

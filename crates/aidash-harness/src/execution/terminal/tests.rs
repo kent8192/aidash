@@ -64,6 +64,8 @@ fn task(scope: &Scope, status: TaskStatus) -> Task {
 		description: String::new(),
 		status,
 		goal: None,
+		outcome: None,
+		outcome_reason: None,
 		requirements: serde_json::json!({}),
 		owner: None,
 		created_by: "fixture".into(),

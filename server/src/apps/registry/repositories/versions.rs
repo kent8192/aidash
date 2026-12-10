@@ -1,7 +1,7 @@
 //! The Tenant's Registry as its subjects administer it: every version, with
 //! its approval state and history, on the subject's Access transaction.
 use crate::apps::identity::models::{AuthorizationCatalog, AuthorizationCatalogHistory};
-use crate::apps::registry::models::Definition;
+use crate::apps::registry::models::{Definition, states::DefinitionKind};
 use crate::apps::registry::serializers::contracts::{
 	AgentSubject, ApprovalRecord, Entry, ReferenceRevocationHint, RegistryVersion,
 	RegistryVersions, VersionApproval,
@@ -44,6 +44,7 @@ pub(crate) async fn page(
 	};
 	let rows = Definition::objects()
 		.filter(Definition::field_tenant().eq(tenant.clone()))
+		.filter(Definition::field_kind().is_in(DefinitionKind::ALL))
 		.order_by(&["id", "version"])
 		.offset(usize::try_from(offset).map_err(|_| Error::Invalid("offset".into()))?)
 		.limit(PAGE)

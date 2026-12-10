@@ -315,11 +315,7 @@ pub async fn admit(
 	if federated {
 		return Err(crate::Error::Plan(Failure::NotAdmitted));
 	}
-	if !store.plan_connections_enabled || store.plan_connections.is_none() {
-		return Err(crate::Error::Invalid(
-			"Plan Connections are not enabled on this Deployment".into(),
-		));
-	}
+	store.plan_service().map_err(Failure::from)?;
 	let policy = super::data_protection::stored(tx, &grant.tenant)
 		.await?
 		.with_floor(store.data_protection_floor);

@@ -90,7 +90,6 @@ pub(crate) async fn admit(
 	attempt: uuid::Uuid,
 	purpose: Purpose,
 	input_digest: String,
-	amount: i64,
 ) -> Result<Reservation> {
 	let input = protocol::admit(
 		&crate::bootstrap::generation_protocol_authority(f),
@@ -105,7 +104,6 @@ pub(crate) async fn admit(
 			attempt,
 			purpose,
 			input_digest,
-			amount,
 		},
 	)
 	.await?;

@@ -6,8 +6,7 @@ fn bounds() -> Bounds {
 		"max_unit_bytes": 1024, "max_input_bytes": 4096, "max_units": 32,
 		"max_candidates": 2, "max_entities": 4, "max_evidence": 8, "max_links": 4,
 		"max_graph_hops": 2, "max_graph_visits": 8, "max_results": 4,
-		"max_context_tokens": 4096, "max_model_calls": 4, "max_model_tokens": 8192,
-		"max_cost_micros": 1000, "max_retries": 2, "max_call_seconds": 30
+		"max_context_tokens": 4096, "max_model_calls": 4, "max_retries": 2, "max_call_seconds": 30
 	}))
 	.unwrap()
 }

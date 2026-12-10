@@ -1,40 +1,34 @@
 //! Local accounting is shared application logic; native code composes its ORM ports.
 use crate::{Result, authorization::access::Access, provider::ModelResponse, store::Store};
-pub(crate) use aidash_application::generation::inference::Reservation;
+pub(crate) use aidash_application::generation::inference::Attribution;
 use std::sync::Arc;
 use uuid::Uuid;
 
-pub(crate) async fn reserve(
+pub(crate) async fn capture(
 	access: &mut Access,
 	store: &Store,
 	run: Uuid,
 	attempt: Uuid,
-	window: usize,
-	output: u32,
-) -> Result<Option<Reservation>> {
+) -> Result<Option<Attribution>> {
 	let tenancy = access.tenancy()?;
-	aidash_application::generation::inference::reserve(
+	aidash_application::generation::inference::Attribution::capture(
 		&mut crate::bootstrap::generation_inference_authority_scope(access),
 		Arc::new(crate::bootstrap::generation_inference_repository(
 			store, tenancy,
 		)),
 		run,
 		attempt,
-		window,
-		output,
 	)
 	.await
 	.map_err(Into::into)
 }
 
-pub(crate) async fn reserve_many(
+pub(crate) async fn capture_many(
 	accesses: &mut [&mut Access],
 	store: &Store,
 	run: Uuid,
 	attempt: Uuid,
-	window: usize,
-	output: u32,
-) -> Result<Option<Reservation>> {
+) -> Result<Option<Attribution>> {
 	use aidash_application::ports::generation::inference::GenerationInferenceAuthority;
 	struct Union(Vec<Uuid>);
 	#[async_trait::async_trait]
@@ -54,21 +48,19 @@ pub(crate) async fn reserve_many(
 		access.suspend().await?;
 		requests.extend(current?);
 	}
-	aidash_application::generation::inference::reserve(
+	aidash_application::generation::inference::Attribution::capture(
 		&mut Union(requests.into_iter().collect()),
 		Arc::new(crate::bootstrap::generation_inference_repository(
 			store, tenancy,
 		)),
 		run,
 		attempt,
-		window,
-		output,
 	)
 	.await
 	.map_err(Into::into)
 }
 pub(crate) enum InferenceReservation {
-	Local(Reservation),
+	Local(Attribution),
 	Remote(Box<super::remote::protocol::Reservation>),
 }
 impl InferenceReservation {
@@ -78,12 +70,9 @@ impl InferenceReservation {
 			Self::Remote(reservation) => reservation.settle(response).await,
 		}
 	}
-	/// The request never left this node: refund a local charge whole. A remote
-	/// Home aborts only a dispatch still preparing, so an admitted one settles
-	/// with unknown usage instead of staying reserved.
 	pub(crate) async fn abort(self) -> Result<()> {
 		match self {
-			Self::Local(reservation) => reservation.abort().await.map_err(Into::into),
+			Self::Local(_) => Ok(()),
 			Self::Remote(reservation) => reservation.abort().await,
 		}
 	}

@@ -63,15 +63,15 @@ impl GenerationSettlementScope for Session {
 	async fn reservations(&mut self, attempt: Uuid, digest: &str) -> Result<Vec<ReservedCharge>> {
 		self.scope().reservations(attempt, digest).await
 	}
-	async fn refund_budget(
+	async fn record_usage(
 		&mut self,
 		id: Uuid,
-		refund: i64,
+		tokens: i64,
 		purpose: Purpose,
 		release_call: bool,
 	) -> Result<u64> {
 		self.scope()
-			.refund_budget(id, refund, purpose, release_call)
+			.record_usage(id, tokens, purpose, release_call)
 			.await
 	}
 	async fn request(&mut self, id: Uuid) -> Result<Request> {
@@ -80,13 +80,10 @@ impl GenerationSettlementScope for Session {
 	async fn refund_policy(
 		&mut self,
 		job: &Request,
-		refund: i64,
 		purpose: Purpose,
 		release_call: bool,
 	) -> Result<u64> {
-		self.scope()
-			.refund_policy(job, refund, purpose, release_call)
-			.await
+		self.scope().refund_policy(job, purpose, release_call).await
 	}
 	async fn settle_reservation(
 		&mut self,
@@ -186,10 +183,10 @@ impl GenerationSettlementScope for NativeSettlementScope<'_> {
 			})
 			.collect())
 	}
-	async fn refund_budget(
+	async fn record_usage(
 		&mut self,
 		id: Uuid,
-		refund: i64,
+		tokens: i64,
 		purpose: Purpose,
 		release_call: bool,
 	) -> Result<u64> {
@@ -197,15 +194,15 @@ impl GenerationSettlementScope for NativeSettlementScope<'_> {
 
 		let mut q = Query::update();
 		q.table(Alias::new("generation_budgets"))
-			.value_expr(Alias::new("used_tokens"), Expr::cust("used_tokens-$2"))
-			.and_where(Expr::cust("request_id=$1 AND used_tokens >= $2"));
+			.value_expr(Alias::new("used_tokens"), Expr::cust("used_tokens+$2"))
+			.and_where(Expr::cust("request_id=$1"));
 		if release_call && let Some((counter, _)) = counter(purpose) {
 			q.value_expr(Alias::new(counter), Expr::cust(format!("{counter}-1")))
 				.and_where(Expr::cust(format!("{counter}>0")));
 		}
 		let changed = crate::database::native::query(&q.to_string(PostgresQueryBuilder))
 			.bind(id)
-			.bind(refund)
+			.bind(tokens)
 			.execute(&mut **tx)
 			.await?;
 		Ok(changed.rows_affected())
@@ -233,18 +230,13 @@ impl GenerationSettlementScope for NativeSettlementScope<'_> {
 	async fn refund_policy(
 		&mut self,
 		job: &Request,
-		refund: i64,
 		purpose: Purpose,
 		release_call: bool,
 	) -> Result<u64> {
 		let tx = &mut *self.transaction;
 		let mut q = Query::update();
 		q.table(Alias::new("generation_policies"))
-			.value_expr(
-				Alias::new("allocated_tokens"),
-				Expr::cust("allocated_tokens-$3"),
-			)
-			.and_where(Expr::cust("tenant=$1 AND id=$2 AND allocated_tokens >= $3"));
+			.and_where(Expr::cust("tenant=$1 AND id=$2"));
 		if release_call && let Some((_, limit)) = counter(purpose) {
 			let allocation = match limit {
 				"embedding_call_limit" => "allocated_embedding_calls",
@@ -255,11 +247,12 @@ impl GenerationSettlementScope for NativeSettlementScope<'_> {
 				Expr::cust(format!("{allocation}-1")),
 			)
 			.and_where(Expr::cust(format!("{allocation}>0")));
+		} else {
+			return Ok(1);
 		}
 		let changed = crate::database::native::query(&q.to_string(PostgresQueryBuilder))
 			.bind(&job.tenant)
 			.bind(&job.policy_id)
-			.bind(refund)
 			.execute(&mut **tx)
 			.await?;
 		Ok(changed.rows_affected())

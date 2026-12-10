@@ -75,6 +75,32 @@ impl Adapter<'_> {
 		})
 	}
 
+	async fn validate_goal(&mut self, definition: &Definition) -> Result<()> {
+		if definition.goal.is_none() {
+			return Ok(());
+		}
+		let tenant = tenant(self.access);
+		let entry = crate::apps::identity::services::catalog::entry(
+			self.access,
+			&definition.agent,
+			"agent.execute",
+		)
+		.await?;
+		let pinned: Option<EntityRef> = serde_json::from_value(entry.config["model"].clone())?;
+		let working = definition
+			.task_model
+			.as_ref()
+			.map(|selection| &selection.model)
+			.or(pinned.as_ref());
+		crate::apps::identity::repositories::goal_judge::validate_window(
+			&mut **self.access.tx,
+			&tenant,
+			definition.goal.as_deref(),
+			working,
+		)
+		.await
+	}
+
 	/// Opens a Duty's own Thread at `place`, created by the Requester, with
 	/// the Duty's title and its mission as the first message, as a person's
 	/// request is in a Thread a person opens, followed by `note`.
@@ -413,6 +439,7 @@ impl DutyScope for Adapter<'_> {
 		Ok(())
 	}
 	async fn insert(&mut self, duty: &Duty) -> aidash_application::Result<()> {
+		self.validate_goal(&duty.definition).await?;
 		let tenant = tenant(self.access);
 		repository::insert(&mut *self.access.tx, &tenant, duty).await?;
 		// Every script version is kept with its author and time (#1011).
@@ -442,6 +469,13 @@ impl DutyScope for Adapter<'_> {
 	async fn save(&mut self, duty: &Duty) -> aidash_application::Result<()> {
 		let tenant = tenant(self.access);
 		let before = repository::load(&mut *self.access.tx, &tenant, duty.id, false).await?;
+		if before.as_ref().is_none_or(|before| {
+			before.definition.goal != duty.definition.goal
+				|| before.definition.task_model != duty.definition.task_model
+				|| before.definition.agent != duty.definition.agent
+		}) {
+			self.validate_goal(&duty.definition).await?;
+		}
 		repository::save(&mut *self.access.tx, &tenant, duty).await?;
 		let author = self.subject().to_owned();
 		crate::apps::workspaces::repositories::duty_scripts::save_versions(

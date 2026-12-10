@@ -150,18 +150,15 @@ impl GenerationLifecycleScope for Scope {
 	async fn unused(
 		&mut self,
 		job: &Request,
-	) -> aidash_application::Result<(i64, aidash_domain::generation::policy::Allowances)> {
+	) -> aidash_application::Result<aidash_domain::generation::policy::Allowances> {
 		self.lifecycle().unused(job).await
 	}
 	async fn release_policy(
 		&mut self,
 		job: &Request,
-		unused: i64,
 		unused_calls: &aidash_domain::generation::policy::Allowances,
 	) -> aidash_application::Result<()> {
-		self.lifecycle()
-			.release_policy(job, unused, unused_calls)
-			.await
+		self.lifecycle().release_policy(job, unused_calls).await
 	}
 	async fn mark_quota_released(&mut self, job: &Request) -> aidash_application::Result<()> {
 		self.lifecycle().mark_quota_released(job).await

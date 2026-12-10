@@ -54,8 +54,6 @@ fn limits() -> TestLimits {
 	TestLimits {
 		tenant: "tenant".into(),
 		max_input_bytes: 1024,
-		max_output_tokens: 256,
-		max_total_tokens: 1024,
 		max_steps: 2,
 		max_duration_secs: 30,
 		max_concurrent: 2,
@@ -277,7 +275,7 @@ async fn limit_changes_are_authorized_then_validated_within_the_ceilings(
 	match boundary {
 		"subject" => r.allowed = false,
 		"fields" => r.field_valid = false,
-		"budget" => input.max_total_tokens = 64,
+		"budget" => input.max_steps = 0,
 		_ => r.ceilings.max_concurrent = 1,
 	}
 	let result = set_limits(&r, "tenant".into(), input).await;

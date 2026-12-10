@@ -56,8 +56,7 @@ async fn generated_execution_reports_charged_usage_and_releases_unused_quota_ove
 	template["capabilities"] = json!(["generation.fixture"]);
 	let spec = json!({"enabled":true,"template":template,
 		"permissions":{"roles":[],"groups":[],"attributes":{}},"approval_required":false,
-		"limits":{"max_agents":2,"max_concurrent":2,"max_depth":2,"token_budget":400000,
-			"tokens_per_agent":200000,"lifetime_seconds":3600}});
+		"limits":{"max_agents":2,"max_concurrent":2,"max_depth":2,"lifetime_seconds":3600}});
 	assert_json(
 		fixture
 			.subject
@@ -124,11 +123,11 @@ async fn generated_execution_reports_charged_usage_and_releases_unused_quota_ove
 	provision::reconcile(&app.runtime).await.unwrap();
 	provision::reconcile(&app.runtime).await.unwrap();
 
-	// Assert the HTTP projection and native records agree on the bounded refund.
+	// Assert the HTTP projection and native records agree on the actual provider usage.
 	let usage = assert_json(fixture.subject.get(&usage_path).await.unwrap(), 200);
 	assert_eq!(
 		usage,
-		json!({"token_limit":200000,"used_tokens":19,"inference_attempts":1,
+		json!({"used_tokens":19,"inference_attempts":1,
 		"embedding_call_limit":0,"embedding_calls":0,})
 	);
 	let requests = assert_json(
@@ -149,7 +148,7 @@ async fn generated_execution_reports_charged_usage_and_releases_unused_quota_ove
 			.unwrap(),
 		200,
 	);
-	assert_eq!(policies[0]["allocated_tokens"], 19);
+	assert!(policies[0].get("allocated_tokens").is_none());
 	let mut db = app.database.lease.handle();
 	let attempts = GenerationUsage::objects()
 		.all()
@@ -157,7 +156,6 @@ async fn generated_execution_reports_charged_usage_and_releases_unused_quota_ove
 		.await
 		.unwrap();
 	assert_eq!(attempts.len(), 1);
-	assert_eq!(attempts[0].reserved_tokens, 132096);
 	assert_eq!(attempts[0].reported_tokens, Some(19));
 	let budgets = GenerationBudget::objects()
 		.all()

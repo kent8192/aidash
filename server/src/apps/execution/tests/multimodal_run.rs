@@ -2171,7 +2171,7 @@ async fn live_openrouter_thread_attachment(
 	model.config["model_id"] = json!(live_media_model());
 	model.config["modalities"] = json!(["text", "image", "audio"]);
 	model.config["streaming"] = json!(false);
-	model.config["max_output_tokens"] = json!(256);
+	model.config["provider_max_output_tokens"] = json!(256);
 	model.config["media_routes"] = json!([{"tag":std::env::var("AIDASH_LIVE_MEDIA_ROUTE").unwrap_or_else(|_| "google-vertex/us".into()), "formats":["image/png", "wav"], "source":"live-test", "verified_at":chrono::Utc::now() - chrono::Duration::minutes(1), "expires_at":chrono::Utc::now() + chrono::Duration::hours(1)}]);
 	let (status, body) = common::post(&app, &token, "/api/registry", json!(model)).await;
 	assert_eq!(status, 200, "{body}");

@@ -30,7 +30,7 @@ fn request(projection: RequestProjection, events: u32) -> ModelRequest {
 		window: usize::MAX,
 		instructions: "Follow the task",
 		tools: &tools(),
-		max_output_tokens: 64,
+		reply_room: 64,
 		projection: &projection,
 		estimate: Default::default(),
 	}

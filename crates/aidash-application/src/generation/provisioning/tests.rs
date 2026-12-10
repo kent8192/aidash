@@ -400,7 +400,6 @@ impl GenerationActivationScope for Session {
 			revision: 99,
 			spec,
 			generated_count: 1,
-			allocated_tokens: 10000,
 			allocated_embedding_calls: 0,
 		})
 	}

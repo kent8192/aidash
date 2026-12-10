@@ -21,8 +21,6 @@ pub struct GenerationUsage {
 		db_index = false
 	)]
 	pub run: ForeignKeyField<crate::apps::execution::models::Run>,
-	#[field]
-	pub reserved_tokens: i64,
 	#[field(null = true)]
 	pub reported_tokens: Option<i64>,
 	#[field(auto_now_add = true)]

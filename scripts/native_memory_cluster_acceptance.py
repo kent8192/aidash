@@ -100,7 +100,7 @@ class NativeMemory(RemoteMemory):
                 "model_result_days": 7, "backup_days": 7, "purge_after_seconds": 60, "purge_batch": 32, "max_unit_records": 128, "max_model_operations": 1024},
             "bounds": {"max_unit_bytes": 8192, "max_input_bytes": 32768, "max_units": 16, "max_candidates": 8, "max_entities": 8,
                 "max_evidence": 8, "max_links": 8, "max_graph_hops": 3, "max_graph_visits": 32, "max_results": 4, "max_context_tokens": 16384,
-                "max_model_calls": 4, "max_model_tokens": 32768, "max_cost_micros": 10000, "max_retries": 2, "max_call_seconds": 30},
+                "max_model_calls": 4, "max_retries": 2, "max_call_seconds": 30},
             "semantic_link_min_similarity_millionths": 700000, "learn_from_runs": False, "maintain_observations": False, "refresh_mental_models": False}}
         # Aidash assigns Tenant names, so each Deployment's Tenant is created first.
         self.tenants = [self.nodes[node]["tenant"] for node in range(2)]
@@ -123,7 +123,7 @@ class NativeMemory(RemoteMemory):
             peer = self.issue_credential(node, self.tenants[node], PEER_SUBJECT)
             self.ok(self.administer(node, f"/api/authorization/{self.tenants[node]}/peer-mappings", {"node": self.nodes[node]["node"], "source_node": self.nodes[1 - node]["address"], "source_subject": "alice", "credential_id": peer["credential"]["id"], "enabled": True, "expected_revision": 0}))
             for kind, name, config in [
-                ("model", "model", {"provider": "openai_compatible", "model_id": "fixture", "endpoint": "http://provider:8080/v1", "context_window": 128000, "max_output_tokens": 4096, "modalities": ["text"], "cost": {}}),
+                ("model", "model", {"provider": "openai_compatible", "model_id": "fixture", "endpoint": "http://provider:8080/v1", "context_window": 128000, "provider_max_output_tokens": 4096, "modalities": ["text"], "cost": {}}),
                 ("embedding", "home-embedding", self.embedding), ("reranker", "native-reranker", {"provider": "rrf"}),
                 ("tokenizer", "native-tokenizer", {"provider": "utf8_upper_bound"}), ("memory", "native-memory", policy),
                 ("source", "native-shared", {"memory": self.memory, "scope": "workspace", "max_tokens": 16384}),
@@ -134,7 +134,7 @@ class NativeMemory(RemoteMemory):
             learning["policy"]["learn_from_runs"] = True
             # Learning reads the whole Run row, whose binding snapshot alone is
             # about 60 KB, and counts every input byte as a model token (#832).
-            learning["policy"]["bounds"].update({"max_input_bytes": 262144, "max_model_tokens": 524288})
+            learning["policy"]["bounds"].update({"max_input_bytes": 262144})
             self.register(node, "memory", "native-learning-memory", learning)
             self.register(node, "agent", "learning", {"model": reference("model"), "instructions": "Report fixture failures with their actual verification status / 検証状態を保持する",
                 "bindings": [binding("memory", self.learning_memory)], "remove_default": ["file_search", "file_read", "memory_mutate"]}, ["native-learning-ordinary"])
@@ -271,7 +271,7 @@ class NativeMemory(RemoteMemory):
             template = copy.deepcopy(self.entries[0]["learning"])
             template["capabilities"] = [capability]
             spec = {"enabled": True, "template": template, "approval_required": False, "permissions": {"roles": [], "groups": [], "attributes": {}},
-                "limits": {"max_agents": 4, "max_concurrent": 4, "max_depth": 4, "token_budget": 4000000, "tokens_per_agent": 800000, "lifetime_seconds": 3600},
+                "limits": {"max_agents": 4, "max_concurrent": 4, "max_depth": 4, "lifetime_seconds": 3600},
                 "embedding": {"provider": ref(self.entries[0]["home-embedding"]), "calls_per_agent": 10, "call_budget": 40}}
             # Agent Generation is Tenant content (#484). The base `user` sends the spec unchanged.
             self.ok(super().user(0, f"/api/generation/{self.tenants[0]}/policies/{name}", {"expected_revision": 0, "spec": spec}))

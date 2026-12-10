@@ -127,14 +127,10 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 			Some(_) => deferred::Deferred::new(&snapshot, Some(&job.plugin_tools))?,
 			None => None,
 		};
-		if exceeds_limits(
-			&request,
-			limits,
-			*context_window,
-			input_tokens,
-			output_tokens,
-			0,
-		) {
+		if request
+			.fit_output(*context_window, job.request.max_output_tokens as usize)
+			.is_err() || exceeds_limits(&request, limits, *context_window, 0)
+		{
 			error = Some("test context exceeds configured input or model window limit".into());
 			break;
 		}
@@ -142,19 +138,6 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 		input_tokens = input_tokens.saturating_add(response.input_tokens);
 		output_tokens = output_tokens.saturating_add(response.output_tokens);
 		usage_complete &= response.usage_complete;
-		if !response.usage_complete {
-			error =
-				Some("provider usage is incomplete; test token limits cannot be verified".into());
-			break;
-		}
-		if output_tokens > limits.max_output_tokens as u64 {
-			error = Some("test output token limit exceeded by model response".into());
-			break;
-		}
-		if input_tokens.saturating_add(output_tokens) > limits.max_total_tokens as u64 {
-			error = Some("test total token limit exceeded by model response".into());
-			break;
-		}
 		conversation.push(
 			json!({"role":"assistant","content":response.text,"tool_calls":response.tool_calls}),
 		);
@@ -198,14 +181,7 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 						let mut next_data = data.clone();
 						next_data["conversation"] = json!(retained);
 						next.context = ModelContext::native_data(&next_data);
-						!exceeds_limits(
-							&next,
-							limits,
-							*context_window,
-							input_tokens,
-							output_tokens,
-							reserve,
-						)
+						!exceeds_limits(&next, limits, *context_window, reserve)
 					};
 					discoverable.evaluate(binding, &call, &mut session.state, step, &fits)?
 				}
@@ -298,12 +274,6 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 			}
 			break;
 		}
-		if output_tokens >= limits.max_output_tokens as u64 {
-			error = Some("test output token limit reached".into());
-			break;
-		}
-		request.max_output_tokens =
-			(limits.max_output_tokens as u64 - output_tokens).min(u32::MAX as u64) as u32;
 		data["conversation"] = json!(conversation);
 		request.context = ModelContext::native_data(&data);
 		// Load/Unload results of this response shape the next request.
@@ -429,18 +399,15 @@ fn exceeds_limits(
 	request: &ModelRequest,
 	limits: &TestLimits,
 	context_window: usize,
-	input_tokens: u64,
-	output_tokens: u64,
 	reserve: usize,
 ) -> bool {
-	let estimated = request.estimated_total_tokens().saturating_add(reserve);
+	let estimated = request
+		.estimated_total_tokens()
+		.saturating_sub(request.max_output_tokens as usize)
+		.saturating_add(reserve);
 	request.model_input_body().map_or(true, |body| {
 		body.to_string().len().saturating_add(reserve) > limits.max_input_bytes as usize
-	}) || estimated > context_window
-		|| input_tokens
-			.saturating_add(output_tokens)
-			.saturating_add(estimated as u64)
-			> limits.max_total_tokens as u64
+	}) || estimated >= context_window
 }
 
 /// A runtime deadline is classified from durable evidence, never inferred as a safe retry.

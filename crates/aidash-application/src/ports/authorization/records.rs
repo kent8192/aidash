@@ -36,6 +36,8 @@ pub trait ThreadRecordScope: Send {
 	async fn track(&mut self, snapshot: &ThreadSnapshot) -> Result<()>;
 }
 pub struct ChildTaskRecord {
+	pub outcome: Option<aidash_domain::goal::TaskOutcome>,
+	pub outcome_reason: Option<String>,
 	pub revision: i64,
 	pub id: Uuid,
 	pub title: String,

@@ -29,7 +29,6 @@ pub fn settings_for(database_url: &str) -> ProjectSettings {
 				.with_value("keyless_endpoints", json!({}))
 				.with_value("tenancy", json!({}))
 				.with_value("demo_data", json!({}))
-				.with_value("plan_connections", json!({}))
 				.with_value("research_providers", json!({}))
 				.with_value("preview", json!({}))
 				.with_value("preview_limits", json!({}))

@@ -80,7 +80,6 @@ pub fn valid_sampling_rule(target: &str, effect: crate::approval_rules::RuleEffe
 pub struct InteractionLimits {
 	pub human_wait_seconds: u64,
 	pub continuation_sends: u32,
-	pub sampling_tokens: u32,
 }
 impl Default for InteractionLimits {
 	fn default() -> Self {
@@ -89,7 +88,6 @@ impl Default for InteractionLimits {
 			// week (#1009, ADR 0141); a Run's approval wait still bounds it.
 			human_wait_seconds: 7 * 86_400,
 			continuation_sends: 10,
-			sampling_tokens: 4096,
 		}
 	}
 }
@@ -523,7 +521,6 @@ mod tests {
 		let limits = InteractionLimits {
 			human_wait_seconds: 60,
 			continuation_sends: 2,
-			..Default::default()
 		};
 		let form = InputRequest {
 			method: "elicitation/create".into(),

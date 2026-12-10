@@ -78,6 +78,20 @@ fn builtin_memory_algorithms_are_internal_but_custom_provider_roles_are_dependen
 			.iter()
 			.any(|(_, kind)| kind == "reranker" || kind == "tokenizer")
 	);
+	let mut pinned = entry.clone();
+	pinned.config["policy"]["bounds"]["max_model_tokens"] = json!(65_536);
+	pinned.config["policy"]["bounds"]["max_cost_micros"] = json!(1_000_000);
+	assert_eq!(
+		definition_references(&identity, &pinned).unwrap(),
+		references
+	);
+	pinned.config["policy"]["bounds"]["max_cost_micros"] = json!(99);
+	assert!(
+		definition_references(&identity, &pinned)
+			.unwrap()
+			.iter()
+			.any(|(_, kind)| kind == "tokenizer")
+	);
 	let mut custom = entry.clone();
 	custom.id = "tenant.memory".into();
 	let references = definition_references(&identity, &custom).unwrap();
@@ -171,7 +185,14 @@ fn normalization_records_trusted_origins_and_keeps_required_tools() {
 			.iter()
 			.filter(|b| b.origin == BindingOrigin::Required && b.binding.kind == BindingKind::Tool)
 			.count(),
-		2
+		3
+	);
+	assert!(
+		normalized
+			.iter()
+			.any(|b| b.origin == BindingOrigin::Required
+				&& b.binding.kind == BindingKind::Tool
+				&& b.binding.target.id == "aidash.task_outcome")
 	);
 	assert_eq!(
 		normalized

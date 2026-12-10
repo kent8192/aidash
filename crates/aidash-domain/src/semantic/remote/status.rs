@@ -51,7 +51,6 @@ pub struct Provenance {
 #[schemars(rename = "RemoteSemanticAllowance")]
 pub struct Allowance {
 	pub request_id: Uuid,
-	pub token_limit: i64,
 	pub used_tokens: i64,
 	pub embedding_call_limit: i64,
 	pub embedding_calls: i64,

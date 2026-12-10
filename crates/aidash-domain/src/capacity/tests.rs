@@ -5,6 +5,7 @@ fn limits(retained: Option<u64>, scratch: Option<u64>) -> CapacityLimits {
 	CapacityLimits {
 		retained_bytes: retained,
 		scratch_capacity_bytes: scratch,
+		..Default::default()
 	}
 }
 
@@ -40,7 +41,11 @@ fn a_tenant_override_comes_first_and_unset_means_no_limit(
 	};
 	assert_eq!(
 		CapacityLimits::effective(&tenant, &deployment, &fallback),
-		expected
+		CapacityLimits {
+			completion_attachment_files: Some(DEFAULT_COMPLETION_ATTACHMENT_FILES),
+			completion_attachment_bytes: Some(DEFAULT_COMPLETION_ATTACHMENT_BYTES),
+			..expected
+		}
 	);
 }
 
@@ -92,4 +97,24 @@ fn a_write_is_measured_against_the_volume_percentage(
 		passes_percent(total, available, additional, percent),
 		passes
 	);
+}
+
+#[test]
+fn completion_attachment_refusals_name_the_setting() {
+	let limits = CapacityLimits {
+		completion_attachment_files: Some(2),
+		completion_attachment_bytes: Some(10),
+		..Default::default()
+	};
+	let files = limits.check_completion_attachments(3, 0).unwrap_err();
+	assert!(
+		files.to_string().contains("completion_attachment_files"),
+		"{files}"
+	);
+	let bytes = limits.check_completion_attachments(1, 11).unwrap_err();
+	assert!(
+		bytes.to_string().contains("completion_attachment_bytes"),
+		"{bytes}"
+	);
+	assert!(limits.check_completion_attachments(2, 10).is_ok());
 }

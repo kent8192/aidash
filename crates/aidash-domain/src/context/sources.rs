@@ -164,8 +164,8 @@ impl RetrievalKey {
 
 /// The Run-fixed semantic budget of a Run step, in bytes. The caller
 /// caps it by the request's remaining headroom.
-pub fn semantic_retrieval_budget(window: usize, max_output_tokens: u32) -> usize {
-	window.saturating_sub(max_output_tokens as usize) / 8
+pub fn semantic_retrieval_budget(window: usize, reply_room: u32) -> usize {
+	window.saturating_sub(reply_room as usize) / 8
 }
 
 #[cfg(test)]

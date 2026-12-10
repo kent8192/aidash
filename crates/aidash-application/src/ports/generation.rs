@@ -19,9 +19,8 @@ pub mod settlement;
 
 pub mod reservation;
 
-pub mod inference;
-
 pub mod embedding;
+pub mod inference;
 
 pub mod protocol;
 

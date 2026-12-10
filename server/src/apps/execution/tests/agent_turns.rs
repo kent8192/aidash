@@ -151,8 +151,8 @@ impl Scenario {
 			.count()
 	}
 
-	/// Worker passes until the Run is terminal or waits for a person. A pass
-	/// runs first, so a stored answer is taken up before the state is read.
+	/// Worker passes until the Run is terminal, waits for a person, or parks at
+	/// an outage. A pass runs first so it can take up a stored answer.
 	async fn drive(&self) -> Run {
 		for _ in 0..40 {
 			self.worker.worker_once().await.unwrap();
@@ -161,7 +161,7 @@ impl Scenario {
 				run.phase(),
 				RunPhase::Completed | RunPhase::Failed | RunPhase::Cancelled
 			) || matches!(&run.state, RunState::Waiting(wait)
-				if matches!(wait.as_ref(), WaitingState::Human { .. }))
+				if matches!(wait.as_ref(), WaitingState::Human { .. } | WaitingState::Outage { .. }))
 			{
 				return run;
 			}
@@ -269,6 +269,137 @@ async fn a_met_goal_completes_the_task_and_an_absent_goal_needs_no_judge(
 	s.cleanup().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_later_shell_call_that_quotes_the_required_command_cannot_clear_its_failure(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let provider = provider(|_| answer("Done."), |_| verdict("met", "Done"));
+	let s = Scenario::new(fixture, provider, Some("Run `cargo test` successfully")).await;
+	let run = s.run().await;
+	let base = chrono::Utc::now();
+	for (command, exit_code, created_at) in [
+		("cargo test", 1, base),
+		("echo 'cargo test'", 0, base + chrono::TimeDelta::seconds(1)),
+	] {
+		let id = Uuid::new_v4();
+		let insert = Query::insert()
+			.into_table(Alias::new("core_operations"))
+			.columns(
+				[
+					"id",
+					"area_id",
+					"run_id",
+					"credential_id",
+					"tenant",
+					"principal",
+					"request_key",
+					"digest",
+					"kind",
+					"state",
+					"epoch",
+					"generation",
+					"revision",
+					"policy_revision",
+					"subjects",
+					"input",
+					"result",
+					"created_at",
+				]
+				.map(Alias::new),
+			)
+			.values_expr(vec![
+				Expr::value(id).into(),
+				Expr::value(Uuid::new_v4()).into(),
+				Expr::value(run.id).into(),
+				Expr::value(Uuid::new_v4()).into(),
+				Expr::value("acme").into(),
+				Expr::value("agent").into(),
+				Expr::value(id.to_string()).into(),
+				Expr::value("fixture").into(),
+				Expr::value("shell").into(),
+				Expr::value("completed").into(),
+				Expr::value(1_i64).into(),
+				Expr::value(1_i64).into(),
+				Expr::value(1_i64).into(),
+				Expr::value(1_i64).into(),
+				Expr::value(json!([])).into(),
+				Expr::value(json!({"command":command})).into(),
+				Expr::value(json!({"exit_code":exit_code})).into(),
+				Expr::value(created_at).into(),
+			])
+			.unwrap()
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&insert)
+			.execute(s.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	let waiting = s.drive().await;
+	let record = waiting
+		.context
+		.goal_judging
+		.last
+		.as_ref()
+		.expect("system Goal verdict");
+	assert_eq!(record.judgment.verdict, Verdict::NotYet);
+	assert!(
+		record
+			.judgment
+			.reason
+			.contains("`cargo test` exited with code 1")
+	);
+	assert_eq!(s.judge_calls(), 0);
+	assert!(matches!(&waiting.state, RunState::Waiting(wait)
+		if matches!(wait.as_ref(), WaitingState::Human { .. })));
+	s.cleanup().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn replaying_a_failed_completion_preserves_its_failure(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::{TaskStatus, deliverable::Completion};
+	use aidash_server::federation::Home;
+
+	let provider = provider(|_| answer("Done."), |_| verdict("met", "Done"));
+	let s = Scenario::new(fixture, provider, None).await;
+	let run = s.run().await;
+	let task = s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap();
+	s.f.store
+		.transition(
+			&TEST_FIXTURE,
+			task.id,
+			task.revision,
+			task.owner.as_deref().unwrap(),
+			TaskStatus::Running,
+		)
+		.await
+		.unwrap();
+
+	let key = run.completion_key();
+	let mut completion = Completion::new(task.id, &key, "Publish failed".into(), None);
+	completion.harness_failure = Some("Drive publication failed".into());
+	let home = Home::new(s.f.clone(), run);
+	let committed = home.complete(&key, &completion, &[]).await.unwrap();
+	let replay = home.complete(&key, &completion, &[]).await.unwrap();
+
+	assert_eq!(replay, committed);
+	assert!(replay.failed());
+	assert_eq!(
+		s.f.store.task(&TEST_FIXTURE, task.id).await.unwrap().status,
+		TaskStatus::Failed
+	);
+	s.cleanup().await;
+}
+
 /// Three `not_yet` verdicts without a tool call between them stop the Run and
 /// ask a person: the Goal feedback was shown to the model each time. After the
 /// person answers, a `met` verdict completes the Task.
@@ -300,7 +431,7 @@ async fn three_not_yet_verdicts_ask_a_person_and_the_answer_lets_the_run_finish(
 	assert_eq!(s.judge_calls(), 3, "{waiting:?}");
 	let prompt = s.prompt(&waiting).await;
 	assert!(
-		prompt.contains("returned not yet met three times"),
+		prompt.contains("judged not yet met three times"),
 		"{prompt}"
 	);
 	// The last working request carried the judge's guidance as Goal feedback.
@@ -335,25 +466,23 @@ async fn three_not_yet_verdicts_ask_a_person_and_the_answer_lets_the_run_finish(
 }
 
 /// A judge that cannot answer twice asks a person with the retry detail; the
-/// Run does not complete on the working model's claim. Answering the person
-/// lets the next judgment finish the Task.
+/// Run does not complete on the working model's claim. The judge tries again
+/// after the person answers.
 #[rstest::rstest]
-#[case::unavailable("unavailable")]
-#[case::invalid_json("invalid")]
+#[case::server_error(true)]
+#[case::invalid_json(false)]
 #[tokio::test]
 async fn a_judge_that_fails_twice_asks_a_person(
-	#[case] failure: &str,
+	#[case] server_error: bool,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let failure = failure.to_owned();
 	let provider = provider(
 		|_| answer("Everything is done."),
 		move |_| {
-			if failure == "unavailable" {
-				MockResponse::json(json!({"error":{"message":"judge unavailable"}}))
-					.with_status(500)
+			if server_error {
+				MockResponse::json(json!({"error":{"message":"judge failed"}})).with_status(500)
 			} else {
 				answer("not a judgment")
 			}
@@ -368,10 +497,7 @@ async fn a_judge_that_fails_twice_asks_a_person(
 	);
 	assert_eq!(s.judge_calls(), 2, "the judge is retried once: {waiting:?}");
 	let prompt = s.prompt(&waiting).await;
-	assert!(
-		prompt.contains("could not give a verdict after retrying"),
-		"{prompt}"
-	);
+	assert!(prompt.contains("could not give a verdict"), "{prompt}");
 	assert_eq!(s.working_calls(), 1, "{waiting:?}");
 	s.answer(&waiting, json!({"answer":"Use the report in the Thread"}))
 		.await;
@@ -385,6 +511,45 @@ async fn a_judge_that_fails_twice_asks_a_person(
 	);
 	assert_eq!(s.judge_calls(), 4, "{again:?}");
 	assert_eq!(again.phase(), RunPhase::Waiting);
+	s.cleanup().await;
+}
+
+/// An unavailable Goal judge waits for the shared Provider probe, then resumes
+/// judgment with the working model's existing answer.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_goal_judge_waits_for_a_shared_provider_outage_to_recover(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let provider = provider(
+		|_| answer("The report is published."),
+		|attempt| {
+			if attempt == 0 {
+				MockResponse::json(json!({"error":{"message":"judge unavailable"}}))
+					.with_status(503)
+			} else {
+				verdict("met", "the transcript shows the published report")
+			}
+		},
+	);
+	let s = Scenario::new(fixture, provider, Some("Publish the report")).await;
+	let mut waiting = s.drive().await;
+	assert!(
+		matches!(&waiting.state, RunState::Waiting(wait)
+			if matches!(wait.as_ref(), WaitingState::Outage { service, cause, .. }
+				if service == "Provider" && cause.as_deref() == Some("unavailable"))),
+		"{waiting:?}"
+	);
+	assert_eq!(s.judge_calls(), 1);
+	assert_eq!(s.working_calls(), 1);
+	common::advance_provider_retry(&s.f.store, &mut waiting, false).await;
+
+	let run = s.drive().await;
+	assert_eq!(run.phase(), RunPhase::Completed, "{run:?}");
+	assert_eq!(s.judge_calls(), 2);
+	assert_eq!(s.working_calls(), 1);
 	s.cleanup().await;
 }
 

@@ -9,18 +9,18 @@ Use `POST /api/generation/{tenant}/policies/{id}` with `expected_revision` (zero
 - `enabled`, `approval_required` and `template`, an ordinary Agent Registry entry.
 - `free_form` (optional): lets an Agent write the generated agent itself through `task_assign`'s `draft`: its instructions, an optional name, a model and tools or Skills. `any_approved` allows anything already Catalog-approved for the Node; otherwise only the listed `components`. The template supplies whatever the draft leaves out, and every pick still passes the Catalog Approval checks (#1012, ADR 0143).
 - `permissions`: existing role/group IDs and generated subject attributes.
-- `limits`: optionally `max_agents`, `max_concurrent`, `max_depth`, `token_budget`, `tokens_per_agent` and `lifetime_seconds`. Each is absent unless a person sets it, and absent means no limit (#1012, ADR 0143): without `lifetime_seconds` a generated agent lasts as long as its Task, and without token limits money Budgets limit what generated agents spend (decision 41). Token limits stay at most 10^12, and `token_budget` needs `tokens_per_agent`, which is reserved against it. Neither an Approval Mode nor an allow rule approves a generated definition: with `approval_required` a person always decides each request.
+- `limits`: optionally `max_agents`, `max_concurrent`, `max_depth` and `lifetime_seconds`. Each is absent unless a person sets it, and absent means no limit (#1012, ADR 0143): without `lifetime_seconds` a generated agent lasts as long as its Task and money Budgets govern recorded spend. Neither an Approval Mode nor an allow rule approves a generated definition: with `approval_required` a person always decides each request.
 - Optional `embedding`: an approved embedding `provider` reference, `calls_per_agent` and total `call_budget`. Omitting it forbids embedding calls under that generated authority.
 
 All referenced components must already be approved in that tenant's catalog. The model must be selected explicitly; generation does not route between models. Policies and immutable revisions are stored alongside their actor and quota counters. A request pins its definition and permission specification to the policy revision; later changes affect new requests. Disabling the policy prevents further activation and generated execution at the next authority boundary. An unchanged policy can still be disabled after one of its components is revoked; re-enabling or changing its definition requires all current approvals again.
 
-`POST /api/generation/{tenant}/tasks/{task_id}/assign` accepts `policy_id` and a nonempty `reason`. It first discovers a matching approved, executable ordinary agent. Otherwise it reserves a generated definition, concurrency slot and token allowance atomically. The worker's `task_assign` tool exposes the same operation with its inherited tenant identity. Deployment Administrator credentials cannot originate a generation request; use a tenant subject credential.
+`POST /api/generation/{tenant}/tasks/{task_id}/assign` accepts `policy_id` and a nonempty `reason`. It first discovers a matching approved, executable ordinary agent. Otherwise it reserves a generated definition and concurrency slot atomically. The worker's `task_assign` tool exposes the same operation with its inherited tenant identity. Deployment Administrator credentials cannot originate a generation request; use a tenant subject credential.
 
 The task's durable origin chain is inherited even when its root user submits the request through the API. Generated depth is derived from trusted ancestor records. The configured permissions and every originating subject must allow execution; a child cannot remove a parent's denial. Generated definitions cannot be executed through the legacy unscoped path.
 
 ### Reuse within the root person's chains
 
-A generated agent works on the Task it was generated for and, while it is live, in any other chain of the same root person, including the Duties that person requests (#1012 decision 49). `task_assign` (and `POST .../tasks/{task}/assign`) reuses a matching live generated agent of the caller's root person before it would generate another, and `task_delegate` may name one; the agent's request is share-locked while the assignment commits. A Duty may be staffed with one only by the person whose chain generated it. Anyone else is refused: they need a person's Catalog Approval of an agent of their own. A request that arrived from another Node (a foreign Task) stays bound to the Task it was prepared for. Every Run that reuses the agent draws on the one `tokens_per_agent` allowance its request reserved, if its policy set one, and on the Budgets of the root person's chains; reuse reserves no new definition, slot or allowance.
+A generated agent works on the Task it was generated for and, while it is live, in any other chain of the same root person, including the Duties that person requests (#1012 decision 49). `task_assign` (and `POST .../tasks/{task}/assign`) reuses a matching live generated agent of the caller's root person before it would generate another, and `task_delegate` may name one; the agent's request is share-locked while the assignment commits. A Duty may be staffed with one only by the person whose chain generated it. Anyone else is refused: they need a person's Catalog Approval of an agent of their own. A request that arrived from another Node (a foreign Task) stays bound to the Task it was prepared for. Every Run that reuses the agent draws on the Budgets of the root person’s chains. Reuse occupies its existing slot.
 
 A generated agent stays live while any chain of its root person uses it: an unfinished Run of any of their Tasks, or a Duty of theirs that names it and has not stopped for good (a paused Duty counts, so resuming it works). When the Run it was generated for ends and nothing else uses it, the reconciler retires it as before: the request completes, the generated subject is disabled and its Catalog Approval is retired. A lifetime, when the policy sets one, ends it whether or not it is used. Stopping or expiring the request cancels every Run that uses it, on any Task.
 
@@ -36,7 +36,7 @@ A running request is `ACTIVE`, and stays so while another chain of its root pers
 
 ## Dashboard
 
-Open **Agent generation** with a tenant subject credential to manage that tenant; a Deployment Administrator has no Tenant authority over it (ADR 0102). Create or edit a policy using the model, tool and skill selectors, role/group IDs, permission attributes and numeric limits. The list shows each policy revision, lifetime definition count and allocated token/call allowances, with enable/disable controls. Compaction and embedding selectors use tenant-approved providers and expose per-agent and total call limits.
+Open **Agent generation** with a tenant subject credential to manage that tenant; a Deployment Administrator has no Tenant authority over it (ADR 0102). Create or edit a policy using the model, tool and skill selectors, role/group IDs, permission attributes and numeric limits. The list shows each policy revision, lifetime definition count and allocated embedding calls, with enable/disable controls. Compaction and embedding selectors use tenant-approved providers and expose per-agent and total call limits.
 
 On an open task, choose **Assign with policy** and record the reason. The generation page shows pending, running and terminal requests. Before approval, its detail view loads the immutable request-time policy snapshot, including permissions and limits; a later policy edit cannot change the displayed approval target. Approve, deny, stop and archive actions require a recorded reason. The same view shows charged tokens, inference attempts, embedding calls/limits, origin chain, definition and lifecycle history. Archiving retains the record and task journals. Controls and responsive layouts support Japanese and English.
 
@@ -57,9 +57,7 @@ Ordinary thread, task, Registry, model, tool and execution permissions are also 
 
 ## Budget contract
 
-The token budget, when a policy sets one, covers inference input/output and embedding input tokens, not monetary or arbitrary external-tool spending; money is limited by [Budgets](features/budgets.md). Each generated definition reserves `tokens_per_agent` against its policy. A policy without `tokens_per_agent` records an unbounded limit (10^15 tokens) for each agent and reserves nothing against the policy. Every model attempt first commits a conservative reservation of the approved context window plus the model's catalog maximum output, charging all generated ancestors as well as the generated executor. This prevents ordinary child agents from escaping an ancestor's token allowance.
-
-Successful, complete, positive and bounded provider usage refunds unused reservation. Reported usage is the OpenRouter response's `prompt_tokens` plus `completion_tokens`. Prompt-cache reads and writes are breakdowns of `prompt_tokens` (`prompt_tokens_details`) and are never added again. Each Inference Attempt's Usage Record (`inference_usage`) stores those breakdowns separately, together with the provider cost and Aidash's request estimate; values the provider did not report stay unknown rather than zero. The provider cost is converted from its raw decimal text, never through binary floating point. An attempt still dispatched when another worker recovers the Run's lease becomes `unknown`. Missing, invalid or uncertain usage remains charged in full. Crashes and failed attempts retain their reservation; a retry requires a new reservation. Request bytes must fit the reserved context window before provider I/O. These checks assume the approved provider honors its declared model limits; out-of-contract usage is an execution error and does not refund allowance.
+Each completed provider call records its reported tokens for the generated executor and its distinct generated ancestors. Money Budgets apply Soft and Hard Limits to recorded spend. Each Inference Attempt’s Usage Record stores provider cost, input and output tokens, cache breakdowns and the request estimate. Missing provider fields remain unknown.
 
 ## Context recovery
 
@@ -89,9 +87,9 @@ Select that provider in the generation policy and set per-agent and total call a
 
 The request pins the provider and limits to its policy revision. Before a query or background indexing call, every generated ancestor must remain active, unexpired and enabled, and approve the same provider version. Current catalog approval, `registry.read` and `embedding.invoke` must allow all originating subjects. Background memory indexing restores the original credential and subject chain instead of borrowing Deployment Administrator authority. Changing a thread index cannot expand that pinned approval.
 
-One call and an input-token reservation of UTF-8 input bytes plus 1,024 framing tokens commit for every generated ancestor before HTTP. The call allowance is independent, while embedding tokens share the inference token budget. Valid, positive, equal `prompt_tokens` and `total_tokens` refund only unused reserved tokens. Missing or malformed usage keeps the full reservation. Usage above the reserved bound fails execution without a refund. Failed or interrupted calls remain charged; retries require new allowance. Concurrent indexers cannot fund the same attempt twice. Terminal generation releases unused allocation once while retaining consumed calls and tokens.
+Each generated ancestor admits one embedding call before HTTP. Completed attempts add the provider’s reported input tokens. Interrupted calls consume their call allowance. Terminal generation releases unused call allocation once.
 
-`generation_embedding_usage` retains the attempt ID, request, thread, optional run/source, provider version, input byte count, reservation and reported usage. It stores neither source text nor credentials. The dashboard displays pinned approval and charged embedding calls in each request and total allocated calls in its policy. Ordinary callers outside a generated chain keep the Deployment Administrator-configured thread index behavior.
+`generation_embedding_usage` retains the attempt ID, request, thread, optional run/source, provider version, input byte count and reported usage. It stores neither source text nor credentials. The dashboard displays pinned approval and charged embedding calls in each request and total allocated calls in its policy. Ordinary callers outside a generated chain keep the Deployment Administrator-configured thread index behavior.
 
 ## Foreign Tasks and origin-owned allowances
 
@@ -142,19 +140,15 @@ JSON of the complete stored Registry definition and its `config`, respectively.
 Read the stored definition, including default fields. Local provider approvals continue to use `embedding` and the policy's model references. For a generated A ancestor with a generated B executor, A approves B's inference, while B approves A's embedding. The generation policy editor exposes
 these complete descriptors and preserves them on subsequent edits.
 
-Every owner validates and durably reserves its own shared token balance and separate
-call allowance before any HTTP provider dispatch. Embedding reserves exact request bytes plus 1,024; inference reserves the approved model window
-plus its maximum output. All local and remote ancestors must agree with the pinned
-provider, live policy, catalog, authority and lifetime. Missing/malformed embedding usage
-also remains charged; valid bounded usage settles once at each owner.
+All local and remote owners check provider identity, live policy, catalog, authority and lifetime before dispatch. Each owner admits the embedding call against its call allowance and records the reported tokens once on settlement.
 
 `generation_remote_usage` records owner debits. A dispatcher commits its
 `generation_remote_dispatches` admission before HTTP and retains an outbox for
 idempotent remote settlement. Only a proven pre-dispatch abort can release an
-attempt. A crash after dispatch retains the full unknown charge; recovery uses a
+attempt. A crash after dispatch retains the attempt with unknown usage; recovery uses a
 new attempt and cannot resend the old attempt. Operation fences prevent old Home
 workers from publishing a late receipt. Receipt replay and repeated settlement do
-not duplicate provider calls or token refunds. Local generation lifecycle and quota
+not duplicate provider calls or recorded usage. Local generation lifecycle and quota
 records remain authoritative; UI provenance reports only counters owned by the
 serving node, never cached foreign balances.
 
@@ -162,19 +156,19 @@ serving node, never cached foreign balances.
 
 The fixtures use local HTTP providers and real PostgreSQL; no paid provider quality is inferred.
 
-| Contract                            | Verification                                                                                                                                                          |
-| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Missing matching agent              | Generated definition completes its task; matching ordinary agents are reused without reserving generation quota                                                       |
-| Retry, approval and provenance      | Identical assignments/controls retain IDs, pinned revisions, origin and history; denial prevents activation                                                           |
-| Count, concurrency and total tokens | Each limit independently rejects a new request without partial state; raising only that limit admits the same task                                                    |
-| Generated depth and authority       | Worker-created task origins retain parent restrictions even when the root submits assignment                                                                          |
-| Per-agent inference tokens          | Unknown/incomplete usage keeps the full reservation and blocks another over-budget model call                                                                         |
-| Tool permission denial              | A generated `/team` attribute triggers ABAC denial before HTTP; the pending tool cursor survives and runs once after policy correction and explicit resume            |
-| Lifetime, stop and revocation       | Expiry and revoked credentials prevent provider calls; stop waits for an in-flight lease and blocks the next boundary                                                 |
-| Generated semantic memory           | Queries and background indexing require the pinned provider, intersect ancestor authority and charge shared tokens plus embedding call limits                         |
-| Embedding recovery                  | Concurrent indexers, failed/unknown/overreported usage, expiry, catalog denial and real worker SIGKILL/restart retain durable reservations and prevent unfunded calls |
-| Process failure                     | Real worker processes are killed during inference; new processes finish the original run with one generated definition and retained uncertain usage                   |
-| Tenant and read scope               | Requests, specifications, usage, histories and events honor tenant/read permission boundaries                                                                         |
-| Management dashboard                | Japanese/English policy creation/editing, immutable approval review, completion, denial, stop, archive and enable/disable pass in the real browser                    |
+| Contract                       | Verification                                                                                                                                                             |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Missing matching agent         | Generated definition completes its task; matching ordinary agents are reused without reserving generation quota                                                          |
+| Retry, approval and provenance | Identical assignments/controls retain IDs, pinned revisions, origin and history; denial prevents activation                                                              |
+| Count and concurrency          | Each limit independently rejects a new request without partial state; raising only that limit admits the same task                                                       |
+| Generated depth and authority  | Worker-created task origins retain parent restrictions even when the root submits assignment                                                                             |
+| Per-agent inference usage      | Each generating ancestor records reported tokens once                                                                                                                    |
+| Tool permission denial         | A generated `/team` attribute triggers ABAC denial before HTTP; the pending tool cursor survives and runs once after policy correction and explicit resume               |
+| Lifetime, stop and revocation  | Expiry and revoked credentials prevent provider calls; stop waits for an in-flight lease and blocks the next boundary                                                    |
+| Generated semantic memory      | Queries and background indexing require the pinned provider, intersect ancestor authority and record reported usage and enforce embedding call limits                    |
+| Embedding recovery             | Concurrent indexers, failed/unknown/overreported usage, expiry, catalog denial and real worker SIGKILL/restart retain attempt identity and enforce embedding call limits |
+| Process failure                | Real worker processes are killed during inference; new processes finish the original run with one generated definition and retained uncertain usage                      |
+| Tenant and read scope          | Requests, specifications, usage, histories and events honor tenant/read permission boundaries                                                                            |
+| Management dashboard           | Japanese/English policy creation/editing, immutable approval review, completion, denial, stop, archive and enable/disable pass in the real browser                       |
 
 The cases are in the [Generation suite](../server/src/apps/execution/generation/tests/generation.rs), [semantic suite](../server/src/apps/execution/generation/tests/generation_semantic.rs) and `web/tests/generation.spec.ts`. The broader two-node dashboard golden path also passes. These results establish the standalone generation and local semantic integration contracts; the six-capability integrated release gate remains separate.

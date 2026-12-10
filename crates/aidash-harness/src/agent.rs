@@ -952,10 +952,7 @@ impl<'a> Executor<'a> {
 			record_stage("summary", "unavailable");
 			Error::Context(ContextFailure::SummaryUnavailable)
 		};
-		let (Some(summary), Some(max_tokens)) = (
-			fitting.policy.summary.as_ref(),
-			fitting.policy.summary_tokens(fitting.budget.window),
-		) else {
+		let Some(summary) = fitting.policy.summary.as_ref() else {
 			return Err(unavailable());
 		};
 		// Thread records other than messages are filtered one by one, and a
@@ -982,24 +979,19 @@ impl<'a> Executor<'a> {
 		};
 		let model_cfg = run_model_config(run, entry.config)?;
 		let summary_window = model_cfg.context_window;
-		let max_tokens = max_tokens
-			.min(summary.max_tokens)
-			.min(model_cfg.provider_max_output_tokens.unwrap_or(u32::MAX));
-		// A Native merge continues the main request (#942, ADR 0125): the same
-		// model, reasoning settings, instructions, tools and history, so its
-		// input is read from the prompt cache. Its output limit reserves the
-		// main request's room for reasoning on top of the summary.
+		let max_tokens = model_cfg.provider_max_output_tokens;
 		let continuation = {
-			let output = max_tokens
-				.saturating_add(model_cfg.output_token_limit())
-				.min(model_cfg.provider_max_output_tokens.unwrap_or(u32::MAX));
 			// Provider tools could run during a summary with no audited call,
 			// and dropping them would change the prefix: such a Run sends the
 			// standalone request. So does one whose continued request renders
 			// a source a summary cannot recheck.
-			if let Some(request) = summary_continuation(&plan, fitting, output).filter(|request| {
-				request.provider_tools.is_empty() && request.ensure_fits(summary_window).is_ok()
-			}) && let Some(rendered) =
+			if let Some(request) =
+				summary_continuation(&plan, fitting, 0).and_then(|mut request| {
+					request
+						.fit_output(summary_window, max_tokens as usize)
+						.ok()?;
+					Some(request)
+				}) && let Some(rendered) =
 				continuation_dependencies(&plan, &store.run_inputs(run.id).await?, tools)
 			{
 				Some((request, rendered))
@@ -1013,20 +1005,23 @@ impl<'a> Executor<'a> {
 			rendered_dependencies = Some(rendered);
 			request.routing_run = Some(run.id);
 			request.cache_breakpoints = cache_breakpoints;
-			summary_model.max_output_tokens = Some(request.max_output_tokens);
+
 			request
 		} else {
 			summary_model.reasoning_effort = Some(
 				task_reasoning_effort(run).unwrap_or(aidash_domain::model::ReasoningEffort::None),
 			);
-			summary_model.max_output_tokens = Some(max_tokens);
+
 			loop {
 				if let Some(last) = plan.absorbed.last() {
 					plan.people.retain(|entry| entry.seq <= last.seq);
 				}
 				let mut request = summary_request(&plan, fitting.pinned, max_tokens);
 				request.input_format = aidash_domain::provider::InputFormat::for_model(&model_cfg);
-				if request.ensure_fits(summary_window).is_ok() {
+				if request
+					.fit_output(summary_window, max_tokens as usize)
+					.is_ok()
+				{
 					break request;
 				}
 				// An original whose bytes exceed a quarter of the summarizer's window goes
@@ -1164,7 +1159,7 @@ impl<'a> Executor<'a> {
 				// Each physical summary call, a truncation retry included, is
 				// its own Usage Record: reserve it under its attempt, not the
 				// lease shared by every call of this step.
-				.reserve_inference(attempt.id, summary_window, request.max_output_tokens, &request)
+				.admit_inference(attempt.id, &request)
 				.await
 			{
 				Ok(reservation) => reservation,
@@ -1698,7 +1693,7 @@ impl<'a> Executor<'a> {
 				// A proven provider overflow shrinks the effective window for the Run.
 				let window = run.context.recovery.effective_window(model_cfg.context_window);
 				let policy = context::policy::Effective::of(agent.context_policy.as_ref());
-				let output_limit = model_cfg.output_token_limit();
+				let reply_room = model_cfg.reply_room(window);
 				let model = self.environment.provider(model_cfg.clone())?;
 				let tools = self.environment.binding_resolver().tools(run).await?;
 				// Instructions name the reader and observer this Run binds.
@@ -2019,11 +2014,6 @@ impl<'a> Executor<'a> {
 					&carried,
 					&current,
 				);
-				let output = if run_message_catchup {
-					output_limit.min(RUN_MESSAGE_SUMMARY_OUTPUT_LIMIT)
-				} else {
-					output_limit
-				};
 				let mut harness_turn_instructions = Vec::new();
 				let mut push_turn_paragraph = |paragraph: &str| {
 					harness_turn_instructions.push(paragraph.trim().to_owned());
@@ -2178,7 +2168,7 @@ impl<'a> Executor<'a> {
 				}
 				context::request_context_budget(
 					window,
-					output,
+					reply_room,
 					&instructions,
 					&specifications,
 					&fixed_context,
@@ -2192,7 +2182,7 @@ impl<'a> Executor<'a> {
 					window: context_window,
 					instructions: &instructions,
 					tools: &specifications,
-					max_output_tokens: output,
+					reply_room,
 					projection: &projection,
 					estimate,
 				};
@@ -2200,7 +2190,7 @@ impl<'a> Executor<'a> {
 					let minimum_request = budget
 						.request(&Context::default(), &fixed_context)
 						.estimated_total_tokens();
-					let window = request_context_window(context_window, minimum_request);
+					let window = context_window;
 					if force_read_compaction {
 						force_thread_read_compaction_window(window, minimum_request)
 					} else {
@@ -2245,7 +2235,7 @@ impl<'a> Executor<'a> {
 					let headroom = stable.saturating_sub(stable / 4) / 2;
 					context::bound_native_snapshot(
 						&mut pinned,
-						context::stable_snapshot_quota(window, output_limit).min(headroom),
+						context::stable_snapshot_quota(window, reply_room).min(headroom),
 						volatile_budget,
 					)
 				};
@@ -2297,7 +2287,7 @@ impl<'a> Executor<'a> {
 				// Stable Retrieval Keys share a Run-fixed quota, bounded by what
 				// still fits in this request.
 				let headroom = conservative.remaining(&Context::default(), &pinned) / 2;
-				let semantic_budget = context::sources::semantic_retrieval_budget(window, output_limit)
+				let semantic_budget = context::sources::semantic_retrieval_budget(window, reply_room)
 					.min(headroom);
 				let semantic_inputs = inputs
 					.iter()
@@ -2438,7 +2428,7 @@ impl<'a> Executor<'a> {
 				request.routing_run = Some(run.id);
 				request.disable_provider_transforms = true;
 				request
-					.ensure_fits(window)
+					.fit_output(window, model_cfg.provider_max_output_tokens as usize)
 					.map_err(|_| unreducible(guard))?;
 				let source_delivery = fit_source_delivery(&context,&pinned,&request,&source_instruction_slots,guard.is_some_and(|authority|authority.is_remote()) || run.context.binding_snapshot.as_ref().is_some_and(|snapshot|snapshot.remote))?;
                 let source_request_digest=aidash_domain::registry::rules::digest(&serde_json::to_value(&request)?);
@@ -2446,20 +2436,25 @@ impl<'a> Executor<'a> {
                 let provider_tools_enabled = !request.provider_tools.is_empty();
 				let request_estimate = request.request_estimate();
 				let request_tokens = request_estimate.tokens as usize;
+                // Tool results share the next context with the Reply Room. The larger
+                // output permitted on this call does not occupy that context.
+                let tool_context_tokens = request_tokens
+                    .saturating_sub(request.max_output_tokens as usize)
+                    .saturating_add(reply_room as usize);
 				let request_bytes = request.byte_estimate().total();
 				let media_inferred_seq_before_response = context.media_inferred_seq;
 				let observed_input_seq_before_response = run.observed_input_seq;
-				let reservation = if let Some(guard) = guard {
-					guard
-						.reserve_inference(token, window, output, &request)
-						.await?
-				} else {
-					None
-				};
 				// Each provider call is a new Inference Attempt. Its Usage Record is
 				// durable before provider I/O and is keyed apart from the lease; its
 				// displayed progress shares the same identifier.
 				let attempt = InferenceAttemptId::new();
+				let reservation = if let Some(guard) = guard {
+					guard
+						.admit_inference(attempt.0, &request)
+						.await?
+				} else {
+					None
+				};
 				store
 					.record_usage_dispatch(
 						run,
@@ -2757,7 +2752,7 @@ connection: None,
 					cursor: 0,
 					included_input_seq: input_seq,
 					request_window: budget.window,
-					request_tokens,
+					request_tokens: tool_context_tokens,
 					finalizing: false,
 					abandoning: Vec::new(),
 					media_inferred_seq_before_response,
@@ -2858,7 +2853,7 @@ connection: None,
 					let abandon = run.state.tool()?.abandoning.iter().map(|task| task.id).collect::<Vec<_>>();
 					match home.complete(&run.completion_key(), &completion, &abandon).await {
 						Ok(message) => {
-							let impossible = message.verdict.is_some_and(|judgment| judgment.verdict == aidash_domain::goal::Verdict::Impossible);
+							let impossible = message.failed();
 							run.state = if impossible { RunState::Failed(TerminalState {}) } else { RunState::Completed(TerminalState {}) };
 							run.context.goal_transcript = None;
 							return store.save_run(run, token, if impossible {"execution.failed"} else { "execution.completed" }).await;
@@ -3157,8 +3152,26 @@ connection: None,
 							}
 						};
 						let judged_goal = home.task().await?.goal;
-						let Some(verdict) = Box::pin(self.judge_goal(run, token, &agent, home.as_ref(), visibility, &result.text)).await? else {
-							return Ok(());
+						let declaration = run.context.task_outcome.clone();
+						let could_not = declaration.as_ref().is_some_and(|value| value.outcome == aidash_domain::goal::TaskOutcome::CouldNot);
+						let evidence = Box::pin(self.environment.goal_evidence(run, judged_goal.as_deref(), &answer.attachments)).await?;
+						// The harness's own status comes first. A publish that failed
+						// and was never retried to the same destination ends the Task
+						// as failed, whether the Agent declared nothing or `could_not`.
+						// The declaration stays as the Agent left it; the reason below
+						// is Aidash's.
+						let harness_failure = if could_not || judged_goal.is_none() {
+							evidence.unresolved_publish()
+						} else {
+							None
+						};
+						let verdict = if could_not {
+							None
+						} else {
+							let Some(verdict) = Box::pin(self.judge_goal(run, token, &agent, home.as_ref(), visibility, &result.text, &evidence, judged_goal.clone())).await? else {
+								return Ok(());
+							};
+							verdict
 						};
 						// What people and coordinating Agents read says what was
 						// abandoned. The Model Turn keeps the model's own words.
@@ -3167,8 +3180,22 @@ connection: None,
 						);
 						let key = run.completion_key();
 						let mut completion = aidash_domain::deliverable::Completion::new(run.task_id, &key, published, verdict);
+						if let Some(declaration) = declaration {
+							completion.outcome = Some(declaration.outcome);
+							completion.outcome_reason = declaration.reason;
+							if could_not && let Some(reason) = &completion.outcome_reason {
+								completion.text = format!("The Agent could not complete the Task. {reason}\n\n{}", completion.text);
+							}
+						}
+						if let Some(reason) = harness_failure {
+							completion.harness_failure = Some(reason.clone());
+							completion.text = format!(
+								"Aidash ended the Task as failed: {reason}\n\n{}",
+								completion.text
+							);
+						}
 						self.environment.collect_deliverable(run, &mut completion, &answer.attachments).await?;
-						let impossible = completion.verdict.as_ref().is_some_and(|verdict| verdict.verdict == aidash_domain::goal::Verdict::Impossible);
+						let impossible = completion.failed();
 						if let Some(guard) = guard {
 							guard.action("task.complete", "task", run.task_id).await?;
 							// A Run on another Node cannot name a Task but its own;
@@ -3781,6 +3808,7 @@ connection: None,
 				}
 				let window = run.state.tool()?.request_window;
 				let first = context.journal.head.saturating_add(1);
+				completion::record_completion_tool(&mut context, &contract, call, &output);
 				let event = ContextEvent::tool(call.clone(), output.clone());
 				record_message_read_for(&mut context.message_read_coverage, &contract, &event);
 				let growth = context::tool_event_growth(&context, &event);
@@ -3977,8 +4005,13 @@ connection: None,
 						}
 						if let Some(last) = events.last() { run.recovery.thread_event_cursor = Some(last.generation); }
 						// A booked Duty event comes as data, like every tool result (#1011).
-						let mut changes = if home.local() { events.iter().map(|event| event.duty_event.clone().unwrap_or_else(|| json!({"task_id":event.task_id,"status":event.status}))).collect::<Vec<_>>() } else { Vec::new() };
-						if remote_changed { changes.push(json!({"kind":"terminal_tasks_changed"})); }
+						let mut changes = if home.local() { events.iter().map(|event| event.duty_event.clone().unwrap_or_else(|| json!({"task_id":event.task_id,"status":event.status,"outcome":event.outcome,"outcome_reason":event.outcome_reason}))).collect::<Vec<_>>() } else { Vec::new() };
+						if remote_changed {
+							changes.push(json!({"kind":"terminal_tasks_changed"}));
+							if let Some(summary) = &remote {
+								changes.extend(summary.declared_outcomes.iter().map(|outcome| json!(outcome)));
+							}
+						}
 						if let Some(summary) = &remote { run.recovery.remote_task_fingerprint = Some(summary.fingerprint()); }
 						let reason = if input { "input" } else if events.iter().any(|event| event.duty_event.is_some()) { "duty_event" } else if !events.is_empty() || remote_changed { "thread_event" } else { "ceiling" };
 						// Open work somebody is on: the local count leaves out Unassigned Tasks, so the remote one does too.

@@ -787,7 +787,6 @@ for (const locale of ["en-US", "ja-JP"] as const) {
                   {
                     request_id: "origin-allowance",
                     used_tokens: 1234,
-                    token_limit: 800000,
                     embedding_calls: 2,
                     embedding_call_limit: 10,
                   },
@@ -869,7 +868,7 @@ for (const locale of ["en-US", "ja-JP"] as const) {
     await expect(
       panel.getByText("origin-allowance", { exact: true }),
     ).toBeVisible();
-    await expect(panel).toContainText("1,234 / 800,000");
+    await expect(panel).toContainText("1,234");
     await expect(
       panel.getByText("canonical-memory-unit", { exact: true }),
     ).toBeVisible();
@@ -4167,10 +4166,13 @@ test("editing a Duty keeps its registered model and can override its default eff
           {
             id: "anthropic/claude-sonnet-5.5",
             name: "Sonnet",
+            context_length: 200000,
             supported_parameters: ["reasoning_effort"],
             reasoning: {
               supported_efforts: ["max", "xhigh", "high", "medium", "low"],
             },
+            // #1210 makes the provider output maximum part of every import.
+            top_provider: { max_completion_tokens: 16384 },
             architecture: {
               output_modalities: ["text"],
               input_modalities: ["text"],

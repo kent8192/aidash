@@ -37,7 +37,6 @@ pub struct Request {
 	pub status: String,
 	pub reason: String,
 	pub depth: i32,
-	pub token_limit: i64,
 	pub quota_released: bool,
 	pub expires_at: DateTime<Utc>,
 	pub created_at: DateTime<Utc>,
@@ -100,7 +99,6 @@ pub struct History {
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 #[schemars(rename = "GenerationUsage")]
 pub struct Usage {
-	pub token_limit: i64,
 	pub used_tokens: i64,
 	pub inference_attempts: i64,
 	pub embedding_calls: i64,
@@ -114,11 +112,6 @@ pub fn resource_attributes(policy_id: &str, root_subject: &str, task_id: Uuid) -
 }
 
 impl Request {
-	/// What a refund of `refund` tokens to this request gives back to its
-	/// policy ([`crate::generation::policy::policy_refund`]).
-	pub fn policy_refund(&self, refund: i64) -> i64 {
-		crate::generation::policy::policy_refund(self.token_limit, refund)
-	}
 	pub fn resource_attributes(&self) -> Value {
 		resource_attributes(&self.policy_id, &self.root_subject, self.task_id)
 	}

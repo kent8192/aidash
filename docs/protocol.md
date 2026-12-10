@@ -234,19 +234,13 @@ same complete-request estimate, the Request Estimate (ADR 0017). Its upper
 bound is the byte estimate: the UTF-8 bytes of the serialized model-visible
 messages and tool definitions (the byte basis, including the JSON escaping of
 context inside message text and the cache-salt reserve), plus the media
-allowance, `max_output_tokens` and 1,024 framing tokens. It is not the
-provider's actual token count.
+allowance and 1,024 framing tokens. Planning adds the Reply Room to this
+input estimate. Final preflight adds the fitted request output instead.
 Output fits inside the registered context window; it is not extra input space.
 Recovery saves offloaded or summarized projections as it progresses. When no
 eligible reduction can fit, it prevents inference I/O and pauses the Run with
 the typed reason `context_unreducible`.
-New model registrations capture OpenRouter's advertised maximum completion
-tokens as `max_output_tokens` for ordinary steps; model versions created before
-this field existed retain their previous output allowance until re-registered.
-An optional `provider_max_output_tokens` declares the provider's independent
-completion ceiling. Summary output uses its own policy and one eighth of the
-window, capped by that ceiling when present; it does not inherit the ordinary
-step budget.
+Every registered model requires `provider_max_output_tokens`. OpenRouter imports this value from the catalog. Local model operators enter the endpoint’s maximum. Planning keeps a Reply Room of one quarter of the model window, up to the provider maximum. Each inference request, including a Summary Stage request, can use the full remaining space up to the provider maximum.
 
 A model definition may set `reasoning_passback: false` to stop a route from
 recording and resending the provider's reasoning (#942). Omitting it means
@@ -349,17 +343,16 @@ with its `seq`, the `journal` cursor and any `execution_summary`.
 Every Agent uses Context Recovery. An immutable `context_policy` can override
 the defaults for the Native pipeline.
 
-| Field                      | Default | Bounds    | Meaning                                                          |
-| -------------------------- | ------- | --------- | ---------------------------------------------------------------- |
-| `preserve_recent`          | 6       | 6–1000    | Recent events or Model Turns protected when their size permits   |
-| `offload_target`           | 0.7     | 0.5–0.9   | Target fraction of the window for a batch of Offloaded Results   |
-| `protected_tail_fraction`  | 0.25    | 0.05–0.5  | Maximum window share of the protected recent tail                |
-| `reread_immunity_steps`    | 3       | 1–100     | Steps during which a read-back result is protected               |
-| `reread_summary_threshold` | 3       | 2–100     | Repeated reads that request a Summary Stage and notify the Agent |
-| `overflow_retries`         | 2       | 0–4       | Retries after a proven provider Context Overflow                 |
-| `overflow_shrink`          | 0.75    | 0.5–0.9   | Factor applied to the effective window per retry                 |
-| `summary.max_tokens`       | 4,096   | 256–4,096 | Summary output limit, capped by the window and provider ceiling  |
-| `summary.call_budget`      | 8       | 1–64      | Summary calls per Run, including failed attempts                 |
+| Field                      | Default | Bounds   | Meaning                                                          |
+| -------------------------- | ------- | -------- | ---------------------------------------------------------------- |
+| `preserve_recent`          | 6       | 6–1000   | Recent events or Model Turns protected when their size permits   |
+| `offload_target`           | 0.7     | 0.5–0.9  | Target fraction of the window for a batch of Offloaded Results   |
+| `protected_tail_fraction`  | 0.25    | 0.05–0.5 | Maximum window share of the protected recent tail                |
+| `reread_immunity_steps`    | 3       | 1–100    | Steps during which a read-back result is protected               |
+| `reread_summary_threshold` | 3       | 2–100    | Repeated reads that request a Summary Stage and notify the Agent |
+| `overflow_retries`         | 2       | 0–4      | Retries after a proven provider Context Overflow                 |
+| `overflow_shrink`          | 0.75    | 0.5–0.9  | Factor applied to the effective window per retry                 |
+| `summary.call_budget`      | 8       | 1–64     | Summary calls per Run, including failed attempts                 |
 
 Large tool results are journaled before their projection becomes a short
 Offloaded Result marker. The marker retains the first 300 characters of the
@@ -395,8 +388,7 @@ and the overflowing request is recorded by its byte estimate so the next
 comparison uses the same unit. `aidash_context_overflow_total` carries the
 estimator as its `estimator` label. Output
 truncation (`output_truncated`) and refusals (`refused`) pause immediately and
-never dispatch the response's tool calls; their reported usage still settles
-the call's token reservation. A paused Run's typed reason is reported as
+discard the response's tool calls. Aidash records the provider's reported usage. A paused Run's typed reason is reported as
 `context_reason` by run management and by remote execution status and control.
 Other `4xx` responses keep their
 existing handling, and transport errors keep their bounded retry. OpenRouter

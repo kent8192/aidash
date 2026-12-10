@@ -30,6 +30,10 @@ pub struct Task {
 	pub description: String,
 	#[field(field_type = "text", null = true)]
 	pub goal: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub outcome: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub outcome_reason: Option<String>,
 	#[field(null = true)]
 	pub goal_history: Option<Json<Value>>,
 	#[field(null = true)]

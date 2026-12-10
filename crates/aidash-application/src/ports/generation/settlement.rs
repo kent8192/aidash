@@ -15,7 +15,7 @@ pub trait GenerationSettlementScope: Send {
 	/// Return matching rows sorted by request ID, holding update locks throughout.
 	async fn reservations(&mut self, attempt: Uuid, digest: &str) -> Result<Vec<ReservedCharge>>;
 	/// Keep token/call decrements and their nonnegative predicates in one CAS.
-	async fn refund_budget(
+	async fn record_usage(
 		&mut self,
 		request: Uuid,
 		tokens: i64,
@@ -27,7 +27,6 @@ pub trait GenerationSettlementScope: Send {
 	async fn refund_policy(
 		&mut self,
 		job: &Request,
-		tokens: i64,
 		purpose: Purpose,
 		release_call: bool,
 	) -> Result<u64>;

@@ -27,7 +27,7 @@ pub(crate) struct Detail {
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "TaskGoalChange")]
 pub(crate) struct Change {
-	#[schemars(length(max = 4000))]
+	/// Write commands that must run as inline code spans in backticks.
 	pub goal: Option<String>,
 	pub expected_revision: i64,
 	#[serde(default)]
@@ -125,6 +125,20 @@ pub(crate) async fn change(
 	if task.created_by != actor {
 		return Err(Error::Forbidden);
 	}
+	if input.goal != task.goal && input.goal.is_some() {
+		use crate::apps::identity::repositories::goal_judge;
+		let tenant: String = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(task.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await?;
+		let working = working_model(tx, task).await?;
+		goal_judge::validate_window(tx, &tenant, input.goal.as_deref(), working.as_ref()).await?;
+	}
 	let retry = input.resume
 		&& task.status == TaskStatus::Running
 		&& task.goal.is_some()
@@ -136,11 +150,6 @@ pub(crate) async fn change(
 	let mut detail = detail(tx, task).await?;
 	let mut remote = None;
 	if input.resume {
-		let latest = detail
-			.verdicts
-			.last()
-			.filter(|record| record.judgment.verdict == Verdict::Impossible)
-			.ok_or_else(|| Error::Conflict("Task has no impossible verdict".into()))?;
 		if !retry
 			&& (task.status != TaskStatus::Failed
 				|| input.goal.is_none()
@@ -150,11 +159,8 @@ pub(crate) async fn change(
 				"Resuming requires a rewritten Goal on a failed Task".into(),
 			));
 		}
-		if retry && task.goal.as_deref() == Some(&latest.goal) {
-			return Err(Error::Conflict("Resuming requires a rewritten Goal".into()));
-		}
-		let message_id = last_completion_message(tx, task.id, task.thread_id).await?;
-		if let Some(raw) = locked_execution(tx, latest.run_id).await? {
+		let (message_id, run_id) = last_completion_message(tx, task.id, task.thread_id).await?;
+		if let Some(raw) = locked_execution(tx, run_id).await? {
 			if raw.metadata.task_id != task.id {
 				return Err(Error::Forbidden);
 			}
@@ -165,7 +171,7 @@ pub(crate) async fn change(
 					.column(Alias::new("grant_id"))
 					.from(Alias::new("authorization_remote_execution"))
 					.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
-					.and_where(Expr::col("admission_id").eq(Expr::value(latest.run_id)))
+					.and_where(Expr::col("admission_id").eq(Expr::value(run_id)))
 					.to_string(PostgresQueryBuilder),
 			)
 			.scalar_optional(&mut *tx)
@@ -198,7 +204,9 @@ pub(crate) async fn change(
 		if input.resume {
 			update
 				.value_expr(Alias::new("status"), Expr::value("RUNNING"))
-				.value_expr(Alias::new("completion_key"), Expr::value(None::<String>));
+				.value_expr(Alias::new("completion_key"), Expr::value(None::<String>))
+				.value_expr(Alias::new("outcome"), Expr::value(None::<String>))
+				.value_expr(Alias::new("outcome_reason"), Expr::value(None::<String>));
 		}
 		native::query(&update.to_string(PostgresQueryBuilder))
 			.execute(tx)
@@ -208,14 +216,14 @@ pub(crate) async fn change(
 	Ok((detail, remote))
 }
 
-async fn last_completion_message(
+pub(crate) async fn last_completion_message(
 	tx: &mut dyn TransactionExecutor,
 	task: Uuid,
 	thread: Uuid,
-) -> Result<Uuid> {
-	native::query_scalar(
+) -> Result<(Uuid, Uuid)> {
+	let row = native::query(
 		&Query::select()
-			.column(Alias::new("id"))
+			.columns(["id", "idempotency_key", "completion"].map(Alias::new))
 			.from(Alias::new("messages"))
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.and_where(Expr::cust_with_values(
@@ -226,8 +234,27 @@ async fn last_completion_message(
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_one(tx)
-	.await
+	.fetch_optional(tx)
+	.await?
+	.ok_or_else(|| Error::Conflict("Task has no failed Completion Message".into()))?;
+	let completion: aidash_domain::deliverable::CompletionDetails =
+		serde_json::from_value(row.try_get("completion")?)?;
+	if completion.outcome != Some(aidash_domain::goal::TaskOutcome::CouldNot)
+		&& !completion
+			.verdict
+			.is_some_and(|judgment| judgment.verdict == Verdict::Impossible)
+	{
+		return Err(Error::Conflict(
+			"Task has no resumable Completion Message".into(),
+		));
+	}
+	let key: String = row.try_get("idempotency_key")?;
+	let run_id = key
+		.split(':')
+		.next()
+		.and_then(|id| Uuid::parse_str(id).ok())
+		.ok_or_else(|| Error::Conflict("Execution is unavailable".into()))?;
+	Ok((row.try_get("id")?, run_id))
 }
 
 pub(crate) async fn locked_execution(
@@ -259,17 +286,13 @@ pub(crate) async fn resume(
 			.context
 			.final_completion
 			.as_ref()
-			.is_some_and(|completion| {
-				completion.message_id == message_id
-					&& completion
-						.verdict
-						.as_ref()
-						.is_some_and(|verdict| verdict.verdict == Verdict::Impossible)
-			}) {
+			.is_some_and(|completion| completion.message_id == message_id && completion.failed())
+	{
 		return Err(Error::Conflict("Execution has not settled".into()));
 	}
 	run.context.goal_resume_message = Some(message_id);
 	run.context.final_completion = None;
+	run.context.task_outcome = None;
 	run.context.completion_attempt = run
 		.context
 		.completion_attempt
@@ -305,4 +328,35 @@ pub(crate) async fn resume(
 	run.control = aidash_domain::RunControl::Active;
 	run.error = None;
 	Ok(run.into())
+}
+
+async fn working_model(
+	tx: &mut dyn TransactionExecutor,
+	task: &Task,
+) -> Result<Option<aidash_domain::registry::EntityRef>> {
+	if let Some(selection) = &task.task_model {
+		return Ok(Some(selection.model.clone()));
+	}
+	let context: Option<Value> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("context"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
+			.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await?;
+	let Some(context) = context else {
+		return Ok(None);
+	};
+	let selected = context["binding_snapshot"].clone();
+	if selected.is_null() {
+		return Ok(None);
+	}
+	let snapshot: aidash_domain::registry::bindings::BindingSnapshot =
+		serde_json::from_value(selected)?;
+	let config = aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?;
+	Ok(config.model)
 }

@@ -36,7 +36,6 @@ fn usage(provider: Provider) -> Usage {
 		purpose: Purpose::Embedding,
 		provider,
 		input_digest: format!("sha256:{}", "c".repeat(64)),
-		reserved_tokens: 1024,
 	}
 }
 
@@ -45,7 +44,7 @@ fn usage_has_the_existing_canonical_wire_digest(usage: Usage) {
 	usage.validate().unwrap();
 	assert_eq!(
 		usage.digest().unwrap(),
-		"sha256:9904b0fe09fce025002c4ee312a584a60c589039cd31cfa6c2d424c12e413fe4"
+		"sha256:10770038790ad2aff1220f043a555e8c89203c39e2941fe077577124a06a8053"
 	);
 	let wire = serde_json::to_value(&usage).unwrap();
 	assert_eq!(wire["purpose"], "embedding");
@@ -60,8 +59,6 @@ fn usage_has_the_existing_canonical_wire_digest(usage: Usage) {
 #[case("attempt_id", serde_json::json!(Uuid::nil()))]
 #[case("grant_id", serde_json::json!(Uuid::nil()))]
 #[case("admission_id", serde_json::json!(Uuid::nil()))]
-#[case("reserved_tokens", serde_json::json!(0))]
-#[case("reserved_tokens", serde_json::json!(1_000_000_000_001_i64))]
 #[case("input_digest", serde_json::json!("sha256:short"))]
 #[case("input_digest", serde_json::json!(format!("sha256:{}", "g".repeat(64))))]
 #[case("dispatcher_node", serde_json::json!("aidash://other"))]
@@ -87,14 +84,6 @@ fn a_malformed_matching_dispatcher_is_a_domain_validation_error(mut usage: Usage
 		usage.validate(),
 		Err(ContractError::Domain(crate::Error::Invalid(_)))
 	));
-}
-
-#[rstest]
-#[case(1)]
-#[case(1_000_000_000_000)]
-fn usage_accepts_the_existing_token_budget_bounds(mut usage: Usage, #[case] tokens: i64) {
-	usage.reserved_tokens = tokens;
-	usage.validate().unwrap();
 }
 
 #[rstest]

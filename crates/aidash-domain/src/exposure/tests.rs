@@ -212,7 +212,7 @@ fn over_budget_catalog_keeps_non_mandatory_definitions_out_of_the_request() {
 		run.tool(&format!("tool_{index:02}"), "Large tool", 2_000);
 	}
 	let catalog = run.catalog();
-	assert_eq!(catalog.len(), 37);
+	assert_eq!(catalog.len(), 38);
 	assert!(catalog.windows(2).all(|pair| pair[0].alias < pair[1].alias));
 	let selection = select(
 		&DeferredBudgets::default(),
@@ -1007,7 +1007,7 @@ fn the_agent_model_decides_whether_page_images_can_be_delivered(
 			"",
 			json!({
 				"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1",
-				"context_window":128000,"cost":{},"modalities":modalities,
+				"context_window":128000,"provider_max_output_tokens": 1024,"cost":{},"modalities":modalities,
 				"media_routes":[{
 					"tag":"vendor/route","formats":[route_format],"source":"catalog",
 					"verified_at":now - chrono::Duration::hours(2),

@@ -140,16 +140,12 @@ impl ChannelAttachment {
 		message: Uuid,
 		sender: &str,
 		ids: &[Uuid],
+		file: &aidash_domain::capacity::DeploymentCapacity,
 	) -> Result<()> {
-		use aidash_domain::deliverable::{
-			MAX_COMPLETION_ATTACHMENT_BYTES, MAX_COMPLETION_ATTACHMENTS,
-		};
 		if ids.is_empty() {
 			return Ok(());
 		}
-		if ids.len() > MAX_COMPLETION_ATTACHMENTS
-			|| ids.iter().collect::<std::collections::BTreeSet<_>>().len() != ids.len()
-		{
+		if ids.iter().collect::<std::collections::BTreeSet<_>>().len() != ids.len() {
 			return Err(Error::Invalid(
 				"Invalid Completion Message attachment count".into(),
 			));
@@ -176,11 +172,13 @@ impl ChannelAttachment {
 		let bytes = rows
 			.iter()
 			.fold(0u64, |sum, row| sum.saturating_add(row.size_bytes as u64));
-		if bytes > MAX_COMPLETION_ATTACHMENT_BYTES {
-			return Err(Error::Invalid(
-				"Completion Message attachments exceed 4 GiB".into(),
-			));
-		}
+		let limits = crate::apps::execution::repositories::capacity_limits::effective(
+			&mut *tx,
+			&rows[0].tenant,
+			file,
+		)
+		.await?;
+		limits.check_completion_attachments(ids.len(), bytes)?;
 		for (position, id) in ids.iter().enumerate() {
 			let (sql, values) = Query::update()
 				.table(Alias::new("channel_attachments"))

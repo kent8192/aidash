@@ -222,7 +222,7 @@ class ProjectionCampaignTest(unittest.TestCase):
                               "request_estimator": "bytes",
                               "provider_route": {"tag": "groq", "source": "https://openrouter.ai/api/v1/endpoints/zdr",
                                   "verified_at": "2000-01-01T00:00:00Z", "expires_at": "2099-01-01T00:00:00Z"},
-                              **value["models"][name]} for name, reference in mapping.items()}
+                              **value["models"][name], "provider_max_output_tokens": value["models"][name]["max_output_tokens"]} for name, reference in mapping.items()}
         evaluation.check_matched_live_models(value, planned, mapping, models)
         changes = [("context_window", 128000, "must match frozen corpus"),
                    ("request_estimator", "calibrated", "request_estimator=bytes"),
@@ -1867,7 +1867,7 @@ class LiveGuardTest(unittest.TestCase):
         node = FakeNode([phase])
         registered = []
         config = {"provider_credential": "openrouter", "credential_env": None, "model_id": "vendor/model",
-                  "context_window": 1000, "max_output_tokens": 100}
+                  "context_window": 1000, "provider_max_output_tokens": 100}
         config.update(model_config or {})
         config = {key: value for key, value in config.items() if value is not ...}
 
@@ -1893,9 +1893,9 @@ class LiveGuardTest(unittest.TestCase):
     def test_live_refuses_a_changed_actual_registry_config_before_any_mutation(self):
         value = corpus()
         frozen = {"provider_credential": "openrouter", "credential_env": None, "model_id": "vendor/model",
-                  "context_window": 1000, "max_output_tokens": 100}
+                  "context_window": 1000, "provider_max_output_tokens": 100}
         approval = self.approval(value, model_config_digests={"live@1.0.0": evaluation.canonical_sha256(frozen)})
-        transport, registered = self.live_node(model_config={"max_output_tokens": 101})
+        transport, registered = self.live_node(model_config={"provider_max_output_tokens": 101})
         with mock.patch.dict(os.environ, {"AIDASH_EVALUATION_TOKEN": "admin", "AIDASH_EVALUATION_SUBJECT_TOKEN": "subject"}), \
                 self.assertRaisesRegex(evaluation.GuardRefusal, "model_config_digests.*exactly match"):
             cli.live(self.args(), read_json=lambda _: approval, transport=transport, wall_now=lambda: self.NOW)
@@ -1998,7 +1998,7 @@ class LiveGuardTest(unittest.TestCase):
         value = corpus()
         approval = self.approval(value, max_spend_nanocredits=10_000_000_000)
         with mock.patch.dict(os.environ, self.ENV):
-            for field in ("max_output_tokens", "context_window", "model_id"):
+            for field in ("provider_max_output_tokens", "context_window", "model_id"):
                 with self.subTest(field):
                     call, registered = self.live_node(model_config={field: ...})
                     with self.assertRaisesRegex(evaluation.GuardRefusal, field):
@@ -2049,7 +2049,7 @@ class LiveGuardTest(unittest.TestCase):
                 self.assertEqual(len(spend["attempts"]), 1)
                 self.assertEqual(spend["attempts"][0]["provider_work"][0]["input_tokens"], 10)
                 # Even a completed Run keeps its whole reservation: its usage is not readable over HTTP.
-                self.assertEqual(spend["committed_nanocredits"], 294000)
+                self.assertEqual(spend["committed_nanocredits"], 288000)
                 self.assertEqual(spend["uncertain_attempts"], 1)
                 self.assertIn("exceed the ceiling", spend["refusal"])
                 self.assertEqual(result["runs"][0]["evidence"]["content_class"], "restricted-live")
@@ -2483,19 +2483,18 @@ class LiveGuardTest(unittest.TestCase):
     def test_worst_case_covers_every_retry_at_the_dearer_prompt_rate(self):
         value = corpus()
         item = task(value, "structured-data-overdue-totals")
-        model = {"context_window": 1000, "max_output_tokens": 100}
+        model = {"context_window": 1000, "provider_max_output_tokens": 100}
         price = {"input_nanocredits_per_token": 4, "cache_write_nanocredits_per_token": 5,
                  "output_nanocredits_per_token": 20}
-        # A Summary call may output window / 8 = 125 tokens, more than the
-        # ordinary 100-token reservation.
+        # Summary and main inference use the same provider maximum.
         self.assertEqual(runner.run_worst_case(item, value, model, price),
                          runner.PROVIDER_ATTEMPTS_PER_STEP * (24 * (1000 * 5 + 100 * 20)
-                                                             + 8 * (1000 * 5 + 125 * 20)))
+                                                             + 8 * (1000 * 5 + 100 * 20)))
         bounded = dict(item, context_policy={"version": "context-recovery/1",
-                                             "summary": {"max_tokens": 256, "call_budget": 2}})
+                                             "summary": {"call_budget": 2}})
         self.assertEqual(runner.run_worst_case(bounded, value, dict(model, context_window=100_000), price),
                          runner.PROVIDER_ATTEMPTS_PER_STEP * (24 * (100_000 * 5 + 100 * 20)
-                                                             + 2 * (100_000 * 5 + 256 * 20)))
+                                                             + 2 * (100_000 * 5 + 100 * 20)))
         self.assertEqual(runner.PROVIDER_ATTEMPTS_PER_STEP, 6, "one attempt plus five harness retries")
 
     def test_ledger_holds_the_approval_expiry_on_the_monotonic_clock(self):

@@ -196,7 +196,7 @@ pub async fn admit(
 	tenant: &str,
 	snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
 	configured: bool,
-	floor: aidash_domain::data_protection::Level,
+	floor: aidash_domain::data_protection::Floor,
 	keyless: &aidash_application::provider_access::KeylessAccess,
 ) -> crate::Result<()> {
 	let selected = selected_providers(snapshot)?;
@@ -460,14 +460,10 @@ pub(crate) async fn check_task_route(
 			}
 		}
 	} else if let Some(provider) = &model.plan_connection {
+		store.plan_service().map_err(Failure::from)?;
 		policy.permits(Destination::PlanConnection)?;
 		if remote {
 			return Err(crate::Error::Plan(Failure::NotAdmitted));
-		}
-		if !store.plan_connections_enabled || store.plan_connections.is_none() {
-			return Err(crate::Error::Invalid(
-				"Plan Connections are not enabled on this Deployment".into(),
-			));
 		}
 		let provider = aidash_domain::provider_credentials::Provider::plan(provider)?;
 		let held = super::plan_connections::held(tx, tenant, subject, provider)
@@ -614,13 +610,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 			return Err(Error::Forbidden);
 		}
 		use aidash_application::provider_access::Source;
-		let policy = super::data_protection::current(&self.store, context).await?;
-		let destination = match source {
-			Source::Plan { .. } => aidash_domain::data_protection::Destination::PlanConnection,
-			Source::Tenant { .. } => aidash_domain::data_protection::Destination::OpenRouter,
-			Source::Keyless => self.store.keyless.data_protection_destination(endpoint)?,
-		};
-		policy.permits(destination)?;
+		let policy = self.permit_source(context, endpoint, source).await?;
 		if let Source::Plan { provider } = source {
 			let (service, pin) = self.plan(context, endpoint, provider).await?;
 			// Runs record that a Plan Connection carried their content (#962).
@@ -668,13 +658,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 			return Err(Error::Forbidden);
 		}
 		use aidash_application::provider_access::Source;
-		let policy = super::data_protection::current(&self.store, context).await?;
-		let destination = match source {
-			Source::Plan { .. } => aidash_domain::data_protection::Destination::PlanConnection,
-			Source::Tenant { .. } => aidash_domain::data_protection::Destination::OpenRouter,
-			Source::Keyless => self.store.keyless.data_protection_destination(endpoint)?,
-		};
-		policy.permits(destination)?;
+		let policy = self.permit_source(context, endpoint, source).await?;
 		if let Source::Plan { provider } = source {
 			let (service, pin) = self.plan(context, endpoint, provider).await?;
 			return service.usable(pin).await;
@@ -713,6 +697,29 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 	}
 }
 impl AdmittedAccess {
+	async fn permit_source(
+		&self,
+		context: &aidash_application::provider_access::Context,
+		endpoint: &str,
+		source: &aidash_application::provider_access::Source,
+	) -> Result<aidash_domain::data_protection::DataProtection> {
+		use aidash_application::provider_access::Source;
+		use aidash_domain::data_protection::Destination;
+		let policy = super::data_protection::current(&self.store, context).await?;
+		let destination = match source {
+			Source::Plan { .. } => {
+				self.store
+					.plan_service()
+					.map_err(aidash_domain::plan_connections::Failure::from)?;
+				Destination::PlanConnection
+			}
+			Source::Tenant { .. } => Destination::OpenRouter,
+			Source::Keyless => self.store.keyless.data_protection_destination(endpoint)?,
+		};
+		policy.permits(destination)?;
+		Ok(policy)
+	}
+
 	fn tenant(&self) -> Result<aidash_application::provider_access::TenantAccess> {
 		let service = self
 			.store
@@ -751,17 +758,7 @@ impl AdmittedAccess {
 				"a Plan Connection serves only its Provider Catalog endpoint".into(),
 			));
 		}
-		let service = match (
-			self.store.plan_connections_enabled,
-			&self.store.plan_connections,
-		) {
-			(true, Some(service)) => service.clone(),
-			_ => {
-				return Err(Error::Invalid(
-					"Plan Connections are not enabled on this Deployment".into(),
-				));
-			}
-		};
+		let service = self.store.plan_service().map_err(Failure::from)?.clone();
 		let pin = super::plan_connections::pinned(
 			&self.store.control_pool,
 			&context.tenant,
@@ -829,7 +826,7 @@ pub(crate) async fn admit_thread(
 	thread: Uuid,
 	snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
 	configured: bool,
-	floor: aidash_domain::data_protection::Level,
+	floor: aidash_domain::data_protection::Floor,
 	keyless: &aidash_application::provider_access::KeylessAccess,
 	plan: PlanAdmission,
 ) -> crate::Result<()> {
@@ -895,7 +892,7 @@ pub(crate) async fn admit_thread(
 async fn permit_selected(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	floor: aidash_domain::data_protection::Level,
+	floor: aidash_domain::data_protection::Floor,
 	origins: &aidash_application::provider_access::KeylessAccess,
 	selected: &Selected,
 ) -> crate::Result<()> {
@@ -907,6 +904,11 @@ async fn permit_selected(
 		policy.permits(origins.data_protection_destination(endpoint)?)?;
 	}
 	if !selected.plans.is_empty() {
+		if floor.forbid_plan_connections {
+			return Err(crate::Error::Plan(
+				aidash_domain::plan_connections::Unavailable::ForbiddenByDeployment.into(),
+			));
+		}
 		policy.permits(Destination::PlanConnection)?;
 	}
 	Ok(())

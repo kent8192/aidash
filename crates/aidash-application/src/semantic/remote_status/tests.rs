@@ -160,7 +160,6 @@ impl StatusScope for Scope {
 			status: "ACTIVE".into(),
 			reason: "work".into(),
 			depth: 1,
-			token_limit: 10000,
 			quota_released: false,
 			expires_at: timestamp,
 			created_at: timestamp,
@@ -170,7 +169,6 @@ impl StatusScope for Scope {
 		self.allowances.push(id);
 		Ok(Allowance {
 			request_id: id,
-			token_limit: 100,
 			used_tokens: 7,
 			embedding_call_limit: 4,
 			embedding_calls: 2,

@@ -508,7 +508,7 @@ pub async fn create_in_drafted(
 		})
 		.await?;
 	scope.allocate(&policy, &allowances).await?;
-	scope.budget(id, &policy, &allowances).await?;
+	scope.budget(id, &allowances).await?;
 	match given {
 		// The request is recorded as asked, then as approved by the person whose
 		// rule or mode gave the approval.

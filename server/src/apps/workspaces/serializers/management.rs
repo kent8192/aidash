@@ -21,7 +21,7 @@ pub(crate) struct ThreadInput {
 		deserialize_with = "crate::apps::workspaces::services::validation::optional_trimmed_text"
 	)]
 	pub(crate) request: Option<String>,
-	#[schemars(length(max = 4000))]
+	/// Write commands that must run as inline code spans in backticks.
 	pub(crate) goal: Option<String>,
 	#[serde(default)]
 	pub(crate) target: Option<EntityRef>,

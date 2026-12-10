@@ -24,7 +24,7 @@ const HISTORICAL_DEFAULT_SETS: u8 = 8;
 const POD_FILE_TOOLS: &[&str] = &["file_read", "file_search", "attachment_copy"];
 /// Maximum Tool Parallelism for a Run.
 pub const MAX_TOOL_PARALLELISM: u8 = 64;
-pub const REQUIRED_TOOLS: &[&str] = &["thread_read", "human_request"];
+pub const REQUIRED_TOOLS: &[&str] = &["thread_read", "human_request", "task_outcome"];
 pub const DEFAULT_TOOLS: &[&str] = &[
 	"connection_request",
 	"thread_observe",
@@ -440,9 +440,8 @@ impl AgentBindings {
 				target.version = "1.0.0".into();
 			}
 			let pinned: &[&str] = match *operation {
-				"task_create" | "task_delegate" | "duty_create" | "duty_update" => {
-					&["1.0.0", "1.1.0"]
-				}
+				"task_create" | "task_delegate" => &["1.0.0", "1.1.0", "1.2.0"],
+				"duty_create" | "duty_update" => &["1.0.0", "1.1.0"],
 				"workspace_read" if matches!(mode, 0 | 3 | 4 | 5) => &["1.0.0", "1.0.1", "1.1.0"],
 				"workspace_message" if matches!(mode, 0 | 5) => &["1.0.0", "1.0.1", "1.1.0"],
 				"workspace_search" if matches!(mode, 0 | 5) => &["1.0.0", "1.1.0"],
@@ -595,6 +594,30 @@ fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedB
 			) {
 			target.version = "1.1.0".into();
 		}
+		if target.registry_deployment == node
+			&& matches!(
+				(target.id.as_str(), target.version.as_str()),
+				("aidash.task_create" | "aidash.task_delegate", "1.2.0")
+					| ("aidash.subnode_task", "1.3.0")
+			) {
+			target.version =
+				QualifiedRef::builtin(node, target.id.trim_start_matches("aidash.")).version;
+		}
+	}
+	let outcome = QualifiedRef::builtin(node, "task_outcome");
+	if !bindings.iter().any(|item| item.binding.target == outcome)
+		&& let Some(index) = bindings.iter().position(|item| {
+			item.origin == BindingOrigin::Required
+				&& item.binding.target.registry_deployment == node
+				&& item.binding.target.id == "aidash.human_request"
+		}) {
+		bindings.insert(
+			index + 1,
+			NormalizedBinding {
+				binding: Binding::tool(outcome),
+				origin: BindingOrigin::Required,
+			},
+		);
 	}
 	bindings
 }
@@ -666,9 +689,10 @@ impl QualifiedRef {
 			// Task Goals (#1020) and Task Models (#1155) each changed the task
 			// tools; the versions before both are kept as legacy entries.
 			version: match operation {
-				"workspace_read" | "subnode_task" => "1.3.0",
+				"subnode_task" => "1.4.0",
+				"workspace_read" | "task_create" | "task_delegate" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_read"
-				| "file_search" | "task_create" | "task_delegate" => "1.2.0",
+				| "file_search" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "memory_mutate" | "task_assign" | "workspace_wait"
 				| "duty_create" | "duty_update" => "1.1.0",

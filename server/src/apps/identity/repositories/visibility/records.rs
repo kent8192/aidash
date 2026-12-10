@@ -348,6 +348,8 @@ impl ThreadRecordScope for Reads<'_> {
 }
 struct ChildTaskSummaryRow {
 	revision: i64,
+	outcome: Option<String>,
+	outcome_reason: Option<String>,
 	id: Uuid,
 	title: String,
 	created_by: String,
@@ -358,6 +360,8 @@ struct ChildTaskSummaryRow {
 }
 crate::native_record!(ChildTaskSummaryRow {
 	revision,
+	outcome,
+	outcome_reason,
 	id,
 	title,
 	created_by,
@@ -413,6 +417,8 @@ impl ChildSummaryScope for Reads<'_> {
 							Alias::new("status"),
 							Alias::new("revision"),
 							Alias::new("dependencies"),
+							Alias::new("outcome"),
+							Alias::new("outcome_reason"),
 						])
 						.expr_as(
 							child_flags::open_or_claimed().and(child_flags::started()),
@@ -465,6 +471,8 @@ impl ChildSummaryScope for Reads<'_> {
 					"status",
 					"revision",
 					"dependencies",
+					"outcome",
+					"outcome_reason",
 					"started",
 					"abandonable",
 				])
@@ -479,6 +487,11 @@ impl ChildSummaryScope for Reads<'_> {
 					title: row.title,
 					created_by: row.created_by,
 					status: row.status,
+					outcome: row
+						.outcome
+						.as_deref()
+						.and_then(aidash_domain::goal::TaskOutcome::from_stored),
+					outcome_reason: row.outcome_reason,
 					dependencies: row.dependencies,
 					started: row.started,
 					abandonable: row.abandonable,

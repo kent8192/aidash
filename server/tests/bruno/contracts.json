@@ -970,11 +970,6 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "max_model_tokens": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
               "provider": {
                 "$ref": "#/components/schemas/RemoteSemanticProvider"
               },
@@ -989,7 +984,6 @@
               "bank",
               "provider",
               "roles",
-              "max_model_tokens",
               "max_context_tokens",
               "cache_max_age_seconds",
               "cache_max_attempts"
@@ -1137,10 +1131,6 @@
                 "format": "uuid",
                 "type": "string"
               },
-              "token_limit": {
-                "format": "int64",
-                "type": "integer"
-              },
               "used_tokens": {
                 "format": "int64",
                 "type": "integer"
@@ -1148,7 +1138,6 @@
             },
             "required": [
               "request_id",
-              "token_limit",
               "used_tokens",
               "embedding_call_limit",
               "embedding_calls"
@@ -1405,12 +1394,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -1480,6 +1482,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskStatus": {
             "enum": [
@@ -2652,11 +2658,6 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "max_model_tokens": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
               "provider": {
                 "$ref": "#/components/schemas/RemoteSemanticProvider"
               },
@@ -2671,7 +2672,6 @@
               "bank",
               "provider",
               "roles",
-              "max_model_tokens",
               "max_context_tokens",
               "cache_max_age_seconds",
               "cache_max_attempts"
@@ -6446,11 +6446,6 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "max_model_tokens": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
               "provider": {
                 "$ref": "#/components/schemas/RemoteSemanticProvider"
               },
@@ -6465,7 +6460,6 @@
               "bank",
               "provider",
               "roles",
-              "max_model_tokens",
               "max_context_tokens",
               "cache_max_age_seconds",
               "cache_max_attempts"
@@ -6808,11 +6802,6 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "max_model_tokens": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
               "provider": {
                 "$ref": "#/components/schemas/RemoteSemanticProvider"
               },
@@ -6827,7 +6816,6 @@
               "bank",
               "provider",
               "roles",
-              "max_model_tokens",
               "max_context_tokens",
               "cache_max_age_seconds",
               "cache_max_attempts"
@@ -10376,12 +10364,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -10451,6 +10452,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskPage": {
             "properties": {
@@ -10639,12 +10644,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -10714,6 +10732,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskStatus": {
             "enum": [
@@ -10836,6 +10858,19 @@
               },
               "deliverable": {
                 "$ref": "#/components/schemas/Deliverable"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "task_id": {
                 "format": "uuid",
@@ -11056,12 +11091,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -11131,6 +11179,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskStatus": {
             "enum": [
@@ -11391,12 +11443,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -11466,6 +11531,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskStatus": {
             "enum": [
@@ -11557,12 +11626,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -11632,6 +11714,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskStatus": {
             "enum": [
@@ -11780,6 +11866,19 @@
               "deliverable": {
                 "$ref": "#/components/schemas/Deliverable"
               },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
+              },
               "task_id": {
                 "format": "uuid",
                 "type": "string"
@@ -11917,6 +12016,10 @@
             },
             "required": ["system", "item", "version", "url"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "Verdict": {
             "enum": ["met", "not_yet", "impossible"],
@@ -12080,6 +12183,19 @@
               "deliverable": {
                 "$ref": "#/components/schemas/Deliverable"
               },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
+              },
               "task_id": {
                 "format": "uuid",
                 "type": "string"
@@ -12217,6 +12333,10 @@
             },
             "required": ["system", "item", "version", "url"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "Unconfirmed": {
             "description": "How many rows one response scanned and could not confirm because `node` did\nnot answer. It is not a total, and it is not \"you should see these\": some\nof the rows can still be refused once the Node answers.",
@@ -12747,16 +12867,6 @@
                 "description": "How deeply generated agents may generate in turn; absent means no cap.",
                 "format": "int32",
                 "type": ["integer", "null"]
-              },
-              "token_budget": {
-                "description": "How many tokens the policy's generated agents may use in all; absent\nmeans no token limit. Money Budgets are the limit then (#1012\ndecision 41, ADR 0143).",
-                "format": "int64",
-                "type": ["integer", "null"]
-              },
-              "tokens_per_agent": {
-                "description": "How many tokens one generated agent may use; absent means no token\nlimit. Required with `token_budget`, which it is reserved against.",
-                "format": "int64",
-                "type": ["integer", "null"]
               }
             },
             "type": "object"
@@ -12793,10 +12903,6 @@
                 "format": "int64",
                 "type": "integer"
               },
-              "allocated_tokens": {
-                "format": "int64",
-                "type": "integer"
-              },
               "generated_count": {
                 "format": "int64",
                 "type": "integer"
@@ -12821,7 +12927,6 @@
               "revision",
               "spec",
               "generated_count",
-              "allocated_tokens",
               "allocated_embedding_calls"
             ],
             "type": "object"
@@ -13397,16 +13502,6 @@
                 "description": "How deeply generated agents may generate in turn; absent means no cap.",
                 "format": "int32",
                 "type": ["integer", "null"]
-              },
-              "token_budget": {
-                "description": "How many tokens the policy's generated agents may use in all; absent\nmeans no token limit. Money Budgets are the limit then (#1012\ndecision 41, ADR 0143).",
-                "format": "int64",
-                "type": ["integer", "null"]
-              },
-              "tokens_per_agent": {
-                "description": "How many tokens one generated agent may use; absent means no token\nlimit. Required with `token_budget`, which it is reserved against.",
-                "format": "int64",
-                "type": ["integer", "null"]
               }
             },
             "type": "object"
@@ -13443,10 +13538,6 @@
                 "format": "int64",
                 "type": "integer"
               },
-              "allocated_tokens": {
-                "format": "int64",
-                "type": "integer"
-              },
               "generated_count": {
                 "format": "int64",
                 "type": "integer"
@@ -13471,7 +13562,6 @@
               "revision",
               "spec",
               "generated_count",
-              "allocated_tokens",
               "allocated_embedding_calls"
             ],
             "type": "object"
@@ -14107,10 +14197,6 @@
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
-              },
-              "token_limit": {
-                "format": "int64",
-                "type": "integer"
               }
             },
             "required": [
@@ -14133,7 +14219,6 @@
               "status",
               "reason",
               "depth",
-              "token_limit",
               "quota_released",
               "expires_at",
               "created_at"
@@ -14598,10 +14683,6 @@
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
-              },
-              "token_limit": {
-                "format": "int64",
-                "type": "integer"
               }
             },
             "required": [
@@ -14624,7 +14705,6 @@
               "status",
               "reason",
               "depth",
-              "token_limit",
               "quota_released",
               "expires_at",
               "created_at"
@@ -15092,10 +15172,6 @@
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
-              },
-              "token_limit": {
-                "format": "int64",
-                "type": "integer"
               }
             },
             "required": [
@@ -15118,7 +15194,6 @@
               "status",
               "reason",
               "depth",
-              "token_limit",
               "quota_released",
               "expires_at",
               "created_at"
@@ -15380,17 +15455,12 @@
                 "format": "int64",
                 "type": "integer"
               },
-              "token_limit": {
-                "format": "int64",
-                "type": "integer"
-              },
               "used_tokens": {
                 "format": "int64",
                 "type": "integer"
               }
             },
             "required": [
-              "token_limit",
               "used_tokens",
               "inference_attempts",
               "embedding_calls",
@@ -15679,16 +15749,6 @@
               "max_depth": {
                 "description": "How deeply generated agents may generate in turn; absent means no cap.",
                 "format": "int32",
-                "type": ["integer", "null"]
-              },
-              "token_budget": {
-                "description": "How many tokens the policy's generated agents may use in all; absent\nmeans no token limit. Money Budgets are the limit then (#1012\ndecision 41, ADR 0143).",
-                "format": "int64",
-                "type": ["integer", "null"]
-              },
-              "tokens_per_agent": {
-                "description": "How many tokens one generated agent may use; absent means no token\nlimit. Required with `token_budget`, which it is reserved against.",
-                "format": "int64",
                 "type": ["integer", "null"]
               }
             },
@@ -23346,11 +23406,6 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "max_model_tokens": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
               "provider": {
                 "$ref": "#/components/schemas/RemoteSemanticProvider"
               },
@@ -23365,7 +23420,6 @@
               "bank",
               "provider",
               "roles",
-              "max_model_tokens",
               "max_context_tokens",
               "cache_max_age_seconds",
               "cache_max_attempts"
@@ -23513,10 +23567,6 @@
                 "format": "uuid",
                 "type": "string"
               },
-              "token_limit": {
-                "format": "int64",
-                "type": "integer"
-              },
               "used_tokens": {
                 "format": "int64",
                 "type": "integer"
@@ -23524,7 +23574,6 @@
             },
             "required": [
               "request_id",
-              "token_limit",
               "used_tokens",
               "embedding_call_limit",
               "embedding_calls"
@@ -31191,12 +31240,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -31266,6 +31328,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskStatus": {
             "enum": [
@@ -32195,12 +32261,25 @@
                 "type": "string"
               },
               "goal": {
-                "maxLength": 4000,
+                "description": "Write commands that must run as inline code spans in backticks.",
                 "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               },
               "owner": {
                 "type": ["string", "null"]
@@ -32270,6 +32349,10 @@
             },
             "required": ["model", "reasoning_effort"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           },
           "TaskStatus": {
             "enum": [
@@ -36793,7 +36876,14 @@
                 "$ref": "#/components/schemas/Judgment"
               },
               "model": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "response_epoch": {
                 "format": "int64",
@@ -43303,10 +43393,25 @@
               "enabled": {
                 "description": "Whether this Deployment lets its subjects connect a ChatGPT plan.",
                 "type": "boolean"
+              },
+              "unavailable": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlanConnectionUnavailable"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": ["enabled", "connection"],
             "type": "object"
+          },
+          "PlanConnectionUnavailable": {
+            "description": "Why a Plan Connection cannot serve a call. Messages name the owner's next\nstep and never carry OpenAI's own text.",
+            "enum": ["needs_postgres_secret_store", "forbidden_by_deployment"],
+            "type": "string"
           },
           "Provider": {
             "description": "Catalog IDs are portable; Provider Credential and Plan Connection IDs never\nenter Registry configuration.",
@@ -48558,6 +48663,9 @@
               "deployment_floor": {
                 "$ref": "#/components/schemas/Level"
               },
+              "deployment_forbids_plan_connections": {
+                "type": "boolean"
+              },
               "effective": {
                 "$ref": "#/components/schemas/DataProtection"
               },
@@ -48570,7 +48678,13 @@
                 "type": "integer"
               }
             },
-            "required": ["revision", "policy", "effective", "deployment_floor"],
+            "required": [
+              "revision",
+              "policy",
+              "effective",
+              "deployment_floor",
+              "deployment_forbids_plan_connections"
+            ],
             "type": "object"
           }
         },
@@ -48646,6 +48760,9 @@
               "deployment_floor": {
                 "$ref": "#/components/schemas/Level"
               },
+              "deployment_forbids_plan_connections": {
+                "type": "boolean"
+              },
               "effective": {
                 "$ref": "#/components/schemas/DataProtection"
               },
@@ -48658,7 +48775,13 @@
                 "type": "integer"
               }
             },
-            "required": ["revision", "policy", "effective", "deployment_floor"],
+            "required": [
+              "revision",
+              "policy",
+              "effective",
+              "deployment_floor",
+              "deployment_forbids_plan_connections"
+            ],
             "type": "object"
           }
         },
@@ -60172,6 +60295,18 @@
             "additionalProperties": false,
             "description": "A Tenant that never stored settings reads the defaults at revision 0.",
             "properties": {
+              "completion_attachment_bytes": {
+                "description": "Effective maximum total bytes per Completion Message.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "completion_attachment_files": {
+                "description": "Effective maximum files per Completion Message.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "lease_recovery_limit": {
                 "description": "Consecutive Lease Recoveries before a Crash Loop Failure: 1 to 20, 5 by\ndefault.",
                 "format": "uint32",
@@ -60192,6 +60327,8 @@
             },
             "required": [
               "lease_recovery_limit",
+              "completion_attachment_files",
+              "completion_attachment_bytes",
               "revision",
               "updated_at",
               "updated_by"
@@ -60220,6 +60357,18 @@
             "additionalProperties": false,
             "description": "A Tenant that never stored settings reads the defaults at revision 0.",
             "properties": {
+              "completion_attachment_bytes": {
+                "description": "Effective maximum total bytes per Completion Message.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "completion_attachment_files": {
+                "description": "Effective maximum files per Completion Message.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "lease_recovery_limit": {
                 "description": "Consecutive Lease Recoveries before a Crash Loop Failure: 1 to 20, 5 by\ndefault.",
                 "format": "uint32",
@@ -60240,6 +60389,8 @@
             },
             "required": [
               "lease_recovery_limit",
+              "completion_attachment_files",
+              "completion_attachment_bytes",
               "revision",
               "updated_at",
               "updated_by"
@@ -64156,7 +64307,14 @@
                 "$ref": "#/components/schemas/Judgment"
               },
               "model": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "response_epoch": {
                 "format": "int64",
@@ -64279,7 +64437,14 @@
                 "$ref": "#/components/schemas/Judgment"
               },
               "model": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "response_epoch": {
                 "format": "int64",
@@ -65306,6 +65471,16 @@
               "deployment": {
                 "$ref": "#/components/schemas/CapacityLimitsRow"
               },
+              "file_completion_attachment_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "file_completion_attachment_files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "file_scratch_capacity_bytes": {
                 "description": "`[deployment] scratch_capacity_bytes`, used when no row sets a Scratch\nSpace ceiling.",
                 "format": "uint64",
@@ -65322,13 +65497,25 @@
             "required": [
               "deployment",
               "tenants",
-              "file_scratch_capacity_bytes"
+              "file_scratch_capacity_bytes",
+              "file_completion_attachment_files",
+              "file_completion_attachment_bytes"
             ],
             "type": "object"
           },
           "CapacityLimitsRow": {
             "description": "One row: the Deployment's (`tenant` absent) or a Tenant's override.",
             "properties": {
+              "completion_attachment_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "completion_attachment_files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "retained_bytes": {
                 "format": "uint64",
                 "minimum": 0,
@@ -65351,6 +65538,8 @@
             "required": [
               "retained_bytes",
               "scratch_capacity_bytes",
+              "completion_attachment_files",
+              "completion_attachment_bytes",
               "revision"
             ],
             "type": "object"
@@ -65376,6 +65565,16 @@
           "CapacityLimitsRow": {
             "description": "One row: the Deployment's (`tenant` absent) or a Tenant's override.",
             "properties": {
+              "completion_attachment_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "completion_attachment_files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "retained_bytes": {
                 "format": "uint64",
                 "minimum": 0,
@@ -65398,6 +65597,8 @@
             "required": [
               "retained_bytes",
               "scratch_capacity_bytes",
+              "completion_attachment_files",
+              "completion_attachment_bytes",
               "revision"
             ],
             "type": "object"
@@ -65423,6 +65624,16 @@
           "CapacityLimitsRow": {
             "description": "One row: the Deployment's (`tenant` absent) or a Tenant's override.",
             "properties": {
+              "completion_attachment_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "completion_attachment_files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "retained_bytes": {
                 "format": "uint64",
                 "minimum": 0,
@@ -65445,6 +65656,8 @@
             "required": [
               "retained_bytes",
               "scratch_capacity_bytes",
+              "completion_attachment_files",
+              "completion_attachment_bytes",
               "revision"
             ],
             "type": "object"

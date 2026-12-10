@@ -41,7 +41,6 @@ fn usage() -> Usage {
 			configuration_digest: format!("sha256:{}", "b".repeat(64)),
 		},
 		input_digest: format!("sha256:{}", "c".repeat(64)),
-		reserved_tokens: 100,
 	}
 }
 struct State {
@@ -300,12 +299,8 @@ impl GenerationReservationSession for Session {
 	}
 	async fn debit_budget(&mut self, job: &Request, usage: &Usage) -> Result<u64> {
 		point(&self.world, format!("debit:{}", job.id)).await?;
-		self.effects.push(format!(
-			"debit:{}:{}:{}",
-			job.id,
-			usage.reserved_tokens,
-			usage.purpose.name()
-		));
+		self.effects
+			.push(format!("debit:{}:{}", job.id, usage.purpose.name()));
 		Ok(*self.world.0.lock().unwrap().rows.get(&job.id).unwrap_or(&1))
 	}
 	async fn insert(&mut self, job: &Request, usage: &Usage, digest: &str) -> Result<()> {
@@ -449,7 +444,7 @@ async fn all_ancestors_are_authorized_before_atomic_debits_and_exact_replay(
 	assert_eq!(committed.len(), 4);
 	assert_eq!(
 		committed[0],
-		format!("debit:{}:100:{}", Uuid::from_u128(11), purpose.name())
+		format!("debit:{}:{}", Uuid::from_u128(11), purpose.name())
 	);
 	let replay = reserve(&mut authority, &repository, &usage).await.unwrap();
 	assert_eq!(json!(replay), json!(receipts));
@@ -578,7 +573,6 @@ async fn inherited_catalog_approval_is_applied_to_local_worker_usage(
 }
 #[rstest]
 #[case("operation")]
-#[case("tokens")]
 #[case("digest")]
 #[tokio::test]
 async fn invalid_usage_precedes_every_authority_and_database_operation(
@@ -588,7 +582,6 @@ async fn invalid_usage_precedes_every_authority_and_database_operation(
 ) {
 	match changed {
 		"operation" => usage.operation_id = Uuid::nil(),
-		"tokens" => usage.reserved_tokens = 0,
 		"digest" => usage.input_digest = "invalid".into(),
 		_ => unreachable!(),
 	}

@@ -347,7 +347,7 @@ class AccountingReportTest(unittest.TestCase):
         for entry in export["run_inventory"][:2]:
             entry["attempt_ids"]["memory_model_attempts"].append("shared-memory")
         export["memory_model_attempts"] = [{"attempt_id": "shared-memory", "source_run_ids": owners,
-            "operation_id": "reflect", "reserved_cost_micros": 1000000, "policy_cost_micros": 1000000,
+            "operation_id": "reflect", "policy_cost_micros": 1000000,
             "provider_usage": {"cost_nanocredits": 7, "upstream_cost_nanocredits": 6}}]
         report = self.analyze(export)
         self.assertIsNone(report["runs"][0]["cost"]["total_nanocredits"])
@@ -382,7 +382,7 @@ class AccountingReportTest(unittest.TestCase):
         entry = export["run_inventory"][0]
         entry["attempt_ids"]["generation_embedding_usage"] = ["embed-request/embedding"]
         export["generation_embedding_usage"] = [{"attempt_id": "embedding", "run_id": entry["run_id"],
-            "request_id": "embed-request", "reserved_tokens": 100, "reported_tokens": 20,
+            "request_id": "embed-request", "reported_tokens": 20,
             "cost_nanocredits": None, "accounting_kind": "reservation", "provider_work_unpriced": True}]
         report = self.analyze(export)
         self.assertEqual(report["campaign_all_work"]["embedding_reservations"], 1)

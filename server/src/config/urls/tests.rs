@@ -66,7 +66,7 @@ fn the_self_hosted_routes_match_the_community_catalog() {
 #[case(Offering::SelfHosted, 1)]
 #[case(Offering::Cloud, 0)]
 #[case(Offering::Dedicated, 0)]
-fn plan_connections_are_mounted_only_for_self_hosted(
+fn plan_connections_only_for_self_hosted_regardless_of_store(
 	#[case] offering: Offering,
 	#[case] expected_count: usize,
 ) {

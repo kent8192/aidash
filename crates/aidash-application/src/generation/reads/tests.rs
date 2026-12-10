@@ -152,7 +152,6 @@ impl Drop for Scope {
 }
 fn usage_value() -> Usage {
 	Usage {
-		token_limit: 10000,
 		used_tokens: 2000,
 		inference_attempts: 3,
 		embedding_calls: 4,

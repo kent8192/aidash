@@ -19,8 +19,6 @@ pub struct GenerationPolicy {
 	#[field(default = 0)]
 	pub generated_count: i64,
 	#[field(default = 0)]
-	pub allocated_tokens: i64,
-	#[field(default = 0)]
 	pub allocated_embedding_calls: i64,
 }
 

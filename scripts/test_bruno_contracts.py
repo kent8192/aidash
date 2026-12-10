@@ -7,6 +7,7 @@ from copy import deepcopy
 from io import StringIO
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 from bruno_contracts import inventory
@@ -215,6 +216,12 @@ class NativeCatalogProjectionTests(unittest.TestCase):
 
 
 class ContractEvidenceTests(unittest.TestCase):
+    def test_missing_store_scenarios_use_a_storeless_self_hosted_deployment(self):
+        example = tomllib.loads((API.ROOT / "server/settings/base.example.toml").read_text())
+        self.assertEqual(example["deployment"]["offering"], "self-hosted")
+        self.assertEqual(example.pop("provider_credentials")["store"]["kind"], "postgres")
+        self.assertEqual(tomllib.loads(API.bruno_base_settings()), example)
+
     def test_inventory_failure_reports_exact_missing_and_extra_multiplicities(self):
         self.assertEqual(
             API.inventory_difference(

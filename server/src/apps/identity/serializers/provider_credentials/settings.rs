@@ -2,6 +2,32 @@
 use reinhardt::conf::settings::sources::{ConfigSource, ScopedSource, SourceError};
 use std::path::PathBuf;
 
+/// Reinhardt deep-merges objects. Clear the file's key and Store descriptors
+/// before merging managed settings, so changing the key source or Store kind
+/// cannot retain fields from the previous descriptor.
+pub(crate) struct ResetManagedStore;
+impl ConfigSource for ResetManagedStore {
+	fn load(&self) -> Result<indexmap::IndexMap<String, serde_json::Value>, SourceError> {
+		Ok([(
+			"provider_credentials".into(),
+			serde_json::json!({"store":null,"fingerprint_key":null}),
+		)]
+		.into())
+	}
+	fn load_scoped(&self) -> Result<ScopedSource, SourceError> {
+		Ok(ScopedSource {
+			values: self.load()?,
+			interpolation_file: None,
+		})
+	}
+	fn priority(&self) -> u8 {
+		54
+	}
+	fn description(&self) -> String {
+		"Managed Store replacement".into()
+	}
+}
+
 pub(crate) struct ManagedSource(PathBuf);
 impl ManagedSource {
 	pub(crate) fn new(path: impl Into<PathBuf>) -> Self {

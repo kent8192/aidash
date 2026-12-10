@@ -179,7 +179,7 @@ Before it registers anything or starts a Run, the live tier refuses unless:
   not strings; the approval must already be in effect (`approved_at` not in
   the future), expire after it was approved, and not have expired;
 - every mapped model configuration has a positive `context_window` and
-  `max_output_tokens` and a `model_id`;
+  `provider_max_output_tokens` and a `model_id`;
 - a positive spend ceiling, a finite wall-time limit of at least one second
   and a finite `--run-timeout` of at least one second are given (both tiers
   refuse a shorter `--run-timeout`: the manifest records limits in seconds of

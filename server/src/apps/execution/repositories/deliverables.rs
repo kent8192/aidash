@@ -92,6 +92,7 @@ impl Store {
 				.column(Alias::new("outside_versions"))
 				.from(Alias::new("task_executions"))
 				.and_where(Expr::col("task_id").eq(Expr::value(task)))
+				.order_by(Alias::new("created_at"), Order::Asc)
 				.order_by(Alias::new("id"), Order::Asc)
 				.to_string(PostgresQueryBuilder),
 		)
@@ -99,7 +100,16 @@ impl Store {
 		.await?;
 		let mut versions = Vec::new();
 		for row in rows {
-			versions.extend(read_notes(&row)?.into_values());
+			let mut notes: Vec<_> = read_notes(&row)?.into_iter().collect();
+			// Invocation keys begin with run ID, response epoch and call cursor.
+			notes.sort_by_key(|(key, _)| {
+				let mut parts = key.split(':').skip(1);
+				(
+					parts.next().and_then(|epoch| epoch.parse::<i64>().ok()),
+					parts.next().and_then(|cursor| cursor.parse::<u64>().ok()),
+				)
+			});
+			versions.extend(notes.into_iter().map(|(_, version)| version));
 		}
 		Ok(versions)
 	}
@@ -124,17 +134,9 @@ pub(crate) async fn stage_attachments(
 	message: Uuid,
 	paths: &[String],
 ) -> Result<(Vec<Attachment>, native::Transaction)> {
-	use aidash_application::ports::capabilities::execution_pod::{
-		FileManifestRequest, FileReadRequest,
-	};
-	use aidash_domain::deliverable::{MAX_COMPLETION_ATTACHMENT_BYTES, MAX_COMPLETION_ATTACHMENTS};
+	use aidash_application::ports::capabilities::execution_pod::FileReadRequest;
 	use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-	if paths.len() > MAX_COMPLETION_ATTACHMENTS {
-		return Err(Error::Invalid(
-			"A Completion Message can attach at most 256 files".into(),
-		));
-	}
 	let _slot = store
 		.scratch_upload_slots
 		.acquire()
@@ -144,35 +146,15 @@ pub(crate) async fn stage_attachments(
 		.scratch_upload_pool
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
+	let limits = super::capacity_limits::effective(&mut *tx, tenant, &store.capacity).await?;
+	limits.check_completion_attachments(paths.len(), 0)?;
 	let mut staged = Vec::with_capacity(paths.len());
 	let mut total = 0_u64;
 	for path in paths {
 		aidash_domain::registry::rules::validate_path(path)?;
-		let manifest = pod
-			.runtime
-			.file_manifest(&FileManifestRequest {
-				scratch_space_id: pod.scratch_space_id().to_owned(),
-				root: path.clone(),
-				ignore_files: Vec::new(),
-				exclude: Vec::new(),
-				include: Vec::new(),
-				max_files: Some(1),
-				after: None,
-				missing_ok: false,
-			})
-			.await
-			.map_err(|error| Error::External(error.to_string()))?;
-		let file = manifest
-			.files
-			.into_iter()
-			.find(|file| file.path == *path)
-			.ok_or_else(|| Error::Invalid(format!("{path} is not a regular Scratch Space file")))?;
+		let file = attachment_file(pod, path).await?;
 		total = total.saturating_add(file.size);
-		if total > MAX_COMPLETION_ATTACHMENT_BYTES {
-			return Err(Error::Invalid(
-				"Completion Message attachments exceed 4 GiB".into(),
-			));
-		}
+		limits.check_completion_attachments(paths.len(), total)?;
 		let id = Uuid::new_v5(&message, path.as_bytes());
 		let mut upload = store
 			.capabilities
@@ -219,4 +201,30 @@ pub(crate) async fn stage_attachments(
 		});
 	}
 	Ok((staged, tx))
+}
+
+pub(crate) async fn attachment_file(
+	pod: &aidash_application::ports::capabilities::pod_operations::PodContext,
+	path: &str,
+) -> Result<aidash_application::ports::capabilities::execution_pod::ManifestFile> {
+	use aidash_application::ports::capabilities::execution_pod::FileManifestRequest;
+	let manifest = pod
+		.runtime
+		.file_manifest(&FileManifestRequest {
+			scratch_space_id: pod.scratch_space_id().to_owned(),
+			root: path.to_owned(),
+			ignore_files: Vec::new(),
+			exclude: Vec::new(),
+			include: Vec::new(),
+			max_files: Some(1),
+			after: None,
+			missing_ok: false,
+		})
+		.await
+		.map_err(|error| Error::External(error.to_string()))?;
+	manifest
+		.files
+		.into_iter()
+		.find(|file| file.path == path)
+		.ok_or_else(|| Error::Invalid(format!("{path} is not a regular Scratch Space file")))
 }

@@ -177,8 +177,6 @@ fn limits() -> TestLimits {
 	TestLimits {
 		tenant: "tenant".into(),
 		max_input_bytes: 1_000_000,
-		max_output_tokens: 128,
-		max_total_tokens: 10000,
 		max_steps: 3,
 		max_duration_secs: 30,
 		max_concurrent: 2,
@@ -354,7 +352,7 @@ impl SandboxScope for Scope<'_> {
 			value.max_input_bytes = max_input_bytes;
 		}
 		if self.repository.failure == Some("limits") {
-			value.max_total_tokens = 64;
+			value.max_input_bytes = 64;
 		}
 		if self.repository.failure == Some("input_bytes") {
 			value.max_input_bytes = 1024;
@@ -481,7 +479,7 @@ impl RealDispatchScope for Scope<'_> {
 			entry(
 				"model",
 				"model",
-				json!({"provider":"fixture","model_id":"model","endpoint":"https://model.example/infer","context_window":20000,"max_output_tokens":96,"modalities":["text"],"cost":{}}),
+				json!({"provider":"fixture","model_id":"model","endpoint":"https://model.example/infer","context_window":20000,"provider_max_output_tokens":96,"modalities":["text"],"cost":{}}),
 			)
 		} else {
 			entry(

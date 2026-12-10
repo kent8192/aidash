@@ -842,7 +842,7 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 			window: 262144,
 			instructions: "",
 			tools: &tools,
-			max_output_tokens: 4096,
+			reply_room: 4096,
 			projection: &aidash_domain::context::RequestProjection::Native(
 				aidash_domain::projection::CacheScope {
 					tenant: String::new(),

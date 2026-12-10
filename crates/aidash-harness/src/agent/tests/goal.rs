@@ -35,11 +35,13 @@ async fn goal_must_be_judged_before_a_task_completes() {
 			aidash_domain::goal::Verdict::Met
 		],
 	);
-	assert!(
-		verdicts
-			.iter()
-			.all(|record| record.cost_nanocredits == Some(123) && record.model.id == "model")
-	);
+	assert!(verdicts.iter().all(|record| {
+		record.cost_nanocredits == Some(123)
+			&& record
+				.model
+				.as_ref()
+				.is_some_and(|model| model.id == "model")
+	}));
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 4);
 	assert!(requests[1].tools.is_empty() && requests[1].provider_tools.is_empty());
@@ -131,7 +133,7 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 	let config = |window: usize| {
 		aidash_domain::model::ModelConfig::from_stored(json!({
 			"provider":"openrouter","model_id":"judge","endpoint":"http://fixture.invalid/v1",
-			"context_window":window,"max_output_tokens":2048,"modalities":["text"],"cost":{}
+			"context_window":window,"provider_max_output_tokens":2048,"modalities":["text"],"cost":{}
 		}))
 		.unwrap()
 	};
@@ -142,8 +144,8 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 		goal,
 		&transcript,
 		"done",
-		2048,
 		&config(1_000_000),
+		&Default::default(),
 	)
 	.unwrap();
 	let ModelContext::Native(whole) = &whole.context else {
@@ -152,9 +154,14 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 	assert!(!whole.volatile.contains("omitted_earlier_messages"));
 
 	// A smaller window keeps the newest turns and says how many were left out.
-	let request =
-		crate::agent::completion::judge_request(goal, &transcript, "done", 2048, &config(64_000))
-			.unwrap();
+	let request = crate::agent::completion::judge_request(
+		goal,
+		&transcript,
+		"done",
+		&config(64_000),
+		&Default::default(),
+	)
+	.unwrap();
 	request.ensure_fits(64_000).unwrap();
 	let ModelContext::Native(cut) = &request.context else {
 		panic!("native judge context")
@@ -165,4 +172,163 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 	assert!(cut.volatile.contains("turn 199 "));
 	assert!(!cut.volatile.contains("turn 0 "));
 	assert_eq!(data["transcript"]["answer"], "done");
+}
+
+#[test]
+fn goal_judge_uses_the_remaining_window_when_mandatory_input_needs_reply_room() {
+	let mut config = aidash_domain::model::ModelConfig::from_stored(json!({
+		"provider":"openrouter","model_id":"judge","endpoint":"http://fixture.invalid/v1",
+		"context_window":8192,"provider_max_output_tokens":8192,"modalities":["text"],"cost":{}
+	}))
+	.unwrap();
+	let transcript = ModelContext::native_data(&json!({}));
+	let answer = "Report verified.";
+	let evidence = aidash_domain::goal::evidence::Evidence::default();
+	let request = crate::agent::completion::judge_request(
+		"Check report",
+		&transcript,
+		answer,
+		&config,
+		&evidence,
+	)
+	.unwrap();
+	let estimated_input = request.estimated_total_tokens() - request.max_output_tokens as usize;
+	config.context_window = estimated_input + 32;
+	let request = crate::agent::completion::judge_request(
+		"Check report",
+		&transcript,
+		answer,
+		&config,
+		&evidence,
+	)
+	.unwrap();
+	assert!(config.reply_room(config.context_window) > 32);
+	assert_eq!(request.max_output_tokens, 32);
+	request.ensure_fits(config.context_window).unwrap();
+}
+
+#[tokio::test]
+async fn missing_required_command_vetoes_completion_and_pauses_without_model_calls() {
+	let mut fixture = goal_fixture();
+	fixture.backend.0.task.lock().unwrap().goal = Some("Verify with `cargo test`".into());
+	for _ in 0..6 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	assert!(
+		matches!(fixture.run.state, RunState::Waiting(ref wait) if matches!(**wait, WaitingState::Human { .. }))
+	);
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 3);
+	let verdicts = fixture.backend.0.goal_verdicts.lock().unwrap();
+	assert_eq!(verdicts.len(), 3);
+	assert!(verdicts.iter().all(|record| record.model.is_none()
+		&& record.judgment.verdict == aidash_domain::goal::Verdict::NotYet
+		&& record.judgment.reason.contains("cargo test")));
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn declared_could_not_publishes_failed_completion_without_judging() {
+	use aidash_domain::goal::{OutcomeDeclaration, TaskOutcome};
+	let mut fixture = goal_fixture();
+	fixture.run.context.task_outcome = Some(OutcomeDeclaration {
+		outcome: TaskOutcome::CouldNot,
+		reason: Some("The requested file is missing.".into()),
+	});
+	for _ in 0..2 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	assert_eq!(fixture.run.phase(), RunPhase::Failed);
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
+	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
+	let task = fixture.backend.task_value();
+	assert_eq!(task.status, TaskStatus::Failed);
+	assert_eq!(task.outcome, Some(TaskOutcome::CouldNot));
+	assert_eq!(
+		task.outcome_reason.as_deref(),
+		Some("The requested file is missing.")
+	);
+	let published = fixture.backend.0.published.lock().unwrap();
+	assert_eq!(published.len(), 1);
+	assert!(
+		published[0].contains("could not")
+			&& published[0].contains("The requested file is missing.")
+	);
+}
+
+fn failed_publish() -> aidash_domain::goal::evidence::PublishAttempt {
+	use aidash_domain::goal::evidence::{PublishAttempt, PublishFailure};
+	PublishAttempt {
+		destination: "reports/top.csv".into(),
+		at: chrono::Utc::now(),
+		failure: Some(PublishFailure {
+			code: "drive_publish_failed".into(),
+			message: "the Drive is read-only".into(),
+		}),
+	}
+}
+
+#[tokio::test]
+async fn unresolved_publish_fails_a_task_without_a_goal_instead_of_erroring() {
+	let mut fixture = fixture();
+	fixture.backend.0.task.lock().unwrap().status = TaskStatus::Running;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	fixture.run.context.publish_failures.push(failed_publish());
+	for _ in 0..2 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	assert_eq!(fixture.run.phase(), RunPhase::Failed);
+	let task = fixture.backend.task_value();
+	assert_eq!(task.status, TaskStatus::Failed);
+	assert_eq!(task.outcome, None);
+	let completion = fixture.run.context.final_completion.as_ref().unwrap();
+	assert!(
+		completion
+			.harness_failure
+			.as_deref()
+			.is_some_and(|reason| reason.contains("reports/top.csv"))
+	);
+	assert!(
+		completion.text.contains("Aidash ended the Task as failed")
+			&& completion.text.contains("reports/top.csv"),
+		"{}",
+		completion.text
+	);
+	// The Task had no Goal, so nothing was judged and no model call was spent.
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
+	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unresolved_publish_fails_a_could_not_task_and_keeps_the_declaration() {
+	use aidash_domain::goal::{OutcomeDeclaration, TaskOutcome};
+	let mut fixture = goal_fixture();
+	fixture.run.context.task_outcome = Some(OutcomeDeclaration {
+		outcome: TaskOutcome::CouldNot,
+		reason: Some("The requested file is missing.".into()),
+	});
+	fixture.run.context.publish_failures.push(failed_publish());
+	for _ in 0..2 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	assert_eq!(fixture.run.phase(), RunPhase::Failed);
+	let task = fixture.backend.task_value();
+	assert_eq!(task.status, TaskStatus::Failed);
+	// The Agent's declaration survives; the failure is the harness's.
+	assert_eq!(task.outcome, Some(TaskOutcome::CouldNot));
+	assert_eq!(
+		task.outcome_reason.as_deref(),
+		Some("The requested file is missing.")
+	);
+	let completion = fixture.run.context.final_completion.as_ref().unwrap();
+	assert!(completion.harness_failure.is_some());
+	assert!(
+		completion.text.contains("Aidash ended the Task as failed")
+			&& completion
+				.text
+				.contains("The Agent could not complete the Task. The requested file is missing."),
+		"{}",
+		completion.text
+	);
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
+	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
 }

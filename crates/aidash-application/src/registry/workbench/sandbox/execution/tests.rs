@@ -465,8 +465,6 @@ fn job(model: Arc<Model>) -> Job {
 		limits: TestLimits {
 			tenant: "tenant".into(),
 			max_input_bytes: 65536,
-			max_output_tokens: 128,
-			max_total_tokens: 10000,
 			max_steps: 3,
 			max_duration_secs: 30,
 			max_concurrent: 2,
@@ -527,7 +525,7 @@ async fn explicit_fixture_is_recorded_and_reauthorized_before_each_inference() {
 	);
 	let requests = model.requests.lock().unwrap();
 	assert_eq!(requests.len(), 2);
-	assert_eq!(requests[1].max_output_tokens, 123);
+	assert_eq!(requests[1].max_output_tokens, 128);
 	let aidash_domain::provider::ModelContext::Native(context) = &requests[1].context else {
 		panic!("Native request context");
 	};
@@ -603,7 +601,6 @@ async fn deferred_load_results_reshape_the_next_request() {
 		],
 	);
 	let mut job = job(model.clone());
-	job.limits.max_total_tokens = 100_000;
 	job.context_window = 100_000;
 	let state = ExposureState::default();
 	let (text, tools) = deferred::Deferred::new(&snapshot, None)
@@ -672,7 +669,6 @@ async fn deferred_search_without_room_stops_instead_of_retaining_a_result() {
 	};
 	let model = model(repository.clone(), vec![search]);
 	let mut job = job(model.clone());
-	job.limits.max_total_tokens = 100_000;
 	let state = ExposureState::default();
 	let (text, tools) = deferred::Deferred::new(&snapshot, None)
 		.unwrap()
@@ -798,40 +794,10 @@ async fn stopped_session_performs_no_authority_or_inference() {
 	assert_eq!(repository.state.lock().unwrap().begun, 0);
 	assert_eq!(model.requests.lock().unwrap().len(), 0);
 }
-#[rstest]
-#[case(
-	"incomplete",
-	"provider usage is incomplete; test token limits cannot be verified"
-)]
-#[case("output", "test output token limit exceeded by model response")]
-#[case("total", "test total token limit exceeded by model response")]
-#[tokio::test]
-async fn unverified_or_excess_usage_blocks_before_disclosing_model_output(
-	#[case] kind: &str,
-	#[case] error: &str,
-) {
-	let repository = Arc::new(Repository::new());
-	let mut returned = response(false);
-	if kind == "incomplete" {
-		returned.usage_complete = false;
-	} else if kind == "output" {
-		returned.output_tokens = 129;
-	} else {
-		returned.input_tokens = 10001;
-	}
-	let job = job(model(repository.clone(), vec![returned]));
-	let outcome = simulate(&execution(repository), session().id, &job)
-		.await
-		.unwrap();
-	assert_eq!(outcome.status, "blocked");
-	assert_eq!(outcome.error.as_deref(), Some(error));
-	assert_eq!(outcome.conversation.as_array().unwrap().len(), 1);
-	assert_eq!(outcome.tool_calls, json!([]));
-}
+
 #[rstest]
 #[case("bytes")]
 #[case("window")]
-#[case("total")]
 #[tokio::test]
 async fn input_budget_rejection_occurs_before_inference(#[case] budget: &str) {
 	let repository = Arc::new(Repository::new());
@@ -840,7 +806,7 @@ async fn input_budget_rejection_occurs_before_inference(#[case] budget: &str) {
 	match budget {
 		"bytes" => job.limits.max_input_bytes = 1,
 		"window" => job.context_window = 1,
-		_ => job.limits.max_total_tokens = 1,
+		_ => unreachable!(),
 	}
 	let outcome = simulate(&execution(repository), session().id, &job)
 		.await
@@ -1107,7 +1073,6 @@ fn offering(
 			.unwrap();
 		job.request.instructions = format!("sandbox{text}");
 		job.request.tools = tools;
-		job.limits.max_total_tokens = 100_000;
 		job.context_window = 100_000;
 		job.exposure = Some(SessionExposure {
 			prefix: "sandbox".into(),

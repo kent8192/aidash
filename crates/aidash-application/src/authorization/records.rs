@@ -155,6 +155,16 @@ pub async fn children(
 			}
 			visible_ids.push(row.id);
 			summary.include_task(row.id, row.status, row.revision);
+			if summary.declared_outcomes.len() < 100
+				&& let Some(outcome) = row.outcome
+			{
+				summary.declared_outcomes.push(aidash_domain::ChildOutcome {
+					task_id: row.id,
+					status: row.status,
+					outcome,
+					outcome_reason: row.outcome_reason,
+				});
+			}
 			if !matches!(row.status, TaskStatus::Completed | TaskStatus::Abandoned) {
 				pending.push(PendingChild {
 					id: row.id,

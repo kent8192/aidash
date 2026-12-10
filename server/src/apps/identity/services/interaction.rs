@@ -653,13 +653,11 @@ pub(crate) async fn task_goal(
 		let resource = access.task_resource(&task).await?;
 		access.require(&resource, "task.read").await?;
 		if let Some(update) = change {
-			if update.resume
-				&& let Some(last) = goals::detail(&mut **access.tx, &task)
-					.await?
-					.verdicts
-					.last()
-			{
-				let run = access.resource("run", last.run_id, resource.attributes.clone());
+			if update.resume {
+				let (_, run_id) =
+					goals::last_completion_message(&mut **access.tx, task.id, task.thread_id)
+						.await?;
+				let run = access.resource("run", run_id, resource.attributes.clone());
 				access.require(&run, "run.control").await?;
 			}
 			goals::change(&mut **access.tx, &task, &identity.subject, update).await

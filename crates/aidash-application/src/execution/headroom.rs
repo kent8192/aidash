@@ -1,8 +1,6 @@
 //! Corrections share the registered model window with task and pinned Skill context.
 use crate::{Result, ports::execution::headroom::Definitions};
-use aidash_domain::{
-	RunMetadata, context::MIN_CONTEXT_RESERVE, model::ModelConfig, registry::AgentConfig,
-};
+use aidash_domain::{RunMetadata, model::ModelConfig, registry::AgentConfig};
 use serde_json::{Value, json};
 
 pub async fn request(scope: &dyn Definitions, run: &RunMetadata) -> Result<usize> {
@@ -38,10 +36,10 @@ pub async fn request(scope: &dyn Definitions, run: &RunMetadata) -> Result<usize
 		json!({"reference_documents":documents})
 	};
 	let standing = scope.standing_instructions(run).await?;
-	let available = scope
-		.validation()
-		.bound_prompt_headroom_under(&snapshot, &private_context, &standing)?
-		.saturating_sub(MIN_CONTEXT_RESERVE);
+	let available =
+		scope
+			.validation()
+			.bound_prompt_headroom_under(&snapshot, &private_context, &standing)?;
 
 	// Deferred registration already reserves the full exposure budgets, and a
 	// deferred Run never marks pinned Skills loaded.

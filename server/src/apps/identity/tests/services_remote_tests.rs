@@ -23,8 +23,14 @@ fn untrusted_inspections_cannot_substitute_or_omit_executor_definitions() {
 		)
 		.unwrap()
 		.into_iter()
-		// The Agent's required tools (#1008: the Thread reader).
-		.filter(|e| matches!(e.id.as_str(), "aidash.thread_read" | "aidash.human_request")),
+		// The Agent's required tools (#1008: the Thread reader; #1190: the
+		// Agent's own outcome declaration).
+		.filter(|e| {
+			matches!(
+				e.id.as_str(),
+				"aidash.thread_read" | "aidash.human_request" | "aidash.task_outcome"
+			)
+		}),
 	);
 	entries
 		.push(aidash_domain::registry::bindings::source_defaults::workspace_observation().unwrap());

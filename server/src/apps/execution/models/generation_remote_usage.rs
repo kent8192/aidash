@@ -24,8 +24,6 @@ pub struct GenerationRemoteUsage {
 	#[field(field_type = "text")]
 	pub digest: String,
 	#[field]
-	pub reserved_tokens: i64,
-	#[field]
 	pub reported_tokens: Option<i64>,
 	#[field(field_type = "text")]
 	pub state: String,

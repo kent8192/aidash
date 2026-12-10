@@ -175,6 +175,7 @@ pub struct Definition {
 	#[serde(default)]
 	pub procedure: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	/// Write commands that must run as inline code spans in backticks.
 	pub goal: Option<String>,
 	/// The Agent of the Duty's Tenant and the version it is pinned to.
 	pub agent: EntityRef,
@@ -420,6 +421,7 @@ pub struct Patch {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub procedure: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	/// Write commands that must run as inline code spans in backticks.
 	pub goal: Option<String>,
 	/// Move to another version of the same Agent, or another Agent.
 	#[serde(default, skip_serializing_if = "Option::is_none")]

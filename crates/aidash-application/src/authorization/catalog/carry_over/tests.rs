@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 
 fn model(version: &str, provider: &str) -> Entry {
-	serde_json::from_value(json!({"id":"model","version":version,"kind":"model","name":{},"description":{},"config":{"provider":provider,"model_id":"m","endpoint":"https://example.com/v1","context_window":100,"modalities":[],"cost":{}}})).unwrap()
+	serde_json::from_value(json!({"id":"model","version":version,"kind":"model","name":{},"description":{},"config":{"provider":provider,"model_id":"m","endpoint":"https://example.com/v1","context_window":100,"provider_max_output_tokens": 1024,"modalities":[],"cost":{}}})).unwrap()
 }
 fn node() -> NodeAddress {
 	"aidash://local/brave-otter-k3m9q2xa".parse().unwrap()

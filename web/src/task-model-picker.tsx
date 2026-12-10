@@ -112,7 +112,10 @@ export function TaskModelPicker({
     retry: false,
   });
   const level = protection.data?.effective?.level;
-  const models = catalog.data?.models ?? [];
+  const models =
+    catalog.data?.models.filter(
+      (model) => (model.top_provider?.max_completion_tokens ?? 0) > 0,
+    ) ?? [];
   const ja = locale === "ja-JP";
   const { all, shortcuts } = catalogSections(models);
   const registered = entries

@@ -7,9 +7,8 @@ use std::sync::Mutex;
 struct Repository {
 	remote: bool,
 	fail: Option<&'static str>,
-	local: Option<u64>,
 	calls: Mutex<Vec<String>>,
-	admitted: Mutex<Option<(Uuid, String, i64)>>,
+	admitted: Mutex<Option<(Uuid, String)>>,
 	summary: Mutex<Vec<bool>>,
 }
 #[fixture]
@@ -17,7 +16,6 @@ fn repository() -> Repository {
 	Repository {
 		remote: false,
 		fail: None,
-		local: Some(7),
 		calls: Mutex::new(vec![]),
 		admitted: Mutex::new(None),
 		summary: Mutex::new(vec![]),
@@ -57,94 +55,67 @@ impl Repository {
 }
 #[async_trait]
 impl InferenceAdmissionRepository<u64> for Repository {
+	async fn local_attribution(&self, _: Uuid) -> Result<Option<u64>> {
+		Ok(None)
+	}
 	fn remote(&self) -> bool {
 		self.remote
 	}
 	async fn suspend(&self) -> Result<()> {
 		self.record("suspend")
 	}
-	async fn admit_remote(
-		&self,
-		attempt: Uuid,
-		digest: String,
-		units: i64,
-		summary: bool,
-	) -> Result<u64> {
+	async fn admit_remote(&self, attempt: Uuid, digest: String, summary: bool) -> Result<u64> {
 		self.record("remote")?;
 		self.summary.lock().unwrap().push(summary);
-		*self.admitted.lock().unwrap() = Some((attempt, digest, units));
+		*self.admitted.lock().unwrap() = Some((attempt, digest));
 		Ok(9)
 	}
-	async fn reserve_local(&self, id: Uuid, window: usize, output: u32) -> Result<Option<u64>> {
-		assert_eq!(id, attempt());
-		assert_eq!(window, 131072);
-		assert_eq!(output, 4096);
-		self.record("local")?;
-		Ok(self.local)
-	}
 }
 #[rstest]
-#[case::generated(Some(7))]
-#[case::ordinary(None)]
 #[tokio::test]
-async fn local_inference_preserves_optional_quota_reservation_without_suspending_authority(
-	mut repository: Repository,
-	request: ModelRequest,
-	#[case] reservation: Option<u64>,
-) {
-	repository.local = reservation;
-	assert_eq!(
-		reserve(&repository, attempt(), 131072, 4096, &request)
+async fn local_inference_needs_no_token_reservation(repository: Repository, request: ModelRequest) {
+	assert!(
+		admit(&repository, attempt(), &request)
 			.await
-			.unwrap(),
-		reservation
+			.unwrap()
+			.is_none()
 	);
-	assert_eq!(*repository.calls.lock().unwrap(), vec!["local"]);
-	assert_eq!(*repository.admitted.lock().unwrap(), None);
+	assert!(repository.calls.lock().unwrap().is_empty());
 }
 #[rstest]
 #[tokio::test]
-async fn home_admission_binds_attempt_digest_and_units_after_suspending_the_worker_scope(
+async fn home_admission_binds_attempt_and_digest_after_suspending_the_worker_scope(
 	mut repository: Repository,
 	request: ModelRequest,
 ) {
 	repository.remote = true;
 	assert_eq!(
-		reserve(&repository, attempt(), 131072, 4096, &request)
-			.await
-			.unwrap(),
+		admit(&repository, attempt(), &request).await.unwrap(),
 		Some(9)
 	);
 	assert_eq!(*repository.calls.lock().unwrap(), vec!["suspend", "remote"]);
 	assert_eq!(*repository.summary.lock().unwrap(), vec![false]);
 	assert_eq!(
 		*repository.admitted.lock().unwrap(),
-		Some((attempt(), request.inference_digest(), 135168))
+		Some((attempt(), request.inference_digest()))
 	);
 }
 
 #[rstest]
 #[tokio::test]
-async fn summary_reservation_is_identified_and_charged_by_its_actual_output(
+async fn home_admission_identifies_a_summary_request(
 	mut repository: Repository,
 	mut request: ModelRequest,
 ) {
 	repository.remote = true;
 	request.response_format =
 		Some(aidash_domain::context::summary::SummaryContent::response_format());
-	reserve(&repository, attempt(), 62_000, 4096, &request)
-		.await
-		.unwrap();
+	admit(&repository, attempt(), &request).await.unwrap();
 	assert_eq!(*repository.summary.lock().unwrap(), vec![true]);
-	assert_eq!(
-		repository.admitted.lock().unwrap().as_ref().unwrap().2,
-		66_096
-	);
 }
 #[rstest]
 #[case::suspension("suspend", true)]
 #[case::home("remote", true)]
-#[case::local_quota("local", false)]
 #[tokio::test]
 async fn an_admission_fault_preserves_its_identity_without_switching_accounting_mode(
 	mut repository: Repository,
@@ -154,11 +125,7 @@ async fn an_admission_fault_preserves_its_identity_without_switching_accounting_
 ) {
 	repository.remote = remote;
 	repository.fail = Some(boundary);
-	let Error::Port(error) = reserve(&repository, attempt(), 131072, 4096, &request)
-		.await
-		.err()
-		.unwrap()
-	else {
+	let Error::Port(error) = admit(&repository, attempt(), &request).await.err().unwrap() else {
 		panic!("expected admission fault")
 	};
 	assert_eq!(

@@ -24,7 +24,7 @@ fn timeout_model() -> Value {
 	json!({"id":"timeout-model","version":"1.0.0","kind":"model",
         "name":{"en":"Timeout fixture"},"description":{"en":"Persistence test"},
         "config":{"provider":"openai_compatible","model_id":"vendor/model",
-            "endpoint":"http://127.0.0.1:1/v1","context_window":65536,"max_output_tokens":4096,
+            "endpoint":"http://127.0.0.1:1/v1","context_window":65536,"provider_max_output_tokens":4096,
             "modalities":["text"],"cost":{}}})
 }
 
@@ -281,7 +281,7 @@ fn dashboard_model() -> Value {
 		"capabilities":[],"languages":["ja","en"],"tags":[],"schema":{},
 		"config":{"provider":"openai_compatible","model_id":"vendor/model",
 			"endpoint":"https://openrouter.ai/api/v1",
-			"reasoning_effort":null,"context_window":32768,"max_output_tokens":4096,
+			"reasoning_effort":null,"context_window":32768,"provider_max_output_tokens":4096,
 			"modalities":["text"],"media_routes":[],"cost":{}}})
 }
 

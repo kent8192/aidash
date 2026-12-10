@@ -59,12 +59,8 @@ pub struct ModelConfig {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub reasoning_passback: Option<bool>,
 	pub context_window: usize,
-	/// Output token budget for an ordinary Agent step.
-	#[serde(default)]
-	pub max_output_tokens: Option<u32>,
-	/// Provider's maximum completion size, when independently known.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub provider_max_output_tokens: Option<u32>,
+	/// Maximum completion size supported by the provider.
+	pub provider_max_output_tokens: u32,
 	pub modalities: Vec<String>,
 	/// Administrator-approved evidence for exact OpenRouter route tags. The
 	/// catalog and ZDR APIs are checked again before every media inference.
@@ -323,6 +319,23 @@ impl ModelConfig {
 				fields.remove("provider_route");
 				if fields.get("cache_mode").and_then(Value::as_str) == Some("explicit") {
 					fields.remove("cache_mode");
+				}
+			}
+			let legacy_limit = fields.remove("max_output_tokens");
+			if fields
+				.get("provider_max_output_tokens")
+				.is_none_or(Value::is_null)
+			{
+				// Older snapshots may have neither limit. Retain the old safe
+				// fallback until the operator registers a known provider maximum.
+				let maximum = legacy_limit.filter(|limit| !limit.is_null()).or_else(|| {
+					fields
+						.get("context_window")
+						.and_then(Value::as_u64)
+						.map(|window| Value::from((window / 8).clamp(256, 4096)))
+				});
+				if let Some(maximum) = maximum {
+					fields.insert("provider_max_output_tokens".into(), maximum);
 				}
 			}
 			if let Some(calibrations) = fields
@@ -698,40 +711,10 @@ impl ModelConfig {
 		Ok(Duration::from_secs(u64::from(seconds)))
 	}
 
-	/// The configuration a memory role call (extraction, reflection,
-	/// observation) uses. Its typed JSON follows the model's reasoning inside
-	/// the same output limit, and the administrator's limit is a hard cap for a
-	/// BYOK route. A configured effort above `low` is lowered to `low`: at
-	/// `high`, reasoning used most of an extraction's output limit and the JSON
-	/// was cut off or the call outlived its deadline (#1122). An unset effort,
-	/// `none`, `minimal` and `low` are left as they are.
-	///
-	/// The floor is `low`, not `minimal`, because the configuration does not
-	/// record which levels the model accepts, and a Plan Connection sends the
-	/// effort verbatim: models such as GPT-5.2 reject `minimal` outright, while
-	/// every reasoning model with an effort selector accepts `low`. The effort
-	/// is never raised.
-	pub fn for_memory_role(&self) -> ModelConfig {
-		let mut config = self.clone();
-		if let Some(effort) = config.reasoning_effort
-			&& matches!(
-				effort,
-				ReasoningEffort::Medium
-					| ReasoningEffort::High
-					| ReasoningEffort::Xhigh
-					| ReasoningEffort::Max
-			) {
-			config.reasoning_effort = Some(ReasoningEffort::Low);
-		}
-		config
-	}
-
-	/// Preserve the historical output allowance for model versions registered
-	/// before their provider limit was captured in the immutable config.
-	pub fn output_token_limit(&self) -> u32 {
-		self.max_output_tokens
-			.unwrap_or_else(|| (self.context_window / 8).clamp(256, 4096) as u32)
-			.min(self.provider_max_output_tokens.unwrap_or(u32::MAX))
+	/// Space compaction keeps available for a reply.
+	pub fn reply_room(&self, window: usize) -> u32 {
+		self.provider_max_output_tokens
+			.min(u32::try_from(window / 4).unwrap_or(u32::MAX))
 	}
 }
 

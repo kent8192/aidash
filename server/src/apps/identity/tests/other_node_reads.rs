@@ -1601,7 +1601,7 @@ async fn queued_generation(world: &World) -> Uuid {
 		common::get(&world.app, &world.token, "/api/registry/research/1.0.0").await;
 	template["id"] = json!("research-template");
 	template["capabilities"] = json!(["special.research"]);
-	let spec = json!({"enabled":true,"template":template,"permissions":{"roles":[],"groups":[],"attributes":{"team":"research"}},"approval_required":true,"limits":{"max_agents":4,"max_concurrent":2,"max_depth":2,"token_budget":800000,"tokens_per_agent":200000,"lifetime_seconds":3600}});
+	let spec = json!({"enabled":true,"template":template,"permissions":{"roles":[],"groups":[],"attributes":{"team":"research"}},"approval_required":true,"limits":{"max_agents":4,"max_concurrent":2,"max_depth":2,"lifetime_seconds":3600}});
 	let (status, body) = common::post(
 		&world.app,
 		&world.token,

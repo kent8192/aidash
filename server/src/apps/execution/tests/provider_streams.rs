@@ -170,7 +170,7 @@ fn model_config(
 ) -> ModelConfig {
 	let mut config = json!({
 		"provider":"openrouter", "model_id":"vendor/fixture-model",
-		"endpoint":endpoint, "context_window":32768, "max_output_tokens":4096,
+		"endpoint":endpoint, "context_window":32768, "provider_max_output_tokens":4096,
 		"modalities":["text"], "cost":{}
 	});
 	if let Some(streaming) = streaming {
@@ -689,7 +689,7 @@ async fn responses_stream_liveness_phases(
 	let server = upstream(router).await;
 	let config: ModelConfig = serde_json::from_value(json!({
 		"provider":"chatgpt","model_id":"gpt-fixture","endpoint":"https://api.openai.com/v1",
-		"plan_connection":"chatgpt","context_window":32768,"max_output_tokens":4096,
+		"plan_connection":"chatgpt","context_window":32768,"provider_max_output_tokens":4096,
 		"modalities":["text"],"cost":{},"stream_stall_timeout_secs":1
 	}))
 	.unwrap();

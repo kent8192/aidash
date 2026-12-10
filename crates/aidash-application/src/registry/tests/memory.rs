@@ -11,7 +11,7 @@ async fn registry_rejects_explicit_agent_memory_bindings(
 ) {
 	let mut scope = Scope::default();
 	scope.put_builtins("aidash://home");
-	scope.put(definition("model", "model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"https://model.example.test","context_window":32768,"modalities":["text"],"cost":{}})));
+	scope.put(definition("model", "model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"https://model.example.test","context_window":32768,"provider_max_output_tokens": 1024,"modalities":["text"],"cost":{}})));
 	let agent = definition(
 		"agent",
 		"agent",

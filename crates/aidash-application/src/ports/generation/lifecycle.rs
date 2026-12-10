@@ -16,14 +16,9 @@ use uuid::Uuid;
 pub trait GenerationLifecycleScope: Send {
 	fn node_id(&self) -> &str;
 	fn now(&self) -> DateTime<Utc>;
-	/// Remaining tokens and remaining per-purpose call allowances.
-	async fn unused(&mut self, job: &Request) -> Result<(i64, Allowances)>;
-	async fn release_policy(
-		&mut self,
-		job: &Request,
-		unused: i64,
-		unused_calls: &Allowances,
-	) -> Result<()>;
+	/// Remaining per-purpose call allowances.
+	async fn unused(&mut self, job: &Request) -> Result<Allowances>;
+	async fn release_policy(&mut self, job: &Request, unused_calls: &Allowances) -> Result<()>;
 	async fn mark_quota_released(&mut self, job: &Request) -> Result<()>;
 	async fn cancel_runs(&mut self, job: &Request) -> Result<()>;
 	async fn authority(&mut self, tenant: &str) -> Result<Snapshot>;

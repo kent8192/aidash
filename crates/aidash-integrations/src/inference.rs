@@ -365,7 +365,7 @@ fn discovery_context(context: &Context, config: &ModelConfig) -> Context {
 		provider_tools: vec![],
 		model: config.model_id.clone(),
 		operations: vec![Operation::Discovery],
-		max_output_tokens: config.output_token_limit(),
+		max_output_tokens: config.provider_max_output_tokens,
 		cache_breakpoints: false,
 		call: None,
 		hosts: vec![],
@@ -552,13 +552,7 @@ impl ModelProvider for OpenRouterProvider {
 					self.config.model_id
 				)));
 			}
-			if self.config.provider_credential.is_some()
-				&& request.max_output_tokens > self.config.output_token_limit()
-			{
-				return Err(Error::Invalid(
-					"BYOK inference exceeds the configured output limit".into(),
-				));
-			}
+
 			// Derive the salt before any provider traffic: a node without the
 			// requested key version sends nothing rather than an unsalted request.
 			let salt = request
@@ -665,9 +659,7 @@ impl ModelProvider for OpenRouterProvider {
 			metrics::histogram!("aidash_model_response_headers_seconds")
 				.record(started.elapsed().as_secs_f64());
 			if !response.status().is_success() {
-				let status = response.status().as_u16();
-				let body = crate::response::json::<Value>(response, 16_384).await.ok();
-				return Err(rejection(status, body.as_ref(), &self.config));
+				return Err(model_rejection(response, &self.config).await);
 			}
 			let result = if streaming {
 				read_stream(response, progress, stall).await
@@ -812,6 +804,15 @@ fn mark_previous_step(messages: &mut [Value]) {
 	if let Some(part) = content.as_array_mut().and_then(|parts| parts.last_mut()) {
 		part["cache_control"] = aidash_domain::provider::cache_control();
 	}
+}
+
+async fn model_rejection(response: reqwest::Response, config: &ModelConfig) -> Error {
+	if let Some(backoff) = crate::response::provider_backoff(&response) {
+		return backoff;
+	}
+	let status = response.status().as_u16();
+	let body = crate::response::json::<Value>(response, 16_384).await.ok();
+	rejection(status, body.as_ref(), config)
 }
 
 /// Classifies a non-2xx chat reply. The upstream body is never exposed.

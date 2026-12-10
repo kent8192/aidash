@@ -1247,6 +1247,8 @@ async fn finish_script(c: &CoreFixture, task: Uuid, stdout: &str) {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	let task_record = c.f.store.task(&TEST_FIXTURE, task).await.unwrap();
 	let details = CompletionDetails {
+		outcome: None,
+		outcome_reason: None,
 		task_id: task,
 		verdict: None,
 		attachments: Vec::new(),

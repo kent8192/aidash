@@ -181,7 +181,7 @@ async fn reference_images_are_embedded_before_the_private_index_is_written(
 ) {
 	let mut scope = Scope::default();
 	scope.put_builtins("aidash://home");
-	scope.put(definition("model", "model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"https://example.test","context_window":131072,"max_output_tokens":1024,"modalities":["text"],"cost":{}})));
+	scope.put(definition("model", "model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"https://example.test","context_window":131072,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}})));
 	scope.put(definition("embed", "embedding", json!({"provider":"openai_compatible","endpoint":"https://example.com","model":"embed","model_version":"1.0.0","dimensions":2,"inputs":["text","image"]})));
 	let mut entry = definition(
 		"",
@@ -684,7 +684,7 @@ async fn private_registration_emits_only_after_private_content_is_saved(
 		..Default::default()
 	};
 	scope.put_builtins("aidash://home");
-	scope.put(definition("model", "model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"https://example.test","context_window":131072,"max_output_tokens":1024,"modalities":["text"],"cost":{}})));
+	scope.put(definition("model", "model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"https://example.test","context_window":131072,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}})));
 	let entry = definition(
 		"",
 		"agent",
@@ -753,7 +753,7 @@ fn run_media_routes_follow_current_evidence_and_model_modalities() {
 	let now = chrono::Utc::now();
 	let mut model: ModelConfig = serde_json::from_value(json!({
 		"provider":"openai_compatible", "model_id":"fixture", "endpoint":"https://example.test",
-		"context_window":8192, "modalities":["text","image","audio"],
+		"context_window":8192, "provider_max_output_tokens": 1024, "modalities":["text","image","audio"],
 		"cost":{}, "media_routes":[
 			{"tag":"image", "formats":["image/png"], "source":"test", "verified_at":now - chrono::Duration::hours(1), "expires_at":now + chrono::Duration::hours(1)},
 			{"tag":"audio", "formats":["wav"], "source":"test", "verified_at":now - chrono::Duration::hours(1), "expires_at":now + chrono::Duration::hours(1)},
@@ -979,7 +979,7 @@ fn keyless_definitions_name_openai_compatible(
 	#[case] refusal: Option<&str>,
 ) {
 	let mut config = if kind == "model" {
-		json!({"model_id":"vendor/model","endpoint":"https://model.example.test/v1","context_window":32768,"max_output_tokens":4096,"modalities":["text"],"cost":{}})
+		json!({"model_id":"vendor/model","endpoint":"https://model.example.test/v1","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}})
 	} else {
 		json!({"endpoint":"https://embedding.example.test/v1","model":"vendor/model","model_version":"1","dimensions":3})
 	};
@@ -1009,7 +1009,7 @@ fn provider_credential_definition_sources_are_portable_and_fail_closed_without_s
 	#[case] kind: &str,
 ) {
 	let config = if kind == "model" {
-		json!({"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","context_window":32768,"max_output_tokens":4096,"modalities":["text"],"cost":{}})
+		json!({"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}})
 	} else {
 		json!({"provider":"openrouter","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","model":"vendor/model","model_version":"1","dimensions":3})
 	};
@@ -1049,7 +1049,7 @@ async fn byok_timeout_is_validated_on_registration_import_and_consumption() {
 	let mut entry = definition(
 		"byok-timeout",
 		"model",
-		json!({"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","context_window":32768,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+		json!({"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 	);
 	for timeout in [json!(null), json!(1), json!(3600)] {
 		entry.config["request_timeout_secs"] = timeout;
@@ -1097,7 +1097,7 @@ async fn byok_model_scope_is_validated_before_registration_and_model_import(
 ) {
 	let validator = validation().with_provider_credentials(true);
 	let config = if kind == "model" {
-		json!({"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","context_window":32768,"max_output_tokens":4096,"modalities":["text"],"cost":{}})
+		json!({"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}})
 	} else {
 		json!({"provider":"openrouter","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","model":"vendor/model","model_version":"1","dimensions":3})
 	};
@@ -1145,7 +1145,7 @@ async fn plan_models_need_enabled_plan_connections_and_plan_usage_limits() {
 	let entry = definition(
 		"chatgpt-model",
 		"model",
-		json!({"provider":"chatgpt","model_id":"gpt-fixture","endpoint":"https://api.openai.com/v1","plan_connection":"chatgpt","context_window":128000,"max_output_tokens":16384,"modalities":["text","image"],"cost":{}}),
+		json!({"provider":"chatgpt","model_id":"gpt-fixture","endpoint":"https://api.openai.com/v1","plan_connection":"chatgpt","context_window":128000,"provider_max_output_tokens":16384,"modalities":["text","image"],"cost":{}}),
 	);
 	for local in [false, true] {
 		assert!(
@@ -1154,7 +1154,7 @@ async fn plan_models_need_enabled_plan_connections_and_plan_usage_limits() {
 				.validate_in(&entry, local)
 				.unwrap_err()
 				.to_string()
-				.contains("Plan Connections are not enabled")
+				.contains("PostgreSQL Secret Store")
 		);
 		let enabled = validation().with_plan_connections(true);
 		enabled.validate_in(&entry, local).unwrap();
@@ -1180,7 +1180,7 @@ async fn plan_models_need_enabled_plan_connections_and_plan_usage_limits() {
 	let openrouter = definition(
 		"openrouter-plan",
 		"model",
-		json!({"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1","plan_connection":"chatgpt","context_window":32768,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+		json!({"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1","plan_connection":"chatgpt","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 	);
 	assert!(
 		validation()
@@ -1200,7 +1200,7 @@ fn openrouter_models_may_declare_their_wire_api(#[case] wire_api: Option<&str>) 
 		"provider":"openrouter","model_id":"vendor/model",
 		"endpoint":"https://openrouter.ai/api/v1",
 		"provider_credential":"openrouter","context_window":32768,
-		"max_output_tokens":4096,"modalities":["text"],"cost":{}
+		"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}
 	});
 	if let Some(wire_api) = wire_api {
 		config["wire_api"] = json!(wire_api);
@@ -1213,11 +1213,11 @@ fn openrouter_models_may_declare_their_wire_api(#[case] wire_api: Option<&str>) 
 
 #[rstest]
 #[case::keyless(
-	json!({"provider":"openai_compatible","model_id":"vendor/model","endpoint":"https://example.test","context_window":32768,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+	json!({"provider":"openai_compatible","model_id":"vendor/model","endpoint":"https://example.test","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 	"wire_api"
 )]
 #[case::plan(
-	json!({"provider":"chatgpt","model_id":"gpt-fixture","endpoint":"https://api.openai.com/v1","plan_connection":"chatgpt","context_window":128000,"max_output_tokens":16384,"modalities":["text"],"cost":{}}),
+	json!({"provider":"chatgpt","model_id":"gpt-fixture","endpoint":"https://api.openai.com/v1","plan_connection":"chatgpt","context_window":128000,"provider_max_output_tokens":16384,"modalities":["text"],"cost":{}}),
 	"Plan Connection"
 )]
 fn wire_api_is_refused_without_a_provider_credential(

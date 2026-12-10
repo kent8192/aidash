@@ -15,7 +15,7 @@ For example, include the following configuration when registering a model:
   "provider_credential": "openrouter",
   "request_timeout_secs": 900,
   "context_window": 32768,
-  "max_output_tokens": 4096,
+  "provider_max_output_tokens": 4096,
   "modalities": ["text"],
   "cost": {}
 }

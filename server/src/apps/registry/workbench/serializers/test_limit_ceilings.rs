@@ -16,10 +16,7 @@ use reinhardt::settings;
 pub struct WorkbenchTestLimitSettings {
 	#[setting(default = "1000000")]
 	pub max_input_bytes: i32,
-	#[setting(default = "8192")]
-	pub max_output_tokens: i32,
-	#[setting(default = "1000000")]
-	pub max_total_tokens: i32,
+
 	#[setting(default = "64")]
 	pub max_steps: i32,
 	#[setting(default = "900")]
@@ -36,8 +33,6 @@ impl WorkbenchTestLimitSettings {
 	pub fn ceilings(&self) -> crate::Result<TestLimitCeilings> {
 		let ceilings = TestLimitCeilings {
 			max_input_bytes: self.max_input_bytes,
-			max_output_tokens: self.max_output_tokens,
-			max_total_tokens: self.max_total_tokens,
 			max_steps: self.max_steps,
 			max_duration_secs: self.max_duration_secs,
 			max_concurrent: self.max_concurrent,

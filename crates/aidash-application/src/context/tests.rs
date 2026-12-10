@@ -42,7 +42,7 @@ fn request_check_reserves_the_registered_model_maximum_with_input_and_framing() 
 		window: 1_048_576,
 		instructions: "",
 		tools: &[],
-		max_output_tokens: 65_536,
+		reply_room: 65_536,
 		projection: &PROJECTION,
 		estimate: Default::default(),
 	};
@@ -50,6 +50,47 @@ fn request_check_reserves_the_registered_model_maximum_with_input_and_framing() 
 	assert_eq!(request.max_output_tokens, 65_536);
 	assert!(check_request(66_000, &request).is_err());
 	assert!(check_request(67_000, &request).is_ok());
+}
+
+#[test]
+fn compaction_starts_when_remaining_input_space_crosses_the_reply_room() {
+	let context = journaled(vec![tool("first", "result"), tool("second", "result")]);
+	let pinned = json!({});
+	let policy = Effective::of(None);
+	let mut budget = RequestBudget {
+		window: 32768,
+		instructions: "",
+		tools: &[],
+		reply_room: 8192,
+		projection: &PROJECTION,
+		estimate: Default::default(),
+		input_format: Default::default(),
+	};
+	let fixed = budget.request(&context, &pinned).estimated_total_tokens();
+	let padding = "x".repeat(budget.window - fixed);
+	budget.instructions = &padding;
+	let fitting = Fitting {
+		budget: &budget,
+		pinned: &pinned,
+		policy: &policy,
+	};
+	assert_eq!(fitting.size(&context), budget.window);
+	assert!(matches!(
+		compact(&context, &fitting, 1).unwrap(),
+		Compaction::Fits
+	));
+	let overflow = format!("{padding}x");
+	budget.instructions = &overflow;
+	let fitting = Fitting {
+		budget: &budget,
+		pinned: &pinned,
+		policy: &policy,
+	};
+	assert!(!fitting.fits(&context));
+	assert!(!matches!(
+		compact(&context, &fitting, 1),
+		Ok(Compaction::Fits)
+	));
 }
 
 #[rstest::rstest]
@@ -81,7 +122,7 @@ fn tool_event_growth_matches_the_complete_request_delta() {
 		window: usize::MAX,
 		instructions: "instructions with newline\n",
 		tools: &tools,
-		max_output_tokens: 2048,
+		reply_room: 2048,
 		projection: &PROJECTION,
 		estimate: Default::default(),
 	};
@@ -109,7 +150,7 @@ async fn fitting_and_final_checks_share_escaped_input_tools_and_output_budget() 
 			window: usize::MAX,
 			instructions: text,
 			tools: &tools,
-			max_output_tokens: 4096,
+			reply_room: 4096,
 			projection: &PROJECTION,
 			estimate: Default::default(),
 		};
@@ -165,14 +206,13 @@ fn registration_and_execution_share_the_context_reserve_at_its_boundary(
 		window: 0,
 		instructions,
 		tools: &specifications,
-		max_output_tokens: output,
+		reply_room: output,
 		projection: &PROJECTION,
 		estimate: Default::default(),
 	};
 	let window = request
 		.request(&Context::default(), &private_context)
-		.estimated_total_tokens()
-		+ MIN_CONTEXT_RESERVE;
+		.estimated_total_tokens();
 	let registration_budget = request_context_budget(
 		window,
 		output,
@@ -186,7 +226,7 @@ fn registration_and_execution_share_the_context_reserve_at_its_boundary(
 	.unwrap();
 	let execution_budget =
 		RequestBudget { window, ..request }.remaining(&Context::default(), &private_context);
-	assert_eq!(registration_budget, MIN_CONTEXT_RESERVE);
+	assert_eq!(registration_budget, 0);
 	assert_eq!(execution_budget, registration_budget);
 	assert!(
 		request_context_budget(
@@ -275,7 +315,7 @@ fn check_request(window: usize, request: &provider::ModelRequest) -> aidash_doma
 fn recovery_policy(summary: bool) -> policy::Effective {
 	let mut value = json!({"version":"context-recovery/1"});
 	if summary {
-		value["summary"] = json!({"max_tokens":1024});
+		value["summary"] = json!({});
 	}
 	let policy: policy::ContextPolicy = serde_json::from_value(value).unwrap();
 	policy.validate().unwrap();
@@ -334,7 +374,7 @@ impl Scenario {
 			window,
 			instructions: "Work on the task",
 			tools: &[],
-			max_output_tokens: 256,
+			reply_room: 256,
 			projection: &PROJECTION,
 			estimate: Default::default(),
 		}

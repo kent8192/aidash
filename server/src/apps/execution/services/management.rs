@@ -665,7 +665,7 @@ impl HarnessManagement {
 				parts,
 			);
 			request.validate()?;
-			crate::generation::budget::Reservation::check_request(headroom, &request)?;
+			request.ensure_fits(headroom)?;
 			Ok(())
 		}
 		.await;

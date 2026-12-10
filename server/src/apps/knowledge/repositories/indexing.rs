@@ -702,8 +702,6 @@ impl SemanticIndexingSession for Session {
 					text,
 					Allowance {
 						calls: policy.bounds.max_model_calls,
-						tokens: policy.bounds.max_model_tokens,
-						cost_micros: policy.bounds.max_cost_micros,
 					},
 				)
 				.await?;

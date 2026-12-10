@@ -7,7 +7,8 @@ use uuid::Uuid;
 
 use crate::registry::EntityRef;
 
-/// Coordination tools available independently of the allowance.
+/// Tools available independently of the allowance: Subnode coordination and
+/// the Agent's own `task_outcome` declaration, which every Run has.
 pub const COORDINATION_TOOLS: &[&str] = &[
 	"task_create",
 	"task_delegate",
@@ -18,6 +19,7 @@ pub const COORDINATION_TOOLS: &[&str] = &[
 	"subnode_message",
 	"subnode_add_member",
 	"subnode_remove_member",
+	"task_outcome",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -251,6 +253,25 @@ mod tests {
 		assert_eq!(
 			allowance_within(&creator, &allowance(&["task_create"], &[])),
 			Err(Refusal::CoordinationToolInAllowance("task_create".into()))
+		);
+	}
+
+	#[test]
+	fn a_member_can_declare_could_not_with_a_minimal_allowance() {
+		let required = allowance(&["task_outcome"], &[]);
+		let minimal = allowance(&[], &[]);
+		assert_eq!(member_fits(&required, &minimal), Ok(()));
+		// The exemption covers the declaration, not another required tool.
+		assert_eq!(
+			member_fits(
+				&allowance(&["task_outcome", "drive_publish"], &[]),
+				&minimal
+			),
+			Err(Refusal::MemberTool("drive_publish".into()))
+		);
+		assert_eq!(
+			allowance_within(&required, &required),
+			Err(Refusal::CoordinationToolInAllowance("task_outcome".into()))
 		);
 	}
 	#[test]

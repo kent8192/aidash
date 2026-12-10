@@ -148,7 +148,13 @@ export function OpenRouterModelPicker({
     retry: false,
   });
   const level = protection.data?.effective.level;
-  const models = useMemo(() => catalog.data?.models ?? [], [catalog.data]);
+  const models = useMemo(
+    () =>
+      catalog.data?.models.filter(
+        (model) => (model.top_provider?.max_completion_tokens ?? 0) > 0,
+      ) ?? [],
+    [catalog.data],
+  );
   const rail = useMemo(() => vendorRail(models), [models]);
   const tabs = railTabs(rail);
   // Unchosen, or gone from the rail after a refetch: open where decision 2 says.
@@ -583,7 +589,7 @@ export function OpenRouterModelPicker({
         </Field>
         <Field label={t("modelMaxOutputTokens")}>
           <Input
-            name="max_output_tokens"
+            name="provider_max_output_tokens"
             type="number"
             readOnly
             value={selected?.top_provider?.max_completion_tokens ?? ""}

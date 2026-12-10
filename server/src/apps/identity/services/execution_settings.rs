@@ -50,7 +50,13 @@ impl TenantAdministrations {
 					)
 					.await?;
 				}
-				Ok(repository::get(tx, &tenant).await?.into())
+				let settings = repository::get(tx, &tenant).await?;
+				let file = &self.runtime.store.capacity;
+				let limits = crate::apps::execution::repositories::capacity_limits::effective(
+					tx, &tenant, file,
+				)
+				.await?;
+				Ok(TenantExecutionSettings::from_stored(settings, limits, file))
 			})
 			.await;
 		self.finish(&administrator, result).await

@@ -46,7 +46,7 @@ export function modelDefinitionConfig(
     endpoint: string;
     reasoning_effort: string | null;
     context_window: number;
-    max_output_tokens: number;
+    provider_max_output_tokens: number;
     modalities: unknown;
     media_routes: unknown;
     cost: unknown;
@@ -86,7 +86,8 @@ export async function resolveChoice(choice: ModelChoice): Promise<TaskModel> {
           endpoint: "https://openrouter.ai/api/v1",
           reasoning_effort: choice.effort ?? null,
           context_window: m.context_length,
-          max_output_tokens: m.top_provider?.max_completion_tokens ?? 0,
+          provider_max_output_tokens:
+            m.top_provider?.max_completion_tokens ?? 0,
           modalities: m.architecture.input_modalities,
           media_routes: [],
           cost: {

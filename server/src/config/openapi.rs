@@ -469,7 +469,7 @@ mod tests {
 	#[case(Offering::SelfHosted, true)]
 	#[case(Offering::Cloud, false)]
 	#[case(Offering::Dedicated, false)]
-	fn openapi_lists_plan_connections_only_for_self_hosted(
+	fn openapi_lists_plan_connections_only_for_self_hosted_regardless_of_store(
 		#[case] offering: Offering,
 		#[case] serves_plan: bool,
 	) {

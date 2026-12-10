@@ -330,6 +330,8 @@ async fn graph_reports_unconfirmed_rows_under_the_answering_node() {
 				description: String::new(),
 				status: aidash_domain::TaskStatus::Open,
 				goal: None,
+				outcome: None,
+				outcome_reason: None,
 				requirements: json!({}),
 				owner: None,
 				created_by: "user".into(),

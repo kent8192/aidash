@@ -32,60 +32,34 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 	async fn unused(
 		&mut self,
 		job: &Request,
-	) -> aidash_application::Result<(i64, aidash_domain::generation::policy::Allowances)> {
+	) -> aidash_application::Result<aidash_domain::generation::policy::Allowances> {
 		let tx = &mut *self.transaction;
-		let (tokens, embedding_calls): (i64, i64) = {
-			let query_bind_1 = job.id;
-			crate::database::native::query_as(
-				&reinhardt::query::Query::select()
-					.expr_as(
-						reinhardt::query::Expr::cust("token_limit - used_tokens"),
-						reinhardt::query::Alias::new("remaining_tokens"),
-					)
-					.expr_as(
-						reinhardt::query::Expr::cust("embedding_call_limit - embedding_calls"),
-						reinhardt::query::Alias::new("remaining_embedding_calls"),
-					)
-					.from(reinhardt::query::Alias::new("generation_budgets"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(request_id = ?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.columns(&["remaining_tokens", "remaining_embedding_calls"])
-			.fetch_one(&mut **tx)
-			.await?
-		};
-		Ok((
-			tokens,
-			aidash_domain::generation::policy::Allowances { embedding_calls },
-		))
+		let embedding_calls = crate::database::native::query_scalar(
+			&Query::select()
+				.expr(Expr::cust("embedding_call_limit - embedding_calls"))
+				.from(Alias::new("generation_budgets"))
+				.and_where(Expr::col("request_id").eq(Expr::value(job.id)))
+				.lock(LockType::Update)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **tx)
+		.await?;
+		Ok(aidash_domain::generation::policy::Allowances { embedding_calls })
 	}
 
 	async fn release_policy(
 		&mut self,
 		job: &Request,
-		unused: i64,
 		unused_calls: &aidash_domain::generation::policy::Allowances,
 	) -> aidash_application::Result<()> {
 		let tx = &mut *self.transaction;
 
 		let query_bind_1 = &job.tenant;
 		let query_bind_2 = &job.policy_id;
-		let query_bind_3 = unused;
 		let query_bind_5 = unused_calls.embedding_calls;
 		crate::database::native::query(
 			&reinhardt::query::Query::update()
 				.table(reinhardt::query::Alias::new("generation_policies"))
-				.value_expr(
-					reinhardt::query::Alias::new("allocated_tokens"),
-					SimpleExpr::CustomWithExpr(
-						"(allocated_tokens - ?)".to_owned(),
-						vec![Expr::value(query_bind_3.to_owned()).into()],
-					),
-				)
 				.value_expr(
 					reinhardt::query::Alias::new("allocated_embedding_calls"),
 					SimpleExpr::CustomWithExpr(

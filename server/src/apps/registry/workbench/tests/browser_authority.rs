@@ -93,7 +93,7 @@ async fn test_approval_belongs_to_its_starter_and_current_policy(
 	let limits_path = "/api/workbench/test-limits/acme";
 	let read = wb.call("GET", limits_path, Value::Null).await;
 	let mut limits = read["limits"].clone();
-	for field in ["max_input_bytes", "max_total_tokens"] {
+	for field in ["max_input_bytes", "max_steps"] {
 		limits[field] = read["ceilings"][field].clone();
 	}
 	wb.call("PUT", limits_path, limits).await;
@@ -151,8 +151,7 @@ async fn test_approval_belongs_to_its_starter_and_current_policy(
 	// The default tools alone take most of the default 16,384-token total limit, so a two-step
 	// session (the call, then the answer) needs a Tenant limit the default tools fit twice.
 	let limits_path = "/api/workbench/test-limits/acme";
-	let mut limits = wb.call("GET", limits_path, Value::Null).await["limits"].clone();
-	limits["max_total_tokens"] = json!(65536);
+	let limits = wb.call("GET", limits_path, Value::Null).await["limits"].clone();
 	wb.call("PUT", limits_path, limits).await;
 	let path = format!("{}/tests", wb.path());
 	let (status, started) = request(

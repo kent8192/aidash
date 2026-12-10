@@ -11,6 +11,8 @@ fn binding() -> (Record, ExecutionPrincipal, Description) {
 		description: String::new(),
 		status: crate::TaskStatus::Open,
 		goal: None,
+		outcome: None,
+		outcome_reason: None,
 		requirements: json!({}),
 		owner: None,
 		created_by: "source-subject".into(),

@@ -19,7 +19,7 @@ fn model(id: &str, config: Value) -> Value {
 fn openrouter(wire_api: &str) -> Value {
 	json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"openai/gpt-4.1",
 		"endpoint":"https://openrouter.ai/api/v1","wire_api":wire_api,"context_window":128000,
-		"max_output_tokens":4096,"modalities":["text"],"cost":{}})
+		"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}})
 }
 
 /// An Agent on `model` whose only Binding is the Provider tool `tool` with `narrow`.

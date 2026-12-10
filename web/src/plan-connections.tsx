@@ -58,7 +58,15 @@ export function ManagePlanUsage() {
     </a>
   );
 }
-function guidance(status: PlanConnectionStatus, ja: boolean) {
+function guidance(
+  status: PlanConnectionStatus,
+  ja: boolean,
+  t: (key: string) => string,
+) {
+  if (status.unavailable === "needs_postgres_secret_store")
+    return t("planNeedsPostgres");
+  if (status.unavailable === "forbidden_by_deployment")
+    return t("deploymentForbidsPlanConnections");
   if (!status.enabled)
     return ja
       ? "この Deployment では Plan の使用が無効です。"
@@ -83,7 +91,7 @@ export function PlanConnectionBanner({
   required?: boolean;
 }) {
   const status = usePlanConnection(tenant, subject);
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   if (
     (!status.data?.connection && !status.isError && !required) ||
     status.isPending
@@ -97,7 +105,7 @@ export function PlanConnectionBanner({
       ? locale === "ja-JP"
         ? "Plan モデルを使うには、個人設定で ChatGPT Plan を接続してください。"
         : "Connect your ChatGPT plan in personal settings to use Plan models."
-      : guidance(status.data!, locale === "ja-JP");
+      : guidance(status.data!, locale === "ja-JP", t);
   if (!message) return null;
   return (
     <Notice role="status" tone="warning">
@@ -122,7 +130,7 @@ export function PlanConnectionsPage({
   settingLabel?: string;
   onDecision?: (action: "done" | "decline") => Promise<unknown>;
 }) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const ja = locale === "ja-JP";
   const status = usePlanConnection(tenant, subject);
   const [pending, setPending] = useState<{ authorizationUrl: string } | null>(
@@ -275,7 +283,7 @@ export function PlanConnectionsPage({
     }
   };
   const connection = status.data?.connection;
-  const warning = status.data ? guidance(status.data, ja) : "";
+  const warning = status.data ? guidance(status.data, ja, t) : "";
   return (
     <div className="grid max-w-3xl gap-4">
       <Notice>

@@ -393,7 +393,8 @@ def phase_reservations(plan, corpus, execution):
                     or model.get("credential_env") or model.get("plan_connection"):
                 raise CampaignRefusal("campaign needs connected Tenant credentials, not environment keys or Plans")
             expected_caps = corpus["models"][model_name]
-            if any(model.get(field) != expected_caps[field] for field in ("context_window", "max_output_tokens")):
+            if (model.get("context_window") != expected_caps["context_window"]
+                    or model.get("provider_max_output_tokens") != expected_caps["max_output_tokens"]):
                 raise CampaignRefusal(f"{route} model changed the frozen experimental window/output caps")
             for field in ("input_nanocredits_per_token", "output_nanocredits_per_token",
                           "cache_write_nanocredits_per_token"):

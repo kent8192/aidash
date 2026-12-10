@@ -4,7 +4,7 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 mod settings;
-pub(crate) use settings::ManagedSource;
+pub(crate) use settings::{ManagedSource, ResetManagedStore};
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "ProviderCredentialRevision")]

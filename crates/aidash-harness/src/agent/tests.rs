@@ -184,12 +184,9 @@ struct State {
 	/// When set, revocation past that threshold hits only the dependency sets
 	/// that contain this message.
 	revoked_message: Option<Uuid>,
-	/// The summary reservation holds a charge that a blocked call must release.
-	/// The summarizer's configured `max_output_tokens`.
+	/// Maximum completion size reported by the provider.
 	summarizer_output_tokens: u32,
-	summarizer_provider_limit: Option<u32>,
 	summarizer_window: usize,
-	reservations: Mutex<Vec<(usize, u32)>>,
 	/// Attempt identifiers of summary reservations, one per physical call.
 	summary_reservations: Mutex<Vec<Uuid>>,
 	summary_estimate_diagnostics: Option<Value>,
@@ -361,7 +358,7 @@ impl Backend {
 			("agent", 128_000, 4096)
 		};
 		let mut config = json!({
-			"provider":"openrouter","model_id":"fixture","endpoint":"http://fixture.invalid/v1","context_window":window,"max_output_tokens":output,"modalities":["text"],"cost":{}
+			"provider":"openrouter","model_id":"fixture","endpoint":"http://fixture.invalid/v1","context_window":window,"provider_max_output_tokens":output,"modalities":["text"],"cost":{}
 		});
 		if id == "model" && self.0.model_reasoning {
 			config["reasoning_effort"] = json!("medium");
@@ -370,11 +367,6 @@ impl Backend {
 			&& let Some(passback) = self.0.reasoning_passback
 		{
 			config["reasoning_passback"] = json!(passback);
-		}
-		if id == "model"
-			&& let Some(limit) = self.0.summarizer_provider_limit
-		{
-			config["provider_max_output_tokens"] = json!(limit);
 		}
 		if self.0.plan_connection && id != "summarizer" {
 			config["plan_connection"] = json!("chatgpt");
@@ -1081,15 +1073,14 @@ impl ExecutionHome for Backend {
 			.lock()
 			.unwrap()
 			.push(completion.text.clone());
-		self.0.task.lock().unwrap().status = if completion
-			.verdict
-			.as_ref()
-			.is_some_and(|verdict| verdict.verdict == aidash_domain::goal::Verdict::Impossible)
-		{
+		let mut task = self.0.task.lock().unwrap();
+		task.status = if completion.failed() {
 			TaskStatus::Failed
 		} else {
 			TaskStatus::Completed
 		};
+		task.outcome = completion.outcome;
+		task.outcome_reason = completion.outcome_reason.clone();
 		Ok(completion.clone())
 	}
 	async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
@@ -1263,18 +1254,13 @@ impl ExecutionAuthority for Backend {
 			has_more: true,
 		})
 	}
-	async fn reserve_inference(
+	async fn admit_inference(
 		&self,
 		token: Uuid,
-		window: usize,
-		output: u32,
 		request: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>> {
-		self.0.reservations.lock().unwrap().push((window, output));
 		if request.response_format.is_some() {
 			self.0.summary_reservations.lock().unwrap().push(token);
-		} else {
-			assert!(token == self.0.token || matches!(request.context, ModelContext::Sampling(_)));
 		}
 		self.record("reservation.admit");
 		Ok(Some(Box::new(self.clone())))
@@ -1870,6 +1856,8 @@ fn fixture() -> Fixture {
 			description: "Fixture task".into(),
 			status: TaskStatus::Open,
 			goal: None,
+			outcome: None,
+			outcome_reason: None,
 			requirements: json!({}),
 			owner: None,
 			created_by: "human".into(),
@@ -1923,9 +1911,7 @@ fn fixture() -> Fixture {
 		revoked_message: None,
 		terminal: None,
 		summarizer_output_tokens: 4096,
-		summarizer_provider_limit: None,
 		summarizer_window: 128_000,
-		reservations: Mutex::new(vec![]),
 		summary_reservations: Mutex::new(vec![]),
 		summary_estimate_diagnostics: None,
 		scripts: Mutex::new(VecDeque::new()),
@@ -3945,20 +3931,17 @@ async fn imported_history_is_journaled_whole_before_summary(mut fixture: Fixture
 }
 
 #[rstest]
-#[case::provider_limit_absent(None, 4096)]
-#[case::provider_limit_present(Some(2048), 2048)]
-#[case::provider_limit_below_step(Some(512), 512)]
+#[case(512)]
+#[case(8192)]
 #[tokio::test]
-async fn summary_output_exceeds_step_limit_but_respects_provider_limit(
+async fn summary_and_main_inference_use_the_registered_provider_maximum(
 	mut fixture: Fixture,
-	#[case] provider_limit: Option<u32>,
 	#[case] expected: u32,
 ) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.scoped = true;
 	state.context_policy = Some(recovery_policy(true));
-	state.summarizer_output_tokens = 1024;
-	state.summarizer_provider_limit = provider_limit;
+	state.summarizer_output_tokens = expected;
 	state.summarizer_window = 82_000;
 	state.model_reasoning = true;
 	*state.summary_text.lock().unwrap() = Some(valid_summary());
@@ -3979,10 +3962,6 @@ async fn summary_output_exceeds_step_limit_but_respects_provider_limit(
 			.find(|request| request.response_format.is_some())
 			.unwrap();
 		assert_eq!(summary.max_output_tokens, expected);
-		assert_eq!(
-			fixture.backend.0.reservations.lock().unwrap()[0],
-			(82_000, expected)
-		);
 		let configs = fixture.backend.0.provider_configs.lock().unwrap();
 		let config = configs.last().unwrap();
 		assert_eq!(
@@ -4636,7 +4615,14 @@ fn run_message_catch_up(fixture: &mut Fixture) {
 )]
 #[case::direct_skill(
 	direct_skill,
-	&["thread_read", "human_request", "skill_list", "skill_load", "skill_read"]
+	&[
+		"thread_read",
+		"human_request",
+		"task_outcome",
+		"skill_list",
+		"skill_load",
+		"skill_read"
+	]
 )]
 #[case::run_message_catch_up(
 	run_message_catch_up,
@@ -5641,6 +5627,8 @@ async fn thread_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut fixt
 		generation: 42,
 		task_id: task,
 		status: "COMPLETED".into(),
+		outcome: None,
+		outcome_reason: None,
 		duty_event: None,
 	});
 	respond(
@@ -5678,6 +5666,8 @@ async fn thread_wait_returns_a_booked_duty_event_as_data(mut fixture: Fixture) {
 		generation: 7,
 		task_id: Uuid::nil(),
 		status: "duty_event".into(),
+		outcome: None,
+		outcome_reason: None,
 		duty_event: Some(
 			json!({"kind":"duty_event","trigger":"webhook","payload":{"conclusion":"success"}}),
 		),
@@ -5869,6 +5859,8 @@ async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
 		generation: 42,
 		task_id: task,
 		status: "COMPLETED".into(),
+		outcome: None,
+		outcome_reason: None,
 		duty_event: None,
 	});
 	respond(
@@ -5928,6 +5920,8 @@ async fn remote_wait_result_reports_fingerprint_change_without_task_details(mut 
 		generation: 2,
 		task_id: Uuid::new_v4(),
 		status: "COMPLETED".into(),
+		outcome: None,
+		outcome_reason: None,
 		duty_event: None,
 	});
 	*state.child_summary.lock().unwrap() = Some(ChildTaskSummary::default());

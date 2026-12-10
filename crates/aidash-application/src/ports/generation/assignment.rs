@@ -50,7 +50,7 @@ pub trait GenerationCreationScope: Send {
 	async fn active(&mut self, policy_id: &str) -> Result<i64>;
 	async fn insert(&mut self, creation: &Creation<'_>) -> Result<Request>;
 	async fn allocate(&mut self, policy: &Policy, allowances: &Allowances) -> Result<()>;
-	async fn budget(&mut self, id: Uuid, policy: &Policy, allowances: &Allowances) -> Result<()>;
+	async fn budget(&mut self, id: Uuid, allowances: &Allowances) -> Result<()>;
 	async fn history(&mut self, id: Uuid, status: &str, reason: &str) -> Result<()>;
 	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()>;
 	async fn visible(&mut self, job: &Request) -> Result<bool>;

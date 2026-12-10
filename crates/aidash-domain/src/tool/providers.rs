@@ -61,9 +61,8 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		"workspace_read" | "workspace_observe" | "workspace_wait" | "workspace_message"
 		| "workspace_search" => "core.workspace@1",
 		// The Thread tools that replace the Workspace tools (#1008, ADR 0140).
-		"thread_read" | "thread_observe" | "task_wait" | "thread_message" | "thread_search" => {
-			"core.threads@1"
-		}
+		"thread_read" | "thread_observe" | "task_wait" | "task_outcome" | "thread_message"
+		| "thread_search" => "core.threads@1",
 		"human_request" | "connection_request" | "setting_request" => "core.human@1",
 		"subnode_create"
 		| "subnode_task"

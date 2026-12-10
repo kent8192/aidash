@@ -592,10 +592,7 @@ async fn settle_saved_run(
 	let message = home
 		.complete(&run.completion_key(), completion, &abandon)
 		.await?;
-	let event = if message
-		.verdict
-		.is_some_and(|verdict| verdict.verdict == aidash_domain::goal::Verdict::Impossible)
-	{
+	let event = if message.failed() {
 		run.state = RunState::Failed(TerminalState {});
 		"execution.failed"
 	} else {

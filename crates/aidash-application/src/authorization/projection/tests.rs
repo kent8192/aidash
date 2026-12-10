@@ -25,6 +25,8 @@ fn task(id: usize, visible: bool) -> Task {
 		description: "description".into(),
 		status: TaskStatus::Open,
 		goal: None,
+		outcome: None,
+		outcome_reason: None,
 		requirements: json!({}),
 		owner: None,
 		created_by: if visible { "visible" } else { "hidden" }.into(),

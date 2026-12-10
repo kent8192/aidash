@@ -44,7 +44,6 @@ pub(crate) async fn reserve(
 	origin: &Origin,
 	reference: &EntityRef,
 	attempt: uuid::Uuid,
-	amount: usize,
 ) -> Result<Reservation> {
 	let role = origin
 		.binding
@@ -67,7 +66,6 @@ pub(crate) async fn reserve(
 			purpose: Purpose::Memory,
 			provider: role.clone(),
 			input_digest: origin.operation.digest()?,
-			reserved_tokens: i64::try_from(amount).map_err(|_| Error::SemanticUnavailable)?,
 		},
 		boundary: serde_json::to_value(&origin.operation)?,
 	};
