@@ -96,7 +96,7 @@ impl Channels {
 		})
 		.await?;
 		let Some(delivered) = delivered else {
-			return Err(crate::Error::Refused("send_held".into()));
+			return Err(crate::Error::Conflict("send_held".into()));
 		};
 		if delivered {
 			self.runtime.notify.notify_waiters();

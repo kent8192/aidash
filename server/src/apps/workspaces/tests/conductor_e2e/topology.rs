@@ -2056,21 +2056,20 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
+	let mut received_count = 0;
 	for _ in 0..80 {
-		if requests_mentioning(&scenario, "send_held") > 0 {
+		received_count = member_inputs(&scenario, "b")
+			.await
+			.iter()
+			.filter(|body| body.as_str() == "Same update.")
+			.count();
+		if received_count == 3 && requests_mentioning(&scenario, "send_held") > 0 {
 			break;
 		}
 		tick(&worker).await;
 	}
 	assert!(requests_mentioning(&scenario, "send_held") > 0);
-	let received = member_inputs(&scenario, "b").await;
-	assert_eq!(
-		received
-			.iter()
-			.filter(|body| body.as_str() == "Same update.")
-			.count(),
-		3
-	);
+	assert_eq!(received_count, 3);
 	let conductor = scenario
 		.runtime
 		.store
