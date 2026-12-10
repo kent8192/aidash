@@ -729,7 +729,7 @@ impl WorkerAuthority {
 		// nested tool transaction inherits its lock and admission set.
 		catalog::list_in(&mut lease, &Default::default()).await?;
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut output = batch::retry(async || {
+		let result = batch::retry(async || {
 			let mut access = Access::under_lease(&lease).await?;
 			batch::begin(&mut **access.tx).await?;
 			let received;
@@ -761,7 +761,35 @@ impl WorkerAuthority {
 			let result = batch::finish(&mut **access.tx, result).await;
 			access.finish(result).await
 		})
-		.await?;
+		.await;
+		let mut output = match result {
+			Err(error) if batch::conflicted(&error) => {
+				// A simultaneous redelivery can commit its receipt on our last attempt.
+				// Resolve it under the original lease without another write attempt.
+				let (receipt_key, signature) = if participant {
+					(
+						format!("{}:{key}", run.id),
+						crate::registry::digest(&json!([op, input])),
+					)
+				} else {
+					(
+						key.to_owned(),
+						crate::registry::digest(&json!([run.id, op, input])),
+					)
+				};
+				let tenant = lease.identity.tenant.clone();
+				crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
+					&mut **lease.tx,
+					&tenant,
+					run.id,
+					&receipt_key,
+					&signature,
+				)
+				.await?
+				.ok_or(error)?
+			}
+			other => other?,
+		};
 		let dispatches: Vec<Value> = serde_json::from_value(
 			output
 				.as_object_mut()

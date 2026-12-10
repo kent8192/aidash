@@ -172,18 +172,26 @@ pub(super) async fn insert(tx: &mut dyn TransactionExecutor, row: &JournalEvent)
 		.map_err(framework);
 	#[cfg(test)]
 	let _ = super::tests::LONGEST_INSERT.try_with(|max| max.set(max.get().max(started.elapsed())));
-	match result {
-		Err(Error::Framework(error))
-			if error
-				.database_error()
-				.is_some_and(|e| e.code() == Some("23505")) =>
-		{
-			Err(conflict())
-		}
-		other => {
-			other?;
-			crate::telemetry::journal_append(row.card, row.subnode, row.sequence);
-			Ok(())
-		}
+	result.map_err(unique_conflict)?;
+	crate::telemetry::journal_append(row.card, row.subnode, row.sequence);
+	Ok(())
+}
+
+/// A concurrent receipt insert can win before the deferred event insert.
+pub(in crate::apps::execution::models) fn receipt_error(error: Error) -> Error {
+	if ROWS.try_with(|_| ()).is_ok() {
+		unique_conflict(error)
+	} else {
+		error
 	}
+}
+
+fn unique_conflict(error: Error) -> Error {
+	if let Error::Framework(e) = &error
+		&& e.database_error()
+			.is_some_and(|e| e.code() == Some("23505"))
+	{
+		return conflict();
+	}
+	error
 }
