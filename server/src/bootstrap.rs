@@ -1114,10 +1114,10 @@ pub fn registry_validation_for(
 /// Expected system declarations come from the built-in Tool specifications
 /// and the Deployment ID. Compare persisted definitions against these bytes
 /// on each read, reusing the generated declarations across transactions.
-pub(crate) fn pinned_system_declaration(
+pub(crate) fn pinned_system_declarations(
 	node: &str,
 	reference: &aidash_domain::registry::EntityRef,
-) -> Result<Option<aidash_domain::registry::Entry>> {
+) -> Result<Vec<aidash_domain::registry::Entry>> {
 	use aidash_domain::registry::Entry;
 	type Declarations = (String, Vec<Entry>);
 	static DECLARATIONS: std::sync::Mutex<Option<Declarations>> = std::sync::Mutex::new(None);
@@ -1139,8 +1139,9 @@ pub(crate) fn pinned_system_declaration(
 		.expect("system declarations for this Deployment");
 	Ok(entries
 		.iter()
-		.find(|entry| entry.id == reference.id && entry.version == reference.version)
-		.cloned())
+		.filter(|entry| entry.id == reference.id && entry.version == reference.version)
+		.cloned()
+		.collect())
 }
 
 struct NativeCoreToolCatalog;

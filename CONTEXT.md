@@ -1035,6 +1035,12 @@ _Avoid_: owner, schedule creator
 One document uploaded for Agents to read on demand, placed at a folder path by the Source that binds it. Its text reaches a model only when an Agent reads it, unlike a Reference Document.
 _Avoid_: Reference Document (an agent's private knowledge, sent with every request or as a table of contents), attachment (Thread Attachment)
 
+**Page image**:
+The visual contents of one numbered document page, slide or printed worksheet page that an Agent can read, including the layout of text, figures and tables. A worksheet's printed page number is relative to that sheet.
+
+**Cell range image**:
+The visual contents of a rectangle of cells on one named worksheet, identified by its cell addresses. It includes visible formatting and the parts of charts or drawings within the rectangle.
+
 **Reference set**:
 All the Reference files one Agent version can read, across every Source it binds. Its files count against the Tenant's storage like any other; the set itself has no file, size or text limit.
 _Avoid_: document set, knowledge

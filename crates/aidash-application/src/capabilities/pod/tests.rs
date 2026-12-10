@@ -818,6 +818,7 @@ async fn disabled_admission_cancels_an_unsent_command_without_the_runner() {
 	assert_eq!(saved.state, "cancelled");
 	assert_eq!(saved.result["error"]["code"], "CAPABILITIES_DISABLED");
 	assert_eq!(saved.result["effects_may_have_occurred"], false);
+	assert_eq!(saved.result["termination_confirmed"], true);
 }
 
 #[tokio::test]

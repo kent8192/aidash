@@ -109,15 +109,19 @@ export function OriginalReferences({
       <h2>{ja ? "参照資料の原本" : "Original references"}</h2>
       <p>
         {ja
-          ? "原本は非公開で保存されます。テキストはそのまま Agent が読み、PDF と Excel は文字を抽出します。抽出に失敗した資料もダウンロードできます。"
+          ? "原本は非公開で保存されます。テキストはそのまま Agent が読み、PDF・Word・PowerPoint・Excel は文字を抽出します。抽出に失敗した資料もダウンロードできます。"
           : "Originals are private and remain downloadable when extraction fails."}
       </p>
       <Field
-        label={ja ? "PDF・Excel・テキストを追加" : "Add PDF, Excel or text"}
+        label={
+          ja
+            ? "PDF・Word・PowerPoint・Excel・テキストを追加"
+            : "Add PDF, Word, PowerPoint, Excel or text"
+        }
       >
         <Input
           type="file"
-          accept=".pdf,.xlsx,.txt,.md,.csv"
+          accept=".pdf,.docx,.pptx,.xlsx,.txt,.md,.csv"
           disabled={busy}
           onChange={async (e) => {
             const file = e.target.files?.[0];

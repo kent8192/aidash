@@ -467,8 +467,10 @@ pub(crate) async fn system_definition(
 	)? {
 		return Ok(definition);
 	}
-	let expected = crate::bootstrap::pinned_system_declaration(node, reference)?
-		.ok_or(crate::Error::Forbidden)?;
+	let expected = crate::bootstrap::pinned_system_declarations(node, reference)?;
+	if expected.is_empty() {
+		return Err(crate::Error::Forbidden);
+	}
 	let saved = crate::apps::registry::models::transaction_records::definition(
 		tx,
 		&reference.id,
@@ -476,7 +478,7 @@ pub(crate) async fn system_definition(
 	)
 	.await?;
 	let entry: aidash_domain::registry::Entry = serde_json::from_value(saved.metadata.0)?;
-	if entry != expected {
+	if !expected.contains(&entry) {
 		return Err(crate::Error::Conflict(
 			"system declaration bytes changed".into(),
 		));

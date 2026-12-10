@@ -23,6 +23,10 @@ const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 export function documentMediaType(file: File): string {
   if (IMAGE_TYPES.includes(file.type)) return file.type;
   if (/\.pdf$/i.test(file.name)) return "application/pdf";
+  if (/\.docx$/i.test(file.name))
+    return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+  if (/\.pptx$/i.test(file.name))
+    return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
   if (/\.xlsx$/i.test(file.name))
     return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
   if (/\.(txt|md|csv)$/i.test(file.name)) return "text/plain";
@@ -70,7 +74,7 @@ export function AgentDocuments({
       <Field label={t("documentUpload")}>
         <Input
           type="file"
-          accept=".pdf,.xlsx,.txt,.md,.csv,image/png,image/jpeg,image/gif,image/webp"
+          accept=".pdf,.docx,.pptx,.xlsx,.txt,.md,.csv,image/png,image/jpeg,image/gif,image/webp"
           multiple
           disabled={busy}
           onChange={async (event) => {

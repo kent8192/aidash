@@ -170,7 +170,12 @@ class Extraction(unittest.TestCase):
         self.extract = importlib.import_module("extract")
         pptx = self.directory / "deck.pptx"
         with zipfile.ZipFile(pptx, "w") as archive:
-            archive.writestr("ppt/presentation.xml", "<p:presentation xmlns:p='p'/>")
+            archive.writestr("ppt/presentation.xml", '<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst>' +
+                             ''.join(f'<p:sldId r:id="r{n}"/>' for n in (1, 2, 10)) +
+                             '</p:sldIdLst></p:presentation>')
+            archive.writestr("ppt/_rels/presentation.xml.rels", '<Relationships>' +
+                             ''.join(f'<Relationship Type="rel/slide" Id="r{n}" Target="slides/slide{n}.xml"/>'
+                                     for n in (2, 10, 1)) + '</Relationships>')
             for number in (2, 10, 1):
                 archive.writestr(f"ppt/slides/slide{number}.xml",
                                  f"<p:sld xmlns:p='p' xmlns:a='a'><a:p><a:r><a:t>Slide text {number}</a:t></a:r></a:p></p:sld>")

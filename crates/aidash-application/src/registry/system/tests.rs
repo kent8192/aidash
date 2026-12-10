@@ -393,6 +393,39 @@ impl DefinitionWriter for Writer {
 	}
 }
 
+#[rstest::rstest]
+#[case::pdf(false)]
+#[case::drive_snapshots(true)]
+#[tokio::test]
+async fn seeding_preserves_both_existing_file_reader_declarations(#[case] snapshots: bool) {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let saved = pdf_reader_declaration(&validation, NODE, snapshots).unwrap();
+	let mut writer = Writer::default();
+	writer.insert_definition(&saved).await.unwrap();
+
+	seed(&mut writer, &validation, NODE).await.unwrap();
+
+	assert_eq!(
+		writer.definition(&saved.id, &saved.version).await.unwrap(),
+		saved
+	);
+	assert!(
+		pinned_declarations(&validation, NODE)
+			.unwrap()
+			.any(|candidate| candidate == saved)
+	);
+
+	let mut changed = saved;
+	changed
+		.description
+		.insert("en".into(), "Unknown declaration".into());
+	writer.insert_definition(&changed).await.unwrap();
+	assert!(matches!(
+		seed(&mut writer, &validation, NODE).await,
+		Err(crate::Error::Conflict(_))
+	));
+}
+
 #[tokio::test]
 async fn seeding_an_existing_registry_preserves_old_workspace_declarations() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));

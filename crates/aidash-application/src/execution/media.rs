@@ -415,6 +415,7 @@ pub async fn selected(
 							.await?
 					}
 					(None, Some(_)) => true,
+					(None, None) if selection.thread_attachment.is_some() => true,
 					(None, None) => files
 						.iter()
 						.any(|file| file.digest == selection.source_digest),
@@ -424,13 +425,20 @@ pub async fn selected(
 				}
 				let bytes = scope.page_image(selection).await?;
 				memory.admit(bytes.len() as u64)?;
-				(
-					format!(
-						"Page {} of {} (drawn at {} dpi)",
-						selection.page,
-						selection.source_path,
+				let path = &selection.source_path;
+				let page = selection.page;
+				let label = match selection.visual.as_ref() {
+					Some(visual) if let Some(sheet) = &visual.sheet => match &visual.cell_range {
+						Some(cells) => format!("{path}, {sheet}!{cells}"),
+						None => format!("Printed page {page} of {path}, sheet {sheet}"),
+					},
+					_ => format!(
+						"Page {page} of {path} (drawn at {} dpi)",
 						aidash_domain::capabilities::extraction::PAGE_IMAGE_DPI
 					),
+				};
+				(
+					label,
 					aidash_domain::capabilities::extraction::PAGE_IMAGE_MEDIA_TYPE.to_owned(),
 					bytes,
 				)

@@ -176,15 +176,11 @@ pub(crate) async fn original(
 	file: &MountedFile,
 ) -> Result<aidash_domain::registry::DocumentOriginal> {
 	let (_, item) = document(access, snapshot, file).await?;
-	item.document
-		.original
-		.filter(|_| item.document.media_type == "application/pdf")
-		.ok_or_else(|| {
-			Error::Invalid(
-				"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Reference Documents uploaded as PDF files"
-					.into(),
-			)
-		})
+	item.document.original.ok_or_else(|| {
+		Error::Invalid(
+			"PAGE_IMAGE_UNSUPPORTED: this Reference Document has no uploaded original".into(),
+		)
+	})
 }
 
 /// Whether one of the snapshot's Reference Documents has this original, so a
