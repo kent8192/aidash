@@ -1211,6 +1211,9 @@ _Avoid_: team (unqualified), sub-Node, child Node, Crew
 **Subnode Journal** (ADR 0197):
 The ordered history of one Subnode. It records who joined or left, how work moved and ended, which Topology applied, and which requests the team refused. The Task Plan reads the team's progress from that history.
 
+**Send Hold** (ADR 0197):
+A pause on a Participant's sends in one Subnode after repeated identical sends or spending far more than the rest of the team. The Conductor can replace the Participant or stop the Task. A person can lift the hold.
+
 **Topology** (from stage 1 for one Agent; star and chain from stage 2; the other shapes, compositions, and Work Queues from stage 3; ADR 0193):
 The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, its Entry Points and Exit Points, and any Work Queues bound inside its shape with matching `load_balancing` declarations. The Conductor writes it as one document, which names a shape and also writes the structure out, and the host validates the whole document.
 _Avoid_: shape (one part of it), team structure, Graph View (the picture of it), Cluster Node topology

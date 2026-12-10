@@ -214,3 +214,16 @@ pub async fn topology_history(
 ) -> ViewResult<Response> {
 	crate::http::json(service.topology_history(actor, id, query).await)
 }
+
+#[post(
+	"/api/threads/{id}/topology/send-holds/{hold}/lift",
+	name = "thread-send-hold-lift",
+	auth = "protected"
+)]
+pub async fn lift_send_hold(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path((id, hold)): Path<(Uuid, u64)>,
+) -> ViewResult<Response> {
+	crate::http::json(service.lift_send_hold(actor, id, hold).await)
+}

@@ -205,7 +205,7 @@ impl InferenceUsage {
 		};
 		let Some(row) = native::query(
 			&Query::select()
-				.columns(["card", "participant"].map(Alias::new))
+				.columns(["card", "participant", "subnode"].map(Alias::new))
 				.from(Alias::new(table))
 				.and_where(Expr::col(field).eq(Expr::value(id)))
 				.to_string(PostgresQueryBuilder),
@@ -229,7 +229,12 @@ impl InferenceUsage {
 				version: dispatch.model_version.clone(),
 			},
 		};
-		Ok(Some(Json(serde_json::to_value(cost)?)))
+		let mut value = serde_json::to_value(cost)?;
+		value["subnode"] = serde_json::json!(row.try_get::<Uuid>("subnode")?);
+		if item.is_none() {
+			value["member_task"] = serde_json::json!(task);
+		}
+		Ok(Some(Json(value)))
 	}
 	pub(crate) async fn insert_dispatch(
 		tx: &mut dyn TransactionExecutor,
@@ -412,6 +417,46 @@ impl InferenceUsage {
 		outcome: &UsageOutcome,
 	) -> Result<bool> {
 		Self::write_completion_for(tx, attempt, None, outcome, false).await
+	}
+
+	pub(crate) async fn record_subnode_spend(
+		store: &crate::store::Store,
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		attempt: Uuid,
+		outcome: &UsageOutcome,
+	) -> Result<()> {
+		let UsageOutcome::Completed(usage) = outcome else {
+			return Ok(());
+		};
+		let Some(cost) = usage.cost else {
+			return Ok(());
+		};
+		let Some(row) = crate::database::native::query(
+			&Query::select()
+				.column("subnode_cost")
+				.from(Self::table_name())
+				.and_where(Expr::col("attempt_id").eq(Expr::value(attempt)))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.and_where(Expr::col("cost_nanocredits").eq(cost.nanocredits))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut *tx)
+		.await?
+		else {
+			return Ok(());
+		};
+		let Some(attribution) = row.try_get::<Option<serde_json::Value>>("subnode_cost")? else {
+			return Ok(());
+		};
+		crate::authorization::execution::conductor::journal::record_spend(
+			store,
+			tx,
+			attempt,
+			&attribution,
+			cost.nanocredits,
+		)
+		.await
 	}
 
 	pub(crate) async fn model_call(

@@ -1412,6 +1412,39 @@ async fn deliver_local(
 	Ok(())
 }
 
+async fn notify_send_hold(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	event: &topology::journal::Event,
+	notices: &mut Vec<Notice>,
+) -> Result<()> {
+	if event.send_hold.is_some()
+		&& let Some(notice) = notices.pop()
+	{
+		deliver_local(
+			access,
+			f,
+			event.sequence,
+			state,
+			notice,
+			"system",
+			NoticeOrigin::System,
+			format!("team-notice:send-hold:{}", event.dedup_key),
+		)
+		.await?;
+	}
+	Ok(())
+}
+
+fn send_refusal(reason: &topology::journal::Refusal) -> Value {
+	if *reason == topology::journal::Refusal::SendHeld {
+		json!({"status":"refused","code":"send_held","reason":"send_held"})
+	} else {
+		json!({"status":"refused","code":"refused","reason":format!("{reason:?}")})
+	}
+}
+
 pub(super) async fn participate(
 	access: &mut Access,
 	f: &Federation,
@@ -1523,8 +1556,31 @@ pub(super) async fn participate(
 	if op == "work_return"
 		&& let Some(question) = input.get("question").filter(|value| !value.is_null())
 	{
-		let mut output = nodes::reply(access, run, question, text).await?;
-		output["team_wait"] = json!(true);
+		let target = question["task"]
+			.as_str()
+			.and_then(|id| Uuid::parse_str(id).ok())
+			.ok_or_else(|| Error::Invalid("question.task must name the Node Task".into()))?;
+		let (event, mut notices) = state
+			.append(
+				&mut **access.tx,
+				JournalChange::NodeQuestionAnswered {
+					from: who.clone(),
+					question: target,
+					text: text.into(),
+				},
+				key.clone(),
+				Some(run.task_id),
+				chrono::Utc::now(),
+			)
+			.await?;
+		let output = if let JournalChange::Refused(reason) = &event.change {
+			send_refusal(reason)
+		} else {
+			let mut output = nodes::reply(access, run, question, text).await?;
+			output["team_wait"] = json!(true);
+			notify_send_hold(access, f, &mut state, &event, &mut notices).await?;
+			output
+		};
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,
 			&access.identity.tenant,
@@ -1543,18 +1599,23 @@ pub(super) async fn participate(
 		let proposal = Uuid::new_v5(&run.id, format!("plan-proposal:{key}").as_bytes());
 		let sender = run.executor_subject(f.config.deployment.as_str());
 		let reviewer = state.runtime.conductor.ok_or(Error::Forbidden)?;
-		let mut review = super::plan::propose(
-			access,
-			plan_root,
-			proposal,
-			&sender,
-			reviewer,
-			change.clone(),
-			text,
-		)
-		.await?;
-		if review["status"] == "reviewing" {
-			let (event, notices) = state
+		let held = state.state.send_holds.contains_key(&who);
+		let mut review = if held {
+			Value::Null
+		} else {
+			super::plan::propose(
+				access,
+				plan_root,
+				proposal,
+				&sender,
+				reviewer,
+				change.clone(),
+				text,
+			)
+			.await?
+		};
+		if held || review["status"] == "reviewing" {
+			let (event, mut notices) = state
 				.append(
 					&mut **access.tx,
 					JournalChange::Routed(Route::PlanProposed {
@@ -1567,6 +1628,10 @@ pub(super) async fn participate(
 					chrono::Utc::now(),
 				)
 				.await?;
+			if let JournalChange::Refused(reason) = &event.change {
+				review = send_refusal(reason);
+			}
+			notify_send_hold(access, f, &mut state, &event, &mut notices).await?;
 			for notice in notices {
 				deliver_local(
 					access,
@@ -1584,8 +1649,10 @@ pub(super) async fn participate(
 				.await?;
 			}
 		}
-		review["team_wait"] = json!(true);
-		review["wait_seconds"] = json!(3600);
+		if review["status"] != "refused" {
+			review["team_wait"] = json!(true);
+			review["wait_seconds"] = json!(3600);
+		}
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,
 			&access.identity.tenant,
@@ -1677,10 +1744,9 @@ pub(super) async fn participate(
 			chrono::Utc::now(),
 		)
 		.await?;
-	if let JournalChange::Refused(reason) = event.change {
-		let mut output =
-			json!({"status":"refused","code":"refused","reason":format!("{reason:?}")});
-		if matches!(reason,topology::journal::Refusal::Invalid(ref detail) if detail == topology::team::CIRCULAR_WAIT)
+	if let JournalChange::Refused(reason) = &event.change {
+		let mut output = send_refusal(reason);
+		if matches!(reason,topology::journal::Refusal::Invalid(detail) if detail == topology::team::CIRCULAR_WAIT)
 		{
 			let notice = format!(
 				"The ask from {who} to {to} on {written} would deadlock with outstanding work.",
@@ -1716,6 +1782,7 @@ pub(super) async fn participate(
 		.await?;
 		return Ok(output);
 	}
+	notify_send_hold(access, f, &mut state, &event, &mut notices).await?;
 	if let Some(expected) = request {
 		let (message, _) = Message::append_caused(
 			&mut **access.tx,

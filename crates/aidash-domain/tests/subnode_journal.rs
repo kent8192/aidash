@@ -12,7 +12,11 @@ use uuid::Uuid;
 
 fn command(state: &State, change: Change) -> Command {
 	let actor = match &change {
-		Change::Routed(Route::Asked { from, .. } | Route::Answered { from, .. }) => Some(from),
+		Change::Routed(
+			Route::Asked { from, .. }
+			| Route::Answered { from, .. }
+			| Route::PlanProposed { from, .. },
+		) => Some(from),
 		Change::Enqueued { waiter, .. } => waiter.as_ref(),
 		_ => None,
 	};
@@ -325,4 +329,133 @@ fn participant_stop_cancels_its_queued_children_and_preserves_finished_results()
 	assert_eq!(queue.items["2"].status, Status::Cancelled);
 	assert!(!state.members["b"].stopped);
 	assert!(state.finished());
+}
+
+fn proposal(text: &str) -> Change {
+	Change::Routed(Route::PlanProposed {
+		from: "a".into(),
+		proposal: Uuid::new_v4(),
+		reason: text.into(),
+	})
+}
+
+#[test]
+fn send_hold_counts_matching_content_and_releases_only_for_a_person() {
+	let (mut state, mut events) = setup(0);
+	for text in ["repeat", "different", "  repeat ", "repeat\n"] {
+		events.push(accept(&mut state, proposal(text)));
+	}
+	let third = events.last().unwrap();
+	assert!(matches!(
+		third.send_hold.as_ref().unwrap().reason,
+		HoldReason::IdenticalSends { count: 3, .. }
+	));
+	let hold = third.sequence;
+	let (event, refusal) = step(&mut state, proposal("unrelated"));
+	assert_eq!(refusal, Some(Refusal::SendHeld));
+	events.push(event);
+	let (event, refusal) = step(
+		&mut state,
+		Change::SendHoldLifted {
+			hold,
+			by: LiftBy::Agent,
+		},
+	);
+	assert_eq!(refusal, Some(Refusal::PersonRequired));
+	events.push(event);
+	events.push(accept(
+		&mut state,
+		Change::SendHoldLifted {
+			hold,
+			by: LiftBy::Person {
+				subject: "alice".into(),
+			},
+		},
+	));
+	assert!(state.send_holds.is_empty());
+	for _ in 0..2 {
+		events.push(accept(&mut state, proposal("repeat")));
+		assert!(state.send_holds.is_empty());
+	}
+	events.push(accept(&mut state, proposal("repeat")));
+	assert_eq!(fold(&events).unwrap().send_holds, state.send_holds);
+}
+
+#[test]
+fn send_hold_uses_three_spending_participants_and_a_strict_threshold() {
+	let (mut state, _) = setup(0);
+	let cost = |participant: &str, nanocredits| Change::CostRecorded {
+		participant: participant.into(),
+		nanocredits,
+	};
+	accept(&mut state, cost("a", 49));
+	accept(&mut state, cost("b", 10));
+	accept(&mut state, cost("a", 1));
+	assert!(state.send_holds.is_empty());
+	accept(&mut state, cost("c", 10));
+	accept(&mut state, cost("a", 0));
+	assert!(
+		state.send_holds.is_empty(),
+		"exactly five times the median is accepted"
+	);
+	let event = accept(&mut state, cost("a", 1));
+	let hold = event.send_hold.unwrap();
+	assert_eq!(
+		hold.reason,
+		HoldReason::BudgetBurn {
+			spend: 51,
+			median_low: 10,
+			median_high: 10,
+			spending_participants: 3,
+		}
+	);
+	accept(
+		&mut state,
+		Change::SendHoldLifted {
+			hold: hold.id,
+			by: LiftBy::Person {
+				subject: "alice".into(),
+			},
+		},
+	);
+	assert!(state.send_holds.is_empty());
+	assert!(accept(&mut state, cost("a", 1)).send_hold.is_some());
+}
+
+#[test]
+fn send_hold_replacement_starts_without_the_previous_participants_hold() {
+	let (mut state, _) = setup(0);
+	for _ in 0..3 {
+		accept(&mut state, proposal("repeat"));
+	}
+	assert!(state.send_holds.contains_key("a"));
+	accept(
+		&mut state,
+		Change::ParticipantLeft {
+			participant: "a".into(),
+		},
+	);
+	accept(
+		&mut state,
+		Change::ParticipantJoined {
+			participant: "a".into(),
+			task: Uuid::new_v4(),
+		},
+	);
+	assert!(state.send_holds.is_empty());
+	assert!(accept(&mut state, proposal("repeat")).send_hold.is_none());
+}
+
+proptest! {
+	#[test]
+	fn send_hold_refuses_every_send_from_a_held_participant(texts in prop::collection::vec(any::<String>(), 1..20)) {
+		let (mut state, _) = setup(0);
+		for _ in 0..3 {
+			accept(&mut state, proposal("repeat"));
+		}
+		for text in texts {
+			let (_, refusal) = step(&mut state, proposal(&text));
+			prop_assert_eq!(refusal, Some(Refusal::SendHeld));
+		}
+	}
 }

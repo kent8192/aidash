@@ -17,6 +17,8 @@ pub struct Event {
 	pub trace_id: Uuid,
 	pub at: DateTime<Utc>,
 	pub change: Change,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub send_hold: Option<SendHold>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -165,6 +167,20 @@ pub enum Change {
 		receives_node_inputs: bool,
 	},
 	Routed(Route),
+	/// A return delivered by the Node question path.
+	NodeQuestionAnswered {
+		from: String,
+		question: Uuid,
+		text: String,
+	},
+	CostRecorded {
+		participant: String,
+		nanocredits: u64,
+	},
+	SendHoldLifted {
+		hold: u64,
+		by: LiftBy,
+	},
 	Enqueued {
 		queue: String,
 		waiter: Option<String>,
@@ -214,6 +230,9 @@ pub enum Change {
 pub enum Refusal {
 	Stopped,
 	StaleHolder,
+	SendHeld,
+	PersonRequired,
+	UnknownSendHold,
 	Unlinked,
 	UnknownParticipant,
 	UnknownQueue,
@@ -250,6 +269,12 @@ pub struct State {
 	pub last_change_at: Option<DateTime<Utc>>,
 	pub seen: BTreeMap<String, u64>,
 	pub trace_id: Option<Uuid>,
+	#[serde(default)]
+	pub send_holds: BTreeMap<String, SendHold>,
+	#[serde(default)]
+	send_counts: BTreeMap<String, Vec<SendCount>>,
+	#[serde(default)]
+	spend: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -262,6 +287,9 @@ pub struct CostAttribution {
 
 mod queues;
 mod routing;
+mod send_hold;
+use send_hold::SendCount;
+pub use send_hold::{HoldReason, LiftBy, SendHold};
 
 use super::team::Notice;
 
@@ -301,13 +329,19 @@ pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
 		trace_id: command.trace_id,
 		at: command.at,
 		change: command.change,
+		send_hold: None,
 	};
 	let result = if state.sequence != command.expected_sequence {
 		Err(Refusal::StaleHolder)
 	} else {
-		state
-			.authorize_sender(&event)
-			.and_then(|()| state.clone().transition(&event.change, event.at))
+		let mut next = state.clone();
+		next.apply_transition(&event).map(|(mut notices, hold)| {
+			if let Some(hold) = &hold {
+				notices.push(hold.notice());
+			}
+			event.send_hold = hold;
+			notices
+		})
 	};
 	Ok(match result {
 		Ok(notices) => Decision::Accepted { event, notices },
@@ -357,8 +391,14 @@ impl State {
 				"Non-contiguous or conflicting Journal event".into(),
 			));
 		}
-		self.authorize_sender(event)?;
-		self.transition(&event.change, event.at)?;
+		let (_, calculated) = self.apply_transition(event)?;
+		if let Some(hold) = &event.send_hold {
+			if calculated.as_ref() != Some(hold) {
+				return Err(Refusal::Invalid("Inconsistent Send Hold".into()));
+			}
+			self.send_holds
+				.insert(hold.participant.clone(), hold.clone());
+		}
 		self.trace_id = Some(event.trace_id);
 		self.sequence = event.sequence;
 		self.seen.insert(event.dedup_key.clone(), event.sequence);
@@ -404,7 +444,24 @@ impl State {
 	fn transition(&mut self, change: &Change, now: DateTime<Utc>) -> Result<Vec<Notice>, Refusal> {
 		use Change::*;
 		match change {
-			Refused(_) => return Ok(vec![]),
+			Refused(_) | CostRecorded { .. } | NodeQuestionAnswered { .. } => return Ok(vec![]),
+			SendHoldLifted { hold, by } => {
+				let LiftBy::Person { subject } = by else {
+					return Err(Refusal::PersonRequired);
+				};
+				if subject.is_empty() {
+					return Err(Refusal::PersonRequired);
+				}
+				let participant = self
+					.send_holds
+					.values()
+					.find(|opened| opened.id == *hold)
+					.ok_or(Refusal::UnknownSendHold)?
+					.participant
+					.clone();
+				self.send_holds.remove(&participant);
+				self.send_counts.remove(&participant);
+			}
 			MemberTaskEnded { participant, task } => {
 				let m = self
 					.members
@@ -450,6 +507,7 @@ impl State {
 				}
 				self.reserve(*task)?;
 				self.inactive_participants.remove(participant);
+				self.clear_send_history(participant);
 				self.members.insert(
 					participant.clone(),
 					Member {
@@ -467,6 +525,7 @@ impl State {
 					return Err(Refusal::Invalid("Participant has unfinished work".into()));
 				}
 				self.inactive_participants.insert(participant.clone());
+				self.clear_send_history(participant);
 				self.members
 					.remove(participant)
 					.ok_or(Refusal::UnknownParticipant)?;

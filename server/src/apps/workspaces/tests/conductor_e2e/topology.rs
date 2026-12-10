@@ -2016,3 +2016,81 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 	}
 	panic!("the receiving Node must start the named Agent");
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = board_team(&["a", "b"], "Review the report.");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			ask_user("Standing by."),
+		],
+	)
+	.await;
+	let note = || {
+		call(
+			"write_note",
+			json!({"thread":"room","named":["b"],"content":"Same update."}),
+		)
+	};
+	script_participants_then(
+		&scenario,
+		vec![("a", (0..4).map(|_| note()).collect())],
+		vec![],
+		ask_user("Standing by."),
+	);
+	let card = tick_until(&scenario, |card| {
+		card["send_holds"][0]["participant"] == "a"
+	})
+	.await;
+	let id = card["send_holds"][0]["id"].as_str().unwrap();
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..80 {
+		if requests_mentioning(&scenario, "send_held") > 0 {
+			break;
+		}
+		tick(&worker).await;
+	}
+	assert!(requests_mentioning(&scenario, "send_held") > 0);
+	let received = member_inputs(&scenario, "b").await;
+	assert_eq!(
+		received
+			.iter()
+			.filter(|body| body.as_str() == "Same update.")
+			.count(),
+		3
+	);
+	let conductor = scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	assert!(
+		conductor
+			.iter()
+			.any(|input| input.content.contains("3 identical note sends to b"))
+	);
+	assert_eq!(card["can_lift_send_hold"], true);
+	let path = format!(
+		"/api/threads/{}/topology/send-holds/{id}/lift",
+		scenario.thread
+	);
+	for _ in 0..2 {
+		let (status, body) = common::post(&scenario.app, &scenario.token, &path, json!({})).await;
+		assert_eq!(status, 200, "{body}");
+		assert_eq!(body["lifted"], true);
+	}
+	assert!(scenario.card().await["send_holds"].is_null());
+}

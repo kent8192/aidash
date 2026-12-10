@@ -83,6 +83,8 @@
   "planProposal_withdrawn": "取り下げ済み",
   "topNodeAgent": "このノードのエージェント（任意）",
   "topFallbackModel": "Agent に指定がない場合のモデル",
+  "topSendHeld": "送信保留中",
+  "topLiftSendHold": "送信保留を解除",
   "topEdit": "トポロジーを編集",
   "topDocument": "トポロジー文書",
   "topSend": "トポロジー変更を依頼",

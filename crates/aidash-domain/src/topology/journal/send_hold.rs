@@ -1,0 +1,242 @@
+use super::*;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SendHold {
+	pub id: u64,
+	pub participant: String,
+	pub reason: HoldReason,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "rule", rename_all = "snake_case")]
+pub enum HoldReason {
+	IdenticalSends {
+		recipient: String,
+		kind: String,
+		count: u8,
+	},
+	BudgetBurn {
+		spend: u64,
+		median_low: u64,
+		median_high: u64,
+		spending_participants: usize,
+	},
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiftBy {
+	Person { subject: String },
+	Agent,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct SendCount {
+	recipient: String,
+	kind: String,
+	content: String,
+	count: u8,
+}
+
+impl std::fmt::Display for HoldReason {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			HoldReason::IdenticalSends {
+				recipient,
+				kind,
+				count,
+			} => {
+				write!(formatter, "{count} identical {kind} sends to {recipient}")
+			}
+			HoldReason::BudgetBurn {
+				spend,
+				median_low,
+				median_high,
+				spending_participants,
+			} => {
+				let twice_median = u128::from(*median_low) + u128::from(*median_high);
+				let median = twice_median / 2;
+				let fraction = if twice_median.is_multiple_of(2) {
+					""
+				} else {
+					".5"
+				};
+				write!(
+					formatter,
+					"{spend} nanocredits spent, above five times the median of {median}{fraction} across {spending_participants} Participants"
+				)
+			}
+		}
+	}
+}
+
+impl SendHold {
+	pub fn notice(&self) -> Notice {
+		Notice {
+			recipient: None,
+			messages: vec![format!(
+				"Send Hold {} for {}: {}. You can replace the Participant or stop the Task.",
+				self.id, self.participant, self.reason
+			)],
+		}
+	}
+}
+
+/// The message identity excludes generated IDs and decoration added by delivery.
+fn send(change: &Change) -> Option<(&str, &'static str, &str, Option<String>)> {
+	Some(match change {
+		Change::Routed(Route::Asked { from, text, .. }) => (from, "ask", text, None),
+		Change::Routed(Route::Passed { from, text }) => (from, "pass", text, None),
+		Change::Routed(Route::Answered {
+			from,
+			text,
+			node_task: None,
+		}) => (from, "answer", text, None),
+		Change::Routed(Route::Note {
+			from, thread, text, ..
+		}) => (from, "note", text, Some(format!("Thread {thread}"))),
+		Change::Routed(Route::Progress { from, text, .. }) => {
+			(from, "progress", text, Some("Conductor".into()))
+		}
+		Change::Routed(Route::PlanProposed { from, reason, .. }) => {
+			(from, "plan_proposal", reason, None)
+		}
+		Change::Routed(Route::TopologyRequested { from, reason, .. }) => {
+			(from, "topology_request", reason, None)
+		}
+		Change::NodeQuestionAnswered {
+			from,
+			question,
+			text,
+		} => (from, "node_answer", text, Some(question.to_string())),
+		_ => return None,
+	})
+}
+
+impl State {
+	pub(super) fn clear_send_history(&mut self, participant: &str) {
+		self.send_holds.remove(participant);
+		self.send_counts.remove(participant);
+		self.spend.remove(participant);
+	}
+
+	pub(super) fn apply_transition(
+		&mut self,
+		event: &Event,
+	) -> Result<(Vec<Notice>, Option<SendHold>), Refusal> {
+		self.authorize_sender(event)?;
+		if matches!(event.change, Change::SendHoldLifted { .. }) && event.sender_task.is_some() {
+			return Err(Refusal::PersonRequired);
+		}
+		let send = send(&event.change);
+		if send
+			.as_ref()
+			.is_some_and(|(participant, ..)| self.send_holds.contains_key(*participant))
+		{
+			return Err(Refusal::SendHeld);
+		}
+		let notices = self.transition(&event.change, event.at)?;
+		let reason = if let Some((participant, kind, text, target)) = send {
+			let recipients = if notices.is_empty() {
+				target.into_iter().collect()
+			} else {
+				notices
+					.iter()
+					.map(|notice| {
+						notice
+							.recipient
+							.clone()
+							.unwrap_or_else(|| "Conductor".into())
+					})
+					.collect()
+			};
+			self.count_send(participant, kind, text.trim(), recipients)
+				.map(|reason| (participant, reason))
+		} else if let Change::CostRecorded {
+			participant,
+			nanocredits,
+		} = &event.change
+		{
+			self.record_spend(participant, *nanocredits)?
+				.map(|reason| (participant.as_str(), reason))
+		} else {
+			None
+		};
+		Ok((
+			notices,
+			reason.map(|(participant, reason)| SendHold {
+				id: event.sequence,
+				participant: participant.into(),
+				reason,
+			}),
+		))
+	}
+
+	fn count_send(
+		&mut self,
+		participant: &str,
+		kind: &str,
+		content: &str,
+		recipients: BTreeSet<String>,
+	) -> Option<HoldReason> {
+		let counts = self.send_counts.entry(participant.into()).or_default();
+		let mut reason = None;
+		for recipient in recipients {
+			if let Some(send) = counts.iter_mut().find(|send| {
+				send.kind == kind && send.recipient == recipient && send.content == content
+			}) {
+				send.count = send.count.saturating_add(1).min(3);
+				if send.count == 3 && reason.is_none() {
+					reason = Some(HoldReason::IdenticalSends {
+						recipient,
+						kind: kind.into(),
+						count: 3,
+					});
+				}
+			} else {
+				counts.push(SendCount {
+					recipient,
+					kind: kind.into(),
+					content: content.into(),
+					count: 1,
+				});
+			}
+		}
+		reason
+	}
+
+	fn record_spend(
+		&mut self,
+		participant: &str,
+		nanocredits: u64,
+	) -> Result<Option<HoldReason>, Refusal> {
+		if !self
+			.document()?
+			.participants
+			.iter()
+			.any(|member| member.id() == participant)
+		{
+			return Err(Refusal::UnknownParticipant);
+		}
+		let total = self.spend.entry(participant.into()).or_default();
+		*total = total.checked_add(nanocredits).ok_or_else(|| {
+			Refusal::Invalid("Participant spend exceeds the Journal range".into())
+		})?;
+		let spend = *total;
+		let n = self.spend.len();
+		if n < 3 || self.send_holds.contains_key(participant) {
+			return Ok(None);
+		}
+		let mut ordered = self.spend.values().copied().collect::<Vec<_>>();
+		ordered.sort_unstable();
+		let median_low = ordered[(n - 1) / 2];
+		let median_high = ordered[n / 2];
+		let above = 2 * u128::from(spend) > 5 * (u128::from(median_low) + u128::from(median_high));
+		Ok(above.then_some(HoldReason::BudgetBurn {
+			spend,
+			median_low,
+			median_high,
+			spending_participants: n,
+		}))
+	}
+}

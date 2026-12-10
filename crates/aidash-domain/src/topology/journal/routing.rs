@@ -20,6 +20,7 @@ impl State {
 				},
 			) => from,
 			Change::Routed(Route::NoteRead { participant }) => participant,
+			Change::NodeQuestionAnswered { from, .. } => from,
 			Change::Enqueued {
 				waiter: Some(from), ..
 			} => from,
