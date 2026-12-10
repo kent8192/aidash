@@ -10,6 +10,7 @@ use aidash_domain::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 pub mod bindings;
+pub mod office;
 pub mod system;
 pub mod validation;
 pub use validation::DefinitionValidation;

@@ -975,6 +975,8 @@ fn a_text_only_model_gets_the_description_of_an_image_not_an_error(mut model: Mo
 
 fn page(source_digest: String) -> ModelMedia {
 	ModelMedia::PageImage(aidash_domain::media::PageImageSelection {
+		visual: None,
+		thread_attachment: None,
 		page_image: "c".repeat(64),
 		page: 3,
 		source_path: "references/book.pdf".into(),

@@ -69,6 +69,16 @@ pub async fn acknowledge(
 		cursor.operation = receipt.id;
 		let health = repository.runner_request("GET", "/v1/health", None).await?;
 		let lost = journal_lost(receipt.runner_instance.as_deref(), &health);
+		if receipt.external_agent {
+			if !lost {
+				let path = crate::external_agent::runner_acknowledgement(receipt.id);
+				let reply = repository.runner_request("POST", &path, None).await?;
+				if reply["acknowledged"] == true {
+					repository.mark_acknowledged(receipt.id).await?;
+				}
+			}
+			continue;
+		}
 		let mut ack = json!({"digest":receipt.digest});
 		let mut uncertain = receipt.uncertain;
 		if !uncertain && !lost {

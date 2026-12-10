@@ -115,6 +115,9 @@ jobs:
           - workspace: observer
             directory: enterprise/infra/gcp/observer
             features: ""
+          - workspace: acp
+            directory: crates/aidash-integrations/acp
+            features: ""
           - workspace: enterprise
             directory: enterprise
             features: ""
@@ -150,6 +153,9 @@ jobs:
             export CARGO_HTTP_TIMEOUT=120
           fi
           cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
+      - name: Run the ACP wire contract tests
+        if: matrix.workspace == 'acp'
+        run: cargo test --locked --all-features --manifest-path crates/aidash-integrations/acp/Cargo.toml
   collaboration-ui:
     name: Collaboration browser tests
     needs: scope
@@ -583,8 +589,17 @@ jobs:
       # python-docx, python-pptx and reportlab let test_documents.py create Office/PDF files (#1354).
       - run: python3 -m pip install pytest==8.3.5 pypdf==6.19.0 openpyxl==3.1.5 python-docx==1.2.0 python-pptx==1.0.2 reportlab==4.4.10
       # poppler-utils (pdftoppm, pdfinfo) lets test_render.py draw page images (#1168).
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils libreoffice-writer libreoffice-impress libreoffice-calc python3-uno
       - run: python3 -m pytest -q runner
+      - name: Build and exercise the External Agent OAuth sign-in worker
+        run: |
+          docker build -f runner/acp.Dockerfile -t aidash-acp-smoke .
+          timeout 60s docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --tmpfs /profile:rw,nodev,nosuid,mode=0700,uid=10000,gid=10000 \
+            --tmpfs /work:rw,nodev,nosuid,mode=0700,uid=10000,gid=10000 \
+            --tmpfs /tmp:rw,nodev,nosuid,mode=1777 \
+            --entrypoint node -i aidash-acp-smoke - < runner/acp/smoke-sign-in.cjs
       # Chart invariants render through Helm and parse the manifests with PyYAML.
       - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
         with:

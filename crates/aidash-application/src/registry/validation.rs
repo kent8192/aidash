@@ -273,8 +273,11 @@ impl DefinitionValidation {
 				patch: true,
 				skills: true,
 				sharing: true,
+				external_agent: true,
 			},
 		));
+		let external_agent = crate::external_agent::specification();
+		specifications.insert(external_agent.name.clone(), external_agent);
 		specifications
 	}
 	pub fn validate_in(&self, e: &Entry, local: bool) -> Result<()> {

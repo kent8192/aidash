@@ -168,13 +168,18 @@ impl CatalogApprovalScope for TenantCatalog<'_> {
 		definition(&mut self.access.tx, reference).await
 	}
 	async fn approved(&mut self, reference: &EntityRef) -> Result<bool> {
-		if (reference.id.starts_with("aidash.") || reference.id.starts_with("provider.openrouter."))
-			&& let Some(expected) = crate::bootstrap::pinned_system_declaration(
+		if reference.id.starts_with("aidash.") || reference.id.starts_with("provider.openrouter.") {
+			let expected = crate::bootstrap::pinned_system_declarations(
 				self.node.deployment.as_str(),
 				reference,
-			)? && aidash_application::registry::system::can_admit_without_catalog_approval(&expected)
-		{
-			return Ok(definition(&mut self.access.tx, reference).await? == expected);
+			)?;
+			if !expected.is_empty()
+				&& expected
+					.iter()
+					.all(aidash_application::registry::system::can_admit_without_catalog_approval)
+			{
+				return Ok(expected.contains(&definition(&mut self.access.tx, reference).await?));
+			}
 		}
 		let tenant = self.access.identity.tenant.clone();
 		approved(&mut self.access.tx, &tenant, &self.node.node, reference).await

@@ -3087,3 +3087,387 @@ async fn a_short_path_does_not_garble_the_logged_cause() {
 	assert!(!logs.contains("operation-token"), "{logs}");
 	shutdown(vec![gateway], stop).await;
 }
+
+struct GatewayTestScopes {
+	expected_operation: Uuid,
+	expected_token: String,
+	active: AtomicBool,
+	broker_base: Option<String>,
+	direct_secret: Option<String>,
+	upstream_port: u16,
+}
+
+#[async_trait]
+impl EgressScopes for GatewayTestScopes {
+	async fn resolve(&self, _: &str) -> Result<aidash_application::egress::ScopeSettings> {
+		Ok(scope_settings())
+	}
+	async fn admit_external(
+		&self,
+		_: &str,
+		_: &str,
+		_: &str,
+		_: &str,
+		_: &str,
+	) -> Result<ExternalAdmission> {
+		unreachable!("not a service proxy request")
+	}
+	async fn admit_connection(&self, _: &aidash_application::egress::ScopeSettings) -> Result<()> {
+		unreachable!("not a host connection")
+	}
+	async fn check_active(
+		&self,
+		_: &aidash_application::egress::ScopeSettings,
+		_: &str,
+	) -> Result<aidash_application::egress::ScopeSettings> {
+		unreachable!("not a host connection")
+	}
+	async fn debit(
+		&self,
+		_: &aidash_application::egress::ScopeSettings,
+		_: Direction,
+		_: u64,
+		_: chrono::NaiveDate,
+		_: Uuid,
+	) -> Result<()> {
+		unreachable!("not a host connection")
+	}
+	async fn refund(
+		&self,
+		_: &aidash_application::egress::ScopeSettings,
+		_: Direction,
+		_: u64,
+		_: chrono::NaiveDate,
+	) -> Result<()> {
+		unreachable!("not a host connection")
+	}
+	async fn record(&self, _: aidash_application::egress::ConnectionRecord) -> Result<()> {
+		unreachable!("not a host connection")
+	}
+	async fn record_refusals(
+		&self,
+		_: Vec<aidash_application::egress::RefusalTally>,
+	) -> Result<()> {
+		unreachable!("not a host connection")
+	}
+	async fn notify_many_hosts(&self, _: &aidash_domain::egress::ScopeId, _: usize) -> Result<()> {
+		unreachable!("not a host connection")
+	}
+	async fn admit_external_agent_gateway(
+		&self,
+		operation_id: Uuid,
+		token: &str,
+		_method: &str,
+		_path: &str,
+	) -> Result<ExternalAgentGatewayAdmission> {
+		if operation_id != self.expected_operation || token != self.expected_token {
+			return Err(aidash_application::Error::Unauthorized);
+		}
+		if !self.active.load(Ordering::SeqCst) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let route =
+			self.broker_base
+				.as_ref()
+				.map(|base| aidash_application::tenant_secrets::SecretRoute {
+					base: Url::parse(base).unwrap(),
+					token: secrecy::SecretString::from("fresh-broker-jwt-60s".to_owned()),
+				});
+		Ok(ExternalAgentGatewayAdmission {
+			operation_id,
+			tenant: "acme".into(),
+			destination: if self.upstream_port == 443 {
+				Destination::PublicOnly
+			} else {
+				Destination::Permitted
+			},
+			expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+			credential: self.direct_secret.clone().map(secrecy::SecretString::from),
+			attach: aidash_capability::tenant_secret::Attach::Header {
+				name: "x-api-key".into(),
+			},
+			route,
+		})
+	}
+	async fn external_agent_gateway_active(&self, operation_id: Uuid, tenant: &str) -> Result<()> {
+		if operation_id != self.expected_operation
+			|| tenant != "acme"
+			|| !self.active.load(Ordering::SeqCst)
+		{
+			return Err(aidash_application::Error::Forbidden);
+		}
+		Ok(())
+	}
+}
+
+#[tokio::test]
+async fn external_agent_gateway_validates_tokens_strips_headers_and_streams_via_broker() {
+	let seen_headers = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+	let seen_path = Arc::new(Mutex::new(String::new()));
+	let seen_headers_srv = seen_headers.clone();
+	let seen_path_srv = seen_path.clone();
+
+	let broker_app = Router::new().route(
+		"/{*rest}",
+		any(move |request: axum::extract::Request| {
+			let seen_headers_srv = seen_headers_srv.clone();
+			let seen_path_srv = seen_path_srv.clone();
+			async move {
+				*seen_path_srv.lock().unwrap() = request.uri().to_string();
+				let mut hdrs = Vec::new();
+				for (name, value) in request.headers() {
+					hdrs.push((
+						name.as_str().to_owned(),
+						value.to_str().unwrap_or("").to_owned(),
+					));
+				}
+				*seen_headers_srv.lock().unwrap() = hdrs;
+				let stream = async_stream::stream! {
+					yield Ok::<_, std::convert::Infallible>(Bytes::from("event: ping\n\n"));
+					yield Ok(Bytes::from("data: {\"type\":\"message_stop\"}\n\n"));
+				};
+				axum::response::Response::builder()
+					.status(200)
+					.header("content-type", "text/event-stream")
+					.body(AxumBody::from_stream(stream))
+					.unwrap()
+			}
+		}),
+	);
+	let broker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let broker_addr = broker_listener.local_addr().unwrap();
+	tokio::spawn(async move {
+		axum::serve(broker_listener, broker_app).await.unwrap();
+	});
+
+	let op_id = Uuid::new_v4();
+	let scopes = Arc::new(GatewayTestScopes {
+		expected_operation: op_id,
+		expected_token: "valid-hmac-token".into(),
+		active: AtomicBool::new(true),
+		broker_base: Some(format!("http://{broker_addr}/v1/forward")),
+		direct_secret: None,
+		upstream_port: broker_addr.port(),
+	});
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let origin = format!("http://{}", listener.local_addr().unwrap());
+	let (stop, receiver) = watch::channel(false);
+	let gateway = tokio::spawn(async move {
+		serve_with_scopes(listener, scopes.clone(), Default::default(), receiver)
+			.await
+			.unwrap();
+	});
+
+	let client = reqwest::Client::builder().no_proxy().build().unwrap();
+	let url = format!("{origin}/v3/external-agent-gateway/{op_id}/v1/messages?beta=true");
+
+	// 1. Missing token -> 401
+	let res = client.post(&url).body("{}").send().await.unwrap();
+	assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+	// 2. Wrong token -> 401
+	let res = client
+		.post(&url)
+		.header(aidash_domain::external_agent::GATEWAY_HEADER, "wrong-token")
+		.body("{}")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+	// 3. Path traversal on the wire -> 400
+	{
+		use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+		let mut raw = tokio::net::TcpStream::connect(origin.strip_prefix("http://").unwrap())
+			.await
+			.unwrap();
+		let wire_req = format!(
+			"POST /v3/external-agent-gateway/{op_id}/../secret HTTP/1.1\r\nhost: localhost\r\n{}: valid-hmac-token\r\ncontent-length: 2\r\n\r\n{{}}",
+			aidash_domain::external_agent::GATEWAY_HEADER
+		);
+		raw.write_all(wire_req.as_bytes()).await.unwrap();
+		let mut raw_resp = Vec::new();
+		raw.read_to_end(&mut raw_resp).await.unwrap();
+		let raw_head = String::from_utf8_lossy(&raw_resp);
+		assert!(raw_head.starts_with("HTTP/1.1 400 "), "{raw_head}");
+	}
+
+	// 4. Valid request forwards via broker, strips inbound auth headers, and streams SSE
+	let res = client
+		.post(&url)
+		.header(
+			aidash_domain::external_agent::GATEWAY_HEADER,
+			"valid-hmac-token",
+		)
+		.header("authorization", "Bearer spoofed")
+		.header("x-api-key", "spoofed-key")
+		.header("x-aidash-secret-call", "spoofed-jwt")
+		.header("anthropic-version", "2023-06-01")
+		.body("{\"model\":\"claude-sonnet-4-5\"}")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(res.status(), StatusCode::OK);
+	assert_eq!(
+		res.text().await.unwrap(),
+		"event: ping\n\ndata: {\"type\":\"message_stop\"}\n\n"
+	);
+	assert_eq!(
+		*seen_path.lock().unwrap(),
+		"/v1/forward/v1/messages?beta=true"
+	);
+	let hdrs = seen_headers.lock().unwrap().clone();
+	assert!(
+		hdrs.iter()
+			.any(|(k, v)| k == "x-aidash-secret-call" && v == "fresh-broker-jwt-60s")
+	);
+	assert!(
+		hdrs.iter()
+			.any(|(k, v)| k == "anthropic-version" && v == "2023-06-01")
+	);
+	assert!(
+		!hdrs
+			.iter()
+			.any(|(k, _)| k == aidash_domain::external_agent::GATEWAY_HEADER)
+	);
+	assert!(!hdrs.iter().any(|(k, _)| k == "authorization"));
+	assert!(!hdrs.iter().any(|(k, _)| k == "x-api-key"));
+
+	shutdown(vec![gateway], stop).await;
+}
+
+#[tokio::test]
+async fn external_agent_gateway_rejects_inactive_operation_and_supports_direct_value_fallback() {
+	let cert = rcgen::generate_simple_self_signed(vec!["api.anthropic.com".to_owned()]).unwrap();
+	let cert_der = cert.cert.der().clone();
+	let key_der = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
+		cert.signing_key.serialize_der().into(),
+	);
+	let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+	let tls_config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+		.with_safe_default_protocol_versions()
+		.unwrap()
+		.with_no_client_auth()
+		.with_single_cert(vec![cert_der.clone()], key_der)
+		.unwrap();
+	let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
+
+	let seen_headers = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+	let seen_headers_srv = seen_headers.clone();
+	let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let upstream_addr = upstream_listener.local_addr().unwrap();
+	tokio::spawn(async move {
+		while let Ok((stream, _)) = upstream_listener.accept().await {
+			let acceptor = acceptor.clone();
+			let seen_headers_srv = seen_headers_srv.clone();
+			tokio::spawn(async move {
+				let Ok(tls) = acceptor.accept(stream).await else {
+					return;
+				};
+				let service = hyper::service::service_fn(
+					move |request: hyper::Request<hyper::body::Incoming>| {
+						let seen_headers_srv = seen_headers_srv.clone();
+						async move {
+							*seen_headers_srv.lock().unwrap() = request
+								.headers()
+								.iter()
+								.map(|(k, v)| {
+									(k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned())
+								})
+								.collect();
+							Ok::<_, std::convert::Infallible>(hyper::Response::new(
+								http_body_util::Full::new(Bytes::from("{\"ok\":true}")),
+							))
+						}
+					},
+				);
+				let _ = hyper::server::conn::http1::Builder::new()
+					.serve_connection(TokioIo::new(tls), service)
+					.await;
+			});
+		}
+	});
+
+	let op_id = Uuid::new_v4();
+	let scopes = Arc::new(GatewayTestScopes {
+		expected_operation: op_id,
+		expected_token: "valid-hmac-token".into(),
+		active: AtomicBool::new(true),
+		broker_base: None,
+		direct_secret: Some("sk-ant-real-secret".into()),
+		upstream_port: upstream_addr.port(),
+	});
+	let root_cert = reqwest::Certificate::from_der(cert_der.as_ref()).unwrap();
+	let (gw_client, gw_public) = upstream_clients(|builder| {
+		builder
+			.tls_certs_merge([root_cert.clone()])
+			.resolve("api.anthropic.com", upstream_addr)
+	})
+	.unwrap();
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let origin = format!("http://{}", listener.local_addr().unwrap());
+	let (stop, receiver) = watch::channel(false);
+	let scopes_for_task = scopes.clone();
+	let gateway = tokio::spawn(async move {
+		serve_with_clients(
+			listener,
+			scopes_for_task,
+			Default::default(),
+			receiver,
+			gw_client,
+			gw_public,
+		)
+		.await
+		.unwrap();
+	});
+
+	let client = reqwest::Client::builder().no_proxy().build().unwrap();
+	let url = format!("{origin}/v3/external-agent-gateway/{op_id}/v1/messages");
+
+	// Direct Value fallback attaches x-api-key and strips inbound auth/gateway headers.
+	let res = client
+		.post(&url)
+		.header(
+			aidash_domain::external_agent::GATEWAY_HEADER,
+			"valid-hmac-token",
+		)
+		.header("authorization", "Bearer spoofed")
+		.header("x-api-key", "spoofed-key")
+		.body("{}")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(res.status(), StatusCode::OK);
+	assert_eq!(res.text().await.unwrap(), "{\"ok\":true}");
+	{
+		let hdrs = seen_headers.lock().unwrap();
+		assert!(
+			hdrs.iter()
+				.any(|(k, v)| k == "x-api-key" && v == "sk-ant-real-secret")
+		);
+		assert!(!hdrs.iter().any(|(k, _)| k == "authorization"));
+		assert!(
+			!hdrs
+				.iter()
+				.any(|(k, _)| k == aidash_domain::external_agent::GATEWAY_HEADER)
+		);
+	}
+
+	// Mark operation inactive -> 403 gateway_forbidden
+	seen_headers.lock().unwrap().clear();
+	scopes.active.store(false, Ordering::SeqCst);
+	let res = client
+		.post(&url)
+		.header(
+			aidash_domain::external_agent::GATEWAY_HEADER,
+			"valid-hmac-token",
+		)
+		.body("{}")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(res.status(), StatusCode::FORBIDDEN);
+	assert!(seen_headers.lock().unwrap().is_empty());
+
+	shutdown(vec![gateway], stop).await;
+}

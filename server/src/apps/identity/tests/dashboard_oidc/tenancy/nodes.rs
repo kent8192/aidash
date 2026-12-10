@@ -473,6 +473,87 @@ async fn catalog_approvals_belong_to_one_node(
 	d.finish().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn tenant_office_preinstalls_are_subject_to_catalog_withdrawal(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let alice = d.person("alice").await;
+	let (tenant, context) = d.node_tenant(&alice, "Office").await;
+	let node = d.nodes_of(&alice, &context, &tenant).await[0]["name"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let mut versions = Vec::new();
+	let mut offset = 0;
+	loop {
+		let (status, page) = d
+			.as_person(
+				&alice,
+				"GET",
+				&format!("/api/registry/versions?node={node}&offset={offset}"),
+				Some(&context),
+				Value::Null,
+			)
+			.await;
+		assert_eq!(status, 200, "{page}");
+		versions.extend(page["versions"].as_array().unwrap().iter().cloned());
+		let Some(next) = page["next_offset"].as_u64() else {
+			break;
+		};
+		offset = next;
+	}
+	for id in [
+		"anthropic-office.docx",
+		"anthropic-office.pptx",
+		"anthropic-office.xlsx",
+	] {
+		let version = versions
+			.iter()
+			.find(|version| version["entry"]["id"] == id)
+			.unwrap_or_else(|| panic!("{id} missing from the Tenant Registry"));
+		assert_eq!(version["entry"]["config"]["license"], "Apache-2.0");
+		assert_eq!(version["needs_approval"], true);
+		assert_eq!(version["approval"], Value::Null);
+	}
+	let approvals = format!("/api/authorization/{tenant}/catalog/approvals");
+	for (enabled, revision) in [(true, 0), (false, 1)] {
+		let (status, body) = d
+			.as_person(
+				&alice,
+				"POST",
+				&approvals,
+				Some(&context),
+				json!({"node":node,"approvals":[{"entry":{"id":"anthropic-office.xlsx","version":"1.0.0"},
+					"enabled":enabled,"expected_revision":revision,"scope":"node"}]}),
+			)
+			.await;
+		assert_eq!(status, 200, "{body}");
+		assert_eq!(body[0]["enabled"], enabled);
+	}
+	d.federation.registry.seed_system().await.unwrap();
+	let (status, catalog) = d
+		.as_person(
+			&alice,
+			"GET",
+			&format!("/api/authorization/{tenant}/catalog?node={node}"),
+			Some(&context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{catalog}");
+	let office = catalog
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|approval| approval["entry_id"] == "anthropic-office.xlsx")
+		.expect("the withdrawn Office Skill retains its Catalog record");
+	assert_eq!(office["enabled"], false);
+	assert_eq!(office["revision"], 2);
+	d.finish().await;
+}
+
 #[path = "nodes/purge.rs"]
 mod purge;
 /// The HTTP lifecycle owns default safety, capacity release, and immutable

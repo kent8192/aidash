@@ -783,6 +783,11 @@ pub struct StartMemory {
 	pub content: Value,
 }
 
+pub struct ExternalAgentFindingsInput {
+	pub saved: Option<crate::external_agent::findings::Findings>,
+	pub evidence: Vec<crate::external_agent::findings::Evidence>,
+}
+
 /// Composition supplies concrete adapters without exposing their framework types.
 /// A native authority owns its policy scope for the complete step, suspends only
 /// around inference, and rechecks before provider output is accepted.
@@ -870,6 +875,24 @@ pub trait ExecutionEnvironment: Send + Sync {
 		Err(crate::Error::Invalid(
 			"operation polling is unavailable".into(),
 		))
+	}
+	async fn deliverable_correction(&self, _run: &Run, _task: &Task) -> Result<Option<Value>> {
+		Ok(None)
+	}
+	async fn external_agent_findings_input(
+		&self,
+		_run: &Run,
+		_target: deliverable::ExternalAgentFindingsRequest,
+	) -> Result<Option<ExternalAgentFindingsInput>> {
+		Ok(None)
+	}
+	async fn save_external_agent_findings(
+		&self,
+		_run: &Run,
+		_target: deliverable::ExternalAgentFindingsRequest,
+		findings: crate::external_agent::findings::Findings,
+	) -> Result<crate::external_agent::findings::Findings> {
+		Ok(findings)
 	}
 	fn binding_resolver(&self) -> &dyn super::bindings::BindingResolver;
 	/// Lists the remote servers of the Run's Agent Plugins and decides which tools the Run pins.

@@ -547,6 +547,31 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 			.lease
 			.as_mut()
 			.ok_or(aidash_application::Error::Forbidden)?;
+		if let Some(attachment) = &selection.thread_attachment {
+			if !self
+				.run
+				.context
+				.binding_snapshot
+				.as_deref()
+				.is_some_and(|snap| snap.supports_thread_attachment_selection())
+			{
+				return Err(aidash_application::Error::Forbidden);
+			}
+			let record = access
+				.tool_thread_record(
+					self.run.thread_id,
+					self.run.thread_id,
+					"attachment",
+					attachment.attachment_id,
+				)
+				.await?;
+			if record["message_id"] != serde_json::json!(attachment.message_id)
+				|| record["sha256"] != selection.source_digest
+				|| attachment.expected_digest != selection.source_digest
+			{
+				return Err(aidash_application::Error::Forbidden);
+			}
+		}
 		// A Drive page is shown only while its source stays visible to the Run.
 		if let Some(entry) = selection.drive_entry
 			&& !crate::apps::drives::repository::source_visible(access, entry).await?

@@ -22,6 +22,15 @@ use tracing_subscriber::{
 
 /// Histogram bounds the former Prometheus recorder set explicitly.
 const ADMISSION_WAIT_BOUNDS: &[f64] = &[0.01, 0.1, 0.5, 1.0, 3.0, 10.0, 30.0, 60.0, 300.0, 1800.0];
+/// External Agent turns and waits run from sub-second replies to an hour-long
+/// allowance wait (#1321).
+const EXTERNAL_AGENT_BOUNDS: &[f64] = &[0.05, 0.25, 1.0, 5.0, 15.0, 60.0, 300.0, 900.0, 3600.0];
+const EXTERNAL_AGENT_HISTOGRAMS: [&str; 4] = [
+	"aidash_external_agent_allowance_wait_seconds",
+	"aidash_external_agent_approval_wait_seconds",
+	"aidash_external_agent_first_response_seconds",
+	"aidash_external_agent_turn_seconds",
+];
 
 /// Targets whose events must not reach the OTLP log bridge: the exporter's own
 /// HTTP client would otherwise log about every export it sends.
@@ -138,6 +147,7 @@ fn initialize_metrics(meter: &SdkMeterProvider) {
 			std::iter::once("aidash_command_admission_wait_seconds"),
 			ADMISSION_WAIT_BOUNDS,
 		);
+		recorder.set_histogram_bounds(EXTERNAL_AGENT_HISTOGRAMS.into_iter(), EXTERNAL_AGENT_BOUNDS);
 		// A recorder installed earlier (an embedding host's, or a test's) wins.
 		let _ = metrics::set_global_recorder(recorder);
 	});

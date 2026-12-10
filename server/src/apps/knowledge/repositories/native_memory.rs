@@ -1509,15 +1509,7 @@ async fn fence_dependents(
 					.ok_or(Error::Forbidden)?;
 				save(lease, bank, &unit, operation, actor, None).await?;
 				bump_bank(lease, bank).await?;
-				native::query(
-					&Query::update()
-						.table(Alias::new("memory_bank_settings"))
-						.value(Alias::new("next_maintenance"), Utc::now())
-						.and_where(Expr::col("bank_id").eq(Expr::value(bank)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut **lease.tx())
-				.await?;
+				super::bank_settings::schedule_maintenance(lease, bank, Utc::now()).await?;
 				pending.push_back(unit.id);
 			}
 		}

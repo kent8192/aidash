@@ -2,8 +2,8 @@
 // Keep the ORM domain in sync with the UNRECORDED invocation status.
 use reinhardt::db::migrations::prelude::*;
 pub(super) fn migration() -> Migration {
-	Migration::new("0247_invocation_unrecorded_state", "execution")
-		.add_dependency("execution", "0246_invocation_unrecorded")
+	Migration::new("0251_invocation_unrecorded_state", "execution")
+		.add_dependency("execution", "0250_invocation_unrecorded")
 		.atomic(true)
 		.state_only(true)
 		.add_operation(Operation::DropConstraintDefinition {

@@ -642,3 +642,14 @@ For disposable local verification of these components, run
 It uses a private kubeconfig, a new kind cluster and upstream gVisor, and deletes
 only that cluster after saving health/resource evidence. ARM's archive checksum
 is used only for local verification; it does not establish a GKE ARM profile.
+
+### External Agent jobs
+
+Build the ACP worker from `runner/acp.Dockerfile` and set
+`execution.runner.externalAgentJobs.image` to its registry digest.
+Enable the job manager with `execution.runner.externalAgentJobs.enabled`.
+It needs a CSI storage class that supports `ReadWriteOncePod` and the address
+of a dedicated CONNECT proxy for the permitted vendor hosts. Enable
+`preview.enabled` to let the Run's requester sign in through Browser Handover.
+The Preview gateway can reach the authentication desktop on
+`preview.handoverPort`. Each person's profile is scoped to the selected harness.

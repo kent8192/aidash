@@ -6,8 +6,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0245_task_capacity_waits", "execution")
-		.add_dependency("execution", "0244_task_layer_release")
+	Migration::new("0249_task_capacity_waits", "execution")
+		.add_dependency("execution", "0248_task_layer_release")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::CreateTable {
@@ -35,7 +35,7 @@ pub(super) fn migration() -> Migration {
 		})
 		// Forced RLS requires PostgreSQL DDL.
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0245_task_capacity_waits.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0245_task_capacity_waits.sql").into()),
+			sql: include_str!("sql/forward/0249_task_capacity_waits.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0249_task_capacity_waits.sql").into()),
 		})
 }

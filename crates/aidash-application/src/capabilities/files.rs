@@ -10,6 +10,9 @@ use crate::{
 		pod_operations::PodContext,
 	},
 };
+use aidash_domain::capabilities::extraction::{
+	PAGE_IMAGE_DPI, PAGE_IMAGE_MEDIA_TYPE, PageTarget, PageView,
+};
 use aidash_domain::{
 	RunMetadata,
 	capabilities::{
@@ -536,6 +539,45 @@ async fn dispatch(
 				)
 				.await?
 		}
+		"file_read" if !input["attachment_id"].is_null() => {
+			if !scope
+				.binding_snapshot()?
+				.supports_thread_attachment_selection()
+			{
+				return Err(Error::Forbidden);
+			}
+			let mut input = input;
+			let fields = input.as_object_mut().ok_or(Error::Forbidden)?;
+			if fields.contains_key("file_id")
+				|| fields.contains_key("scope")
+				|| fields.contains_key("path")
+				|| fields.contains_key("drive")
+			{
+				return Err(Error::Invalid(
+					"provide only the attachment_id selector".into(),
+				));
+			}
+			let id = fields.remove("attachment_id").ok_or(Error::Forbidden)?;
+			fields.insert("file_id".into(), id);
+			let input: FileRead =
+				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+			if !matches!(input.representation, Representation::PageImage) {
+				return Err(Error::Invalid(
+					"use page_image to open an attachment by location".into(),
+				));
+			}
+			admit(
+				scope,
+				run,
+				"thread_read",
+				json!({"kind":"attachment","id":input.file_id,"representation":"model_input"}),
+			)
+			.await?;
+			let target = requested_page(&input, &run_model(scope, run).await?)?;
+			return scope
+				.attachment_page(input.file_id, input.expected_digest.as_deref(), &target)
+				.await;
+		}
 		"file_read" if input["scope"] == "reference_documents" => {
 			let mut input = input;
 			if let Some(object) = input.as_object_mut() {
@@ -551,7 +593,7 @@ async fn dispatch(
 			}
 			let documents = reference_documents(scope, run, area).await?;
 			if matches!(selection.representation, Representation::PageImage) {
-				return reference_document_page(scope, run, &documents, selection).await;
+				return page_image(scope, run, &documents, selection, true).await;
 			}
 			read(scope, &documents, selection).await?
 		}
@@ -562,7 +604,7 @@ async fn dispatch(
 			let mut references = area.clone();
 			references.manifest = json!(scope.bound_references(&config).await?);
 			if matches!(selection.representation, Representation::PageImage) {
-				return page_image(scope, run, &references, selection).await;
+				return page_image(scope, run, &references, selection, false).await;
 			}
 			if matches!(selection.representation, Representation::ModelInput) {
 				let file = files(&references)?
@@ -628,77 +670,50 @@ async fn run_model(scope: &mut dyn FileScopePort, _run: &RunMetadata) -> Result<
 		.model()
 		.ok_or_else(|| Error::NotFound("the Run has no model".into()))
 }
-/// Draw one page of a Reference PDF and select it for the next inference
-/// (#1168 decision 8). Pages a PDF's text layer lacks, such as scans and
-/// figures, become readable this way.
+/// Build the same model-facing response for every document source. A text-only
+/// read has no media selection and explicitly names what could not be verified.
+pub fn document_view(
+	target: &PageTarget,
+	view: PageView,
+	selection: impl FnOnce(String) -> aidash_domain::media::PageImageSelection,
+) -> Value {
+	let page = target.page;
+	match view {
+		PageView::Sheets(sheets) => json!({"sheets":sheets}),
+		PageView::Image(image) => {
+			json!({"page":page,"visual":target.visual,"page_count":image.page_count,
+            "image":{"media_type":PAGE_IMAGE_MEDIA_TYPE,"size":image.size,"digest":image.digest,"dpi":PAGE_IMAGE_DPI},
+            "selection":selection(image.digest.clone())})
+		}
+		PageView::Text {
+			content,
+			truncated,
+			page_count,
+		} => json!({"page":page,"visual":target.visual,"page_count":page_count,
+            "text":content,"truncated":truncated,"visual_details_verified":false,
+            "notice": if content.is_empty() {"Reading this page requires a model with image input."} else {"Only extracted text is available. Identify visual details you could not verify."}}),
+	}
+}
+
+fn requested_page(input: &FileRead, model: &ModelConfig) -> Result<PageTarget> {
+	if input.offset.is_some() || input.max_bytes.is_some() {
+		return Err(Error::Invalid("a page image has no byte range".into()));
+	}
+	Ok(PageTarget::new(
+		input.page,
+		input.visual.clone().unwrap_or_default(),
+		model.require_media_types([PAGE_IMAGE_MEDIA_TYPE]).is_err(),
+	)?)
+}
+
 async fn page_image(
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
-	references: &Area,
+	area: &Area,
 	input: FileRead,
+	private: bool,
 ) -> Result<Value> {
-	use aidash_domain::capabilities::extraction::PAGE_IMAGE_MEDIA_TYPE;
-	let page = requested_page(&input)?;
-	let file = files(references)?
-		.into_iter()
-		.find(|file| file.file_id == input.file_id)
-		.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
-	require_usable(scope, &file).await?;
-	if input
-		.expected_digest
-		.as_ref()
-		.is_some_and(|digest| digest != &file.digest)
-	{
-		return Err(Error::Conflict("FILE_CHANGED".into()));
-	}
-	if file.media_type != "application/pdf" {
-		return Err(Error::Invalid(
-			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from PDF files".into(),
-		));
-	}
-	run_model(scope, run)
-		.await?
-		.require_media_types([PAGE_IMAGE_MEDIA_TYPE])?;
-	let rendered = scope.render_page(&file, page).await?;
-	let selection = aidash_domain::media::PageImageSelection {
-		page_image: rendered.digest.clone(),
-		page,
-		source_path: file.path.clone(),
-		source_digest: file.digest.clone(),
-		drive_entry: None,
-		reference_document: None,
-	};
-	Ok(
-		json!({"metadata":file,"page":page,"page_count":rendered.page_count,
-		"image":{"media_type":PAGE_IMAGE_MEDIA_TYPE,"size":rendered.size,"digest":rendered.digest,
-			"dpi":aidash_domain::capabilities::extraction::PAGE_IMAGE_DPI},
-		"selection":selection}),
-	)
-}
-/// The one page a `page_image` read draws, counted from 1.
-fn requested_page(input: &FileRead) -> Result<u32> {
-	let page = input.page.filter(|page| *page >= 1).ok_or_else(|| {
-		Error::Invalid("PAGE_REQUIRED: page_image draws one page; give page, counted from 1".into())
-	})?;
-	if input.offset.is_some() || input.max_bytes.is_some() {
-		return Err(Error::Invalid(
-			"a page image has no read range; give page instead".into(),
-		));
-	}
-	Ok(page)
-}
-/// Draw one page of a Reference Document's PDF original for the next
-/// inference (#1168 decisions 8, 15). Only Runs of the document's Agent
-/// version see the page, which the inference checks again.
-async fn reference_document_page(
-	scope: &mut dyn FileScopePort,
-	run: &RunMetadata,
-	documents: &Area,
-	input: FileRead,
-) -> Result<Value> {
-	use aidash_domain::capabilities::extraction::PAGE_IMAGE_MEDIA_TYPE;
-	let page = requested_page(&input)?;
-	let file = files(documents)?
+	let file = files(area)?
 		.into_iter()
 		.find(|file| file.file_id == input.file_id)
 		.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
@@ -709,28 +724,37 @@ async fn reference_document_page(
 	{
 		return Err(Error::Conflict("FILE_CHANGED".into()));
 	}
-	run_model(scope, run)
-		.await?
-		.require_media_types([PAGE_IMAGE_MEDIA_TYPE])?;
-	let (original, rendered) = scope.render_reference_document_page(&file, page).await?;
-	let selection = aidash_domain::media::PageImageSelection {
-		page_image: rendered.digest.clone(),
-		page,
-		source_path: file.path.clone(),
-		source_digest: original.digest,
-		drive_entry: None,
-		reference_document: Some(aidash_domain::media::ReferenceDocumentSource {
-			agent_id: run.agent_id.clone(),
-			agent_version: run.agent_version.clone(),
-		}),
+	let target = requested_page(&input, &run_model(scope, run).await?)?;
+	let (digest, view) = if private {
+		let (original, view) = scope.render_reference_document_page(&file, &target).await?;
+		(original.digest, view)
+	} else {
+		require_usable(scope, &file).await?;
+		(
+			file.digest.clone(),
+			scope.render_page(&file, &target).await?,
+		)
 	};
-	Ok(
-		json!({"metadata":file,"page":page,"page_count":rendered.page_count,
-		"image":{"media_type":PAGE_IMAGE_MEDIA_TYPE,"size":rendered.size,"digest":rendered.digest,
-			"dpi":aidash_domain::capabilities::extraction::PAGE_IMAGE_DPI},
-		"selection":selection}),
-	)
+	let source = private.then(|| aidash_domain::media::ReferenceDocumentSource {
+		agent_id: run.agent_id.clone(),
+		agent_version: run.agent_version.clone(),
+	});
+	let mut result = document_view(&target, view, |page_image| {
+		aidash_domain::media::PageImageSelection {
+			page_image,
+			page: target.page,
+			source_path: file.path.clone(),
+			visual: (target.visual != Default::default()).then(|| target.visual.clone()),
+			source_digest: digest,
+			drive_entry: None,
+			thread_attachment: None,
+			reference_document: source,
+		}
+	});
+	result["metadata"] = json!(file);
+	Ok(result)
 }
+
 /// The Run's Reference Documents as an Area manifest, under the Run's current
 /// settings: only Runs of the Agent version whose Sources hold them see them.
 async fn reference_documents(
@@ -817,7 +841,10 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 	if matches!(input.representation, Representation::Metadata) {
 		return Ok(json!({"metadata":file,"digest":file.digest,"truncated":false}));
 	}
-	if matches!(input.representation, Representation::PageImage) || input.page.is_some() {
+	if matches!(input.representation, Representation::PageImage)
+		|| input.page.is_some()
+		|| input.visual.is_some()
+	{
 		return Err(Error::Invalid(
 			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Reference files".into(),
 		));

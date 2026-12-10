@@ -27,7 +27,7 @@ pub fn guidance(code: &str) -> Option<&'static str> {
 			"What is wrong: the Skill file is not UTF-8 text. Allowed: UTF-8 encoded text. Example: rewrite the file as UTF-8 before loading it."
 		}
 		"PAGE_IMAGE_UNSUPPORTED" => {
-			"What is wrong: this record kind has no page images. Allowed: PDF files from the Working Area, Reference Documents or the Drive. Example: request a page image for a PDF attachment, not for a text file."
+			"What is wrong: this source or format cannot be opened as a page image. Allowed: PDF, DOCX, PPTX and XLSX from Thread Attachments, Drive Files, Reference files or Reference Documents. Example: call file_read with attachment_id, representation=page_image and page=1 for a PDF attached to the Thread."
 		}
 		"PAGE_IMAGE_RANGE" => {
 			"What is wrong: the page number is outside the document. Allowed: page 1 up to the document's last page. Example: request page 1 of a three-page PDF."

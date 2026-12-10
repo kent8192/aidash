@@ -42,6 +42,54 @@ pub(crate) struct Scope<'a> {
 	pub(crate) store: Option<&'a Store>,
 	pub(crate) access: &'a mut Access,
 	pub(crate) run: Option<Box<Run>>,
+	pub(crate) external_agent_approval: bool,
+	pub(crate) external_agent_wait: Option<ExternalAgentWait>,
+}
+
+pub(crate) struct ExternalAgentWait {
+	approval: Uuid,
+	wait_ms: u64,
+	product: &'static str,
+	requested_model: &'static str,
+	outcome: &'static str,
+}
+
+impl ExternalAgentWait {
+	fn from_decision(record: &Record) -> Option<Self> {
+		if record.kind != aidash_application::capabilities::approvals::TOOL_CALL {
+			return None;
+		}
+		let outcome = match record.state.as_str() {
+			"approved" => "allowed",
+			"denied" => "denied",
+			_ => return None,
+		};
+		let started_at = record.data["external_agent_requested_at_ms"].as_i64()?;
+		let decided_at: chrono::DateTime<chrono::Utc> =
+			record.data["decided_at"].as_str()?.parse().ok()?;
+		let wait_ms = u64::try_from(decided_at.timestamp_millis().checked_sub(started_at)?).ok()?;
+		let arguments = &record.data["call"]["arguments"];
+		Some(Self {
+			approval: record.id,
+			wait_ms,
+			product: aidash_application::external_agent::metric_product(
+				arguments["harness"].as_str(),
+			),
+			requested_model: aidash_application::external_agent::metric_model_family(
+				arguments["model"].as_str(),
+			),
+			outcome,
+		})
+	}
+
+	pub(crate) fn record(self) {
+		metrics::histogram!("aidash_external_agent_approval_wait_seconds",
+			"product" => self.product, "requested_model" => self.requested_model, "outcome" => self.outcome)
+		.record(self.wait_ms as f64 / 1000.0);
+		tracing::info!(approval_id = %self.approval, product = self.product,
+			requested_model = self.requested_model, outcome = self.outcome, wait_ms = self.wait_ms,
+			"External Agent tool approval decided");
+	}
 }
 fn missing() -> Error {
 	Error::Internal("approval repository scope invariant".into())
@@ -228,7 +276,14 @@ impl ApprovalScope for Scope<'_> {
 			.map_err(Into::into)
 	}
 
-	async fn insert(&mut self, creation: Creation) -> Result<Record> {
+	async fn insert(&mut self, mut creation: Creation) -> Result<Record> {
+		if self.external_agent_approval
+			&& creation.kind == aidash_application::capabilities::approvals::TOOL_CALL
+			&& creation.state == "pending"
+		{
+			creation.data["external_agent_requested_at_ms"] =
+				serde_json::json!(chrono::Utc::now().timestamp_millis());
+		}
 		let record = records::insert(
 			self.access,
 			creation.id,
@@ -279,6 +334,7 @@ impl ApprovalScope for Scope<'_> {
 		let mut current = native(record);
 		records::update(self.access, &mut current).await?;
 		record.revision = current.revision;
+		self.external_agent_wait = ExternalAgentWait::from_decision(record);
 		Ok(())
 	}
 	async fn cached(&mut self, key: Uuid, digest: &str) -> Result<Option<Value>> {

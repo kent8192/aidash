@@ -591,3 +591,176 @@ impl aidash_application::tenant_secrets::SecretCalls for RecordedCalls {
 		})
 	}
 }
+
+#[rstest::rstest]
+#[tokio::test]
+#[timeout(std::time::Duration::from_secs(180))]
+async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_broker_route(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::execution::capabilities::models::CoreOperations;
+	use crate::apps::execution::repositories::egress::{
+		admit_external_agent_gateway, external_agent_gateway_active, mint_gateway_token, runner_key,
+	};
+	use aidash_domain::external_agent::{CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, TOOL};
+	use secrecy::ExposeSecret as _;
+
+	let database = database.await;
+	let context = reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();
+	let settings = settings::settings_for(&database.url);
+	let mut f = crate::bootstrap::initialize(&context, &settings, database.connection.clone())
+		.await
+		.unwrap();
+	tenant_roots::tenant_scope(&f.store, "acme").await;
+
+	let mut profile = (*f.store.capabilities.0).clone();
+	profile.runner = Some(
+		serde_json::from_value(json!({
+			"endpoint": "http://127.0.0.1:9",
+			"token_env": "PATH",
+			"image": format!("fixture@sha256:{}", "b".repeat(64)),
+			"runtime_class": "fixture",
+			"namespace": "fixture",
+		}))
+		.unwrap(),
+	);
+	f.store.capabilities = crate::capabilities::Runtime::new(profile).unwrap();
+
+	let encrypted = Arc::new(
+		crate::apps::identity::repositories::secret_store::PostgresStore::new(
+			f.store.control_pool.clone(),
+			"11".repeat(32).into(),
+			vec![],
+		)
+		.await
+		.unwrap(),
+	);
+	let calls = Arc::new(RecordedCalls::default());
+	let secrets = tenant_secrets(&f, encrypted, Some(calls.clone()));
+	// Shared fallback secret + personal secret for alice; personal must win.
+	secrets
+		.put(
+			"acme",
+			CLAUDE_API_KEY_SECRET,
+			aidash_application::tenant_secrets::Put {
+				expected_revision: 0,
+				value: Some("sk-ant-shared".into()),
+				hosts: Some(vec!["api.anthropic.com".into()]),
+			},
+			"admin",
+		)
+		.await
+		.unwrap();
+	let personal = secrets
+		.put_owned(
+			"acme",
+			Some("alice"),
+			CLAUDE_API_KEY_SECRET,
+			aidash_application::tenant_secrets::Put {
+				expected_revision: 0,
+				value: Some("sk-ant-personal-alice".into()),
+				hosts: Some(vec!["api.anthropic.com".into()]),
+			},
+			"alice",
+		)
+		.await
+		.unwrap();
+	f.store.tenant_secrets = Some(secrets);
+
+	let op_id = Uuid::new_v4();
+	let run_id = Uuid::new_v4();
+	let mut tx = f
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	let mut op = CoreOperations::build()
+		.id(op_id)
+		.area_id(Uuid::new_v4())
+		.run_id(run_id)
+		.credential_id(Uuid::new_v4())
+		.tenant("acme".to_owned())
+		.principal("alice".to_owned())
+		.request_key(op_id.to_string())
+		.digest("fixture".to_owned())
+		.kind(TOOL.to_owned())
+		.state("running".to_owned())
+		.epoch(1)
+		.generation(1)
+		.revision(1)
+		.policy_revision(1)
+		.subjects(reinhardt::db::orm::Json(json!(["alice"])))
+		.input(reinhardt::db::orm::Json(
+			json!({"job":{"harness":"claude_code"}}),
+		))
+		.result(reinhardt::db::orm::Json(json!({})))
+		.runner_instance(None)
+		.finish();
+	CoreOperations::objects()
+		.insert_with_executor(&mut *tx, &op)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	let key = runner_key(&f.store).unwrap();
+	let exp = Utc::now().timestamp() + 300;
+	let token =
+		mint_gateway_token(key.expose_secret().as_bytes(), op_id, "acme", "alice", exp).unwrap();
+
+	// 1. Valid running operation admits and mints a fresh broker route for personal secret.
+	let admission = admit_external_agent_gateway(&f.store, op_id, &token, "POST", "v1/messages")
+		.await
+		.unwrap();
+	assert_eq!(admission.operation_id, op_id);
+	assert_eq!(admission.tenant, "acme");
+	assert!(admission.credential.is_none());
+	assert!(admission.route.is_some());
+	external_agent_gateway_active(&f.store, op_id, "acme")
+		.await
+		.unwrap();
+	{
+		let grants = calls.0.lock().unwrap();
+		assert_eq!(grants.len(), 1);
+		assert_eq!(grants[0].secret, personal.id);
+		assert_eq!(grants[0].destination.origin, CLAUDE_API_ORIGIN);
+		assert_eq!(
+			grants[0].attach,
+			aidash_capability::tenant_secret::Attach::Header {
+				name: "x-api-key".into()
+			}
+		);
+	}
+
+	// 2. Wrong operation_id or invalid token is rejected.
+	assert!(matches!(
+		admit_external_agent_gateway(&f.store, Uuid::new_v4(), &token, "POST", "v1/messages").await,
+		Err(aidash_application::Error::Unauthorized)
+	));
+	assert!(matches!(
+		admit_external_agent_gateway(&f.store, op_id, "invalid", "POST", "v1/messages").await,
+		Err(aidash_application::Error::Unauthorized)
+	));
+
+	// 3. Settled operation is immediately rejected.
+	op.state = "completed".to_owned();
+	let mut tx = f
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	CoreOperations::objects()
+		.save_with_executor(&mut *tx, &op)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert!(matches!(
+		admit_external_agent_gateway(&f.store, op_id, &token, "POST", "v1/messages").await,
+		Err(aidash_application::Error::Forbidden)
+	));
+	assert!(matches!(
+		external_agent_gateway_active(&f.store, op_id, "acme").await,
+		Err(aidash_application::Error::Forbidden)
+	));
+}

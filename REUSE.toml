@@ -44,6 +44,16 @@ SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
 path = [
+  "crates/aidash-application/src/registry/office/**",
+  "runner/office/anthropic-skills.tar.gz",
+  "third_party/anthropic-office-skills/**",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "Anthropic, PBC."
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = [
   "enterprise/auth/static/assets/fonts/mono/**",
   "enterprise/marketplace/static/assets/fonts/mono/**",
 ]

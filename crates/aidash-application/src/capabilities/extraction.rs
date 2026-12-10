@@ -587,36 +587,39 @@ pub async fn extract_once(
 	Ok(held.extracted)
 }
 
-/// Draw `page` of the PDF `original` on the Runner at 150 dpi and stream the
-/// PNG into `sink` (#1168 decision 8). A page outside the document, a file
-/// that is not a PDF or a page over its time is refused with its reason.
+/// Read one document location on the Runner. Image requests stream the PNG
+/// into `sink`. Text-only requests return a bounded excerpt in the summary.
 pub async fn render_once(
 	shot: &OneShot<'_>,
 	source: &mut dyn OriginalSource,
 	original: &Original,
-	page: u32,
+	target: &rules::PageTarget,
 	sink: &mut dyn OutputSink,
 ) -> Result<RenderSummary> {
-	if page == 0 {
+	if target.page == 0 {
 		return Err(Error::Invalid(
 			"PAGE_OUT_OF_RANGE: pages are counted from 1".into(),
 		));
 	}
-	let code = rules::render_command(page);
+	let code = rules::render_command(target);
 	let digest = aidash_domain::registry::rules::digest(&json!([
 		"render/once",
 		shot.tenant,
 		original.digest,
-		page
+		target
 	]));
-	let outputs = [rules::PAGE_IMAGE_OUTPUT];
+	let outputs: &[&str] = if target.text_only {
+		&[]
+	} else {
+		&[rules::PAGE_IMAGE_OUTPUT]
+	};
 	// One page: its 30 s and the start allowance.
 	let request = one_shot_request(
 		original,
 		&code,
 		rules::document_seconds(1),
 		1,
-		&outputs,
+		outputs,
 		&digest,
 	);
 	let mut port = Transport {
@@ -632,8 +635,13 @@ pub async fn render_once(
 			.flatten()
 			.ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
 		match summary.state.as_str() {
-			"ready" => {}
-			"page_out_of_range" => {
+			"sheets" if target.visual.list_sheets => return Ok(summary),
+            "text" if target.text_only => return Ok(summary),
+            "ready" if !target.text_only => {}
+            "visible_sheet_required" => return Err(Error::Invalid("VISIBLE_SHEET_REQUIRED: select a visible worksheet by name".into())),
+            "hidden_slide" => return Err(Error::Invalid(format!("HIDDEN_SLIDE: skipped slide {} of {}; use visual.include_hidden only when explicitly requested", target.page, summary.page_count.unwrap_or(0)))),
+            "invalid_selector" | "invalid_cell_range" => return Err(Error::Invalid(format!("Invalid document selection: {}", summary.state))),
+            "page_out_of_range" => {
 				return Err(Error::Invalid(format!(
 					"PAGE_OUT_OF_RANGE: the document has {} pages",
 					summary.page_count.unwrap_or(0)
@@ -641,9 +649,11 @@ pub async fn render_once(
 			}
 			"unsupported" => {
 				return Err(Error::Invalid(
-					"PAGE_IMAGE_UNSUPPORTED: page images are drawn from PDF files".into(),
+					"PAGE_IMAGE_UNSUPPORTED: select a PDF, DOCX, PPTX or XLSX document".into(),
 				));
 			}
+			"revisions_unavailable" => return Err(Error::Invalid("The document could not be displayed with revisions applied".into())),
+            "office_timeout" => return Err(Error::Invalid("OFFICE_TIMEOUT: exporting the document exceeded 90 s".into())),
 			"page_timeout" => {
 				return Err(Error::Invalid(
 					"PAGE_TIMEOUT: the page took longer than 30 s to draw".into(),

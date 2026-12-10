@@ -13,6 +13,8 @@ pub struct CoreCapabilities {
 	pub patch: bool,
 	pub skills: bool,
 	pub sharing: bool,
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub external_agent: bool,
 }
 
 impl CoreCapabilities {
@@ -24,6 +26,7 @@ impl CoreCapabilities {
 			|| self.skills
 			|| self.sharing
 			|| self.outbound
+			|| self.external_agent
 	}
 
 	pub fn permits(&self, name: &str) -> bool {

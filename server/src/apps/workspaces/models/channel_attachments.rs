@@ -81,6 +81,24 @@ pub(crate) struct CompletionAttachment<'a> {
 }
 
 impl ChannelAttachment {
+	/// Reads one attachment of `thread` for another app, which must not query
+	/// this table itself.
+	pub(crate) async fn state_in(
+		tx: &mut dyn TransactionExecutor,
+		thread: Uuid,
+		id: Uuid,
+	) -> Result<Option<aidash_domain::threads::channels::AttachmentState>> {
+		Ok(Self::objects()
+			.filter(Self::field_id().eq(id))
+			.filter(Self::field_thread_id().eq(thread))
+			.limit(1)
+			.all_with_executor(tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.into_iter()
+			.next()
+			.map(Into::into))
+	}
 	pub(crate) async fn has_media_in(
 		tx: &mut dyn TransactionExecutor,
 		message: Uuid,

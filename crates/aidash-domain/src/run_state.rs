@@ -307,6 +307,12 @@ pub enum WaitingState {
 		wake_at: DateTime<Utc>,
 		resume: Box<ToolCallState>,
 	},
+	/// The original exchange is complete. A reset time or newer input lets
+	/// the Run consider what to do with its receipt.
+	ExternalAgentAllowance {
+		resets_at: Option<DateTime<Utc>>,
+		resume: Box<ToolCallState>,
+	},
 	Dependencies {
 		wake_at: DateTime<Utc>,
 		resume: ReadyState,
@@ -356,6 +362,7 @@ impl WaitingState {
 			Self::Outage { .. } => "outage",
 			Self::TaskWait { .. } => "task_wait",
 			Self::Operation { .. } => "operation",
+			Self::ExternalAgentAllowance { .. } => "external_agent_allowance",
 			Self::Dependencies { .. } => "dependencies",
 			Self::Timer { .. } => "timer",
 			Self::Human { .. } => "human",
@@ -373,6 +380,7 @@ impl WaitingState {
 			| Self::Dependencies { wake_at, .. }
 			| Self::Timer { wake_at, .. }
 			| Self::FailureDelivery { wake_at, .. } => Some(*wake_at),
+			Self::ExternalAgentAllowance { resets_at, .. } => *resets_at,
 			Self::Human { answer_by, .. } => *answer_by,
 			Self::Approval {
 				approval: ApprovalRef::Home { expires_at, .. },
@@ -503,6 +511,7 @@ impl RunState {
 			Self::ToolCall(s) => check(s),
 			Self::Waiting(s) => match s.as_ref() {
 				WaitingState::Approval { resume, .. }
+				| WaitingState::ExternalAgentAllowance { resume, .. }
 				| WaitingState::Reconciliation { resume, .. } => check(resume),
 				WaitingState::Timer {
 					resume: ResumeState::ToolCall(s),
@@ -936,6 +945,7 @@ impl Run {
 			RunState::ToolCall(s) => s.included_input_seq,
 			RunState::Waiting(wait) => match wait.as_ref() {
 				WaitingState::Approval { resume, .. }
+				| WaitingState::ExternalAgentAllowance { resume, .. }
 				| WaitingState::Reconciliation { resume, .. } => resume.included_input_seq,
 				WaitingState::Human {
 					resume: ResumeState::ToolCall(s),

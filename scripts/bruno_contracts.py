@@ -1136,6 +1136,26 @@ def render():
         if route["name"] in {"task-executions", "thread-executions", "human-requests", "thread-list"}:
             add(endpoint, "Deployment Administrator cannot read Tenant data", 403,
                 headers=DEPLOYMENT_ADMINISTRATOR)
+        if route["source"] == "server/src/apps/execution/views/external_agent_history.rs":
+            body = json.dumps({"records": []}) if method == "PUT" else None
+            add(endpoint, "Deployment Administrator has no Tenant history authority", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR, body=body, immutable=method == "PUT")
+            add(endpoint, "Subject cannot reach history for an unknown Run", 403,
+                headers=SUBJECT, body=body, immutable=method == "PUT")
+            add(endpoint, "Typed Run IDs reject malformed UUIDs", 400,
+                path=path.replace("{id}", "not-a-uuid"), headers=SUBJECT, body=body,
+                immutable=method == "PUT")
+            continue
+        if route["source"] == "server/src/apps/execution/views/external_agent_sign_in.rs":
+            body = json.dumps({"callback_url": "http://127.0.0.1:1455/auth/callback?code=c&state=s"}) if method == "POST" else None
+            add(endpoint, "Deployment Administrator cannot act on External Agent sign-in", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR, body=body, immutable=method == "POST")
+            add(endpoint, "Unknown External Agent sign-in request returns not found", 404,
+                headers=SUBJECT, body=body, immutable=method == "POST")
+            add(endpoint, "Typed request IDs reject malformed UUIDs", 400,
+                path=path.replace("{id}", "not-a-uuid"), headers=SUBJECT, body=body,
+                immutable=method == "POST")
+            continue
         if route["name"] == "tenants-personal":
             # Only a signed-in browser session recreates its Personal Tenant.
             add(endpoint, "Deployment Administrator bearer cannot recreate a Personal Tenant", 401,

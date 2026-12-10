@@ -406,11 +406,13 @@ test("failed-extraction originals stay private and downloadable", async ({
     });
   });
   await page.goto("/settings?view=agents");
-  await page.getByLabel("Add PDF, Excel or text").setInputFiles({
-    name: "broken.pdf",
-    mimeType: "application/pdf",
-    buffer: Buffer.from("%PDF-broken"),
-  });
+  await page
+    .getByLabel("Add PDF, Word, PowerPoint, Excel or text")
+    .setInputFiles({
+      name: "broken.pdf",
+      mimeType: "application/pdf",
+      buffer: Buffer.from("%PDF-broken"),
+    });
   await expect(
     page.getByText("ready · malformed", { exact: true }),
   ).toBeVisible();

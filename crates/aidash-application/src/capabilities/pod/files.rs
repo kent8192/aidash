@@ -90,7 +90,7 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 	aidash_domain::registry::rules::validate_path(&input.path)?;
 	if matches!(input.representation, Some(Representation::PageImage)) || input.page.is_some() {
 		return Err(Error::Invalid(
-			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Reference, Reference Document and Drive PDF files"
+			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Thread Attachments, Drive Files, Reference files and Reference Documents"
 				.into(),
 		));
 	}

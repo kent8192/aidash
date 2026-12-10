@@ -144,25 +144,40 @@ impl FileScopePort for Scope {
 	async fn render_reference_document_page(
 		&mut self,
 		file: &FileEntry,
-		page: u32,
+		page: &aidash_domain::capabilities::extraction::PageTarget,
 	) -> Result<(
 		aidash_domain::registry::DocumentOriginal,
-		aidash_domain::capabilities::extraction::RenderedPage,
+		aidash_domain::capabilities::extraction::PageView,
 	)> {
 		self.rendered
 			.as_mut()
 			.expect("a page image was drawn")
-			.push((file.file_id, page));
+			.push((file.file_id, page.page));
+		if page.text_only {
+			return Ok((
+				aidash_domain::registry::DocumentOriginal {
+					digest: "b".repeat(64),
+					size: 4096,
+				},
+				PageView::Text {
+					content: "Revenue, Expenses".into(),
+					truncated: false,
+					page_count: Some(9),
+				},
+			));
+		}
 		Ok((
 			aidash_domain::registry::DocumentOriginal {
 				digest: "b".repeat(64),
 				size: 4096,
 			},
-			aidash_domain::capabilities::extraction::RenderedPage {
-				digest: "c".repeat(64),
-				size: 120,
-				page_count: Some(9),
-			},
+			aidash_domain::capabilities::extraction::PageView::Image(
+				aidash_domain::capabilities::extraction::RenderedPage {
+					digest: "c".repeat(64),
+					size: 120,
+					page_count: Some(9),
+				},
+			),
 		))
 	}
 	async fn require(&mut self, _resource: &Resource, _action: &str) -> Result<()> {
@@ -306,6 +321,7 @@ fn selection(
 	max_bytes: Option<usize>,
 ) -> FileRead {
 	FileRead {
+		visual: None,
 		file_id: file.file_id,
 		representation,
 		offset,
@@ -1101,7 +1117,7 @@ async fn a_reference_document_page_image_names_one_page_of_an_unchanged_document
 	.await;
 	// Assert: both are refused before anything is drawn.
 	assert!(
-		matches!(&pageless, Err(Error::Invalid(message)) if message.starts_with("PAGE_REQUIRED")),
+		matches!(&pageless, Err(Error::Domain(aidash_domain::Error::Invalid(message))) if message.starts_with("PAGE_REQUIRED")),
 		"{pageless:?}"
 	);
 	assert!(
@@ -1155,6 +1171,22 @@ async fn a_reference_document_page_names_its_agent_version_and_original() {
 		json!({"agent_id": run.agent_id, "agent_version": run.agent_version})
 	);
 	assert_eq!(result.result["page_count"], 9);
+}
+
+#[tokio::test]
+async fn a_text_only_model_gets_page_text_without_an_image_selection() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let document = reference_document("budget.docx", "Revenue, Expenses");
+	scope.documents = vec![document.clone()];
+	scope.rendered = Some(Vec::new());
+	let result = invoke(
+        &mut scope, &run, "file_read",
+        json!({"scope":"reference_documents","file_id":document.file_id,"representation":"page_image","page":2}),
+        "request",
+    ).await.unwrap();
+	assert_eq!(result.result["text"], "Revenue, Expenses");
+	assert_eq!(result.result["visual_details_verified"], false);
+	assert!(result.result["selection"].is_null());
 }
 
 #[tokio::test]
@@ -1270,4 +1302,69 @@ async fn rejected_file_arguments_get_a_page_or_an_actionable_scope_refusal() {
 			assert!(page["matches"].is_array());
 		}
 	}
+}
+
+/// An Agent bound to `file_read` and to the Thread read that lets it select
+/// a Thread Attachment.
+fn attachment_fixture() -> (Scope, RunMetadata) {
+	let (mut scope, mut run, _) = invoke_fixture("file_read", json!({}));
+	let node = "aidash://local";
+	let operations = ["file_read", "thread_read"];
+	let mut agent = crate::test_support::agent("agent");
+	agent.config["bindings"] = json!(operations.map(|operation| crate::test_support::binding(
+		"tool",
+		node,
+		&format!("aidash.{operation}")
+	)));
+	let tools = operations
+		.iter()
+		.map(|operation| {
+			crate::test_support::entry(
+				&format!("aidash.{operation}"),
+				"tool",
+				json!(aidash_domain::tool::providers::core_descriptor(node, operation).unwrap()),
+			)
+		})
+		.collect();
+	scope.snapshot = Some(crate::test_support::resolve(node, &agent, false, tools));
+	run.agent_id = agent.id;
+	run.agent_version = agent.version;
+	(scope, run)
+}
+
+#[tokio::test]
+async fn an_attachment_is_not_selected_without_a_thread_attachment_read() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let result = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"attachment_id":Uuid::new_v4(),"representation":"page_image","page":1}),
+		"request",
+	)
+	.await;
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+}
+
+#[rstest::rstest]
+#[case::with_another_selector(
+	json!({"file_id":Uuid::new_v4(),"representation":"page_image","page":1}),
+	"provide only the attachment_id selector"
+)]
+#[case::as_text(
+	json!({"representation":"text"}),
+	"use page_image to open an attachment by location"
+)]
+#[tokio::test]
+async fn an_attachment_is_opened_only_as_one_page_image(
+	#[case] mut input: Value,
+	#[case] refusal: &str,
+) {
+	let (mut scope, run) = attachment_fixture();
+	input["attachment_id"] = json!(Uuid::new_v4());
+	let result = invoke(&mut scope, &run, "file_read", input, "request").await;
+	assert!(
+		matches!(&result, Err(Error::Invalid(message)) if message == refusal),
+		"{result:?}"
+	);
 }

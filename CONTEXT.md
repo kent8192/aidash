@@ -797,6 +797,10 @@ _Avoid_: Context (unqualified), saved context, prompt history
 The versioned rule, fixed with a Run's Binding snapshot, that decides how an oversized Context Projection is reduced: first by Offloaded Results, then by the Summary Stage, and the Run pauses only when neither makes the request fit. No model decides what is kept.
 _Avoid_: Compaction settings, compactor config
 
+**Compaction Threshold**:
+The Request Estimate above which a Run reduces its Context Projection. The estimate includes Reply Room, and the threshold can rise to fit required request content within the model's context window.
+_Avoid_: Model context window, provider token count
+
 **Reply Room**:
 The part of the context window compaction keeps free for the model’s reply. It is a quarter of the window, up to the model’s maximum output. The reply can use all the space the input leaves.
 
@@ -1027,6 +1031,13 @@ _Avoid_: Cluster (a retired Registry kind), Coordinator (a retired Cluster role)
 The way an outside agent harness, such as Claude Code, Codex or an ACP client, hands work to an Aidash Agent and follows it in the name of the person who signed the harness in: the Deployment's MCP entrance and the local ACP command that speaks to it. Answers it gives to approvals and questions count as that person's, and record that they came through it. It is neither Federation, which joins Nodes, nor a Host connection, which leaves the Deployment.
 _Avoid_: ACP server, MCP server (unqualified), outward adapter, connector
 
+**External harness**:
+An agent program an Aidash Agent calls to do part of its Task, such as preparing slides from a brief. The Aidash Agent decides how to use the result and remains responsible for completing the Task.
+_Avoid_: Harness Bridge, model provider
+
+**External Agent**:
+The participant in a Task's work history that performs delegated work through an External harness. A record attributed to this participant may describe a request Aidash sent or an event it received from the harness.
+
 **Thread Attachment**:
 A file posted with a message in a Thread, including a file a Participant sends to another Participant while their work is underway. Its content belongs to the message, and a Run reads it under its own authority.
 _Avoid_: attachment (unqualified), upload, channel attachment
@@ -1062,6 +1073,12 @@ _Avoid_: owner, schedule creator
 **Reference file**:
 One document uploaded for Agents to read on demand, placed at a folder path by the Source that binds it. Its text reaches a model only when an Agent reads it, unlike a Reference Document.
 _Avoid_: Reference Document (an agent's private knowledge, sent with every request or as a table of contents), attachment (Thread Attachment)
+
+**Page image**:
+The visual contents of one numbered document page, slide or printed worksheet page that an Agent can read, including the layout of text, figures and tables. A worksheet's printed page number is relative to that sheet.
+
+**Cell range image**:
+The visual contents of a rectangle of cells on one named worksheet, identified by its cell addresses. It includes visible formatting and the parts of charts or drawings within the rectangle.
 
 **Reference set**:
 All the Reference files one Agent version can read, across every Source it binds. Its files count against the Tenant's storage like any other; the set itself has no file, size or text limit.
@@ -1290,6 +1307,10 @@ _Avoid_: sandbox, overlay, working copy, Working Area (removed), scratch directo
 **Space Base** (#1240):
 The content of a Scratch Space that every Task in it sees, read-only: what completed Tasks Folded there, on top of the Space's image. A Task sees the version that was current when it started, and takes in newer changes it did not touch itself at the start of each Stint.
 _Avoid_: shared directory, base image (the image alone), snapshot (fine in prose)
+
+**Stint Rebase** (#1426):
+Taking newer Space Base changes into a Task Layer at the start of a Stint. When it cannot run, the Task stays pinned to its previous Space Base and the Rebase is retried at the next Stint. Fold is the opposite direction: a completed Task's changes going into the Space Base.
+_Avoid_: stint fold
 
 **Shared Directory** (#1240):
 The directory of a Scratch Space (`/work/shared`) that Tasks choose to write when they mean to share something, such as a common clone or tool. What a Task writes there reaches the Space Base when the Task completes, and the last Task to complete wins; it is never shared while Tasks run.

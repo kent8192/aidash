@@ -151,6 +151,20 @@ async fn lock_space(tx: &mut dyn TransactionExecutor, tenant: &str, space: Uuid)
 	Ok(())
 }
 
+/// Take the Space locks of every listed Pod in one global order (tenant, then
+/// Space). Paths that touch Pods of several Spaces in one transaction must call
+/// this before the first row lock so they cannot wait on each other in a cycle.
+async fn lock_pod_spaces(tx: &mut dyn TransactionExecutor, pods: &[TaskPod]) -> Result<()> {
+	let spaces: std::collections::BTreeSet<_> = pods
+		.iter()
+		.map(|p| (p.tenant.as_str(), p.scratch_space_id))
+		.collect();
+	for (tenant, space) in spaces {
+		lock_space(&mut *tx, tenant, space).await?;
+	}
+	Ok(())
+}
+
 async fn lock_thread_space(
 	tx: &mut crate::database::native::Transaction,
 	thread: Uuid,
@@ -611,8 +625,18 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 	let now = Utc::now();
 	let mut tx = store.pool.begin(&scope).await?;
+	// Placement, expansion and warm-pool reconciliation take the Space lock before
+	// any Pod row. Take the same locks first, in one order, then lock the rows in
+	// id order; the filter is evaluated again under the locks.
+	let due = TaskPod::objects()
+		.filter(TaskPod::field_lease_expires_at().lte(Some(now)))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?;
+	lock_pod_spaces(&mut *tx, &due).await?;
 	let expired = TaskPod::objects()
 		.filter(TaskPod::field_lease_expires_at().lte(Some(now)))
+		.order_by(&["id"])
 		.select_for_update()
 		.all_with_executor(&mut *tx)
 		.await
@@ -624,7 +648,7 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 	let reply = crate::bootstrap::operation_runner(store)?
 		.request("GET", "/v3/task-pods/leases", None)
 		.await?;
-	let batch: RenewalBatch = serde_json::from_value(reply)?;
+	let mut batch: RenewalBatch = serde_json::from_value(reply)?;
 	let Some(at) = DateTime::<Utc>::from_timestamp(batch.observed_at, 0) else {
 		return Ok(());
 	};
@@ -632,6 +656,16 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 		return Ok(());
 	}
 	let mut tx = store.pool.begin(&scope).await?;
+	// `renew` locks one Pod row per report entry. Hold the Space locks of all of
+	// them first so a concurrent placement holding a Space cannot wait on a row
+	// this transaction holds while this transaction waits on a row it holds.
+	let reported = TaskPod::objects()
+		.filter(TaskPod::field_id().is_in(batch.pods.iter().map(|p| p.pod_id).collect::<Vec<_>>()))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?;
+	lock_pod_spaces(&mut *tx, &reported).await?;
+	batch.pods.sort_by_key(|p| p.pod_id);
 	let mut confirmed = Vec::new();
 	for row in batch.pods {
 		if renew(
@@ -931,9 +965,7 @@ pub(crate) async fn wipe_thread(
 	deleted: bool,
 	budget: &ExecutionPodSettings,
 ) -> Result<()> {
-	use aidash_application::{
-		ports::capabilities::execution_pod::ExecutionPodRuntime, tenancy::TenancyScope,
-	};
+	use aidash_application::tenancy::TenancyScope;
 	if deleted {
 		use reinhardt::query::{
 			Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,

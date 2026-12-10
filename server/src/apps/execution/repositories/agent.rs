@@ -1556,8 +1556,12 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn poll_operation(&self, run: &Run, operation: &str, input: Value) -> Result<Value> {
 		if run.id != self.step_run.id
-			|| !matches!(operation, "shell_poll" | "python_poll" | "document_poll")
-		{
+			|| !matches!(
+				operation,
+				"shell_poll"
+					| "python_poll" | "document_poll"
+					| aidash_domain::external_agent::POLL
+			) {
 			return Err(aidash_application::Error::Forbidden);
 		}
 		let home = self.native_home();
@@ -1565,10 +1569,124 @@ impl ExecutionEnvironment for Environment<'_> {
 			.authority
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
+		if operation == aidash_domain::external_agent::POLL {
+			return authority
+				.external_agent(&self.federation.store, run, operation, input, "")
+				.await
+				.map_err(Into::into);
+		}
 		authority
 			.core_tool(&self.federation.store, run, operation, input, "", false)
 			.await
 			.map_err(Into::into)
+	}
+	async fn deliverable_correction(&self, run: &Run, task: &Task) -> Result<Option<Value>> {
+		if task.id != run.task_id || run.id != self.step_run.id {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let Some(request) =
+			aidash_domain::deliverable::CorrectionRequest::from_requirements(&task.requirements)?
+		else {
+			return Ok(None);
+		};
+		let authority = self
+			.authority
+			.as_ref()
+			.and_then(|authority| authority.guard.local_authority())
+			.ok_or(aidash_application::Error::Forbidden)?;
+		Ok(Some(
+			authority
+				.deliverable_correction(self.federation, run, &request)
+				.await?,
+		))
+	}
+
+	async fn external_agent_findings_input(
+		&self,
+		run: &Run,
+		target: deliverable::ExternalAgentFindingsRequest,
+	) -> Result<Option<ExternalAgentFindingsInput>> {
+		let Some(authority) = self
+			.authority
+			.as_ref()
+			.filter(|_| run.id == self.step_run.id)
+		else {
+			return Err(aidash_application::Error::Forbidden);
+		};
+		if target.run_id != run.id {
+			let local = authority
+				.guard
+				.local_authority()
+				.ok_or(aidash_application::Error::Forbidden)?;
+			return Ok(Some(
+				local.external_agent_findings(run, target, None).await?,
+			));
+		}
+		let tenant = authority.guard.tenant().await;
+		let mut tx = self
+			.federation
+			.store
+			.pool
+			.begin(&self.run_store.scope)
+			.await?;
+		let report =
+			match super::external_agent_history::get(&mut tx, &tenant, run.id, target.exchange_id)
+				.await
+			{
+				Ok(report) => report,
+				Err(crate::Error::NotFound(_)) => return Ok(None),
+				Err(error) => return Err(error.into()),
+			};
+		tx.commit().await?;
+		Ok(Some(super::external_agent_history::findings_input(report)))
+	}
+	async fn save_external_agent_findings(
+		&self,
+		run: &Run,
+		target: deliverable::ExternalAgentFindingsRequest,
+		findings: aidash_application::external_agent::findings::Findings,
+	) -> Result<aidash_application::external_agent::findings::Findings> {
+		let Some(authority) = self
+			.authority
+			.as_ref()
+			.filter(|_| run.id == self.step_run.id)
+		else {
+			return Err(aidash_application::Error::Forbidden);
+		};
+		if target.run_id != run.id {
+			let local = authority
+				.guard
+				.local_authority()
+				.ok_or(aidash_application::Error::Forbidden)?;
+			return local
+				.external_agent_findings(run, target, Some(findings))
+				.await?
+				.saved
+				.ok_or_else(|| {
+					aidash_application::Error::Conflict(
+						"External Agent findings were not saved".into(),
+					)
+				});
+		}
+		let tenant = authority.guard.tenant().await;
+		let mut tx = self
+			.federation
+			.store
+			.pool
+			.begin(&self.run_store.scope)
+			.await?;
+		crate::apps::execution::models::HumanRequest::require_active_run(tx.as_mut(), run.id)
+			.await?;
+		let saved = super::external_agent_history::save_findings(
+			&mut tx,
+			&tenant,
+			run.id,
+			target.exchange_id,
+			findings,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(saved)
 	}
 	fn binding_resolver(&self) -> &dyn aidash_application::ports::bindings::BindingResolver {
 		self
@@ -1691,6 +1809,19 @@ impl ExecutionEnvironment for Environment<'_> {
 				.guard
 				.recheck_source_observation(&self.federation.store, content)
 				.await?;
+			if let Some(observed) = content.get("deliverable_correction") {
+				let request = aidash_domain::deliverable::CorrectionRequest::from_requirements(
+					&content["task"]["requirements"],
+				)?
+				.ok_or(aidash_application::Error::Forbidden)?;
+				let local = authority
+					.guard
+					.local_authority()
+					.ok_or(aidash_application::Error::Forbidden)?;
+				local
+					.recheck_deliverable_correction(run, &request, observed)
+					.await?;
+			}
 		} else if let Some(semantic) = content.get("semantic_memory").filter(|v| !v.is_null()) {
 			let mut lease = crate::semantic::service::Lease::within(
 				&self.federation.store,

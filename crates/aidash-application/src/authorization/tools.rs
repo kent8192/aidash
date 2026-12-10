@@ -524,6 +524,9 @@ pub async fn authorize(
 					return Err(not_a_skill(&reference));
 				}
 			}
+			AuthorizationRequirement::ExternalAgentDirection => {
+				crate::external_agent::authorize_direction(scope.as_mut(), &call.arguments).await?;
+			}
 			AuthorizationRequirement::LocalDelegation => {
 				call.arguments["task_id"]
 					.as_str()

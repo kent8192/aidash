@@ -23,14 +23,26 @@ use uuid::Uuid;
 
 /// One document in the Tenant's blob store, read in parts.
 pub(crate) struct BlobSource {
+	legacy_content: Option<Vec<u8>>,
 	blobs: Arc<dyn BlobStore>,
 	tenant: String,
 	original: Original,
 }
 
 impl BlobSource {
+	pub(crate) fn legacy_content(&mut self, bytes: Vec<u8>) -> Result<()> {
+		if bytes.len() as u64 != self.original.size
+			|| aidash_domain::semantic::indexing::content_digest_bytes(&bytes)
+				!= self.original.digest
+		{
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		self.legacy_content = Some(bytes);
+		Ok(())
+	}
 	pub(crate) async fn new(store: &Store, tenant: &str, digest: &str, size: u64) -> Result<Self> {
 		Ok(Self {
+			legacy_content: None,
 			blobs: store.capabilities.blob_store().await?,
 			tenant: tenant.to_owned(),
 			original: Original {
@@ -49,6 +61,9 @@ impl OriginalSource for BlobSource {
 			.min(self.original.size);
 		if end <= offset {
 			return Ok(Vec::new());
+		}
+		if let Some(bytes) = &self.legacy_content {
+			return Ok(bytes[offset as usize..end as usize].to_vec());
 		}
 		let digest = self
 			.original
@@ -192,12 +207,17 @@ pub(crate) async fn render_page(
 	store: &Store,
 	access: &mut Access,
 	source: &mut BlobSource,
-	page: u32,
-) -> Result<RenderedPage> {
+	target: &aidash_domain::capabilities::extraction::PageTarget,
+) -> Result<aidash_domain::capabilities::extraction::PageView> {
 	let tenant = access.identity.tenant.clone();
 	let source_digest = source.original.digest.clone();
 	let id = cache_id(&tenant, &source_digest);
-	let key = format!("{page}@{PAGE_IMAGE_DPI}");
+	let page = target.page;
+	let key = if target.visual == Default::default() && !target.text_only {
+		format!("{page}@{PAGE_IMAGE_DPI}")
+	} else {
+		aidash_domain::registry::rules::digest(&json!([target, PAGE_IMAGE_DPI]))
+	};
 	let expires_at = chrono::Utc::now()
 		+ chrono::Duration::seconds(store.capabilities.0.recovery_seconds as i64);
 	// Serialize drawing one document's pages in this Tenant, so two Runs that
@@ -233,11 +253,16 @@ pub(crate) async fn render_page(
 		if blobs.exists(&tenant, digest).await? {
 			record.expires_at = Some(expires_at);
 			records::update(access, &mut record).await?;
-			return Ok(RenderedPage {
-				digest: image.digest,
-				size: image.size,
-				page_count: record.data["page_count"].as_u64().map(|pages| pages as u32),
-			});
+			return Ok(aidash_domain::capabilities::extraction::PageView::Image(
+				RenderedPage {
+					digest: image.digest,
+					size: image.size,
+					page_count: image.provenance["page_count"]
+						.as_u64()
+						.or_else(|| record.data["page_count"].as_u64())
+						.map(|pages| pages as u32),
+				},
+			));
 		}
 	}
 	let transport = runner(store).await?;
@@ -247,7 +272,19 @@ pub(crate) async fn render_page(
 	};
 	let original = source.original.clone();
 	let mut sink = Collected::default();
-	let summary = use_cases::render_once(&shot, source, &original, page, &mut sink).await?;
+	let summary = use_cases::render_once(&shot, source, &original, target, &mut sink).await?;
+	if target.visual.list_sheets {
+		return Ok(aidash_domain::capabilities::extraction::PageView::Sheets(
+			summary.sheets,
+		));
+	}
+	if target.text_only {
+		return Ok(aidash_domain::capabilities::extraction::PageView::Text {
+			content: summary.text.unwrap_or_default(),
+			truncated: summary.truncated,
+			page_count: summary.page_count,
+		});
+	}
 	let digest = sink
 		.digest
 		.clone()
@@ -266,7 +303,7 @@ pub(crate) async fn render_page(
 		size,
 		media_type: PAGE_IMAGE_MEDIA_TYPE.into(),
 		scope: FileScope::References,
-		provenance: json!({"kind":"page_image","source":source_digest,"page":page,"dpi":PAGE_IMAGE_DPI}),
+		provenance: json!({"kind":"page_image","source":source_digest,"page":page,"visual":target.visual,"page_count":summary.page_count,"dpi":PAGE_IMAGE_DPI}),
 	};
 	match cached {
 		Some(mut record) => {
@@ -293,11 +330,13 @@ pub(crate) async fn render_page(
 			.await?;
 		}
 	}
-	Ok(RenderedPage {
-		digest,
-		size,
-		page_count: summary.page_count,
-	})
+	Ok(aidash_domain::capabilities::extraction::PageView::Image(
+		RenderedPage {
+			digest,
+			size,
+			page_count: summary.page_count,
+		},
+	))
 }
 
 /// The PNG of a page a `file_read` drew, checked against its digest.

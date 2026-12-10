@@ -14,25 +14,33 @@ use crate::database::native::Transaction;
 use crate::registry::{EntityRef, Entry};
 use crate::{Error, Result, store::Store};
 use aidash_application::egress::{
-	Admission, Direction, ExternalAdmission, Meter, RequestTimes, ScopeSettings, ServiceRefusal,
+	Admission, Direction, ExternalAdmission, ExternalAgentGatewayAdmission, Meter, RequestTimes,
+	ScopeSettings, ServiceRefusal,
 };
 use aidash_application::tenancy::TenancyScope;
 use aidash_application::tenant_secrets::{
-	CachedRoute, Resolution, Resolved, RouteCache, SecretCall, SecretIdentity, SecretRoute,
+	CachedRoute, CallSecret, Resolution, Resolved, RouteCache, SecretCall, SecretIdentity,
+	SecretRoute,
 };
 use aidash_capability::tenant_secret::{Attach, Destination, SecretSubject};
 use aidash_domain::egress::{
 	ExternalService, SERVICE_APPROVAL_LIMITED, SERVICE_METHOD_FORBIDDEN, SERVICE_NOT_APPROVED,
 	SERVICE_NOT_AVAILABLE, ScopeId,
 };
+use aidash_domain::external_agent::{CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, TOOL};
 use aidash_domain::scratch::ScratchState;
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
+use hmac::{Hmac, Mac};
 use reinhardt::db::orm::Model;
+use secrecy::ExposeSecret as _;
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use std::sync::Arc;
 use uuid::Uuid;
 
-pub(super) fn runner_key(store: &Store) -> Result<secrecy::SecretString> {
+pub(crate) fn runner_key(store: &Store) -> Result<secrecy::SecretString> {
 	let runner = store
 		.capabilities
 		.0
@@ -42,6 +50,260 @@ pub(super) fn runner_key(store: &Store) -> Result<secrecy::SecretString> {
 	let key = std::env::var(&runner.token_env)
 		.map_err(|_| Error::Invalid("Egress credential unavailable".into()))?;
 	Ok(secrecy::SecretString::from(key))
+}
+
+const GATEWAY_TOKEN_DOMAIN: &[u8] = b"aidash-external-agent-gateway-v1\0";
+const GATEWAY_TOKEN_PREFIX: &str = "aidash-ea-gw-v1";
+
+#[derive(Serialize, Deserialize)]
+struct GatewayTokenPayload {
+	op: Uuid,
+	tenant: String,
+	subject: String,
+	exp: i64,
+}
+
+fn gateway_mac(key: &[u8], payload_b64: &str) -> Hmac<Sha256> {
+	let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts every key length");
+	mac.update(GATEWAY_TOKEN_DOMAIN);
+	mac.update(payload_b64.as_bytes());
+	mac
+}
+
+/// Mints an HMAC-signed per-operation gateway token bound to `(operation_id, tenant, subject, exp)`.
+pub(crate) fn mint_gateway_token(
+	key: &[u8],
+	operation_id: Uuid,
+	tenant: &str,
+	subject: &str,
+	exp: i64,
+) -> aidash_application::Result<String> {
+	let payload = serde_json::to_vec(&GatewayTokenPayload {
+		op: operation_id,
+		tenant: tenant.to_owned(),
+		subject: subject.to_owned(),
+		exp,
+	})?;
+	let payload_b64 = URL_SAFE_NO_PAD.encode(payload);
+	let sig = gateway_mac(key, &payload_b64).finalize().into_bytes();
+	Ok(format!(
+		"{GATEWAY_TOKEN_PREFIX}.{payload_b64}.{}",
+		URL_SAFE_NO_PAD.encode(sig)
+	))
+}
+
+/// Verifies an HMAC-signed gateway token against `operation_id` and current time.
+pub(crate) fn verify_gateway_token(
+	key: &[u8],
+	operation_id: Uuid,
+	token: &str,
+) -> aidash_application::Result<(String, String, i64)> {
+	let mut parts = token.split('.');
+	let (Some(prefix), Some(payload_b64), Some(sig_b64), None) =
+		(parts.next(), parts.next(), parts.next(), parts.next())
+	else {
+		return Err(aidash_application::Error::Unauthorized);
+	};
+	if prefix != GATEWAY_TOKEN_PREFIX {
+		return Err(aidash_application::Error::Unauthorized);
+	}
+	let sig = URL_SAFE_NO_PAD
+		.decode(sig_b64)
+		.map_err(|_| aidash_application::Error::Unauthorized)?;
+	gateway_mac(key, payload_b64)
+		.verify_slice(&sig)
+		.map_err(|_| aidash_application::Error::Unauthorized)?;
+	let raw = URL_SAFE_NO_PAD
+		.decode(payload_b64)
+		.map_err(|_| aidash_application::Error::Unauthorized)?;
+	let payload: GatewayTokenPayload =
+		serde_json::from_slice(&raw).map_err(|_| aidash_application::Error::Unauthorized)?;
+	if payload.op != operation_id
+		|| payload.tenant.is_empty()
+		|| payload.subject.is_empty()
+		|| Utc::now().timestamp() > payload.exp
+	{
+		return Err(aidash_application::Error::Unauthorized);
+	}
+	Ok((payload.tenant, payload.subject, payload.exp))
+}
+
+pub(crate) fn resolve_gateway_origin(
+	egress: Option<&crate::apps::execution::capabilities::serializers::core::EgressSettings>,
+	env_endpoint: Option<&str>,
+	tenant: &str,
+) -> aidash_application::Result<String> {
+	let configured = egress
+		.and_then(|cfg| cfg.tenant_endpoints.get(tenant).or(cfg.endpoint.as_ref()))
+		.map(|value| value.trim().to_owned())
+		.filter(|value| !value.is_empty())
+		.or_else(|| {
+			env_endpoint
+				.map(|value| value.trim().to_owned())
+				.filter(|value| !value.is_empty())
+		})
+		.or_else(|| {
+			egress.filter(|cfg| cfg.in_process).map(|cfg| {
+				if cfg.listen.ip().is_unspecified() {
+					format!("http://127.0.0.1:{}", cfg.listen.port())
+				} else {
+					format!("http://{}", cfg.listen)
+				}
+			})
+		})
+		.ok_or_else(|| {
+			aidash_application::Error::Invalid("external_agent_gateway_unavailable".into())
+		})?;
+	let url = reqwest::Url::parse(&configured).map_err(|_| {
+		aidash_application::Error::Invalid("external_agent_gateway_unavailable".into())
+	})?;
+	if !matches!(url.scheme(), "http" | "https")
+		|| url.host_str().is_none()
+		|| !url.username().is_empty()
+		|| url.password().is_some()
+	{
+		return Err(aidash_application::Error::Invalid(
+			"external_agent_gateway_unavailable".into(),
+		));
+	}
+	Ok(url.origin().ascii_serialization())
+}
+
+/// Resolves the trimmed cluster-internal Egress Gateway origin (`http://<host>:<port>`).
+pub(crate) fn external_agent_gateway_origin(
+	store: &Store,
+	tenant: &str,
+) -> aidash_application::Result<String> {
+	let env_endpoint = std::env::var("AIDASH_EGRESS_GATEWAY_ENDPOINT").ok();
+	resolve_gateway_origin(
+		store.capabilities.0.egress.as_ref(),
+		env_endpoint.as_deref(),
+		tenant,
+	)
+}
+
+pub(crate) fn claude_secret_call(operation_id: Uuid, tenant: &str) -> SecretCall {
+	SecretCall {
+		destination: Destination {
+			origin: CLAUDE_API_ORIGIN.to_owned(),
+			path_prefix: "/".to_owned(),
+		},
+		methods: vec![
+			"GET".to_owned(),
+			"POST".to_owned(),
+			"PUT".to_owned(),
+			"DELETE".to_owned(),
+		],
+		attach: Attach::Header {
+			name: "x-api-key".to_owned(),
+		},
+		subject: SecretSubject::Operation {
+			operation: operation_id,
+			tenant: tenant.to_owned(),
+		},
+		max_response_bytes: None,
+	}
+}
+
+async fn require_active_external_agent_operation(
+	store: &Store,
+	operation_id: Uuid,
+	tenant: &str,
+	subject: Option<&str>,
+) -> aidash_application::Result<()> {
+	use crate::apps::execution::capabilities::models::CoreOperations;
+	let result: Result<()> = async {
+		let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
+		if tenant_deletions::is_deleted(&mut *tx, tenant).await? {
+			return Err(Error::Forbidden);
+		}
+		let row = CoreOperations::objects()
+			.filter(CoreOperations::field_id().eq(operation_id))
+			.filter(CoreOperations::field_tenant().eq(tenant.to_owned()))
+			.filter(CoreOperations::field_kind().eq(TOOL.to_owned()))
+			.filter(CoreOperations::field_state().eq("running".to_owned()))
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.pop()
+			.ok_or(Error::Forbidden)?;
+		if subject.is_some_and(|expected| row.principal != expected) {
+			return Err(Error::Forbidden);
+		}
+		if revoked(&mut tx, tenant, row.run_id).await? {
+			return Err(Error::Forbidden);
+		}
+		tx.commit().await
+	}
+	.await;
+	result.map_err(Into::into)
+}
+
+/// Admits one request on `/v3/external-agent-gateway/{operation_id}` by verifying
+/// its HMAC token, confirming the operation is active (`running`), and minting a
+/// fresh Tenant Secret route (or direct value fallback when no broker is configured).
+pub(crate) async fn admit_external_agent_gateway(
+	store: &Store,
+	operation_id: Uuid,
+	token: &str,
+	method: &str,
+	_path: &str,
+) -> aidash_application::Result<ExternalAgentGatewayAdmission> {
+	let key = runner_key(store).map_err(|_| aidash_application::Error::Unauthorized)?;
+	let (tenant, subject, exp) =
+		verify_gateway_token(key.expose_secret().as_bytes(), operation_id, token)?;
+	if !matches!(method, "GET" | "POST" | "PUT" | "DELETE") {
+		return Err(aidash_application::Error::Forbidden);
+	}
+	require_active_external_agent_operation(store, operation_id, &tenant, Some(&subject)).await?;
+	let tenant_secrets = store
+		.tenant_secrets
+		.as_ref()
+		.ok_or_else(|| aidash_application::Error::Invalid("secret_unavailable".into()))?;
+	let call = claude_secret_call(operation_id, &tenant);
+	let resolved = tenant_secrets
+		.call_secret_for(
+			&tenant,
+			Some(&subject),
+			CLAUDE_API_KEY_SECRET,
+			aidash_domain::tool::SecretOwner::Any,
+			CLAUDE_API_ORIGIN,
+			call,
+		)
+		.await?;
+	let (credential, attach, route) = match resolved {
+		CallSecret::Brokered { source, .. } => {
+			let route = source.route().await?;
+			(
+				None,
+				Attach::Header {
+					name: "x-api-key".to_owned(),
+				},
+				Some(route),
+			)
+		}
+		CallSecret::Value { value, attach, .. } => (Some(value), attach, None),
+		_ => return Err(aidash_application::Error::Forbidden),
+	};
+	let destination = store.keyless.destination(CLAUDE_API_ORIGIN)?;
+	let expires_at = chrono::DateTime::from_timestamp(exp, 0).unwrap_or_else(Utc::now);
+	Ok(ExternalAgentGatewayAdmission {
+		operation_id,
+		tenant,
+		destination,
+		expires_at,
+		credential,
+		attach,
+		route,
+	})
+}
+
+pub(crate) async fn external_agent_gateway_active(
+	store: &Store,
+	operation_id: Uuid,
+	tenant: &str,
+) -> aidash_application::Result<()> {
+	require_active_external_agent_operation(store, operation_id, tenant, None).await
 }
 
 /// Whether one External service may be used from a Scratch Space now.
@@ -727,4 +989,67 @@ pub(crate) async fn usable_services(
 		out.push((service.clone(), usable));
 	}
 	Ok(out)
+}
+
+#[cfg(test)]
+mod external_agent_gateway_tests {
+	use super::{mint_gateway_token, verify_gateway_token};
+	use chrono::Utc;
+	use uuid::Uuid;
+
+	#[test]
+	fn gateway_token_round_trips_and_binds_operation_and_expiry() {
+		let key = b"test-runner-hmac-key";
+		let op = Uuid::new_v4();
+		let exp = Utc::now().timestamp() + 300;
+		let token = mint_gateway_token(key, op, "acme", "alice", exp).unwrap();
+		let (tenant, subject, verified_exp) = verify_gateway_token(key, op, &token).unwrap();
+		assert_eq!(tenant, "acme");
+		assert_eq!(subject, "alice");
+		assert_eq!(verified_exp, exp);
+
+		// Different operation_id is rejected
+		assert!(verify_gateway_token(key, Uuid::new_v4(), &token).is_err());
+		// Wrong key is rejected
+		assert!(verify_gateway_token(b"other-key", op, &token).is_err());
+		// Tampered token is rejected
+		assert!(verify_gateway_token(key, op, &format!("{token}x")).is_err());
+		// Expired token is rejected
+		let expired =
+			mint_gateway_token(key, op, "acme", "alice", Utc::now().timestamp() - 1).unwrap();
+		assert!(verify_gateway_token(key, op, &expired).is_err());
+	}
+
+	#[test]
+	fn gateway_origin_resolves_endpoint_env_and_in_process_consistently() {
+		use super::resolve_gateway_origin;
+		use crate::apps::execution::capabilities::serializers::core::EgressSettings;
+		let mut settings: EgressSettings = serde_json::from_value(serde_json::json!({
+			"listen": "0.0.0.0:8950",
+			"in_process": false,
+			"endpoint": "http://10.96.0.5:8950/",
+			"tenant_endpoints": { "dedicated-co": "http://10.96.0.9:8950/" }
+		}))
+		.unwrap();
+		assert_eq!(
+			resolve_gateway_origin(Some(&settings), None, "acme").unwrap(),
+			"http://10.96.0.5:8950"
+		);
+		assert_eq!(
+			resolve_gateway_origin(Some(&settings), None, "dedicated-co").unwrap(),
+			"http://10.96.0.9:8950"
+		);
+		settings.endpoint = None;
+		assert_eq!(
+			resolve_gateway_origin(Some(&settings), Some("http://10.96.0.7:8950/"), "acme")
+				.unwrap(),
+			"http://10.96.0.7:8950"
+		);
+		assert!(resolve_gateway_origin(Some(&settings), None, "acme").is_err());
+		settings.in_process = true;
+		assert_eq!(
+			resolve_gateway_origin(Some(&settings), None, "acme").unwrap(),
+			"http://127.0.0.1:8950"
+		);
+	}
 }

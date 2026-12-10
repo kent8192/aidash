@@ -23,6 +23,8 @@ import sys
 import time
 import zipfile
 from pathlib import Path
+from posixpath import join, normpath
+from xml.etree import ElementTree
 from xml.parsers import expat
 
 ORIGINAL = Path('/references/original')
@@ -250,9 +252,19 @@ def xml_text(archive, name, paragraph):
     return '\n'.join(lines)
 
 
-def slide_number(name):
-    stem = name.rsplit('/', 1)[-1][len('slide'):-len('.xml')]
-    return int(stem) if stem.isdigit() else 0
+def slide_order(archive):
+    """Resolve the editor's slide list through its package relationships."""
+    with archive.open('ppt/_rels/presentation.xml.rels') as part:
+        links = {element.get('Id'): element.get('Target') for element in ElementTree.parse(part).getroot()
+                 if element.get('Type', '').endswith('/slide') and element.get('TargetMode') != 'External'}
+    with archive.open('ppt/presentation.xml') as part:
+        order = ElementTree.parse(part).getroot().findall('./{*}sldIdLst/{*}sldId')
+    for slide in order:
+        rid = next(value for key, value in slide.attrib.items() if key.endswith('}id'))
+        target = normpath(join('ppt', links[rid])).lstrip('/')
+        if not target.startswith('ppt/slides/'):
+            raise ValueError('invalid slide relationship')
+        yield target
 
 
 def extract_office(path, writer, *, bound_archive=True):
@@ -268,11 +280,15 @@ def extract_office(path, writer, *, bound_archive=True):
             writer.segment('Document', xml_text(archive, 'word/document.xml', 'p'))
             return 'ready' if written else 'non_extractable'
         if kind == 'pptx':
-            slides = sorted((n for n in archive.namelist()
-                             if n.startswith('ppt/slides/slide') and n.endswith('.xml')), key=slide_number)
+            slides = list(slide_order(archive))
             page_count = len(slides)
             for number, name in enumerate(slides, 1):
-                writer.segment(f'Slide {number}', xml_text(archive, name, 'p'))
+                with archive.open(name) as part:
+                    _, root = next(ElementTree.iterparse(part, events=('start',)))
+                if root.get('show') in ('0', 'false'):
+                    writer.segment(f'Slide {number}: hidden', '')
+                else:
+                    writer.segment(f'Slide {number}', xml_text(archive, name, 'p'))
             return 'ready' if slides else 'non_extractable'
         if kind != 'xlsx':
             return 'unsupported'

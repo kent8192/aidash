@@ -616,13 +616,24 @@ A PDF page with fewer than 16 non-whitespace characters is marked in the
 extracted text, such as `[Page 3: no text]`, and listed in the reference's
 `pages_without_text` and on screen. A PDF where every page lacks text is
 `non_extractable`. Adding it is not refused, because a page may hold only a
-figure. OCR is not performed (#742); instead `file_read` with
-`representation=page_image` and `page` draws one page of a Reference or Drive
-PDF with poppler's `pdftoppm` at 150 dpi on the Runner and sends it to the
-model as an image in the next inference. The image is a capability object the
-reading Tenant owns, counted against its storage and cached by the document's
-digest, page and resolution; the object reclamation removes it once it has
-gone unused for the Deployment's `recovery_seconds`.
+figure.
+
+Use `file_read` 1.3.0 with `representation=page_image` to see a selected location
+in a PDF, DOCX, PPTX or XLSX. The caller identifies a Thread Attachment by its
+`attachment_id`, a Drive File by its Drive location, or a Reference file or
+Reference Document by its file ID and scope. PDF and Word use a one-based
+page number. PowerPoint uses the editing order and requires
+`visual.include_hidden` to open a hidden slide. Excel accepts `visual.list_sheets`
+to discover visible sheets, then `visual.sheet` and either a printed page
+number or an A1 `visual.cell_range`.
+
+The Runner opens Office files in LibreOffice, exports PDF and draws the
+selected location with Poppler. Word page breaks follow the fonts and layout
+available in the Runner. A model without image input receives a bounded text
+excerpt from the location when extraction is possible. An image-only page
+requires image input. The reading Tenant owns each cached image, keyed by
+the original digest, location and resolution. Object reclamation releases
+the image once it has gone unused for the Deployment's `recovery_seconds`.
 
 Drive indexing streams a document's extracted text, and a text file, in parts:
 once to estimate the embedding cost and once to embed, holding one part and one

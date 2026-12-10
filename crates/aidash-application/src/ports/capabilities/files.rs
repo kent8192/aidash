@@ -122,26 +122,33 @@ pub trait FileScopePort: Send {
 		Ok(Vec::new())
 	}
 	async fn unusable_references(&mut self, ids: &[Uuid]) -> Result<BTreeSet<Uuid>>;
-	/// Draw `page` of a Reference PDF on the Runner and keep the PNG by its
-	/// digest for the next inference (#1168 decision 8).
+	/// Read a location in an attachment under the Run's Thread authority.
+	async fn attachment_page(
+		&mut self,
+		_id: Uuid,
+		_expected: Option<&str>,
+		_target: &aidash_domain::capabilities::extraction::PageTarget,
+	) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
+	/// Read a location in a Reference file.
 	async fn render_page(
 		&mut self,
 		_file: &MountedFile,
-		_page: u32,
-	) -> Result<aidash_domain::capabilities::extraction::RenderedPage> {
+		_page: &aidash_domain::capabilities::extraction::PageTarget,
+	) -> Result<aidash_domain::capabilities::extraction::PageView> {
 		Err(crate::Error::Conflict(
 			"RUNTIME_UNAVAILABLE: page images need the Runner".into(),
 		))
 	}
-	/// Draw `page` of the stored original of a Reference Document of the
-	/// Run's own Agent version (#1168 decisions 8, 15).
+	/// Read a location in an original registered with the Run's Agent version.
 	async fn render_reference_document_page(
 		&mut self,
 		_file: &MountedFile,
-		_page: u32,
+		_page: &aidash_domain::capabilities::extraction::PageTarget,
 	) -> Result<(
 		aidash_domain::registry::DocumentOriginal,
-		aidash_domain::capabilities::extraction::RenderedPage,
+		aidash_domain::capabilities::extraction::PageView,
 	)> {
 		Err(crate::Error::Conflict(
 			"RUNTIME_UNAVAILABLE: page images need the Runner".into(),

@@ -124,10 +124,84 @@ impl OperationWithdrawalRepository for Repository<'_> {
 		)
 		.fetch_optional(self.store.pool.in_scope(&self.scope))
 		.await?;
-		if let Some(row) =
-			row.filter(|row| aidash_domain::capabilities::operations::runs_in_pod(&row.input))
-		{
-			return pod_cancel(self.store, &row).await;
+		if let Some(row) = row {
+			if row.kind == aidash_domain::external_agent::TOOL {
+				let instance = row.runner_instance.as_deref().ok_or_else(|| {
+					aidash_application::Error::Conflict("External Agent job has no runner".into())
+				})?;
+				let runner = crate::bootstrap::operation_runner(self.store)?;
+				use aidash_application::external_agent::{login_job, replay_job, replayed_records};
+				let replay = replay_job(&row.result);
+				let mut saved_replay = None;
+				if let Some(job) = login_job(&row.result).or(replay) {
+					use aidash_application::ports::capabilities::runner::RunnerTransport as _;
+					let (follow_up, records) = aidash_application::external_agent::cancel(
+						&runner,
+						job,
+						&row.digest,
+						instance,
+					)
+					.await?;
+					if follow_up["termination_confirmed"] != true {
+						return Ok(
+							serde_json::json!({"operation_id": operation, "digest": row.digest, "termination_confirmed": false}),
+						);
+					}
+					if replay == Some(job) {
+						let records = replayed_records(records);
+						let mut tx = self.store.pool.begin(&self.scope).await?;
+						use super::external_agent_history as history;
+						let saved = if records.is_empty() {
+							// The previous attempt may have archived and acknowledged the replay.
+							match history::get(&mut tx, &row.tenant, row.run_id, job).await {
+								Ok(_) => true,
+								Err(crate::Error::NotFound(_)) => false,
+								Err(error) => return Err(error.into()),
+							}
+						} else {
+							history::capture(&mut tx, &row.tenant, row.run_id, job, records)
+								.await?;
+							true
+						};
+						tx.commit().await?;
+						saved_replay = saved.then_some(job);
+					}
+					let path = format!("{}/{job}/ack", aidash_domain::external_agent::JOBS_PATH);
+					if runner.request("POST", &path, None).await?["acknowledged"] != true {
+						return Err(aidash_application::Error::upstream(
+							aidash_application::upstream::Service::Runner,
+							"acknowledge External Agent follow-up",
+							"External Agent follow-up acknowledgement failed",
+						));
+					}
+				}
+				let (mut reply, records) = aidash_application::external_agent::cancel(
+					&runner,
+					operation,
+					&row.digest,
+					instance,
+				)
+				.await?;
+				if !records.is_empty() {
+					let mut tx = self.store.pool.begin(&self.scope).await?;
+					super::external_agent_history::capture(
+						&mut tx,
+						&row.tenant,
+						row.run_id,
+						operation,
+						records,
+					)
+					.await?;
+					tx.commit().await?;
+				}
+				if let Some(job) = saved_replay {
+					reply["recovered_exchange_id"] = serde_json::json!(job);
+				}
+				return Ok(reply);
+			}
+			if aidash_domain::capabilities::operations::runs_in_pod(&row.input) {
+				return pod_cancel(self.store, &row).await;
+			}
 		}
 		operations::remote(
 			self.store,
@@ -196,7 +270,9 @@ impl OperationWithdrawalScope for Scope {
 			.execute(&mut *tx)
 			.await?
 		};
-		if let Some(area_state) = change.area_state {
+		if operation.kind != aidash_domain::external_agent::TOOL
+			&& let Some(area_state) = change.area_state
+		{
 			{
 				let query_bind_1 = operation.area_id;
 				crate::database::native::query(

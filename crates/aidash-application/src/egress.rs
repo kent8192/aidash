@@ -41,6 +41,22 @@ pub enum ExternalAdmission {
 	Refused(ServiceRefusal),
 }
 
+/// One admitted request from an External Agent Pod to the Anthropic API gateway.
+pub struct ExternalAgentGatewayAdmission {
+	pub operation_id: Uuid,
+	pub tenant: String,
+	pub destination: aidash_domain::keyless::Destination,
+	/// When the gateway request must have finished.
+	pub expires_at: DateTime<Utc>,
+	/// The secret value a self-hosted or test gateway attaches itself. A brokered
+	/// request never carries it (ADR 0095).
+	pub credential: Option<SecretString>,
+	/// How `credential` is attached when calling upstream directly.
+	pub attach: aidash_capability::tenant_secret::Attach,
+	/// Where a brokered request goes (`<broker>/v1/forward`) with a fresh `< 60s` JWT.
+	pub route: Option<SecretRoute>,
+}
+
 /// A debit committed its bytes and decided that the stream must stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DebitRefusal {
@@ -285,6 +301,26 @@ pub trait EgressScopes: Send + Sync {
 		scope: &aidash_domain::egress::ScopeId,
 		hosts: usize,
 	) -> Result<()>;
+	/// Admit one request from an External Agent Pod on `/v3/external-agent-gateway/{operation_id}`.
+	/// Implementations verify the HMAC gateway token, confirm `operation_id` is an active
+	/// (`running`) `external_agent_delegate` operation, and mint a fresh Tenant Secret route.
+	async fn admit_external_agent_gateway(
+		&self,
+		_operation_id: Uuid,
+		_token: &str,
+		_method: &str,
+		_path: &str,
+	) -> Result<ExternalAgentGatewayAdmission> {
+		Err(crate::Error::Forbidden)
+	}
+	/// Recheck whether the `external_agent_delegate` operation is still active during a stream.
+	async fn external_agent_gateway_active(
+		&self,
+		_operation_id: Uuid,
+		_tenant: &str,
+	) -> Result<()> {
+		Ok(())
+	}
 }
 
 /// How many connections of one scope to one host ended for one reason, before

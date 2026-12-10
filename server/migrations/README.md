@@ -10,7 +10,7 @@ is SQL, and it cannot be reversed.
 For #1403, `workspaces/0094_task_work_queue_item` adds the nullable
 `tasks.work_queue_item_task_id` with a partial index: the Work Queue item's Task
 points at itself and every Task a Run in its tree creates inherits it.
-`execution/0249_inference_attempt_throttle` adds `throttle_status`,
+`execution/0253_inference_attempt_throttle` adds `throttle_status`,
 `retry_after_ms` and `throttled_at` to `inference_attempts`, so a Work Queue can
 count accepted responses and Throttles per item Task tree. Both are
 database-only, like `tasks.duty_id`: no ORM model maps the columns and the
@@ -53,6 +53,14 @@ which the host uses to build their one-Agent team on each invocation.
 `workspaces/0084_duty_scratch_space` adds the named Scratch Space a Duty's
 Tasks work in (#1274, #724). Null, as on every existing row, keeps them in the
 Node's default space. No foreign key: a deleted named space keeps its row.
+`execution/0244_external_agent_sign_in` (after `0243_external_agent_history_state`) adds `EXTERNAL_AGENT_SIGN_IN` to `human_requests_kind_check` for External Agent OAuth loopback-relay sign-in (ADR 0187). `execution/0245_external_agent_sign_in_state` records the matching `HumanRequestKind` model state.
+
+`execution/0242_external_agent_history` (after `0241_generation_actual_usage_state`) adds `external_agent_exchanges` for
+External Agent records captured via ACP. A composite foreign key keeps each
+exchange with its Run and cascades on Run deletion. The idempotency constraint
+allows one report per exchange ID within a Run. The forced Tenant policy uses
+a SQL asset because Reinhardt cannot express PostgreSQL row-level policies.
+`execution/0243_external_agent_history_state` records the ORM model.
 
 `knowledge/0062_thread_index_fallback` (after `knowledge/0061_keyless_openai_compatible`)
 adds `thread_index_fallback` to `memory_model_attempts` (#1132). The first
@@ -1336,7 +1344,7 @@ The PostgreSQL function update requires raw DDL.
 
 Issue #1210 adds `execution/0240_generation_actual_usage` and `0241_generation_actual_usage_state`, `knowledge/0069_actual_model_usage`, and `registry/0106_reply_room` and `0107_reply_room_state`. These migrations remove token reservation columns, require each registered model’s provider output maximum, and update the stored native memory policy validator. 0240/0241 and 0106/0107 split each physical change from its ORM state as 0185/0186 do for Browser Handover: the new `generation_budgets_used_tokens_check` and `registry_model_output_spec` checks stay database-only. `registry/0106_reply_room` rewrites each existing model’s `config.max_output_tokens` into `config.provider_max_output_tokens` before it adds `registry_model_output_spec`; Registry rows store no digest over `metadata`, so the rewrite needs no digest update.
 
-`execution/0242_merge_topology_and_actual_usage` joins the conducted-execution
+`execution/0246_merge_topology_and_actual_usage` joins the conducted-execution
 and actual-usage histories. The develop attachment-limit migration is shared.
 The Topology migrations extend the registry and workspaces histories after
 the shared Task outcome migrations.

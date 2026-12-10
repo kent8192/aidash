@@ -42,6 +42,9 @@ async fn reconcile(
 	if !operation.active() {
 		return Ok(());
 	}
+	if operation.kind == aidash_domain::external_agent::TOOL {
+		return crate::external_agent::reconcile(scope, &run, operation).await;
+	}
 	if !operation.writer_matches(&area) {
 		return Err(Error::Forbidden);
 	}

@@ -180,6 +180,30 @@ async fn a_dispatched_operation_is_marked_before_the_runner_is_asked_and_the_sto
 	assert_eq!(change.result["error"], "AUTHORITY_WITHDRAWN");
 }
 #[rstest]
+#[tokio::test]
+async fn external_agent_withdrawal_keeps_incomplete_history_metadata(repository: Repository) {
+	let recovered = Uuid::from_u128(8);
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.snapshot.kind = aidash_domain::external_agent::TOOL.into();
+		state.reply = Some(json!({
+			"termination_confirmed": true,
+			"history_truncated": true,
+			"recovered_exchange_id": recovered,
+		}));
+	}
+	withdraw(&repository, Uuid::from_u128(2), Uuid::from_u128(1))
+		.await
+		.unwrap();
+	let state = repository.0.lock().unwrap();
+	let change = state.committed.last().unwrap();
+	assert_eq!(change.state, "withdrawn");
+	assert_eq!(change.result["history_truncated"], true);
+	assert_eq!(change.result["history_recovery"], "partial");
+	assert_eq!(change.result["recovered_exchange_id"], json!(recovered));
+}
+
+#[rstest]
 #[case::terminal("completed")]
 #[case::uncertain("uncertain")]
 #[tokio::test]

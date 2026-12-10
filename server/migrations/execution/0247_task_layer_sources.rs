@@ -6,8 +6,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0243_task_layer_sources", "execution")
-		.add_dependency("execution", "0242_merge_topology_and_actual_usage")
+	Migration::new("0247_task_layer_sources", "execution")
+		.add_dependency("execution", "0246_merge_topology_and_actual_usage")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::CreateTable {
@@ -61,7 +61,7 @@ pub(super) fn migration() -> Migration {
 		})
 		// Forced RLS requires PostgreSQL DDL.
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0243_task_layer_sources.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0243_task_layer_sources.sql").into()),
+			sql: include_str!("sql/forward/0247_task_layer_sources.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0247_task_layer_sources.sql").into()),
 		})
 }

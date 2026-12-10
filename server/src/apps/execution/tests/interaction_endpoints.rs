@@ -37,6 +37,340 @@ async fn claim(execution: &ExecutionFixture) -> Run {
 
 #[rstest]
 #[tokio::test]
+async fn external_agent_history_round_trips_under_run_visibility(
+	#[future] execution: ExecutionFixture,
+) {
+	let mut execution = Box::pin(execution).await;
+	let run = claim(&execution).await;
+	let exchange = Uuid::new_v4();
+	let list = format!("/api/executions/{}/external-agent-history", run.id);
+	let details = format!("{list}/{exchange}");
+	let record = |sequence, source, method, payload| {
+		json!({
+			"actor": "external_agent", "source": source, "sequence": sequence,
+			"observed_at_unix_ms": 1780000000000i64, "session_id": "draft-slides",
+			"method": method, "payload": payload,
+		})
+	};
+	let report = json!({"records": [
+		record(1, "client", "session/prompt", json!({"phase": "queued", "prompt": [{"type": "text", "text": "Draft slides"}]})),
+		record(2, "live", "session/update", json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":"Slides ready"}})),
+		record(3, "live", "session/update", json!({"sessionUpdate":"tool_call", "toolCallId":"render", "rawInput":{"format":"slides"}, "rawOutput":{"stdout":"ok\0"}})),
+		record(4, "live", "session/prompt", json!({"phase":"response", "stopReason":"end_turn"})),
+	]});
+	let reader = &execution.subject;
+	assert_json(reader.get(&details).await.unwrap(), 404);
+	assert_json(
+		execution
+			.app
+			.deployment_administrator
+			.put(&details, &report, "json")
+			.await
+			.unwrap(),
+		403,
+	);
+	let mut out_of_order = report.clone();
+	out_of_order["records"][0]["sequence"] = json!(2);
+	assert_json(
+		reader.put(&details, &out_of_order, "json").await.unwrap(),
+		400,
+	);
+	for _ in 0..2 {
+		assert_json(reader.put(&details, &report, "json").await.unwrap(), 200);
+	}
+	let mut conflicting = report.clone();
+	conflicting["records"][3]["payload"]["stopReason"] = json!("cancelled");
+	assert_json(
+		reader.put(&details, &conflicting, "json").await.unwrap(),
+		409,
+	);
+
+	let page = assert_json(reader.get(&list).await.unwrap(), 200);
+	assert_eq!(page["exchanges"].as_array().unwrap().len(), 1);
+	assert_eq!(page["exchanges"][0]["exchange_id"], exchange.to_string());
+	assert_eq!(page["exchanges"][0]["record_count"], 4);
+	assert!(page["exchanges"][0].get("records").is_none());
+	assert!(page["exchanges"][0].get("history_truncated").is_none());
+	assert!(page["next_before"].is_null());
+	assert_eq!(
+		assert_json(reader.get(&details).await.unwrap(), 200),
+		report
+	);
+
+	// A managed exchange enters Task history before the isolated agent emits
+	// ACP events. The requester's standalone reporter cannot attach those events.
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let managed = Uuid::new_v4();
+	let insert = Query::insert()
+		.into_table(Alias::new("core_operations"))
+		.columns(
+			[
+				"id",
+				"area_id",
+				"run_id",
+				"credential_id",
+				"tenant",
+				"principal",
+				"request_key",
+				"digest",
+				"kind",
+				"state",
+				"epoch",
+				"generation",
+				"revision",
+				"policy_revision",
+				"subjects",
+				"input",
+				"result",
+				"created_at",
+			]
+			.map(Alias::new),
+		)
+		.values_expr(vec![
+			Expr::value(managed).into(),
+			Expr::value(Uuid::new_v4()).into(),
+			Expr::value(run.id).into(),
+			Expr::value(Uuid::new_v4()).into(),
+			Expr::value("acme").into(),
+			Expr::value("alice").into(),
+			Expr::value(managed.to_string()).into(),
+			Expr::value("fixture").into(),
+			Expr::value(aidash_domain::external_agent::TOOL).into(),
+			Expr::value("running").into(),
+			Expr::value(1_i64).into(),
+			Expr::value(1_i64).into(),
+			Expr::value(1_i64).into(),
+			Expr::value(1_i64).into(),
+			Expr::value(json!([])).into(),
+			Expr::value(json!({"job": {"harness":"codex"}})).into(),
+			Expr::value(json!({"status":"authentication_required"})).into(),
+			Expr::value(chrono::Utc::now() + chrono::TimeDelta::seconds(1)).into(),
+		])
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&insert)
+		.execute(execution.app.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let page = assert_json(reader.get(&list).await.unwrap(), 200);
+	let managed_id = managed.to_string();
+	assert_eq!(page["exchanges"][0]["exchange_id"], managed_id);
+	assert_eq!(page["exchanges"][0]["record_count"], 0);
+	assert_eq!(page["exchanges"][0]["status"], "authentication_required");
+	let managed_details = format!("{list}/{managed}");
+	assert_eq!(
+		assert_json(reader.get(&managed_details).await.unwrap(), 200),
+		json!({"records":[]})
+	);
+	assert_json(
+		reader.put(&managed_details, &report, "json").await.unwrap(),
+		409,
+	);
+	let interrupted = Query::update()
+		.table(Alias::new("core_operations"))
+		.value(Alias::new("state"), Expr::value("uncertain"))
+		.value(
+			Alias::new("result"),
+			Expr::value(json!({"status":"uncertain","history_truncated":true})),
+		)
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(managed)))
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&interrupted)
+		.execute(execution.app.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let page = assert_json(reader.get(&list).await.unwrap(), 200);
+	assert_eq!(page["exchanges"][0]["status"], "uncertain");
+	assert_eq!(page["exchanges"][0]["history_truncated"], true);
+	let previous = assert_json(
+		reader
+			.get(&format!("{list}?before={managed}"))
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_eq!(
+		previous["exchanges"][0]["exchange_id"],
+		exchange.to_string()
+	);
+
+	let task_url = format!("/api/threads/{}/tasks", run.thread_id);
+	let extraction = json!({
+		"title":"Extract External Agent findings",
+		"description":"Extract decisions and sources from the selected exchange.",
+		"requirements":{"extract_external_agent_findings":{"run_id":run.id,"exchange_id":exchange}},
+	});
+	assert_json(
+		reader.post(&task_url, &extraction, "json").await.unwrap(),
+		409,
+	);
+	assert_json(
+		reader
+			.post(
+				&format!("/api/executions/{}/control", run.id),
+				&json!({"action":"cancel"}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	let harness = Harness {
+		federation: execution.app.runtime.clone(),
+	};
+	assert!(harness.worker_once().await.unwrap());
+	assert_eq!(
+		assert_json(reader.get(&details).await.unwrap(), 200),
+		report
+	);
+	assert!(execution.provider.received.try_recv().is_err());
+
+	let other_thread = assert_json(
+		reader
+			.post(
+				"/api/threads",
+				&json!({"title":"Outside the source Thread"}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_json(
+		reader
+			.post(
+				&format!(
+					"/api/threads/{}/tasks",
+					other_thread["id"].as_str().unwrap()
+				),
+				&extraction,
+				"json",
+			)
+			.await
+			.unwrap(),
+		403,
+	);
+	let mut unknown_exchange = extraction.clone();
+	unknown_exchange["requirements"]["extract_external_agent_findings"]["exchange_id"] =
+		json!(Uuid::new_v4());
+	assert_json(
+		reader
+			.post(&task_url, &unknown_exchange, "json")
+			.await
+			.unwrap(),
+		404,
+	);
+
+	let follow_up = assert_json(
+		reader.post(&task_url, &extraction, "json").await.unwrap(),
+		200,
+	);
+	assert!(execution.provider.received.try_recv().is_err());
+	assert_eq!(
+		assert_json(reader.get(&details).await.unwrap(), 200),
+		report
+	);
+	assert_json(
+		reader
+			.post(
+				&format!("/api/tasks/{}/claim", follow_up["id"].as_str().unwrap()),
+				&json!({"revision": follow_up["revision"], "agent":{"id":"research","version":"1.0.0"}}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	let mut archived = report.clone();
+	for _ in 0..8 {
+		harness.worker_once().await.unwrap();
+		archived = assert_json(reader.get(&details).await.unwrap(), 200);
+		if archived.get("findings").is_some() {
+			break;
+		}
+	}
+	assert_eq!(archived["records"], report["records"]);
+	assert_eq!(
+		archived["findings"]["items"],
+		json!([{"kind":"decision","text":"Use the completed slides.","records":[2]}]),
+	);
+	let provider_request = execution.provider.received.try_recv().unwrap();
+	assert_eq!(
+		provider_request["response_format"]["json_schema"]["name"],
+		"external_agent_findings"
+	);
+	assert!(
+		provider_request["messages"]
+			.to_string()
+			.contains("Slides ready")
+	);
+	assert_eq!(
+		assert_json(
+			reader
+				.get(&format!("/api/executions/{}", run.id))
+				.await
+				.unwrap(),
+			200
+		)["run"]["phase"],
+		"CANCELLED",
+	);
+
+	let mut policy = execution.policy;
+	policy["subjects"]["bob"] = json!({"kind": "user"});
+	crate::endpoint::replace_policy(&execution.app.runtime.store, "acme", policy.clone()).await;
+	let collaborator = reinhardt::test::fixtures::api_client_from_url(&execution.app.server.url);
+	let token =
+		crate::endpoint::subject_credential(&execution.app.runtime.store, "acme", "bob").await;
+	collaborator
+		.set_header("Authorization", &format!("Bearer {token}"))
+		.await
+		.unwrap();
+	assert_json(
+		collaborator
+			.get(&format!("/api/executions/{}", run.id))
+			.await
+			.unwrap(),
+		403,
+	);
+	assert_json(collaborator.get(&details).await.unwrap(), 403);
+	let new_exchange = format!("{list}/{}", Uuid::new_v4());
+	assert_json(
+		collaborator
+			.put(&new_exchange, &report, "json")
+			.await
+			.unwrap(),
+		403,
+	);
+
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"deny-run-read", "effect":"deny", "subjects":{"any":true},
+		"actions":["run.read"], "resources":{"kinds":["*"]},
+	}));
+	assert_json(
+		execution
+			.app
+			.deployment_administrator
+			.post(
+				"/api/authorization/acme",
+				&json!({"expected_revision":2,"bundle":policy}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_json(reader.get(&list).await.unwrap(), 403);
+	assert_json(reader.get(&details).await.unwrap(), 403);
+	assert_json(
+		reader.post(&task_url, &extraction, "json").await.unwrap(),
+		403,
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn human_request_list_defaults_to_pending_for_the_requested_run(
 	#[future] execution: ExecutionFixture,
 ) {

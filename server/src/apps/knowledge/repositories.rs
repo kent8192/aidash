@@ -19,6 +19,9 @@ pub(crate) mod external_memory;
 #[path = "tests/native_memory/fixture.rs"]
 mod fixture;
 pub(crate) mod journal_proofs;
+#[cfg(test)]
+#[path = "tests/native_memory/maintenance_schedule.rs"]
+mod maintenance_schedule_tests;
 pub(crate) mod memory_impact;
 pub(crate) mod memory_reads;
 pub(crate) mod memory_receipts;

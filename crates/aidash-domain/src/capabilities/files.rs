@@ -52,13 +52,16 @@ pub enum Representation {
 	Text,
 	Metadata,
 	ModelInput,
-	/// One page of a PDF, drawn at 150 dpi on the Runner and sent to the model
-	/// as an image in the next inference (#1168 decision 8).
+	/// A document page, slide or worksheet location read on the Runner.
 	PageImage,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileRead {
+	/// Select an Excel sheet and optionally a cell range, or explicitly include a hidden slide.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub visual: Option<crate::capabilities::extraction::VisualOptions>,
+
 	pub file_id: Uuid,
 	pub representation: Representation,
 	pub offset: Option<usize>,

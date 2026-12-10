@@ -33,7 +33,7 @@ pub fn describe_scratch_paths(
 				"In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
 			}
 		}
-		("aidash.file_read", "1.0.1" | "1.1.0" | "1.2.0") => {
+		("aidash.file_read", "1.0.1" | "1.1.0" | "1.2.0" | "1.3.0") => {
 			"For Scratch Space text, give a path relative to /scratch (also mounted at /work). A Task without its own Task Layer reads the Space Base, the work completed Tasks Folded; set task to a Card number or Task id to read that Task's unfolded Task Layer instead. The result names what was read."
 		}
 		("aidash.file_search", "1.0.1" | "1.1.0" | "1.2.0") => {
@@ -140,6 +140,7 @@ pub enum CorePermission {
 	Skills,
 	Sharing,
 	Outbound,
+	ExternalAgent,
 }
 impl CorePermission {
 	pub fn permitted(self, config: &CoreCapabilities) -> bool {
@@ -151,6 +152,7 @@ impl CorePermission {
 			Self::Skills => config.skills,
 			Self::Sharing => config.sharing,
 			Self::Outbound => config.outbound || config.shell || config.python,
+			Self::ExternalAgent => config.external_agent,
 		}
 	}
 }
@@ -188,6 +190,7 @@ pub enum AuthorizationRequirement {
 		target: ResourceTarget,
 	},
 	LocalDelegation,
+	ExternalAgentDirection,
 	ConfiguredSkill,
 	AgentExecution {
 		node_id: String,
@@ -286,7 +289,24 @@ impl ToolBehavior {
 				output["selection"].clone(),
 			)
 			.ok()
-			.filter(|selection| input["page"].as_u64() == Some(u64::from(selection.page)))
+			.filter(|selection| {
+				input["page"]
+					.as_u64()
+					.or_else(|| input["visual"]["cell_range"].as_str().map(|_| 1))
+					== Some(u64::from(selection.page))
+					&& serde_json::from_value::<
+						Option<crate::capabilities::extraction::VisualOptions>,
+					>(input["visual"].clone())
+					.is_ok_and(|visual| {
+						visual.unwrap_or_default() == selection.visual.clone().unwrap_or_default()
+					}) && input["attachment_id"]
+					== serde_json::json!(
+						selection
+							.thread_attachment
+							.as_ref()
+							.map(|item| item.attachment_id)
+					)
+			})
 			.map(ModelMedia::PageImage);
 		}
 		if self.yields_model_media
@@ -646,7 +666,8 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "drive_search"
 		| "drive_copy"
 		| super::preinstalled::WEB_REQUEST_OPERATION
-		| "drive_publish_status" => ToolReach::Never,
+		| "drive_publish_status"
+		| crate::external_agent::TOOL => ToolReach::Never,
 		// The Agent Browser's screen is shown by this Node to the person asked, and a Saved
 		// Site Sign-in is never loaded for a Federation-delegated Run (ADR 0163, 0164).
 		op if crate::browser::is_browser_tool(op) => ToolReach::Never,
@@ -917,6 +938,14 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Unsafe;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
+		crate::external_agent::TOOL => {
+			auth.core = Some(CorePermission::ExternalAgent);
+			auth.requirements.push(ExternalAgentDirection);
+			behavior.continuation = Continuation::Operation;
+			behavior.effect = ToolEffect::Idempotent;
+			behavior.tool_call_approval = true;
+			contract.disclosure = DisclosureBoundary::External;
+		}
 		// The Agent Browser (ADR 0163): the forwarded Playwright tools act on pages in the Run's
 		// Execution Pod and never replay after an uncertain outcome, except for the ones that
 		// only read the page.
@@ -1128,6 +1157,7 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"agent_create",
 	"generation_policy_set",
 	"node_registration",
+	crate::external_agent::TOOL,
 	// The Agent Browser (ADR 0163); `crate::browser::FORWARDED_TOOLS` plus its handover,
 	// checked by a test.
 	"browser_navigate",
@@ -1453,6 +1483,7 @@ mod tests {
 				.chain([crate::browser::HANDOVER_TOOL])
 				.chain(crate::tool::configurator::TOOLS.iter().copied())
 				.chain(["goal_propose", "topology_search"])
+				.chain([crate::external_agent::TOOL])
 				.collect()
 			)
 		);

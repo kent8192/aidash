@@ -31,6 +31,9 @@ pub enum HumanRequestKind {
 	#[model_enum(value = "BROWSER_HANDOVER")]
 	#[serde(rename = "BROWSER_HANDOVER")]
 	BrowserHandover,
+	#[model_enum(value = "EXTERNAL_AGENT_SIGN_IN")]
+	#[serde(rename = "EXTERNAL_AGENT_SIGN_IN")]
+	ExternalAgentSignIn,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ModelEnum)]

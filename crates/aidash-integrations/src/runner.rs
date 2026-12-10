@@ -78,8 +78,19 @@ impl RunnerHttp {
 impl RunnerTransport for RunnerHttp {
 	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
 		let (status, value) = self.raw_request(method, path, body).await?;
-		if status == reqwest::StatusCode::NOT_FOUND && path.starts_with("/v1/operations/") {
+		if status == reqwest::StatusCode::NOT_FOUND
+			&& (path.starts_with("/v1/operations/")
+				|| method == "GET" && path.starts_with("/v3/external-agent-jobs/"))
+		{
 			return Ok(json!({"status":"absent"}));
+		}
+		if status == reqwest::StatusCode::CONFLICT
+			&& method == "POST"
+			&& path.starts_with("/v3/external-agent-jobs/")
+			&& path.contains("/inputs/")
+			&& value["error"] == "FILE_CHANGED"
+		{
+			return Err(Error::Conflict("FILE_CHANGED".into()));
 		}
 		if !status.is_success() {
 			return Err(Error::upstream(

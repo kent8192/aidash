@@ -70,8 +70,8 @@ impl Registry {
 			None => validation,
 		}
 	}
-	/// Writes the built-in definitions into one Tenant's Registry, as Tenant
-	/// creation does.
+	/// Writes the built-in definitions into one Tenant's Registry. Tenant
+	/// creation also preinstalls the Office Skills, which this does not.
 	pub async fn seed(&self, tenant: &TenantName) -> Result<()> {
 		self.pool
 			.atomic(&scope(tenant), async |tx| {
@@ -610,6 +610,14 @@ pub(crate) async fn seed_tenant<E: OrmExecutor>(
 		node,
 	)
 	.await?)
+}
+
+/// Preinstall optional tenant-owned Skills only when creating a Tenant.
+pub(crate) async fn preinstall_office_skills<E: OrmExecutor>(
+	db: &mut E,
+	tenant: &TenantName,
+) -> Result<()> {
+	Ok(aidash_application::registry::office::preinstall(&mut OrmScope::new(db, tenant)).await?)
 }
 
 pub(crate) async fn validate_references_with<E: OrmExecutor>(
