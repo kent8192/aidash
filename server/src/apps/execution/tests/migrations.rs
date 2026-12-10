@@ -555,6 +555,9 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0067_drive_index_files"),
 	("knowledge", "0068_drive_index_files_state"),
 	("knowledge", "0069_actual_model_usage"),
+	("knowledge", "0070_memory_learning_enrollments"),
+	("knowledge", "0071_closing_inference_prefixes"),
+	("knowledge", "0072_memory_deletion_replay_fences"),
 ];
 
 async fn history_size() -> usize {
@@ -647,10 +650,10 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0107_reply_room_state"]);
+	assert_eq!(head("registry"), ["0108_memory_query_descriptors"]);
 	assert_eq!(head("identity"), ["0130_goal_judge_model"]);
 	assert_eq!(head("execution"), ["0245_external_agent_sign_in_state"]);
-	assert_eq!(head("knowledge"), ["0069_actual_model_usage"]);
+	assert_eq!(head("knowledge"), ["0072_memory_deletion_replay_fences"]);
 	assert_eq!(head("workspaces"), ["0074_task_outcome"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
@@ -5863,6 +5866,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0105_task_outcome_tool"),
 	("registry", "0106_reply_room"),
 	("registry", "0107_reply_room_state"),
+	("registry", "0108_memory_query_descriptors"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -7279,6 +7283,87 @@ async fn subnode_provider_migration_accepts_exact_builtin_descriptors_and_revers
 	executor.apply_migrations(&[migration]).await.unwrap();
 	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![descriptor]).await);
 	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![connection]).await);
+}
+
+/// #1205: the server seeds `aidash.memory_repl` and
+/// `aidash.memory_semantic_search` on every start, including a fresh database.
+/// The descriptor validator must accept both, and reversing the migration must
+/// take the acceptance away again.
+#[rstest]
+#[tokio::test]
+async fn memory_query_descriptor_migration_accepts_both_tools_and_reverses(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let operations = ["memory_repl", "memory_semantic_search"];
+	for operation in operations {
+		let descriptor = serde_json::to_value(
+			aidash_domain::tool::providers::core_descriptor("aidash://fixture", operation).unwrap(),
+		)
+		.unwrap();
+		assert!(
+			contract_accepts(
+				&pool,
+				"aidash_descriptor_is_valid",
+				vec![descriptor.clone()]
+			)
+			.await,
+			"{operation}"
+		);
+		let mut wrong = descriptor;
+		wrong["provider"] = json!("core.files@1");
+		assert!(
+			!contract_accepts(&pool, "aidash_descriptor_is_valid", vec![wrong]).await,
+			"{operation}"
+		);
+	}
+	let recall = serde_json::to_value(
+		aidash_domain::tool::providers::core_descriptor("aidash://fixture", "memory_recall")
+			.unwrap(),
+	)
+	.unwrap();
+	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![recall.clone()]).await);
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.get_migration("registry", "0108_memory_query_descriptors")
+			.await
+			.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	for operation in operations {
+		let descriptor = serde_json::to_value(
+			aidash_domain::tool::providers::core_descriptor("aidash://fixture", operation).unwrap(),
+		)
+		.unwrap();
+		assert!(
+			!contract_accepts(
+				&pool,
+				"aidash_descriptor_is_valid",
+				vec![descriptor.clone()]
+			)
+			.await,
+			"{operation} before its migration"
+		);
+	}
+	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![recall.clone()]).await);
+	executor.apply_migrations(&[migration]).await.unwrap();
+	for operation in operations {
+		let descriptor = serde_json::to_value(
+			aidash_domain::tool::providers::core_descriptor("aidash://fixture", operation).unwrap(),
+		)
+		.unwrap();
+		assert!(
+			contract_accepts(&pool, "aidash_descriptor_is_valid", vec![descriptor]).await,
+			"{operation} after re-applying its migration"
+		);
+	}
+	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![recall]).await);
 }
 
 #[rstest]

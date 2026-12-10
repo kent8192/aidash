@@ -4,6 +4,7 @@ import { Textarea } from "../components/ui/textarea";
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
+  Evidence,
   RemoteSemanticStatus,
   RemoteSemanticProvenance,
   RemoteSemanticFailure,
@@ -298,6 +299,28 @@ export function RemoteMemoryStatus({
   );
 }
 
+function memoryEvidenceReference(source: Evidence): string {
+  switch (source.kind) {
+    case "journal_range":
+      return `${source.kind}: ${source.run_id} #${source.from_seq}–${source.through_seq}`;
+    case "external_call":
+      return `${source.kind}: ${source.run_id} · ${source.key}`;
+    case "drive_file":
+      return `${source.kind}: ${source.file.entry_id} · v${source.file.version}`;
+    case "publication":
+    case "unit":
+    case "message":
+    case "deliverable":
+    case "human_response":
+    case "run":
+      return `${source.kind}: ${source.id} · r${source.revision}`;
+    default: {
+      const exhaustive: never = source;
+      return exhaustive;
+    }
+  }
+}
+
 export function RemoteMemoryProvenance({ url }: { url: string }) {
   const { locale, t } = useI18n();
   const ja = locale === "ja-JP";
@@ -435,19 +458,9 @@ export function RemoteMemoryProvenance({ url }: { url: string }) {
                     <ul className="grid min-w-0 gap-0.5 border-l border-border pl-2">
                       {unit.evidence.map((source, index) => (
                         <li key={index}>
-                          {source.kind === "journal_range" ? (
-                            <code className="font-mono">
-                              {source.kind}: {source.run_id} #{source.from_seq}–
-                              {source.through_seq}
-                            </code>
-                          ) : (
-                            <>
-                              <code className="font-mono">
-                                {source.kind}: {source.id}
-                              </code>{" "}
-                              · r{source.revision}
-                            </>
-                          )}
+                          <code className="font-mono">
+                            {memoryEvidenceReference(source)}
+                          </code>
                         </li>
                       ))}
                     </ul>

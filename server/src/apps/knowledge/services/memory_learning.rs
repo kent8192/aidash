@@ -1,0 +1,545 @@
+//! Enrollment and dispatch authority for Built-in Memory learning.
+mod provider;
+use crate::{
+	Error, Result, apps::identity::repositories::approval_preferences::is_person,
+	authorization::access::Access, federation::Federation,
+};
+use aidash_domain::{
+	memory::learning_roles::openrouter_roles, nodes::NodeName, registry::EntityRef,
+};
+pub(super) use provider::provider as duty_provider;
+
+pub(crate) async fn provision_requested_role(
+	access: &mut Access,
+	runtime: &Federation,
+	node: &NodeName,
+	agent: &EntityRef,
+) -> Result<()> {
+	let Some(role) = openrouter_roles()
+		.into_iter()
+		.find(|role| role.agent.id == agent.id && role.agent.version == agent.version)
+	else {
+		return Ok(());
+	};
+	if !is_person(&access.snapshot.bundle, &access.identity.subject) {
+		return Err(Error::Forbidden);
+	}
+	access.use_node(node.clone()).await?;
+	// Register this fixed declaration even on a Deployment whose Secret
+	// Store is absent. Admission still checks the Deployment and the Tenant's
+	// live Provider Credential before the definition can be used.
+	let validation = runtime
+		.registry
+		.validation()
+		.with_provider_credentials(true);
+	for entry in [&role.model, &role.agent] {
+		crate::apps::registry::repositories::register_in(
+			&mut access.tx,
+			entry,
+			runtime.config.deployment.as_str(),
+			&validation,
+		)
+		.await?;
+	}
+	Ok(())
+}
+
+use super::super::repositories::memory_enrollment::{self, Enrollment};
+use crate::{
+	apps::{
+		identity::{repositories as identity, services::catalog},
+		workspaces::{repositories::duties as duties_repo, services::duties::Adapter},
+	},
+	authorization::identity::Actor,
+	store::Store,
+};
+use aidash_application::duties::{self as duties, DutyScope};
+use aidash_domain::{
+	duties::{Definition, Duty, Patch},
+	memory::enrollment::{Payer, Route, Selection},
+	model::ModelConfig,
+	provider_credentials::Provider,
+};
+use chrono::Utc;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EnrollmentUpdate {
+	pub(crate) expected_revision: i64,
+	pub(crate) selection: Option<Selection>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Awaiting {
+	CatalogApproval { root: EntityRef },
+	InferenceRoute,
+	DutyBudget,
+	DutyPaused,
+	ExternalConnection { root: EntityRef },
+	PayerAuthorization,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(crate) struct EnrollmentView {
+	pub(crate) node: NodeName,
+	pub(crate) revision: i64,
+	pub(crate) selection: Option<Selection>,
+	pub(crate) duty_id: Option<Uuid>,
+	pub(crate) awaiting: Vec<Awaiting>,
+}
+
+fn view(node: &NodeName, enrollment: Enrollment, awaiting: Vec<Awaiting>) -> EnrollmentView {
+	EnrollmentView {
+		node: node.clone(),
+		revision: enrollment.revision,
+		selection: enrollment.selection,
+		duty_id: enrollment.duty,
+		awaiting,
+	}
+}
+
+/// An authenticated user may inspect or change their enrollment on this Thread's Node.
+pub(crate) async fn enrollment(
+	runtime: &Federation,
+	actor: Actor,
+	thread: Uuid,
+	update: Option<EnrollmentUpdate>,
+) -> Result<EnrollmentView> {
+	let update_is_requested = update.is_some();
+	let Actor::Subject(person) = actor else {
+		return Err(Error::Forbidden);
+	};
+	let mut access = Access::begin(&runtime.store, &person).await?;
+	let result = async {
+		if !is_person(&access.snapshot.bundle, &access.identity.subject) {
+			return Err(Error::Forbidden);
+		}
+		access.require_thread(thread, "thread.read").await?;
+		let node = access.thread_node(thread).await?;
+		access.use_node(node.clone()).await?;
+		let current = if let Some(update) = &update {
+			memory_enrollment::configure(
+				&mut access,
+				&node,
+				update.expected_revision,
+				update.selection.clone(),
+			)
+			.await?
+		} else {
+			memory_enrollment::read(&mut access, &node).await?
+		};
+		let Some(selected) = &current.selection else {
+			return Ok(view(&node, current, vec![]));
+		};
+		let roots = [&selected.extraction_agent, &selected.consolidation_agent];
+		let mut awaiting = Vec::new();
+		let mut roles = Vec::new();
+		for (index, root) in roots.into_iter().enumerate() {
+			if index == 1 && root == &selected.extraction_agent {
+				continue;
+			}
+			if update.is_some() {
+				provision_requested_role(&mut access, runtime, &node, root).await?;
+			}
+			match approved_model(&mut access, &node, root).await? {
+				Some(role) => roles.push(role),
+				None => awaiting.push(Awaiting::CatalogApproval { root: root.clone() }),
+			}
+		}
+		for scope in &selected.external_scopes {
+			if !identity::catalog_approvals::approved(
+				&mut access.tx,
+				&person.tenant,
+				&node,
+				&scope.tool,
+			)
+			.await?
+			{
+				awaiting.push(Awaiting::CatalogApproval {
+					root: scope.tool.clone(),
+				});
+				continue;
+			}
+			match super::super::repositories::external_memory::require_scope(&mut access, scope)
+				.await
+			{
+				Ok(()) => {}
+				Err(Error::Forbidden | Error::AuthorityRefused(_) | Error::NotFound(_)) => {
+					awaiting.push(Awaiting::ExternalConnection {
+						root: scope.tool.clone(),
+					});
+				}
+				Err(error) => return Err(error),
+			}
+		}
+		if !awaiting.is_empty() {
+			return Ok(view(&node, current, awaiting));
+		}
+		let payer = match current_payer(&mut access, &runtime.store, selected, &roles).await? {
+			Some(payer) => payer,
+			None => return Ok(view(&node, current, vec![Awaiting::InferenceRoute])),
+		};
+		if current
+			.payer
+			.as_ref()
+			.is_some_and(|pinned| *pinned != payer)
+		{
+			return Ok(view(&node, current, vec![Awaiting::PayerAuthorization]));
+		}
+
+		let existing = match current.duty {
+			Some(duty) => {
+				let tenant = access.identity.tenant.clone();
+				duties_repo::load(&mut *access.tx, &tenant, duty, update.is_some()).await?
+			}
+			None => None,
+		};
+		let duty = match (update_is_requested, existing) {
+			(true, existing) => {
+				ensure_duty(runtime, &mut access, thread, selected, existing).await?
+			}
+			(false, Some(duty)) => duty,
+			(false, None) => return Ok(view(&node, current, vec![Awaiting::PayerAuthorization])),
+		};
+		let budget_available = match &payer {
+			Payer::OpenRouter { .. } => has_duty_budget(&mut access, &node, duty.id).await?,
+			_ => true,
+		};
+		if duty.halt.is_some() {
+			awaiting.push(Awaiting::DutyPaused);
+		}
+		if !budget_available {
+			awaiting.push(Awaiting::DutyBudget);
+		}
+		let permitted = awaiting.is_empty();
+		if permitted && current.payer.is_none() {
+			awaiting.push(Awaiting::PayerAuthorization);
+		}
+		// A read can report missing prerequisites but cannot register or activate a Duty.
+		if !update_is_requested {
+			return Ok(view(&node, current, awaiting));
+		}
+		memory_enrollment::attach(
+			&mut access,
+			&node,
+			&current,
+			duty.id,
+			if permitted {
+				Some(payer)
+			} else {
+				current.payer.clone()
+			},
+		)
+		.await?;
+		if permitted {
+			awaiting.clear();
+		}
+		Ok(view(
+			&node,
+			memory_enrollment::read(&mut access, &node).await?,
+			awaiting,
+		))
+	}
+	.await;
+	access.finish(result).await
+}
+
+async fn approved_model(
+	access: &mut Access,
+	node: &NodeName,
+	root: &EntityRef,
+) -> Result<Option<aidash_domain::registry::Entry>> {
+	let tenant = access.identity.tenant.clone();
+	if !identity::catalog_approvals::approved(&mut access.tx, &tenant, node, root).await? {
+		return Ok(None);
+	}
+	let result = async {
+		let agent = catalog::entry(access, root, "agent.execute").await?;
+		if agent.kind != "agent" {
+			return Err(Error::Invalid("memory Duty requires an Agent".into()));
+		}
+		let model: EntityRef = serde_json::from_value(agent.config["model"].clone())
+			.map_err(|_| Error::Invalid("memory Duty Agent requires a pinned Model".into()))?;
+		let address = access.catalog_address().await?;
+		let subjects = access.subjects.clone();
+		access.subjects.push(aidash_domain::qualified_agent(
+			&address,
+			&root.id,
+			&root.version,
+		));
+		let entry = catalog::entry(access, &model, "model.infer").await;
+		access.subjects = subjects;
+		let entry = entry?;
+		if entry.kind != "model" {
+			return Err(Error::Invalid("memory Duty requires a Model".into()));
+		}
+		Ok(entry)
+	}
+	.await;
+	match result {
+		Ok(model) => Ok(Some(model)),
+		Err(Error::Forbidden | Error::AuthorityRefused(_) | Error::NotFound(_)) => Ok(None),
+		Err(error) => Err(error),
+	}
+}
+
+async fn current_payer(
+	access: &mut Access,
+	store: &Store,
+	selected: &Selection,
+	entries: &[aidash_domain::registry::Entry],
+) -> Result<Option<Payer>> {
+	let models = entries
+		.iter()
+		.map(|entry| ModelConfig::from_stored(entry.config.clone()))
+		.collect::<aidash_domain::Result<Vec<_>>>()?;
+	let tenant = access.identity.tenant.clone();
+	let subject = access.identity.subject.clone();
+	for model in &models {
+		let route = match selected.route {
+			Route::ChatGptPlan => model.plan_connection.as_deref() == Some("chatgpt"),
+			Route::OpenRouter => model.provider_credential.as_deref() == Some("openrouter"),
+			Route::DeploymentHosted => {
+				model.provider_credential.is_none()
+					&& model.plan_connection.is_none()
+					&& matches!(
+						store.keyless.data_protection_destination(&model.endpoint),
+						Ok(aidash_domain::data_protection::Destination::DeploymentHosted)
+					)
+			}
+		};
+		if !route {
+			return Ok(None);
+		}
+		match identity::provider_credentials::check_task_route(
+			&mut *access.tx,
+			store,
+			&tenant,
+			&subject,
+			model,
+			model.reasoning_effort,
+			false,
+		)
+		.await
+		{
+			Ok(()) => {}
+			Err(Error::Invalid(_) | Error::Forbidden | Error::Plan(_)) => return Ok(None),
+			Err(error) => return Err(error),
+		}
+	}
+	Ok(match selected.route {
+		Route::ChatGptPlan => {
+			identity::plan_connections::held(&mut *access.tx, &tenant, &subject, Provider::Chatgpt)
+				.await?
+				.map(|plan| Payer::ChatGptPlan {
+					connection: plan.id,
+					identity: plan.identity_id,
+				})
+		}
+		Route::OpenRouter => {
+			use aidash_application::provider_access::{Context, MaintenancePurpose};
+			let credential = identity::provider_credentials::bound_credential_id(
+				&mut *access.tx,
+				&tenant,
+				Provider::Openrouter.id(),
+			)
+			.await?;
+			let provider_access = identity::provider_credentials::AdmittedAccess {
+				store: store.clone(),
+			};
+			let context = Context {
+				tenant,
+				provider_credential_id: Some(credential),
+				maintenance: Some(MaintenancePurpose::MemoryRetention),
+				..Context::default()
+			};
+			for model in &models {
+				if !matches!(
+					aidash_integrations::openrouter::structured_output_available(
+						&store.provider_clients,
+						&provider_access,
+						&context,
+						&model.model_id,
+					)
+					.await,
+					Ok(true)
+				) {
+					return Ok(None);
+				}
+			}
+			Some(Payer::OpenRouter { credential })
+		}
+		Route::DeploymentHosted => Some(Payer::DeploymentHosted),
+	})
+}
+
+async fn has_duty_budget(access: &mut Access, node: &NodeName, duty: Uuid) -> Result<bool> {
+	use aidash_domain::budgets::{Gate, Scope};
+	let charge = identity::budgets::Charge {
+		tenant: access.identity.tenant.clone(),
+		node: node.as_str().to_owned(),
+		root_subject: access.identity.subject.clone(),
+		duty,
+	};
+	let (gate, budgets) = identity::budgets::gate_for(&mut *access.tx, &charge, Utc::now()).await?;
+	Ok(matches!(gate, Gate::Open)
+		&& budgets.iter().any(
+			|budget| matches!(budget.definition.scope, Scope::Duty { duty_id } if duty_id == duty),
+		))
+}
+
+async fn ensure_duty(
+	runtime: &Federation,
+	access: &mut Access,
+	thread: Uuid,
+	selection: &Selection,
+	existing: Option<Duty>,
+) -> Result<Duty> {
+	let mut scope = Adapter {
+		access,
+		store: &runtime.store,
+		scratch_policy: &runtime.config.scratch_policy,
+		now: Utc::now(),
+	};
+	let agent = selection.extraction_agent.clone();
+	if let Some(duty) = existing {
+		if duty.requester != scope.subject() {
+			return Err(Error::Forbidden);
+		}
+		if duty.definition.agent != agent {
+			return Ok(duties::update(
+				&mut scope,
+				duty.id,
+				Patch {
+					agent: Some(agent),
+					..Default::default()
+				},
+			)
+			.await?);
+		}
+		return Ok(duty);
+	}
+	Ok(duties::register(
+		&mut scope,
+		thread,
+		Definition {
+			task_model: None,
+			title: "Built-in Memory learning".into(),
+			mission:
+				"Learn durable facts from authorized Node sources and maintain the memory bank."
+					.into(),
+			procedure: String::new(),
+			goal: None,
+			agent,
+			trigger: None,
+			approval_mode: None,
+			max_lateness_seconds: aidash_domain::duties::DEFAULT_MAX_LATENESS_SECONDS,
+			pause_after_failures: aidash_domain::duties::DEFAULT_PAUSE_AFTER_FAILURES,
+			router: None,
+			watcher: None,
+		},
+		duties::Origin::Person,
+	)
+	.await?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LearningStage {
+	Extraction,
+	Consolidation,
+}
+
+/// Stable authority carried by a claimed source job. The worker looks it up
+/// using the Requester's credential recorded by the Duty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DutyPin {
+	pub duty: Uuid,
+	pub revision: i64,
+	pub stage: LearningStage,
+}
+
+pub(crate) struct AuthorizedDuty {
+	pub external_scopes: Vec<aidash_domain::memory::enrollment::ExternalScope>,
+	pub pin: DutyPin,
+	pub payer: Payer,
+	pub model: aidash_domain::registry::Entry,
+	pub charge: identity::budgets::Charge,
+}
+
+/// Recheck one enrollment under a shared lock held through dispatch and fact
+/// admission. A settings update takes an exclusive lock and expires old jobs.
+pub(crate) async fn authorize_duty(
+	store: &Store,
+	access: &mut Access,
+	node: &NodeName,
+	pin: &DutyPin,
+) -> Result<AuthorizedDuty> {
+	if !is_person(&access.snapshot.bundle, &access.identity.subject) {
+		return Err(Error::Forbidden);
+	}
+	access.use_node(node.clone()).await?;
+	let current = memory_enrollment::read_for_dispatch(access, node).await?;
+	if current.revision != pin.revision || current.duty != Some(pin.duty) {
+		return Err(Error::Forbidden);
+	}
+	let selection = current.selection.ok_or(Error::Forbidden)?;
+	let payer = current.payer.ok_or(Error::Forbidden)?;
+	let tenant = access.identity.tenant.clone();
+	let requester = access.identity.subject.clone();
+	let duty = duties_repo::load(&mut *access.tx, &tenant, pin.duty, false)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	if duty.halt.is_some()
+		|| duty.requester != requester
+		|| duty.credential_id != access.identity.credential_id
+		|| access.thread_node(duty.thread_id).await? != *node
+		|| duty.definition.agent != selection.extraction_agent
+	{
+		return Err(Error::Forbidden);
+	}
+	let root = match pin.stage {
+		LearningStage::Extraction => &selection.extraction_agent,
+		LearningStage::Consolidation => &selection.consolidation_agent,
+	};
+	let model = approved_model(access, node, root)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	if current_payer(access, store, &selection, std::slice::from_ref(&model))
+		.await?
+		.as_ref()
+		!= Some(&payer)
+	{
+		return Err(Error::Forbidden);
+	}
+	let charge = identity::budgets::Charge {
+		tenant,
+		node: node.as_str().to_owned(),
+		root_subject: requester,
+		duty: pin.duty,
+	};
+	let (gate, covering) =
+		identity::budgets::gate_for(&mut *access.tx, &charge, Utc::now()).await?;
+	identity::budgets::admit(gate)?;
+	if matches!(&payer, Payer::OpenRouter { .. })
+		&& !covering.iter().any(|budget| {
+			matches!(
+				budget.definition.scope,
+				aidash_domain::budgets::Scope::Duty { duty_id } if duty_id == pin.duty
+			)
+		}) {
+		return Err(Error::Forbidden);
+	}
+	Ok(AuthorizedDuty {
+		external_scopes: selection.external_scopes,
+		pin: pin.clone(),
+		payer,
+		model,
+		charge,
+	})
+}

@@ -610,6 +610,75 @@ async fn recall_without_embedding_uses_keyword_without_calling_semantic_search()
 }
 
 #[tokio::test]
+async fn explicit_semantic_search_needs_an_index_while_lookup_can_return_the_same_fact() {
+	let mut p = policy();
+	p.embedding = None;
+	let models = Models {
+		invented: false,
+		followup: None,
+	};
+	let engine = Engine {
+		provider: &p.reranker,
+		policy: &p,
+		models: &models,
+	};
+	let mut scope = Scope {
+		stale: false,
+		foreign: false,
+		delivered: false,
+		retention_test: true,
+		semantic_forbidden: true,
+		inclusive_reads: 0,
+	};
+	let initial = unit();
+	let mut query = SourceQuery {
+		node: None,
+		text: Some("Tokyo".into()),
+		id: None,
+		source: SourceFilter {
+			thread: Some(initial.bank.thread),
+			..Default::default()
+		},
+		max_tokens: 4096,
+	};
+
+	let semantic_candidates = engine
+		.source_query_candidates(&mut scope, &initial.bank, &query, SourceQueryMode::Semantic)
+		.await
+		.unwrap()
+		.expect("the source selector matches the fact");
+	assert!(matches!(
+		engine
+			.query_sources(&mut scope, &initial.bank, semantic_candidates)
+			.await,
+		Err(Error::SemanticUnavailable),
+	));
+	assert!(!scope.delivered);
+
+	let lookup_candidates = engine
+		.source_query_candidates(&mut scope, &initial.bank, &query, SourceQueryMode::Lookup)
+		.await
+		.unwrap()
+		.expect("the source selector matches the same fact");
+	let lookup = engine
+		.query_sources(&mut scope, &initial.bank, lookup_candidates)
+		.await
+		.unwrap();
+	assert!(
+		matches!(lookup, Recall::Ready { units } if units.iter().any(|unit| unit.id == initial.id))
+	);
+
+	query.source.thread = Some(Uuid::from_u128(999));
+	assert!(
+		engine
+			.source_query_candidates(&mut scope, &initial.bank, &query, SourceQueryMode::Lookup)
+			.await
+			.unwrap()
+			.is_none()
+	);
+}
+
+#[tokio::test]
 async fn reflection_rejects_invented_citations() {
 	let p = policy();
 	let models = Models {

@@ -2104,6 +2104,42 @@ impl WorkerAuthority {
 		restore_outer(&mut outer, store, run, result).await
 	}
 
+	pub async fn memory_query(
+		&self,
+		store: &Store,
+		run: &Run,
+		key: &str,
+		query: aidash_domain::memory::SourceQuery,
+		mode: aidash_application::memory::SourceQueryMode,
+	) -> Result<(
+		serde_json::Value,
+		Vec<aidash_domain::unconfirmed::Unconfirmed>,
+	)> {
+		let mut outer = self.access.write().await;
+		if outer.tx.is_active() {
+			outer.suspend().await?;
+		}
+		let result = async {
+			let mut access = access_for_run(store, &run.metadata(), true)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			memory_run_check(&mut access, &run.metadata()).await?;
+			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
+			lease.lists();
+			let result = crate::semantic::native_memory::run_source_query(
+				store, &mut lease, run, key, query, mode,
+			)
+			.await;
+			let left_out = lease.take_unconfirmed().into_entries();
+			lease
+				.finish(result)
+				.await
+				.map(|outcome| (outcome, left_out))
+		}
+		.await;
+		restore_outer(&mut outer, store, run, result).await
+	}
+
 	pub async fn memory_hydrate(
 		&self,
 		store: &Store,

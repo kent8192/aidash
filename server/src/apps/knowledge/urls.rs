@@ -6,6 +6,10 @@ use reinhardt::UnifiedRouter;
 pub fn url_patterns() -> UnifiedRouter {
 	UnifiedRouter::new().server(|server| {
 		server
+			.endpoint(super::views::memory::learning)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(super::views::memory::update_learning)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(super::views::memory::participants)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(super::views::memory::assign)

@@ -120,6 +120,25 @@ pub struct VersionRef {
 	pub paths: Vec<String>,
 }
 
+/// An immutable Drive snapshot member cited by Built-in Memory.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FileEvidence {
+	pub drive_id: Uuid,
+	pub version: i64,
+	pub entry_id: Uuid,
+	pub digest: String,
+}
+
+impl FileEvidence {
+	pub fn valid(&self) -> bool {
+		!self.drive_id.is_nil()
+			&& self.version > 0
+			&& !self.entry_id.is_nil()
+			&& self.digest.parse::<crate::capabilities::Digest>().is_ok()
+	}
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FileLocation {
@@ -170,6 +189,22 @@ mod tests {
 		assert!(reader.reads(false, "reports/output.txt"));
 		assert!(!reader.reads(true, "reports/output.txt"));
 		assert!(!reader.writes("reports/output.txt"));
+	}
+
+	#[test]
+	fn memory_file_proof_requires_a_canonical_digest_and_a_published_version() {
+		let mut proof = FileEvidence {
+			drive_id: Uuid::from_u128(1),
+			version: 2,
+			entry_id: Uuid::from_u128(3),
+			digest: "ab".repeat(32),
+		};
+		assert!(proof.valid());
+		proof.version = 0;
+		assert!(!proof.valid());
+		proof.version = 2;
+		proof.digest.make_ascii_uppercase();
+		assert!(!proof.valid());
 	}
 
 	#[test]

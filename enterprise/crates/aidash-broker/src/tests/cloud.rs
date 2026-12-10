@@ -608,6 +608,8 @@ async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_b
 		let mut maintenance = context.clone();
 		maintenance.run = None;
 		maintenance.maintenance = Some(purpose);
+		// Maintenance carries no Run pin; it follows the current local binding.
+		maintenance.provider_credential_id = None;
 		c.access
 			.resolve(&maintenance, Provider::Openrouter.base_url(), &source)
 			.await
@@ -636,6 +638,7 @@ async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_b
 	let mut mapped = context;
 	mapped.run = None;
 	mapped.maintenance = Some(MaintenancePurpose::MemoryRetrieval);
+	mapped.provider_credential_id = None;
 	mapped.tenant = "mapped-local".into();
 	c.access
 		.resolve(&mapped, Provider::Openrouter.base_url(), &source)
@@ -866,6 +869,7 @@ async fn runless_memory_inference_mints_exact_purposes_and_rebinds_per_call() {
 		let mut context = c.context.clone();
 		context.run = None;
 		context.maintenance = Some(purpose);
+		context.provider_credential_id = None;
 		let provider = aidash_integrations::inference::provider(
 			clients(reqwest::Client::new()),
 			c.config(),
@@ -898,6 +902,7 @@ async fn runless_memory_inference_mints_exact_purposes_and_rebinds_per_call() {
 	let mut context = c.context.clone();
 	context.run = None;
 	context.maintenance = Some(MaintenancePurpose::MemoryIndexing);
+	context.provider_credential_id = None;
 	let config = aidash_domain::semantic::EmbeddingConfig {
 		provider: "openrouter".into(),
 		endpoint: Provider::Openrouter.base_url().into(),

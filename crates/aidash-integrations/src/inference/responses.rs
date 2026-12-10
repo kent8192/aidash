@@ -366,6 +366,13 @@ impl ResponsesProvider {
 		// opaque Sticky-routing id (ADR 0115).
 		let session = super::routing_session(self.cache_salt.as_ref(), request)?;
 		let body = request_body(&self.config, request, salt.as_deref(), session.as_deref())?;
+		let (body, session) = super::closing_replay(
+			&self.config,
+			aidash_domain::model::WireApi::Responses,
+			body,
+			session,
+			progress,
+		)?;
 		let context = self.call_context(request.max_output_tokens, request.provider_tools.clone());
 		let source = self.source();
 		// OpenAI may reject an access token that has not expired; one
@@ -388,6 +395,12 @@ impl ResponsesProvider {
 			if let Some(session) = &session {
 				call = call.header("session-id", session);
 			}
+			progress.offer_request(
+				aidash_domain::model::WireApi::Responses,
+				&self.config.provider,
+				&body,
+				session.as_deref(),
+			);
 			let started = std::time::Instant::now();
 			let response = tokio::time::timeout(stall, call.json(&body).send())
 				.await
@@ -528,6 +541,13 @@ impl ResponsesProvider {
 		if streaming {
 			body["stream"] = json!(true);
 		}
+		let (body, session) = super::closing_replay(
+			&self.config,
+			aidash_domain::model::WireApi::Responses,
+			body,
+			session,
+			progress,
+		)?;
 		let access = self
 			.access
 			.resolve(&context, &self.config.endpoint, &self.source())
@@ -544,6 +564,12 @@ impl ResponsesProvider {
 		if !access.bearer.expose_secret().is_empty() {
 			call = call.bearer_auth(access.bearer.expose_secret());
 		}
+		progress.offer_request(
+			aidash_domain::model::WireApi::Responses,
+			&self.config.provider,
+			&body,
+			session.as_deref(),
+		);
 		let started = std::time::Instant::now();
 		let response = if streaming {
 			tokio::time::timeout(stall, call.send())

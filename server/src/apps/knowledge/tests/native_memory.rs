@@ -845,6 +845,8 @@ async fn wait_for_memory_unit_projection(store: &Store, id: Uuid) {
 #[case::accepted_lease_lost("accepted_lease_lost")]
 #[case::recall_read_revoked("recall_read_revoked")]
 #[case::unrelated_bank_denied("unrelated_bank_denied")]
+#[case::node_published("node_published")]
+#[case::node_published_denied("node_published_denied")]
 #[tokio::test]
 async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 	#[future] database: DatabaseFixture,
@@ -879,7 +881,8 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		65_536,
 	)
 	.await;
-	let unrelated_bank_denied = delivery == "unrelated_bank_denied";
+	let shared_denied = matches!(delivery, "unrelated_bank_denied" | "node_published_denied");
+	let different_thread = matches!(delivery, "node_published" | "node_published_denied");
 	let primary = builtin_memory();
 	let agent_ref = reference("a");
 	let authorization = Authorization {
@@ -944,8 +947,22 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 	wait_for_memory_unit_projection(&store, id).await;
 
 	let shared_unit = Uuid::now_v7();
-	if unrelated_bank_denied {
+	let shared_thread = if different_thread {
+		store
+			.create_thread(
+				&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+				"alice",
+				"Published transport memory",
+			)
+			.await
+			.unwrap()
+			.id
+	} else {
+		thread
+	};
+	if shared_denied || different_thread {
 		let shared = Bank {
+			thread: shared_thread,
 			participant: None,
 			..participant.bank.clone()
 		};
@@ -1096,7 +1113,7 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		.into_iter()
 		.find(|run| run.task_id == task.id)
 		.unwrap();
-	if delivery == "unrelated_bank_denied" {
+	if shared_denied {
 		let mut denied = policy.clone();
 		denied["policies"].as_array_mut().unwrap().push(json!({
 			"id":"deny-unrelated-bank","effect":"deny","subjects":{"any":true},
@@ -1113,6 +1130,7 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 			.await
 			.unwrap();
 		let denied_bank = Bank {
+			thread: shared_thread,
 			participant: None,
 			..participant.bank.clone()
 		};
@@ -1234,7 +1252,7 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		{
 			break;
 		}
-		if unrelated_bank_denied && !captured.lock().unwrap().is_empty() {
+		if (shared_denied || different_thread) && !captured.lock().unwrap().is_empty() {
 			break;
 		}
 		if (reflect && captured.lock().unwrap().len() > 1)
@@ -1250,7 +1268,7 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 			break;
 		}
 	}
-	if unrelated_bank_denied {
+	if shared_denied || different_thread {
 		let requests = captured.lock().unwrap().clone();
 		let accepted = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 		assert_eq!(
@@ -1267,15 +1285,12 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 			request.contains(primary_text),
 			"the selected fact must reach the model: {request}"
 		);
-		assert!(
-			!request.contains(shared_text),
-			"an unrelated denied bank must not be read: {request}"
-		);
 		assert_eq!(
-			requests[0]["snapshot"]["memory_recall"]["facts"][0]["id"],
-			json!(id)
+			request.contains(shared_text),
+			!shared_denied,
+			"only permitted Node-shared memory reaches inference: {request}"
 		);
-		let reads: Vec<Uuid> = aidash_server::database::native::query_scalar(
+		let mut reads: Vec<Uuid> = aidash_server::database::native::query_scalar(
 			&Query::select()
 				.column(Alias::new("unit_id"))
 				.from(Alias::new("memory_run_reads"))
@@ -1285,7 +1300,13 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		.scalar_all(f.store.pool.in_scope(&TEST_FIXTURE))
 		.await
 		.unwrap();
-		assert_eq!(reads, vec![id], "only the Run-start fact earns a full read");
+		reads.sort_unstable();
+		let mut expected = vec![id];
+		if !shared_denied {
+			expected.push(shared_unit);
+			expected.sort_unstable();
+		}
+		assert_eq!(reads, expected, "only delivered facts earn full reads");
 		drop(provider);
 		return;
 	}

@@ -103,6 +103,10 @@ async fn upstream(State(state): State<Arc<ProviderState>>, request: Request) -> 
 	}
 	Json(match path.as_str() {
 		"/api/v1/models/author/model/endpoints" => json!({"data":{"architecture":{"input_modalities":["text","image"]},"endpoints":[{"tag":"vendor/route","context_length":131072}]}}),
+		"/api/v1/models/user" => json!({"data":[
+			{"id":"author/model","supported_parameters":["structured_outputs"]},
+			{"id":"other/private-model","supported_parameters":[]}
+		]}),
 		"/api/v1/endpoints/zdr" => json!({"data":[
 			{"model_id":"author/model","tag":"vendor/route","safety_retention":false},
 			{"model_id":"author/model","tag":"other/kept","safety_retention":true},
@@ -272,6 +276,32 @@ async fn discovery_accepts_validated_model_paths_and_rejects_other_signed_models
 		assert_eq!(f.provider.calls.load(Ordering::SeqCst), calls);
 		assert_eq!(f.source.reads.load(Ordering::SeqCst), reads);
 	}
+}
+
+#[tokio::test]
+async fn memory_retention_discovery_returns_only_the_signed_model() {
+	let f = Fixture::new().await;
+	let uri = "/api/v1/models/user";
+	let mut claims = f.claims();
+	claims.ops = vec![Operation::Discovery];
+	claims.max_output_tokens = 1;
+	let refused = f.request(&claims, "GET", uri, Value::Null).await;
+	assert_eq!(refused.status(), 403);
+	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
+	claims.sub = TokenSubject::Maintenance {
+		maintenance: aidash_capability::Maintenance::MemoryRetention,
+		tenant: claims.tenant.clone(),
+	};
+	let admitted = f.request(&claims, "GET", uri, Value::Null).await;
+	assert_eq!(admitted.status(), 200);
+	assert_eq!(
+		json_body(admitted).await,
+		json!({"data":[{"id":"author/model","supported_parameters":["structured_outputs"]}]})
+	);
+	claims.model = "other/absent".into();
+	let absent = f.request(&claims, "GET", uri, Value::Null).await;
+	assert_eq!(absent.status(), 200);
+	assert_eq!(json_body(absent).await, json!({"data":[]}));
 }
 
 #[tokio::test]

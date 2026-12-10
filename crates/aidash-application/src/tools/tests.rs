@@ -350,6 +350,7 @@ async fn builtin_memory_failures_are_tool_data(mut fixture: Fixture) {
 #[case("memory_recall", json!({"text":"question","kinds":[],"max_tokens":100.0}), "/max_tokens")]
 #[case("memory_reflect", json!({"text":"question","kinds":[],"max_tokens":100,"time":{"start":false,"end":"2026-11-30T00:00:00Z"}}), "/time/start")]
 #[case("memory_reflect", json!({"text":"question","kinds":[],"max_tokens":100,"time":{"start":"invalid-date","end":"2026-11-30T00:00:00Z"}}), "/time/start")]
+#[case("memory_repl", json!({"code":"list(); delete()", "max_tokens":100}), "memory_repl accepts")]
 #[tokio::test]
 async fn memory_argument_errors_are_rejected_before_dispatch(
 	mut fixture: Fixture,

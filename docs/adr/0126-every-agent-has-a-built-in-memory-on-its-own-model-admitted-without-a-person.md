@@ -67,3 +67,40 @@ A live comparison chose this over withdrawing the facts. DeepSeek V4.1 Flash, wi
 - **Withdraw facts one hop away.** Poisoned facts two hops away survived (4 of 5 invoice answers poisoned), and the true facts of the first hop were lost.
 - **Withdraw transitively.** Removes the poison, but also every unrelated fact the same Task executions learned.
 - **Stop Task executions that read the deleted fact.** Built-in Memory failures are tool errors, not stops (above). A notice lets the execution re-check its own work.
+
+## Amendment (2026-12-06): Closing Extraction learns from the Journal at Run end (#1205)
+
+"Facts are extracted from them [offloaded results]" no longer bounds what Built-in
+Memory learns. Whether a Run learned a fact depended on context pressure: a large
+window, or a Run that finished in a few steps, learned little or nothing
+([#1205](https://github.com/kent8192/aidash/issues/1205)). Offload-time extraction
+stays, because a running Run can recall its own facts (`units.rs`), but it is no
+longer the only source.
+
+- When a Run reaches `COMPLETED` or `FAILED`, Closing Extraction extracts the part
+  of the Context Journal that offload-time extraction has not covered. A person's
+  `CANCELLED` Run is not a source. The job is enqueued at the terminal transition;
+  the durable discovery sweep is only a fallback.
+- It replays the Run's last accepted inference request byte for byte and appends
+  one user message asking for facts. The replayed prefix is the system prompt with
+  its salt, every tool definition, the messages, `session_id` and the cache
+  markers, so the prefix holds exactly the part not yet extracted and the request
+  hits the provider prompt cache. An offloaded result appears there only as a
+  marker. When the retained request is gone, the equivalent request is rebuilt
+  from the Journal and sent without a cache hit.
+- The final Model Turn is a source; the Task title and description guide what
+  matters but are never evidence alone. Error results, `memory_*` and `journal_*`
+  results, and results of external MCP invocations are excluded. The replayed
+  prefix is not edited: the appended instruction says to skip those results, and
+  validation drops any fact whose cited revision points at one. A final Model
+  Turn that cites none of them is still learned.
+- Each call returns at most 16 facts and says whether more remain; a continuation
+  replays the same prefix, at most four calls. Each fact cites the Journal
+  revision of the result it came from, or the range of the final answer, and
+  validation accepts a cited range contained in the supplied ranges.
+- This does not change what offload-time extraction sends: it never replays a
+  request, and a `FAILED` Run's Closing Extraction replays the last accepted
+  attempt only.
+
+[ADR 0187](0187-built-in-memory-learns-from-versioned-sources-and-shares-facts-within-a-node.md)
+extends this with learning from versioned sources and Node sharing.

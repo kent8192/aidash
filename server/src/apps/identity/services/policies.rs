@@ -1207,6 +1207,13 @@ impl PolicyAdministration {
 				input.node.as_str(),
 			)
 			.await?;
+			crate::apps::knowledge::services::memory_learning::provision_requested_role(
+				&mut access,
+				&f,
+				&input.node,
+				&input.root,
+			)
+			.await?;
 			let current = request_review_for(
 				&mut access,
 				&f.store,

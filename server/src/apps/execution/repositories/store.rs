@@ -3508,6 +3508,9 @@ impl Store {
 		};
 		tx.commit().await?;
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
+		crate::apps::knowledge::repositories::engine_jobs::closing::scheduled_after_terminal(
+			self, &saved,
+		);
 		Ok(saved)
 	}
 	/// Lease-fenced Context Projection save. New Context Journal entries are

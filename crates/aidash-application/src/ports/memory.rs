@@ -51,6 +51,27 @@ pub trait MemoryScope: Send {
 	async fn recall_snapshot(&mut self, bank: &Bank, limit: usize) -> Result<Snapshot> {
 		self.snapshot(bank, limit).await
 	}
+	/// Inspect an exact Unit, even if it is outside the first page.
+	async fn lookup_snapshot(&mut self, bank: &Bank, id: Uuid, limit: usize) -> Result<Snapshot> {
+		let mut snapshot = self.recall_snapshot(bank, limit).await?;
+		snapshot.units.retain(|unit| unit.id == id);
+		Ok(snapshot)
+	}
+	/// Restrict currently authorized results by their verified source associations.
+	async fn filter_sources(
+		&mut self,
+		units: &[Unit],
+		filter: &SourceFilter,
+	) -> Result<std::collections::BTreeSet<Uuid>> {
+		if filter.run.is_some() || filter.user.is_some() {
+			return Err(crate::Error::Forbidden);
+		}
+		Ok(units
+			.iter()
+			.filter(|unit| filter.thread.is_none_or(|id| unit.bank.thread == id))
+			.map(|unit| unit.id)
+			.collect())
+	}
 	/// Independently bounded and explicitly authorized dormant-only snapshot.
 	async fn dormant_snapshot(&mut self, _bank: &Bank, _limit: usize) -> Result<Snapshot> {
 		Err(crate::Error::Forbidden)
@@ -71,6 +92,10 @@ pub trait MemoryScope: Send {
 		_units: &[Unit],
 	) -> Result<std::collections::BTreeMap<Uuid, f64>> {
 		Ok(std::collections::BTreeMap::new())
+	}
+	/// Identify authorized corrections within the already selected recall candidates.
+	async fn corrections(&mut self, _units: &[Unit]) -> Result<std::collections::BTreeSet<Uuid>> {
+		Ok(std::collections::BTreeSet::new())
 	}
 	/// Current-generation embedding vectors of already authorized Units, for diversification.
 	/// A Unit whose vector is missing or stale is omitted; callers must treat that as

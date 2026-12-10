@@ -355,7 +355,7 @@ pub(crate) fn selected_providers(
 	})
 }
 
-async fn bound_credential_id(
+pub(crate) async fn bound_credential_id(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	provider: &str,

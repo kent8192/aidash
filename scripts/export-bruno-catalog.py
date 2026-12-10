@@ -26,6 +26,8 @@ REGISTRATION_KEYS = NODE_PATH + "/registration-keys"
 # Only reviewed dispatch metadata for source-defined additions.
 # These entries cannot include a route absent from the saved native inventory.
 ADDITIONS = {
+    ("GET", "/api/threads/{thread}/memory/learning"): ("memory-learning-read", "server/src/apps/knowledge/views/memory.rs"),
+    ("PUT", "/api/threads/{thread}/memory/learning"): ("memory-learning-update", "server/src/apps/knowledge/views/memory.rs"),
     ("GET", "/api/executions/{id}/external-agent-history"): ("external-agent-history", "execution/external_agent_history"),
     ("GET", "/api/executions/{id}/external-agent-history/{exchange}"): ("external-agent-history-get", "execution/external_agent_history"),
     ("PUT", "/api/executions/{id}/external-agent-history/{exchange}"): ("external-agent-history-put", "execution/external_agent_history"),

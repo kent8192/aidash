@@ -22,6 +22,7 @@ pub enum Mode {
 	Retain,
 	RunCandidate,
 	OffloadedRange,
+	VersionedSource,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
