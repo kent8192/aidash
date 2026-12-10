@@ -10,9 +10,10 @@ fn compact(schema: &serde_json::Value) -> String {
 /// The descriptions below carry the schemas the checks validate against, so
 /// the Conductor sees exactly the form the host enforces.
 static TOPOLOGY_CHECK: LazyLock<String> = LazyLock::new(|| {
+	// A Task plan's schema already defines the Topology, so one copy serves both
+	// documents and keeps the description inside the tool schema budget.
 	format!(
-		"Check a Topology against this Node and requester's authority. Set task_plan to validate a proposal containing Tasks and their Topologies. The document is JSON text. Topology JSON Schema: {} Task plan JSON Schema (task_plan true): {}",
-		compact(aidash_domain::topology::schema()),
+		"Check a Topology against this Node and requester's authority. The document is JSON text. Set task_plan to true to use the Task plan JSON Schema below. For a standalone Topology, use its $defs.Topology definition and resolve references against the same schema. {}",
 		compact(aidash_domain::topology::task_plan::schema()),
 	)
 });
@@ -128,10 +129,7 @@ mod tests {
 			.map(|tool| (tool.name, tool.description))
 			.collect();
 		for (name, expected) in [
-			(
-				"topology_check",
-				vec![topology::schema(), task_plan::schema()],
-			),
+			("topology_check", vec![task_plan::schema()]),
 			("topology_apply", vec![topology::schema()]),
 			("task_plan_apply", vec![task_plan::change_schema()]),
 		] {
@@ -145,6 +143,47 @@ mod tests {
 			assert_eq!(found.len(), expected.len(), "{name}");
 			for (found, expected) in found.iter().zip(expected) {
 				assert_eq!(found, expected, "{name}");
+			}
+		}
+	}
+
+	#[test]
+	fn topology_check_reuses_the_standalone_topology_schema() {
+		let plan = task_plan::schema();
+		let mut standalone = topology::schema().as_object().unwrap().clone();
+		standalone.remove("$schema");
+		standalone.remove("title");
+		let definitions = standalone.remove("$defs").unwrap();
+
+		assert_eq!(
+			plan["$defs"]["Topology"],
+			serde_json::Value::Object(standalone)
+		);
+		for (name, definition) in definitions.as_object().unwrap() {
+			assert_eq!(&plan["$defs"][name], definition, "{name}");
+		}
+	}
+
+	#[test]
+	fn the_embedded_schemas_fit_the_default_tool_schema_budget() {
+		for name in ["topology_check", "topology_apply", "task_plan_apply"] {
+			let tool = builtins().find(|tool| tool.name == name).unwrap();
+			let schemas = embedded(tool.description);
+			println!(
+				"{name}: schema {} B, description {} B",
+				compact(&schemas[0]).len(),
+				tool.description.len()
+			);
+			for (kind, spec) in [
+				("declaration", tool.declaration()),
+				("model specification", tool.specification()),
+			] {
+				let bytes = aidash_domain::exposure::tool_bytes(&spec).unwrap();
+				println!("{name}: {kind} {bytes} B");
+				assert!(
+					bytes <= aidash_domain::exposure::DEFAULT_SCHEMA_BYTES,
+					"{name} {kind} needs {bytes} B"
+				);
 			}
 		}
 	}
