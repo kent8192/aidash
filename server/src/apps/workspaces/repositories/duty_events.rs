@@ -141,7 +141,7 @@ pub(crate) async fn publish_webhook_version(
 		.table(Alias::new("duty_triggers"))
 		.value(Alias::new("webhook_secret_version"), version.to_owned())
 		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-		.and_where(Expr::col("id").eq(trigger))
+		.and_where(Expr::col("id").eq(Expr::value(trigger)))
 		.build(PostgresQueryBuilder);
 	TransactionExecutor::execute(tx, &sql, convert_values(values))
 		.await
