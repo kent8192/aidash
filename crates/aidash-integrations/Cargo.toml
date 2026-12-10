@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+x509-parser = "0.18"
 rcgen = { version = "0.14", optional = true }
 tokio-rustls = { version = "0.26", features = ["ring"], optional = true }
 tempfile = { version = "3", optional = true }

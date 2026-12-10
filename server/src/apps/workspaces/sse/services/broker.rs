@@ -44,6 +44,9 @@ impl Service {
 				let (address, options) =
 					crate::bus::connection_options(url, options).map_err(|_| ())?;
 				let client = options.connect(address).await.map_err(|_| ())?;
+				aidash_integrations::nats::connection::verify(&client)
+					.await
+					.map_err(|_| ())?;
 				let messages = client.subscribe(subject.clone()).await.map_err(|_| ())?;
 				client.flush().await.map_err(|_| ())?;
 				Ok::<_, ()>((client, messages))
@@ -65,20 +68,25 @@ impl Service {
 					"SSE notification subscription ready; reconciling connected streams"
 				);
 				delay = Duration::from_millis(250);
+				let retire = tokio::time::sleep(
+					aidash_integrations::nats::connection::connection_lifetime(),
+				);
+				tokio::pin!(retire);
 				loop {
 					if *failed.borrow() || *stopping.borrow() || *local_stopping.borrow() {
 						break;
 					}
 					tokio::select! {
-						biased;
-						_ = crate::lifecycle::stopped(&mut stopping) => break,
-						_ = crate::lifecycle::stopped(&mut local_stopping) => break,
-						_ = failed.changed() => break,
-						message = messages.next() => {
-							let Some(message) = message else { break; };
-							self.hint(&message.payload, node);
-						}
-					}
+										   biased;
+										   _ = crate::lifecycle::stopped(&mut stopping) => break,
+										   _ = crate::lifecycle::stopped(&mut local_stopping) => break,
+										   _ = failed.changed() => break,
+					_ = &mut retire => break,
+										   message = messages.next() => {
+											   let Some(message) = message else { break; };
+											   self.hint(&message.payload, node);
+										   }
+									   }
 				}
 			}
 			if self.inner.counts.ready.swap(false, Ordering::Relaxed) {

@@ -214,6 +214,9 @@ pub enum Publish {
 
 #[async_trait]
 pub trait ActivationTransport: Send + Sync {
+	fn rotation_due(&self) -> bool {
+		false
+	}
 	fn disconnected(&self) -> bool;
 	fn connected(&self) -> bool;
 	async fn publish(&self, envelope: &Envelope, epoch: i64) -> Result<Publish>;

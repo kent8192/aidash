@@ -366,6 +366,7 @@ dependencies = [
  "tracing-opentelemetry",
  "url",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]
