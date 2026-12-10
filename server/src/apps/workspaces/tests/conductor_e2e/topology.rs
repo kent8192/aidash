@@ -1760,22 +1760,15 @@ async fn latest_topology_pins_the_current_stable_carried_approval(
 		)
 		.await;
 		assert_eq!(status, 200, "{response}");
-		if version == "1.1.0" {
-			assert!(
-				response["carry_results"]
-					.as_array()
-					.unwrap()
-					.iter()
-					.any(|result| result["carried"] == true),
-				"{response}"
-			);
-		} else {
-			let (status, approval) = common::post(
-				&scenario.app, &scenario.token,"/api/authorization/acme/catalog/approvals",
-				json!({"node":node,"approvals":[{"entry":{"id":"research","version":version},"expected_revision":0,"enabled":true}]}),
-			).await;
-			assert_eq!(status, 200, "{approval}");
-		}
+		assert!(
+			response["carry_results"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|result| result["node"].as_str() == Some(node.as_str())
+					&& result["carried"] == true),
+			"{response}"
+		);
 	}
 	assert_eq!(
 		scenario.card().await["topology"]["document"]["participants"][0]["agent"],

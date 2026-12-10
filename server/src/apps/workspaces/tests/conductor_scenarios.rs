@@ -601,16 +601,7 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 	let scenario = Scenario::open(
 		&fixture,
 		false,
-		vec![
-			call("agent_discover", json!({})),
-			call("goal_propose", json!({"goal":"Check the report."})),
-			call("topology_apply", json!({"document":document().to_string()})),
-			call("work_handoff", json!({"instruction":"Check the report."})),
-			call(
-				"human_request",
-				json!({"kind":"QUESTION","prompt":"Which report?"}),
-			),
-		],
+		vec![call("capability_search", json!({"query":"agent_discover"}))],
 	)
 	.await;
 	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
@@ -640,21 +631,15 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 	)
 	.await
 	.unwrap();
-	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut specialist = scenario
-		.runtime
-		.registry
-		.get(&tenant, "research", "1.0.0")
-		.await
-		.unwrap();
-	specialist.id = "sibling-specialist".into();
-	specialist.capabilities = vec!["sibling-specialty".into()];
-	specialist.binding_normalization = None;
 	let (status, registered) = common::post(
 		&scenario.app,
 		&scenario.token,
 		"/api/registry",
-		json!(specialist),
+		json!({
+			"id":"sibling-specialist","version":"1.0.0","kind":"agent",
+			"name":{"en":"Sibling specialist"},"description":{"en":"Sibling discovery fixture"},
+			"capabilities":["sibling-specialty"],"config":{"instructions":"Inspect the report."}
+		}),
 	)
 	.await;
 	assert_eq!(status, 200, "{registered}");
@@ -691,22 +676,49 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 		"resources":{"kinds":["node"],"ids":[sibling["address"]]}
 	}));
 	common::replace_policy(&scenario.runtime.store, "acme", policy).await;
-	{
-		let mut responses = scenario.responses.lock().unwrap();
-		responses.insert(
-			1,
-			call("agent_discover", json!({"node":sibling["address"]})),
-		);
-		responses.insert(
-			2,
-			call(
-				"agent_discover",
-				json!({
-					"node":sibling["address"],"capability":"sibling-specialty"
-				}),
-			),
-		);
-	}
+	let run = scenario
+		.advance_until(|run| {
+			run.context.events().any(|event| {
+				matches!(event,
+				aidash_domain::context::ContextEvent::Tool { call, .. }
+					if call.name == "capability_search")
+			})
+		})
+		.await;
+	let discovery_tool = run
+		.context
+		.events()
+		.find_map(|event| match event {
+			aidash_domain::context::ContextEvent::Tool { call, result }
+				if call.name == "capability_search" =>
+			{
+				result["results"]
+					.as_array()?
+					.iter()
+					.find(|item| item["alias"] == "agent_discover")
+			}
+			_ => None,
+		})
+		.expect("agent_discover appears in the Conductor capability search");
+	scenario.responses.lock().unwrap().extend([
+		call(
+			"capability_load",
+			json!({"alias":discovery_tool["alias"],"digest":discovery_tool["digest"]}),
+		),
+		call("agent_discover", json!({})),
+		call("agent_discover", json!({"node":sibling["address"]})),
+		call(
+			"agent_discover",
+			json!({"node":sibling["address"],"capability":"sibling-specialty"}),
+		),
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call("topology_apply", json!({"document":document().to_string()})),
+		call("work_handoff", json!({"instruction":"Check the report."})),
+		call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Which report?"}),
+		),
+	]);
 
 	let run = scenario.until(RunPhase::Waiting).await;
 	let discoveries = run
@@ -724,7 +736,7 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 	let home =
 		NodeAddress::derived(scenario.runtime.config.deployment.as_str(), "acme").to_string();
 	let [local, targeted, specialty] = discoveries.as_slice() else {
-		panic!("Expected two discovery results, got {discoveries:?}");
+		panic!("Expected three discovery results, got {discoveries:?}");
 	};
 	for (discovery, expected_node) in [(local, json!(home)), (targeted, sibling["address"].clone())]
 	{
