@@ -302,6 +302,11 @@ pub const TABLES: &[Table] = &[
 		"bootstrap_deployment_administrator_reservations",
 		DeploymentWide,
 	),
+	table(
+		"identity",
+		"deployment_administrator_tokens",
+		DeploymentWide,
+	),
 	// Deployment Administrator grants
 	table(
 		"identity",

@@ -1,4 +1,4 @@
-use super::{bearer, browser_deployment_administrator_allowed};
+use super::{bearer, deployment_administrator_allowed};
 use http::Method;
 use rstest::rstest;
 
@@ -45,7 +45,7 @@ fn browser_deployment_administrator_writes_only_on_administered_routes(
 	#[case] permitted: bool,
 ) {
 	assert_eq!(
-		browser_deployment_administrator_allowed(&Method::POST, path),
+		deployment_administrator_allowed(&Method::POST, path),
 		permitted
 	);
 }
@@ -68,7 +68,7 @@ fn browser_deployment_administrator_run_writes_preserve_management_without_subje
 		.unwrap();
 
 	assert_eq!(
-		browser_deployment_administrator_allowed(&request.method, request.uri.path()),
+		deployment_administrator_allowed(&request.method, request.uri.path()),
 		permitted
 	);
 }

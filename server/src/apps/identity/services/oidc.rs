@@ -360,10 +360,31 @@ pub fn csrf_allowed<'a>(
 pub struct BrowserOrigin {
 	pub identity_id: Uuid,
 	pub mapping_id: Option<Uuid>,
-	pub(crate) session: identity::HttpSession,
+	pub(crate) credential: OriginCredential,
+}
+
+#[derive(Clone)]
+pub(crate) enum OriginCredential {
+	Session(identity::HttpSession),
+	HostToken(Vec<u8>),
 }
 
 impl BrowserOrigin {
+	pub(crate) fn host_token(identity_id: Uuid, hash: Vec<u8>) -> Self {
+		Self {
+			identity_id,
+			mapping_id: None,
+			credential: OriginCredential::HostToken(hash),
+		}
+	}
+
+	pub(crate) fn session(&self) -> Result<&identity::HttpSession> {
+		match &self.credential {
+			OriginCredential::Session(session) => Ok(session),
+			OriginCredential::HostToken(_) => Err(Error::Forbidden),
+		}
+	}
+
 	/// A browser session acting without a Mapping: as a Deployment
 	/// Administrator, whose grant [`Self::require_deployment_administrator`]
 	/// checks, or as the External Identity itself.
@@ -374,7 +395,7 @@ impl BrowserOrigin {
 		Self {
 			identity_id: session.identity_id(),
 			mapping_id: None,
-			session: http_session(config, session),
+			credential: OriginCredential::Session(http_session(config, session)),
 		}
 	}
 }
@@ -466,7 +487,7 @@ async fn actor_from_headers_with_recheck(
 			BrowserOrigin {
 				identity_id: session.identity_id(),
 				mapping_id: None,
-				session: http_session,
+				credential: OriginCredential::Session(http_session),
 			},
 		));
 	}
@@ -562,15 +583,13 @@ pub async fn authorize_mapping(
 	}
 }
 
-/// `/api/dashboard` routes admit only Deployment Administrators: the bearer token or a browser
-/// session holding a Deployment Administrator grant.
+/// The authenticated administrator whose identity is recorded by dashboard writes.
 fn deployment_administrator_actor(
 	origin: Option<BrowserOrigin>,
-) -> crate::apps::identity::models::AdministrationActor {
-	use crate::apps::identity::models::AdministrationActor;
-	origin.map_or(
-		AdministrationActor::DeploymentAdministratorBearer,
-		|origin| AdministrationActor::DeploymentAdministrator {
+) -> Result<crate::apps::identity::models::AdministrationActor> {
+	let origin = origin.ok_or(Error::Forbidden)?;
+	Ok(
+		crate::apps::identity::models::AdministrationActor::DeploymentAdministrator {
 			identity: origin.identity_id,
 		},
 	)
@@ -1114,7 +1133,7 @@ impl DashboardSessions {
 		input: Approval,
 	) -> Result<ApprovedMapping> {
 		validate(&input)?;
-		let actor = deployment_administrator_actor(actor);
+		let actor = deployment_administrator_actor(actor)?;
 		let approve = || {
 			DashboardRegistrationRequest::approve(
 				&self.runtime.store.pool,
@@ -1161,7 +1180,7 @@ impl DashboardSessions {
 		DashboardRegistrationRequest::reject(
 			&self.runtime.store.pool,
 			id,
-			&deployment_administrator_actor(actor),
+			&deployment_administrator_actor(actor)?,
 			idle_seconds,
 		)
 		.await
@@ -1174,7 +1193,7 @@ impl DashboardSessions {
 		DashboardIdentity::erase_display(
 			&self.runtime.store.pool,
 			id,
-			deployment_administrator_actor(actor).decision_actor(),
+			deployment_administrator_actor(actor)?.decision_actor(),
 		)
 		.await
 	}
@@ -1210,7 +1229,7 @@ impl DashboardSessions {
 		input: MappingRevision,
 	) -> Result<http::StatusCode> {
 		validate(&input)?;
-		let actor = deployment_administrator_actor(actor);
+		let actor = deployment_administrator_actor(actor)?;
 		DashboardMapping::disable(
 			&self.runtime.store.pool,
 			id,
@@ -1353,52 +1372,70 @@ impl BrowserOrigin {
 		if self.mapping_id.is_some() {
 			return Err(Error::Forbidden);
 		}
-		// Deployment Administrator grant writes lock the identity before the grant. Retain that
-		// order, followed by the session, through the Marketplace commit.
-		let mut query = Query::select();
-		query
-			.columns(["issuer", "last_valid_at", "disabled_at"].map(Alias::new))
-			.from(Alias::new("dashboard_identities"))
-			.and_where(
-				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id")))
-					.eq(Expr::cust("$1")),
-			);
-		if lock {
-			query.lock(LockType::Share);
-		}
-		let status = crate::database::native::query_as(&query.to_string(PostgresQueryBuilder))
-			.columns(&["issuer", "last_valid_at", "disabled_at"])
-			.bind(self.identity_id)
-			.fetch_optional(&mut *tx)
-			.await?;
-		if self.session.common_authority.is_some() {
-			if !matches!(status, Some((_, _, None))) {
-				return Err(Error::Forbidden);
+		let (status, revision) = deployment_administrator_grant(tx, self.identity_id, lock).await?;
+		match &self.credential {
+			OriginCredential::Session(session) => {
+				if session.common_authority.is_some() {
+					if status.2.is_some() {
+						return Err(Error::Forbidden);
+					}
+				} else {
+					identity::validate_dashboard_status(Some(status))?;
+				}
+				session.current(tx, lock).await
 			}
-		} else {
-			identity::validate_dashboard_status(status)?;
+			OriginCredential::HostToken(hash) => {
+				if status.2.is_some() {
+					return Err(Error::Forbidden);
+				}
+				super::deployment_administrator_token::current(
+					tx,
+					hash,
+					self.identity_id,
+					revision,
+					lock,
+				)
+				.await
+			}
 		}
-		let mut query = Query::select();
-		query
-			.column(Alias::new("enabled"))
-			.from(Alias::new("dashboard_deployment_administrator_grants"))
-			.and_where(
-				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("identity_id")))
-					.eq(Expr::cust("$1")),
-			);
-		if lock {
-			query.lock(LockType::Share);
-		}
-		let enabled: Option<bool> =
-			crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))
-				.bind(self.identity_id)
-				.scalar_optional(&mut *tx)
-				.await?;
-		if enabled != Some(true) {
-			return Err(Error::Forbidden);
-		}
-		self.session.current(tx, lock).await
 	}
+}
+
+/// Grant mutations lock the identity before the grant. Credential checks
+/// retain that order and hold the shared locks through protected writes.
+pub(crate) async fn deployment_administrator_grant<E: TransactionExecutor + ?Sized>(
+	tx: &mut E,
+	identity: Uuid,
+	lock: bool,
+) -> Result<(identity::IdentityValidity, i64)> {
+	let mut query = Query::select();
+	query
+		.columns(["issuer", "last_valid_at", "disabled_at"].map(Alias::new))
+		.from(Alias::new("dashboard_identities"))
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::cust("$1")));
+	if lock {
+		query.lock(LockType::Share);
+	}
+	let status = crate::database::native::query_as(&query.to_string(PostgresQueryBuilder))
+		.columns(&["issuer", "last_valid_at", "disabled_at"])
+		.bind(identity)
+		.fetch_optional(&mut *tx)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	let mut query = Query::select();
+	query
+		.column(Alias::new("revision"))
+		.from(Alias::new("dashboard_deployment_administrator_grants"))
+		.and_where(Expr::cust("identity_id = $1 AND enabled"));
+	if lock {
+		query.lock(LockType::Share);
+	}
+	let revision = crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))
+		.bind(identity)
+		.scalar_optional(tx)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	Ok((status, revision))
 }
 
 use reinhardt::db::backends::TransactionExecutor;

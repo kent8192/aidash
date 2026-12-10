@@ -108,15 +108,12 @@ impl Tenants {
 	/// such as a Subject Credential, is refused. A browser session's origin is
 	/// returned with it: the creation transaction rechecks the session, and a
 	/// Deployment Administrator's grant, under lock.
-	async fn creator(&self, headers: &HeaderMap) -> Result<(Creator, Option<BrowserOrigin>)> {
+	async fn creator(&self, headers: &HeaderMap) -> Result<(Creator, BrowserOrigin)> {
 		let f = &self.runtime;
 		let desktop = crate::apps::identity::repositories::desktop::access_token(headers).is_some();
 		if !desktop && let Some(token) = bearer(headers) {
-			return if crate::config::same_secret(token, &f.config.api_token) {
-				Ok((Creator::DeploymentAdministrator(None), None))
-			} else {
-				Err(Error::Forbidden)
-			};
+			let origin = super::deployment_administrator_token::origin(f, token).await?;
+			return Ok((Creator::DeploymentAdministrator(origin.identity_id), origin));
 		}
 		let config = required_config(f)?;
 		let session = session_from_headers(f, headers).await?;
@@ -129,13 +126,13 @@ impl Tenants {
 			.and_then(|value| value.to_str().ok());
 		if context == Some("deployment_administrator") {
 			return Ok((
-				Creator::DeploymentAdministrator(Some(identity)),
-				Some(BrowserOrigin::unmapped(config, &session)),
+				Creator::DeploymentAdministrator(identity),
+				BrowserOrigin::unmapped(config, &session),
 			));
 		}
 		Ok((
 			Creator::Identity(identity),
-			Some(BrowserOrigin::unmapped(config, &session)),
+			BrowserOrigin::unmapped(config, &session),
 		))
 	}
 
@@ -156,7 +153,7 @@ impl Tenants {
 				// As at the authenticated write boundary, the identity, grant and
 				// session stay share-locked until the Tenant exists: a revocation
 				// committing meanwhile waits, or is seen here.
-				if let (Creator::DeploymentAdministrator(_), Some(origin)) = (creator, &origin) {
+				if let Creator::DeploymentAdministrator(_) = creator {
 					origin.require_deployment_administrator(tx, true).await?;
 				}
 				if let Creator::Identity(identity) = creator {
@@ -181,9 +178,7 @@ impl Tenants {
 					}
 					// The session, after the identity as at the write boundary:
 					// a logout committing meanwhile waits, or is seen here.
-					if let Some(origin) = &origin {
-						origin.session.current(tx, true).await?;
-					}
+					origin.session()?.current(tx, true).await?;
 					let now = database_time(tx).await?;
 					let (recent, total) = tenants::creations(tx, identity, now).await?;
 					tenancy::check_creation(&f.config.tenancy, now, &recent, total)
@@ -258,7 +253,7 @@ impl Tenants {
 			&f.store.pool,
 			f.config.deployment.as_str(),
 			identity,
-			&origin.session,
+			origin.session()?,
 		)
 		.await?
 		.into())

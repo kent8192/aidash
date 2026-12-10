@@ -55,7 +55,7 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// writes on routes the boundary admits administrators to (`administered()` and
 /// `deployment_administrator()`); Tenant content is refused by the boundary
 /// itself, so nothing here grants Tenant authority (#484, #301).
-pub(crate) fn browser_deployment_administrator_allowed(method: &Method, path: &str) -> bool {
+pub(crate) fn deployment_administrator_allowed(method: &Method, path: &str) -> bool {
 	if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
 		return true;
 	}

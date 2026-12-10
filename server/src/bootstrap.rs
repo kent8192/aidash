@@ -61,6 +61,7 @@ pub fn management_commands() -> reinhardt::commands::CommandRegistry {
 	));
 	registry.register_capability(Box::new(
 		crate::apps::identity::services::subject_credential_command::Command,
+		crate::apps::identity::services::deployment_administrator_token::Command,
 	));
 	registry.register_capability(Box::new(
 		crate::apps::identity::services::provider_credential_command::Command,
