@@ -408,17 +408,43 @@ impl ActivePlan {
 	}
 }
 
-pub fn decode(input: &str) -> Result<TaskPlan, Violation> {
+/// Decode a Task plan. A plan whose Topologies do not fit their schema names
+/// each misplaced field under `/tasks/<index>/topology`, as a lone Topology
+/// would: serde alone reports only that an untagged choice did not match.
+pub fn decode(input: &str) -> Result<TaskPlan, Vec<Violation>> {
 	if input.len() > MAX_DOCUMENT_BYTES {
-		return Err(Violation::new(
+		return Err(vec![Violation::new(
 			Rule::Form,
 			"document_size",
 			"",
 			"Shorten the Task plan to at most 256 KiB of UTF-8 JSON.",
-		));
+		)]);
 	}
-	serde_json::from_str(input)
-		.map_err(|error| Violation::new(Rule::Form, "task_plan_document", "", error.to_string()))
+	serde_json::from_str(input).map_err(|error| {
+		let mut violations = Vec::new();
+		if error.is_data()
+			&& let Ok(value) = serde_json::from_str::<serde_json::Value>(input)
+			&& let Some(tasks) = value.get("tasks").and_then(serde_json::Value::as_array)
+		{
+			for (index, task) in tasks.iter().enumerate() {
+				if let Some(topology) = task.get("topology").filter(|t| !t.is_null()) {
+					violations.extend(super::form::explain(topology).into_iter().map(|mut v| {
+						v.path = format!("/tasks/{index}/topology{}", v.path);
+						v
+					}));
+				}
+			}
+		}
+		if violations.is_empty() {
+			violations.push(Violation::new(
+				Rule::Form,
+				"task_plan_document",
+				"",
+				error.to_string(),
+			));
+		}
+		violations
+	})
 }
 
 /// Check containment and dependencies independently. Containment determines

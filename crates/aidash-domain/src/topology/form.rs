@@ -15,6 +15,11 @@ fn property_path(path: &str, name: &str) -> String {
 	format!("{path}/{}", name.replace('~', "~0").replace('/', "~1"))
 }
 
+/// Whether `e` concerns the same value as the alternatives `of` chooses between.
+fn at(e: &ValidationError<'_>, of: &ValidationError<'_>) -> bool {
+	e.instance_path == of.instance_path
+}
+
 fn describe(error: &ValidationError<'_>, out: &mut Vec<Violation>) {
 	let path = error.instance_path.to_string();
 	match &error.kind {
@@ -39,18 +44,36 @@ fn describe(error: &ValidationError<'_>, out: &mut Vec<Violation>) {
 			));
 		}
 		ValidationErrorKind::AnyOf { context } | ValidationErrorKind::OneOfNotValid { context } => {
-			// Ignore alternative variants whose discriminating key is absent.
-			// Exactly one matching branch can explain the author's object.
-			let mut matches = context.iter().filter(|branch| {
-				!branch.iter().any(|e| {
-					if e.instance_path != error.instance_path {
-						return false;
-					}
-					matches!(&e.kind, ValidationErrorKind::Required {property: Value::String(key)}
-                    if !matches!(key.as_str(),"id"|"why"))
+			// An alternative of another JSON type (the `null` of an optional
+			// field, the string shorthand of an object) is not what the author
+			// wrote, so it never explains the error.
+			let typed: Vec<_> = context
+				.iter()
+				.filter(|branch| {
+					!branch
+						.iter()
+						.any(|e| at(e, error) && matches!(e.kind, ValidationErrorKind::Type { .. }))
 				})
-			});
-			if let (Some(branch), None) = (matches.next(), matches.next()) {
+				.collect();
+			// Among objects, an alternative whose discriminating key is absent
+			// is another variant. When that leaves nothing, the one remaining
+			// object alternative is the author's, missing a required field.
+			let keyed: Vec<_> = typed
+				.iter()
+				.copied()
+				.filter(|branch| {
+					!branch.iter().any(|e| {
+						at(e, error)
+							&& matches!(&e.kind, ValidationErrorKind::Required {property: Value::String(key)}
+                    if !matches!(key.as_str(),"id"|"why"))
+					})
+				})
+				.collect();
+			let chosen = match (keyed.as_slice(), typed.as_slice()) {
+				([branch], _) | ([], [branch]) => Some(*branch),
+				_ => None,
+			};
+			if let Some(branch) = chosen {
 				for e in branch {
 					describe(e, out);
 				}
@@ -67,14 +90,21 @@ fn describe(error: &ValidationError<'_>, out: &mut Vec<Violation>) {
 	}
 }
 
+/// Name each field of `value` that does not fit the Topology schema.
+pub(super) fn explain(value: &Value) -> Vec<Violation> {
+	let mut errors = Vec::new();
+	for e in SCHEMA.iter_errors(value) {
+		describe(&e, &mut errors);
+	}
+	errors
+}
+
 pub(super) fn errors(input: &str, error: serde_json::Error) -> Vec<Violation> {
 	let mut errors = Vec::new();
 	if error.is_data()
 		&& let Ok(value) = serde_json::from_str::<Value>(input)
 	{
-		for e in SCHEMA.iter_errors(&value) {
-			describe(&e, &mut errors);
-		}
+		errors = explain(&value);
 	}
 	if errors.is_empty() {
 		errors.push(Violation::new(
