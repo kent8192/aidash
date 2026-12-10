@@ -1,6 +1,33 @@
 //! Schemas for operations reserved to the built-in Conductor.
 use super::Builtin;
 use serde_json::json;
+use std::sync::LazyLock;
+
+fn compact(schema: &serde_json::Value) -> String {
+	serde_json::to_string(schema).expect("a derived schema serialises")
+}
+
+/// The descriptions below carry the schemas the checks validate against, so
+/// the Conductor sees exactly the form the host enforces.
+static TOPOLOGY_CHECK: LazyLock<String> = LazyLock::new(|| {
+	format!(
+		"Check a Topology against this Node and requester's authority. Set task_plan to validate a proposal containing Tasks and their Topologies. The document is JSON text. Topology JSON Schema: {} Task plan JSON Schema (task_plan true): {}",
+		compact(aidash_domain::topology::schema()),
+		compact(aidash_domain::topology::task_plan::schema()),
+	)
+});
+static TOPOLOGY_APPLY: LazyLock<String> = LazyLock::new(|| {
+	format!(
+		"Replace the whole team using the checked document. Supply its current revision on replacement. A replaced Participant's new Task continues in the old Task's Task Layer, so unfinished files carry over; set from to fresh to start the new Tasks from the Space Base instead. The document is JSON text matching this Topology JSON Schema: {}",
+		compact(aidash_domain::topology::schema()),
+	)
+});
+static TASK_PLAN_APPLY: LazyLock<String> = LazyLock::new(|| {
+	format!(
+		"Commit the next executable group atomically. Send JSON text for {{revision,operations}}. Operations append or edit a task, stop an id with a reason, or replace a stopped id with a reason and optional successor. For a Task that sets up a new Duty, include duty_observation with two fields: condition (a string) and matches (an object of exact event payload fields, e.g. {{\"region\":\"north\",\"state\":\"ready\"}}). Put every required payload value into matches. Use an empty object only when any event from the selected trigger satisfies the condition. The host registers the wait when its Duty has an external trigger. Use an empty operations array to wait for existing work or Duty observations. The document matches this JSON Schema: {}",
+		compact(aidash_domain::topology::task_plan::change_schema()),
+	)
+});
 
 fn node_question() -> serde_json::Value {
 	json!({"type":"object","properties":{"task":{"type":"string","format":"uuid"},"grant":{"type":"string","format":"uuid"},"request":{"type":"string","format":"uuid"}},"required":["task","grant","request"],"additionalProperties":false})
@@ -14,11 +41,11 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 		let (description, properties, required) = match name {
 			"goal_propose" => ("Propose the completion conditions for this Root Task. Use null or omit saved_topology unless selecting an exact result from topology_search.",json!({"goal":{"type":"string","minLength":1,"maxLength":4000}, "saved_topology":{"anyOf":[{"type":"object","properties":{"id":{"type":"string","minLength":1,"pattern":"^[A-Za-z0-9][A-Za-z0-9._-]*$"},"version":{"type":"string","minLength":1,"pattern":"^[0-9]+[.][0-9]+[.][0-9]+"}},"required":["id","version"],"additionalProperties":false},{"type":"null"}]}}),"goal"),
 			"topology_search" => ("Find approved saved Topologies by the requests their reasons describe.",json!({"query":{"type":"string"}}),"query"),
-			"topology_check" => ("Check a Topology against this Node and requester's authority. Set task_plan to validate a proposal containing Tasks and their Topologies.",json!({"document":{"type":"string"},"task_plan":{"type":"boolean","description":"Check a Task plan document instead of a single Topology."}}),"document"),
-			"topology_apply" => ("Replace the whole team using the checked document. Supply its current revision on replacement. A replaced Participant's new Task continues in the old Task's Task Layer, so unfinished files carry over; set from to fresh to start the new Tasks from the Space Base instead.",json!({"document":{"type":"string"},"revision":{"type":"integer","minimum":0},"request":{"type":"string","description":"Message id of the Topology Request behind this replacement."},"from":{"type":"string","enum":["previous","fresh"],"description":"previous (default): a Participant replaced under the same id keeps its old Task's files. fresh: replacement Tasks start from the Space Base."}}),"document"),
+			"topology_check" => (TOPOLOGY_CHECK.as_str(),json!({"document":{"type":"string"},"task_plan":{"type":"boolean","description":"Check a Task plan document instead of a single Topology."}}),"document"),
+			"topology_apply" => (TOPOLOGY_APPLY.as_str(),json!({"document":{"type":"string"},"revision":{"type":"integer","minimum":0},"request":{"type":"string","description":"Message id of the Topology Request behind this replacement."},"from":{"type":"string","enum":["previous","fresh"],"description":"previous (default): a Participant replaced under the same id keeps its old Task's files. fresh: replacement Tasks start from the Space Base."}}),"document"),
 			"work_handoff" => ("Hand work to the Entry Point with a null or omitted question. To answer an open question from a receiving Node, copy its exact question identifiers and put the answer in instruction.",json!({"instruction":{"type":"string","minLength":1},"question":{"anyOf":[node_question(),{"type":"null"}]}}),"instruction"),
 			"task_plan_read" => ("Read the committed Tasks, revision, confirmed results, and external observations.",json!({}),""),
-			"task_plan_apply" => ("Commit the next executable group atomically. Send JSON text for {revision,operations}. Operations append or edit a task, stop an id with a reason, or replace a stopped id with a reason and optional successor. For a Task that sets up a new Duty, include duty_observation with two fields: condition (a string) and matches (an object of exact event payload fields, e.g. {\"region\":\"north\",\"state\":\"ready\"}). Put every required payload value into matches. Use an empty object only when any event from the selected trigger satisfies the condition. The host registers the wait when its Duty has an external trigger. Use an empty operations array to wait for existing work or Duty observations.",json!({"document":{"type":"string"},"proposal":{"type":"string","format":"uuid"}}),"document"),
+			"task_plan_apply" => (TASK_PLAN_APPLY.as_str(),json!({"document":{"type":"string"},"proposal":{"type":"string","format":"uuid"}}),"document"),
 			"task_plan_confirm" => ("Confirm a named result from a producing Task at the exact Message ID you examined.",json!({"task":{"type":"string"},"result":{"type":"string"},"message":{"type":"string","format":"uuid"}}),"task,result,message"),
 			"task_plan_reject" => ("Reject the currently reviewed Task Plan proposal and reopen review admission.",json!({"proposal":{"type":"string","format":"uuid"}}),"proposal"),
 			"task_plan_observe" => ("Wait on a matching observation from an authorized Duty of the requester. The observation does not book or consume work delivery.",json!({"duty":{"type":"string","format":"uuid"},"trigger":{"type":"string","format":"uuid"},"condition":{"type":"string"},"matches":{"type":"object"},"observation_only":{"type":"boolean","description":"Stop a Duty created by this Task Plan when its last observation ends."}}),"duty,trigger,condition"),
@@ -75,4 +102,50 @@ pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
         }
         Builtin{name,description,contract:aidash_domain::tool::builtin_contract(name).expect("team operation"),schema:json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})}
     })
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::topology::{self, task_plan};
+
+	/// Every schema embedded in `description`, in order of appearance.
+	fn embedded(description: &str) -> Vec<serde_json::Value> {
+		let mut schemas = Vec::new();
+		let mut rest = description;
+		while let Some(start) = rest.find("{\"$") {
+			let mut stream =
+				serde_json::Deserializer::from_str(&rest[start..]).into_iter::<serde_json::Value>();
+			schemas.push(stream.next().unwrap().expect("an embedded schema parses"));
+			rest = &rest[start + stream.byte_offset()..];
+		}
+		schemas
+	}
+
+	#[test]
+	fn the_conductor_tool_descriptions_carry_the_schemas_the_checks_use() {
+		let tools: std::collections::BTreeMap<_, _> = builtins()
+			.map(|tool| (tool.name, tool.description))
+			.collect();
+		for (name, expected) in [
+			(
+				"topology_check",
+				vec![topology::schema(), task_plan::schema()],
+			),
+			("topology_apply", vec![topology::schema()]),
+			("task_plan_apply", vec![task_plan::change_schema()]),
+		] {
+			let description = tools[name];
+			assert!(
+				description.len() <= 32 * 1024,
+				"{name}: {}",
+				description.len()
+			);
+			let found = embedded(description);
+			assert_eq!(found.len(), expected.len(), "{name}");
+			for (found, expected) in found.iter().zip(expected) {
+				assert_eq!(found, expected, "{name}");
+			}
+		}
+	}
 }
