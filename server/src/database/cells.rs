@@ -83,3 +83,75 @@ impl Cells {
 			.with_dashboard_policy(directory.dashboard_policy().cloned()))
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::apps::identity::repositories::standing_instructions::{
+		self as instructions, Target,
+	};
+	use aidash_domain::nodes::NodeName;
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn cell_migrations_apply_to_both_groups_then_transactions_follow_placement(
+		#[future] database: DatabaseFixture,
+		#[future]
+		#[from(database)]
+		second: DatabaseFixture,
+	) {
+		let home = database.await;
+		let second = second.await;
+		let scope = home.tenant("placed").await;
+		second.tenant("placed").await;
+		let node = NodeName::derived("placed");
+		let directory = home.pool().await;
+		let cells = Cells::new([("second".to_owned(), second.url.clone())]);
+		let mut admin = home.begin_fixture().await;
+		native::query("INSERT INTO cell_directory_cells (name) VALUES ('second')")
+			.execute(&mut *admin)
+			.await
+			.unwrap();
+		native::query("UPDATE node_names SET cell='second' WHERE tenant='placed'")
+			.execute(&mut *admin)
+			.await
+			.unwrap();
+		admin.commit().await.unwrap();
+
+		let refused = cells
+			.work(&directory, "placed", Data::TenantAndNode(node.as_str()))
+			.await;
+		assert!(matches!(refused, Err(Error::Conflict(_))));
+		let node_target = Target::Node(node.as_str());
+		for (where_to, target, text) in [
+			(Data::Tenant, Target::Tenant, "home only"),
+			(Data::Node(node.as_str()), node_target, "node only"),
+		] {
+			let pool = cells.work(&directory, "placed", where_to).await.unwrap();
+			pool.atomic(&scope, async |tx| {
+				instructions::set(tx, "placed", target, text, 0, "operator").await
+			})
+			.await
+			.unwrap();
+		}
+		for (db, home_text, node_text) in [(&home, "home only", ""), (&second, "", "node only")] {
+			let mut tx = db.begin_in(&scope).await;
+			assert_eq!(
+				instructions::get(&mut *tx, "placed", Target::Tenant)
+					.await
+					.unwrap()
+					.text,
+				home_text
+			);
+			assert_eq!(
+				instructions::get(&mut *tx, "placed", node_target)
+					.await
+					.unwrap()
+					.text,
+				node_text
+			);
+			tx.commit().await.unwrap();
+		}
+	}
+}

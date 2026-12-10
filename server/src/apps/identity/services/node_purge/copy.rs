@@ -15,7 +15,10 @@ use aidash_domain::nodes::NodeName;
 use reinhardt::commands::{
 	CapabilityCommand, CapabilityContext, CapabilityRequirement, CommandError, CommandResult,
 };
-use reinhardt::db::{backends::TransactionExecutor, orm::execution::convert_values};
+use reinhardt::db::{
+	backends::{QueryValue, TransactionExecutor},
+	orm::execution::convert_values,
+};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
@@ -79,10 +82,10 @@ async fn digest(
 		}
 		rows += page.len() as u64;
 		for row in page {
-			combined.update(
-				row.get::<Vec<u8>>("digest")
-					.map_err(reinhardt::core::exception::Error::from)?,
-			);
+			let Some(QueryValue::Bytes(hash)) = row.data.get("digest") else {
+				return Err(Error::Invalid("missing PostgreSQL row digest".into()));
+			};
+			combined.update(hash);
 		}
 	}
 	tx.execute("CLOSE cell_rows", vec![]).await?;
@@ -107,7 +110,6 @@ impl CapabilityCommand for Command {
 				.arg(
 					clap::Arg::new("writers-fenced")
 						.long("writers-fenced")
-						.required(true)
 						.action(clap::ArgAction::SetTrue)
 						.help("All source and destination writers have been stopped"),
 				),
@@ -133,6 +135,11 @@ async fn check(args: &clap::ArgMatches, stage: bool) -> Result<()> {
 			.expect("required argument")
 			.as_str()
 	};
+	if stage && !args.get_flag("writers-fenced") {
+		return Err(Error::Invalid(
+			"stage-node-copy requires --writers-fenced".into(),
+		));
+	}
 	let tenant = arg("tenant");
 	let node = NodeName::parse(arg("node"))?;
 	let settings = crate::config::startup::load_settings()?;

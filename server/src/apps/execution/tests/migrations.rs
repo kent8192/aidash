@@ -1101,6 +1101,25 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	let thread = Uuid::new_v4();
 	sqlx::query("INSERT INTO threads(id,tenant,node,scratch_space_id,title,created_by,created_at,revision) VALUES ($1,'acme',$2,$3,'Cell copy','alice',now(),0)")
 		.bind(thread).bind(&node).bind(space).execute(&mut *tx).await.unwrap();
+	let task = Uuid::new_v4();
+	let run = Uuid::new_v4();
+	let bank = Uuid::new_v4();
+	let unit = Uuid::new_v4();
+	let pending = aidash_domain::run_state::encode(
+		&aidash_domain::run_state::RunState::Completed(aidash_domain::run_state::TerminalState {}),
+		&aidash_domain::run_state::RecoveryState::default(),
+	)
+	.unwrap();
+	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Finished','Cell probe','COMPLETED',1,'alice')")
+		.bind(task).bind(thread).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'fixture','1.0.0','COMPLETED',$6,1)")
+		.bind(run).bind(task).bind(thread).bind(&node).bind(format!("aidash://manage-fixture/{node}")).bind(pending).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO thread_queue_limits (tenant,thread_id,queue,max_concurrency,why_limit,revision,updated_by,updated_at) VALUES ('acme',$1,'big',2,'Renderer quota',1,'alice',now())")
+		.bind(thread).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO memory_banks (id,home,tenant,thread_id,revision) VALUES ($1,'aidash://manage-fixture','acme',$2,1)")
+		.bind(bank).bind(thread).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO memory_units (id,tenant,bank_id,revision,text,kind,learning,verification,entities,evidence,links,learned_at,updated_at,deleted,stale) VALUES ($1,'acme',$2,1,'cellverification','world','fact','supported','[]','[]','[]',now(),now(),false,false)")
+		.bind(unit).bind(bank).execute(&mut *tx).await.unwrap();
 	tx.commit().await.unwrap();
 
 	let command = |action: &str| {
@@ -1114,18 +1133,59 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		}
 		cmd
 	};
-	for action in ["stage-node-copy", "check-node-copy"] {
+	for action in ["stage-node-copy", "stage-node-copy", "check-node-copy"] {
 		let output = command(action).output().await.unwrap();
 		assert!(
 			output.status.success(),
 			"{}",
 			String::from_utf8_lossy(&output.stderr)
 		);
-		assert!(String::from_utf8_lossy(&output.stdout).contains("\"table\":\"threads\""));
+		let report: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+			.unwrap()
+			.lines()
+			.filter_map(|line| serde_json::from_str(line).ok())
+			.collect();
+		for table in [
+			"threads",
+			"tasks",
+			"task_executions",
+			"thread_queue_limits",
+			"memory_units",
+		] {
+			let entry = report.iter().find(|entry| entry["table"] == table).unwrap();
+			assert_eq!(entry["source"]["rows"], 1, "{table}");
+			assert_eq!(entry["source"], entry["target"], "{table}");
+		}
 	}
 	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 		.await
 		.unwrap();
+	sqlx::query("SET LOCAL enable_seqscan = off")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let search = "SELECT id FROM memory_units WHERE text &@ 'cellverification'";
+	let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {search}"))
+		.fetch_all(&mut *tx)
+		.await
+		.unwrap();
+	assert!(
+		plan.iter()
+			.any(|line| line.contains("memory_units_full_text")),
+		"{plan:?}"
+	);
+	let found: Vec<Uuid> = sqlx::query_scalar(search)
+		.fetch_all(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(found, [unit]);
+	let placement: (String, Uuid) =
+		sqlx::query_as("SELECT node, card_id FROM task_executions WHERE id=$1")
+			.bind(run)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+	assert_eq!(placement, (node.clone(), thread));
 	let changed = sqlx::query("UPDATE threads SET title='changed' WHERE id=$1")
 		.bind(thread)
 		.execute(&mut *tx)

@@ -112,7 +112,7 @@ pub(super) async fn transfer(
 					.map_err(reinhardt::core::exception::Error::from)?,
 			);
 			if let Some(seq) =
-				reinhardt::db::orm::QueryRow::from_backend_row(row).get::<Option<String>>("seq")
+				reinhardt::db::orm::QueryRow::from_backend_row(row).get::<String>("seq")
 			{
 				sequences.push((name.clone(), col.clone(), seq));
 			}
