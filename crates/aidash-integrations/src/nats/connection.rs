@@ -6,56 +6,95 @@ use x509_parser::prelude::*;
 
 use crate::workload_certificate::directory as material;
 
-fn verified_address(url: &str) -> Result<()> {
+fn verified_address(url: &str) -> Result<(reqwest::Url, std::path::PathBuf)> {
 	let invalid =
 		|| Error::Invalid("NATS requires a verified TLS address without credentials".into());
-	let address = reqwest::Url::parse(url).map_err(|_| invalid())?;
+	let mut address = reqwest::Url::parse(url).map_err(|_| invalid())?;
 	if address.scheme() != "tls"
 		|| address.host_str().is_none()
 		|| !address.username().is_empty()
 		|| address.password().is_some()
-		|| address.query().is_some()
 		|| address.fragment().is_some()
 		|| !matches!(address.path(), "" | "/")
 	{
 		return Err(invalid());
 	}
-	Ok(())
+	let dir = match address.query_pairs().collect::<Vec<_>>().as_slice() {
+		[] => material(),
+		[(key, path)]
+			if key == "workload_dir" && std::path::Path::new(path.as_ref()).is_absolute() =>
+		{
+			std::path::PathBuf::from(path.as_ref())
+		}
+		_ => return Err(invalid()),
+	};
+	address.set_query(None);
+	Ok((address, dir))
 }
 
-pub fn options(url: &str, options: ConnectOptions) -> Result<(String, ConnectOptions)> {
-	verified_address(url)?;
-	crate::workload_certificate::current()?;
-	let dir = material();
+fn options(url: &str, options: ConnectOptions) -> Result<(String, ConnectOptions, String)> {
+	let (address, dir) = verified_address(url)?;
+	let chain = std::fs::read(dir.join("tls.crt"))
+		.map_err(|_| Error::Conflict("Workload Certificate unavailable".into()))?;
+	crate::workload_certificate::require_current(&chain)?;
+	let invalid = || Error::Invalid("expected one Workload DNS identity".into());
+	let (_, pem) = parse_x509_pem(&chain).map_err(|_| invalid())?;
+	let cert = pem.parse_x509().map_err(|_| invalid())?;
+	let san = cert
+		.subject_alternative_name()
+		.map_err(|_| invalid())?
+		.ok_or_else(invalid)?;
+	let [GeneralName::DNSName(name)] = san.value.general_names.as_slice() else {
+		return Err(invalid());
+	};
 	Ok((
-		url.to_owned(),
+		address.to_string(),
 		options
 			.require_tls(true)
 			.ignore_discovered_servers()
+			.custom_inbox_prefix(format!("_INBOX.{name}"))
 			.add_root_certificates(dir.join("ca.pem"))
 			.add_client_certificate(dir.join("tls.crt"), dir.join("tls.key")),
+		name.to_string(),
 	))
 }
 
-/// Ask the broker which user it mapped before exposing the connection to a caller.
-pub async fn verify(client: &Client) -> Result<()> {
+/// Check the broker's authenticated identity before exposing its connection.
+pub async fn connect(url: &str) -> Result<Client> {
+	connect_with(url, |options| options).await
+}
+
+/// Each physical connection must verify the broker's mapped user. Suppress the
+/// library's automatic reconnect (max_reconnects(0) means unlimited in 0.46).
+pub async fn connect_with(
+	url: &str,
+	configure: impl FnOnce(ConnectOptions) -> ConnectOptions,
+) -> Result<Client> {
+	let used = std::sync::atomic::AtomicBool::new(false);
+	let one_connection = ConnectOptions::with_auth_callback(move |_| {
+		let first = !used.swap(true, std::sync::atomic::Ordering::AcqRel);
+		async move {
+			if first {
+				Ok(async_nats::Auth::new())
+			} else {
+				Err(async_nats::AuthError::new(
+					"connection requires fresh Workload verification",
+				))
+			}
+		}
+	});
+	let (address, options, name) = options(url, configure(one_connection).max_reconnects(1))?;
+	let client = options.connect(address).await.map_err(|e| {
+		Error::upstream(
+			aidash_application::upstream::Service::Nats,
+			"connect to NATS",
+			e.to_string(),
+		)
+	})?;
 	let denied = || Error::Invalid("NATS did not authenticate the Workload Certificate".into());
 	if !client.server_info().tls_required || !client.server_info().auth_required {
 		return Err(denied());
 	}
-	let pem = tokio::fs::read(material().join("tls.crt"))
-		.await
-		.map_err(|_| denied())?;
-	let (_, pem) = parse_x509_pem(&pem).map_err(|_| denied())?;
-	let cert = pem.parse_x509().map_err(|_| denied())?;
-	let san = cert
-		.subject_alternative_name()
-		.map_err(|_| denied())?
-		.ok_or_else(denied)?;
-	let [GeneralName::DNSName(name)] = san.value.general_names.as_slice() else {
-		return Err(denied());
-	};
-	let name = name.to_string();
 	let reply = tokio::time::timeout(
 		Duration::from_secs(2),
 		client.request("$SYS.REQ.USER.INFO", Default::default()),
@@ -67,7 +106,7 @@ pub async fn verify(client: &Client) -> Result<()> {
 	if info.pointer("/data/user").and_then(|v| v.as_str()) != Some(name.as_str()) {
 		return Err(denied());
 	}
-	Ok(())
+	Ok(client)
 }
 
 pub fn connection_lifetime() -> Duration {
@@ -84,14 +123,10 @@ impl Drop for Timer {
 	}
 }
 impl Lifetime {
-	pub(super) fn reconnect(client: Client) -> Self {
+	pub(super) fn retire(client: Client) -> Self {
 		Self(Arc::new(Timer(tokio::spawn(async move {
-			loop {
-				tokio::time::sleep(connection_lifetime()).await;
-				if client.force_reconnect().await.is_err() {
-					break;
-				}
-			}
+			tokio::time::sleep(Duration::from_secs(3600)).await;
+			let _ = client.drain().await;
 		}))))
 	}
 }

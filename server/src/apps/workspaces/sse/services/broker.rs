@@ -27,12 +27,11 @@ impl Service {
 			}
 			let (fault, mut failed) = watch::channel(false);
 			let connect = async {
-				let options = async_nats::ConnectOptions::new()
+				let client = aidash_integrations::nats::connection::connect_with(url, |options| options
 					.connection_timeout(Duration::from_secs(5))
 					.subscription_capacity(256)
 					// Recreate and flush the subscription after every disconnect;
 					// a client Connected callback alone cannot prove readiness.
-					.max_reconnects(0)
 					.event_callback(move |event| {
 						let fault = fault.clone();
 						async move {
@@ -40,11 +39,7 @@ impl Service {
 								fault.send_replace(true);
 							}
 						}
-					});
-				let (address, options) =
-					crate::bus::connection_options(url, options).map_err(|_| ())?;
-				let client = options.connect(address).await.map_err(|_| ())?;
-				aidash_integrations::nats::connection::verify(&client)
+					}))
 					.await
 					.map_err(|_| ())?;
 				let messages = client.subscribe(subject.clone()).await.map_err(|_| ())?;

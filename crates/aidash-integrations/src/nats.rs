@@ -25,13 +25,8 @@ pub struct NatsBus {
 }
 impl NatsBus {
 	pub async fn connect(url: &str, node_id: &str) -> Result<Self> {
-		let (address, options) = connection::options(url, async_nats::ConnectOptions::new())?;
-		let client = options
-			.connect(address)
-			.await
-			.map_err(|e| Error::upstream(Service::Nats, "use NATS", e.to_string()))?;
-		connection::verify(&client).await?;
-		let lifetime = connection::Lifetime::reconnect(client.clone());
+		let client = connection::connect(url).await?;
+		let lifetime = connection::Lifetime::retire(client.clone());
 		let context = jetstream::new(client);
 		let suffix = node_id
 			.strip_prefix("aidash://")

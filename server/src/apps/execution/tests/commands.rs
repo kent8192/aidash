@@ -214,7 +214,9 @@ secret_key = "${{UNAVAILABLE_CORE_SECRET}}"
 			..Default::default()
 		},
 	);
-	let nats = async_nats::connect(&url).await.unwrap();
+	let nats = aidash_integrations::nats::connection::connect(&url)
+		.await
+		.unwrap();
 	let jetstream = async_nats::jetstream::new(nats);
 	for binary in [env!("CARGO_BIN_EXE_manage"), env!("CARGO_BIN_EXE_aidash")] {
 		let mut command = Command::new(binary);

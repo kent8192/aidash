@@ -92,24 +92,21 @@ impl Broker {
 	async fn setup(url: &str, node: &str, settings: &Configuration, worker: bool) -> Result<Self> {
 		let disconnected = Arc::new(AtomicBool::new(false));
 		let lost = disconnected.clone();
-		let options = async_nats::ConnectOptions::new().event_callback(move |event| {
-			let lost = lost.clone();
-			async move {
-				if matches!(
-					event,
-					async_nats::Event::Disconnected | async_nats::Event::Closed
-				) {
-					lost.store(true, Ordering::Release);
-					metrics::counter!("aidash_activation_disconnects_total").increment(1);
+		let client = crate::nats::connection::connect_with(url, |options| {
+			options.event_callback(move |event| {
+				let lost = lost.clone();
+				async move {
+					if matches!(
+						event,
+						async_nats::Event::Disconnected | async_nats::Event::Closed
+					) {
+						lost.store(true, Ordering::Release);
+						metrics::counter!("aidash_activation_disconnects_total").increment(1);
+					}
 				}
-			}
-		});
-		let (address, options) = crate::nats::connection::options(url, options.max_reconnects(0))?;
-		let client = options
-			.connect(address.as_str())
-			.await
-			.map_err(|_| unavailable())?;
-		crate::nats::connection::verify(&client).await?;
+			})
+		})
+		.await?;
 		let old = client.clone();
 		let opened = tokio::time::Instant::now();
 		let deadline = Arc::new(HardDeadline(tokio::spawn(async move {

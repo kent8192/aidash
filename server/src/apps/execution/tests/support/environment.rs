@@ -7,8 +7,10 @@ use futures_util::{
 use postgres::{PostgresFuture, postgres_container};
 use reinhardt::query::QueryStatementBuilder as _;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
-use reinhardt::test::fixtures::nats_container as native_nats_container;
-use reinhardt::test::testcontainers::{ContainerAsync, GenericImage};
+#[path = "nats.rs"]
+pub(super) mod nats;
+use nats::{CertifiedNats, certified_nats};
+
 pub type EnvironmentFuture = Shared<BoxFuture<'static, Arc<TestEnvironment>>>;
 use sqlx::Connection;
 use std::{
@@ -50,7 +52,7 @@ pub const TEST_BOUND: Duration = Duration::from_secs(600);
 #[derive(Debug)]
 pub struct TestEnvironment {
 	_postgres: postgres::CertifiedPostgres,
-	_nats: ContainerAsync<GenericImage>,
+	_nats: CertifiedNats,
 	pub database_url: String,
 	#[allow(dead_code)] // NATS-only command targets do not consume the application broker URL.
 	pub nats_url: String,
@@ -182,18 +184,15 @@ impl TestEnvironment {
 }
 
 /// Adapt the native Send JetStream fixture to the shared environment tuple.
-pub type NatsFuture = BoxFuture<'static, (ContainerAsync<GenericImage>, String)>;
+pub type NatsFuture = BoxFuture<'static, (CertifiedNats, String)>;
 #[rstest::fixture]
 pub fn nats_container(
-	#[from(native_nats_container)] native_nats: impl std::future::Future<
-		Output = (ContainerAsync<GenericImage>, u16, String),
-	> + Send
-	+ 'static,
+	#[from(certified_nats)] certified_nats: impl Future<Output = CertifiedNats> + Send + 'static,
 ) -> NatsFuture {
-	// reinhardt-web#6705 fixes the native future Send contract tracked in #6702.
 	Box::pin(async move {
-		let (nats, _port, nats_url) = native_nats.await;
-		(nats, nats_url)
+		let server = certified_nats.await;
+		let url = server.url("server");
+		(server, url)
 	})
 }
 

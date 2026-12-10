@@ -45,7 +45,7 @@ def configuration(cell, deployment, namespace, directory):
                     "ca_file": str(directory / "ca.pem"), "verify_and_map": True},
             "authorization": {"users": [
                 {"user": name, "permissions": {"publish": sorted(set(pubs + ["$SYS.REQ.USER.INFO"])),
-                                               "subscribe": subs + ["_INBOX.>"]}}
+                                               "subscribe": subs + [f"_INBOX.{name}.>"]}}
                 for name, (pubs, subs) in permissions.items()]}}
 
 

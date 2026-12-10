@@ -1247,16 +1247,6 @@ async fn killed_after_ack_recovers_only_after_real_lease_expiry(
 	cleanup(f, &url, &schema).await;
 }
 
-struct NatsContainer(String);
-impl Drop for NatsContainer {
-	fn drop(&mut self) {
-		let _ = std::process::Command::new("docker")
-			.args(["rm", "--force", &self.0])
-			.stdout(std::process::Stdio::null())
-			.stderr(std::process::Stdio::null())
-			.status();
-	}
-}
 #[rstest::rstest]
 #[tokio::test]
 async fn scoped_credentials_deny_server_pull_and_validate_without_resetting_consumer(
@@ -1750,7 +1740,11 @@ fn nats_outage_proxy(
 		let nats = reqwest::Url::parse(&environment.nats_url).unwrap();
 		let upstream = format!("{}:{}", nats.host_str().unwrap(), nats.port().unwrap());
 		let listener = nats_proxy_listener.await;
-		let endpoint = format!("nats://{}", listener.local_addr().unwrap());
+		let mut endpoint = nats.clone();
+		endpoint
+			.set_port(Some(listener.local_addr().unwrap().port()))
+			.unwrap();
+		let endpoint = endpoint.to_string();
 		let online = broker_online;
 		let mut status = online.subscribe();
 		let proxy = tokio::spawn(async move {
@@ -2060,6 +2054,8 @@ async fn initial_process(
 	process
 }
 
+#[path = "support/nats.rs"]
+mod certified_nats;
 struct ScopedNats {
 	nats_operator: Broker,
 	operator_url: String,
@@ -2072,7 +2068,7 @@ struct ScopedNats {
 	next: String,
 	directory: PathBuf,
 	_directory: tempfile::TempDir,
-	_container: NatsContainer,
+	_container: certified_nats::CertifiedNats,
 	_serial: tokio::sync::MutexGuard<'static, ()>,
 }
 #[rstest::fixture]
@@ -2095,66 +2091,17 @@ async fn scoped_nats(
 	let node = "aidash://permissions";
 	let (stream, subject) = Broker::names(node, &settings);
 	let next = format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.workers-v1");
-	// Public local-only fixture credentials. Permissions are scoped to one exact
-	// activation stream; no wildcard crosses Node scopes or grants provisioning.
-	let config = format!(
-		r#"
-port: 4222
-jetstream {{ store_dir: "/tmp/jetstream" }}
-authorization {{ users: [
- {{ user: "operator", password: "fixture-operator" }},
- {{ user: "server", password: "fixture-server", permissions: {{
-   publish: {{ allow: ["{subject}","$JS.API.STREAM.INFO.{stream}"] }}, subscribe: {{allow:["_INBOX.>"]}}
- }} }},
- {{ user: "worker", password: "fixture-worker", permissions: {{
-   publish: {{ allow: ["{subject}","$JS.API.STREAM.INFO.{stream}","$JS.API.CONSUMER.INFO.{stream}.workers-v1","{next}","$JS.ACK.{stream}.workers-v1.>"] }}, subscribe: {{allow:["_INBOX.>"]}}
- }} }}
-] }}
-"#
-	);
-	let path = directory.join("nats.conf");
-	std::fs::write(&path, config).unwrap();
-	let output = std::process::Command::new("docker")
-		.args([
-			"run",
-			"--detach",
-			"--rm",
-			"--name",
-			&name,
-			"--publish",
-			"127.0.0.1::4222",
-			"--volume",
-			&format!("{}:/etc/nats/auth.conf:ro", path.display()),
-			"nats:2.12-alpine",
-			"--config",
-			"/etc/nats/auth.conf",
-		])
-		.output()
-		.unwrap();
-	assert!(output.status.success(), "start scoped NATS fixture");
-	let _container = NatsContainer(name.clone());
-	let port = std::process::Command::new("docker")
-		.args(["port", &name, "4222/tcp"])
-		.output()
-		.unwrap();
-	let address = String::from_utf8(port.stdout).unwrap().trim().to_owned();
-	let operator_url = format!("nats://operator:fixture-operator@{address}");
-	let server_url = format!("nats://server:fixture-server@{address}");
-	let worker_url = format!("nats://worker:fixture-worker@{address}");
+	let container = certified_nats::CertifiedNats::for_cell(node, &settings.namespace).await;
+	let operator_url = container.url("migration");
+	let server_url = container.url("server");
+	let worker_url = container.url("worker");
 	let start = Instant::now();
 	let nats_operator = loop {
 		if let Ok(broker) = Broker::provision(&operator_url, node, &settings).await {
 			break broker;
 		}
 		if start.elapsed() >= Duration::from_secs(10) {
-			let logs = std::process::Command::new("docker")
-				.args(["logs", &name])
-				.output()
-				.unwrap();
-			panic!(
-				"scoped NATS setup failed: {}",
-				String::from_utf8_lossy(&logs.stderr)
-			);
+			panic!("scoped NATS did not provision the activation stream");
 		}
 		tokio::time::sleep(Duration::from_millis(50)).await;
 	};
@@ -2170,7 +2117,7 @@ authorization {{ users: [
 		next,
 		directory,
 		_directory: temp_dir,
-		_container,
+		_container: container,
 		_serial: serial,
 	}
 }

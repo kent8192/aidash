@@ -501,7 +501,7 @@ async fn oversized_reference_notification_replays_canonical_bytes(
 	let stream = observe(&process, &fixture, 0, Some(ws), -1, send).await;
 	let warmup = fixture.emit(ws, 1).await;
 	assert_eq!(receive(&mut received, 1, 3).await[0].id, warmup.sequence);
-	let nats = async_nats::connect(&fixture.f.config.nats_url)
+	let nats = aidash_integrations::nats::connection::connect(&fixture.f.config.nats_url)
 		.await
 		.unwrap();
 	let mut hints = nats
