@@ -1,5 +1,6 @@
 import type {
   PlanAuthorizationCompleted,
+  PlanAuthorizationReceived,
   PlanAuthorizationStarted,
   PlanConnectionStatus,
   PlanDisconnection,
@@ -22,6 +23,11 @@ export interface PlanConnectionApi {
     input: RequestPlanAuthorizationComplete,
     options?: RequestInit,
   ): Promise<PlanAuthorizationCompleted>;
+  /** Completes with the callback the server's loopback listener received, if any. */
+  received(
+    tenant: string,
+    options?: RequestInit,
+  ): Promise<PlanAuthorizationReceived>;
   disconnect(
     tenant: string,
     input: RequestPlanDisconnect,

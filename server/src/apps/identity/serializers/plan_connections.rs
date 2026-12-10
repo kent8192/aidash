@@ -5,7 +5,7 @@ use aidash_domain::plan_connections::PlanModel;
 use serde::{Deserialize, Serialize};
 
 /// Starts one authorization. A desktop client names the loopback port it
-/// listens on; without one, the owner pastes the callback URL back.
+/// listens on; without one, the server listens itself (ADR 0201).
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "PlanAuthorizationStart")]
@@ -22,6 +22,10 @@ pub struct Started {
 	/// Where the browser lands after consent. For a paste, nothing listens
 	/// there and the owner copies the address from the browser.
 	pub redirect_uri: String,
+	/// Whether the server itself listens on `redirect_uri`. The dashboard
+	/// then polls `authorizations/received` and offers the paste only as a
+	/// fallback, for a browser on another machine.
+	pub listening: bool,
 }
 
 /// The callback URL a desktop client relayed or the owner pasted.
@@ -38,6 +42,14 @@ pub struct Completed {
 	pub outcome: Outcome,
 	/// The owner's connection after the attempt, if any.
 	pub connection: Option<Metadata>,
+}
+
+/// What the server's loopback listener received for this session.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "PlanAuthorizationReceived")]
+pub struct Received {
+	/// The completed attempt, or `null` while the callback has not arrived.
+	pub completed: Option<Completed>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

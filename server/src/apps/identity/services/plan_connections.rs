@@ -1,12 +1,12 @@
-//! Plan Connection endpoints (#159, ADR 0007, ADR 0031). The server runs Sign
-//! in with ChatGPT: it keeps `state`, `nonce` and the PKCE verifier, and the
-//! callback URL reaches it from a desktop relay or a paste. Only the owner's
-//! own dashboard or desktop session may use these endpoints; a Subject
-//! Credential never can.
+//! Plan Connection endpoints (#159, ADR 0007, ADR 0031, ADR 0201). The server
+//! runs Sign in with ChatGPT: it keeps `state`, `nonce` and the PKCE verifier,
+//! and the callback URL reaches it from a desktop relay, the server's own
+//! loopback listener, or a paste. Only the owner's own dashboard or desktop
+//! session may use these endpoints; a Subject Credential never can.
 use super::oidc::{self, BrowserOrigin};
 use crate::apps::identity::models::plan_connections::{PlanAuthorization, PlanConnectionHost};
 use crate::apps::identity::serializers::plan_connections::{
-	Complete, Completed, Disconnect, Models, Start, Started, Status,
+	Complete, Completed, Disconnect, Models, Received, Start, Started, Status,
 };
 use crate::{Error, Result, authorization::identity::Actor, federation::Federation};
 use aidash_application::plan_connections::{self as application, Disconnection, Owner, Pending};
@@ -17,6 +17,8 @@ use chrono::{Duration, Utc};
 use http::HeaderMap;
 use reinhardt::{Response, injectable};
 use secrecy::{ExposeSecret, SecretString};
+
+mod loopback;
 
 #[derive(Clone)]
 pub struct PlanConnections {
@@ -55,6 +57,16 @@ fn owner(actor: &Actor, origin: Option<&BrowserOrigin>, tenant: &str) -> Result<
 	}
 }
 
+/// The listener key of the owner's pending authorization in this session.
+fn listener_key(origin: &BrowserOrigin, owner: &Owner, provider: Provider) -> loopback::Key {
+	loopback::Key {
+		session: origin.session.id,
+		tenant: owner.tenant.clone(),
+		subject: owner.subject.clone(),
+		provider: provider.id().to_owned(),
+	}
+}
+
 /// Recorded on Plan Connection events: the External Identity that acted.
 fn actor_label(origin: &BrowserOrigin) -> String {
 	format!("oidc:{}", origin.identity_id)
@@ -83,7 +95,8 @@ impl PlanConnections {
 	}
 
 	/// Starts one authorization for the owner's session. A desktop client
-	/// names its loopback listener's port; otherwise the owner pastes the
+	/// names its loopback listener's port. Otherwise the server listens on a
+	/// free loopback port itself; when it cannot, the owner pastes the
 	/// callback URL from a port nothing listens on.
 	pub(crate) async fn start(
 		&self,
@@ -111,13 +124,20 @@ impl PlanConnections {
 		let saved_client = service.check(&owner, origin.identity_id).await?;
 		let pool = &self.runtime.store.pool;
 		let host = domain::host_id(PlanConnectionHost::current(pool).await?)?;
-		let request = application::begin(
-			&host,
-			input.port.unwrap_or(PASTE_PORT),
-			saved_client.as_deref(),
-		)?;
+		let key = listener_key(&origin, &owner, provider);
+		// Bound before `begin`, so the redirect URI names the real port.
+		let listener = match input.port {
+			Some(_) => None,
+			None => loopback::bind().await,
+		};
+		let port = input
+			.port
+			.or(listener.as_ref().map(|bound| bound.port))
+			.unwrap_or(PASTE_PORT);
+		let request = application::begin(&host, port, saved_client.as_deref())?;
+		let state_hash = hex_digest(request.state.expose_secret());
 		PlanAuthorization::build()
-			.state_hash(hex_digest(request.state.expose_secret()))
+			.state_hash(state_hash.clone())
 			.session_id(origin.session.id)
 			.context(context)
 			.tenant(owner.tenant)
@@ -131,9 +151,20 @@ impl PlanConnections {
 			.finish()
 			.reserve(pool)
 			.await?;
+		let listening = listener.is_some();
+		match listener {
+			Some(bound) => bound.serve(
+				key,
+				state_hash,
+				std::time::Duration::from_secs(application::LIFETIME_MINUTES as u64 * 60),
+			),
+			// The new pending row replaced the one an earlier listener served.
+			None => loopback::close(&key),
+		}
 		let mut response = Response::ok().with_json(&Started {
 			authorization_url: request.url,
 			redirect_uri: request.redirect_uri,
+			listening,
 		})?;
 		oidc::no_store(&mut response);
 		Ok(response)
@@ -152,13 +183,57 @@ impl PlanConnections {
 	) -> Result<Response> {
 		let provider = plan_provider(&provider)?;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
+		let origin = origin.ok_or(Error::Forbidden)?;
+		let completed = self
+			.finish(&owner, &origin, provider, &input.callback_url)
+			.await;
+		// A paste or relay ends this session's listener, whatever happened.
+		loopback::close(&listener_key(&origin, &owner, provider));
+		let mut response = Response::ok().with_json(&completed?)?;
+		oidc::no_store(&mut response);
+		Ok(response)
+	}
+
+	/// Completes the pending authorization with the callback URL the
+	/// server's loopback listener received for this session, if one arrived.
+	/// The dashboard polls it; `completed` stays empty until then.
+	pub(crate) async fn received(
+		&self,
+		actor: Actor,
+		origin: Option<BrowserOrigin>,
+		tenant: String,
+		provider: String,
+	) -> Result<Response> {
+		let provider = plan_provider(&provider)?;
+		let owner = owner(&actor, origin.as_ref(), &tenant)?;
+		let origin = origin.ok_or(Error::Forbidden)?;
+		let completed = match loopback::take(&listener_key(&origin, &owner, provider)) {
+			Some(callback_url) => Some(
+				self.finish(&owner, &origin, provider, &callback_url)
+					.await?,
+			),
+			None => None,
+		};
+		let mut response = Response::ok().with_json(&Received { completed })?;
+		oidc::no_store(&mut response);
+		Ok(response)
+	}
+
+	/// Consumes the pending authorization `callback_url` names and exchanges
+	/// its code. Only the session, owner and provider that started it may.
+	async fn finish(
+		&self,
+		owner: &Owner,
+		origin: &BrowserOrigin,
+		provider: Provider,
+		callback_url: &str,
+	) -> Result<Completed> {
 		let service = self
 			.runtime
 			.store
 			.plan_service()
 			.map_err(domain::Failure::from)?;
-		let origin = origin.ok_or(Error::Forbidden)?;
-		let state = callback_state(&input.callback_url)?;
+		let state = callback_state(callback_url)?;
 		let pending =
 			PlanAuthorization::consume(&self.runtime.store.pool, hex_digest(&state)).await?;
 		if pending.session_id != origin.session.id
@@ -168,11 +243,11 @@ impl PlanConnections {
 		{
 			return Err(Error::Unauthorized);
 		}
-		let callback = domain::parse_callback(&input.callback_url, &pending.redirect_uri)?;
+		let callback = domain::parse_callback(callback_url, &pending.redirect_uri)?;
 		let verifier = SecretString::from(pending.pkce_verifier);
 		let outcome = service
 			.complete(
-				&owner,
+				owner,
 				origin.identity_id,
 				Pending {
 					state: &state,
@@ -182,16 +257,13 @@ impl PlanConnections {
 					saved_client: pending.saved_client.as_deref(),
 				},
 				&callback,
-				&actor_label(&origin),
+				&actor_label(origin),
 			)
 			.await?;
-		let connection = service.status(&owner).await?;
-		let mut response = Response::ok().with_json(&Completed {
+		Ok(Completed {
 			outcome,
-			connection,
-		})?;
-		oidc::no_store(&mut response);
-		Ok(response)
+			connection: service.status(owner).await?,
+		})
 	}
 
 	/// Revokes the grant at OpenAI and deletes Aidash's copy. Works after the
@@ -296,7 +368,7 @@ pub(crate) async fn retire_disabled_mapping(f: &Federation, mapping: uuid::Uuid,
 	}
 }
 
-/// The `state` of a relayed or pasted callback URL, read only to find its
+/// The `state` of a relayed, received or pasted callback URL, read only to find its
 /// pending authorization. The URL is parsed strictly against that
 /// authorization's redirect URI afterwards.
 fn callback_state(value: &str) -> Result<String> {

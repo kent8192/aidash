@@ -67,6 +67,21 @@ pub async fn complete(
 	)
 }
 
+/// Polled by the dashboard while the server's loopback listener waits.
+#[post(
+	"/api/tenants/{tenant}/plan-connections/{provider}/authorizations/received",
+	name = "plan-authorization-received",
+	auth = "protected"
+)]
+pub async fn received(
+	#[inject] service: Depends<PlanConnections>,
+	#[inject] actor: Actor,
+	#[inject] origin: Option<BrowserOrigin>,
+	Path((tenant, provider)): Path<(String, String)>,
+) -> ViewResult<Response> {
+	crate::http::response(service.received(actor, origin, tenant, provider).await)
+}
+
 #[delete(
 	"/api/tenants/{tenant}/plan-connections/{provider}",
 	name = "plan-connection-disconnect",

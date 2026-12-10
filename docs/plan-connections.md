@@ -29,8 +29,14 @@ returns the browser to an HTTP callback on `127.0.0.1`:
 
 - **Desktop:** the native client opens the browser, receives the callback on a
   temporary loopback port and relays its URL over the same Aidash session.
-- **Browser:** copy the failed loopback URL from the browser's address bar and
-  paste it into the pending connection screen. This URL contains a single-use
+- **Browser on the server's machine:** the server listens on a free loopback
+  port for the pending authorization (at most 15 minutes) and shows "return to
+  Aidash" in the browser. The settings screen that started the connection
+  completes it on its own; keep it open (ADR 0201).
+- **Browser on another machine:** the callback cannot reach the server, so
+  the browser shows a connection error. Open "Not completing automatically?"
+  in the pending connection screen, copy the failed loopback URL from the
+  address bar and paste it there. This URL contains a single-use
   authorization code. Do not paste it into chat, tickets or logs.
 
 The callback must match the initiating session and pending authorization.

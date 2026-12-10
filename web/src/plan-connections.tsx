@@ -2,7 +2,10 @@ import {
   selfHostedPlanConnections,
   planConnectionApi,
 } from "@slots/plan-connections";
-import type { PlanConnectionStatus } from "./generated/models";
+import type {
+  PlanAuthorizationCompleted,
+  PlanConnectionStatus,
+} from "./generated/models";
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "./components/ui/button";
@@ -45,6 +48,23 @@ export function usePlanConnection(tenant: string, subject: string) {
   });
 }
 const usageUrl = "https://chatgpt.com/settings/usage";
+/** How often the dashboard asks whether the server's loopback listener received the callback. */
+const RECEIVED_POLL_MS = 2_000;
+/** A pending authorization's lifetime on the server (`LIFETIME_MINUTES`). */
+const AUTHORIZATION_LIFETIME_MS = 15 * 60_000;
+function pause(ms: number, signal: AbortSignal) {
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true },
+    );
+  });
+}
 export function ManagePlanUsage() {
   const { locale } = useI18n();
   return (
@@ -133,9 +153,10 @@ export function PlanConnectionsPage({
   const { locale, t } = useI18n();
   const ja = locale === "ja-JP";
   const status = usePlanConnection(tenant, subject);
-  const [pending, setPending] = useState<{ authorizationUrl: string } | null>(
-    null,
-  );
+  const [pending, setPending] = useState<{
+    authorizationUrl: string;
+    listening: boolean;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -185,6 +206,8 @@ export function PlanConnectionsPage({
       owner: JSON.stringify(ownerKey(tenant, subject)),
       generation: transportGeneration(),
       signal: lifetime.current.signal,
+      // Set once an outcome arrived by any route, so polling stops.
+      settled: false,
     };
   };
   type Attempt = ReturnType<typeof begin>;
@@ -193,6 +216,37 @@ export function PlanConnectionsPage({
     flow.generation === transportGeneration() &&
     flow.owner === JSON.stringify(ownerKey(tenant, subject)) &&
     !flow.signal.aborted;
+  const settle = async (result: PlanAuthorizationCompleted, flow: Attempt) => {
+    flow.settled = true;
+    setPending(null);
+    setMessage(
+      result.outcome === "connected" || result.outcome === "reconnected"
+        ? ja
+          ? "ChatGPT Plan を接続しました。"
+          : "ChatGPT plan connected."
+        : result.outcome === "denied"
+          ? ja
+            ? "接続は許可されませんでした。"
+            : "Connection was declined."
+          : result.outcome === "plan_usage_not_granted"
+            ? ja
+              ? "Plan の使用が許可されていません。再接続して許可してください。"
+              : "Plan usage was not granted. Reconnect to grant access."
+            : ja
+              ? "接続を完了できませんでした。もう一度お試しください。"
+              : "Could not complete the connection. Try again.",
+    );
+    await status.refetch();
+    if (result.outcome === "connected" || result.outcome === "reconnected")
+      await onDecision?.("done");
+    else if (result.outcome === "denied") await onDecision?.("decline");
+  };
+  const failed = () =>
+    setError(
+      ja
+        ? "接続を完了できませんでした。再接続してお試しください。"
+        : "Could not complete the connection. Reconnect and try again.",
+    );
   const complete = async (callbackUrl: string, flow: Attempt) => {
     if (!holds(flow)) return;
     setBusy(true);
@@ -203,44 +257,53 @@ export function PlanConnectionsPage({
         { signal: flow.signal },
       );
       if (!holds(flow)) return;
-      setPending(null);
-      setMessage(
-        result.outcome === "connected" || result.outcome === "reconnected"
-          ? ja
-            ? "ChatGPT Plan を接続しました。"
-            : "ChatGPT plan connected."
-          : result.outcome === "denied"
-            ? ja
-              ? "接続は許可されませんでした。"
-              : "Connection was declined."
-            : result.outcome === "plan_usage_not_granted"
-              ? ja
-                ? "Plan の使用が許可されていません。再接続して許可してください。"
-                : "Plan usage was not granted. Reconnect to grant access."
-              : ja
-                ? "接続を完了できませんでした。もう一度お試しください。"
-                : "Could not complete the connection. Try again.",
-      );
-      await status.refetch();
-      if (result.outcome === "connected" || result.outcome === "reconnected")
-        await onDecision?.("done");
-      else if (result.outcome === "denied") await onDecision?.("decline");
+      await settle(result, flow);
     } catch {
-      if (holds(flow))
-        setError(
-          ja
-            ? "接続を完了できませんでした。再接続してお試しください。"
-            : "Could not complete the connection. Reconnect and try again.",
-        );
+      if (holds(flow)) failed();
     } finally {
       if (holds(flow)) setBusy(false);
+    }
+  };
+  // The server's own loopback listener receives the callback (ADR 0201); this
+  // session takes it and completes the connection.
+  const poll = async (flow: Attempt) => {
+    const deadline = Date.now() + AUTHORIZATION_LIFETIME_MS;
+    while (holds(flow) && !flow.settled && Date.now() < deadline) {
+      await pause(RECEIVED_POLL_MS, flow.signal);
+      if (!holds(flow) || flow.settled) return;
+      try {
+        const received = await planConnectionApi.received(tenant, {
+          signal: flow.signal,
+        });
+        if (!holds(flow) || flow.settled) return;
+        if (received.completed) {
+          setBusy(true);
+          await settle(received.completed, flow);
+          if (holds(flow)) setBusy(false);
+          return;
+        }
+      } catch {
+        if (holds(flow) && !flow.settled) {
+          cancel();
+          failed();
+        }
+        return;
+      }
+    }
+    if (holds(flow) && !flow.settled) {
+      cancel();
+      setError(
+        ja
+          ? "認可が期限切れになりました。もう一度接続してください。"
+          : "The authorization expired. Connect again.",
+      );
     }
   };
   const connect = async () => {
     const flow = begin();
     activeFlow.current = flow;
     setBusy(true);
-    setPending({ authorizationUrl: "" });
+    setPending({ authorizationUrl: "", listening: false });
     try {
       let port: number | undefined;
       if (desktopAvailable()) {
@@ -259,7 +322,7 @@ export function PlanConnectionsPage({
       );
       if (!holds(flow)) return;
       if (listener.current) {
-        setPending({ authorizationUrl: "" });
+        setPending({ authorizationUrl: "", listening: false });
         const callbackUrl = await desktop.planWait(
           listener.current,
           started.authorization_url,
@@ -268,8 +331,12 @@ export function PlanConnectionsPage({
         listener.current = null;
         await complete(callbackUrl, flow);
       } else {
-        setPending({ authorizationUrl: started.authorization_url });
+        setPending({
+          authorizationUrl: started.authorization_url,
+          listening: started.listening,
+        });
         setBusy(false);
+        if (started.listening) void poll(flow);
       }
     } catch {
       if (holds(flow)) {
@@ -282,6 +349,44 @@ export function PlanConnectionsPage({
       }
     }
   };
+  const pasteForm = (
+    <>
+      <Hint>
+        {ja
+          ? "同意後に開く 127.0.0.1 のページは接続エラーになります。そのアドレスを下に貼り付けてください。URL は一度だけ使え、保存されません。"
+          : "After consent, the 127.0.0.1 page will show a connection error. Paste that page's address below. The URL is single-use and is never saved."}
+      </Hint>
+      <form
+        className="grid gap-3"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const form = event.currentTarget;
+          const callbackUrl = String(
+            new FormData(form).get("callback_url") ?? "",
+          ).trim();
+          form.reset();
+          setError("");
+          const flow = activeFlow.current;
+          if (flow) void complete(callbackUrl, flow);
+        }}
+      >
+        <Field label={ja ? "コールバック URL" : "Callback URL"}>
+          <Input
+            name="callback_url"
+            type="password"
+            autoComplete="off"
+            required
+            maxLength={8192}
+            spellCheck={false}
+            disabled={busy}
+          />
+        </Field>
+        <Button type="submit" disabled={busy}>
+          {ja ? "接続を完了" : "Complete connection"}
+        </Button>
+      </form>
+    </>
+  );
   const connection = status.data?.connection;
   const warning = status.data ? guidance(status.data, ja, t) : "";
   return (
@@ -407,40 +512,25 @@ export function PlanConnectionsPage({
               >
                 {ja ? "ブラウザで続ける" : "Continue in browser"}
               </a>
-              <Hint>
-                {ja
-                  ? "同意後に開く 127.0.0.1 のページは接続エラーになります。そのアドレスを下に貼り付けてください。URL は一度だけ使え、保存されません。"
-                  : "After consent, the 127.0.0.1 page will show a connection error. Paste that page's address below. The URL is single-use and is never saved."}
-              </Hint>
-              <form
-                className="grid gap-3"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  const form = event.currentTarget;
-                  const callbackUrl = String(
-                    new FormData(form).get("callback_url") ?? "",
-                  ).trim();
-                  form.reset();
-                  setError("");
-                  const flow = activeFlow.current;
-                  if (flow) void complete(callbackUrl, flow);
-                }}
-              >
-                <Field label={ja ? "コールバック URL" : "Callback URL"}>
-                  <Input
-                    name="callback_url"
-                    type="password"
-                    autoComplete="off"
-                    required
-                    maxLength={8192}
-                    spellCheck={false}
-                    disabled={busy}
-                  />
-                </Field>
-                <Button type="submit" disabled={busy}>
-                  {ja ? "接続を完了" : "Complete connection"}
-                </Button>
-              </form>
+              {pending.listening ? (
+                <>
+                  <Hint role="status">
+                    {ja
+                      ? "ブラウザで許可すると、自動で接続を完了します。この画面のままお待ちください。"
+                      : "Approve in the browser and Aidash completes the connection automatically. Keep this page open."}
+                  </Hint>
+                  <details>
+                    <summary className="cursor-pointer text-sm">
+                      {ja
+                        ? "自動で完了しない場合（別のマシンのブラウザなど）"
+                        : "Not completing automatically? (for example, a browser on another machine)"}
+                    </summary>
+                    <div className="mt-3 grid gap-3">{pasteForm}</div>
+                  </details>
+                </>
+              ) : (
+                pasteForm
+              )}
             </>
           ) : (
             <Hint role="status">

@@ -43968,12 +43968,16 @@
                 "description": "OpenAI's consent page; the system or dashboard browser opens it.",
                 "type": "string"
               },
+              "listening": {
+                "description": "Whether the server itself listens on `redirect_uri`. The dashboard\nthen polls `authorizations/received` and offers the paste only as a\nfallback, for a browser on another machine.",
+                "type": "boolean"
+              },
               "redirect_uri": {
                 "description": "Where the browser lands after consent. For a paste, nothing listens\nthere and the owner copies the address from the browser.",
                 "type": "string"
               }
             },
-            "required": ["authorization_url", "redirect_uri"],
+            "required": ["authorization_url", "redirect_uri", "listening"],
             "type": "object"
           }
         },
@@ -44114,6 +44118,159 @@
         },
         "schema": {
           "$ref": "#/components/schemas/PlanAuthorizationCompleted"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/plan_connections.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "plan-authorization-received",
+    "offerings": ["self-hosted"],
+    "path": "/api/tenants/{tenant}/plan-connections/{provider}/authorizations/received",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "PlanAuthorizationCompleted": {
+            "properties": {
+              "connection": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlanConnectionMetadata"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The owner's connection after the attempt, if any."
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/PlanAuthorizationOutcome"
+              }
+            },
+            "required": ["outcome", "connection"],
+            "type": "object"
+          },
+          "PlanAuthorizationOutcome": {
+            "oneOf": [
+              {
+                "enum": ["connected", "reconnected", "denied", "failed"],
+                "type": "string"
+              },
+              {
+                "description": "The grant lacked `chatgpt.tokens.use.direct`. Its tokens were revoked;\nonly the issued client and account are kept, so enabling plan usage\nlater reauthorizes the same client (OpenAI's recovery guidance).",
+                "enum": ["plan_usage_not_granted"],
+                "type": "string"
+              }
+            ]
+          },
+          "PlanAuthorizationReceived": {
+            "description": "What the server's loopback listener received for this session.",
+            "properties": {
+              "completed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlanAuthorizationCompleted"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The completed attempt, or `null` while the callback has not arrived."
+              }
+            },
+            "required": ["completed"],
+            "type": "object"
+          },
+          "PlanConnectionMetadata": {
+            "properties": {
+              "connected_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "provider": {
+                "$ref": "#/components/schemas/Provider"
+              },
+              "refresh_expires_at": {
+                "description": "When the connection needs reconnection unless a call refreshes it.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "refreshed_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "state": {
+                "$ref": "#/components/schemas/PlanConnectionState",
+                "description": "Effective state, including the connecting identity's current Mapping\neligibility. The stored grant state is preserved while identity use pauses."
+              },
+              "subject": {
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "tenant",
+              "subject",
+              "provider",
+              "state",
+              "connected_at",
+              "refreshed_at",
+              "refresh_expires_at",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "PlanConnectionState": {
+            "oneOf": [
+              {
+                "description": "Usable by Runs whose delegation chain starts at the owner.",
+                "enum": ["active"],
+                "type": "string"
+              },
+              {
+                "description": "A refresh was rejected, or OpenAI confirmed that the grant ended. The\nowner must connect again; the Plan Tokens are already discarded.",
+                "enum": ["needs_reconnection"],
+                "type": "string"
+              },
+              {
+                "description": "OpenAI reports that the owner's plan or thread is not eligible.\nReconnecting does not help, so the owner is not asked to.",
+                "enum": ["ineligible"],
+                "type": "string"
+              }
+            ]
+          },
+          "Provider": {
+            "description": "Catalog IDs are portable; Provider Credential and Plan Connection IDs never\nenter Registry configuration.",
+            "oneOf": [
+              {
+                "enum": ["openrouter"],
+                "type": "string"
+              },
+              {
+                "description": "OpenAI's Responses API billed to a subject's ChatGPT plan (#159).",
+                "enum": ["chatgpt"],
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/PlanAuthorizationReceived"
         }
       }
     },

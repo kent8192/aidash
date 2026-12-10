@@ -479,6 +479,7 @@ mod tests {
 			base.to_owned(),
 			format!("{base}/authorizations"),
 			format!("{base}/authorizations/complete"),
+			format!("{base}/authorizations/received"),
 			format!("{base}/models"),
 		] {
 			assert_eq!(

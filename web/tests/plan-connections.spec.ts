@@ -28,6 +28,7 @@ async function setup(
     switchable?: boolean;
     desktop?: boolean;
     sameSubject?: boolean;
+    listening?: boolean;
   } = {},
 ) {
   await installBearerDashboard(
@@ -98,6 +99,7 @@ async function setup(
     ? { ...metadata, state: options.state ?? "active" }
     : null;
   const requests: { path: string; body: unknown }[] = [];
+  let polls = 0;
   await page.route("**/api/**", async (route) => {
     const req = route.request(),
       path = new URL(req.url()).pathname;
@@ -155,12 +157,24 @@ async function setup(
         connection = metadata;
         return route.fulfill({ json: { outcome: "connected", connection } });
       }
+      if (path.endsWith("/authorizations/received")) {
+        // The server's listener receives the callback on the second poll.
+        polls += 1;
+        if (polls < 2) return route.fulfill({ json: { completed: null } });
+        connection = metadata;
+        return route.fulfill({
+          json: { completed: { outcome: "connected", connection } },
+        });
+      }
       if (path.endsWith("/authorizations"))
         return route.fulfill({
           json: {
             authorization_url:
               "https://auth.openai.com/api/accounts/authorize?state=private-state",
-            redirect_uri: "http://127.0.0.1:1457/auth/callback",
+            redirect_uri: options.listening
+              ? "http://127.0.0.1:52011/auth/callback"
+              : "http://127.0.0.1:1457/auth/callback",
+            listening: options.listening ?? false,
           },
         });
       if (req.method() === "DELETE") {
@@ -186,6 +200,60 @@ async function setup(
       .click();
   return requests;
 }
+
+test("the server's loopback listener completes the connection without a paste", async ({
+  page,
+}) => {
+  const requests = await setup(page, { listening: true });
+  await page
+    .getByRole("button", { name: "Connect ChatGPT", exact: true })
+    .click();
+  await expect(
+    page.getByRole("link", { name: "Continue in browser" }),
+  ).toHaveAttribute("href", /^https:\/\/auth.openai.com\//);
+  await expect(
+    page.getByText("Aidash completes the connection automatically", {
+      exact: false,
+    }),
+  ).toBeVisible();
+  // The paste stays available only as a collapsed fallback.
+  await expect(page.getByLabel("Callback URL", { exact: true })).toBeHidden();
+  await expect(page.getByText("ChatGPT plan connected.")).toBeVisible({
+    timeout: 15_000,
+  });
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  expect(
+    requests.filter((r) => r.path.endsWith("/authorizations/received")),
+  ).toHaveLength(2);
+  expect(
+    requests.some((r) => r.path.endsWith("/authorizations/complete")),
+  ).toBe(false);
+  expect(
+    requests.find((r) => r.path.endsWith("/authorizations"))?.body,
+  ).toEqual({});
+});
+
+test("a listening authorization still accepts a pasted callback from another machine", async ({
+  page,
+}) => {
+  const requests = await setup(page, { listening: true });
+  await page
+    .getByRole("button", { name: "Connect ChatGPT", exact: true })
+    .click();
+  await page
+    .getByText("Not completing automatically?", { exact: false })
+    .click();
+  await page
+    .getByLabel("Callback URL", { exact: true })
+    .fill(callback.replace(":1457", ":52011"));
+  await page
+    .getByRole("button", { name: "Complete connection", exact: true })
+    .click();
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  expect(
+    requests.find((r) => r.path.endsWith("/authorizations/complete"))?.body,
+  ).toEqual({ callback_url: callback.replace(":1457", ":52011") });
+});
 
 test("personal connect pastes a single-use callback, clears it and disconnects by revision", async ({
   page,
