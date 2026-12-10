@@ -370,6 +370,7 @@ fn operation(kind: &str, state: &str) -> PodOperation {
 		result: json!({}),
 		run_finished: false,
 		run_cancelled: false,
+		admission_disabled: false,
 	}
 }
 
@@ -775,6 +776,35 @@ async fn a_command_of_a_finished_run_that_never_started_is_cancelled_without_the
 	assert!(runtime.calls().is_empty());
 	let saved = repository.operation.lock().unwrap().clone();
 	assert_eq!(saved.state, "cancelled");
+	assert_eq!(saved.result["effects_may_have_occurred"], false);
+}
+
+/// The rollback contract: with admission off, reconciliation stops the
+/// active command and never sends one that has not started.
+#[tokio::test]
+async fn disabled_admission_stops_a_running_command() {
+	let mut running = operation(SHELL, "running");
+	running.result = json!({"runner_acknowledged": true, "pod_status": "running"});
+	running.admission_disabled = true;
+	let (repository, runtime) = repository(running);
+	runtime.reply(Ok(reply("stopped")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	assert_eq!(runtime.calls(), ["stop_command", "result"]);
+	let saved = repository.operation.lock().unwrap().clone();
+	assert_eq!(saved.state, "cancelled");
+	assert_eq!(saved.result["termination_confirmed"], true);
+}
+
+#[tokio::test]
+async fn disabled_admission_cancels_an_unsent_command_without_the_runner() {
+	let mut prepared = operation(SHELL, "prepared");
+	prepared.admission_disabled = true;
+	let (repository, runtime) = repository(prepared);
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	assert!(runtime.calls().is_empty());
+	let saved = repository.operation.lock().unwrap().clone();
+	assert_eq!(saved.state, "cancelled");
+	assert_eq!(saved.result["error"]["code"], "CAPABILITIES_DISABLED");
 	assert_eq!(saved.result["effects_may_have_occurred"], false);
 }
 

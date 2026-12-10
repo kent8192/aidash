@@ -84,6 +84,7 @@ async fn a_run_reuses_its_stdio_session_and_stops_it_at_completion(#[future] pod
 	let mut p = pod.await;
 	attach_plugin(&mut p).await;
 	let run = p.admit_version(VERSION).await;
+	let _worker = CapabilityWorker::start(&p);
 	let space = p.scratch_space(&run).await;
 	p.runner.route("/v2/mcp/start", |_, body| {
 		MockResponse::json(json!({"operation_id":body["operation_id"]}))

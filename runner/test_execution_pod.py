@@ -1777,6 +1777,32 @@ class RestartResumeTest(unittest.TestCase):
             self.assertEqual(base64.b64decode(result['stderr']), b'err')
             self.assertFalse(any('forget' in args for args in calls))
 
+    def test_an_oom_killed_task_pod_fails_its_command_with_a_confirmed_stop(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController
+        op = self.operation
+        with tempfile.TemporaryDirectory() as directory:
+            backend = SimpleNamespace(root=Path(directory), kube=Mock())
+            controller = ExecutionPodController(backend, {}, admitted=False)
+            record = {'operation_id': op, 'scratch_space_id': 's', 'run_id': 'r', 'pod': 'pod', 'pod_uid': 'uid',
+                      'status': 'running'}
+            controller._command_path(op).write_text(json.dumps(record))
+            def ended(reason):
+                return {'metadata': {'uid': 'uid'}, 'status': {'containerStatuses': [
+                    {'name': 'execution', 'state': {'terminated': {'reason': reason, 'exitCode': 137}}}]}}
+            controller._get = Mock(return_value=ended('Error'))
+            self.assertFalse(controller._fail_for_pod_memory(record))
+            self.assertEqual(controller._read_command(op)['status'], 'running')
+            controller._get = Mock(return_value=ended('OOMKilled'))
+            self.assertTrue(controller._fail_for_pod_memory(record, {'stdout': 'partial'}))
+            saved = controller._read_command(op)
+            self.assertEqual((saved['status'], saved['exit_code'], saved['stop_pending']), ('failed', 137, False))
+            self.assertEqual((saved['error_code'], saved['stdout']), ('memory_limit_exceeded', 'partial'))
+
     def test_resume_keeps_available_output_if_other_stream_is_missing(self):
         import base64
         import json
@@ -4308,6 +4334,22 @@ class RootAdmissionTest(unittest.TestCase):
 
 
 class TrustedProbeRegressionTest(unittest.TestCase):
+    def test_probe_enforces_the_lower_process_ceiling(self):
+        import resource
+        from unittest.mock import patch
+        from pod_base import enter_user_root
+
+        for probe, hard, expected in ((None, 16, 16), (8, 16, 8), (None, resource.RLIM_INFINITY, 128)):
+            with self.subTest(probe=probe, hard=hard), \
+                    patch('pod_base.guest_process_limit', return_value=128), \
+                    patch('pod_base.validate_system_root'), patch('os.chroot'), \
+                    patch('pod_base.enter_working_directory'), patch('pod_base.drop_user_capabilities'), \
+                    patch('pod_base.lock_process_limit') as lock, \
+                    patch('resource.getrlimit', return_value=(hard, hard)), patch('resource.setrlimit') as set_limit:
+                enter_user_root('/rootfs', '.', False, probe_ceiling=probe)
+                set_limit.assert_called_once_with(resource.RLIMIT_NPROC, (expected, expected))
+                lock.assert_called_once_with()
+
     def test_probe_cannot_be_traced_by_live_user_processes(self):
         from unittest.mock import MagicMock, patch
         import sandbox_v2

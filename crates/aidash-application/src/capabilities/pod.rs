@@ -566,12 +566,24 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 		}
 		return Ok(());
 	}
-	if operation.state == "prepared" && (operation.run_finished || operation.run_cancelled) {
-		let mut result = refused(
-			&operation,
-			"RUN_NOT_ACTIVE",
-			"The Run finished before the command started.",
-		);
+	if operation.state == "prepared"
+		&& (operation.run_finished || operation.run_cancelled || operation.admission_disabled)
+	{
+		let mut result = if operation.admission_disabled
+			&& !(operation.run_finished || operation.run_cancelled)
+		{
+			refused(
+				&operation,
+				"CAPABILITIES_DISABLED",
+				"Capability admission was turned off before the command started.",
+			)
+		} else {
+			refused(
+				&operation,
+				"RUN_NOT_ACTIVE",
+				"The Run finished before the command started.",
+			)
+		};
 		result["termination_confirmed"] = json!(true);
 		repository
 			.save(operation.id, "prepared", "cancelled", &result)
@@ -712,12 +724,19 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			};
 			submit(repository, &submitted, &context).await
 		}
-		"submitted" if dispatch_pending && !operation.run_finished && !operation.run_cancelled => {
+		"submitted"
+			if dispatch_pending
+				&& !operation.run_finished
+				&& !operation.run_cancelled
+				&& !operation.admission_disabled =>
+		{
 			submit(repository, &operation, &context).await
 		}
 		"cancelling" | "submitted" | "running" => {
+			// Admission turned off stops active work too (the rollback contract).
 			let stopping = operation.state == "cancelling"
 				|| operation.run_cancelled
+				|| operation.admission_disabled
 				|| (operation.run_finished && operation.input["background"] != true);
 			if operation.run_cancelled {
 				context
