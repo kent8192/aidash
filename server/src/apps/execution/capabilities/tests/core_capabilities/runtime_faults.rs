@@ -96,15 +96,38 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 		if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
 			continue;
 		}
-		let mut value: Value =
-			serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
+		let value: Value = serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
 		if value["scratch_space_id"] == json!(allocation) {
-			value["last_command_at"] = json!(chrono::Utc::now().timestamp() - 600);
-			found = Some((entry.path(), value));
+			found = Some(entry.path());
 			break;
 		}
 	}
-	let (path_on_disk, value) = found.expect("Task Pod journal for the assigned generation");
+	let path_on_disk = found.expect("Task Pod journal for the assigned generation");
+	let command_path = spaces
+		.parent()
+		.unwrap()
+		.join("execution-v2")
+		.join(format!("{}.json", op["operation_id"].as_str().unwrap()));
+	let command: Value = serde_json::from_slice(&std::fs::read(command_path).unwrap()).unwrap();
+	let terminal_at = command["terminal_at"].as_f64().expect("terminal command");
+	// The terminal receipt precedes the command future's final activity write.
+	// Age the journal only after that write, so it cannot undo the forced idle.
+	let mut value = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+		loop {
+			let value: Value =
+				serde_json::from_slice(&std::fs::read(&path_on_disk).unwrap()).unwrap();
+			if value["last_command_at"]
+				.as_f64()
+				.is_some_and(|last| last >= terminal_at)
+			{
+				break value;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("completed command must finish its idle activity update");
+	value["last_command_at"] = json!(chrono::Utc::now().timestamp() - 600);
 	let pod_uid = value["admitted_pod_uid"]
 		.as_str()
 		.expect("admitted Pod UID");
@@ -135,7 +158,12 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 		}
 	})
 	.await
-	.expect("idle monitor and lease reconciliation must retire the admitted Pod generation");
+	.unwrap_or_else(|error| {
+		panic!(
+			"idle monitor and lease reconciliation must retire the admitted Pod generation: {error}; journal: {}",
+			std::fs::read_to_string(&path_on_disk).unwrap()
+		)
+	});
 	let (status,reset)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":first["session_id"],"code":"raise RuntimeError('stale code executed')"})).await;
 	assert_eq!(status, 200, "{reset}");
 	let reset = operation_until(&c, run.id, "python", &reset["operation_id"], &["failed"]).await;
