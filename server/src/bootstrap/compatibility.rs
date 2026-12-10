@@ -62,6 +62,9 @@ pub(super) fn cell_databases(
 pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {
 	// The server's login cannot change the schema; `migrate` runs first as its owner.
 	crate::telemetry::initialize();
+	if settings.provider_credentials.store.is_some() {
+		crate::capabilities::Runtime::from_env()?.require_egress_isolation(true)?;
+	}
 	let issuer = super::workload::start(&settings).await?;
 	super::workload::wait_for_database(&settings, &issuer).await?;
 	let address: std::net::SocketAddr = std::env::var("AIDASH_LISTEN")

@@ -110,6 +110,18 @@ impl std::fmt::Debug for Runtime {
 	}
 }
 impl Runtime {
+	pub(crate) fn require_egress_isolation(&self, has_store: bool) -> Result<()> {
+		if has_store
+			&& self
+				.0
+				.egress
+				.as_ref()
+				.is_some_and(|egress| egress.in_process)
+		{
+			return Err(Error::Invalid("provider_credentials.store requires egress.in_process=false; run egress-gateway with its own Workload Certificate".into()));
+		}
+		Ok(())
+	}
 	/// The Deployment's capacity values, set at startup from `[deployment]`.
 	pub fn with_capacity(mut self, capacity: aidash_domain::capacity::DeploymentCapacity) -> Self {
 		self.2 = Some(capacity);

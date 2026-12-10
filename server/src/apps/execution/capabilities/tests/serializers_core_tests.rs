@@ -59,6 +59,29 @@ fn egress_profiles_require_a_runner_and_positive_cumulative_limits() {
 }
 
 #[rstest::rstest]
+#[case::no_gateway(None, true, true)]
+#[case::separate(Some(false), true, true)]
+#[case::in_process_without_store(Some(true), false, true)]
+#[case::in_process_with_store(Some(true), true, false)]
+fn egress_isolation_at_server_start(
+	#[case] in_process: Option<bool>,
+	#[case] store: bool,
+	#[case] permitted: bool,
+) {
+	let mut value = chart_profile();
+	if let Some(setting) = in_process {
+		value["egress"] = json!({"listen":"127.0.0.1:8950", "in_process":setting});
+	}
+	let runtime =
+		crate::capabilities::Runtime::new(serde_json::from_value(value).unwrap()).unwrap();
+	let result = runtime.require_egress_isolation(store);
+	assert_eq!(result.is_ok(), permitted);
+	if let Err(error) = result {
+		assert!(error.to_string().contains("egress.in_process=false"));
+	}
+}
+
+#[rstest::rstest]
 #[case::sentry_pids_limit(&["host_tasks"], json!(512))]
 #[case::runner_scheduling(&["runner", "node_selector"], json!({"pool": "execution"}))]
 #[case::runner_endpoint_missing(&["runner", "endpoint"], Value::Null)]

@@ -177,6 +177,11 @@ async fn initialize_as(
 			Store::from_pool(pool, config.deployment.clone()).await?
 		}
 	};
+	if role != ProcessRole::Worker {
+		store
+			.capabilities
+			.require_egress_isolation(settings.provider_credentials.store.is_some())?;
+	}
 	let keys = configure_deployment_keys(
 		settings.deployment.key.as_ref(),
 		&settings.core.base_dir,
@@ -396,9 +401,10 @@ impl RuntimeTasks {
 			&& let Some(egress) = &federation.store.capabilities.0.egress
 			&& egress.in_process
 		{
-			if federation.store.offering == aidash_domain::offering::Offering::SelfHosted {
-				return Err(Error::Invalid("self-hosted Egress requires the separate egress-gateway Workload and in_process=false".into()));
-			}
+			federation
+				.store
+				.capabilities
+				.require_egress_isolation(federation.store.provider_credentials.is_some())?;
 			let gateway = EgressGateway::bind(&federation.store, &federation.config, None).await?;
 			tasks.spawn_service(
 				"egress gateway",

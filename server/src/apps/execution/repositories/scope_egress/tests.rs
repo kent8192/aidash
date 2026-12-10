@@ -1501,6 +1501,7 @@ async fn a_spent_budget_refuses_an_external_service_request_before_its_record(
 	profile.egress = Some(
 		serde_json::from_value(serde_json::json!({
 			"listen": "127.0.0.1:0",
+			"in_process": false,
 			"limits": {"sent_bytes": 4, "received_bytes": 4, "requests": 10},
 		}))
 		.unwrap(),

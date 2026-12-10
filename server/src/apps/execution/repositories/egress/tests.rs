@@ -240,6 +240,7 @@ async fn lowered_egress_limits_are_reflected_in_settings_and_task_instructions(
 	Arc::make_mut(&mut f.store.capabilities.0).egress = Some(
 		serde_json::from_value(json!({
 			"listen": "127.0.0.1:0",
+			"in_process": false,
 			"limits": Limits { received_bytes: 4095, ..Limits::default() },
 		}))
 		.unwrap(),
