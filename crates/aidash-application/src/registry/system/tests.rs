@@ -393,6 +393,39 @@ impl DefinitionWriter for Writer {
 	}
 }
 
+#[rstest::rstest]
+#[case::pdf(false)]
+#[case::drive_snapshots(true)]
+#[tokio::test]
+async fn seeding_preserves_both_existing_file_reader_declarations(#[case] snapshots: bool) {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let saved = pdf_reader_declaration(&validation, NODE, snapshots).unwrap();
+	let mut writer = Writer::default();
+	writer.insert_definition(&saved).await.unwrap();
+
+	seed(&mut writer, &validation, NODE).await.unwrap();
+
+	assert_eq!(
+		writer.definition(&saved.id, &saved.version).await.unwrap(),
+		saved
+	);
+	assert!(
+		pinned_declarations(&validation, NODE)
+			.unwrap()
+			.any(|candidate| candidate == saved)
+	);
+
+	let mut changed = saved;
+	changed
+		.description
+		.insert("en".into(), "Unknown declaration".into());
+	writer.insert_definition(&changed).await.unwrap();
+	assert!(matches!(
+		seed(&mut writer, &validation, NODE).await,
+		Err(crate::Error::Conflict(_))
+	));
+}
+
 #[tokio::test]
 async fn seeding_an_existing_registry_preserves_old_workspace_declarations() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
@@ -461,6 +494,48 @@ async fn seeding_adds_the_default_embedding_to_every_registry_and_repeats_safely
 		seed(&mut writer, &validation, NODE).await,
 		Err(crate::Error::Conflict(_))
 	));
+}
+
+#[tokio::test]
+async fn preinstalled_office_skills_stay_out_of_the_system_catalog() {
+	use aidash_domain::registry::rules::skill_files;
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut writer = Writer::default();
+	crate::registry::office::preinstall(&mut writer)
+		.await
+		.unwrap();
+
+	for id in [
+		"anthropic-office.pptx",
+		"anthropic-office.docx",
+		"anthropic-office.xlsx",
+	] {
+		let entry = writer.definition(id, "1.0.0").await.unwrap();
+		assert_eq!(entry.kind, "skill");
+		assert_eq!(entry.config["license"], "Apache-2.0");
+		let files = skill_files(&entry).unwrap();
+		assert!(files.iter().any(|file| {
+			file.path == "LICENSE.txt"
+				&& file.content.contains("Apache License")
+				&& file.content.contains("Version 2.0")
+		}));
+		let reference = EntityRef {
+			id: entry.id.clone(),
+			version: entry.version.clone(),
+		};
+		assert!(!is_builtin(&entry));
+		assert!(!builtin_reference(&reference));
+		reject_owner_definition(&entry).unwrap();
+		writer.entries.remove(&(id.into(), "1.0.0".into()));
+	}
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	assert!(
+		!writer
+			.entries
+			.keys()
+			.any(|(id, _)| id.starts_with("anthropic-office."))
+	);
 }
 
 #[tokio::test]

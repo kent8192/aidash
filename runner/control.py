@@ -41,7 +41,7 @@ TERMINAL = {"completed", "cancelled", "failed", "uncertain"}
 # capabilities::extraction.
 DOCUMENT_START_SECONDS = 120
 PAGE_SECONDS = 30
-DOCUMENT_COMMAND = re.compile(r"python -I /opt/aidash/(extract\.py( --count| [1-9][0-9]*)?|render\.py [1-9][0-9]*)")
+DOCUMENT_COMMAND = re.compile(r"python -I /opt/aidash/(extract\.py( --count| [1-9][0-9]*)?|render\.py [1-9][0-9]*( [A-Za-z0-9_-]{1,2048})?)")
 # Staged originals live on the Runner's state volume and in a disk-backed
 # sandbox volume, never in memory; a stage that would pass this share of that
 # volume is refused by name, like an Execution Pod command (runner_disk_full).

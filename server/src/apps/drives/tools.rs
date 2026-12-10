@@ -73,10 +73,12 @@ pub(crate) async fn invoke(
 
 async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Result<Value> {
 	let input: ToolFileRead = serde_json::from_value(input)?;
-	let Some(location) = input
-		.drive
-		.filter(|_| input.file_id.is_none() && input.path.is_none())
-	else {
+	let Some(location) = input.drive.filter(|_| {
+		input.file_id.is_none()
+			&& input.path.is_none()
+			&& input.attachment_id.is_none()
+			&& input.scope.is_none()
+	}) else {
 		return Err(Error::Invalid(
 			"provide only the Drive file selector".into(),
 		));
@@ -129,14 +131,30 @@ async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Re
 		return Err(Error::Conflict("Drive file digest changed".into()));
 	}
 	db::record_reads(access, run, [entry.id]).await?;
-	if input.page.is_some() && input.representation != Some(Representation::PageImage) {
+	if (input.page.is_some() || input.visual.is_some())
+		&& input.representation != Some(Representation::PageImage)
+	{
 		return Err(Error::Invalid(
 			"page applies only to representation=page_image".into(),
 		));
 	}
 	match input.representation.unwrap_or(Representation::Text) {
 		Representation::PageImage => {
-			page_image(store, access, &grant, &entry, &location, input.page).await
+			if input.offset.is_some() || input.max_bytes.is_some() {
+				return Err(Error::Invalid("a page image has no byte range".into()));
+			}
+			let model = run
+				.context
+				.binding_snapshot
+				.as_deref()
+				.and_then(|snapshot| snapshot.model())
+				.ok_or(Error::Forbidden)?;
+			let target = aidash_domain::capabilities::extraction::PageTarget::new(
+				input.page,
+				input.visual.unwrap_or_default(),
+				model.require_media_types(["image/png"]).is_err(),
+			)?;
+			page_image(store, access, &grant, &entry, &location, &target).await
 		}
 		Representation::Metadata => Ok(serde_json::to_value(entry.file)?),
 		Representation::Text => {
@@ -197,17 +215,9 @@ async fn page_image(
 	grant: &db::Grant,
 	entry: &db::Entry,
 	location: &aidash_domain::drive::FileLocation,
-	page: Option<u32>,
+	target: &aidash_domain::capabilities::extraction::PageTarget,
 ) -> Result<Value> {
 	use crate::apps::execution::capabilities::services::extraction;
-	let page = page.filter(|page| *page >= 1).ok_or_else(|| {
-		Error::Invalid("PAGE_REQUIRED: page_image draws one page; give page, counted from 1".into())
-	})?;
-	if entry.file.media_type != "application/pdf" {
-		return Err(Error::Invalid(
-			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from PDF files".into(),
-		));
-	}
 	let mut source = extraction::BlobSource::new(
 		store,
 		&grant.tenant,
@@ -215,22 +225,23 @@ async fn page_image(
 		entry.file.size as u64,
 	)
 	.await?;
-	let rendered = extraction::render_page(store, access, &mut source, page).await?;
-	let selection = aidash_domain::media::PageImageSelection {
-		page_image: rendered.digest.clone(),
-		page,
-		source_path: format!("Drive {}:{}", location.node, entry.file.path),
-		source_digest: entry.file.digest.clone(),
-		drive_entry: Some(entry.id),
-		reference_document: None,
-	};
-	Ok(
-		json!({"status":"completed","file":entry.file,"page":page,"page_count":rendered.page_count,
-		"image":{"media_type":aidash_domain::capabilities::extraction::PAGE_IMAGE_MEDIA_TYPE,
-			"size":rendered.size,"digest":rendered.digest,
-			"dpi":aidash_domain::capabilities::extraction::PAGE_IMAGE_DPI},
-		"selection":selection}),
-	)
+	let view = extraction::render_page(store, access, &mut source, target).await?;
+	let mut result =
+		aidash_application::capabilities::files::document_view(target, view, |page_image| {
+			aidash_domain::media::PageImageSelection {
+				page_image,
+				page: target.page,
+				source_path: format!("Drive {}:{}", location.node, entry.file.path),
+				visual: (target.visual != Default::default()).then(|| target.visual.clone()),
+				source_digest: entry.file.digest.clone(),
+				drive_entry: Some(entry.id),
+				reference_document: None,
+				thread_attachment: None,
+			}
+		});
+	result["status"] = json!("completed");
+	result["file"] = json!(entry.file);
+	Ok(result)
 }
 /// Drive content one `file_search` call reads. Above it the call returns what
 /// it found with a cursor, so a search of a large Drive answers in parts
