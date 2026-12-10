@@ -185,7 +185,29 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		.await;
 	assert_eq!(status, 200, "{opened}");
 	let root: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+	let harness = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+	p.runner
+		.script([call("capability_search", json!({"query":"agent_discover"}))]);
+	let search = participant_tool_result(
+		&p,
+		&harness,
+		aidash_domain::tool::conductor::ID,
+		"capability_search",
+	)
+	.await;
+	let discover = search["results"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|entry| entry["alias"] == "agent_discover")
+		.unwrap_or_else(|| panic!("Agent discovery missing from {search}"));
 	p.runner.script([
+		call(
+			"capability_load",
+			json!({"alias":discover["alias"],"digest":discover["digest"]}),
+		),
 		call("agent_discover", json!({"node": sibling_address})),
 		call(
 			"goal_propose",
@@ -197,9 +219,6 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			json!({"instruction":"Ask each spoke for its file."}),
 		),
 	]);
-	let harness = aidash_server::harness::Harness {
-		federation: p.f.clone(),
-	};
 	let advance = |test: fn(&[aidash_server::domain::Run]) -> bool| {
 		let harness = &harness;
 		let store = &p.f.store;
@@ -494,13 +513,18 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 		);
 	}
 	author.config["bindings"] = json!(bindings);
-	// Ordinary tools are Shell and file reads; the Skill-support tools a bound
-	// Skill needs stay, and the Exposure tools are required and cannot be removed.
+	// Keep the Skill-support tools, but disable built-in Skills so the test
+	// inventories only the custom Skill this Agent may bind.
 	author.config["remove_default"] = json!(
 		aidash_domain::exposure::ExposurePolicy::Deferred(Default::default())
 			.default_tools()
 			.into_iter()
 			.filter(|name| !matches!(*name, "file_read" | "skill_asset_read"))
+			.chain(
+				aidash_domain::registry::bindings::builtin_skills::IDS
+					.iter()
+					.copied()
+			)
 			.collect::<Vec<_>>()
 	);
 	author.config["exposure"] = json!({
