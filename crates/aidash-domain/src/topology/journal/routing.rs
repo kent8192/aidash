@@ -68,6 +68,7 @@ impl State {
 			let reference = match p {
 				Participant::Agent { agent, .. } => Some(agent.as_str()),
 				Participant::ExternalAgent { external_agent, .. } => Some(external_agent.as_str()),
+				Participant::Node { agent, .. } => agent.as_deref(),
 				_ => None,
 			};
 			for value in reference.into_iter().chain(p.model()) {

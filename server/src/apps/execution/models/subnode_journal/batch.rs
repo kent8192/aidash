@@ -132,10 +132,14 @@ pub(crate) async fn flush(tx: &mut dyn TransactionExecutor) -> Result<()> {
 	Ok(())
 }
 pub(super) async fn insert(tx: &mut dyn TransactionExecutor, row: &JournalEvent) -> Result<()> {
+	#[cfg(test)]
+	let started = std::time::Instant::now();
 	let result = JournalEvent::objects()
 		.insert_with_executor(tx, row)
 		.await
 		.map_err(framework);
+	#[cfg(test)]
+	let _ = super::tests::LONGEST_INSERT.try_with(|max| max.set(max.get().max(started.elapsed())));
 	match result {
 		Err(Error::Framework(error))
 			if error

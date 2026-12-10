@@ -8,6 +8,10 @@ use std::{
 	time::{Duration, Instant},
 };
 
+tokio::task_local! {
+	pub(super) static LONGEST_INSERT: std::cell::Cell<Duration>;
+}
+
 /// Each attempt owns exactly the transaction it commits. A caller can redeliver
 /// the same command after the five-attempt budget has been exhausted.
 async fn submit(
@@ -108,41 +112,48 @@ async fn concurrent_subnode_appends_rebuild_search_rows(#[future] database: Data
 	for writer in 0..16 {
 		let (pool, scope, stream, barrier) =
 			(pool.clone(), scope.clone(), stream.clone(), barrier.clone());
-		writers.spawn(async move {
-			barrier.wait().await;
-			let mut max = Duration::ZERO;
-			for n in 0..50 {
-				let key = format!("item-{writer}-{n}");
-				let change = Change::Enqueued {
-					queue: "items".into(),
-					wave: Some(key.clone()),
-					waiter: None,
-					items: vec![
-						serde_json::from_value(json!({"item_id":key,"instruction":"Process item"}))
+		writers.spawn(
+			LONGEST_INSERT.scope(std::cell::Cell::default(), async move {
+				barrier.wait().await;
+				let mut max = Duration::ZERO;
+				for n in 0..50 {
+					let key = format!("item-{writer}-{n}");
+					let change = Change::Enqueued {
+						queue: "items".into(),
+						wave: Some(key.clone()),
+						waiter: None,
+						items: vec![
+							serde_json::from_value(
+								json!({"item_id":key,"instruction":"Process item"}),
+							)
 							.unwrap(),
-					],
-				};
-				loop {
-					match submit(&pool, &scope, &stream, &key, &change).await {
-						Ok((Append::Written(event, _), elapsed)) => {
-							assert!(matches!(event.change, Change::Enqueued { .. }));
-							max = max.max(elapsed);
-							break;
+						],
+					};
+					loop {
+						match submit(&pool, &scope, &stream, &key, &change).await {
+							Ok((Append::Written(event, _), elapsed)) => {
+								assert!(matches!(event.change, Change::Enqueued { .. }));
+								max = max.max(elapsed);
+								break;
+							}
+							Err(e) if batch::conflicted(&e) => tokio::task::yield_now().await,
+							_ => panic!("append {key} failed or replayed unexpectedly"),
 						}
-						Err(e) if batch::conflicted(&e) => tokio::task::yield_now().await,
-						_ => panic!("append {key} failed or replayed unexpectedly"),
 					}
 				}
-			}
-			max
-		});
+				(max, LONGEST_INSERT.with(|v| v.get()))
+			}),
+		);
 	}
 	let mut longest = Duration::ZERO;
+	let mut longest_insert = Duration::ZERO;
 	while let Some(done) = writers.join_next().await {
-		longest = longest.max(done.unwrap());
+		let (append, insert) = done.unwrap();
+		longest = longest.max(append);
+		longest_insert = longest_insert.max(insert);
 	}
 	println!(
-		"16 writers x 50 appends: longest observed append through commit (includes folding and lock wait) {longest:?}"
+		"16 writers x 50 appends: longest single INSERT wait {longest_insert:?} (client elapsed), longest observed append through commit (includes folding and lock wait) {longest:?}"
 	);
 	assert!(
 		matches!(submit(&pool,&scope,&stream,"apply",&topology).await.unwrap().0,Append::Replay(e) if e.sequence==1)
@@ -178,4 +189,225 @@ async fn concurrent_subnode_appends_rebuild_search_rows(#[future] database: Data
 		serde_json::to_value(&state.topology.unwrap().document.participants[0]).unwrap()
 	);
 	tx.commit().await.unwrap();
+	let stop = Change::Stopped {
+		scope: journal::Stop::Item {
+			queue: "items".into(),
+			item: "item-0-0".into(),
+		},
+		reason: "Withdrawn".into(),
+	};
+	assert!(
+		matches!(submit(&pool,&scope,&stream,"stop-item",&stop).await.unwrap().0,Append::Written(e,_) if matches!(e.change,Change::Stopped{..}))
+	);
+	let mut tx = pool.begin(&scope).await.unwrap();
+	compare_projections(&mut *tx, &stream).await;
+	tx.commit().await.unwrap();
+}
+
+async fn compare_projections(tx: &mut dyn TransactionExecutor, stream: &Stream) {
+	let events = stream.decode(stream.rows(tx).await.unwrap()).unwrap();
+	let state = journal::fold(&events).unwrap();
+	let applied = state.topology.as_ref().unwrap();
+	let rows = JournalParticipant::objects()
+		.filter(JournalParticipant::field_subnode().eq(stream.subnode))
+		.all_with_executor(tx)
+		.await
+		.unwrap();
+	assert_eq!(rows.len(), applied.document.participants.len());
+	for p in &applied.document.participants {
+		let id = p.id();
+		let row = rows.iter().find(|row| row.participant == id).unwrap();
+		assert_eq!(
+			(&row.tenant, &row.node, row.card),
+			(&stream.tenant, &stream.node, stream.card)
+		);
+		assert_eq!(row.member_task, state.members.get(id).map(|m| m.task));
+		assert_eq!(
+			row.record.0,
+			json!({"participant":p, "member":state.members.get(id), "binding":applied.bindings.get(id), "inactive":state.inactive_participants.contains(id)})
+		);
+	}
+	let rows = JournalItem::objects()
+		.filter(JournalItem::field_subnode().eq(stream.subnode))
+		.all_with_executor(tx)
+		.await
+		.unwrap();
+	assert_eq!(
+		rows.len(),
+		state
+			.queues
+			.values()
+			.map(|q| q.state.items.len())
+			.sum::<usize>()
+	);
+	let slots = aidash_domain::topology::team::queued_slots(&applied.document);
+	for row in rows {
+		let item = &state.queues[&row.queue].state.items[&row.item];
+		assert_eq!(
+			(&row.tenant, &row.node, row.card),
+			(&stream.tenant, &stream.node, stream.card)
+		);
+		assert_eq!(row.child_task, item.child_task_id);
+		assert_eq!(
+			row.participant.as_ref(),
+			slots
+				.iter()
+				.find(|s| s.queue == row.queue)
+				.and_then(|s| s.entries.first())
+		);
+		assert_eq!(row.record.0, json!(item));
+		assert_eq!(json!(row.status), json!(item.status));
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn scripted_subnode_appends_rebuild_each_projection(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	use aidash_domain::topology::journal::{Refusal, Route, Stop};
+	let scope = database.tenant("acme").await;
+	let store = crate::store::Store::from_pool(
+		database.connection.clone().into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap(),
+	)
+	.await
+	.unwrap();
+	let pool = database.pool().await;
+	let card = Uuid::new_v4();
+	let names = ["lead", "worker", "reviewer"];
+	for stop in [Stop::Parent, Stop::Subnode] {
+		let thread = store
+			.create_thread(&scope, "alice", "Scripted journal")
+			.await
+			.unwrap();
+		let stream = Stream {
+			tenant: "acme".into(),
+			node: aidash_domain::nodes::NodeName::derived("acme").to_string(),
+			subnode: thread.id,
+			card,
+		};
+		let tasks: BTreeMap<_, _> = names.into_iter().map(|id| (id, Uuid::new_v4())).collect();
+		let topology = |star: bool| {
+			let links:Vec<_>=(1..3).map(|i|{
+				let a=if star {names[0]} else {names[i-1]}; let b=names[i];
+				let mut link=json!({"id":format!("to-{b}"),"participants":[a,b],"writers":[a,b],"ask":[],"pass":[],"why":"Review"});
+				link[if star {"ask"} else {"pass"}]=json!([[a,b]]); link
+			}).collect();
+			let shape = if star {
+				json!({"star":{"hub":"lead","spokes":["worker","reviewer"]},"why":"Review"})
+			} else {
+				json!({"chain":names,"why":"Review"})
+			};
+			let document=serde_json::from_value(json!({"participants":names.map(|id|json!({"id":id,"agent":"worker@1.0.0","why":"Review"})), "shape":shape,"threads":links,"entry_points":["lead"],"exit_points":[if star {"lead"} else {"reviewer"}],"why_entry_exit":"Review"})).unwrap();
+			Change::TopologyApplied(Box::new(AppliedTopology {
+				document,
+				conductor: card,
+				links: Default::default(),
+				limits: Default::default(),
+				bindings: Default::default(),
+			}))
+		};
+		let mut script = vec![(None, topology(true))];
+		script.extend(names.map(|id| {
+			(
+				None,
+				Change::ParticipantJoined {
+					participant: id.into(),
+					task: tasks[id],
+				},
+			)
+		}));
+		let handoff = || {
+			Change::Routed(Route::HandedOff {
+				text: "Review".into(),
+			})
+		};
+		let ask = |thread: &str| {
+			Change::Routed(Route::Asked {
+				from: "lead".into(),
+				thread: thread.into(),
+				to: "worker".into(),
+				text: "Check".into(),
+			})
+		};
+		let answer = |id: &str| {
+			Change::Routed(Route::Answered {
+				from: id.into(),
+				node_task: None,
+				text: "Done".into(),
+			})
+		};
+		let pass = |id: &str| {
+			Change::Routed(Route::Passed {
+				from: id.into(),
+				text: "Review".into(),
+			})
+		};
+		script.extend([
+			(None, handoff()),
+			(Some("lead"), ask("absent")),
+			(Some("lead"), ask("to-worker")),
+			(
+				None,
+				Change::Woken {
+					participant: "worker".into(),
+					pending: None,
+					receives_node_inputs: false,
+				},
+			),
+			(Some("worker"), answer("worker")),
+			(Some("lead"), answer("lead")),
+			(None, topology(false)),
+			(None, handoff()),
+			(Some("lead"), pass("lead")),
+			(Some("worker"), pass("worker")),
+			(Some("reviewer"), answer("reviewer")),
+			(
+				None,
+				Change::Stopped {
+					scope: Stop::Participant("worker".into()),
+					reason: "Stop".into(),
+				},
+			),
+			(
+				None,
+				Change::Stopped {
+					scope: stop,
+					reason: "Stop".into(),
+				},
+			),
+		]);
+		for (i, (actor, change)) in script.into_iter().enumerate() {
+			let refused =
+				matches!(&change,Change::Routed(Route::Asked{thread,..}) if thread=="absent");
+			let mut tx = pool.begin(&scope).await.unwrap();
+			let command = Command {
+				sender_task: actor.map(|id| tasks[id]),
+				expected_sequence: i as u64,
+				cause: (i > 0).then_some(i as u64),
+				dedup_key: format!("step-{i}"),
+				trace_id: card,
+				at: chrono::Utc::now(),
+				change,
+			};
+			let Append::Written(event, _) = stream.append(&mut *tx, command, None).await.unwrap()
+			else {
+				panic!("unexpected replay")
+			};
+			if refused {
+				assert!(matches!(event.change, Change::Refused(Refusal::Unlinked)))
+			} else {
+				assert!(
+					!matches!(event.change, Change::Refused(_)),
+					"step {i}: {:?}",
+					event.change
+				);
+			}
+			tx.commit().await.unwrap();
+			let mut tx = pool.begin(&scope).await.unwrap();
+			compare_projections(&mut *tx, &stream).await;
+			tx.commit().await.unwrap();
+		}
+	}
 }

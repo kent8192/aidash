@@ -262,6 +262,19 @@ impl Stream {
 			.chain(after.queues.keys())
 			.collect::<std::collections::BTreeSet<_>>()
 		{
+			let entry = |state: &State| {
+				state
+					.topology
+					.as_ref()
+					.and_then(|t| {
+						aidash_domain::topology::team::queued_slots(&t.document)
+							.into_iter()
+							.find(|s| &s.queue == name)
+					})
+					.and_then(|s| s.entries.into_iter().next())
+			};
+			let old_entry = entry(before);
+			let new_entry = entry(after);
 			let old = before.queues.get(name).map(|q| &q.state.items);
 			let new = after.queues.get(name).map(|q| &q.state.items);
 			let keys = old
@@ -272,7 +285,7 @@ impl Stream {
 			for id in keys {
 				let previous = old.and_then(|rows| rows.get(id));
 				let current = new.and_then(|rows| rows.get(id));
-				if previous == current {
+				if previous == current && old_entry == new_entry {
 					continue;
 				}
 				if previous.is_some() {
@@ -295,15 +308,7 @@ impl Stream {
 							tx,
 							&JournalItem {
 								child_task: item.child_task_id,
-								participant: after
-									.topology
-									.as_ref()
-									.and_then(|t| {
-										aidash_domain::topology::team::queued_slots(&t.document)
-											.into_iter()
-											.find(|s| &s.queue == name)
-									})
-									.and_then(|slot| slot.entries.into_iter().next()),
+								participant: new_entry.clone(),
 								subnode: self.subnode,
 								tenant: self.tenant.clone(),
 								node: self.node.clone(),

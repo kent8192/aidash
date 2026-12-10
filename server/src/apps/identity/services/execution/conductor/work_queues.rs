@@ -503,6 +503,7 @@ pub(crate) async fn enqueue(
 		queue_name,
 		&entry_id,
 		key,
+		Utc::now(),
 	)
 	.await?;
 
@@ -613,6 +614,7 @@ pub(crate) async fn handoff_sources(
 			&queue_name,
 			&entry_id,
 			key,
+			Utc::now(),
 		)
 		.await?;
 		f.store
@@ -644,10 +646,10 @@ async fn dispatch_queue_batch(
 	queue_name: &str,
 	entry_id: &str,
 	key: &str,
+	now: DateTime<Utc>,
 ) -> Result<Vec<Uuid>> {
 	let subnode_id = state.subnode.ok_or(Error::Forbidden)?;
 	let entry_team = resolve_participant_ref(&state.document, entry_id)?;
-	let now = Utc::now();
 	// Ask the Budgets only when an item could start: the gate reads every
 	// covering Budget.
 	let wants_items = state
@@ -774,7 +776,7 @@ async fn dispatch_queue_batch(
 		taken.insert(item_id, child_task_id);
 		spawned.push(child_task_id);
 	}
-	let (_, _) = state
+	let (taken_event, _) = state
 		.append(
 			&mut **management.access.tx,
 			JournalChange::Taken {
@@ -786,13 +788,11 @@ async fn dispatch_queue_batch(
 			None,
 			now,
 		)
-		.await
-		.and_then(|result| match &result.0.change {
-			JournalChange::Refused(reason) => {
-				Err(Error::Conflict(format!("Dispatch refused: {reason:?}")))
-			}
-			_ => Ok(result),
-		})?;
+		.await?;
+	if let JournalChange::Refused(reason) = taken_event.change {
+		return Err(Error::Conflict(format!("Dispatch refused: {reason:?}")));
+	}
+
 	Ok(spawned)
 }
 
@@ -1409,10 +1409,10 @@ pub(crate) async fn dispatch_pending_for_thread(
 	let (Some(root_thread_id), Some(creator_run_id)) = (card_thread, subnode_creator) else {
 		return Ok(());
 	};
-	card_pass(f, scope, root_thread_id, creator_run_id, false).await
+	card_pass(f, scope, root_thread_id, creator_run_id, None).await
 }
 
-/// One pass over a Card's Work Queues under the Card lock: with `evaluate`,
+/// One pass over a Subnode's Work Queues. During evaluation,
 /// first read each queue's signals and scale it (#1403), then start the items
 /// the queue now admits.
 async fn card_pass(
@@ -1420,7 +1420,7 @@ async fn card_pass(
 	scope: &aidash_application::tenancy::TenancyScope,
 	root_thread_id: Uuid,
 	creator_run_id: Uuid,
-	evaluate: bool,
+	evaluate_at: Option<DateTime<Utc>>,
 ) -> Result<()> {
 	use crate::apps::execution::models::subnode_journal::batch;
 	for attempt in 1..=5 {
@@ -1429,7 +1429,7 @@ async fn card_pass(
 			scope,
 			root_thread_id,
 			creator_run_id,
-			evaluate,
+			evaluate_at,
 		))
 		.await;
 		if !result.as_ref().is_err_and(batch::conflicted) || attempt == 5 {
@@ -1443,7 +1443,7 @@ async fn subnode_pass_once(
 	scope: &aidash_application::tenancy::TenancyScope,
 	root_thread_id: Uuid,
 	creator_run_id: Uuid,
-	evaluate: bool,
+	evaluate_at: Option<DateTime<Utc>>,
 ) -> Result<()> {
 	use crate::apps::execution::models::subnode_journal::batch;
 	let creator_run = match f.store.run(scope, creator_run_id).await {
@@ -1460,29 +1460,14 @@ async fn subnode_pass_once(
 	let mut changes: Vec<(String, ScalingChange)> = Vec::new();
 	let result: Result<()> = async {
 		batch::begin(&mut **access.tx).await?;
-		if evaluate {
-			// The evaluation pass never waits on a lock: a busy Card is
-			// skipped until the next tick instead of holding up every other
-			// Card behind the statement timeout (#1455).
-			native::query(&format!(
-				"SET LOCAL lock_timeout = '{}ms'",
-				EVALUATION_LOCK_TIMEOUT.as_millis()
-			))
-			.execute(&mut **access.tx)
-			.await?;
-			// Another replica or a settlement holds the Card: leave it to them.
-			if !try_lock_open_root(&mut access, root_thread_id).await? {
-				return Ok(());
-			}
-		} else {
-			teams::lock_root(&mut access, root_thread_id).await?;
+		if !teams::root_is_open(&mut access, root_thread_id).await? {
+			return Ok(());
 		}
 		let Some(mut state) = super::saved(&mut access, root_thread_id).await? else {
 			return Ok(());
 		};
-		if evaluate {
+		if let Some(now) = evaluate_at {
 			let tenant = access.identity.tenant.clone();
-			let now = Utc::now();
 			let mut observations = Vec::new();
 			for queue_rt in state.runtime.queues.values_mut() {
 				let (change, signals) =
@@ -1519,7 +1504,7 @@ async fn subnode_pass_once(
 					.map(|entry| (name.clone(), entry.clone()))
 			})
 			.collect();
-		if pending_queues.is_empty() && !evaluate {
+		if pending_queues.is_empty() && evaluate_at.is_none() {
 			return Ok(());
 		}
 		for (queue_name, entry_id) in pending_queues {
@@ -1533,6 +1518,7 @@ async fn subnode_pass_once(
 				&queue_name,
 				&entry_id,
 				&key,
+				evaluate_at.unwrap_or_else(Utc::now),
 			)
 			.await?;
 		}
@@ -1550,28 +1536,9 @@ async fn subnode_pass_once(
 	Ok(())
 }
 
-/// Lock an open Card for update, or report that another transaction holds it.
-async fn try_lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
-	Ok(native::query(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(root)))
-			.and_where(Expr::col("deleted_at").is_null())
-			.and_where(Expr::col("closed_at").is_null())
-			.and_where(Expr::col("archived_at").is_null())
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **access.tx)
-	.await?
-	.is_some())
-}
-
 /// How often the server evaluates the Work Queues that have items to scale or
 /// start (#1403 decision 18).
 pub(crate) const EVALUATION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-/// How long an evaluation pass may wait for one lock before it skips the Card.
-const EVALUATION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The longest a pass reads back, however long a queue went unevaluated.
 const MAX_EVALUATION_LOOKBACK: chrono::Duration = chrono::Duration::seconds(60);
 
@@ -1672,10 +1639,11 @@ fn emit_scale_change(queue: &str, change: ScalingChange) {
 /// The server loop of #1403 decision 18: evaluate every open Card whose Work
 /// Queues have pending or running items.
 ///
-/// Discovery is a JSONB predicate over `threads.topology` limited to open
-/// Cards that have a saved Topology; no marker column exists for it. Every
-/// replica runs it; the SKIP LOCKED Card lock keeps one Card to one evaluator.
 pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
+	evaluation_pass_at(f, Utc::now()).await
+}
+
+pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Result<()> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	const PAGE: u64 = 64;
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::WorkQueueEvaluation);
@@ -1709,7 +1677,7 @@ pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
 			let id: Uuid = row.try_get("id")?;
 			let tenant: String = row.try_get("tenant")?;
 			after = Some(id);
-			match evaluate_card(f, &tenant, id).await {
+			match evaluate_card(f, &tenant, id, now).await {
 				Ok(()) => {}
 				// A lock timeout or another transient failure: the next tick
 				// evaluates this Card again (#1455).
@@ -1728,7 +1696,12 @@ pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
 }
 
 /// Evaluate one Card's queues in the Card's Tenant scope.
-async fn evaluate_card(f: &Federation, tenant: &str, root_thread_id: Uuid) -> Result<()> {
+async fn evaluate_card(
+	f: &Federation,
+	tenant: &str,
+	root_thread_id: Uuid,
+	now: DateTime<Utc>,
+) -> Result<()> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	let creator: Option<Uuid> = {
 		let mut tx = f.store.pool.begin(&scope).await?;
@@ -1758,7 +1731,7 @@ async fn evaluate_card(f: &Federation, tenant: &str, root_thread_id: Uuid) -> Re
 	let Some(creator_run_id) = creator else {
 		return Ok(());
 	};
-	card_pass(f, &scope, root_thread_id, creator_run_id, true).await
+	card_pass(f, &scope, root_thread_id, creator_run_id, Some(now)).await
 }
 
 /// Close every Work Queue of the team on `root_thread_id` and return the child

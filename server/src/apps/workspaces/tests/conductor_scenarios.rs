@@ -971,35 +971,29 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		.execute(&mut *tx)
 		.await
 		.unwrap();
-	let (mut stored, nested): (Value, Uuid) = sqlx::query_as(
-		"SELECT t.topology, s.thread_id
-         FROM threads t JOIN subnodes s ON s.id = (t.topology->>'subnode')::uuid
-         WHERE t.id = $1",
+	let nested: Uuid = sqlx::query_scalar("SELECT s.thread_id FROM subnode_journal_events j JOIN subnodes s ON s.id = j.management_subnode WHERE j.subnode = $1 ORDER BY j.sequence DESC LIMIT 1")
+		.bind(scenario.thread).fetch_one(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	let mut document = board_team(&["worker", "peer", "reviewer"], "Updates");
+	document["entry_points"] = json!(["worker"]);
+	document["exit_points"] = json!(["worker"]);
+	document["threads"][0]["id"] = json!("exchange");
+	document["participants"][1] =
+		json!({"id":"peer","node":"aidash://peer/brave-otter-k3m9q2xa","why":"External service"});
+	document["participants"][2] =
+		json!({"id":"reviewer","person":"requester","why":"Owns the request"});
+	let links = std::collections::BTreeMap::from([
+		("exchange".into(), nested),
+		("removed".into(), Uuid::new_v4()),
+	]);
+	aidash_server::authorization::services::execution::testing::replace_projected_topology(
+		&scenario.runtime,
+		scenario.thread,
+		serde_json::from_value(document.clone()).unwrap(),
+		links,
 	)
-	.bind(scenario.thread)
-	.fetch_one(&mut *tx)
 	.await
 	.unwrap();
-	stored["document"]["participants"]
-		.as_array_mut()
-		.unwrap()
-		.extend([
-			json!({"id":"peer","node":"remote","why":"External service"}),
-			json!({"id":"reviewer","person":"requester","why":"Owns the request"}),
-		]);
-	let thread = |name: &str| json!({"id":name,"participants":["worker","peer"],"writers":["worker"],"ask":[],"pass":[],"why":"Updates"});
-	stored["document"]["threads"] = json!([thread("exchange"), thread("missing")]);
-	stored["runtime"] = json!({});
-	stored["runtime"]["links"] =
-		json!({"exchange":nested,"missing":Uuid::new_v4(),"removed":Uuid::new_v4()});
-
-	sqlx::query("UPDATE threads SET topology = $1 WHERE id = $2")
-		.bind(stored)
-		.bind(scenario.thread)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	tx.commit().await.unwrap();
 	let projection = scenario.card().await;
 	assert_eq!(projection["participants"][2]["id"], "reviewer");
 	assert_eq!(projection["participants"][2]["open_questions"], 0);
@@ -1008,6 +1002,16 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		projection["participants"][1],
 		json!({"id":"peer","state":"asleep","result":null})
 	);
+	let missing = std::collections::BTreeMap::from([("exchange".into(), Uuid::new_v4())]);
+	aidash_server::authorization::services::execution::testing::replace_projected_topology(
+		&scenario.runtime,
+		scenario.thread,
+		serde_json::from_value(document).unwrap(),
+		missing,
+	)
+	.await
+	.unwrap();
+	assert_eq!(scenario.card().await["thread_ids"], json!({}));
 	assert_eq!(
 		card["conductor"]["goal"]["verdicts"]
 			.as_array()

@@ -52,7 +52,7 @@ pub(crate) struct Saved {
 	#[serde(skip)]
 	stream: Option<crate::apps::execution::models::subnode_journal::Stream>,
 	#[serde(skip)]
-	state: topology::journal::State,
+	pub(super) state: topology::journal::State,
 	#[serde(default)]
 	pub runtime: teams::Runtime,
 }
@@ -862,7 +862,7 @@ async fn invoke(
 	access.require(&thread, "thread.read").await?;
 	let read_only = matches!(op, "topology_check" | "task_plan_read");
 	if !read_only {
-		teams::lock_root(access, run.thread_id).await?;
+		teams::require_open_root(access, run.thread_id).await?;
 	}
 	let task = goals::task(&mut **access.tx, run.task_id, !read_only).await?;
 	if task.thread_id != run.thread_id

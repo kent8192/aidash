@@ -660,7 +660,7 @@ pub(crate) async fn propose(
 	change: Value,
 	reason: &str,
 ) -> Result<Value> {
-	teams::lock_root(access, thread).await?;
+	teams::require_open_root(access, thread).await?;
 	let mut state = read(&mut **access.tx, thread).await?;
 	recover_review(&mut state, reviewer);
 	if let Some(prior) = state.proposals.iter().find(|proposal| proposal.id == id) {
@@ -714,7 +714,7 @@ pub(super) async fn reject(access: &mut Access, run: &Run, input: Value) -> Resu
 }
 
 pub(crate) async fn withdraw(access: &mut Access, thread: Uuid, id: Uuid) -> Result<()> {
-	teams::lock_root(access, thread).await?;
+	teams::require_open_root(access, thread).await?;
 	let mut state = read(&mut **access.tx, thread).await?;
 	let proposal = state
 		.proposals
@@ -1020,7 +1020,7 @@ async fn stop_task(
 	id: &str,
 	reason: &str,
 ) -> Result<()> {
-	teams::lock_root(access, card).await?;
+	teams::require_open_root(access, card).await?;
 	let sender = source.executor_subject(f.config.deployment.as_str());
 	release_setup_wait(access, card).await?;
 	let key = format!("task-stop:{}:{id}", source.id);
@@ -1207,7 +1207,7 @@ async fn apply_next_group(
 		let entry = state.plan.entries.get_mut(id).ok_or(Error::Forbidden)?;
 		entry.task.topology = Some(document.clone());
 		let card = if let Some(card) = state.cards.get(id) {
-			teams::lock_root(access, *card).await?;
+			teams::require_open_root(access, *card).await?;
 			crate::apps::workspaces::repositories::conducted::latest_root(access, *card)
 				.await?
 				.ok_or(Error::Forbidden)?
@@ -1423,7 +1423,7 @@ impl DutySetup {
 		let scheduled = state.cards.iter().any(|(id, candidate)| {
 			*candidate == card && setup_observation(&state.plan.entries[id]).is_some()
 		});
-		if !scheduled || !teams::lock_open_root(access, root).await? {
+		if !scheduled || !teams::root_is_open(access, root).await? {
 			return Ok(None);
 		}
 		Ok(Some(Self {

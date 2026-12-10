@@ -95,7 +95,7 @@ async fn record_work(
 	Ok(())
 }
 
-pub(super) async fn lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
+pub(super) async fn root_is_open(access: &mut Access, root: Uuid) -> Result<bool> {
 	Ok(native::query(
 		&Query::select()
 			.column(Alias::new("id"))
@@ -165,8 +165,8 @@ pub(crate) async fn node_input_admission(
 		.map(|_| admission))
 }
 
-pub(crate) async fn lock_root(access: &mut Access, root: Uuid) -> Result<()> {
-	if !lock_open_root(access, root).await? {
+pub(crate) async fn require_open_root(access: &mut Access, root: Uuid) -> Result<()> {
+	if !root_is_open(access, root).await? {
 		return Err(Error::Conflict("The Card is closed or unavailable.".into()));
 	}
 	Ok(())
@@ -1421,9 +1421,9 @@ pub(super) async fn participate(
 		.ok_or(Error::Forbidden)?;
 	let plan_root = parent_card(access, root).await?;
 	if let Some(plan_root) = plan_root {
-		lock_root(access, plan_root).await?;
+		require_open_root(access, plan_root).await?;
 	}
-	lock_root(access, root).await?;
+	require_open_root(access, root).await?;
 	let fresh = RunInput::locked_run(&mut **access.tx, run.id).await?;
 	if fresh.phase().is_terminal() || fresh.control != aidash_domain::RunControl::Active {
 		return Err(Error::Conflict(
@@ -2039,7 +2039,7 @@ pub(crate) async fn link_root(access: &mut Access, thread: Uuid) -> Result<Optio
 	.await?
 	.flatten();
 	if let Some(root) = root {
-		lock_root(access, root).await?;
+		require_open_root(access, root).await?;
 	}
 	Ok(root)
 }
@@ -2237,7 +2237,7 @@ pub(crate) async fn generated(
 	.scalar_one(&mut **access.tx)
 	.await?;
 	let Some(root) = root else { return Ok(()) };
-	lock_root(access, root).await?;
+	require_open_root(access, root).await?;
 	let Some(mut state) = saved(access, root).await? else {
 		return Ok(());
 	};
@@ -2347,7 +2347,7 @@ pub(crate) async fn returned(
 			.await?
 			.unwrap_or(child.thread_id)
 	};
-	if !lock_open_root(access, root).await? {
+	if !root_is_open(access, root).await? {
 		return Ok(());
 	}
 	// The Home retains the returned result in Task history. Once a stop was

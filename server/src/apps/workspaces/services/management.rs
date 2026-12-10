@@ -354,7 +354,7 @@ impl CollaborationManagement {
 				.await?;
 		let result = async {
 			person::require_person(lease.access_mut()).await?;
-			teams::lock_root(lease.access_mut(), id).await?;
+			teams::require_open_root(lease.access_mut(), id).await?;
 			let Some(mut saved) = conductor::saved(lease.access_mut(), id)
 				.await?
 				.filter(|saved| {
