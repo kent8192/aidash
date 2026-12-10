@@ -204,7 +204,7 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 			store: store.clone(),
 			reader: Some(store),
 			calls: None,
-			fingerprint_key: "tenant-secret-fingerprint-at-least-32-bytes".into(),
+			fingerprint_key: Some("tenant-secret-fingerprint-at-least-32-bytes".into()),
 			max_per_tenant: 64,
 		});
 		let host = reqwest::Url::parse(&endpoint)

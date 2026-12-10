@@ -136,7 +136,7 @@ async fn secrets(f: &EndpointFixture) -> Arc<SecretService> {
 		store: store.clone(),
 		reader: Some(store),
 		calls: None,
-		fingerprint_key: "tenant-secret-readiness-at-least-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-readiness-at-least-32-bytes".into()),
 		max_per_tenant: 64,
 	})
 }
@@ -302,7 +302,7 @@ async fn agent_readiness_reports_every_status_and_repair(#[future] endpoint: End
 		store: service.store.clone(),
 		reader: None,
 		calls: None,
-		fingerprint_key: "tenant-secret-readiness-at-least-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-readiness-at-least-32-bytes".into()),
 		max_per_tenant: 64,
 	}));
 	f.context.set_singleton(f.runtime.clone());

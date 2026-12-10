@@ -3532,7 +3532,7 @@ async fn tenant_secrets_are_host_bound_write_only_and_purged_with_their_tenant(
 		store: encrypted.clone(),
 		reader: Some(encrypted.clone()),
 		calls: None,
-		fingerprint_key: "tenant-secret-fingerprint-at-least-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-fingerprint-at-least-32-bytes".into()),
 		max_per_tenant: 64,
 	};
 	let canary = "tenant-secret-canary-never-in-storage-or-output-296";
@@ -3643,7 +3643,7 @@ async fn tenant_secret_http_management_refuses_other_tenants_and_deployment_admi
 		store: encrypted.clone(),
 		reader: Some(encrypted),
 		calls: None,
-		fingerprint_key: "tenant-secret-fingerprint-at-least-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-fingerprint-at-least-32-bytes".into()),
 		max_per_tenant: 64,
 	}));
 	f.context.set_singleton(f.runtime.clone());
@@ -3821,7 +3821,7 @@ async fn tenant_secret_management_enforces_quota_revisions_and_value_rules(
 		store: encrypted.clone(),
 		reader: Some(encrypted),
 		calls: None,
-		fingerprint_key: "tenant-secret-fingerprint-at-least-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-fingerprint-at-least-32-bytes".into()),
 		max_per_tenant: 1,
 	}));
 	f.context.set_singleton(f.runtime.clone());

@@ -272,7 +272,7 @@ async fn secret_service(store: &Store) -> Arc<SecretService> {
 		store: encrypted.clone(),
 		reader: Some(encrypted),
 		calls: None,
-		fingerprint_key: "egress-gateway-fixture-fingerprint-32-bytes".into(),
+		fingerprint_key: Some("egress-gateway-fixture-fingerprint-32-bytes".into()),
 		max_per_tenant: 64,
 	})
 }
@@ -379,11 +379,9 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 	))
 	.await
 	.unwrap();
-	let mut store = Store::from_pool(pool, f.runtime.store.deployment.clone())
+	let store = Store::from_pool(pool, f.runtime.store.deployment.clone())
 		.await
 		.unwrap();
-	let secrets = secret_service(&store).await;
-	store.tenant_secrets = Some(secrets.clone());
 	Rig {
 		_fixture: f,
 		store,
@@ -1218,8 +1216,16 @@ async fn a_sealed_secret_is_attached_by_the_broker_route(#[future] endpoint: End
 		base: format!("{}/v1/forward", worker.url().trim_end_matches('/')),
 		grants: Mutex::new(Vec::new()),
 	});
-	rig.secrets = rig.secrets.clone_with_calls(broker.clone());
-	rig.store.tenant_secrets = Some(rig.secrets.clone());
+	rig.store.tenant_secrets = Some(Arc::new(SecretService {
+		repository: Arc::new(NativeRepository {
+			pool: rig.store.control_pool.clone(),
+		}),
+		store: rig.secrets.store.clone(),
+		reader: None,
+		calls: Some(broker.clone()),
+		fingerprint_key: None,
+		max_per_tenant: 64,
+	}));
 	let gateway = rig.gateway(&[], &pki.ca).await;
 	let client = rig.client(&gateway, &pki.ca);
 	let services = aidash_domain::egress::SERVICES_HOST;
@@ -1259,22 +1265,4 @@ async fn a_sealed_secret_is_attached_by_the_broker_route(#[future] endpoint: End
 	rig.assert_no_record_holds(&[BROKER_TOKEN, QUERY, POD_AUTHORIZATION, SECRET])
 		.await;
 	worker.verify();
-}
-
-/// The secret service again, answering grants through `calls`.
-trait WithCalls {
-	fn clone_with_calls(&self, calls: Arc<dyn SecretCalls>) -> Arc<SecretService>;
-}
-
-impl WithCalls for SecretService {
-	fn clone_with_calls(&self, calls: Arc<dyn SecretCalls>) -> Arc<SecretService> {
-		Arc::new(SecretService {
-			repository: self.repository.clone(),
-			store: self.store.clone(),
-			reader: self.reader.clone(),
-			calls: Some(calls),
-			fingerprint_key: self.fingerprint_key.clone(),
-			max_per_tenant: self.max_per_tenant,
-		})
-	}
 }

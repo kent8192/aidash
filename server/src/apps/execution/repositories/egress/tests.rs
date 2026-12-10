@@ -41,7 +41,7 @@ fn tenant_secrets(
 		store: encrypted.clone(),
 		reader: Some(encrypted),
 		calls,
-		fingerprint_key: "tenant-secret-fingerprint-fixture-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-fingerprint-fixture-32-bytes".into()),
 		max_per_tenant: 64,
 	})
 }

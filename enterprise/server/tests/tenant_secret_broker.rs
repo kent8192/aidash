@@ -550,7 +550,7 @@ impl Harness {
 			// The application host is write-only (ADR 0002): no reader exists.
 			reader: None,
 			calls: Some(adapter.clone()),
-			fingerprint_key: "w7-integration-fingerprint-key-at-least-32-bytes".into(),
+			fingerprint_key: Some("w7-integration-fingerprint-key-at-least-32-bytes".into()),
 			max_per_tenant: 64,
 		});
 		Self {

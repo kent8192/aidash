@@ -3147,19 +3147,31 @@ pub fn configure_tenant_secrets(
 		}
 		None => return Ok(()),
 	};
+	let adapter = credentials.store.clone();
+	let key = credentials.fingerprint_key.clone();
+	install_tenant_secrets(store, adapter, reader, calls, Some(key));
+	Ok(())
+}
+
+fn install_tenant_secrets(
+	store: &mut Store,
+	adapter: Arc<dyn aidash_application::provider_credentials::Store>,
+	reader: Option<Arc<dyn aidash_application::provider_access::KeyMaterialReader>>,
+	calls: Option<Arc<dyn aidash_application::tenant_secrets::SecretCalls>>,
+	fingerprint_key: Option<secrecy::SecretString>,
+) {
 	store.tenant_secrets = Some(Arc::new(aidash_application::tenant_secrets::Service {
 		repository: Arc::new(
 			crate::apps::identity::repositories::tenant_secrets::NativeRepository {
 				pool: store.control_pool.clone(),
 			},
 		),
-		store: credentials.store.clone(),
+		store: adapter,
 		reader,
 		calls,
-		fingerprint_key: credentials.fingerprint_key.clone(),
+		fingerprint_key,
 		max_per_tenant: TENANT_SECRETS_PER_TENANT,
 	}));
-	Ok(())
 }
 
 /// Worker inference is bound to local admission evidence, never a mutable binding.
@@ -3262,6 +3274,19 @@ pub fn configure_oauth_connections(
 		return Ok(());
 	}
 
+	let adapter = credentials.store.clone();
+	install_oauth_connections(store, adapter, reader, calls, discovery, tokens);
+	Ok(())
+}
+
+fn install_oauth_connections(
+	store: &mut Store,
+	adapter: Arc<dyn aidash_application::provider_credentials::Store>,
+	reader: Option<Arc<dyn aidash_application::provider_access::KeyMaterialReader>>,
+	calls: Option<Arc<dyn aidash_application::connection_calls::ConnectionCalls>>,
+	discovery: Arc<dyn aidash_application::ports::oauth::OAuthDiscovery>,
+	tokens: Arc<dyn aidash_application::ports::oauth::OAuthTokens>,
+) {
 	store.oauth_connections = Some(Arc::new(aidash_application::oauth_connections::Service {
 		repository: Arc::new(
 			crate::apps::identity::repositories::oauth_connections::NativeRepository {
@@ -3269,7 +3294,7 @@ pub fn configure_oauth_connections(
 				execution: store.pool.clone(),
 			},
 		),
-		store: credentials.store.clone(),
+		store: adapter,
 		reader,
 		calls,
 		discovery,
@@ -3280,5 +3305,4 @@ pub fn configure_oauth_connections(
 			},
 		),
 	}));
-	Ok(())
 }

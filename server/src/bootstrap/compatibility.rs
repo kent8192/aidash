@@ -204,6 +204,40 @@ pub async fn preview_gateway(settings: ProjectSettings) -> Result<()> {
 }
 
 /// Run only the Execution Pod proxy and its process metrics on a shared pool of eight.
+/// Managed Egress resolves existing pins through its broker-signing identity.
+fn configure_egress_broker(
+	store: &mut crate::store::Store,
+	settings: &crate::apps::identity::serializers::provider_credentials::Settings,
+) -> Result<()> {
+	use crate::apps::identity::serializers::provider_credentials::StoreConfig;
+	let Some(StoreConfig::Enterprise(fields)) = &settings.store else {
+		return Ok(());
+	};
+	if !settings.offers_tenant_secrets() {
+		return Ok(());
+	}
+	let extension = super::build::current().extension;
+	let calls = extension.tenant_secret_calls(
+		settings.broker.as_ref(),
+		settings.tenant_secret_broker.as_ref(),
+		false,
+	)?;
+	let connections = extension.connection_calls(
+		settings.broker.as_ref(),
+		settings.tenant_secret_broker.as_ref(),
+		false,
+	)?;
+	let adapter = extension.provider_credential_store(fields, None)?.store;
+	if calls.is_some() {
+		super::install_tenant_secrets(store, adapter.clone(), None, calls, None);
+	}
+	if connections.is_some() {
+		let oauth = std::sync::Arc::new(aidash_integrations::oauth::McpOAuth::new()?);
+		super::install_oauth_connections(store, adapter, None, connections, oauth.clone(), oauth);
+	}
+	Ok(())
+}
+
 pub async fn egress_gateway(settings: ProjectSettings) -> Result<()> {
 	crate::database::workload::require_single_database(&settings)?;
 	require_migrated(&settings).await?;
@@ -214,12 +248,7 @@ pub async fn egress_gateway(settings: ProjectSettings) -> Result<()> {
 		.with_data_protection_floor(settings.deployment.floor())
 		.with_offering(settings.deployment.offering)
 		.with_capacity(settings.deployment.capacity()?);
-	super::configure_provider_credentials(&mut store, &settings.provider_credentials).await?;
-	super::configure_tenant_secrets(
-		&mut store,
-		&settings.provider_credentials,
-		ProcessRole::Server,
-	)?;
+	configure_egress_broker(&mut store, &settings.provider_credentials)?;
 	let group = std::env::var("AIDASH_EGRESS_IP_GROUP").ok();
 	let gateway = super::EgressGateway::bind(&store, &config, group).await?;
 	crate::telemetry::initialize();
