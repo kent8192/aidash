@@ -52,7 +52,8 @@ pub(super) async fn arrival_in(
 	.scalar_optional(tx)
 	.await?;
 	description
-		.map(|v| serde_json::from_value(v["node_handoff"].clone()))
+		.and_then(|v| v.get("node_handoff").filter(|v| !v.is_null()).cloned())
+		.map(serde_json::from_value)
 		.transpose()
 		.map_err(Into::into)
 }

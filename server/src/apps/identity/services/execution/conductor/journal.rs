@@ -118,7 +118,10 @@ pub(crate) async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Resu
 
 impl Saved {
 	pub(super) fn cause(&self) -> Option<(i64, &str, Uuid)> {
-		let seq = self.state.sequence;
+		self.cause_at(self.state.sequence)
+	}
+
+	pub(super) fn cause_at(&self, seq: u64) -> Option<(i64, &str, Uuid)> {
 		let key = self
 			.state
 			.seen

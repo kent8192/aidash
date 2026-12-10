@@ -190,17 +190,6 @@ impl Stream {
 			batch::insert(tx, &row).await?;
 			self.project(tx, &before, &after).await?;
 		}
-		use opentelemetry::trace::{Span as _, TraceId, Tracer as _};
-		let tracer = opentelemetry::global::tracer("aidash.subnode");
-		let mut builder = tracer.span_builder("subnode.journal.append");
-		builder.trace_id = Some(TraceId::from_bytes(*event.trace_id.as_bytes()));
-		let mut span = tracer.build_with_context(builder, &opentelemetry::Context::new());
-		span.set_attribute(opentelemetry::KeyValue::new(
-			"subnode.id",
-			self.subnode.to_string(),
-		));
-		span.set_attribute(opentelemetry::KeyValue::new("event.sequence", row.sequence));
-		span.end();
 		Ok(Append::Written(event, notices))
 	}
 

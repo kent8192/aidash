@@ -204,6 +204,14 @@ pub(crate) async fn close_for_cancelled_run(
 		if let Some(mut subnode) = super::journal::read(tx, thread).await?
 			&& subnode.state.stopped.is_none()
 		{
+			plan::node_stops::enqueue(
+				tx,
+				&subnode.stream.as_ref().ok_or(Error::Forbidden)?.tenant,
+				thread,
+				run,
+				subnode.runtime.node_tasks.keys().copied(),
+			)
+			.await?;
 			tasks.extend(
 				subnode
 					.runtime

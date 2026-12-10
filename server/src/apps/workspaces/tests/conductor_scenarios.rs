@@ -971,8 +971,20 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		.execute(&mut *tx)
 		.await
 		.unwrap();
-	let nested: Uuid = sqlx::query_scalar("SELECT s.thread_id FROM subnode_journal_events j JOIN subnodes s ON s.id = j.management_subnode WHERE j.subnode = $1 ORDER BY j.sequence DESC LIMIT 1")
-		.bind(scenario.thread).fetch_one(&mut *tx).await.unwrap();
+	let (sent, matched): (i64,i64) = sqlx::query_as("SELECT count(*),count(j.sequence) FROM messages m LEFT JOIN subnode_journal_events j ON j.subnode=$1 AND j.sequence=m.causing_event AND j.dedup_key=m.dedup_key AND j.card=m.trace_id WHERE m.thread_id IN ($1,$2) AND m.idempotency_key LIKE 'team-notice:%'")
+		.bind(scenario.thread).bind(nested).fetch_one(&mut *tx).await.unwrap();
+	assert!(sent > 0);
+	assert_eq!(
+		sent, matched,
+		"every delivered notice names its event on the Card trace"
+	);
+	let (dispatches, attributed):(i64,i64) = sqlx::query_as("SELECT count(*),count(*) FILTER (WHERE u.subnode_cost->>'card'=$2::uuid::text AND u.subnode_cost->>'requester'=a.root_subject AND u.subnode_cost->>'participant'='worker' AND u.subnode_cost->'model'->>'id'=u.model_id AND u.subnode_cost->'model'->>'version'=u.model_version) FROM inference_usage u JOIN task_executions r ON r.id=u.run_id JOIN authorization_execution a ON a.run_id=r.id WHERE r.task_id=$1")
+		.bind(child).bind(scenario.thread).fetch_one(&mut *tx).await.unwrap();
+	assert!(dispatches > 0);
+	assert_eq!(
+		dispatches, attributed,
+		"each Participant dispatch retains the requester's budget attribution"
+	);
 	tx.commit().await.unwrap();
 	let mut document = board_team(&["worker", "peer", "reviewer"], "Updates");
 	document["entry_points"] = json!(["worker"]);

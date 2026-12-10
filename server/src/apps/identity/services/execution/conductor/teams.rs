@@ -863,6 +863,7 @@ pub(super) async fn conduct(
 		.filter(|(id, _)| !state.state.members.contains_key(*id))
 		.map(|(id, m)| (id.clone(), m.task, m.run))
 		.collect();
+	let topology_sequence = state.state.sequence;
 	for (id, task, receiver) in joined {
 		state
 			.change(
@@ -894,6 +895,7 @@ pub(super) async fn conduct(
 		deliver_local(
 			management.access,
 			f,
+			topology_sequence,
 			&mut state,
 			notice,
 			&sender,
@@ -1092,6 +1094,7 @@ async fn deliver(
 	exchange: Option<&FileExchange>,
 	node_inputs: &[ConfirmedInput],
 ) -> Result<Vec<Value>> {
+	let route_sequence = state.state.sequence;
 	let mut dispatch = vec![];
 	for (i, notice) in notices.into_iter().enumerate() {
 		if let Some(who) = &notice.recipient
@@ -1119,7 +1122,7 @@ async fn deliver(
 				who,
 				state.revision,
 				node_inputs,
-				state.cause(),
+				state.cause_at(route_sequence),
 				agent.as_ref(),
 			)
 			.await?;
@@ -1148,6 +1151,7 @@ async fn deliver(
 		deliver_local(
 			access,
 			f,
+			route_sequence,
 			state,
 			notice,
 			&sender
@@ -1224,7 +1228,10 @@ pub(crate) async fn complete_returned_members(
 			tx.rollback_to_savepoint(savepoint).await?;
 		}
 		tx.release_savepoint(savepoint).await?;
-		if result.is_err() {
+		if let Err(error) = result {
+			if crate::apps::execution::models::subnode_journal::batch::conflicted(&error) {
+				return Err(error);
+			}
 			continue;
 		}
 		if let Some(name) = state
@@ -1296,6 +1303,7 @@ enum NoticeOrigin<'a> {
 async fn deliver_local(
 	access: &mut Access,
 	f: &Federation,
+	causing_sequence: u64,
 	state: &mut Saved,
 	notice: Notice,
 	sender: &str,
@@ -1361,7 +1369,7 @@ async fn deliver_local(
 		&content,
 		&key,
 		publisher,
-		state.cause(),
+		state.cause_at(causing_sequence),
 	)
 	.await?;
 	if inserted && let NoticeOrigin::Requester(original) = origin {
@@ -1553,6 +1561,7 @@ pub(super) async fn participate(
 			deliver_local(
 				access,
 				f,
+				state.state.sequence,
 				&mut state,
 				Notice {
 					recipient: None,
@@ -1611,31 +1620,9 @@ pub(super) async fn participate(
 			posts.entry(id).or_default().push(to);
 		}
 	}
-	let request = if op == "topology_request" {
-		let (message, _) = Message::append_caused(
-			&mut **access.tx,
-			run.thread_id,
-			&run.metadata()
-				.executor_subject(f.config.deployment.as_str()),
-			text,
-			&format!("team-request:{key}"),
-			Some(run.id),
-			state.cause(),
-		)
-		.await?;
-		f.store
-			.record_output_in(
-				&mut access.tx,
-				Some(run.id),
-				run.thread_id,
-				"message",
-				message.id,
-			)
-			.await?;
-		Some(message.id)
-	} else {
-		None
-	};
+	let request_key = format!("team-request:{key}");
+	let request =
+		(op == "topology_request").then(|| Message::keyed_id(run.thread_id, &request_key));
 	let route = match op {
 		"ask" => Route::Asked {
 			from: who.clone(),
@@ -1696,6 +1683,7 @@ pub(super) async fn participate(
 			deliver_local(
 				access,
 				f,
+				event.sequence,
 				&mut state,
 				Notice {
 					recipient: None,
@@ -1721,6 +1709,29 @@ pub(super) async fn participate(
 		)
 		.await?;
 		return Ok(output);
+	}
+	if let Some(expected) = request {
+		let (message, _) = Message::append_caused(
+			&mut **access.tx,
+			run.thread_id,
+			&run.metadata()
+				.executor_subject(f.config.deployment.as_str()),
+			text,
+			&request_key,
+			Some(run.id),
+			state.cause(),
+		)
+		.await?;
+		f.store
+			.record_output_in(
+				&mut access.tx,
+				Some(run.id),
+				run.thread_id,
+				"message",
+				message.id,
+			)
+			.await?;
+		debug_assert_eq!(message.id, expected);
 	}
 	if let Some(link) = link {
 		let recipients = if op == "ask" {
@@ -2026,7 +2037,7 @@ pub(super) async fn participate(
 	Ok(result)
 }
 
-/// Lock a nested Thread's Card before its link, in the same order as replacement.
+/// Return a nested Thread's open parent.
 pub(crate) async fn link_root(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
 	let root: Option<Uuid> = native::query_scalar(
 		&Query::select()
@@ -2097,6 +2108,7 @@ pub(crate) async fn requester_note(
 		deliver_local(
 			access,
 			f,
+			state.state.sequence,
 			&mut state,
 			Notice {
 				recipient: Some(id.clone()),
@@ -2387,6 +2399,7 @@ pub(crate) async fn returned(
 			key.clone(),
 		)
 		.await?;
+	let return_sequence = state.state.sequence;
 	for (i, mut notice) in notices.into_iter().enumerate() {
 		if notice.recipient.is_none()
 			&& let Some(version) = version
@@ -2398,6 +2411,7 @@ pub(crate) async fn returned(
 		deliver_local(
 			access,
 			f,
+			return_sequence,
 			&mut state,
 			notice,
 			owner,

@@ -1423,20 +1423,10 @@ async fn card_pass(
 	evaluate_at: Option<DateTime<Utc>>,
 ) -> Result<()> {
 	use crate::apps::execution::models::subnode_journal::batch;
-	for attempt in 1..=5 {
-		let result = batch::scope(subnode_pass_once(
-			f,
-			scope,
-			root_thread_id,
-			creator_run_id,
-			evaluate_at,
-		))
-		.await;
-		if !result.as_ref().is_err_and(batch::conflicted) || attempt == 5 {
-			return result;
-		}
-	}
-	unreachable!()
+	batch::retry(async || {
+		subnode_pass_once(f, scope, root_thread_id, creator_run_id, evaluate_at).await
+	})
+	.await
 }
 async fn subnode_pass_once(
 	f: &Federation,
@@ -1525,10 +1515,7 @@ async fn subnode_pass_once(
 		Ok(())
 	}
 	.await;
-	let result = match result {
-		Ok(()) => batch::flush(&mut **access.tx).await,
-		Err(e) => Err(e),
-	};
+	let result = batch::finish(&mut **access.tx, result).await;
 	access.finish(result).await?;
 	for (queue, change) in changes {
 		emit_scale_change(&queue, change);

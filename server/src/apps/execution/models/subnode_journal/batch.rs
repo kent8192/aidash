@@ -26,6 +26,38 @@ pub(crate) fn conflicted(error: &Error) -> bool {
 pub(crate) async fn scope<T>(future: impl Future<Output = T>) -> T {
 	ROWS.scope(RefCell::default(), future).await
 }
+/// Retry the operation that owns the transaction; each attempt gets a fresh batch.
+pub(crate) async fn retry<T>(mut operation: impl AsyncFnMut() -> Result<T>) -> Result<T> {
+	for attempt in 1..=5 {
+		let result = scope(operation()).await;
+		if attempt == 5 || !result.as_ref().is_err_and(conflicted) {
+			return result;
+		}
+	}
+	unreachable!()
+}
+
+pub(crate) async fn transaction<T>(
+	pool: &crate::database::native::Pool,
+	tenant: &aidash_application::tenancy::TenancyScope,
+	mut operation: impl AsyncFnMut(&mut crate::database::native::Transaction) -> Result<T>,
+) -> Result<T> {
+	retry(async || {
+		let mut tx = pool.begin(tenant).await?;
+		begin(&mut *tx).await?;
+		let value = operation(&mut tx).await?;
+		flush(&mut *tx).await?;
+		tx.commit().await?;
+		Ok(value)
+	})
+	.await
+}
+
+pub(crate) async fn finish<T>(tx: &mut dyn TransactionExecutor, result: Result<T>) -> Result<T> {
+	let value = result?;
+	flush(tx).await?;
+	Ok(value)
+}
 pub(crate) async fn begin(tx: &mut dyn TransactionExecutor) -> Result<()> {
 	set_cursor(tx, 0).await
 }
@@ -129,7 +161,7 @@ pub(crate) async fn flush(tx: &mut dyn TransactionExecutor) -> Result<()> {
 		}
 		stream.project(tx, &before, &after).await?;
 	}
-	Ok(())
+	set_cursor(tx, 0).await
 }
 pub(super) async fn insert(tx: &mut dyn TransactionExecutor, row: &JournalEvent) -> Result<()> {
 	#[cfg(test)]
@@ -150,6 +182,7 @@ pub(super) async fn insert(tx: &mut dyn TransactionExecutor, row: &JournalEvent)
 		}
 		other => {
 			other?;
+			crate::telemetry::journal_append(row.card, row.subnode, row.sequence);
 			Ok(())
 		}
 	}

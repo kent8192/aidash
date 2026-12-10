@@ -18,6 +18,8 @@ use std::collections::BTreeSet;
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
+	#[serde(skip)]
+	stored: Option<Value>,
 	plan: ActivePlan,
 	cards: BTreeMap<String, Uuid>,
 	results: Vec<Confirmed>,
@@ -146,10 +148,12 @@ async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<State> {
 	)
 	.scalar_one(&mut *tx)
 	.await?;
-	let mut state = raw
+	let mut state: State = raw
+		.clone()
 		.map(serde_json::from_value)
 		.transpose()?
 		.unwrap_or_default();
+	state.stored = raw;
 	refresh(tx, &mut state).await?;
 	Ok(state)
 }
@@ -166,15 +170,23 @@ async fn write_tx(tx: &mut dyn TransactionExecutor, thread: Uuid, state: &State)
 			entry.remove("last_change_at");
 		}
 	}
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("task_plan"), structural)
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(tx)
-	.await?;
+	let mut update = Query::update();
+	update
+		.table(Alias::new("threads"))
+		.value(Alias::new("task_plan"), structural)
+		.and_where(Expr::col("id").eq(Expr::value(thread)));
+	match &state.stored {
+		Some(raw) => update.and_where(Expr::col("task_plan").eq(Expr::value(raw.clone()))),
+		None => update.and_where(Expr::col("task_plan").is_null()),
+	};
+	if native::query(&update.to_string(PostgresQueryBuilder))
+		.execute(tx)
+		.await?
+		.rows_affected()
+		!= 1
+	{
+		return Err(crate::apps::execution::models::subnode_journal::batch::conflict());
+	}
 	Ok(())
 }
 
@@ -276,7 +288,7 @@ pub(crate) async fn has_active_entries(
 	tx: &mut dyn TransactionExecutor,
 	thread: Uuid,
 ) -> Result<bool> {
-	let mut state = read(tx, thread).await?;
+	let state = read(tx, thread).await?;
 	Ok(state.plan.entries.values().any(|entry| {
 		entry.retired.is_none()
 			&& matches!(
@@ -450,7 +462,7 @@ async fn has_pending_observation(tx: &mut dyn TransactionExecutor, run: Uuid) ->
 }
 
 pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
-	let mut state = read(tx, thread).await?;
+	let state = read(tx, thread).await?;
 	if let Some((id, _)) = state.plan.entries.iter().find(|(_, entry)| {
 		entry.retired.is_none()
 			&& !matches!(entry.execution, Execution::Finished | Execution::Stopped)

@@ -349,50 +349,62 @@ impl CollaborationManagement {
 			}
 		};
 		let f = self.runtime.clone();
-		let mut lease =
-			crate::apps::workspaces::access::Lease::begin(&f.store, actor, id, "message.create")
-				.await?;
-		let result = async {
-			person::require_person(lease.access_mut()).await?;
-			teams::require_open_root(lease.access_mut(), id).await?;
-			let Some(mut saved) = conductor::saved(lease.access_mut(), id)
-				.await?
-				.filter(|saved| {
-					saved
-						.document
-						.load_balancing
-						.iter()
-						.any(|entry| entry.queue == queue)
-				})
-			else {
-				return Err(Error::NotFound("queue unavailable".into()));
-			};
-			let tenant = lease.access_mut().identity.tenant.clone();
-			let by = lease.sender();
-			let applied = queue_limits::write(
-				lease.tx(),
-				&tenant,
+		use crate::apps::execution::models::subnode_journal::batch;
+		let operation_key = format!("person-limit:{}", Uuid::new_v4());
+		let applied = batch::retry(async || {
+			let mut lease = crate::apps::workspaces::access::Lease::begin(
+				&f.store,
+				actor.clone(),
 				id,
-				&queue,
-				limit.as_ref(),
-				input.expected_revision,
-				&by,
+				"message.create",
 			)
 			.await?;
-			saved
-				.change(
-					&mut **lease.access_mut().tx,
-					aidash_domain::topology::journal::Change::LimitChanged {
-						queue: queue.clone(),
-						limit: limit.as_ref().map(|l| l.max_concurrency),
-					},
-					format!("person-limit:{}", Uuid::new_v4()),
+			batch::begin(&mut **lease.access_mut().tx).await?;
+			let result = async {
+				person::require_person(lease.access_mut()).await?;
+				teams::require_open_root(lease.access_mut(), id).await?;
+				let Some(mut saved) =
+					conductor::saved(lease.access_mut(), id)
+						.await?
+						.filter(|saved| {
+							saved
+								.document
+								.load_balancing
+								.iter()
+								.any(|entry| entry.queue == queue)
+						})
+				else {
+					return Err(Error::NotFound("queue unavailable".into()));
+				};
+				let tenant = lease.access_mut().identity.tenant.clone();
+				let by = lease.sender();
+				let applied = queue_limits::write(
+					lease.tx(),
+					&tenant,
+					id,
+					&queue,
+					limit.as_ref(),
+					input.expected_revision,
+					&by,
 				)
 				.await?;
-			Ok(applied)
-		}
-		.await;
-		let applied = lease.finish(result).await?;
+				saved
+					.change(
+						&mut **lease.access_mut().tx,
+						aidash_domain::topology::journal::Change::LimitChanged {
+							queue: queue.clone(),
+							limit: limit.as_ref().map(|l| l.max_concurrency),
+						},
+						operation_key.clone(),
+					)
+					.await?;
+				Ok(applied)
+			}
+			.await;
+			let result = batch::finish(&mut **lease.access_mut().tx, result).await;
+			lease.finish(result).await
+		})
+		.await?;
 		f.notify.notify_waiters();
 		Ok(applied)
 	}

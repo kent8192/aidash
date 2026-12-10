@@ -183,6 +183,10 @@ impl Message {
 	) -> Result<(MessageContract, bool)> {
 		Self::append_caused(tx, thread, sender, content, key, run, None).await
 	}
+	pub(crate) fn keyed_id(thread: Uuid, key: &str) -> Uuid {
+		Uuid::new_v5(&thread, key.as_bytes())
+	}
+
 	pub(crate) async fn append_caused(
 		tx: &mut dyn TransactionExecutor,
 		thread: Uuid,
@@ -207,7 +211,7 @@ impl Message {
 				Alias::new("trace_id"),
 			])
 			.values_expr(vec![
-				Expr::value(Uuid::new_v4()).into(),
+				Expr::value(Self::keyed_id(thread, key)).into(),
 				Expr::value(thread).into(),
 				Expr::value(sender).into(),
 				Expr::value(content).into(),

@@ -233,51 +233,62 @@ async fn settle(
 	if !settled {
 		return Ok(());
 	}
-	let mut tx = f.store.pool.begin(scope).await?;
-	let complete: Option<String> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("status"))
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(Expr::value(task_id)))
-			.and_where(Expr::col("status").is_in(["COMPLETED", "FAILED", "CANCELLED", "ABANDONED"]))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	if let Some(status) = complete {
-		let confirmed = native::query(
-			&Query::update()
-				.table(Alias::new(JOBS))
-				.value_expr(Alias::new("confirmed_at"), Expr::current_timestamp())
-				.and_where(Expr::col("confirmed_at").is_null())
-				.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-		if confirmed.rows_affected() == 1 {
-			if let Some(mut subnode) = super::super::journal::read(&mut *tx, card).await?
-				&& subnode.state.pending_node_stops.contains(&task_id)
-			{
-				subnode
-					.change(
-						&mut *tx,
-						aidash_domain::topology::journal::Change::NodeStopConfirmed {
-							task: task_id,
-						},
-						format!("node-stop-confirmed:{task_id}"),
+	crate::apps::execution::models::subnode_journal::batch::transaction(
+		&f.store.pool,
+		scope,
+		async |tx| {
+			let complete: Option<String> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("status"))
+					.from(Alias::new("tasks"))
+					.and_where(Expr::col("id").eq(Expr::value(task_id)))
+					.and_where(Expr::col("status").is_in([
+						"COMPLETED",
+						"FAILED",
+						"CANCELLED",
+						"ABANDONED",
+					]))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **tx)
+			.await?;
+			if let Some(status) = complete {
+				let confirmed = native::query(
+					&Query::update()
+						.table(Alias::new(JOBS))
+						.value_expr(Alias::new("confirmed_at"), Expr::current_timestamp())
+						.and_where(Expr::col("confirmed_at").is_null())
+						.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **tx)
+				.await?;
+				if confirmed.rows_affected() == 1 {
+					if let Some(mut subnode) = super::super::journal::read(&mut **tx, card).await?
+						&& subnode.state.pending_node_stops.contains(&task_id)
+					{
+						subnode
+							.change(
+								&mut **tx,
+								aidash_domain::topology::journal::Change::NodeStopConfirmed {
+									task: task_id,
+								},
+								format!("node-stop-confirmed:{task_id}"),
+							)
+							.await?;
+					}
+					crate::apps::execution::models::RunInput::request_wake(
+						&mut **tx,
+						conductor,
+						&format!("thread_task:{task_id}:{status}"),
 					)
 					.await?;
+				}
 			}
-			crate::apps::execution::models::RunInput::request_wake(
-				&mut *tx,
-				conductor,
-				&format!("thread_task:{task_id}:{status}"),
-			)
-			.await?;
-		}
-	}
-	tx.commit().await?;
+			Ok(())
+		},
+	)
+	.await?;
 	f.notify.notify_waiters();
 	Ok(())
 }
