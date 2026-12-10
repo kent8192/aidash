@@ -530,8 +530,6 @@ pub(crate) fn validate_local_status(
 	validate_dashboard_status(validity)
 }
 
-use reinhardt::query::SimpleExpr;
-
 /// Whether `issuer` reports Account Status: only the sign-in a build adds
 /// reads it, for the issuers it owns.
 pub(crate) fn reports_status(issuer: &str) -> bool {
