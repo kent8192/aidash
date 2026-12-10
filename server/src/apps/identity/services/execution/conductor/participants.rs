@@ -187,6 +187,7 @@ pub(super) async fn check(
 						Ok(_) => (),
 						Err(
 							Error::Forbidden
+							| Error::TaskModel(_)
 							| Error::Refused(_)
 							| Error::AuthorityRefused(_)
 							| Error::RemoteExecutionRefused(_)
