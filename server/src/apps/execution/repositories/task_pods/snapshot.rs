@@ -23,10 +23,11 @@ pub(super) struct Snapshot {
 	pub id: Uuid,
 }
 
+/// Keeps the Runner's error typed so a caller can tell a Runner-side failure from a database one.
 fn external(
 	error: aidash_application::ports::capabilities::execution_pod::ExecutionPodError,
 ) -> Error {
-	Error::External(error.to_string())
+	Error::Runner(error)
 }
 
 #[derive(Deserialize)]
