@@ -79,6 +79,7 @@ async fn interruption_store(
 	let tool_clients = aidash_integrations::tools::ToolClients::new().unwrap();
 	let keyless = aidash_application::provider_access::KeylessAccess::default();
 	crate::store::Store {
+		cells: Default::default(),
 		capabilities: crate::capabilities::Runtime::new(Default::default()).unwrap(),
 		pool: pool.clone().into(),
 		restoration_pool: pool.clone().into(),
