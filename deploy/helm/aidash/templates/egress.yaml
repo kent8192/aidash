@@ -100,7 +100,9 @@ spec:
             {{- end }}
           ports:
             - { name: egress, containerPort: {{ $e.port | int }} }
-          readinessProbe: { tcpSocket: { port: egress }, periodSeconds: 3 }
+          readinessProbe:
+            {{- include "aidash.workloadReady" $e.port | nindent 12 }}
+            periodSeconds: 3
           livenessProbe: { tcpSocket: { port: egress }, periodSeconds: 10 }
           resources:
             requests: { cpu: 100m, memory: 2Gi }

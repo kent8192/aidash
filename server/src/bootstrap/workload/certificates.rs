@@ -15,6 +15,8 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 pub(super) struct Authority {
 	signer: CertifiedIssuer<'static, KeyPair>,
 	pub schedule: CertificateSchedule,
+	pub trust: Vec<u8>,
+	pub key_reference: RootKey,
 	service_names: std::collections::BTreeMap<String, String>,
 }
 
@@ -96,7 +98,9 @@ impl Authority {
 		if key.algorithm() != &PKCS_ECDSA_P256_SHA256 {
 			return Err(invalid("root key requires P-256"));
 		}
-		let issuer = Issuer::from_ca_cert_pem(&pem, &*key).map_err(invalid)?;
+		let anchor_der =
+			tokio_rustls::rustls::pki_types::CertificateDer::from(anchor.contents.as_slice());
+		let issuer = Issuer::from_ca_cert_der(&anchor_der, &*key).map_err(invalid)?;
 		let mut ca = params(vec![], now, schedule)?;
 		ca.distinguished_name.push(
 			DnType::CommonName,
@@ -119,6 +123,8 @@ impl Authority {
 		Ok(Self {
 			signer,
 			schedule,
+			trust: pem.into_bytes(),
+			key_reference: config.root_key.clone(),
 			service_names: config.infrastructure_dns.clone(),
 		})
 	}

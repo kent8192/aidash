@@ -73,6 +73,18 @@ def new_request(material):
     return openssl('req', '-new', '-key', material / 'tls.key', '-subj', '/')
 
 
+def ready(material, port=None):
+    try:
+        if int((material / 'expires_at').read_text()) <= time.time():
+            return False
+        if port:
+            with socket.create_connection(('127.0.0.1', port), timeout=1):
+                pass
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def run(config, child_args):
     material = Path(config['material'])
     csr = new_request(material)
@@ -92,6 +104,7 @@ def run(config, child_args):
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, stop)
     next_attempt = expiry = 0
+    warning = None
     trust = b""
     while not stopping:
         if child is not None and child.poll() is not None:
@@ -117,18 +130,23 @@ def run(config, child_args):
             except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as exc:
                 LOG.warning('Workload renewal failed (%s), retry in 30s', type(exc).__name__)
                 next_attempt = now + 30
-        if expiry and expiry - now <= 600:
-            marker = material / 'expires-soon'
-            if not marker.exists():
+        expiring = int(expiry - now <= 600)
+        if expiring != warning:
+            # A Prometheus textfile gauge for helpers without an application metrics endpoint.
+            publish(material / 'workload_certificate.prom',
+                    f'aidash_workload_certificate_expiring{{workload="{role}"}} {expiring}\n'.encode())
+            if expiry and expiring:
                 LOG.warning('Workload certificate has at most ten minutes left')
-                publish(marker, str(expiry).encode())
-        else:
-            (material / 'expires-soon').unlink(missing_ok=True)
+            warning = expiring
         time.sleep(1)
     return child.wait() if child is not None else 0
 
 
 if __name__ == '__main__':
+    import sys
+    if sys.argv[1:2] == ['--ready']:
+        port = int(sys.argv[2]) if len(sys.argv) > 2 else None
+        raise SystemExit(0 if ready(Path(os.environ.get('AIDASH_WORKLOAD_DIR', '/run/aidash/workload')), port) else 1)
     parser = argparse.ArgumentParser()
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--settings', type=Path)

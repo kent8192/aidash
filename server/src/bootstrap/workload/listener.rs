@@ -36,22 +36,26 @@ pub(super) async fn serve(
 	mut renew: chrono::DateTime<Utc>,
 ) {
 	let slots = Arc::new(tokio::sync::Semaphore::new(64));
+	let mut tick = tokio::time::interval(Duration::from_secs(5));
+	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+	let mut retry = None;
 	loop {
-		let delay = (renew - Utc::now()).to_std().unwrap_or_default();
 		tokio::select! {
 			biased;
-			_ = tokio::time::sleep(delay) => {
+			_ = tick.tick() => {
+				if retry.is_some_and(|time| Utc::now() < time) { continue; }
+				if Utc::now() < renew && !issuer.trust_changed().await { continue; }
 				let refresh = async {
-					let (chain,next) = issuer.self_issue(Workload::Server,&key).await?;
-					let config = tls(&chain,&key)?;
-					publish(&issuer.config.material,"tls.crt",chain.as_bytes())?;
-					Ok::<_, Error>((config,next))
+					let leaf = issuer.self_issue(Workload::Server, &key).await?;
+					let config = tls(&leaf.chain, &key)?;
+					leaf.publish(&issuer.config.material)?;
+					Ok::<_, Error>((config, leaf.schedule.renew_at))
 				}.await;
 				match refresh {
-					Ok((config,next)) => { acceptor=config; renew=next; }
+					Ok((config, next)) => { acceptor = config; renew = next; retry = None; }
 					Err(err) => {
 						tracing::warn!(%err,"Workload certificate renewal failed");
-						renew=Utc::now()+chrono::TimeDelta::seconds(30);
+						retry = Some(Utc::now() + chrono::TimeDelta::seconds(30));
 					}
 				}
 			}

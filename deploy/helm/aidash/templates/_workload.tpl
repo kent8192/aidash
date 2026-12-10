@@ -154,3 +154,7 @@ readOnly: true
 {{- $prefix := ternary (printf "%s-environment" $settings.environmentRelease) .Release.Name (ne $settings.environmentRelease "") -}}
 {{- printf "tls://%s:4222" (default (printf "%s-nats.%s.svc" $prefix .Release.Namespace) $settings.natsService) -}}
 {{- end -}}
+
+{{- define "aidash.workloadReady" -}}
+exec: { command: [python3, -I, /opt/aidash/workload_enrol.py, --ready, {{ . | toString | quote }}] }
+{{- end -}}

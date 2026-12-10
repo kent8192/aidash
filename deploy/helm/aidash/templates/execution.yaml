@@ -484,7 +484,9 @@ spec:
           ports: [{ name: http, containerPort: 8949 }]
           resources: {{ toYaml $e.runner.resources | nindent 12 }}
           startupProbe: { tcpSocket: { port: http }, periodSeconds: 5, failureThreshold: 120 }
-          readinessProbe: { tcpSocket: { port: http }, periodSeconds: 5 }
+          readinessProbe:
+            {{- include "aidash.workloadReady" 8949 | nindent 12 }}
+            periodSeconds: 5
           volumeMounts:
             {{- include "aidash.materialMounts" $ | nindent 12 }}
             - {{ include "aidash.enrolmentMount" $ | nindent 14 | trim }}

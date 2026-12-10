@@ -48,6 +48,7 @@ impl RunnerTls {
 		let mut pem = tokio::fs::read(self.directory.join("tls.crt"))
 			.await
 			.map_err(unavailable)?;
+		crate::workload_certificate::require_current(&pem)?;
 		pem.extend(
 			tokio::fs::read(self.directory.join("tls.key"))
 				.await

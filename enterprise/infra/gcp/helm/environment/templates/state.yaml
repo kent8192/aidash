@@ -93,10 +93,12 @@ spec:
             - "-c"
             - {{ printf "max_connections=%d" $maxConnections | quote }}
           readinessProbe:
-            exec: { command: [sh, -ec, 'pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'] }
+            exec: { command: [sh, -ec, 'python3 -I /opt/aidash/workload_enrol.py --ready && pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'] }
             periodSeconds: 5
           {{- else }}
-          readinessProbe: { tcpSocket: { port: client }, periodSeconds: 5 }
+          readinessProbe:
+            exec: { command: [python3, -I, /opt/aidash/workload_enrol.py, --ready, "4222"] }
+            periodSeconds: 5
           {{- end }}
   volumeClaimTemplates:
     - metadata:

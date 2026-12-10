@@ -1,16 +1,12 @@
 //! All NATS users authenticate with the current Workload Certificate.
 use crate::{Error, Result};
 use async_nats::{Client, ConnectOptions};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use x509_parser::prelude::*;
 
-fn material() -> PathBuf {
-	std::env::var_os("AIDASH_WORKLOAD_DIR")
-		.map(PathBuf::from)
-		.unwrap_or_else(|| PathBuf::from("/run/aidash/workload"))
-}
+use crate::workload_certificate::directory as material;
 
-pub fn options(url: &str, options: ConnectOptions) -> Result<(String, ConnectOptions)> {
+fn verified_address(url: &str) -> Result<()> {
 	let invalid =
 		|| Error::Invalid("NATS requires a verified TLS address without credentials".into());
 	let address = reqwest::Url::parse(url).map_err(|_| invalid())?;
@@ -24,6 +20,12 @@ pub fn options(url: &str, options: ConnectOptions) -> Result<(String, ConnectOpt
 	{
 		return Err(invalid());
 	}
+	Ok(())
+}
+
+pub fn options(url: &str, options: ConnectOptions) -> Result<(String, ConnectOptions)> {
+	verified_address(url)?;
+	crate::workload_certificate::current()?;
 	let dir = material();
 	Ok((
 		url.to_owned(),

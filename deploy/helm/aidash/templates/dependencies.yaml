@@ -56,7 +56,8 @@ spec:
           args: ["-c", {{ printf "max_connections=%s" (include "aidash.databaseMaxConnections" $) | quote }}, "-c", {{ printf "shared_buffers=%dMB" (int $.Values.database.sharedBuffersMiB) | quote }}]
           {{- end }}
           ports: [{ name: client, containerPort: {{ ternary 5432 4222 (eq $role "postgres") }} }]
-          readinessProbe: { tcpSocket: { port: client } }
+          readinessProbe:
+            {{- include "aidash.workloadReady" (ternary 5432 4222 (eq $role "postgres")) | nindent 12 }}
           volumeMounts:
             {{- include "aidash.materialMounts" $ | nindent 12 }}
             - {{ include "aidash.enrolmentMount" $ | nindent 14 | trim }}

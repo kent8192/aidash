@@ -31,7 +31,7 @@ struct Descriptor {
 	material: PathBuf,
 	authentication: Authentication,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum RootKey {
 	File(PathBuf),
@@ -63,6 +63,7 @@ struct Request {
 }
 
 struct Issuer {
+	source: Option<PathBuf>,
 	config: Descriptor,
 	kube: Kubernetes,
 	authority: Mutex<Authority>,
@@ -80,6 +81,7 @@ impl Issuer {
 		});
 		let authority = Self::renew(&config).await?;
 		Ok(Self {
+			source: Some(PathBuf::from(&project.workload.issuer_file)),
 			config,
 			kube,
 			authority: Mutex::new(authority),
@@ -92,6 +94,30 @@ impl Issuer {
 		tokio::task::spawn_blocking(move || Authority::load(&config, runtime, Utc::now()))
 			.await
 			.map_err(invalid)?
+	}
+
+	async fn current_authority(&self) -> Result<tokio::sync::MutexGuard<'_, Authority>> {
+		let mut ca = self.authority.lock().await;
+		let mut config = self.config.clone();
+		if let Some(path) = &self.source {
+			let settings: Descriptor =
+				serde_json::from_slice(&tokio::fs::read(path).await?).map_err(invalid)?;
+			config.root_key = settings.root_key;
+		}
+		let trust = tokio::fs::read(&config.root_certificate).await?;
+		if ca.trust != trust
+			|| ca.key_reference != config.root_key
+			|| Utc::now() >= ca.schedule.renew_at
+		{
+			*ca = Self::renew(&config).await?;
+		}
+		Ok(ca)
+	}
+
+	async fn trust_changed(&self) -> bool {
+		let published = tokio::fs::read(self.config.material.join("ca.pem")).await;
+		let provisioned = tokio::fs::read(&self.config.root_certificate).await;
+		!matches!((published, provisioned), (Ok(a), Ok(b)) if a == b)
 	}
 
 	async fn enrol(&self, token: &str, request: Request) -> Result<String> {
@@ -151,30 +177,42 @@ impl Issuer {
 			tracing::warn!(bound = %binding.dns_name(), requested = %request.identity.dns_name(), "refused Workload enrolment");
 			return Err(Error::Forbidden);
 		}
-		let mut ca = self.authority.lock().await;
+		let ca = self.current_authority().await?;
 		let now = Utc::now();
-		if now >= ca.schedule.renew_at {
-			*ca = Self::renew(&self.config).await?;
-		}
 		ca.sign_request(binding, &request.csr, now)
 	}
 
-	async fn self_issue(
-		&self,
-		workload: Workload,
-		key: &KeyPair,
-	) -> Result<(String, chrono::DateTime<Utc>)> {
+	async fn self_issue(&self, workload: Workload, key: &KeyPair) -> Result<Leaf> {
 		let identity = WorkloadIdentity::new(workload, None).map_err(invalid)?;
-		let mut ca = self.authority.lock().await;
+		let ca = self.current_authority().await?;
 		let now = Utc::now();
-		if now >= ca.schedule.renew_at {
-			*ca = Self::renew(&self.config).await?;
-		}
 		let schedule = workload
 			.validity()
 			.chain(now, ca.schedule.expires_at)
 			.map_err(invalid)?;
-		Ok((ca.sign(&identity, key, now)?, schedule.renew_at))
+		Ok(Leaf {
+			chain: ca.sign(&identity, key, now)?,
+			trust: ca.trust.clone(),
+			schedule,
+		})
+	}
+}
+
+struct Leaf {
+	chain: String,
+	trust: Vec<u8>,
+	schedule: aidash_domain::workload::CertificateSchedule,
+}
+
+impl Leaf {
+	fn publish(&self, material: &Path) -> Result<()> {
+		publish(material, "ca.pem", &self.trust)?;
+		publish(material, "tls.crt", self.chain.as_bytes())?;
+		publish(
+			material,
+			"expires_at",
+			self.schedule.expires_at.timestamp().to_string().as_bytes(),
+		)
 	}
 }
 
@@ -210,21 +248,20 @@ pub(crate) async fn start(settings: &ProjectSettings) -> Result<Option<Server>> 
 	let issuer = Arc::new(Issuer::load(config, settings).await?);
 	let socket = tokio::net::TcpListener::bind(issuer.config.listen).await?;
 	let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(invalid)?;
-	let (cert, renew) = issuer.self_issue(Workload::Server, &key).await?;
+	let leaf = issuer.self_issue(Workload::Server, &key).await?;
 	publish(
 		&issuer.config.material,
 		"tls.key",
 		key.serialize_pem().as_bytes(),
 	)?;
-	publish(
-		&issuer.config.material,
-		"ca.pem",
-		&std::fs::read(&issuer.config.root_certificate)?,
-	)?;
-	publish(&issuer.config.material, "tls.crt", cert.as_bytes())?;
-	let acceptor = tls(&cert, &key)?;
+	leaf.publish(&issuer.config.material)?;
+	let acceptor = tls(&leaf.chain, &key)?;
 	Ok(Some(Server(tokio::spawn(listener::serve(
-		socket, issuer, key, acceptor, renew,
+		socket,
+		issuer,
+		key,
+		acceptor,
+		leaf.schedule.renew_at,
 	)))))
 }
 
@@ -250,32 +287,38 @@ pub(crate) async fn prepare_migration(settings: &ProjectSettings) -> Result<Opti
 	};
 	let issuer = Issuer::load(config, settings).await?;
 	let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(invalid)?;
-	let (cert, mut renew) = issuer.self_issue(Workload::Migration, &key).await?;
+	let leaf = issuer.self_issue(Workload::Migration, &key).await?;
 	publish(
 		&issuer.config.material,
 		"tls.key",
 		key.serialize_pem().as_bytes(),
 	)?;
-	publish(
-		&issuer.config.material,
-		"ca.pem",
-		&std::fs::read(&issuer.config.root_certificate)?,
-	)?;
-	publish(&issuer.config.material, "tls.crt", cert.as_bytes())?;
+	leaf.publish(&issuer.config.material)?;
+	let mut renew = leaf.schedule.renew_at;
 	Ok(Some(Server(tokio::spawn(async move {
 		loop {
-			tokio::time::sleep((renew - Utc::now()).to_std().unwrap_or_default()).await;
+			tokio::time::sleep(
+				(renew - Utc::now())
+					.to_std()
+					.unwrap_or_default()
+					.min(std::time::Duration::from_secs(5)),
+			)
+			.await;
+			if Utc::now() < renew && !issuer.trust_changed().await {
+				continue;
+			}
 			match issuer
 				.self_issue(Workload::Migration, &key)
 				.await
-				.and_then(|(cert, next)| {
-					publish(&issuer.config.material, "tls.crt", cert.as_bytes())?;
-					Ok(next)
+				.and_then(|leaf| {
+					leaf.publish(&issuer.config.material)?;
+					Ok(leaf.schedule.renew_at)
 				}) {
 				Ok(next) => renew = next,
 				Err(error) => {
 					tracing::warn!(%error, "failed to renew migration certificate");
-					renew = Utc::now() + chrono::TimeDelta::seconds(30);
+					tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+					renew = Utc::now();
 				}
 			}
 		}
@@ -394,17 +437,23 @@ mod tests {
 				token_file: String::new(),
 			});
 			let issuer = Arc::new(Issuer {
+				source: None,
 				config: config.clone(),
 				authority: Mutex::new(authority),
 				kube,
 			});
 			let key = KeyPair::generate().unwrap();
-			let (server, renew) = issuer.self_issue(Workload::Server, &key).await.unwrap();
-			let tls = tls(&server, &key).unwrap();
+			let server = issuer.self_issue(Workload::Server, &key).await.unwrap();
+			server.publish(&issuer.config.material).unwrap();
+			let tls = tls(&server.chain, &key).unwrap();
 			let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 			let address = socket.local_addr().unwrap();
 			let _task = Server(tokio::spawn(listener::serve(
-				socket, issuer, key, tls, renew,
+				socket,
+				issuer,
+				key,
+				tls,
+				server.schedule.renew_at,
 			)));
 			let host = "server.workload.aidash.internal";
 			let client = reqwest::Client::builder()

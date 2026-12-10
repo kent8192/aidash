@@ -18,7 +18,7 @@ pub(crate) fn require_single_database(
 
 /// Reinhardt creates its own migration connections from a URL. Give it the
 /// same file-backed TLS options as the application pools.
-pub(crate) fn verified_url(url: &str) -> Result<String> {
+fn verified_options(url: &str) -> Result<(String, PathBuf)> {
 	let invalid =
 		|| Error::Invalid("PostgreSQL requires certificate authentication with verify-full".into());
 	let mut address = reqwest::Url::parse(url).map_err(|_| invalid())?;
@@ -29,9 +29,36 @@ pub(crate) fn verified_url(url: &str) -> Result<String> {
 		}) {
 		return Err(invalid());
 	}
-	let dir = std::env::var_os("AIDASH_WORKLOAD_DIR")
-		.map(PathBuf::from)
-		.unwrap_or_else(|| PathBuf::from("/run/aidash/workload"));
+	let mut paths = std::collections::BTreeMap::new();
+	for (key, value) in address.query_pairs() {
+		if matches!(key.as_ref(), "sslrootcert" | "sslcert" | "sslkey")
+			&& paths
+				.insert(key.into_owned(), PathBuf::from(value.into_owned()))
+				.is_some()
+		{
+			return Err(invalid());
+		}
+	}
+	let dir = if paths.is_empty() {
+		aidash_integrations::workload_certificate::directory()
+	} else {
+		let dir = paths
+			.get("sslcert")
+			.and_then(|p| p.parent())
+			.ok_or_else(invalid)?;
+		if !dir.is_absolute()
+			|| [
+				("sslrootcert", "ca.pem"),
+				("sslcert", "tls.crt"),
+				("sslkey", "tls.key"),
+			]
+			.iter()
+			.any(|(parameter, name)| paths.get(*parameter) != Some(&dir.join(name)))
+		{
+			return Err(invalid());
+		}
+		dir.to_owned()
+	};
 	let options = address
 		.query_pairs()
 		.filter(|(key, _)| {
@@ -50,11 +77,19 @@ pub(crate) fn verified_url(url: &str) -> Result<String> {
 		.append_pair("sslrootcert", &dir.join("ca.pem").to_string_lossy())
 		.append_pair("sslcert", &dir.join("tls.crt").to_string_lossy())
 		.append_pair("sslkey", &dir.join("tls.key").to_string_lossy());
-	Ok(address.to_string())
+	Ok((address.to_string(), dir))
+}
+
+pub(crate) fn verified_url(url: &str) -> Result<String> {
+	Ok(verified_options(url)?.0)
 }
 
 pub(crate) fn options(url: &str) -> Result<PgConnectOptions> {
-	Ok(verified_url(url)?.parse()?)
+	let (address, dir) = verified_options(url)?;
+	aidash_integrations::workload_certificate::require_current(&std::fs::read(
+		dir.join("tls.crt"),
+	)?)?;
+	Ok(address.parse()?)
 }
 
 /// PostgreSQL 17 reports the authentication method of this physical session.

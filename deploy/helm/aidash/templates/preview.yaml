@@ -99,7 +99,7 @@ spec:
           ports:
             - { name: preview, containerPort: {{ $p.port | int }} }
           readinessProbe:
-            tcpSocket: { port: preview }
+            {{- include "aidash.workloadReady" $p.port | nindent 12 }}
             periodSeconds: 3
             timeoutSeconds: 3
             failureThreshold: 2

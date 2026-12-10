@@ -46,7 +46,14 @@ pub async fn provide_health(
 
 impl ProcessHealth {
 	pub async fn ready(&self) -> bool {
-		if self.lifecycle.coordinator.is_shutdown() {
+		let material = aidash_integrations::workload_certificate::directory();
+		let seconds = tokio::fs::read(material.join("tls.crt"))
+			.await
+			.ok()
+			.and_then(|pem| aidash_integrations::workload_certificate::seconds_left(&pem).ok())
+			.unwrap_or(0);
+		metrics::gauge!("aidash_workload_certificate_expires_in_seconds").set(seconds as f64);
+		if seconds <= 0 || self.lifecycle.coordinator.is_shutdown() {
 			return false;
 		}
 		// Probe connection capacity outside any Visibility Epoch.

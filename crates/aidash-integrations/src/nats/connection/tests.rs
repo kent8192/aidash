@@ -10,7 +10,7 @@ fn requires_tls_and_refuses_url_credentials_without_disclosing_them() {
 		let message = options(url, ConnectOptions::new()).unwrap_err().to_string();
 		assert!(!message.contains("secret"));
 	}
-	assert!(options("tls://nats:4222", ConnectOptions::new()).is_ok());
+	assert!(verified_address("tls://nats:4222").is_ok());
 	assert!(
 		(Duration::from_secs(2400)..=Duration::from_secs(3300)).contains(&connection_lifetime())
 	);
