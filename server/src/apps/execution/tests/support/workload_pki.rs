@@ -26,25 +26,25 @@ pub(super) fn provision() -> TempDir {
 	issuing.key_usages = vec![KeyUsagePurpose::KeyCertSign];
 	let issuer = CertifiedIssuer::signed_by(issuing, KeyPair::generate().unwrap(), &root).unwrap();
 	for (role, cell) in [
-		("postgres", true),
-		("nats", true),
-		("server", false),
-		("migration", false),
-		("worker", true),
-		("activity", true),
-		("memory-recovery", true),
-		("egress-gateway", true),
-		("preview-gateway", true),
-		("fixture-admin", false),
-		("scoped_fixture", false),
-		("schema_probe", false),
-		("member_probe", false),
-		("grant_probe", false),
+		("postgres", Some("default")),
+		("nats", Some("default")),
+		("server", None),
+		("migration", None),
+		("worker", Some("default")),
+		("worker", Some("cell-b")),
+		("activity", Some("default")),
+		("memory-recovery", Some("default")),
+		("egress-gateway", Some("default")),
+		("preview-gateway", Some("default")),
+		("fixture-admin", None),
+		("scoped_fixture", None),
+		("schema_probe", None),
+		("member_probe", None),
+		("grant_probe", None),
 	] {
-		let dns = if cell {
-			format!("{role}.default.workload.aidash.internal")
-		} else {
-			format!("{role}.workload.aidash.internal")
+		let dns = match cell {
+			Some(cell) => format!("{role}.{cell}.workload.aidash.internal"),
+			None => format!("{role}.workload.aidash.internal"),
 		};
 		let mut names = vec![dns];
 		if matches!(role, "postgres" | "nats") {
@@ -52,14 +52,17 @@ pub(super) fn provision() -> TempDir {
 		}
 		let mut leaf = CertificateParams::new(names).unwrap();
 		leaf.distinguished_name = DistinguishedName::new();
-		if cell {
+		if let Some(cell) = cell {
 			leaf.distinguished_name
-				.push(DnType::OrganizationalUnitName, "default");
+				.push(DnType::OrganizationalUnitName, cell);
 		}
 		leaf.distinguished_name.push(DnType::CommonName, role);
 		let key = KeyPair::generate().unwrap();
 		let cert = leaf.signed_by(&key, &issuer).unwrap();
-		let path = directory.path().join(role);
+		let path = match cell {
+			Some(cell) if cell != "default" => directory.path().join(format!("{role}-{cell}")),
+			_ => directory.path().join(role),
+		};
 		fs::create_dir(&path).unwrap();
 		fs::write(path.join("ca.pem"), root.pem()).unwrap();
 		fs::write(path.join("tls.key"), key.serialize_pem()).unwrap();

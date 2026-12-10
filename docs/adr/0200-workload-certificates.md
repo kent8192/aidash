@@ -104,3 +104,23 @@ The memory policy lookup takes the Registry read_in path when its typed lease ha
 When Egress refreshes a person's OAuth Connection it updates an existing row under the owner lock. Its UPDATE grant covers pinned_version, scopes, access_expires_at, state, updated_at and revision. The secret value lives in the credential store, and the database holds its pin and refresh metadata. Preview's disclosure check still takes the fixed oauth_connection SHARE lock. Connection creation, ownership, provider selection and deletion remain server operations.
 
 Superseded OAuth token versions are retained until the server's next maintenance visit. The existing Provider Credential reconciliation pass checks a separate page of 25 active OAuth Connections and sleeps 60 seconds between pages. With the connection owner's lock held, it reads the current revision and pin again and checks that the pinned version exists. It leaves every version in place when it sees a newer one that could belong to an uncertain refresh. Otherwise it destroys only older versions. Egress can broker and refresh a managed Connection without Secret Manager version lifecycle rights.
+
+### Lock choice at shared query sites
+
+The transaction carries the TenancyScope it was opened with. The Tenant branch invokes the named fixed function (each name below has the aidash*lock* prefix). Only an explicit Deployment scope chooses the direct query. Missing scope and NoTenant fail the Tenant check. Database errors propagate.
+
+| Rust site                                                                   | Tenant function                                     | Deployment operation                                                     |
+| --------------------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------ |
+| Authorization::load_with_mode and deployment_administrator::thread_tenant   | policy                                              | Direct policy SHARE after resolving the Thread's Tenant                  |
+| visibility::threads::{locked_thread_owner, owner}                           | thread_owner                                        | Direct SHARE on the Thread owner                                         |
+| native_memory::definition via registry::definition_where                    | definition through read_in                          | Explicit-Tenant read_of takes direct SHARE                               |
+| bank_settings::get, including units::unexpired                              | bank_settings                                       | Direct SHARE on bank settings during retention/decay                     |
+| bindings::load                                                              | run_binding, participant                            | Direct SHARE on the binding and participant                              |
+| units::load and units::authorize_inner                                      | unit, bank, participant                             | Direct SHARE on the selected Unit, Bank or Participant                   |
+| sharing::for_lease                                                          | tenant, sharing                                     | Direct KEY SHARE on Tenant and SHARE on its sharing row                  |
+| sharing::requester::may_read                                                | requester, source_thread                            | Direct SHARE on the requester join or source Thread                      |
+| publications::{retained_source, source, check}                              | publication                                         | Direct SHARE on the Publication                                          |
+| journal_proofs::load, disclosure::message, learning::human_response         | journal_proof, message, human_response              | Direct SHARE on the proof, Message or human request                      |
+| units::sources_in_reader                                                    | journal_range, run_reads, invocation_statuses       | Original ordered or bounded direct SHARE set query                       |
+| external_memory::{require_connection, source}, remote_memory_reads::visible | oauth_connection, external_invocation, remote_grant | Direct SHARE on the Connection, Invocation or Remote Grant               |
+| drives::repository::memory_file                                             | drive_version, drive_entry                          | Direct KEY SHARE on selected/introducing versions and SHARE on the entry |

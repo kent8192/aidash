@@ -1254,6 +1254,21 @@ async fn scoped_credentials_deny_server_pull_and_validate_without_resetting_cons
 ) {
 	use futures_util::StreamExt;
 	let fixture = scoped_nats.await;
+	for identity in [
+		"worker-cell-b",
+		"activity",
+		"memory-recovery",
+		"egress-gateway",
+		"preview-gateway",
+	] {
+		let url = fixture._container.url(identity);
+		assert!(
+			aidash_integrations::nats::connection::connect(&url)
+				.await
+				.is_err(),
+			"{identity} mapped to a NATS user"
+		);
+	}
 	let nats_operator = fixture.nats_operator.clone();
 	let operator_url = fixture.operator_url.clone();
 	let server_url = fixture.server_url.clone();

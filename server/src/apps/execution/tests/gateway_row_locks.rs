@@ -166,6 +166,33 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		"{}",
 		String::from_utf8_lossy(&output.stderr)
 	);
+	// Hold the requested login constant while presenting another Cell's chain,
+	// then hold the legitimate chain constant while requesting a different role.
+	for (identity, login) in [
+		("worker-cell-b", "aidash_worker"),
+		("aidash_worker", "aidash_server"),
+	] {
+		let mut url = reqwest::Url::parse(&postgres::with_login(&db.server_url, identity)).unwrap();
+		url.set_username(login).unwrap();
+		let err = PgPool::connect(url.as_str()).await.unwrap_err();
+		assert_eq!(
+			err.as_database_error().and_then(|e| e.code()).as_deref(),
+			Some("28000"),
+			"{identity} as {login}: {err}"
+		);
+	}
+	let own_worker = PgPool::connect(&postgres::with_login(&db.server_url, "aidash_worker"))
+		.await
+		.unwrap();
+	assert!(
+		sqlx::query_scalar::<_, bool>(
+			"SELECT current_user = 'aidash_worker' AND SYSTEM_USER LIKE 'cert:%'"
+		)
+		.fetch_one(&own_worker)
+		.await
+		.unwrap()
+	);
+	own_worker.close().await;
 	let owner = PgPool::connect(&db.owner_url).await.unwrap();
 	let preview = PgPool::connect(&postgres::with_login(&db.server_url, "aidash_preview"))
 		.await
