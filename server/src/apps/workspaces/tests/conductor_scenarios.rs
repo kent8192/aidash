@@ -640,6 +640,30 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 	)
 	.await
 	.unwrap();
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut specialist = scenario
+		.runtime
+		.registry
+		.get(&tenant, "research", "1.0.0")
+		.await
+		.unwrap();
+	specialist.id = "sibling-specialist".into();
+	specialist.capabilities = vec!["sibling-specialty".into()];
+	specialist.binding_normalization = None;
+	let (status, registered) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/registry",
+		json!(specialist),
+	)
+	.await;
+	assert_eq!(status, 200, "{registered}");
+	let (status, approved) = common::post(
+		&scenario.app, &scenario.token, "/api/authorization/acme/catalog/approvals",
+		json!({"node":sibling_name,"approvals":[{"entry":{"id":"sibling-specialist","version":"1.0.0"},"expected_revision":0,"enabled":true}]}),
+	).await;
+	assert_eq!(status, 200, "{approved}");
+
 	let (status, visible) =
 		common::post(&scenario.app, &scenario.token, "/api/discover", json!({})).await;
 	assert_eq!(status, 200, "{visible}");
@@ -667,10 +691,22 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 		"resources":{"kinds":["node"],"ids":[sibling["address"]]}
 	}));
 	common::replace_policy(&scenario.runtime.store, "acme", policy).await;
-	scenario.responses.lock().unwrap().insert(
-		1,
-		call("agent_discover", json!({"node":sibling["address"]})),
-	);
+	{
+		let mut responses = scenario.responses.lock().unwrap();
+		responses.insert(
+			1,
+			call("agent_discover", json!({"node":sibling["address"]})),
+		);
+		responses.insert(
+			2,
+			call(
+				"agent_discover",
+				json!({
+					"node":sibling["address"],"capability":"sibling-specialty"
+				}),
+			),
+		);
+	}
 
 	let run = scenario.until(RunPhase::Waiting).await;
 	let discoveries = run
@@ -687,7 +723,7 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 		.collect::<Vec<_>>();
 	let home =
 		NodeAddress::derived(scenario.runtime.config.deployment.as_str(), "acme").to_string();
-	let [local, targeted] = discoveries.as_slice() else {
+	let [local, targeted, specialty] = discoveries.as_slice() else {
 		panic!("Expected two discovery results, got {discoveries:?}");
 	};
 	for (discovery, expected_node) in [(local, json!(home)), (targeted, sibling["address"].clone())]
@@ -706,6 +742,18 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 			"{discovery}"
 		);
 	}
+	let cards = specialty["agents"].as_array().unwrap();
+	assert_eq!(cards.len(), 1, "{specialty}");
+	assert_eq!(cards[0]["entity"]["id"], "sibling-specialist");
+	assert_eq!(cards[0]["node_id"], sibling["address"]);
+	assert!(
+		local["agents"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|card| card["entity"]["id"] != "sibling-specialist")
+	);
+
 	assert!(
 		run.context.events().any(|event| matches!(event,
 			aidash_domain::context::ContextEvent::Tool { call, result }
