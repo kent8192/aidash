@@ -2013,10 +2013,10 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 		"node_agent_unavailable",
 		"visible",
 	);
-	assert_eq!(
-		serde_json::from_str::<Value>(&result_of(&scenario, 5)).unwrap()["violations"],
-		json!([]),
-		"D consents before A's person loses discovery permission"
+	let consented = result_of(&scenario, 5);
+	assert!(
+		violations(&consented).is_empty() && consented.contains("violations"),
+		"D consents before A's person loses discovery permission: {consented}"
 	);
 	let (status, decision) =
 		common::decide_tool_call(&scenario.app, &scenario.token, approval, "allow_once").await;
