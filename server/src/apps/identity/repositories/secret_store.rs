@@ -166,13 +166,11 @@ impl PostgresStore {
 			.read_pinned(tenant, &resource, &format!("{resource}/versions/1"))
 			.await
 		{
-			Ok(secret) => Ok(
-				crate::apps::workspaces::services::duty_events::signature_valid(
-					secret.expose_secret(),
-					body,
-					signature,
-				),
-			),
+			Ok(secret) => Ok(aidash_capability::webhook::signature_valid(
+				secret.expose_secret(),
+				body,
+				signature,
+			)),
 			Err(ReadFailure::Rejected("missing version")) => Ok(false),
 			Err(_) => Err(Error::upstream(
 				aidash_application::upstream::Service::SecretStore,

@@ -73,6 +73,8 @@ pub struct Store {
 	/// Transactional encrypted storage for Duty webhook signing keys.
 	pub duty_webhook_secrets:
 		Option<std::sync::Arc<crate::apps::identity::repositories::secret_store::PostgresStore>>,
+	pub managed_webhook_secrets:
+		Option<std::sync::Arc<dyn aidash_application::duties::ManagedWebhookSecrets>>,
 	/// Present wherever the Secret Store holds Tenant Secrets: a self-hosted
 	/// PostgreSQL Store reads them locally, and a Secret Manager Store routes
 	/// through its Tenant Secret broker (ADR 0051, ADR 0095).
@@ -651,6 +653,7 @@ impl Store {
 			plan_connections: None,
 			tenant_secrets: None,
 			duty_webhook_secrets: None,
+			managed_webhook_secrets: None,
 			provider_key_material_reader: None,
 			capability_issuer: None,
 			capabilities: crate::capabilities::Runtime::from_env()?,
@@ -860,6 +863,7 @@ impl Store {
 			plan_connections: self.plan_connections.clone(),
 			tenant_secrets: self.tenant_secrets.clone(),
 			duty_webhook_secrets: self.duty_webhook_secrets.clone(),
+			managed_webhook_secrets: self.managed_webhook_secrets.clone(),
 			provider_key_material_reader: self.provider_key_material_reader.clone(),
 			capability_issuer: self.capability_issuer.clone(),
 			capabilities: self.capabilities.clone(),
@@ -940,6 +944,7 @@ impl Store {
 			plan_connections: self.plan_connections.clone(),
 			tenant_secrets: self.tenant_secrets.clone(),
 			duty_webhook_secrets: self.duty_webhook_secrets.clone(),
+			managed_webhook_secrets: self.managed_webhook_secrets.clone(),
 			provider_key_material_reader: self.provider_key_material_reader.clone(),
 			capability_issuer: self.capability_issuer.clone(),
 			capabilities: self.capabilities.clone(),

@@ -4343,3 +4343,84 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 
 	c.close().await;
 }
+
+struct UnavailableWebhookBroker;
+
+#[async_trait::async_trait]
+impl aidash_application::duties::ManagedWebhookSecrets for UnavailableWebhookBroker {
+	async fn add_version(
+		&self,
+		_tenant: &str,
+		_trigger: Uuid,
+		_secret: &secrecy::SecretString,
+	) -> aidash_application::Result<String> {
+		Ok("1".into())
+	}
+
+	async fn disable(
+		&self,
+		_tenant: &str,
+		_trigger: Uuid,
+		_version: &str,
+	) -> aidash_application::Result<()> {
+		Ok(())
+	}
+
+	async fn retire_older(
+		&self,
+		_tenant: &str,
+		_trigger: Uuid,
+		_version: &str,
+		_previous: Option<&str>,
+	) -> aidash_application::Result<()> {
+		Ok(())
+	}
+
+	async fn verify(
+		&self,
+		_tenant: &str,
+		_trigger: Uuid,
+		version: &str,
+		body: &[u8],
+		signature: Option<&str>,
+	) -> aidash_application::Result<bool> {
+		assert_eq!(version, "1");
+		assert_eq!(body, br#"{ "result": "passed" }"#);
+		assert!(signature.is_some_and(|value| value.starts_with("sha256=")));
+		Err(aidash_application::Error::Unavailable(
+			"fixture broker unavailable".into(),
+		))
+	}
+
+	async fn delete(&self, _tenant: &str, _trigger: Uuid) -> aidash_application::Result<()> {
+		Ok(())
+	}
+}
+
+#[rstest::rstest]
+#[case::cloud(aidash_domain::offering::Offering::Cloud)]
+#[case::dedicated(aidash_domain::offering::Offering::Dedicated)]
+#[tokio::test]
+async fn managed_webhooks_wait_for_the_broker_without_recording_an_event(
+	#[future] capability_fixture: CoreFixture,
+	#[case] offering: aidash_domain::offering::Offering,
+) {
+	let c = capability_fixture.await;
+	let mut runtime = c.f.clone();
+	runtime.store.offering = offering;
+	runtime.store.managed_webhook_secrets = Some(std::sync::Arc::new(UnavailableWebhookBroker));
+	c.app.context.set_singleton(runtime);
+	let duty = register(&c, thread(&c).await, definition("Brokered webhooks", 3600)).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind":"webhook"})).await;
+	let (status, response) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{ "result": "passed" }"#,
+	)
+	.await;
+	assert_eq!(status, 503, "{response}");
+	assert!(events_of(&c, id).await.is_empty());
+	c.close().await;
+}

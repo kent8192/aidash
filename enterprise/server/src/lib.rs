@@ -134,6 +134,15 @@ impl Extension for Adapters {
 		provider_credentials::connection_calls(broker, tenant_secret_broker, worker)
 	}
 
+	fn managed_webhook_secrets(
+		&self,
+		store: &serde_json::Map<String, serde_json::Value>,
+		tenant_secret_broker: Option<&serde_json::Value>,
+	) -> aidash_server::Result<Option<Arc<dyn aidash_application::duties::ManagedWebhookSecrets>>>
+	{
+		provider_credentials::managed_webhook_secrets(store, tenant_secret_broker)
+	}
+
 	/// `[deployment.key] kms`: an Ed25519 key version in Cloud KMS, whose
 	/// public key is fetched once for each immutable version the sender selects.
 	async fn deployment_key(&self, kms: &str) -> aidash_server::Result<Arc<dyn DeploymentKey>> {

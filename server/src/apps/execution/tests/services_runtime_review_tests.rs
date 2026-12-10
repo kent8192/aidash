@@ -116,6 +116,7 @@ async fn interruption_store(
 		provider_credentials: None,
 		tenant_secrets: None,
 		duty_webhook_secrets: None,
+		managed_webhook_secrets: None,
 		oauth_connections: None,
 		site_signins: None,
 		plan_connections: None,

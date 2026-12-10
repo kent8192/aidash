@@ -565,7 +565,13 @@ impl DutyScope for Adapter<'_> {
 	}
 	async fn delete(&mut self, id: Uuid) -> aidash_application::Result<()> {
 		let tenant = tenant(self.access);
-		Ok(repository::delete(&mut *self.access.tx, &tenant, id).await?)
+		let webhooks = repository::delete(&mut *self.access.tx, &tenant, id).await?;
+		if let Some(managed) = &self.store.managed_webhook_secrets {
+			for trigger in webhooks {
+				managed.delete(&tenant, trigger).await?;
+			}
+		}
+		Ok(())
 	}
 	async fn hand_over(&mut self, duty: &Duty, successor: &str) -> aidash_application::Result<()> {
 		let tenant = tenant(self.access);

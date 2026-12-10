@@ -3114,7 +3114,7 @@ pub fn configure_tenant_secrets(
 			};
 			(Some(reader), None)
 		}
-		Some(StoreConfig::Enterprise(_)) => {
+		Some(StoreConfig::Enterprise(fields)) => {
 			if !settings.offers_tenant_secrets() {
 				return Ok(());
 			}
@@ -3126,6 +3126,11 @@ pub fn configure_tenant_secrets(
 			else {
 				return Ok(());
 			};
+			if role != ProcessRole::Worker {
+				store.managed_webhook_secrets = build::current()
+					.extension
+					.managed_webhook_secrets(fields, settings.tenant_secret_broker.as_ref())?;
+			}
 			(None, Some(calls))
 		}
 		None => return Ok(()),
