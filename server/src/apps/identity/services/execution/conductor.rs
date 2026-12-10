@@ -714,34 +714,51 @@ impl WorkerAuthority {
 		// As for task_assign, pin the requester-visible Catalog before the
 		// nested tool transaction inherits its lock and admission set.
 		catalog::list_in(&mut lease, &Default::default()).await?;
-		let mut access = Access::under_lease(&lease).await?;
-		let received;
-		let local = if run.is_local(f.config.deployment.as_str()) {
-			run
-		} else {
-			if !aidash_domain::tool::conductor::TEAM_TOOLS.contains(&op) {
-				return Err(Error::Forbidden);
+		use crate::apps::execution::models::subnode_journal::batch;
+		let mut attempt = 0;
+		let mut output = loop {
+			attempt += 1;
+			let result = batch::scope(async {
+				let mut access = Access::under_lease(&lease).await?;
+				batch::begin(&mut **access.tx).await?;
+				let received;
+				let local = if run.is_local(f.config.deployment.as_str()) {
+					run
+				} else {
+					if !aidash_domain::tool::conductor::TEAM_TOOLS.contains(&op) {
+						return Err(Error::Forbidden);
+					}
+					let root = crate::apps::workspaces::repositories::conducted::received_root(
+						&mut access,
+						run.id,
+					)
+					.await?
+					.ok_or(Error::Forbidden)?;
+					received = {
+						let mut copy = run.clone();
+						copy.task_id = root.id;
+						copy.thread_id = root.thread_id;
+						copy
+					};
+					&received
+				};
+				let result = if participant {
+					teams::participate(&mut access, f, local, op, input.clone(), key).await
+				} else {
+					invoke(&mut access, f, local, op, input.clone(), key).await
+				};
+				let result = match result {
+					Ok(output) => batch::flush(&mut **access.tx).await.map(|_| output),
+					Err(e) => Err(e),
+				};
+				access.finish(result).await
+			})
+			.await;
+			match result {
+				Err(e) if batch::conflicted(&e) && attempt < 5 => continue,
+				other => break other?,
 			}
-			let root = crate::apps::workspaces::repositories::conducted::received_root(
-				&mut access,
-				run.id,
-			)
-			.await?
-			.ok_or(Error::Forbidden)?;
-			received = {
-				let mut copy = run.clone();
-				copy.task_id = root.id;
-				copy.thread_id = root.thread_id;
-				copy
-			};
-			&received
 		};
-		let result = if participant {
-			teams::participate(&mut access, f, local, op, input, key).await
-		} else {
-			invoke(&mut access, f, local, op, input, key).await
-		};
-		let mut output = access.finish(result).await?;
 		let dispatches: Vec<Value> = serde_json::from_value(
 			output
 				.as_object_mut()

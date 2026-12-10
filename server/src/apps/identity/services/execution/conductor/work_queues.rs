@@ -1422,6 +1422,30 @@ async fn card_pass(
 	creator_run_id: Uuid,
 	evaluate: bool,
 ) -> Result<()> {
+	use crate::apps::execution::models::subnode_journal::batch;
+	for attempt in 1..=5 {
+		let result = batch::scope(subnode_pass_once(
+			f,
+			scope,
+			root_thread_id,
+			creator_run_id,
+			evaluate,
+		))
+		.await;
+		if !result.as_ref().is_err_and(batch::conflicted) || attempt == 5 {
+			return result;
+		}
+	}
+	unreachable!()
+}
+async fn subnode_pass_once(
+	f: &Federation,
+	scope: &aidash_application::tenancy::TenancyScope,
+	root_thread_id: Uuid,
+	creator_run_id: Uuid,
+	evaluate: bool,
+) -> Result<()> {
+	use crate::apps::execution::models::subnode_journal::batch;
 	let creator_run = match f.store.run(scope, creator_run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(()),
@@ -1435,6 +1459,7 @@ async fn card_pass(
 	// Scaling changes are counted only once the pass commits (#1455).
 	let mut changes: Vec<(String, ScalingChange)> = Vec::new();
 	let result: Result<()> = async {
+		batch::begin(&mut **access.tx).await?;
 		if evaluate {
 			// The evaluation pass never waits on a lock: a busy Card is
 			// skipped until the next tick instead of holding up every other
@@ -1514,6 +1539,10 @@ async fn card_pass(
 		Ok(())
 	}
 	.await;
+	let result = match result {
+		Ok(()) => batch::flush(&mut **access.tx).await,
+		Err(e) => Err(e),
+	};
 	access.finish(result).await?;
 	for (queue, change) in changes {
 		emit_scale_change(&queue, change);

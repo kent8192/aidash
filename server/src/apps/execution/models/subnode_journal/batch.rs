@@ -1,0 +1,152 @@
+//! Keep proposed rows private to this operation until its final database
+//! writes. PostgreSQL restores the cursor on savepoint rollback. Other
+//! transactions, including publisher read checks, have no active cursor.
+use super::*;
+use reinhardt::query::{IntoIden, SimpleExpr};
+use std::cell::RefCell;
+use std::future::Future;
+
+tokio::task_local! {
+	static ROWS: RefCell<Vec<JournalEvent>>;
+}
+const CURSOR: &str = "aidash.subnode_append_cursor";
+const CONTENTION: &str = "A concurrent Subnode Journal append committed";
+
+pub(crate) fn conflict() -> Error {
+	Error::ToolRetry {
+		message: CONTENTION.into(),
+		count: 1,
+		retry_after: None,
+	}
+}
+pub(crate) fn conflicted(error: &Error) -> bool {
+	matches!(error,Error::ToolRetry{message,..} if message==CONTENTION)
+}
+
+pub(crate) async fn scope<T>(future: impl Future<Output = T>) -> T {
+	ROWS.scope(RefCell::default(), future).await
+}
+pub(crate) async fn begin(tx: &mut dyn TransactionExecutor) -> Result<()> {
+	set_cursor(tx, 0).await
+}
+async fn set_cursor(tx: &mut dyn TransactionExecutor, count: usize) -> Result<()> {
+	let (sql, values) = Query::select()
+		.expr(SimpleExpr::FunctionCall(
+			"set_config".into_iden(),
+			vec![
+				Expr::value(CURSOR).into(),
+				Expr::value(count.to_string()).into(),
+				Expr::value(true).into(),
+			],
+		))
+		.build(PostgresQueryBuilder);
+	tx.fetch_one(&sql, convert_values(values)).await?;
+	Ok(())
+}
+async fn cursor(tx: &mut dyn TransactionExecutor) -> Result<Option<usize>> {
+	if ROWS.try_with(|_| ()).is_err() {
+		return Ok(None);
+	}
+	let sql = Query::select()
+		.expr(SimpleExpr::FunctionCall(
+			"current_setting".into_iden(),
+			vec![Expr::value(CURSOR).into(), Expr::value(true).into()],
+		))
+		.to_string(PostgresQueryBuilder);
+	let value: Option<String> = crate::database::native::query_scalar(&sql)
+		.scalar_one(tx)
+		.await?;
+	value
+		.filter(|v| !v.is_empty())
+		.map(|v| {
+			v.parse()
+				.map_err(|_| Error::Internal("Invalid Subnode append cursor".into()))
+		})
+		.transpose()
+}
+pub(super) async fn pending(
+	tx: &mut dyn TransactionExecutor,
+	stream: &Stream,
+) -> Result<Vec<JournalEvent>> {
+	let Some(count) = cursor(tx).await? else {
+		return Ok(Vec::new());
+	};
+	Ok(ROWS.with(|rows| {
+		rows.borrow()[..count]
+			.iter()
+			.filter(|r| r.tenant == stream.tenant && r.subnode == stream.subnode)
+			.cloned()
+			.collect()
+	}))
+}
+pub(super) async fn stage(tx: &mut dyn TransactionExecutor, row: &JournalEvent) -> Result<bool> {
+	let Some(count) = cursor(tx).await? else {
+		return Ok(false);
+	};
+	ROWS.with(|rows| {
+		let mut rows = rows.borrow_mut();
+		rows.truncate(count);
+		rows.push(row.clone());
+	});
+	set_cursor(tx, count + 1).await?;
+	Ok(true)
+}
+
+pub(crate) async fn flush(tx: &mut dyn TransactionExecutor) -> Result<()> {
+	let Some(count) = cursor(tx).await? else {
+		return Ok(());
+	};
+	let rows = ROWS.with(|rows| {
+		let mut rows = rows.take();
+		rows.truncate(count);
+		rows
+	});
+	let mut streams = BTreeMap::<Uuid, Vec<JournalEvent>>::new();
+	for row in rows {
+		streams.entry(row.subnode).or_default().push(row);
+	}
+	for (id, rows) in streams {
+		let first = &rows[0];
+		let stream = Stream {
+			tenant: first.tenant.clone(),
+			node: first.node.clone(),
+			card: first.card,
+			subnode: id,
+		};
+		let history = stream.decode(stream.committed(tx).await?)?;
+		let before = journal::fold(&history)
+			.map_err(|why| Error::Internal(format!("Invalid Subnode Journal: {why:?}")))?;
+		if i64::try_from(before.sequence + 1).ok() != Some(first.sequence) {
+			return Err(conflict());
+		}
+		let mut after = before.clone();
+		for row in rows {
+			let event: Event = serde_json::from_value(row.event.0.clone())?;
+			after
+				.apply(&event)
+				.map_err(|why| Error::Internal(format!("Invalid pending event: {why:?}")))?;
+			insert(tx, &row).await?;
+		}
+		stream.project(tx, &before, &after).await?;
+	}
+	Ok(())
+}
+pub(super) async fn insert(tx: &mut dyn TransactionExecutor, row: &JournalEvent) -> Result<()> {
+	let result = JournalEvent::objects()
+		.insert_with_executor(tx, row)
+		.await
+		.map_err(framework);
+	match result {
+		Err(Error::Framework(error))
+			if error
+				.database_error()
+				.is_some_and(|e| e.code() == Some("23505")) =>
+		{
+			Err(conflict())
+		}
+		other => {
+			other?;
+			Ok(())
+		}
+	}
+}

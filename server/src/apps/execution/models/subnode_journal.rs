@@ -87,6 +87,11 @@ fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 	Error::from(error.into())
 }
 
+pub(crate) mod batch;
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone)]
 pub(crate) struct Stream {
 	pub tenant: String,
 	pub node: String,
@@ -101,6 +106,17 @@ pub(crate) enum Append {
 
 impl Stream {
 	pub(crate) async fn rows(&self, tx: &mut dyn TransactionExecutor) -> Result<Vec<JournalEvent>> {
+		let mut committed = self.committed(tx).await?;
+		let pending = batch::pending(tx, self).await?;
+		if let Some(first) = pending.first()
+			&& first.sequence != committed.last().map_or(1, |r| r.sequence + 1)
+		{
+			return Err(batch::conflict());
+		}
+		committed.extend(pending);
+		Ok(committed)
+	}
+	async fn committed(&self, tx: &mut dyn TransactionExecutor) -> Result<Vec<JournalEvent>> {
 		Ok(JournalEvent::objects()
 			.filter(JournalEvent::field_tenant().eq(self.tenant.clone()))
 			.filter(JournalEvent::field_subnode().eq(self.subnode))
@@ -139,6 +155,9 @@ impl Stream {
 			return Err(Error::Invalid("Expected the Card trace".into()));
 		}
 		let prior = before.seen.get(&command.dedup_key);
+		if before.sequence != command.expected_sequence && prior.is_none() {
+			return Err(batch::conflict());
+		}
 		let (event, notices) = match journal::decide(&before, command)
 			.map_err(|reason| Error::Invalid(format!("Invalid Journal command: {reason:?}")))?
 		{
@@ -167,11 +186,10 @@ impl Stream {
 			dedup_key: event.dedup_key.clone(),
 			event: Json(serde_json::to_value(&event)?),
 		};
-		JournalEvent::objects()
-			.insert_with_executor(tx, &row)
-			.await
-			.map_err(framework)?;
-		self.project(tx, &before, &after).await?;
+		if !batch::stage(tx, &row).await? {
+			batch::insert(tx, &row).await?;
+			self.project(tx, &before, &after).await?;
+		}
 		use opentelemetry::trace::{Span as _, TraceId, Tracer as _};
 		let tracer = opentelemetry::global::tracer("aidash.subnode");
 		let mut builder = tracer.span_builder("subnode.journal.append");
