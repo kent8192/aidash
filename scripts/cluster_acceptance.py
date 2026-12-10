@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise real Kubernetes pods in a new, disposable namespace.
 
-Requires an explicit kubeconfig. Creates only task-owned namespaced resources;
+Requires an explicit kubeconfig. Creates task-owned resources tied to its disposable namespace;
 never changes the user's current context or touches an existing namespace.
 """
 import argparse
@@ -22,9 +22,7 @@ from golden_path import (
 from administrator_fixture import administrator_command, administrator_identity, token_from_output
 from cluster_runtime import fixture_runtime
 
-# The PostgreSQL image's init script creates both logins from these passwords.
-OWNER_PASSWORD = "acceptance-owner-password"
-SERVER_PASSWORD = "acceptance-server-password"
+from cluster_workload_certificates import provision_root, render
 
 
 def configure_research(base, node, fixture_url, issue, administrator_token):
@@ -81,23 +79,15 @@ def main():
     def apply(value):
         kube("apply", "-f", "-", value=value)
 
-    def migrate(node):
-        """Apply the native history as the owner before the node's release starts;
-        its servers and workers log in as aidash_server and never migrate (#262)."""
-        name = f"aidash-{node}-migrate"
-        apply({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": name}, "spec": {"backoffLimit": 0, "template": {"spec": {"restartPolicy": "Never", "automountServiceAccountToken": False, "containers": [{"name": "migrate", "image": args.image, "imagePullPolicy": "IfNotPresent", "args": ["migrate"], "envFrom": [{"secretRef": {"name": f"aidash-{node}"}}], "env": [{"name": "DATABASE_URL", "value": f"postgres://aidash_owner:{OWNER_PASSWORD}@postgres:5432/aidash_{node}"}, {"name": "AIDASH_DEPLOYMENT_ID", "value": f"aidash://ops-{node}"}]}]}}}})
-        try:
-            kube("wait", "--for=condition=complete", f"job/{name}", "--timeout=600s")
-        finally:
-            result = subprocess.run(["kubectl", "--namespace", namespace, "logs", f"job/{name}"], text=True, capture_output=True, env=env)
-            (report_dir / f"{name}.log").write_text(result.stdout + result.stderr)
+    def activation_scope(job):
+        name = job["metadata"]["name"]
+        kube("wait", "--for=condition=complete", f"job/{name}", "--timeout=600s")
+        log = kube("logs", f"job/{name}")
+        (report_dir / f"{name}.log").write_text(log)
+        return json.loads(log.strip().splitlines()[-1])
 
     def service(name, port):
         return {"apiVersion": "v1", "kind": "Service", "metadata": {"name": name}, "spec": {"selector": {"app": name}, "ports": [{"port": port, "targetPort": port}]}}
-
-    def stateful(name, image, port, container, mount, size="1Gi"):
-        container = {"name": name, "image": image, "ports": [{"containerPort": port}], "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"cpu": "2", "memory": "1Gi"}}, "volumeMounts": [{"name": "data", "mountPath": mount}], **container}
-        return {"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": {"name": name}, "spec": {"serviceName": name, "replicas": 1, "selector": {"matchLabels": {"app": name}}, "template": {"metadata": {"labels": {"app": name}}, "spec": {"automountServiceAccountToken": False, "containers": [container]}}, "volumeClaimTemplates": [{"metadata": {"name": "data"}, "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": size}}}}]}}
 
     def forward(name, remote):
         with socket.socket() as listener:
@@ -118,28 +108,32 @@ def main():
         created = True
         print(f"Created {args.distribution} acceptance namespace {namespace}", flush=True)
         apply({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "fixture-code"}, "data": {name: (ROOT / "scripts" / name).read_text() for name in ["golden_path.py", "tool_call_approvals.py", "oidc_fixture.py", "cluster_fixture.py", "administrator_fixture.py"]}})
-        database = stateful("postgres", args.postgres_image, 5432, {"args": ["-c", "max_connections=400"], "env": [{"name": "POSTGRES_USER", "value": "aidash"}, {"name": "POSTGRES_PASSWORD", "value": "acceptance-local-password"}, {"name": "POSTGRES_DB", "value": "aidash_a"}, {"name": "AIDASH_OWNER_PASSWORD", "value": OWNER_PASSWORD}, {"name": "AIDASH_SERVER_PASSWORD", "value": SERVER_PASSWORD}], "readinessProbe": {"exec": {"command": ["pg_isready", "-h", "127.0.0.1", "-U", "aidash", "-d", "aidash_a"]}, "periodSeconds": 2}}, "/var/lib/postgresql/data")
-        nats = stateful("nats", "nats:2.12-alpine", 4222, {"args": ["-js", "-sd", "/data"], "readinessProbe": {"tcpSocket": {"port": 4222}, "periodSeconds": 2}}, "/data")
         fixture = {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "fixture"}, "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "fixture"}}, "template": {"metadata": {"labels": {"app": "fixture"}}, "spec": {"automountServiceAccountToken": False, "containers": [{"name": "fixture", "image": "python:3.13-alpine", "command": ["python3", "/scripts/cluster_fixture.py"], "ports": [{"containerPort": 8000}], "volumeMounts": [{"name": "code", "mountPath": "/scripts", "readOnly": True}], "readinessProbe": {"httpGet": {"path": "/status", "port": 8000}}, "resources": {"requests": {"cpu": "50m", "memory": "64Mi"}, "limits": {"cpu": "1", "memory": "256Mi"}}}], "volumes": [{"name": "code", "configMap": {"name": "fixture-code"}}]}}}}
-        apply({"apiVersion": "v1", "kind": "List", "items": [database, nats, fixture, service("postgres", 5432), service("nats", 4222), service("fixture", 8000)]})
-        kube("rollout", "status", "statefulset/postgres", "--timeout=180s")
+        apply(fixture)
+        apply(service("fixture", 8000))
+        namespace_uid = kube("get", "namespace", namespace, "-o", "jsonpath={.metadata.uid}")
+        migration_jobs, activation_scopes = {}, {}
+        frontend_repo, frontend_tag = args.frontend_image.rsplit(":", 1)
         for node in ["a", "b"]:
-            apply({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": f"aidash-{node}"}, "stringData": {"DATABASE_URL": f"postgres://aidash_server:{SERVER_PASSWORD}@postgres:5432/aidash_{node}", "NATS_URL": "nats://nats:4222", "REINHARDT_SECRET_KEY": uuid.uuid4().hex + uuid.uuid4().hex}})
-            migrate(node)
-            repo, tag = args.image.rsplit(":", 1)
-            frontend_repo, frontend_tag = args.frontend_image.rsplit(":", 1)
-            subprocess.run(["helm", "upgrade", "--install", f"ops-{node}", str(ROOT / "deploy/helm/aidash"), "--namespace", namespace, "--set", f"deployment.id=aidash://ops-{node}", "--set", f"existingSecret=aidash-{node}", "--set", f"image.repository={repo}", "--set", f"image.tag={tag}", "--set", f"frontend.image.repository={frontend_repo}", "--set", f"frontend.image.tag={frontend_tag}", "--set-json", 'keylessEndpoints={"permittedPrivateOrigins":["http://fixture:8000"]}', "--wait", "--timeout", "5m"], check=True, env=env, stdout=subprocess.DEVNULL)
-            runtime = fixture_runtime(apply, f"ops-{node}-fixture")
+            release = f"ops-{node}"
+            provision_root(apply, release)
+            apply({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": f"aidash-{node}"},
+                   "stringData": {"REINHARDT_SECRET_KEY": uuid.uuid4().hex + uuid.uuid4().hex}})
+            runtime = fixture_runtime(apply, release + "-fixture")
+            resources = render(release, namespace, namespace_uid, args.image, args.postgres_image, "aidash_a",
+                               {"deployment": {"id": f"aidash://{release}"}, "existingSecret": f"aidash-{node}",
+                                "frontend": {"image": {"repository": frontend_repo, "tag": frontend_tag}},
+                                "providerCredentials": {"settings": None},
+                                "keylessEndpoints": {"permittedPrivateOrigins": ["http://fixture:8000"]}})
+            for obj in resources:
+                apply(obj)
+                if obj["kind"] == "Job" and obj["metadata"]["name"] == release + "-migrate-1":
+                    migration_jobs[node] = obj
             for role in ("server", "worker"):
-                name = f"ops-{node}-aidash-{role}"
+                name = f"{release}-aidash-{role}"
                 kube("patch", "deployment", name, "--type=strategic", "-p", json.dumps({"spec": {"template": {"spec": runtime}}}))
                 rollout(name)
-        for service_name in ["nats"]:
-            kube("rollout", "status", f"statefulset/{service_name}", "--timeout=180s")
-        # The fixture provisions activation once; runtime bootstrapping stays off.
-        activation_scopes = {}
-        for node in ["a", "b"]:
-            activation_scopes[node] = json.loads(kube("exec", f"deployment/ops-{node}-aidash-server", "--", "aidash", "activation-provision"))
+            activation_scopes[node] = activation_scope(migration_jobs[node])
             wait_for(lambda node=node: "activation transport ready" in kube("logs", f"deployment/ops-{node}-aidash-worker"), timeout=30, label="activation consumer ready")
         rollout("fixture")
         fixture_url = forward("fixture", 8000)
@@ -155,7 +149,7 @@ def main():
                                    "--tenant", tenant, "--subject", subject, "--label", "acceptance_host", "--expires-in-seconds", "3600").strip().splitlines()[-1])
 
         identity = administrator_identity(lambda sql: kube(
-            "exec", "postgres-0", "--", "psql", "-U", "aidash", "-d", "aidash_a",
+            "exec", "ops-a-postgres-0", "--", "psql", "-U", "aidash", "-d", "aidash_a",
             "-v", "ON_ERROR_STOP=1", "-c", sql))
         admin_token = token_from_output(kube(
             "exec", "deployment/ops-a-aidash-server", "--", "manage", *administrator_command(identity)))
@@ -232,7 +226,10 @@ def main():
         rollout("ops-a-aidash-worker")
         assert len(api_request(fixture_url, "/status")["effects"]) == 3
         for node in ["a", "b"]:
-            observed_scope = json.loads(kube("exec", f"deployment/ops-{node}-aidash-server", "--", "aidash", "activation-provision"))
+            job = migration_jobs[node]
+            job["metadata"]["name"] += "-verify"
+            apply(job)
+            observed_scope = activation_scope(job)
             assert observed_scope == activation_scopes[node], "Pod replacement must retain the same durable consumer"
             server_log = kube("logs", f"deployment/ops-{node}-aidash-server", "--all-pods=true")
             assert "activation lease committed" not in server_log, "server role consumed activation"
