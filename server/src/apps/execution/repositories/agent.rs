@@ -1255,6 +1255,11 @@ impl ExecutionEnvironment for Environment<'_> {
 		Ok(lines?)
 	}
 	async fn run_start_memory(&self, run: &Run, task: &Task) -> Result<Option<StartMemory>> {
+		// This startup recall reads the Thread's local banks. Remote Grant Runs
+		// get their Home context and memory through the federated paths.
+		if !run.is_local(self.federation.store.deployment.as_str()) {
+			return Ok(None);
+		}
 		let builtin = run
 			.context
 			.binding_snapshot
