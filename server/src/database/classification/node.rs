@@ -136,11 +136,16 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "semantic_history"
 		| "semantic_vectors"
 		| "memory_banks"
-		| "memory_participants" => Link("thread_id", Thread),
+		| "memory_participants"
+		| "task_plan_revisions" => Link("thread_id", Thread),
+		// A Card is a top-level Thread; its stopped-Node job goes with it.
+		"task_plan_node_stops" => Link("card_id", Thread),
 		// Script versions, script runs and delivery records go with their Duty.
-		"duty_script_versions" | "duty_script_runs" | "duty_deliveries" | "duty_pending_events" => {
-			Link("duty_id", Duty)
-		}
+		"duty_script_versions"
+		| "duty_script_runs"
+		| "duty_deliveries"
+		| "duty_pending_events"
+		| "duty_plan_waits" => Link("duty_id", Duty),
 		"core_operations" => Link("area_id", Area),
 		"core_runs" | "egress_run_revocations" | "stints" => Link("run_id", Run),
 		"model_calls" => Node("node"),
