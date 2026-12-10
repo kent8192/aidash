@@ -603,7 +603,6 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 		admit_external_agent_gateway, external_agent_gateway_active, mint_gateway_token,
 	};
 	use aidash_domain::external_agent::{CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, TOOL};
-	use secrecy::ExposeSecret as _;
 
 	let database = database.await;
 	let context = reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();

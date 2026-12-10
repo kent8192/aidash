@@ -929,10 +929,6 @@ pub(crate) async fn usable_services(
 
 #[cfg(test)]
 mod external_agent_gateway_tests {
-	use super::{mint_gateway_token, verify_gateway_token};
-	use chrono::Utc;
-	use uuid::Uuid;
-
 	#[test]
 	fn gateway_origin_resolves_endpoint_env_and_in_process_consistently() {
 		use super::resolve_gateway_origin;
