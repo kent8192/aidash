@@ -81,6 +81,7 @@
   "planProposal_adopted": "採用済み",
   "planProposal_rejected": "却下済み",
   "planProposal_withdrawn": "取り下げ済み",
+  "topNodeAgent": "このノードのエージェント（任意）",
   "topFallbackModel": "Agent に指定がない場合のモデル",
   "topEdit": "トポロジーを編集",
   "topDocument": "トポロジー文書",

@@ -81,6 +81,7 @@
   "planProposal_adopted": "Adopted",
   "planProposal_rejected": "Rejected",
   "planProposal_withdrawn": "Withdrawn",
+  "topNodeAgent": "Agent on this Node (optional)",
   "topFallbackModel": "Model for Agents without one",
   "topEdit": "Edit topology",
   "topDocument": "Topology document",
