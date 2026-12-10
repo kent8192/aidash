@@ -975,6 +975,17 @@ impl Access {
 		Ok(())
 	}
 
+	/// Drop all writes of a conflicting worker transaction before obtaining a fresh lease.
+	pub(crate) async fn rollback_attempt(&mut self) -> Result<()> {
+		self.pending_decisions.clear();
+		self.recorded_decisions.clear();
+		self.tx
+			.take()
+			.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))?
+			.rollback()
+			.await
+	}
+
 	/// Start a fresh execution authorization boundary after an external wait.
 	pub async fn refresh_execution(&mut self, run_id: Uuid) -> Result<()> {
 		if self.durable_audit {

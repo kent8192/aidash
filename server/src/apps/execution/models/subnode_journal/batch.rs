@@ -10,17 +10,17 @@ tokio::task_local! {
 	static ROWS: RefCell<Vec<JournalEvent>>;
 }
 const CURSOR: &str = "aidash.subnode_append_cursor";
-const CONTENTION: &str = "A concurrent Subnode Journal append committed";
+use aidash_application::subnode_journal::{MAX_ATTEMPTS, SEQUENCE_CONFLICT};
 
 pub(crate) fn conflict() -> Error {
 	Error::ToolRetry {
-		message: CONTENTION.into(),
+		message: SEQUENCE_CONFLICT.into(),
 		count: 1,
 		retry_after: None,
 	}
 }
 pub(crate) fn conflicted(error: &Error) -> bool {
-	matches!(error,Error::ToolRetry{message,..} if message==CONTENTION)
+	matches!(error,Error::ToolRetry{message,..} if message==SEQUENCE_CONFLICT)
 }
 
 pub(crate) async fn scope<T>(future: impl Future<Output = T>) -> T {
@@ -28,9 +28,9 @@ pub(crate) async fn scope<T>(future: impl Future<Output = T>) -> T {
 }
 /// Retry the operation that owns the transaction; each attempt gets a fresh batch.
 pub(crate) async fn retry<T>(mut operation: impl AsyncFnMut() -> Result<T>) -> Result<T> {
-	for attempt in 1..=5 {
+	for attempt in 1..=MAX_ATTEMPTS {
 		let result = scope(operation()).await;
-		if attempt == 5 || !result.as_ref().is_err_and(conflicted) {
+		if attempt == MAX_ATTEMPTS || !result.as_ref().is_err_and(conflicted) {
 			return result;
 		}
 	}

@@ -276,18 +276,24 @@ pub(crate) async fn control(
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
-	let mut access = Access::begin(&f.store, &identity).await?;
-	let result = async {
-		let run = authorized(&mut access, id, f.config.deployment.as_str()).await?;
-		let run = if run.control == RunControl::Cancelled {
-			run
-		} else {
-			f.store.control_in(&mut access.tx, id, action).await?
-		};
-		Ok(run.into())
-	}
-	.await;
-	let result: RunManagement = access.finish(result).await?;
+	use crate::apps::execution::models::subnode_journal::batch;
+	let result: RunManagement = batch::retry(async || {
+		let mut access = Access::begin(&f.store, &identity).await?;
+		batch::begin(&mut **access.tx).await?;
+		let result = async {
+			let run = authorized(&mut access, id, f.config.deployment.as_str()).await?;
+			let run = if run.control == RunControl::Cancelled {
+				run
+			} else {
+				f.store.control_in(&mut access.tx, id, action).await?
+			};
+			Ok(run.into())
+		}
+		.await;
+		let result = batch::finish(&mut **access.tx, result).await;
+		access.finish(result).await
+	})
+	.await?;
 	f.store.run_control_committed(result.id, result.control);
 	f.notify.notify_waiters();
 	Ok(result)

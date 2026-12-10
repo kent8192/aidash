@@ -4,9 +4,31 @@ use aidash_application::authorization::commands::effects;
 use aidash_application::federation::inbound::Admitted;
 use aidash_application::ports::authorization::commands::effects::RemoteCommandEffects as _;
 pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> Result<Value> {
+	use crate::apps::execution::models::subnode_journal::batch;
+	if matches!(
+		input.operation.as_str(),
+		"transition" | "run_message_terminal_transition" | "run_message_complete"
+	) {
+		batch::retry(async || handle_once(&f, &admitted, &input, true).await).await
+	} else {
+		handle_once(&f, &admitted, &input, false).await
+	}
+}
+
+async fn handle_once(
+	f: &Federation,
+	admitted: &Admitted,
+	input: &Input,
+	journal: bool,
+) -> Result<Value> {
+	use crate::apps::execution::models::subnode_journal::batch;
+
 	let node = &admitted.sender.to_string();
 	let (mut access, description) =
-		super::super::description_lease_mode(&f, node, input.grant_id, true).await?;
+		super::super::description_lease_mode(f, node, input.grant_id, true).await?;
+	if journal {
+		batch::begin(&mut **access.tx).await?;
+	}
 	access.worker();
 	access.read_grant = Some(input.grant_id);
 	let agent = &description.inspection.agent;
@@ -36,7 +58,7 @@ pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> R
 			{
 				return Err(crate::Error::Forbidden);
 			}
-			require_mapped_record(&f, &admitted, pin.thread, kind, id).await
+			require_mapped_record(f, admitted, pin.thread, kind, id).await
 		}
 		.await;
 		if let Err(error) = check {
@@ -46,7 +68,7 @@ pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> R
 	} else {
 		None
 	};
-	let mut command_scope = crate::bootstrap::remote_command_scope(&f, &mut access);
+	let mut command_scope = crate::bootstrap::remote_command_scope(f, &mut access);
 	command_scope.confirmed_input = pin;
 	command_scope.bindings = Some(&description.inspection.binding_snapshot);
 	let command = aidash_application::authorization::commands::Command {
@@ -89,7 +111,7 @@ pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> R
 			Next::HandOn(onward, chain) => {
 				let root = identity.subject.clone();
 				let home = HandOnHome {
-					federation: &f,
+					federation: f,
 					identity,
 				};
 				effects::hand_on(&home, &root, input.grant_id, chain, onward)
@@ -104,6 +126,11 @@ pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> R
 	if let Err(error) = &result {
 		tracing::warn!(operation=%input.operation,error=%error,"scoped home command rejected");
 	}
+	let result = if journal {
+		batch::finish(&mut **access.tx, result).await
+	} else {
+		result
+	};
 	access.finish(result).await
 }
 

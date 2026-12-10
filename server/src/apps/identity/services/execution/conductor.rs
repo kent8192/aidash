@@ -598,35 +598,49 @@ impl WorkerAuthority {
 		abandon: &[Uuid],
 	) -> Result<()> {
 		let mut access = self.access.write().await;
-		let root = Self::visible_receiving_root(&mut access, run.id).await?;
-		// Same-Deployment peers share Message IDs, but each Thread owns its
-		// own Completion Message.
-		let mut private = completion.clone();
-		private.message_id = Uuid::new_v5(&root.id, completion.message_id.as_bytes());
-		let owner = run.executor_subject(f.config.deployment.as_str());
-		let tx = access.tx.try_native_mut()?;
-		// Closing the Card upgrades its Thread lock. Use the connection that
-		// already holds the authorization lock and roll back on a conflict.
-		let savepoint = "receiving_card_completion";
-		tx.savepoint(savepoint).await?;
-		let result = f
-			.store
-			.complete_in(
-				tx,
-				root.id,
-				&owner,
-				key,
-				&private,
-				crate::store::Publication::by(run.id, false),
-				None,
-				abandon,
-			)
-			.await;
-		if result.is_err() {
-			tx.rollback_to_savepoint(savepoint).await?;
-		}
-		tx.release_savepoint(savepoint).await?;
-		result?;
+		use crate::apps::execution::models::subnode_journal::batch;
+		batch::retry(async || {
+			let root = Self::visible_receiving_root(&mut access, run.id).await?;
+			// Same-Deployment peers share Message IDs, but each Thread owns its
+			// own Completion Message.
+			let mut private = completion.clone();
+			private.message_id = Uuid::new_v5(&root.id, completion.message_id.as_bytes());
+			let owner = run.executor_subject(f.config.deployment.as_str());
+			let tx = access.tx.try_native_mut()?;
+			// Closing the Card upgrades its Thread lock. Use the connection that
+			// already holds the authorization lock and roll back on a conflict.
+			let savepoint = "receiving_card_completion";
+			tx.savepoint(savepoint).await?;
+			batch::begin(&mut **tx).await?;
+			let result = f
+				.store
+				.complete_in(
+					tx,
+					root.id,
+					&owner,
+					key,
+					&private,
+					crate::store::Publication::by(run.id, false),
+					None,
+					abandon,
+				)
+				.await;
+			let result = batch::finish(&mut **tx, result).await;
+			if result.as_ref().is_err_and(batch::conflicted) {
+				access.rollback_attempt().await?;
+				let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				*access = fresh;
+				return result.map(|_| ());
+			}
+			if result.is_err() {
+				tx.rollback_to_savepoint(savepoint).await?;
+			}
+			tx.release_savepoint(savepoint).await?;
+			result.map(|_| ())
+		})
+		.await?;
 		// Make the receiver's result durable before the Home callback. A
 		// retry uses the same completion key and returns the existing row.
 		access.suspend().await?;
