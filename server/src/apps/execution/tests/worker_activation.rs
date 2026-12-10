@@ -67,9 +67,9 @@ impl Process {
 				f,
 				database.as_str(),
 				directory,
+				mode,
 				if mode == "server" { 0 } else { 2 },
 			))
-			.env("DATABASE_URL", database.as_str())
 			.env("AIDASH_DEPLOYMENT_ID", f.config.deployment.as_str())
 			.env("AIDASH_ENDPOINT", &f.config.endpoint)
 			.env(
@@ -81,7 +81,6 @@ impl Process {
 					.to_string(),
 			)
 
-			.env("NATS_URL", &f.config.nats_url)
 			.env("AIDASH_ACTIVATION_NAMESPACE", schema)
 			.env("AIDASH_ACTIVATION_BOOTSTRAP", "false")
 			.env("AIDASH_WORKER_SLOTS", "2")
@@ -1963,22 +1962,16 @@ fn initial_command(
 	async move {
 		let prepared = prepared_activation.await;
 		let f = &prepared.runtime.federation;
-		let url = prepared.runtime.url.as_str();
 		let schema = prepared.runtime.schema.as_str();
 		let directory = prepared.directory.path.as_path();
 		let mode = mode.as_str();
 
-		let mut database = reqwest::Url::parse(url).unwrap();
-		database
-			.query_pairs_mut()
-			.append_pair("options", &format!("-c application_name={schema}"));
 		let log = directory.join(format!("{mode}-{ordinal}.log"));
 		let file = std::fs::File::create(&log).unwrap();
 		let executable = &binary.executable;
 		let mut cmd = std::process::Command::new(executable);
 		cmd.args([mode])
 			.envs(environment.await)
-			.env("DATABASE_URL", database.as_str())
 			.env("AIDASH_DEPLOYMENT_ID", f.config.deployment.as_str())
 			.env("AIDASH_ENDPOINT", &f.config.endpoint)
 			.env(
@@ -1990,7 +1983,6 @@ fn initial_command(
 					.to_string(),
 			)
 
-			.env("NATS_URL", &f.config.nats_url)
 			.env("AIDASH_ACTIVATION_NAMESPACE", schema)
 			.env("AIDASH_ACTIVATION_BOOTSTRAP", "false")
 			.env("AIDASH_WORKER_SLOTS", "2")
@@ -2146,6 +2138,7 @@ fn initial_environment(
 ) -> InitialEnvironmentFuture {
 	use futures_util::FutureExt;
 	let worker_count = if mode == "server" { 0 } else { 2 };
+	let mode = mode.to_owned();
 	async move {
 		let prepared = prepared_activation.await;
 		let f = &prepared.runtime.federation;
@@ -2154,51 +2147,13 @@ fn initial_environment(
 			"options",
 			&format!("-c application_name={}", prepared.runtime.schema),
 		);
-		let database_url = database.as_str();
-		let directory = prepared.directory.path.as_path();
-
-		let mut settings = settings_for(database_url);
-		let database = reqwest::Url::parse(database_url).unwrap();
-		settings
-			.core
-			.databases
-			.get_mut("default")
-			.unwrap()
-			.options
-			.extend(
-				database
-					.query_pairs()
-					.map(|(key, value)| (key.to_string(), value.to_string())),
-			);
-		settings.deployment.id = f.config.deployment.to_string();
-		settings.deployment.endpoint = f.config.endpoint.clone();
-
-		settings.deployment.nats_url = f.config.nats_url.clone();
-		settings.deployment.web_dir = f.config.web_dir.clone();
-		settings.deployment.background_enabled = true;
-		settings.deployment.worker_count = worker_count;
-		settings.dashboard.oidc = f.config.oidc.clone();
-		// A child process must reach the same Keyless fixtures (ADR 0036).
-		settings.keyless_endpoints.permitted_private_origins = f.store.keyless.permitted_origins();
-		settings.deployment.hosted_model_origins = f.store.keyless.hosted_origins();
-		let destination = directory.join(format!("settings-{}", Uuid::new_v4()));
-		std::fs::create_dir_all(&destination).unwrap();
-		std::fs::write(destination.join("base.toml"), process_settings(&settings)).unwrap();
-		let listen = reqwest::Url::parse(&f.config.endpoint)
-			.unwrap()
-			.socket_addrs(|| None)
-			.unwrap();
-		assert_eq!(listen.len(), 1, "fixture must advertise one local listener");
-		vec![
-			// Multi-process fixtures need bounded executors even on high-core hosts.
-			("TOKIO_WORKER_THREADS", "2".into()),
-			(
-				"REINHARDT_SETTINGS_DIR",
-				destination.to_string_lossy().into_owned(),
-			),
-			("REINHARDT_ENV", "container".into()),
-			("AIDASH_LISTEN", listen[0].to_string()),
-		]
+		native_process_environment(
+			f,
+			database.as_str(),
+			&prepared.directory.path,
+			&mode,
+			worker_count,
+		)
 	}
 	.boxed()
 }

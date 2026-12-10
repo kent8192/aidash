@@ -8349,6 +8349,7 @@ fn scoped_worker_command(
 				&p.b,
 				database.as_str(),
 				directory.path(),
+				"runworker",
 				1,
 			))
 			.env("AIDASH_ACTIVATION_NAMESPACE", &p.bschema)

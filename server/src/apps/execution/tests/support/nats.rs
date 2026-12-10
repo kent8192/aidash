@@ -12,12 +12,13 @@ use std::path::Path;
 
 #[derive(Debug)]
 pub struct CertifiedNats {
-	_container: ContainerAsync<GenericImage>,
+	#[allow(dead_code)] // Outage scenarios restart the same broker.
+	pub container: ContainerAsync<GenericImage>,
 	pki: tempfile::TempDir,
 	port: u16,
 }
 impl CertifiedNats {
-	pub async fn start(config: Value) -> Self {
+	pub async fn start(config: Value, keep_port: bool) -> Self {
 		let pki = pki::provision();
 		let dir = pki.path().join("nats");
 		let mut config = config;
@@ -30,10 +31,15 @@ impl CertifiedNats {
 		for name in ["ca.pem", "tls.key", "tls.crt"] {
 			image = image.with_copy_to(format!("/tmp/{name}"), dir.join(name));
 		}
+		if keep_port {
+			// Docker may assign a different random host port when the outage fixture restarts.
+			let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+			image = image.with_mapped_port(listener.local_addr().unwrap().port(), 4222.tcp());
+		}
 		let container = image.start().await.unwrap();
 		let port = container.get_host_port_ipv4(4222).await.unwrap();
 		Self {
-			_container: container,
+			container,
 			pki,
 			port,
 		}
@@ -62,15 +68,15 @@ impl CertifiedNats {
 		);
 		let mut config: Value = serde_json::from_slice(&result.stdout).unwrap();
 		config["jetstream"]["store_dir"] = "/tmp/jetstream".into();
-		Self::start(config).await
+		Self::start(config, false).await
 	}
 }
 
 #[rstest::fixture]
-pub async fn certified_nats() -> CertifiedNats {
+pub async fn certified_nats(#[default(false)] keep_port: bool) -> CertifiedNats {
 	// Shared test Deployments choose names dynamically. The scoped suite uses
 	// for_cell to exercise the exact production JetStream permissions.
 	CertifiedNats::start(json!({"port":4222,"jetstream":{"store_dir":"/tmp/jetstream"},
         "authorization":{"users":[{"user":"server.workload.aidash.internal"},
-            {"user":"worker.default.workload.aidash.internal"},{"user":"migration.workload.aidash.internal"}]}})).await
+            {"user":"worker.default.workload.aidash.internal"},{"user":"migration.workload.aidash.internal"}]}}), keep_port).await
 }
