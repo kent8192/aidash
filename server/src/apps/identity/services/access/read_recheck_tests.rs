@@ -1308,6 +1308,7 @@ async fn a_worker_cannot_repeat_the_conductors_sibling_discovery(
 	// Tenant, and the worker read the handoff Message that the Conductor produced.
 	let conductor = Uuid::new_v4();
 	let conductor_task = Uuid::new_v4();
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Plan','Plan','COMPLETED',1,'reader')")
 		.bind(conductor_task)
 		.bind(fixture.thread)
@@ -1329,7 +1330,7 @@ async fn a_worker_cannot_repeat_the_conductors_sibling_discovery(
 		.bind(conductor)
 		.bind(conductor_task)
 		.bind(fixture.thread)
-		.bind(DEPLOYMENT)
+		.bind(node)
 		.bind(DEPLOYMENT)
 		.bind(pending)
 		.execute(fixture.driver())
