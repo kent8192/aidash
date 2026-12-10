@@ -327,7 +327,7 @@ impl CollaborationManagement {
 	) -> Result<crate::apps::workspaces::repositories::queue_limits::Applied> {
 		use crate::apps::identity::services::person;
 		use crate::apps::workspaces::repositories::queue_limits;
-		use crate::authorization::execution::conductor::{self, teams, work_queues};
+		use crate::authorization::execution::conductor::{self, teams};
 		use aidash_domain::topology::work_queue::QueueLimit;
 
 		let limit = match input.max_concurrency {
@@ -379,12 +379,16 @@ impl CollaborationManagement {
 				&by,
 			)
 			.await?;
-			work_queues::apply_person_limit(
-				&mut saved.runtime,
-				&queue,
-				limit.as_ref().map(|limit| limit.max_concurrency),
-			);
-			teams::persist(lease.access_mut(), id, &saved).await?;
+			saved
+				.change(
+					&mut **lease.access_mut().tx,
+					aidash_domain::topology::journal::Change::LimitChanged {
+						queue: queue.clone(),
+						limit: limit.as_ref().map(|l| l.max_concurrency),
+					},
+					format!("person-limit:{}", Uuid::new_v4()),
+				)
+				.await?;
 			Ok(applied)
 		}
 		.await;

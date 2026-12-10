@@ -1,5 +1,7 @@
 //! Conductor tools execute under the requester's live lease. The Root Task row
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
+#[path = "conductor/journal.rs"]
+pub(crate) mod journal;
 #[path = "conductor/nodes.rs"]
 mod nodes;
 #[path = "conductor/participants.rs"]
@@ -47,22 +49,16 @@ pub(crate) struct Saved {
 	pub document: Topology,
 	pub revision: i64,
 	pub subnode: Option<SubnodeId>,
-	key: String,
+	#[serde(skip)]
+	stream: Option<crate::apps::execution::models::subnode_journal::Stream>,
+	#[serde(skip)]
+	state: topology::journal::State,
 	#[serde(default)]
 	pub runtime: teams::Runtime,
 }
 
 pub(crate) async fn saved(access: &mut Access, thread: Uuid) -> Result<Option<Saved>> {
-	let value: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("topology"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **access.tx)
-	.await?;
-	Ok(value.map(serde_json::from_value).transpose()?)
+	journal::read(&mut **access.tx, thread).await
 }
 
 fn reference(text: &str) -> Option<EntityRef> {
@@ -1156,18 +1152,6 @@ async fn team_operation(
 		}
 	};
 
-	// Stage-one receipts issued before team operation receipts existed kept the last key on the Card.
-	if op == "topology_apply"
-		&& let Some(old) = &saved
-		&& old.key == key
-	{
-		if serde_json::to_value(&doc)? != serde_json::to_value(&old.document)? {
-			return Err(Error::Conflict(
-				"The Topology call key was reused with another document.".into(),
-			));
-		}
-		return Ok(json!({"revision":old.revision,"violations":[]}));
-	}
 	let (violations, team) = check(access, &f.store, &doc, Some((f, run))).await?;
 	if op == "topology_check" || !violations.is_empty() {
 		return Ok(json!({"violations":violations}));

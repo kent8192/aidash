@@ -502,7 +502,7 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 	}
 	let row = native::query(
 		&Query::select()
-			.columns(["conducted", "topology"].map(Alias::new))
+			.column(Alias::new("conducted"))
 			.from(Alias::new("threads"))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("deleted_at").is_null())
@@ -561,7 +561,8 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		state: state(access, root_runs.first()).await?,
 		cost_nanocredits: cost(access, root_runs.iter().map(|r| r.id).collect()).await?,
 	});
-	if let Some(value) = row.try_get::<Option<serde_json::Value>>("topology")? {
+	if let Some(team) = crate::authorization::execution::conductor::saved(access, id).await? {
+		let value = serde_json::to_value(team)?;
 		let saved: AppliedTeam = serde_json::from_value(value)?;
 		let mut links = BTreeMap::new();
 		for thread in &saved.document.threads {

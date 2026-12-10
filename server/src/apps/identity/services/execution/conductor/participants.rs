@@ -252,23 +252,11 @@ async fn ask(
 	.scalar_optional(&mut **access.tx)
 	.await?
 	.ok_or(Error::Forbidden)?;
-	let value: Option<serde_json::Value> = crate::database::native::query_scalar(
-		&Query::select()
-			.column(Alias::new("topology"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(root)))
-			.and_where(Expr::col("conducted").eq(true))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **access.tx)
-	.await?;
-	let value = value.ok_or_else(|| {
+	let saved = super::saved(access, root).await?.ok_or_else(|| {
 		Error::Invalid(
 			"No Topology has been applied. Omit participant to ask the requester directly.".into(),
 		)
 	})?;
-	let saved: super::Saved = serde_json::from_value(value)?;
 	if bound != run.id {
 		let active: Option<Uuid> = crate::database::native::query_scalar(
 			&Query::select()

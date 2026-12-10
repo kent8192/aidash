@@ -25,9 +25,23 @@ pub(crate) async fn stop_team(
 		team.runtime.node_tasks.keys().copied(),
 	)
 	.await?;
-	team.runtime.stopped = Some(reason.into());
-	teams::persist(access, thread, &team).await?;
-	let items = work_queues::close_queues(&mut **access.tx, thread, reason).await?;
+	let items: Vec<_> = team
+		.runtime
+		.queues
+		.values_mut()
+		.flat_map(|q| q.state.close(reason))
+		.collect();
+	if team.state.stopped.is_none() {
+		team.change(
+			&mut **access.tx,
+			topology::journal::Change::Stopped {
+				scope: topology::journal::Stop::Subnode,
+				reason: reason.into(),
+			},
+			format!("stop:{}", team.revision),
+		)
+		.await?;
+	}
 	let mut runs = Vec::new();
 	for member in team.runtime.members.values() {
 		match member.run {
@@ -187,28 +201,27 @@ pub(crate) async fn close_for_cancelled_run(
 	let mut tasks = Vec::new();
 	let threads = std::iter::once(thread).chain(plan::card_threads(&mut *tx, thread).await?);
 	for thread in threads.collect::<Vec<_>>() {
-		// Most cancelled Runs conduct no queue; only those that do take a
-		// Thread lock here.
-		if has_queues(&mut *tx, thread).await? {
-			tasks.extend(work_queues::close_queues(&mut *tx, thread, reason).await?);
+		if let Some(mut subnode) = super::journal::read(tx, thread).await?
+			&& subnode.state.stopped.is_none()
+		{
+			tasks.extend(
+				subnode
+					.runtime
+					.queues
+					.values_mut()
+					.flat_map(|q| q.state.close(reason)),
+			);
+			subnode
+				.change(
+					tx,
+					topology::journal::Change::Stopped {
+						scope: topology::journal::Stop::Parent,
+						reason: reason.into(),
+					},
+					format!("parent-stop:{run}"),
+				)
+				.await?;
 		}
 	}
 	Ok(tasks)
-}
-
-async fn has_queues(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<bool> {
-	let topology: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("topology"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(tx)
-	.await?
-	.flatten();
-	Ok(topology
-		.as_ref()
-		.and_then(|topology| topology["runtime"]["queues"].as_object())
-		.is_some_and(|queues| !queues.is_empty()))
 }

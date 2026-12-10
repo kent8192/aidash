@@ -17,6 +17,8 @@ pub struct JournalEvent {
 	pub card: Uuid,
 	#[field(primary_key = true)]
 	pub sequence: i64,
+	#[field(null = true)]
+	pub management_subnode: Option<Uuid>,
 	#[field(field_type = "text")]
 	pub dedup_key: String,
 	#[field]
@@ -92,15 +94,17 @@ pub(crate) enum Append {
 }
 
 impl Stream {
-	pub(crate) async fn events(&self, tx: &mut dyn TransactionExecutor) -> Result<Vec<Event>> {
-		JournalEvent::objects()
+	pub(crate) async fn rows(&self, tx: &mut dyn TransactionExecutor) -> Result<Vec<JournalEvent>> {
+		Ok(JournalEvent::objects()
 			.filter(JournalEvent::field_tenant().eq(self.tenant.clone()))
 			.filter(JournalEvent::field_subnode().eq(self.subnode))
 			.order_by(&["sequence"])
 			.all_with_executor(tx)
 			.await
-			.map_err(framework)?
-			.into_iter()
+			.map_err(framework)?)
+	}
+	pub(crate) fn decode(&self, rows: Vec<JournalEvent>) -> Result<Vec<Event>> {
+		rows.into_iter()
 			.map(|row| {
 				let event: Event = serde_json::from_value(row.event.0)?;
 				if i64::try_from(event.sequence).ok() != Some(row.sequence)
@@ -120,8 +124,9 @@ impl Stream {
 		&self,
 		tx: &mut dyn TransactionExecutor,
 		command: Command,
+		management_subnode: Option<Uuid>,
 	) -> Result<Append> {
-		let events = self.events(tx).await?;
+		let events = self.decode(self.rows(tx).await?)?;
 		let before = journal::fold(&events)
 			.map_err(|reason| Error::Internal(format!("Invalid Subnode Journal: {reason:?}")))?;
 		if command.trace_id != self.card {
@@ -150,6 +155,7 @@ impl Stream {
 			tenant: self.tenant.clone(),
 			node: self.node.clone(),
 			card: self.card,
+			management_subnode,
 			sequence: i64::try_from(event.sequence)
 				.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?,
 			dedup_key: event.dedup_key.clone(),

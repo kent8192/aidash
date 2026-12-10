@@ -13,15 +13,16 @@ use crate::{
 	store::Store,
 };
 use aidash_application::ports::subnodes::ManageScope;
+use aidash_domain::topology::journal::{Change as JournalChange, Outcome as JournalOutcome};
 use aidash_domain::{
 	Run, Task,
 	budgets::Gate,
 	deliverable::Completion,
 	goal::{TaskOutcome, Verdict},
-	subnodes::{Allowance, SubnodeId},
+	subnodes::Allowance,
 	topology::{
 		Participant, QueueItemInput, QueueItemSpec, QueueSource, Topology,
-		team::{QueuedSlot, can_enqueue, queued_slots},
+		team::{QueuedSlot, queued_slots},
 		work_queue::{
 			AcpItemMetadata, AcpProfileKey, AcpProfileMode, AggregatedManifest, Congestion,
 			CongestionKind, DispatchAdmission, QueueItemStatus, ScalingChange, ScalingSignals,
@@ -392,11 +393,8 @@ pub(crate) fn sync_queues(
 /// Apply a person's queue limit to the live runtime, from the next dispatch
 /// slot. `None` clears the ceiling and returns the queue to unbounded-but-
 /// scaled slow-start/AIMD. Reports whether a live queue took the edit.
-pub(crate) fn apply_person_limit(
-	runtime: &mut teams::Runtime,
-	queue: &str,
-	limit: Option<u32>,
-) -> bool {
+#[cfg(test)]
+fn apply_person_limit(runtime: &mut teams::Runtime, queue: &str, limit: Option<u32>) -> bool {
 	let Some(existing) = runtime.queues.get_mut(queue) else {
 		return false;
 	};
@@ -412,27 +410,6 @@ pub(crate) fn apply_person_limit(
 	}
 	emit_queue_gauges(&existing.state);
 	true
-}
-
-/// Whether every Work Queue in the team has settled: each declared queue has
-/// received its items and none is still pending, running or waiting out an
-/// outage. A queue that declares a source but holds no items has not started.
-pub(crate) fn settled(document: &Topology, runtime: &teams::Runtime) -> bool {
-	let started = document.load_balancing.iter().all(|lb| {
-		lb.source.is_none()
-			|| runtime
-				.queues
-				.get(&lb.queue)
-				.is_some_and(|queue| !queue.state.items.is_empty())
-	});
-	started
-		&& runtime.queues.values().all(|queue| {
-			queue
-				.state
-				.items
-				.values()
-				.all(|item| item.status.is_terminal())
-		})
 }
 
 /// Set of Participant IDs owned by any declared Work Queue body.
@@ -472,12 +449,27 @@ pub(crate) async fn enqueue(
 		.as_str()
 		.filter(|s| !s.trim().is_empty())
 		.ok_or_else(|| Error::Invalid("A Work Queue name is required.".into()))?;
-	if !can_enqueue(&state.document, caller, queue_name) {
-		return Err(Error::Forbidden);
-	}
+
 	let wave = input.get("wave").and_then(Value::as_str).map(str::to_owned);
 	let specs = parse_enqueue_specs(access, f, card_thread_id, input).await?;
 
+	let (event, _) = state
+		.append(
+			&mut **access.tx,
+			JournalChange::Enqueued {
+				queue: queue_name.into(),
+				waiter: Some(caller.into()),
+				wave: wave.clone(),
+				items: specs.clone(),
+			},
+			format!("{key}:enqueue"),
+			Some(run.task_id),
+			Utc::now(),
+		)
+		.await?;
+	if let JournalChange::Refused(reason) = event.change {
+		return Ok(json!({"status":"refused","reason":format!("{reason:?}")}));
+	}
 	let entry_seat = {
 		let queue_rt = state
 			.runtime
@@ -580,6 +572,18 @@ pub(crate) async fn handoff_sources(
 		for spec in &mut specs {
 			spec.instruction = format!("{}\n\nContext: {}", spec.instruction, handoff_instruction);
 		}
+		state
+			.change(
+				&mut **access.tx,
+				JournalChange::Enqueued {
+					queue: queue_name.clone(),
+					waiter: None,
+					wave: None,
+					items: specs.clone(),
+				},
+				format!("{key}:source:{queue_name}"),
+			)
+			.await?;
 		let (wave_id, added) = {
 			let queue_rt = state
 				.runtime
@@ -710,6 +714,7 @@ async fn dispatch_queue_batch(
 	}
 
 	let doc_json = serde_json::to_string(&state.document)?;
+	let mut taken = BTreeMap::new();
 	let mut spawned = Vec::with_capacity(items_to_spawn.len());
 	for SpawnItem {
 		id: item_id,
@@ -766,9 +771,28 @@ async fn dispatch_queue_batch(
 			queue_rt.state.bind_child_task(&item_id, child_task_id);
 			emit_queue_gauges(&queue_rt.state);
 		}
+		taken.insert(item_id, child_task_id);
 		spawned.push(child_task_id);
 	}
-	let _ = card_thread_id;
+	let (_, _) = state
+		.append(
+			&mut **management.access.tx,
+			JournalChange::Taken {
+				queue: queue_name.into(),
+				tasks: taken,
+				budget_refused,
+			},
+			format!("taken:{card_thread_id}:{}", spawned[0]),
+			None,
+			now,
+		)
+		.await
+		.and_then(|result| match &result.0.change {
+			JournalChange::Refused(reason) => {
+				Err(Error::Conflict(format!("Dispatch refused: {reason:?}")))
+			}
+			_ => Ok(result),
+		})?;
 	Ok(spawned)
 }
 
@@ -1131,23 +1155,9 @@ pub(crate) async fn settle_in_tx(
 	let Some(root_thread_id) = card_thread else {
 		return Ok(());
 	};
-	// Lock the Card row in the same order as Conductor operations.
-	let topology_val: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("topology"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-			.and_where(Expr::col("deleted_at").is_null())
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?
-	.flatten();
-	let Some(topology_val) = topology_val else {
+	let Some(mut state) = super::journal::read(&mut **tx, root_thread_id).await? else {
 		return Ok(());
 	};
-	let mut state: Saved = serde_json::from_value(topology_val)?;
 	let target = state.runtime.queues.iter().find_map(|(q_name, q)| {
 		q.state
 			.items
@@ -1162,6 +1172,44 @@ pub(crate) async fn settle_in_tx(
 	};
 
 	let outcome = classify_outcome(completion);
+	let settled = match outcome.clone() {
+		ItemOutcome::Completed {
+			fold_conflict: Some(detail),
+			..
+		} => JournalOutcome::Conflict(detail),
+		ItemOutcome::Completed { summary, acp, .. } => JournalOutcome::Completed { summary, acp },
+		ItemOutcome::TransientFailure { error } => JournalOutcome::Retry(error),
+		ItemOutcome::LogicalFailure { error } => JournalOutcome::Failed(error),
+		ItemOutcome::AcpSignInRequired {
+			profile,
+			request_id,
+		} => JournalOutcome::SignIn {
+			profile,
+			request_id,
+		},
+		ItemOutcome::AcpAllowanceExhausted {
+			profile,
+			reset_at,
+			reason,
+		} => JournalOutcome::Outage {
+			profile,
+			reset_at,
+			reason,
+		},
+		ItemOutcome::AcpUnknownDisconnect { detail } => JournalOutcome::Reconcile(detail),
+	};
+	state
+		.change(
+			&mut **tx,
+			JournalChange::Settled {
+				queue: queue_name.clone(),
+				item: item_id.clone(),
+				task: task.id,
+				outcome: settled,
+			},
+			format!("settled:{}", task.id),
+		)
+		.await?;
 	state.runtime.last_change_at = Some(chrono::Utc::now());
 	let (decision, waiter) = {
 		let queue_rt = state
@@ -1234,15 +1282,6 @@ pub(crate) async fn settle_in_tx(
 		}
 	}
 
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("topology"), serde_json::to_value(&state)?)
-			.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **tx)
-	.await?;
 	Ok(())
 }
 
@@ -1398,9 +1437,27 @@ async fn card_pass(
 		if evaluate {
 			let tenant = access.identity.tenant.clone();
 			let now = Utc::now();
+			let mut observations = Vec::new();
 			for queue_rt in state.runtime.queues.values_mut() {
-				let change = evaluate_queue(access.tx.native_mut(), &tenant, queue_rt, now).await?;
+				let (change, signals) =
+					evaluate_queue(access.tx.native_mut(), &tenant, queue_rt, now).await?;
+				if let Some(signals) = signals {
+					observations.push(JournalChange::Evaluated {
+						queue: queue_rt.state.queue.clone(),
+						signals,
+						capacity_waiting: queue_rt.capacity_waiting,
+					});
+				}
 				changes.push((queue_rt.state.queue.clone(), change));
+			}
+			for observation in observations {
+				let key = format!("evaluate:{}:{}", now, state.state.sequence);
+				let (event, _) = state
+					.append(&mut **access.tx, observation, key, None, now)
+					.await?;
+				if matches!(event.change, JournalChange::Refused(_)) {
+					return Err(Error::Conflict("Work Queue evaluation raced".into()));
+				}
 			}
 		}
 		let pending_queues: Vec<(String, String)> = state
@@ -1433,15 +1490,6 @@ async fn card_pass(
 			)
 			.await?;
 		}
-		native::query(
-			&Query::update()
-				.table(Alias::new("threads"))
-				.value(Alias::new("topology"), serde_json::to_value(&state)?)
-				.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **access.tx)
-		.await?;
 		Ok(())
 	}
 	.await;
@@ -1462,8 +1510,6 @@ async fn try_lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
 			.and_where(Expr::col("deleted_at").is_null())
 			.and_where(Expr::col("closed_at").is_null())
 			.and_where(Expr::col("archived_at").is_null())
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut **access.tx)
@@ -1486,7 +1532,7 @@ async fn evaluate_queue(
 	tenant: &str,
 	queue_rt: &mut WorkQueueRuntime,
 	now: DateTime<Utc>,
-) -> Result<ScalingChange> {
+) -> Result<(ScalingChange, Option<ScalingSignals>)> {
 	let active = queue_rt.state.items.values().any(|item| {
 		matches!(
 			item.status,
@@ -1494,7 +1540,7 @@ async fn evaluate_queue(
 		)
 	});
 	if queue_rt.state.stopped || !active {
-		return Ok(ScalingChange::Unchanged);
+		return Ok((ScalingChange::Unchanged, None));
 	}
 	let since = queue_rt.last_evaluated_at.map_or(
 		now - chrono::Duration::from_std(EVALUATION_INTERVAL).unwrap_or_default(),
@@ -1536,14 +1582,12 @@ async fn evaluate_queue(
 		chrono::Duration::from_std(EVALUATION_INTERVAL * 3).unwrap_or_default(),
 		now,
 	);
-	let change = queue_rt.state.evaluate(
-		ScalingSignals {
-			responses: read.responses,
-			congestion,
-			window_full: queue_rt.state.window_full(),
-		},
-		now,
-	);
+	let signals = ScalingSignals {
+		responses: read.responses,
+		congestion,
+		window_full: queue_rt.state.window_full(),
+	};
+	let change = queue_rt.state.evaluate(signals, now);
 	queue_rt.capacity_waiting = read.capacity_waiting;
 	queue_rt.last_evaluated_at = Some(now);
 	// A tree that settled before `since` has given all its responses.
@@ -1551,7 +1595,7 @@ async fn evaluate_queue(
 		.settled_trees
 		.retain(|(_, at)| now - *at < SETTLED_TREE_KEEP);
 	emit_queue_gauges(&queue_rt.state);
-	Ok(change)
+	Ok((change, Some(signals)))
 }
 
 fn emit_scale_change(queue: &str, change: ScalingChange) {
@@ -1594,9 +1638,13 @@ pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
 			.and_where(Expr::col("deleted_at").is_null())
 			.and_where(Expr::col("closed_at").is_null())
 			.and_where(Expr::col("archived_at").is_null())
-			.and_where(Expr::col("topology").is_not_null())
-			.and_where(Expr::cust(
-				r#"topology @@ '($.runtime.queues.*.state.items.*.status == "pending") || ($.runtime.queues.*.state.items.*.status == "running")'::jsonpath"#,
+			.and_where(Expr::exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from(Alias::new("subnode_journal_items"))
+					.and_where(Expr::col("subnode").eq(Expr::col(("threads", "id"))))
+					.and_where(Expr::col("status").is_in(["pending", "running"]))
+					.to_owned(),
 			))
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 			.limit(PAGE);
@@ -1636,20 +1684,9 @@ async fn evaluate_card(f: &Federation, tenant: &str, root_thread_id: Uuid) -> Re
 		let mut tx = f.store.pool.begin(&scope).await?;
 		// Only the Subnode is needed here, so only it is read: evaluation must
 		// not depend on the rest of the document's shape.
-		let subnode: Option<Value> = native::query_scalar(
-			&Query::select()
-				.expr(Expr::cust("topology -> 'subnode'"))
-				.from(Alias::new("threads"))
-				.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?
-		.flatten();
-		let subnode = subnode
-			.map(serde_json::from_value::<Option<SubnodeId>>)
-			.transpose()?
-			.flatten();
+		let subnode = super::journal::read(&mut *tx, root_thread_id)
+			.await?
+			.and_then(|s| s.subnode);
 		let creator = match subnode {
 			Some(subnode) => {
 				native::query_scalar(
@@ -1683,38 +1720,27 @@ pub(crate) async fn close_queues(
 	root_thread_id: Uuid,
 	reason: &str,
 ) -> Result<Vec<Uuid>> {
-	let topology_val: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("topology"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?
-	.flatten();
-	let Some(topology_val) = topology_val else {
-		return Ok(Vec::new());
+	let Some(mut state) = super::journal::read(tx, root_thread_id).await? else {
+		return Ok(vec![]);
 	};
-	let mut state: Saved = serde_json::from_value(topology_val)?;
-	if state.runtime.queues.is_empty() {
-		return Ok(Vec::new());
+	if state.runtime.queues.is_empty() || state.runtime.queues.values().all(|q| q.state.stopped) {
+		return Ok(vec![]);
 	}
-	let mut running_tasks = Vec::new();
-	for queue_rt in state.runtime.queues.values_mut() {
-		running_tasks.extend(queue_rt.state.close(reason));
-		emit_queue_gauges(&queue_rt.state);
-	}
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("topology"), serde_json::to_value(&state)?)
-			.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(tx)
-	.await?;
+	let running_tasks = state
+		.runtime
+		.queues
+		.values_mut()
+		.flat_map(|q| q.state.close(reason))
+		.collect();
+	state
+		.change(
+			tx,
+			JournalChange::QueuesClosed {
+				reason: reason.into(),
+			},
+			format!("queues-closed:{}", state.revision),
+		)
+		.await?;
 	Ok(running_tasks)
 }
 
@@ -1744,6 +1770,7 @@ pub(crate) async fn live_runs(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aidash_domain::topology::team::can_enqueue;
 	use aidash_domain::{
 		deliverable::Completion,
 		goal::Judgment,

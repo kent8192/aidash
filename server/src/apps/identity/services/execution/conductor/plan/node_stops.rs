@@ -256,6 +256,19 @@ async fn settle(
 		.execute(&mut *tx)
 		.await?;
 		if confirmed.rows_affected() == 1 {
+			if let Some(mut subnode) = super::super::journal::read(&mut *tx, card).await?
+				&& subnode.state.pending_node_stops.contains(&task_id)
+			{
+				subnode
+					.change(
+						&mut *tx,
+						aidash_domain::topology::journal::Change::NodeStopConfirmed {
+							task: task_id,
+						},
+						format!("node-stop-confirmed:{task_id}"),
+					)
+					.await?;
+			}
 			crate::apps::execution::models::RunInput::request_wake(
 				&mut *tx,
 				conductor,

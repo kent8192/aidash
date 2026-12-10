@@ -298,7 +298,15 @@ fn candidates(access: &Access, node: &NodeName) -> reinhardt::query::SelectState
 
 // The Conductor stage supplies the team for the latest Root Task here.
 fn root_has_team() -> reinhardt::query::SimpleExpr {
-	Expr::col("topology").is_not_null()
+	Expr::exists(
+		Query::select()
+			.expr(Expr::value(1))
+			.from(Alias::new("subnode_journal_events"))
+			.and_where(
+				Expr::col("subnode").eq(Expr::col((Alias::new("threads"), Alias::new("id")))),
+			)
+			.to_owned(),
+	)
 }
 
 /// The Thread `card` and the Threads nested in its Card.
