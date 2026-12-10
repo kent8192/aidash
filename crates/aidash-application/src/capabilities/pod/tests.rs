@@ -767,10 +767,20 @@ async fn a_command_still_running_while_cancelling_stays_cancelling() {
 	assert_eq!(repository.operation.lock().unwrap().state, "cancelling");
 }
 
+/// A Run that ended reports RUN_NOT_ACTIVE even when admission is also off.
+#[rstest::rstest]
+#[case::run_finished(true, false, "RUN_NOT_ACTIVE")]
+#[case::admission_disabled(false, true, "CAPABILITIES_DISABLED")]
+#[case::run_finished_with_admission_off(true, true, "RUN_NOT_ACTIVE")]
 #[tokio::test]
-async fn a_command_of_a_finished_run_that_never_started_is_cancelled_without_the_runner() {
+async fn a_prepared_command_is_cancelled_without_the_runner(
+	#[case] run_finished: bool,
+	#[case] admission_disabled: bool,
+	#[case] code: &str,
+) {
 	let mut prepared = operation(SHELL, "prepared");
-	prepared.run_finished = true;
+	prepared.run_finished = run_finished;
+	prepared.admission_disabled = admission_disabled;
 	let (repository, runtime) = repository(prepared);
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	assert!(runtime.calls().is_empty());
@@ -778,7 +788,7 @@ async fn a_command_of_a_finished_run_that_never_started_is_cancelled_without_the
 	assert_eq!(saved.state, "cancelled");
 	assert_eq!(saved.result["effects_may_have_occurred"], false);
 	assert_eq!(saved.result["termination_confirmed"], true);
-	assert_eq!(saved.result["error"]["code"], "RUN_NOT_ACTIVE");
+	assert_eq!(saved.result["error"]["code"], code);
 }
 
 /// The rollback contract: with admission off, reconciliation stops the
@@ -808,7 +818,6 @@ async fn disabled_admission_cancels_an_unsent_command_without_the_runner() {
 	assert_eq!(saved.state, "cancelled");
 	assert_eq!(saved.result["error"]["code"], "CAPABILITIES_DISABLED");
 	assert_eq!(saved.result["effects_may_have_occurred"], false);
-	assert_eq!(saved.result["termination_confirmed"], true);
 }
 
 #[tokio::test]
@@ -830,8 +839,6 @@ fn unsent() -> (Repository, Arc<Runtime>) {
 	(repository, runtime)
 }
 
-/// With admission off, a submitted command whose send is unconfirmed is
-/// stopped and refused like an explicit cancel, never sent again.
 #[rstest::rstest]
 #[case::cancelling("cancelling", false)]
 #[case::admission_disabled("submitted", true)]

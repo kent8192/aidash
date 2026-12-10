@@ -33038,13 +33038,9 @@
                       "$ref": "#/components/schemas/Evidence"
                     },
                     "type": "array"
-                  },
-                  "unavailable": {
-                    "default": false,
-                    "type": "boolean"
                   }
                 },
-                "required": ["kind", "sources", "unavailable"],
+                "required": ["kind", "sources"],
                 "type": "object"
               },
               {

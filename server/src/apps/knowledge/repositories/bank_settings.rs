@@ -30,7 +30,7 @@ use super::{access::Lease, native_memory::bank_id};
 use crate::{Error, Result, database::native};
 use aidash_domain::{memory::Bank, registry::EntityRef};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, Func, LockType, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait, Func, LockBehavior, LockType, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,42 @@ pub(crate) async fn get(lease: &mut Lease<'_>, bank: &Bank) -> Result<Option<Set
 		})
 	})
 	.transpose()
+}
+
+/// Make the bank's next maintenance due at `at`, unless another transaction holds its
+/// settings row. The caller holds the Thread, and a Run start takes the row before the
+/// Thread, so waiting here can close a lock cycle (#1450). A skipped bank keeps its
+/// due time and is picked up by a later cycle. Returns whether the time was written.
+pub(crate) async fn schedule_maintenance(
+	lease: &mut Lease<'_>,
+	bank: uuid::Uuid,
+	at: chrono::DateTime<chrono::Utc>,
+) -> Result<bool> {
+	if native::query(
+		&Query::select()
+			.column(Alias::new("bank_id"))
+			.from(Alias::new("memory_bank_settings"))
+			.and_where(Expr::col("bank_id").eq(Expr::value(bank)))
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::SkipLocked)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **lease.tx())
+	.await?
+	.is_none()
+	{
+		return Ok(false);
+	}
+	native::query(
+		&Query::update()
+			.table(Alias::new("memory_bank_settings"))
+			.value(Alias::new("next_maintenance"), at)
+			.and_where(Expr::col("bank_id").eq(Expr::value(bank)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **lease.tx())
+	.await?;
+	Ok(true)
 }
 
 pub(crate) async fn is_builtin(lease: &mut Lease<'_>, bank: &Bank) -> Result<bool> {

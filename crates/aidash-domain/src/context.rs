@@ -821,6 +821,18 @@ pub fn bound_snapshot(pinned: &mut Value, budget: usize) -> Result<()> {
 	Ok(())
 }
 
+/// Reads and discards a removed field; it holds nothing and is never written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LegacyUnavailable(());
+
+impl<'de> Deserialize<'de> for LegacyUnavailable {
+	fn deserialize<D: serde::Deserializer<'de>>(
+		deserializer: D,
+	) -> std::result::Result<Self, D::Error> {
+		serde::de::IgnoredAny::deserialize(deserializer).map(|_| Self(()))
+	}
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ContextEvent {
@@ -830,12 +842,14 @@ pub enum ContextEvent {
 	/// Bounded cross-Run memory recalled from the Task at Run start.
 	MemoryRecall {
 		sources: Vec<crate::memory::Evidence>,
-		#[serde(default)]
-		unavailable: bool,
 		/// Hydrated only for a provider request; never persisted in the Journal.
 		#[serde(skip)]
 		#[schemars(skip)]
 		content: Option<Value>,
+		// Stored Runs still carry the removed `unavailable` key (#1450).
+		#[serde(default, skip_serializing, rename = "unavailable")]
+		#[schemars(skip)]
+		legacy_unavailable: LegacyUnavailable,
 	},
 	Tool {
 		call: crate::provider::ToolCall,
@@ -1092,4 +1106,30 @@ pub mod source;
 
 fn is_zero_u32(value: &u32) -> bool {
 	*value == 0
+}
+
+#[cfg(test)]
+mod memory_recall_legacy_tests {
+	use super::ContextEvent;
+	use rstest::rstest;
+	use serde_json::json;
+
+	/// Stored Runs carry `unavailable`, which no longer exists (#1450).
+	#[rstest]
+	#[case(false)]
+	#[case(true)]
+	fn a_stored_memory_recall_reads_without_its_removed_key(#[case] unavailable: bool) {
+		// Arrange
+		let stored = json!({"kind":"memory_recall","sources":[],"unavailable":unavailable});
+
+		// Act
+		let event: ContextEvent = serde_json::from_value(stored).unwrap();
+		let written = serde_json::to_value(&event).unwrap();
+
+		// Assert
+		assert!(matches!(event, ContextEvent::MemoryRecall { .. }));
+		assert_eq!(written, json!({"kind":"memory_recall","sources":[]}));
+		let schema = serde_json::to_string(&schemars::schema_for!(ContextEvent)).unwrap();
+		assert!(!schema.contains("unavailable"));
+	}
 }
