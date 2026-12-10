@@ -84,7 +84,15 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 		stage: LearningStage::Extraction,
 	};
 	let scope = TenancyScope::tenant(&tenant)?;
-	let mut tx = store.pool.begin(&scope).await?;
+	let node_pool = store
+		.cells
+		.work(
+			&store.pool,
+			&tenant,
+			crate::database::cells::Data::Node(node.as_str()),
+		)
+		.await?;
+	let mut tx = node_pool.begin(&scope).await?;
 	let duty =
 		crate::apps::workspaces::repositories::duties::load(&mut *tx, &tenant, pin.duty, false)
 			.await?
@@ -150,7 +158,7 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 		}
 	}
 	// Cursor updates from an obsolete enrollment cannot hide new work.
-	let mut tx = store.pool.begin(&scope).await?;
+	let mut tx = node_pool.begin(&scope).await?;
 	native::query(
 		&Query::update()
 			.table(Alias::new("memory_learning_enrollments"))

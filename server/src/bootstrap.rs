@@ -141,7 +141,13 @@ async fn initialize_as(
 	let store = match database {
 		DatabaseSource::Process => {
 			let pools = ProcessPools::connect(&config.database_url).await?;
-			let store = Store::from_process_pools(pools, config.deployment.clone()).await?;
+			let mut store = Store::from_process_pools(pools, config.deployment.clone()).await?;
+			let databases = &settings.core.databases;
+			store.cells = Arc::new(crate::database::cells::Cells::new(
+				migrations::cell_aliases(databases.keys())
+					.into_iter()
+					.map(|alias| (alias.to_owned(), databases[alias].to_url())),
+			));
 			let scope = aidash_application::tenancy::TenancyScope::Deployment(
 				aidash_application::tenancy::DeploymentScopeReason::DeploymentAdministratorList,
 			);

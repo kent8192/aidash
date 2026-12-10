@@ -57,6 +57,7 @@ pub(crate) enum DutyTaskStart {
 
 #[derive(Clone)]
 pub struct Store {
+	pub(crate) cells: std::sync::Arc<crate::database::cells::Cells>,
 	pub provider_key_material_reader:
 		Option<std::sync::Arc<dyn aidash_application::provider_access::KeyMaterialReader>>,
 	pub capability_issuer:
@@ -610,6 +611,7 @@ impl Store {
 		// an origin permitted later reaches both.
 		let keyless = aidash_application::provider_access::KeylessAccess::default();
 		Ok(Self {
+			cells: Default::default(),
 			pool,
 			control_pool,
 			process_recovery_pool,
