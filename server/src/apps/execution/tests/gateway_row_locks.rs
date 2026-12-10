@@ -157,7 +157,7 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 	let db =
 		postgres::prepare_database(&f.url, "gateway_locks", postgres::PgroongaRecovery::Off).await;
 	let output = deployment_command(&db.owner_url, f.directory.path())
-		.args(["migrate", "--noinput"])
+		.arg("migrate")
 		.output()
 		.await
 		.unwrap();
