@@ -559,7 +559,7 @@ async fn operation_until(
 		assert!(
 			!matches!(
 				result["status"].as_str(),
-				Some("failed" | "uncertain" | "withdrawn")
+				Some("completed" | "failed" | "cancelled" | "uncertain" | "withdrawn")
 			),
 			"unexpected terminal result: {result}"
 		);

@@ -787,6 +787,10 @@ _Avoid_: Context (unqualified), saved context, prompt history
 The versioned rule, fixed with a Run's Binding snapshot, that decides how an oversized Context Projection is reduced: first by Offloaded Results, then by the Summary Stage, and the Run pauses only when neither makes the request fit. No model decides what is kept.
 _Avoid_: Compaction settings, compactor config
 
+**Compaction Threshold**:
+The Request Estimate above which a Run reduces its Context Projection. The estimate includes Reply Room, and the threshold can rise to fit required request content within the model's context window.
+_Avoid_: Model context window, provider token count
+
 **Reply Room**:
 The part of the context window compaction keeps free for the model’s reply. It is a quarter of the window, up to the model’s maximum output. The reply can use all the space the input leaves.
 

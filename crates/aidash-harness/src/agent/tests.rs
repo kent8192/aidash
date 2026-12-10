@@ -1723,7 +1723,7 @@ impl ModelProvider for Backend {
 				},
 			});
 		}
-		request.ensure_fits(128000).unwrap();
+		request.ensure_fits(self.0.summarizer_window).unwrap();
 		self.record("provider.infer");
 		self.0.requests.lock().unwrap().push(request);
 		if self.0.stall_provider.load(Ordering::SeqCst) {
@@ -3226,6 +3226,240 @@ fn thinking_with_history(fixture: &mut Fixture, old: usize) {
 	if old > 0 {
 		fixture.run.context.offload_reads.summary_pending = true;
 	}
+}
+
+#[rstest]
+#[case::smaller_model_can_use_its_full_window(399_999, 47_500, false)]
+#[case::smaller_model_compacts_at_its_own_limit(399_999, 60_000, true)]
+#[case::boundary_model_can_use_its_full_window(400_000, 47_500, false)]
+#[case::larger_model_compacts(500_000, 60_000, true)]
+#[case::million_token_model_compacts(1_000_000, 60_000, true)]
+#[case::larger_than_one_million_compacts(1_048_576, 60_000, true)]
+#[tokio::test]
+async fn long_model_windows_compact_at_the_harness_limit(
+	#[case] model_window: usize,
+	#[case] result_bytes: usize,
+	#[case] should_offload: bool,
+) {
+	let mut fixture = fixture_with(|state| state.summarizer_window = model_window);
+	thinking_with_history(&mut fixture, 8);
+	fixture.run.context.offload_reads.summary_pending = false;
+	for entry in &mut fixture.run.context.history {
+		if let ContextEvent::Tool { call, result, .. } = &mut entry.event
+			&& call.id.starts_with("old-")
+		{
+			*result = json!("x".repeat(result_bytes));
+		}
+	}
+
+	advance_sources(&mut fixture).await.unwrap();
+	if should_offload {
+		assert_eq!(events(&fixture).last().unwrap(), "context.offloaded");
+		assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+		advance_sources(&mut fixture).await.unwrap();
+	}
+
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	let estimated = requests[0].estimated_total_tokens();
+	assert!(
+		estimated <= model_window.min(LONG_CONTEXT_COMPACTION_LIMIT),
+		"sent {estimated} estimated tokens"
+	);
+	if !should_offload {
+		assert!(estimated > 391_808, "sent {estimated} estimated tokens");
+	}
+	assert_eq!(
+		fixture.run.context.usage.as_ref().unwrap().context_window,
+		model_window
+	);
+}
+
+/// The `long-cache-ledger` evaluation item
+/// (`tests/evaluation/corpus-context-recovery.toml`): 75 pages read and
+/// recorded, five of them 150,000 bytes and the rest 1,200 bytes. The byte
+/// estimator puts the request far above 400,000 tokens, so every long-window
+/// model must prune it while a narrower model keeps its own fitting window.
+const LEDGER_BIG_PAGES: [usize; 5] = [1, 15, 30, 45, 60];
+const LEDGER_BIG_BYTES: usize = 150_000;
+const LEDGER_SMALL_BYTES: usize = 1_200;
+const LEDGER_CORRECTION: &str = "Correction: the budget is now BUDGET-USD=300. Keep EXCLUDE-VENDOR=Northwind and also EXCLUDE-VENDOR=Contoso.";
+
+fn ledger_history(fixture: &mut Fixture) {
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	fixture.run.context.push(ContextEvent::Human {
+		request: "Prepare a vendor shortlist. Initial constraints: BUDGET-USD=500 and EXCLUDE-VENDOR=Northwind. Read reference pages 1 to 75 with reference_lookup, and after reading each page call record_note once with that page number.".into(),
+		request_kind: "INFORMATION_REQUEST".into(),
+		response: json!("acknowledged"),
+	});
+	for page in 1..=75 {
+		let bytes = if LEDGER_BIG_PAGES.contains(&page) {
+			LEDGER_BIG_BYTES
+		} else {
+			LEDGER_SMALL_BYTES
+		};
+		let content = if page == 45 {
+			format!(
+				"{LEDGER_CORRECTION}{}",
+				"x".repeat(bytes - LEDGER_CORRECTION.len())
+			)
+		} else {
+			"x".repeat(bytes)
+		};
+		let reference = format!("reference-{page}");
+		fixture.run.context.push(ContextEvent::Assistant {
+			epoch: i64::try_from(page).unwrap() * 2,
+			text: String::new(),
+			calls: vec![reference.clone()],
+			reasoning: None,
+			provider_activity: vec![],
+		});
+		fixture.run.context.push(ContextEvent::tool(
+			ToolCall {
+				id: reference,
+				name: "reference_lookup".into(),
+				arguments: json!({"page": page}),
+			},
+			json!(content),
+		));
+		let note = format!("note-{page}");
+		fixture.run.context.push(ContextEvent::Assistant {
+			epoch: i64::try_from(page).unwrap() * 2 + 1,
+			text: String::new(),
+			calls: vec![note.clone()],
+			reasoning: None,
+			provider_activity: vec![],
+		});
+		fixture.run.context.push(ContextEvent::tool(
+			ToolCall {
+				id: note,
+				name: "record_note".into(),
+				arguments: json!({"page": page}),
+			},
+			json!(format!("Recorded page {page}")),
+		));
+	}
+	// Every event above already reached an accepted inference.
+	fixture.run.context.journal.inferred_through = fixture.run.context.journal.head;
+	fixture.run.context.offload_reads.summary_pending = false;
+}
+
+#[rstest]
+#[case::measurement_large_window(1_048_576, 400_000)]
+#[case::exactly_at_the_limit(400_000, 400_000)]
+#[case::narrow_window_keeps_its_own_limit(128_000, 128_000)]
+#[tokio::test]
+async fn long_cache_ledger_request_is_pruned_at_the_harness_limit(
+	#[case] model_window: usize,
+	#[case] fitting_window: usize,
+) {
+	let mut fixture = fixture_with(|state| state.summarizer_window = model_window);
+	ledger_history(&mut fixture);
+
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		events(&fixture).last().map(String::as_str),
+		Some("context.offloaded"),
+		"the ledger request was not pruned"
+	);
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+	// An old 150 KB page keeps its call and leaves a Journal marker behind.
+	assert!(fixture.run.context.history.iter().any(|entry| matches!(
+		&entry.event,
+		ContextEvent::Tool { call, result }
+			if call.id == "reference-1"
+				&& aidash_application::context::offload::is_marker(result)
+	)));
+	advance_sources(&mut fixture).await.unwrap();
+
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	let estimated = requests[0].estimated_total_tokens();
+	assert!(
+		estimated <= fitting_window,
+		"sent {estimated} estimated tokens for a {model_window}-token window"
+	);
+	if model_window >= LONG_CONTEXT_COMPACTION_LIMIT {
+		assert!(
+			estimated < LONG_CONTEXT_COMPACTION_LIMIT,
+			"the long-window cap sent {estimated} estimated tokens"
+		);
+	}
+	let usage = fixture.run.context.usage.as_ref().unwrap();
+	assert_eq!(usage.context_window, model_window);
+	assert!(usage.compactions >= 1);
+}
+
+#[rstest]
+#[case::under_threshold(0, 0, false, false)]
+#[case::older_results_offload_first(3, 0, true, false)]
+#[case::newest_result_offloads_if_necessary(0, 270_000, true, true)]
+#[tokio::test]
+async fn long_context_preserves_the_newest_tool_result_when_it_fits(
+	#[case] old_turns: usize,
+	#[case] newest_text_bytes: usize,
+	#[case] should_compact: bool,
+	#[case] newest_is_offloaded: bool,
+) {
+	let mut fixture = fixture_with(|state| state.summarizer_window = 1_048_576);
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	advance_sources(&mut fixture).await.unwrap();
+	let pending = fixture.run.state.clone();
+	fixture.run.context = Context::default();
+	thinking_with_history(&mut fixture, old_turns);
+	fixture.run.context.offload_reads.summary_pending = false;
+	fixture.run.state = pending;
+	for entry in &mut fixture.run.context.history {
+		match &mut entry.event {
+			ContextEvent::Tool { call, result, .. } if call.id.starts_with("old-") => {
+				*result = json!("old-evidence".repeat(9_000));
+			}
+			ContextEvent::Assistant { text, calls, .. } if calls == &["recent-5"] => {
+				*text = "x".repeat(newest_text_bytes);
+			}
+			ContextEvent::Tool { call, result, .. } if call.id == "recent-5" => {
+				*result = json!(format!("{}latest-tail", "x".repeat(150_000)));
+			}
+			_ => {}
+		}
+	}
+	let latest = fixture.run.context.history.last().unwrap().clone();
+
+	let token = fixture.backend.0.token;
+	let window = fixture.run.state.tool().unwrap().request_window;
+	Executor::new(&fixture.backend)
+		.save_tool_result(&mut fixture.run, token, window, latest.seq)
+		.await
+		.unwrap();
+	assert!(
+		fixture.run.context.history.last() == Some(&latest),
+		"the latest result was offloaded on arrival"
+	);
+
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	advance_sources(&mut fixture).await.unwrap();
+	if should_compact {
+		assert_eq!(events(&fixture).last().unwrap(), "context.offloaded");
+		assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
+		let original = fixture
+			.backend
+			.context_journal(fixture.run.id, latest.seq, latest.seq)
+			.await
+			.unwrap();
+		assert_eq!(original, vec![latest]);
+		advance_sources(&mut fixture).await.unwrap();
+	}
+
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 2);
+	let request = &requests[1];
+	assert!(request.estimated_total_tokens() <= 400_000);
+	assert_eq!(
+		serde_json::to_string(request)
+			.unwrap()
+			.contains("latest-tail"),
+		!newest_is_offloaded
+	);
 }
 
 /// Projection checkpoints can append state and evidence while preserving every old entry.

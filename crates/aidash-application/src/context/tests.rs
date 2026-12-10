@@ -76,7 +76,7 @@ fn compaction_starts_when_remaining_input_space_crosses_the_reply_room() {
 	};
 	assert_eq!(fitting.size(&context), budget.window);
 	assert!(matches!(
-		compact(&context, &fitting, 1).unwrap(),
+		compact(&context, &fitting, fitting.budget.window, 1).unwrap(),
 		Compaction::Fits
 	));
 	let overflow = format!("{padding}x");
@@ -88,7 +88,7 @@ fn compaction_starts_when_remaining_input_space_crosses_the_reply_room() {
 	};
 	assert!(!fitting.fits(&context));
 	assert!(!matches!(
-		compact(&context, &fitting, 1),
+		compact(&context, &fitting, fitting.budget.window, 1),
 		Ok(Compaction::Fits)
 	));
 }
@@ -271,7 +271,7 @@ async fn prune_only(
 		pinned,
 		policy: &policy,
 	};
-	match super::compact(context, &fitting, 0)? {
+	match super::compact(context, &fitting, fitting.budget.window, 0)? {
 		Compaction::Fits => Ok(()),
 		Compaction::Offloaded {
 			context: candidate, ..
@@ -437,7 +437,9 @@ fn repeated_journal_reads_request_a_summary_even_when_request_fits() {
 		pinned: &pinned,
 		policy: &policy,
 	};
-	let Compaction::NeedsSummary(plan, _) = super::compact(&context, &fitting, 10).unwrap() else {
+	let Compaction::NeedsSummary(plan, _) =
+		super::compact(&context, &fitting, fitting.budget.window, 10).unwrap()
+	else {
 		panic!("repeated read should request the Summary Stage");
 	};
 	assert!(plan.absorbed.iter().any(|entry| entry.seq == 1));
@@ -567,7 +569,7 @@ async fn unreducible_context_pauses_when_no_events_can_be_summarized() {
 		policy: &policy,
 	};
 	assert!(matches!(
-		super::compact(&context, &fitting, 0),
+		super::compact(&context, &fitting, fitting.budget.window, 0),
 		Err(Error::Context(recovery::Failure::ContextUnreducible))
 	));
 }
