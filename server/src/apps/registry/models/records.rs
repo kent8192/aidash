@@ -92,6 +92,38 @@ pub(crate) async fn insert_definition<E: OrmExecutor>(
 	Ok(inserted)
 }
 
+/// Overwrites a system declaration's stored bytes with the running build's.
+/// Only startup seeding calls this (ADR 0200); Tenant registration never does.
+pub(crate) async fn replace_definition<E: OrmExecutor>(
+	db: &mut E,
+	tenant: &TenantName,
+	entry: &Entry,
+) -> Result<()> {
+	let (sql, values) = Query::update()
+		.table(Alias::new("registry"))
+		.value(Alias::new("kind"), Expr::value(&entry.kind))
+		.value(
+			Alias::new("metadata"),
+			Expr::value(serde_json::to_value(entry)?),
+		)
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant.as_str())))
+		.and_where(Expr::col("id").eq(Expr::value(&entry.id)))
+		.and_where(Expr::col("version").eq(Expr::value(&entry.version)))
+		.build(PostgresQueryBuilder);
+	if db
+		.execute(&sql, convert_values(values))
+		.await?
+		.rows_affected
+		!= 1
+	{
+		return Err(Error::NotFound(format!(
+			"entity {}@{}",
+			entry.id, entry.version
+		)));
+	}
+	Ok(())
+}
+
 /// An idempotency key belongs to one principal in one Tenant.
 pub(crate) async fn assign_id<E: OrmExecutor>(
 	db: &mut E,

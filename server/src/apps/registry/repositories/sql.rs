@@ -58,4 +58,9 @@ impl DefinitionWriter for SqlScope<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn replace_system_definition(&mut self, entry: &Entry) -> Result<()> {
+		transaction_records::replace_definition(&mut **self.0, entry)
+			.await
+			.map_err(Into::into)
+	}
 }
