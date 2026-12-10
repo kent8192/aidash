@@ -651,7 +651,7 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 	);
 	let (status, current) = common::get(
 		&scenario.app,
-		&scenario.runtime.config.api_token,
+		&common::administrator_token(&scenario.runtime.store.pool).await,
 		"/api/authorization/acme",
 	)
 	.await;

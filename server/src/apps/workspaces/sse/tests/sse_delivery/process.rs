@@ -91,7 +91,6 @@ impl Process {
 			.env("AIDASH_LISTEN", format!("127.0.0.1:{port}"))
 			.envs(otlp.environment())
 			.envs(legacy_port.map(|port| ("AIDASH_METRICS_LISTEN", format!("127.0.0.1:{port}"))))
-			.env("AIDASH_API_TOKEN", &fixture.f.config.api_token)
 			.env("NATS_URL", &fixture.f.config.nats_url)
 			.env("AIDASH_ACTIVATION_NAMESPACE", &fixture.schema)
 			.env("AIDASH_ACTIVATION_BOOTSTRAP", "true")

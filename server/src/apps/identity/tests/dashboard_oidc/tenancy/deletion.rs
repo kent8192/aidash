@@ -356,13 +356,13 @@ async fn a_deleted_tenant_refuses_everyone_until_its_administrator_restores_it(
 		.await;
 	assert_eq!(status, 201, "{bearer_invitation}");
 	let bearer_id = Uuid::parse_str(bearer_invitation["id"].as_str().unwrap()).unwrap();
-	let tag: Option<Vec<u8>> =
-		sqlx::query_scalar("SELECT issued_by_token_hash FROM tenant_invitations WHERE id = $1")
+	let issuer: Option<Uuid> =
+		sqlx::query_scalar("SELECT issued_by_identity FROM tenant_invitations WHERE id = $1")
 			.bind(bearer_id)
 			.fetch_one(d.federation.store.pool.fixture_driver())
 			.await
 			.unwrap();
-	assert!(tag.is_some());
+	assert_eq!(issuer, Some(d.host_token().await.identity_id));
 
 	let (status, snapshot) = d
 		.as_deployment_administrator("GET", &format!("/api/authorization/{tenant}"), Value::Null)
@@ -384,13 +384,13 @@ async fn a_deleted_tenant_refuses_everyone_until_its_administrator_restores_it(
 	assert_eq!(status, 400, "{body}");
 	let (status, deletion) = d.delete(&alice, &context, &tenant).await;
 	assert_eq!(status, 200, "{deletion}");
-	let tag: Option<Vec<u8>> =
-		sqlx::query_scalar("SELECT issued_by_token_hash FROM tenant_invitations WHERE id = $1")
+	let revoked: bool =
+		sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM tenant_invitations WHERE id = $1")
 			.bind(bearer_id)
 			.fetch_one(d.federation.store.pool.fixture_driver())
 			.await
 			.unwrap();
-	assert!(tag.is_none());
+	assert!(revoked);
 	// Startup reconciliation must leave a deleted Tenant's authority frozen
 	// and must not prevent a later restore.
 	d.federation.registry.seed_system().await.unwrap();

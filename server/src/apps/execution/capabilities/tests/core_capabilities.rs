@@ -366,7 +366,7 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 	let policy = json!(bundle);
 	let (status, response) = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy.clone()}),

@@ -70,7 +70,8 @@ pub(crate) fn deployment_administrator_allowed(method: &Method, path: &str) -> b
 	if *method == Method::POST
 		&& matches!(
 			segments.as_slice(),
-			["", "tenants", _, "invitations"] | ["", "tenants", _, "invitations", _, "revoke"]
+			["", "tenants", _, "invitations" | "deletion" | "purge"]
+				| ["", "tenants", _, "invitations", _, "revoke"]
 		) {
 		return true;
 	}

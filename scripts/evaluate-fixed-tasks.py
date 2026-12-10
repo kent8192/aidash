@@ -41,6 +41,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from administrator_fixture import administrator_identity, issue_administrator
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixed_task_evaluation as evaluation  # noqa: E402
 from fixed_task_fixture import Fixture  # noqa: E402
@@ -620,7 +622,6 @@ def run_deterministic(args, binary_directory):
             print("evaluation: disposable PostgreSQL and NATS ready", flush=True)
             port = free_port()
             base = f"http://127.0.0.1:{port}"
-            deployment_administrator = secrets.token_urlsafe(32)
             node_id = f"aidash://fixed-task-{tag}"
             web = private / "web"
             web.mkdir()
@@ -634,7 +635,7 @@ def run_deterministic(args, binary_directory):
                 "DATABASE_URL": f"postgres://aidash_server:{urllib.parse.quote(password, safe='')}@127.0.0.1:"
                                 f"{published_port(postgres, 5432)}/aidash_evaluation",
                 "NATS_URL": f"nats://127.0.0.1:{published_port(nats, 4222)}", "AIDASH_DEPLOYMENT_ID": node_id,
-                "AIDASH_ENDPOINT": base, "AIDASH_LISTEN": f"127.0.0.1:{port}", "AIDASH_API_TOKEN": deployment_administrator,
+                "AIDASH_ENDPOINT": base, "AIDASH_LISTEN": f"127.0.0.1:{port}",
                 "AIDASH_PROVIDER_STORE_MASTER_KEY": secrets.token_hex(32),
                 "AIDASH_PROVIDER_FINGERPRINT_KEY": secrets.token_hex(32),
                 "AIDASH_API_RATE_BURST": "100000", "AIDASH_WEB_DIR": str(web),
@@ -665,6 +666,11 @@ def run_deterministic(args, binary_directory):
                     return response.status == 200
             wait(healthy, 180, "Aidash health")
             print(f"evaluation: Node healthy; {len(planned_runs) * args.repeats} Runs planned", flush=True)
+            identity = administrator_identity(lambda sql: subprocess.run(
+                ["docker", "exec", postgres, "psql", "-U", "aidash", "-d", "aidash_evaluation",
+                 "-v", "ON_ERROR_STOP=1", "-c", sql], check=True, capture_output=True, text=True,
+            ))
+            deployment_administrator = issue_administrator(binary, identity, environment, ROOT)
             api = runner.Api(http_transport(base), deployment_administrator)
             experiment = runner.Experiment(api, node_id, "evaluation", prefix)
             agent_ids = [runner.agent_id(prefix, planned) for planned in planned_runs]
@@ -1056,7 +1062,7 @@ def main(argv=None):
     usage_url.add_argument("--usage-database-url-env", help="environment variable holding the local bench URL (keeps credentials out of command arguments)")
     live_command.add_argument("--usage-psql-container", help="use psql in this local PostgreSQL container; its published port must match the URL")
     live_command.add_argument("--tenant", required=True)
-    live_command.add_argument("--token-env", default="AIDASH_EVALUATION_TOKEN", help="Deployment Administrator bearer token variable")
+    live_command.add_argument("--token-env", default="AIDASH_EVALUATION_TOKEN", help="Variable containing a Host Access token for a Deployment Administrator")
     live_command.add_argument("--subject-token-env", default="AIDASH_EVALUATION_SUBJECT_TOKEN",
                               help="Tenant subject bearer token variable used to create and run Tasks")
     live_command.add_argument("--server-revision", required=True,

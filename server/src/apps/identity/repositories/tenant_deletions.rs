@@ -39,7 +39,7 @@ pub(crate) const RUN_REASON: &str = "tenant deleted";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DeletionActor {
 	pub kind: Actor,
-	/// Absent only for the Deployment Administrator bearer token.
+	/// Historical deletions can lack a named actor.
 	pub identity: Option<Uuid>,
 }
 

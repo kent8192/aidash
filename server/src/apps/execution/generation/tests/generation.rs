@@ -1253,7 +1253,7 @@ async fn generation_reads_and_events_respect_denial_and_tenant_boundaries(
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -1773,7 +1773,7 @@ async fn matching_ordinary_agent_is_reused_without_generation_or_quota(
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
@@ -2121,7 +2121,7 @@ async fn generated_permission_attributes_deny_tools_without_losing_the_pending_c
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
@@ -2182,7 +2182,7 @@ async fn generated_permission_attributes_deny_tools_without_losing_the_pending_c
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":snapshot.revision,"bundle":bundle})
@@ -2402,7 +2402,7 @@ async fn generation_visibility_paginates_and_cannot_override_later_event_ownersh
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -3152,7 +3152,14 @@ async fn deployment_administrators_cannot_read_write_or_control_agent_generation
 		let (status, response) = if browser {
 			administrator.send(method, &path, body).await
 		} else {
-			request(&app, &f.config.api_token, method, &path, body).await
+			request(
+				&app,
+				&common::administrator_token(&f.store.pool).await,
+				method,
+				&path,
+				body,
+			)
+			.await
 		};
 		assert_eq!(status, 403, "{method} {path}: {response}");
 		assert!(

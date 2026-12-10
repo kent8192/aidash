@@ -1024,6 +1024,49 @@ async fn events_of(c: &CoreFixture, duty: Uuid) -> Vec<Value> {
 	events.as_array().unwrap().clone()
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn rotating_one_webhook_secret_keeps_other_triggers_valid(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let duty = register(&c, thread(&c).await, definition("Rotating webhooks", 3600)).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let first = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	let other = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	let first_url = first["url"].as_str().unwrap();
+	let other_url = other["url"].as_str().unwrap();
+	let old = first["secret"].as_str().unwrap();
+	let independent = other["secret"].as_str().unwrap();
+	assert_ne!(old, independent);
+	let (status, replaced) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!(
+			"/api/duties/{id}/triggers/{}/replace-secret",
+			first["id"].as_str().unwrap()
+		),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{replaced}");
+	assert_eq!(replaced["url"], first_url);
+	let replacement = replaced["secret"].as_str().unwrap();
+	assert_ne!(old, replacement);
+	let event = br#"{"result":"passed"}"#;
+	assert_eq!(send_event(&c, first_url, Some(old), event).await.0, 404);
+	assert_eq!(
+		send_event(&c, first_url, Some(replacement), event).await.0,
+		200
+	);
+	assert_eq!(
+		send_event(&c, other_url, Some(independent), event).await.0,
+		200
+	);
+	c.close().await;
+}
+
 /// A signed webhook request starts a Task of the Duty with the event as
 /// data; a wrong signature is refused like an unknown trigger, and an event
 /// while the Duty's Task is open is skipped (#1011).

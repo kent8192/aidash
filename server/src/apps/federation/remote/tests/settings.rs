@@ -13,7 +13,7 @@ fn settings_source() -> Value {
 		}}},
 		"contacts":{}, "migrations":{}, "dashboard":{}, "kubernetes":{}, "provider_credentials":{}, "cache_salt":{}, "keyless_endpoints":{}, "tenancy":{}, "plan_connections":{}, "workbench_test_limits":{}, "deployment":{},
 		"node":{"node_id":"aidash://test-settings", "endpoint":"http://localhost",
-			"api_token":"test-only-deployment-administrator-secret"}
+			}
 	})
 }
 
@@ -53,7 +53,6 @@ fn settings_defaults_and_runtime_share_the_native_database(settings_source: Valu
 }
 
 #[rstest]
-#[case("api_token", json!("short"))]
 #[case("node_id", json!("wrong://node"))]
 #[case("endpoint", json!("file:///etc/passwd"))]
 #[case("lease_seconds", json!(2))]

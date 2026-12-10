@@ -3656,7 +3656,7 @@ async fn source_and_administration_pages_preserve_candidate_progress(
 	assert_eq!(staged.0, 200, "{staged:?}");
 	let first = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"GET",
 		"/api/marketplace/administration?tenant=a&limit=1",
 		Value::Null,
@@ -3667,7 +3667,7 @@ async fn source_and_administration_pages_preserve_candidate_progress(
 	assert_eq!(first.1[0]["revision"], 1);
 	let second = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"GET",
 		"/api/marketplace/administration?tenant=a&limit=1&offset=1",
 		Value::Null,

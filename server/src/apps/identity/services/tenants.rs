@@ -112,6 +112,9 @@ impl Tenants {
 		let f = &self.runtime;
 		let desktop = crate::apps::identity::repositories::desktop::access_token(headers).is_some();
 		if !desktop && let Some(token) = bearer(headers) {
+			if !super::deployment_administrator_token::recognizes(token) {
+				return Err(Error::Forbidden);
+			}
 			let origin = super::deployment_administrator_token::origin(f, token).await?;
 			return Ok((Creator::DeploymentAdministrator(origin.identity_id), origin));
 		}

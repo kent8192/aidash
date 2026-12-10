@@ -188,7 +188,7 @@ async fn set_policy(
 			.unwrap();
 	let (status, body) = request(
 		app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":revision,"bundle":policy}),

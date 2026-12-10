@@ -2,7 +2,6 @@
 use indexmap::IndexMap;
 use reinhardt::conf::settings::sources::{ConfigSource, ScopedSource, SourceError};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 pub struct LegacyEnvironment {
 	oidc_configured: bool,
@@ -43,7 +42,6 @@ fn values_with_oidc(
 	for (key, name) in [
 		("id", "AIDASH_DEPLOYMENT_ID"),
 		("endpoint", "AIDASH_ENDPOINT"),
-		("api_token", "AIDASH_API_TOKEN"),
 		("nats_url", "NATS_URL"),
 		("worker_count", "AIDASH_WORKER_SLOTS"),
 		("probe_listen", "AIDASH_PROBE_LISTEN"),
@@ -69,16 +67,8 @@ fn values_with_oidc(
 		node.insert("web_dir".into(), json!(path));
 	}
 	let mut core = serde_json::Map::new();
-	if let Some(token) = read("AIDASH_API_TOKEN") {
-		// Native command validation requires a framework key even though Aidash
-		// session/CSRF protocols keep their own keys. Derive a stable separate key.
-		core.insert(
-			"secret_key".into(),
-			json!(format!(
-				"{:x}",
-				Sha256::digest(format!("aidash-framework:{token}"))
-			)),
-		);
+	if let Some(key) = read("REINHARDT_SECRET_KEY") {
+		core.insert("secret_key".into(), Value::String(key));
 	}
 	if let Some(url) = read("DATABASE_URL") {
 		core.insert("databases".into(), json!({"default": database(&url)?}));

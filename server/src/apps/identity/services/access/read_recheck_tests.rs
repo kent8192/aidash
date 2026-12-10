@@ -1892,7 +1892,7 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 		endpoint: String::new(),
 		database_url: fixture._database.url.clone(),
 		nats_url: String::new(),
-		api_token: String::new(),
+
 		web_dir: String::new(),
 		lease_seconds: 30,
 		tenancy: aidash_domain::identity::tenancy::TenancyRules::of(

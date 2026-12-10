@@ -500,7 +500,7 @@ async fn model_infer_policy_revocation_during_inference_blocks_result(
 	let app = fixture.application;
 	let (mut policy, _token, handoff) =
 		bootstrap_conducted(&f, &app, &server.endpoint, None, None).await;
-	let deployment_administrator_token = f.config.api_token.clone();
+	let deployment_administrator_token = common::administrator_token(&f.store.pool).await;
 	let harness = Harness {
 		federation: f.clone(),
 	};

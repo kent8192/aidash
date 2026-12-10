@@ -207,12 +207,12 @@ class RuntimeConfigurationTests(unittest.TestCase):
     def test_observer_never_receives_the_application_database_login(self):
         self.materialize(RUNTIME)
         tokens = self.cluster.secret("aidash-pr-2", "aidash-identity")
-        self.assertEqual(set(tokens), {"database", "api", "runner", "observer", "owner", "server", "memory-recovery"})
+        self.assertEqual(set(tokens), {"database", "framework", "runner", "observer", "owner", "server", "memory-recovery"})
         self.assertEqual(len({tokens[name] for name in ("database", "observer", "owner", "server", "memory-recovery")}), 5)
         maintenance = self.cluster.secret("aidash-pr-2", "app-memory-recovery")
-        self.assertEqual(set(maintenance), {"DATABASE_URL", "AIDASH_API_TOKEN"})
-        self.assertRegex(maintenance["AIDASH_API_TOKEN"], r"^[0-9a-f]{64}$")
-        self.assertNotIn(maintenance["AIDASH_API_TOKEN"], tokens.values())
+        self.assertEqual(set(maintenance), {"DATABASE_URL", "REINHARDT_SECRET_KEY"})
+        self.assertRegex(maintenance["REINHARDT_SECRET_KEY"], r"^[0-9a-f]{64}$")
+        self.assertNotIn(maintenance["REINHARDT_SECRET_KEY"], tokens.values())
         self.assertIn("postgres://aidash_memory_recovery:", maintenance["DATABASE_URL"])
         for role in ("owner", "server", "observer"):
             self.assertNotIn(tokens[role], maintenance["DATABASE_URL"])
@@ -251,7 +251,10 @@ class RuntimeConfigurationTests(unittest.TestCase):
         with patch.object(self.cluster, "apply", recorded_apply):
             self.materialize(RUNTIME)
         tokens = self.cluster.secret("aidash-pr-2", "aidash-identity")
-        self.assertEqual({name: tokens[name] for name in existing}, existing)
+        self.assertEqual(tokens["database"], existing["database"])
+        self.assertEqual(tokens["runner"], existing["runner"])
+        self.assertNotIn("api", tokens)
+        self.assertEqual(tokens["framework"], kube.hashlib.sha256(f"aidash-framework:{existing['api']}".encode()).hexdigest())
         self.assertRegex(tokens["observer"], "^[0-9a-f]{64}$")
         # A concurrent addition fails on the precondition rather than being replaced.
         identity = next(item for item in applied if item["metadata"]["name"] == "aidash-identity")
@@ -312,7 +315,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
         gcip = {"project_id": PROJECT, "web_api_key": "public", "public_origin": "https://pr-2.aidash.run", "tenant_bindings": {}}
         for runtime in [
             dict(RUNTIME, DATABASE_URL="postgres://elsewhere"),
-            dict(RUNTIME, AIDASH_API_TOKEN="forged"),
+            dict(RUNTIME, REINHARDT_SECRET_KEY="forged"),
             {"AIDASH_OIDC_CLIENT_ID": "client"},
             dict(RUNTIME, dashboard={"gcip": gcip}),
             {"dashboard": {"gcip": dict(gcip, public_origin="https://other.aidash.run")}},

@@ -119,7 +119,8 @@ async fn attachment_upload_is_idempotent_and_download_requires_current_message_a
 		token: alice,
 		thread,
 	} = Box::pin(scoped_channel).await;
-	let deployment_administrator = app.runtime.config.api_token.clone();
+	let deployment_administrator =
+		crate::endpoint::administrator_token(&app.runtime.store.pool).await;
 	let upload_id = tus_upload(
 		&app,
 		&alice,
@@ -945,7 +946,7 @@ async fn posted_images_enter_the_index_with_the_description_only_their_writer_ed
 	policy["subjects"]["bob"] = json!({"kind":"user"});
 	let (status, changed) = request(
 		&app,
-		&app.runtime.config.api_token.clone(),
+		&crate::endpoint::administrator_token(&app.runtime.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),
@@ -1284,7 +1285,7 @@ async fn backfill_pages_past_images_the_configuring_person_cannot_read(
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"hide-bob","effect":"deny","subjects":{"ids":["alice"]},"actions":["message.read"],"resources":{"kinds":["message"]},"condition":{"op":"eq","left":{"source":"resource","path":"/sender"},"right":{"source":"literal","value":"bob"}}}));
 	let (status, changed) = request(
 		&app,
-		&app.runtime.config.api_token.clone(),
+		&crate::endpoint::administrator_token(&app.runtime.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),
@@ -1470,7 +1471,7 @@ async fn a_description_edit_requeues_an_image_its_writer_could_not_index(
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"bob-cannot-index","effect":"deny","subjects":{"ids":["bob"]},"actions":["semantic.write"],"resources":{"kinds":["*"]}}));
 	let (status, changed) = request(
 		&app,
-		&app.runtime.config.api_token.clone(),
+		&crate::endpoint::administrator_token(&app.runtime.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),

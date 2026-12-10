@@ -217,7 +217,7 @@ async fn remote_librarian_reads_only_its_pinned_references_and_stops_on_withdraw
 	common::tenant_root(&p.b, "other").await;
 	let (status, policy) = request(
 		&p.ba,
-		&p.b.config.api_token,
+		&common::administrator_token(&p.b.store.pool).await,
 		"POST",
 		"/api/authorization/other",
 		json!({"expected_revision":0,"bundle":{

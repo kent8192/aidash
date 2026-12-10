@@ -831,7 +831,7 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 	crate::common::tenant_root(&d.c.f, "globex").await;
 	let (status, result) = request(
 		&d.c.app,
-		&d.c.f.config.api_token,
+		&common::administrator_token(&d.c.f.store.pool).await,
 		"POST",
 		"/api/authorization/globex",
 		json!({"expected_revision":0,"bundle":foreign}),

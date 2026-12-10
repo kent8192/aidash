@@ -68,7 +68,7 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 		assert_eq!(
 			common::post(
 				&app,
-				&f.config.api_token,
+				&common::administrator_token(&f.store.pool).await,
 				"/api/authorization/acme",
 				json!({"expected_revision":1,"bundle":policy})
 			)
@@ -458,7 +458,7 @@ async fn busy_subject_submission_preserves_exact_id_retry_and_current_read_autho
 	let revision = auth.snapshot("acme").await.unwrap().revision;
 	let (status, body) = common::post(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":revision,"bundle":policy}),
 	)
@@ -526,7 +526,13 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 		let path = format!("/api/authorization/acme/{operation}");
 		let input = json!({"subject":"alice","action":"transaction.read","resource":{"tenant":"acme","kind":"transaction","id":manifest.id.to_string()}});
 		let (status, body) = if operation == "evaluate" {
-			common::post(&app, &f.config.api_token, &path, input).await
+			common::post(
+				&app,
+				&common::administrator_token(&f.store.pool).await,
+				&path,
+				input,
+			)
+			.await
 		} else {
 			common::BrowserMapping::new(&f, "acme", "alice")
 				.await
@@ -631,7 +637,16 @@ async fn deployment_administrators_cannot_submit_list_read_or_abort_transactions
 	let as_administrator = async |method: &str, path: &str, body: Value| -> (u16, Value) {
 		match &browser_administrator {
 			Some(administrator) => administrator.send(method, path, body).await,
-			None => request(&app, &f.config.api_token, method, path, body).await,
+			None => {
+				request(
+					&app,
+					&common::administrator_token(&f.store.pool).await,
+					method,
+					path,
+					body,
+				)
+				.await
+			}
 		}
 	};
 	let attempted = review::manifest(node(&f).await.as_str(), thread);

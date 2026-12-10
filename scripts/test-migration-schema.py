@@ -208,7 +208,7 @@ def main():
             + str(args.postgres_port)
             + "/"
             + target,
-            AIDASH_API_TOKEN=secrets.token_urlsafe(32),
+            REINHARDT_SECRET_KEY=secrets.token_urlsafe(32),
             AIDASH_DEPLOYMENT_ID="aidash://schema-parity",
         )
         try:

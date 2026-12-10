@@ -100,7 +100,7 @@ GCIP_KEYS = {
     "providers", "password_sign_up", "auth_helper", "sign_in_domains", "mfa_mandatory",
     "session_absolute_seconds", "session_idle_seconds",
 }
-IDENTITY_TOKENS = ("database", "api", "runner", "observer", "owner", "server", "memory-recovery")
+IDENTITY_TOKENS = ("database", "framework", "runner", "observer", "owner", "server", "memory-recovery")
 # Migrations log in as the owner of every table. Servers and workers log in as a
 # role that holds only DML, so row-level security binds it (#262). The bootstrap
 # superuser (the "database" token) only provisions these roles and extensions.
@@ -359,11 +359,14 @@ def identity_tokens(cluster, namespace):
         }, environment=False))
         value = cluster.get("secret", "aidash-identity", namespace)
     tokens = {key: base64.b64decode(data).decode() for key, data in value["data"].items()}
+    # Preserve the framework key used by in-flight federation transactions
+    # when upgrading an Environment that used the retired administrator bearer.
+    legacy = tokens.pop("api", None)
     missing = [name for name in IDENTITY_TOKENS if name not in tokens]
-    if missing:
-        # An Environment created before a token existed gains it once; existing
-        # tokens are kept. The resourceVersion precondition makes a concurrent
-        # addition fail instead of being replaced.
+    if missing or legacy is not None:
+        if legacy is not None and "framework" in missing:
+            tokens["framework"] = hashlib.sha256(f"aidash-framework:{legacy}".encode()).hexdigest()
+            missing.remove("framework")
         tokens.update({name: secrets.token_hex(32) for name in missing})
         manifest = secret(namespace, "aidash-identity", tokens, environment=False)
         manifest["metadata"]["resourceVersion"] = value["metadata"]["resourceVersion"]
@@ -733,7 +736,7 @@ def materialize(cluster, identity, project, output, runtime):
         external,
         DATABASE_URL=server,
         NATS_URL="nats://env-environment-nats:4222",
-        AIDASH_API_TOKEN=tokens["api"],
+        REINHARDT_SECRET_KEY=tokens["framework"],
         AIDASH_CORE_RUNNER_TOKEN=tokens["runner"],
     )
     if identity != PRODUCTION:
@@ -751,9 +754,8 @@ def materialize(cluster, identity, project, output, runtime):
         secret(namespace, "app-migration", {"DATABASE_URL": owner}),
         secret(namespace, "app-memory-recovery", {
             "DATABASE_URL": f"postgres://{MEMORY_ROLE}:{tokens['memory-recovery']}@env-environment-postgres:5432/{DATABASE}",
-            # Native settings require a Node token and derive a framework key
-            # from it. This isolated value is never admitted by any server.
-            "AIDASH_API_TOKEN": hashlib.sha256(("aidash-memory-maintenance:" + tokens["memory-recovery"]).encode()).hexdigest(),
+            # The maintenance command has its own framework key.
+            "REINHARDT_SECRET_KEY": hashlib.sha256(("aidash-memory-maintenance:" + tokens["memory-recovery"]).encode()).hexdigest(),
         }),
         secret(namespace, "app-runner", {"AIDASH_CORE_RUNNER_TOKEN": tokens["runner"]}),
         secret(namespace, "env-postgres", {"POSTGRES_USER": "aidash", "POSTGRES_PASSWORD": tokens["database"], "POSTGRES_DB": DATABASE}),

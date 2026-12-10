@@ -8,6 +8,7 @@ composition, authorization, cookies, CSRF, persistence and migrations are real.
 import argparse
 from collections import Counter
 from bruno_contracts import load_manifest, inventory, render
+from administrator_fixture import administrator_identity, issue_administrator
 from oidc_fixture import IdentityProvider, checked, oidc_environment
 import contextlib
 import hashlib
@@ -524,7 +525,6 @@ def main():
                 port = listener.getsockname()[1]
             base = f"http://127.0.0.1:{port}"
             browser_origin = f"https://127.0.0.1:{port}"
-            deployment_administrator = secrets.token_urlsafe(32)
             settings = private / "settings"
             settings.mkdir()
             (settings / "base.toml").write_text(bruno_base_settings())
@@ -552,7 +552,7 @@ def main():
                     "AIDASH_DEPLOYMENT_ID": node_id,
                     "AIDASH_ENDPOINT": base,
                     "AIDASH_LISTEN": f"127.0.0.1:{port}",
-                    "AIDASH_API_TOKEN": deployment_administrator,
+                    "REINHARDT_SECRET_KEY": secrets.token_hex(32),
                     "AIDASH_API_RATE_BURST": "10000",
                     "AIDASH_WEB_DIR": str(web),
                     **oidc_environment(provider, browser_origin),
@@ -613,6 +613,14 @@ def main():
                 stream_factories.append(start_stream)
                 stream_bases.append(stream_base)
             control = resources.enter_context(StreamController(stream_factories))
+            prefix = (["docker", "exec", "-i", args.postgres_container] if args.postgres_container
+                      else ["docker", "compose", "exec", "-T", "postgres"])
+            identity = administrator_identity(
+                lambda sql: checked([*prefix, "psql", "-U", args.postgres_user, "-d",
+                                     database_name, "-v", "ON_ERROR_STOP=1", "-c", sql], cwd=ROOT),
+                environment["AIDASH_OIDC_ISSUER"],
+            )
+            deployment_administrator = issue_administrator(manage, identity, environment, ROOT)
             tenant = create_tenant(base, deployment_administrator, "bruno-" + run_id)
             # The Deployment Administrator writes a bootstrap policy (revision 1
             # to 2) that lets alice read the Tenant's Nodes and revoke

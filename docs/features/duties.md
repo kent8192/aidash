@@ -85,8 +85,11 @@ Besides its time trigger, a Duty wakes on the triggers its Requester adds with
   `X-Hub-Signature-256` (as GitHub sends it) or `X-Aidash-Signature` carries
   `sha256=<hex HMAC-SHA256 of the body>`; an unknown trigger and a wrong
   signature are refused alike with 404. The body, at most 256 KiB of JSON or
-  UTF-8 text, is the event. The secret is derived from the Deployment's API
-  token, so replacing the token replaces every webhook secret. A trigger
+  UTF-8 text, is the event. The Secret Store encrypts one random signing
+  secret per trigger. A Requester uses `POST /api/duties/{id}/triggers/{trigger}/replace-secret`
+  to replace that trigger's signing secret at the same URL. The response shows
+  the new secret once. Existing webhook triggers need this replacement after
+  upgrading. This operation currently requires the PostgreSQL Secret Store. A trigger
   takes each delivery once: for seven days the same body, or the same
   `X-GitHub-Delivery`, `X-Aidash-Delivery` or `X-Request-Id`, is answered 200
   with the first delivery's receipt and starts nothing. The delivery id is

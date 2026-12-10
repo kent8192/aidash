@@ -28,21 +28,21 @@ import urllib.request
 import uuid
 
 import tool_call_approvals
+from administrator_fixture import administrator_identity, issue_administrator
 from oidc_fixture import IdentityProvider, oidc_environment, tenant_administrator
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-TOKEN = "acceptance-access-token"
 
 
 # Leave room for heavily loaded CI runners to serve authorized reads (#404).
 API_TIMEOUT = 60
 
 
-def api_request(base, path, body=None, token=TOKEN, headers=None, timeout=API_TIMEOUT):
+def api_request(base, path, body=None, token=None, headers=None, timeout=API_TIMEOUT):
     request = urllib.request.Request(
         base + path,
         data=None if body is None else json.dumps(body).encode(),
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json", **(headers or {})},
+        headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {}), **(headers or {})},
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.load(response)
@@ -63,7 +63,7 @@ def host_credential_issuer(manage, env):
     A Deployment Administrator holds no Tenant authority, so the first
     credential of a Tenant comes from the host: the command opens the
     Deployment's database with `env` (the server's own settings) and never goes
-    through HTTP or the shared `api_token`.
+    through HTTP.
     """
     def issue(tenant, subject):
         output = subprocess.run([str(manage), "issue-subject-credential", "--tenant", tenant, "--subject", subject,
@@ -79,7 +79,7 @@ def host_issuer_env(manage, env):
 
 
 def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", extra_subjects=None,
-                   *, preserve_seeded_subjects=False):
+                   *, administrator_token, preserve_seeded_subjects=False):
     """Create a Tenant whose policy lets its subjects do anything, and issue `subject` a credential.
 
     Only Tenant subjects register definitions and run work (#371). The
@@ -94,9 +94,9 @@ def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", 
     Fixtures using the Conductor preserve the subjects and their groups and
     roles installed when the Tenant was created.
     """
-    tenant = api_request(base, "/api/tenants", {"label": label})["name"]
+    tenant = api_request(base, "/api/tenants", {"label": label}, token=administrator_token)["name"]
     policy_path = f"/api/authorization/{tenant}"
-    initial = api_request(base, policy_path)["bundle"] if preserve_seeded_subjects else {}
+    initial = api_request(base, policy_path, token=administrator_token)["bundle"] if preserve_seeded_subjects else {}
 
     def replace(subjects, revision):
         bundle = {
@@ -106,13 +106,13 @@ def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", 
             "policies": [{"id": "fixture-work", "effect": "allow", "subjects": {"any": True},
                           "actions": ["*"], "resources": {"kinds": ["*"]}}],
         }
-        api_request(base, policy_path, {"expected_revision": revision, "bundle": bundle})
+        api_request(base, policy_path, {"expected_revision": revision, "bundle": bundle}, token=administrator_token)
 
     # A non-user subject names its owning Node. Before any credential exists the
     # Deployment Administrator reads it from the deleted-Node view purge uses.
     owner = None
     if subject_kind != "user":
-        owner = next(row for row in api_request(base, f"/api/tenants/{tenant}/nodes?include_deleted=true")
+        owner = next(row for row in api_request(base, f"/api/tenants/{tenant}/nodes?include_deleted=true", token=administrator_token)
                      if row["default"])["name"]
     subjects = {
         **initial.get("subjects", {}),
@@ -124,7 +124,7 @@ def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", 
     if agents:
         node, address = default_node(base, tenant, token=credential["token"])
         subjects.update({(agent if "/agents/" in agent else f"{address}/agents/{agent}"): {"kind": "agent", "node": node} for agent in agents})
-        replace(subjects, api_request(base, policy_path)["revision"])
+        replace(subjects, api_request(base, policy_path, token=administrator_token)["revision"])
     return tenant, credential
 
 
@@ -721,7 +721,7 @@ def main():
     # Each Node uses a disposable PostgreSQL Provider Credential Store.
     # The private OIDC issuer lets this script log in as a Tenant Administrator:
     # Node Registrations and Peer Mappings need a browser Mapping, which neither
-    # the shared api_token nor a Subject Credential can stand in for (#484).
+    # a Deployment Administrator token nor a Subject Credential can stand in for (#484).
     issuer = IdentityProvider(pathlib.Path(profile_directory.name))
     issuer.__enter__()
     # A session outlives the whole run, however long the browser phase takes.
@@ -772,6 +772,8 @@ def main():
     nats_proxy = NatsProxy()
     # Each Node's Tenant subject credential, by base URL.
     tokens = {}
+    administrator_tokens = {}
+    framework_keys = {}
 
     approval_stop = threading.Event()
     local_approvals = threading.Event()
@@ -823,7 +825,7 @@ def main():
     key_directories = {}
 
     def node_env(node, database, port, login, keyed=True):
-        env = {**os.environ, "DATABASE_URL": database_url(login, database), "NATS_URL": f"nats://127.0.0.1:{nats_proxy.server_address[1]}", "AIDASH_DEPLOYMENT_ID": node, "AIDASH_ENDPOINT": f"http://127.0.0.1:{port}", "AIDASH_LISTEN": f"127.0.0.1:{port}", "AIDASH_API_TOKEN": TOKEN, "AIDASH_WEB_DIR": str(ROOT / "web/dist"), "AIDASH_KEYLESS_PRIVATE_ORIGINS": keyless_origins}
+        env = {**os.environ, "DATABASE_URL": database_url(login, database), "NATS_URL": f"nats://127.0.0.1:{nats_proxy.server_address[1]}", "AIDASH_DEPLOYMENT_ID": node, "AIDASH_ENDPOINT": f"http://127.0.0.1:{port}", "AIDASH_LISTEN": f"127.0.0.1:{port}", "REINHARDT_SECRET_KEY": framework_keys.setdefault(node, secrets.token_hex(32)), "AIDASH_WEB_DIR": str(ROOT / "web/dist"), "AIDASH_KEYLESS_PRIVATE_ORIGINS": keyless_origins}
         # Browser fixtures create audit/history pages in bursts alongside UI polling.
         env["AIDASH_API_RATE_BURST"] = os.environ.get("AIDASH_API_RATE_BURST", "1000")
         env["AIDASH_CAPABILITY_PROFILE"] = str(profiles[node])
@@ -848,7 +850,7 @@ def main():
     def administrator(base, tenant, subject):
         """A Tenant Administrator session: `subject` of `tenant` on the Node at `base`, through a browser Mapping."""
         port = int(base.rsplit(":", 1)[1])
-        return tenant_administrator(base, f"https://127.0.0.1:{port}", issuer, TOKEN, tenant, subject)
+        return tenant_administrator(base, f"https://127.0.0.1:{port}", issuer, administrator_tokens[base], tenant, subject)
 
     def browser(grep_args):
         for proxy in browser_provider_proxies:
@@ -867,6 +869,7 @@ def main():
             # (ADR 0102): a Tenant Administrator acts through its browser Mapping.
             lifecycle_tenant, lifecycle_subject = tenant_subject(
                 base_a, f"Node lifecycle {run_id}", "lifecycle-member", issue_a,
+                administrator_token=administrator_tokens[base_a],
                 extra_subjects={"lifecycle-administrator": {"kind": "user", "node": None}},
                 preserve_seeded_subjects=True)
             lifecycle_administrator = administrator(base_a, lifecycle_tenant, "lifecycle-administrator")
@@ -895,7 +898,7 @@ def main():
                     requested = json.loads(request_path.read_text())
                     assert requested["tenant"] == lifecycle_tenant and requested["node"] == target, "Wrong lifecycle target"
                     path = f"/api/tenants/{lifecycle_tenant}/nodes?include_deleted=true&offset=0&limit=25"
-                    row = next(row for row in api_request(base_a, path, timeout=5) if row["name"] == target)
+                    row = next(row for row in api_request(base_a, path, token=administrator_tokens[base_a], timeout=5) if row["name"] == target)
                     # A browser signal is not a receipt: reread the committed exact
                     # deletion cycle from the actual owning database before launch.
                     assert row["state"] == "deleting" and row["deletion"]["purge_step"] is not None, "Purge request not committed"
@@ -912,7 +915,7 @@ def main():
                     while not lifecycle_stop.is_set() and time.monotonic() < deadline:
                         if child.poll() is not None:
                             raise RuntimeError("Owned lifecycle worker exited before purge")
-                        row = next(row for row in api_request(base_a, path, timeout=5) if row["name"] == target)
+                        row = next(row for row in api_request(base_a, path, token=administrator_tokens[base_a], timeout=5) if row["name"] == target)
                         if row["state"] == "purged":
                             assert row["retained_storage_bytes"] == 0 and row["deletion"]["purged_at"], "Incomplete purge projection"
                             evidence.update({"state": "purged", "retained_storage_bytes": 0, "purged_at": row["deletion"]["purged_at"]})
@@ -998,10 +1001,14 @@ def main():
         wait_for(lambda: api_request(base_a, "/health"), label="Node A")
         wait_for(lambda: api_request(base_b, "/health"), label="Node B")
         manage = pathlib.Path(args.binary).resolve().parent / "manage"
+        for base, node, database, port in [(base_a, node_a, db_a, port_a), (base_b, node_b, db_b, port_b)]:
+            environment = node_env(node, database, port, SERVER_LOGIN)
+            identity = administrator_identity(lambda sql: psql(database, sql), environment["AIDASH_OIDC_ISSUER"])
+            administrator_tokens[base] = issue_administrator(manage, identity, environment, ROOT)
         issue_a = host_credential_issuer(manage, node_env(node_a, db_a, port_a, SERVER_LOGIN))
         issue_b = host_credential_issuer(manage, node_env(node_b, db_b, port_b, SERVER_LOGIN))
-        tenant_a, subject_a = tenant_subject(base_a, "golden-research", "alice", issue_a)
-        tenant_b, subject_b = tenant_subject(base_b, "golden-plugins", "bob", issue_b)
+        tenant_a, subject_a = tenant_subject(base_a, "golden-research", "alice", issue_a, administrator_token=administrator_tokens[base_a])
+        tenant_b, subject_b = tenant_subject(base_b, "golden-plugins", "bob", issue_b, administrator_token=administrator_tokens[base_b])
         tokens.update({base_a: subject_a["token"], base_b: subject_b["token"]})
         tenants = {base_a: tenant_a, base_b: tenant_b}
         _, address_a = default_node(base_a, tenant_a, tokens[base_a])
@@ -1137,7 +1144,7 @@ def main():
                         lambda: launch(node_b, db_b, port_b, "worker"),
                         lambda: {"admissions": int(psql(db_b, queries["remote_admissions"])),
                                  "bindings": int(psql(db_a, queries["remote_bindings"]))},
-                        scoped_proxy_sockets, issue_a, issue_b, administrator)
+                        scoped_proxy_sockets, issue_a, issue_b, administrator, administrator_tokens)
         report = {"node_a": base_a, "node_b": base_b, "node_ids": [node_a, node_b], "thread_id": thread, "tasks": len(snapshot["tasks"]), "completion_messages": len(completion_messages(snapshot)), "external_effects": len(fixture.effects), "tool_requests": dict(fixture.requests), "provider_calls": dict(fixture.provider_calls), "recovered_run_id": recovered["id"], "sse_events": len(stream_events), "database_a": db_a, "database_b": db_b, "goal_entry": "dashboard" if args.dashboard else "api", "nats_outage_startup_and_recovery": "passed", "events_queued_during_outage": pending_events, "additional_plugins": plugin_runs}
         report.update(source=source, binary_sha256=binary_sha256, scoped_remote_execution=scoped)
         local_approvals.set()

@@ -200,7 +200,6 @@ async fn activation_provision_uses_composed_target_without_unrelated_runtime_set
 id = "aidash://file-target"
 nats_url = "{configured_url}"
 endpoint = "${{UNAVAILABLE_ENDPOINT}}"
-api_token = "${{UNAVAILABLE_API_TOKEN}}"
 [core]
 secret_key = "${{UNAVAILABLE_CORE_SECRET}}"
 "#

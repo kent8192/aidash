@@ -811,7 +811,7 @@ class ChartsTest(unittest.TestCase):
             {'dashboard': {'gcip': dict(gcip, auth_helper='auth.example.test')}},
             {'dashboard': {'gcip': dict(gcip, web_api_key=' ')}},
             {'dashboard': {'gcip': gcip, 'oidc': {}}},
-            {'dashboard': {'gcip': gcip}, 'deployment': {'api_token': 'override'}},
+            {'dashboard': {'gcip': gcip}, 'deployment': {'endpoint': 'override'}},
         ]
         for invalid in invalid_gcip:
             with self.subTest(gcip=invalid), self.assertRaises(subprocess.CalledProcessError):
