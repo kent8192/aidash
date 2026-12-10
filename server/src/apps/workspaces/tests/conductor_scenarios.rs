@@ -2023,19 +2023,20 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			say("All twelve receipts use yen."),
 			say(r#"{"verdict":"met","reason":"All twelve receipts were checked."}"#),
 		]);
-		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(900);
-		loop {
+		let mut returned = false;
+		for _ in 0..35 {
 			let inbox = a.store.run_inputs(&TEST_FIXTURE, asker_id).await.unwrap();
 			if inbox.iter().any(|i| {
 				i.is_data
 					&& i.content.contains("All twelve receipts use yen.")
 					&& i.idempotency_key.starts_with("team-notice:node-result:")
 			}) {
+				returned = true;
 				break;
 			}
 			let receiving = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
 			assert!(
-				tokio::time::Instant::now() < deadline && !receiving.phase().is_terminal(),
+				!receiving.phase().is_terminal(),
 				"the asking member receives the Node's final result: {:?}, {:?}, inbox {inbox:?}",
 				receiving.phase(),
 				receiving.error,
@@ -2047,6 +2048,10 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				.await
 				.expect("the receiving worker must finish its federated step");
 		}
+		assert!(
+			returned,
+			"the asking member receives the Node's final result"
+		);
 		let (status, history) = common::get(&aa, &scenario.token, &history_path).await;
 		assert_eq!(status, 200, "{history}");
 		let frames = history["events"].as_array().unwrap();

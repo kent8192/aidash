@@ -89,8 +89,17 @@ impl ExecutionStore for RunStore {
 			return Ok(None);
 		}
 		let mut tx = self.store.pool.begin(&self.scope).await?;
+		// The receiving Run carries the Home IDs. Its Task Plan belongs to the
+		// private Card associated with the local admission.
+		let thread = if run.is_local(self.store.deployment.as_str()) {
+			run.thread_id
+		} else {
+			crate::apps::workspaces::repositories::conducted::receiving_thread(&mut *tx, run.id)
+				.await?
+				.ok_or(crate::Error::Forbidden)?
+		};
 		let activity =
-			crate::apps::identity::services::execution::conductor::plan::activity(&mut *tx, run)
+			crate::apps::identity::services::execution::conductor::plan::activity(&mut *tx, thread)
 				.await?;
 		tx.commit().await?;
 		Ok(activity)
