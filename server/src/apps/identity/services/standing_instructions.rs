@@ -23,10 +23,12 @@ impl TenantAdministrations {
 		update: Option<Update>,
 	) -> Result<Instructions> {
 		let administrator = self.administrator(actor, origin, &tenant).await?;
-		let result = self
-			.runtime
-			.store
-			.pool
+		let store = &self.runtime.store;
+		let pool = store
+			.cells
+			.work(&store.pool, &tenant, crate::database::cells::Data::Tenant)
+			.await?;
+		let result = pool
 			.atomic(&administrator.scope()?, async |tx| {
 				if let Some(update) = update {
 					administrator
@@ -73,10 +75,16 @@ impl TenantAdministrations {
 		update: Option<Update>,
 	) -> Result<Instructions> {
 		let administrator = self.administrator(actor, origin, &tenant).await?;
-		let result = self
-			.runtime
-			.store
-			.pool
+		let store = &self.runtime.store;
+		let pool = store
+			.cells
+			.work(
+				&store.pool,
+				&tenant,
+				crate::database::cells::Data::TenantAndNode(&node),
+			)
+			.await?;
+		let result = pool
 			.atomic(&administrator.scope()?, async |tx| {
 				let snapshot = administrator.lock(tx, false).await?;
 				let current =

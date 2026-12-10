@@ -141,7 +141,7 @@ impl Evidence {
 
 pub(super) async fn resolve(
 	tx: &mut dyn TransactionExecutor,
-	store: &Store,
+	deployment: &aidash_domain::nodes::DeploymentId,
 	owners: &mut Owners<'_>,
 ) -> Result<()> {
 	let grants: Vec<Grant> = read(
@@ -183,7 +183,7 @@ pub(super) async fn resolve(
 		let receiver = evidence.receiver(journal.admission_id, journal.grant_id, owners.node)?;
 		let proven_home = home
 			.and_then(|node| NodeName::parse(node).ok())
-			.map(|node| store.deployment.node(node));
+			.map(|node| deployment.node(node));
 		let address = NodeAddress::parse(&journal.home_node).ok();
 		let owner = if proven_home.is_some() && address == proven_home {
 			let home = home.expect("proven local Home");
@@ -195,7 +195,7 @@ pub(super) async fn resolve(
 			if home.is_some_and(|node| node == owners.node)
 				|| receiver == Some(owners.node)
 				|| address.as_ref().is_some_and(|address| {
-					address.deployment == store.deployment && address.node.as_str() == owners.node
+					&address.deployment == deployment && address.node.as_str() == owners.node
 				}) {
 				return Err(blocked());
 			}

@@ -27,6 +27,33 @@ const SEAL_LEDGER: &str = "DO $$ DECLARE grantee text; BEGIN \
 	EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER \
 	ON reinhardt_migrations FROM %s', grantee); END LOOP; END $$";
 
+/// Additional PostgreSQL groups use Reinhardt database aliases beginning with
+/// `cell_`. Other aliases can be unrelated databases used by management tools.
+pub(super) fn cell_aliases<'a>(names: impl Iterator<Item = &'a String>) -> Result<Vec<&'a str>> {
+	let mut cells: Vec<_> = names
+		.filter(|name| name.starts_with("cell_"))
+		.map(String::as_str)
+		.collect();
+	for alias in &cells {
+		let name = &alias["cell_".len()..];
+		if name == "default"
+			|| name.is_empty()
+			|| name.len() > 63
+			|| name.starts_with('-')
+			|| name.ends_with('-')
+			|| !name
+				.bytes()
+				.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+		{
+			return Err(Error::Invalid(
+				"invalid additional Cell name in core.databases".into(),
+			));
+		}
+	}
+	cells.sort_unstable();
+	Ok(cells)
+}
+
 /// All entry points hold the same transaction-scoped lock for the complete run,
 /// including creation of the native ledger. Dropping the transaction on errors
 /// or cancellation releases it; no session lock can leak into the pool.
@@ -319,6 +346,8 @@ pub async fn manage<P: reinhardt::commands::CapabilityProvider>(
 	};
 	Some(
 		async {
+			// An explicit --database selects exactly that target, also for rollback.
+			let explicit_target = database.is_some();
 			let override_url = database.or_else(|| std::env::var("DATABASE_URL").ok());
 			let mut requirements = vec![CapabilityRequirement::settings::<CoreMigrationMetadata>(
 				None,
@@ -326,6 +355,22 @@ pub async fn manage<P: reinhardt::commands::CapabilityProvider>(
 			if override_url.is_none() {
 				requirements.push(CapabilityRequirement::settings::<SelectedDatabase>(Some(
 					"default",
+				)));
+			}
+			let names = if explicit_target {
+				Vec::new()
+			} else {
+				provider
+					.scoped_settings()
+					.and_then(|settings| settings.object_keys(&["core", "databases"]))
+					.map_err(|error| CommandError::ExecutionError(error.to_string()))?
+					.unwrap_or_default()
+			};
+			let cells = cell_aliases(names.iter())
+				.map_err(|error| CommandError::ExecutionError(error.to_string()))?;
+			for alias in &cells {
+				requirements.push(CapabilityRequirement::settings::<SelectedDatabase>(Some(
+					alias,
 				)));
 			}
 			let prepared = CapabilityContext::prepare("migrate", &requirements, provider).await?;
@@ -355,7 +400,7 @@ pub async fn manage<P: reinhardt::commands::CapabilityProvider>(
 			if let Some(name) = migration_name {
 				context.add_arg(name);
 			}
-			context.set_option("database".into(), url);
+
 			context.set_option(
 				"migrations-dir".into(),
 				directory.to_string_lossy().into_owned(),
@@ -369,9 +414,20 @@ pub async fn manage<P: reinhardt::commands::CapabilityProvider>(
 					context.set_option(name.into(), "true".into());
 				}
 			}
-			run(&context)
-				.await
-				.map_err(|error| CommandError::ExecutionError(error.to_string()))
+			let mut targets = vec![("default", url)];
+			for alias in cells {
+				targets.push((
+					alias,
+					prepared.settings::<SelectedDatabase>(Some(alias))?.url(),
+				));
+			}
+			for (alias, url) in targets {
+				context.set_option("database".into(), url);
+				run(&context).await.map_err(|error| {
+					CommandError::ExecutionError(format!("migration on {alias}: {error}"))
+				})?;
+			}
+			Ok(())
 		}
 		.await,
 	)

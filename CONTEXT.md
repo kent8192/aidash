@@ -393,6 +393,12 @@ _Avoid_: Enterprise (the license, not the Offering), single-tenant, private clou
 One running Aidash installation with its own identity, Deployment Key and database. It holds many Tenants and runs exactly one Offering.
 _Avoid_: node (now a Tenant's agent hub), instance, server, cluster
 
+**Cell**:
+A PostgreSQL group together with NATS and the workers that serve the Nodes placed there. Each Node lives in one Cell. Each Tenant has a home Cell for its shared data.
+
+**Cell Directory**:
+The Deployment-wide record of the home Cell of each Tenant and the Cell of each Node.
+
 **Node**:
 An agent hub inside one Tenant, with its own identity. Its agent and service subjects, Workspaces and Runs live in it, and all execution happens inside a Node. People are not owned by a Node: a user subject belongs to the Tenant and may work in any of its Nodes. A Node talks to any other Node, in the same Tenant, another Tenant or another Deployment, the same way: the receiver's authority decides. Across Tenants the receiving Node accepts only Nodes its Tenant Administrators registered; within one Tenant the Tenant's policy decides without registration. Every Tenant gets a default Node when it is created, and its Tenant Administrators may add more. An agent cannot create Nodes; a Subnode it creates is not a Node.
 _Avoid_: cluster node (a machine), Deployment, server, instance
