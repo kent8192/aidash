@@ -39,6 +39,24 @@ pub struct Notice {
 pub const CIRCULAR_WAIT: &str = "This ask would create a circular wait.";
 
 impl Work {
+	pub(super) fn is_empty(&self) -> bool {
+		self.pieces.is_empty() && self.waiting.is_empty()
+	}
+
+	/// Withdraw work involving a stopped Participant and release waits whose
+	/// last outstanding piece was withdrawn.
+	pub(super) fn withdraw(&mut self, id: &str) {
+		self.pieces
+			.retain(|p| p.holder != id && p.asker.as_deref() != Some(id));
+		self.waiting
+			.retain(|asker| self.pieces.iter().any(|p| p.asker.as_ref() == Some(asker)));
+		self.answers.retain(|asker, _| {
+			self.pieces
+				.iter()
+				.any(|p| p.asker.as_deref().unwrap_or_default() == asker)
+		});
+	}
+
 	/// Report cycles among actual outstanding asks after work changes hands.
 	pub fn wait_cycle(&self) -> Option<Vec<&str>> {
 		let participants: Vec<_> = self.waiting.iter().map(String::as_str).collect();

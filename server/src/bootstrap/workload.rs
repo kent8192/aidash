@@ -291,7 +291,18 @@ pub(crate) async fn wait_for_database(
 	}
 	let config = crate::config::Config::from_settings(settings)?;
 	let roots = super::build::current().migration_roots(&settings.core.base_dir);
-	wait_for_ledger(|| super::migrations::ledger_status(&config.database_url, &roots)).await
+	let cells = super::compatibility::cell_databases(settings, config.database_url)?;
+	wait_for_ledger(|| async {
+		for (alias, url) in &cells {
+			let status = super::migrations::ledger_status(url, &roots).await?;
+			if !matches!(status, super::migrations::LedgerStatus::Current) {
+				tracing::debug!(database = alias, "waiting for Cell database");
+				return Ok(status);
+			}
+		}
+		Ok(super::migrations::LedgerStatus::Current)
+	})
+	.await
 }
 
 async fn wait_for_ledger<F: Future<Output = Result<super::migrations::LedgerStatus>>>(

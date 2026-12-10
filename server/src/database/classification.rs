@@ -337,6 +337,7 @@ pub const TABLES: &[Table] = &[
 	// Node names are never reused and name the receiving Node's Tenant before
 	// any scope opens (#241)
 	table("identity", "node_names", DeploymentWide),
+	table("identity", "cell_directory_cells", DeploymentWide),
 	table("identity", "nodes", TenantOwned),
 	// Deletion history outlives Node data and is expired by the audit sweep.
 	audit("identity", "node_deletions"),

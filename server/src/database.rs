@@ -1,6 +1,7 @@
 //! Database-boundary compatibility for the pinned Reinhardt revision.
 pub mod admission;
 pub mod authority_change;
+pub(crate) mod cells;
 pub mod classification;
 pub(crate) mod fair_share;
 pub mod limits;

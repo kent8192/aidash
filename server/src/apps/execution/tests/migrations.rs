@@ -272,6 +272,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0251_invocation_unrecorded_state"),
 	("execution", "0252_task_layer_unsaved"),
 	("execution", "0253_inference_attempt_throttle"),
+	("execution", "0274_execution_cell_keys"),
 	("execution", "0284_workload_egress_credentials"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
@@ -474,6 +475,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0251_invocation_unrecorded_state"),
 	("execution", "0252_task_layer_unsaved"),
 	("execution", "0253_inference_attempt_throttle"),
+	("execution", "0274_execution_cell_keys"),
 	("execution", "0284_workload_egress_credentials"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
@@ -539,6 +541,8 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0133_disabled_preinstalled_tools"),
 	("identity", "0134_task_pod_capacity"),
 	("identity", "0135_topology_max_rounds"),
+	("identity", "0156_cell_directory"),
+	("identity", "0157_cell_names"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -659,6 +663,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0251_invocation_unrecorded_state"),
 	("execution", "0252_task_layer_unsaved"),
 	("execution", "0253_inference_attempt_throttle"),
+	("execution", "0274_execution_cell_keys"),
 	("execution", "0284_workload_egress_credentials"),
 ];
 
@@ -829,8 +834,14 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0117_merge_topology_and_memory_queries"]);
-	assert_eq!(head("identity"), ["0135_topology_max_rounds"]);
-	assert_eq!(head("execution"), ["0284_workload_egress_credentials"]);
+	assert_eq!(head("identity"), ["0157_cell_names"]);
+	assert_eq!(
+		head("execution"),
+		[
+			"0274_execution_cell_keys",
+			"0284_workload_egress_credentials"
+		]
+	);
 	assert_eq!(
 		head("knowledge"),
 		["0073_merge_topology_and_memory_learning"]
@@ -1030,6 +1041,211 @@ async fn fresh_database(
 		directory: temp_dir,
 		_container: container,
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell(
+	#[future] fresh_database: MigrationFixture,
+	#[future]
+	#[from(fresh_database)]
+	second: MigrationFixture,
+) {
+	let first = fresh_database.await;
+	let second = second.await;
+	let directory = first.directory.path();
+	let first_db =
+		postgres::prepare_database(&first.url, "cell_test", postgres::PgroongaRecovery::Off).await;
+	let second_db =
+		postgres::prepare_database(&second.url, "cell_test", postgres::PgroongaRecovery::Off).await;
+	let mut migrate = deployment_command(&first_db.owner_url, directory);
+	let second_url = reqwest::Url::parse(&second.url).unwrap();
+	let cell_settings = format!(
+		"[core.databases.cell_second]\nengine='postgresql'\nhost='{}'\nport={}\nname='cell_test'\nuser='{}'\npassword='{}'\n",
+		second_url.host_str().unwrap(),
+		second_url.port().unwrap(),
+		postgres::OWNER.0,
+		postgres::OWNER.1,
+	);
+	std::fs::write(directory.join("settings/container.toml"), cell_settings).unwrap();
+	let migrated = migrate.arg("migrate").output().await.unwrap();
+	assert!(
+		migrated.status.success(),
+		"{}",
+		String::from_utf8_lossy(&migrated.stderr)
+	);
+	for db in [&first_db, &second_db] {
+		let pool = PgPool::connect(&db.owner_url).await.unwrap();
+		let count: i64 = sqlx::query_scalar("SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='node_names' AND column_name='cell'")
+			.fetch_one(&pool).await.unwrap();
+		assert_eq!(count, 1);
+	}
+
+	let pool = PgPool::connect(&second_db.owner_url).await.unwrap();
+	let source_pool = PgPool::connect(&first_db.owner_url).await.unwrap();
+	let node = aidash_domain::nodes::NodeName::derived("cell-probe").to_string();
+	for db in [&pool, &source_pool] {
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(db)
+			.await
+			.unwrap();
+		sqlx::query("INSERT INTO tenants (name,label,created_at,created_by_kind) VALUES ('acme', 'Acme',now(),'deployment_administrator') ON CONFLICT DO NOTHING")
+			.execute(&mut *tx).await.unwrap();
+		sqlx::query("INSERT INTO node_names (name,tenant,created_at) VALUES ($1,'acme',now())")
+			.bind(&node)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&source_pool)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO authorization_bundles (tenant,revision,document) VALUES ('acme',1,$1) ON CONFLICT DO NOTHING")
+		.bind(json!({"tenant":"acme","subjects":{},"policies":[]})).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO nodes(name,tenant,label,is_default,created_at,created_by_kind) VALUES ($1,'acme','Source',false,now(),'deployment_administrator')")
+		.bind(&node).execute(&mut *tx).await.unwrap();
+	let space = Uuid::new_v4();
+	sqlx::query("INSERT INTO scratch_spaces(id,tenant,node,name,creator,state,is_default,created_at,last_used_at) VALUES ($1,'acme',$2,'Node Scratch Space','','active',true,now(),now())")
+		.bind(space).bind(&node).execute(&mut *tx).await.unwrap();
+	let thread = Uuid::new_v4();
+	sqlx::query("INSERT INTO threads(id,tenant,node,scratch_space_id,title,created_by,created_at,revision) VALUES ($1,'acme',$2,$3,'Cell copy','alice',now(),0)")
+		.bind(thread).bind(&node).bind(space).execute(&mut *tx).await.unwrap();
+	let task = Uuid::new_v4();
+	let run = Uuid::new_v4();
+	let bank = Uuid::new_v4();
+	let unit = Uuid::new_v4();
+	let pending = aidash_domain::run_state::encode(
+		&aidash_domain::run_state::RunState::Completed(aidash_domain::run_state::TerminalState {}),
+		&aidash_domain::run_state::RecoveryState::default(),
+	)
+	.unwrap();
+	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Finished','Cell probe','COMPLETED',1,'alice')")
+		.bind(task).bind(thread).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'fixture','1.0.0','COMPLETED',$6,1)")
+		.bind(run).bind(task).bind(thread).bind(&node).bind(format!("aidash://manage-fixture/{node}")).bind(pending).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO thread_queue_limits (tenant,thread_id,queue,max_concurrency,why_limit,revision,updated_by,updated_at) VALUES ('acme',$1,'big',2,'Renderer quota',1,'alice',now())")
+		.bind(thread).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO memory_banks (id,home,tenant,thread_id,revision) VALUES ($1,'aidash://manage-fixture','acme',$2,1)")
+		.bind(bank).bind(thread).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO memory_units (id,tenant,bank_id,revision,text,kind,learning,verification,entities,evidence,links,learned_at,updated_at,deleted,stale) VALUES ($1,'acme',$2,1,'cellverification','world','fact','supported','[]','[]','[]',now(),now(),false,false)")
+		.bind(unit).bind(bank).execute(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+
+	let command = |action: &str| {
+		let mut cmd = deployment_command(&first_db.owner_url, directory);
+		cmd.args([
+			action, "--tenant", "acme", "--node", &node, "--source", "default", "--target",
+			"second",
+		]);
+		if action == "stage-node-copy" {
+			cmd.arg("--writers-fenced");
+		}
+		cmd
+	};
+	for action in ["stage-node-copy", "stage-node-copy", "check-node-copy"] {
+		let output = command(action).output().await.unwrap();
+		assert!(
+			output.status.success(),
+			"{}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+		let report: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+			.unwrap()
+			.lines()
+			.filter_map(|line| serde_json::from_str(line).ok())
+			.collect();
+		for table in [
+			"threads",
+			"tasks",
+			"task_executions",
+			"thread_queue_limits",
+			"memory_units",
+		] {
+			let entry = report.iter().find(|entry| entry["table"] == table).unwrap();
+			assert_eq!(entry["source"]["rows"], 1, "{table}");
+			assert_eq!(entry["source"], entry["target"], "{table}");
+		}
+	}
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL enable_seqscan = off")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let search = "SELECT id FROM memory_units WHERE text &@ 'cellverification'";
+	let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {search}"))
+		.fetch_all(&mut *tx)
+		.await
+		.unwrap();
+	assert!(
+		plan.iter()
+			.any(|line| line.contains("memory_units_full_text")),
+		"{plan:?}"
+	);
+	let found: Vec<Uuid> = sqlx::query_scalar(search)
+		.fetch_all(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(found, [unit]);
+	let placement: (String, Uuid) =
+		sqlx::query_as("SELECT node, card_id FROM task_executions WHERE id=$1")
+			.bind(run)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+	assert_eq!(placement, (node.clone(), thread));
+	let changed = sqlx::query("UPDATE threads SET title='changed' WHERE id=$1")
+		.bind(thread)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(changed.rows_affected(), 1);
+	tx.commit().await.unwrap();
+	let check = command("check-node-copy").output().await.unwrap();
+	assert!(!check.status.success());
+	assert!(String::from_utf8_lossy(&check.stderr).contains("Node copy differs"));
+	sqlx::query("INSERT INTO cell_directory_cells VALUES ('east-1')")
+		.execute(&pool)
+		.await
+		.unwrap();
+	for invalid in ["", "Upper", "a.b", "-east", "east-", &"a".repeat(64)] {
+		let error = sqlx::query("INSERT INTO cell_directory_cells VALUES ($1)")
+			.bind(invalid)
+			.execute(&pool)
+			.await
+			.unwrap_err();
+		assert_eq!(
+			error.as_database_error().unwrap().code().as_deref(),
+			Some("23514")
+		);
+	}
+	let rename = sqlx::query("UPDATE cell_directory_cells SET name='west-1' WHERE name='east-1'")
+		.execute(&pool)
+		.await
+		.unwrap_err();
+	assert_eq!(
+		rename.as_database_error().unwrap().code().as_deref(),
+		Some("23514")
+	);
+	let removed = sqlx::query(
+		"DELETE FROM reinhardt_migrations WHERE app='identity' AND name='0157_cell_names'",
+	)
+	.execute(&pool)
+	.await
+	.unwrap();
+	assert_eq!(removed.rows_affected(), 1);
+	let mut server = deployment_command(&first_db.owner_url, directory);
+	let result = tokio::time::timeout(Duration::from_secs(60), server.arg("server").output())
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(!result.status.success());
+	let error = String::from_utf8_lossy(&result.stderr);
+	assert!(
+		error.contains("cell_second") && error.contains("1 migrations are not applied"),
+		"{error}"
+	);
 }
 
 #[rstest]
@@ -1316,6 +1532,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0251_invocation_unrecorded_state"),
 			("execution", "0252_task_layer_unsaved"),
 			("execution", "0253_inference_attempt_throttle"),
+			("execution", "0274_execution_cell_keys"),
 			("execution", "0284_workload_egress_credentials"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
@@ -3336,6 +3553,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0251_invocation_unrecorded_state"),
 			("execution", "0252_task_layer_unsaved"),
 			("execution", "0253_inference_attempt_throttle"),
+			("execution", "0274_execution_cell_keys"),
 			("execution", "0284_workload_egress_credentials"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
@@ -6208,6 +6426,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0251_invocation_unrecorded_state"),
 	("execution", "0252_task_layer_unsaved"),
 	("execution", "0253_inference_attempt_throttle"),
+	("execution", "0274_execution_cell_keys"),
 	("execution", "0284_workload_egress_credentials"),
 ];
 
@@ -6842,6 +7061,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0251_invocation_unrecorded_state"),
 			("execution", "0252_task_layer_unsaved"),
 			("execution", "0253_inference_attempt_throttle"),
+			("execution", "0274_execution_cell_keys"),
 			("execution", "0284_workload_egress_credentials"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
@@ -7043,6 +7263,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0251_invocation_unrecorded_state"),
 			("execution", "0252_task_layer_unsaved"),
 			("execution", "0253_inference_attempt_throttle"),
+			("execution", "0274_execution_cell_keys"),
 			("execution", "0284_workload_egress_credentials"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
@@ -7252,6 +7473,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0251_invocation_unrecorded_state"),
 			("execution", "0252_task_layer_unsaved"),
 			("execution", "0253_inference_attempt_throttle"),
+			("execution", "0274_execution_cell_keys"),
 			("execution", "0284_workload_egress_credentials"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
@@ -7905,6 +8127,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0251_invocation_unrecorded_state"),
 			("execution", "0252_task_layer_unsaved"),
 			("execution", "0253_inference_attempt_throttle"),
+			("execution", "0274_execution_cell_keys"),
 			("execution", "0284_workload_egress_credentials"),
 		])
 		.await;
@@ -8035,6 +8258,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0251_invocation_unrecorded_state"),
 			("execution", "0252_task_layer_unsaved"),
 			("execution", "0253_inference_attempt_throttle"),
+			("execution", "0274_execution_cell_keys"),
 			("execution", "0284_workload_egress_credentials"),
 		])
 		.await;
@@ -8147,6 +8371,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0251_invocation_unrecorded_state"),
 			("execution", "0252_task_layer_unsaved"),
 			("execution", "0253_inference_attempt_throttle"),
+			("execution", "0274_execution_cell_keys"),
 			("execution", "0284_workload_egress_credentials"),
 		])
 		.await;
@@ -8259,6 +8484,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0251_invocation_unrecorded_state"),
 			("execution", "0252_task_layer_unsaved"),
 			("execution", "0253_inference_attempt_throttle"),
+			("execution", "0274_execution_cell_keys"),
 			("execution", "0284_workload_egress_credentials"),
 		])
 		.await;
@@ -8483,6 +8709,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0251_invocation_unrecorded_state"),
 			("execution", "0252_task_layer_unsaved"),
 			("execution", "0253_inference_attempt_throttle"),
+			("execution", "0274_execution_cell_keys"),
 			("execution", "0284_workload_egress_credentials"),
 		])
 		.await;
@@ -8622,6 +8849,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0251_invocation_unrecorded_state"),
 			("execution", "0252_task_layer_unsaved"),
 			("execution", "0253_inference_attempt_throttle"),
+			("execution", "0274_execution_cell_keys"),
 			("execution", "0284_workload_egress_credentials"),
 		])
 		.await;
@@ -9290,6 +9518,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0251_invocation_unrecorded_state"),
 			("execution", "0252_task_layer_unsaved"),
 			("execution", "0253_inference_attempt_throttle"),
+			("execution", "0274_execution_cell_keys"),
 			("execution", "0284_workload_egress_credentials"),
 		])
 		.await;

@@ -17,23 +17,45 @@ pub async fn migrate(settings: &ProjectSettings) -> Result<()> {
 		&super::build::current().migration_roots(&settings.core.base_dir),
 	)?;
 	let mut context = CommandContext::default();
-	context.set_option("database".into(), config.database_url);
+
 	context.set_option(
 		"migrations-dir".into(),
 		tree.path().to_string_lossy().into_owned(),
 	);
-	super::migrations::run(&context).await
+	for (alias, url) in cell_databases(settings, config.database_url)? {
+		context.set_option("database".into(), url);
+		super::migrations::run(&context)
+			.await
+			.map_err(|error| Error::Unavailable(format!("migration on {alias}: {error}")))?;
+	}
+	Ok(())
 }
 
 /// Refuse to start against a database whose native history is not fully applied.
 pub async fn require_migrated(settings: &ProjectSettings) -> Result<()> {
 	let config = Config::from_settings(settings)?;
-	super::migrations::ledger_status(
-		&config.database_url,
-		&super::build::current().migration_roots(&settings.core.base_dir),
-	)
-	.await?
-	.require_current()
+	let roots = super::build::current().migration_roots(&settings.core.base_dir);
+	for (alias, url) in cell_databases(settings, config.database_url)? {
+		super::migrations::ledger_status(&url, &roots)
+			.await?
+			.require_current()
+			.map_err(|error| {
+				Error::Unavailable(format!("migration history on {alias}: {error}"))
+			})?;
+	}
+	Ok(())
+}
+
+pub(super) fn cell_databases(
+	settings: &ProjectSettings,
+	default_url: String,
+) -> Result<Vec<(&str, String)>> {
+	let databases = &settings.core.databases;
+	let mut cells = vec![("default", default_url)];
+	for alias in super::migrations::cell_aliases(databases.keys())? {
+		cells.push((alias, databases[alias].to_url()));
+	}
+	Ok(cells)
 }
 
 pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {

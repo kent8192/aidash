@@ -1,0 +1,547 @@
+//! The event stream of one Subnode (ADR 0197). The storage key scopes every
+//! sequence to that Subnode. A Card supplies the trace across all its streams.
+use super::{QueueItemSpec, Topology, team::Work, work_queue::*};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Event {
+	/// Authenticated local Task on Participant writes.
+	#[serde(default)]
+	pub sender_task: Option<Uuid>,
+	pub sequence: u64,
+	pub cause: Option<u64>,
+	pub dedup_key: String,
+	pub trace_id: Uuid,
+	pub at: DateTime<Utc>,
+	pub change: Change,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppliedTopology {
+	/// Agent, External Agent and explicit model references are exact id@version.
+	pub document: Topology,
+	pub conductor: Uuid,
+	pub links: BTreeMap<String, Uuid>,
+	pub limits: BTreeMap<String, u32>,
+	#[serde(default)]
+	pub bindings: BTreeMap<String, ParticipantBinding>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ParticipantBinding {
+	pub agent: crate::registry::EntityRef,
+	pub model: Option<crate::TaskModel>,
+	pub allowance: crate::subnodes::Allowance,
+	pub role_prompt: Option<crate::role_prompts::Pinned>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Member {
+	pub task: Uuid,
+	pub run: Option<Uuid>,
+	pub returned: bool,
+	pub pending: Vec<(Uuid, String)>,
+	pub receives_node_inputs: bool,
+	pub stopped: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Route {
+	Progress {
+		from: String,
+		result: String,
+		text: String,
+	},
+	TopologyRequested {
+		from: String,
+		message: Uuid,
+		reason: String,
+	},
+	NoteRead {
+		participant: String,
+	},
+	HandedOff {
+		text: String,
+	},
+	Asked {
+		from: String,
+		thread: String,
+		to: String,
+		text: String,
+	},
+	Passed {
+		from: String,
+		text: String,
+	},
+	Answered {
+		from: String,
+		node_task: Option<Uuid>,
+		text: String,
+	},
+	Note {
+		from: String,
+		thread: String,
+		named: Vec<String>,
+		text: String,
+	},
+	NodeBound {
+		participant: String,
+		task: Uuid,
+	},
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+	Completed {
+		summary: Option<String>,
+		acp: Option<AcpItemMetadata>,
+	},
+	Conflict(String),
+	Failed(String),
+	Retry(String),
+	SignIn {
+		profile: AcpProfileKey,
+		request_id: String,
+	},
+	Outage {
+		profile: AcpProfileKey,
+		reset_at: Option<String>,
+		reason: String,
+	},
+	Reconcile(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stop {
+	Item { queue: String, item: String },
+	Participant(String),
+	Subnode,
+	Parent,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+	MemberTaskEnded {
+		participant: String,
+		task: Uuid,
+	},
+	QueuesClosed {
+		reason: String,
+	},
+	TopologyApplied(Box<AppliedTopology>),
+	ParticipantJoined {
+		participant: String,
+		task: Uuid,
+	},
+	ParticipantLeft {
+		participant: String,
+	},
+	RunBound {
+		participant: String,
+		run: Uuid,
+	},
+	Woken {
+		participant: String,
+		pending: Option<(Uuid, String)>,
+		receives_node_inputs: bool,
+	},
+	Routed(Route),
+	Enqueued {
+		queue: String,
+		waiter: Option<String>,
+		wave: Option<String>,
+		items: Vec<QueueItemSpec>,
+	},
+	/// The batch selected by the queue policy, paired with fresh child Tasks.
+	Taken {
+		queue: String,
+		tasks: BTreeMap<String, Uuid>,
+		budget_refused: bool,
+	},
+	Settled {
+		queue: String,
+		item: String,
+		task: Uuid,
+		outcome: Outcome,
+	},
+	LimitChanged {
+		queue: String,
+		limit: Option<u32>,
+	},
+	Evaluated {
+		queue: String,
+		signals: ScalingSignals,
+		capacity_waiting: bool,
+	},
+	HoldReleased {
+		queue: String,
+		sign_in: bool,
+	},
+	Stopped {
+		scope: Stop,
+		reason: String,
+	},
+	NodeStopRequested {
+		task: Uuid,
+	},
+	NodeStopConfirmed {
+		task: Uuid,
+	},
+	Refused(Refusal),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+	Stopped,
+	StaleHolder,
+	Unlinked,
+	UnknownParticipant,
+	UnknownQueue,
+	UnknownItem,
+	DuplicateTask,
+	Ended,
+	UnresolvedVersion,
+	Invalid(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Queue {
+	pub state: WorkQueueState,
+	pub waiter: Option<String>,
+	pub capacity_waiting: bool,
+	pub last_evaluated_at: Option<DateTime<Utc>>,
+	pub settled_trees: Vec<(Uuid, DateTime<Utc>)>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct State {
+	pub sequence: u64,
+	pub revision: u64,
+	pub topology: Option<Box<AppliedTopology>>,
+	pub members: BTreeMap<String, Member>,
+	pub queues: BTreeMap<String, Queue>,
+	pub work: Work,
+	pub stopped: Option<String>,
+	pub inactive_participants: BTreeSet<String>,
+	pub pending_node_stops: BTreeSet<Uuid>,
+	pub node_tasks: BTreeMap<Uuid, String>,
+	pub used_tasks: BTreeSet<Uuid>,
+	pub started_at: Option<DateTime<Utc>>,
+	pub last_change_at: Option<DateTime<Utc>>,
+	pub seen: BTreeMap<String, u64>,
+	pub trace_id: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CostAttribution {
+	pub requester: String,
+	pub card: Uuid,
+	pub participant: String,
+	pub model: crate::registry::EntityRef,
+}
+
+mod queues;
+mod routing;
+
+use super::team::Notice;
+
+/// A writer keeps the sequence observed when its command was authorized.
+pub struct Command {
+	/// The initiating Task, retained across optimistic retries.
+	pub sender_task: Option<Uuid>,
+	pub expected_sequence: u64,
+	pub cause: Option<u64>,
+	pub dedup_key: String,
+	pub trace_id: Uuid,
+	pub at: DateTime<Utc>,
+	pub change: Change,
+}
+
+pub enum Decision {
+	Accepted { event: Event, notices: Vec<Notice> },
+	Refused { event: Event, reason: Refusal },
+	Duplicate,
+}
+
+/// The Topology is the last resolved document in state, or the document
+/// supplied by TopologyApplied. Refusals are appendable at the current head.
+pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
+	state.check_identity(command.trace_id, &command.dedup_key)?;
+	if state.seen.contains_key(&command.dedup_key) {
+		return Ok(Decision::Duplicate);
+	}
+	let mut event = Event {
+		sender_task: command.sender_task,
+		sequence: state
+			.sequence
+			.checked_add(1)
+			.ok_or_else(|| Refusal::Invalid("Sequence exhausted".into()))?,
+		cause: command.cause,
+		dedup_key: command.dedup_key,
+		trace_id: command.trace_id,
+		at: command.at,
+		change: command.change,
+	};
+	let result = if state.sequence != command.expected_sequence {
+		Err(Refusal::StaleHolder)
+	} else {
+		state
+			.authorize_sender(&event)
+			.and_then(|()| state.clone().transition(&event.change, event.at))
+	};
+	Ok(match result {
+		Ok(notices) => Decision::Accepted { event, notices },
+		Err(reason) => {
+			event.change = Change::Refused(reason.clone());
+			Decision::Refused { event, reason }
+		}
+	})
+}
+
+/// Replay a contiguous stream, accepting at-least-once delivery. A corrupt
+/// event or gap returns an error without exposing a partial state.
+pub fn fold<'a>(events: impl IntoIterator<Item = &'a Event>) -> Result<State, Refusal> {
+	let mut state = State::default();
+	for event in events {
+		state.append(event)?;
+	}
+	Ok(state)
+}
+
+impl State {
+	pub fn apply(&mut self, event: &Event) -> Result<(), Refusal> {
+		let mut next = self.clone();
+		next.append(event)?;
+		*self = next;
+		Ok(())
+	}
+
+	fn check_identity(&self, trace: Uuid, key: &str) -> Result<(), Refusal> {
+		if self.trace_id.is_some_and(|id| id != trace) || key.trim().is_empty() {
+			return Err(Refusal::Invalid(
+				"Expected the Card trace and a nonempty deduplication key".into(),
+			));
+		}
+		Ok(())
+	}
+
+	fn append(&mut self, event: &Event) -> Result<(), Refusal> {
+		self.check_identity(event.trace_id, &event.dedup_key)?;
+		if self.seen.get(&event.dedup_key) == Some(&event.sequence) {
+			return Ok(());
+		}
+		if self.sequence.checked_add(1) != Some(event.sequence)
+			|| self.seen.contains_key(&event.dedup_key)
+		{
+			return Err(Refusal::Invalid(
+				"Non-contiguous or conflicting Journal event".into(),
+			));
+		}
+		self.authorize_sender(event)?;
+		self.transition(&event.change, event.at)?;
+		self.trace_id = Some(event.trace_id);
+		self.sequence = event.sequence;
+		self.seen.insert(event.dedup_key.clone(), event.sequence);
+		Ok(())
+	}
+
+	pub fn finished(&self) -> bool {
+		self.work.is_empty()
+			&& self
+				.queues
+				.values()
+				.all(|q| q.state.items.values().all(|i| i.status.is_terminal()))
+	}
+
+	fn document(&self) -> Result<&Topology, Refusal> {
+		self.topology
+			.as_ref()
+			.map(|t| &t.document)
+			.ok_or(Refusal::Unlinked)
+	}
+
+	fn member(&mut self, id: &str) -> Result<&mut Member, Refusal> {
+		match self.members.get_mut(id) {
+			Some(m) if m.stopped => Err(Refusal::Stopped),
+			Some(m) => Ok(m),
+			None => Err(Refusal::UnknownParticipant),
+		}
+	}
+
+	fn reserve(&mut self, task: Uuid) -> Result<(), Refusal> {
+		self.used_tasks
+			.insert(task)
+			.then_some(())
+			.ok_or(Refusal::DuplicateTask)
+	}
+
+	fn transition(&mut self, change: &Change, now: DateTime<Utc>) -> Result<Vec<Notice>, Refusal> {
+		use Change::*;
+		match change {
+			Refused(_) => return Ok(vec![]),
+			MemberTaskEnded { participant, task } => {
+				let m = self
+					.members
+					.get_mut(participant)
+					.ok_or(Refusal::UnknownParticipant)?;
+				if m.task != *task {
+					return Err(Refusal::StaleHolder);
+				}
+				m.stopped = true;
+				m.pending.clear();
+				self.inactive_participants.insert(participant.clone());
+				self.work.withdraw(participant);
+			}
+			QueuesClosed { reason } => {
+				for q in self.queues.values_mut() {
+					q.state.close(reason);
+				}
+			}
+			NodeStopRequested { task } | NodeStopConfirmed { task } => {
+				if !self.node_tasks.contains_key(task) {
+					return Err(Refusal::UnknownItem);
+				}
+				if matches!(change, NodeStopRequested { .. }) {
+					self.pending_node_stops.insert(*task);
+				} else {
+					self.pending_node_stops.remove(task);
+					self.node_tasks.remove(task);
+				}
+			}
+			_ if self.stopped.is_some() => return Err(Refusal::Stopped),
+			TopologyApplied(applied) => self.replace(applied, now)?,
+			ParticipantJoined { participant, task } => {
+				if !self
+					.document()?
+					.participants
+					.iter()
+					.any(|p| p.id() == participant)
+				{
+					return Err(Refusal::Unlinked);
+				}
+				if self.members.contains_key(participant) {
+					return Err(Refusal::Invalid("Participant already joined".into()));
+				}
+				self.reserve(*task)?;
+				self.inactive_participants.remove(participant);
+				self.members.insert(
+					participant.clone(),
+					Member {
+						task: *task,
+						run: None,
+						returned: false,
+						pending: vec![],
+						receives_node_inputs: false,
+						stopped: false,
+					},
+				);
+			}
+			ParticipantLeft { participant } => {
+				if self.work.unfinished(participant) {
+					return Err(Refusal::Invalid("Participant has unfinished work".into()));
+				}
+				self.inactive_participants.insert(participant.clone());
+				self.members
+					.remove(participant)
+					.ok_or(Refusal::UnknownParticipant)?;
+			}
+			RunBound { participant, run } => {
+				let m = self.member(participant)?;
+				if m.run.is_some() {
+					return Err(Refusal::StaleHolder);
+				}
+				m.run = Some(*run);
+				m.pending.clear();
+			}
+			Woken {
+				participant,
+				pending,
+				receives_node_inputs,
+			} => {
+				let m = self.member(participant)?;
+				m.returned = false;
+				m.receives_node_inputs |= receives_node_inputs;
+				if let Some(message) = pending {
+					m.pending.push(message.clone());
+				}
+			}
+			Routed(route) => return self.route(route, now),
+			Stopped { scope, reason } => self.stop(scope, reason)?,
+			_ => self.queue_change(change, now)?,
+		}
+		Ok(vec![])
+	}
+
+	fn stop(&mut self, scope: &Stop, reason: &str) -> Result<(), Refusal> {
+		match scope {
+			Stop::Parent | Stop::Subnode => {
+				self.stopped = Some(reason.into());
+				self.work = Work::default();
+				for m in self.members.values_mut() {
+					m.stopped = true;
+					m.pending.clear();
+				}
+				for q in self.queues.values_mut() {
+					q.state.close(reason);
+				}
+				self.pending_node_stops
+					.extend(self.node_tasks.keys().copied());
+			}
+			Stop::Participant(id) => {
+				if !self.document()?.participants.iter().any(|p| p.id() == id) {
+					return Err(Refusal::UnknownParticipant);
+				}
+				self.inactive_participants.insert(id.clone());
+				if let Some(m) = self.members.get_mut(id) {
+					for queue in self.queues.values_mut() {
+						for item in
+							queue.state.items.values_mut().filter(|i| {
+								i.source_task_id == Some(m.task) && !i.status.is_terminal()
+							}) {
+							item.status = QueueItemStatus::Cancelled;
+							item.error = Some(reason.into());
+						}
+					}
+					m.stopped = true;
+					m.pending.clear();
+				}
+				self.work.withdraw(id);
+				self.pending_node_stops.extend(
+					self.node_tasks
+						.iter()
+						.filter_map(|(k, v)| (v == id).then_some(*k)),
+				);
+				let slots = super::team::queued_slots(self.document()?);
+				for slot in slots.into_iter().filter(|s| s.members.contains(id)) {
+					if let Some(q) = self.queues.get_mut(&slot.queue) {
+						q.state.close(reason);
+					}
+				}
+			}
+			Stop::Item { queue, item } => {
+				let i = self
+					.queues
+					.get_mut(queue)
+					.ok_or(Refusal::UnknownQueue)?
+					.state
+					.items
+					.get_mut(item)
+					.ok_or(Refusal::UnknownItem)?;
+				if i.status.is_terminal() {
+					return Err(Refusal::Ended);
+				}
+				i.status = QueueItemStatus::Cancelled;
+				i.error = Some(reason.into());
+			}
+		}
+		Ok(())
+	}
+}

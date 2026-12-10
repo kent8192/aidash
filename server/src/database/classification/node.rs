@@ -263,6 +263,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "mcp_authorization_requests"
 		| "mcp_refresh_credentials"
 		| "mcp_sessions"
+		| "cell_directory_cells"
 		| "node_names"
 		| "identity_tenant_approval_settings"
 		| "personal_tenants"

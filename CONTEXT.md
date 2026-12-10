@@ -393,6 +393,12 @@ _Avoid_: Enterprise (the license, not the Offering), single-tenant, private clou
 One running Aidash installation with its own identity, Deployment Key and database. It holds many Tenants and runs exactly one Offering.
 _Avoid_: node (now a Tenant's agent hub), instance, server, cluster
 
+**Cell**:
+A PostgreSQL group together with NATS and the workers that serve the Nodes placed there. Each Node lives in one Cell. Each Tenant has a home Cell for its shared data.
+
+**Cell Directory**:
+The Deployment-wide record of the home Cell of each Tenant and the Cell of each Node.
+
 **Node**:
 An agent hub inside one Tenant, with its own identity. Its agent and service subjects, Workspaces and Runs live in it, and all execution happens inside a Node. People are not owned by a Node: a user subject belongs to the Tenant and may work in any of its Nodes. A Node talks to any other Node, in the same Tenant, another Tenant or another Deployment, the same way: the receiver's authority decides. Across Tenants the receiving Node accepts only Nodes its Tenant Administrators registered; within one Tenant the Tenant's policy decides without registration. Every Tenant gets a default Node when it is created, and its Tenant Administrators may add more. An agent cannot create Nodes; a Subnode it creates is not a Node.
 _Avoid_: cluster node (a machine), Deployment, server, instance
@@ -1208,12 +1214,15 @@ _Avoid_: Workspace, goal, project
 The team that carries out a Task, with Participants linked by Threads as its Topology specifies. Under ADR 0177, each Task with its own deliverable and completion criteria can have its own team, including within a larger Root Task. The Conductor stands outside the team and creates or changes it. It has no leader. An Agent Participant uses the capabilities of its Agent version under the authority inherited from the requester. It is not a Node: it has no identity or address of its own.
 _Avoid_: team (unqualified), sub-Node, child Node, Crew
 
+**Subnode Journal** (ADR 0197):
+The ordered history of one Subnode. It records who joined or left, how work moved and ended, which Topology applied, and which requests the team refused. The Task Plan reads the team's progress from that history.
+
 **Topology** (from stage 1 for one Agent; star and chain from stage 2; the other shapes, compositions, and Work Queues from stage 3; ADR 0193):
 The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, its Entry Points and Exit Points, and any Work Queues bound inside its shape with matching `load_balancing` declarations. The Conductor writes it as one document, which names a shape and also writes the structure out, and the host validates the whole document.
 _Avoid_: shape (one part of it), team structure, Graph View (the picture of it), Cluster Node topology
 
 **Work Queue** (ADR 0193, #1403):
-A named queue bound to a position in a Topology's shape whose structured Task items run as independent child Tasks. It is not a shape: it appears only as the value of `parallel` or as a `star` spoke, and the structure is the shape around it. Its concurrency grows with healthy model responses and shrinks on congestion signals, never on how items turn out. Each item succeeds when its Goal is met, taken from the item's own Completion Criteria or else the queue's, and completed items Fold their Task Layers before a combined manifest returns. A stopped Card's queues close and dispatch nothing new.
+A named queue bound to a position in a Topology's shape whose structured Task items run as independent child Tasks. It is not a shape: it appears only as the value of `parallel` or as a `star` spoke, and the structure is the shape around it. Its concurrency grows with healthy model responses and shrinks on congestion signals, never on how items turn out. Each item succeeds when its Goal is met, taken from the item's own Completion Criteria or else the queue's, and completed items Fold their Task Layers before a combined manifest returns. A stopped Subnode's queues close and dispatch nothing new.
 _Avoid_: Worker Pool, Batch, Job Queue
 
 **External Agent** (the ACP delegation ADR proposed in #1321, ADR 0193):
