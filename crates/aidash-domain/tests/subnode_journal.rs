@@ -83,7 +83,9 @@ fn setup(count: usize) -> (State, Vec<Event>) {
 			},
 		));
 	}
-	events.push(accept(&mut state, enqueue(0, count)));
+	if count != 0 {
+		events.push(accept(&mut state, enqueue(0, count)));
+	}
 	(state, events)
 }
 fn enqueue(first: usize, count: usize) -> Change {

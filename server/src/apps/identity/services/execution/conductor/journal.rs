@@ -276,16 +276,19 @@ pub(crate) async fn record_spend(
 			.scalar_one(&mut *tx)
 			.await?
 		};
-		work_queues::deliver_notice_in(
-			store,
-			tx,
-			source,
-			id,
-			&notice.messages.join("\n\n"),
-			format!("team-notice:send-hold:{thread}:{}", event.sequence),
-			state.cause_at(event.sequence),
-		)
-		.await?;
+		let key = format!("team-notice:send-hold:{thread}:{}", event.sequence);
+		let cause = state.cause_at(event.sequence);
+		let content = notice.messages.join("\n\n");
+		if crate::apps::execution::services::input_ledger::closing(&conductor) {
+			// A late provider report still contributes spend. The notice remains
+			// on the Thread if the original Conductor Run has already ended.
+			crate::apps::workspaces::models::Message::append_caused(
+				&mut *tx, source, "system", &content, &key, None, cause,
+			)
+			.await?;
+		} else {
+			work_queues::deliver_notice_in(store, tx, source, id, &content, key, cause).await?;
+		}
 	}
 	Ok(())
 }
