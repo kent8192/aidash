@@ -538,39 +538,82 @@ impl DefinitionWriter for Writer {
 		let key = (entry.id.clone(), entry.version.clone());
 		Ok(self.entries.insert(key, entry.clone()).is_none())
 	}
+	async fn replace_system_definition(&mut self, entry: &Entry) -> Result<()> {
+		self.insert_definition(entry).await.map(|_| ())
+	}
 }
 
-#[rstest::rstest]
-#[case::pdf(false)]
-#[case::drive_snapshots(true)]
 #[tokio::test]
-async fn seeding_preserves_both_existing_file_reader_declarations(#[case] snapshots: bool) {
+async fn seeding_overwrites_a_system_declaration_whose_bytes_differ() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
-	let saved = pdf_reader_declaration(&validation, NODE, snapshots).unwrap();
+	let current = entries(&validation, NODE)
+		.unwrap()
+		.into_iter()
+		.find(|entry| entry.id == "aidash.file_read")
+		.unwrap();
+	let mut stale = current.clone();
+	stale
+		.description
+		.insert("en".into(), "Text from an older build".into());
 	let mut writer = Writer::default();
-	writer.insert_definition(&saved).await.unwrap();
+	writer.insert_definition(&stale).await.unwrap();
 
 	seed(&mut writer, &validation, NODE).await.unwrap();
 
 	assert_eq!(
-		writer.definition(&saved.id, &saved.version).await.unwrap(),
-		saved
+		writer
+			.definition(&current.id, &current.version)
+			.await
+			.unwrap(),
+		current
 	);
-	assert!(
-		pinned_declarations(&validation, NODE)
-			.unwrap()
-			.any(|candidate| candidate == saved)
-	);
+}
 
-	let mut changed = saved;
-	changed
-		.description
-		.insert("en".into(), "Unknown declaration".into());
-	writer.insert_definition(&changed).await.unwrap();
+#[tokio::test]
+async fn seeding_replaces_an_old_file_reader_variant_with_the_builds() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let current = pdf_reader_declaration(&validation, NODE).unwrap();
+	let mut variant = current.clone();
+	variant.schema["properties"]["pin_snapshot"] = json!({"type":"string"});
+	let mut writer = Writer::default();
+	writer.insert_definition(&variant).await.unwrap();
+
+	seed(&mut writer, &validation, NODE).await.unwrap();
+
+	assert_eq!(
+		writer
+			.definition(&current.id, &current.version)
+			.await
+			.unwrap(),
+		current
+	);
+}
+
+#[tokio::test]
+async fn a_writer_that_serves_tenant_registration_refuses_to_replace_bytes() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let entry = entries(&validation, NODE).unwrap().remove(0);
+	let mut scope = ImmutableWriter(Writer::default());
+
 	assert!(matches!(
-		seed(&mut writer, &validation, NODE).await,
+		scope.replace_system_definition(&entry).await,
 		Err(crate::Error::Conflict(_))
 	));
+}
+
+/// Keeps the port's default `replace_system_definition`, as Tenant registration does.
+struct ImmutableWriter(Writer);
+#[async_trait::async_trait]
+impl DefinitionLookup for ImmutableWriter {
+	async fn definition(&mut self, id: &str, version: &str) -> Result<Entry> {
+		self.0.definition(id, version).await
+	}
+}
+#[async_trait::async_trait]
+impl DefinitionWriter for ImmutableWriter {
+	async fn insert_definition(&mut self, entry: &Entry) -> Result<bool> {
+		self.0.insert_definition(entry).await
+	}
 }
 
 #[tokio::test]
@@ -631,16 +674,20 @@ async fn seeding_adds_the_default_embedding_to_every_registry_and_repeats_safely
 	assert!(seeded > entries(&validation, NODE).unwrap().len());
 	seed(&mut writer, &validation, NODE).await.unwrap();
 	assert_eq!(writer.entries.len(), seeded);
-	// Another document under the same identity is a conflict, not a replacement.
-	let mut changed = embedding;
+	// Another document under the same identity is replaced by the build's.
+	let mut changed = embedding.clone();
 	changed.description.insert("en".into(), "Other".into());
 	writer
 		.entries
 		.insert((changed.id.clone(), changed.version.clone()), changed);
-	assert!(matches!(
-		seed(&mut writer, &validation, NODE).await,
-		Err(crate::Error::Conflict(_))
-	));
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	assert_eq!(
+		writer
+			.definition(&embedding.id, &embedding.version)
+			.await
+			.unwrap(),
+		embedding
+	);
 }
 
 #[tokio::test]

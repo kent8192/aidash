@@ -451,7 +451,10 @@ async fn preview_mode(
 	.await
 }
 
-/// System visibility verifies the exact Node-owned bytes and grants no resource permission.
+/// System visibility returns this build's declaration and grants no resource
+/// permission. The stored row must exist, but its bytes are not compared: the
+/// running build owns its system declarations (ADR 0200), so during a rolling
+/// deploy each server serves its own text.
 pub(crate) async fn system_definition(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	node: &str,
@@ -467,18 +470,14 @@ pub(crate) async fn system_definition(
 	if expected.is_empty() {
 		return Err(crate::Error::Forbidden);
 	}
-	let saved = crate::apps::registry::models::transaction_records::definition(
+	crate::apps::registry::models::transaction_records::definition(
 		tx,
 		&reference.id,
 		&reference.version,
 	)
 	.await?;
-	let entry: aidash_domain::registry::Entry = serde_json::from_value(saved.metadata.0)?;
-	if !expected.contains(&entry) {
-		return Err(crate::Error::Conflict(format!(
-			"system declaration bytes changed for {}@{}",
-			reference.id, reference.version
-		)));
-	}
-	Ok(entry)
+	Ok(expected
+		.into_iter()
+		.next()
+		.expect("a non-empty list of system declarations has a first"))
 }

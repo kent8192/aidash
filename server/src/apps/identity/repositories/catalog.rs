@@ -338,22 +338,22 @@ async fn system_document(access: &mut Access, reference: &EntityRef) -> Result<V
 	if expected.is_empty() {
 		return Err(crate::Error::Forbidden);
 	}
-	let entry: Entry = if let Some(entry) = access.state_definition(reference) {
-		entry?
+	// The row must exist, but this build's declaration is the one served: the
+	// running build owns its system declarations (ADR 0200).
+	if let Some(stored) = access.state_definition(reference) {
+		stored?;
 	} else {
-		let stored = crate::apps::registry::models::transaction_records::definition(
+		crate::apps::registry::models::transaction_records::definition(
 			&mut **access.tx,
 			&reference.id,
 			&reference.version,
 		)
 		.await?;
-		serde_json::from_value(stored.metadata.0)?
-	};
-	if !expected.contains(&entry) {
-		return Err(crate::Error::Conflict(
-			"system declaration bytes differ from admitted Node composition".into(),
-		));
 	}
+	let entry = expected
+		.into_iter()
+		.next()
+		.expect("a non-empty list of system declarations has a first");
 	Ok(serde_json::to_value(entry)?)
 }
 #[async_trait]

@@ -285,26 +285,17 @@ pub fn legacy_file_entries(validation: &DefinitionValidation, node: &str) -> Res
 			scopes.retain(|scope| scope != "reference_documents");
 		}
 	}
-	old.push(pdf_reader_declaration(validation, node, false)?);
+	old.push(pdf_reader_declaration(validation, node)?);
 	Ok(old)
 }
 
-fn pdf_reader_declaration(
-	validation: &DefinitionValidation,
-	node: &str,
-	drive_snapshots: bool,
-) -> Result<Entry> {
+fn pdf_reader_declaration(validation: &DefinitionValidation, node: &str) -> Result<Entry> {
 	let mut reader = entries(validation, node)?
 		.into_iter()
 		.find(|entry| entry.id == "aidash.file_read")
 		.ok_or_else(|| crate::Error::Invalid("missing file_read declaration".into()))?;
 	reader.version = "1.2.0".into();
-	let snapshot_description = if drive_snapshots {
-		" Set pin_snapshot to pin its version for this Run, or snapshot_prefix to read the pinned directory manifest. Drive reads track files, absence and requested prefix membership for publication."
-	} else {
-		""
-	};
-	reader.description.insert("en".into(), format!("Read authorized text or metadata. Give file_id for a Reference file, or path for a file relative to the Scratch Space root. Give scope=reference_documents with a file_id from your Reference Documents' table of contents to read one of them. Use drive={{node,path,version?}} to read a Drive file.{snapshot_description} Continue text reads with next_offset. Use model_input to select a Scratch Space image, or use it with the exact digest of a Reference or Drive file. Use page_image with page (counted from 1) to see one page of a PDF Reference file, Reference Document or Drive file as an image in the next inference, for pages whose text is missing or whose layout matters."));
+	reader.description.insert("en".into(), "Read authorized text or metadata. Give file_id for a Reference file, or path for a file relative to the Scratch Space root. Give scope=reference_documents with a file_id from your Reference Documents' table of contents to read one of them. Use drive={node,path,version?} to read a Drive file. Continue text reads with next_offset. Use model_input to select a Scratch Space image, or use it with the exact digest of a Reference or Drive file. Use page_image with page (counted from 1) to see one page of a PDF Reference file, Reference Document or Drive file as an image in the next inference, for pages whose text is missing or whose layout matters.".into());
 	if let Some(props) = reader
 		.schema
 		.get_mut("properties")
@@ -312,10 +303,8 @@ fn pdf_reader_declaration(
 	{
 		props.remove("visual");
 		props.remove("attachment_id");
-		if !drive_snapshots {
-			props.remove("pin_snapshot");
-			props.remove("snapshot_prefix");
-		}
+		props.remove("pin_snapshot");
+		props.remove("snapshot_prefix");
 		if let Some(page) = props.get_mut("page") {
 			page["description"] =
 				json!("With representation=page_image: the PDF page to draw, counted from 1.");
@@ -623,7 +612,6 @@ pub fn pinned_declarations(
 		.chain(legacy_agent_discovery_entries(validation, node)?)
 		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
-		.chain([pdf_reader_declaration(validation, node, true)?])
 		.chain(pre_scratch_entries(validation, node)?))
 }
 
@@ -736,7 +724,8 @@ fn tenant_default_embedding() -> Result<Entry> {
 }
 
 /// Seeds the Tenant's built-in definitions and the groups the Deployment offers
-/// for Tenant approval. The caller owns one transaction. Conflicting bytes fail.
+/// for Tenant approval. The caller owns one transaction. A stored system
+/// declaration whose bytes differ from this build's is overwritten (ADR 0200).
 pub async fn seed(
 	scope: &mut dyn DefinitionWriter,
 	validation: &DefinitionValidation,
@@ -777,10 +766,6 @@ pub async fn seed(
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
 		.chain(preinstalled_entries(validation, node)?)
 		.collect();
-	// Task Execution Pods extended file_read 1.2.0 before the document
-	// reader advanced the version. Existing Registries can contain either
-	// exact declaration for 1.2.0.
-	let pdf_reader_with_snapshots = pdf_reader_declaration(validation, node, true)?;
 	for entry in dependencies_first(entries, node) {
 		// Keep the historical declaration resolvable, and wait for official
 		// documentation before installing this experimental provider tool.
@@ -795,19 +780,18 @@ pub async fn seed(
 		// Restart may precede recovery of a prepared transaction. Even an
 		// INSERT that does nothing takes Registry's statement-level write guard.
 		match scope.definition(&entry.id, &entry.version).await {
-			Ok(saved)
-				if saved == entry
-					|| (entry.id == "aidash.file_read"
-						&& entry.version == "1.2.0"
-						&& saved == pdf_reader_with_snapshots) =>
-			{
-				continue;
-			}
+			Ok(saved) if saved == entry => continue,
 			Ok(_) => {
-				return Err(crate::Error::Conflict(format!(
-					"system declaration bytes changed for {}@{}",
-					entry.id, entry.version
-				)));
+				// The running build owns its system declarations (ADR 0200). An
+				// older build, a newer build or an edit without a version bump
+				// left other bytes behind; this build's bytes replace them.
+				tracing::warn!(
+					id = %entry.id,
+					version = %entry.version,
+					"system declaration differs from this build; overwriting it with the build's bytes"
+				);
+				scope.replace_system_definition(&entry).await?;
+				continue;
 			}
 			Err(crate::Error::NotFound(_)) => {}
 			Err(error) => return Err(error),
