@@ -4923,6 +4923,46 @@ class StartupAdmissionTest(unittest.TestCase):
         self.assertTrue(runner.execution_pods.admitted)
         self.assertEqual(probe.delete.call_count, 2)
 
+    def test_a_transient_admission_failure_is_probed_again_with_backoff(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from control import Runner
+
+        runner = object.__new__(Runner)
+        runner.config = {'image': 'image@sha256:' + 'a' * 64}
+        runner.execution_pods = SimpleNamespace(config={'enabled': True, 'image_source': 'nodeCache'},
+                                                admitted=False, sweep_canaries=Mock())
+        runner.task_pods = Mock()
+        runner.task_pods.deadlines = {}
+        probe = runner.task_pods.controller.return_value
+        unreachable = RuntimeError('Network isolation probe failed: egress gateway is unreachable')
+        # Startup fails three times in a row, the first retry fails again, then the gateway is up.
+        probe.ensure.side_effect = [unreachable] * 6 + [{}]
+        with patch('control.time.sleep'):
+            runner.activate_execution_pods()
+        self.assertFalse(runner.task_admission_waiting)
+        self.assertFalse(runner.execution_pods.admitted)
+        self.assertIn('egress gateway is unreachable', runner.execution_pods.admission_error)
+        with patch('control.time.sleep') as sleep:
+            runner.retry_task_admission()
+        self.assertTrue(runner.execution_pods.admitted)
+        self.assertIsNone(runner.execution_pods.admission_error)
+        # Retry pauses back off (10 s, then 20 s); the in-probe 10 s pauses are unchanged.
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [10, 10, 10, 20])
+
+    def test_admission_retry_stops_when_execution_pods_are_disabled(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from control import Runner
+
+        runner = object.__new__(Runner)
+        runner.execution_pods = SimpleNamespace(config={'enabled': False}, admitted=False)
+        runner.activate_execution_pods = Mock()
+        with patch('control.time.sleep') as sleep:
+            runner.retry_task_admission()
+        sleep.assert_not_called()
+        runner.activate_execution_pods.assert_not_called()
+
     def test_self_test_enables_only_after_success_and_cleanup(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
