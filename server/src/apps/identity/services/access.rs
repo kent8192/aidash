@@ -492,6 +492,16 @@ impl Access {
 		}
 	}
 
+	/// A producer's private discovery only rechecks under its own Run authority.
+	pub(crate) fn checks_own_discovery(&self, run: Uuid) -> bool {
+		self.discovery_reader() == Some(DecisionOwner::Run(run))
+	}
+
+	fn discovery_reader(&self) -> Option<DecisionOwner> {
+		self.recheck_owner
+			.or_else(|| self.read_run.map(DecisionOwner::Run))
+	}
+
 	/// The scope of every transaction this authority opens: its subject's Tenant.
 	pub(crate) fn tenancy(&self) -> Result<aidash_application::tenancy::TenancyScope> {
 		self.identity.tenancy()
@@ -510,7 +520,11 @@ impl Access {
 	// thread context. Never reuse a read decision from its earlier authority.
 	pub(crate) fn authority_context(&self) -> String {
 		crate::registry::digest(
-			&json!({"subjects":self.subjects,"context":self.context,"environment":self.environment}),
+			&json!({"subjects":self.subjects,"context":self.context,"environment":self.environment,
+			"discovery_reader":self.discovery_reader().and_then(|owner| match owner {
+				DecisionOwner::Run(run) => Some(run),
+				DecisionOwner::RemoteGrant(_) => None,
+			})}),
 		)
 	}
 	pub(crate) fn catalog_admission(

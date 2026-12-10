@@ -111,6 +111,8 @@ pub struct Search {
 	pub language: Option<String>,
 	pub tag: Option<String>,
 	pub model: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub skill: Option<String>,
 }
 
 impl SkillFile {
@@ -174,15 +176,22 @@ impl Search {
 				.model
 				.as_ref()
 				.is_none_or(|s| e.config.pointer("/model/id").and_then(Value::as_str) == Some(s))
-			&& self.query.as_ref().is_none_or(|s| {
-				let s = s.to_lowercase();
-				e.id.to_lowercase().contains(&s)
-					|| (e.kind == "topology" && topology_reason_matches(&e.config, &s))
-					|| e.name
-						.values()
-						.chain(e.description.values())
-						.any(|v| v.to_lowercase().contains(&s))
-			})
+			&& self.skill.as_ref().is_none_or(|skill| {
+				e.config["bindings"].as_array().is_some_and(|bindings| {
+					bindings.iter().any(|binding| {
+						binding["kind"] == "skill"
+							&& binding["target"]["id"].as_str() == Some(skill.as_str())
+					})
+				})
+			}) && self.query.as_ref().is_none_or(|s| {
+			let s = s.to_lowercase();
+			e.id.to_lowercase().contains(&s)
+				|| (e.kind == "topology" && topology_reason_matches(&e.config, &s))
+				|| e.name
+					.values()
+					.chain(e.description.values())
+					.any(|v| v.to_lowercase().contains(&s))
+		})
 	}
 }
 

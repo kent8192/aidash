@@ -45,36 +45,18 @@ pub(crate) async fn discover_from(
 	search: &Search,
 	target: Option<&NodeAddress>,
 ) -> Result<Discovery> {
-	let scope = target.map_or(DiscoveryScope::All, DiscoveryScope::Node);
-	discover_scoped(f, access, node, search, scope, true).await
+	discover_scoped(f, access, node, search, target, Caller::Subject).await
 }
 
-pub(crate) async fn discover_local(
+/// A Conductor searches its own Node and routed Nodes unless it names one.
+pub(crate) async fn discover_conductor(
 	f: &Federation,
 	access: &mut Access,
 	node: Option<NodeName>,
 	search: &Search,
+	target: Option<&NodeAddress>,
 ) -> Result<Discovery> {
-	discover_scoped(f, access, node, search, DiscoveryScope::Local, true).await
-}
-
-/// An explicitly addressed sibling uses the Tenant's current Catalog.
-pub(crate) async fn discover_conductor_target(
-	f: &Federation,
-	access: &mut Access,
-	node: Option<NodeName>,
-	search: &Search,
-	target: &NodeAddress,
-) -> Result<Discovery> {
-	discover_scoped(
-		f,
-		access,
-		node,
-		search,
-		DiscoveryScope::ConductorNode(target),
-		true,
-	)
-	.await
+	discover_scoped(f, access, node, search, target, Caller::Conductor).await
 }
 
 /// Check the single exact Agent named in a Topology. This admission check does
@@ -95,8 +77,8 @@ pub(crate) async fn visible_agent(
 		access,
 		Some(node),
 		&search,
-		DiscoveryScope::Node(target),
-		false,
+		Some(target),
+		Caller::Topology,
 	)
 	.await?;
 	Ok(result
@@ -105,11 +87,11 @@ pub(crate) async fn visible_agent(
 		.any(|found| found.entity.id == agent.id && found.entity.version == agent.version))
 }
 
-enum DiscoveryScope<'a> {
-	All,
-	Local,
-	Node(&'a NodeAddress),
-	ConductorNode(&'a NodeAddress),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caller {
+	Subject,
+	Conductor,
+	Topology,
 }
 
 async fn discover_scoped(
@@ -117,8 +99,8 @@ async fn discover_scoped(
 	access: &mut Access,
 	node: Option<NodeName>,
 	search: &Search,
-	scope: DiscoveryScope<'_>,
-	track: bool,
+	target: Option<&NodeAddress>,
+	caller: Caller,
 ) -> Result<Discovery> {
 	let mut query = search.clone();
 	query.kind = Some("agent".into());
@@ -131,8 +113,7 @@ async fn discover_scoped(
 	let sending = routes::sending_node(&mut *access.tx, &sender).await?;
 	access.use_node(sending.clone()).await?;
 	let own = f.config.deployment.node(sending);
-	let local = if !matches!(scope, DiscoveryScope::Node(target) | DiscoveryScope::ConductorNode(target) if target != &own)
-	{
+	let local = if target.is_none_or(|target| target == &own) {
 		catalog::list_in(access, &query).await?
 	} else {
 		Vec::new()
@@ -150,20 +131,13 @@ async fn discover_scoped(
 	};
 	// Configuration changes wait for this admitted read: the routes are held
 	// with a shared lock until the authority transaction ends.
-	let routes = match scope {
-		DiscoveryScope::Local => Vec::new(),
-		DiscoveryScope::Node(target) | DiscoveryScope::ConductorNode(target) if target == &own => {
-			Vec::new()
-		}
-		DiscoveryScope::Node(target) | DiscoveryScope::ConductorNode(target) => {
-			routes::route(&mut *access.tx, &f.config.deployment, &sender, target, true)
-				.await?
-				.into_iter()
-				.collect()
-		}
-		DiscoveryScope::All => {
-			routes::all(&mut *access.tx, &f.config.deployment, &sender, true).await?
-		}
+	let routes = match target {
+		Some(target) if target == &own => Vec::new(),
+		Some(target) => routes::route(&mut *access.tx, &f.config.deployment, &sender, target, true)
+			.await?
+			.into_iter()
+			.collect(),
+		None => routes::all(&mut *access.tx, &f.config.deployment, &sender, true).await?,
 	};
 	let mut targets = vec![];
 	let mut responses_from_catalog = Vec::new();
@@ -182,7 +156,7 @@ async fn discover_scoped(
 			.await?
 			{
 				same_tenant.insert(target.clone());
-				if matches!(scope, DiscoveryScope::ConductorNode(_)) {
+				if caller != Caller::Subject {
 					let entries = sibling_cards(access, &route, &query).await;
 					responses_from_catalog.push((target, entries));
 					continue;
@@ -191,7 +165,13 @@ async fn discover_scoped(
 			targets.push(target);
 		}
 	}
-	let body = json!({"search":query});
+	// Older peers can answer the same live request. Apply Skill matching to
+	// their returned cards here, along with the other source-side filters.
+	let peer_query = Search {
+		skill: None,
+		..query.clone()
+	};
+	let body = json!({"search":peer_query});
 	let responses = peer_responses(targets, |target| {
 		let body = &body;
 		let sender = &sender;
@@ -267,8 +247,10 @@ async fn discover_scoped(
 	result
 		.errors
 		.sort_by(|left, right| left.node_id.cmp(&right.node_id));
-	if track {
-		access.track_discovery(&result.agents, &same_tenant).await?;
+	if caller != Caller::Topology {
+		access
+			.track_discovery(&result.agents, &same_tenant, caller == Caller::Conductor)
+			.await?;
 	}
 	Ok(result)
 }

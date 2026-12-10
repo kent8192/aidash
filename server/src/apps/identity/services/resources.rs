@@ -107,6 +107,7 @@ impl Access {
 				crate::apps::identity::models::AuthorizationRunRegistryRead::for_run(
 					self.tx.as_mut(),
 					run,
+					true,
 				)
 				.await?
 				.contains(definition)

@@ -3316,12 +3316,7 @@ impl WorkerAuthority {
 	) -> Result<Discovery> {
 		let mut access = self.access.write().await;
 		let node = access.node.clone();
-		if let Some(target) = target {
-			super::peer::discovery::discover_conductor_target(f, &mut access, node, search, target)
-				.await
-		} else {
-			super::peer::discovery::discover_local(f, &mut access, node, search).await
-		}
+		super::peer::discovery::discover_conductor(f, &mut access, node, search, target).await
 	}
 }
 

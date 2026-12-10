@@ -591,19 +591,50 @@ async fn words_only_closes_without_team_and_reopening_uses_the_same_run(
 	assert!(scenario.card().await["conductor"]["goal"]["goal"].is_null());
 }
 
+async fn load_agent_discovery(scenario: &Scenario) {
+	scenario
+		.responses
+		.lock()
+		.unwrap()
+		.push_back(call("capability_search", json!({"query":"agent_discover"})));
+	let run = scenario
+		.advance_until(|run| {
+			run.context.events().any(|event| {
+				matches!(event,
+				aidash_domain::context::ContextEvent::Tool { call, .. }
+					if call.name == "capability_search")
+			})
+		})
+		.await;
+	let discovery_tool = run
+		.context
+		.events()
+		.find_map(|event| match event {
+			aidash_domain::context::ContextEvent::Tool { call, result }
+				if call.name == "capability_search" =>
+			{
+				result["results"]
+					.as_array()?
+					.iter()
+					.find(|item| item["alias"] == "agent_discover")
+			}
+			_ => None,
+		})
+		.expect("agent_discover appears in the Conductor capability search");
+	scenario.responses.lock().unwrap().push_back(call(
+		"capability_load",
+		json!({"alias":discovery_tool["alias"],"digest":discovery_tool["digest"]}),
+	));
+}
+
 #[rstest::rstest]
 #[tokio::test]
-async fn conductor_discovery_stays_local_until_it_names_a_node(
+async fn conductor_discovery_searches_siblings_without_blocking_work(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let scenario = Scenario::open(
-		&fixture,
-		false,
-		vec![call("capability_search", json!({"query":"agent_discover"}))],
-	)
-	.await;
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
 	let (status, sibling) = admin
 		.send(
@@ -676,35 +707,8 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 		"resources":{"kinds":["node"],"ids":[sibling["address"]]}
 	}));
 	common::replace_policy(&scenario.runtime.store, "acme", policy).await;
-	let run = scenario
-		.advance_until(|run| {
-			run.context.events().any(|event| {
-				matches!(event,
-				aidash_domain::context::ContextEvent::Tool { call, .. }
-					if call.name == "capability_search")
-			})
-		})
-		.await;
-	let discovery_tool = run
-		.context
-		.events()
-		.find_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result }
-				if call.name == "capability_search" =>
-			{
-				result["results"]
-					.as_array()?
-					.iter()
-					.find(|item| item["alias"] == "agent_discover")
-			}
-			_ => None,
-		})
-		.expect("agent_discover appears in the Conductor capability search");
+	load_agent_discovery(&scenario).await;
 	scenario.responses.lock().unwrap().extend([
-		call(
-			"capability_load",
-			json!({"alias":discovery_tool["alias"],"digest":discovery_tool["digest"]}),
-		),
 		call("agent_discover", json!({})),
 		call("agent_discover", json!({"node":sibling["address"]})),
 		call(
@@ -714,13 +718,9 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 		call("goal_propose", json!({"goal":"Check the report."})),
 		call("topology_apply", json!({"document":document().to_string()})),
 		call("work_handoff", json!({"instruction":"Check the report."})),
-		call(
-			"human_request",
-			json!({"kind":"QUESTION","prompt":"Which report?"}),
-		),
 	]);
 
-	let run = scenario.until(RunPhase::Waiting).await;
+	let run = scenario.advance_until(|run| run.recovery.team_wait).await;
 	let discoveries = run
 		.context
 		.events()
@@ -735,45 +735,44 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 		.collect::<Vec<_>>();
 	let home =
 		NodeAddress::derived(scenario.runtime.config.deployment.as_str(), "acme").to_string();
-	let [local, targeted, specialty] = discoveries.as_slice() else {
+	let [default, targeted, specialty] = discoveries.as_slice() else {
 		panic!("Expected three discovery results, got {discoveries:?}");
 	};
-	for (discovery, expected_node) in [(local, json!(home)), (targeted, sibling["address"].clone())]
-	{
-		let agents = discovery["agents"]
-			.as_array()
-			.unwrap_or_else(|| panic!("Agent cards: {discovery}"));
-		assert!(
-			agents
-				.iter()
-				.any(|agent| agent["entity"]["id"] == "research"),
-			"{discovery}"
-		);
-		assert!(
-			agents.iter().all(|agent| agent["node_id"] == expected_node),
-			"{discovery}"
-		);
-	}
+	let cards = default["agents"]
+		.as_array()
+		.expect("default discovery cards");
+	assert!(
+		cards
+			.iter()
+			.any(|card| card["node_id"] == home && card["entity"]["id"] == "research"),
+		"{default}"
+	);
+	assert!(
+		cards
+			.iter()
+			.any(|card| card["node_id"] == sibling["address"]
+				&& card["entity"]["id"] == "sibling-specialist"),
+		"{default}"
+	);
+	let targeted = targeted["agents"]
+		.as_array()
+		.expect("explicit discovery cards");
+	assert!(
+		targeted
+			.iter()
+			.any(|card| card["entity"]["id"] == "research"),
+		"{targeted:?}"
+	);
+	assert!(
+		targeted
+			.iter()
+			.all(|card| card["node_id"] == sibling["address"]),
+		"{targeted:?}"
+	);
 	let cards = specialty["agents"].as_array().unwrap();
 	assert_eq!(cards.len(), 1, "{specialty}");
 	assert_eq!(cards[0]["entity"]["id"], "sibling-specialist");
 	assert_eq!(cards[0]["node_id"], sibling["address"]);
-	assert!(
-		local["agents"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.all(|card| card["entity"]["id"] != "sibling-specialist")
-	);
-
-	assert!(
-		run.context.events().any(|event| matches!(event,
-			aidash_domain::context::ContextEvent::Tool { call, result }
-				if call.name == "work_handoff"
-					&& result.to_string().contains("Cannot hand work to research@1.0.0")
-		)),
-		"The Conductor must explain the incompatible read before handoff."
-	);
 	assert_eq!(scenario.card().await["topology"]["revision"], 1);
 	assert!(
 		scenario
@@ -783,8 +782,8 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 			.await
 			.unwrap()
 			.iter()
-			.all(|run| run.agent_id != "research"),
-		"The incompatible handoff started a worker."
+			.any(|run| run.agent_id == "research"),
+		"The sibling search must not prevent the local handoff."
 	);
 }
 
