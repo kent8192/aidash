@@ -60,3 +60,213 @@ pub struct JournalParticipant {
 	#[field]
 	pub record: Json<Value>,
 }
+
+use crate::{Error, Result};
+use aidash_domain::topology::{
+	journal::{self, Command, Decision, Event, State},
+	team::Notice,
+};
+use reinhardt::db::{
+	backends::TransactionExecutor,
+	orm::{Model, execution::convert_values},
+};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use std::collections::BTreeMap;
+
+fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
+	Error::from(error.into())
+}
+
+pub(crate) struct Stream {
+	pub tenant: String,
+	pub node: String,
+	pub card: Uuid,
+	pub subnode: Uuid,
+}
+
+pub(crate) enum Append {
+	Written(Event, Vec<Notice>),
+	Replay(Event),
+}
+
+impl Stream {
+	pub(crate) async fn events(&self, tx: &mut dyn TransactionExecutor) -> Result<Vec<Event>> {
+		JournalEvent::objects()
+			.filter(JournalEvent::field_tenant().eq(self.tenant.clone()))
+			.filter(JournalEvent::field_subnode().eq(self.subnode))
+			.order_by(&["sequence"])
+			.all_with_executor(tx)
+			.await
+			.map_err(framework)?
+			.into_iter()
+			.map(|row| {
+				let event: Event = serde_json::from_value(row.event.0)?;
+				if i64::try_from(event.sequence).ok() != Some(row.sequence)
+					|| row.dedup_key != event.dedup_key
+					|| row.card != self.card
+					|| self.node != row.node
+					|| event.trace_id != row.card
+				{
+					return Err(Error::Internal("Inconsistent Subnode Journal row".into()));
+				}
+				Ok(event)
+			})
+			.collect()
+	}
+
+	pub(crate) async fn append(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		command: Command,
+	) -> Result<Append> {
+		let events = self.events(tx).await?;
+		let before = journal::fold(&events)
+			.map_err(|reason| Error::Internal(format!("Invalid Subnode Journal: {reason:?}")))?;
+		if command.trace_id != self.card {
+			return Err(Error::Invalid("Expected the Card trace".into()));
+		}
+		let prior = before.seen.get(&command.dedup_key);
+		let (event, notices) = match journal::decide(&before, command)
+			.map_err(|reason| Error::Invalid(format!("Invalid Journal command: {reason:?}")))?
+		{
+			Decision::Accepted { event, notices } => (event, notices),
+			Decision::Refused { event, .. } => (event, vec![]),
+			Decision::Duplicate => {
+				return events
+					.into_iter()
+					.find(|e| Some(&e.sequence) == prior)
+					.map(Append::Replay)
+					.ok_or_else(|| Error::Internal("Missing Journal receipt".into()));
+			}
+		};
+		let mut after = before.clone();
+		after
+			.apply(&event)
+			.map_err(|reason| Error::Internal(format!("Invalid decided event: {reason:?}")))?;
+		let row = JournalEvent {
+			subnode: self.subnode,
+			tenant: self.tenant.clone(),
+			node: self.node.clone(),
+			card: self.card,
+			sequence: i64::try_from(event.sequence)
+				.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?,
+			dedup_key: event.dedup_key.clone(),
+			event: Json(serde_json::to_value(&event)?),
+		};
+		JournalEvent::objects()
+			.insert_with_executor(tx, &row)
+			.await
+			.map_err(framework)?;
+		self.project(tx, &before, &after).await?;
+		Ok(Append::Written(event, notices))
+	}
+
+	async fn project(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		before: &State,
+		after: &State,
+	) -> Result<()> {
+		let members = |state: &State| -> Result<BTreeMap<String, Value>> {
+			let mut rows = BTreeMap::new();
+			if let Some(applied) = &state.topology {
+				for p in &applied.document.participants {
+					let id = p.id();
+					rows.insert(id.to_owned(), serde_json::json!({"participant":p, "member":state.members.get(id), "binding":applied.bindings.get(id),"inactive":state.inactive_participants.contains(id)}));
+				}
+			}
+			Ok(rows)
+		};
+		let previous = members(before)?;
+		let current = members(after)?;
+		for id in previous
+			.keys()
+			.chain(current.keys())
+			.collect::<std::collections::BTreeSet<_>>()
+		{
+			if previous.get(id) == current.get(id) {
+				continue;
+			}
+			if previous.contains_key(id) {
+				let (sql, values) = Query::delete()
+					.from_table(Alias::new("subnode_journal_participants"))
+					.and_where(Expr::col("subnode").eq(Expr::value(self.subnode)))
+					.and_where(Expr::col("participant").eq(id.clone()))
+					.build(PostgresQueryBuilder);
+				tx.execute(&sql, convert_values(values)).await?;
+			}
+			if let Some(value) = current.get(id) {
+				JournalParticipant::objects()
+					.insert_with_executor(
+						tx,
+						&JournalParticipant {
+							subnode: self.subnode,
+							tenant: self.tenant.clone(),
+							node: self.node.clone(),
+							card: self.card,
+							participant: id.clone(),
+							record: Json(value.clone()),
+						},
+					)
+					.await
+					.map_err(framework)?;
+			}
+		}
+		for name in before
+			.queues
+			.keys()
+			.chain(after.queues.keys())
+			.collect::<std::collections::BTreeSet<_>>()
+		{
+			let old = before.queues.get(name).map(|q| &q.state.items);
+			let new = after.queues.get(name).map(|q| &q.state.items);
+			let keys = old
+				.into_iter()
+				.chain(new)
+				.flat_map(|items| items.keys())
+				.collect::<std::collections::BTreeSet<_>>();
+			for id in keys {
+				let previous = old.and_then(|rows| rows.get(id));
+				let current = new.and_then(|rows| rows.get(id));
+				if previous == current {
+					continue;
+				}
+				if previous.is_some() {
+					let (sql, values) = Query::delete()
+						.from_table(Alias::new("subnode_journal_items"))
+						.and_where(Expr::col("subnode").eq(Expr::value(self.subnode)))
+						.and_where(Expr::col("queue").eq(name.clone()))
+						.and_where(Expr::col("item").eq(id.clone()))
+						.build(PostgresQueryBuilder);
+					tx.execute(&sql, convert_values(values)).await?;
+				}
+				if let Some(item) = current {
+					let record = serde_json::to_value(item)?;
+					let status = record["status"]
+						.as_str()
+						.ok_or_else(|| Error::Internal("Invalid queue item status".into()))?
+						.to_owned();
+					JournalItem::objects()
+						.insert_with_executor(
+							tx,
+							&JournalItem {
+								subnode: self.subnode,
+								tenant: self.tenant.clone(),
+								node: self.node.clone(),
+								card: self.card,
+								queue: name.clone(),
+								item: id.clone(),
+								status,
+								record: Json(record),
+							},
+						)
+						.await
+						.map_err(framework)?;
+				}
+			}
+		}
+		Ok(())
+	}
+}
