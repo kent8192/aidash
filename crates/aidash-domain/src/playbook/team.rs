@@ -82,6 +82,42 @@ impl Team {
 		}
 	}
 
+	pub(super) fn for_draft(topology: &Topology) -> Team {
+		let mut team = Self::from_topology(topology);
+		for seat in &mut team.seats {
+			seat.r#ref = match seat.kind {
+				super::SeatKind::Agent | super::SeatKind::ExternalAgent => {
+					seat.r#ref.as_deref().map(reference_id).map(str::to_owned)
+				}
+				_ => None,
+			};
+			seat.why.clear();
+			seat.model = None;
+		}
+		let clean = &mut team.placeholders;
+		let mut shape = serde_json::to_value(&clean.shape).expect("the topology shape serializes");
+		generalize_shape(&mut shape);
+		clean.shape = serde_json::from_value(shape).expect("only shape explanations changed");
+		for thread in &mut clean.threads {
+			thread.why = "These seats exchange work or notes.".into();
+		}
+		clean.why_entry_exit = "The Entry Points start work and the Exit Points return it.".into();
+		for queue in &mut clean.load_balancing {
+			queue.why = "Process the supplied work items.".into();
+			queue.completion_criteria = "Each item meets the Task's completion criteria.".into();
+		}
+		team.refresh_draft_participants();
+		team
+	}
+
+	pub(super) fn draft_seats(&mut self) -> &mut [Seat] {
+		&mut self.seats
+	}
+
+	pub(super) fn refresh_draft_participants(&mut self) {
+		self.placeholders.participants = self.seats.iter().map(placeholder).collect();
+	}
+
 	/// The existing Topology checks, run on the placeholder team. A violation
 	/// path is relative to the team; the Playbook prefixes it with its Task.
 	pub(super) fn violations(&self) -> Vec<Violation> {
@@ -103,6 +139,23 @@ impl Team {
 				)
 			})
 			.collect()
+	}
+}
+
+fn generalize_shape(value: &mut Value) {
+	match value {
+		Value::Array(items) => items.iter_mut().for_each(generalize_shape),
+		Value::Object(fields) => {
+			for (key, value) in fields {
+				if key == "why" && value.is_string() {
+					*value =
+						Value::String("This shape defines how the seats work together.".into());
+				} else {
+					generalize_shape(value);
+				}
+			}
+		}
+		_ => {}
 	}
 }
 
@@ -158,16 +211,7 @@ impl JsonSchema for Team {
 	fn json_schema(generator: &mut SchemaGenerator) -> Schema {
 		// Start from the Topology's own schema so that a field added there
 		// reaches a Playbook's schema without a second list of fields.
-		let mut root = SchemaGenerator::default().into_root_schema_for::<Topology>();
-		if let Some(definitions) = root
-			.as_object_mut()
-			.and_then(|object| object.remove("$defs"))
-			.and_then(|value| value.as_object().cloned())
-		{
-			for (name, schema) in definitions {
-				generator.definitions_mut().entry(name).or_insert(schema);
-			}
-		}
+		let mut root = Topology::json_schema(generator);
 		let participants = serde_json::to_value(generator.subschema_for::<Vec<Seat>>())
 			.expect("a Vec<Seat> schema serializes");
 		let object = root

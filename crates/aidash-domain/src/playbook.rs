@@ -5,12 +5,14 @@
 //! document's own limits and the existing Topology checks are everything it
 //! knows. A Playbook is a Registry definition of kind [`KIND`], and this module
 //! is the whole contract of its `config`.
+mod authoring;
 mod departures;
 mod form;
 mod publication;
 mod team;
 mod validation;
 
+pub use authoring::*;
 pub use departures::*;
 pub use team::Team;
 
