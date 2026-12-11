@@ -183,14 +183,17 @@ impl InferenceUsage {
 		dispatch: &UsageDispatch,
 	) -> Result<Option<Json<serde_json::Value>>> {
 		use crate::database::native;
+		// A remote Run can dispatch here while its Task row lives at the Home.
 		let row = native::query(
 			&Query::select()
 				.column(("task_executions", "task_id"))
 				.column(("tasks", "work_queue_item_task_id"))
 				.from("task_executions")
-				.inner_join(
+				.left_join(
 					"tasks",
-					Expr::col(("tasks", "id")).equals(("task_executions", "task_id")),
+					Expr::col(("tasks", "id"))
+						.equals(("task_executions", "task_id"))
+						.and(Expr::col(("tasks", "tenant")).equals(("task_executions", "tenant"))),
 				)
 				.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run)))
 				.to_string(PostgresQueryBuilder),
