@@ -120,7 +120,7 @@ The Run keeps each image or audio clip with the read result or Run message that
 introduced it. Later inference requests include it while the Run can still read
 the source and the item fits the model's limits. When older media no longer fit,
 the request substitutes a note. Read the page or attachment again to see it.
-Compaction folds the media with the rest of its turn. [ADR 0197](../adr/0197-images-the-model-was-shown-stay-in-the-runs-history.md)
+Compaction folds the media with the rest of its turn. [ADR 0208](../adr/0208-images-the-model-was-shown-stay-in-the-runs-history.md)
 
 There is no limit on the number of documents, their size, their pages, their
 extracted text or their image bytes (#1168). The Tenant's storage bounds what a

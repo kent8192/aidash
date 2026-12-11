@@ -1,6 +1,6 @@
 # PDF pages without text are read by the Run's own model as page images
 
-Decided on 2026-10-15 for #227. Page reading extracts a PDF's text layer within fixed bounds (amended below: in a bounded child process). A page whose text layer is effectively empty (fewer than 16 non-whitespace characters) is neither put through OCR nor transcribed by another model. Instead the Document snapshot keeps the original PDF, and the host research operation `view` renders one such page as an image for the Run's own model, when that model declares image input. The image the model received is an Evidence fragment, cited like a passage, and the evidence viewer shows it. Page images stay with the read that introduced them, as specified in [ADR 0197](0197-images-the-model-was-shown-stay-in-the-runs-history.md).
+Decided on 2026-10-15 for #227. Page reading extracts a PDF's text layer within fixed bounds (amended below: in a bounded child process). A page whose text layer is effectively empty (fewer than 16 non-whitespace characters) is neither put through OCR nor transcribed by another model. Instead the Document snapshot keeps the original PDF, and the host research operation `view` renders one such page as an image for the Run's own model, when that model declares image input. The image the model received is an Evidence fragment, cited like a passage, and the evidence viewer shows it. Page images stay with the read that introduced them, as specified in [ADR 0208](0208-images-the-model-was-shown-stay-in-the-runs-history.md).
 
 ## Considered Options
 

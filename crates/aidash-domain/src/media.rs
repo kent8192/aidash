@@ -357,9 +357,18 @@ impl MediaReference {
 			MediaOmission::Unavailable => format!(
 				"[{name}: {kind} no longer available; its source was removed or your access to it ended]"
 			),
-			MediaOmission::Limit => format!(
-				"[{name}: {kind} left out of this request to fit the model's limits; read the page again to see it]"
-			),
+			MediaOmission::Limit => {
+				// A page image is reread by its page; other media by the read
+				// that selected them.
+				let again = if matches!(self.selection, ModelMedia::PageImage(_)) {
+					"the page"
+				} else {
+					"it"
+				};
+				format!(
+					"[{name}: {kind} left out of this request to fit the model's limits; read {again} again to see it]"
+				)
+			}
 			MediaOmission::Unsupported => {
 				let title = if self.audio { "Audio" } else { "Image" };
 				let plural = if self.audio { "audio" } else { "images" };
@@ -401,13 +410,30 @@ mod history_tests {
 	#[test]
 	fn omission_text_explains_the_cause_at_the_page() {
 		let page = MediaReference {
-			selection: ModelMedia::ScratchImage(ScratchImageSelection {
-				scratch_path: "books/x.pdf".into(),
-				expected_digest: "digest".into(),
-			}),
+			selection: ModelMedia::PageImage(
+				serde_json::from_value(serde_json::json!({
+					"page_image": "image-digest",
+					"page": 12,
+					"source_path": "books/x.pdf",
+					"source_digest": "pdf-digest",
+				}))
+				.unwrap(),
+			),
 			name: "Page 12 of books/x.pdf".into(),
 			audio: false,
 		};
+		let scratch = MediaReference {
+			selection: ModelMedia::ScratchImage(ScratchImageSelection {
+				scratch_path: "plots/a.png".into(),
+				expected_digest: "digest".into(),
+			}),
+			name: "plots/a.png".into(),
+			audio: false,
+		};
+		assert_eq!(
+			scratch.omission_text(MediaOmission::Limit),
+			"[plots/a.png: image left out of this request to fit the model's limits; read it again to see it]"
+		);
 		assert_eq!(
 			page.omission_text(MediaOmission::Unavailable),
 			"[Page 12 of books/x.pdf: image no longer available; its source was removed or your access to it ended]"

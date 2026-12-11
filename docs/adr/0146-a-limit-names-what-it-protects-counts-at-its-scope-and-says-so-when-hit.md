@@ -34,4 +34,4 @@ The #1168 grilling found that "Make every limit configurable" above was rejected
 
 ## Amendment for #1512
 
-[ADR 0197](0197-images-the-model-was-shown-stay-in-the-runs-history.md) defines how selected media stay in Run history. The Registry can declare a provider's image count limit. The Run applies that limit and the worker memory limit when it decides which retained media fit.
+[ADR 0208](0208-images-the-model-was-shown-stay-in-the-runs-history.md) defines how selected media stay in Run history. The Registry can declare a provider's image count limit. The Run applies that limit and the worker memory limit when it decides which retained media fit.
