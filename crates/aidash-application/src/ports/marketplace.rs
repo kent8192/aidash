@@ -26,11 +26,56 @@ pub trait DefinitionScope: Send {
 		content: &str,
 	) -> Result<Option<Version>>;
 	async fn require_reference_read(&mut self, id: Uuid) -> Result<()>;
+	/// The newest version of the definition `id` of `kind` in this Tenant's
+	/// Registry. A Playbook seat that recommends an Agent without a version
+	/// resolves to it when the Playbook is published (contract section 6), so
+	/// the package records one exact version. A scope that cannot list
+	/// versions resolves none.
+	async fn newest_version(&mut self, _id: &str, _kind: &str) -> Result<Option<String>> {
+		Ok(None)
+	}
 	/// The hosts the Tenant's active Tenant Secret `name` records, or `None`
 	/// when there is none. A scope without a Secret Store holds none.
 	async fn tenant_secret_hosts(&mut self, _name: &str) -> Result<Option<Vec<String>>> {
 		Ok(None)
 	}
+}
+
+/// A Recall of one exact Playbook version (contract section 6): no new Thread
+/// or Duty Task starts it, it leaves the search, and running Threads continue.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PlaybookRecall {
+	pub reference: EntityRef,
+	pub reason: String,
+	pub recalled_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// One Duty whose start names a recalled Playbook version, and the person its
+/// Bell tells.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecalledDuty {
+	pub id: Uuid,
+	pub requester: String,
+}
+
+/// The Tenant's learned Playbook Recalls and the Duties they affect.
+///
+/// The registry Marketplace keeps no Recall of its own, so a Playbook uses
+/// this scope: the adapter stores the Recall durably and records the notice on
+/// a Duty the way a Duty that can no longer start its work records it.
+#[async_trait]
+pub trait PlaybookRecallScope: Send {
+	/// The Recall this Tenant recorded for `reference`, if any.
+	async fn recall_of(&mut self, reference: &EntityRef) -> Result<Option<PlaybookRecall>>;
+	/// Record `recall`, once per version.
+	async fn record_recall(&mut self, recall: &PlaybookRecall) -> Result<()>;
+	/// Whether the caller may recall `reference`: it must be a Playbook version
+	/// of this Tenant that the caller may publish.
+	async fn require_recall(&mut self, reference: &EntityRef) -> Result<()>;
+	/// Every Duty of this Tenant whose next start names `reference`.
+	async fn duties_starting(&mut self, reference: &EntityRef) -> Result<Vec<RecalledDuty>>;
+	/// Record the notice on `duty`, so that its Requester reads it in the Bell.
+	async fn notice_recall(&mut self, duty: &RecalledDuty, recall: &PlaybookRecall) -> Result<()>;
 }
 
 /// Read and distribution decisions use the same scope as dependency admission.
