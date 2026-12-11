@@ -3,6 +3,7 @@ use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::{egress_tests::settings, tenant_roots};
 use aidash_application::egress::Admission;
 use aidash_domain::egress::{AllowedHosts, AnomalyRule, DailyBudget};
+use reinhardt::query::Expr;
 
 async fn received_bytes(store: &Store, id: &ScopeId, day: NaiveDate, service: &str) -> i64 {
 	let mut tx = store
@@ -499,12 +500,14 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 	// Failure and cancellation withdraw command authority even when the
 	// previously completed Run would otherwise reach the Hard Limit check.
 	for phase in ["FAILED", "CANCELLED"] {
-		sqlx::query("UPDATE task_executions SET phase = $2 WHERE id = $1")
-			.bind(rig.run)
-			.bind(phase)
-			.execute(rig.pool())
-			.await
-			.unwrap();
+		let (sql, values) = Query::update()
+			.table(Alias::new("task_executions"))
+			.value(Alias::new("phase"), Expr::value(phase))
+			.and_where(Expr::col(Alias::new("id")).eq(rig.run))
+			.build(PostgresQueryBuilder);
+		let mut tx = database.begin_fixture().await;
+		tx.execute(&sql, convert_values(values)).await.unwrap();
+		tx.commit().await.unwrap();
 		let result = rig.durable.check_active(&rig.scope, &rig.credential).await;
 		assert!(
 			matches!(result, Err(aidash_application::Error::Forbidden)),
