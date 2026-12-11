@@ -1,7 +1,6 @@
 """Task Pod renewal fields and the per-tick reservation service (#1503)."""
 
 import json
-import time
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -12,7 +11,7 @@ from uuid import uuid4
 
 from control import scratch_resource_name
 from runner_journal import save
-from task_pods import TaskPods, allocation_key
+from task_pods import allocation_key
 
 MiB = 1 << 20
 GiB = 1 << 30
