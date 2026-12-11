@@ -20,6 +20,10 @@ DEFAULT_FLOOR_MEMORY_BYTES = 256 << 20
 CPU_STEP_MILLIS = 50
 MEMORY_STEP_BYTES = 128 << 20
 SAMPLE_WINDOW_SECONDS = 600
+SAMPLE_INTERVAL_SECONDS = 10
+# Samples are jittered and the oldest row is pruned at ``now - window``, so a
+# full window shows as a span a little under SAMPLE_WINDOW_SECONDS.
+SPAN_TOLERANCE_SECONDS = 2 * SAMPLE_INTERVAL_SECONDS
 CPU_AVERAGE_SECONDS = 60
 GROW_PERCENT = 80
 SHRINK_PERCENT = 50
@@ -228,14 +232,14 @@ def decide(*, current_cpu_millis, current_memory_bytes, capacity_cpu_millis, cap
     # independently, so a memory-heavy Task can grow memory while its CPU share
     # shrinks; one patch carries both.
     cool = last_shrink_at is None or now - last_shrink_at >= SHRINK_COOLDOWN_SECONDS
-    if not memory_grew and cool and samples.span(now) >= SAMPLE_WINDOW_SECONDS:
+    if not memory_grew and cool and samples.span(now) >= SAMPLE_WINDOW_SECONDS - SPAN_TOLERANCE_SECONDS:
         peak = samples.memory_peak(now)
         if peak is not None and peak * 100 < current_memory * SHRINK_PERCENT:
             wanted = max(floor_memory, _ceil_step(peak * 5 // 4, MEMORY_STEP_BYTES))
             wanted = min(wanted, current_memory)
             if wanted < current_memory:
                 target_memory = wanted
-    if not cpu_grew and cool and samples.span(now) >= SAMPLE_WINDOW_SECONDS:
+    if not cpu_grew and cool and samples.span(now) >= SAMPLE_WINDOW_SECONDS - SPAN_TOLERANCE_SECONDS:
         cpu_peak = samples.cpu_peak_millicores(now)
         if cpu_peak is not None and cpu_peak * 100 < current_cpu * SHRINK_PERCENT:
             wanted = max(floor_cpu, _ceil_step(_ceil_millis(cpu_peak * 1.25), CPU_STEP_MILLIS))

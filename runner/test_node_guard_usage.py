@@ -57,6 +57,17 @@ class PodUsageTest(unittest.TestCase):
                 ValueError, 'usage unavailable'):
             node_guard.read_pod_usage(self.container, UID)
 
+    def test_a_cgroupfs_pod_directory_keeps_the_dashes(self):
+        cgroupfs = self.root / 'kubepods/burstable' / ('pod' + UID)
+        container = cgroupfs / ('a' * 64)
+        container.mkdir(parents=True)
+        with patch.object(node_guard, 'CGROUP_ROOT', self.root):
+            self.assertEqual(node_guard.pod_cgroup(container, UID), cgroupfs)
+
+    def test_the_systemd_pod_slice_is_found(self):
+        with patch.object(node_guard, 'CGROUP_ROOT', self.root):
+            self.assertEqual(node_guard.pod_cgroup(self.container, UID), self.pod)
+
     def test_paths_outside_the_cgroup_root_are_never_searched(self):
         outside = self.root.parent / ('pod' + UID.replace('-', '_') + '.slice')
         with patch.object(node_guard, 'CGROUP_ROOT', self.root), self.assertRaisesRegex(

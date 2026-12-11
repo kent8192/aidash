@@ -136,11 +136,29 @@ class DecideTest(unittest.TestCase):
                         samples=samples, now=600, **self.capacity)
         self.assertEqual(target['memory_bytes'], 256 * MiB)
 
+    def test_a_jittered_ten_second_window_still_counts_as_full(self):
+        import random
+
+        generator = random.Random(7)
+        samples = ReservationSamples()
+        moment, usage = 0.0, 0
+        while moment < 1500:
+            samples.add(moment, 100 * MiB, usage)
+            step = 10 + generator.uniform(-1.5, 1.5)
+            moment += step
+            usage += int(10 * 1000 * step)
+        # The pruned window spans 590-600 s with jittered sampling, never exactly 600.
+        self.assertLess(samples.span(moment), 600)
+        target = decide(current_cpu_millis=100, current_memory_bytes=2 * GiB,
+                        samples=samples, now=moment, **self.capacity)
+        self.assertEqual(target['memory_bytes'], 256 * MiB)
+        self.assertTrue(target['shrank'])
+
     def test_no_shrink_before_a_full_window(self):
-        samples = rows(ReservationSamples(), 100 * MiB, 10, 590, step=10)
+        samples = rows(ReservationSamples(), 100 * MiB, 10, 500, step=10)
         self.assertIsNone(decide(
             current_cpu_millis=100, current_memory_bytes=2 * GiB,
-            samples=samples, now=590, **self.capacity))
+            samples=samples, now=500, **self.capacity))
 
     def test_no_shrink_within_ten_minutes_of_the_last_shrink(self):
         samples = rows(ReservationSamples(), 100 * MiB, 10, 1200, step=10)

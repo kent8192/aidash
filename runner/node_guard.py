@@ -367,15 +367,18 @@ def sentry_cgroup(pid):
 def pod_cgroup(sentry, pod_uid):
     """The Sentry's pod-level ancestor, named after the Kubernetes Pod UID.
 
-    cgroup names use the UID with underscores (systemd escaping); the Sentry itself
-    sits in the container scope one level below.  Never return an ancestor outside
-    the configured cgroup root.
+    systemd names use the UID with underscores (``pod<uid>.slice``); the cgroupfs
+    driver keeps the dashes (``pod<uid>``).  The Sentry itself sits in the
+    container scope one level below.  Never return an ancestor outside the
+    configured cgroup root.
     """
-    expected = 'pod' + str(uuid.UUID(pod_uid)).replace('-', '_') + '.slice'
+    uid = str(uuid.UUID(pod_uid))
+    systemd = 'pod' + uid.replace('-', '_') + '.slice'
+    cgroupfs = 'pod' + uid
     for parent in (sentry, *sentry.parents):
         if not parent.is_relative_to(CGROUP_ROOT):
             break
-        if parent.name.endswith(expected):
+        if parent.name.endswith(systemd) or parent.name == cgroupfs:
             return parent
     raise ValueError('execution pod cgroup not found')
 

@@ -242,12 +242,15 @@ class TaskPods:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.locks = defaultdict(threading.RLock)
         self.controllers = {}
+        # The reservation, idle and request threads all touch the controller table.
+        self.controllers_lock = threading.RLock()
         self.pool_workers = set()
         self.deadlines = {}
         # Reservation samples and shrink state live per Pod incarnation; the
         # restart path rebuilds samples from the next guard reading.
         self.reservation_samples = {}
         self.reservation_state = {}
+        self.reservation_uids = {}
         self.orphan_seen = {}
         self.unready_seen = {}
         self.orphans_deleted = 0
@@ -272,16 +275,17 @@ class TaskPods:
         from execution_pod import ExecutionPodController
 
         key = allocation_key(binding)
-        if key not in self.controllers or self.controllers[key].backend.binding != binding:
-            backend = TaskBackend(self.runner, binding, self.root / binding['pod_id'] / key)
-            config = dict(
-                self.runner.execution_pods.config, claim_name='task-layer-' + binding['layer_id']
-            )
-            self.controllers[key] = ExecutionPodController(
-                backend, config, admitted=self.runner.execution_pods.admitted
-            )
-        self.controllers[key].admitted = self.runner.execution_pods.admitted
-        return self.controllers[key]
+        with self.controllers_lock:
+            if key not in self.controllers or self.controllers[key].backend.binding != binding:
+                backend = TaskBackend(self.runner, binding, self.root / binding['pod_id'] / key)
+                config = dict(
+                    self.runner.execution_pods.config, claim_name='task-layer-' + binding['layer_id']
+                )
+                self.controllers[key] = ExecutionPodController(
+                    backend, config, admitted=self.runner.execution_pods.admitted
+                )
+            self.controllers[key].admitted = self.runner.execution_pods.admitted
+            return self.controllers[key]
 
     def observed_controllers(self):
         from execution_pod import ExecutionPodController
@@ -292,7 +296,8 @@ class TaskPods:
             except FileNotFoundError:
                 continue
             key = allocation_key(binding)
-            controller = self.controllers.get(key)
+            with self.controllers_lock:
+                controller = self.controllers.get(key)
             if controller is None:
                 root = marker.parent / key
                 if not root.is_dir():
@@ -561,7 +566,8 @@ class TaskPods:
         return {'accepted': True}
 
     def forget(self, binding):
-        self.controllers.pop(allocation_key(binding), None)
+        with self.controllers_lock:
+            self.controllers.pop(allocation_key(binding), None)
         self.deadlines.pop((binding['pod_id'], binding['pod_generation']), None)
 
     def space_staging(self, space):
@@ -724,6 +730,9 @@ class TaskPods:
             stopped = journal / 'stopped.json'
             if stopped.is_file():
                 reason = json.loads(stopped.read_bytes()).get('reason')
+                reported = next((item for item in rows
+                                 if (item['pod_id'], item['generation']) ==
+                                 (binding['pod_id'], binding['pod_generation'])), None)
                 row = {
                     'pod_id': binding['pod_id'],
                     'generation': binding['pod_generation'],
@@ -732,17 +741,23 @@ class TaskPods:
                              else 'lost' if reason in ('pod_lost', 'pod_oom', 'pod_evicted')
                              else 'stopped',
                 }
-                if reason in ('pod_oom', 'pod_evicted'):
-                    row['capacity'] = 'evicted'
                 name = scratch_resource_name(allocation_key(binding))
-                if (row['ended'] != 'startup_failed' and 'capacity' not in row
-                        and name not in present):
-                    # D15: the server may release a lost row's Scratch Space
-                    # budget now that Kubernetes confirms the Pod is gone. A row
-                    # that carries an end reason or a capacity wait keeps it:
-                    # the server must record those before the Pod is released.
+                if name in present:
+                    # The capacity wait (D10) is only meaningful while Kubernetes
+                    # still holds the Pod; the server records it with the end.
+                    if reason in ('pod_oom', 'pod_evicted'):
+                        row['capacity'] = 'evicted'
+                elif row['ended'] != 'startup_failed':
+                    # D15: Kubernetes confirms the Pod is gone, so the server may
+                    # clear any capacity wait and release the Scratch Space
+                    # budget. A startup_failed row keeps its end reason.
                     row['gone'] = True
-                rows.append(row)
+                if reported is not None:
+                    # One row per incarnation: the end overrides what the live or
+                    # Failed Pod loop observed, keeping its reservation reading.
+                    reported.update(row)
+                else:
+                    rows.append(row)
         return {
             'observed_at': int(time.time()),
             'pods': rows,
@@ -779,22 +794,24 @@ class TaskPods:
             except Exception as exc:
                 log.warning('Task Pod reservation service failed: ' + str(exc))
         for table in (self.reservation_samples, self.reservation_state, self.resize_blocked,
-                      self.infeasible_seen):
+                      self.reservation_uids, self.infeasible_seen):
             for key in list(table):
                 if key not in live_keys:
                     table.pop(key, None)
 
     def _sweep_orphans(self, items, now):
-        """Delete a labelled Task Pod with neither a local marker nor a live lease (D14)."""
+        """Delete a labelled Task Pod without a local placement marker (D14)."""
+        present = {pod.get('metadata', {}).get('name') for pod in items}
+        for name in list(self.orphan_seen):
+            if name not in present:
+                self.orphan_seen.pop(name, None)
         for pod in items:
             meta = pod.get('metadata', {})
             name = meta.get('name')
             if not name or meta.get('deletionTimestamp'):
                 continue
             binding, _ = self._bound_pod(pod)
-            key = (binding['pod_id'], binding['pod_generation']) if binding is not None else None
-            lease = self.deadlines.get(key, 0) if key is not None else 0
-            if binding is not None or lease > now:
+            if binding is not None:
                 self.orphan_seen.pop(name, None)
                 continue
             first = self.orphan_seen.setdefault(name, now)
@@ -927,6 +944,14 @@ class TaskPods:
         if len(container_id) != 64 or epoch < 1:
             return
         key = (binding['pod_id'], binding['pod_generation'])
+        uid = pod.get('metadata', {}).get('uid')
+        known = self.reservation_uids.get(key)
+        if known is not None and known != uid:
+            # A recreated Pod under the same key must not inherit the old
+            # incarnation's samples, shrink cooldown or refusals.
+            for table in (self.reservation_samples, self.reservation_state, self.resize_blocked):
+                table.pop(key, None)
+        self.reservation_uids[key] = uid
         samples = self.reservation_samples.setdefault(key, ReservationSamples())
         usage = self.runner.guard_pod_usage(pod, 'execution', container_id, epoch)
         # Timestamp with the Runner clock: the guard runs on the node and its
@@ -935,6 +960,8 @@ class TaskPods:
         state = self.reservation_state.get(key)
         if state is None:
             state = self._load_reservation_state(binding)
+            if state.get('pod_uid') != uid:
+                state = {}
             self.reservation_state[key] = state
         target = decide(
             current_cpu_millis=current_cpu,
@@ -951,7 +978,12 @@ class TaskPods:
             return
         wanted = (target['cpu_millis'], target['memory_bytes'])
         blocked = self.resize_blocked.get(key)
-        if blocked is not None and blocked[0] == wanted and now < blocked[1]:
+        if blocked is not None and now < blocked['until'] and (
+                blocked['exact'] == wanted
+                or (blocked['cpu_at_least'] is not None
+                    and target['cpu_millis'] >= blocked['cpu_at_least'])
+                or (blocked['memory_at_least'] is not None
+                    and target['memory_bytes'] >= blocked['memory_at_least'])):
             return
         patch = {'spec': {'resources': {'requests': {
             'cpu': cpu_quantity(target['cpu_millis']),
@@ -964,18 +996,43 @@ class TaskPods:
         )
         if getattr(result, 'returncode', 1) != 0:
             detail = (getattr(result, 'stderr', b'') or b'').decode(errors='replace')[-500:]
-            self.resize_blocked[key] = (wanted, now + 300)
+            self.resize_blocked[key] = self._refusal(
+                detail, wanted, current_cpu, current_memory, now + 300)
             log.warning('Task Pod resize refused for %s: %s' % (name, detail))
             return
         self.resize_blocked.pop(key, None)
         if target['shrank']:
             state['last_shrink_at'] = now
+            state['pod_uid'] = uid
             self._save_reservation_state(binding, state)
             log.info('Task Pod %s reservation shrank to %sm/%s bytes' % (
                 name, target['cpu_millis'], target['memory_bytes']))
         else:
             log.info('Task Pod %s reservation grew to %sm/%s bytes' % (
                 name, target['cpu_millis'], target['memory_bytes']))
+
+    @staticmethod
+    def _refusal(detail, wanted, current_cpu, current_memory, until):
+        """What a refused resize blocks until ``until``.
+
+        A grow above node allocatable (403 "didn't have enough allocatable
+        resources") stays refused for every larger target, so block the whole
+        range of the grown resource instead of only the exact target; the next
+        128 MiB or 50m step would be refused the same way.  Any other refusal
+        blocks only the exact target.
+        """
+        blocked = {'until': until, 'exact': wanted, 'cpu_at_least': None, 'memory_at_least': None}
+        if 'allocatable' not in detail.lower():
+            return blocked
+        blocked['exact'] = None
+        if wanted[0] > current_cpu:
+            blocked['cpu_at_least'] = wanted[0]
+        if wanted[1] > current_memory:
+            blocked['memory_at_least'] = wanted[1]
+            found = re.search(r'allocatable:\s*([0-9]+)', detail)
+            if 'memory' in detail and found and int(found.group(1)) < wanted[1]:
+                blocked['memory_at_least'] = int(found.group(1)) + 1
+        return blocked
 
     def start_monitor(self):
         import time
@@ -1017,7 +1074,9 @@ class TaskPods:
                     expire_transfers(self.root / 'base-transfer', time.time() - 3600)
                 except OSError as exc:
                     log.warning('Space Base staging cleanup failed: ' + str(exc))
-                for controller in list(self.controllers.values()):
+                with self.controllers_lock:
+                    controllers = list(self.controllers.values())
+                for controller in controllers:
                     if controller.backend.binding['task_id'] is None:
                         continue
                     try:

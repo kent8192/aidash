@@ -134,15 +134,35 @@ class TaskPodServiceTest(unittest.TestCase):
         self.assertEqual(row['capacity'], 'resize_deferred')
         self.assertTrue(row['ready'])
 
-    def test_an_evicted_oom_end_is_a_capacity_wait_and_gone_once_deleted(self):
+    def test_an_evicted_oom_end_is_a_capacity_wait_while_the_pod_exists(self):
         b = binding()
         manager = self.manager()
         self.place(manager, b, stopped='pod_oom')
+        pod = live_pod(b, phase='Failed')
+        pod['status']['containerStatuses'][0]['state'] = {'terminated': {'reason': 'OOMKilled'}}
+        rows = manager.renewals({'items': [pod]})['pods']
+        # One row per incarnation: the Failed-Pod loop and stopped.json agree.
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['ended'], 'lost')
+        self.assertEqual(rows[0]['capacity'], 'evicted')
+        self.assertNotIn('gone', rows[0])
+
+    def test_a_stopped_oom_pod_that_still_exists_keeps_its_capacity_wait(self):
+        b = binding()
+        manager = self.manager()
+        self.place(manager, b, stopped='pod_oom')
+        row = manager.renewals({'items': [live_pod(b)]})['pods'][0]
+        self.assertEqual(row['capacity'], 'evicted')
+        self.assertNotIn('gone', row)
+
+    def test_an_evicted_oom_end_is_gone_without_a_capacity_wait_once_deleted(self):
+        b = binding()
+        manager = self.manager()
+        self.place(manager, b, stopped='pod_evicted')
         row = manager.renewals({'items': []})['pods'][0]
         self.assertEqual(row['ended'], 'lost')
-        self.assertEqual(row['capacity'], 'evicted')
-        # The capacity wait must reach the server before the row is released.
-        self.assertNotIn('gone', row)
+        self.assertTrue(row['gone'])
+        self.assertNotIn('capacity', row)
 
     def test_a_plain_lost_pod_reports_gone_once_deleted(self):
         b = binding()
@@ -275,6 +295,85 @@ class TaskPodServiceTest(unittest.TestCase):
         manager._resize(pod, b, NOW)
         manager._resize(pod, b, NOW + 10)
         self.assertEqual(len(calls), 1)
+
+    def test_an_allocatable_refusal_blocks_larger_grows_for_the_resource(self):
+        calls = []
+
+        def kube(arguments, **kwargs):
+            calls.append(arguments)
+            return SimpleNamespace(returncode=1, stderr=(
+                b"node didn't have enough allocatable resources: memory, requested: "
+                b"42949672960, allocatable: 33670979584"))
+
+        b = binding()
+        used = [450 * MiB]
+        manager = self.manager(kube=kube, usage=lambda *a: {
+            'memory_current_bytes': used[0], 'memory_peak_bytes': used[0],
+            'memory_limit_bytes': 2 * GiB, 'cpu_usage_usec': 0, 'sampled_at': NOW})
+        pod = live_pod(b, reservation=policy())
+        manager._resize(pod, b, NOW)
+        used[0] = 600 * MiB
+        manager._resize(pod, b, NOW + 10)
+        used[0] = 700 * MiB
+        manager._resize(pod, b, NOW + 20)
+        self.assertEqual(len(calls), 1)
+        manager._resize(pod, b, NOW + 301)
+        self.assertEqual(len(calls), 2)
+
+    def test_a_pod_recreated_under_the_same_key_does_not_inherit_samples(self):
+        b = binding()
+        manager = self.manager()
+        key = (b['pod_id'], b['pod_generation'])
+        pod = live_pod(b, reservation=policy())
+        manager._resize(pod, b, NOW)
+        self.assertEqual(len(manager.reservation_samples[key].rows), 1)
+        manager.reservation_state[key] = {'last_shrink_at': NOW}
+        manager._resize(pod, b, NOW + 10)
+        self.assertEqual(len(manager.reservation_samples[key].rows), 2)
+        replacement = live_pod(b, reservation=policy())
+        manager._resize(replacement, b, NOW + 20)
+        self.assertEqual(len(manager.reservation_samples[key].rows), 1)
+        self.assertNotIn('last_shrink_at', manager.reservation_state[key])
+
+    def test_an_orphan_that_disappears_is_forgotten(self):
+        manager = self.manager()
+        pod = {'metadata': {'name': 'scratch-orphan', 'uid': str(uuid4())},
+               'spec': {}, 'status': {'phase': 'Running'}}
+        manager.service({'items': [pod]}, now=NOW)
+        self.assertIn('scratch-orphan', manager.orphan_seen)
+        manager.service({'items': []}, now=NOW + 10)
+        self.assertNotIn('scratch-orphan', manager.orphan_seen)
+
+    def test_the_controller_table_survives_concurrent_controller_and_forget(self):
+        import threading
+
+        manager = self.manager()
+        manager.runner.execution_pods.admitted = None
+        built = []
+
+        class Backend:
+            def __init__(self, runner, binding, root):
+                self.binding = binding
+
+        class Controller:
+            def __init__(self, backend, config, admitted=None):
+                built.append(backend)
+                self.backend = backend
+
+        b = binding()
+        with patch('task_pods.TaskBackend', Backend), patch(
+                'execution_pod.ExecutionPodController', Controller):
+            def work():
+                for _ in range(200):
+                    manager.controller(b)
+                    manager.forget(b)
+
+            threads = [threading.Thread(target=work) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(manager.controllers, {})
 
     def test_a_shrink_records_its_cooldown(self):
         calls = []
