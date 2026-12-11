@@ -12,8 +12,8 @@ use reinhardt::injectable;
 use uuid::Uuid;
 
 use crate::apps::workspaces::serializers::management::AbandonInput;
-use crate::apps::workspaces::serializers::management::ThreadInput;
 use crate::apps::workspaces::serializers::management::TitleInput;
+use crate::apps::workspaces::serializers::management::{SendHoldLifted, ThreadInput};
 
 use crate::apps::identity::services::http_auth::scoped;
 
@@ -254,7 +254,7 @@ impl CollaborationManagement {
 		actor: Actor,
 		thread: Uuid,
 		hold: u64,
-	) -> Result<serde_json::Value> {
+	) -> Result<SendHoldLifted> {
 		use crate::apps::execution::models::subnode_journal::batch;
 		use crate::apps::workspaces::repositories::{conducted, topology};
 		use crate::authorization::{access::Access, execution::conductor::journal};
@@ -276,7 +276,7 @@ impl CollaborationManagement {
 				access.require(&resource, "task.read").await?;
 				access.require(&resource, "task.abandon").await?;
 				journal::lift_send_hold(&mut access, thread, hold).await?;
-				Ok(serde_json::json!({"lifted": true}))
+				Ok(SendHoldLifted { lifted: true })
 			}
 			.await;
 			let result = batch::finish(&mut **access.tx, result).await;

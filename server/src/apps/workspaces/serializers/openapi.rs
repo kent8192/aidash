@@ -315,6 +315,12 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		views::management::lift_send_hold,
 		&["Uuid", "i64"],
 	)?;
+	contracts.response::<_, super::management::SendHoldLifted>(
+		document,
+		views::management::lift_send_hold,
+		200,
+		"application/json",
+	)?;
 	for status in [400, 403, 404, 409] {
 		contracts.empty(document, views::management::lift_send_hold, status)?;
 	}

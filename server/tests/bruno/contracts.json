@@ -73332,6 +73332,24 @@
     "name": "thread-send-hold-lift",
     "path": "/api/threads/{id}/topology/send-holds/{hold}/lift",
     "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SendHoldLifted": {
+            "properties": {
+              "lifted": {
+                "type": "boolean"
+              }
+            },
+            "required": ["lifted"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/SendHoldLifted"
+        }
+      }
+    },
     "source": "server/src/apps/workspaces/views/management.rs",
     "uuid_parameters": ["id"]
   }
