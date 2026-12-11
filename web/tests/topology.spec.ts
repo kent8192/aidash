@@ -19,7 +19,6 @@ const doc = {
       why: "Independent review",
     },
   ],
-  shape: { chain: ["writer", "reviewer"], why: "Serial review" },
   entry_points: ["writer"],
   exit_points: ["reviewer"],
   why_entry_exit: "Publish after review",
@@ -57,7 +56,7 @@ async function open(page: Page, initial: Snapshot = snapshot) {
   await page.goto("/collaboration?channel=thread-one");
   await page.getByRole("tab", { name: "Graph View" }).click();
 }
-test("Thread URL opens its Card, regions, work, reasons and linked Thread", async ({
+test("Thread URL opens its Card, graph, work, reasons and linked Thread", async ({
   page,
 }) => {
   await open(page);
@@ -141,6 +140,37 @@ test("replay steps from before the team and drops frames when access changes", a
                 reasons: ["Review before delivery"],
                 snapshot,
               },
+              {
+                id: "loop",
+                kind: "topology_update",
+                at: "2026-01-01T00:00:20Z",
+                summary: "Review can return for three rounds",
+                snapshot: {
+                  ...snapshot,
+                  topology: {
+                    revision: 2,
+                    document: {
+                      ...doc,
+                      threads: [
+                        {
+                          ...doc.threads[0],
+                          pass: [
+                            ["writer", "reviewer"],
+                            ["reviewer", "writer"],
+                          ],
+                          back: [
+                            {
+                              pair: ["reviewer", "writer"],
+                              rounds: 3,
+                              control: "break_continue",
+                            },
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
             ],
             next_cursor: null,
           },
@@ -154,6 +184,17 @@ test("replay steps from before the team and drops frames when access changes", a
   await page.getByRole("button", { name: "Next event" }).click();
   await expect(page.getByText("Bring in a reviewer")).toBeVisible();
   await expect(page.getByText("Review before delivery")).toBeVisible();
+  await page.getByRole("button", { name: "Next event" }).click();
+  await expect(
+    page.getByText(
+      "Pass reviewer → writer (Back Pass · ×3 · Break / continue)",
+      { exact: false },
+    ),
+  ).toBeVisible();
+  await expect(page.locator('[data-topology-thread="handover"]')).toHaveClass(
+    "text-primary",
+  );
+  await page.getByRole("button", { name: "Previous event" }).click();
   denied = true;
   await expect(page.getByText("Bring in a reviewer")).toHaveCount(0);
 });
@@ -203,6 +244,129 @@ test("editor reapplies onto a newer revision before sending one reasoned message
     expected_revision: 2,
     reason: "Coordinate the deadline",
   });
+});
+test("drawing Threads and editing a Back Pass sends the written graph", async ({
+  page,
+}) => {
+  const draft: Topology = {
+    ...doc,
+    participants: [
+      ...doc.participants,
+      member("publisher"),
+      member("observer"),
+    ],
+    threads: [],
+    exit_points: ["publisher"],
+  };
+  await open(page, { ...snapshot, topology: { revision: 1, document: draft } });
+  await page.getByRole("button", { name: "Edit topology" }).click();
+  const editor = page.locator("details").filter({
+    has: page.getByText("Participants and Threads", { exact: true }),
+  });
+  await editor.getByText("Participants and Threads", { exact: true }).click();
+  const graph = editor.getByLabel("Topology drawing");
+  const node = (id: string) =>
+    graph.locator(
+      `[data-topology-target="participant"][data-topology-id="${id}"]`,
+    );
+  await node("writer").dragTo(node("reviewer"));
+  await expect(editor.getByLabel("Edit item")).toHaveValue("t/thread-1");
+  const edge = graph.locator('[data-topology-thread="thread-1"]');
+  await expect(edge.locator("circle")).toHaveCount(0);
+  await node("publisher").dragTo(
+    graph.getByRole("button", { name: "thread-1" }),
+  );
+  const point = edge.locator("circle");
+  await expect(point).toBeVisible();
+  const bounds = await point.boundingBox();
+  if (!bounds) throw new Error("Thread point has no position");
+  const observer = await node("observer").boundingBox();
+  if (!observer) throw new Error("Observer node has no position");
+  await page.mouse.move(
+    observer.x + observer.width / 2,
+    observer.y + observer.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(
+    bounds.x + bounds.width / 2,
+    bounds.y + bounds.height / 2,
+    { steps: 5 },
+  );
+  await page.mouse.up();
+  await expect(
+    editor
+      .getByRole("group", { name: "Participants", exact: true })
+      .getByLabel("observer"),
+  ).toBeChecked();
+
+  const ask = editor.getByRole("group", { name: "Ask", exact: true });
+  await ask.getByLabel("Ask · From").selectOption("writer");
+  await ask.getByLabel("Ask · To").selectOption("observer");
+  await ask.getByRole("button", { name: "Add", exact: true }).click();
+  await expect(
+    edge.locator("title").filter({ hasText: "Ask writer → observer" }),
+  ).toHaveCount(2);
+
+  const pass = editor.getByRole("group", { name: "Pass", exact: true });
+  for (const [from, to] of [
+    ["writer", "reviewer"],
+    ["reviewer", "writer"],
+    ["reviewer", "publisher"],
+  ]) {
+    await pass.getByLabel("Pass · From").selectOption(from);
+    await pass.getByLabel("Pass · To").selectOption(to);
+    await pass.getByRole("button", { name: "Add", exact: true }).click();
+  }
+  const closing = pass.getByRole("group", { name: "reviewer → writer" });
+  await closing.getByLabel("Back Pass").check();
+  const rounds = closing.getByLabel("Rounds (blank for unbounded)");
+  const control = closing.getByLabel("Loop control");
+  await expect(control).toHaveValue("fixed");
+  await rounds.fill("3");
+  await rounds.press("Tab");
+  await control.selectOption("break_continue");
+  await expect(edge).toContainText("↶3 ⎋");
+  await control.selectOption("fixed");
+  await rounds.fill("");
+  await rounds.press("Tab");
+  await expect(control).toHaveValue("break_continue");
+  await expect(control).toBeDisabled();
+  await expect(edge).toContainText("↶∞ ⎋");
+  await editor
+    .getByLabel("Reason", { exact: true })
+    .fill("Revise the draft before publishing");
+
+  let request: { document: Topology } | undefined;
+  await page.route(
+    "**/api/threads/thread-one/topology/requests",
+    async (route) => {
+      request = route.request().postDataJSON();
+      await route.fulfill({ json: {} });
+    },
+  );
+  await page.getByLabel("Reason for the request").fill("Add an editorial loop");
+  await page.getByRole("button", { name: "Send Topology Request" }).click();
+  await expect
+    .poll(() => request?.document)
+    .toEqual({
+      ...draft,
+      threads: [
+        {
+          id: "thread-1",
+          participants: ["writer", "reviewer", "publisher", "observer"],
+          writers: ["writer", "reviewer"],
+          ask: [["writer", "observer"]],
+          pass: [
+            ["writer", "reviewer"],
+            ["reviewer", "writer"],
+            ["reviewer", "publisher"],
+          ],
+          wake: "named",
+          back: [{ pair: ["reviewer", "writer"], control: "break_continue" }],
+          why: "Revise the draft before publishing",
+        },
+      ],
+    });
 });
 test("save the current revision as a Registry draft", async ({ page }) => {
   await open(page);
@@ -358,7 +522,7 @@ test("the Duty history previews its pinned Registry topology", async ({
     page.getByRole("list", { name: "Participant lanes" }),
   ).toContainText("reviewer");
 });
-test("large parallel teams stack equivalent shapes and keep every Participant lane", async ({
+test("large teams render one node and lane for every Participant", async ({
   page,
 }) => {
   const members = Array.from({ length: 81 }, (_, i) => ({
@@ -371,16 +535,14 @@ test("large parallel teams stack equivalent shapes and keep every Participant la
     threads: [],
     entry_points: members.map((p) => p.id),
     exit_points: members.map((p) => p.id),
-    shape: {
-      parallel: members.map((p) => ({ one: p.id, why: "Independent review" })),
-      why: "Compare all batches",
-    },
   };
   await open(page, {
     ...snapshot,
     topology: { revision: 2, document: parallel },
   });
-  await expect(page.getByText("one ×81", { exact: true })).toBeVisible();
+  await expect(
+    page.getByLabel("Topology drawing").getByRole("button"),
+  ).toHaveCount(81);
   await expect(
     page.getByRole("list", { name: "Participant lanes" }).getByRole("listitem"),
   ).toHaveCount(81);
@@ -403,8 +565,8 @@ test("Work Queue badges render live metrics and drill down into child item tasks
         id: "hub-author",
         participants: ["hub", "slide_author"],
         writers: ["hub", "slide_author"],
-        ask: [["hub", "slide_author"]],
-        pass: [],
+        ask: [],
+        pass: [["hub", "slide_author"]],
         why: "Dispatch",
       },
       {
@@ -415,28 +577,23 @@ test("Work Queue badges render live metrics and drill down into child item tasks
         pass: [["slide_author", "fact_checker"]],
         why: "Review",
       },
-    ],
-    shape: {
-      star: {
-        hub: "hub",
-        spokes: [
-          {
-            queue: "slide-sections",
-            body: {
-              chain: ["slide_author", "fact_checker"],
-              why: "Author and check each section",
-            },
-          },
-        ],
+      {
+        id: "check-hub",
+        participants: ["fact_checker", "hub"],
+        writers: ["fact_checker", "hub"],
+        ask: [],
+        pass: [["fact_checker", "hub"]],
+        back: [{ pair: ["fact_checker", "hub"], rounds: 1 }],
+        why: "Return reviewed work",
       },
-      why: "Dispatch chapter waves",
-    },
+    ],
     entry_points: ["hub"],
     exit_points: ["hub"],
     why_entry_exit: "EM owns integration",
     load_balancing: [
       {
         queue: "slide-sections",
+        members: ["slide_author", "fact_checker"],
         scaling: { mode: "dynamic" },
         completion_criteria: "Each chapter section is drafted",
         why: "Dynamic scaling per chapter",
@@ -513,6 +670,20 @@ test("Work Queue badges render live metrics and drill down into child item tasks
   await expect(panel).toContainText("ex-123");
   await expect(panel).toContainText("Missing source table");
   await expect(panel).toContainText("Set by alice");
+  await page.getByRole("button", { name: "Edit topology" }).click();
+  await page.getByText("Participants and Threads", { exact: true }).click();
+  await page.getByLabel("Edit item").selectOption("q/slide-sections");
+  const members = page.getByRole("group", {
+    name: "Participants",
+    exact: true,
+  });
+  await expect(members.getByLabel("slide_author")).toBeChecked();
+  await expect(members.getByLabel("fact_checker")).toBeChecked();
+  await members.getByLabel("fact_checker").uncheck();
+  const edited: Topology = JSON.parse(
+    await page.getByLabel("Topology document").inputValue(),
+  );
+  expect(edited.load_balancing?.[0].members).toEqual(["slide_author"]);
 });
 
 test("the Task plan reveals exact dependencies and submits a structural draft", async ({

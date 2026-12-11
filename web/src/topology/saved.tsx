@@ -9,12 +9,7 @@ import { registryCreate, registryGet } from "../generated/aidash";
 import { transportGeneration } from "../transport";
 import { saveDraft } from "./api";
 import type { Topology } from "./document";
-import {
-  checkDocument,
-  emptyDocument,
-  editableDocument,
-  drawableDocument,
-} from "./edit-model";
+import { checkDocument, emptyDocument, editableDocument } from "./edit-model";
 import { TopologyPicture } from "./picture";
 export function DocumentField({
   text,
@@ -62,7 +57,7 @@ export function SavedFields() {
   const [text, setText] = useState(() =>
     JSON.stringify(emptyDocument, null, 2),
   );
-  const doc = drawableDocument(text);
+  const doc = editableDocument(text);
   return (
     <>
       <DocumentField text={text} change={setText} />
