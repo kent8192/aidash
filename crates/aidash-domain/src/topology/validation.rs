@@ -264,7 +264,7 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
 	c.names(&doc.entry_points, "/entry_points");
 	c.names(&doc.exit_points, "/exit_points");
 	let mut lb_queues = BTreeSet::new();
-	let mut queued_members = BTreeSet::new();
+	let mut queued_members = BTreeMap::new();
 	for (i, lb) in doc.load_balancing.iter().enumerate() {
 		let path = format!("/load_balancing/{i}");
 		c.queue_name(&lb.queue, format!("{path}/queue"));
@@ -286,16 +286,14 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
 					format!("No Participant has ID {member:?}. Use a declared Participant ID."),
 				);
 			}
-			if !queued_members.insert(member) {
-				let (code, message) = if lb.members[..j].contains(member) {
-					(
-						"duplicate_queue_member",
-						"List each Work Queue member once.",
-					)
-				} else {
-					("nested_work_queue", "Keep Work Queue member sets disjoint.")
-				};
-				c.error(Rule::WorkQueues, code, path, message);
+			let owner = queued_members.entry(member).or_insert(i);
+			if *owner != i {
+				c.error(
+					Rule::WorkQueues,
+					"nested_work_queue",
+					path,
+					"Keep Work Queue member sets disjoint.",
+				);
 			}
 		}
 
