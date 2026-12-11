@@ -465,6 +465,68 @@ async fn seeding_a_develop_registry_preserves_every_existing_declaration() {
 	}
 }
 #[tokio::test]
+async fn the_seeded_conductor_fits_its_eager_schemas_in_a_128k_model() {
+	use crate::registry::bindings::{catalog::LookupCatalog, resolve_with_model};
+	use aidash_domain::{TaskModel, registry::bindings::QualifiedRef};
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut writer = Writer::default();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	// The production Binding catalog supplies these canonical definitions
+	// outside the Tenant's seeded Registry.
+	for entry in aidash_domain::registry::bindings::memory_defaults::definitions().unwrap() {
+		writer.insert_definition(&entry).await.unwrap();
+	}
+	let model = crate::test_support::entry(
+		"fixture-model",
+		"model",
+		json!({
+			"provider": "openai_compatible",
+			"model_id": "fixture",
+			"endpoint": "https://fixture.invalid/v1",
+			"context_window": 128_000,
+			"provider_max_output_tokens": 4096,
+			"modalities": ["text"],
+			"cost": {}
+		}),
+	);
+	writer.insert_definition(&model).await.unwrap();
+	let agent = writer
+		.definition(conductor::ID, conductor::VERSION)
+		.await
+		.unwrap();
+	let identity = QualifiedRef {
+		registry_deployment: NODE.into(),
+		id: agent.id.clone(),
+		version: agent.version.clone(),
+	};
+	let task_model = TaskModel {
+		model: EntityRef {
+			id: model.id,
+			version: model.version,
+		},
+		reasoning_effort: None,
+	};
+	let snapshot = resolve_with_model(
+		&mut LookupCatalog {
+			definitions: &mut writer,
+			node: NODE,
+		},
+		&validation,
+		identity,
+		&agent,
+		false,
+		Some(&task_model),
+	)
+	.await
+	.unwrap();
+	let headroom = validation
+		.bound_prompt_headroom(&snapshot, &json!(null))
+		.unwrap();
+	assert!(headroom > 0, "the model needs room for Thread input");
+}
+
+#[tokio::test]
 async fn a_deferred_agent_can_load_the_release_authoring_skill_and_remove_a_default() {
 	use crate::registry::bindings::{catalog::LookupCatalog, resolve};
 	use aidash_domain::exposure::{self, DeferredBudgets, ExposureState};
