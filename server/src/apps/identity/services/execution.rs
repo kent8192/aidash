@@ -508,7 +508,33 @@ impl WorkerAuthority {
 		thread: Uuid,
 	) -> Result<crate::apps::workspaces::repositories::conducted::RequestContext> {
 		let mut access = self.access.write().await;
-		crate::apps::workspaces::repositories::conducted::request_context(&mut access, thread).await
+		let mut context =
+			crate::apps::workspaces::repositories::conducted::request_context(&mut access, thread)
+				.await?;
+		// The Conductor reads a chosen Playbook as reference material in its
+		// first input, without a tool call (contract section 3). A Recall does
+		// not hide the document from a Thread that already runs.
+		if let Some(choice) = context.playbooks.clone()
+			&& let Ok(record) =
+				serde_json::from_value::<aidash_domain::threads::playbooks::ThreadPlaybooks>(choice)
+		{
+			let mut envelopes = Vec::new();
+			for reference in &record.items {
+				let (entry, playbook) =
+					crate::apps::identity::services::execution::conductor::playbook_document(
+						&mut access,
+						reference,
+					)
+					.await?;
+				envelopes.push(
+					crate::apps::identity::services::execution::conductor::playbook_envelope(
+						reference, &entry, &playbook,
+					),
+				);
+			}
+			context.playbook_envelopes = Some(json!({"use": record.r#use, "items": envelopes}));
+		}
+		Ok(context)
 	}
 	pub(crate) async fn filter_exposure_specifications(
 		&self,

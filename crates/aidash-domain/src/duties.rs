@@ -124,6 +124,8 @@ pub enum Halt {
 	RequesterLeft,
 	/// The pinned Agent version can no longer be started.
 	AgentVersionUnusable,
+	/// The Playbook version was recalled; no new Task starts with it.
+	PlaybookUnusable,
 	/// Its Thread was deleted.
 	ThreadDeleted,
 	/// The named Scratch Space it works in was deleted, or its Requester may
@@ -140,6 +142,7 @@ impl Halt {
 			Self::Failures => "failures",
 			Self::RequesterLeft => "requester_left",
 			Self::AgentVersionUnusable => "agent_version_unusable",
+			Self::PlaybookUnusable => "playbook_unusable",
 			Self::ThreadDeleted => "thread_deleted",
 			Self::ScratchSpaceUnusable => "scratch_space_unusable",
 			Self::TenantDeleted => "tenant_deleted",
@@ -152,6 +155,7 @@ impl Halt {
 			"failures" => Self::Failures,
 			"requester_left" => Self::RequesterLeft,
 			"agent_version_unusable" => Self::AgentVersionUnusable,
+			"playbook_unusable" => Self::PlaybookUnusable,
 			"thread_deleted" => Self::ThreadDeleted,
 			"scratch_space_unusable" => Self::ScratchSpaceUnusable,
 			"tenant_deleted" => Self::TenantDeleted,
@@ -173,7 +177,7 @@ pub struct Definition {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub task_model: Option<crate::TaskModel>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub saved_topology: Option<EntityRef>,
+	pub playbook: Option<EntityRef>,
 	pub title: String,
 	/// What the Duty is for; every Task it starts is asked this.
 	pub mission: String,
@@ -275,15 +279,15 @@ impl Definition {
 				"pause_after_failures must be from 0 (never) to {MAX_PAUSE_AFTER_FAILURES}"
 			)));
 		}
-		if self.agent.is_some() == self.saved_topology.is_some()
+		if self.agent.is_some() == self.playbook.is_some()
 			|| self
 				.agent
 				.as_ref()
-				.or(self.saved_topology.as_ref())
+				.or(self.playbook.as_ref())
 				.is_none_or(|r| r.id.trim().is_empty() || r.version.trim().is_empty())
 		{
 			return Err(Error::Invalid(
-				"a Duty names one version of an Agent or a saved Topology".into(),
+				"a Duty names one version of an Agent or a Playbook".into(),
 			));
 		}
 		if !MAX_LATENESS_SECONDS.contains(&self.max_lateness_seconds) {
@@ -456,7 +460,7 @@ pub struct Patch {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub task_model: Option<crate::TaskModel>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub saved_topology: Option<EntityRef>,
+	pub playbook: Option<EntityRef>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub title: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -569,9 +573,9 @@ impl Patch {
 		if let Some(model) = &self.task_model {
 			next.task_model = Some(model.clone());
 		}
-		if self.agent.is_some() || self.saved_topology.is_some() {
+		if self.agent.is_some() || self.playbook.is_some() {
 			next.agent = self.agent.clone();
-			next.saved_topology = self.saved_topology.clone();
+			next.playbook = self.playbook.clone();
 		}
 		match &self.trigger {
 			Some(TriggerChoice::Set(trigger)) => next.trigger = Some(trigger.clone()),

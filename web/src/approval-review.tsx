@@ -1,4 +1,4 @@
-import { SavedPreview } from "./topology/saved";
+import { PlaybookPreview } from "./topology/playbook-view";
 import { registryGet } from "./generated/aidash";
 import {
   CatalogCarryOptions,
@@ -593,8 +593,8 @@ export function ApprovalReviewPanel({
                     {local(item.name) || item.reference.id}
                   </span>
                 )}
-                {item.kind === "topology" && (
-                  <SavedPreview reference={item.reference} />
+                {item.kind === "playbook" && (
+                  <PlaybookPreview reference={item.reference} />
                 )}
                 {item.kind === "agent" && <AgentTaskModelNote item={item} />}
                 <Badge value={item.kind} tone="neutral" />

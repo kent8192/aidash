@@ -15,6 +15,89 @@ use std::{collections::BTreeMap, sync::Arc};
 
 const NODE: &str = "aidash://local";
 
+/// SHA-256 of the serialized Entries built by ea1b2a69ef, using the same
+/// Node and following each explicit tool binding of both historical Agents.
+#[test]
+fn historical_conductor_declarations_keep_their_bytes() {
+	use sha2::{Digest, Sha256};
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let pinned: BTreeMap<_, _> = pinned_declarations(&validation, NODE)
+		.unwrap()
+		.map(|entry| (format!("{}@{}", entry.id, entry.version), entry))
+		.collect();
+	let mut actual = BTreeMap::new();
+	let mut record = |reference: String| {
+		let entry = pinned
+			.get(&reference)
+			.unwrap_or_else(|| panic!("missing declaration {reference}"));
+		let bytes = serde_json::to_vec(entry).unwrap();
+		actual.insert(reference, format!("{:x}", Sha256::digest(bytes)));
+	};
+	for version in ["0.1.3", "0.1.4"] {
+		record(format!("{}@{version}", conductor::GUIDE));
+		let agent = format!("{}@{version}", conductor::ID);
+		record(agent.clone());
+		for binding in pinned[&agent].config["bindings"].as_array().unwrap() {
+			if binding["kind"] == "tool" {
+				let target = &binding["target"];
+				record(format!(
+					"{}@{}",
+					target["id"].as_str().unwrap(),
+					target["version"].as_str().unwrap(),
+				));
+			}
+		}
+	}
+	let expected: BTreeMap<String, String> = serde_json::from_str(include_str!(
+		"legacy/conductor_0_1_3_and_0_1_4_digests.json"
+	))
+	.unwrap();
+	for (reference, digest) in &expected {
+		assert_eq!(actual.get(reference), Some(digest), "{reference}");
+	}
+	assert_eq!(actual.len(), expected.len());
+	let current = format!("{}@{}", conductor::ID, conductor::VERSION);
+	let draft = &pinned["aidash.playbook_draft@1.0.0"];
+	for (reference, digest) in [
+		(
+			"aidash.conductor@0.1.5",
+			"880cb2c80a282a562ca91082f48b0b74422c40939e59f112e3161bab6602541b",
+		),
+		(
+			"aidash.conducting-guide@0.1.5",
+			"d5345c61062ee12e23f23515bdd9d04280b602f2748067066ec2defc6dd10adf",
+		),
+		(
+			"aidash.playbook_draft@1.0.0",
+			"1940952432166b3e809b42e1f668cceac3a7250a3dee2536f454907102eddb88",
+		),
+	] {
+		let bytes = serde_json::to_vec(&pinned[reference]).unwrap();
+		assert_eq!(
+			format!("{:x}", Sha256::digest(bytes)),
+			digest,
+			"{reference}"
+		);
+	}
+	assert!(
+		pinned[&current].config["bindings"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|binding| {
+				binding["target"]["id"] == draft.id && binding["target"]["version"] == draft.version
+			})
+	);
+	assert!(!actual.contains_key("aidash.playbook_draft@1.0.0"));
+	for version in aidash_domain::tool::conductor::SUPPORTED_VERSIONS {
+		assert_eq!(
+			aidash_domain::tool::conductor::permits(conductor::ID, version, "playbook_draft"),
+			version == conductor::VERSION,
+		);
+	}
+}
+
 #[test]
 fn compare_develop_builtin_declarations() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
@@ -246,6 +329,11 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 			+ NODE_TOOLS.len()
 			+ NOTIFY_TOOLS.len()
 			+ aidash_domain::tool::conductor::TOOLS.len()
+			// The legacy-only declarations the pinned 0.1.3/0.1.4 bind.
+			+ aidash_domain::tool::conductor::LEGACY_TOOLS
+				.iter()
+				.filter(|name| !aidash_domain::tool::conductor::TOOLS.contains(name))
+				.count()
 			+ aidash_domain::tool::conductor::TASK_PLAN_TOOLS.len()
 			+ aidash_domain::tool::configurator::TOOLS.len()
 			// The Workspace tools the Thread tools replace stay declared (#1008).
@@ -332,6 +420,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		conductor::definitions_for_version(NODE, conductor::DEFERRED_VERSION).unwrap();
 	let topology_conductor =
 		conductor::definitions_for_version(NODE, conductor::TOPOLOGY_VERSION).unwrap();
+	let task_plan_conductor =
+		conductor::definitions_for_version(NODE, conductor::TASK_PLAN_VERSION).unwrap();
 	let skills = skills::definitions().unwrap();
 	let memory = aidash_domain::registry::bindings::memory_defaults::definitions().unwrap();
 
@@ -348,6 +438,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		conductor.as_slice(),
 		deferred_conductor.as_slice(),
 		topology_conductor.as_slice(),
+		task_plan_conductor.as_slice(),
 		skills.as_slice(),
 	] {
 		assert_eq!(&declared[offset..offset + group.len()], group);
@@ -678,6 +769,58 @@ impl DefinitionLookup for ImmutableWriter {
 impl DefinitionWriter for ImmutableWriter {
 	async fn insert_definition(&mut self, entry: &Entry) -> Result<bool> {
 		self.0.insert_definition(entry).await
+#[rstest::rstest]
+#[case::topology_release(false)]
+#[case::playbook_checkpoint(true)]
+#[tokio::test]
+async fn seeding_preserves_the_previous_playbook_related_tool_declarations(
+	#[case] checkpoint: bool,
+) {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut writer = Writer::default();
+	let original = entries(&validation, NODE).unwrap();
+	let mut search = original
+		.iter()
+		.find(|entry| entry.id == "aidash.topology_search")
+		.unwrap()
+		.clone();
+	if !checkpoint {
+		search.description.insert(
+			"en".into(),
+			"Find approved saved Topologies by the requests their reasons describe.".into(),
+		);
+	}
+	writer.insert_definition(&search).await.unwrap();
+	let mut duty_tools = Vec::new();
+	for operation in ["aidash.duty_create", "aidash.duty_update"] {
+		let mut saved = original
+			.iter()
+			.find(|entry| entry.id == operation)
+			.unwrap()
+			.clone();
+		saved.version = "1.2.0".into();
+		if !checkpoint {
+			let properties = saved.schema["properties"].as_object_mut().unwrap();
+			let property = properties.remove("playbook").unwrap();
+			properties.insert("saved_topology".into(), property);
+		}
+		writer.insert_definition(&saved).await.unwrap();
+		duty_tools.push(saved);
+	}
+	seed(&mut writer, &validation, NODE).await.unwrap();
+
+	assert_eq!(
+		writer
+			.definition(&search.id, &search.version)
+			.await
+			.unwrap(),
+		search
+	);
+	for entry in duty_tools {
+		assert_eq!(writer.definition(&entry.id, "1.2.0").await.unwrap(), entry);
+		let latest = writer.definition(&entry.id, "1.3.0").await.unwrap();
+		assert!(latest.schema["properties"]["playbook"].is_object());
+		assert!(latest.schema["properties"].get("saved_topology").is_none());
 	}
 }
 

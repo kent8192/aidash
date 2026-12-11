@@ -78,6 +78,13 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.chain(NOTIFY_TOOLS.iter().copied())
 		.chain(aidash_domain::tool::configurator::TOOLS.iter().copied())
 		.chain(aidash_domain::tool::conductor::TOOLS.iter().copied())
+		// The pinned 0.1.3/0.1.4 Conductors still bind `topology_search`.
+		.chain(
+			aidash_domain::tool::conductor::LEGACY_TOOLS
+				.iter()
+				.copied()
+				.filter(|name| !aidash_domain::tool::conductor::TOOLS.contains(name)),
+		)
 		.chain(aidash_domain::tool::conductor::TASK_PLAN_TOOLS.iter().copied())
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
 		// versions pin them, so they stay declared with their original bytes.
@@ -437,8 +444,16 @@ pub fn legacy_task_model_entries(
 			entry.id.as_str(),
 			"aidash.duty_create" | "aidash.duty_update"
 		) {
+			let mut saved_topology = entry.clone();
+			saved_topology.version = "1.2.0".into();
+			let definition = saved_topology.schema["properties"]
+				.as_object_mut()
+				.expect("Duty tool properties");
+			let property = definition.remove("playbook").expect("Playbook input");
+			definition.insert("saved_topology".into(), property);
+			legacy.push(saved_topology);
 			if let Some(properties) = entry.schema["properties"].as_object_mut() {
-				properties.remove("saved_topology");
+				properties.remove("playbook");
 			}
 			let mut before_topologies = entry.clone();
 			before_topologies.version = "1.1.0".into();
@@ -523,19 +538,38 @@ fn legacy_conducted_tool_entries(
 ) -> Result<Vec<Entry>> {
 	let specs: std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> =
 		serde_json::from_str(include_str!("system/legacy/conducted_tool_specs.json"))?;
-	let mut entries = entries(validation, node)?;
-	entries.retain_mut(|entry| {
-		let Some(spec) = specs.get(entry.id.trim_start_matches("aidash.")) else {
-			return false;
-		};
-		entry.version = "1.0.0".into();
-		entry
-			.description
-			.insert("en".into(), spec.description.clone());
-		entry.schema = spec.parameters.clone();
-		true
-	});
-	Ok(entries)
+	let prior_goal: aidash_domain::provider::ToolSpec =
+		serde_json::from_str(include_str!("system/legacy/goal_propose_1_1_0.json"))?;
+	let mut legacy = Vec::new();
+	for mut entry in entries(validation, node)? {
+		if let Some(spec) = specs.get(entry.id.trim_start_matches("aidash.")) {
+			let mut old = entry.clone();
+			old.version = "1.0.0".into();
+			old.description
+				.insert("en".into(), spec.description.clone());
+			old.schema = spec.parameters.clone();
+			legacy.push(old);
+		}
+		match entry.id.as_str() {
+			"aidash.goal_propose" => {
+				entry.version = "1.1.0".into();
+				entry
+					.description
+					.insert("en".into(), prior_goal.description.clone());
+				entry.schema = prior_goal.parameters.clone();
+			}
+			"aidash.topology_apply" | "aidash.task_plan_apply" => {
+				entry.version = "1.0.0".into();
+				entry.schema["properties"]
+					.as_object_mut()
+					.expect("tool properties")
+					.remove("departure_reasons");
+			}
+			_ => continue,
+		}
+		legacy.push(entry);
+	}
+	Ok(legacy)
 }
 
 fn legacy_agent_discovery_entries(
@@ -591,6 +625,10 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 	declared.extend(conductor::definitions_for_version(
 		node,
 		conductor::TOPOLOGY_VERSION,
+	)?);
+	declared.extend(conductor::definitions_for_version(
+		node,
+		conductor::TASK_PLAN_VERSION,
 	)?);
 	declared.extend(skills::definitions()?);
 	declared.push(tenant_default_embedding()?);
@@ -789,7 +827,11 @@ pub async fn seed(
 		// Restart may precede recovery of a prepared transaction. Even an
 		// INSERT that does nothing takes Registry's statement-level write guard.
 		match scope.definition(&entry.id, &entry.version).await {
-			Ok(saved) if saved == entry => continue,
+			Ok(saved)
+				if saved == entry || prior_playbook_declaration(&entry).as_ref() == Some(&saved) =>
+			{
+				continue;
+			}
 			Ok(_) => {
 				// The running build owns its system declarations (ADR 0200). An
 				// older build, a newer build or an edit without a version bump
@@ -805,9 +847,39 @@ pub async fn seed(
 			Err(crate::Error::NotFound(_)) => {}
 			Err(error) => return Err(error),
 		}
-		scope.insert_definition(&entry).await?;
+		if let Err(error) = scope.insert_definition(&entry).await {
+			tracing::error!(
+				%error,
+				id = %entry.id,
+				version = %entry.version,
+				"system declaration refused"
+			);
+			return Err(error);
+		}
 	}
 	Ok(())
+}
+
+/// Exact alternate bytes seen before Playbook tool versions advanced.
+fn prior_playbook_declaration(entry: &Entry) -> Option<Entry> {
+	match (entry.id.as_str(), entry.version.as_str()) {
+		("aidash.topology_search", "1.0.0") => {
+			let mut prior = entry.clone();
+			prior.description.insert(
+				"en".into(),
+				"Find approved saved Topologies by the requests their reasons describe.".into(),
+			);
+			Some(prior)
+		}
+		("aidash.duty_create" | "aidash.duty_update", "1.2.0") => {
+			let mut prior = entry.clone();
+			let properties = prior.schema["properties"].as_object_mut()?;
+			let body = properties.remove("saved_topology")?;
+			properties.insert("playbook".into(), body);
+			Some(prior)
+		}
+		_ => None,
+	}
 }
 
 /// Preserve declaration order among independent definitions while ensuring a
@@ -919,6 +991,8 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 					| "aidash.task_delegate"
 					| "aidash.memory_mutate"
 					| "aidash.file_read"
+					| "aidash.duty_create"
+					| "aidash.duty_update"
 			)) || (reference.version == "1.3.0" && reference.id == "aidash.subnode_task")
 		|| (matches!(
 			reference.id.as_str(),
@@ -931,6 +1005,7 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 				| "aidash.task_delegate"
 				| "aidash.duty_create"
 				| "aidash.duty_update"
+				| "aidash.goal_propose"
 				| "aidash.task_assign"
 				| "aidash.workspace_wait"
 		) && reference.version == "1.1.0")

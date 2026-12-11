@@ -3,11 +3,11 @@ use aidash_domain::registry::{
 	Entry,
 	bindings::{QualifiedRef, builtin_agents},
 };
-pub use aidash_domain::tool::conductor::{DEFERRED_VERSION, ID, TOPOLOGY_VERSION, VERSION};
+pub use aidash_domain::tool::conductor::{DEFERRED_VERSION, ID, TASK_PLAN_VERSION, TOPOLOGY_VERSION, VERSION};
 use aidash_domain::{
 	exposure::ExposurePolicy,
 	tool::conductor::{
-		HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, TOOLS, uses_deferred_tools,
+		HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, tools_for, uses_deferred_tools,
 	},
 };
 use serde_json::json;
@@ -90,9 +90,16 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 			.map(|target| json!({"kind":"tool","target":target})),
 		);
 	}
-	for &name in TOOLS.iter().chain(plan_tools) {
-		let mut binding =
-			json!({"kind":"tool","target":QualifiedRef::builtin(node,name),"alias":name});
+	for &name in tools_for(version).iter().chain(plan_tools) {
+		let mut target = QualifiedRef::builtin(node, name);
+		if version != VERSION {
+			match name {
+				"goal_propose" => target.version = "1.1.0".into(),
+				"topology_apply" | "task_plan_apply" => target.version = "1.0.0".into(),
+				_ => {}
+			}
+		}
+		let mut binding = json!({"kind":"tool","target":target,"alias":name});
 		if exposure.is_deferred() {
 			binding["exposure"] = json!("eager");
 		}

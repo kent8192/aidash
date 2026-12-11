@@ -1,0 +1,384 @@
+//! What the Conductor changed against the Playbooks it was given
+//! (contract section 4).
+//!
+//! The host owns this comparison: both documents are with it, so a seat that
+//! was dropped cannot go unseen. The Conductor supplies only a reason for each
+//! change, and a change without a reason is refused by the apply path. Filling
+//! an Open Seat is not a change and is reported apart.
+use super::team::reference_id;
+use super::{Playbook, Seat, SeatKind, Task};
+use crate::registry::EntityRef;
+use crate::topology::task_plan::{ActivePlan, Confirmation, PlanEntry, PlannedTask};
+use crate::topology::{Participant, Topology};
+use schemars::JsonSchema;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// One place where the Task Plan departs from a Playbook.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Departure {
+	/// The stable key of the change, such as `seat_replaced:write/writer`. The
+	/// Conductor's reason and the stored record are keyed by it.
+	pub key: String,
+	/// The Playbook the change belongs to, with the version the Thread uses.
+	pub playbook: EntityRef,
+	/// What changed, in one short sentence.
+	pub description: String,
+	/// The Conductor's reason, 1 to 500 characters, when one is stored. A
+	/// change without a reason is refused by the apply path.
+	#[serde(default)]
+	pub reason: Option<String>,
+}
+
+/// An Open Seat that the Task Plan filled. Filling one is not a departure, so
+/// it needs no reason; it is reported so that the Card can say who was chosen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SeatFilled {
+	/// `seat_filled:<task>/<seat>`.
+	pub key: String,
+	/// The Playbook whose Open Seat this was.
+	pub playbook: EntityRef,
+	/// What was filled, in one short sentence.
+	pub description: String,
+	/// The Agent, External Agent, person or Node chosen, as written on the
+	/// resulting Participant.
+	pub definition: String,
+}
+
+/// The host-derived changes and the filled Open Seats, in a deterministic
+/// order: the `left_as_written` change first, then the plan's Tasks in ID
+/// order, then the Playbook Tasks that were declared removed in document
+/// order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DepartureReport {
+	/// Every change, each with the reason stored for its key when there is one.
+	pub departures: Vec<Departure>,
+	/// The Open Seats the plan filled, which are not departures and need no
+	/// reason.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub seat_filled: Vec<SeatFilled>,
+}
+
+impl DepartureReport {
+	/// The keys this report asks for a reason for: every departure. A filled
+	/// Open Seat is not among them.
+	pub fn keys(&self) -> impl Iterator<Item = &str> {
+		self.departures
+			.iter()
+			.map(|departure| departure.key.as_str())
+	}
+}
+
+/// Compare the Playbooks with the Task Plan as it stands.
+///
+/// `declared` holds the keys the Conductor itself declared in this apply: the
+/// `task_removed:<playbook id>.<task id>` of a Playbook Task that will not run,
+/// and `left_as_written` when it takes over a Thread that was running as
+/// written. `reasons` is the stored key-to-reason map, and each change picks
+/// its reason from it; a missing reason is left for the apply path to refuse.
+/// A Task of the plan matches a Task of a Playbook by the rule of contract
+/// section 3: the same ID with one Playbook, or `<playbook id>.<task id>` with
+/// any number. Retired plan entries are ignored: their work is history.
+pub fn departures(
+	playbooks: &[(EntityRef, Playbook)],
+	plan: &ActivePlan,
+	declared: &BTreeSet<String>,
+	reasons: &BTreeMap<String, String>,
+) -> DepartureReport {
+	let mut report = DepartureReport::default();
+	let Some((first, _)) = playbooks.first() else {
+		return report;
+	};
+	if let [(reference, _)] = playbooks
+		&& declared.contains("left_as_written")
+	{
+		report.departures.push(Departure {
+			key: "left_as_written".into(),
+			playbook: reference.clone(),
+			description: "The Conductor took over the Thread that was running as written.".into(),
+			reason: reasons.get("left_as_written").cloned(),
+		});
+	}
+
+	let mut kept = BTreeSet::new();
+	for (plan_id, entry) in &plan.entries {
+		if entry.retired.is_some() {
+			continue;
+		}
+		let Some((index, task_index)) = locate(playbooks, plan_id) else {
+			push(
+				&mut report,
+				first,
+				reasons,
+				format!("task_added:{plan_id}"),
+				format!("The plan adds Task {plan_id}, which no Playbook Task names."),
+			);
+			continue;
+		};
+		kept.insert((index, task_index));
+		let (reference, playbook) = &playbooks[index];
+		task_departures(
+			&mut report,
+			reference,
+			plan_id,
+			entry,
+			&playbook.tasks[task_index],
+			reasons,
+		);
+	}
+
+	for (index, (reference, playbook)) in playbooks.iter().enumerate() {
+		for (task_index, task) in playbook.tasks.iter().enumerate() {
+			if kept.contains(&(index, task_index)) {
+				continue;
+			}
+			let key = format!("task_removed:{}.{}", reference.id, task.id);
+			if declared.contains(&key) {
+				push(
+					&mut report,
+					reference,
+					reasons,
+					key,
+					format!(
+						"The Playbook Task {}.{} will not run.",
+						reference.id, task.id
+					),
+				);
+			}
+		}
+	}
+	report
+}
+
+fn task_departures(
+	report: &mut DepartureReport,
+	reference: &EntityRef,
+	plan_id: &str,
+	entry: &PlanEntry,
+	written: &Task,
+	reasons: &BTreeMap<String, String>,
+) {
+	if changed(reference, &entry.task, written) {
+		push(
+			report,
+			reference,
+			reasons,
+			format!("task_changed:{plan_id}"),
+			format!(
+				"Task {plan_id} changes its deliverable, completion criteria, parent or dependencies."
+			),
+		);
+	}
+	let seats: BTreeMap<&str, &Seat> = written
+		.seats()
+		.iter()
+		.map(|seat| (seat.id.as_str(), seat))
+		.collect();
+	let participants: BTreeMap<&str, &Participant> = entry
+		.task
+		.topology
+		.as_ref()
+		.into_iter()
+		.flat_map(|topology| topology.participants.iter())
+		.map(|participant| (participant.id(), participant))
+		.collect();
+	for participant in participants.values() {
+		if !seats.contains_key(participant.id()) {
+			push(
+				report,
+				reference,
+				reasons,
+				format!("seat_added:{plan_id}/{}", participant.id()),
+				format!("Task {plan_id} adds seat {}.", participant.id()),
+			);
+		}
+	}
+	for seat in written.seats() {
+		let Some(participant) = participants.get(seat.id.as_str()) else {
+			push(
+				report,
+				reference,
+				reasons,
+				format!("seat_removed:{plan_id}/{}", seat.id),
+				format!("Task {plan_id} drops the Playbook's seat {}.", seat.id),
+			);
+			continue;
+		};
+		match &seat.r#ref {
+			Some(recommended) if replaced(seat, recommended, participant) => push(
+				report,
+				reference,
+				reasons,
+				format!("seat_replaced:{plan_id}/{}", seat.id),
+				format!(
+					"Seat {} in Task {plan_id} names another Agent or kind than the Playbook recommends.",
+					seat.id
+				),
+			),
+			Some(_) => {}
+			None => {
+				let (_, definition) = definition(participant);
+				report.seat_filled.push(SeatFilled {
+					key: format!("seat_filled:{plan_id}/{}", seat.id),
+					playbook: reference.clone(),
+					description: format!("The Open Seat {} in Task {plan_id} is filled.", seat.id),
+					definition: definition.to_owned(),
+				});
+			}
+		}
+	}
+	if let Some(plan_topology) = &entry.task.topology
+		&& structure(written, plan_topology)
+	{
+		push(
+			report,
+			reference,
+			reasons,
+			format!("structure_changed:{plan_id}"),
+			format!(
+				"Task {plan_id} changes its shape, Threads, Entry Points, Exit Points or Work Queues."
+			),
+		);
+	}
+}
+
+fn push(
+	report: &mut DepartureReport,
+	reference: &EntityRef,
+	reasons: &BTreeMap<String, String>,
+	key: String,
+	description: String,
+) {
+	report.departures.push(Departure {
+		reason: reasons.get(&key).cloned(),
+		key,
+		playbook: reference.clone(),
+		description,
+	});
+}
+
+/// The plan Task's own text and waits, compared with the Playbook's, once the
+/// plan's prefixed names are read back as Playbook Task IDs. An exact
+/// dependency version is the host's record and is not a change.
+fn changed(reference: &EntityRef, plan: &PlannedTask, written: &Task) -> bool {
+	plan.deliverable != written.deliverable
+		|| plan.completion_criteria != written.completion_criteria
+		|| plan
+			.parent
+			.as_deref()
+			.map(|parent| unqualified(parent, reference))
+			!= written.parent.as_deref()
+		|| waits_plan(reference, plan) != waits_written(written)
+}
+
+type Wait = (String, String, String);
+
+fn waits_plan(reference: &EntityRef, plan: &PlannedTask) -> BTreeSet<Wait> {
+	plan.dependencies
+		.iter()
+		.map(|dependency| {
+			(
+				unqualified(&dependency.producer, reference).to_owned(),
+				dependency.result.clone(),
+				confirmation(&dependency.confirmed_by),
+			)
+		})
+		.collect()
+}
+
+fn waits_written(written: &Task) -> BTreeSet<Wait> {
+	written
+		.dependencies
+		.iter()
+		.map(|dependency| {
+			(
+				dependency.producer.clone(),
+				dependency.result.clone(),
+				confirmation(&dependency.confirmed_by),
+			)
+		})
+		.collect()
+}
+
+fn confirmation(confirmation: &Confirmation) -> String {
+	serde_json::to_string(confirmation).unwrap_or_default()
+}
+
+/// `<playbook id>.<task id>` read as `<task id>`; a plain ID is unchanged.
+fn unqualified<'a>(id: &'a str, reference: &EntityRef) -> &'a str {
+	id.strip_prefix(&format!("{}.", reference.id)).unwrap_or(id)
+}
+
+/// A recommended seat is replaced only when the Participant names another
+/// definition or another kind. Another version of the same definition is not a
+/// change, because a seat's version is fixed when the Playbook is used.
+fn replaced(seat: &Seat, recommended: &str, participant: &Participant) -> bool {
+	let (kind, definition) = definition(participant);
+	if kind != seat.kind.name() {
+		return true;
+	}
+	match seat.kind {
+		SeatKind::Agent | SeatKind::ExternalAgent => {
+			reference_id(definition) != reference_id(recommended)
+		}
+		SeatKind::Person | SeatKind::Node => definition != recommended,
+		SeatKind::Any => false,
+	}
+}
+
+/// The kind and definition string of a real Participant, as a seat spells them.
+fn definition(participant: &Participant) -> (&'static str, &str) {
+	match participant {
+		Participant::Agent { agent, .. } => ("agent", agent),
+		Participant::ExternalAgent { external_agent, .. } => ("external_agent", external_agent),
+		Participant::Person { person, .. } => ("person", person),
+		Participant::Node { node, .. } => ("node", node),
+	}
+}
+
+/// Shape, Threads, Entry Points, Exit Points and Work Queue declarations,
+/// compared once seats keep their IDs on both sides.
+fn structure(written: &Task, plan: &Topology) -> bool {
+	let team = written.topology.placeholders();
+	json(&team.shape) != json(&plan.shape)
+		|| json(&team.threads) != json(&plan.threads)
+		|| team.entry_points != plan.entry_points
+		|| team.exit_points != plan.exit_points
+		|| team.load_balancing != plan.load_balancing
+}
+
+fn json<T: Serialize>(value: &T) -> serde_json::Value {
+	serde_json::to_value(value).unwrap_or(serde_json::Value::Null)
+}
+
+/// The Playbook and Task a plan Task corresponds to. A prefixed name matches
+/// when its Playbook prefix is one of the Playbooks given, and the longest
+/// prefix wins. With exactly one Playbook, a plain Task ID also matches.
+fn locate(playbooks: &[(EntityRef, Playbook)], plan_id: &str) -> Option<(usize, usize)> {
+	let prefixed = playbooks
+		.iter()
+		.enumerate()
+		.filter_map(|(index, (reference, playbook))| {
+			let rest = plan_id.strip_prefix(&format!("{}.", reference.id))?;
+			playbook
+				.tasks
+				.iter()
+				.position(|task| task.id == rest)
+				.map(|task| (reference.id.len(), index, task))
+		})
+		.max_by_key(|(length, _, _)| *length);
+	if let Some((_, index, task)) = prefixed {
+		return Some((index, task));
+	}
+	match playbooks {
+		[(_, playbook)] => playbook
+			.tasks
+			.iter()
+			.position(|task| task.id == plan_id)
+			.map(|task| (0, task)),
+		_ => None,
+	}
+}

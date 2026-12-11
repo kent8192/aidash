@@ -23,6 +23,59 @@ const doc = {
   exit_points: ["reviewer"],
   why_entry_exit: "Publish after review",
 } satisfies Topology;
+/** A valid Playbook: two seats, one Task, and an independent check. */
+const playbookDoc = (openSeat = false) => ({
+  description: "Turn the books in the Thread into Skills.",
+  inputs: [{ name: "books", description: "The PDF files, one per book." }],
+  goal_example: "Every book has a Skill.",
+  tasks: [
+    {
+      id: "write",
+      deliverable: "One Skill per book.",
+      completion_criteria: "Every book has a Skill.",
+      dependencies: [],
+      topology: {
+        participants: [
+          {
+            id: "writer",
+            kind: "agent",
+            ref: "researcher",
+            why: "Writes",
+            instruction: "Keep page markers.",
+          },
+          openSeat
+            ? {
+                id: "checker",
+                kind: "any",
+                description: "Checks a Skill folder.",
+                why: "Independent check",
+              }
+            : {
+                id: "checker",
+                kind: "agent",
+                ref: "researcher",
+                why: "Independent check",
+              },
+        ],
+        shape: { chain: ["writer", "checker"], why: "Check after writing" },
+        threads: [
+          {
+            id: "handover",
+            participants: ["writer", "checker"],
+            writers: ["writer", "checker"],
+            ask: [],
+            pass: [["writer", "checker"]],
+            why: "Hand the Skill to the check",
+          },
+        ],
+        entry_points: ["writer"],
+        exit_points: ["checker"],
+        why_entry_exit: "Work leaves after the check",
+        load_balancing: [],
+      },
+    },
+  ],
+});
 const snapshot = {
   conducted: true,
   conductor: {
@@ -371,16 +424,16 @@ test("drawing Threads and editing a Back Pass sends the written graph", async ({
 test("save the current revision as a Registry draft", async ({ page }) => {
   await open(page);
   let payload: unknown;
-  await page.route("**/api/threads/thread-one/topology/drafts", (r) => {
+  await page.route("**/api/threads/thread-one/drafts", (r) => {
     payload = r.request().postDataJSON();
     return r.fulfill({ json: { id: "independent-review", version: "1.0.0" } });
   });
   await page
-    .getByText("Save topology as draft", { exact: true })
+    .getByText("Save as Playbook draft", { exact: true })
     .first()
     .click();
   const form = page.locator("form").filter({
-    has: page.getByRole("button", { name: "Save topology as draft" }),
+    has: page.getByRole("button", { name: "Save as Playbook draft" }),
   });
   await form.getByLabel("Name", { exact: true }).fill("Independent review");
   await form.getByLabel("Description").fill("For reports");
@@ -460,7 +513,7 @@ test("a missing Conductor model links to the editable Tenant default", async ({
       reasoning_effort: null,
     });
 });
-test("Registry authoring previews a saved topology and registers the document for approval", async ({
+test("Registry authoring reads a Playbook and registers the document for approval", async ({
   page,
 }) => {
   await setup(page, { subject: true, locale: "en-US" });
@@ -469,30 +522,29 @@ test("Registry authoring previews a saved topology and registers the document fo
     .getByRole("button", { name: "Register entity", exact: true })
     .click();
   const dialog = page.getByRole("dialog");
-  await dialog.getByLabel("Entity type").selectOption("topology");
-  await dialog.getByLabel("Topology document").fill(JSON.stringify(doc));
+  await dialog.getByLabel("Entity type").selectOption("playbook");
+  const playbook = playbookDoc();
+  await dialog.getByLabel("Playbook document").fill(JSON.stringify(playbook));
   await expect(
-    dialog.getByRole("list", { name: "Participant lanes" }),
-  ).toContainText("reviewer");
+    dialog.getByRole("group", { name: /Task · write/ }),
+  ).toBeVisible();
   await dialog
     .getByLabel("Description", { exact: true })
-    .fill("Review reports");
+    .fill("Turn books into Skills");
   let body: unknown;
   await page.route("**/api/registry", (r) => {
     if (r.request().method() !== "POST") return r.fallback();
     body = r.request().postDataJSON();
-    return r.fulfill({ json: { id: "review", version: "1.0.0" } });
+    return r.fulfill({ json: { id: "books", version: "1.0.0" } });
   });
   await dialog
     .getByRole("button", { name: "Register entity", exact: true })
     .click();
   await expect
     .poll(() => body)
-    .toMatchObject({ kind: "topology", config: doc });
+    .toMatchObject({ kind: "playbook", config: playbook });
 });
-test("the Duty history previews its pinned Registry topology", async ({
-  page,
-}) => {
+test("the Duty history reads its pinned Playbook in full", async ({ page }) => {
   await setup(page, { subject: true, locale: "en-US" });
   const duty = {
     id: "daily",
@@ -505,7 +557,7 @@ test("the Duty history previews its pinned Registry topology", async ({
     requester: "alice",
     mine: true,
     trigger: null,
-    saved_topology: { id: "review", version: "1.0.0" },
+    playbook: { id: "books", version: "1.0.0" },
   };
   await page.route("**/api/duties?scope=mine", (r) =>
     r.fulfill({ json: [duty] }),
@@ -513,14 +565,29 @@ test("the Duty history previews its pinned Registry topology", async ({
   await page.route("**/api/duties/daily", (r) =>
     r.fulfill({ json: { duty, ticks: [] } }),
   );
-  await page.route("**/api/registry/review/1.0.0", (r) =>
-    r.fulfill({ json: { kind: "topology", config: doc } }),
+  await page.route("**/api/registry/books/1.0.0", (r) =>
+    r.fulfill({
+      json: {
+        id: "books",
+        version: "1.0.0",
+        kind: "playbook",
+        name: { en: "Books to Skills" },
+        description: { en: "Turn books into Skills" },
+        capabilities: [],
+        tags: [],
+        languages: ["en"],
+        skills: [],
+        schema: {},
+        config: playbookDoc(),
+      },
+    }),
   );
   await page.goto("/settings?view=schedules");
   await page.getByRole("button", { name: "Daily report", exact: true }).click();
-  await expect(
-    page.getByRole("list", { name: "Participant lanes" }),
-  ).toContainText("reviewer");
+  const reading = page.getByRole("region", { name: "Playbook" });
+  await expect(reading).toContainText("One Skill per book.");
+  await expect(reading).toContainText("Every book has a Skill.");
+  await expect(reading).toContainText("Writes");
 });
 test("large teams render one node and lane for every Participant", async ({
   page,
@@ -792,4 +859,291 @@ test("the Task plan reveals exact dependencies and submits a structural draft", 
   await plan.getByLabel("Reason").fill("The source material is ready.");
   await plan.getByRole("button", { name: "Send proposal" }).click();
   await expect(plan.getByRole("status")).toContainText("prior-review");
+});
+
+test("Thread start offers Playbooks and refuses as-written use with the reason", async ({
+  page,
+}) => {
+  await setup(page, {
+    subject: true,
+    locale: "en-US",
+    playbooks: [
+      { id: "books", name: "Books to Skills", config: playbookDoc() },
+      { id: "open", name: "Open Seats", config: playbookDoc(true) },
+    ],
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "New request", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  const asWritten = dialog.getByRole("radio", { name: "Use it as written" });
+  await dialog.getByRole("checkbox", { name: /Books to Skills/ }).check();
+  await expect(asWritten).toBeEnabled();
+  await dialog.getByRole("checkbox", { name: /Open Seats/ }).check();
+  await expect(asWritten).toBeDisabled();
+  await expect(
+    dialog.getByText("Only one Playbook can be used as written."),
+  ).toBeVisible();
+  await dialog.getByRole("checkbox", { name: /Open Seats/ }).uncheck();
+  await dialog.getByRole("checkbox", { name: /Books to Skills/ }).uncheck();
+  await dialog.getByRole("checkbox", { name: /Open Seats/ }).check();
+  await expect(asWritten).toBeDisabled();
+  await expect(
+    dialog.getByText(/cannot run as written: write\/checker/),
+  ).toBeVisible();
+  await expect(dialog.getByText(/Open Seats/).first()).toBeVisible();
+});
+
+test("Thread start sends the chosen Playbook and as-written use", async ({
+  page,
+}) => {
+  await setup(page, {
+    subject: true,
+    locale: "en-US",
+    playbooks: [
+      { id: "books", name: "Books to Skills", config: playbookDoc() },
+    ],
+  });
+  let body: Record<string, unknown> | undefined;
+  await page.route("**/api/threads", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    body = route.request().postDataJSON();
+    return route.fulfill({ json: { id: "thread-new" } });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "New request", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByRole("textbox", { name: "Request", exact: true })
+    .fill("Turn these books into Skills");
+  await dialog.getByRole("checkbox", { name: /Books to Skills/ }).check();
+  await dialog.getByRole("radio", { name: "Use it as written" }).check();
+  await dialog
+    .getByRole("button", { name: "Send request", exact: true })
+    .click();
+  await expect
+    .poll(() => body)
+    .toMatchObject({
+      request: "Turn these books into Skills",
+      playbooks: [{ id: "books", version: "1.0.0" }],
+      playbook_use: "as_written",
+    });
+});
+
+test("Duty form offers only Playbooks without Open Seats and sends one", async ({
+  page,
+}) => {
+  await setup(page, {
+    subject: true,
+    locale: "en-US",
+    playbooks: [
+      { id: "books", name: "Books to Skills", config: playbookDoc() },
+      { id: "open", name: "Open Seats", config: playbookDoc(true) },
+    ],
+  });
+  let body: Record<string, unknown> | undefined;
+  await page.route("**/api/threads/thread-one/duties", (route) => {
+    if (route.request().method() !== "POST") return route.fulfill({ json: [] });
+    body = route.request().postDataJSON();
+    return route.fulfill({ json: { id: "daily" } });
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page.getByRole("tab", { name: "Duties" }).click();
+  await page
+    .getByRole("button", { name: "Register a Duty", exact: true })
+    .click();
+  const form = page
+    .locator("form")
+    .filter({ has: page.getByLabel("Mission (asked of every Task)") });
+  await form.getByLabel("Name", { exact: true }).fill("Daily");
+  await form
+    .getByLabel("Mission (asked of every Task)")
+    .fill("Check the reports");
+  await form.getByLabel("Agent ID").fill("researcher");
+  await form.getByLabel("Version").fill("1.0.0");
+  const playbook = form.getByLabel("Playbook", { exact: true });
+  await expect(playbook.locator("option")).toHaveCount(2);
+  await expect(playbook).not.toContainText("Open Seats");
+  await playbook.selectOption("books@1.0.0");
+  await form.getByRole("button", { name: "Save", exact: true }).click();
+  await expect
+    .poll(() => body)
+    .toMatchObject({
+      title: "Daily",
+      playbook: { id: "books", version: "1.0.0" },
+    });
+});
+
+test("Playbook editor shows each violation on its Task and refuses to save", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  await page.goto("/settings?view=registry");
+  await page
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("playbook");
+  await dialog
+    .getByLabel("Playbook document")
+    .fill(JSON.stringify(playbookDoc()));
+  const task = dialog.getByRole("group", { name: /Task · write/ });
+  await expect(task.getByLabel("Deliverable")).toHaveValue(
+    "One Skill per book.",
+  );
+  await task.getByLabel("Deliverable").fill("");
+  await task.getByLabel("Deliverable").blur();
+  await expect(
+    task.getByRole("list", { name: "Task violations" }),
+  ).toContainText("Name the deliverable.");
+  await dialog.getByLabel("Name", { exact: true }).fill("Books to Skills");
+  await dialog
+    .getByLabel("Description", { exact: true })
+    .fill("Turn books into Skills");
+  let posted = false;
+  await page.route("**/api/registry", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    posted = true;
+    return route.fulfill({ json: { id: "books", version: "1.0.0" } });
+  });
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  await expect(
+    dialog.getByText("Fix the Playbook violations before saving."),
+  ).toBeVisible();
+  expect(posted).toBe(false);
+});
+
+test("Playbook editor adds a Task and an Open Seat", async ({ page }) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  await page.goto("/settings?view=registry");
+  await page
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("playbook");
+  const field = dialog.getByLabel("Playbook document");
+  await field.fill(JSON.stringify(playbookDoc()));
+  const tasks = dialog.getByRole("group", { name: /^Tasks/ });
+  await tasks.getByLabel("New Task ID").fill("review");
+  await tasks.getByRole("button", { name: "Add Task" }).click();
+  await expect(dialog.getByLabel("Task", { exact: true })).toHaveValue("1");
+  await dialog.getByText("Participants and Threads", { exact: true }).click();
+  await dialog.getByLabel("New item ID").fill("helper");
+  await dialog.getByRole("button", { name: "Add seat" }).click();
+  await dialog.getByLabel("Edit item").selectOption("p/helper");
+  await dialog.getByLabel("Seat description").fill("Helps the writer");
+  await dialog.getByLabel("Seat reason").fill("One helper per Task");
+  const document = JSON.parse(await field.inputValue());
+  expect(document.tasks).toHaveLength(2);
+  expect(document.tasks[1].id).toBe("review");
+  expect(
+    document.tasks[1].topology.participants.some(
+      (seat: { id: string; kind: string }) =>
+        seat.id === "helper" && seat.kind === "any",
+    ),
+  ).toBe(true);
+});
+
+test("a Playbook version is read in full and exported as one file", async ({
+  page,
+}) => {
+  await setup(page, {
+    subject: true,
+    locale: "en-US",
+    playbooks: [
+      { id: "books", name: "Books to Skills", config: playbookDoc() },
+    ],
+  });
+  await page.goto("/settings?view=registry");
+  await page.locator('[data-registry-kind="all"]').click();
+  await page
+    .locator(".entity-card")
+    .filter({ hasText: "Books to Skills" })
+    .click();
+  const reading = page.getByRole("region", { name: "Playbook" });
+  await expect(reading).toContainText(
+    "Turn the books in the Thread into Skills.",
+  );
+  await expect(reading).toContainText("Every book has a Skill.");
+  await expect(reading).toContainText("One Skill per book.");
+  await expect(reading).toContainText("Keep page markers.");
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: "Export Playbook" }).click(),
+  ]);
+  expect(download.suggestedFilename()).toBe("books-1.0.0.json");
+});
+
+test("Playbook import sends the file and lists the missing Agents", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  await page.goto("/settings?view=registry");
+  await page
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("playbook");
+  const ghost = playbookDoc();
+  ghost.tasks[0].topology.participants[0].ref = "ghost-writer@2.0.0";
+  ghost.tasks[0].topology.participants[1].ref = "ghost-checker@2.0.0";
+  const file = (config: unknown) => ({
+    id: "books",
+    version: "1.0.0",
+    name: { en: "Books to Skills" },
+    description: { en: "Turn books into Skills" },
+    config,
+  });
+  let missing = true;
+  let posted: unknown;
+  await page.route("**/api/registry/playbooks/import", (route) => {
+    posted = route.request().postDataJSON();
+    if (!missing)
+      return route.fulfill({ json: { id: "books", version: "1.0.0" } });
+    missing = false;
+    return route.fulfill({
+      status: 400,
+      json: {
+        error: "The Playbook recommends Agents this Node does not have.",
+        violations: [
+          {
+            rule: "marketplace",
+            code: "agent_missing",
+            path: "/tasks/write/topology/participants/writer/ref",
+            message: "ghost-writer is not approved on this Node.",
+          },
+          {
+            rule: "marketplace",
+            code: "agent_missing",
+            path: "/tasks/write/topology/participants/checker/ref",
+            message: "ghost-checker is not approved on this Node.",
+          },
+        ],
+      },
+    });
+  });
+  await dialog.getByLabel("Import Playbook").setInputFiles({
+    name: "ghost.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(file(ghost))),
+  });
+  await expect(dialog.getByText("The import is refused.")).toBeVisible();
+  const agents = dialog.getByRole("list", {
+    name: "Missing recommended Agents",
+  });
+  await expect(agents).toContainText("ghost-writer@2.0.0");
+  await expect(agents).toContainText("write/writer");
+  await expect(agents).toContainText("ghost-checker@2.0.0");
+  await expect(agents).toContainText("write/checker");
+  await dialog.getByLabel("Import Playbook").setInputFiles({
+    name: "books.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(file(ghost))),
+  });
+  await expect(
+    dialog.getByText(/Playbook imported into the Registry/),
+  ).toBeVisible();
+  await expect(dialog.getByText(/not approved/)).toBeVisible();
+  expect(posted).toMatchObject({ id: "books", config: ghost });
 });

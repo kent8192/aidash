@@ -755,8 +755,10 @@ impl ExecutionHome for NativeHome {
 			if !context.references.is_empty() {
 				task.requirements["referenced_threads"] = serde_json::to_value(context.references)?;
 			}
-			if let Some(choice) = context.saved_topology {
-				task.requirements["saved_topology"] = choice;
+			// A chosen Playbook reaches the Conductor as reference material,
+			// apart from the requester's instructions (contract section 3).
+			if let Some(envelopes) = context.playbook_envelopes {
+				task.requirements["playbooks"] = envelopes;
 			}
 		}
 		Ok(task)

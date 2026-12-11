@@ -935,7 +935,7 @@ async fn the_configurators_fixed_topology_refuses_topology_apply(
 /// one with `goal_propose` (ADR 0176).
 #[rstest::rstest]
 #[tokio::test]
-async fn the_conductor_cannot_replace_the_topology_the_requester_chose(
+async fn the_conductor_cannot_replace_the_playbook_the_requester_chose(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -946,7 +946,7 @@ async fn the_conductor_cannot_replace_the_topology_the_requester_chose(
 		vec![
 			call(
 				"goal_propose",
-				json!({"goal":"Check the report.","saved_topology":{"id":"other-team","version":"1.0.0"}}),
+				json!({"goal":"Check the report.","playbooks":[{"id":"other-team","version":"1.0.0"}]}),
 			),
 			ask_user("Which team should check the report?"),
 		],
@@ -955,7 +955,7 @@ async fn the_conductor_cannot_replace_the_topology_the_requester_chose(
 	.await;
 	scenario.until(RunPhase::Waiting).await;
 	assert!(
-		result_of(&scenario, 0).contains("The requester already chose this Thread's Topology."),
+		result_of(&scenario, 0).contains("The requester already chose this Thread's Playbooks."),
 		"{}",
 		result_of(&scenario, 0)
 	);

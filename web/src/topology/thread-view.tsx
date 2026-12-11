@@ -40,6 +40,8 @@ function LiveTopology({ id, exchange, canSave }: Props) {
   });
   if (live.isError) return <p role="alert">{live.error.message}</p>;
   if (!live.data) return <p role="status">{t("loading")}</p>;
+  const plan = live.data.task_plan;
+  const hasPlan = !!plan && Object.keys(plan.plan.entries).length > 0;
   return (
     <>
       {live.data.can_write && (
@@ -57,19 +59,18 @@ function LiveTopology({ id, exchange, canSave }: Props) {
           done={() => setEditing(false)}
         />
       )}
-      {canSave && live.data.topology && (
+      {canSave && !hasPlan && live.data.topology && (
         <SaveDraft id={id} revision={live.data.topology.revision} />
       )}
-      {live.data.task_plan && (
+      {plan && (
         <TaskPlanGraph
           id={id}
-          snapshot={live.data.task_plan}
+          snapshot={plan}
           canWrite={!!live.data.can_write}
+          canSave={canSave && hasPlan}
         />
       )}
-      {(!live.data.task_plan ||
-        !Object.keys(live.data.task_plan.plan.entries).length ||
-        live.data.topology) && (
+      {(!hasPlan || live.data.topology) && (
         <TopologyFrame snapshot={live.data} exchange={exchange} />
       )}
     </>

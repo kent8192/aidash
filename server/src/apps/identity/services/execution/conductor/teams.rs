@@ -25,6 +25,8 @@ pub(crate) struct Runtime {
 	pub node_tasks: BTreeMap<Uuid, String>,
 	pub links: BTreeMap<String, Uuid>,
 	pub(crate) work: Work,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub(super) playbook_instructions: BTreeMap<String, String>,
 	pub(super) conductor: Option<Uuid>,
 	#[serde(default)]
 	pub queues: BTreeMap<String, work_queues::WorkQueueRuntime>,
@@ -787,6 +789,9 @@ pub(super) async fn conduct(
 	}
 	runtime.links = links;
 	runtime.conductor = Some(run.id);
+	runtime.playbook_instructions =
+		serde_json::from_value::<Option<_>>(input["playbook_instructions"].clone())?
+			.unwrap_or_default();
 	runtime.started_at.get_or_insert_with(chrono::Utc::now);
 	let result = json!({"revision":revision+1,"violations":[]});
 	let mut state = Saved {
@@ -1007,7 +1012,15 @@ async fn deliver(
 	node_inputs: &[ConfirmedInput],
 ) -> Result<Vec<Value>> {
 	let mut dispatch = vec![];
-	for (i, notice) in notices.into_iter().enumerate() {
+	for (i, mut notice) in notices.into_iter().enumerate() {
+		if let Some(who) = &notice.recipient
+			&& state.runtime.work.unfinished(who)
+			&& let Some(instruction) = state.runtime.playbook_instructions.remove(who)
+		{
+			notice.messages.push(format!(
+				"Playbook instruction for seat {who}\n\n{instruction}"
+			));
+		}
 		if let Some(who) = &notice.recipient
 			&& let Some(Participant::Node { node, .. }) =
 				state.document.participants.iter().find(|p| p.id() == who)
@@ -1674,6 +1687,7 @@ pub(super) async fn participate(
 	let mut exchange = None;
 	let mut archive = None;
 	let mut confirmed = None;
+	let mut dispatch = Vec::new();
 	let named_result = input
 		.get("result")
 		.map(|result| {
@@ -1798,7 +1812,8 @@ pub(super) async fn participate(
 			});
 		}
 		if let (Some(name), Some(plan_root)) = (named_result, plan_root) {
-			super::plan::confirm_exit(access, plan_root, root, &who, name, &message).await?;
+			dispatch =
+				super::plan::confirm_exit(access, f, plan_root, root, &who, name, &message).await?;
 			let text = format!(
 				"Exit Point {who} confirmed result {name}. Thread {} Message {}.",
 				run.thread_id, message.id
@@ -1893,18 +1908,20 @@ pub(super) async fn participate(
 			)],
 		});
 	}
-	let dispatch = deliver(
-		access,
-		f,
-		&mut state,
-		run,
-		&task,
-		&key,
-		notices,
-		exchange.as_ref(),
-		&[],
-	)
-	.await?;
+	dispatch.extend(
+		deliver(
+			access,
+			f,
+			&mut state,
+			run,
+			&task,
+			&key,
+			notices,
+			exchange.as_ref(),
+			&[],
+		)
+		.await?,
+	);
 	// A settled planned team has no work left to ask of its members: complete
 	// those parked after returning work, so the Conductor's wait sees the end
 	// (ADR 0195). Until then a member may be asked again and keeps waiting.
@@ -1934,7 +1951,7 @@ pub(super) async fn participate(
 	} else if !continue_work && matches!(op, "ask" | "pass" | "work_return" | "topology_request") {
 		json!({"team_wait":true,"wait_seconds":3600,"dispatch":dispatch})
 	} else {
-		json!({"sent":true})
+		json!({"sent":true,"dispatch":dispatch})
 	};
 	if let Some(version) = confirmed {
 		result["confirmed_version"] = json!(version);

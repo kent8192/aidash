@@ -13,6 +13,7 @@ import {
   type Column,
   type KanbanCard,
 } from "./kanban-api";
+import { playbookCardLine } from "../topology/playbook-plan-panel";
 
 type Props = { node: string; open: (card: KanbanCard) => void };
 
@@ -110,6 +111,9 @@ function CardColumn({ node, column, open }: Props & { column: Column }) {
                 <span className="break-words font-medium">{card.title}</span>
               </button>
               {card.why && <p className="line-clamp-2 text-sm">{card.why}</p>}
+              {playbookCardLine(card.playbooks, t) && (
+                <p className="text-sm">{playbookCardLine(card.playbooks, t)}</p>
+              )}
               {card.participant_count != null && (
                 <p className="text-sm">
                   {t("topMembers")} · {card.participant_count}

@@ -3,7 +3,7 @@ DO $$
 DECLARE definition text; edited text;
 BEGIN
   IF EXISTS (SELECT 1 FROM registry WHERE kind = 'model' AND metadata->'config' ? 'max_images_per_request') THEN
-    RAISE EXCEPTION 'registry 0122_model_image_cap cannot be reversed while Definitions use max_images_per_request'
+    RAISE EXCEPTION 'registry 0123_model_image_cap cannot be reversed while Definitions use max_images_per_request'
       USING ERRCODE = '55000';
   END IF;
   SELECT pg_get_constraintdef(oid) INTO STRICT definition

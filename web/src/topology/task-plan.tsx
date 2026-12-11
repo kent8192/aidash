@@ -3,6 +3,8 @@ import type { FormEvent, ReactElement, RefCallback } from "react";
 import { useI18n } from "../ui";
 import { sendRequest, type TaskPlanSnapshot } from "./api";
 import { TopologyPicture } from "./picture";
+import { PlaybookPlanPanel } from "./playbook-plan-panel";
+import { SaveDraft } from "./saved";
 
 import {
   DEPENDENCY_LABEL_WIDTH,
@@ -16,10 +18,12 @@ export function TaskPlanGraph({
   id,
   snapshot,
   canWrite,
+  canSave = false,
 }: {
   id: string;
   snapshot: TaskPlanSnapshot;
   canWrite: boolean;
+  canSave?: boolean;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
@@ -309,6 +313,8 @@ export function TaskPlanGraph({
   return (
     <section className="space-y-3" aria-label={t("planTitle")}>
       <h3 className="font-semibold">{t("planTitle")}</h3>
+      {snapshot.playbooks && <PlaybookPlanPanel plan={snapshot.playbooks} />}
+      {canSave && <SaveDraft id={id} revision={revision} fromPlan />}
       {visible.length > 0 && (
         <div className="overflow-x-auto">
           <div

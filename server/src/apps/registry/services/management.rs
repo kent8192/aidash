@@ -145,6 +145,96 @@ impl RegistryManagement {
 		access.finish(result).await
 	}
 
+	pub(crate) async fn import_playbook(
+		&self,
+		actor: Actor,
+		file: crate::apps::registry::serializers::contracts::PlaybookFile,
+	) -> Result<crate::apps::registry::serializers::contracts::RegistryCreateResult> {
+		use aidash_application::registry::system::agents;
+		use aidash_domain::{
+			playbook::{Playbook, SeatKind},
+			topology::{Rule, Violation},
+		};
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		let f = &self.runtime;
+		let mut access = Access::begin(&f.store, &identity).await?;
+		let result = async {
+			let playbook =
+				Playbook::decode(&file.config.to_string()).map_err(Error::InvalidDocument)?;
+			let violations = playbook.violations();
+			if !violations.is_empty() {
+				return Err(Error::InvalidDocument(violations));
+			}
+			let approved = catalog::list_in(&mut access, &Search::default()).await?;
+			let mut missing = Vec::new();
+			for task in &playbook.tasks {
+				for seat in task.seats() {
+					let kind = match seat.kind {
+						SeatKind::Agent => "agent",
+						SeatKind::ExternalAgent => "external_agent",
+						_ => continue,
+					};
+					let Some(reference) = seat.r#ref.as_deref() else {
+						continue;
+					};
+					let (id, version) = reference
+						.split_once('@')
+						.map_or((reference, None), |(id, version)| (id, Some(version)));
+					let builtin = seat.kind == SeatKind::Agent
+						&& agents::IDS.contains(&id)
+						&& version.is_none_or(|version| version == agents::VERSION);
+					if !builtin
+						&& !approved.iter().any(|entry| {
+							entry.kind == kind
+								&& entry.id == id && version
+								.is_none_or(|version| entry.version == version)
+						}) {
+						missing.push(Violation::new(
+							Rule::NamedEntities,
+							"agent_missing",
+							format!("/tasks/{}/topology/participants/{}/ref", task.id, seat.id),
+							format!(
+								"Approve {reference} on this Node before importing the Playbook."
+							),
+						));
+					}
+				}
+			}
+			if !missing.is_empty() {
+				return Err(Error::InvalidDocument(missing));
+			}
+			aidash_domain::nonempty(&file.id, "Playbook id")?;
+			let entry = serde_json::from_value(serde_json::json!({
+				"id":file.id, "version":file.version, "kind":aidash_domain::playbook::KIND,
+				"name":file.name, "description":file.description, "config":file.config,
+			}))?;
+			let mut scope = TenantRegistration {
+				access: &mut access,
+				store: &f.store,
+				carry_results: Vec::new(),
+			};
+			let saved = aidash_application::registry::register(
+				&mut scope,
+				&f.registry.validation(),
+				entry,
+				None,
+				true,
+				f.config.deployment.as_str(),
+			)
+			.await?;
+			Ok(
+				crate::apps::registry::serializers::contracts::RegistryCreateResult::new(
+					saved,
+					scope.carry_results,
+				),
+			)
+		}
+		.await;
+		access.finish(result).await
+	}
+
 	/// What the MCP server at `request.endpoint` says about one tool, read for
 	/// the registration form. It needs `registry.create`, because its only use
 	/// is to register that tool, and stores nothing: the hint never makes an

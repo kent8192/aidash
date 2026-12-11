@@ -47,6 +47,10 @@ pub enum Error {
 	Framework(FrameworkError),
 	#[error("{0}")]
 	Invalid(String),
+	/// A document the caller supplied failed its own rules. Each violation
+	/// names the path to fix; the envelope lists them under `violations`.
+	#[error("the document has {} violations", .0.len())]
+	InvalidDocument(Vec<aidash_domain::topology::Violation>),
 	#[error(transparent)]
 	ScratchSettings(Box<aidash_domain::scratch::ScratchSettingsRefusal>),
 	#[error("PROJECTION_RETIRED: {0}")]
@@ -251,6 +255,7 @@ impl Error {
 				(StatusCode::FORBIDDEN, s.clone())
 			}
 			Self::Invalid(s) => (StatusCode::BAD_REQUEST, s.clone()),
+			Self::InvalidDocument(_) => (StatusCode::BAD_REQUEST, self.to_string()),
 			Self::McpListing(failure) => {
 				let status = match failure {
 					ListFailure::ListingTimeout => StatusCode::GATEWAY_TIMEOUT,
@@ -492,6 +497,9 @@ impl Error {
 				"decided_by": decided_by,
 				"outcome": outcome,
 			}),
+			Self::InvalidDocument(violations) => {
+				json!({"error": message, "violations": violations})
+			}
 			_ if pool_refusal.is_some() => json!({"error": message, "code": pool_refusal}),
 			_ => json!({"error": message}),
 		};
@@ -706,6 +714,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Domain(error) => error.into(),
 			ApplicationError::Json(error) => Self::Json(error),
 			ApplicationError::Invalid(message) => Self::Invalid(message),
+			ApplicationError::InvalidDocument(violations) => Self::InvalidDocument(violations),
 			ApplicationError::Conflict(message) => Self::Conflict(message),
 			ApplicationError::TaskPodCapacityPending(pending) => {
 				Self::TaskPodCapacityPending(pending)
@@ -929,6 +938,7 @@ impl From<Error> for aidash_application::Error {
 		match error {
 			Error::Connection(cause) => Self::Connection(cause),
 			Error::Invalid(message) => Self::Invalid(message),
+			Error::InvalidDocument(violations) => Self::InvalidDocument(violations),
 			Error::ScratchSettings(refusal) => {
 				aidash_domain::Error::ScratchSettings(refusal).into()
 			}

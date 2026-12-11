@@ -713,7 +713,7 @@ async fn dispatch_queue_batch(
 		criteria,
 	} in items_to_spawn
 	{
-		let instruction = item_task_instruction(
+		let mut instruction = item_task_instruction(
 			queue_name,
 			entry_id,
 			&item_id,
@@ -722,6 +722,13 @@ async fn dispatch_queue_batch(
 			&criteria,
 			&doc_json,
 		);
+		if let Some(written) = state.runtime.playbook_instructions.get(entry_id) {
+			use std::fmt::Write as _;
+			let _ = write!(
+				instruction,
+				"\n\nPlaybook instruction for seat {entry_id}\n\n{written}"
+			);
+		}
 		// A capacity return leaves `attempts` where it was, so the key also
 		// carries the return count to ask for a fresh Task (#1503 D11).
 		let mut item_key = format!("{key}:wq:{queue_name}:{item_id}:a{attempts}");
@@ -1361,7 +1368,7 @@ async fn deliver_manifest_in(
 
 /// Put a system notice into `root_thread_id` and admit it to the input ledger
 /// of `run_id`, which a team wait treats as a reason to wake.
-async fn deliver_notice_in(
+pub(super) async fn deliver_notice_in(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	root_thread_id: Uuid,

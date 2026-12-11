@@ -2,6 +2,8 @@
 pub const ID: &str = "aidash.conductor";
 pub const VERSION: &str = "0.1.5";
 pub const DEFERRED_VERSION: &str = "0.1.4";
+/// #1497's name for the release that pinned the Task Plan guide before Playbooks.
+pub const TASK_PLAN_VERSION: &str = DEFERRED_VERSION;
 pub const TOPOLOGY_VERSION: &str = "0.1.3";
 pub const TASK_PLAN_TOOLS: &[&str] = &[
 	"task_plan_read",
@@ -30,7 +32,21 @@ pub fn uses_deferred_tools(version: &str) -> bool {
 	matches!(version, VERSION | DEFERRED_VERSION)
 }
 
+/// The tools the current Conductor version binds. `playbook_search` and
+/// `playbook_read` replace the former `topology_search` (contract section 3).
 pub const TOOLS: &[&str] = &[
+	"goal_propose",
+	"playbook_search",
+	"playbook_read",
+	"playbook_draft",
+	"topology_check",
+	"topology_apply",
+	"work_handoff",
+];
+
+/// The tools the pinned earlier Conductor versions bound. Their declarations
+/// must keep their exact bytes, so they keep `topology_search`.
+pub const LEGACY_TOOLS: &[&str] = &[
 	"goal_propose",
 	"topology_search",
 	"topology_check",
@@ -38,11 +54,21 @@ pub const TOOLS: &[&str] = &[
 	"work_handoff",
 ];
 
+/// The tools one Conductor version binds.
+pub fn tools_for(version: &str) -> &'static [&'static str] {
+	if version == VERSION {
+		TOOLS
+	} else {
+		LEGACY_TOOLS
+	}
+}
+
 /// Operations a peer must consent to for a receiving team.
 pub const TEAM_TOOLS: &[&str] = &["topology_check", "topology_apply", "work_handoff"];
 
 pub fn allows(operation: &str) -> bool {
 	TOOLS.contains(&operation)
+		|| LEGACY_TOOLS.contains(&operation)
 		|| TASK_PLAN_TOOLS.contains(&operation)
 		|| matches!(
 			operation,
@@ -66,7 +92,10 @@ pub fn allows(operation: &str) -> bool {
 pub fn remote_exclusion(operation: &str) -> Option<&'static str> {
 	match operation {
 		"goal_propose" => Some("The receiving Conductor keeps the agreed Goal."),
-		"topology_search" => Some("The receiving Conductor designs its own team."),
+		"topology_search" | "playbook_search" | "playbook_read" => {
+			Some("The receiving Conductor designs its own team.")
+		}
+		"playbook_draft" => Some("A draft belongs to the Thread's home Registry."),
 		_ => None,
 	}
 }
@@ -168,12 +197,19 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 	if agent == ID {
 		supports_version(version)
-			&& (allows(operation)
-				|| (uses_deferred_tools(version)
-					&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
-						|| operation == crate::registry::bindings::SKILL_ASSET_READ)))
+			&& ((allows(operation)
+				// Each version keeps the tool set it was declared with.
+				&& if version == VERSION {
+					operation != "topology_search"
+				} else {
+					!matches!(operation, "playbook_search" | "playbook_read" | "playbook_draft")
+				}) || (matches!(version, VERSION | TASK_PLAN_VERSION)
+				&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
+					|| operation == crate::registry::bindings::SKILL_ASSET_READ)))
 	} else {
-		!TOOLS.contains(&operation) && !TASK_PLAN_TOOLS.contains(&operation)
+		!TOOLS.contains(&operation)
+			&& !LEGACY_TOOLS.contains(&operation)
+			&& !TASK_PLAN_TOOLS.contains(&operation)
 	}
 }
 
@@ -190,7 +226,7 @@ pub fn permits_tool(
 	}
 	match descriptor.preinstalled_effect() {
 		Some(effect) => {
-			uses_deferred_tools(version)
+			matches!(version, VERSION | TASK_PLAN_VERSION)
 				&& descriptor.tier != super::providers::ToolTier::Provider
 				&& effect == super::ToolEffect::ReadOnly
 				&& contract.behavior.effect == super::ToolEffect::ReadOnly

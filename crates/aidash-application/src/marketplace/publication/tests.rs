@@ -33,6 +33,7 @@ fn command() -> PublishCommand {
 		author: "Fixture".into(),
 		permissions: vec![],
 		dependencies: vec![],
+		document_digest: None,
 		idempotency_key: Uuid::nil(),
 	}
 }
@@ -680,7 +681,7 @@ mod duty_templates {
 	fn template() -> Template {
 		let duty = Definition {
 			scratch_space_id: None,
-			saved_topology: None,
+			playbook: None,
 			task_model: None,
 			title: "GitHub CI duty".into(),
 			mission: "Fix failing CI runs.".into(),

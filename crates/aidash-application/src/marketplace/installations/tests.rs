@@ -1,6 +1,7 @@
 use super::*;
 use crate::ports::marketplace::{DefinitionScope, DistributionScope};
 use crate::ports::registry::CoreToolCatalog;
+use aidash_domain::marketplace::definitions::content;
 use aidash_domain::policy::Resource;
 use aidash_domain::registry::Entry;
 use async_trait::async_trait;
@@ -113,8 +114,30 @@ impl DefinitionScope for Fixture {
 	async fn require_export(&mut self, _: &Entry) -> Result<()> {
 		self.record("registry.export")
 	}
-	async fn matching_publication(&mut self, _: &EntityRef, _: &str) -> Result<Option<Version>> {
-		Ok(None)
+	async fn matching_publication(
+		&mut self,
+		reference: &EntityRef,
+		source_content: &str,
+	) -> Result<Option<Version>> {
+		// A locally published exact dependency supplies a disclosure path, as
+		// the port promises: owner, source reference and content must all agree.
+		Ok(self
+			.versions
+			.values()
+			.find(|version| {
+				version.owner_tenant == self.tenant()
+					&& version.source == *reference
+					&& manifest(version)
+						.is_ok_and(|package| content(&package.entity) == source_content)
+			})
+			.cloned())
+	}
+	async fn newest_version(&mut self, id: &str, kind: &str) -> Result<Option<String>> {
+		Ok(self
+			.entries
+			.get(id)
+			.filter(|entry| entry.kind == kind)
+			.map(|entry| entry.version.clone()))
 	}
 	async fn require_reference_read(&mut self, _: Uuid) -> Result<()> {
 		self.record("reference.read")

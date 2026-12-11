@@ -106,6 +106,7 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 			"core.duties@1"
 		}
 		op if super::conductor::TOOLS.contains(&op)
+			|| super::conductor::LEGACY_TOOLS.contains(&op)
 			|| super::conductor::TASK_PLAN_TOOLS.contains(&op) =>
 		{
 			"core.conductor@1"
