@@ -1475,6 +1475,7 @@ mod tests {
 					"duty_delete",
 					"duty_list",
 					"duty_notify",
+					"playbook_draft",
 					"node_create",
 					"setting_request",
 					"node_delete",
