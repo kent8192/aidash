@@ -87,8 +87,15 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 		);
 	}
 	for &name in tools_for(version).iter().chain(plan_tools) {
-		let mut binding =
-			json!({"kind":"tool","target":QualifiedRef::builtin(node,name),"alias":name});
+		let mut target = QualifiedRef::builtin(node, name);
+		if version != VERSION {
+			match name {
+				"goal_propose" => target.version = "1.1.0".into(),
+				"topology_apply" | "task_plan_apply" => target.version = "1.0.0".into(),
+				_ => {}
+			}
+		}
+		let mut binding = json!({"kind":"tool","target":target,"alias":name});
 		if exposure.is_deferred() {
 			binding["exposure"] = json!("eager");
 		}

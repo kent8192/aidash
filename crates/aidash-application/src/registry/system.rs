@@ -455,6 +455,14 @@ pub fn legacy_task_model_entries(
 			entry.id.as_str(),
 			"aidash.duty_create" | "aidash.duty_update"
 		) {
+			let mut saved_topology = entry.clone();
+			saved_topology.version = "1.2.0".into();
+			let definition = saved_topology.schema["properties"]
+				.as_object_mut()
+				.expect("Duty tool properties");
+			let property = definition.remove("playbook").expect("Playbook input");
+			definition.insert("saved_topology".into(), property);
+			legacy.push(saved_topology);
 			if let Some(properties) = entry.schema["properties"].as_object_mut() {
 				properties.remove("playbook");
 			}
@@ -541,19 +549,38 @@ fn legacy_conducted_tool_entries(
 ) -> Result<Vec<Entry>> {
 	let specs: std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> =
 		serde_json::from_str(include_str!("system/legacy/conducted_tool_specs.json"))?;
-	let mut entries = entries(validation, node)?;
-	entries.retain_mut(|entry| {
-		let Some(spec) = specs.get(entry.id.trim_start_matches("aidash.")) else {
-			return false;
-		};
-		entry.version = "1.0.0".into();
-		entry
-			.description
-			.insert("en".into(), spec.description.clone());
-		entry.schema = spec.parameters.clone();
-		true
-	});
-	Ok(entries)
+	let prior_goal: aidash_domain::provider::ToolSpec =
+		serde_json::from_str(include_str!("system/legacy/goal_propose_1_1_0.json"))?;
+	let mut legacy = Vec::new();
+	for mut entry in entries(validation, node)? {
+		if let Some(spec) = specs.get(entry.id.trim_start_matches("aidash.")) {
+			let mut old = entry.clone();
+			old.version = "1.0.0".into();
+			old.description
+				.insert("en".into(), spec.description.clone());
+			old.schema = spec.parameters.clone();
+			legacy.push(old);
+		}
+		match entry.id.as_str() {
+			"aidash.goal_propose" => {
+				entry.version = "1.1.0".into();
+				entry
+					.description
+					.insert("en".into(), prior_goal.description.clone());
+				entry.schema = prior_goal.parameters.clone();
+			}
+			"aidash.topology_apply" | "aidash.task_plan_apply" => {
+				entry.version = "1.0.0".into();
+				entry.schema["properties"]
+					.as_object_mut()
+					.expect("tool properties")
+					.remove("departure_reasons");
+			}
+			_ => continue,
+		}
+		legacy.push(entry);
+	}
+	Ok(legacy)
 }
 
 fn legacy_agent_discovery_entries(
@@ -813,6 +840,7 @@ pub async fn seed(
 		match scope.definition(&entry.id, &entry.version).await {
 			Ok(saved)
 				if saved == entry
+					|| prior_playbook_declaration(&entry).as_ref() == Some(&saved)
 					|| (entry.id == "aidash.file_read"
 						&& entry.version == "1.2.0"
 						&& saved == pdf_reader_with_snapshots) =>
@@ -839,6 +867,28 @@ pub async fn seed(
 		}
 	}
 	Ok(())
+}
+
+/// Exact alternate bytes seen before Playbook tool versions advanced.
+fn prior_playbook_declaration(entry: &Entry) -> Option<Entry> {
+	match (entry.id.as_str(), entry.version.as_str()) {
+		("aidash.topology_search", "1.0.0") => {
+			let mut prior = entry.clone();
+			prior.description.insert(
+				"en".into(),
+				"Find approved saved Topologies by the requests their reasons describe.".into(),
+			);
+			Some(prior)
+		}
+		("aidash.duty_create" | "aidash.duty_update", "1.2.0") => {
+			let mut prior = entry.clone();
+			let properties = prior.schema["properties"].as_object_mut()?;
+			let body = properties.remove("saved_topology")?;
+			properties.insert("playbook".into(), body);
+			Some(prior)
+		}
+		_ => None,
+	}
 }
 
 /// Preserve declaration order among independent definitions while ensuring a
@@ -950,6 +1000,8 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 					| "aidash.task_delegate"
 					| "aidash.memory_mutate"
 					| "aidash.file_read"
+					| "aidash.duty_create"
+					| "aidash.duty_update"
 			)) || (reference.version == "1.3.0" && reference.id == "aidash.subnode_task")
 		|| (matches!(
 			reference.id.as_str(),
@@ -962,6 +1014,7 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 				| "aidash.task_delegate"
 				| "aidash.duty_create"
 				| "aidash.duty_update"
+				| "aidash.goal_propose"
 				| "aidash.task_assign"
 				| "aidash.workspace_wait"
 		) && reference.version == "1.1.0")
