@@ -1,4 +1,4 @@
-//! Native descriptor admission and immutable system seeding on disposable PostgreSQL.
+//! Native descriptor admission and system seeding on disposable PostgreSQL.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "../../execution/tests/support/native_database.rs"]
 mod native_database;
@@ -291,7 +291,14 @@ async fn system_seed_is_discoverable_idempotent_and_rejects_owner_mutation(
 		"provider.openrouter.experimental__search_models".into(),
 		"1.0.0".into(),
 	));
-	assert_eq!(listed.len(), expected.len());
+	// The old discovery schema is available to pinned Bindings on upgraded
+	// installations. Startup does not install it into a new Registry.
+	expected.remove(&("aidash.agent_discover".into(), "1.1.0".into()));
+	let listed = listed
+		.into_iter()
+		.map(|entry| (entry.id, entry.version))
+		.collect::<std::collections::BTreeSet<_>>();
+	assert_eq!(listed, expected);
 	for operation in operations {
 		let identity = QualifiedRef::builtin("aidash://node", operation);
 		let entry = registry
@@ -616,15 +623,18 @@ async fn tenant_seed_lists_mail_reads_and_drafts_without_any_send_operation(
 
 #[rstest]
 #[tokio::test]
-async fn forged_reserved_bytes_abort_the_entire_seed(#[future] database: DatabaseFixture) {
+async fn system_seed_restores_the_builds_reserved_bytes(#[future] database: DatabaseFixture) {
 	let database = database.await;
 	let registry = registry(&database).await;
-	let mut seed = aidash_application::registry::system::entries(
+	let built = aidash_application::registry::system::entries(
 		&aidash_server::bootstrap::registry_validation(),
 		"aidash://node",
 	)
+	.unwrap()
+	.into_iter()
+	.find(|entry| entry.id == "aidash.workspace_read")
 	.unwrap();
-	let mut forged = seed.remove(0);
+	let mut forged = built.clone();
 	forged.name.insert("en".into(), "Forged".into());
 	let definition = Definition::build()
 		.tenant("acme")
@@ -638,7 +648,7 @@ async fn forged_reserved_bytes_abort_the_entire_seed(#[future] database: Databas
 		.create_with_conn(&mut connection, &definition)
 		.await
 		.unwrap();
-	assert!(registry.seed_system().await.is_err());
+	registry.seed_system().await.unwrap();
 	let entries = registry
 		.list(
 			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
@@ -646,8 +656,13 @@ async fn forged_reserved_bytes_abort_the_entire_seed(#[future] database: Databas
 		)
 		.await
 		.unwrap();
-	assert_eq!(entries.len(), 1);
-	assert_eq!(entries[0], forged);
+	assert!(entries.len() > 1);
+	assert_eq!(
+		entries
+			.iter()
+			.find(|entry| entry.id == built.id && entry.version == built.version),
+		Some(&built)
+	);
 }
 #[rstest]
 #[tokio::test]
