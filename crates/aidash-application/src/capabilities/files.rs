@@ -206,6 +206,7 @@ pub async fn invoke(
 				access: PodFileAccess {
 					area,
 					pod: pod.clone(),
+					run_id: run.id,
 					policy_revision: scope.policy_revision(),
 				},
 				input,
@@ -280,18 +281,21 @@ enum PodFile {
 struct PodFileAccess {
 	pod: PodContext,
 	area: Area,
+	run_id: Uuid,
 	policy_revision: i64,
 }
 
 impl PodFileAccess {
 	async fn recheck(&self, scope: &mut dyn FileScopePort, run: &RunMetadata) -> Result<Area> {
-		if scope.policy_revision() != self.policy_revision {
+		if run.id != self.run_id || scope.policy_revision() != self.policy_revision {
 			return Err(Error::Forbidden);
 		}
 		let area = scope.for_run(run).await?;
 		let pod = scope.recheck_pod(run).await?.ok_or(Error::Forbidden)?;
+		// The current Run and Scratch Space bind both credentials. The Runner
+		// context issues a fresh opaque credential on every lookup.
 		if pod.settings != self.pod.settings
-			|| pod.credential != self.pod.credential
+			|| pod.credential.is_some() != self.pod.credential.is_some()
 			|| area.id != self.area.id
 			|| area.generation != self.area.generation
 			|| area.epoch != self.area.epoch
