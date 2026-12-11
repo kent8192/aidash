@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { installBearerDashboard } from "./auth-fixture";
+import { acceptanceSubject } from "./tenant-fixture";
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() =>
@@ -26,10 +27,8 @@ test("Community has no sign-in page for a GCIP provider and loads no GCIP code",
 test("Community's account menu has no two-step verification entry", async ({
   page,
 }) => {
-  await installBearerDashboard(page, "mock-dashboard-token", {
-    tenant: "acme",
-    name: "alice",
-  });
+  const { token, tenant, name } = acceptanceSubject();
+  await installBearerDashboard(page, token, { tenant, name });
   await page.route("**/auth/config", (route) =>
     route.fulfill({ json: { enabled: true, provider: "gcip" } }),
   );
