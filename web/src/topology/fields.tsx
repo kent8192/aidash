@@ -10,8 +10,32 @@ import {
   type Pair,
   type Wake,
 } from "./document";
-const inputStyle = "w-full rounded border bg-surface px-2 py-1 text-sm";
-function TextField({
+import {
+  HARNESSES,
+  INSTRUCTION_MAX,
+  SEAT_KINDS,
+  TEXT_MAX,
+  chars,
+  type Harness,
+  type Seat,
+  type SeatKind,
+  type Violation,
+} from "./playbook";
+export const inputStyle = "w-full rounded border bg-surface px-2 py-1 text-sm";
+export function FieldCount({ value, max }: { value: string; max: number }) {
+  const count = chars(value);
+  return (
+    <span
+      className={
+        "ml-2 text-xs tabular " +
+        (count > max ? "text-destructive" : "text-muted-foreground")
+      }
+    >
+      {count} / {max}
+    </span>
+  );
+}
+export function TextField({
   label,
   value,
   save,
@@ -35,7 +59,7 @@ function TextField({
     </label>
   );
 }
-function Traffic({
+export function Traffic({
   kind,
   pairs,
   ids,
@@ -97,7 +121,7 @@ function Traffic({
     </fieldset>
   );
 }
-function Names({
+export function Names({
   label,
   values,
   ids,
@@ -132,9 +156,162 @@ function Names({
     </fieldset>
   );
 }
+const seatKindLabel = (kind: SeatKind) =>
+  kind === "external_agent" ? "external_agent" : kind;
+
+/** One seat of a Playbook Task, with the fields the contract gives a seat. */
+export function SeatFields({
+  seat,
+  save,
+  remove,
+  violations = [],
+}: {
+  seat: Seat;
+  save: (seat: Seat) => void;
+  remove?: () => void;
+  violations?: Violation[];
+}) {
+  const { t } = useI18n();
+  const patch = (fields: Partial<Seat>) => save({ ...seat, ...fields });
+  return (
+    <div className="grid gap-2 rounded border border-border p-2">
+      {violations.length > 0 && (
+        <ul
+          aria-label={t("playbookSeatViolations")}
+          className="text-xs text-destructive"
+        >
+          {violations.map((violation, index) => (
+            <li key={index}>
+              {violation.path}: {violation.message}
+            </li>
+          ))}
+        </ul>
+      )}
+      <label>
+        {t("kind")}
+        <select
+          className={inputStyle}
+          value={seat.kind}
+          onChange={(e) => {
+            const kind = e.target.value as SeatKind;
+            save({
+              ...seat,
+              kind,
+              ...(kind === "external_agent" || kind === "any"
+                ? {}
+                : { harness: undefined }),
+              ...(kind === "agent" ? {} : { model: undefined }),
+            });
+          }}
+        >
+          {SEAT_KINDS.map((kind) => (
+            <option key={kind} value={kind}>
+              {t(seatKindLabel(kind))}
+            </option>
+          ))}
+        </select>
+      </label>
+      <TextField
+        label={
+          seat.kind === "person"
+            ? t("playbookPersonRef")
+            : seat.kind === "node"
+              ? t("playbookNodeRef")
+              : t("playbookSeatRef")
+        }
+        value={seat.ref ?? ""}
+        save={(value) => patch({ ref: value.trim() ? value : undefined })}
+      />
+      <p className="text-xs text-muted-foreground">
+        {t("playbookSeatRefHelp")}
+      </p>
+      {(seat.kind === "external_agent" || seat.kind === "any") && (
+        <label>
+          {t("playbookHarness")}
+          <select
+            className={inputStyle}
+            value={seat.harness ?? ""}
+            onChange={(e) =>
+              patch({
+                harness: e.target.value
+                  ? (e.target.value as Harness)
+                  : undefined,
+              })
+            }
+          >
+            <option value="">—</option>
+            {HARNESSES.map((harness) => (
+              <option key={harness} value={harness}>
+                {harness}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <label>
+        {t("playbookSeatDescription")}
+        <FieldCount value={seat.description ?? ""} max={TEXT_MAX} />
+        <textarea
+          key={seat.description ?? ""}
+          rows={3}
+          className={inputStyle}
+          defaultValue={seat.description ?? ""}
+          onBlur={(e) => {
+            if (e.target.value !== (seat.description ?? ""))
+              patch({ description: e.target.value || undefined });
+          }}
+        />
+      </label>
+      <label>
+        {t("topWhy")}
+        <FieldCount value={seat.why} max={TEXT_MAX} />
+        <input
+          key={seat.why}
+          aria-label={t("playbookSeatWhy")}
+          className={inputStyle}
+          defaultValue={seat.why}
+          onBlur={(e) => {
+            if (e.target.value !== seat.why) patch({ why: e.target.value });
+          }}
+        />
+      </label>
+      <label>
+        {t("playbookInstruction")}
+        <FieldCount value={seat.instruction ?? ""} max={INSTRUCTION_MAX} />
+        <textarea
+          key={seat.instruction ?? ""}
+          rows={3}
+          className={inputStyle}
+          defaultValue={seat.instruction ?? ""}
+          onBlur={(e) => {
+            if (e.target.value !== (seat.instruction ?? ""))
+              patch({ instruction: e.target.value || undefined });
+          }}
+        />
+      </label>
+      {seat.kind === "agent" && (
+        <TextField
+          label={t("topFallbackModel")}
+          value={seat.model ?? ""}
+          save={(value) => patch({ model: value || undefined })}
+        />
+      )}
+      {remove && (
+        <button
+          type="button"
+          className="justify-self-start underline"
+          onClick={remove}
+        >
+          {t("remove")}
+        </button>
+      )}
+    </div>
+  );
+}
+
 /// The live Thread whose person-owned queue limits this editor may change.
-/// Absent while editing a Saved Topology: a person sets the limit for the
-/// Thread after starting it (ADR 0193).
+/// Absent while editing a Playbook: a person sets the limit for the Thread
+/// after starting it (ADR 0193).
 export type LimitEditor = {
   limits: import("./api").QueueLimit[];
   save: (
@@ -204,11 +381,21 @@ export function StructureFields({
   change,
   limit,
   maxRounds,
+  seats,
+  changeSeat,
+  addSeat,
+  seatViolations,
 }: {
   doc: Topology;
   change: (doc: Topology) => void;
   limit?: LimitEditor;
   maxRounds?: number;
+  /** A Playbook Task's team: Participants are seats, and `doc.participants`
+   *  holds the placeholders the Graph View draws. */
+  seats?: Seat[];
+  changeSeat?: (seat: Seat) => void;
+  addSeat?: (id: string) => void;
+  seatViolations?: (seat: Seat) => Violation[];
 }) {
   const { t } = useI18n();
   const [unit, choose] = useState(""),
@@ -216,6 +403,8 @@ export function StructureFields({
   const p = doc.participants.find((el) => "p/" + el.id === unit),
     l = doc.threads.find((el) => "t/" + el.id === unit),
     q = (doc.load_balancing ?? []).find((el) => "q/" + el.queue === unit);
+  const seat = seats?.find((el) => el.id === p?.id);
+  const seatMode = Boolean(seat && changeSeat);
   const ids = doc.participants.map((el) => el.id);
   const rounds = roundsOf(doc.shape);
   const trimmedId = newId.trim();
@@ -260,15 +449,17 @@ export function StructureFields({
       });
     } else {
       if (!available) return;
-      if (group === "p")
-        change({
-          ...doc,
-          participants: [
-            ...doc.participants,
-            { id: trimmedId, agent: "", why: "" },
-          ],
-        });
-      else
+      if (group === "p") {
+        if (addSeat) addSeat(trimmedId);
+        else
+          change({
+            ...doc,
+            participants: [
+              ...doc.participants,
+              { id: trimmedId, agent: "", why: "" },
+            ],
+          });
+      } else
         change({
           ...doc,
           threads: [
@@ -334,36 +525,50 @@ export function StructureFields({
             ))}
           </select>
         </label>
-        {p && (
-          <>
-            <label>
-              {t("kind")}
-              <select
-                className={inputStyle}
-                value={memberKind(p)}
-                onChange={(e) => replace(e.target.value)}
-              >
-                {["agent", "external_agent", "person", "node"].map((k) => (
-                  <option value={k} key={k}>
-                    {t(k)}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <TextField
-              label={t("reference")}
-              value={memberValue(p)}
-              save={(v) => saveMember({ ...p, [memberKind(p)]: v })}
+        {p &&
+          (seat && changeSeat ? (
+            <SeatFields
+              seat={seat}
+              save={changeSeat}
+              violations={seatViolations?.(seat)}
+              remove={() => {
+                change({
+                  ...doc,
+                  participants: doc.participants.filter((el) => el !== p),
+                });
+                choose("");
+              }}
             />
-            {"agent" in p && (
+          ) : (
+            <>
+              <label>
+                {t("kind")}
+                <select
+                  className={inputStyle}
+                  value={memberKind(p)}
+                  onChange={(e) => replace(e.target.value)}
+                >
+                  {["agent", "external_agent", "person", "node"].map((k) => (
+                    <option value={k} key={k}>
+                      {t(k)}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <TextField
-                label={t("topFallbackModel")}
-                value={p.model ?? ""}
-                save={(v) => saveMember({ ...p, model: v || undefined })}
+                label={t("reference")}
+                value={memberValue(p)}
+                save={(v) => saveMember({ ...p, [memberKind(p)]: v })}
               />
-            )}
-          </>
-        )}
+              {"agent" in p && (
+                <TextField
+                  label={t("topFallbackModel")}
+                  value={p.model ?? ""}
+                  save={(v) => saveMember({ ...p, model: v || undefined })}
+                />
+              )}
+            </>
+          ))}
         {l && (
           <>
             <Names
@@ -456,7 +661,7 @@ export function StructureFields({
             )}
           </>
         )}
-        {p || l || q ? (
+        {(p && !seatMode) || l || q ? (
           <>
             <TextField
               label={t("topWhy")}
@@ -533,7 +738,7 @@ export function StructureFields({
             disabled={!available}
             onClick={() => select("p")}
           >
-            {t("topAddMember")}
+            {t(seats ? "playbookAddSeat" : "topAddMember")}
           </button>
           <button
             type="button"

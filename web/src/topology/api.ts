@@ -249,7 +249,8 @@ export const startThread = (
   input: {
     request: string;
     node?: string;
-    saved_topology?: { id: string; version: string };
+    playbooks?: { id: string; version: string }[];
+    playbook_use?: "adapted" | "as_written";
     task_model?: import("../task-model").TaskModel;
     scratch_space_id?: string;
   },
