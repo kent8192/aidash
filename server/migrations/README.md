@@ -73,7 +73,8 @@ person-owned ceiling); `registry/0120_playbooks_state` records the ORM enum.
 `threads.playbooks` and rewrites a one-reference row as
 `{"use":"as_written","items":[the reference]}`, keeping the Tenant
 Configurator's fixed value, and renames `duties.saved_topology` to
-`duties.playbook`. The JSONB rewrites need SQL. Rollback refuses while a
+`duties.playbook`. The JSONB rewrites need SQL, and both open Deployment Scope
+because the rows belong to every Tenant. Rollback refuses while a
 Playbook has several Tasks, an Open Seat or a seat a Topology cannot express,
 and while a Thread records an adapted or several-reference choice.
 

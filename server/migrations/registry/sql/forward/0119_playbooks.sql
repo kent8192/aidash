@@ -6,6 +6,8 @@
 -- the whole physical change is SQL. The model enum is recorded by
 -- registry/0120_playbooks_state.
 
+-- The rows belong to every Tenant, so the rewrite opens Deployment Scope.
+SET LOCAL aidash.scope = 'deployment';
 -- 1. Allow both kinds for the rewrite.
 ALTER TABLE public.registry DROP CONSTRAINT registry_active_kind;
 ALTER TABLE public.registry DROP CONSTRAINT registry_kind_check;

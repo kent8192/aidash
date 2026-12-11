@@ -3,6 +3,8 @@
 -- cannot express (an `any` seat) has no Topology form, so rollback refuses
 -- while one exists. A seat's description, instruction and harness are not part
 -- of a Topology and are lost.
+-- The rows belong to every Tenant, so the rewrite opens Deployment Scope.
+SET LOCAL aidash.scope = 'deployment';
 DO $$
 BEGIN
     IF EXISTS (

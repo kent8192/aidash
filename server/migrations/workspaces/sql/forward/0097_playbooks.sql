@@ -3,6 +3,8 @@
 -- reference says `{"use":"as_written","items":[that reference]}`. The Tenant
 -- Configurator keeps its fixed bare string. The column was already renamed by
 -- the typed operation before this asset runs.
+-- The rows belong to every Tenant, so the rewrite opens Deployment Scope.
+SET LOCAL aidash.scope = 'deployment';
 UPDATE threads
 SET playbooks = CASE
     WHEN playbooks IS NULL THEN NULL

@@ -2,6 +2,8 @@
 -- Thread that runs one Playbook as written has a saved-Topology form; an
 -- adapted Thread, or one with several Playbooks, refuses the rollback. The
 -- Tenant Configurator's fixed value stays as it was.
+-- The rows belong to every Tenant, so the rewrite opens Deployment Scope.
+SET LOCAL aidash.scope = 'deployment';
 DO $$
 BEGIN
     IF EXISTS (
