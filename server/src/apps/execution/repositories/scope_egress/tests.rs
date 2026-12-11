@@ -503,7 +503,7 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 		let (sql, values) = Query::update()
 			.table(Alias::new("task_executions"))
 			.value(Alias::new("phase"), Expr::value(phase))
-			.and_where(Expr::col(Alias::new("id")).eq(rig.run))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(rig.run)))
 			.build(PostgresQueryBuilder);
 		let mut tx = database.begin_fixture().await;
 		tx.execute(&sql, convert_values(values)).await.unwrap();
