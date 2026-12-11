@@ -310,8 +310,8 @@ export function SeatFields({
 }
 
 /// The live Thread whose person-owned queue limits this editor may change.
-/// Absent while editing a Saved Topology: a person sets the limit for the
-/// Thread after starting it (ADR 0193).
+/// Absent while editing a Playbook: a person sets the limit for the Thread
+/// after starting it (ADR 0193).
 export type LimitEditor = {
   limits: import("./api").QueueLimit[];
   save: (
