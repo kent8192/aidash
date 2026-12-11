@@ -1486,22 +1486,6 @@ pub(super) async fn participate(
 			posts.insert(id, askers.into_iter().collect());
 		}
 	}
-	if op == "pass" {
-		for to in state.runtime.work.pass_targets(&state.document, &who) {
-			let written = state
-				.document
-				.threads
-				.iter()
-				.find(|l| l.pass.iter().any(|[a, b]| a == &who && b == &to))
-				.ok_or(Error::Forbidden)?;
-			let id = *state
-				.runtime
-				.links
-				.get(&written.id)
-				.ok_or(Error::Forbidden)?;
-			posts.entry(id).or_default().push(to);
-		}
-	}
 	let request = if op == "topology_request" {
 		let (message, _) = Message::append_keyed(
 			&mut **access.tx,
@@ -1570,11 +1554,66 @@ pub(super) async fn participate(
 				Err(error) => return Err(refusal(error)),
 			}
 		}
-		"pass" => state
-			.runtime
-			.work
-			.pass(&state.document, &who, text)
-			.map_err(refusal)?,
+		"pass" => {
+			let choice = input
+				.get("loop")
+				.map(|choice| {
+					serde_json::from_value(choice.clone()).map_err(|_| {
+						Error::Invalid("Choose loop: \"continue\" or \"break\".".into())
+					})
+				})
+				.transpose()?;
+			let max_rounds =
+				crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+					&mut **access.tx,
+					&access.identity.tenant,
+				)
+				.await?;
+			let pass = state
+				.runtime
+				.work
+				.pass(&state.document, &who, text, choice, u64::from(max_rounds))
+				.map_err(refusal)?;
+			for (thread, recipients) in pass.destinations {
+				let id = *state.runtime.links.get(&thread).ok_or(Error::Forbidden)?;
+				posts.insert(id, recipients.into_iter().collect());
+			}
+			let mut notices = pass.notices;
+			for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
+				let thread = *state
+					.runtime
+					.links
+					.get(&stop.thread)
+					.ok_or(Error::Forbidden)?;
+				let [from, to] = stop.pair;
+				let notice = format!(
+					"The loop on Thread {:?} ({from} → {to}) stopped at the Tenant round limit ({}). Continue the work on the break path.",
+					stop.thread, stop.ceiling
+				);
+				let (message, _) = Message::append_keyed(
+					&mut **access.tx,
+					thread,
+					&run.executor_subject(f.config.deployment.as_str()),
+					&notice,
+					&format!("team-round-ceiling:{key}:{i}"),
+					Some(run.id),
+				)
+				.await?;
+				crate::store::Store::insert_output_in(
+					&mut access.tx,
+					run.id,
+					thread,
+					"message",
+					message.id,
+				)
+				.await?;
+				notices.push(Notice {
+					recipient: None,
+					messages: vec![notice],
+				});
+			}
+			notices
+		}
 		"work_return" if continue_work => Vec::new(),
 		"work_return" => state
 			.runtime

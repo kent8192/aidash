@@ -322,7 +322,7 @@ pub(crate) fn emit_queue_gauges(state: &WorkQueueState) {
 	.set(state.running_count() as f64);
 }
 
-/// Synchronize `runtime.queues` with `doc.load_balancing` and `doc.shape`.
+/// Synchronize `runtime.queues` with the declared queues and their derived interfaces.
 /// `limits` is the person-owned ceiling per queue (ADR 0193): the Conductor's
 /// document never carries it. A changed limit applies from the next dispatch
 /// slot without cancelling running items.
@@ -331,10 +331,7 @@ pub(crate) fn sync_queues(
 	limits: &BTreeMap<String, u32>,
 	runtime: &mut teams::Runtime,
 ) -> Result<()> {
-	let mut slots: BTreeMap<String, QueuedSlot> = queued_slots(doc)
-		.into_iter()
-		.map(|slot| (slot.queue.clone(), slot))
-		.collect();
+	let slots = queued_slots(doc);
 	let declared: BTreeSet<&str> = doc
 		.load_balancing
 		.iter()
@@ -358,32 +355,26 @@ pub(crate) fn sync_queues(
 		.queues
 		.retain(|name, _| declared.contains(name.as_str()));
 
-	for lb in &doc.load_balancing {
-		let slot = slots.remove(&lb.queue).unwrap_or_else(|| QueuedSlot {
-			queue: lb.queue.clone(),
-			members: BTreeSet::new(),
-			entries: BTreeSet::new(),
-			exits: BTreeSet::new(),
-			upstream: BTreeSet::new(),
-		});
-		let new_max = limits.get(&lb.queue).copied();
-		if let Some(existing) = runtime.queues.get_mut(&lb.queue) {
+	for slot in slots {
+		let queue = slot.queue.clone();
+		let new_max = limits.get(&queue).copied();
+		if let Some(existing) = runtime.queues.get_mut(&queue) {
 			let prev_limit = existing.state.scaler.current_limit;
 			existing.slot = slot;
 			existing.state.scaler.set_max_concurrency(new_max);
 			if existing.state.scaler.current_limit != prev_limit {
 				metrics::counter!(
 					"aidash_work_queue_scale_adjustments_total",
-					"queue" => lb.queue.clone(),
+					"queue" => queue.clone(),
 					"reason" => "person_limit"
 				)
 				.increment(1);
 			}
 			emit_queue_gauges(&existing.state);
 		} else {
-			let created = WorkQueueRuntime::new(&lb.queue, new_max, slot);
+			let created = WorkQueueRuntime::new(&queue, new_max, slot);
 			emit_queue_gauges(&created.state);
-			runtime.queues.insert(lb.queue.clone(), created);
+			runtime.queues.insert(queue.clone(), created);
 		}
 	}
 	Ok(())
@@ -569,7 +560,7 @@ pub(crate) async fn handoff_sources(
 				.slot
 				.entries
 				.iter()
-				.find(|e| entry_set.contains(e.as_str()) || queue_rt.slot.upstream.is_empty())?
+				.find(|e| entry_set.contains(e.as_str()))?
 				.clone();
 			Some((lb.queue.clone(), source, entry_id))
 		})
@@ -1751,28 +1742,20 @@ mod tests {
 	};
 	use metrics_exporter_prometheus::PrometheusBuilder;
 
-	fn star_queued_doc() -> Topology {
+	fn queued_doc() -> Topology {
 		let raw = json!({
 			"participants": [
 				{"id": "lead", "agent": "lead@1.0.0", "why": "Coordinates waves"},
 				{"id": "worker", "external_agent": "claude-code@1.0.0", "why": "Processes each item"}
 			],
-			"shape": {
-				"star": {
-					"hub": "lead",
-					"spokes": [
-						{"queue": "sections", "body": {"one": "worker", "why": "Independent item work"}}
-					]
-				},
-				"why": "Lead orchestrates queued item waves"
-			},
 			"threads": [
 				{
 					"id": "dispatch",
 					"participants": ["lead", "worker"],
 					"writers": ["lead", "worker"],
-					"ask": [["lead", "worker"]],
-					"pass": [],
+					"ask": [],
+					"pass": [["lead", "worker"], ["worker", "lead"]],
+					"back": [{"pair":["worker","lead"],"rounds":1}],
 					"why": "Lead feeds work to worker"
 				}
 			],
@@ -1782,13 +1765,15 @@ mod tests {
 			"load_balancing": [
 				{
 					"queue": "sections",
+					"members": ["worker"],
 					"scaling": {"mode": "dynamic"},
 					"completion_criteria": "Verified markdown deliverable",
 					"why": "Dynamic scaling across sections"
 				}
 			]
 		});
-		topology::parse(&raw.to_string(), &topology::STAGE_THREE).expect("valid queued topology")
+		topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS)
+			.expect("valid queued topology")
 	}
 
 	/// The person-owned ceiling for `sections`, when a test sets one.
@@ -1832,7 +1817,7 @@ mod tests {
 
 	#[test]
 	fn multi_wave_enqueue_and_manifest_generation() {
-		let doc = star_queued_doc();
+		let doc = queued_doc();
 		let caps = limits(Some(4));
 		let mut runtime = teams::Runtime::default();
 		sync_queues(&doc, &caps, &mut runtime).unwrap();
@@ -1891,7 +1876,7 @@ mod tests {
 
 	#[test]
 	fn child_self_enqueue_refused_while_upstream_allowed() {
-		let doc = star_queued_doc();
+		let doc = queued_doc();
 		assert!(can_enqueue(&doc, "lead", "sections"));
 		assert!(!can_enqueue(&doc, "worker", "sections"));
 		assert!(!can_enqueue(&doc, "unknown", "sections"));
@@ -1899,7 +1884,7 @@ mod tests {
 
 	#[test]
 	fn person_limit_is_the_ceiling_and_a_lower_edit_applies_from_the_next_slot() {
-		let doc = star_queued_doc();
+		let doc = queued_doc();
 		let mut runtime = teams::Runtime::default();
 		sync_queues(&doc, &limits(Some(4)), &mut runtime).unwrap();
 		let q = runtime.queues.get_mut("sections").unwrap();
@@ -1931,7 +1916,7 @@ mod tests {
 
 	#[test]
 	fn a_topology_replacement_keeps_the_person_limit() {
-		let doc = star_queued_doc();
+		let doc = queued_doc();
 		let caps = limits(Some(3));
 		let mut runtime = teams::Runtime::default();
 		sync_queues(&doc, &caps, &mut runtime).unwrap();
@@ -1946,7 +1931,7 @@ mod tests {
 
 		// Re-applying the document (a Replace) must not resurrect a document
 		// ceiling: the person's stored limit wins.
-		sync_queues(&star_queued_doc(), &caps, &mut runtime).unwrap();
+		sync_queues(&queued_doc(), &caps, &mut runtime).unwrap();
 		let q = runtime.queues.get("sections").unwrap();
 		assert_eq!(q.state.running_count(), 3);
 		assert_eq!(q.state.scaler.max_concurrency, Some(3));
@@ -1955,7 +1940,7 @@ mod tests {
 
 	#[test]
 	fn initial_consecutive_failure_circuit_breaker_and_close() {
-		let doc = star_queued_doc();
+		let doc = queued_doc();
 		let caps = limits(Some(2));
 		let mut runtime = teams::Runtime::default();
 		sync_queues(&doc, &caps, &mut runtime).unwrap();
@@ -2009,7 +1994,7 @@ mod tests {
 		assert_eq!(acp_profile_mode(false), AcpProfileMode::EphemeralSnapshot);
 		assert_eq!(acp_profile_mode(true), AcpProfileMode::MasterSerialized);
 
-		let doc = star_queued_doc();
+		let doc = queued_doc();
 		let caps = limits(Some(4));
 		let mut runtime = teams::Runtime::default();
 		sync_queues(&doc, &caps, &mut runtime).unwrap();
@@ -2082,7 +2067,7 @@ mod tests {
 		let recorder = PrometheusBuilder::new().build_recorder();
 		let handle = recorder.handle();
 		metrics::with_local_recorder(&recorder, || {
-			let doc = star_queued_doc();
+			let doc = queued_doc();
 			let caps = limits(Some(2));
 			let mut runtime = teams::Runtime::default();
 			sync_queues(&doc, &caps, &mut runtime).unwrap();
@@ -2167,7 +2152,7 @@ mod tests {
 	#[test]
 	fn an_item_that_fails_for_infrastructure_three_times_ends() {
 		let mut runtime = teams::Runtime::default();
-		sync_queues(&star_queued_doc(), &limits(None), &mut runtime).unwrap();
+		sync_queues(&queued_doc(), &limits(None), &mut runtime).unwrap();
 		let q = runtime.queues.get_mut("sections").unwrap();
 		q.state.enqueue_wave(None, vec![spec("only")]).unwrap();
 		for attempt in 1..=MAX_ITEM_ATTEMPTS {
@@ -2201,7 +2186,7 @@ mod tests {
 	#[test]
 	fn settling_items_never_moves_the_concurrency_limit() {
 		let mut runtime = teams::Runtime::default();
-		sync_queues(&star_queued_doc(), &limits(None), &mut runtime).unwrap();
+		sync_queues(&queued_doc(), &limits(None), &mut runtime).unwrap();
 		let q = runtime.queues.get_mut("sections").unwrap();
 		let specs: Vec<_> = ["a", "b", "c", "d"].iter().map(|id| spec(id)).collect();
 		q.state.enqueue_wave(None, specs).unwrap();

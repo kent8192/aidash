@@ -33,7 +33,8 @@ pub fn page_target(node: &str) -> QualifiedRef {
 }
 
 pub fn optional_page(agent: &QualifiedRef, target: &QualifiedRef) -> bool {
-	((agent.id == crate::tool::conductor::ID && agent.version == crate::tool::conductor::VERSION)
+	((agent.id == crate::tool::conductor::ID
+		&& crate::tool::conductor::uses_deferred_tools(&agent.version))
 		|| (matches!(
 			agent.id.as_str(),
 			"aidash.general-assistant" | "aidash.researcher"
@@ -57,7 +58,9 @@ const CALENDAR: &[&str] = &[
 /// Exact operation definitions supplied by the Deployment's MCP inventory.
 fn connector_aliases(agent: &QualifiedRef) -> impl Iterator<Item = &'static str> {
 	let groups: &[&[&str]] = match (agent.id.as_str(), agent.version.as_str()) {
-		(crate::tool::conductor::ID, crate::tool::conductor::VERSION) => {
+		(crate::tool::conductor::ID, version)
+			if crate::tool::conductor::uses_deferred_tools(version) =>
+		{
 			&[SEARCH, REPOSITORIES, DRIVE, MAIL, CALENDAR]
 		}
 		("aidash.general-assistant", VERSION) => &[SEARCH, DRIVE],

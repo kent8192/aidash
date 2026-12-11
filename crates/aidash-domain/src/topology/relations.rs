@@ -2,10 +2,8 @@
 //! intermediate vertex so a large Thread never builds a quadratic edge list.
 use super::{
 	document::*,
-	validation::{
-		Check, Rule,
-		expansion::{Class, Expansion, Traffic},
-	},
+	team::queued_slots,
+	validation::{Check, Rule},
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -71,24 +69,53 @@ fn components(graph: &Graph) -> Vec<Vec<usize>> {
 	groups
 }
 
-fn cycles(graph: &Graph, doc: &Topology, c: &mut Check<'_>) {
-	for group in components(graph) {
-		let root = group[0];
-		if group.len() > 1 || graph[root].contains(&root) {
-			let names: Vec<_> = group.iter().map(|&i| doc.participants[i].id()).collect();
-			c.error(
-				Rule::Cycles,
-				"undeclared_cycle",
-				format!("/participants/{root}"),
-				format!(
-					"Work can cycle among {names:?}. Remove the cyclic ask or pass pairs or declare their shape."
-				),
-			);
+fn cyclic_components(graph: &Graph) -> impl Iterator<Item = Vec<usize>> {
+	components(graph)
+		.into_iter()
+		.filter(|group| group.len() > 1 || graph[group[0]].contains(&group[0]))
+}
+
+fn cycles(
+	mut forward: Graph,
+	asks: &[([&str; 2], String, bool)],
+	ids: &BTreeMap<&str, usize>,
+	doc: &Topology,
+	c: &mut Check<'_>,
+) {
+	let mut undeclared = false;
+	for group in cyclic_components(&forward) {
+		undeclared = true;
+		let names: Vec<_> = group.iter().map(|&i| doc.participants[i].id()).collect();
+		c.error(
+			Rule::Cycles,
+			"undeclared_cycle",
+			format!("/participants/{}", group[0]),
+			format!(
+				"Work can cycle among {names:?}. Declare the pass pair that closes the cycle in the Thread's `back`."
+			),
+		);
+	}
+	if undeclared || !asks.iter().any(|(_, _, repeatable)| *repeatable) {
+		return;
+	}
+	for &(pair, _, repeatable) in asks {
+		if repeatable {
+			let [a, b] = pair;
+			forward[ids[a]].push(ids[b]);
 		}
+	}
+	for group in cyclic_components(&forward) {
+		let names: Vec<_> = group.iter().map(|&i| doc.participants[i].id()).collect();
+		c.error(
+			Rule::Cycles,
+			"recursive_ask",
+			format!("/participants/{}", group[0]),
+			format!("Asks can start fresh work indefinitely among {names:?}. Remove the ask pairs that close this cycle."),
+		);
 	}
 }
 
-pub(super) fn check(doc: &Topology, expanded: &Expansion, c: &mut Check<'_>) {
+pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 	let n = doc.participants.len();
 	let ids: BTreeMap<_, _> = doc
 		.participants
@@ -101,17 +128,10 @@ pub(super) fn check(doc: &Topology, expanded: &Expansion, c: &mut Check<'_>) {
 	let entries: Vec<_> = doc.entry_points.iter().filter_map(lookup).collect();
 	let mut pass = vec![vec![]; n];
 	let mut work = vec![vec![]; n];
-	let mut ordinary = BTreeMap::new();
-	for e in expanded.edges() {
-		let included = matches!(
-			e.class,
-			Class::Ordinary | Class::RingStart(_) | Class::Back(0)
-		);
-		ordinary
-			.entry((e.traffic, e.pair))
-			.and_modify(|keep| *keep |= included)
-			.or_insert(included);
-	}
+	let mut forward = Vec::new();
+	let mut backs = Vec::new();
+	let mut asks = Vec::new();
+	let mut unbounded = Vec::new();
 	let mut acyclic = vec![vec![]; n];
 	let mut notes = vec![vec![]; n + doc.threads.len()];
 	let mut board_edges = Vec::new();
@@ -119,7 +139,7 @@ pub(super) fn check(doc: &Topology, expanded: &Expansion, c: &mut Check<'_>) {
 		let path = format!("/threads/{i}");
 		let members: BTreeSet<_> = t.participants.iter().collect();
 		let writers: BTreeSet<_> = t.writers.iter().collect();
-		let board = members.len() >= 3 || t.wake.is_some();
+		let board = t.is_board();
 		if board {
 			if members.len() < 3 {
 				c.error(
@@ -186,6 +206,13 @@ pub(super) fn check(doc: &Topology, expanded: &Expansion, c: &mut Check<'_>) {
 				}
 			}
 		}
+		let back_by_pair: BTreeMap<_, _> = t
+			.back
+			.iter()
+			.enumerate()
+			.map(|(j, back)| (&back.pair, (j, back)))
+			.collect();
+		let ask_pairs: BTreeSet<_> = t.ask.iter().map(|[a, b]| (a, b)).collect();
 		for (key, pairs) in [("ask", &t.ask), ("pass", &t.pass)] {
 			for (j, [from, to]) in pairs.iter().enumerate() {
 				let p = format!("{path}/{key}/{j}");
@@ -219,39 +246,33 @@ pub(super) fn check(doc: &Topology, expanded: &Expansion, c: &mut Check<'_>) {
 							);
 						}
 					}
-					let traffic = if key == "pass" {
-						Traffic::Pass
+					let pair = [from.as_str(), to.as_str()];
+					if key == "pass" {
+						if let Some((index, back)) = back_by_pair.get(&pairs[j]) {
+							backs.push(pair);
+							if back.rounds.is_none() {
+								unbounded.push((a, b, format!("{path}/back/{index}")));
+							}
+						} else {
+							acyclic[a].push(b);
+							forward.push(pair);
+						}
 					} else {
-						Traffic::Ask
-					};
-					if ordinary
-						.get(&(traffic, [from.as_str(), to.as_str()]))
-						.copied()
-						.unwrap_or(true)
-					{
-						acyclic[a].push(b);
+						let peer = board || ask_pairs.contains(&(to, from));
+						asks.push((pair, p, !peer));
 					}
 					work[a].push(b);
 				}
 			}
 		}
 	}
-	cycles(&acyclic, doc, c);
-	ask_returns(doc, expanded, &ids, c);
+	cycles(acyclic, &asks, &ids, doc, c);
+	ask_returns(doc, &forward, &backs, &asks, &ids, c);
 	ask_joins(
 		doc,
-		expanded
-			.edges()
-			.filter(|e| e.traffic == Traffic::Pass && !matches!(e.class, Class::Back(_)))
-			.map(|e| e.pair),
-		expanded
-			.edges()
-			.filter(|e| matches!(e.class, Class::Back(_)))
-			.map(|e| e.pair),
-		expanded
-			.edges()
-			.filter(|e| e.traffic == Traffic::Ask)
-			.map(|e| (e.pair, e.source.as_ref())),
+		forward.into_iter(),
+		backs.into_iter(),
+		asks.iter().map(|(pair, path, _)| (*pair, path.as_str())),
 		c,
 	);
 	work.resize_with(notes.len(), Vec::new);
@@ -271,11 +292,10 @@ pub(super) fn check(doc: &Topology, expanded: &Expansion, c: &mut Check<'_>) {
 	);
 	let carriers = reached(&pass, entries);
 	let can_return = reached(&reverse(&pass), exits);
+	check_break_paths(&pass, &unbounded, &can_return, c);
 	for (i, p) in doc.participants.iter().enumerate() {
 		let person = p.kind() == ParticipantKind::Person;
-		if !expanded.replaced_slots.contains(p.id())
-			&& !(if person { notified[i] } else { working[i] })
-		{
+		if !(if person { notified[i] } else { working[i] }) {
 			let repair = if person {
 				"Connect this person by notes from a reachable Agent."
 			} else {
@@ -292,14 +312,61 @@ pub(super) fn check(doc: &Topology, expanded: &Expansion, c: &mut Check<'_>) {
 			c.error(Rule::Carriers,"stranded_carrier",format!("/participants/{i}"),"This carrier cannot return the hand-over. Make it an Exit Point or give it a pass path to one.");
 		}
 	}
-	check_closed_queues(doc, expanded, c);
+	check_closed_queues(doc, c);
+}
+
+fn check_break_paths(
+	pass: &Graph,
+	unbounded: &[(usize, usize, String)],
+	can_return: &[bool],
+	c: &mut Check<'_>,
+) {
+	if unbounded.is_empty() {
+		return;
+	}
+	let groups = components(pass);
+	let mut component = vec![0; pass.len()];
+	for (i, group) in groups.iter().enumerate() {
+		for &member in group {
+			component[member] = i;
+		}
+	}
+	let mut can_break = vec![false; groups.len()];
+	for (from, edges) in pass.iter().enumerate() {
+		for &to in edges {
+			if component[from] != component[to] && can_return[to] {
+				can_break[component[from]] = true;
+			}
+		}
+	}
+	for (from, to, path) in unbounded {
+		if component[*from] == component[*to] && !can_break[component[*from]] {
+			c.error(
+				Rule::Cycles,
+				"no_break_path",
+				path,
+				"Give this cycle a pass to a Participant outside it that can reach an Exit Point.",
+			);
+		}
+	}
 }
 
 /// Every Work Queue body must be a closed subgraph: external threads may only
 /// enter through its entry points and leave through its exit points, and no
 /// board may span across a queue boundary (ADR 0193).
-fn check_closed_queues(doc: &Topology, expanded: &Expansion<'_>, c: &mut Check<'_>) {
-	for q in &expanded.queues {
+fn check_closed_queues(doc: &Topology, c: &mut Check<'_>) {
+	for (i, q) in queued_slots(doc).into_iter().enumerate() {
+		if q.entries.is_empty() || q.exits.is_empty() {
+			c.error(
+				Rule::WorkQueues,
+				"empty_queue_interface",
+				format!("/load_balancing/{i}/members"),
+				format!(
+					"Work Queue {:?} must receive a pass from outside and pass to a Participant outside.",
+					q.queue
+				),
+			);
+		}
 		for (i, t) in doc.threads.iter().enumerate() {
 			let has_in = t
 				.participants
@@ -406,44 +473,30 @@ impl Paths {
 /// asks through a declared back pair.
 pub(super) fn ask_returns(
 	doc: &Topology,
-	expanded: &Expansion<'_>,
+	forward: &[[&str; 2]],
+	backs: &[[&str; 2]],
+	declared_asks: &[([&str; 2], String, bool)],
 	ids: &BTreeMap<&str, usize>,
 	c: &mut Check<'_>,
 ) {
 	let mut passes = vec![BTreeSet::new(); doc.participants.len()];
+	for (pairs, kind) in [(forward, Hop::Pass), (backs, Hop::Back)] {
+		for &[from, to] in pairs {
+			passes[ids[from]].insert((ids[to], kind));
+		}
+	}
 	let mut ordinary = passes.clone();
 	let mut asks = BTreeMap::<usize, BTreeSet<(usize, &str, bool)>>::new();
-	let mut has_back = false;
-	for e in expanded.edges() {
-		let [from, to] = e.pair;
-		let (Some(&a), Some(&b)) = (ids.get(from), ids.get(to)) else {
-			continue;
-		};
-		match e.traffic {
-			Traffic::Pass => {
-				let kind = if matches!(e.class, Class::Back(_)) {
-					has_back = true;
-					Hop::Back
-				} else {
-					Hop::Pass
-				};
-				passes[a].insert((b, kind));
-				ordinary[a].insert((b, kind));
-			}
-			Traffic::Ask => {
-				let repeatable = e.class != Class::Peer;
-				asks.entry(b)
-					.or_default()
-					.insert((a, &e.source, repeatable));
-				if repeatable {
-					ordinary[a].insert((b, Hop::Ask));
-				}
-			}
+	for &([from, to], ref path, repeatable) in declared_asks {
+		let (a, b) = (ids[from], ids[to]);
+		asks.entry(b).or_default().insert((a, path, repeatable));
+		if repeatable {
+			ordinary[a].insert((b, Hop::Ask));
 		}
 	}
 	for (y, askers) in asks {
 		let pass_paths = (!passes[y].is_empty()).then(|| Paths::from(y, &passes));
-		let mixed = (has_back && !ordinary[y].is_empty() && askers.iter().any(|a| a.2))
+		let mixed = (!backs.is_empty() && !ordinary[y].is_empty() && askers.iter().any(|a| a.2))
 			.then(|| Paths::from(y, &ordinary));
 		let asked = doc.participants[y].id();
 		for (x, source, repeatable) in askers {

@@ -328,6 +328,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
+	let deferred_conductor =
+		conductor::definitions_for_version(NODE, conductor::DEFERRED_VERSION).unwrap();
 	let topology_conductor =
 		conductor::definitions_for_version(NODE, conductor::TOPOLOGY_VERSION).unwrap();
 	let skills = skills::definitions().unwrap();
@@ -344,6 +346,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
+		deferred_conductor.as_slice(),
 		topology_conductor.as_slice(),
 		skills.as_slice(),
 	] {

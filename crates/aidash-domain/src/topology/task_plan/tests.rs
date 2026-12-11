@@ -109,7 +109,6 @@ fn one_worker() -> Option<Topology> {
 	Some(
 		serde_json::from_value(json!({
 			"participants": [{"id": "author", "agent": "writer@1", "why": "Author"}],
-			"shape": {"one": "author", "why": "Solo"},
 			"threads": [],
 			"entry_points": ["author"],
 			"exit_points": ["author"],

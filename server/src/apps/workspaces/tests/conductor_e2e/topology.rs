@@ -75,13 +75,9 @@ fn agents(ids: &[&str]) -> Vec<Value> {
 		.collect()
 }
 
-fn doc(ids: &[&str], shape: Value, threads: Value, entry: &[&str], exit: &[&str]) -> Value {
-	json!({"participants":agents(ids),"shape":shape,"threads":threads,
+fn doc(ids: &[&str], threads: Value, entry: &[&str], exit: &[&str]) -> Value {
+	json!({"participants":agents(ids),"threads":threads,
 		"entry_points":entry,"exit_points":exit,"why_entry_exit":"standard"})
-}
-
-fn one_of(id: &str) -> Value {
-	json!({"one":id,"why":"standard"})
 }
 
 fn thread(id: &str, members: &[&str], ask: Value, pass: Value) -> Value {
@@ -370,26 +366,19 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 	let mut unknown_field = document();
 	unknown_field["extra"] = json!([]);
 	let mut blank_why = document();
-	blank_why["shape"]["why"] = json!(" ");
+	blank_why["why_entry_exit"] = json!(" ");
 	let mut no_exit = document();
 	no_exit["exit_points"] = json!([]);
-	let mut person_entry = doc(
-		&["worker"],
-		one_of("worker"),
-		json!([]),
-		&["worker"],
-		&["worker"],
-	);
+	let mut person_entry = doc(&["worker"], json!([]), &["worker"], &["worker"]);
 	person_entry["participants"]
 		.as_array_mut()
 		.unwrap()
 		.push(json!({"id":"reviewer","person":"requester","why":"standard"}));
 	person_entry["entry_points"] = json!(["worker", "reviewer"]);
-	let mut missing_thread = star_team(&["b"], "standard");
-	missing_thread["threads"] = json!([]);
+	let mut legacy = document();
+	legacy["shape"] = json!({"one":"worker","why":"standard"});
 	let mut person_receiver = doc(
 		&["a"],
-		one_of("a"),
 		json!([thread("ap", &["a", "p"], json!([["a", "p"]]), json!([]))]),
 		&["a"],
 		&["a"],
@@ -399,12 +388,10 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 		.unwrap()
 		.push(json!({"id":"p","person":"requester","why":"standard"}));
 	let mut moderator_not_writer = board_team(&["a", "b", "c"], "standard");
-	moderator_not_writer["shape"]["board"]["wake"] = json!({"moderator":"a"});
 	moderator_not_writer["threads"][0]["wake"] = json!({"moderator":"a"});
 	moderator_not_writer["threads"][0]["writers"] = json!(["b", "c"]);
 	let nine = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
 	let mut wake_all = board_team(&nine, "standard");
-	wake_all["shape"]["board"]["wake"] = json!("all");
 	wake_all["threads"][0]["wake"] = json!("all");
 	let mut missing_agent = document();
 	missing_agent["participants"][0]["agent"] = json!("missing@1.0.0");
@@ -416,7 +403,7 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 	));
 	// Three independent rules break at once: no Exit Point, an unreachable
 	// Participant and an unavailable Agent.
-	let mut together = doc(&["a", "b", "c"], one_of("a"), json!([]), &["a"], &[]);
+	let mut together = doc(&["a", "b", "c"], json!([]), &["a"], &[]);
 	together["participants"][2]["agent"] = json!("missing@1.0.0");
 
 	// (rule, code, a snippet of the repair text, the refused document)
@@ -425,13 +412,7 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			"form",
 			"duplicate_id",
 			"Give each Participant and Thread a unique ID.",
-			doc(
-				&["worker", "worker"],
-				one_of("worker"),
-				json!([]),
-				&["worker"],
-				&["worker"],
-			),
+			doc(&["worker", "worker"], json!([]), &["worker"], &["worker"]),
 		),
 		(
 			"form",
@@ -461,13 +442,7 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			"reachability",
 			"unreachable",
 			"Connect this Participant by work from an Entry Point.",
-			doc(
-				&["worker", "spare"],
-				one_of("worker"),
-				json!([]),
-				&["worker"],
-				&["worker"],
-			),
+			doc(&["worker", "spare"], json!([]), &["worker"], &["worker"]),
 		),
 		(
 			"carriers",
@@ -475,7 +450,6 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			"This carrier cannot return the hand-over.",
 			doc(
 				&["a", "b"],
-				one_of("a"),
 				json!([thread("ab", &["a", "b"], json!([]), json!([["a", "b"]]))]),
 				&["a"],
 				&["a"],
@@ -487,7 +461,6 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			"Work can cycle among",
 			doc(
 				&["a", "b"],
-				one_of("a"),
 				json!([thread(
 					"ab",
 					&["a", "b"],
@@ -499,22 +472,10 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			),
 		),
 		(
-			"expansion",
-			"missing_thread",
-			"Add a Thread with a unique id, a why, and these fields",
-			missing_thread,
-		),
-		(
-			"expansion",
-			"unexpected_thread",
-			"is absent from this shape's expansion",
-			doc(
-				&["a", "b"],
-				one_of("a"),
-				json!([thread("ab", &["a", "b"], json!([["a", "b"]]), json!([]))]),
-				&["a"],
-				&["a"],
-			),
+			"form",
+			"shape_removed",
+			"Remove `shape` and write the structure as `threads`",
+			legacy,
 		),
 		(
 			"people_and_nodes",
@@ -533,18 +494,6 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			"wake_all_limit",
 			"Use named or a moderator when a board has more than eight Participants.",
 			wake_all,
-		),
-		(
-			"simple_passing",
-			"overlay_member",
-			"must already occur in the first part",
-			doc(
-				&["a", "b"],
-				json!({"overlay":[one_of("a"), one_of("b")],"why":"standard"}),
-				json!([]),
-				&["a"],
-				&["a"],
-			),
 		),
 		(
 			"named_entities",
@@ -594,7 +543,7 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 		assert_violation(&together, rule, code, "");
 	}
 	let applied = result_of(&scenario, cases.len() + 2);
-	assert_violation(&applied, "expansion", "missing_thread", "");
+	assert_violation(&applied, "form", "shape_removed", "");
 	assert!(
 		scenario.card().await["topology"].is_null(),
 		"a refused document applies nothing"
@@ -733,7 +682,6 @@ async fn a_node_seat_is_a_receiver_only_that_consents_and_is_not_the_home(
 	// `n` gives work (a Node can only receive) and sits on a three-party Thread.
 	let mut giver = doc(
 		&["a"],
-		one_of("a"),
 		json!([
 			thread("an", &["a", "n"], json!([["n", "a"]]), json!([])),
 			thread("board", &["a", "n", "m"], json!([]), json!([])),
@@ -751,7 +699,6 @@ async fn a_node_seat_is_a_receiver_only_that_consents_and_is_not_the_home(
 		.push(json!({"id":"m","agent":"research@1.0.0","why":"standard"}));
 	let mut passed = doc(
 		&["a"],
-		one_of("a"),
 		json!([thread("an", &["a", "n"], json!([]), json!([["a", "n"]]))]),
 		&["a"],
 		&["a"],
@@ -762,7 +709,6 @@ async fn a_node_seat_is_a_receiver_only_that_consents_and_is_not_the_home(
 		.push(seat(&other));
 	let mut cycle = document();
 	cycle["participants"][0] = seat(&home);
-	cycle["shape"] = one_of("n");
 	cycle["entry_points"] = json!(["n"]);
 	cycle["exit_points"] = json!(["n"]);
 	let scenario = Scenario::open(
@@ -884,7 +830,7 @@ async fn team_operations_need_the_goal_then_the_team_and_a_retried_key_replays(
 		.unwrap();
 	assert_eq!(replay, first, "a retried key returns the first result");
 	let mut other = document();
-	other["shape"]["why"] = json!("A different reason.");
+	other["why_entry_exit"] = json!("A different reason.");
 	let reused = authority
 		.team_call(
 			f,
@@ -1167,7 +1113,7 @@ async fn a_changed_document_needs_its_request_and_a_new_why(
 	fixture: common::ApplicationFixture,
 ) {
 	let mut reworded = document();
-	reworded["shape"]["why"] = json!("Reworded without a request.");
+	reworded["why_entry_exit"] = json!("Reworded without a request.");
 	let mut retargeted = document();
 	retargeted["participants"][0]["agent"] = json!("alt@1.0.0");
 	let scenario = Scenario::open(
@@ -1272,7 +1218,7 @@ async fn a_participant_that_could_not_do_its_work_wakes_the_conductor(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let shape = if team {
+	let topology = if team {
 		star_team(&["b"], "The hub checks with b.")
 	} else {
 		document()
@@ -1282,7 +1228,7 @@ async fn a_participant_that_could_not_do_its_work_wakes_the_conductor(
 		false,
 		vec![
 			call("goal_propose", json!({"goal":"Check the report."})),
-			call("topology_apply", json!({"document":shape.to_string()})),
+			call("topology_apply", json!({"document":topology.to_string()})),
 			call("work_handoff", json!({"instruction":"Check the report."})),
 			ask_user("A Participant could not do its work; how should I proceed?"),
 		],
@@ -1331,7 +1277,6 @@ async fn only_an_exit_point_may_return_work_to_the_conductor(
 ) {
 	let team = doc(
 		&["a", "b", "c"],
-		json!({"chain":["a", "b", "c"],"why":"ordered checks"}),
 		json!([
 			thread("to-b", &["a", "b"], json!([]), json!([["a", "b"]])),
 			thread("to-c", &["b", "c"], json!([]), json!([["b", "c"]])),
@@ -1393,7 +1338,6 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 	fixture: common::ApplicationFixture,
 ) {
 	let mut team = board_team(&["a", "b", "c", "d"], "Four share one room.");
-	team["shape"]["board"]["wake"] = wake.clone();
 	team["threads"][0]["wake"] = wake;
 	let scenario = Scenario::open(
 		&fixture,
@@ -1489,7 +1433,6 @@ async fn an_ask_that_would_deadlock_is_refused_and_the_conductor_is_told(
 ) {
 	let team = doc(
 		&["a", "b"],
-		json!({"mesh":{"members":["a", "b"]},"why":"standard"}),
 		json!([thread(
 			"link-ab",
 			&["a", "b"],
@@ -1711,4 +1654,116 @@ async fn a_second_goal_does_not_hand_the_request_over_again(
 		scenario.card().await["conductor"]["goal"]["goal"],
 		"Check the report and its dates."
 	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_unbounded_back_pass_reports_the_ceiling_and_takes_the_break_path(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = doc(
+		&["a", "b", "c"],
+		json!([
+			thread(
+				"draft-review",
+				&["a", "b"],
+				json!([]),
+				json!([["a", "b"], ["b", "a"]])
+			),
+			thread("review-finish", &["b", "c"], json!([]), json!([["b", "c"]])),
+		]),
+		&["a"],
+		&["c"],
+	);
+	team["threads"][0]["back"] = json!([{"pair":["b","a"]}]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Review the report."})),
+			ask_user("The loop reached its limit. Should we revise the workflow?"),
+		],
+	)
+	.await;
+	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
+	let endpoint = "/api/tenants/acme/execution-settings";
+	let (status, settings) = admin.send("GET", endpoint, Value::Null).await;
+	assert_eq!(status, 200, "{settings}");
+	let (status, settings) = admin
+		.send(
+			"PUT",
+			endpoint,
+			json!({
+				"lease_recovery_limit":settings["lease_recovery_limit"],
+				"expected_revision":settings["revision"],
+				"topology_max_rounds":1
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{settings}");
+
+	script_participants(
+		&scenario,
+		vec![
+			(
+				"a",
+				vec![
+					call("pass", json!({"content":"First draft."})),
+					call("pass", json!({"content":"Final draft."})),
+				],
+			),
+			(
+				"b",
+				vec![
+					call("pass", json!({"content":"Missing decision."})),
+					call(
+						"pass",
+						json!({"loop":"continue","content":"Revise the report."}),
+					),
+					call(
+						"pass",
+						json!({"loop":"continue","content":"Exhausted retry."}),
+					),
+					call("pass", json!({"content":"Forward after the limit."})),
+				],
+			),
+			(
+				"c",
+				vec![call("work_return", json!({"content":"Reviewed."}))],
+			),
+		],
+		vec![],
+	);
+
+	let linker = |card: &Value| {
+		card["thread_ids"]["draft-review"]
+			.as_str()
+			.map(str::to_owned)
+	};
+	let card = tick_until(&scenario, |card| {
+		linker(card).is_some()
+			&& scenario.requests.lock().unwrap().iter().any(|request| {
+				let messages = request["messages"].to_string();
+				messages.contains("Your Participant id is c.")
+					&& messages.contains("Forward after the limit.")
+			})
+	})
+	.await;
+	assert!(requests_mentioning(&scenario, "This participant closes a loop.") > 0);
+	assert!(requests_mentioning(&scenario, "rounds are used up") > 0);
+	let stop = "stopped at the Tenant round limit (1)";
+	assert!(requests_mentioning(&scenario, stop) > 0);
+	let link = linker(&card).unwrap();
+	let (status, history) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{link}/message-history"),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	assert!(history.to_string().contains(stop), "{history}");
 }

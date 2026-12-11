@@ -50,7 +50,7 @@ pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
         });
         let (description,mut properties,required)=match name {
             "ask"=>("Ask a Participant on a declared Thread and wait for the result.",json!({"thread":text,"to":text,"content":text}),vec!["thread","to","content"]),
-            "pass"=>("Pass every piece held to all available pass targets.",json!({"content":text}),vec!["content"]),
+            "pass"=>("Pass held work along its declared routes. If you close a break/continue loop, set loop to continue to take its Back Passes or break to take its forward passes. Once its rounds are used up, only break is available and loop may be omitted. Omit loop elsewhere.",json!({"content":text,"loop":schemars::schema_for!(aidash_domain::topology::team::LoopChoice)}),vec!["content"]),
             "work_return"=>("Return held work, or answer the named question from a receiving Node.",json!({"content":text,"question":node_question(),"result":{"type":"string","description":"A named result this planned Task's Exit Point confirms at this exact returned Message."},"continue_work":{"type":"boolean","description":"Confirm a named result without returning held work."}}),vec!["content"]),
             "write_note"=>("Write in a team Thread. Name the recipients on a named board.",json!({"thread":text,"named":{"type":"array","items":text},"content":text}),vec!["thread","content"]),
             "topology_request"=>("Ask the Conductor to change the Topology. To propose a Task Plan change, include the current revision and operations as JSON in task_plan.",json!({"reason":text,"task_plan":{"type":"object"}}),vec!["reason"]),

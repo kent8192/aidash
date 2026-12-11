@@ -20,6 +20,15 @@ fn describe(error: &ValidationError<'_>, out: &mut Vec<Violation>) {
 	match &error.kind {
 		ValidationErrorKind::AdditionalProperties { unexpected } => {
 			for key in unexpected {
+				if path.is_empty() && key == "shape" {
+					out.push(Violation::new(
+						Rule::Form,
+						"shape_removed",
+						"/shape",
+						"Topologies no longer name a shape. Remove `shape` and write the structure as `threads`; declare each intended cycle with a Back Pass in `back`, and bind Work Queues with `load_balancing[].members`.",
+					));
+					continue;
+				}
 				out.push(Violation::new(
 					Rule::Form,
 					"unknown_field",

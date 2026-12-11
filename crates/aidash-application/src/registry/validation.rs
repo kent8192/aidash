@@ -296,7 +296,7 @@ impl DefinitionValidation {
 			"topology" => {
 				aidash_domain::topology::parse(
 					&e.config.to_string(),
-					&aidash_domain::topology::STAGE_THREE,
+					&aidash_domain::topology::ALL_PARTICIPANTS,
 				)
 				.map_err(|errors| Error::Invalid(serde_json::json!(errors).to_string()))?;
 			}
