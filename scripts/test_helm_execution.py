@@ -20,7 +20,8 @@ POSTGRES = {'existingSecret': 'db', 'image': 'aidash-postgres' + DIGEST}
 GVISOR = json.loads((ROOT / 'runner/gvisor.json').read_text())
 
 
-def render(chart, values, release='fixture', kube_version=None, namespace='environment'):
+def render(chart, values, release='fixture', kube_version='1.37.0', namespace='environment'):
+    # The Runner requires 1.37; tests exercise the chart on its supported floor.
     command = ['helm', 'template', release, str(ROOT / chart), '--namespace', namespace, '-f', '-']
     if kube_version:
         command += ['--kube-version', kube_version]
@@ -926,6 +927,8 @@ class ChartsTest(unittest.TestCase):
         rules = select(objects, 'Role', '-sandbox')['rules']
         self.assertTrue(any('persistentvolumeclaims' in rule.get('resources', []) and
                             {'get', 'create', 'delete', 'patch'} <= set(rule['verbs']) for rule in rules))
+        # The reservation controller resizes a running Task Pod in place (#1503).
+        self.assertIn({'apiGroups': [''], 'resources': ['pods/resize'], 'verbs': ['patch']}, rules)
         runtime_rules = select(objects, 'ClusterRole', '-runtime')['rules']
         # Listing Nodes provides the same-node CPU and memory pairs the autoscaler refusal reports.
         self.assertIn({'apiGroups': [''], 'resources': ['nodes'], 'verbs': ['get', 'list']}, runtime_rules)
@@ -1133,8 +1136,8 @@ class ChartsTest(unittest.TestCase):
         accepted(release='r' * 46)
         with self.assertRaises(subprocess.CalledProcessError):
             accepted(release='r' * 47)
-        # Execution Pods set pod-level spec.resources, which needs Kubernetes 1.34.
-        for version, ok in (('1.33.5', False), ('1.34.0', True), ('v1.34.1-gke.1000', True)):
+        # Execution Pods resize pod-level requests in place, which needs Kubernetes 1.37.
+        for version, ok in (('1.36.9', False), ('1.37.0', True), ('v1.37.1-gke.1000', True)):
             with self.subTest(kube_version=version):
                 values = dict(self.base, execution=base)
                 if ok:

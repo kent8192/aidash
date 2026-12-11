@@ -9,7 +9,7 @@ COPY prepare_helpers.py pod_base.py task_layer.py layer_checkpoint.py system_cha
 
 FROM pod-base AS control
 ARG TARGETARCH
-ARG KUBECTL_VERSION=v1.34.0
+ARG KUBECTL_VERSION=v1.37.0
 ARG DEBIAN_SNAPSHOT=20261001T000000Z
 # Snapshot Release files keep their original Valid-Until; the signature still
 # authenticates every index and package.

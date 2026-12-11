@@ -418,29 +418,37 @@ def execution_manifests(settings, config):
     if docker:
         volumes.append({'name': 'docker', 'emptyDir': {'medium': 'Memory'}})
         mounts.append({'name': 'docker', 'mountPath': '/docker-storage'})
-    cpu_quantity = str(cpu_millis // 1000) if cpu_millis % 1000 == 0 else f'{cpu_millis}m'
-    limits = {'cpu': cpu_quantity, 'memory': str(settings['memory_bytes']),
-              'ephemeral-storage': str(1 << 30)}
+    from task_pod_reservation import cpu_quantity as cpu_quantity_text
+    from task_pod_reservation import resolve as resolve_reservation
+    reservation = resolve_reservation(settings, cpu_millis, settings['memory_bytes'])
+    capacity = {'cpu': cpu_quantity_text(cpu_millis), 'memory': str(settings['memory_bytes'])}
+    start = {'cpu': cpu_quantity_text(reservation['start_cpu_millis']),
+             'memory': str(reservation['start_memory_bytes'])}
+    # CPU and memory live only at Pod level.  A container-level request is a lower
+    # bound the resize subresource enforces against the pod-level request, so the
+    # floor would never be reachable; a container-level limit without a request is
+    # defaulted back into a request.  The pod-level limit is the capacity ceiling.
+    storage = {'requests': {'ephemeral-storage': str(1 << 30)},
+               'limits': {'ephemeral-storage': str(1 << 30)}}
     podspec = {'runtimeClassName': config['docker_runtime_class'] if docker else config['runtime_class'],
                'restartPolicy': 'Never',
                'automountServiceAccountToken': False, 'enableServiceLinks': False,
                'hostNetwork': False, 'hostPID': False, 'hostIPC': False,
-               'resources': {kind: {key: limits[key] for key in ('cpu', 'memory')}
-                             for kind in ('requests', 'limits')},
+               'resources': {'requests': start, 'limits': capacity},
                'initContainers': [
                    {'name': 'helpers', 'image': config['helper_image'],
                     'command': ['python3', '-I', '-c',
                                 "import runpy, sys; from pathlib import Path; "
                                 "Path('/opt/aidash/system_changes.py').is_file() or sys.exit(78); "
                                 "runpy.run_path('/opt/aidash/prepare_helpers.py', run_name='__main__')"],
-                    'securityContext': init_security, 'resources': {'requests': limits, 'limits': limits},
+                    'securityContext': init_security, 'resources': storage,
                     'volumeMounts': [{'name': 'helpers', 'mountPath': '/helpers'},
                                      {'name': 'scratch', 'mountPath': '/scratch-system'}]},
                    {'name': 'image-root', 'image': settings['image'],
                     'command': base_command('image-environment'), 'terminationMessagePolicy': 'FallbackToLogsOnError',
                     'env': [{'name': key, 'value': ''} for key in ('LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'PYTHONHOME')] +
                            [{'name': 'AIDASH_IMAGE_ID', 'value': settings['image']}],
-                    'securityContext': init_security, 'resources': {'requests': limits, 'limits': limits},
+                    'securityContext': init_security, 'resources': storage,
                     'volumeMounts': [{'name': 'image-env', 'mountPath': '/run/aidash-image'},
                                      {'name': 'helpers', 'mountPath': '/.aidash-helpers', 'readOnly': True}]},
                ],
@@ -451,7 +459,7 @@ def execution_manifests(settings, config):
                                'env': [{'name': 'AIDASH_DOCKER_ENABLED', 'value': str(docker).lower()},
                                        {'name': 'AIDASH_POD_UID',
                                         'valueFrom': {'fieldRef': {'fieldPath': 'metadata.uid'}}}],
-                               'securityContext': security, 'resources': {'requests': limits, 'limits': limits},
+                               'securityContext': security, 'resources': storage,
                                'volumeMounts': mounts}], 'volumes': volumes}
     podspec['nodeSelector'] = dict(config.get('node_selector', {}))
     podspec['tolerations'] = list(config.get('tolerations', []))
@@ -1465,8 +1473,11 @@ print(json.dumps(r))'''
             if item['name'] == 'AIDASH_RESET_SYSTEM':
                 item['value'] = 'false'
         fingerprint = hashlib.sha256(json.dumps(fingerprint_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        from task_pod_reservation import resolve as resolve_reservation
+        reservation = resolve_reservation(settings, pod_cpu_millis(settings), settings['memory_bytes'])
         pod['metadata']['annotations'] = {
             'aidash.run/spec-digest': fingerprint,
+            'aidash.run/task-reservation': json.dumps(reservation, sort_keys=True),
             'aidash.run/helper-protocol': HELPER_PROTOCOL,
             'aidash.run/command-admission': '1',
             'aidash.run/command-slots': str(max(1, min(pod_cpu_millis(settings) // 500, settings['memory_bytes'] // (512 << 20),
@@ -1530,8 +1541,11 @@ print(json.dumps(r))'''
             if status.get('phase') in ('Failed', 'Succeeded') or 'terminated' in execution.get('state', {}):
                 # Retire the exact guarded writer and interrupt its command journal before replacement.
                 # An OOM kill ended every process in the sandbox, so its commands failed for certain.
-                oom = execution.get('state', {}).get('terminated', {}).get('reason') == 'OOMKilled'
-                self.stop(settings['scratch_space_id'], reason='pod_oom' if oom else 'pod_lost')
+                terminated = execution.get('state', {}).get('terminated') or {}
+                oom = terminated.get('reason') == 'OOMKilled'
+                evicted = status.get('reason') == 'Evicted' or terminated.get('reason') == 'Evicted'
+                self.stop(settings['scratch_space_id'],
+                          reason='pod_oom' if oom else 'pod_evicted' if evicted else 'pod_lost')
                 raise stale_generation('pod_ended', 'Pod ended; waiting for a new server generation',
                                        pod_id=(settings.get('placement') or {}).get('pod_id'),
                                        phase=status.get('phase'), oom=oom)

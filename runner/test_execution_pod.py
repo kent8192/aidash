@@ -168,9 +168,44 @@ class FullDiskRegressionTest(unittest.TestCase):
                     'capacity_bytes': 8 << 30, 'docker_enabled': False}
         config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
         claim, pod = execution_manifests(settings, config)
-        self.assertEqual(pod['spec']['containers'][0]['resources']['requests']['cpu'], '750m')
-        self.assertEqual(pod['spec']['containers'][0]['resources']['limits']['cpu'], '750m')
+        # The reservation lives at Pod level; container requests would pin it.
+        self.assertEqual(pod['spec']['resources']['requests'],
+                         {'cpu': '250m', 'memory': str(512 << 20)})
+        self.assertEqual(pod['spec']['resources']['limits'],
+                         {'cpu': '750m', 'memory': str(2 << 30)})
+        for container in pod['spec']['initContainers'] + pod['spec']['containers']:
+            self.assertNotIn('cpu', container['resources']['requests'])
+            self.assertNotIn('memory', container['resources']['limits'])
         self.assertEqual(claim['spec']['resources']['requests']['storage'], str(8 << 30))
+
+    def test_task_pod_reservation_settings_shape_the_pod_level_requests(self):
+        from task_pod_fixtures import execution_manifests
+        settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64,
+                    'cpu': 2, 'memory_bytes': 2 << 30, 'capacity_bytes': 2 << 30,
+                    'docker_enabled': False,
+                    'task_reservation': {'start_cpu_millis': 300, 'floor_cpu_millis': 150,
+                                         'start_memory_bytes': 768 << 20,
+                                         'floor_memory_bytes': 300 << 20}}
+        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
+                  'namespace': 'sandbox'}
+        _, pod = execution_manifests(settings, config)
+        self.assertEqual(pod['spec']['resources'], {
+            'requests': {'cpu': '300m', 'memory': str(768 << 20)},
+            'limits': {'cpu': '2', 'memory': str(2 << 30)},
+        })
+
+    def test_task_pod_reservation_cannot_exceed_the_task_pod_capacity(self):
+        from task_pod_fixtures import execution_manifests
+        settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64,
+                    'cpu': 1, 'memory_bytes': 1 << 30, 'capacity_bytes': 2 << 30,
+                    'docker_enabled': False,
+                    'task_reservation': {'start_cpu_millis': 2000, 'floor_cpu_millis': 100,
+                                         'start_memory_bytes': 512 << 20,
+                                         'floor_memory_bytes': 256 << 20}}
+        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
+                  'namespace': 'sandbox'}
+        with self.assertRaisesRegex(ValueError, 'floor <= start <= capacity'):
+            execution_manifests(settings, config)
 
     def test_operations_journal_has_independent_bounded_storage(self):
         from task_pod_fixtures import execution_manifests

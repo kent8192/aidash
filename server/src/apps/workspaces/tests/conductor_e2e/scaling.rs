@@ -141,6 +141,22 @@ async fn exec(s: &Scenario, sql: &str) {
 	tx.commit().await.unwrap();
 }
 
+async fn pod_capacity_wait(s: &Scenario, task: Uuid, kind: &str) {
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let marker = Query::insert()
+		.into_table(Alias::new("execution_task_capacity_waits"))
+		.columns(["task_id", "tenant", "since", "reason", "kind"].map(Alias::new))
+		.values_panic([
+			Expr::value(task),
+			Expr::value("acme"),
+			Expr::value(chrono::Utc::now()),
+			Expr::value("Waiting for Pod capacity."),
+			Expr::value(kind),
+		])
+		.to_string(PostgresQueryBuilder);
+	exec(s, &marker).await;
+}
+
 async fn count(s: &Scenario, sql: &str) -> i64 {
 	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
 	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
@@ -887,13 +903,18 @@ async fn an_item_waiting_for_pod_capacity_halves_the_queue_and_stops_new_starts(
 	let (s, _) = open_queue(&fixture, 12, None).await;
 	let q = queue(&s).await;
 	let waiting_task = child_of(&q, "i01");
-	exec(
-		&s,
-		&format!(
-			"INSERT INTO execution_task_capacity_waits (task_id, tenant, since, reason) VALUES ('{waiting_task}', 'acme', now(), 'cluster')"
-		),
-	)
-	.await;
+	let waiting_run = item_runs(&s, &q).await["i01"].id;
+	// Keep the fixture's provider from completing the item whose Pod is waiting.
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let pause = Query::update()
+		.table(Alias::new("task_executions"))
+		.value("control", "PAUSED")
+		.and_where(Expr::col("id").eq(Expr::value(waiting_run)))
+		.to_string(PostgresQueryBuilder);
+	exec(&s, &pause).await;
+	pod_capacity_wait(&s, waiting_task, "unschedulable").await;
 	evaluate(&s).await;
 	let q = queue(&s).await;
 	assert_eq!(n(&q, "current_concurrency"), 2, "capacity wait halves: {q}");
@@ -930,6 +951,31 @@ async fn an_item_waiting_for_pod_capacity_halves_the_queue_and_stops_new_starts(
 		(2, 7),
 		"dispatch resumes once nothing waits: {q}"
 	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_pod_capacity_return_requeues_the_item_with_a_fresh_child(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (s, _) = open_queue(&fixture, 1, None).await;
+	let old_task = child_of(&queue(&s).await, "i01");
+	// Seed the marker the placement deadline writes before the child settles.
+	pod_capacity_wait(&s, old_task, "returned").await;
+	let pending = tick_until_queue(&s, "the item returned for capacity", |q| {
+		n(q, "pending") == 1
+	})
+	.await;
+	assert_eq!(pending["items"][0]["error"], json!("capacity"), "{pending}");
+	assert!(pending["items"][0]["child_task_id"].is_null(), "{pending}");
+	assert_eq!(pending["circuit_broken"], json!(false), "{pending}");
+	evaluate(&s).await;
+	let retried = queue(&s).await;
+	assert_eq!(n(&retried, "running"), 1, "{retried}");
+	assert_ne!(child_of(&retried, "i01"), old_task);
+	settled(&s, 1).await;
 }
 
 #[rstest::rstest]

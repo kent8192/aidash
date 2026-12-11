@@ -89,15 +89,14 @@ async fn reconcile_space(
 	)
 	.ok();
 	if let Some(settings) = &mut settings {
-		settings.task_capacity = Some(
-			crate::apps::identity::repositories::execution_settings::task_pod_capacity(
-				&mut *tx,
-				tenant,
-				&policy.task_pods,
-			)
-			.await?
-			.capacity,
-		);
+		let effective = crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+			&mut *tx,
+			tenant,
+			&policy.task_pods,
+		)
+		.await?;
+		settings.task_capacity = Some(effective.capacity);
+		settings.task_reservation = effective.reservation;
 	}
 	let mut pods = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
@@ -106,9 +105,11 @@ async fn reconcile_space(
 		.await
 		.map_err(DbError::from)?;
 	let now = Utc::now();
-	let active = pods
-		.iter()
-		.any(|p| p.task_id.is_some() && p.last_active_at > now - ACTIVE_SPACE_WINDOW);
+	let active = pods.iter().any(|p| {
+		p.task_id.is_some()
+			&& !matches!(p.state.as_str(), "lost" | "stopped")
+			&& p.last_active_at > now - ACTIVE_SPACE_WINDOW
+	});
 	let mut remaining = if active { target } else { 0 };
 	let mut work = Vec::new();
 	for pod in pods.iter_mut().filter(|p| p.task_id.is_none()) {
@@ -116,6 +117,7 @@ async fn reconcile_space(
 			&& settings.as_ref().is_some_and(|s| {
 				s.image == pod.image
 					&& recorded_capacity(pod) == s.task_capacity.unwrap_or_default()
+					&& recorded_reservation(pod) == Some(s.task_reservation)
 			}) && matches!(pod.state.as_str(), "pooled" | "provisioning")
 		{
 			remaining -= 1;
@@ -139,7 +141,10 @@ async fn reconcile_space(
 		settings.use_task_capacity(size);
 		request = serde_json::to_value(&settings)?;
 		for _ in 0..remaining {
-			if !budget.can_place(occupied(&pods), size) {
+			if !budget.can_place(
+				occupied(&pods, now),
+				required(&settings, size.storage_bytes),
+			) {
 				break;
 			}
 			let pod = TaskPod::build()
@@ -154,6 +159,16 @@ async fn reconcile_space(
 				.cpu_millis(size.cpu_millis as i32)
 				.memory_bytes(size.memory_bytes as i64)
 				.storage_bytes(size.storage_bytes as i64)
+				.start_cpu_millis(Some(settings.task_reservation.start_cpu_millis as i32))
+				.floor_cpu_millis(Some(settings.task_reservation.floor_cpu_millis as i32))
+				.start_memory_bytes(Some(settings.task_reservation.start_memory_bytes as i64))
+				.floor_memory_bytes(Some(settings.task_reservation.floor_memory_bytes as i64))
+				.reservation_cpu_millis(Some(settings.task_reservation.start_cpu_millis as i32))
+				.reservation_memory_bytes(Some(settings.task_reservation.start_memory_bytes as i64))
+				.ready_since(None)
+				.placement_backoff_ms(0)
+				.next_placement_at(None)
+				.gone_at(None)
 				.lease_expires_at(Some(now + LEASE_DURATION))
 				.last_active_at(now)
 				.finish();

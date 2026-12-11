@@ -102,16 +102,17 @@ async fn context(
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
 	let mut cluster = None;
+	// The Runner sizes the Pod's requests from this; an existing Pod gets the
+	// current policy even though only a new placement stores the capacity.
+	let effective = crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+		&mut *placement_tx,
+		tenant,
+		&policy.task_pods,
+	)
+	.await?;
+	settings.task_reservation = effective.reservation;
 	let binding = if allocate {
-		settings.task_capacity = Some(
-			crate::apps::identity::repositories::execution_settings::task_pod_capacity(
-				&mut *placement_tx,
-				tenant,
-				&policy.task_pods,
-			)
-			.await?
-			.capacity,
-		);
+		settings.task_capacity = Some(effective.capacity);
 		// A new Task Layer needs a new volume: refuse it while the cluster
 		// cannot provision one (#1384 decision 12).
 		use crate::apps::execution::{
@@ -171,7 +172,7 @@ async fn context(
 	// The requested capacity is used only to select a new placement. Compare
 	// the placed settings on both dispatch and settlement.
 	settings.task_capacity = None;
-	settings.use_task_capacity(binding.capacity);
+	settings.use_task_placement(&binding);
 	placement_tx.commit().await?;
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());
 	let credential = authority.credential(tenant, space.id, run)?;
@@ -638,22 +639,34 @@ pub(crate) async fn capacity_wait(
 	policy: &ScratchOperatorPolicy,
 	cluster: Option<String>,
 ) -> NativeResult<NativeError> {
-	use crate::apps::execution::repositories::task_pods::waits;
-	let wait = waits::record(tx, tenant, space, task, settings, cluster).await?;
+	use crate::apps::execution::repositories::task_pods::waits::{self, WaitKind};
+	let kind = if cluster.is_some() {
+		WaitKind::Cluster
+	} else {
+		WaitKind::Budget
+	};
+	let wait = waits::record(tx, tenant, space, task, settings, cluster, kind).await?;
 	let waited = (chrono::Utc::now() - wait.since)
 		.to_std()
 		.unwrap_or_default();
 	let limit = policy.task_pods.capacity_wait();
-	// A Work Queue item waits for room however long it takes: it never fails for
-	// being too many at once, and the queue dispatches nothing new meanwhile
-	// (#1403 decision 11).
-	if waited >= limit
-		&& !crate::apps::execution::repositories::work_queue_signals::task_is_queue_item(
-			&mut **tx, task,
-		)
-		.await?
-	{
-		waits::clear(tx, task).await?;
+	if waited >= limit {
+		// A Work Queue item gets the same deadline as a single Task (#1503
+		// decision 11). Its Task is released to the queue as "capacity": the
+		// completion that follows takes the marker and neither counts an
+		// attempt nor reaches the circuit breaker.
+		if let Some(item) =
+			crate::apps::execution::repositories::work_queue_signals::queue_item_root(tx, task)
+				.await?
+		{
+			waits::mark_returned(tx, tenant, task, item, &wait).await?;
+			return Ok(NativeError::Conflict(format!(
+				"TASK_CAPACITY_EXHAUSTED: waited {} minutes for room for this Task's Pod. The item returns to its Work Queue as capacity. {}",
+				limit.as_secs() / 60,
+				wait.reason
+			)));
+		}
+		waits::clear_placement_wait(tx, task).await?;
 		return Ok(NativeError::Conflict(format!(
 			"TASK_CAPACITY_EXHAUSTED: waited {} minutes for room for this Task's Pod. {} Ask the Conductor or a person to free room, or try again later.",
 			limit.as_secs() / 60,
