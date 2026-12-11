@@ -680,7 +680,7 @@ mod duty_templates {
 	fn template() -> Template {
 		let duty = Definition {
 			scratch_space_id: None,
-			saved_topology: None,
+			playbook: None,
 			task_model: None,
 			title: "GitHub CI duty".into(),
 			mission: "Fix failing CI runs.".into(),

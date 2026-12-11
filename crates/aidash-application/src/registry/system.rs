@@ -448,7 +448,7 @@ pub fn legacy_task_model_entries(
 			"aidash.duty_create" | "aidash.duty_update"
 		) {
 			if let Some(properties) = entry.schema["properties"].as_object_mut() {
-				properties.remove("saved_topology");
+				properties.remove("playbook");
 			}
 			let mut before_topologies = entry.clone();
 			before_topologies.version = "1.1.0".into();
