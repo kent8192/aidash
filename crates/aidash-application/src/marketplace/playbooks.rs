@@ -93,10 +93,9 @@ pub fn split(reference: &str) -> (&str, Option<&str>) {
 	aidash_domain::marketplace::definitions::reference_parts(reference)
 }
 
-/// Every Agent seat of the document, in document order, including Built-in
-/// Agents and Agents of External Agents' seats (which stop at
-/// [`SeatKind::Agent`]; an External Agent, a person and a Node are never
-/// dependencies).
+/// Every `agent` seat of the document, in document order, Built-in Agents
+/// included. An External Agent, a person and a Node seat is never a
+/// dependency, so it is not listed.
 pub fn seat_agents(playbook: &Playbook) -> Vec<SeatAgent> {
 	let mut agents = Vec::new();
 	for task in &playbook.tasks {

@@ -121,6 +121,7 @@ mod tests {
 				id: "dependency".into(),
 				version: "2.0.0".into(),
 			}],
+			document_digest: None,
 			idempotency_key: Uuid::nil(),
 		};
 		input.validate().unwrap();
