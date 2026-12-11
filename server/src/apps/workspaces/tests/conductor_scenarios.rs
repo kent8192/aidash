@@ -1085,13 +1085,12 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 	let mut document = board_team(&["worker", "peer", "reviewer"], "Updates");
 	document["entry_points"] = json!(["worker"]);
 	document["exit_points"] = json!(["worker"]);
-	document["threads"][0]["id"] = json!("exchange");
 	document["participants"][1] =
 		json!({"id":"peer","node":"aidash://peer/brave-otter-k3m9q2xa","why":"External service"});
 	document["participants"][2] =
 		json!({"id":"reviewer","person":"requester","why":"Owns the request"});
 	let links = std::collections::BTreeMap::from([
-		("exchange".into(), nested),
+		("room".into(), nested),
 		("removed".into(), Uuid::new_v4()),
 	]);
 	aidash_server::authorization::services::execution::testing::replace_projected_topology(
@@ -1105,12 +1104,12 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 	let projection = scenario.card().await;
 	assert_eq!(projection["participants"][2]["id"], "reviewer");
 	assert_eq!(projection["participants"][2]["open_questions"], 0);
-	assert_eq!(projection["thread_ids"], json!({"exchange":nested}));
+	assert_eq!(projection["thread_ids"], json!({"room":nested}));
 	assert_eq!(
 		projection["participants"][1],
 		json!({"id":"peer","state":"asleep","result":null})
 	);
-	let missing = std::collections::BTreeMap::from([("exchange".into(), Uuid::new_v4())]);
+	let missing = std::collections::BTreeMap::from([("room".into(), Uuid::new_v4())]);
 	aidash_server::authorization::services::execution::testing::replace_projected_topology(
 		&scenario.runtime,
 		scenario.thread,

@@ -680,7 +680,7 @@ async fn a_model_less_agent_needs_a_named_model_and_a_pinned_agent_refuses_one(
 	.await;
 	register_agents(&scenario, &[("bare", json!({"model":null}))]).await;
 	scenario.until(RunPhase::Waiting).await;
-	let message = "Name an approved model as id@version.";
+	let message = "Name an approved model, optionally with @version.";
 	assert_violation(
 		&result_of(&scenario, 1),
 		"models",
@@ -1993,7 +1993,7 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 
 	load_agent_discovery(&scenario).await;
 	scenario.responses.lock().unwrap().extend([
-		call("agent_discover", json!({})),
+		call("agent_discover", json!({"query":"research"})),
 		call("goal_propose", json!({"goal":"Check the report."})),
 		call(
 			"topology_check",
@@ -2243,6 +2243,7 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 			json!({"thread":"room","named":["b"],"content":"Same update."}),
 		)
 	};
+	scenario.advance_until(|run| run.recovery.team_wait).await;
 	script_participants_then(
 		&scenario,
 		vec![("a", (0..4).map(|_| note()).collect())],

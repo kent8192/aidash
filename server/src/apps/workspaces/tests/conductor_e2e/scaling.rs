@@ -494,6 +494,7 @@ async fn slow_start_doubles_once_per_evaluation_after_a_full_round_of_responses(
 	fixture: common::ApplicationFixture,
 ) {
 	let (s, _) = open_queue(&fixture, 16, None).await;
+	let mut now = folded_queue(&s).await.last_evaluated_at.unwrap();
 	let mut completed = 0;
 	let grown = loop {
 		completed += 1;
@@ -503,6 +504,7 @@ async fn slow_start_doubles_once_per_evaluation_after_a_full_round_of_responses(
 		// Replay the normal evaluation cadence around each real response.
 		// Between passes, a loaded CI host can spend more than the permitted
 		// gap driving one item even though the production loop runs separately.
+		now += Span::seconds(5);
 		exec(
 			&s,
 			&format!(
@@ -513,21 +515,13 @@ async fn slow_start_doubles_once_per_evaluation_after_a_full_round_of_responses(
 				   WHERE t.work_queue_item_task_id IS NOT NULL
 				     AND a.outcome = 'accepted' AND a.throttle_status IS NULL
 				   ORDER BY a.finished_at DESC LIMIT 1
-				 ), refreshed AS (
-				   UPDATE inference_attempts SET finished_at = now()
-				   WHERE id IN (SELECT id FROM latest)
 				 )
-				 UPDATE threads SET topology = jsonb_set(
-				   jsonb_set(topology, '{{runtime,queues,{QUEUE},last_evaluated_at}}',
-				     to_jsonb(now() - interval '1 microsecond'), true),
-				   '{{runtime,queues,{QUEUE},state,scaler,round_started_at}}',
-				   to_jsonb(now() - interval '5 seconds'), true)
-				 WHERE id = '{}'",
-				s.thread,
+				 UPDATE inference_attempts SET finished_at = '{now}'
+				 WHERE id IN (SELECT id FROM latest)",
 			),
 		)
 		.await;
-		evaluate(&s).await;
+		evaluate_at(&s, now).await;
 		let q = queue(&s).await;
 		let limit = n(&q, "current_concurrency");
 		// A round is `current_limit` responses; not before.
@@ -545,7 +539,7 @@ async fn slow_start_doubles_once_per_evaluation_after_a_full_round_of_responses(
 	assert_eq!(n(&grown, "total"), 16);
 	// Once per evaluation, however many responses: an immediate second pass
 	// has no new round and does not double again.
-	evaluate(&s).await;
+	evaluate_at(&s, now).await;
 	let q = queue(&s).await;
 	assert_eq!(n(&q, "current_concurrency"), 8, "{q}");
 	let scaler = scaler(&s).await;
