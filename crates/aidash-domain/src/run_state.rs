@@ -137,6 +137,7 @@ pub struct ToolCallState {
 	pub abandoning: Vec<crate::unassigned::UnassignedTask>,
 	pub media_inferred_seq_before_response: i64,
 	pub observed_input_seq_before_response: i64,
+	/// First delivery in this response. A superseded response requeues these selections.
 	pub inferred_selected_media: Vec<ModelMedia>,
 	pub deferred_selected_media: Vec<ModelMedia>,
 	pub selected_media: Vec<ModelMedia>,

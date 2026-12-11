@@ -1,0 +1,208 @@
+use std::collections::BTreeSet;
+
+use aidash_application::{Result, execution::media, ports::execution::ExecutionAuthority};
+use aidash_domain::{
+	context::{Context, ContextEvent},
+	media::{MediaKey, MediaOmission, MediaReference, MediaReplay, ModelMedia, eviction_start},
+	model::ModelConfig,
+	provider::{ContentPart, ModelRequest},
+};
+
+use super::ResolvedMedia;
+
+pub(super) fn reference(selection: ModelMedia, parts: &[ContentPart]) -> MediaReference {
+	let name = match &selection {
+		ModelMedia::PageImage(page) => format!("Page {} of {}", page.page, page.source_path),
+		_ => parts
+			.iter()
+			.rev()
+			.find_map(|part| {
+				let ContentPart::Text(label) = part else {
+					return None;
+				};
+				Some(
+					label
+						.split_once(": ")
+						.map_or(label.as_str(), |(_, name)| name)
+						.to_owned(),
+				)
+			})
+			.unwrap_or_else(|| "Selected media".into()),
+	};
+	MediaReference {
+		selection,
+		name,
+		audio: matches!(parts.last(), Some(ContentPart::Audio { .. })),
+	}
+}
+
+pub(super) fn bind_new(
+	context: &Context,
+	selections: &[ModelMedia],
+	media: &mut ResolvedMedia,
+	request: &mut ModelRequest,
+) -> BTreeSet<MediaKey> {
+	let tool_anchors = context
+		.history
+		.iter()
+		.rev()
+		.filter(|entry| matches!(entry.event, ContextEvent::Tool { .. }))
+		.flat_map(|entry| entry.media())
+		.collect::<Vec<_>>();
+	let mut pending = BTreeSet::new();
+	// A reread produces a new anchor even when it selects the same immutable bytes.
+	let keys = selections
+		.iter()
+		.rev()
+		.map(|selection| {
+			let anchor = tool_anchors.iter().find(|anchor| {
+				!pending.contains(&anchor.key) && anchor.reference.selection.same_source(selection)
+			})?;
+			pending.insert(anchor.key);
+			Some(anchor.key)
+		})
+		.collect::<Vec<_>>();
+
+	let mut parts = std::mem::take(&mut media.parts);
+	let human_parts = parts.split_off(media.selected_part_count);
+	if !parts.is_empty() {
+		let mut parts = parts.into_iter().peekable();
+		for key in keys.into_iter().rev() {
+			let Some(label) = parts.next() else { break };
+			let mut group = vec![label];
+			if parts
+				.peek()
+				.is_some_and(|part| part.route_format().is_some())
+			{
+				group.extend(parts.next());
+			}
+			if group.len() == 1
+				&& let Some(anchor) = tool_anchors.iter().find(|anchor| Some(anchor.key) == key)
+			{
+				group = vec![anchor.reference.omission(MediaOmission::Unavailable)];
+			}
+			place(request, key, group);
+		}
+		request.content_parts.extend(parts);
+	}
+
+	let message_anchors = context
+		.history
+		.iter()
+		.filter(|entry| matches!(entry.event, ContextEvent::Evidence { .. }))
+		.flat_map(|entry| entry.media())
+		.collect::<Vec<_>>();
+	let mut human_parts = human_parts.into_iter();
+	for (_, reference) in &media.human_references {
+		let key = message_anchors
+			.iter()
+			.find(|anchor| anchor.reference == *reference && !pending.contains(&anchor.key))
+			.map(|anchor| anchor.key);
+		if let Some(key) = key {
+			pending.insert(key);
+		}
+		place(request, key, human_parts.by_ref().take(2));
+	}
+	request.content_parts.extend(human_parts);
+	pending
+}
+
+fn place(
+	request: &mut ModelRequest,
+	key: Option<MediaKey>,
+	parts: impl IntoIterator<Item = ContentPart>,
+) {
+	let start = request.content_parts.len();
+	request.content_parts.extend(parts);
+	if let Some(key) = key {
+		request
+			.media_anchors
+			.insert(key, start..request.content_parts.len());
+	}
+}
+
+pub(super) async fn replay(
+	context: &Context,
+	guard: Option<&dyn ExecutionAuthority>,
+	model: &ModelConfig,
+	pending: &BTreeSet<MediaKey>,
+	headroom: usize,
+	request: &mut ModelRequest,
+) -> Result<MediaReplay> {
+	let mut replay = context.media_replay.clone();
+	let mut residents = context
+		.history
+		.iter()
+		.flat_map(|entry| entry.media())
+		.filter(|anchor| !pending.contains(&anchor.key) && replay.retains(anchor.key))
+		.collect::<Vec<_>>();
+	residents.sort_unstable_by_key(|anchor| std::cmp::Reverse(anchor.key));
+	let mut limits = media::limits(model, headroom);
+	let new = media::cost(request.input_format, &request.content_parts)?;
+	limits.images = limits.images.saturating_sub(new.images);
+	limits.bytes = limits.bytes.saturating_sub(new.bytes);
+	let mut resolved: Vec<(MediaKey, Vec<ContentPart>)> = Vec::new();
+	for (index, anchor) in residents.iter().enumerate() {
+		let reference = &anchor.reference;
+		let unsupported = reference.audio && !request.input_format.is_chat()
+			|| !model
+				.modalities
+				.iter()
+				.any(|kind| kind == reference.modality());
+		let parts = if unsupported {
+			vec![reference.omission(MediaOmission::Unsupported)]
+		} else {
+			let resolution = match guard {
+				Some(guard) => {
+					guard
+						.model_media(std::slice::from_ref(&reference.selection))
+						.await
+				}
+				None => Err(aidash_application::Error::Forbidden),
+			};
+			match resolution {
+				Ok(parts) if parts.iter().any(|part| part.route_format().is_some()) => {
+					let formats = request
+						.content_parts
+						.iter()
+						.chain(resolved.iter().flat_map(|(_, parts)| parts))
+						.chain(&parts)
+						.filter_map(ContentPart::route_format);
+					if model.has_current_media_route(formats) {
+						parts
+					} else {
+						vec![reference.omission(MediaOmission::Unsupported)]
+					}
+				}
+				Err(error) if error.to_string().starts_with("MEDIA_MEMORY:") => {
+					replay.omit_through(
+						residents[eviction_start(residents.len(), index)].key,
+						pending,
+					);
+					break;
+				}
+				Err(aidash_application::Error::Invalid(reason))
+					if reason.starts_with("this model cannot read") =>
+				{
+					vec![reference.omission(MediaOmission::Unsupported)]
+				}
+				_ => vec![reference.omission(MediaOmission::Unavailable)],
+			}
+		};
+		let cost = media::cost(request.input_format, &parts)?;
+		if cost.bytes > 0 && !limits.admit(cost) {
+			replay.omit_through(
+				residents[eviction_start(residents.len(), index)].key,
+				pending,
+			);
+			break;
+		}
+		resolved.push((anchor.key, parts));
+	}
+	for (key, parts) in resolved {
+		if replay.retains(key) {
+			place(request, Some(key), parts);
+		}
+	}
+	Ok(replay)
+}

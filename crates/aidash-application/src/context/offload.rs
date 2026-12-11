@@ -522,7 +522,7 @@ mod tests {
 			}]
 		);
 		assert!(
-			matches!(&context.history[1].event, ContextEvent::Tool { call, result } if call.id == "large" && is_marker(result))
+			matches!(&context.history[1].event, ContextEvent::Tool { call, result, .. } if call.id == "large" && is_marker(result))
 		);
 		let restored: Context =
 			serde_json::from_value(serde_json::to_value(context).unwrap()).unwrap();

@@ -819,6 +819,7 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 	text_run
 		.context
 		.push(aidash_domain::context::ContextEvent::Tool {
+			media: None,
 			call: aidash_domain::provider::ToolCall {
 				id: "observe".into(),
 				name: "workspace_observe".into(),

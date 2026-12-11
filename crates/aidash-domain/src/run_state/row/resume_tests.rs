@@ -257,3 +257,15 @@ fn a_pause_that_asked_no_retry_of_a_node_is_left_alone(mut raw: RawRun) {
 		.remove("semantic_reason");
 	assert_eq!(raw.resumed_pending().unwrap(), None);
 }
+
+#[rstest]
+fn a_resumed_run_keeps_its_media_eviction_boundary(mut raw: RawRun) {
+	let key = crate::media::MediaKey { seq: 2, index: 1 };
+	raw.context["media_replay"] = json!({"left_out_through": key});
+	let context: Context = serde_json::from_value(raw.context.clone()).unwrap();
+	assert_eq!(context.media_replay.left_out_through, Some(key));
+	assert_eq!(
+		raw.resumed_pending().unwrap().unwrap()["data"],
+		raw.pending["data"]
+	);
+}

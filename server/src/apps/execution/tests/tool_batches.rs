@@ -505,7 +505,7 @@ fn tool_events(run: &Run) -> Vec<(String, String, Value)> {
 	run.context
 		.events()
 		.filter_map(|event| match event {
-			ContextEvent::Tool { call, result } => {
+			ContextEvent::Tool { call, result, .. } => {
 				Some((call.id.clone(), call.name.clone(), result.clone()))
 			}
 			_ => None,
@@ -2610,7 +2610,7 @@ async fn tool_recall(b: &Batching, task: Uuid, text: &str) -> String {
 		.history
 		.iter()
 		.filter_map(|entry| match &entry.event {
-			ContextEvent::Tool { call, result } if call.name == "memory_recall" => {
+			ContextEvent::Tool { call, result, .. } if call.name == "memory_recall" => {
 				Some(result.to_string())
 			}
 			_ => None,

@@ -1258,6 +1258,7 @@ impl ExecutionAuthority for Backend {
 			unexpected("ExecutionAuthority.human_message_media");
 		}
 		Ok(HumanMediaBatch {
+			references: Vec::new(),
 			parts: vec![],
 			through_seq: messages.first().map(|(seq, _, _)| *seq),
 			has_more: true,
@@ -3415,7 +3416,7 @@ async fn long_cache_ledger_request_is_pruned_at_the_harness_limit(
 	// An old 150 KB page keeps its call and leaves a Journal marker behind.
 	assert!(fixture.run.context.history.iter().any(|entry| matches!(
 		&entry.event,
-		ContextEvent::Tool { call, result }
+		ContextEvent::Tool { call, result, .. }
 			if call.id == "reference-1"
 				&& aidash_application::context::offload::is_marker(result)
 	)));
@@ -4988,7 +4989,7 @@ fn step_state(request: &ModelRequest) -> Value {
 		state.insert(source.as_str().unwrap().into(), envelope.content.clone());
 	}
 	for envelope in native.history.iter().flat_map(|message| match message {
-		NativeMessage::Data { envelope } if envelope.source == Source::Evidence => {
+		NativeMessage::Data { envelope, .. } if envelope.source == Source::Evidence => {
 			vec![envelope]
 		}
 		NativeMessage::StepState { state, harness } => {
@@ -5032,7 +5033,7 @@ async fn subnode_results_reach_the_model_inside_a_data_envelope(mut fixture: Fix
 			.history
 			.iter()
 			.find_map(|message| match message {
-				aidash_domain::projection::native::NativeMessage::Data { envelope }
+				aidash_domain::projection::native::NativeMessage::Data { envelope, .. }
 					if envelope.source == aidash_domain::projection::native::Source::Evidence =>
 				{
 					Some(envelope.content.clone())
@@ -6931,7 +6932,7 @@ async fn journal_fitting_reports_a_missing_run_to_the_model(
 	assert_eq!(event, "execution.tool_recorded");
 	assert_eq!(saved.state.tool().unwrap().cursor, 1);
 	assert!(
-		matches!(saved.context.events().last(), Some(ContextEvent::Tool { call, result }) if call == &request && result["error"].as_str().is_some_and(|message| message.contains("Check run_id")))
+		matches!(saved.context.events().last(), Some(ContextEvent::Tool { call, result, .. }) if call == &request && result["error"].as_str().is_some_and(|message| message.contains("Check run_id")))
 	);
 }
 
