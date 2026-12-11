@@ -68,6 +68,14 @@ impl CollaborationManagement {
 			} else {
 				input.title
 			};
+			let playbooks = if input.playbooks.is_empty() {
+				interaction::StartPlaybooks::Design
+			} else {
+				interaction::StartPlaybooks::Chosen {
+					items: &input.playbooks,
+					use_: input.playbook_use,
+				}
+			};
 			return interaction::conducted(
 				&f,
 				&identity,
@@ -76,18 +84,15 @@ impl CollaborationManagement {
 					request,
 					node: input.node.as_ref(),
 					task_model: input.task_model,
-					topology: input.saved_topology.as_ref().map_or(
-						interaction::StartTopology::Design,
-						interaction::StartTopology::Saved,
-					),
+					playbooks,
 					scratch_space_id: input.scratch_space_id,
 				},
 			)
 			.await;
 		}
-		if input.saved_topology.is_some() {
+		if !input.playbooks.is_empty() {
 			return Err(Error::Invalid(
-				"A saved Topology requires a conducted request.".into(),
+				"A Playbook requires a conducted request.".into(),
 			));
 		}
 		if input.title.is_empty() {
@@ -119,7 +124,7 @@ impl CollaborationManagement {
 				.into())
 			}
 			(None, None) => Err(Error::Invalid(
-				"A Thread starts from a request, a saved Topology or a Node.".into(),
+				"A Thread starts from a request, a Playbook or a Node.".into(),
 			)),
 			_ => Err(Error::Invalid(
 				"target and target_kind are given together".into(),
@@ -143,10 +148,12 @@ impl CollaborationManagement {
 				"Read the current Topology before saving.".into(),
 			));
 		}
+		let playbook =
+			aidash_domain::playbook::Playbook::from_topology(&team.document, &input.description);
 		let entry = serde_json::from_value(serde_json::json!({
-			"id":"","version":"1.0.0","kind":"topology",
+			"id":"","version":"1.0.0","kind":aidash_domain::playbook::KIND,
 			"name":{"en":input.name}, "description":{"en":input.description},
-			"config":team.document
+			"config":playbook
 		}))?;
 		crate::apps::registry::services::management::RegistryManagement {
 			runtime: self.runtime.clone(),

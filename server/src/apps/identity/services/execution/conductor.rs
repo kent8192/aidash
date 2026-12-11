@@ -30,8 +30,10 @@ use crate::{
 use aidash_application::{ports::subnodes::ManageScope, subnodes::Create};
 use aidash_domain::{
 	Run, TaskModel,
+	playbook::Playbook,
 	registry::{AgentConfig, EntityRef},
 	subnodes::{Allowance, SubnodeId},
+	threads::playbooks::ThreadPlaybooks,
 	topology::{self, Participant, Rule, Topology, Violation},
 };
 use reinhardt::query::{
@@ -63,6 +65,109 @@ pub(crate) async fn saved(access: &mut Access, thread: Uuid) -> Result<Option<Sa
 	.scalar_one(&mut **access.tx)
 	.await?;
 	Ok(value.map(serde_json::from_value).transpose()?)
+}
+
+/// How a Thread uses the Playbooks recorded in `threads.playbooks` (contract
+/// section 3). The Tenant Configurator keeps its fixed bare string.
+#[derive(Debug, Clone)]
+pub(crate) enum PlaybookChoice {
+	/// No Playbook was chosen; the Conductor designs the Task Plan.
+	None,
+	/// The Tenant Configurator's fixed value.
+	Configurator,
+	/// The requester's choice, adapted or as written.
+	Chosen(ThreadPlaybooks),
+}
+
+impl PlaybookChoice {
+	/// The single reference an as-written Thread runs. Adapted choices and
+	/// several references have no as-written team to hand over.
+	pub(crate) fn as_written(&self) -> Option<&EntityRef> {
+		match self {
+			Self::Chosen(record) => record.as_written_item(),
+			_ => None,
+		}
+	}
+}
+
+/// Read the Playbooks a Thread recorded, if any.
+pub(crate) async fn choice(access: &mut Access, thread: Uuid) -> Result<PlaybookChoice> {
+	let value: Option<Value> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("playbooks"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await?;
+	Ok(match value {
+		None | Some(Value::Null) => PlaybookChoice::None,
+		Some(Value::String(value)) if value == FIXED_CONFIGURATOR => PlaybookChoice::Configurator,
+		// An unknown fixed value is no choice the host can run.
+		Some(Value::String(_)) => PlaybookChoice::None,
+		Some(value) => PlaybookChoice::Chosen(serde_json::from_value(value)?),
+	})
+}
+
+async fn write_playbooks(
+	access: &mut Access,
+	thread: Uuid,
+	record: &ThreadPlaybooks,
+) -> Result<()> {
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("playbooks"), serde_json::to_value(record)?)
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
+	.await?;
+	Ok(())
+}
+
+/// Validate every reference and record the Thread's Playbook choice. A
+/// reference must be an approved Playbook whose document passes its rules.
+pub(crate) async fn choose_playbooks(
+	access: &mut Access,
+	thread: Uuid,
+	record: &ThreadPlaybooks,
+) -> Result<()> {
+	for reference in &record.items {
+		approved_playbook(access, reference).await?;
+	}
+	write_playbooks(access, thread, record).await
+}
+
+/// The approved Playbook at `reference`, decoded and valid. A document that
+/// breaks its own rules is refused with every violation.
+pub(crate) async fn approved_playbook(
+	access: &mut Access,
+	reference: &EntityRef,
+) -> Result<Playbook> {
+	let entry = catalog::entry(access, reference, "registry.read")
+		.await
+		.map_err(|error| match error {
+			Error::Forbidden | Error::NotFound(_) => Error::Invalid(format!(
+				"The Playbook {}@{} is not approved on this Node.",
+				reference.id, reference.version
+			)),
+			error => error,
+		})?;
+	if entry.kind != aidash_domain::playbook::KIND {
+		return Err(Error::Invalid(format!(
+			"{}@{} is not a Playbook.",
+			reference.id, reference.version
+		)));
+	}
+	let playbook =
+		Playbook::decode(&serde_json::to_string(&entry.config)?).map_err(Error::InvalidDocument)?;
+	let violations = playbook.violations();
+	if !violations.is_empty() {
+		return Err(Error::InvalidDocument(violations));
+	}
+	Ok(playbook)
 }
 
 fn reference(text: &str) -> Option<EntityRef> {
@@ -413,15 +518,20 @@ pub(crate) async fn approved_document(
 	access: &mut Access,
 	reference: &EntityRef,
 ) -> Result<Topology> {
-	let entry = catalog::entry(access, reference, "registry.read").await?;
-	if entry.kind != "topology" {
-		return Err(Error::Invalid("Choose a saved Topology version.".into()));
+	let playbook = approved_playbook(access, reference).await?;
+	// A Playbook with several Tasks runs as written through the host that
+	// commits each Task; part 2 adds it. Until then only the one-Task form,
+	// which is exactly today's saved-Topology path, is handed over.
+	if let Some(topology) = playbook.single_topology() {
+		return Ok(topology);
 	}
-	// A saved team keeps its queues and their source/mode; the person-owned
-	// ceiling is not part of the document any more (ADR 0193).
-	let mut config = entry.config;
-	topology::drop_person_limits(&mut config);
-	Ok(serde_json::from_value(config)?)
+	match playbook.task_plan() {
+		Err(violations) => Err(Error::InvalidDocument(violations)),
+		Ok(_) => Err(Error::Invalid(
+			"Use as written needs a Playbook with exactly one Task, without a parent or dependencies. A Playbook with several Tasks cannot be used as written yet."
+				.into(),
+		)),
+	}
 }
 
 pub(crate) const FIXED_CONFIGURATOR: &str = "tenant_configurator";
@@ -469,7 +579,7 @@ pub(crate) async fn install_configurator(
 	native::query(
 		&Query::update()
 			.table(Alias::new("threads"))
-			.value(Alias::new("saved_topology"), json!(FIXED_CONFIGURATOR))
+			.value(Alias::new("playbooks"), json!(FIXED_CONFIGURATOR))
 			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -544,17 +654,11 @@ pub(crate) async fn pin(
 	reference: &EntityRef,
 ) -> Result<Topology> {
 	let doc = validated_document(access, &f.store, reference).await?;
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(
-				Alias::new("saved_topology"),
-				serde_json::to_value(reference)?,
-			)
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
+	write_playbooks(
+		access,
+		thread,
+		&ThreadPlaybooks::as_written(reference.clone()),
 	)
-	.execute(&mut **access.tx)
 	.await?;
 	Ok(doc)
 }
@@ -844,7 +948,7 @@ async fn invoke(
 			.as_str()
 			.ok_or_else(|| Error::Invalid("A search query is required.".into()))?;
 		let search = aidash_domain::registry::Search {
-			kind: Some("topology".into()),
+			kind: Some(aidash_domain::playbook::KIND.into()),
 			query: Some(query.into()),
 			..Default::default()
 		};
@@ -856,24 +960,15 @@ async fn invoke(
 			.map(|entry| {
 				json!({
 					"id":entry.id, "version":entry.version, "name":entry.name, "description":entry.description,
-					"why_entry_exit":entry.config["why_entry_exit"]
+					"playbook_description":entry.config["description"]
 				})
 			})
 			.collect::<Vec<_>>();
-		return Ok(json!({"topologies":results,"total":total}));
+		return Ok(json!({"playbooks":results,"total":total}));
 	}
-	let mut selected: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("saved_topology"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **access.tx)
-	.await?;
-	if selected.as_ref().and_then(Value::as_str) == Some(FIXED_CONFIGURATOR)
-		&& op == "topology_apply"
-	{
+	let mut picked = choice(access, run.thread_id).await?;
+	let mut selected = picked.as_written().cloned();
+	if matches!(picked, PlaybookChoice::Configurator) && op == "topology_apply" {
 		return Err(Error::Refused(
 			"The Tenant Configurator has a fixed Topology.".into(),
 		));
@@ -882,17 +977,22 @@ async fn invoke(
 		let goal = input["goal"]
 			.as_str()
 			.ok_or_else(|| Error::Invalid("A Goal is required".into()))?;
-		if let Some(choice) = input.get("saved_topology").filter(|value| !value.is_null()) {
-			if let Some(existing) = &selected {
-				if existing != choice {
+		if let Some(chosen) = input.get("saved_topology").filter(|value| !value.is_null()) {
+			let reference: EntityRef = serde_json::from_value(chosen.clone())?;
+			match &picked {
+				PlaybookChoice::None => {
+					pin(access, f, run.thread_id, &reference).await?;
+					picked = PlaybookChoice::Chosen(ThreadPlaybooks::as_written(reference.clone()));
+					selected = Some(reference);
+				}
+				// The requester chose this Playbook; keeping it changes nothing.
+				PlaybookChoice::Chosen(record) if record.items.contains(&reference) => {}
+				// A choice the requester made at start cannot be replaced.
+				PlaybookChoice::Chosen(_) | PlaybookChoice::Configurator => {
 					return Err(Error::Refused(
-						"The requester already chose this Thread's Topology.".into(),
+						"The requester already chose this Thread's Playbook.".into(),
 					));
 				}
-			} else {
-				let reference: EntityRef = serde_json::from_value(choice.clone())?;
-				pin(access, f, run.thread_id, &reference).await?;
-				selected = Some(serde_json::to_value(reference)?);
 			}
 		}
 		let (detail, _) = goals::change(
@@ -907,8 +1007,9 @@ async fn invoke(
 		)
 		.await?;
 		// A second Goal while the team still works only rewrites the Goal: handing
-		// the saved Topology over again would start a second team (#1439).
-		if selected.is_some()
+		// the saved team over again would start a second team (#1439).
+		let handed = selected.is_some() || matches!(picked, PlaybookChoice::Configurator);
+		if handed
 			&& let Some(state) = saved(access, run.thread_id).await?
 			&& state.is_team()
 			&& !teams::is_settled(&state)
@@ -916,14 +1017,18 @@ async fn invoke(
 			return Ok(json!({"goal":detail.goal}));
 		}
 		if let Some(reference) = selected {
-			let mut output = if reference.as_str() == Some(FIXED_CONFIGURATOR) {
+			let mut output = if matches!(picked, PlaybookChoice::Configurator) {
 				handoff_goal(access, f, run, &task, goal, key).await?
 			} else {
-				let document =
-					approved_document(access, &serde_json::from_value(reference)?).await?;
+				let document = approved_document(access, &reference).await?;
 				let task = goals::task(&mut **access.tx, task.id, false).await?;
 				handoff_document(access, f, run, &task, &document, Handoff::Work(goal), key).await?
 			};
+			output["goal"] = json!(detail.goal);
+			return Ok(output);
+		}
+		if matches!(picked, PlaybookChoice::Configurator) {
+			let mut output = handoff_goal(access, f, run, &task, goal, key).await?;
 			output["goal"] = json!(detail.goal);
 			return Ok(output);
 		}
@@ -937,7 +1042,7 @@ async fn invoke(
 
 	if matches!(op, "task_plan_apply" | "task_plan_observe") && selected.is_some() {
 		return Err(Error::Refused(
-			"This Task uses a Topology chosen by the requester.".into(),
+			"This Task uses a Playbook chosen by the requester.".into(),
 		));
 	}
 	match op {

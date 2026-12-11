@@ -243,7 +243,7 @@ impl DutyScope for Adapter<'_> {
 		}
 		Ok(true)
 	}
-	async fn require_topology(&mut self, reference: &EntityRef) -> aidash_application::Result<()> {
+	async fn require_playbook(&mut self, reference: &EntityRef) -> aidash_application::Result<()> {
 		let document = crate::authorization::execution::conductor::validated_document(
 			self.access,
 			self.store,
@@ -965,7 +965,7 @@ pub(crate) async fn start_with(
 		.await?;
 	}
 	let access = lease.access_mut();
-	let document = match &definition.saved_topology {
+	let document = match &definition.playbook {
 		Some(reference) => conductor::pin(access, f, thread, reference).await?,
 		None => {
 			conductor::agent_document(
@@ -1582,9 +1582,8 @@ async fn fire(
 			}
 			Err(error) => return Err(error),
 		}
-		let (target, action, kind) = match (&duty.definition.saved_topology, &duty.definition.agent)
-		{
-			(Some(reference), _) => (reference, "registry.read", "Topology"),
+		let (target, action, kind) = match (&duty.definition.playbook, &duty.definition.agent) {
+			(Some(reference), _) => (reference, "registry.read", "Playbook"),
 			(_, Some(agent)) => (agent, "agent.execute", "Agent"),
 			_ => return Err(Error::Invalid("Duty has no team".into())),
 		};
@@ -1975,7 +1974,7 @@ pub async fn agent_tool(
 				"trigger": duty.definition.trigger,
 				"thread_id": duty.thread_id,
 				"agent": duty.definition.agent,
-				"saved_topology": duty.definition.saved_topology,
+				"playbook": duty.definition.playbook,
 				"acts_as_you": duty.requester == requester,
 			})
 		};
@@ -1999,10 +1998,10 @@ pub async fn agent_tool(
 			"duty_create" => {
 				let input: tool::Create =
 					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
-				if input.saved_topology.is_none() {
+				if input.playbook.is_none() {
 					refuse_configurator_duty(&run.agent_id, input.agent.as_ref())?;
 				}
-				let agent = match (input.agent, &input.saved_topology) {
+				let agent = match (input.agent, &input.playbook) {
 					(None, None) => Some(EntityRef {
 						id: run.agent_id.clone(),
 						version: run.agent_version.clone(),
@@ -2010,7 +2009,7 @@ pub async fn agent_tool(
 					(agent, _) => agent,
 				};
 				let definition = Definition {
-					saved_topology: input.saved_topology,
+					playbook: input.playbook,
 					task_model: input.task_model,
 					title: input.title,
 					mission: input.mission,
@@ -2055,7 +2054,7 @@ pub async fn agent_tool(
 					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
 				own(&scope.load(input.duty_id).await?)?;
 				let patch = Patch {
-					saved_topology: input.saved_topology,
+					playbook: input.playbook,
 					task_model: input.task_model,
 					title: input.title,
 					mission: input.mission,

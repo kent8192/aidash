@@ -387,14 +387,14 @@ pub(crate) async fn settle_pending(
 
 pub(crate) struct RequestContext {
 	pub references: Vec<Reference>,
-	pub saved_topology: Option<serde_json::Value>,
+	pub playbooks: Option<serde_json::Value>,
 }
 
 /// Supply the requester's captured context and team choice to the Conductor.
 pub(crate) async fn request_context(access: &mut Access, thread: Uuid) -> Result<RequestContext> {
 	access.require_thread(thread, "thread.read").await?;
 	let sql = Query::select()
-		.columns(["reference_snapshots", "saved_topology"].map(Alias::new))
+		.columns(["reference_snapshots", "playbooks"].map(Alias::new))
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("id").eq(Expr::value(thread)))
 		.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
@@ -408,7 +408,7 @@ pub(crate) async fn request_context(access: &mut Access, thread: Uuid) -> Result
 		.ok_or_else(|| Error::NotFound("conducted Thread".into()))?;
 	Ok(RequestContext {
 		references: serde_json::from_value(row.try_get("reference_snapshots")?)?,
-		saved_topology: row.try_get("saved_topology")?,
+		playbooks: row.try_get("playbooks")?,
 	})
 }
 

@@ -57,7 +57,10 @@ pub async fn start_conducted_handoff(
 			request,
 			node,
 			task_model,
-			topology: interaction::StartTopology::Saved(reference),
+			playbooks: interaction::StartPlaybooks::Chosen {
+				items: std::slice::from_ref(reference),
+				use_: aidash_domain::threads::playbooks::PlaybookUse::AsWritten,
+			},
 			scratch_space_id: None,
 		},
 	)
