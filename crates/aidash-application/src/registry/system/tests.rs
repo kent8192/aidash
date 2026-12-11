@@ -246,6 +246,11 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 			+ NODE_TOOLS.len()
 			+ NOTIFY_TOOLS.len()
 			+ aidash_domain::tool::conductor::TOOLS.len()
+			// The legacy-only declarations the pinned 0.1.3/0.1.4 bind.
+			+ aidash_domain::tool::conductor::LEGACY_TOOLS
+				.iter()
+				.filter(|name| !aidash_domain::tool::conductor::TOOLS.contains(name))
+				.count()
 			+ aidash_domain::tool::conductor::TASK_PLAN_TOOLS.len()
 			+ aidash_domain::tool::configurator::TOOLS.len()
 			// The Workspace tools the Thread tools replace stay declared (#1008).

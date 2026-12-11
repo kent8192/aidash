@@ -755,14 +755,10 @@ impl ExecutionHome for NativeHome {
 			if !context.references.is_empty() {
 				task.requirements["referenced_threads"] = serde_json::to_value(context.references)?;
 			}
-			// Part 1 keeps today's guide key for a team chosen as written; an
-			// adapted choice stays on the Thread until part 2 adds the envelope.
-			if let Some(choice) = context.playbooks
-				&& let Ok(record) = serde_json::from_value::<
-					aidash_domain::threads::playbooks::ThreadPlaybooks,
-				>(choice) && let Some(reference) = record.as_written_item()
-			{
-				task.requirements["saved_topology"] = serde_json::to_value(reference)?;
+			// A chosen Playbook reaches the Conductor as reference material,
+			// apart from the requester's instructions (contract section 3).
+			if let Some(envelopes) = context.playbook_envelopes {
+				task.requirements["playbooks"] = envelopes;
 			}
 		}
 		Ok(task)

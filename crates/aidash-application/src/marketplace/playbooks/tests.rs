@@ -4,7 +4,7 @@
 //! not, and documents that break one publication check each.
 use super::*;
 use crate::marketplace::installations::tests::{Fixture, published};
-use crate::ports::marketplace::{PlaybookRecallScope, RecalledDuty};
+use crate::ports::marketplace::{PlaybookRecallScope, PublishedPlaybook, RecalledDuty};
 use aidash_domain::{
 	marketplace::definitions::reference,
 	marketplace::{Dependency, Version},
@@ -198,17 +198,16 @@ fn digest(entry: &Entry) -> String {
 	document_digest(&entry.config)
 }
 
-/// The refusal payload, `violations: [{path, message, rule}]`, from an error
-/// that must be a document refusal.
+/// The violations of an error that must be a document refusal.
 fn violations(error: Error) -> Vec<Value> {
-	let Error::Invalid(text) = error else {
+	let Error::InvalidDocument(violations) = error else {
 		panic!("expected a document refusal, got {error:?}");
 	};
-	let value: Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("not JSON: {text}"));
-	value["violations"]
+	serde_json::to_value(violations)
+		.unwrap_or_else(|_| panic!("violations do not serialize"))
 		.as_array()
-		.unwrap_or_else(|| panic!("no violations: {text}"))
-		.clone()
+		.cloned()
+		.unwrap_or_else(|| panic!("no violations"))
 }
 
 fn has(violations: &[Value], code: &str, path: &str) {
@@ -647,40 +646,75 @@ fn an_installed_playbook_names_the_installed_agent_and_its_review_follows_it() {
 
 #[derive(Default)]
 struct Recalls {
+	published: BTreeMap<String, PublishedPlaybook>,
+	/// Each Registry reference and the published version it resolves to.
+	versions: BTreeMap<(String, String), (String, String)>,
 	recalls: BTreeMap<(String, String), PlaybookRecall>,
 	duties: Vec<RecalledDuty>,
 	/// What each noticed Duty's Requester reads: `(requester, reason)`.
 	notices: BTreeMap<uuid::Uuid, (String, String)>,
-	permitted: bool,
+}
+
+impl Recalls {
+	fn published(&mut self, key: &str, package: &str, version: &str, reference: EntityRef) {
+		self.versions.insert(
+			(reference.id.clone(), reference.version.clone()),
+			(package.to_owned(), version.to_owned()),
+		);
+		self.published.insert(
+			key.to_owned(),
+			PublishedPlaybook {
+				package_id: package.to_owned(),
+				version: version.to_owned(),
+				reference,
+			},
+		);
+	}
 }
 
 #[async_trait]
 impl PlaybookRecallScope for Recalls {
+	async fn published_playbook(&mut self, key: &str) -> Result<Option<PublishedPlaybook>> {
+		Ok(self.published.get(key).cloned())
+	}
 	async fn recall_of(&mut self, reference: &EntityRef) -> Result<Option<PlaybookRecall>> {
+		let Some((package, version)) = self
+			.versions
+			.get(&(reference.id.clone(), reference.version.clone()))
+		else {
+			return Ok(None);
+		};
 		Ok(self
 			.recalls
-			.get(&(reference.id.clone(), reference.version.clone()))
+			.get(&(package.clone(), version.clone()))
 			.cloned())
 	}
-	async fn record_recall(&mut self, recall: &PlaybookRecall) -> Result<()> {
-		self.recalls.insert(
-			(
-				recall.reference.id.clone(),
-				recall.reference.version.clone(),
-			),
-			recall.clone(),
-		);
-		Ok(())
-	}
-	async fn require_recall(&mut self, _: &EntityRef) -> Result<()> {
-		if self.permitted {
-			Ok(())
-		} else {
-			Err(Error::Forbidden)
+	async fn record_recall(
+		&mut self,
+		recall: &PlaybookRecall,
+		recalled_by: &str,
+	) -> Result<(PlaybookRecall, bool)> {
+		let key = (recall.package_id.clone(), recall.version.clone());
+		if let Some(stored) = self.recalls.get(&key) {
+			return Ok((stored.clone(), false));
 		}
+		self.recalls.insert(key, recall.clone());
+		let _ = recalled_by;
+		Ok((recall.clone(), true))
 	}
-	async fn duties_starting(&mut self, _: &EntityRef) -> Result<Vec<RecalledDuty>> {
-		Ok(self.duties.clone())
+	async fn duties_starting(&mut self, recall: &PlaybookRecall) -> Result<Vec<RecalledDuty>> {
+		Ok(self
+			.duties
+			.iter()
+			.filter(|duty| {
+				self.versions
+					.get(&(duty.reference.id.clone(), duty.reference.version.clone()))
+					.is_some_and(|(package, version)| {
+						package == &recall.package_id && version == &recall.version
+					})
+			})
+			.cloned()
+			.collect())
 	}
 	async fn notice_recall(&mut self, duty: &RecalledDuty, recall: &PlaybookRecall) -> Result<()> {
 		self.notices
@@ -705,23 +739,31 @@ async fn a_recalled_version_is_unusable_and_its_duty_requester_reads_the_notice(
 	// Arrange: one Duty that starts new Tasks with the version.
 	let duty = uuid::Uuid::nil();
 	let reference = reference_of("books-to-skills", "1.0.0");
-	let mut scope = Recalls {
-		permitted: true,
-		duties: vec![RecalledDuty {
-			id: duty,
-			requester: "alice".into(),
-		}],
-		..Default::default()
-	};
+	let mut scope = Recalls::default();
+	scope.published("key-1", "books-to-skills", "1.0.0", reference.clone());
+	scope.duties.push(RecalledDuty {
+		id: duty,
+		tenant: "acme".into(),
+		requester: "alice".into(),
+		reference: reference.clone(),
+	});
 	playbook_usable(&mut scope, &reference)
 		.await
-		.expect("an unre-called version is usable");
+		.expect("an unrecalled version is usable");
 	// Act
-	let recall = recall(&mut scope, &reference, "The Skill format changed.", now())
-		.await
-		.expect("the Tenant may recall its own version");
-	// Assert: the version is refused, another version and another Playbook are
-	// not, and the Duty's Requester has the notice.
+	let recall = recall(
+		&mut scope,
+		"key-1",
+		"The Skill format changed.",
+		"root",
+		now(),
+	)
+	.await
+	.expect("a Deployment Administrator may recall it");
+	// Assert: the version is refused, another version is not, and the Duty's
+	// Requester has the notice.
+	assert_eq!(recall.package_id, "books-to-skills");
+	assert_eq!(recall.version, "1.0.0");
 	assert_eq!(recall.reason, "The Skill format changed.");
 	let error = playbook_usable(&mut scope, &reference).await.unwrap_err();
 	assert!(
@@ -740,30 +782,29 @@ async fn a_recalled_version_is_unusable_and_its_duty_requester_reads_the_notice(
 }
 
 #[tokio::test]
-async fn a_recall_needs_a_reason_a_permitted_caller_and_tells_the_duty_once() {
+async fn a_recall_needs_a_reason_and_tells_the_duty_once() {
 	let reference = reference_of("books-to-skills", "1.0.0");
-	let mut scope = Recalls {
-		permitted: false,
-		..Default::default()
-	};
+	let mut scope = Recalls::default();
+	scope.published("key-1", "books-to-skills", "1.0.0", reference.clone());
 	assert!(matches!(
-		recall(&mut scope, &reference, "Changed.", now()).await,
-		Err(Error::Forbidden)
-	));
-	scope.permitted = true;
-	assert!(matches!(
-		recall(&mut scope, &reference, "  ", now()).await,
+		recall(&mut scope, "key-1", "  ", "root", now()).await,
 		Err(Error::Invalid(text)) if text.contains("1 to 500 characters")
+	));
+	assert!(matches!(
+		recall(&mut scope, "missing", "Changed.", "root", now()).await,
+		Err(Error::NotFound(_))
 	));
 	let duty = uuid::Uuid::nil();
 	scope.duties.push(RecalledDuty {
 		id: duty,
+		tenant: "acme".into(),
 		requester: "alice".into(),
+		reference,
 	});
-	recall(&mut scope, &reference, "Changed.", now())
+	recall(&mut scope, "key-1", "Changed.", "root", now())
 		.await
 		.unwrap();
-	recall(&mut scope, &reference, "Changed again.", now())
+	recall(&mut scope, "key-1", "Changed again.", "root", now())
 		.await
 		.unwrap();
 	// The first reason stands and no second notice is recorded.

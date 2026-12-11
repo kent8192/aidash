@@ -715,19 +715,19 @@ fn conducted_discovery_offers_filters_that_registry_search_accepts() {
 }
 
 #[test]
-fn conducted_goal_can_omit_the_topology_but_cannot_name_an_empty_one() {
+fn conducted_goal_can_omit_playbooks_but_cannot_name_an_empty_one() {
 	let tool = builtins().remove("goal_propose").unwrap();
 	let schema = tool.declaration().parameters;
 	for input in [
 		json!({"goal":"Publish the report"}),
-		json!({"goal":"Publish the report","saved_topology":null}),
-		json!({"goal":"Publish the report","saved_topology":{"id":"report-team","version":"1.0.0"}}),
+		json!({"goal":"Publish the report","playbooks":[]}),
+		json!({"goal":"Publish the report","playbooks":[{"id":"report-team","version":"1.0.0"}]}),
 	] {
 		super::check_call_arguments("test", &schema, &input).unwrap();
 	}
 	for input in [
-		json!({"goal":"Publish the report","saved_topology":{"id":"","version":""}}),
-		json!({"goal":"Publish the report","saved_topology":{"id":"report-team"}}),
+		json!({"goal":"Publish the report","playbooks":[{"id":"","version":""}]}),
+		json!({"goal":"Publish the report","playbooks":[{"id":"report-team"}]}),
 	] {
 		assert!(matches!(
 			super::check_call_arguments("test", &schema, &input),

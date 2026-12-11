@@ -30,6 +30,16 @@ pub struct Detail {
 	pub summary: Summary,
 	pub manifest: Package,
 	pub audience: Audience,
+	/// The Recall of this exact version, shown to everyone who reads it.
+	pub recall: Option<Recall>,
+}
+
+/// The public part of a Recall: why and when the version was stopped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "MarketplaceRecall")]
+pub struct Recall {
+	pub reason: String,
+	pub recalled_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

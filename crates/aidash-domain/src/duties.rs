@@ -124,6 +124,8 @@ pub enum Halt {
 	RequesterLeft,
 	/// The pinned Agent version can no longer be started.
 	AgentVersionUnusable,
+	/// The Playbook version was recalled; no new Task starts with it.
+	PlaybookUnusable,
 	/// Its Thread was deleted.
 	ThreadDeleted,
 	/// The named Scratch Space it works in was deleted, or its Requester may
@@ -140,6 +142,7 @@ impl Halt {
 			Self::Failures => "failures",
 			Self::RequesterLeft => "requester_left",
 			Self::AgentVersionUnusable => "agent_version_unusable",
+			Self::PlaybookUnusable => "playbook_unusable",
 			Self::ThreadDeleted => "thread_deleted",
 			Self::ScratchSpaceUnusable => "scratch_space_unusable",
 			Self::TenantDeleted => "tenant_deleted",
@@ -152,6 +155,7 @@ impl Halt {
 			"failures" => Self::Failures,
 			"requester_left" => Self::RequesterLeft,
 			"agent_version_unusable" => Self::AgentVersionUnusable,
+			"playbook_unusable" => Self::PlaybookUnusable,
 			"thread_deleted" => Self::ThreadDeleted,
 			"scratch_space_unusable" => Self::ScratchSpaceUnusable,
 			"tenant_deleted" => Self::TenantDeleted,

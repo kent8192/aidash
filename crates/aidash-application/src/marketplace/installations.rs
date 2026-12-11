@@ -143,6 +143,17 @@ pub async fn install(
 	);
 	let source = distribution::load(scope, package, "marketplace.read").await?;
 	distribution::readable(scope, &source, node).await?;
+	// A recalled Playbook version starts nothing new, in any Tenant.
+	if source.kind == aidash_domain::playbook::KIND
+		&& let Some(recall) = scope
+			.playbook_recall(&source.package_id, &source.version)
+			.await?
+	{
+		return Err(Error::Invalid(format!(
+			"PLAYBOOK_RECALLED: {}@{}: {}",
+			source.source.id, source.version, recall.reason
+		)));
+	}
 	scope
 		.require(&scope.package_resource(&source), "marketplace.install")
 		.await?;

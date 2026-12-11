@@ -125,7 +125,7 @@ fn build(
 		let tools = request.tools.iter().map(|tool| {
 			let mut definition = json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters});
 			let optional = match tool.name.as_str() {
-				"goal_propose" => "saved_topology",
+				"goal_propose" => "playbooks",
 				"work_handoff" => "question",
 				_ => return definition,
 			};
@@ -262,7 +262,7 @@ mod tests {
 				parameters: json!({
 					"type":"object",
 					"required":["goal"],
-					"properties":{"goal":{"type":"string"},"saved_topology":{"type":"object"}},
+					"properties":{"goal":{"type":"string"},"playbooks":{"type":"array"}},
 					"additionalProperties":false
 				}),
 			},

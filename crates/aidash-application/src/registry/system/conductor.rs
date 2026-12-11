@@ -3,10 +3,10 @@ use aidash_domain::registry::{
 	Entry,
 	bindings::{QualifiedRef, builtin_agents},
 };
-pub use aidash_domain::tool::conductor::{ID, TOPOLOGY_VERSION, VERSION};
+pub use aidash_domain::tool::conductor::{ID, TASK_PLAN_VERSION, TOPOLOGY_VERSION, VERSION};
 use aidash_domain::{
 	exposure::ExposurePolicy,
-	tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, TOOLS},
+	tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, tools_for},
 };
 use serde_json::json;
 pub const GUIDE: &str = "aidash.conducting-guide";
@@ -18,6 +18,8 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
 	let guide_text = include_str!("conducting-guide.md");
 	let mut instructions = if version == VERSION {
+		include_str!("conducting-guide-0.1.5.txt").to_owned()
+	} else if version == TASK_PLAN_VERSION {
 		include_str!("conducting-guide-0.1.4.txt").to_owned()
 	} else if matches!(
 		version,
@@ -54,7 +56,8 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	} else {
 		guide_text.to_owned()
 	};
-	if version == VERSION {
+	if matches!(version, VERSION | TASK_PLAN_VERSION) {
+		// The pinned 0.1.4 declaration appended this text; keep its bytes exact.
 		instructions.push_str(include_str!("conducting-request-research.md"));
 	}
 	let guide = json!({"id":GUIDE,"kind":"skill","version":version,
@@ -83,7 +86,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 			.map(|target| json!({"kind":"tool","target":target})),
 		);
 	}
-	for &name in TOOLS.iter().chain(plan_tools) {
+	for &name in tools_for(version).iter().chain(plan_tools) {
 		let mut binding =
 			json!({"kind":"tool","target":QualifiedRef::builtin(node,name),"alias":name});
 		if exposure.is_deferred() {
@@ -91,9 +94,13 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 		}
 		bindings.push(binding);
 	}
+	// A tool added after a pinned version did not exist in its default set, so
+	// it never appears in that version's removal list: the declaration bytes
+	// must stay exact (contract section 3 keeps 0.1.3/0.1.4 startable).
 	let removed: Vec<_> = exposure
 		.default_tools()
 		.into_iter()
+		.filter(|op| version == VERSION || !matches!(*op, "playbook_search" | "playbook_read"))
 		.filter(|op| !aidash_domain::tool::conductor::permits(ID, version, op))
 		.collect();
 	let mut agent = json!({"id":ID,"kind":"agent","version":version,
@@ -245,7 +252,7 @@ mod tests {
 			current.config["instructions"].as_str().unwrap(),
 			format!(
 				"{}{}",
-				include_str!("conducting-guide-0.1.4.txt"),
+				include_str!("conducting-guide-0.1.5.txt"),
 				include_str!("conducting-request-research.md")
 			)
 		);

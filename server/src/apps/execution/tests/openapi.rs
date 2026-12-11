@@ -21,6 +21,7 @@ fn openapi_describes_authenticated_management_routes_and_streams(document: Value
 		("/api/marketplace/packages", "post"),
 		("/api/marketplace/sources", "get"),
 		("/api/marketplace/packages/{key}/install", "post"),
+		("/api/marketplace/packages/{key}/recall", "post"),
 		("/api/marketplace/packages/{key}/audience", "put"),
 		("/api/marketplace/packages/{key}/consents/{tenant}", "put"),
 		("/api/marketplace/packages/{key}/consents/{tenant}", "get"),

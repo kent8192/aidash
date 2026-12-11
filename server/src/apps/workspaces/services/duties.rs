@@ -244,23 +244,31 @@ impl DutyScope for Adapter<'_> {
 		Ok(true)
 	}
 	async fn require_playbook(&mut self, reference: &EntityRef) -> aidash_application::Result<()> {
-		let document = crate::authorization::execution::conductor::validated_document(
+		let playbook = crate::authorization::execution::conductor::validated_playbook(
 			self.access,
 			self.store,
 			reference,
 		)
 		.await?;
-		for participant in &document.participants {
-			if let aidash_domain::topology::Participant::Agent { agent, .. }
-			| aidash_domain::topology::Participant::ExternalAgent {
-				external_agent: agent,
-				..
-			} = participant
-				&& let Some((id, _)) = agent.rsplit_once('@')
-				&& let Some(reason) =
-					aidash_domain::identity::tenant_administration::duty_agent_refusal("", Some(id))
-			{
-				return Err(aidash_application::Error::Invalid(reason.into()));
+		// Every Task's team must be one a Duty may start. An Open Seat has no
+		// as-written form, so a Playbook with one is refused here.
+		let tasks = playbook
+			.task_plan()
+			.map_err(aidash_application::Error::InvalidDocument)?;
+		for document in tasks.tasks.iter().filter_map(|task| task.topology.as_ref()) {
+			for participant in &document.participants {
+				if let aidash_domain::topology::Participant::Agent { agent, .. }
+				| aidash_domain::topology::Participant::ExternalAgent {
+					external_agent: agent,
+					..
+				} = participant && let Some((id, _)) = agent.rsplit_once('@')
+					&& let Some(reason) =
+						aidash_domain::identity::tenant_administration::duty_agent_refusal(
+							"",
+							Some(id),
+						) {
+					return Err(aidash_application::Error::Invalid(reason.into()));
+				}
 			}
 		}
 		Ok(())
@@ -966,8 +974,12 @@ pub(crate) async fn start_with(
 	}
 	let access = lease.access_mut();
 	let document = match &definition.playbook {
-		Some(reference) => conductor::pin(access, f, thread, reference).await?,
-		None => {
+		// One Task keeps today's saved-Topology handoff; several Tasks are
+		// committed by the host once the Conductor Run exists.
+		Some(reference) => conductor::pin(access, f, thread, reference)
+			.await?
+			.single_topology(),
+		None => Some(
 			conductor::agent_document(
 				access,
 				definition
@@ -977,8 +989,8 @@ pub(crate) async fn start_with(
 				definition.task_model.as_ref(),
 				"This Agent is registered to carry out the Duty.",
 			)
-			.await?
-		}
+			.await?,
+		),
 	};
 	let model = crate::apps::identity::repositories::conductor_model::read(
 		&mut **access.tx,
@@ -1044,19 +1056,24 @@ pub(crate) async fn start_with(
 	let mut run =
 		crate::apps::execution::capabilities::services::endpoints::run_of_task(access, task.id)
 			.await?;
-	let handoff = conductor::handoff_document(
-		access,
-		f,
-		&run,
-		&task,
-		&document,
-		conductor::Handoff::Duty {
-			goal: &goal,
-			script,
-		},
-		&thread.to_string(),
-	)
-	.await?;
+	let handoff = match &document {
+		Some(document) => {
+			conductor::handoff_document(
+				access,
+				f,
+				&run,
+				&task,
+				document,
+				conductor::Handoff::Duty {
+					goal: &goal,
+					script,
+				},
+				&thread.to_string(),
+			)
+			.await?
+		}
+		None => conductor::plan::commit_playbook_tasks(access, f, &run, "duty-start").await?,
+	};
 	if scheduled && let Some(mode) = definition.approval_mode {
 		conductor::set_participant_mode(access, thread, mode).await?;
 	}
@@ -1587,6 +1604,32 @@ async fn fire(
 			(_, Some(agent)) => (agent, "agent.execute", "Agent"),
 			_ => return Err(Error::Invalid("Duty has no team".into())),
 		};
+		// A recalled Playbook version starts no Duty Task. The tick stops the
+		// Duty with the refusal as its reason, so its Requester reads it.
+		if let Some(reference) = &duty.definition.playbook {
+			let usable = {
+				let access = lease.access_mut();
+				let mut recalls = crate::apps::marketplace::services::recalls::RecallScope {
+					tx: &mut access.tx,
+					tenant: Some(access.identity.tenant.as_str()),
+				};
+				aidash_application::marketplace::playbooks::playbook_usable(&mut recalls, reference)
+					.await
+					.map_err(Error::from)
+			};
+			match usable {
+				Ok(()) => {}
+				Err(error @ Error::Invalid(_)) => {
+					stopping = Some((
+						Halt::PlaybookUnusable,
+						error.to_string(),
+						TickStatus::Failed,
+					));
+					return Err(error);
+				}
+				Err(error) => return Err(error),
+			}
+		}
 		match crate::authorization::catalog::entry(lease.access_mut(), target, action).await {
 			Ok(_) => {}
 			Err(error @ (Error::NotFound(_) | Error::Forbidden)) => {

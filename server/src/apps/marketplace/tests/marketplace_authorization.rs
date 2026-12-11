@@ -3852,3 +3852,198 @@ async fn finite_body(mut response: reinhardt::Response) -> bytes::Bytes {
 		response.body
 	}
 }
+
+// ------------------------------------------------------------- Playbooks
+
+fn model_entry() -> Entry {
+	serde_json::from_value(json!({"id":"writer-model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"Model"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap()
+}
+
+fn writer_agent() -> Entry {
+	serde_json::from_value(json!({"id":"writer","version":"1.0.0","kind":"agent","name":{"en":"Writer"},"description":{"en":"Writes a Skill."},"config":{"model":reference("writer-model"),"instructions":"Write one Skill.","bindings":[],"remove_default":[]}})).unwrap()
+}
+
+fn one_seat_playbook() -> Entry {
+	serde_json::from_value(
+		json!({"id":"books-to-skills","version":"1.0.0","kind":"playbook",
+		"name":{"en":"Books to Skills"},"description":{"en":"One Skill per book."},
+		"config":{"description":"Turn a book into a Skill.","tasks":[{
+			"id":"write","deliverable":"One Skill.","completion_criteria":"The Skill passes the check.",
+			"topology":{
+				"participants":[{"id":"writer","kind":"agent","ref":"writer@1.0.0","why":"Writes the Skill."}],
+				"shape":{"one":"writer","why":"One writer."},"threads":[],
+				"entry_points":["writer"],"exit_points":["writer"],
+				"why_entry_exit":"The writer returns the Skill."
+			}}]}}),
+	)
+	.unwrap()
+}
+
+async fn publish_named(app: &Router, token: &str, id: &str, package_id: &str) -> Value {
+	let result = request(
+		app,
+		token,
+		"POST",
+		"/api/marketplace/packages",
+		json!({"source":reference(id),"package_id":package_id,"author":"display only","idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(result.0, 200, "{result:?}");
+	result.1
+}
+
+/// A Playbook install resolves its seat's Agent Listing to the installing
+/// Tenant's copy, and both installations activate in one Approval Review
+/// (contract section 6; lane C's blocked end-to-end test).
+#[rstest::rstest]
+#[timeout(common::TEST_BOUND)]
+#[tokio::test]
+async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
+	#[future(awt)]
+	#[from(common::native_application)]
+	application_fixture: common::ApplicationFixture,
+) {
+	let _fixture = FIXTURE_LOCK.lock().await;
+	let (f, url, schema) = application_fixture.runtime.parts();
+	let app = application_fixture.application.clone();
+	let a = token(&f, "a", "user").await;
+	trace_errors();
+	for entry in [model_entry(), writer_agent(), one_seat_playbook()] {
+		f.registry
+			.register(
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				entry,
+			)
+			.await
+			.unwrap();
+	}
+	for id in ["writer-model", "writer", "books-to-skills"] {
+		approve(&f, "a", &reference(id)).await;
+	}
+	// Install the Agent Listing the Playbook seat recommends.
+	let writer_package = publish_named(&app, &a, "writer", "writer-package").await;
+	let (status, writer_install) =
+		install(&app, &a, &writer_package, &install_input(&writer_package)).await;
+	assert_eq!(status, 200, "{writer_install:?}");
+	let installed_writer = writer_install["entry"]["id"].as_str().unwrap().to_owned();
+	assert!(
+		installed_writer.starts_with("mkt-"),
+		"the installed Agent copy is {installed_writer}"
+	);
+	// Install the Playbook. Its seat must read the installed copy.
+	let books_package = publish_named(&app, &a, "books-to-skills", "books-package").await;
+	let (status, books_install) =
+		install(&app, &a, &books_package, &install_input(&books_package)).await;
+	assert_eq!(status, 200, "{books_install:?}");
+	let entry: Entry = serde_json::from_value(books_install["entry"].clone()).unwrap();
+	let playbook = aidash_domain::playbook::Playbook::decode(&entry.config.to_string()).unwrap();
+	let expected = format!("{installed_writer}@1.0.0");
+	assert_eq!(
+		playbook.tasks[0].seats()[0].r#ref.as_deref(),
+		Some(expected.as_str())
+	);
+	// Activate both in one Approval Review.
+	let reviewed = json!({
+		"tenant": "a",
+		"node": aidash_domain::nodes::NodeName::derived("a"),
+		"installations": [
+			{"installation": writer_install["installation"]["id"], "revision": writer_install["revision"],
+			 "digest": writer_install["digest"], "expected_activation_revision": 0},
+			{"installation": books_install["installation"]["id"], "revision": books_install["revision"],
+			 "digest": books_install["digest"], "expected_activation_revision": 0}
+		],
+		"approvals": [
+			{"reference": {"id": writer_install["entry"]["id"], "version": writer_install["entry"]["version"]},
+			 "expected_catalog_revision": 0},
+			{"reference": {"id": books_install["entry"]["id"], "version": books_install["entry"]["version"]},
+			 "expected_catalog_revision": 0}
+		]
+	});
+	let active = request(&app, &a, "POST", "/api/marketplace/approval-sets", reviewed).await;
+	assert_eq!(active.0, 200, "{active:?}");
+	assert_eq!(active.1.as_array().unwrap().len(), 2, "{active:?}");
+	common::cleanup(f, &url, &schema).await;
+}
+
+/// A Deployment Administrator recalls one exact Playbook version for every
+/// Tenant: the package read shows it, a new install is refused, and a Tenant
+/// Administrator cannot recall (contract section 8).
+#[rstest::rstest]
+#[timeout(common::TEST_BOUND)]
+#[tokio::test]
+async fn a_recalled_playbook_version_is_shown_and_its_install_is_refused(
+	#[future(awt)]
+	#[from(common::native_application)]
+	application_fixture: common::ApplicationFixture,
+) {
+	let _fixture = FIXTURE_LOCK.lock().await;
+	let (f, url, schema) = application_fixture.runtime.parts();
+	let app = application_fixture.application.clone();
+	let a = token(&f, "a", "user").await;
+	trace_errors();
+	f.registry
+		.register(
+			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+			writer_agent(),
+		)
+		.await
+		.unwrap();
+	f.registry
+		.register(
+			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+			one_seat_playbook(),
+		)
+		.await
+		.unwrap();
+	for id in ["writer", "books-to-skills"] {
+		approve(&f, "a", &reference(id)).await;
+	}
+	// A seat's recommended Agent is a dependency only when it is a Listing.
+	let _writer_package = publish_named(&app, &a, "writer", "writer-package").await;
+	let package = publish_named(&app, &a, "books-to-skills", "books-package").await;
+	let key = package["key"].as_str().unwrap();
+	let path = format!("/api/marketplace/packages/{key}/recall");
+	// A Tenant Administrator is not a Deployment Administrator.
+	let denied = request(&app, &a, "POST", &path, json!({"reason": "Changed."})).await;
+	assert_eq!(denied.0, 403, "{denied:?}");
+	// The Deployment Administrator recalls it.
+	let admin = &application_fixture.deployment_administrator;
+	let recalled = admin
+		.post(
+			&path,
+			&json!({"reason": "The Skill format changed."}),
+			"json",
+		)
+		.await
+		.unwrap();
+	assert_eq!(recalled.status_code(), 200, "{}", recalled.text());
+	let recall: Value = recalled.json_value().unwrap();
+	assert_eq!(recall["reason"], "The Skill format changed.");
+	// Recalling twice changes nothing and returns the first Recall.
+	let again = admin
+		.post(&path, &json!({"reason": "A second reason."}), "json")
+		.await
+		.unwrap();
+	assert_eq!(again.status_code(), 200);
+	let again: Value = again.json_value().unwrap();
+	assert_eq!(again["reason"], "The Skill format changed.");
+	// The package read shows the Recall.
+	let detail = request(
+		&app,
+		&a,
+		"GET",
+		&format!("/api/marketplace/packages/{key}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(detail.0, 200, "{detail:?}");
+	assert_eq!(detail.1["recall"]["reason"], "The Skill format changed.");
+	// A new install of that version is refused.
+	let refused = install(&app, &a, &package, &install_input(&package)).await;
+	assert_eq!(refused.0, 400, "{refused:?}");
+	assert!(
+		refused.1.to_string().contains("PLAYBOOK_RECALLED"),
+		"{refused:?}"
+	);
+	common::cleanup(f, &url, &schema).await;
+}

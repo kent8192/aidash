@@ -156,6 +156,17 @@ impl<Events: Send> DefinitionScope for NativeDefinitions<'_, Events> {
 		)
 		.await
 	}
+	/// The package read shows a Recall and an install refuses one. The table
+	/// is Deployment-owned, so any scope may read it (contract section 8).
+	async fn playbook_recall(
+		&mut self,
+		package_id: &str,
+		version: &str,
+	) -> Result<Option<aidash_application::ports::marketplace::PlaybookRecall>> {
+		super::playbook_recalls::read(&mut self.access.tx, package_id, version)
+			.await
+			.map_err(Into::into)
+	}
 }
 
 #[async_trait]

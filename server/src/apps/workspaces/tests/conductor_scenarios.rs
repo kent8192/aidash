@@ -890,10 +890,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		&fixture,
 		false,
 		vec![
-			call(
-				"goal_propose",
-				json!({"goal":"Check the report.","saved_topology":null}),
-			),
+			call("goal_propose", json!({"goal":"Check the report."})),
 			call(
 				"topology_check",
 				json!({"document":missing_ext.to_string()}),
@@ -2506,21 +2503,30 @@ async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
 		&fixture,
 		false,
 		vec![
-			call("topology_search", json!({"query":"standard"})),
+			call("playbook_search", json!({"query":"report"})),
 			call(
 				"goal_propose",
-				json!({"goal":"Explain the report.","saved_topology":{"id":"report-team","version":"1.0.0"}}),
+				json!({"goal":"Explain the report.","playbooks":[{"id":"report-team","version":"1.0.0"}]}),
 			),
+			call("topology_apply", json!({"document":document().to_string()})),
+			call("work_handoff", json!({"instruction":"Explain the report."})),
 		],
 		Start::Conductor(document()),
 	)
 	.await;
 	let run = scenario.advance_until(|r| r.recovery.team_wait).await;
-	assert_eq!(scenario.attempts().await, 2);
+	assert_eq!(scenario.attempts().await, 4);
 	assert_eq!(
 		scenario.card().await["participants"][0]["current_work"]["id"],
 		json!(run.recovery.team_tasks[0])
 	);
+	let playbooks: Value = sqlx::query_scalar("SELECT playbooks FROM threads WHERE id = $1")
+		.bind(scenario.thread)
+		.fetch_one(scenario.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(playbooks["use"], "adapted", "a Conductor pick is adapted");
+	assert_eq!(playbooks["items"][0]["id"], "report-team");
 	let requests = scenario.requests.lock().unwrap();
 	assert!(requests[1]["messages"].to_string().contains("report-team"));
 }
@@ -3842,10 +3848,7 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 		&fixture,
 		false,
 		vec![
-			call(
-				"goal_propose",
-				json!({"goal":"Check the report.","saved_topology":null}),
-			),
+			call("goal_propose", json!({"goal":"Check the report."})),
 			call("topology_apply", json!({"document":team.to_string()})),
 			call(
 				"work_handoff",
@@ -4363,7 +4366,7 @@ impl SavedTeam {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_duty_trigger_opens_its_saved_topology_without_a_start_conductor_call(
+async fn a_duty_trigger_opens_its_playbook_without_a_start_conductor_call(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,

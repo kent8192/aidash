@@ -17,7 +17,7 @@ use crate::{
 
 /// The Recall a Playbook version carries, and the Duties it tells, are the
 /// port's own data; this module is where lane B calls them.
-pub use crate::ports::marketplace::{PlaybookRecall, RecalledDuty};
+pub use crate::ports::marketplace::{PlaybookRecall, PublishedPlaybook, RecalledDuty};
 use aidash_domain::{
 	marketplace::Dependency,
 	playbook::{KIND, Playbook, SeatKind},
@@ -25,7 +25,7 @@ use aidash_domain::{
 	topology::Violation,
 };
 use chrono::{DateTime, Utc};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeSet;
 
 /// A Recall gives a reason of 1 to 500 characters, as a departure does.
@@ -258,12 +258,14 @@ pub async fn playbook_usable(
 	)))
 }
 
-/// Recall one exact Playbook version, telling the Requester of every Duty that
-/// starts new Tasks with it. A repeated Recall records no second notice.
+/// Recall one exact published Playbook version, telling the Requester of every
+/// Duty that starts new Tasks with it. A repeated Recall changes nothing and
+/// records no second notice.
 pub async fn recall(
 	scope: &mut dyn PlaybookRecallScope,
-	reference: &EntityRef,
+	key: &str,
 	reason: &str,
+	recalled_by: &str,
 	now: DateTime<Utc>,
 ) -> Result<PlaybookRecall> {
 	let reason = reason.trim();
@@ -272,27 +274,29 @@ pub async fn recall(
 			"a Recall gives a reason of 1 to {MAX_REASON_CHARS} characters"
 		)));
 	}
-	scope.require_recall(reference).await?;
-	if let Some(stored) = scope.recall_of(reference).await? {
-		return Ok(stored);
-	}
+	let Some(version) = scope.published_playbook(key).await? else {
+		return Err(Error::NotFound("Playbook package".into()));
+	};
 	let recall = PlaybookRecall {
-		reference: reference.clone(),
+		package_id: version.package_id,
+		version: version.version,
 		reason: reason.to_owned(),
 		recalled_at: now,
 	};
-	scope.record_recall(&recall).await?;
-	for duty in scope.duties_starting(reference).await? {
-		scope.notice_recall(&duty, &recall).await?;
+	let (stored, recorded) = scope.record_recall(&recall, recalled_by).await?;
+	if recorded {
+		for duty in scope.duties_starting(&stored).await? {
+			scope.notice_recall(&duty, &stored).await?;
+		}
 	}
-	Ok(recall)
+	Ok(stored)
 }
 
 /// A publication refused by the document or the publication checks, in the
 /// shape the web app shows: `violations: [{path, message, rule}]` whose paths
-/// name the Task or seat (contract section 7).
+/// name the Task or seat (contract section 8).
 fn refusal(violations: Vec<Violation>) -> Error {
-	Error::Invalid(json!({"violations": violations}).to_string())
+	Error::InvalidDocument(violations)
 }
 
 #[cfg(test)]

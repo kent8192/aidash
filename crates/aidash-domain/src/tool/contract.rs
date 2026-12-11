@@ -672,7 +672,9 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		// Site Sign-in is never loaded for a Federation-delegated Run (ADR 0163, 0164).
 		op if crate::browser::is_browser_tool(op) => ToolReach::Never,
 		op if crate::topology::team::TOOLS.contains(&op) => ToolReach::ReceiverAgents,
-		"goal_propose" | "topology_search" => ToolReach::Never,
+		"goal_propose" | "topology_search" | "playbook_search" | "playbook_read" => {
+			ToolReach::Never
+		}
 		op if super::configurator::TOOLS.contains(&op) => ToolReach::Never,
 		_ => return None,
 	})
@@ -990,9 +992,8 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::ReadOnly;
 			behavior.authority_change = true;
 		}
-		"topology_search" | "topology_check" | "task_plan_read" => {
-			behavior.effect = ToolEffect::ReadOnly
-		}
+		"topology_search" | "playbook_search" | "playbook_read" | "topology_check"
+		| "task_plan_read" => behavior.effect = ToolEffect::ReadOnly,
 		"task_plan_apply" | "task_plan_observe" => {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
@@ -1115,6 +1116,8 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"aidash_api",
 	"goal_propose",
 	"topology_search",
+	"playbook_search",
+	"playbook_read",
 	"topology_check",
 	"topology_apply",
 	"task_plan_read",
@@ -1482,7 +1485,12 @@ mod tests {
 				.chain(crate::browser::FORWARDED_TOOLS.iter().copied())
 				.chain([crate::browser::HANDOVER_TOOL])
 				.chain(crate::tool::configurator::TOOLS.iter().copied())
-				.chain(["goal_propose", "topology_search"])
+				.chain([
+					"goal_propose",
+					"topology_search",
+					"playbook_search",
+					"playbook_read"
+				])
 				.chain([crate::external_agent::TOOL])
 				.collect()
 			)

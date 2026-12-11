@@ -1745,7 +1745,7 @@ pub(super) async fn participate(
 			});
 		}
 		if let (Some(name), Some(plan_root)) = (named_result, plan_root) {
-			super::plan::confirm_exit(access, plan_root, root, &who, name, &message).await?;
+			super::plan::confirm_exit(access, f, plan_root, root, &who, name, &message).await?;
 			let text = format!(
 				"Exit Point {who} confirmed result {name}. Thread {} Message {}.",
 				run.thread_id, message.id

@@ -666,6 +666,12 @@ async fn project(access: &mut Access, thread: Uuid, mut state: State) -> Result<
 		);
 	}
 	projection["observations"] = json!([]);
+	let root_open = crate::apps::workspaces::repositories::conducted::latest_root(access, thread)
+		.await?
+		.is_some_and(|root| {
+			aidash_domain::threads::kanban::Ending::from_root(root.status).is_none()
+		});
+	projection["playbooks"] = playbooks_view(access, thread, &state.plan, root_open).await?;
 	Ok(projection)
 }
 
@@ -814,7 +820,12 @@ async fn result_visible(access: &mut Access, root: Uuid, message: &Message) -> R
 	Ok(reader.decide(&thread, "thread.read").await? && reader.message_visible(message).await?)
 }
 
-pub(super) async fn confirm(access: &mut Access, run: &Run, input: Value) -> Result<Value> {
+pub(super) async fn confirm(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	input: Value,
+) -> Result<Value> {
 	let input: ConfirmationInput = serde_json::from_value(input)?;
 	aidash_domain::nonempty(&input.result, "Task result name")?;
 	let mut state = read(&mut **access.tx, run.thread_id).await?;
@@ -868,11 +879,20 @@ pub(super) async fn confirm(access: &mut Access, run: &Run, input: Value) -> Res
 		});
 		write(access, run.thread_id, &state).await?;
 	}
-	Ok(json!({"version":input.message}))
+	// The host commits the next as-written Tasks in the same transaction.
+	let committed = commit_playbook_tasks(access, f, run, "confirm").await?;
+	let mut output = json!({"version":input.message});
+	for key in ["revision", "team_tasks", "team_wait", "wait_seconds"] {
+		if let Some(value) = committed.get(key) {
+			output[key] = value.clone();
+		}
+	}
+	Ok(output)
 }
 
 pub(super) async fn confirm_exit(
 	access: &mut Access,
+	f: &Federation,
 	root: Uuid,
 	card: Uuid,
 	seat: &str,
@@ -899,7 +919,19 @@ pub(super) async fn confirm_exit(
 		thread: message.thread_id,
 		by: Confirmation::ExitPoint(seat.into()),
 	});
-	write(access, root, &state).await
+	write(access, root, &state).await?;
+	// The host commits the next as-written Tasks in the same transaction as the
+	// Exit Point's confirmation.
+	let root_task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
+		.await?
+		.ok_or_else(|| Error::NotFound("Root Task".into()))?;
+	let conductor = crate::apps::execution::capabilities::services::endpoints::run_of_task(
+		access,
+		root_task.id,
+	)
+	.await?;
+	commit_playbook_tasks(access, f, &conductor, "confirm-exit").await?;
+	Ok(())
 }
 
 async fn require_approvals(access: &mut Access, root: Uuid, task: &PlannedTask) -> Result<()> {
@@ -974,6 +1006,7 @@ async fn create_card(
 	f: &Federation,
 	run: &Run,
 	task: &PlannedTask,
+	seat_instructions: Option<&Value>,
 ) -> Result<Task> {
 	let tenant = access.identity.tenant.clone();
 	let owner = access.identity.subject.clone();
@@ -1014,6 +1047,16 @@ async fn create_card(
 			"\n\nDuty observation\n{}\nExact payload matches\n{}",
 			setup.condition, setup.matches,
 		);
+	}
+	// A Playbook seat's instruction reaches its seat with the Task's first work.
+	if let Some(written) = seat_instructions.and_then(Value::as_object) {
+		use std::fmt::Write as _;
+		description.push_str("\n\nSeat instructions");
+		for (seat, instruction) in written {
+			if let Some(instruction) = instruction.as_str() {
+				let _ = write!(&mut description, "\n- {seat}: {instruction}");
+			}
+		}
 	}
 	let root = f
 		.store
@@ -1096,6 +1139,14 @@ async fn stop_task(
 	Ok(())
 }
 
+/// Who asks to commit the next group: the Conductor's tool, or the host
+/// running a Playbook as written. Both share one path (contract section 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ApplyOrigin {
+	Conductor,
+	Host,
+}
+
 pub(super) fn apply<'a>(
 	access: &'a mut Access,
 	f: &'a Federation,
@@ -1104,7 +1155,14 @@ pub(super) fn apply<'a>(
 	key: &'a str,
 ) -> futures_util::future::BoxFuture<'a, Result<Value>> {
 	// Keep per-team admission futures out of the enclosing worker coroutine.
-	Box::pin(apply_next_group(access, f, run, input, key))
+	Box::pin(apply_next_group(
+		access,
+		f,
+		run,
+		input,
+		key,
+		ApplyOrigin::Conductor,
+	))
 }
 
 async fn apply_next_group(
@@ -1113,6 +1171,7 @@ async fn apply_next_group(
 	run: &Run,
 	input: Value,
 	key: &str,
+	origin: ApplyOrigin,
 ) -> Result<Value> {
 	use crate::apps::execution::models::subnodes::SubnodeOperationReceipt;
 	let document = input["document"]
@@ -1191,6 +1250,92 @@ async fn apply_next_group(
 		Ok(value) => value,
 		Err(violations) => return Ok(json!({"violations":violations})),
 	};
+	// Departures (contract section 4): compare the Playbooks with the plan as it
+	// now stands. A change without a reason, stored or given here, commits
+	// nothing; taking over an as-written Thread needs `left_as_written`.
+	let mut departure_reasons = BTreeMap::new();
+	if let Some(value) = input
+		.get("departure_reasons")
+		.filter(|value| !value.is_null())
+	{
+		let object = value
+			.as_object()
+			.ok_or_else(|| Error::Invalid("departure_reasons must be an object".into()))?;
+		for (key, reason) in object {
+			let reason = reason
+				.as_str()
+				.map(str::trim)
+				.filter(|reason| !reason.is_empty() && reason.chars().count() <= 500)
+				.ok_or_else(|| {
+					Error::Invalid(format!("a departure reason is 1 to 500 characters: {key}"))
+				})?;
+			departure_reasons.insert(key.clone(), reason.to_owned());
+		}
+	}
+	if let super::PlaybookChoice::Chosen(mut record) = super::choice(access, run.thread_id).await? {
+		use aidash_domain::threads::playbooks::PlaybookUse;
+		let mut books = Vec::new();
+		for reference in &record.items {
+			let (_, playbook) = super::playbook_document(access, reference).await?;
+			books.push((reference.clone(), playbook));
+		}
+		let declared: BTreeSet<String> = departure_reasons
+			.keys()
+			.filter(|key| key.as_str() == "left_as_written" || key.starts_with("task_removed:"))
+			.cloned()
+			.collect();
+		let mut reasons = record.reasons.clone();
+		reasons.extend(departure_reasons.clone());
+		let leaving = record.r#use == PlaybookUse::AsWritten && origin == ApplyOrigin::Conductor;
+		let mut departure_violations = Vec::new();
+		if leaving
+			&& !reasons
+				.get("left_as_written")
+				.is_some_and(|reason| !reason.trim().is_empty())
+		{
+			departure_violations.push(aidash_domain::topology::Violation::new(
+				aidash_domain::topology::Rule::Form,
+				"departure_reason_required",
+				"/departure_reasons/left_as_written",
+				"Explain taking over the Thread that was running as written.",
+			));
+		}
+		let report =
+			aidash_domain::playbook::departures(&books, &transition.plan, &declared, &reasons);
+		for key in report.keys() {
+			if reasons
+				.get(key)
+				.is_none_or(|reason| reason.trim().is_empty())
+				&& !departure_violations
+					.iter()
+					.any(|violation| violation.path == format!("/departure_reasons/{key}"))
+			{
+				departure_violations.push(aidash_domain::topology::Violation::new(
+					aidash_domain::topology::Rule::Form,
+					"departure_reason_required",
+					format!("/departure_reasons/{key}"),
+					format!("Give a reason for the change {key}."),
+				));
+			}
+		}
+		if !departure_violations.is_empty() {
+			return Ok(json!({"violations": departure_violations}));
+		}
+		let mut stored = record.reasons.clone();
+		for key in report.keys() {
+			if let Some(reason) = reasons.get(key) {
+				stored.insert(key.to_owned(), reason.clone());
+			}
+		}
+		if leaving {
+			record.r#use = PlaybookUse::Adapted;
+			if let Some(reason) = reasons.get("left_as_written") {
+				stored.insert("left_as_written".into(), reason.clone());
+			}
+		}
+		record.reasons = stored;
+		super::write_playbooks(access, run.thread_id, &record).await?;
+	}
 	// Work runs either in the Task Plan or in this Thread's own team, never in
 	// both, or the same work is done twice (#1408).
 	if !transition.admit.is_empty() && Box::pin(stops::team_running(access, run.thread_id)).await? {
@@ -1274,7 +1419,10 @@ async fn apply_next_group(
 				.await?
 				.ok_or(Error::Forbidden)?
 		} else {
-			create_card(access, f, run, &entry.task).await?
+			let written = input
+				.get("playbook_instructions")
+				.and_then(|all| all.get(&entry.task.id));
+			create_card(access, f, run, &entry.task, written).await?
 		};
 		let revision = previous.as_ref().map_or(0, |team| team.revision);
 		let operation = format!("{key}:{id}");
@@ -1390,6 +1538,234 @@ async fn apply_next_group(
 	)
 	.await?;
 	Ok(result)
+}
+
+/// Commit the Tasks of the Thread's as-written Playbook whose dependencies
+/// have a confirmed result and whose parent is already in the plan, through
+/// the same path as `task_plan_apply`. The host calls this when the Goal
+/// stands, when a Duty starts its Task, and after each confirmation, so a
+/// several-Task Playbook runs with no Conductor model call (contract
+/// section 3).
+pub(crate) async fn commit_playbook_tasks(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	key: &str,
+) -> Result<Value> {
+	use aidash_domain::threads::playbooks::PlaybookUse;
+	let choice = super::choice(access, run.thread_id).await?;
+	let super::PlaybookChoice::Chosen(record) = choice else {
+		let state = read(&mut **access.tx, run.thread_id).await?;
+		return Ok(json!({"revision": state.plan.revision, "violations": []}));
+	};
+	// Only an as-written Thread has a Playbook the host commits itself.
+	if record.r#use != PlaybookUse::AsWritten {
+		let state = read(&mut **access.tx, run.thread_id).await?;
+		return Ok(json!({"revision": state.plan.revision, "violations": []}));
+	}
+	let [reference] = record.items.as_slice() else {
+		let state = read(&mut **access.tx, run.thread_id).await?;
+		return Ok(json!({"revision": state.plan.revision, "violations": []}));
+	};
+	let (_, playbook) = super::playbook_document(access, reference).await?;
+	let tasks = playbook.task_plan().map_err(Error::InvalidDocument)?;
+	let mut state = read(&mut **access.tx, run.thread_id).await?;
+	refresh(&mut **access.tx, &mut state).await?;
+	let mut operations = Vec::new();
+	for mut task in tasks.tasks {
+		// A Task already committed (or retired) is not committed again.
+		if state.plan.entries.contains_key(&task.id) {
+			continue;
+		}
+		// A Task whose parent is not committed yet waits for it.
+		if task
+			.parent
+			.as_ref()
+			.is_some_and(|parent| !state.plan.entries.contains_key(parent))
+		{
+			continue;
+		}
+		// Every dependency must have a confirmed result; the host fills the
+		// exact version from that record.
+		let mut ready = true;
+		for dependency in &mut task.dependencies {
+			let Some(confirmed) = state
+				.results
+				.iter()
+				.find(|record| record.matches(dependency))
+			else {
+				ready = false;
+				break;
+			};
+			dependency.version = Some(confirmed.version);
+		}
+		if !ready {
+			continue;
+		}
+		operations.push(Operation::Append { task });
+	}
+	if operations.is_empty() {
+		return Ok(json!({"revision": state.plan.revision, "violations": []}));
+	}
+	let change = Change {
+		revision: state.plan.revision,
+		operations,
+	};
+	let mut input = json!({"document": serde_json::to_string(&change)?});
+	let mut instructions = serde_json::Map::new();
+	for task in &playbook.tasks {
+		let written = playbook.seat_instructions(&task.id);
+		if !written.is_empty() {
+			instructions.insert(task.id.clone(), json!(written));
+		}
+	}
+	if !instructions.is_empty() {
+		input["playbook_instructions"] = Value::Object(instructions);
+	}
+	apply_next_group(
+		access,
+		f,
+		run,
+		input,
+		&format!("{key}:{}", state.plan.revision),
+		ApplyOrigin::Host,
+	)
+	.await
+}
+
+/// The Playbooks object the Graph View and the Kanban card read (contract
+/// section 8): how the Thread uses them, their names, the host-derived
+/// departures, the Open Seats the plan filled, and the Playbook Tasks that are
+/// not committed yet. `null` when the Thread uses no Playbook.
+pub(crate) async fn playbooks_view(
+	access: &mut Access,
+	thread: Uuid,
+	plan: &ActivePlan,
+	root_open: bool,
+) -> Result<Value> {
+	let choice = super::choice(access, thread).await?;
+	let super::PlaybookChoice::Chosen(record) = choice else {
+		return Ok(Value::Null);
+	};
+	let mut books = Vec::new();
+	let mut items = Vec::new();
+	for reference in &record.items {
+		match super::playbook_document(access, reference).await {
+			Ok((entry, playbook)) => {
+				items.push(json!({
+					"id": reference.id,
+					"version": reference.version,
+					"name": entry.name.get("en").cloned().unwrap_or_default(),
+				}));
+				books.push((reference.clone(), playbook));
+			}
+			// A running Thread keeps its Card when its Playbook is no longer
+			// readable or approved; only the name and the departures go away.
+			Err(Error::Invalid(_)) => items.push(json!({
+				"id": reference.id,
+				"version": reference.version,
+				"name": "",
+			})),
+			Err(error) => return Err(error),
+		}
+	}
+	let mut declared = BTreeSet::new();
+	for key in record.reasons.keys() {
+		if key == "left_as_written" || key.starts_with("task_removed:") {
+			declared.insert(key.clone());
+		}
+	}
+	let report = aidash_domain::playbook::departures(&books, plan, &declared, &record.reasons);
+	// The wire carries the filled seat's kind and chosen definition, which the
+	// report leaves as one string.
+	let mut filled = Vec::new();
+	for seat in &report.seat_filled {
+		let Some((task, seat_id)) = seat
+			.key
+			.strip_prefix("seat_filled:")
+			.and_then(|rest| rest.split_once('/'))
+		else {
+			continue;
+		};
+		let chosen = entry_for(plan, &seat.playbook, task)
+			.and_then(|entry| {
+				entry
+					.task
+					.topology
+					.as_ref()?
+					.participants
+					.iter()
+					.find(|participant| participant.id() == seat_id)
+			})
+			.map(|participant| match participant {
+				topology::Participant::Agent { agent, .. } => {
+					json!({"kind": "agent", "ref": agent})
+				}
+				topology::Participant::ExternalAgent { external_agent, .. } => {
+					json!({"kind": "external_agent", "ref": external_agent})
+				}
+				topology::Participant::Person { person, .. } => {
+					json!({"kind": "person", "ref": person})
+				}
+				topology::Participant::Node { node, .. } => {
+					json!({"kind": "node", "ref": node})
+				}
+			})
+			.unwrap_or_else(|| json!({"kind": "", "ref": seat.definition}));
+		filled.push(json!({
+			"key": seat.key.clone(),
+			"playbook": {"id": seat.playbook.id.clone(), "version": seat.playbook.version.clone()},
+			"description": seat.description.clone(),
+			"seat": chosen,
+		}));
+	}
+	let mut tasks = Vec::new();
+	for (reference, playbook) in &books {
+		for task in &playbook.tasks {
+			if entry_for(plan, reference, &task.id).is_some() {
+				continue;
+			}
+			let removed = record
+				.reasons
+				.contains_key(&format!("task_removed:{}.{}", reference.id, task.id))
+				|| record
+					.reasons
+					.contains_key(&format!("task_removed:{}", task.id));
+			if removed {
+				continue;
+			}
+			tasks.push(json!({
+				"playbook": {"id": reference.id.clone(), "version": reference.version.clone()},
+				"task": task.id.clone(),
+				"status": if root_open { "not_started" } else { "left_out" },
+			}));
+		}
+	}
+	Ok(json!({
+		"use": record.r#use.as_str(),
+		"items": items,
+		"departures": report.departures,
+		"seat_filled": filled,
+		"tasks": tasks,
+	}))
+}
+
+/// The plan entry a Playbook Task committed under: its own id with one
+/// Playbook, or `<playbook id>.<task id>` always (contract section 3).
+fn entry_for<'a>(
+	plan: &'a ActivePlan,
+	playbook: &EntityRef,
+	task: &str,
+) -> Option<&'a topology::task_plan::PlanEntry> {
+	plan.entries
+		.get(task)
+		.or_else(|| plan.entries.get(&format!("{}.{}", playbook.id, task)))
+}
+
+/// The Playbooks object for a Card or a plan snapshot, read from the Thread.
+pub(crate) async fn playbooks(access: &mut Access, thread: Uuid, root_open: bool) -> Result<Value> {
+	let state = read(&mut **access.tx, thread).await?;
+	playbooks_view(access, thread, &state.plan, root_open).await
 }
 
 fn setup_wait_id(card: Uuid) -> Uuid {

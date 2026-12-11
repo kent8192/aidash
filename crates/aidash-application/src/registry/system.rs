@@ -812,7 +812,15 @@ pub async fn seed(
 			Err(crate::Error::NotFound(_)) => {}
 			Err(error) => return Err(error),
 		}
-		scope.insert_definition(&entry).await?;
+		if let Err(error) = scope.insert_definition(&entry).await {
+			tracing::error!(
+				%error,
+				id = %entry.id,
+				version = %entry.version,
+				"system declaration refused"
+			);
+			return Err(error);
+		}
 	}
 	Ok(())
 }

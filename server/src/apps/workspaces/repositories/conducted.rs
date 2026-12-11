@@ -388,6 +388,10 @@ pub(crate) async fn settle_pending(
 pub(crate) struct RequestContext {
 	pub references: Vec<Reference>,
 	pub playbooks: Option<serde_json::Value>,
+	/// The Playbooks' whole documents in the reference envelope, for the
+	/// Conductor's first input (contract section 3). Filled by the worker, not
+	/// by this repository read.
+	pub playbook_envelopes: Option<serde_json::Value>,
 }
 
 /// Supply the requester's captured context and team choice to the Conductor.
@@ -409,6 +413,7 @@ pub(crate) async fn request_context(access: &mut Access, thread: Uuid) -> Result
 	Ok(RequestContext {
 		references: serde_json::from_value(row.try_get("reference_snapshots")?)?,
 		playbooks: row.try_get("playbooks")?,
+		playbook_envelopes: None,
 	})
 }
 
