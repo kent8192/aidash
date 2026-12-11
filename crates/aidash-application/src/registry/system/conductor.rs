@@ -122,9 +122,13 @@ mod tests {
 	#[test]
 	fn page_reading_is_deferred_and_the_existing_guide_stays_resident() {
 		let [guide, agent] = definitions("aidash://test").unwrap();
+		let text = guide.config["instructions"].as_str().unwrap();
+		assert_eq!(text, include_str!("conducting-guide-0.1.5.txt"));
+		assert!(text.contains("### How to write each example with Threads"));
 		assert_eq!(
-			guide.config["instructions"],
-			include_str!("conducting-guide-0.1.5.txt")
+			text.matches("| Task | Example structure and Participant count | Why it fits |")
+				.count(),
+			2
 		);
 		assert_eq!(agent.config["exposure"]["version"], "deferred@1");
 		assert_eq!(agent.config["bindings"][0]["exposure"], "eager");

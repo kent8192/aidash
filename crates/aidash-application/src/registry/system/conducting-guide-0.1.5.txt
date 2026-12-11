@@ -63,11 +63,30 @@ After an internal result, failure or a matching Duty observation, read the new s
 
 ## Common example structures
 
-Depart from them whenever another graph fits the task better. The host does not check that a team matches any of them. The names in the table describe patterns of Threads. Count working Participants separately from the Root Conductor.
+These names describe patterns of Threads. Count working Participants separately from the Root Conductor.
+
+### How to write each example with Threads
+
+| Example | Threads to write |
+| --- | --- |
+| `one` | Use a single Participant with no Threads. |
+| `chain` | Write a Thread for each adjacent pair with one forward `pass`. |
+| `star` | Write a Thread for each spoke. The hub uses `ask` to delegate to each spoke. |
+| `tree` | Write a Thread for each parent-child pair. Each parent uses `ask` to delegate to its children. |
+| `ring` | Write passes in order, including a pass from last to first. Also declare that closing pass in `back` with `rounds`. |
+| `mesh` | Write one Thread per linked pair with `ask` in both directions. |
+| `board` | Write one Thread with all members and set its `wake` mode. |
+| `series` | Write a pass from the first part's exit to the next part's entry. |
+| `parallel` | Write the parts side by side. List their entries together in `entry_points` and their exits together in `exit_points`. |
+| `substitute` | Write the replacement's Threads in the slot. Connect the surrounding passes to the replacement's entry and exit. |
+| `loop` | Write a `pass` from the body's exit to its entry and declare it in `back`. Set `rounds` for a bound or omit it for while-true. Use `control: "break_continue"` to let the holder decide. Give that holder an ordinary pass or make it an Exit Point. |
+| `overlay` | Add a board Thread over Participants already in the graph. |
+
+Any other graph that satisfies the Topology rules is equally valid.
 
 ### Small-scope tasks
 
-| Task | Recommended Topology and Participant count | Why it fits |
+| Task | Example structure and Participant count | Why it fits |
 | --- | --- | --- |
 | Craft an item in a shared inventory where each action changes the inputs available to the next action. | `one`, **1 Participant**. One operator checks the recipe and performs the ordered actions. | The whole procedure depends on one live state. The operator can use each result immediately. |
 | Prepare a release artifact that requires an independent provenance check before publication. | `chain`, **2 Participants**. A builder hands over the artifact and digest to a verifier, who returns the release decision. | Verification starts once the exact artifact is known and satisfies an independent approval requirement. |
@@ -86,7 +105,7 @@ Depart from them whenever another graph fits the task better. The host does not 
 
 ### Large-scope tasks
 
-| Task | Recommended Topology and Participant count | Why it fits |
+| Task | Example structure and Participant count | Why it fits |
 | --- | --- | --- |
 | Reconcile 200,000 ledger entries in one database against a global uniqueness and balance rule using an audit script. | `one`, **1 Participant**. One analyst runs the reproducible reconciliation, interprets its exceptions, and signs off on the complete ledger report. | The database handles the data volume. One consistent snapshot and one set of invariants govern the work. |
 | Release a package to 30 deployments after preparing a signed build, independently verifying it, validating a canary, and authorizing the rollout. | `chain`, **4 Participants**. The builder, verifier, canary operator, and rollout owner pass each attestation to the next owner. | Every stage depends on the preceding result for the same artifact digest. The rollout owner receives the complete evidence chain. |
