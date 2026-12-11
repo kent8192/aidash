@@ -31,6 +31,8 @@ ADDITIONS = {
     ("GET", "/api/threads/{id}/topology/history"): ("thread-topology-history", "workspaces/management"),
     ("POST", "/api/threads/{id}/topology/requests"): ("thread-topology-request", "workspaces/management"),
     ("POST", "/api/threads/{id}/topology/drafts"): ("thread-topology-save", "workspaces/management"),
+    ("POST", "/api/threads/{id}/drafts"): ("thread-playbook-draft", "workspaces/management"),
+    ("POST", "/api/registry/playbooks/import"): ("registry-playbook-import", "registry/management"),
     ("GET", "/api/threads/{id}/topology"): ("thread-topology", "workspaces/management"),
     ("POST", "/api/tenants/{tenant}/configurator/threads"): ("tenant-configurator-thread", "execution_settings"),
     ("GET", "/api/tenants/{tenant}/conductor-model"): ("tenant-conductor-model", "execution_settings"),

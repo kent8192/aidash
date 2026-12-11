@@ -80,6 +80,22 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	)?;
 	contracts.request::<_, RegistryContractsEntry>(document, views::management::registry_create)?;
 	contracts.idempotency(document, views::management::registry_create)?;
+	contracts.request::<_, super::contracts::PlaybookFile>(
+		document,
+		views::management::import_playbook,
+	)?;
+	contracts.response::<_, RegistryCreateResult>(
+		document,
+		views::management::import_playbook,
+		200,
+		"application/json",
+	)?;
+	contracts.response::<_, super::contracts::PlaybookRefusal>(
+		document,
+		views::management::import_playbook,
+		400,
+		"application/json",
+	)?;
 	contracts.response::<_, McpToolHint>(
 		document,
 		views::management::mcp_tool_hint,

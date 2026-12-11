@@ -248,6 +248,26 @@ fn openapi_distinguishes_input_defaults_from_serialized_responses(document: Valu
 	assert!(thread_input["playbook_use"].is_object());
 	let recall = &document["paths"]["/api/marketplace/packages/{key}/recall"]["post"];
 	assert_eq!(recall["operationId"], "marketplace-playbook-recall");
+	let draft = &document["paths"]["/api/threads/{id}/drafts"]["post"];
+	assert_eq!(draft["operationId"], "thread-playbook-draft");
+	assert_eq!(
+		draft["responses"]["202"]["content"]["application/json"]["schema"]["$ref"],
+		"#/components/schemas/DraftPending"
+	);
+	assert_eq!(
+		draft["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+		"#/components/schemas/RegistryCreateResult"
+	);
+	let import = &document["paths"]["/api/registry/playbooks/import"]["post"];
+	assert_eq!(import["operationId"], "registry-playbook-import");
+	assert_eq!(
+		document["components"]["schemas"]["Request_PlaybookTeam"]["properties"]["shape"]["$ref"],
+		"#/components/schemas/Request_Shape"
+	);
+	assert_eq!(
+		import["responses"]["400"]["content"]["application/json"]["schema"]["$ref"],
+		"#/components/schemas/PlaybookRefusal"
+	);
 	assert_eq!(
 		recall["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
 		"#/components/schemas/MarketplacePlaybookRecall"
