@@ -100,12 +100,15 @@ async fn credential(fixture: &EndpointFixture, tenant: &str, subject: &str) -> A
 }
 
 fn topology(agent: &str) -> Value {
-	json!({"id":"fixture-team","version":"1.0.0","kind":"topology","name":{"en":"Fixture team"},
-	"description":{"en":"Acceptance"},"schema":{},"config":{
+	let team: aidash_domain::topology::Topology = serde_json::from_value(json!({
 		"participants":[{"id":"worker","agent":agent,"why":"the acceptance test"}],
 		"shape":{"one":"worker","why":"the acceptance test"},"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"the acceptance test"
-	}})
+	}))
+	.unwrap();
+	let playbook = aidash_domain::playbook::Playbook::from_topology(&team, "Acceptance");
+	json!({"id":"fixture-team","version":"1.0.0","kind":"playbook","name":{"en":"Fixture team"},
+	"description":{"en":"Acceptance"},"schema":{},"config":playbook})
 }
 fn model(id: &str) -> Value {
 	json!({"id":id,"version":"1.0.0","kind":"model","name":{"en":id},"description":{"en":"Acceptance"},"schema":{},
@@ -305,7 +308,8 @@ async fn a_tenant_registers_approves_and_runs_its_own_agent_without_a_deployment
 			"/api/threads",
 			&json!({
 				"request":"Use my agent",
-				"saved_topology":{"id":"fixture-team","version":"1.0.0"},
+				"playbooks":[{"id":"fixture-team","version":"1.0.0"}],
+				"playbook_use":"as_written",
 				"task_model":{"model":{"id":"model","version":"1.0.0"}}
 			}),
 			"json",
@@ -1832,4 +1836,95 @@ async fn builtin_agents_start_on_a_128k_task_model_without_agent_approval(
 		assert!(cost < 128_000, "{id}: {cost}");
 		assert!(headroom > 0, "{id}");
 	}
+}
+
+/// One Task whose team is a single recommended Agent seat.
+fn one_task_playbook(seat: Value) -> Value {
+	json!({
+		"description": "Turn a report into a checked summary.",
+		"tasks": [{
+			"id": "main",
+			"deliverable": "A checked summary.",
+			"completion_criteria": "The summary cites every claim.",
+			"topology": {
+				"participants": [seat],
+				"shape": {"one": "worker", "why": "One Agent writes the summary."},
+				"threads": [],
+				"entry_points": ["worker"],
+				"exit_points": ["worker"],
+				"why_entry_exit": "The Agent writes and returns the summary."
+			}
+		}]
+	})
+}
+
+fn playbook_entry(id: &str, config: Value) -> Value {
+	json!({"id":id,"version":"1.0.0","kind":"playbook","name":{"en":id},
+		"description":{"en":"A Playbook"},"schema":{},"config":config})
+}
+
+/// A Playbook is a decoded document; the Registry refuses one that breaks its
+/// own rules and returns every violation with its path (#1497, contract §7).
+#[rstest]
+#[tokio::test]
+async fn the_registry_refuses_an_invalid_playbook_with_its_violations(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	// An either-kind seat may not name a recommendation.
+	let config = one_task_playbook(json!({
+		"id": "worker", "kind": "any", "ref": "helper@1.1.0", "why": "Writes the summary."
+	}));
+
+	// Act
+	let (status, body) = register(&owner, &playbook_entry("bad-playbook", config)).await;
+
+	// Assert
+	assert_eq!(status, 400, "{body}");
+	let violations = body["violations"]
+		.as_array()
+		.unwrap_or_else(|| panic!("the refusal lists its violations: {body}"));
+	let violation = violations
+		.iter()
+		.find(|violation| violation["code"] == "any_seat_filled")
+		.unwrap_or_else(|| panic!("any_seat_filled is listed: {body}"));
+	assert_eq!(
+		violation["path"],
+		"/tasks/main/topology/participants/worker/ref"
+	);
+	assert_eq!(violation["rule"], "form");
+	assert!(
+		violation["message"].as_str().unwrap().contains("Open Seat"),
+		"{violation}"
+	);
+}
+
+/// A valid Playbook is stored under the `playbook` kind (#1497, contract §2).
+#[rstest]
+#[tokio::test]
+async fn the_registry_accepts_a_valid_playbook(#[future] endpoint: EndpointFixture) {
+	// Arrange
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	let config = one_task_playbook(json!({
+		"id": "worker", "kind": "agent", "ref": "helper@1.1.0", "why": "Writes the summary."
+	}));
+
+	// Act
+	let (status, body) = register(&owner, &playbook_entry("good-playbook", config)).await;
+
+	// Assert
+	assert_eq!(status, 200, "{body}");
+	let listed = assert_json(
+		owner
+			.get("/api/registry?kind=playbook&query=checked%20summary")
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_eq!(listed[0]["id"], "good-playbook", "{listed}");
 }

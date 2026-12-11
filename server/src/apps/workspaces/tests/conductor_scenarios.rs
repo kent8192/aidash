@@ -20,6 +20,8 @@ use uuid::Uuid;
 // module so it reuses this harness (`super::Scenario`, `super::call`, ...).
 #[path = "conductor_e2e/duty_handoff.rs"]
 mod duty_handoff;
+#[path = "conductor_e2e/playbooks.rs"]
+mod playbooks;
 #[path = "conductor_e2e/scaling.rs"]
 mod scaling;
 #[path = "conductor_e2e/stop_recovery.rs"]
@@ -32,6 +34,8 @@ enum Start {
 	Configurator,
 	Requester(Value),
 	Conductor(Value),
+	/// A Playbook chosen at start with `playbook_use: adapted`.
+	Adapted(Value),
 }
 
 struct Scenario {
@@ -335,26 +339,38 @@ impl Scenario {
 		} else {
 			start["task_model"] = model;
 		}
-		if let Start::Requester(doc) | Start::Conductor(doc) = &topology {
+		if let Start::Requester(doc) | Start::Conductor(doc) | Start::Adapted(doc) = &topology {
 			let picked = matches!(topology, Start::Requester(_));
+			let adapted = matches!(topology, Start::Adapted(_));
 			let reference = json!({"id":"report-team","version":"1.0.0"});
-			let entry = json!({"id":"report-team","version":"1.0.0","kind":"topology","name":{"en":"Review"},
-				"description":{"en":"Check a report"},"config":doc});
+			let team: aidash_domain::topology::Topology =
+				serde_json::from_value(doc.clone()).unwrap();
+			let playbook =
+				aidash_domain::playbook::Playbook::from_topology(&team, "Check a report");
+			let entry = json!({"id":"report-team","version":"1.0.0","kind":"playbook","name":{"en":"Review"},
+				"description":{"en":"Check a report"},"config":playbook});
 			let (status, registered) = common::post(&app, &token, "/api/registry", entry).await;
 			assert_eq!(status, 200, "{registered}");
-			start["saved_topology"] = reference.clone();
-			let (status, denied) = common::post(&app, &token, "/api/threads", start.clone()).await;
-			assert_eq!(status, 403, "{denied}");
+			if picked || adapted {
+				start["playbooks"] = json!([reference.clone()]);
+				start["playbook_use"] = json!(if picked { "as_written" } else { "adapted" });
+			}
+			if picked {
+				let (status, denied) =
+					common::post(&app, &token, "/api/threads", start.clone()).await;
+				assert_eq!(status, 400, "{denied}");
+				assert!(
+					denied.to_string().contains("is not approved"),
+					"the refusal names the reason: {denied}"
+				);
+			}
 			let (status, approved) = common::post(&app,&token,"/api/authorization/acme/catalog/approvals",
 				json!({"node":node.node,"approvals":[{"entry":reference,"expected_revision":0,"enabled":true}]})).await;
 			assert_eq!(status, 200, "{approved}");
 			let (status, found) =
-				common::get(&app, &token, "/api/registry?kind=topology&query=standard").await;
+				common::get(&app, &token, "/api/registry?kind=playbook&query=report").await;
 			assert_eq!(status, 200, "{found}");
 			assert_eq!(found[0]["id"], "report-team");
-			if !picked {
-				start.as_object_mut().unwrap().remove("saved_topology");
-			}
 		}
 		let (status, opened) = if matches!(topology, Start::Configurator) {
 			let admin = common::BrowserMapping::new(&runtime, "acme", "alice").await;
@@ -4227,8 +4243,11 @@ async fn saved_team(fixture: &common::ApplicationFixture) -> SavedTeam {
 	duty_document["exit_points"] = duty_document["entry_points"].clone();
 	let reference = json!({"id":"duty-team","version":"1.0.0"});
 	let node = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
-	let entry = json!({"id":"duty-team","version":"1.0.0","kind":"topology",
-		"name":{"en":"Duty team"},"description":{"en":"Two checks"},"config":duty_document});
+	let team: aidash_domain::topology::Topology =
+		serde_json::from_value(duty_document.clone()).unwrap();
+	let playbook = aidash_domain::playbook::Playbook::from_topology(&team, "Two checks");
+	let entry = json!({"id":"duty-team","version":"1.0.0","kind":"playbook",
+		"name":{"en":"Duty team"},"description":{"en":"Two checks"},"config":playbook});
 	let (status, registered) = common::post(&app, &token, "/api/registry", entry).await;
 	assert_eq!(status, 200, "{registered}");
 	let (status, approved) = common::post(
@@ -4278,7 +4297,7 @@ impl SavedTeam {
 			&self.token,
 			"PATCH",
 			&format!("/api/duties/{id}"),
-			json!({"saved_topology":self.reference,
+			json!({"playbook":self.reference,
 				"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
 		)
 		.await;

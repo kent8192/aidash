@@ -4162,13 +4162,16 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 		"exit_points":["lead","final"],
 		"why_entry_exit":"Lead opens and closes, Final also closes"
 	});
+	let board_team: aidash_domain::topology::Topology = serde_json::from_value(board_doc).unwrap();
+	let board_playbook =
+		aidash_domain::playbook::Playbook::from_topology(&board_team, "Board team");
 	c.f.registry
 		.register(
 			&tenant,
 			serde_json::from_value(json!({
-				"id": board_id, "version": "1.0.0", "kind": "topology",
+				"id": board_id, "version": "1.0.0", "kind": "playbook",
 				"name": {"en": "Board team"}, "description": {"en": "Board team"},
-				"config": board_doc
+				"config": board_playbook
 			}))
 			.unwrap(),
 		)

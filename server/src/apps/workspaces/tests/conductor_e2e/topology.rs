@@ -976,7 +976,7 @@ async fn the_conductor_cannot_replace_the_topology_the_requester_chose(
 	.await;
 	scenario.until(RunPhase::Waiting).await;
 	assert!(
-		result_of(&scenario, 0).contains("The requester already chose this Thread's Topology."),
+		result_of(&scenario, 0).contains("The requester already chose this Thread's Playbook."),
 		"{}",
 		result_of(&scenario, 0)
 	);

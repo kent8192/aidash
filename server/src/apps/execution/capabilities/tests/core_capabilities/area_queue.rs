@@ -101,7 +101,11 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 		"shape":{"parallel":entries.map(|id| json!({"one":id,"why":"Independent check"})),"why":"Compare independent results"},
 		"threads":[],"entry_points":entries,"exit_points":entries,"why_entry_exit":"Review CI changes"
 	});
-	let (status,registered) = request(&c.app,&c.token,"POST","/api/registry",json!({"id":"ci-team","version":"1.0.0","kind":"topology","name":{"en":"CI team"},"description":{"en":"Review CI"},"config":document})).await;
+	let playbook_topology: aidash_domain::topology::Topology =
+		serde_json::from_value(document.clone()).unwrap();
+	let playbook =
+		aidash_domain::playbook::Playbook::from_topology(&playbook_topology, "Review CI");
+	let (status,registered) = request(&c.app,&c.token,"POST","/api/registry",json!({"id":"ci-team","version":"1.0.0","kind":"playbook","name":{"en":"CI team"},"description":{"en":"Review CI"},"config":playbook})).await;
 	assert_eq!(status, 200, "{registered}");
 	let (status, approved) = request(
 		&c.app,
@@ -117,12 +121,12 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 		&c.token,
 		"PATCH",
 		&format!("/api/duties/{id}"),
-		json!({"saved_topology":reference,"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
+		json!({"playbook":reference,"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{updated}");
 	assert!(updated["agent"].is_null());
-	assert_eq!(updated["saved_topology"], reference);
+	assert_eq!(updated["playbook"], reference);
 	// Act: the Duty is run again while its Task sleeps.
 	let (status, second) = request(
 		&c.app,

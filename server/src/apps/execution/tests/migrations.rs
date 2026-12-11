@@ -20,7 +20,7 @@ mod postgres;
 use postgres::postgres_container;
 use reinhardt::test::testcontainers::{ContainerAsync, GenericImage};
 use rstest::{fixture, rstest};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::{
 	collections::{BTreeMap, BTreeSet},
@@ -205,6 +205,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0094_task_work_queue_item"),
 	("workspaces", "0095_drop_unreadable_topologies"),
 	("workspaces", "0096_external_agent_findings_requirements"),
+	("workspaces", "0097_playbooks"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -407,6 +408,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0094_task_work_queue_item"),
 	("workspaces", "0095_drop_unreadable_topologies"),
 	("workspaces", "0096_external_agent_findings_requirements"),
+	("workspaces", "0097_playbooks"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -562,6 +564,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0094_task_work_queue_item"),
 	("workspaces", "0095_drop_unreadable_topologies"),
 	("workspaces", "0096_external_agent_findings_requirements"),
+	("workspaces", "0097_playbooks"),
 	("workspaces", "0074_task_outcome"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
@@ -624,6 +627,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0094_task_work_queue_item"),
 	("workspaces", "0095_drop_unreadable_topologies"),
 	("workspaces", "0096_external_agent_findings_requirements"),
+	("workspaces", "0097_playbooks"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
@@ -829,17 +833,14 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0118_external_agent_descriptor"]);
+	assert_eq!(head("registry"), ["0120_playbooks_state"]);
 	assert_eq!(head("identity"), ["0135_topology_max_rounds"]);
 	assert_eq!(head("execution"), ["0253_inference_attempt_throttle"]);
 	assert_eq!(
 		head("knowledge"),
 		["0073_merge_topology_and_memory_learning"]
 	);
-	assert_eq!(
-		head("workspaces"),
-		["0096_external_agent_findings_requirements"]
-	);
+	assert_eq!(head("workspaces"), ["0097_playbooks"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
@@ -851,7 +852,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		167
+		168
 	);
 	let tables = migrations
 		.iter()
@@ -1253,6 +1254,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0094_task_work_queue_item"),
 			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0096_external_agent_findings_requirements"),
+			("workspaces", "0097_playbooks"),
 			("workspaces", "0074_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
@@ -1543,10 +1545,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"workspaces".to_owned(),
-			"0096_external_agent_findings_requirements".to_owned()
-		)]
+		vec![("workspaces".to_owned(), "0097_playbooks".to_owned())]
 	);
 	assert_eq!(generated.operations.len(), 1);
 	let reinhardt::db::migrations::Operation::AlterColumn {
@@ -1895,7 +1894,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		167
+		168
 	);
 }
 
@@ -2080,7 +2079,7 @@ fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
 		.incoming_admission(None)
 		.topology(None)
 		.task_plan(None)
-		.saved_topology(None)
+		.playbooks(None)
 		.reference_snapshots(None)
 		.finish()
 }
@@ -3273,6 +3272,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0094_task_work_queue_item"),
 			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0096_external_agent_findings_requirements"),
+			("workspaces", "0097_playbooks"),
 			("workspaces", "0074_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
@@ -6096,6 +6096,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0094_task_work_queue_item"),
 	("workspaces", "0095_drop_unreadable_topologies"),
 	("workspaces", "0096_external_agent_findings_requirements"),
+	("workspaces", "0097_playbooks"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -6178,6 +6179,8 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0108_memory_query_descriptors"),
 	("registry", "0117_merge_topology_and_memory_queries"),
 	("registry", "0118_external_agent_descriptor"),
+	("registry", "0119_playbooks"),
+	("registry", "0120_playbooks_state"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -6904,6 +6907,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0094_task_work_queue_item"),
 			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0096_external_agent_findings_requirements"),
+			("workspaces", "0097_playbooks"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -7105,6 +7109,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0094_task_work_queue_item"),
 			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0096_external_agent_findings_requirements"),
+			("workspaces", "0097_playbooks"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -7314,6 +7319,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0094_task_work_queue_item"),
 			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0096_external_agent_findings_requirements"),
+			("workspaces", "0097_playbooks"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -7484,6 +7490,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0094_task_work_queue_item"),
 			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0096_external_agent_findings_requirements"),
+			("workspaces", "0097_playbooks"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -9858,4 +9865,160 @@ async fn unreadable_topologies_are_dropped(#[future] fresh_database: MigrationFi
 	let kept: BTreeMap<_, _> = kept.into_iter().collect();
 	assert!(!kept[&old], "the old document is dropped");
 	assert!(kept[&current], "a current document is kept");
+}
+
+/// A saved Topology row and a Thread that named it become a one-Task Playbook
+/// and the Thread's `playbooks` record (#1497, ADR 0205). The Tenant
+/// Configurator keeps its fixed value.
+#[rstest]
+#[tokio::test]
+async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: MigrationFixture) {
+	// Arrange: migrate before the Playbook history and seed the old shape.
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[
+			("registry", "0119_playbooks"),
+			("registry", "0120_playbooks_state"),
+			("workspaces", "0097_playbooks"),
+		])
+		.await;
+	let tenant = "playbook-migration";
+	fixture.tenant_root(tenant).await;
+	let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+	let scratch = fixture.scratch_space(tenant).await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let topology = json!({
+		"participants": [
+			{"id": "writer", "agent": "research@1.0.0", "why": "Write one Skill per book."},
+			{"id": "checker", "agent": "research@1.0.0", "why": "Check the Skill."}
+		],
+		"shape": {"parallel": {"queue": "books", "body": {"one": "writer", "why": "One book at a time"}}, "why": "Books are independent"},
+		"threads": [{"id": "check", "participants": ["writer", "checker"], "writers": ["writer", "checker"], "ask": [["writer", "checker"]], "pass": [], "why": "Check after writing"}],
+		"entry_points": ["writer"], "exit_points": ["checker"],
+		"why_entry_exit": "The writer starts, the checker returns",
+		"load_balancing": [{
+			"queue": "books", "source": {"items": ["one.pdf"]},
+			"scaling": {"mode": "dynamic", "max_concurrency": 2, "why_limit": "Two at once"},
+			"completion_criteria": "Every book has a Skill", "why": "One item per book"
+		}]
+	});
+	let entry = json!({
+		"id": "books-to-skills",
+		"version": "1.0.0",
+		"kind": "topology",
+		"name": {"en": "Books to Skills"},
+		"description": {"en": "Turn books into Skills"},
+		"config": topology
+	});
+	{
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
+		sqlx::query(
+			"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ($1,'books-to-skills','1.0.0','topology',$2)",
+		)
+		.bind(tenant)
+		.bind(&entry)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let reference = json!({"id": "books-to-skills", "version": "1.0.0"});
+	let chosen = Uuid::new_v4();
+	let configurator = Uuid::new_v4();
+	for (id, choice) in [
+		(chosen, reference.clone()),
+		(configurator, json!("tenant_configurator")),
+	] {
+		let insert = Query::insert()
+			.into_table(Alias::new("threads"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"node",
+					"title",
+					"revision",
+					"scratch_space_id",
+					"created_by",
+					"saved_topology",
+				]
+				.map(Alias::new),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				id.into(),
+				tenant.into(),
+				node.clone().into(),
+				"Card".into(),
+				0_i64.into(),
+				scratch.into(),
+				"alice".into(),
+				choice.into(),
+			])
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&insert).execute(&pool).await.unwrap();
+	}
+
+	// Act
+	fixture.migrate_excluding(&[]).await;
+
+	// Assert: the definition is a one-Task Playbook in both the column and the
+	// stored document, and no Work Queue source or person ceiling survives.
+	let (kind, metadata): (String, Value) = sqlx::query_as(
+		"SELECT kind, metadata FROM registry WHERE tenant = $1 AND id = 'books-to-skills'",
+	)
+	.bind(tenant)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(kind, "playbook");
+	assert_eq!(metadata["kind"], "playbook");
+	let config = &metadata["config"];
+	assert_eq!(config["description"], "Turn books into Skills");
+	assert_eq!(config["tasks"].as_array().unwrap().len(), 1);
+	let task = &config["tasks"][0];
+	assert_eq!(task["id"], "main");
+	assert_eq!(task["topology"]["entry_points"], json!(["writer"]));
+	assert_eq!(task["topology"]["exit_points"], json!(["checker"]));
+	assert_eq!(
+		task["topology"]["participants"][0],
+		json!({"id": "writer", "kind": "agent", "ref": "research@1.0.0", "why": "Write one Skill per book."})
+	);
+	let queue = &task["topology"]["load_balancing"][0];
+	assert_eq!(queue["queue"], "books");
+	assert!(queue.get("source").is_none(), "the queue source is dropped");
+	assert_eq!(
+		queue["scaling"],
+		json!({"mode": "dynamic"}),
+		"the person-owned ceiling is dropped"
+	);
+
+	// Assert: the Thread records the choice, and the Configurator keeps its
+	// fixed bare string.
+	let playbooks: Vec<(Uuid, Value)> =
+		sqlx::query_as("SELECT id, playbooks FROM threads WHERE tenant = $1 AND id = ANY($2)")
+			.bind(tenant)
+			.bind(vec![chosen, configurator])
+			.fetch_all(&pool)
+			.await
+			.unwrap();
+	let playbooks: BTreeMap<_, _> = playbooks.into_iter().collect();
+	assert_eq!(
+		playbooks[&chosen],
+		json!({"use": "as_written", "items": [reference]})
+	);
+	assert_eq!(playbooks[&configurator], json!("tenant_configurator"));
+
+	// Assert: the old columns are gone and the Duty's new name is in place.
+	let columns: Vec<String> = sqlx::query_scalar(
+		"SELECT column_name::text FROM information_schema.columns \
+		 WHERE table_name IN ('threads','duties') \
+		 AND column_name IN ('saved_topology','playbooks','playbook') \
+		 ORDER BY column_name",
+	)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(columns, ["playbook", "playbooks"]);
 }
