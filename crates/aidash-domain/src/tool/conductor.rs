@@ -190,11 +190,15 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 	if agent == ID {
 		supports_version(version)
-			&& (tools_for(version).contains(&operation)
-				|| TASK_PLAN_TOOLS.contains(&operation)
-				|| (version == VERSION
-					&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
-						|| operation == crate::registry::bindings::SKILL_ASSET_READ)))
+			&& ((allows(operation)
+				// Each version keeps the tool set it was declared with.
+				&& if version == VERSION {
+					operation != "topology_search"
+				} else {
+					!matches!(operation, "playbook_search" | "playbook_read")
+				}) || (matches!(version, VERSION | TASK_PLAN_VERSION)
+				&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
+					|| operation == crate::registry::bindings::SKILL_ASSET_READ)))
 	} else {
 		!TOOLS.contains(&operation)
 			&& !LEGACY_TOOLS.contains(&operation)
@@ -215,7 +219,7 @@ pub fn permits_tool(
 	}
 	match descriptor.preinstalled_effect() {
 		Some(effect) => {
-			version == VERSION
+			matches!(version, VERSION | TASK_PLAN_VERSION)
 				&& descriptor.tier != super::providers::ToolTier::Provider
 				&& effect == super::ToolEffect::ReadOnly
 				&& contract.behavior.effect == super::ToolEffect::ReadOnly

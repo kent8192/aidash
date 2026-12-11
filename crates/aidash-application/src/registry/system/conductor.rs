@@ -69,7 +69,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	];
 	let mut exposure = ExposurePolicy::Legacy;
 	let mut plan_tools: &[&str] = &[];
-	if version == VERSION {
+	if matches!(version, VERSION | TASK_PLAN_VERSION) {
 		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
 			skill_bytes: 50_000,
 			..Default::default()
@@ -94,13 +94,9 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 		}
 		bindings.push(binding);
 	}
-	// A tool added after a pinned version did not exist in its default set, so
-	// it never appears in that version's removal list: the declaration bytes
-	// must stay exact (contract section 3 keeps 0.1.3/0.1.4 startable).
 	let removed: Vec<_> = exposure
 		.default_tools()
 		.into_iter()
-		.filter(|op| version == VERSION || !matches!(*op, "playbook_search" | "playbook_read"))
 		.filter(|op| !aidash_domain::tool::conductor::permits(ID, version, op))
 		.collect();
 	let mut agent = json!({"id":ID,"kind":"agent","version":version,
@@ -130,7 +126,7 @@ mod tests {
 				.as_str()
 				.unwrap()
 				.strip_suffix(include_str!("conducting-request-research.md")),
-			Some(include_str!("conducting-guide-0.1.4.txt"))
+			Some(include_str!("conducting-guide-0.1.5.txt"))
 		);
 		assert_eq!(agent.config["exposure"]["version"], "deferred@1");
 		assert_eq!(agent.config["bindings"][0]["exposure"], "eager");

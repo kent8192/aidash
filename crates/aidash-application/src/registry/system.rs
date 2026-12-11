@@ -32,6 +32,7 @@ pub fn install_subjects(
 		aidash_domain::identity::tenant_administration::default_agent_groups(bundle);
 	for (agent, version) in [
 		(conductor::ID, conductor::VERSION),
+		(conductor::ID, conductor::TASK_PLAN_VERSION),
 		(conductor::ID, conductor::TOPOLOGY_VERSION),
 	]
 	.into_iter()
@@ -77,6 +78,13 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.chain(NOTIFY_TOOLS.iter().copied())
 		.chain(aidash_domain::tool::configurator::TOOLS.iter().copied())
 		.chain(aidash_domain::tool::conductor::TOOLS.iter().copied())
+		// The pinned 0.1.3/0.1.4 Conductors still bind `topology_search`.
+		.chain(
+			aidash_domain::tool::conductor::LEGACY_TOOLS
+				.iter()
+				.copied()
+				.filter(|name| !aidash_domain::tool::conductor::TOOLS.contains(name)),
+		)
 		.chain(aidash_domain::tool::conductor::TASK_PLAN_TOOLS.iter().copied())
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
 		// versions pin them, so they stay declared with their original bytes.
@@ -598,6 +606,10 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 		node,
 		conductor::TOPOLOGY_VERSION,
 	)?);
+	declared.extend(conductor::definitions_for_version(
+		node,
+		conductor::TASK_PLAN_VERSION,
+	)?);
 	declared.extend(skills::definitions()?);
 	declared.push(tenant_default_embedding()?);
 	declared.push(aidash_domain::registry::bindings::source_defaults::workspace_observation()?);
@@ -769,6 +781,10 @@ pub async fn seed(
 		.chain(configurator::definitions(node)?)
 		.chain(agents::definitions(node)?)
 		.chain(conductor::definitions(node)?)
+		.chain(conductor::definitions_for_version(
+			node,
+			conductor::TASK_PLAN_VERSION,
+		)?)
 		.chain(conductor::definitions_for_version(
 			node,
 			conductor::TOPOLOGY_VERSION,
