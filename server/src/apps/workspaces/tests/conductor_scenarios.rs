@@ -1082,20 +1082,23 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		"each Participant dispatch retains the requester's budget attribution"
 	);
 	tx.commit().await.unwrap();
-	let mut document = board_team(&["worker", "peer", "reviewer"], "Updates");
-	document["entry_points"] = json!(["worker"]);
-	document["exit_points"] = json!(["worker"]);
-	document["participants"][1] =
-		json!({"id":"peer","node":"aidash://peer/brave-otter-k3m9q2xa","why":"External service"});
-	document["participants"][2] =
-		json!({"id":"reviewer","person":"requester","why":"Owns the request"});
-	// A person can write to the Board, but the shape has no ask edge into a person.
-	document["threads"][0]["ask"]
-		.as_array_mut()
-		.unwrap()
-		.retain(|edge| edge[1] != "reviewer");
+	let document = json!({
+		"participants":[
+			{"id":"worker","agent":"research@1.0.0","why":"Checks the report"},
+			{"id":"peer","node":"aidash://peer/brave-otter-k3m9q2xa","why":"External service"},
+			{"id":"reviewer","person":"requester","why":"Owns the request"}
+		],
+		"shape":{"star":{"hub":"worker","spokes":["peer","reviewer"]},"why":"Report review"},
+		"threads":[
+			{"id":"worker-peer","participants":["worker","peer"],"writers":["worker","peer"],
+			 "ask":[["worker","peer"]],"pass":[],"why":"Ask the external service"},
+			{"id":"worker-reviewer","participants":["worker","reviewer"],"writers":["worker","reviewer"],
+			 "ask":[],"pass":[],"why":"Share progress with the requester"}
+		],
+		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"The worker owns the review"
+	});
 	let links = std::collections::BTreeMap::from([
-		("room".into(), nested),
+		("worker-reviewer".into(), nested),
 		("removed".into(), Uuid::new_v4()),
 	]);
 	aidash_server::authorization::services::execution::testing::replace_projected_topology(
@@ -1109,12 +1112,12 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 	let projection = scenario.card().await;
 	assert_eq!(projection["participants"][2]["id"], "reviewer");
 	assert_eq!(projection["participants"][2]["open_questions"], 0);
-	assert_eq!(projection["thread_ids"], json!({"room":nested}));
+	assert_eq!(projection["thread_ids"], json!({"worker-reviewer":nested}));
 	assert_eq!(
 		projection["participants"][1],
 		json!({"id":"peer","state":"asleep","result":null})
 	);
-	let missing = std::collections::BTreeMap::from([("room".into(), Uuid::new_v4())]);
+	let missing = std::collections::BTreeMap::from([("worker-reviewer".into(), Uuid::new_v4())]);
 	aidash_server::authorization::services::execution::testing::replace_projected_topology(
 		&scenario.runtime,
 		scenario.thread,
