@@ -3,7 +3,7 @@ use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::{egress_tests::settings, tenant_roots};
 use aidash_application::egress::Admission;
 use aidash_domain::egress::{AllowedHosts, AnomalyRule, DailyBudget};
-use reinhardt::query::Expr;
+use reinhardt::query::{Expr, ExprTrait};
 
 async fn received_bytes(store: &Store, id: &ScopeId, day: NaiveDate, service: &str) -> i64 {
 	let mut tx = store
