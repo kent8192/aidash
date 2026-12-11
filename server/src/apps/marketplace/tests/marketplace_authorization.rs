@@ -1026,7 +1026,7 @@ async fn wait_for_lock(f: &Federation, schema: &str, pattern: &str) {
 		}
 		tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 	}
-	panic!("request did not reach its deterministic database barrier");
+	panic!("request did not reach its deterministic database barrier matching {pattern}");
 }
 
 #[rstest::rstest]
@@ -1318,9 +1318,9 @@ async fn revoked_authority_cannot_commit_a_waiting_installation(
 		&f,
 		&schema,
 		if authority == "credential" {
-			"%authorization_credentials%"
+			"%aidash_lock_credential(%"
 		} else {
-			"%authorization_bundles%"
+			"%aidash_lock_policy(%"
 		},
 	)
 	.await;
@@ -2417,7 +2417,7 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 			if dependency {
 				// Installation may carry approvals, so it holds the Tenant policy
 				// before the catalog row; withdrawal waits at that earlier lock.
-				"%authorization_bundles%"
+				"%aidash_lock_policy(%"
 			} else {
 				"%74003201%"
 			},

@@ -1204,6 +1204,10 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 	.unwrap();
 	stop.send(true).unwrap();
 	refresh.await.unwrap().unwrap();
+	let identities_before: i64 = sqlx::query_scalar("SELECT count(*) FROM dashboard_identities")
+		.fetch_one(federation.store.pool.fixture_driver())
+		.await
+		.unwrap();
 	for index in 0..205 {
 		sqlx::query(&insert_identity)
 			.bind(Uuid::new_v4())
@@ -1238,7 +1242,10 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 	)
 	.await;
 	assert_eq!(status, 200);
-	assert_eq!(second_page.as_array().unwrap().len(), 6);
+	assert_eq!(
+		second_page.as_array().unwrap().len(),
+		usize::try_from(identities_before).unwrap() + 5
+	);
 	let first_ids: std::collections::HashSet<_> = first_page
 		.as_array()
 		.unwrap()

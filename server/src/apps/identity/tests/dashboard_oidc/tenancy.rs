@@ -324,6 +324,8 @@ async fn deployment_administrators_create_tenants_under_assigned_names(
 			json!(["administrators"]),
 		),
 		(conductor::ID, conductor::VERSION, json!([])),
+		(conductor::ID, conductor::REGISTRY_VERSION, json!([])),
+		(conductor::ID, conductor::RESEARCH_VERSION, json!([])),
 		(conductor::ID, conductor::TOPOLOGY_VERSION, json!([])),
 	];
 	let members = builtin_agents::IDS.map(|id| (id, builtin_agents::VERSION, json!(["members"])));
