@@ -1024,7 +1024,7 @@ The ordered exchange inside one Workspace where a person requests work, answers 
 _Avoid_: conversation (starting one creates a Thread), chat, channel
 
 **Thread target**:
-The Agent or Node a person addresses when starting a Direct Thread. Work given to a Node starts as an open Root Task. A Conducted Thread has no target, and the Agent target goes at stage 3 of #1271, when a Thread starts from a Saved Topology instead.
+The Agent or Node a person addresses when starting a Direct Thread. Work given to a Node starts as an open Root Task. A Conducted Thread has no target, and the Agent target goes at stage 3 of #1271, when a Thread starts from a Playbook instead.
 _Avoid_: Cluster (a retired Registry kind), Coordinator (a retired Cluster role)
 
 **Harness Bridge**:
@@ -1234,9 +1234,13 @@ _Avoid_: forward, relay
 A request to the Conductor to change a Subnode's Topology, with its reason. A Participant sends one from inside the Subnode; a person sends one by editing the Graph View.
 _Avoid_: request (unqualified), change request
 
-**Saved Topology** (from stage 3; ADR 0193):
-A Topology kept in the Registry, together with its `load_balancing` declarations, which a person approved so that a Thread or a Duty can start with it while supplying or overriding runtime queue sources.
-_Avoid_: template (a Duty template), Cluster, preset
+**Playbook** (#1497; ADR 0205):
+A reusable way of doing one kind of work, kept in the Registry: several Tasks with their order and dependencies, each with its own team, together with when it suits, the inputs it needs, an example Goal and an instruction for each seat. A person approves each exact version before it can be used. The Conductor either adapts it to the request, departing from it freely while the host records what changed and why, or the host runs it as written. A Duty runs its Playbook as written. A Playbook grants nothing: tools and Secrets come only from the Agent definitions.
+_Avoid_: Saved Topology (replaced), template (a Duty template), Cluster, preset, Blueprint, workflow
+
+**Open Seat** (#1497; ADR 0205):
+A seat of a Playbook that describes what it does and recommends no one. The Conductor fills it from the Agents approved in the Tenant. A Playbook with an Open Seat cannot be run as written.
+_Avoid_: empty seat, slot, placeholder, role
 
 **Kanban** (from stage 1):
 The view of one Node that shows each top-level Thread a person may read as a Card, in the columns planning, your turn, doing, stuck and ended.
