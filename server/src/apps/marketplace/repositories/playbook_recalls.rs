@@ -121,13 +121,17 @@ pub(crate) async fn published_playbook(
 	}))
 }
 
-/// Resolve a Registry reference in `tenant` to the Marketplace version it came
-/// from: an installed copy's revision, or the publisher's own source entry.
-pub(crate) async fn version_of(
+/// The Marketplace versions a Registry reference of `tenant` came from: the
+/// installed copy's source (through the Tenant's own installation record, which
+/// must belong to that Tenant), or every publication the Tenant itself made
+/// from that source entry. A reference that never went through the Marketplace
+/// resolves to nothing, so another Tenant's publication of the same id and
+/// version never reaches it.
+pub(crate) async fn versions_of(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	reference: &EntityRef,
-) -> Result<Option<(String, String)>> {
+) -> Result<Vec<(String, String)>> {
 	let metadata: Option<Value> = crate::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("metadata"))
@@ -140,32 +144,34 @@ pub(crate) async fn version_of(
 	.scalar_optional(&mut *tx)
 	.await?;
 	let Some(metadata) = metadata else {
-		return Ok(None);
+		return Ok(Vec::new());
 	};
 	let entry: Entry = serde_json::from_value(metadata)?;
 	if let Some(projection) = &entry.installation {
 		let revision =
 			super::installations::revision(&mut *tx, &projection.installation, projection.revision)
 				.await?;
-		return Ok(Some((revision.source.package_id, revision.source.version)));
+		if revision.tenant != tenant {
+			return Ok(Vec::new());
+		}
+		return Ok(vec![(revision.source.package_id, revision.source.version)]);
 	}
-	let row = crate::database::native::query(
+	let rows = crate::database::native::query(
 		&Query::select()
 			.columns(["package_id", "version"].map(Alias::new))
 			.from(Alias::new("marketplace_versions"))
+			.and_where(Expr::col("owner").eq(tenant))
 			.and_where(Expr::col("source_id").eq(reference.id.as_str()))
 			.and_where(Expr::col("source_version").eq(reference.version.as_str()))
 			.and_where(Expr::col("kind").eq(aidash_domain::playbook::KIND))
 			.order_by(Alias::new("key"), reinhardt::query::Order::Asc)
-			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(&mut *tx)
+	.fetch_all(&mut *tx)
 	.await?;
-	let Some(row) = row else {
-		return Ok(None);
-	};
-	Ok(Some((row.try_get("package_id")?, row.try_get("version")?)))
+	rows.into_iter()
+		.map(|row| Ok((row.try_get("package_id")?, row.try_get("version")?)))
+		.collect()
 }
 
 /// Every Duty in every Tenant whose next start resolves to `recall`.
@@ -186,8 +192,9 @@ pub(crate) async fn duties_starting(
 	for row in rows {
 		let reference: EntityRef = serde_json::from_value(row.try_get("playbook")?)?;
 		let tenant: String = row.try_get("tenant")?;
-		if version_of(&mut *tx, &tenant, &reference).await?
-			!= Some((recall.package_id.clone(), recall.version.clone()))
+		if !versions_of(&mut *tx, &tenant, &reference)
+			.await?
+			.contains(&(recall.package_id.clone(), recall.version.clone()))
 		{
 			continue;
 		}

@@ -36,6 +36,8 @@ enum Start {
 	Conductor(Value),
 	/// A Playbook chosen at start with `playbook_use: adapted`.
 	Adapted(Value),
+	/// A registered Playbook document used as written (`true`) or adapted.
+	Playbook(Value, bool),
 }
 
 struct Scenario {
@@ -339,14 +341,25 @@ impl Scenario {
 		} else {
 			start["task_model"] = model;
 		}
-		if let Start::Requester(doc) | Start::Conductor(doc) | Start::Adapted(doc) = &topology {
-			let picked = matches!(topology, Start::Requester(_));
-			let adapted = matches!(topology, Start::Adapted(_));
+		if let Start::Requester(doc)
+		| Start::Conductor(doc)
+		| Start::Adapted(doc)
+		| Start::Playbook(doc, _) = &topology
+		{
+			let picked = matches!(topology, Start::Requester(_) | Start::Playbook(_, true));
+			let adapted = matches!(topology, Start::Adapted(_) | Start::Playbook(_, false));
 			let reference = json!({"id":"report-team","version":"1.0.0"});
-			let team: aidash_domain::topology::Topology =
-				serde_json::from_value(doc.clone()).unwrap();
-			let playbook =
-				aidash_domain::playbook::Playbook::from_topology(&team, "Check a report");
+			let playbook = if matches!(topology, Start::Playbook(..)) {
+				doc.clone()
+			} else {
+				let team: aidash_domain::topology::Topology =
+					serde_json::from_value(doc.clone()).unwrap();
+				serde_json::to_value(aidash_domain::playbook::Playbook::from_topology(
+					&team,
+					"Check a report",
+				))
+				.unwrap()
+			};
 			let entry = json!({"id":"report-team","version":"1.0.0","kind":"playbook","name":{"en":"Review"},
 				"description":{"en":"Check a report"},"config":playbook});
 			let (status, registered) = common::post(&app, &token, "/api/registry", entry).await;

@@ -4047,3 +4047,61 @@ async fn a_recalled_playbook_version_is_shown_and_its_install_is_refused(
 	);
 	common::cleanup(f, &url, &schema).await;
 }
+
+/// A Recall reaches a Tenant's Playbook only through that Tenant's own
+/// publication or installation: another Tenant's local entry with the same id
+/// and version is not the recalled one (contract section 8).
+#[rstest::rstest]
+#[timeout(common::TEST_BOUND)]
+#[tokio::test]
+async fn a_recall_does_not_reach_another_tenants_playbook_with_the_same_reference(
+	#[future(awt)]
+	#[from(common::native_application)]
+	application_fixture: common::ApplicationFixture,
+) {
+	use aidash_application::ports::marketplace::PlaybookRecallScope;
+	let _fixture = FIXTURE_LOCK.lock().await;
+	let (f, url, schema) = application_fixture.runtime.parts();
+	let app = application_fixture.application.clone();
+	let a = token(&f, "a", "user").await;
+	token(&f, "b", "user").await;
+	trace_errors();
+	for tenant in ["a", "b"] {
+		let name = aidash_domain::tenancy::TenantName::new(tenant).unwrap();
+		f.registry.register(&name, writer_agent()).await.unwrap();
+		f.registry
+			.register(&name, one_seat_playbook())
+			.await
+			.unwrap();
+		for id in ["writer", "books-to-skills"] {
+			approve(&f, tenant, &reference(id)).await;
+		}
+	}
+	// Only Tenant a publishes; Tenant b keeps its own unpublished copy.
+	let _writer_package = publish_named(&app, &a, "writer", "writer-package").await;
+	let package = publish_named(&app, &a, "books-to-skills", "books-package").await;
+	let key = package["key"].as_str().unwrap();
+	let recalled = application_fixture
+		.deployment_administrator
+		.post(
+			&format!("/api/marketplace/packages/{key}/recall"),
+			&json!({"reason": "Changed."}),
+			"json",
+		)
+		.await
+		.unwrap();
+	assert_eq!(recalled.status_code(), 200, "{}", recalled.text());
+	let source = reference("books-to-skills");
+	for (tenant, expected) in [("a", true), ("b", false)] {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant).unwrap();
+		let mut tx = f.store.pool.begin(&scope).await.unwrap();
+		let mut recalls = aidash_server::apps::marketplace::services::recalls::RecallScope {
+			tx: &mut tx,
+			tenant: Some(tenant),
+		};
+		let found = recalls.recall_of(&source).await.unwrap();
+		assert_eq!(found.is_some(), expected, "tenant {tenant}");
+		tx.rollback().await.unwrap();
+	}
+	common::cleanup(f, &url, &schema).await;
+}

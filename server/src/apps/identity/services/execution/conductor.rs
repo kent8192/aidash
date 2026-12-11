@@ -1048,9 +1048,8 @@ async fn invoke(
 			// A recalled version starts nothing new, and the search leaves it out.
 			let (entry, playbook) = match approved_playbook(access, &reference).await {
 				Ok(found) => found,
-				Err(Error::Invalid(message)) if message.starts_with("PLAYBOOK_RECALLED") => {
-					continue;
-				}
+				// Recalled, not approved or no longer valid: absent from the search.
+				Err(Error::Invalid(_) | Error::InvalidDocument(_)) => continue,
 				Err(error) => return Err(error),
 			};
 			results.push(json!({

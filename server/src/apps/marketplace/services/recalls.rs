@@ -12,7 +12,7 @@ use aidash_application::ports::marketplace::{
 use aidash_domain::{duties::Halt, registry::EntityRef};
 use async_trait::async_trait;
 
-pub(crate) struct RecallScope<'a> {
+pub struct RecallScope<'a> {
 	pub tx: &'a mut crate::database::native::Transaction,
 	/// `None` in the Deployment Administrator's Recall route, which names a
 	/// package version rather than a Registry reference.
@@ -31,14 +31,17 @@ impl PlaybookRecallScope for RecallScope<'_> {
 		let Some(tenant) = self.tenant else {
 			return Err(Error::Forbidden);
 		};
-		let Some((package_id, version)) =
-			playbook_recalls::version_of(&mut *self.tx, tenant, reference).await?
-		else {
-			return Ok(None);
-		};
-		playbook_recalls::read(&mut *self.tx, &package_id, &version)
-			.await
-			.map_err(Into::into)
+		// A Recall of any version the Tenant's entry came from counts.
+		for (package_id, version) in
+			playbook_recalls::versions_of(&mut *self.tx, tenant, reference).await?
+		{
+			if let Some(recall) =
+				playbook_recalls::read(&mut *self.tx, &package_id, &version).await?
+			{
+				return Ok(Some(recall));
+			}
+		}
+		Ok(None)
 	}
 
 	async fn record_recall(

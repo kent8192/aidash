@@ -1289,9 +1289,9 @@ async fn apply_next_group(
 		let leaving = record.r#use == PlaybookUse::AsWritten && origin == ApplyOrigin::Conductor;
 		let mut departure_violations = Vec::new();
 		if leaving
-			&& !reasons
+			&& reasons
 				.get("left_as_written")
-				.is_some_and(|reason| !reason.trim().is_empty())
+				.is_none_or(|reason| reason.trim().is_empty())
 		{
 			departure_violations.push(aidash_domain::topology::Violation::new(
 				aidash_domain::topology::Rule::Form,
