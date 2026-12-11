@@ -2195,21 +2195,22 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 		run,
 		..scenario
 	};
-	let run = refused.until(RunPhase::Waiting).await;
-	let result = run
-		.context
-		.events()
-		.find_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result }
-				if call.name == "topology_apply" =>
-			{
-				Some(result.to_string())
-			}
-			_ => None,
+	let pending = refused
+		.advance_until(|run| common::awaited_tool_call(run).is_some())
+		.await;
+	let (approval, call) = common::awaited_tool_call(&pending).unwrap();
+	assert_eq!(call.name, "topology_apply");
+	let (status, decision) =
+		common::decide_tool_call(&refused.app, &refused.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decision}");
+	let run = refused
+		.advance_until(|run| {
+			run.phase() == RunPhase::Waiting && root_tool_result(run, "topology_apply").is_some()
 		})
-		.expect("the denied apply returned a refusal");
+		.await;
+	let result = root_tool_result(&run, "topology_apply").unwrap();
 	assert_violation(
-		&result,
+		&result.to_string(),
 		"named_entities",
 		"node_consent_required",
 		"consents",
