@@ -1551,7 +1551,10 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("workspaces".to_owned(), "0097_playbooks".to_owned())]
+		vec![(
+			"workspaces".to_owned(),
+			"0098_duty_playbook_halt".to_owned()
+		)]
 	);
 	assert_eq!(generated.operations.len(), 1);
 	let reinhardt::db::migrations::Operation::AlterColumn {
@@ -2984,14 +2987,14 @@ async fn subsequent_native_migrations_can_rollback_to_the_complete_baseline(
 		fixture
 			.directory
 			.path()
-			.join("migrations/marketplace/0012_reversible_probe.rs"),
+			.join("migrations/marketplace/0013_reversible_probe.rs"),
 		r#"
 // reinhardt-migration-source: 1
 use reinhardt::db::migrations::prelude::*;
 use reinhardt::db::migrations::FieldType;
 pub(super) fn migration() -> Migration {
-    Migration::new("0012_reversible_probe", "marketplace")
-        .add_dependency("marketplace", "0011_tenant_owned_row_level_security")
+    Migration::new("0013_reversible_probe", "marketplace")
+        .add_dependency("marketplace", "0012_playbook_recalls")
         .add_operation(Operation::CreateTable {
             name: "rollback_probe".to_string(),
             columns: vec![ColumnDefinition::new("id", FieldType::Integer).with_primary_key(true)],
@@ -3004,13 +3007,9 @@ pub(super) fn migration() -> Migration {
 	fixture.migrate().await;
 	let extended = recorded_keys(&fixture.connection).await;
 	assert_eq!(extended.len(), before.len() + 1);
-	assert!(extended.contains(&("marketplace".into(), "0012_reversible_probe".into())));
+	assert!(extended.contains(&("marketplace".into(), "0013_reversible_probe".into())));
 	let mut command = deployment_command(&fixture.url, fixture.directory.path());
-	command.args([
-		"migrate",
-		"marketplace",
-		"0011_tenant_owned_row_level_security",
-	]);
+	command.args(["migrate", "marketplace", "0012_playbook_recalls"]);
 	// Act
 	let output = tokio::time::timeout(Duration::from_secs(35), command.output())
 		.await
