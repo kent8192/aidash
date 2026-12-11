@@ -70,7 +70,7 @@ pub(crate) async fn authorize(
 	}
 	let target = aidash_integrations::egress::service_target(&definition, path, query)
 		.map_err(|_| Error::Forbidden)?;
-	let destination = store.keyless.destination(target.as_str())?;
+	let destination = store.keyless.destination(&definition.base_url)?;
 	if destination == aidash_domain::keyless::Destination::Forbidden {
 		return Err(Error::Forbidden);
 	}
