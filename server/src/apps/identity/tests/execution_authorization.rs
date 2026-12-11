@@ -1776,54 +1776,60 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 		"1.0.0",
 	)]["enabled"] = json!(false);
 	let mut replacements = tokio::task::JoinSet::new();
-	// Native ORM mutations acquire SELECT FOR UPDATE locks before writing.
-	// One change waits on the policy row and the rest on its Tenant's flag
-	// (ADR 0121), so a session waiting on an advisory lock counts too.
-	// Fill every API connection with a waiting revocation. The worker must
-	// still persist its result and release the lease using its separate pool.
-	for _ in 0..11 {
-		let app = app.clone();
-		let deployment_administrator = common::administrator_token(&f.store.pool).await;
-		let policy = policy.clone();
-		replacements.spawn(async move {
-			request(
-				&app,
-				&deployment_administrator,
-				"POST",
-				"/api/authorization/acme",
-				json!({"expected_revision":1,"bundle":policy}),
-			)
-			.await
-		});
-	}
-	let revoke = tokio::spawn({
-		let service = aidash_server::authorization::Authorization {
-			pool: f.store.pool.clone(),
-		};
-		let credential: Uuid = revoke_id.parse().unwrap();
-		async move { service.revoke_credential("acme", credential).await }
-	});
-	tokio::time::timeout(Duration::from_secs(5), async {
+	// Each Host Access request holds an administrator lease in the API pool
+	// and borrows another connection during preflight. Admit the requests
+	// one at a time so each reaches its Control-pool lock before the next
+	// holds an API connection. Credential revocation takes the final slot.
+	let connections = f.store.pool.usage().max;
+	let administrator = common::administrator_token(&f.store.pool).await;
+	let fixture_pool = f.store.pool.fixture_driver();
+	let wait_for_locks = |expected| async move {
 		loop {
+			// The first writer waits for the effect's policy lock. The
+			// remaining writers wait on the Tenant's advisory lock.
 			let waiting: i64 = sqlx::query_scalar(
-				"SELECT count(*) FROM pg_stat_activity
-				 WHERE datname = current_database() AND wait_event_type = 'Lock'
-				   AND (wait_event = 'advisory' OR query LIKE '%authorization_bundles%'
-				        OR query LIKE '%authorization_credentials%'
-				        OR query LIKE '%aidash_lock_policy(%'
-				        OR query LIKE '%aidash_lock_credential(%')",
+				"SELECT count(DISTINCT locks.pid)
+				 FROM pg_locks AS locks JOIN pg_stat_activity AS activity USING (pid)
+				 WHERE activity.datname = current_database() AND NOT locks.granted",
 			)
-			.fetch_one(worker_federation.store.pool.fixture_driver())
+			.fetch_one(fixture_pool)
 			.await
 			.unwrap();
-			if waiting == 12 {
+			if waiting == i64::from(expected) {
 				break;
 			}
 			tokio::time::sleep(Duration::from_millis(10)).await;
 		}
+	};
+	let revoke = tokio::time::timeout(Duration::from_secs(8), async {
+		for expected in 1..connections {
+			let app = app.clone();
+			let administrator = administrator.clone();
+			let policy = policy.clone();
+			replacements.spawn(async move {
+				request(
+					&app,
+					&administrator,
+					"POST",
+					"/api/authorization/acme",
+					json!({"expected_revision":1,"bundle":policy}),
+				)
+				.await
+			});
+			wait_for_locks(expected).await;
+		}
+		let service = aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		};
+		let credential: Uuid = revoke_id.parse().unwrap();
+		let revoke =
+			tokio::spawn(async move { service.revoke_credential("acme", credential).await });
+		wait_for_locks(connections).await;
+		revoke
 	})
 	.await
 	.expect("revocation was not serialized with the in-flight effect boundary");
+	// With the API pool saturated, the worker must persist via its own pool.
 	release.notify_one();
 	assert!(
 		tokio::time::timeout(Duration::from_secs(5), worker)
