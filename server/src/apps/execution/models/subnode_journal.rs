@@ -15,7 +15,7 @@ pub struct JournalEvent {
 	pub node: String,
 	#[field]
 	pub card: Uuid,
-	#[field(primary_key = true)]
+	#[field(primary_key = true, auto_increment = false)]
 	pub sequence: i64,
 	#[field(null = true)]
 	pub management_subnode: Option<Uuid>,

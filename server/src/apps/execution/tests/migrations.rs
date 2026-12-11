@@ -9192,18 +9192,24 @@ async fn default_member_policy_upgrade_preserves_authorization_history(
 	let authorization = aidash_server::apps::identity::services::Authorization {
 		pool: pool.clone().into(),
 	};
-	let evaluate = async |tenant: &str| {
-		let input = serde_json::from_value(json!({
+	let evaluation = |tenant: &str| {
+		serde_json::from_value(json!({
 			"subject": "alice",
 			"action": "registry.create",
 			"resource": {"tenant": tenant, "kind": "registry", "id": "fixture"}
 		}))
-		.unwrap();
-		authorization.evaluate(tenant, &input).await.unwrap()
+		.unwrap()
 	};
-	let decision = evaluate(tenant).await;
-	assert!(decision.allowed);
-	assert_eq!(decision.revision, 6);
+	// Load the historical policy before the runtime's row-lock function exists.
+	let (revision, installed): (i64, serde_json::Value) =
+		sqlx::query_as("SELECT revision, document FROM authorization_bundles WHERE tenant = $1")
+			.bind(tenant)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	let installed: aidash_domain::policy::PolicyBundle = serde_json::from_value(installed).unwrap();
+	assert!(installed.evaluate(&evaluation(tenant)).allowed);
+	assert_eq!(revision, 6);
 	let revisions: Vec<(i64, serde_json::Value)> = sqlx::query_as(
 		"SELECT revision, document FROM authorization_revisions WHERE tenant = $1 ORDER BY revision",
 	)
@@ -9322,7 +9328,10 @@ async fn default_member_policy_upgrade_preserves_authorization_history(
 
 	fixture.migrate().await;
 
-	let decision = evaluate(legacy_tenant).await;
+	let decision = authorization
+		.evaluate(legacy_tenant, &evaluation(legacy_tenant))
+		.await
+		.unwrap();
 	assert!(decision.allowed);
 	assert_eq!(decision.revision, 6);
 	let repaired: Vec<(i64, serde_json::Value)> = sqlx::query_as(
