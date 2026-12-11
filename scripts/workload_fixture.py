@@ -11,7 +11,7 @@ import tempfile
 import urllib.request
 
 
-def certificates(directory, *, infrastructure=False):
+def certificates(directory, *, infrastructure=False, workers=False):
     """Only the provisioning process holds the test CA keys."""
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         ca = Path(tmp)
@@ -36,6 +36,9 @@ def certificates(directory, *, infrastructure=False):
                  f"subjectAltName=DNS:{role}.default.workload.aidash.internal,IP:127.0.0.1,DNS:localhost")
                 for role in ("postgres", "nats")
             ]]
+        if workers:
+            profiles.append(("worker", "/OU=default/CN=worker", "issuer",
+                             "subjectAltName=DNS:worker.default.workload.aidash.internal"))
         for name, subject, signer, extensions in profiles:
             key(name)
             openssl("req", "-new", "-key", name + ".key", "-subj", subject, "-out", "request")
@@ -70,26 +73,31 @@ def client(directory):
     context.load_cert_chain(directory / "tls.crt", directory / "tls.key")
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), Transport(context=context))
 
-def prepare_services(directory):
+def prepare_services(directory, *, workers=False):
     """Provision only this disposable fixture, before either service starts."""
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     if any(directory.iterdir()):
         raise ValueError("fixture certificate directory must be empty")
     directory.chmod(0o700)
-    root, key = certificates(directory, infrastructure=True)
+    root, key = certificates(directory, infrastructure=True, workers=workers)
     (directory / "ca.pem").write_bytes(root)
     with open(directory / "root.key", "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
         out.write(key)
     postgres = directory / "postgres"
     (postgres / "hba").write_text("local all aidash peer map=bootstrap\n"
                                   "hostssl all all all cert clientname=DN map=workloads\nhost all all all reject\n")
-    (postgres / "ident").write_text('bootstrap postgres aidash\nbootstrap root aidash\n'
-                                    'workloads "CN=server" aidash_server\nworkloads "CN=migration" aidash_owner\n')
+    ident = ('bootstrap postgres aidash\nbootstrap root aidash\n'
+             'workloads "CN=server" aidash_server\nworkloads "CN=migration" aidash_owner\n')
+    nats_users = ["server.workload.aidash.internal", "migration.workload.aidash.internal"]
+    if workers:
+        ident += 'workloads "CN=worker,OU=default" aidash_worker\n'
+        nats_users.append("worker.default.workload.aidash.internal")
+    (postgres / "ident").write_text(ident)
     (directory / "nats" / "nats.conf").write_text(json.dumps({
         "port": 4222, "jetstream": {"store_dir": "/data"},
         "tls": {"cert_file": "/fixture/tls.crt", "key_file": "/fixture/tls.key",
                 "ca_file": "/fixture/ca.pem", "verify_and_map": True},
-        "authorization": {"users": [{"user": role + ".workload.aidash.internal"} for role in ("server", "migration")]},
+        "authorization": {"users": [{"user": user} for user in nats_users]},
     }))
 
 

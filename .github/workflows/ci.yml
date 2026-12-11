@@ -702,9 +702,6 @@ jobs:
             private/acceptance/
             private/dashboard-*.png
             web/test-results/
-      - name: Stop verification services
-        if: always()
-        run: docker compose down
   browser:
     name: Browser tests
     needs: scope
@@ -735,9 +732,6 @@ jobs:
             private/acceptance/
             private/dashboard-*.png
             web/test-results/
-      - name: Stop verification services
-        if: always()
-        run: docker compose down
   bruno:
     name: Bruno API contracts
     needs: scope

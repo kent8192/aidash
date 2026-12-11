@@ -282,7 +282,7 @@ def approve_fixture_tool_calls(base, token):
             tool_call_approvals.decide(lambda path, body: api_request(base, path, body, token=token), card, True)
 
 
-def diagnose(base, token, tenant, thread, database):
+def diagnose(base, token, tenant, thread, database, psql):
     """Print a stalled Thread's Runs and human requests from the database, then its Tenant's state through the API."""
     def show(label, value):
         print(f"--- {label}: {json.dumps(value, ensure_ascii=False)}", flush=True)
@@ -558,27 +558,16 @@ class Fixture:
         return Handler
 
 
-def psql(db, query):
-    return subprocess.check_output(["docker", "compose", "exec", "-T", "postgres", "psql", "-U", "aidash", "-d", db, "-tA", "-v", "ON_ERROR_STOP=1", "-c", query], cwd=ROOT, text=True).strip()
+OWNER_LOGIN = "aidash_owner"
+SERVER_LOGIN = "aidash_server"
+WORKER_LOGIN = "aidash_worker"
 
 
-# Compose's init script creates these logins (#262). Migrations run as the owner
-# of every table; servers and workers as the role row-level security binds.
-OWNER_LOGIN = "aidash_owner:aidash-owner-local"
-SERVER_LOGIN = "aidash_server:aidash-server-local"
-
-
-def database_url(login, database):
-    return f"postgres://{login}@127.0.0.1:{os.environ.get('AIDASH_POSTGRES_PORT', '54370')}/{database}"
-
-
-def provision(database):
-    """Create a database as a deployment does: owned by aidash_owner, with the
-    superuser-only extensions and the server role's default privileges."""
+def provision(database, psql):
+    """Create a disposable database with the installed workload roles and extensions."""
     psql("aidash_a", f"CREATE DATABASE {database} OWNER aidash_owner TEMPLATE template0")
-    psql(database, "CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector; "
-         "ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_server; "
-         "ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner GRANT USAGE, SELECT ON SEQUENCES TO aidash_server")
+    psql(database, (ROOT / "deploy/postgres/workload-roles.sql").read_text())
+    psql(database, "CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector")
     # PGroonga's crash-safe worker starts asynchronously; each psql call is a
     # fresh backend, and a failed start is remembered only by its own backend.
     deadline = time.monotonic() + 30
@@ -598,7 +587,8 @@ class NatsProxy(socketserver.ThreadingTCPServer):
 
     daemon_threads = True
 
-    def __init__(self):
+    def __init__(self, upstream_port):
+        self.upstream_port = upstream_port
         super().__init__(("127.0.0.1", 0), NatsForwarder, bind_and_activate=False)
         self.server_bind()
         self.started = False
@@ -633,7 +623,7 @@ def forward(client, upstream_port):
 
 class NatsForwarder(socketserver.BaseRequestHandler):
     def handle(self):
-        forward(self.request, int(os.environ.get("AIDASH_NATS_PORT", "42270")))
+        forward(self.request, self.server.upstream_port)
 
 
 class KeylessFixtureProxy(socketserver.ThreadingTCPServer):
@@ -688,12 +678,48 @@ def main():
     mode.add_argument("--dashboard", action="store_true", help="Submit the golden path goal through Chromium instead of the API")
     mode.add_argument("--browser-suite", action="store_true", help="Run the browser suite, except @golden-path specs, after the setup alone")
     args = parser.parse_args()
+    from workload_fixture import prepare_services
+
+    run_id = uuid.uuid4().hex[:12]
+    with tempfile.TemporaryDirectory(prefix="aidash-golden-workloads-") as temporary:
+        workload_root = pathlib.Path(temporary).resolve()
+        prepare_services(workload_root, workers=True)
+        environment = {
+            **os.environ, "AIDASH_TEST_PKI": str(workload_root),
+            "AIDASH_POSTGRES_PORT": os.environ.get("AIDASH_POSTGRES_PORT", "0"),
+            "AIDASH_NATS_PORT": os.environ.get("AIDASH_NATS_PORT", "0"),
+            "AIDASH_FIXTURE_DATABASE": "aidash_a",
+        }
+        compose = ["docker", "compose", "-f", str(ROOT / "tests/fixtures/compose.yaml"),
+                   "-p", f"aidash-acceptance-{run_id}"]
+
+        def psql(database, query):
+            return subprocess.check_output(
+                [*compose, "exec", "-T", "postgres", "psql", "-U", "aidash", "-d", database,
+                 "-tA", "-v", "ON_ERROR_STOP=1", "-c", query], cwd=ROOT, env=environment, text=True,
+            ).strip()
+
+        def port(service, internal):
+            addresses = subprocess.check_output([*compose, "port", service, str(internal)],
+                                                cwd=ROOT, env=environment, text=True)
+            return int(addresses.splitlines()[0].rsplit(":", 1)[1])
+
+        try:
+            subprocess.run([*compose, "up", "--build", "-d", "--wait", "postgres", "nats"],
+                           cwd=ROOT, env=environment, check=True)
+            run_acceptance(args, run_id, psql, workload_root, port("postgres", 5432), port("nats", 4222))
+        finally:
+            subprocess.run([*compose, "down", "--volumes"], cwd=ROOT, env=environment, check=False)
+
+
+def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
+    from workload_fixture import issuer_environment
+
     revision = runpy.run_path(str(ROOT / "scripts/core-capability-evidence.py"))["revision"]
     source = revision()
     binary_sha256 = hashlib.sha256(pathlib.Path(args.binary).read_bytes()).hexdigest()
     query_helper = pathlib.Path(args.binary).resolve().parent / "manage"
     queries = json.loads(subprocess.check_output([str(query_helper), "diagnostics", "acceptance"], text=True))
-    run_id = uuid.uuid4().hex[:12]
     db_a, db_b = f"aidash_e2e_{run_id}_a", f"aidash_e2e_{run_id}_b"
     node_a, node_b = f"aidash://acceptance-{run_id}-a", f"aidash://acceptance-{run_id}-b"
     port_a = int(os.environ.get("AIDASH_E2E_PORT_A", "18080"))
@@ -712,12 +738,18 @@ def main():
     # journal. Sharing storage would let either worker erase the other's objects
     # as orphans, including attachments retained during Node deletion.
     profiles = {}
+    workloads = {}
     for node in (node_a, node_b):
         directory = pathlib.Path(profile_directory.name) / hashlib.sha256(node.encode()).hexdigest()
         directory.mkdir()
         profile = directory / "profile.json"
         profile.write_text(json.dumps({"admission": True, "storage": str(directory / "storage")}))
         profiles[node] = profile
+        workloads[node] = {
+            OWNER_LOGIN: issuer_environment(workload_root, directory / "migration"),
+            SERVER_LOGIN: issuer_environment(workload_root, directory / "server"),
+            WORKER_LOGIN: {"AIDASH_WORKLOAD_DIR": str(workload_root / "worker")},
+        }
     # Each Node uses a disposable PostgreSQL Provider Credential Store.
     # The private OIDC issuer lets this script log in as a Tenant Administrator:
     # Node Registrations and Peer Mappings need a browser Mapping, which neither
@@ -769,7 +801,7 @@ def main():
                                 *(f"http://127.0.0.1:{socket_.getsockname()[1]}" for socket_ in scoped_proxy_sockets),
                                 *(f"http://127.0.0.1:{port}" for port in browser_provider_ports)])
     stream_events = []
-    nats_proxy = NatsProxy()
+    nats_proxy = NatsProxy(nats_port)
     # Each Node's Tenant subject credential, by base URL.
     tokens = {}
     administrator_tokens = {}
@@ -825,7 +857,9 @@ def main():
     key_directories = {}
 
     def node_env(node, database, port, login, keyed=True):
-        env = {**os.environ, "DATABASE_URL": database_url(login, database), "NATS_URL": f"nats://127.0.0.1:{nats_proxy.server_address[1]}", "AIDASH_DEPLOYMENT_ID": node, "AIDASH_ENDPOINT": f"http://127.0.0.1:{port}", "AIDASH_LISTEN": f"127.0.0.1:{port}", "REINHARDT_SECRET_KEY": framework_keys.setdefault(node, secrets.token_hex(32)), "AIDASH_WEB_DIR": str(ROOT / "web/dist"), "AIDASH_KEYLESS_PRIVATE_ORIGINS": keyless_origins}
+        env = {**os.environ, **workloads[node][login],
+               "DATABASE_URL": f"postgres://{login}@127.0.0.1:{database_port}/{database}?sslmode=verify-full",
+               "NATS_URL": f"tls://127.0.0.1:{nats_proxy.server_address[1]}", "AIDASH_DEPLOYMENT_ID": node, "AIDASH_ENDPOINT": f"http://127.0.0.1:{port}", "AIDASH_LISTEN": f"127.0.0.1:{port}", "REINHARDT_SECRET_KEY": framework_keys.setdefault(node, secrets.token_hex(32)), "AIDASH_WEB_DIR": str(ROOT / "web/dist"), "AIDASH_KEYLESS_PRIVATE_ORIGINS": keyless_origins}
         # Browser fixtures create audit/history pages in bursts alongside UI polling.
         env["AIDASH_API_RATE_BURST"] = os.environ.get("AIDASH_API_RATE_BURST", "1000")
         env["AIDASH_CAPABILITY_PROFILE"] = str(profiles[node])
@@ -963,7 +997,8 @@ def main():
         return json.loads(browser_report.read_text())["stats"]["expected"]
 
     def launch(node, database, port, mode):
-        env = node_env(node, database, port, SERVER_LOGIN)
+        login = WORKER_LOGIN if mode == "worker" else SERVER_LOGIN
+        env = node_env(node, database, port, login)
         log = open(logs / f"{database}-{mode}-{len(children)}.log", "w")
         files.append(log)
         child = subprocess.Popen([args.binary, mode], cwd=ROOT, env=env, stdout=log, stderr=log)
@@ -986,8 +1021,8 @@ def main():
     try:
         # Create isolated databases; application schema belongs to the native
         # history, which only the owner applies before the servers start.
-        provision(db_a)
-        provision(db_b)
+        provision(db_a, psql)
+        provision(db_b, psql)
         for node, database, port in [(node_a, db_a, port_a), (node_b, db_b, port_b)]:
             # Work from a Node of another Deployment runs under the strictest
             # Data Protection Level, which no Tenant Keyless endpoint meets
@@ -1072,7 +1107,7 @@ def main():
         # one after the other. Like scoped recovery (#321), this waits for
         # progress, not a latency bound.
         if not fixture.remote_effect_started.wait(300):
-            diagnose(base_a, tokens[base_a], tenant_a, thread, db_a)
+            diagnose(base_a, tokens[base_a], tenant_a, thread, db_a, psql)
             raise AssertionError("The Actix research tool was never invoked")
 
         def actix_run():
