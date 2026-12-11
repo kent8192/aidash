@@ -1935,3 +1935,122 @@ async fn the_registry_accepts_a_valid_playbook(#[future] endpoint: EndpointFixtu
 	);
 	assert_eq!(listed[0]["id"], "good-playbook", "{listed}");
 }
+
+fn playbook_file(config: Value) -> Value {
+	json!({
+		"id":"imported-review","version":"1.0.0","name":{"en":"Imported review"},
+		"description":{"en":"A Playbook file."},"config":config,
+	})
+}
+
+async fn import_file(owner: &APIClient, file: &Value, status: u16) -> Value {
+	assert_json(
+		owner
+			.post("/api/registry/playbooks/import", file, "json")
+			.await
+			.unwrap(),
+		status,
+	)
+}
+
+#[rstest]
+#[tokio::test]
+async fn playbook_import_registers_a_draft_with_approved_recommendations(
+	#[future] endpoint: EndpointFixture,
+) {
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	assert_eq!(register(&owner, &model("model")).await.0, 200);
+	assert_eq!(
+		approve(&owner, "acme", json!([approval("model", "1.0.0", true)]))
+			.await
+			.0,
+		200
+	);
+	assert_eq!(
+		register(&owner, &agent("helper", "1.1.0", "model")).await.0,
+		200
+	);
+	assert_eq!(
+		approve(&owner, "acme", json!([approval("helper", "1.1.0", true)]))
+			.await
+			.0,
+		200
+	);
+	let file = playbook_file(one_task_playbook(
+		json!({"id":"worker","kind":"agent","ref":"helper","why":"Writes the summary."}),
+	));
+	let saved = import_file(&owner, &file, 200).await;
+	assert_eq!(saved["id"], "imported-review");
+	assert_eq!(saved["config"], file["config"]);
+	let versions = all_versions(&owner, &versions_path("acme")).await;
+	let draft = versions["versions"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|version| version["entry"]["id"] == "imported-review")
+		.unwrap();
+	assert_eq!(draft["needs_approval"], true);
+	assert!(draft["approval"].is_null());
+}
+
+#[rstest]
+#[tokio::test]
+async fn playbook_import_lists_each_missing_recommendation_and_registers_nothing(
+	#[future] endpoint: EndpointFixture,
+) {
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	let mut config = one_task_playbook(
+		json!({"id":"worker","kind":"agent","ref":"first-missing@1.0.0","why":"Writes the summary."}),
+	);
+	let mut other = config["tasks"][0].clone();
+	other["id"] = json!("review");
+	other["topology"]["participants"][0]["ref"] = json!("second-missing");
+	config["tasks"].as_array_mut().unwrap().push(other);
+	let result = import_file(&owner, &playbook_file(config), 400).await;
+	let violations = result["violations"].as_array().unwrap();
+	assert_eq!(violations.len(), 2, "{result}");
+	for (violation, task) in violations.iter().zip(["main", "review"]) {
+		assert_eq!(violation["code"], "agent_missing", "{violation}");
+		assert_eq!(
+			violation["path"],
+			format!("/tasks/{task}/topology/participants/worker/ref")
+		);
+	}
+	let versions = all_versions(&owner, &versions_path("acme")).await;
+	assert!(
+		!versions["versions"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|version| version["entry"]["id"] == "imported-review")
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn playbook_import_refuses_invalid_documents_with_the_native_rule(
+	#[future] endpoint: EndpointFixture,
+) {
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	let config = one_task_playbook(json!({
+		"id":"worker","kind":"any","ref":"helper@1.0.0","why":"Writes the summary."
+	}));
+	let result = import_file(&owner, &playbook_file(config), 400).await;
+	assert!(
+		result["violations"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|violation| {
+				violation["code"] == "any_seat_filled"
+					&& violation["path"] == "/tasks/main/topology/participants/worker/ref"
+			}),
+		"{result}"
+	);
+}

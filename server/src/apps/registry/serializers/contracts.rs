@@ -10,6 +10,24 @@ pub use aidash_domain::registry::{AgentConfig, AgentPage};
 
 pub use aidash_domain::registry::Package;
 
+/// A single exported Playbook definition.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlaybookFile {
+	pub id: String,
+	pub version: String,
+	pub name: aidash_domain::registry::Localized,
+	pub description: aidash_domain::registry::Localized,
+	#[schemars(with = "aidash_domain::playbook::Playbook")]
+	pub config: serde_json::Value,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct PlaybookRefusal {
+	pub error: String,
+	pub violations: Vec<aidash_domain::topology::Violation>,
+}
+
 /// The registered definition and the result of carrying each Node's approval.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct RegistryCreateResult {
