@@ -213,34 +213,18 @@ pub(crate) async fn stage_attachments(
 	Ok((staged, tx))
 }
 
+/// One regular Scratch Space file named as a deliverable. The read goes
+/// through the Task Pod helpers, so a Task that has not placed its Pod yet
+/// (a Conductor that only read the Space Base) places it first (#1522).
 pub(crate) async fn attachment_file(
 	pod: &aidash_application::ports::capabilities::pod_operations::PodContext,
 	path: &str,
 ) -> Result<aidash_application::ports::capabilities::execution_pod::ManifestFile> {
-	use aidash_application::ports::capabilities::execution_pod::FileManifestRequest;
-	let manifest = pod
-		.runtime
-		.file_manifest(&FileManifestRequest {
-			scratch_space_id: pod.scratch_space_id().to_owned(),
-			root: path.to_owned(),
-			ignore_files: Vec::new(),
-			exclude: Vec::new(),
-			include: Vec::new(),
-			max_files: Some(1),
-			after: None,
-			missing_ok: false,
-		})
-		.await
-		.map_err(|error| {
-			Error::upstream(
-				aidash_application::upstream::Service::Runner,
-				"list files",
-				error.to_string(),
-			)
-		})?;
-	manifest
-		.files
-		.into_iter()
-		.find(|file| file.path == path)
-		.ok_or_else(|| Error::Invalid(format!("{path} is not a regular Scratch Space file")))
+	let file = aidash_application::capabilities::pod::files::snapshot_file(pod, path).await?;
+	if file.path != path {
+		return Err(Error::Invalid(format!(
+			"{path} is not a regular Scratch Space file"
+		)));
+	}
+	Ok(file)
 }
