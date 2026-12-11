@@ -727,7 +727,6 @@ async fn command_cleanup_fixture(
 	(
 		CoreFixture {
 			_storage: core_storage,
-			http_client: reqwest::Client::new(),
 			f,
 			app,
 			token,
