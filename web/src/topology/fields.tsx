@@ -20,6 +20,7 @@ import {
   type Seat,
   type SeatKind,
   type Violation,
+  violationText,
 } from "./playbook";
 export const inputStyle = "w-full rounded border bg-surface px-2 py-1 text-sm";
 export function FieldCount({ value, max }: { value: string; max: number }) {
@@ -182,7 +183,7 @@ export function SeatFields({
         >
           {violations.map((violation, index) => (
             <li key={index}>
-              {violation.path}: {violation.message}
+              {violation.path}: {violationText(violation)}
             </li>
           ))}
         </ul>

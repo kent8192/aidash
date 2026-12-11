@@ -14,8 +14,12 @@ import {
   missingAgents,
   openSeats,
   playbookViolations,
+  agentMissingRows,
   readPlaybookFile,
+  readPlaybookUpload,
   seatInstructions,
+  violationText,
+  violationsFromError,
 } from "../src/topology/playbook.ts";
 
 const team = () => ({
@@ -337,4 +341,48 @@ test("an empty Playbook reports the fields a person must fill", () => {
   assert.ok(found.some((v) => v.path === "/description"));
   assert.ok(found.some((v) => v.path === "/tasks/main/deliverable"));
   assert.ok(chars("あ") === 1);
+});
+
+test("a refusal with only a code still reads, and agent_missing names its seat", () => {
+  const violations = violationsFromError({
+    detail: {
+      violations: [
+        {
+          code: "agent_missing",
+          path: "/tasks/write/topology/participants/writer/ref",
+          message: "The recommended Agent is not approved.",
+        },
+        {
+          code: "copied_text",
+          path: "/tasks/write/deliverable",
+        },
+      ],
+    },
+  });
+  assert.equal(violations.length, 2);
+  assert.equal(violations[0].code, "agent_missing");
+  assert.equal(violations[1].rule, undefined);
+  assert.equal(violationText(violations[1]), "copied_text");
+  const rows = agentMissingRows(base(), violations);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].seat, "write/writer");
+  assert.equal(rows[0].agent, "book-skill-writer");
+});
+
+test("the browser pre-check reads a file and leaves missing Agents to the server", () => {
+  const file = {
+    id: "books-to-skills",
+    version: "1.0.0",
+    name: { en: "Books to Skills" },
+    description: { en: "Turn books into Skills." },
+    config: base(),
+  };
+  const upload = readPlaybookUpload(JSON.stringify(file));
+  assert.equal(upload.ok, true);
+  assert.deepEqual(upload.violations, []);
+  assert.equal(readPlaybookUpload("not json").ok, false);
+  const broken = { ...file, config: { ...base(), description: "" } };
+  const refused = readPlaybookUpload(JSON.stringify(broken));
+  assert.equal(refused.ok, true);
+  assert.ok(refused.violations.length > 0);
 });

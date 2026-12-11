@@ -3,6 +3,7 @@ import type { FormEvent, ReactElement, RefCallback } from "react";
 import { useI18n } from "../ui";
 import { sendRequest, type TaskPlanSnapshot } from "./api";
 import { TopologyPicture } from "./picture";
+import { PlaybookPlanPanel } from "./playbook-plan-panel";
 
 import {
   DEPENDENCY_LABEL_WIDTH,
@@ -309,6 +310,7 @@ export function TaskPlanGraph({
   return (
     <section className="space-y-3" aria-label={t("planTitle")}>
       <h3 className="font-semibold">{t("planTitle")}</h3>
+      {snapshot.playbooks && <PlaybookPlanPanel plan={snapshot.playbooks} />}
       {visible.length > 0 && (
         <div className="overflow-x-auto">
           <div

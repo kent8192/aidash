@@ -9,6 +9,8 @@ export const columns = [
   "ended",
 ] as const;
 export type Column = (typeof columns)[number];
+import type { PlaybookPlanView } from "../topology/playbook-plan";
+
 export type KanbanCard = {
   thread_id: string;
   number: number;
@@ -29,6 +31,8 @@ export type KanbanCard = {
   closes_at?: string;
   // Why a Task waits for room for its Task Pod, naming what holds it (#1384).
   capacity_wait?: string;
+  /** The Playbooks this Thread used and its departures (#1497 §4). */
+  playbooks?: PlaybookPlanView;
 };
 type Board = Record<
   Column,

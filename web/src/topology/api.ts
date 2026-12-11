@@ -2,6 +2,7 @@
 import { apiFetch } from "../transport";
 import type { TaskModel } from "../generated/models";
 import type { Topology } from "./document";
+import type { PlaybookPlanView } from "./playbook-plan";
 export type Activity = "awake" | "asleep" | "waiting_on_person" | "failed";
 export type MemberState = { id: string; state: Activity } & (
   | {
@@ -139,6 +140,8 @@ export type TaskPlanSnapshot = {
     released: boolean;
   }[];
   results: { task: string; name: string; version: string; by: Confirmer }[];
+  /** The Playbooks this Thread used and each change from them (#1497 §4). */
+  playbooks?: PlaybookPlanView;
 };
 export type Snapshot = {
   conducted: boolean;
@@ -275,6 +278,8 @@ export const writeDefault = (tenant: string, model: TaskModel | null) =>
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ task_model: model }),
   });
+/** A saved draft, or `202` while the Conductor writes its texts (#1498). */
+export type DraftResult = { id: string; version: string } | { pending: true };
 export const saveDraft = (
   id: string,
   revision: number,
@@ -282,8 +287,16 @@ export const saveDraft = (
   description: string,
   key: string,
 ) =>
-  apiFetch<{ id: string; version: string }>(base(id) + "/drafts", {
+  apiFetch<DraftResult>(base(id) + "/drafts", {
     method: "POST",
     headers: { "Content-Type": "application/json", "Idempotency-Key": key },
     body: JSON.stringify({ revision, name, description }),
+  });
+
+/** Register one imported Playbook file, not approved (#1498). */
+export const importPlaybookFile = (file: import("./playbook").PlaybookFile) =>
+  apiFetch<{ id: string; version: string }>("/api/registry/playbooks/import", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(file),
   });

@@ -1620,5 +1620,19 @@
   "playbookDutyHelp": "A Duty runs its Playbook as written. Playbooks with an Open Seat are not offered.",
   "dutyPlaybook": "Playbook",
   "playbookNewTaskId": "New Task ID",
-  "playbookSeatWhy": "Seat reason"
+  "playbookSeatWhy": "Seat reason",
+  "topDraftPending": "The Conductor is writing the Playbook's text. When it is ready the draft appears in the Registry, not approved.",
+  "playbookAsWritten": "as written",
+  "playbookAdapted": "adapted",
+  "playbookDepartures": "departures",
+  "playbookPlanPanel": "Playbook changes",
+  "playbookPlanItems": "Playbooks used",
+  "playbookPlanOther": "Plan",
+  "playbookNoDepartures": "No departures from the Playbook.",
+  "playbookReason": "Reason",
+  "playbookNotStarted": "not started",
+  "playbookLeftOut": "left out, no reason given",
+  "playbookSeatsFilled": "Seats the Conductor filled",
+  "playbookImportedRegistered": "Playbook imported into the Registry",
+  "playbookNotApproved": "not approved"
 }
