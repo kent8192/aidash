@@ -12,6 +12,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY server ./server
+COPY deploy/postgres/gateway-grants.sql deploy/postgres/workload-roles.sql ./deploy/postgres/
 ARG CARGO_PROFILE=release
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
