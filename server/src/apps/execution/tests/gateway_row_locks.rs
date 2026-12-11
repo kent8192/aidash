@@ -36,6 +36,16 @@ const CASES: &[(&str, &str, &str)] = &[
 		"peer_mapping('local', 'remote', 'alice')",
 		"node, source_node, source_subject, enabled",
 	),
+	(
+		"authorization_remote_admissions",
+		"remote_admission(ID, 'remote', ID)",
+		"id, source_node, task_id",
+	),
+	(
+		"authorization_catalog",
+		"catalog_approval('local', 'item', '1')",
+		"node, entry_id, entry_version, enabled",
+	),
 	("registry", "definition('item', '1')", "id, version, kind"),
 	("memory_bank_settings", "bank_settings(ID)", "bank_id"),
 	("memory_units", "unit(ID)", "id"),
@@ -99,7 +109,8 @@ async fn fixture_table(owner: &PgPool, table: &str, keys: &str) {
 		names.push(column);
 		values.push(match (table, column) {
 			("registry", "id") => "'item'",
-			("registry", "version") => "'1'",
+			("registry", "version") | ("authorization_catalog", "entry_version") => "'1'",
+			("authorization_catalog", "entry_id") => "'item'",
 			("registry", "kind") => "'tool'",
 			("nodes", "name") | (_, "node") => "'local'",
 			(_, "subject" | "source_subject" | "created_by") => "'alice'",
@@ -115,7 +126,7 @@ async fn fixture_table(owner: &PgPool, table: &str, keys: &str) {
 			(
 				_,
 				"id" | "run_id" | "bank_id" | "credential_id" | "thread_id" | "drive_id"
-				| "connection_id" | "unit_id",
+				| "task_id" | "connection_id" | "unit_id",
 			) => ID,
 			_ => panic!("missing fixture value for {table}.{column}"),
 		});
@@ -223,14 +234,18 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		)
 		.await
 		.unwrap();
-	let functions =
-		include_str!("../../../../migrations/execution/sql/forward/0285_gateway_row_locks.sql")
-			.replace("public.", "lock_fixture.")
-			.replace(
-				"lock_fixture.aidash_scope_tenant()",
-				"public.aidash_scope_tenant()",
-			);
-	owner.execute(functions.as_str()).await.unwrap();
+	for functions in [
+		include_str!("../../../../migrations/execution/sql/forward/0285_gateway_row_locks.sql"),
+		include_str!(
+			"../../../../migrations/execution/sql/forward/0290_remote_preview_read_locks.sql"
+		),
+	] {
+		let functions = functions.replace("public.", "lock_fixture.").replace(
+			"lock_fixture.aidash_scope_tenant()",
+			"public.aidash_scope_tenant()",
+		);
+		owner.execute(functions.as_str()).await.unwrap();
+	}
 	let grants = include_str!("../../../../../deploy/postgres/gateway-grants.sql")
 		.replace("public.", "lock_fixture.");
 	owner.execute(grants.as_str()).await.unwrap();

@@ -19,6 +19,12 @@ BEGIN
     ('aidash_egress', 'SELECT, UPDATE (pending, control, error, revision, control_revision, control_source, updated_at)', ARRAY['task_executions']),
     ('aidash_egress', 'SELECT, UPDATE (state)', ARRAY['dependency_outages']),
     ('aidash_preview', 'SELECT', ARRAY['reinhardt_migrations','core_previews','human_requests','authorization_execution','node_registrations','authorization_peer_mappings','authorization_remote_admissions','deployment_key_rollovers','dashboard_mappings']),
+    ('aidash_preview', 'SELECT (name, tenant)', ARRAY['node_names']),
+    ('aidash_preview', 'SELECT (run_id, area_id)', ARRAY['core_run_scopes']),
+    ('aidash_preview', 'SELECT (run_id, tenant, initialized, scope_subject)', ARRAY['core_runs']),
+    ('aidash_preview', 'SELECT', ARRAY['core_execution_scopes','semantic_run_reads']),
+    ('aidash_preview', 'SELECT (run_id, thread_id, resource_kind, resource_id)', ARRAY['authorization_run_reads','authorization_run_outputs']),
+    ('aidash_preview', 'SELECT (grant_id, thread_id, resource_kind, resource_id)', ARRAY['authorization_remote_outputs']),
     ('aidash_preview', 'SELECT (id, tenant, subject, parent_id, revoked_at, expires_at, end_reason, mapping_id)', ARRAY['authorization_credentials']),
     ('aidash_preview', 'SELECT', ARRAY['authorization_bundles','registry','authorization_threads','nodes','tenants','threads','node_deletions','tenant_deletions','authorization_catalog','tasks','duties','messages','conversations','generation_requests','channel_attachments','authorization_run_registry_reads','authorization_run_remote_reads','authorization_remote_execution','authorization_remote_grants','drive_versions','drive_entries','drives','drive_run_reads','memory_units','memory_participants','memory_banks','memory_bank_settings','memory_run_bindings','memory_publications','memory_journal_proofs','memory_run_reads','memory_remote_reads','memory_tenant_scope','run_context_events','invocations']),
     ('aidash_preview', 'SELECT (id, tenant, subject, resource, scopes, refresh_expires_at, access_expires_at, state)', ARRAY['oauth_connections']),
@@ -28,6 +34,7 @@ BEGIN
     ('aidash_preview', 'SELECT, UPDATE (disabled_at)', ARRAY['dashboard_identities']),
     ('aidash_preview', 'SELECT, UPDATE (revoked_at)', ARRAY['dashboard_sessions']),
     ('aidash_preview', 'SELECT, UPDATE (error)', ARRAY['task_executions']),
+    ('aidash_preview', 'SELECT (tenant, coalesced, run_id, remote_grant_id, subject, action, resource_kind, resource_id, revision)', ARRAY['authorization_decisions']),
     ('aidash_preview', 'INSERT', ARRAY['authorization_decisions'])
   ) AS acl(role_name, privileges, relations)
   CROSS JOIN LATERAL unnest(relations) AS t(rel)

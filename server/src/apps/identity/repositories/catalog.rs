@@ -2,6 +2,7 @@
 use crate::{
 	Result,
 	authorization::access::Access,
+	database::gateway_locks,
 	registry::{EntityRef, Entry},
 };
 use aidash_application::ports::catalog::CatalogScope;
@@ -40,135 +41,41 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 		}
 	}
 	let node = access.catalog_node().await?;
-	let query = if access.inherited_lease {
-		Query::select()
-			.column((Alias::new("r"), Alias::new("metadata")))
-			.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
-			.join(
-				JoinType::InnerJoin,
-				TableRef::table_alias(Alias::new("registry"), Alias::new("r")),
-				Condition::all()
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("r"),
-							Alias::new("tenant"),
-						)))
-						.eq(Expr::col((Alias::new("c"), Alias::new("tenant")))),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("r"),
-							Alias::new("id"),
-						)))
-						.eq(Expr::col((Alias::new("c"), Alias::new("entry_id")))),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("r"),
-							Alias::new("version"),
-						)))
-						.eq(Expr::col((Alias::new("c"), Alias::new("entry_version")))),
-					),
-			)
-			.and_where(
-				Condition::all()
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("c"),
-							Alias::new("tenant"),
-						)))
-						.eq(Expr::cust("$1")),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("c"),
-							Alias::new("entry_id"),
-						)))
-						.eq(Expr::cust("$2")),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("c"),
-							Alias::new("entry_version"),
-						)))
-						.eq(Expr::cust("$3")),
-					)
-					.add(Expr::col((Alias::new("c"), Alias::new("enabled"))))
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("c"),
-							Alias::new("node"),
-						)))
-						.eq(Expr::cust("$4")),
-					),
-			)
-			.to_string(PostgresQueryBuilder)
-	} else {
-		Query::select()
-			.column((Alias::new("r"), Alias::new("metadata")))
-			.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
-			.join(
-				JoinType::InnerJoin,
-				TableRef::table_alias(Alias::new("registry"), Alias::new("r")),
-				Condition::all()
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("r"),
-							Alias::new("tenant"),
-						)))
-						.eq(Expr::col((Alias::new("c"), Alias::new("tenant")))),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("r"),
-							Alias::new("id"),
-						)))
-						.eq(Expr::col((Alias::new("c"), Alias::new("entry_id")))),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("r"),
-							Alias::new("version"),
-						)))
-						.eq(Expr::col((Alias::new("c"), Alias::new("entry_version")))),
-					),
-			)
-			.and_where(
-				Condition::all()
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("c"),
-							Alias::new("tenant"),
-						)))
-						.eq(Expr::cust("$1")),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("c"),
-							Alias::new("entry_id"),
-						)))
-						.eq(Expr::cust("$2")),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("c"),
-							Alias::new("entry_version"),
-						)))
-						.eq(Expr::cust("$3")),
-					)
-					.add(Expr::col((Alias::new("c"), Alias::new("enabled"))))
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("c"),
-							Alias::new("node"),
-						)))
-						.eq(Expr::cust("$4")),
-					),
-			)
-			.lock(LockType::Share)
-			.lock_tables([Alias::new("c")])
-			.to_string(PostgresQueryBuilder)
-	};
+	let mut query = Query::select()
+		.column((Alias::new("r"), Alias::new("metadata")))
+		.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("registry"), Alias::new("r")),
+			Condition::all()
+				.add(Expr::col(("r", "tenant")).equals(("c", "tenant")))
+				.add(Expr::col(("r", "id")).equals(("c", "entry_id")))
+				.add(Expr::col(("r", "version")).equals(("c", "entry_version"))),
+		)
+		.and_where(Expr::col(("c", "tenant")).eq(Expr::cust("$1")))
+		.and_where(Expr::col(("c", "entry_id")).eq(Expr::cust("$2")))
+		.and_where(Expr::col(("c", "entry_version")).eq(Expr::cust("$3")))
+		.and_where(Expr::col(("c", "node")).eq(Expr::cust("$4")))
+		.and_where(Expr::col(("c", "enabled")))
+		.to_owned();
+	if !access.inherited_lease {
+		if gateway_locks::deployment(&access.tx) {
+			query.lock(LockType::Share).lock_tables([Alias::new("c")]);
+		} else if !gateway_locks::found(
+			&mut **access.tx,
+			"public.aidash_lock_catalog_approval(?, ?, ?)",
+			vec![
+				Expr::value(node.as_str()).into(),
+				Expr::value(reference.id.as_str()).into(),
+				Expr::value(reference.version.as_str()).into(),
+			],
+		)
+		.await?
+		{
+			return Ok(None);
+		}
+	}
+	let query = query.to_string(PostgresQueryBuilder);
 	let document: Option<Value> = crate::database::native::query_scalar(&query)
 		.bind(&access.identity.tenant)
 		.bind(&reference.id)
