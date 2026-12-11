@@ -55,7 +55,8 @@ export type Halt =
   | "scratch_space_unusable"
   | "tenant_deleted";
 export type Duty = {
-  saved_topology?: { id: string; version: string } | null;
+  /** The Playbook a Duty runs as written (#1497). */
+  playbook?: { id: string; version: string } | null;
   task_model?: TaskModel | null;
   id: string;
   /** The Duty's own Thread, where its Tasks belong (#1008). */
@@ -173,6 +174,8 @@ export type DutyForm = {
   watcherEveryMinutes: string;
   /** A named Scratch Space id; "" for the Node's own space. */
   scratchSpace: string;
+  /** The Playbook the Duty runs as written, as id@version; "" for none. */
+  playbook: string;
 };
 export type FormProblem =
   | "router"
@@ -211,6 +214,7 @@ export function emptyForm(timeZone: string): DutyForm {
     watcherSource: "",
     watcherEveryMinutes: "5",
     scratchSpace: "",
+    playbook: "",
   };
 }
 
@@ -242,6 +246,9 @@ export function formOf(duty: Duty): DutyForm {
       ? String(Math.round(duty.watcher.every_seconds / 60))
       : "5",
     scratchSpace: duty.scratch_space_id ?? "",
+    playbook: duty.playbook
+      ? duty.playbook.id + "@" + duty.playbook.version
+      : "",
   };
 }
 
@@ -328,7 +335,16 @@ export function definitionOf(form: DutyForm) {
     ...(routerOf(form) ? { router: routerOf(form) } : {}),
     ...(watcherOf(form) ? { watcher: watcherOf(form) } : {}),
     ...(form.scratchSpace ? { scratch_space_id: form.scratchSpace } : {}),
+    ...(form.playbook ? { playbook: dutyReference(form.playbook) } : {}),
   };
+}
+
+/** `id@version` as the reference the API takes. */
+function dutyReference(value: string) {
+  const at = value.lastIndexOf("@");
+  return at > 0
+    ? { id: value.slice(0, at), version: value.slice(at + 1) }
+    : { id: value, version: "" };
 }
 
 function timeTrigger(form: DutyForm): Trigger | undefined {
@@ -389,6 +405,7 @@ export function patchOf(form: DutyForm, original?: Duty) {
         : watcher
       : { kind: "none" as const },
     scratch_space_id: form.scratchSpace || ("default" as const),
+    playbook: form.playbook ? dutyReference(form.playbook) : null,
   };
 }
 
