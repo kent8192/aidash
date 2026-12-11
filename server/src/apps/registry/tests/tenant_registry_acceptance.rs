@@ -1911,7 +1911,7 @@ async fn the_registry_accepts_a_valid_playbook(#[future] endpoint: EndpointFixtu
 	tenant(&fixture, "acme").await;
 	let owner = credential(&fixture, "acme", "owner").await;
 	let config = one_task_playbook(json!({
-		"id": "worker", "kind": "agent", "ref": "helper@1.1.0", "why": "Writes the summary."
+		"id": "worker", "kind": "agent", "ref": "aidash.writer-translator@1.0.0", "why": "Writes the summary."
 	}));
 
 	// Act
@@ -1919,6 +1919,13 @@ async fn the_registry_accepts_a_valid_playbook(#[future] endpoint: EndpointFixtu
 
 	// Assert
 	assert_eq!(status, 200, "{body}");
+	let (status, approved) = approve(
+		&owner,
+		"acme",
+		json!([approval("good-playbook", "1.0.0", true)]),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
 	let listed = assert_json(
 		owner
 			.get("/api/registry?kind=playbook&query=checked%20summary")

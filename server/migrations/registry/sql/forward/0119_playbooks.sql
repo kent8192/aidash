@@ -22,22 +22,24 @@ SET kind = 'playbook',
         jsonb_set(metadata, '{kind}', to_jsonb('playbook'::text)),
         '{config}',
         jsonb_build_object(
-            'description', COALESCE(
-                NULLIF(left(metadata #>> '{description,en}', 4000), ''),
-                metadata #>> '{config,why_entry_exit}'
-            ),
+            'description', left(CASE
+                WHEN metadata #>> '{description,en}' ~ '[^[:space:]]'
+                    THEN metadata #>> '{description,en}'
+                ELSE metadata #>> '{config,why_entry_exit}'
+            END, 4000),
             'tasks', jsonb_build_array(
                 jsonb_build_object(
                     'id', 'main',
-                    'deliverable', COALESCE(
-                        NULLIF(metadata #>> '{description,en}', ''),
-                        metadata #>> '{config,why_entry_exit}'
-                    ),
+                    'deliverable', CASE
+                        WHEN metadata #>> '{description,en}' ~ '[^[:space:]]'
+                            THEN metadata #>> '{description,en}'
+                        ELSE metadata #>> '{config,why_entry_exit}'
+                    END,
                     'completion_criteria', metadata #>> '{config,why_entry_exit}',
                     'topology', jsonb_build_object(
                         'participants', (
                             SELECT COALESCE(jsonb_agg(
-                                (p - 'agent' - 'external_agent' - 'person' - 'node')
+                                jsonb_strip_nulls(p - 'agent' - 'external_agent' - 'person' - 'node')
                                 || jsonb_build_object(
                                     'kind', CASE
                                         WHEN p ? 'agent' THEN 'agent'
@@ -58,32 +60,26 @@ SET kind = 'playbook',
                                 WITH ORDINALITY AS t(p, ordinality)
                         ),
                         'shape', metadata #> '{config,shape}',
-                        'threads', metadata #> '{config,threads}',
+                        'threads', jsonb_strip_nulls(metadata #> '{config,threads}'),
                         'entry_points', metadata #> '{config,entry_points}',
                         'exit_points', metadata #> '{config,exit_points}',
-                        'why_entry_exit', metadata #>> '{config,why_entry_exit}',
-                        'load_balancing', (
-                            SELECT COALESCE(jsonb_agg(
-                                CASE
-                                    WHEN e ? 'scaling' THEN
-                                        CASE
-                                            WHEN (e -> 'scaling') - 'max_concurrency' - 'why_limit'
-                                                = '{}'::jsonb
-                                                THEN (e - 'source') - 'scaling'
-                                            ELSE (e - 'source') || jsonb_build_object(
-                                                'scaling',
-                                                (e -> 'scaling') - 'max_concurrency' - 'why_limit'
-                                            )
-                                        END
-                                    ELSE e - 'source'
-                                END
-                                ORDER BY ordinality
-                            ), '[]'::jsonb)
-                            FROM jsonb_array_elements(
-                                COALESCE(metadata #> '{config,load_balancing}', '[]'::jsonb)
-                            ) WITH ORDINALITY AS t(e, ordinality)
-                        )
-                    )
+                        'why_entry_exit', metadata #>> '{config,why_entry_exit}'
+                    ) || COALESCE((
+                        SELECT jsonb_build_object('load_balancing', jsonb_agg(
+                            CASE
+                                WHEN jsonb_typeof(e -> 'scaling') = 'object' THEN
+                                    (e - 'source') || jsonb_build_object(
+                                        'scaling', jsonb_build_object('mode', COALESCE(e #>> '{scaling,mode}', 'dynamic'))
+                                    )
+                                ELSE (e - 'source') - 'scaling'
+                            END
+                            ORDER BY ordinality
+                        ))
+                        FROM jsonb_array_elements(
+                            COALESCE(metadata #> '{config,load_balancing}', '[]'::jsonb)
+                        ) WITH ORDINALITY AS t(e, ordinality)
+                        HAVING count(*) > 0
+                    ), '{}'::jsonb)
                 )
             )
         )

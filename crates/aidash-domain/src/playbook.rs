@@ -367,7 +367,7 @@ impl Playbook {
 			description.to_owned()
 		};
 		Playbook {
-			description: description.clone(),
+			description: description.chars().take(MAX_DESCRIPTION_CHARS).collect(),
 			inputs: Vec::new(),
 			goal_example: None,
 			tasks: vec![Task {

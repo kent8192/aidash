@@ -199,6 +199,17 @@ fn contract_example() -> Value {
 }
 
 #[test]
+fn from_topology_limits_the_description_and_keeps_the_task_deliverable() {
+	let topology = decode(&one_task()).single_topology().unwrap();
+	let description = "é".repeat(MAX_DESCRIPTION_CHARS + 1);
+	let playbook = Playbook::from_topology(&topology, &description);
+
+	assert_eq!(playbook.description.chars().count(), MAX_DESCRIPTION_CHARS);
+	assert_eq!(playbook.tasks[0].deliverable, description);
+	assert!(playbook.violations().is_empty());
+}
+
+#[test]
 fn the_contract_example_decodes_and_keeps_what_it_says() {
 	let playbook = decode(&contract_example());
 	assert_eq!(playbook.tasks.len(), 2);

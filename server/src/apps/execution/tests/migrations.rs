@@ -9905,24 +9905,27 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let books = json!({
 		"participants": [
-			{"id": "writer", "agent": "research@1.0.0", "why": "Write one Skill per book."},
-			{"id": "checker", "agent": "research@1.0.0", "why": "Check the Skill."}
+			{"id": "writer", "agent": "research@1.0.0", "why": "Write one Skill per book."}
 		],
 		"shape": {"parallel": {"queue": "books", "body": {"one": "writer", "why": "One book at a time"}}, "why": "Books are independent"},
-		"threads": [{"id": "check", "participants": ["writer", "checker"], "writers": ["writer", "checker"], "ask": [["writer", "checker"]], "pass": [], "why": "Check after writing"}],
-		"entry_points": ["writer"], "exit_points": ["checker"],
-		"why_entry_exit": "The writer starts, the checker returns",
+		"threads": [],
+		"entry_points": ["writer"], "exit_points": ["writer"],
+		"why_entry_exit": "The writer takes a book and returns its Skill.",
 		"load_balancing": [{
 			"queue": "books", "source": {"items": ["one.pdf"]},
-			"scaling": {"mode": "dynamic", "max_concurrency": 2, "why_limit": "Two at once"},
+			"scaling": {"max_concurrency": 2, "why_limit": "Two at once"},
 			"completion_criteria": "Every book has a Skill", "why": "One item per book"
 		}]
 	});
 	let person = json!({
-		"participants": [{"id": "reviewer", "person": "alice", "why": "A person checks the result."}],
-		"shape": {"one": "reviewer", "why": "One person checks the result."},
-		"threads": [], "entry_points": ["reviewer"], "exit_points": ["reviewer"],
-		"why_entry_exit": "The person checks the result and returns it."
+		"participants": [
+			{"id": "worker", "agent": "research@1.0.0", "why": "The Agent writes the result."},
+			{"id": "reviewer", "person": "alice", "why": "A person checks the result."}
+		],
+		"shape": {"star":{"hub":"worker","spokes":["reviewer"]}, "why": "The person checks the result."},
+		"threads": [{"id":"review","participants":["reviewer","worker"],"writers":["reviewer","worker"],"ask":[],"pass":[],"why":"The Agent shares the result for review."}],
+		"entry_points": ["worker"], "exit_points": ["worker"],
+		"why_entry_exit": "The Agent writes and returns the result."
 	});
 	let undocumented = json!({
 		"participants": [{"id": "worker", "agent": "research@1.0.0", "why": "Writes the report."}],
