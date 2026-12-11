@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 
 use uuid::Uuid;
 
-// Open a Node conversation and claim its Root Task with the selected media model.
+// Assign the Root Task in a Node conversation to the selected Agent.
 async fn media_run(
 	f: &Federation,
 	app: &common::TestApplication,
@@ -40,14 +40,14 @@ async fn media_run(
 	.await;
 	assert_eq!(status, 200, "{opened}");
 	let task: Uuid = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
-	let (status, claimed) = common::post(
+	let (status, delegated) = common::post(
 		app,
 		token,
-		&format!("/api/tasks/{task}/claim"),
-		json!({"revision":opened["task"]["revision"],"agent":{"id":"research","version":version}}),
+		&format!("/api/tasks/{task}/delegate"),
+		json!({"node_id":f.config.deployment,"agent":{"id":"research","version":version}}),
 	)
 	.await;
-	assert_eq!(status, 200, "{claimed}");
+	assert_eq!(status, 200, "{delegated}");
 	f.store
 		.runs(&TEST_FIXTURE)
 		.await
@@ -1409,34 +1409,96 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 	use sha2::{Digest, Sha256};
 	let files =
 		std::sync::Mutex::new(std::collections::BTreeMap::<(String, String), Vec<u8>>::new());
-	let router = Router::new().handler("/{*rest}", upstream_fixtures::any_handler(move |request: reinhardt::Request| {
-		let input = request.json::<Value>().unwrap();
-		let space = input["scratch_space_id"].as_str().unwrap().to_owned();
-		let mut files = files.lock().unwrap();
-		let response = match request.uri.path().splitn(5, '/').nth(4) {
-			Some("files/write") => {
-				assert_eq!(input["offset"], 0);
-				assert_eq!(input["final"], true);
-				let bytes = STANDARD.decode(input["data"].as_str().unwrap()).unwrap();
-				let size = bytes.len();
-				files.insert((space, input["path"].as_str().unwrap().to_owned()), bytes);
-				json!({"size":size})
+	let instance = Uuid::new_v4();
+	let staged = std::sync::Mutex::new(std::collections::BTreeMap::<String, usize>::new());
+	let handler = upstream_fixtures::any_handler(move |request: reinhardt::Request| {
+		let path = request.uri.path();
+		let response = if path.starts_with("/v3/spaces/")
+			&& let Some((_, digest)) = path.split_once("/base/blobs/")
+		{
+			let mut staged = staged.lock().unwrap();
+			if request.method == http::Method::HEAD {
+				let head = reinhardt::Response::ok().with_header("Tus-Resumable", "1.0.0");
+				match staged.get(digest) {
+					Some(size) => head
+						.with_header("Upload-Offset", &size.to_string())
+						.with_header("Upload-Length", &size.to_string()),
+					None => head.with_header("Upload-Offset", "0"),
+				}
+			} else {
+				assert_eq!(request.method, http::Method::PATCH);
+				assert_eq!(request.headers["upload-offset"], "0");
+				let bytes = request.body();
+				assert_eq!(request.headers["upload-length"], bytes.len().to_string());
+				assert_eq!(format!("{:x}", Sha256::digest(bytes)), digest);
+				staged.insert(digest.to_owned(), bytes.len());
+				reinhardt::Response::no_content()
+					.with_header("Tus-Resumable", "1.0.0")
+					.with_header("Upload-Offset", &bytes.len().to_string())
 			}
-			Some("files/manifest") => {
-				let path = input["root"].as_str().unwrap();
-				let bytes = &files[&(space, path.to_owned())];
-				json!({"files":[{"path":path,"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}],"skipped_symlinks":[],"truncated":false})
-			}
-			Some("files/read") => {
-				let bytes = &files[&(space,input["path"].as_str().unwrap().to_owned())];
-				assert_eq!(input["offset"], 0);
-				json!({"data":STANDARD.encode(bytes),"size":bytes.len(),"next_offset":bytes.len(),"eof":true})
-			}
-			Some("runs/stop") => json!({"stopped": []}),
-			path => panic!("unexpected Pod request {path:?}"),
+		} else {
+			let payload = match path {
+				"/v1/health" => json!({"instance":instance}),
+				"/v2/storage-capacity" => json!({"largest_free_bytes":null}),
+				"/v1/allocations/receipts" => json!({
+					"instance":instance,"receipts":[],"next_after":"","pending_evidence":0,
+				}),
+				"/v3/task-pods/leases" => {
+					json!({"observed_at":chrono::Utc::now().timestamp(),"pods":[]})
+				}
+				"/v3/task-pods/leases/confirm" => json!({"confirmed":true}),
+				_ if path.ends_with("/pods/ensure") => {
+					json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim"})
+				}
+				_ => {
+					let input = request
+						.json::<Value>()
+						.unwrap_or_else(|error| panic!("invalid Runner body for {path}: {error}"));
+					let space = input["scratch_space_id"]
+						.as_str()
+						.or_else(|| input["placement"]["scratch_space_id"].as_str())
+						.unwrap_or_else(|| {
+							panic!("Runner request for {path} omitted scratch_space_id")
+						})
+						.to_owned();
+					let mut files = files.lock().unwrap();
+					match path.splitn(5, '/').nth(4) {
+						Some("files/write") => {
+							assert_eq!(input["offset"], 0);
+							assert_eq!(input["final"], true);
+							let bytes = STANDARD.decode(input["data"].as_str().unwrap()).unwrap();
+							let size = bytes.len();
+							files
+								.insert((space, input["path"].as_str().unwrap().to_owned()), bytes);
+							json!({"size":size})
+						}
+						Some("files/manifest") => {
+							let path = input["root"].as_str().unwrap();
+							let bytes = &files[&(space, path.to_owned())];
+							json!({
+								"files":[{"path":path,"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}],
+								"skipped_symlinks":[],"truncated":false,
+							})
+						}
+						Some("files/read") => {
+							let bytes =
+								&files[&(space, input["path"].as_str().unwrap().to_owned())];
+							assert_eq!(input["offset"], 0);
+							json!({"data":STANDARD.encode(bytes),"size":bytes.len(),"next_offset":bytes.len(),"eof":true})
+						}
+						Some("layer/checkpoint") => json!({"local":input["snapshot"] == true}),
+						Some("layer/manifest") => json!({"entries":[],"next":null}),
+						Some("layer/release") => json!({"released":true}),
+						Some("runs/stop" | "runs/stop_sessions") => json!({"stopped": []}),
+						_ => panic!("unexpected Pod request {path}"),
+					}
+				}
+			};
+			reinhardt::Response::ok().with_json(&payload).unwrap()
 		};
-		async move { reinhardt::Response::ok().with_json(&response).unwrap() }
-	}));
+		async move { response }
+	});
+	let router = Router::new().handler("/{*rest}", handler);
 	let peer = upstream(Arc::new(router)).await;
 	let mut profile = (*f.store.capabilities.0).clone();
 	profile.runner = Some(serde_json::from_value(json!({"endpoint":peer.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN","image":"fixture","runtime_class":"fixture","namespace":"fixture"})).unwrap());
