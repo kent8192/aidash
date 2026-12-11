@@ -1663,7 +1663,7 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 	fixture: WorkerEffectBoundarySerializesRevocationAndPersistsAuditBeforeTheEffectProvider,
 ) {
 	use std::time::Duration;
-	let (f, url, _) = fixture.application.runtime.parts();
+	let (f, url, schema) = fixture.application.runtime.parts();
 	let app = fixture.application.application;
 	let server = fixture.server;
 	let endpoint = server.url.clone();
