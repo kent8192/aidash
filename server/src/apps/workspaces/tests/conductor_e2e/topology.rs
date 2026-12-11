@@ -488,7 +488,7 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			),
 		),
 	];
-	let refused_apply = missing_thread.to_string();
+	let refused_apply = legacy.to_string();
 	let expansion_and_seats = [
 		(
 			"form",
@@ -535,7 +535,7 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 	];
 	// Each script fits the model window with the eager schemas and needs no
 	// summary turn, so every scripted response answers an ordinary model turn.
-	let checks = if check_expansion_and_seats {
+	let checks: &[(&str, &str, &str, Value)] = if check_expansion_and_seats {
 		&expansion_and_seats
 	} else {
 		&form_and_graph
@@ -575,7 +575,7 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			assert_violation(&together, rule, code, "");
 		}
 		let applied = result_of(&scenario, checks.len() + 2);
-		assert_violation(&applied, "expansion", "missing_thread", "");
+		assert_violation(&applied, "form", "shape_removed", "");
 	}
 	assert!(
 		scenario.card().await["topology"].is_null(),

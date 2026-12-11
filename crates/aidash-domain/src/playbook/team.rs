@@ -7,20 +7,19 @@
 //! a caller builds; a placeholder never leaves [`crate::playbook`].
 use super::Seat;
 use crate::topology::{
-	MAX_ROUNDS_LIMIT, Participant, Rule, STAGE_THREE, Support, Topology, Violation,
+	ALL_PARTICIPANTS, MAX_ROUNDS_LIMIT, Participant, Rule, Support, Topology, Violation,
 };
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 
-/// Every shape, every kind of Participant and the widest rounds ceiling a
+/// Every kind of Participant and the widest rounds ceiling a
 /// person may set. A Playbook is written once and used by other Tenants, so
 /// its own checks must not depend on the Tenant that happens to check it: the
 /// apply path rechecks the rounds ceiling against the current Tenant.
 const SUPPORT: Support<'static> = Support {
-	operators: STAGE_THREE.operators,
-	participants: STAGE_THREE.participants,
+	participants: ALL_PARTICIPANTS.participants,
 	max_rounds: MAX_ROUNDS_LIMIT,
 };
 
@@ -95,9 +94,6 @@ impl Team {
 			seat.model = None;
 		}
 		let clean = &mut team.placeholders;
-		let mut shape = serde_json::to_value(&clean.shape).expect("the topology shape serializes");
-		generalize_shape(&mut shape);
-		clean.shape = serde_json::from_value(shape).expect("only shape explanations changed");
 		for thread in &mut clean.threads {
 			thread.why = "These seats exchange work or notes.".into();
 		}
@@ -139,23 +135,6 @@ impl Team {
 				)
 			})
 			.collect()
-	}
-}
-
-fn generalize_shape(value: &mut Value) {
-	match value {
-		Value::Array(items) => items.iter_mut().for_each(generalize_shape),
-		Value::Object(fields) => {
-			for (key, value) in fields {
-				if key == "why" && value.is_string() {
-					*value =
-						Value::String("This shape defines how the seats work together.".into());
-				} else {
-					generalize_shape(value);
-				}
-			}
-		}
-		_ => {}
 	}
 }
 

@@ -769,6 +769,9 @@ impl DefinitionLookup for ImmutableWriter {
 impl DefinitionWriter for ImmutableWriter {
 	async fn insert_definition(&mut self, entry: &Entry) -> Result<bool> {
 		self.0.insert_definition(entry).await
+	}
+}
+
 #[rstest::rstest]
 #[case::topology_release(false)]
 #[case::playbook_checkpoint(true)]

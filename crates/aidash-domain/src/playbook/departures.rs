@@ -339,12 +339,11 @@ fn definition(participant: &Participant) -> (&'static str, &str) {
 	}
 }
 
-/// Shape, Threads, Entry Points, Exit Points and Work Queue declarations,
+/// Threads, Entry Points, Exit Points and Work Queue declarations,
 /// compared once seats keep their IDs on both sides.
 fn structure(written: &Task, plan: &Topology) -> bool {
 	let team = written.topology.placeholders();
-	json(&team.shape) != json(&plan.shape)
-		|| json(&team.threads) != json(&plan.threads)
+	json(&team.threads) != json(&plan.threads)
 		|| team.entry_points != plan.entry_points
 		|| team.exit_points != plan.exit_points
 		|| team.load_balancing != plan.load_balancing
