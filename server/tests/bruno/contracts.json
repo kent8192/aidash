@@ -16735,11 +16735,22 @@
               "manifest": {
                 "$ref": "#/components/schemas/Package"
               },
+              "recall": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MarketplaceRecall"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Recall of this exact version, shown to everyone who reads it."
+              },
               "summary": {
                 "$ref": "#/components/schemas/MarketplaceSummary"
               }
             },
-            "required": ["summary", "manifest", "audience"],
+            "required": ["summary", "manifest", "audience", "recall"],
             "type": "object"
           },
           "MarketplaceProjection": {
@@ -16763,6 +16774,20 @@
               }
             },
             "required": ["contract", "tenant", "installation", "revision"],
+            "type": "object"
+          },
+          "MarketplaceRecall": {
+            "description": "The public part of a Recall: why and when the version was stopped.",
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "recalled_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": ["reason", "recalled_at"],
             "type": "object"
           },
           "MarketplaceSummary": {
@@ -20051,6 +20076,10 @@
             "properties": {
               "allowed": {
                 "type": "boolean"
+              },
+              "document_digest": {
+                "description": "The digest of the Playbook document this preview showed. A publication\nrequest must echo it, and a digest that does not match the stored\ndocument is refused (contract section 6). Absent for every other kind.",
+                "type": ["string", "null"]
               },
               "version": {
                 "type": ["string", "null"]
@@ -57114,6 +57143,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -57136,16 +57175,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -57236,7 +57265,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -57298,6 +57327,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -57589,6 +57623,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -57611,16 +57655,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -57711,7 +57745,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -57773,6 +57807,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -58061,6 +58100,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -58083,16 +58132,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -58183,7 +58222,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -58245,6 +58284,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -58439,6 +58483,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -58710,6 +58759,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -58732,16 +58791,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -58832,7 +58881,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -58894,6 +58943,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -59310,6 +59364,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -59332,16 +59396,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -59432,7 +59486,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -59494,6 +59548,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -59782,6 +59841,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -59804,16 +59873,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -59904,7 +59963,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -59966,6 +60025,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -60254,6 +60318,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -60276,16 +60350,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -60376,7 +60440,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -60438,6 +60502,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -60726,6 +60795,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -60748,16 +60827,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -60848,7 +60917,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -60910,6 +60979,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -62723,10 +62797,7 @@
                 "format": "uuid",
                 "type": "string"
               },
-              "requester": {
-                "type": "string"
-              },
-              "saved_topology": {
+              "playbook": {
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/EntityRef"
@@ -62735,6 +62806,9 @@
                     "type": "null"
                   }
                 ]
+              },
+              "requester": {
+                "type": "string"
               },
               "spend": {
                 "anyOf": [
@@ -62760,7 +62834,7 @@
               "title",
               "requester",
               "agent",
-              "saved_topology",
+              "playbook",
               "state"
             ],
             "type": "object"
@@ -63606,6 +63680,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -63628,16 +63712,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -63728,7 +63802,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -63790,6 +63864,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -64185,6 +64264,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -64207,16 +64296,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -64307,7 +64386,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -64369,6 +64448,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -64699,6 +64783,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -64721,16 +64815,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -64821,7 +64905,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -64883,6 +64967,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -67794,6 +67883,60 @@
     "responses": {
       "200": {
         "definitions": {
+          "Departure": {
+            "additionalProperties": false,
+            "description": "One place where the Task Plan departs from a Playbook.",
+            "properties": {
+              "description": {
+                "description": "What changed, in one short sentence.",
+                "type": "string"
+              },
+              "key": {
+                "description": "The stable key of the change, such as `seat_replaced:write/writer`. The\nConductor's reason and the stored record are keyed by it.",
+                "type": "string"
+              },
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef",
+                "description": "The Playbook the change belongs to, with the version the Thread uses."
+              },
+              "reason": {
+                "description": "The Conductor's reason, 1 to 500 characters, when one is stored. A\nchange without a reason is refused by the apply path.",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["key", "playbook", "description", "reason"],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "FilledSeat": {
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "seat": {
+                "$ref": "#/components/schemas/SeatAssignment"
+              }
+            },
+            "required": ["key", "playbook", "description", "seat"],
+            "type": "object"
+          },
           "Kanban": {
             "properties": {
               "doing": {
@@ -67891,6 +68034,17 @@
                 "minimum": 0,
                 "type": ["integer", "null"]
               },
+              "playbooks": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlaybookView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How the Thread uses its Playbooks, or `null` when it uses none\n(contract section 8). It is the same object the plan view carries."
+              },
               "requester": {
                 "type": "string"
               },
@@ -67929,7 +68083,8 @@
               "open_approvals",
               "tasks_by_status",
               "last_changed_at",
-              "closed_at"
+              "closed_at",
+              "playbooks"
             ],
             "type": "object"
           },
@@ -67951,6 +68106,105 @@
               }
             },
             "required": ["cards", "next_cursor"],
+            "type": "object"
+          },
+          "ParticipantKind": {
+            "enum": ["agent", "external_agent", "person", "node"],
+            "type": "string"
+          },
+          "PendingTask": {
+            "properties": {
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "status": {
+                "$ref": "#/components/schemas/PendingTaskStatus"
+              },
+              "task": {
+                "type": "string"
+              }
+            },
+            "required": ["playbook", "task", "status"],
+            "type": "object"
+          },
+          "PendingTaskStatus": {
+            "enum": ["not_started", "left_out"],
+            "type": "string"
+          },
+          "PlaybookItem": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version", "name"],
+            "type": "object"
+          },
+          "PlaybookUse": {
+            "description": "How a Thread uses the Playbooks recorded on it. Adapted is the default:\nthe Conductor designs the Task Plan and the Playbooks are reference\nmaterial. As written keeps the structure and the host runs it.",
+            "oneOf": [
+              {
+                "description": "The Conductor designs the Task Plan; the Playbooks are reference material.",
+                "enum": ["adapted"],
+                "type": "string"
+              },
+              {
+                "description": "The host keeps the Playbook's structure and runs it.",
+                "enum": ["as_written"],
+                "type": "string"
+              }
+            ]
+          },
+          "PlaybookView": {
+            "description": "The Playbook projection shared by the Task Plan and the Kanban card.",
+            "properties": {
+              "departures": {
+                "items": {
+                  "$ref": "#/components/schemas/Departure"
+                },
+                "type": "array"
+              },
+              "items": {
+                "items": {
+                  "$ref": "#/components/schemas/PlaybookItem"
+                },
+                "type": "array"
+              },
+              "seat_filled": {
+                "items": {
+                  "$ref": "#/components/schemas/FilledSeat"
+                },
+                "type": "array"
+              },
+              "tasks": {
+                "items": {
+                  "$ref": "#/components/schemas/PendingTask"
+                },
+                "type": "array"
+              },
+              "use": {
+                "$ref": "#/components/schemas/PlaybookUse"
+              }
+            },
+            "required": ["use", "items", "departures", "seat_filled", "tasks"],
+            "type": "object"
+          },
+          "SeatAssignment": {
+            "properties": {
+              "kind": {
+                "$ref": "#/components/schemas/ParticipantKind"
+              },
+              "ref": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "ref"],
             "type": "object"
           },
           "ThreadEnding": {
@@ -68214,6 +68468,30 @@
               }
             ]
           },
+          "Departure": {
+            "additionalProperties": false,
+            "description": "One place where the Task Plan departs from a Playbook.",
+            "properties": {
+              "description": {
+                "description": "What changed, in one short sentence.",
+                "type": "string"
+              },
+              "key": {
+                "description": "The stable key of the change, such as `seat_replaced:write/writer`. The\nConductor's reason and the stored record are keyed by it.",
+                "type": "string"
+              },
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef",
+                "description": "The Playbook the change belongs to, with the version the Thread uses."
+              },
+              "reason": {
+                "description": "The Conductor's reason, 1 to 500 characters, when one is stored. A\nchange without a reason is refused by the apply path.",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["key", "playbook", "description", "reason"],
+            "type": "object"
+          },
           "Edit": {
             "properties": {
               "edited_at": {
@@ -68257,6 +68535,24 @@
               }
             },
             "required": ["path", "sha256", "bytes"],
+            "type": "object"
+          },
+          "FilledSeat": {
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "seat": {
+                "$ref": "#/components/schemas/SeatAssignment"
+              }
+            },
+            "required": ["key", "playbook", "description", "seat"],
             "type": "object"
           },
           "Judgment": {
@@ -68455,6 +68751,10 @@
               }
             ]
           },
+          "ParticipantKind": {
+            "enum": ["agent", "external_agent", "person", "node"],
+            "type": "string"
+          },
           "ParticipantWork": {
             "properties": {
               "id": {
@@ -68469,6 +68769,89 @@
               }
             },
             "required": ["id", "title", "status"],
+            "type": "object"
+          },
+          "PendingTask": {
+            "properties": {
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "status": {
+                "$ref": "#/components/schemas/PendingTaskStatus"
+              },
+              "task": {
+                "type": "string"
+              }
+            },
+            "required": ["playbook", "task", "status"],
+            "type": "object"
+          },
+          "PendingTaskStatus": {
+            "enum": ["not_started", "left_out"],
+            "type": "string"
+          },
+          "PlaybookItem": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version", "name"],
+            "type": "object"
+          },
+          "PlaybookUse": {
+            "description": "How a Thread uses the Playbooks recorded on it. Adapted is the default:\nthe Conductor designs the Task Plan and the Playbooks are reference\nmaterial. As written keeps the structure and the host runs it.",
+            "oneOf": [
+              {
+                "description": "The Conductor designs the Task Plan; the Playbooks are reference material.",
+                "enum": ["adapted"],
+                "type": "string"
+              },
+              {
+                "description": "The host keeps the Playbook's structure and runs it.",
+                "enum": ["as_written"],
+                "type": "string"
+              }
+            ]
+          },
+          "PlaybookView": {
+            "description": "The Playbook projection shared by the Task Plan and the Kanban card.",
+            "properties": {
+              "departures": {
+                "items": {
+                  "$ref": "#/components/schemas/Departure"
+                },
+                "type": "array"
+              },
+              "items": {
+                "items": {
+                  "$ref": "#/components/schemas/PlaybookItem"
+                },
+                "type": "array"
+              },
+              "seat_filled": {
+                "items": {
+                  "$ref": "#/components/schemas/FilledSeat"
+                },
+                "type": "array"
+              },
+              "tasks": {
+                "items": {
+                  "$ref": "#/components/schemas/PendingTask"
+                },
+                "type": "array"
+              },
+              "use": {
+                "$ref": "#/components/schemas/PlaybookUse"
+              }
+            },
+            "required": ["use", "items", "departures", "seat_filled", "tasks"],
             "type": "object"
           },
           "QueueItemInput": {
@@ -68596,6 +68979,18 @@
           "ScalingMode": {
             "enum": ["dynamic"],
             "type": "string"
+          },
+          "SeatAssignment": {
+            "properties": {
+              "kind": {
+                "$ref": "#/components/schemas/ParticipantKind"
+              },
+              "ref": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "ref"],
+            "type": "object"
           },
           "Shape": {
             "anyOf": [
@@ -68908,6 +69303,23 @@
             "required": ["model", "reasoning_effort"],
             "type": "object"
           },
+          "TaskPlanSnapshot": {
+            "additionalProperties": true,
+            "properties": {
+              "playbooks": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlaybookView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": ["playbooks"],
+            "type": "object"
+          },
           "TaskStatus": {
             "enum": [
               "OPEN",
@@ -68959,7 +69371,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "task_plan": {},
+              "task_plan": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskPlanSnapshot"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "thread_ids": {
                 "additionalProperties": {
                   "format": "uuid",
@@ -69571,6 +69992,30 @@
               }
             ]
           },
+          "Departure": {
+            "additionalProperties": false,
+            "description": "One place where the Task Plan departs from a Playbook.",
+            "properties": {
+              "description": {
+                "description": "What changed, in one short sentence.",
+                "type": "string"
+              },
+              "key": {
+                "description": "The stable key of the change, such as `seat_replaced:write/writer`. The\nConductor's reason and the stored record are keyed by it.",
+                "type": "string"
+              },
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef",
+                "description": "The Playbook the change belongs to, with the version the Thread uses."
+              },
+              "reason": {
+                "description": "The Conductor's reason, 1 to 500 characters, when one is stored. A\nchange without a reason is refused by the apply path.",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["key", "playbook", "description", "reason"],
+            "type": "object"
+          },
           "Edit": {
             "properties": {
               "edited_at": {
@@ -69614,6 +70059,24 @@
               }
             },
             "required": ["path", "sha256", "bytes"],
+            "type": "object"
+          },
+          "FilledSeat": {
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "seat": {
+                "$ref": "#/components/schemas/SeatAssignment"
+              }
+            },
+            "required": ["key", "playbook", "description", "seat"],
             "type": "object"
           },
           "HistoryPage": {
@@ -69876,6 +70339,10 @@
               }
             ]
           },
+          "ParticipantKind": {
+            "enum": ["agent", "external_agent", "person", "node"],
+            "type": "string"
+          },
           "ParticipantWork": {
             "properties": {
               "id": {
@@ -69890,6 +70357,89 @@
               }
             },
             "required": ["id", "title", "status"],
+            "type": "object"
+          },
+          "PendingTask": {
+            "properties": {
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "status": {
+                "$ref": "#/components/schemas/PendingTaskStatus"
+              },
+              "task": {
+                "type": "string"
+              }
+            },
+            "required": ["playbook", "task", "status"],
+            "type": "object"
+          },
+          "PendingTaskStatus": {
+            "enum": ["not_started", "left_out"],
+            "type": "string"
+          },
+          "PlaybookItem": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version", "name"],
+            "type": "object"
+          },
+          "PlaybookUse": {
+            "description": "How a Thread uses the Playbooks recorded on it. Adapted is the default:\nthe Conductor designs the Task Plan and the Playbooks are reference\nmaterial. As written keeps the structure and the host runs it.",
+            "oneOf": [
+              {
+                "description": "The Conductor designs the Task Plan; the Playbooks are reference material.",
+                "enum": ["adapted"],
+                "type": "string"
+              },
+              {
+                "description": "The host keeps the Playbook's structure and runs it.",
+                "enum": ["as_written"],
+                "type": "string"
+              }
+            ]
+          },
+          "PlaybookView": {
+            "description": "The Playbook projection shared by the Task Plan and the Kanban card.",
+            "properties": {
+              "departures": {
+                "items": {
+                  "$ref": "#/components/schemas/Departure"
+                },
+                "type": "array"
+              },
+              "items": {
+                "items": {
+                  "$ref": "#/components/schemas/PlaybookItem"
+                },
+                "type": "array"
+              },
+              "seat_filled": {
+                "items": {
+                  "$ref": "#/components/schemas/FilledSeat"
+                },
+                "type": "array"
+              },
+              "tasks": {
+                "items": {
+                  "$ref": "#/components/schemas/PendingTask"
+                },
+                "type": "array"
+              },
+              "use": {
+                "$ref": "#/components/schemas/PlaybookUse"
+              }
+            },
+            "required": ["use", "items", "departures", "seat_filled", "tasks"],
             "type": "object"
           },
           "QueueItemInput": {
@@ -70017,6 +70567,18 @@
           "ScalingMode": {
             "enum": ["dynamic"],
             "type": "string"
+          },
+          "SeatAssignment": {
+            "properties": {
+              "kind": {
+                "$ref": "#/components/schemas/ParticipantKind"
+              },
+              "ref": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "ref"],
+            "type": "object"
           },
           "Shape": {
             "anyOf": [
@@ -70329,6 +70891,23 @@
             "required": ["model", "reasoning_effort"],
             "type": "object"
           },
+          "TaskPlanSnapshot": {
+            "additionalProperties": true,
+            "properties": {
+              "playbooks": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlaybookView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": ["playbooks"],
+            "type": "object"
+          },
           "TaskStatus": {
             "enum": [
               "OPEN",
@@ -70380,7 +70959,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "task_plan": {},
+              "task_plan": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskPlanSnapshot"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "thread_ids": {
                 "additionalProperties": {
                   "format": "uuid",
@@ -72621,9 +73209,150 @@
     "responses": {
       "200": {
         "definitions": {
+          "Departure": {
+            "additionalProperties": false,
+            "description": "One place where the Task Plan departs from a Playbook.",
+            "properties": {
+              "description": {
+                "description": "What changed, in one short sentence.",
+                "type": "string"
+              },
+              "key": {
+                "description": "The stable key of the change, such as `seat_replaced:write/writer`. The\nConductor's reason and the stored record are keyed by it.",
+                "type": "string"
+              },
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef",
+                "description": "The Playbook the change belongs to, with the version the Thread uses."
+              },
+              "reason": {
+                "description": "The Conductor's reason, 1 to 500 characters, when one is stored. A\nchange without a reason is refused by the apply path.",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["key", "playbook", "description", "reason"],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "FilledSeat": {
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "seat": {
+                "$ref": "#/components/schemas/SeatAssignment"
+              }
+            },
+            "required": ["key", "playbook", "description", "seat"],
+            "type": "object"
+          },
           "KanbanColumn": {
             "enum": ["planning", "your_turn", "doing", "stuck", "ended"],
             "type": "string"
+          },
+          "ParticipantKind": {
+            "enum": ["agent", "external_agent", "person", "node"],
+            "type": "string"
+          },
+          "PendingTask": {
+            "properties": {
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "status": {
+                "$ref": "#/components/schemas/PendingTaskStatus"
+              },
+              "task": {
+                "type": "string"
+              }
+            },
+            "required": ["playbook", "task", "status"],
+            "type": "object"
+          },
+          "PendingTaskStatus": {
+            "enum": ["not_started", "left_out"],
+            "type": "string"
+          },
+          "PlaybookItem": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version", "name"],
+            "type": "object"
+          },
+          "PlaybookUse": {
+            "description": "How a Thread uses the Playbooks recorded on it. Adapted is the default:\nthe Conductor designs the Task Plan and the Playbooks are reference\nmaterial. As written keeps the structure and the host runs it.",
+            "oneOf": [
+              {
+                "description": "The Conductor designs the Task Plan; the Playbooks are reference material.",
+                "enum": ["adapted"],
+                "type": "string"
+              },
+              {
+                "description": "The host keeps the Playbook's structure and runs it.",
+                "enum": ["as_written"],
+                "type": "string"
+              }
+            ]
+          },
+          "PlaybookView": {
+            "description": "The Playbook projection shared by the Task Plan and the Kanban card.",
+            "properties": {
+              "departures": {
+                "items": {
+                  "$ref": "#/components/schemas/Departure"
+                },
+                "type": "array"
+              },
+              "items": {
+                "items": {
+                  "$ref": "#/components/schemas/PlaybookItem"
+                },
+                "type": "array"
+              },
+              "seat_filled": {
+                "items": {
+                  "$ref": "#/components/schemas/FilledSeat"
+                },
+                "type": "array"
+              },
+              "tasks": {
+                "items": {
+                  "$ref": "#/components/schemas/PendingTask"
+                },
+                "type": "array"
+              },
+              "use": {
+                "$ref": "#/components/schemas/PlaybookUse"
+              }
+            },
+            "required": ["use", "items", "departures", "seat_filled", "tasks"],
+            "type": "object"
           },
           "ScratchCardDuty": {
             "description": "The Duty a Card belongs to.",
@@ -72709,6 +73438,17 @@
                 "minimum": 0,
                 "type": ["integer", "null"]
               },
+              "playbooks": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlaybookView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How the Thread uses its Playbooks, or `null` when it uses none\n(contract section 8). It is the same object the plan view carries."
+              },
               "requester": {
                 "type": "string"
               },
@@ -72748,6 +73488,7 @@
               "tasks_by_status",
               "last_changed_at",
               "closed_at",
+              "playbooks",
               "duty"
             ],
             "type": "object"
@@ -72789,6 +73530,18 @@
               "total",
               "running_tasks"
             ],
+            "type": "object"
+          },
+          "SeatAssignment": {
+            "properties": {
+              "kind": {
+                "$ref": "#/components/schemas/ParticipantKind"
+              },
+              "ref": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "ref"],
             "type": "object"
           },
           "ThreadEnding": {
@@ -73265,5 +74018,44 @@
     },
     "source": "server/src/apps/workspaces/views/management.rs",
     "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "marketplace-playbook-recall",
+    "path": "/api/marketplace/packages/{key}/recall",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "MarketplacePlaybookRecall": {
+            "description": "A Recall of one exact Playbook version (contract section 8): no new Thread\nor Duty Task starts it, it leaves the search, and running Threads continue.",
+            "properties": {
+              "package_id": {
+                "description": "The version key includes its repository and publisher.",
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "recalled_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["package_id", "version", "reason", "recalled_at"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/MarketplacePlaybookRecall"
+        }
+      }
+    },
+    "source": "server/src/apps/marketplace/views/management.rs",
+    "uuid_parameters": []
   }
 ]

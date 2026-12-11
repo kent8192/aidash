@@ -30,7 +30,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.path(document, views::management::detail, &["String"])?;
-	contracts.response::<_, serde_json::Value>(
+	contracts.response::<_, aidash_application::ports::marketplace::PlaybookRecall>(
 		document,
 		views::management::recall,
 		200,

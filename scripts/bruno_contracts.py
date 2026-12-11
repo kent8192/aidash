@@ -35,6 +35,7 @@ ADMIN_ADMITTED = {
     "tenants-label", "tenants-delete", "tenants-list", "tenants-purge",
     "openrouter-models",
     "deployment-status", "deployment-allocations", "deployment-outages", "marketplace-administration",
+    "marketplace-playbook-recall",
     "capacity-limits", "capacity-limits-deployment", "capacity-limits-tenant",
     "capacity-limits-tenant-remove",
     "sessions-admin-approve", "sessions-admin-disable-mapping",
@@ -1200,6 +1201,15 @@ def render():
             add(endpoint, "Subject Credential cannot inspect Deployment-wide recovery", 403, headers=SUBJECT)
             add(endpoint, "Deployment Administrator reads recovery observations", 200,
                 headers=DEPLOYMENT_ADMINISTRATOR, checks='expect(res.getBody()).to.be.an("array");')
+            continue
+        if route["name"] == "marketplace-playbook-recall":
+            body = json.dumps({"reason": "The published Playbook was withdrawn."})
+            add(endpoint, "Subject Credential cannot recall a Playbook version", 403,
+                headers=SUBJECT, body=body)
+            add(endpoint, "An unknown Playbook version cannot be recalled", 404,
+                headers=DEPLOYMENT_ADMINISTRATOR, body=body)
+            add(endpoint, "Malformed Recall JSON is rejected", 400,
+                headers=DEPLOYMENT_ADMINISTRATOR, body="{")
             continue
         if route["source"] == "server/src/apps/execution/capabilities/views/capacity.rs":
             # Only a Deployment Administrator reads or sets capacity limits (#1168 decision 1).

@@ -226,6 +226,32 @@ fn openapi_distinguishes_input_defaults_from_serialized_responses(document: Valu
 			"integer"
 		);
 	}
+	let plan = &schemas["TaskPlanSnapshot"]["properties"]["playbooks"];
+	let card = &schemas["KanbanCard"]["properties"]["playbooks"];
+	assert_eq!(
+		plan["anyOf"],
+		json!([{"$ref":"#/components/schemas/PlaybookView"},{"type":"null"}])
+	);
+	assert_eq!(plan["anyOf"], card["anyOf"]);
+	let playbooks = schemas["PlaybookView"]["properties"].as_object().unwrap();
+	assert_eq!(
+		playbooks
+			.keys()
+			.map(String::as_str)
+			.collect::<std::collections::BTreeSet<_>>(),
+		["use", "items", "departures", "seat_filled", "tasks"]
+			.into_iter()
+			.collect()
+	);
+	let thread_input = &schemas["Request_ThreadInput"]["properties"];
+	assert_eq!(thread_input["playbooks"]["maxItems"], 3);
+	assert!(thread_input["playbook_use"].is_object());
+	let recall = &document["paths"]["/api/marketplace/packages/{key}/recall"]["post"];
+	assert_eq!(recall["operationId"], "marketplace-playbook-recall");
+	assert_eq!(
+		recall["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+		"#/components/schemas/MarketplacePlaybookRecall"
+	);
 	assert_references_resolve(&document, &document);
 }
 
