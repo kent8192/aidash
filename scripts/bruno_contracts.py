@@ -1008,8 +1008,8 @@ def render():
             add(endpoint, "Anonymous Send Hold lift is rejected", 401, path=uri)
             add(endpoint, "Deployment Administrator cannot lift a Tenant's Send Hold", 403,
                 path=uri, headers=DEPLOYMENT_ADMINISTRATOR)
-            add(endpoint, "A direct Thread has no conducted task with a Send Hold", 403,
-                path=uri, headers=SUBJECT)
+            add(endpoint, "Typed Send Hold IDs reject non-integers", 400,
+                path=path.replace("{id}", "{{thread_id}}").replace("{hold}", "invalid"), headers=SUBJECT)
             continue
         if route["name"] == "thread-topology-history":
             uri = path.replace("{id}", "{{thread_id}}")
