@@ -49,6 +49,9 @@ pub struct RoundCeilingReached {
 pub struct PassResult {
 	pub notices: Vec<Notice>,
 	pub destinations: BTreeMap<String, BTreeSet<String>>,
+	/// Return Threads and askers for pieces that broke at an Exit Point.
+	/// Some(empty) means there was a return without an ask Thread.
+	pub returned_links: Option<BTreeMap<String, BTreeSet<String>>>,
 	pub ceilings_reached: BTreeSet<RoundCeilingReached>,
 }
 
@@ -208,6 +211,8 @@ impl Work {
 		}
 
 		let mut next = Vec::new();
+		let mut returned = Vec::new();
+		let can_return_on_break = controlled && doc.exit_points.iter().any(|id| id == from);
 		let mut destinations = BTreeMap::<String, BTreeSet<String>>::new();
 		let mut ceilings_reached = BTreeSet::new();
 		for piece in pieces {
@@ -232,6 +237,10 @@ impl Work {
 				}
 			}
 			if targets.is_empty() {
+				if can_return_on_break && !continuing {
+					returned.push(piece);
+					continue;
+				}
 				return Err(
 					"No pass pair is available for this work. Return it at its destination.",
 				);
@@ -256,31 +265,25 @@ impl Work {
 				next.push(copy);
 			}
 		}
+		let returned_links = (!returned.is_empty()).then(|| return_links(returned.iter().copied()));
+		let addresses = returned.into_iter().map(|p| p.asker.clone()).collect();
 		self.pieces
 			.retain(|p| p.holder != from || !p.message.is_empty());
 		self.pieces.extend(next);
 		Ok(PassResult {
-			notices: self.wake(doc),
+			notices: self.complete_answers(doc, text, addresses),
 			destinations,
+			returned_links,
 			ceilings_reached,
 		})
 	}
 
 	pub fn return_links(&self, holder: &str) -> BTreeMap<String, BTreeSet<String>> {
-		let mut links = BTreeMap::<String, BTreeSet<String>>::new();
-		for p in self
-			.pieces
-			.iter()
-			.filter(|p| p.holder == holder && p.message.is_empty())
-		{
-			if let (Some(thread), Some(asker)) = (&p.ask_thread, &p.asker) {
-				links
-					.entry(thread.clone())
-					.or_default()
-					.insert(asker.clone());
-			}
-		}
-		links
+		return_links(
+			self.pieces
+				.iter()
+				.filter(|p| p.holder == holder && p.message.is_empty()),
+		)
 	}
 
 	pub fn answer(
@@ -345,13 +348,22 @@ impl Work {
 		{
 			return Err("Only an Exit Point may return to the Conductor.");
 		}
-		let addresses: BTreeSet<_> = self
+		let addresses = self
 			.pieces
 			.iter()
 			.filter(|p| held(p))
 			.map(|p| p.asker.clone())
 			.collect();
 		self.pieces.retain(|p| !held(p));
+		Ok(self.complete_answers(doc, text, addresses))
+	}
+
+	fn complete_answers(
+		&mut self,
+		doc: &Topology,
+		text: &str,
+		addresses: BTreeSet<Option<String>>,
+	) -> Vec<Notice> {
 		let mut notices = Vec::new();
 		for address in addresses {
 			let key = address.clone().unwrap_or_default();
@@ -368,7 +380,7 @@ impl Work {
 			}
 		}
 		notices.extend(self.wake(doc));
-		Ok(notices)
+		notices
 	}
 
 	fn wake(&mut self, doc: &Topology) -> Vec<Notice> {
@@ -417,6 +429,19 @@ struct Route<'a> {
 	to: &'a str,
 	thread: &'a str,
 	back: Option<(&'a BackPass, String)>,
+}
+
+fn return_links<'a>(pieces: impl Iterator<Item = &'a Piece>) -> BTreeMap<String, BTreeSet<String>> {
+	let mut links = BTreeMap::<String, BTreeSet<String>>::new();
+	for p in pieces {
+		if let (Some(thread), Some(asker)) = (&p.ask_thread, &p.asker) {
+			links
+				.entry(thread.clone())
+				.or_default()
+				.insert(asker.clone());
+		}
+	}
+	links
 }
 
 impl Route<'_> {

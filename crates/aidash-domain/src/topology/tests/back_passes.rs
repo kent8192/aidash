@@ -96,6 +96,109 @@ fn unbounded_back_pass_requires_control_and_a_path_leaving_the_component() {
 }
 
 #[test]
+fn controlled_back_pass_requires_a_route_at_its_holder() {
+	let mut doc = serde_json::to_value(flow(
+		&["a", "b", "c"],
+		&["a"],
+		&["c"],
+		&[],
+		&[("a", "b"), ("b", "a"), ("a", "c")],
+	))
+	.unwrap();
+	for back in [
+		json!({"pair":["b","a"],"rounds":1,"control":"break_continue"}),
+		json!({"pair":["b","a"]}),
+	] {
+		doc["threads"][1]["back"] = json!([back]);
+		doc["exit_points"] = json!(["c"]);
+		let problems = errors(&doc);
+		has(
+			&problems,
+			Rule::Cycles,
+			"no_break_route",
+			"/threads/1/back/0",
+		);
+		assert_eq!(problems.len(), 1, "{problems:?}");
+		assert_eq!(
+			problems[0].message,
+			"b closes a break/continue loop but has nowhere to go on break. Give it a pass pair that is not a Back Pass, or make it an Exit Point."
+		);
+		doc["exit_points"] = json!(["b", "c"]);
+		assert!(errors(&doc).is_empty());
+	}
+}
+
+#[test]
+fn an_exit_point_returns_work_when_its_only_pass_is_back() {
+	use LoopChoice::{Break, Continue};
+	let mut doc = flow(&["a", "b"], &["a"], &["b"], &[], &[("a", "b"), ("b", "a")]);
+	doc.threads[1].back.push(BackPass {
+		pair: ["b".into(), "a".into()],
+		rounds: Some(1),
+		control: Some(LoopControl::BreakContinue),
+	});
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+	let mut work = Work::default();
+	work.handoff(&doc, "start").unwrap();
+	work.pass(&doc, "a", "review", None, 32).unwrap();
+	let mut early = work.clone();
+	let explicit = early.pass(&doc, "b", "done", Some(Break), 32).unwrap();
+	work.pass(&doc, "b", "revise", Some(Continue), 32).unwrap();
+	work.pass(&doc, "a", "review again", None, 32).unwrap();
+	let exhausted = work.pass(&doc, "b", "done", None, 32).unwrap();
+	for (result, work) in [(explicit, early), (exhausted, work)] {
+		assert_eq!(
+			result.notices,
+			[team::Notice {
+				recipient: None,
+				messages: vec!["done".into()],
+			}]
+		);
+		assert!(result.destinations.is_empty());
+		assert_eq!(result.returned_links, Some(Default::default()));
+		assert!(!work.unfinished("b"));
+	}
+}
+
+#[test]
+fn breaking_at_an_exit_point_returns_an_ask_on_its_original_thread() {
+	let mut doc = flow(
+		&["asker", "a", "b"],
+		&["asker"],
+		&["asker", "b"],
+		&[("asker", "a")],
+		&[("a", "b"), ("b", "a")],
+	);
+	doc.threads[2].back.push(BackPass {
+		pair: ["b".into(), "a".into()],
+		rounds: Some(1),
+		control: Some(LoopControl::BreakContinue),
+	});
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+	let mut work = Work::default();
+	work.handoff(&doc, "start").unwrap();
+	work.ask(&doc, "asker", "link-0", "a", "check this")
+		.unwrap();
+	work.pass(&doc, "a", "review", None, 32).unwrap();
+	let returned = work
+		.pass(&doc, "b", "checked", Some(LoopChoice::Break), 32)
+		.unwrap();
+	assert_eq!(
+		returned.notices,
+		[team::Notice {
+			recipient: Some("asker".into()),
+			messages: vec!["checked".into()],
+		}]
+	);
+	assert_eq!(
+		returned.returned_links,
+		Some([("link-0".into(), ["asker".into()].into())].into())
+	);
+	assert!(!work.unfinished("b"));
+	assert!(work.answer(&doc, "asker", "done").is_ok());
+}
+
+#[test]
 fn fixed_back_pass_fans_out_until_its_rounds_are_used_up() {
 	let doc = declared_loop(json!({"pair":["b","a"],"rounds":1}));
 	let mut work = Work::default();

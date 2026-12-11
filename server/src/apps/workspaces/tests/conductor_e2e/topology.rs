@@ -405,6 +405,19 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 	// Participant and an unavailable Agent.
 	let mut together = doc(&["a", "b", "c"], json!([]), &["a"], &[]);
 	together["participants"][2]["agent"] = json!("missing@1.0.0");
+	let mut no_break_route = doc(
+		&["a", "b"],
+		json!([thread(
+			"ab",
+			&["a", "b"],
+			json!([]),
+			json!([["a", "b"], ["b", "a"]]),
+		)]),
+		&["a"],
+		&["a"],
+	);
+	no_break_route["threads"][0]["back"] =
+		json!([{"pair":["b","a"],"rounds":1,"control":"break_continue"}]);
 
 	// (rule, code, a snippet of the repair text, the refused document)
 	let cases: Vec<(&str, &str, &str, Value)> = vec![
@@ -506,6 +519,12 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			"agent_unavailable",
 			"Choose an approved Agent version on this Node.",
 			conductor_seat,
+		),
+		(
+			"cycles",
+			"no_break_route",
+			"b closes a break/continue loop but has nowhere to go on break. Give it a pass pair that is not a Back Pass, or make it an Exit Point.",
+			no_break_route,
 		),
 	];
 	let mut script = vec![call("goal_propose", json!({"goal":"Check the report."}))];
@@ -1766,4 +1785,59 @@ async fn an_unbounded_back_pass_reports_the_ceiling_and_takes_the_break_path(
 	.await;
 	assert_eq!(status, 200, "{history}");
 	assert!(history.to_string().contains(stop), "{history}");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn breaking_at_an_exit_point_returns_work_to_the_conductor(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = doc(
+		&["a", "b"],
+		json!([thread(
+			"draft-review",
+			&["a", "b"],
+			json!([]),
+			json!([["a", "b"], ["b", "a"]]),
+		)]),
+		&["a"],
+		&["b"],
+	);
+	team["threads"][0]["back"] = json!([{"pair":["b","a"],"rounds":1,"control":"break_continue"}]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Review the report."})),
+			ask_user("The report is ready. Should we publish it?"),
+		],
+	)
+	.await;
+	script_participants(
+		&scenario,
+		vec![
+			("a", vec![call("pass", json!({"content":"Draft report."}))]),
+			(
+				"b",
+				vec![call(
+					"pass",
+					json!({"loop":"break","content":"Report reviewed and ready."}),
+				)],
+			),
+		],
+		vec![],
+	);
+	tick_until(&scenario, |_| {
+		scenario.requests.lock().unwrap().iter().any(|request| {
+			request["tools"].to_string().contains("goal_propose")
+				&& request["messages"]
+					.to_string()
+					.contains("Report reviewed and ready.")
+		})
+	})
+	.await;
 }

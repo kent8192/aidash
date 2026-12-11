@@ -259,6 +259,26 @@ test("an unbounded Back Pass defaults to break/continue and needs an exit outsid
   assert.ok(editableDocument(JSON.stringify(doc)));
 });
 
+test("a break/continue holder needs an ordinary pass or must be an Exit Point", () => {
+  for (const back of [
+    { pair: ["b", "a"], rounds: 4, control: "break_continue" },
+    { pair: ["b", "a"] },
+  ]) {
+    const doc = cyclic(back);
+    doc.participants.push(participant("c"));
+    doc.threads.push(thread("ac", "a", "c"));
+    doc.exit_points = ["c"];
+    assert.deepEqual(validate(doc), [
+      "/threads/1/back/0: b closes a break/continue loop but has nowhere to go on break. Give it a pass pair that is not a Back Pass, or make it an Exit Point.",
+    ]);
+    doc.exit_points.push("b");
+    assert.deepEqual(validate(doc), []);
+    doc.exit_points.pop();
+    doc.threads[2] = thread("bc", "b", "c");
+    assert.deepEqual(validate(doc), []);
+  }
+});
+
 const queued = {
   ...one,
   participants: ["a", "b", "c", "d"].map(participant),

@@ -1480,7 +1480,8 @@ pub(super) async fn participate(
 		_ => None,
 	};
 	let mut posts = BTreeMap::<Uuid, Vec<String>>::new();
-	if op == "work_return" && !continue_work {
+	let mut returned_work = op == "work_return" && !continue_work;
+	if returned_work {
 		for (written, askers) in state.runtime.work.return_links(&who) {
 			let id = *state.runtime.links.get(&written).ok_or(Error::Forbidden)?;
 			posts.insert(id, askers.into_iter().collect());
@@ -1510,6 +1511,8 @@ pub(super) async fn participate(
 	} else {
 		None
 	};
+	let mut pass_return_threads = std::collections::BTreeSet::new();
+	let mut ceiling_notices = Vec::new();
 	let mut notices = match op {
 		"ask" => {
 			let to = content(&input, "to")?;
@@ -1578,7 +1581,17 @@ pub(super) async fn participate(
 				let id = *state.runtime.links.get(&thread).ok_or(Error::Forbidden)?;
 				posts.insert(id, recipients.into_iter().collect());
 			}
-			let mut notices = pass.notices;
+			if let Some(links) = pass.returned_links {
+				returned_work = true;
+				for (thread, askers) in links {
+					let id = *state.runtime.links.get(&thread).ok_or(Error::Forbidden)?;
+					pass_return_threads.insert(id);
+					let readers = posts.entry(id).or_default();
+					readers.extend(askers);
+					readers.sort_unstable();
+					readers.dedup();
+				}
+			}
 			for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
 				let thread = *state
 					.runtime
@@ -1607,12 +1620,12 @@ pub(super) async fn participate(
 					message.id,
 				)
 				.await?;
-				notices.push(Notice {
+				ceiling_notices.push(Notice {
 					recipient: None,
 					messages: vec![notice],
 				});
 			}
-			notices
+			pass.notices
 		}
 		"work_return" if continue_work => Vec::new(),
 		"work_return" => state
@@ -1681,7 +1694,8 @@ pub(super) async fn participate(
 			.iter()
 			.flat_map(|(thread, members)| members.iter().map(move |id| (id.clone(), *thread)))
 			.collect::<BTreeMap<_, _>>();
-		let to_conductor = exit_return && notices.iter().any(|notice| notice.recipient.is_none());
+		let to_conductor = (exit_return || (op == "pass" && returned_work))
+			&& notices.iter().any(|notice| notice.recipient.is_none());
 		if file_exchange.is_some()
 			&& recipients.is_empty()
 			&& !to_conductor
@@ -1803,10 +1817,14 @@ pub(super) async fn participate(
 			confirmed = Some(message.id);
 		}
 	}
+	notices.extend(ceiling_notices);
 	// Work has its own destination. Other board readers receive the post as
 	// a note, without acquiring another copy or changing the return address.
-	if matches!(op, "ask" | "work_return") {
+	if op == "ask" || returned_work {
 		for (id, members) in &mut posts {
+			if op == "pass" && !pass_return_threads.contains(id) {
+				continue;
+			}
 			let Some(board) = state
 				.document
 				.threads
@@ -1888,15 +1906,15 @@ pub(super) async fn participate(
 	)
 	.await?;
 	// A settled planned team has no work left to ask of its members: complete
-	// those parked after `work_return`, so the Conductor's wait sees the end
+	// those parked after returning work, so the Conductor's wait sees the end
 	// (ADR 0195). Until then a member may be asked again and keeps waiting.
 	let mut team_settled = false;
-	if op == "work_return" {
+	if op == "work_return" || returned_work {
 		state.runtime.last_change_at = Some(chrono::Utc::now());
-		if !continue_work && let Some(member) = state.runtime.members.get_mut(&who) {
+		if returned_work && let Some(member) = state.runtime.members.get_mut(&who) {
 			member.returned = true;
 		}
-		if !continue_work && plan_root.is_some() && is_settled(&state) {
+		if returned_work && plan_root.is_some() && is_settled(&state) {
 			complete_returned_members(
 				&f.store,
 				access.tx.native_mut(),

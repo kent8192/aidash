@@ -1,4 +1,5 @@
 import {
+  effectiveControl,
   memberKind,
   pairKey,
   type BackPass,
@@ -331,7 +332,8 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
       boardEdges: Pair[] = [],
       notes: Pair[] = [];
     const backs = new Map<string, BackPass>();
-    for (const l of d.threads) {
+    const controlled: Array<{ holder: string; path: string }> = [];
+    for (const [i, l] of d.threads.entries()) {
       if (
         !record(l) ||
         typeof l.id !== "string" ||
@@ -377,13 +379,18 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
       if (l.back !== undefined && !validBack(l.back))
         return [...errors, l.id + ": Invalid Back Pass fields."];
       const threadPasses = new Set(l.pass.map(pairKey));
-      for (const back of l.back ?? []) {
+      for (const [j, back] of (l.back ?? []).entries()) {
         const key = pairKey(back.pair);
         const path = l.id + "/back " + back.pair.join(" → ");
         if (!threadPasses.has(key))
           errors.push(
             path + ": A Back Pass must also be a pass in this Thread.",
           );
+        else if (effectiveControl(back) === "break_continue")
+          controlled.push({
+            holder: back.pair[0],
+            path: `/threads/${i}/back/${j}`,
+          });
         if (backs.has(key)) errors.push(path + ": Duplicate Back Pass.");
         backs.set(key, back);
         if (back.rounds == null && back.control === "fixed")
@@ -417,6 +424,14 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
       ];
       notes.push(...notifications);
       if (members.size >= 3 || l.wake) boardEdges.push(...notifications);
+    }
+    const forwardHolders = new Set(ordinaryPasses.map(([from]) => from));
+    const exits = new Set(d.exit_points);
+    for (const { holder, path } of controlled) {
+      if (!forwardHolders.has(holder) && !exits.has(holder))
+        errors.push(
+          `${path}: ${holder} closes a break/continue loop but has nowhere to go on break. Give it a pass pair that is not a Back Pass, or make it an Exit Point.`,
+        );
     }
     if (hasCycle(ordinaryPasses))
       errors.push("Declare a Back Pass for every pass cycle.");

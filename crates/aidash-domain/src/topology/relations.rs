@@ -131,6 +131,7 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 	let mut forward = Vec::new();
 	let mut backs = Vec::new();
 	let mut asks = Vec::new();
+	let mut controlled = BTreeSet::new();
 	let mut unbounded = Vec::new();
 	let mut acyclic = vec![vec![]; n];
 	let mut notes = vec![vec![]; n + doc.threads.len()];
@@ -250,6 +251,9 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 					if key == "pass" {
 						if let Some((index, back)) = back_by_pair.get(&pairs[j]) {
 							backs.push(pair);
+							if back.control() == LoopControl::BreakContinue {
+								controlled.insert((i, *index, a));
+							}
 							if back.rounds.is_none() {
 								unbounded.push((a, b, format!("{path}/back/{index}")));
 							}
@@ -264,6 +268,19 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 					work[a].push(b);
 				}
 			}
+		}
+	}
+	for (thread, back, from) in controlled {
+		if acyclic[from].is_empty() && !exits.contains(&from) {
+			let holder = doc.participants[from].id();
+			c.error(
+				Rule::Cycles,
+				"no_break_route",
+				format!("/threads/{thread}/back/{back}"),
+				format!(
+					"{holder} closes a break/continue loop but has nowhere to go on break. Give it a pass pair that is not a Back Pass, or make it an Exit Point."
+				),
+			);
 		}
 	}
 	cycles(acyclic, &asks, &ids, doc, c);
