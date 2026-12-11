@@ -5,6 +5,7 @@ import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useI18n } from "../ui";
 import { registryCreate } from "../generated/aidash";
+import { importPlaybookFile } from "./api";
 import { useTenantActions } from "../tenant-administration";
 import type { State } from "../types";
 import {
@@ -20,12 +21,14 @@ import {
   emptyTask,
   playbookTopology,
   playbookViolations,
-  readPlaybookFile,
+  agentMissingRows,
+  readPlaybookUpload,
   taskViolations,
   violationsAt,
   violationsFromError,
+  violationText,
   type Playbook,
-  type PlaybookFile,
+  type MissingAgentRow,
   type PlaybookTask,
   type PlaybookTopology,
   type Seat,
@@ -60,7 +63,7 @@ function ViolationList({
     <ul aria-label={label} className="text-xs text-destructive">
       {violations.map((violation, index) => (
         <li key={index}>
-          {violation.path || "/"}: {violation.message}
+          {violation.path || "/"}: {violationText(violation)}
         </li>
       ))}
     </ul>
@@ -609,17 +612,13 @@ export function PlaybookDocumentField({
 }
 
 /** Import one Playbook file, as authoring accepts it. */
-export function PlaybookImport({
-  registry,
-  onLoad,
-}: {
-  registry: readonly { id: string; version: string; kind: string }[];
-  onLoad: (file: PlaybookFile) => void;
-}) {
+export function PlaybookImport() {
   const { t } = useI18n();
+  const client = useQueryClient();
   const [notice, setNotice] = useState("");
-  const [missing, setMissing] = useState<string[]>([]);
+  const [missing, setMissing] = useState<MissingAgentRow[]>([]);
   const [problems, setProblems] = useState<Violation[]>([]);
+  const [busy, setBusy] = useState(false);
   return (
     <details
       className="rounded border p-2"
@@ -632,37 +631,64 @@ export function PlaybookImport({
         accept=".json,application/json"
         aria-label={t("playbookImport")}
         className="block"
+        disabled={busy}
         onChange={async (event) => {
           const file = event.target.files?.[0];
           if (!file) return;
           setMissing([]);
           setProblems([]);
           setNotice("");
-          const reading = readPlaybookFile(await file.text(), registry);
-          if (!reading.ok) {
-            if (reading.problem.kind === "missing_agents") {
-              setMissing(reading.problem.agents);
-              setNotice(t("playbookImportRefused"));
-            } else {
-              setNotice(reading.problem.message);
-            }
+          const upload = readPlaybookUpload(await file.text());
+          if (!upload.ok) {
+            setNotice(upload.message);
             return;
           }
-          if (reading.violations.length) {
-            setProblems(reading.violations);
+          if (upload.violations.length) {
+            setProblems(upload.violations);
             setNotice(t("playbookImportInvalid"));
             return;
           }
-          onLoad(reading.file);
-          setNotice(t("playbookImported"));
+          setBusy(true);
+          try {
+            const entry = await importPlaybookFile(upload.file);
+            setNotice(
+              t("playbookImportedRegistered") +
+                " · " +
+                entry.id +
+                "@" +
+                entry.version +
+                " · " +
+                t("playbookNotApproved"),
+            );
+            void client.invalidateQueries({
+              queryKey: ["registry-versions"],
+            });
+          } catch (error) {
+            const server = violationsFromError(error);
+            const rows = agentMissingRows(upload.file.config, server);
+            setMissing(rows);
+            setProblems(
+              server.filter((violation) => violation.code !== "agent_missing"),
+            );
+            setNotice(
+              server.length
+                ? t("playbookImportRefused")
+                : error instanceof Error
+                  ? error.message
+                  : String(error),
+            );
+          } finally {
+            setBusy(false);
+          }
         }}
       />
       {notice && <p role="status">{notice}</p>}
       {missing.length > 0 && (
         <ul aria-label={t("playbookMissingAgents")} className="text-xs">
-          {missing.map((agent) => (
-            <li key={agent} className="font-mono">
-              {agent}
+          {missing.map((row) => (
+            <li key={row.path}>
+              <span className="font-mono">{row.agent || row.seat}</span>{" "}
+              <span className="text-muted-foreground">· {row.seat}</span>
             </li>
           ))}
         </ul>
@@ -676,10 +702,8 @@ export function PlaybookImport({
 
 /** The Registry form's Playbook authoring field. */
 export function PlaybookAuthoringField({
-  registry,
   violations = [],
 }: {
-  registry: readonly { id: string; version: string; kind: string }[];
   violations?: Violation[];
 }) {
   const [text, change] = useState(() =>
@@ -692,10 +716,7 @@ export function PlaybookAuthoringField({
         change={change}
         violations={violations}
       />
-      <PlaybookImport
-        registry={registry}
-        onLoad={(file) => change(JSON.stringify(file.config, null, 2))}
-      />
+      <PlaybookImport />
     </div>
   );
 }
