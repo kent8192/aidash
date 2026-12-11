@@ -1,5 +1,6 @@
 ---
 status: accepted
+Amended by ADR 0207 (2026-12-11): a Work Queue is bound to its member Participants in its `load_balancing` entry, not to a `parallel` or `star` position in a shape.
 ---
 
 # 0193. Work Queues separate dynamic parallelism from Topology structure and Agent definitions
