@@ -346,11 +346,10 @@ async fn system_document(
 		catalog = crate::bootstrap::pinned_system_catalog(&access.node_id)?;
 		&catalog
 	};
-	let mut expected = pinned
+	if !pinned
 		.iter()
-		.filter(|entry| entry.id == reference.id && entry.version == reference.version)
-		.peekable();
-	if expected.peek().is_none() {
+		.any(|entry| entry.id == reference.id && entry.version == reference.version)
+	{
 		return Err(crate::Error::Forbidden);
 	}
 	let entry: Entry = if let Some(entry) = access.state_definition(reference) {
@@ -364,7 +363,7 @@ async fn system_document(
 		.await?;
 		serde_json::from_value(stored.metadata.0)?
 	};
-	if !expected.any(|expected| expected == &entry) {
+	if entry.id != reference.id || entry.version != reference.version || !pinned.contains(&entry) {
 		return Err(crate::Error::Conflict(
 			"system declaration bytes differ from admitted Node composition".into(),
 		));
