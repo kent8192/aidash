@@ -3880,16 +3880,71 @@ fn one_seat_playbook() -> Entry {
 }
 
 async fn publish_named(app: &Router, token: &str, id: &str, package_id: &str) -> Value {
-	let result = request(
+	let mut input = json!({"source":reference(id), "package_id":package_id,
+		"author":"display only", "idempotency_key":Uuid::new_v4()});
+	let preview = request(
 		app,
 		token,
 		"POST",
-		"/api/marketplace/packages",
-		json!({"source":reference(id),"package_id":package_id,"author":"display only","idempotency_key":Uuid::new_v4()}),
+		"/api/marketplace/publication-access",
+		input.clone(),
 	)
 	.await;
+	assert_eq!(preview.0, 200, "{preview:?}");
+	if let Some(digest) = preview.1.get("document_digest") {
+		input["document_digest"] = digest.clone();
+	}
+	let result = request(app, token, "POST", "/api/marketplace/packages", input).await;
 	assert_eq!(result.0, 200, "{result:?}");
 	result.1
+}
+
+#[rstest::rstest]
+#[timeout(common::TEST_BOUND)]
+#[tokio::test]
+async fn a_playbook_publication_refusal_carries_the_seat_violation(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let _fixture = FIXTURE_LOCK.lock().await;
+	let (f, url, schema) = fixture.runtime.parts();
+	let a = token(&f, "a", "user").await;
+	let mut entry = one_seat_playbook();
+	let topology = &mut entry.config["tasks"][0]["topology"];
+	topology["participants"][0]["ref"] = json!("aidash.writer-translator@1.0.0");
+	topology["participants"].as_array_mut().unwrap().push(
+		json!({"id":"reviewer","kind":"person","ref":"requester","why":"Reviews the Skill."}),
+	);
+	topology["shape"] = json!({"star":{"hub":"writer","spokes":["reviewer"]},"why":"The reviewer reads the Skill."});
+	topology["threads"] = json!([{"id":"review","participants":["reviewer","writer"],"writers":["reviewer","writer"],"ask":[],"pass":[],"why":"Review the Skill."}]);
+	let tenant = aidash_domain::tenancy::TenantName::new("a").unwrap();
+	f.registry.register(&tenant, entry).await.unwrap();
+	approve(&f, "a", &reference("books-to-skills")).await;
+	let (status, refused) = request(
+		&fixture.application,
+		&a,
+		"POST",
+		"/api/marketplace/publication-access",
+		json!({"source":reference("books-to-skills"),"package_id":"books",
+			"author":"test","idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 400, "{refused}");
+	assert!(
+		refused["violations"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|violation| {
+				violation["path"] == "/tasks/write/topology/participants/reviewer/ref"
+					&& violation["code"] == "person_or_node_seat_filled"
+					&& violation["rule"].is_string()
+					&& violation["message"].is_string()
+			}),
+		"{refused}"
+	);
+	common::cleanup(f, &url, &schema).await;
 }
 
 /// A Playbook install resolves its seat's Agent Listing to the installing
@@ -3984,6 +4039,13 @@ async fn a_recalled_playbook_version_is_shown_and_its_install_is_refused(
 	f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+			model_entry(),
+		)
+		.await
+		.unwrap();
+	f.registry
+		.register(
+			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
 			writer_agent(),
 		)
 		.await
@@ -3995,7 +4057,7 @@ async fn a_recalled_playbook_version_is_shown_and_its_install_is_refused(
 		)
 		.await
 		.unwrap();
-	for id in ["writer", "books-to-skills"] {
+	for id in ["writer-model", "writer", "books-to-skills"] {
 		approve(&f, "a", &reference(id)).await;
 	}
 	// A seat's recommended Agent is a dependency only when it is a Listing.
@@ -4064,16 +4126,17 @@ async fn a_recall_does_not_reach_another_tenants_playbook_with_the_same_referenc
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
-	token(&f, "b", "user").await;
+	let b = token(&f, "b", "user").await;
 	trace_errors();
 	for tenant in ["a", "b"] {
 		let name = aidash_domain::tenancy::TenantName::new(tenant).unwrap();
+		f.registry.register(&name, model_entry()).await.unwrap();
 		f.registry.register(&name, writer_agent()).await.unwrap();
 		f.registry
 			.register(&name, one_seat_playbook())
 			.await
 			.unwrap();
-		for id in ["writer", "books-to-skills"] {
+		for id in ["writer-model", "writer", "books-to-skills"] {
 			approve(&f, tenant, &reference(id)).await;
 		}
 	}
@@ -4103,5 +4166,23 @@ async fn a_recall_does_not_reach_another_tenants_playbook_with_the_same_referenc
 		assert_eq!(found.is_some(), expected, "tenant {tenant}");
 		tx.rollback().await.unwrap();
 	}
+	// Publishing the same slug and version in Tenant b still describes a
+	// different Listing. Recall must follow the canonical version key.
+	publish_named(&app, &b, "writer", "writer-package").await;
+	let b_package = publish_named(&app, &b, "books-to-skills", "books-package").await;
+	assert_ne!(package["key"], b_package["key"]);
+	let detail = request(
+		&app,
+		&b,
+		"GET",
+		&format!(
+			"/api/marketplace/packages/{}",
+			b_package["key"].as_str().unwrap()
+		),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(detail.0, 200, "{detail:?}");
+	assert!(detail.1["recall"].is_null(), "{detail:?}");
 	common::cleanup(f, &url, &schema).await;
 }

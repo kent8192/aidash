@@ -209,7 +209,7 @@ pub async fn detail(scope: &mut dyn DistributionScope, key: &str, node: &str) ->
 		manifest: manifest(&version)?,
 		audience,
 		recall: scope
-			.playbook_recall(&version.package_id, &version.version)
+			.playbook_recall(&version.key, &version.version)
 			.await?
 			.map(|recall| aidash_domain::marketplace::Recall {
 				reason: recall.reason,

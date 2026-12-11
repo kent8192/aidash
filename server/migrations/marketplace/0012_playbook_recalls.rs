@@ -3,6 +3,8 @@
 // A Recall stops one exact version of a Listing for every Tenant; no row is
 // ever deleted. Like `marketplace_plugin_recalls`, the table belongs to the
 // Deployment and carries no Tenant, so no row-level policy applies.
+// package_id stores marketplace_versions.key, since a package slug is only
+// unique for its repository and owner.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {

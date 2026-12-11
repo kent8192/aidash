@@ -252,10 +252,7 @@ pub async fn playbook_usable(
 	let Some(recall) = scope.recall_of(reference).await? else {
 		return Ok(());
 	};
-	Err(Error::Invalid(format!(
-		"PLAYBOOK_RECALLED: {}@{} was recalled: {}",
-		reference.id, reference.version, recall.reason
-	)))
+	Err(Error::Invalid(recall.refusal(reference)))
 }
 
 /// Recall one exact published Playbook version, telling the Requester of every

@@ -71,13 +71,13 @@ impl PlaybookRecallScope for RecallScope<'_> {
 		else {
 			return Ok(());
 		};
+		if stopped.definition.playbook.as_ref() != Some(&duty.reference) {
+			return Ok(());
+		}
 		let now = chrono::Utc::now();
 		stopped.stop_because(
 			Halt::PlaybookUnusable,
-			Some(format!(
-				"PLAYBOOK_RECALLED: {}@{}: {}",
-				duty.reference.id, duty.reference.version, recall.reason
-			)),
+			Some(recall.refusal(&duty.reference)),
 			now,
 		);
 		stopped.updated_at = now;

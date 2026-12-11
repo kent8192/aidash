@@ -39,7 +39,7 @@ pub trait DefinitionScope: Send {
 	/// without Recall storage has none.
 	async fn playbook_recall(
 		&mut self,
-		_package_id: &str,
+		_version_key: &str,
 		_version: &str,
 	) -> Result<Option<PlaybookRecall>> {
 		Ok(None)
@@ -55,6 +55,7 @@ pub trait DefinitionScope: Send {
 /// publisher's Registry reference it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublishedPlaybook {
+	/// The version key includes its repository and publisher.
 	pub package_id: String,
 	pub version: String,
 	pub reference: EntityRef,
@@ -62,12 +63,25 @@ pub struct PublishedPlaybook {
 
 /// A Recall of one exact Playbook version (contract section 8): no new Thread
 /// or Duty Task starts it, it leaves the search, and running Threads continue.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+	Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[schemars(rename = "MarketplacePlaybookRecall")]
 pub struct PlaybookRecall {
+	/// The version key includes its repository and publisher.
 	pub package_id: String,
 	pub version: String,
 	pub reason: String,
 	pub recalled_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl PlaybookRecall {
+	pub fn refusal(&self, reference: &EntityRef) -> String {
+		format!(
+			"PLAYBOOK_RECALLED: {}@{}: {}",
+			reference.id, reference.version, self.reason
+		)
+	}
 }
 
 /// One Duty in one Tenant whose start names a recalled Playbook version, and

@@ -88,16 +88,7 @@ pub(crate) async fn published_playbook(
 ) -> Result<Option<PublishedPlaybook>> {
 	let row = crate::database::native::query(
 		&Query::select()
-			.columns(
-				[
-					"package_id",
-					"version",
-					"kind",
-					"source_id",
-					"source_version",
-				]
-				.map(Alias::new),
-			)
+			.columns(["key", "version", "kind", "source_id", "source_version"].map(Alias::new))
 			.from(Alias::new("marketplace_versions"))
 			.and_where(Expr::col("key").eq(key))
 			.to_string(PostgresQueryBuilder),
@@ -112,7 +103,7 @@ pub(crate) async fn published_playbook(
 		return Ok(None);
 	}
 	Ok(Some(PublishedPlaybook {
-		package_id: row.try_get("package_id")?,
+		package_id: row.try_get("key")?,
 		version: row.try_get("version")?,
 		reference: EntityRef {
 			id: row.try_get("source_id")?,
@@ -154,11 +145,11 @@ pub(crate) async fn versions_of(
 		if revision.tenant != tenant {
 			return Ok(Vec::new());
 		}
-		return Ok(vec![(revision.source.package_id, revision.source.version)]);
+		return Ok(vec![(revision.source.key, revision.source.version)]);
 	}
 	let rows = crate::database::native::query(
 		&Query::select()
-			.columns(["package_id", "version"].map(Alias::new))
+			.columns(["key", "version"].map(Alias::new))
 			.from(Alias::new("marketplace_versions"))
 			.and_where(Expr::col("owner").eq(tenant))
 			.and_where(Expr::col("source_id").eq(reference.id.as_str()))
@@ -170,7 +161,7 @@ pub(crate) async fn versions_of(
 	.fetch_all(&mut *tx)
 	.await?;
 	rows.into_iter()
-		.map(|row| Ok((row.try_get("package_id")?, row.try_get("version")?)))
+		.map(|row| Ok((row.try_get("key")?, row.try_get("version")?)))
 		.collect()
 }
 
