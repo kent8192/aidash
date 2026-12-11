@@ -1331,12 +1331,13 @@ async fn egress_has_no_store_access_and_requires_the_server_for_secret_calls(
 		"http://{}/{SERVICE}/tiles/1",
 		aidash_domain::egress::SERVICES_HOST
 	);
+	let metadata = rig.secrets.get(TENANT, SECRET_NAME).await.unwrap();
 	rig.secrets
 		.put(
 			TENANT,
 			SECRET_NAME,
 			Put {
-				expected_revision: 1,
+				expected_revision: metadata.revision,
 				value: None,
 				hosts: Some(vec![FORBIDDEN_HOST.into()]),
 			},

@@ -6,7 +6,7 @@ use rcgen::{
 use std::{fs, path::Path};
 use tempfile::TempDir;
 
-pub(super) fn provision() -> TempDir {
+pub(crate) fn provision() -> TempDir {
 	let directory = tempfile::tempdir().unwrap();
 	let mut ca = CertificateParams::default();
 	ca.distinguished_name = DistinguishedName::new();

@@ -2834,7 +2834,7 @@ async fn preprovisioned_extension_allows_database_scoped_migrations(
 	.unwrap();
 	assert_eq!(owner, role);
 	let superuser: bool = sqlx::query_scalar("SELECT rolsuper FROM pg_roles WHERE rolname=$1")
-		.bind(&role)
+		.bind(role)
 		.fetch_one(&admin)
 		.await
 		.unwrap();

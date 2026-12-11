@@ -132,7 +132,6 @@ async fn fixture_blob(pool: &sqlx::PgPool, root: &std::path::Path, digest: &str,
 struct CoreFixture {
 	_storage: Arc<tempfile::TempDir>,
 	_runner_fixture: Option<Arc<aidash_integrations::runner::fixture::Fixture>>,
-	http_client: reqwest::Client,
 	f: Federation,
 	app: common::TestApplication,
 	token: String,
@@ -356,7 +355,6 @@ fn capability_fixture(
 	#[from(common::native_application)]
 	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|router|router),_runtime.clone())]
 	application: common::ApplicationFuture,
-	#[from(reinhardt::test::fixtures::http_client)] http_client: reqwest::Client,
 ) -> CoreFuture {
 	async move {let application=application.await;let (f,url,schema)=application.runtime.parts();let owner_url=application.runtime.owner_url().to_owned();let app=application.application;let root=storage.path().to_owned();let endpoint=endpoint.await;
 let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint, false, false).await;
@@ -457,7 +455,6 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 	CoreFixture {
 		_storage: storage,
 		_runner_fixture: application.runtime.runner_fixture.clone(),
-http_client,
 		f,
 		app,
 		token,

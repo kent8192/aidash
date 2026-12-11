@@ -200,6 +200,13 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 	let egress = PgPool::connect(&postgres::with_login(&db.server_url, "aidash_egress"))
 		.await
 		.unwrap();
+	refused(
+		&egress,
+		"tenant",
+		"SELECT description FROM public.tasks WHERE false",
+		"42501",
+	)
+	.await;
 	let server = PgPool::connect(&db.server_url).await.unwrap();
 	owner.execute("CREATE SCHEMA lock_fixture; GRANT USAGE ON SCHEMA lock_fixture TO aidash_preview, aidash_egress, aidash_dml").await.unwrap();
 	let mut tables = std::collections::BTreeMap::new();
