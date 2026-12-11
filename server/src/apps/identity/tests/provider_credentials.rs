@@ -2479,6 +2479,9 @@ async fn manage_migrate_does_not_load_configured_store_keys(#[future] database: 
 			r#"
 [core]
 secret_key = "migration-fixture-secret-key-not-for-production"
+[deployment]
+id = "aidash://migration-fixture"
+endpoint = "http://127.0.0.1:1"
 [provider_credentials]
 fingerprint_key = { env = "AIDASH_PROVIDER_MISSING_FINGERPRINT_157" }
 [provider_credentials.store]
@@ -2494,7 +2497,6 @@ master_key = { file = "/definitely-missing/aidash157-master-key" }
 			.env("REINHARDT_SETTINGS_DIR", dir.path())
 			.env("REINHARDT_ENV", "local")
 			.envs(process_authority::environment(&f.owner_url, dir.path()))
-			.env("AIDASH_BASE_DIR", env!("CARGO_MANIFEST_DIR"))
 			.env_remove("AIDASH_PROVIDER_MISSING_FINGERPRINT_157");
 		let output = case.output("manage migrate", &mut command).await;
 		assert!(
