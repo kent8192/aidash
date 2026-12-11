@@ -1650,13 +1650,15 @@ async fn a_second_goal_does_not_hand_the_request_over_again(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let scenario = Scenario::start(
+	let mut scenario = Scenario::start(
 		&fixture,
 		false,
 		vec![call("goal_propose", json!({"goal":"Check the report."}))],
 		Start::Requester(document()),
 	)
 	.await;
+	// Coverage slows the first hand-over past the default worker lease.
+	scenario.runtime.config.lease_seconds = 300;
 	script_participants(&scenario, vec![], vec![ask_user("Which edition?")]);
 	scenario.advance_until(|run| run.recovery.team_wait).await;
 	tick_until(&scenario, |card| open_questions(card, "worker") == 1).await;
