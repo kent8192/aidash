@@ -659,7 +659,7 @@ async fn playbook_search_leaves_a_recalled_version_out(
 // ------------------------------------------------ several Tasks as written
 
 /// `a`, `b` and `c`, each depending on the confirmed result of the one before.
-fn chain_playbook(confirmed_by: Value) -> Value {
+pub(super) fn chain_playbook(confirmed_by: Value) -> Value {
 	let mut tasks = Vec::new();
 	let mut previous: Option<&str> = None;
 	for id in ["a", "b", "c"] {
@@ -679,7 +679,7 @@ fn chain_playbook(confirmed_by: Value) -> Value {
 	json!({"description": "Check a report in three steps.", "tasks": tasks})
 }
 
-fn script_playbook_workers(scenario: &Scenario) {
+pub(super) fn script_playbook_workers(scenario: &Scenario) {
 	let responses = scenario.responses.clone();
 	scenario.respond_with(move |request| {
 		let has_return = request["tools"].as_array().is_some_and(|tools| {

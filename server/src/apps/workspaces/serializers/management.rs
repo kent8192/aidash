@@ -96,3 +96,8 @@ pub(crate) struct SaveTopology {
 	pub name: String,
 	pub description: String,
 }
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct DraftPending {
+	pub pending: bool,
+}

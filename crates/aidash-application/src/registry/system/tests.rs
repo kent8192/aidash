@@ -57,6 +57,45 @@ fn historical_conductor_declarations_keep_their_bytes() {
 		assert_eq!(actual.get(reference), Some(digest), "{reference}");
 	}
 	assert_eq!(actual.len(), expected.len());
+	let current = format!("{}@{}", conductor::ID, conductor::VERSION);
+	let draft = &pinned["aidash.playbook_draft@1.0.0"];
+	for (reference, digest) in [
+		(
+			"aidash.conductor@0.1.5",
+			"880cb2c80a282a562ca91082f48b0b74422c40939e59f112e3161bab6602541b",
+		),
+		(
+			"aidash.conducting-guide@0.1.5",
+			"d5345c61062ee12e23f23515bdd9d04280b602f2748067066ec2defc6dd10adf",
+		),
+		(
+			"aidash.playbook_draft@1.0.0",
+			"1940952432166b3e809b42e1f668cceac3a7250a3dee2536f454907102eddb88",
+		),
+	] {
+		let bytes = serde_json::to_vec(&pinned[reference]).unwrap();
+		assert_eq!(
+			format!("{:x}", Sha256::digest(bytes)),
+			digest,
+			"{reference}"
+		);
+	}
+	assert!(
+		pinned[&current].config["bindings"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|binding| {
+				binding["target"]["id"] == draft.id && binding["target"]["version"] == draft.version
+			})
+	);
+	assert!(!actual.contains_key("aidash.playbook_draft@1.0.0"));
+	for version in aidash_domain::tool::conductor::SUPPORTED_VERSIONS {
+		assert_eq!(
+			aidash_domain::tool::conductor::permits(conductor::ID, version, "playbook_draft"),
+			version == conductor::VERSION,
+		);
+	}
 }
 
 #[test]

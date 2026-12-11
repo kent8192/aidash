@@ -838,7 +838,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0121_playbook_tools"]);
+	assert_eq!(head("registry"), ["0122_playbook_draft_tool"]);
 	assert_eq!(head("identity"), ["0135_topology_max_rounds"]);
 	assert_eq!(head("execution"), ["0253_inference_attempt_throttle"]);
 	assert_eq!(
@@ -6190,6 +6190,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0119_playbooks"),
 	("registry", "0120_playbooks_state"),
 	("registry", "0121_playbook_tools"),
+	("registry", "0122_playbook_draft_tool"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -9894,6 +9895,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0119_playbooks"),
 			("registry", "0120_playbooks_state"),
 			("registry", "0121_playbook_tools"),
+			("registry", "0122_playbook_draft_tool"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 		])

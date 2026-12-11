@@ -1,0 +1,253 @@
+//! Snapshot a Task Plan for the author and register the result in its transaction.
+use super::{read, visible_cards, write};
+use crate::{
+	Error, Result,
+	apps::{
+		registry::repositories::requests::TenantRegistration,
+		workspaces::{
+			models::{Message, Thread},
+			repositories::channels,
+		},
+	},
+	authorization::{access::Access, execution::conductor::work_queues, identity::SubjectIdentity},
+	database::native,
+	federation::Federation,
+};
+use aidash_domain::{
+	Run,
+	playbook::{DraftStructure, copied_text, draft_structure, merge_draft},
+};
+use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct PendingDraft {
+	id: Uuid,
+	run: Uuid,
+	notice_seq: i64,
+	requester: String,
+	credential: Uuid,
+	name: String,
+	structure: DraftStructure,
+}
+
+/// Returns false when there is no committed plan and the direct save applies.
+pub(crate) async fn request(
+	access: &mut Access,
+	f: &Federation,
+	thread: Uuid,
+	revision: i64,
+	name: &str,
+	key: Uuid,
+) -> Result<bool> {
+	// A standalone team keeps its direct save, even after the Thread ends.
+	if read(&mut **access.tx, thread)
+		.await?
+		.plan
+		.entries
+		.is_empty()
+	{
+		return Ok(false);
+	}
+	crate::apps::identity::services::person::require_person(access).await?;
+	// Take the write lock before the read checks take their shared lock.
+	Thread::lock_existing(&mut **access.tx, thread).await?;
+	access.require_thread(thread, "thread.read").await?;
+	access.require_thread(thread, "message.create").await?;
+	let mut state = read(&mut **access.tx, thread).await?;
+	if state.plan.entries.is_empty() {
+		return Ok(false);
+	}
+	let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
+	if !owner && visible_cards(access, &state.cards).await?.len() != state.cards.len() {
+		return Err(Error::Forbidden);
+	}
+	let id = Uuid::new_v5(
+		&thread,
+		format!("{}:{key}", access.identity.subject).as_bytes(),
+	);
+	let notice_key = format!(
+		"{}playbook-draft:{id}",
+		aidash_domain::run_input::TEAM_NOTICE_PREFIX
+	);
+	let seen: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column("id")
+			.from("messages")
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.and_where(Expr::col("idempotency_key").eq(notice_key.as_str()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	if seen.is_some() {
+		return Ok(true);
+	}
+	if u64::try_from(revision).ok() != Some(state.plan.revision) {
+		return Err(Error::Conflict(
+			"Read the current Task Plan before saving.".into(),
+		));
+	}
+	let name = name.trim();
+	aidash_domain::nonempty(name, "draft name")?;
+	let (run, task) = channels::root_execution_in(access, thread)
+		.await?
+		.filter(|(run, _)| {
+			run.agent_id == aidash_domain::tool::conductor::ID
+				&& run.agent_version == aidash_domain::tool::conductor::VERSION
+				&& run.is_local(f.config.deployment.as_str())
+		})
+		.ok_or_else(|| {
+			Error::Conflict("The Thread needs a current Conductor to write the draft.".into())
+		})?;
+	let draft = access.resource(
+		"registry",
+		format!("playbook/{id}"),
+		json!({"kind":"playbook","id":id,"version":"1.0.0"}),
+	);
+	access.require(&draft, "registry.create").await?;
+	let structure = draft_structure(&state.plan).map_err(Error::InvalidDocument)?;
+	let notice = format!(
+		"A person asked to save this Task Plan as a reusable Playbook. Call playbook_draft once with generalized text.\n{}",
+		json!({"name":name,"goal":task.goal,"structure":structure})
+	);
+	work_queues::deliver_notice_in(
+		&f.store,
+		&mut access.tx,
+		thread,
+		run.id,
+		&notice,
+		notice_key.clone(),
+	)
+	.await?;
+	let notice_seq = native::query_scalar(
+		&Query::select()
+			.column("seq")
+			.from("run_inputs")
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("idempotency_key").eq(notice_key))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await?;
+	state.draft = Some(PendingDraft {
+		id,
+		run: run.id,
+		notice_seq,
+		requester: access.identity.subject.clone(),
+		credential: access.identity.credential_id,
+		name: name.into(),
+		structure,
+	});
+	write(access, thread, &state).await?;
+	Ok(true)
+}
+
+pub(crate) async fn complete(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	input: Value,
+) -> Result<Value> {
+	if run.agent_version != aidash_domain::tool::conductor::VERSION
+		|| !run.is_local(f.config.deployment.as_str())
+	{
+		return Err(Error::Forbidden);
+	}
+	let mut state = read(&mut **access.tx, run.thread_id).await?;
+	let pending = state
+		.draft
+		.take()
+		.ok_or_else(|| Error::Refused("No Playbook draft is pending.".into()))?;
+	// A call inferred before a replacement must not complete the newer draft.
+	let turn = run.state.tool()?;
+	let seen = turn
+		.media_inferred_through_seq
+		.unwrap_or(turn.included_input_seq);
+	if pending.run != run.id || seen < pending.notice_seq {
+		return Err(Error::Refused(
+			"Read the latest Playbook draft request before calling this tool.".into(),
+		));
+	}
+	let playbook = match merge_draft(pending.structure, serde_json::from_value(input)?) {
+		Ok(playbook) => playbook,
+		Err(violations) => return Ok(json!({"violations":violations})),
+	};
+	let messages: Vec<String> = native::query_scalar(
+		&Query::select()
+			.column("content")
+			.from("messages")
+			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+			.and_where(Expr::col("run_id").is_null())
+			.and_where(Expr::col("sender").ne("system"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **access.tx)
+	.await?;
+	let violations = copied_text(&playbook, &messages);
+	if !violations.is_empty() {
+		return Ok(json!({"violations":violations}));
+	}
+	let identity = SubjectIdentity {
+		tenant: access.identity.tenant.clone(),
+		subject: pending.requester,
+		credential_id: pending.credential,
+		http_session: None,
+	};
+	let entry = serde_json::from_value(json!({
+		"id":pending.id.to_string(),"version":"1.0.0","kind":aidash_domain::playbook::KIND,
+		"name":{"en":pending.name}, "description":{"en":playbook.description}, "config":playbook
+	}))?;
+	let saved = {
+		let subjects = vec![identity.subject.clone()];
+		let mut requester = access.publisher_view(identity, subjects).await?;
+		requester.inherited_lease = false;
+		requester
+			.require_thread(run.thread_id, "thread.read")
+			.await?;
+		let owner = requester.thread(run.thread_id).await?.attributes["owner"]
+			== requester.identity.subject;
+		if !owner && visible_cards(&mut requester, &state.cards).await?.len() != state.cards.len() {
+			return Err(Error::Forbidden);
+		}
+		let mut scope = TenantRegistration {
+			access: &mut requester,
+			store: &f.store,
+			carry_results: Vec::new(),
+		};
+		aidash_application::registry::register(
+			&mut scope,
+			&f.registry.validation(),
+			entry,
+			Some(pending.id),
+			true,
+			f.config.deployment.as_str(),
+		)
+		.await?
+	};
+	write(access, run.thread_id, &state).await?;
+	let result = json!({"id":saved.id,"version":saved.version,"name":pending.name});
+	Message::append_keyed(
+		&mut **access.tx,
+		run.thread_id,
+		"system",
+		&format!(
+			"Saved Playbook draft {} ({}@{}).",
+			pending.name, saved.id, saved.version
+		),
+		&format!("playbook-draft-saved:{}", pending.id),
+		None,
+	)
+	.await?;
+	f.store
+		.event(
+			&mut access.tx,
+			Some(run.thread_id),
+			"playbook.draft_saved",
+			result.clone(),
+		)
+		.await?;
+	Ok(result)
+}

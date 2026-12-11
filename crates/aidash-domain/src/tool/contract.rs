@@ -659,6 +659,7 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "duty_delete"
 		| "duty_list"
 		| "duty_notify"
+		| "playbook_draft"
 		| "node_create"
 		| "node_delete"
 		| "setting_request"
@@ -998,7 +999,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
 		}
-		"task_plan_confirm" | "task_plan_reject" | "team_stop" => {
+		"task_plan_confirm" | "task_plan_reject" | "team_stop" | "playbook_draft" => {
 			behavior.effect = ToolEffect::Idempotent
 		}
 		"goal_propose" | "topology_apply" => {
@@ -1118,6 +1119,7 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"topology_search",
 	"playbook_search",
 	"playbook_read",
+	"playbook_draft",
 	"topology_check",
 	"topology_apply",
 	"task_plan_read",

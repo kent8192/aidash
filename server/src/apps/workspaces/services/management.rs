@@ -161,6 +161,47 @@ impl CollaborationManagement {
 		.registry_create(actor, headers, entry)
 		.await
 	}
+
+	pub(crate) async fn save_playbook_draft(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		headers: HeaderMap,
+		input: super::super::serializers::management::SaveTopology,
+	) -> Result<reinhardt::Response> {
+		let Actor::Subject(identity) = &actor else {
+			return Err(Error::Forbidden);
+		};
+		let key = match headers.get("idempotency-key") {
+			None => Uuid::new_v4(),
+			Some(value) => value
+				.to_str()
+				.ok()
+				.and_then(|value| value.parse().ok())
+				.ok_or_else(|| Error::Invalid("Idempotency-Key must be a UUID.".into()))?,
+		};
+		let f = &self.runtime;
+		let mut access = crate::authorization::access::Access::begin(&f.store, identity).await?;
+		let requested = crate::authorization::execution::conductor::plan::authoring::request(
+			&mut access,
+			f,
+			id,
+			input.revision,
+			&input.name,
+			key,
+		)
+		.await;
+		if access.finish(requested).await? {
+			f.notify.notify_waiters();
+			return Ok(
+				reinhardt::Response::new(reinhardt::StatusCode::ACCEPTED).with_json(
+					&super::super::serializers::management::DraftPending { pending: true },
+				)?,
+			);
+		}
+		Ok(reinhardt::Response::ok()
+			.with_json(&self.save_topology(actor, id, headers, input).await?)?)
+	}
 	pub(crate) async fn topology(
 		&self,
 		actor: Actor,

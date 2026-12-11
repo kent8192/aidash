@@ -61,6 +61,10 @@ admits the `playbook_unusable` Duty halt; and `registry/0121_playbook_tools`
 admits the Conductor's `playbook_search` and `playbook_read` operations while
 keeping the pinned 0.1.4 `topology_search`.
 
+For #1498, `registry/0122_playbook_draft_tool` admits `playbook_draft`
+in the PostgreSQL descriptor validator. Replacing the function requires
+SQL DDL. Reversal is refused while the operation is registered.
+
 For #1497, `registry/0119_playbooks` renames the Registry kind `topology` to
 `playbook` and rewrites every saved Topology definition as a one-Task Playbook
 (Task `main`, each Participant a filled seat, no Work Queue source and no

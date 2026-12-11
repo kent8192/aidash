@@ -23,6 +23,15 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 				.copied(),
 		);
 	operations.map(|name| {
+		if name == "playbook_draft" {
+			return Builtin {
+				name,
+				description: "Write reusable text for the pending Playbook draft using its Task and seat IDs.",
+				contract: aidash_domain::tool::builtin_contract(name).expect("declared Conductor tool"),
+				schema: serde_json::to_value(schemars::schema_for!(aidash_domain::playbook::DraftTexts))
+					.expect("the Playbook draft schema serializes"),
+			};
+		}
 		let (description, mut properties, required) = match name {
 			"goal_propose" => ("Propose the completion conditions for this Root Task. Name up to three Playbooks from playbook_search to adapt, or omit playbooks.",json!({"goal":{"type":"string","minLength":1,"maxLength":4000}, "playbooks":{"type":"array","maxItems":3,"items":{"type":"object","properties":{"id":{"type":"string","minLength":1,"pattern":"^[A-Za-z0-9][A-Za-z0-9._-]*$"},"version":{"type":"string","minLength":1,"pattern":"^[0-9]+[.][0-9]+[.][0-9]+"}},"required":["id","version"],"additionalProperties":false}}}),"goal"),
 			"playbook_search" => ("Find at most five approved Playbooks by what they describe. A recalled Playbook never appears.",json!({"query":{"type":"string","minLength":1}}),"query"),

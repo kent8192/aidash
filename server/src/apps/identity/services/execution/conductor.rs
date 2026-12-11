@@ -1041,6 +1041,9 @@ async fn invoke(
 	{
 		return Err(Error::Forbidden);
 	}
+	if op == "playbook_draft" {
+		return plan::authoring::complete(access, f, run, input).await;
+	}
 	if op == "topology_check" && input["task_plan"] == true {
 		return check_task_plan(access, f, run, input["document"].as_str().unwrap_or("")).await;
 	}

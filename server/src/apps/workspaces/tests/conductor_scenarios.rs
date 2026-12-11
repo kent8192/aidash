@@ -20,6 +20,8 @@ use uuid::Uuid;
 // module so it reuses this harness (`super::Scenario`, `super::call`, ...).
 #[path = "conductor_e2e/duty_handoff.rs"]
 mod duty_handoff;
+#[path = "conductor_e2e/playbook_authoring.rs"]
+mod playbook_authoring;
 #[path = "conductor_e2e/playbooks.rs"]
 mod playbooks;
 #[path = "conductor_e2e/scaling.rs"]
@@ -2380,7 +2382,7 @@ async fn a_requester_message_reaches_and_wakes_a_conductor_waiting_on_its_team(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(
+async fn saved_team_runs_without_a_design_turn_and_saves_a_one_task_playbook_draft(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -2411,16 +2413,29 @@ async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(
 	);
 
 	assert_eq!(card["topology"]["document"]["shape"], doc["shape"]);
+	let draft_input = json!({"revision":1,"name":"Review copy","description":"Inspect reports."});
+	let (status, missing) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/drafts", Uuid::new_v4()),
+		draft_input.clone(),
+	)
+	.await;
+	assert_eq!(status, 404, "{missing}");
 	let (status, draft) = common::post(
 		&scenario.app,
 		&scenario.token,
-		&format!("/api/threads/{}/topology/drafts", scenario.thread),
-		json!({"revision":1,"name":"Review copy","description":"Inspect reports."}),
+		&format!("/api/threads/{}/drafts", scenario.thread),
+		draft_input,
 	)
 	.await;
 	assert_eq!(status, 200, "{draft}");
-	assert_eq!(draft["kind"], "topology");
-	assert_eq!(draft["config"], card["topology"]["document"]);
+	assert_eq!(draft["kind"], "playbook");
+	let expected = aidash_domain::playbook::Playbook::from_topology(
+		&serde_json::from_value(card["topology"]["document"].clone()).unwrap(),
+		"Inspect reports.",
+	);
+	assert_eq!(draft["config"], json!(expected));
 	let (status, hidden) = common::get(
 		&scenario.app,
 		&scenario.token,

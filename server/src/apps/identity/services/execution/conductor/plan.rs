@@ -1,5 +1,7 @@
 //! The Root Task's committed plan. Its Thread lock serializes structural
 //! decisions; each participating team has its own private Card and Run state.
+#[path = "plan/authoring.rs"]
+pub(crate) mod authoring;
 #[path = "plan/node_stops.rs"]
 pub(crate) mod node_stops;
 
@@ -27,6 +29,8 @@ struct State {
 	results: Vec<Confirmed>,
 	#[serde(default)]
 	proposals: Vec<Proposal>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	draft: Option<authoring::PendingDraft>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -148,8 +152,9 @@ async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<State> {
 			.and_where(Expr::col("id").eq(Expr::value(thread)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_one(tx)
-	.await?;
+	.scalar_optional(tx)
+	.await?
+	.ok_or_else(|| Error::NotFound("thread".into()))?;
 	Ok(raw
 		.map(serde_json::from_value)
 		.transpose()?
@@ -645,6 +650,10 @@ async fn project(access: &mut Access, thread: Uuid, mut state: State) -> Result<
 			.retain(|proposal| proposal.author == access.identity.subject);
 	}
 	let mut projection = serde_json::to_value(&state)?;
+	projection
+		.as_object_mut()
+		.expect("plan state is an object")
+		.remove("draft");
 	for (value, proposal) in projection["proposals"]
 		.as_array_mut()
 		.into_iter()

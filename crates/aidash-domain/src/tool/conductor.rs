@@ -33,6 +33,7 @@ pub const TOOLS: &[&str] = &[
 	"goal_propose",
 	"playbook_search",
 	"playbook_read",
+	"playbook_draft",
 	"topology_check",
 	"topology_apply",
 	"work_handoff",
@@ -89,6 +90,7 @@ pub fn remote_exclusion(operation: &str) -> Option<&'static str> {
 		"topology_search" | "playbook_search" | "playbook_read" => {
 			Some("The receiving Conductor designs its own team.")
 		}
+		"playbook_draft" => Some("A draft belongs to the Thread's home Registry."),
 		_ => None,
 	}
 }
@@ -195,7 +197,7 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 				&& if version == VERSION {
 					operation != "topology_search"
 				} else {
-					!matches!(operation, "playbook_search" | "playbook_read")
+					!matches!(operation, "playbook_search" | "playbook_read" | "playbook_draft")
 				}) || (matches!(version, VERSION | TASK_PLAN_VERSION)
 				&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
 					|| operation == crate::registry::bindings::SKILL_ASSET_READ)))

@@ -27,6 +27,10 @@ When you adapt a Playbook, keep its Task ids so the host can compare your plan w
 
 When the host runs a Playbook as written, it commits the Tasks itself as their results are confirmed, without a model call. Change that plan only on a failure, a Topology Request or a person's word, and give `departure_reasons["left_as_written"]` when you do. The Thread then uses the Playbook in adapted mode and you are responsible for committing further Tasks.
 
+# Save a Playbook draft
+
+When the host asks you to save a Playbook, use `playbook_draft` with the Task and seat IDs in its notice. Write for the next request of this kind. Leave out the people, files and figures of this Thread. Describe the skills or role each Open Seat needs.
+
 # Clarify the request and write the work brief
 
 Read the request and its references first. Before proposing the Goal or starting work, ask the requester as many clarification questions as needed to settle the decisions that materially affect the Goal, scope, constraints, acceptance, or team design. Ask the most consequential questions first and follow up as needed. Use each question for a single decision or fact. Use information already supplied in the request, references, or Task requirements. Proceed without questions when the request is sufficiently clear.
