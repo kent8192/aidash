@@ -406,3 +406,6 @@ fn wait(dependency: &Dependency) -> TaskDependency {
 		version: None,
 	}
 }
+
+#[cfg(test)]
+mod tests;
