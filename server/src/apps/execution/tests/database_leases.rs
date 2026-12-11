@@ -196,6 +196,7 @@ async fn workers_filter_terminal_paused_retry_and_waiting_records(
 		let record = Run {
 			id: Uuid::new_v4(),
 			task_id: Uuid::new_v4(),
+			thread_id: thread.id,
 			phase: serde_json::from_value(json!(state.phase())).unwrap(),
 			control,
 			pending: encode_pending(state, recovery).into(),
@@ -267,7 +268,7 @@ async fn workers_filter_terminal_paused_retry_and_waiting_records(
 			eligible.push((saved.updated_at, saved.id));
 		}
 	}
-	// Updates refresh timestamps; queue order is the persisted timestamp and ID.
+	// Within this Card, queue order uses the persisted timestamp and ID.
 	let persisted = Run::objects().all().all_with_db(&mut db).await.unwrap();
 	for (updated_at, id) in &mut eligible {
 		*updated_at = persisted

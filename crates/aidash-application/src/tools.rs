@@ -1370,7 +1370,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "task_outcome",
 			contract: aidash_domain::tool::builtin_contract("task_outcome")
 				.expect("declared builtin"),
-			description: "Declare your own Task's outcome. Call with could_not and a reason if you did not do or decline the work. Ask a person if you need a decision or permission. Your last declaration takes effect when you give your final answer.",
+			description: "Declare your own Task's outcome. Call with could_not and a reason only when a blocker outside your control, such as missing access, missing information or a failing tool, prevents the work; the amount of remaining work is not such a blocker. Ask a person if you need a decision or permission. Your last declaration takes effect when you give your final answer.",
 			schema: json!(schemars::schema_for!(
 				aidash_domain::goal::OutcomeDeclaration
 			)),
