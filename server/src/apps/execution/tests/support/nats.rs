@@ -1,7 +1,5 @@
 //! A loopback NATS fixture with the same TLS chain and DNS mapping as production.
-#[path = "workload_pki.rs"]
-#[allow(dead_code)] // The PostgreSQL fixture shares this certificate factory.
-mod pki;
+use super::postgres::pki;
 use reinhardt::test::testcontainers::{
 	ContainerAsync, GenericImage, ImageExt,
 	core::{IntoContainerPort, WaitFor},

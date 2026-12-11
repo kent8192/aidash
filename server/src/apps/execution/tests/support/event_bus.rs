@@ -1,4 +1,5 @@
 use crate::endpoint::{EndpointFixture, endpoint};
+use crate::native_database::postgres;
 use aidash_server::{Result, bus::EventBus};
 #[path = "nats.rs"]
 mod nats;

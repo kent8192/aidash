@@ -2061,8 +2061,6 @@ async fn initial_process(
 	process
 }
 
-#[path = "support/nats.rs"]
-mod certified_nats;
 struct ScopedNats {
 	nats_operator: Broker,
 	operator_url: String,
@@ -2075,7 +2073,7 @@ struct ScopedNats {
 	next: String,
 	directory: PathBuf,
 	_directory: tempfile::TempDir,
-	_container: certified_nats::CertifiedNats,
+	_container: CertifiedNats,
 	_serial: tokio::sync::MutexGuard<'static, ()>,
 }
 #[rstest::fixture]
@@ -2098,7 +2096,7 @@ async fn scoped_nats(
 	let node = "aidash://permissions";
 	let (stream, subject) = Broker::names(node, &settings);
 	let next = format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.workers-v1");
-	let container = certified_nats::CertifiedNats::for_cell(node, &settings.namespace).await;
+	let container = CertifiedNats::for_cell(node, &settings.namespace).await;
 	let operator_url = container.url("migration");
 	let server_url = container.url("server");
 	let worker_url = container.url("worker");

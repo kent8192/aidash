@@ -8,7 +8,7 @@ use reinhardt::db::migrations::{FilesystemSource, MigrationSource};
 use reinhardt::db::orm::connection::DatabaseConnectionLease;
 use reinhardt::query::QueryStatementBuilder as _;
 #[path = "postgres.rs"]
-mod postgres;
+pub(super) mod postgres;
 use futures_util::{
 	FutureExt,
 	future::{BoxFuture, Shared},

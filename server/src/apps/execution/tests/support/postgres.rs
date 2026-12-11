@@ -1,7 +1,7 @@
 //! PostgreSQL fixture with the same JSON Schema extension as production.
 use reinhardt::query::QueryStatementBuilder as _;
 #[path = "workload_pki.rs"]
-mod pki;
+pub(crate) mod pki;
 use reinhardt::test::testcontainers::{
 	ContainerAsync, GenericImage, ImageExt,
 	core::{IntoContainerPort, WaitFor},
