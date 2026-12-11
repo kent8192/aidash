@@ -266,7 +266,7 @@ pub async fn remote_run_in(
 	agent_id: &str,
 	agent_version: &str,
 ) -> aidash_server::domain::Run {
-	remote_run_ids(
+	run_with_ids(
 		store,
 		tenant,
 		task.id,
@@ -280,12 +280,14 @@ pub async fn remote_run_in(
 
 #[allow(dead_code)]
 pub async fn egress_run(store: &aidash_server::store::Store, tenant: &str) -> uuid::Uuid {
-	remote_run_ids(
+	// Local Egress fixtures have no peer admission or peer host restrictions.
+	let home = fixture_node(store.deployment.as_str(), tenant).to_string();
+	run_with_ids(
 		store,
 		tenant,
 		uuid::Uuid::new_v4(),
 		uuid::Uuid::new_v4(),
-		"remote-fixture",
+		&home,
 		"egress-fixture",
 		"1.0.0",
 	)
@@ -293,7 +295,7 @@ pub async fn egress_run(store: &aidash_server::store::Store, tenant: &str) -> uu
 	.id
 }
 
-async fn remote_run_ids(
+async fn run_with_ids(
 	store: &aidash_server::store::Store,
 	tenant: &str,
 	task: uuid::Uuid,
@@ -348,11 +350,11 @@ async fn remote_run_ids(
 		.bind(tenant)
 		.execute(store.pool.fixture_driver())
 		.await
-		.expect("the admitted remote Run is written");
+		.expect("the fixture Run is written");
 	store
 		.run(&aidash_application::tenancy::TEST_FIXTURE, id)
 		.await
-		.expect("the remote Run is readable")
+		.expect("the fixture Run is readable")
 }
 
 #[allow(dead_code)]
