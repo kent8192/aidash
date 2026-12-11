@@ -348,7 +348,7 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 			"bundle",
 			"domain-bundle-invalid",
 			"1.0.0",
-			json!({"members": [{"registry_deployment": NODE, "id": "aidash.workspace_read", "version": "latest"}]}),
+			json!({"members": [{"registry_deployment": NODE, "id": "aidash.workspace_read", "version": "1.invalid.0"}]}),
 		),
 		"A Binding target requires",
 	)

@@ -945,7 +945,8 @@ async fn registry_versions_and_authenticated_api(
 		.await
 		.unwrap();
 	assert_eq!(matches.len(), 1);
-	let _f = _api_runtime.await.federation;
+	let f = _api_runtime.await.federation;
+	let token = common::tenant_token(&f.store, "acme").await;
 
 	let router = _application.application.clone();
 	let unauth = http_client
@@ -956,7 +957,7 @@ async fn registry_versions_and_authenticated_api(
 	assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 	let auth = http_client
 		.request(Method::GET, router.url("/api/state"))
-		.header("Authorization", "Bearer test-access-token")
+		.bearer_auth(token)
 		.send()
 		.await
 		.unwrap();
