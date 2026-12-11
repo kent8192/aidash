@@ -47,8 +47,16 @@ export function DocumentField({
     </>
   );
 }
-/** Save the Thread's Task Plan as a Playbook draft (#1498). */
-export function SaveDraft({ id, revision }: { id: string; revision: number }) {
+/** Save the Thread's team or committed Task Plan as a draft (#1498). */
+export function SaveDraft({
+  id,
+  revision,
+  fromPlan = false,
+}: {
+  id: string;
+  revision: number;
+  fromPlan?: boolean;
+}) {
   const { t } = useI18n(),
     client = useQueryClient();
   const [busy, setBusy] = useState(false),
@@ -66,21 +74,15 @@ export function SaveDraft({ id, revision }: { id: string; revision: number }) {
           setBusy(true);
           setNotice("");
           try {
-            const signature = JSON.stringify([
-              id,
+            const draft = {
               revision,
-              data.get("name"),
-              data.get("description"),
-            ]);
+              name: String(data.get("name") ?? ""),
+              description: String(data.get("description") ?? ""),
+            };
+            const signature = JSON.stringify([id, draft]);
             if (attempt.current?.signature !== signature)
               attempt.current = { signature, key: crypto.randomUUID() };
-            const saved = await saveDraft(
-              id,
-              revision,
-              String(data.get("name")),
-              String(data.get("description")),
-              attempt.current.key,
-            );
+            const saved = await saveDraft(id, draft, attempt.current.key);
             if ("pending" in saved) {
               setNotice(t("topDraftPending"));
               return;
@@ -98,14 +100,20 @@ export function SaveDraft({ id, revision }: { id: string; revision: number }) {
           {t("name")}
           <input required className="ml-2 rounded border" name="name" />
         </label>
-        <label>
-          {t("description")}
-          <textarea
-            required
-            className="block w-full rounded border"
-            name="description"
-          />
-        </label>
+        {fromPlan ? (
+          <p className="text-sm text-muted-foreground">
+            {t("topDraftPlanHelp")}
+          </p>
+        ) : (
+          <label>
+            {t("description")}
+            <textarea
+              required
+              className="block w-full rounded border"
+              name="description"
+            />
+          </label>
+        )}
         <button
           className="justify-self-start rounded border px-2"
           disabled={busy}

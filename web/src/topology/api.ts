@@ -1,6 +1,14 @@
 // Replace these wire adapters with the generated clients when the web OpenAPI export includes them.
 import { apiFetch } from "../transport";
-import type { TaskModel } from "../generated/models";
+import {
+  getRegistryPlaybookImportUrl,
+  threadPlaybookDraft,
+} from "../generated/aidash";
+import type {
+  RegistryCreateResult,
+  RequestSaveTopology,
+  TaskModel,
+} from "../generated/models";
 import type { Topology } from "./document";
 import type { PlaybookPlanView } from "./playbook-plan";
 export type Activity = "awake" | "asleep" | "waiting_on_person" | "failed";
@@ -141,7 +149,7 @@ export type TaskPlanSnapshot = {
   }[];
   results: { task: string; name: string; version: string; by: Confirmer }[];
   /** The Playbooks this Thread used and each change from them (#1497 §4). */
-  playbooks?: PlaybookPlanView;
+  playbooks: PlaybookPlanView | null;
 };
 export type Snapshot = {
   conducted: boolean;
@@ -278,24 +286,20 @@ export const writeDefault = (tenant: string, model: TaskModel | null) =>
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ task_model: model }),
   });
+type SavedDraft = Pick<RegistryCreateResult, "id" | "version">;
 /** A saved draft, or `202` while the Conductor writes its texts (#1498). */
-export type DraftResult = { id: string; version: string } | { pending: true };
 export const saveDraft = (
   id: string,
-  revision: number,
-  name: string,
-  description: string,
+  draft: RequestSaveTopology,
   key: string,
 ) =>
-  apiFetch<DraftResult>(base(id) + "/drafts", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "Idempotency-Key": key },
-    body: JSON.stringify({ revision, name, description }),
+  threadPlaybookDraft(encodeURIComponent(id), draft, {
+    headers: { "Idempotency-Key": key },
   });
 
 /** Register one imported Playbook file, not approved (#1498). */
 export const importPlaybookFile = (file: import("./playbook").PlaybookFile) =>
-  apiFetch<{ id: string; version: string }>("/api/registry/playbooks/import", {
+  apiFetch<SavedDraft>(getRegistryPlaybookImportUrl(), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(file),

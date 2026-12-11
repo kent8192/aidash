@@ -140,9 +140,6 @@ function PageControls({
     />
   );
 }
-/** A recalled Marketplace version (#1497 §8). */
-type Recall = { reason: string; recalled_at: string };
-
 const recalledOn = (at: string, locale: string) =>
   new Date(at).toLocaleString(locale);
 
@@ -390,15 +387,14 @@ export function ScopedMarketplace({
     view && isDutyTemplate(view.summary.kind)
       ? templateOf(view.manifest)
       : undefined;
-  const recalled = (view?.recall ?? null) as Recall | null;
+  const recalled = view?.recall;
   const publicationPlaybook =
     chosenSource && String(chosenSource.kind) === "playbook"
       ? editablePlaybook(chosenSource.config)
       : null;
-  const publicationDependencies = (canPublish.data?.dependencies ?? []) as {
-    id: string;
-    version: string;
-  }[];
+  const publicationRecommendations = publicationPlaybook
+    ? recommendedAgents(publicationPlaybook)
+    : [];
   return (
     <div className="grid min-w-0 gap-6">
       {message &&
@@ -1048,23 +1044,12 @@ export function ScopedMarketplace({
                 />
                 <h3 className={subheading}>{copy.recommendedAgents}</h3>
                 <Hint>{copy.recommendedAgentsHelp}</Hint>
-                {publicationDependencies.length > 0 ? (
+                {publicationRecommendations.length > 0 ? (
                   <ul
                     aria-label={copy.recommendedAgents}
                     className="font-mono text-xs"
                   >
-                    {publicationDependencies.map((dependency) => (
-                      <li key={`${dependency.id}@${dependency.version}`}>
-                        {dependency.id}@{dependency.version}
-                      </li>
-                    ))}
-                  </ul>
-                ) : recommendedAgents(publicationPlaybook).length > 0 ? (
-                  <ul
-                    aria-label={copy.recommendedAgents}
-                    className="font-mono text-xs"
-                  >
-                    {recommendedAgents(publicationPlaybook).map((agent) => (
+                    {publicationRecommendations.map((agent) => (
                       <li key={agent}>{agent}</li>
                     ))}
                   </ul>
@@ -1086,7 +1071,15 @@ export function ScopedMarketplace({
             {canPublish.data?.allowed && (
               <div>
                 <Button
-                  disabled={busy || !source || !packageId || !author}
+                  disabled={
+                    busy ||
+                    !source ||
+                    !packageId ||
+                    !author ||
+                    Boolean(
+                      publicationPlaybook && !canPublish.data.document_digest,
+                    )
+                  }
                   onClick={() =>
                     void run(async () => {
                       const entry = sources.data!.items.find(
@@ -1285,7 +1278,7 @@ function MarketplacePlaybookPackages() {
     staleTime: 0,
   });
   const view = selected ? detail.data : undefined;
-  const recall = (view?.recall ?? null) as Recall | null;
+  const recall = view?.recall;
   const playbook =
     view && String(view.summary.kind) === "playbook"
       ? editablePlaybook(view.manifest?.entity?.config)

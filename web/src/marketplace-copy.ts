@@ -96,9 +96,9 @@ export const marketplaceCopy = {
     recallPackagesHelp:
       "Read one published Playbook, then recall its exact version for every Tenant.",
     recallAdminOnly: "A Deployment Administrator recalls a Playbook version.",
-    recommendedAgents: "Recommended Agents (dependencies)",
+    recommendedAgents: "Recommended Agents",
     recommendedAgentsHelp:
-      "These are the Agents this Playbook recommends. They are published with it; there is nothing to choose here.",
+      "Marketplace resolves package dependencies when you publish this Playbook.",
     playbookText: "The Playbook as it will be published",
     noDependencies: "This Playbook recommends no Agent.",
     digestPending:
@@ -200,9 +200,9 @@ export const marketplaceCopy = {
       "公開済みのプレイブックを読み、その正確なバージョンをすべての Tenant で回収します。",
     recallAdminOnly:
       "プレイブックのバージョンを回収できるのは Deployment Administrator です。",
-    recommendedAgents: "推奨エージェント（依存関係）",
+    recommendedAgents: "推奨エージェント",
     recommendedAgentsHelp:
-      "このプレイブックが推奨するエージェントです。プレイブックと一緒に公開されるため、ここで選ぶものはありません。",
+      "公開時に Marketplace がプレイブックの依存関係を解決します。",
     playbookText: "公開されるプレイブック",
     noDependencies: "このプレイブックはエージェントを推奨していません。",
     digestPending:

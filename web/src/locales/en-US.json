@@ -1622,6 +1622,7 @@
   "playbookNewTaskId": "New Task ID",
   "playbookSeatWhy": "Seat reason",
   "topDraftPending": "The Conductor is writing the Playbook's text. When it is ready the draft appears in the Registry, not approved.",
+  "topDraftPlanHelp": "The Conductor writes reusable text for the Tasks and seats in this plan.",
   "playbookAsWritten": "as written",
   "playbookAdapted": "adapted",
   "playbookDepartures": "departures",

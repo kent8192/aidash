@@ -1,11 +1,6 @@
 import { useI18n } from "../ui";
-import {
-  departureCount,
-  departureStatus,
-  groupDepartures,
-  type PlaybookDeparture,
-  type PlaybookPlanView,
-} from "./playbook-plan";
+import type { Departure } from "../generated/models";
+import { groupDepartures, type PlaybookPlanView } from "./playbook-plan";
 
 /** "as written" or "adapted", as the Thread used its Playbooks. */
 export function playbookUseLabel(
@@ -17,22 +12,12 @@ export function playbookUseLabel(
   return use;
 }
 
-function Departure({
-  departure,
-  statusLabel,
-}: {
-  departure: PlaybookDeparture;
-  statusLabel?: string;
-}) {
+function PlanChange({ departure }: { departure: Departure }) {
   const { t } = useI18n();
-  const status = departureStatus(departure);
   return (
     <li className="grid gap-0.5">
-      <p className="text-sm">
-        {status && statusLabel ? statusLabel + " · " : ""}
-        {departure.description || departure.key}
-      </p>
-      {!status && departure.reason && (
+      <p className="text-sm">{departure.description}</p>
+      {departure.reason && (
         <p className="text-xs text-muted-foreground">
           {t("playbookReason")}: {departure.reason}
         </p>
@@ -46,8 +31,6 @@ export function PlaybookPlanPanel({ plan }: { plan: PlaybookPlanView }) {
   const { t } = useI18n();
   const groups = groupDepartures(plan);
   const several = plan.items.length > 1;
-  const nameOf = (id: string) =>
-    plan.items.find((item) => item.id === id)?.name ?? id;
   return (
     <section
       aria-label={t("playbookPlanPanel")}
@@ -72,12 +55,20 @@ export function PlaybookPlanPanel({ plan }: { plan: PlaybookPlanView }) {
       )}
       {groups.map((group) => (
         <div
-          key={(group.playbook?.id ?? "") + ":" + (group.task ?? "")}
+          key={JSON.stringify([
+            group.playbook.id,
+            group.playbook.version,
+            group.task,
+          ])}
           className="grid gap-1 rounded border border-border p-2"
         >
-          {several && group.playbook && (
+          {several && (
             <h5 className="font-medium">
-              {nameOf(group.playbook.id)}{" "}
+              {plan.items.find(
+                (item) =>
+                  item.id === group.playbook.id &&
+                  item.version === group.playbook.version,
+              )?.name ?? group.playbook.id}{" "}
               <span className="font-mono text-xs text-muted-foreground">
                 {group.playbook.version}
               </span>
@@ -91,18 +82,16 @@ export function PlaybookPlanPanel({ plan }: { plan: PlaybookPlanView }) {
           {(group.changes.length > 0 || group.statuses.length > 0) && (
             <ul className="grid gap-1">
               {group.changes.map((departure) => (
-                <Departure key={departure.key} departure={departure} />
+                <PlanChange key={departure.key} departure={departure} />
               ))}
-              {group.statuses.map((departure) => (
-                <Departure
-                  key={departure.key}
-                  departure={departure}
-                  statusLabel={t(
-                    departureStatus(departure) === "left_out"
+              {group.statuses.map(({ task, status }) => (
+                <li key={task} className="text-sm">
+                  {t(
+                    status === "left_out"
                       ? "playbookLeftOut"
                       : "playbookNotStarted",
                   )}
-                />
+                </li>
               ))}
             </ul>
           )}
@@ -126,12 +115,12 @@ export function PlaybookPlanPanel({ plan }: { plan: PlaybookPlanView }) {
 
 /** The Card's one line: Playbook, use and the number of departures. */
 export function playbookCardLine(
-  plan: PlaybookPlanView | undefined,
+  plan: PlaybookPlanView | null | undefined,
   t: (key: string) => string,
 ): string | null {
   if (!plan?.items?.length) return null;
   const names = plan.items.map((item) => item.name).join(", ");
-  const count = departureCount(plan);
+  const count = plan.departures.length;
   return (
     t("playbook") +
     ": " +

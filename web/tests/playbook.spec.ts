@@ -260,7 +260,7 @@ test("editor reapplies onto a newer revision before sending one reasoned message
 test("save the current revision as a Registry draft", async ({ page }) => {
   await open(page);
   let payload: unknown;
-  await page.route("**/api/threads/thread-one/topology/drafts", (r) => {
+  await page.route("**/api/threads/thread-one/drafts", (r) => {
     payload = r.request().postDataJSON();
     return r.fulfill({ json: { id: "independent-review", version: "1.0.0" } });
   });

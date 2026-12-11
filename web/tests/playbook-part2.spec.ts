@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
+import type { PlaybookView } from "../src/generated/models";
 import type { Snapshot } from "../src/topology/api";
 import { setup } from "./collaboration-fixture";
 
@@ -39,7 +40,7 @@ const playbookDoc = () => ({
 
 const books = { id: "books", version: "1.0.0", name: "Books to Skills" };
 
-const plan = () => ({
+const plan = (): PlaybookView => ({
   use: "adapted",
   items: [books],
   departures: [
@@ -49,28 +50,22 @@ const plan = () => ({
       description: "The writer seat now recommends reviewer.",
       reason: "The recommended Agent is not approved here.",
     },
+  ],
+  seat_filled: [
     {
       key: "seat_filled:write/checker",
       playbook: { id: "books", version: "1.0.0" },
       description: "checker filled by researcher.",
       seat: { kind: "agent", ref: "researcher" },
     },
-    {
-      key: "task_left_out:themes",
-      playbook: { id: "books", version: "1.0.0" },
-      description: "Themes will not run.",
-      status: "left_out",
-    },
-    {
-      key: "task_not_started:verify",
-      playbook: { id: "books", version: "1.0.0" },
-      description: "Verify waits for the check.",
-      status: "not_started",
-    },
+  ],
+  tasks: [
+    { playbook: books, task: "themes", status: "left_out" },
+    { playbook: books, task: "verify", status: "not_started" },
   ],
 });
 
-const taskPlan = () => ({
+const taskPlan = (): NonNullable<Snapshot["task_plan"]> => ({
   plan: {
     revision: 3,
     entries: {
@@ -102,7 +97,7 @@ const snapshot: Snapshot = {
   participants: [],
   topology: null,
   can_write: true,
-  task_plan: taskPlan() as unknown as Snapshot["task_plan"],
+  task_plan: taskPlan(),
 };
 
 async function open(page: Page, initial: Snapshot = snapshot) {
@@ -155,6 +150,8 @@ test("a Card names the Playbook, its use and the number of departures", async ({
           description: "The deliverable changed.",
           reason: "Two books became one.",
         },
+      ],
+      seat_filled: [
         {
           key: "seat_filled:write/checker",
           playbook: { id: "books", version: "1.0.0" },
@@ -162,6 +159,7 @@ test("a Card names the Playbook, its use and the number of departures", async ({
           seat: { kind: "agent", ref: "researcher" },
         },
       ],
+      tasks: [],
     },
   };
   await page.route("**/api/nodes/default-node/kanban*", (route) =>
@@ -195,21 +193,18 @@ test("the Graph View lists each departure by Task, filled seats apart", async ({
   await expect(panel).toContainText("Seats the Conductor filled");
   await expect(panel).toContainText("checker filled by researcher.");
   await expect(panel).toContainText("left out, no reason given");
-  await expect(panel).toContainText("Themes will not run.");
+  await expect(panel).toContainText("themes");
   await expect(panel).toContainText("not started");
-  await expect(panel).toContainText("Verify waits for the check.");
+  await expect(panel).toContainText("verify");
 });
 
-test("saving from a Thread says the Conductor is writing the draft", async ({
+test("saving from the Task Plan submits its revision and shows the pending draft", async ({
   page,
 }) => {
-  await open(page, {
-    ...snapshot,
-    topology: { revision: 1, document: topologyDoc },
-  });
-  let requests = 0;
-  await page.route("**/api/threads/thread-one/topology/drafts", (route) => {
-    requests += 1;
+  await open(page);
+  let request: unknown;
+  await page.route("**/api/threads/thread-one/drafts", (route) => {
+    request = route.request().postDataJSON();
     return route.fulfill({ status: 202, json: { pending: true } });
   });
   await page
@@ -220,7 +215,7 @@ test("saving from a Thread says the Conductor is writing the draft", async ({
     has: page.getByRole("button", { name: "Save as Playbook draft" }),
   });
   await form.getByLabel("Name", { exact: true }).fill("Books to Skills");
-  await form.getByLabel("Description").fill("Turn books into Skills");
+  await expect(form.getByLabel("Description")).toHaveCount(0);
   await form.getByRole("button").click();
   const status = form.getByRole("status");
   await expect(status).toContainText(
@@ -228,7 +223,39 @@ test("saving from a Thread says the Conductor is writing the draft", async ({
   );
   await expect(status).toContainText("Registry");
   await expect(status).toContainText("not approved");
-  expect(requests).toBe(1);
+  expect(request).toEqual({
+    revision: 3,
+    name: "Books to Skills",
+    description: "",
+  });
+});
+
+test("an ended Task Plan shows the draft refusal and uses the plan revision when both projections exist", async ({
+  page,
+}) => {
+  await open(page, {
+    ...snapshot,
+    can_write: false,
+    topology: { revision: 1, document: topologyDoc },
+  });
+  let request: unknown;
+  const refusal = "The Thread has ended and the draft could not be written.";
+  await page.route("**/api/threads/thread-one/drafts", (route) => {
+    request = route.request().postDataJSON();
+    return route.fulfill({ status: 409, json: { error: refusal } });
+  });
+  const action = page
+    .locator("summary")
+    .filter({ hasText: "Save as Playbook draft" });
+  await expect(action).toHaveCount(1);
+  await action.click();
+  const form = page.locator("form").filter({
+    has: page.getByRole("button", { name: "Save as Playbook draft" }),
+  });
+  await form.getByLabel("Name", { exact: true }).fill("Books to Skills");
+  await form.getByRole("button").click();
+  await expect(form.getByRole("status")).toContainText(refusal);
+  expect(request).toMatchObject({ revision: 3 });
 });
 
 test("publishing a Playbook shows it in full and echoes the document digest", async ({
@@ -263,7 +290,6 @@ test("publishing a Playbook shows it in full and echoes the document digest", as
         allowed: true,
         version: "1.0.0",
         document_digest: "sha256:books",
-        dependencies: [{ id: "researcher", version: "1.0.0" }],
       },
     }),
   );
@@ -280,8 +306,8 @@ test("publishing a Playbook shows it in full and echoes the document digest", as
   const reading = page.getByRole("region", { name: "Playbook" });
   await expect(reading).toContainText("One Skill per book.");
   await expect(
-    page.getByRole("list", { name: "Recommended Agents (dependencies)" }),
-  ).toContainText("researcher@1.0.0");
+    page.getByRole("list", { name: "Recommended Agents" }),
+  ).toContainText("researcher");
   await page.getByRole("button", { name: "Publish registered source" }).click();
   await expect
     .poll(() => published)

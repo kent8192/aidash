@@ -1622,6 +1622,7 @@
   "playbookNewTaskId": "新しい Task ID",
   "playbookSeatWhy": "シートの理由",
   "topDraftPending": "Conductor がプレイブックの文を書いています。準備ができると Registry に下書きとして現れます（未承認）。",
+  "topDraftPlanHelp": "Conductor がこの計画のタスクと席に、再利用できる説明を書きます。",
   "playbookAsWritten": "書かれたとおり",
   "playbookAdapted": "適応",
   "playbookDepartures": "変更",
