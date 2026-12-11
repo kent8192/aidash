@@ -75037,6 +75037,22 @@
         "schema": {
           "$ref": "#/components/schemas/PlaybookRefusal"
         }
+      },
+      "409": {
+        "definitions": {
+          "DraftConflict": {
+            "properties": {
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": ["error"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/DraftConflict"
+        }
       }
     },
     "source": "server/src/apps/workspaces/views/management.rs",

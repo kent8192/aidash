@@ -258,6 +258,10 @@ fn openapi_distinguishes_input_defaults_from_serialized_responses(document: Valu
 		draft["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
 		"#/components/schemas/RegistryCreateResult"
 	);
+	assert_eq!(
+		draft["responses"]["409"]["content"]["application/json"]["schema"]["$ref"],
+		"#/components/schemas/DraftConflict"
+	);
 	let import = &document["paths"]["/api/registry/playbooks/import"]["post"];
 	assert_eq!(import["operationId"], "registry-playbook-import");
 	assert_eq!(

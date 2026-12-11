@@ -6,7 +6,7 @@ use crate::{
 		registry::repositories::requests::TenantRegistration,
 		workspaces::{
 			models::{Message, Thread},
-			repositories::channels,
+			repositories::{channels, conducted},
 		},
 	},
 	authorization::{access::Access, execution::conductor::work_queues, identity::SubjectIdentity},
@@ -21,6 +21,8 @@ use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatem
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+const ENDED: &str = "The Thread has ended and the draft could not be written.";
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct PendingDraft {
@@ -53,9 +55,14 @@ pub(crate) async fn request(
 	}
 	crate::apps::identity::services::person::require_person(access).await?;
 	// Take the write lock before the read checks take their shared lock.
-	Thread::lock_existing(&mut **access.tx, thread).await?;
+	let closed = match conducted::closed(&mut access.tx, thread).await {
+		Err(Error::Conflict(_)) => true,
+		result => result?,
+	};
+	if !closed {
+		Thread::lock_existing(&mut **access.tx, thread).await?;
+	}
 	access.require_thread(thread, "thread.read").await?;
-	access.require_thread(thread, "message.create").await?;
 	let mut state = read(&mut **access.tx, thread).await?;
 	if state.plan.entries.is_empty() {
 		return Ok(false);
@@ -64,6 +71,31 @@ pub(crate) async fn request(
 	if !owner && visible_cards(access, &state.cards).await?.len() != state.cards.len() {
 		return Err(Error::Forbidden);
 	}
+	let (run, task) = channels::root_execution_in(access, thread)
+		.await?
+		.ok_or_else(|| Error::Conflict(ENDED.into()))?;
+	use aidash_domain::tool::conductor;
+	if run.agent_id == conductor::ID
+		&& run.agent_version != conductor::VERSION
+		&& conductor::supports_version(&run.agent_version)
+	{
+		return Err(Error::Conflict(format!(
+			"This Thread uses Conductor {}. It cannot write a Playbook draft.",
+			run.agent_version
+		)));
+	}
+	if closed || task.status.is_terminal() || run.phase().is_terminal() {
+		return Err(Error::Conflict(ENDED.into()));
+	}
+	if run.agent_id != conductor::ID
+		|| run.agent_version != conductor::VERSION
+		|| !run.is_local(f.config.deployment.as_str())
+	{
+		return Err(Error::Conflict(
+			"The Thread needs a current Conductor to write the draft.".into(),
+		));
+	}
+	access.require_thread(thread, "message.create").await?;
 	let id = Uuid::new_v5(
 		&thread,
 		format!("{}:{key}", access.identity.subject).as_bytes(),
@@ -92,16 +124,6 @@ pub(crate) async fn request(
 	}
 	let name = name.trim();
 	aidash_domain::nonempty(name, "draft name")?;
-	let (run, task) = channels::root_execution_in(access, thread)
-		.await?
-		.filter(|(run, _)| {
-			run.agent_id == aidash_domain::tool::conductor::ID
-				&& run.agent_version == aidash_domain::tool::conductor::VERSION
-				&& run.is_local(f.config.deployment.as_str())
-		})
-		.ok_or_else(|| {
-			Error::Conflict("The Thread needs a current Conductor to write the draft.".into())
-		})?;
 	let draft = access.resource(
 		"registry",
 		format!("playbook/{id}"),

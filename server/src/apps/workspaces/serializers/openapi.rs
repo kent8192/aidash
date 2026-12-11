@@ -318,6 +318,12 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		400,
 		"application/json",
 	)?;
+	contracts.response::<_, super::management::DraftConflict>(
+		document,
+		views::management::save_playbook_draft,
+		409,
+		"application/json",
+	)?;
 	contracts.request::<_, super::management::SaveTopology>(
 		document,
 		views::management::save_topology,

@@ -42,6 +42,93 @@ fn draft_text(description: &str) -> Value {
 	})
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn an_ended_conducted_thread_refuses_a_playbook_draft_without_reopening_work(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = planned(&fixture).await;
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	loop {
+		let card = scenario.card().await;
+		if card["task_plan"]["plan"]["entries"]["c"]["execution"] == "finished" {
+			break;
+		}
+		assert!(tokio::time::Instant::now() < deadline, "{card}");
+		tick(&worker).await;
+	}
+	scenario.responses.lock().unwrap().extend([
+		say("All three stages checked the evidence."),
+		say(r#"{"verdict":"met","reason":"All three Tasks returned their checks."}"#),
+	]);
+	let ended = scenario.until(RunPhase::Completed).await;
+	let snapshot = || async {
+		sqlx::query_as::<_, (Option<chrono::DateTime<chrono::Utc>>, i64, Value, i64, i64)>(
+			"SELECT closed_at, revision, task_plan, \
+			 (SELECT count(*) FROM tasks WHERE thread_id = threads.id), \
+			 (SELECT count(*) FROM messages WHERE thread_id = threads.id) \
+			 FROM threads WHERE id = $1",
+		)
+		.bind(scenario.thread)
+		.fetch_one(scenario.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+	let before = snapshot().await;
+	assert!(before.0.is_some());
+	let (status, body) = request(&scenario, "Review from ended work").await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(
+		body["error"],
+		"The Thread has ended and the draft could not be written."
+	);
+	assert_eq!(snapshot().await, before);
+	let after = scenario
+		.runtime
+		.store
+		.run(&TEST_FIXTURE, ended.id)
+		.await
+		.unwrap();
+	assert_eq!(after.phase(), RunPhase::Completed);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_legacy_conductor_refuses_a_playbook_draft_without_a_notice(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = planned(&fixture).await;
+	// The fixture starts the current built-in. Pin the recorded Root Run to
+	// the earlier declaration to exercise admission before any further turn.
+	sqlx::query("UPDATE task_executions SET agent_version = $1 WHERE id = $2")
+		.bind(aidash_domain::tool::conductor::TASK_PLAN_VERSION)
+		.bind(scenario.run)
+		.execute(scenario.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (status, body) = request(&scenario, "Review from a legacy Conductor").await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(
+		body["error"],
+		"This Thread uses Conductor 0.1.4. It cannot write a Playbook draft."
+	);
+	let notices: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM messages WHERE thread_id = $1 AND idempotency_key LIKE 'team-notice:playbook-draft:%'",
+	)
+	.bind(scenario.thread)
+	.fetch_one(scenario.runtime.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(notices, 0);
+}
+
 async fn request(scenario: &Scenario, name: &str) -> (u16, Value) {
 	let revision = scenario.card().await["task_plan"]["plan"]["revision"].clone();
 	common::post(
