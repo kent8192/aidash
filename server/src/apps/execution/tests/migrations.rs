@@ -1780,7 +1780,9 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		.stdin(Stdio::null());
 
 	// Act: save through the native repository against existing include_str! DDL.
-	let output = tokio::time::timeout(Duration::from_secs(35), command.output())
+	// The first CLI process can start cold and must parse the full migration history.
+	let generation_deadline = Duration::from_secs(90);
+	let output = tokio::time::timeout(generation_deadline, command.output())
 		.await
 		.expect("nonempty migration generation must complete")
 		.unwrap();
@@ -1860,7 +1862,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		])
 		.stdin(Stdio::null())
 		.kill_on_drop(true);
-	let output = tokio::time::timeout(Duration::from_secs(35), check.output())
+	let output = tokio::time::timeout(generation_deadline, check.output())
 		.await
 		.expect("the saved logical repair must replay")
 		.unwrap();
