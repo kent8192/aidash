@@ -4,6 +4,8 @@
 mod endpoint_fixtures;
 #[path = "../../execution/tests/support/native_database.rs"]
 mod native_database;
+#[path = "../../execution/tests/support/process_authority.rs"]
+mod process_authority;
 use aidash_application::tenancy::{TEST_FIXTURE, TenancyScope};
 use aidash_application::{
 	Result,
@@ -2475,6 +2477,8 @@ async fn manage_migrate_does_not_load_configured_store_keys(#[future] database: 
 		std::fs::write(
 			dir.path().join("base.toml"),
 			r#"
+[core]
+secret_key = "migration-fixture-secret-key-not-for-production"
 [provider_credentials]
 fingerprint_key = { env = "AIDASH_PROVIDER_MISSING_FINGERPRINT_157" }
 [provider_credentials.store]
@@ -2489,6 +2493,8 @@ master_key = { file = "/definitely-missing/aidash157-master-key" }
 			.env("DATABASE_URL", &f.owner_url)
 			.env("REINHARDT_SETTINGS_DIR", dir.path())
 			.env("REINHARDT_ENV", "local")
+			.envs(process_authority::environment(&f.owner_url, dir.path()))
+			.env("AIDASH_BASE_DIR", env!("CARGO_MANIFEST_DIR"))
 			.env_remove("AIDASH_PROVIDER_MISSING_FINGERPRINT_157");
 		let output = case.output("manage migrate", &mut command).await;
 		assert!(
