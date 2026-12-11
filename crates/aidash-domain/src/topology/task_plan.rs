@@ -62,7 +62,7 @@ pub struct TaskDependency {
 	pub version: Option<Uuid>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Confirmation {
 	Conductor,
