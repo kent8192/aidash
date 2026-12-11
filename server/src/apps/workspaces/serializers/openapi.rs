@@ -310,6 +310,14 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		topology_history::{HistoryPage, HistoryQuery},
 		topology_requests::{EditRequest, PostedRequest},
 	};
+	contracts.path(
+		document,
+		views::management::lift_send_hold,
+		&["Uuid", "i64"],
+	)?;
+	for status in [400, 403, 404, 409] {
+		contracts.empty(document, views::management::lift_send_hold, status)?;
+	}
 	contracts.path(document, views::management::topology_history, &["Uuid"])?;
 	contracts.query::<_, HistoryQuery>(document, views::management::topology_history)?;
 	contracts.response::<_, HistoryPage>(

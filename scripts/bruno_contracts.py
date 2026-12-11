@@ -1003,6 +1003,14 @@ def render():
             add(endpoint, "Deployment Administrator cannot administer a Tenant's Conductor model", 403,
                 path=uri, headers=DEPLOYMENT_ADMINISTRATOR, body=body)
             continue
+        if route["name"] == "thread-send-hold-lift":
+            uri = path.replace("{id}", "{{thread_id}}").replace("{hold}", "1")
+            add(endpoint, "Anonymous Send Hold lift is rejected", 401, path=uri)
+            add(endpoint, "Deployment Administrator cannot lift a Tenant's Send Hold", 403,
+                path=uri, headers=DEPLOYMENT_ADMINISTRATOR)
+            add(endpoint, "A direct Thread has no conducted task with a Send Hold", 403,
+                path=uri, headers=SUBJECT)
+            continue
         if route["name"] == "thread-topology-history":
             uri = path.replace("{id}", "{{thread_id}}")
             add(endpoint, "Anonymous replay is rejected", 401, path=uri)
