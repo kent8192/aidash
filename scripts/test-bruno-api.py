@@ -589,7 +589,7 @@ def main():
                 stream_env = {
                     **environment,
                     "AIDASH_LISTEN": f"127.0.0.1:{stream_port}",
-                    **issuer_environment(fixture_root, private / "stream-material"),
+                    **issuer_environment(fixture_root, private / f"stream-{number}-material"),
                     "AIDASH_ENDPOINT": stream_base,
                 }
 

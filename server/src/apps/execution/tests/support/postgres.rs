@@ -80,10 +80,9 @@ pub fn postgres_container(#[default(false)] keep_port: bool) -> PostgresFuture {
 		})
 		.await
 		.expect("certificate-authenticated fixture PostgreSQL readiness");
-		sqlx::raw_sql(include_str!(concat!(
-			env!("CARGO_MANIFEST_DIR"),
-			"/../deploy/postgres/workload-roles.sql"
-		)))
+		sqlx::raw_sql(include_str!(
+			"../../../../../../deploy/postgres/workload-roles.sql"
+		))
 		.execute(&pool)
 		.await
 		.unwrap();
@@ -236,10 +235,9 @@ pub async fn apply_migrations(
 		.await
 		{
 			Ok(_) => {
-				sqlx::raw_sql(include_str!(concat!(
-					env!("CARGO_MANIFEST_DIR"),
-					"/../deploy/postgres/gateway-grants.sql"
-				)))
+				sqlx::raw_sql(include_str!(
+					"../../../../../../deploy/postgres/gateway-grants.sql"
+				))
 				.execute(&pool)
 				.await
 				.unwrap();
