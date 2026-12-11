@@ -2294,7 +2294,7 @@ pub(crate) fn operation_runner(store: &Store) -> Result<aidash_integrations::run
 		directory: Some(Arc::new(store.clone())),
 		placement: None,
 		endpoint: runner.endpoint.clone(),
-		tls: Default::default(),
+		tls: store.capabilities.runner_tls(),
 	})
 }
 pub(crate) fn runner_health_profile(

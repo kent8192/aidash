@@ -103,6 +103,7 @@ pub struct Runtime(
 	/// startup reads them; a Runtime built without the Deployment's settings,
 	/// as by a test or a command, does not measure the object store volume.
 	pub(crate) Option<aidash_domain::capacity::DeploymentCapacity>,
+	Option<aidash_integrations::runner::RunnerTls>,
 );
 impl std::fmt::Debug for Runtime {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -110,6 +111,15 @@ impl std::fmt::Debug for Runtime {
 	}
 }
 impl Runtime {
+	pub fn with_runner_tls(mut self, tls: aidash_integrations::runner::RunnerTls) -> Self {
+		self.3 = Some(tls);
+		self
+	}
+
+	pub fn runner_tls(&self) -> aidash_integrations::runner::RunnerTls {
+		self.3.clone().unwrap_or_default()
+	}
+
 	pub(crate) fn require_egress_isolation(&self, has_store: bool) -> Result<()> {
 		if has_store
 			&& self
@@ -204,6 +214,7 @@ impl Runtime {
 		Ok(Self(
 			Arc::new(profile),
 			Arc::new(tokio::sync::OnceCell::new()),
+			None,
 			None,
 		))
 	}

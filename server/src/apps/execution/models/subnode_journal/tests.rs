@@ -67,13 +67,14 @@ async fn submit(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_subnode_appends_rebuild_search_rows(#[future] database: DatabaseFixture) {
 	let database = database.await;
-	let scope = database.tenant("acme").await;
+	database.tenant("acme").await;
 	let store = crate::store::Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
 		aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap(),
 	)
 	.await
 	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 	let thread = store
 		.create_thread(&scope, "alice", "Journal")
 		.await
@@ -266,13 +267,14 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 	#[future(awt)] database: DatabaseFixture,
 ) {
 	use aidash_domain::topology::journal::{HoldReason, LiftBy, Refusal, Route, Stop};
-	let scope = database.tenant("acme").await;
+	database.tenant("acme").await;
 	let store = crate::store::Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
 		aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap(),
 	)
 	.await
 	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 	let pool = database.pool().await;
 	let card = Uuid::new_v4();
 	let names = ["lead", "worker", "reviewer"];

@@ -738,7 +738,8 @@ mod tests {
 			stale: false,
 			deletion_marks: vec![],
 		};
-		let mut lease = super::super::access::Lease::within(&store, &TEST_FIXTURE)
+		let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+		let mut lease = super::super::access::Lease::within(&store, &scope)
 			.await
 			.unwrap();
 		assert_eq!(

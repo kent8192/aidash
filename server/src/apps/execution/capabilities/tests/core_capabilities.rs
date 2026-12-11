@@ -131,6 +131,7 @@ async fn fixture_blob(pool: &sqlx::PgPool, root: &std::path::Path, digest: &str,
 #[derive(Clone)]
 struct CoreFixture {
 	_storage: Arc<tempfile::TempDir>,
+	_runner_fixture: Option<Arc<aidash_integrations::runner::fixture::Fixture>>,
 	http_client: reqwest::Client,
 	f: Federation,
 	app: common::TestApplication,
@@ -159,7 +160,7 @@ impl CoreFixture {
 			directory: Some(Arc::new(store.clone())),
 			placement: None,
 			endpoint: profile.endpoint.clone(),
-			tls: Default::default(),
+			tls: store.capabilities.runner_tls(),
 		}
 	}
 
@@ -192,7 +193,11 @@ impl CoreFixture {
 
 			for session in sessions {
 				let sid: Uuid = serde_json::from_value(session["session_id"].clone()).unwrap();
-				let reply: Value = aidash_integrations::runner::RunnerTls::default()
+				let reply: Value = self
+					.f
+					.store
+					.capabilities
+					.runner_tls()
 					.client(&runner.endpoint)
 					.await
 					.unwrap()
@@ -319,16 +324,20 @@ fn core_runtime(
 				..Profile::default()
 			},
 		};
+		profile.storage = core_storage.path().to_owned();
 		if let FixtureRunner::Stub(endpoint) = runner {
+			let stub = aidash_integrations::runner::fixture::Fixture::new(&endpoint.await).await;
 			profile.runner = Some(
 				serde_json::from_value(json!({
-					"endpoint":endpoint.await,
+					"endpoint":stub.endpoint,
 					"image":"stub","runtime_class":"stub","namespace":"stub",
 				}))
 				.unwrap(),
 			);
+			f.store.capabilities = Runtime::new(profile).unwrap().with_runner_tls(stub.tls());
+			owner.runner_fixture = Some(Arc::new(stub));
+			return owner;
 		}
-		profile.storage = core_storage.path().to_owned();
 		f.store.capabilities = Runtime::new(profile).unwrap();
 		owner
 	}
@@ -447,6 +456,7 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 
 	CoreFixture {
 		_storage: storage,
+		_runner_fixture: application.runtime.runner_fixture.clone(),
 http_client,
 		f,
 		app,

@@ -105,6 +105,7 @@ struct Rig {
 	task: Uuid,
 	settings: ExecutionPodSettings,
 	_blobs: tempfile::TempDir,
+	_runner: aidash_integrations::runner::fixture::Fixture,
 }
 
 impl Rig {
@@ -117,10 +118,11 @@ impl Rig {
 		.await
 		.unwrap();
 		let blobs = tempfile::tempdir().unwrap();
+		let runner = aidash_integrations::runner::fixture::Fixture::new(endpoint).await;
 		let mut profile = (*store.capabilities.0).clone();
 		profile.runner = Some(
 			serde_json::from_value(json!({
-				"endpoint": endpoint,
+				"endpoint": runner.endpoint,
 				"image": format!("sandbox@sha256:{}", "a".repeat(64)),
 				"runtime_class": "fixture",
 				"namespace": "fixture"
@@ -132,7 +134,8 @@ impl Rig {
 			.unwrap()
 			.with_blob_store(Arc::new(
 				aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
-			));
+			))
+			.with_runner_tls(runner.tls());
 		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let thread = store
 			.create_thread(&scope, "alice", "Stint Rebase")
@@ -160,6 +163,7 @@ impl Rig {
 			task,
 			settings,
 			_blobs: blobs,
+			_runner: runner,
 		}
 	}
 

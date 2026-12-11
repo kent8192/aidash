@@ -10,6 +10,7 @@ use std::{
 use tracing::{
 	Dispatch, Event, Metadata, Subscriber,
 	field::{Field, Visit},
+	instrument::WithSubscriber,
 	level_filters::LevelFilter,
 	span::{Attributes, Id, Record},
 	subscriber::Interest,
@@ -54,10 +55,9 @@ impl Subscriber for Recorder {
 #[allow(dead_code)]
 pub(crate) async fn recorded<T>(future: impl Future<Output = T>) -> (T, Vec<String>) {
 	let recorder = Recorder::default();
-	let value = {
-		let _guard = tracing::dispatcher::set_default(&Dispatch::new(recorder.clone()));
-		future.await
-	};
+	let value = future
+		.with_subscriber(Dispatch::new(recorder.clone()))
+		.await;
 	let statements = recorder.0.lock().unwrap().clone();
 	(value, statements)
 }

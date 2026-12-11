@@ -117,13 +117,13 @@ impl Stream {
 		Ok(committed)
 	}
 	async fn committed(&self, tx: &mut dyn TransactionExecutor) -> Result<Vec<JournalEvent>> {
-		Ok(JournalEvent::objects()
+		JournalEvent::objects()
 			.filter(JournalEvent::field_tenant().eq(self.tenant.clone()))
 			.filter(JournalEvent::field_subnode().eq(self.subnode))
 			.order_by(&["sequence"])
 			.all_with_executor(tx)
 			.await
-			.map_err(framework)?)
+			.map_err(framework)
 	}
 	pub(crate) fn decode(&self, rows: Vec<JournalEvent>) -> Result<Vec<Event>> {
 		rows.into_iter()

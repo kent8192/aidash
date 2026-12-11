@@ -1631,6 +1631,7 @@ pub struct RuntimeFixture {
 	pub schema: String,
 	/// A native child process's port, retained through asynchronous fixture setup.
 	pub process_listener: Option<Arc<std::sync::Mutex<Option<std::net::TcpListener>>>>,
+	pub runner_fixture: Option<Arc<aidash_integrations::runner::fixture::Fixture>>,
 	_database: Arc<ExecutionDatabase>,
 }
 
@@ -1828,6 +1829,7 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 			url: database.url.clone(),
 			schema: database.schema.clone(),
 			process_listener: None,
+			runner_fixture: None,
 			_database: database,
 		}
 	}

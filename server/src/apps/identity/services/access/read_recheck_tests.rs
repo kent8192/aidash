@@ -44,11 +44,11 @@ impl Fixture {
 		self.store.pool.fixture_driver()
 	}
 
-	fn use_runner(&mut self, endpoint: &str) {
+	fn use_runner(&mut self, runner: &aidash_integrations::runner::fixture::Fixture) {
 		let mut profile = (*self.store.capabilities.0).clone();
 		profile.runner = Some(
 			serde_json::from_value(json!({
-				"endpoint": endpoint,
+				"endpoint": runner.endpoint,
 				"image": format!("sandbox@sha256:{}", "a".repeat(64)),
 				"runtime_class": "fixture",
 				"namespace": "fixture"
@@ -57,7 +57,9 @@ impl Fixture {
 		);
 		// Task Pod placement stores the Space Base; keep its blobs in a private directory.
 		profile.storage = tempfile::tempdir().unwrap().keep();
-		self.store.capabilities = crate::capabilities::Runtime::new(profile).unwrap();
+		self.store.capabilities = crate::capabilities::Runtime::new(profile)
+			.unwrap()
+			.with_runner_tls(runner.tls());
 	}
 
 	async fn set_policy(&self, expected: i64, deny: Option<(&str, &str)>) {
@@ -1203,7 +1205,8 @@ async fn background_targets_retire_after_runner_proof_and_keep_the_background_id
 	// Background proof goes to the Run's Task Pod, so place one in the Thread's Space.
 	let runner = MockServiceWorker::new();
 	runner.start().await;
-	fixture.use_runner(&runner.url());
+	let secure = aidash_integrations::runner::fixture::Fixture::new(&runner.url()).await;
+	fixture.use_runner(&secure);
 	let space = task_pod_space(&fixture).await;
 	let pod_uid = Uuid::new_v4();
 	let left = format!("{operation}.left");
@@ -1415,7 +1418,8 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 	let mut fixture = fixture(database.await, 1).await;
 	let runner = MockServiceWorker::new();
 	runner.start().await;
-	fixture.use_runner(&runner.url());
+	let secure = aidash_integrations::runner::fixture::Fixture::new(&runner.url()).await;
+	fixture.use_runner(&secure);
 	let mut tx = fixture
 		.store
 		.control_pool
