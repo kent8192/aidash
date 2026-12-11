@@ -61398,7 +61398,7 @@
                 "$ref": "#/components/schemas/PodCapacityOverride"
               },
               "topology_max_rounds": {
-                "description": "The person-owned maximum `rounds` a Topology ring or loop may choose\n(ADR 0193); 32 until a person changes it.",
+                "description": "The Tenant rounds ceiling for bounded and unbounded Back Passes.\nIt defaults to 32 until a person changes it.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -61586,7 +61586,7 @@
                 "$ref": "#/components/schemas/PodCapacityOverride"
               },
               "topology_max_rounds": {
-                "description": "The person-owned maximum `rounds` a Topology ring or loop may choose\n(ADR 0193); 32 until a person changes it.",
+                "description": "The Tenant rounds ceiling for bounded and unbounded Back Passes.\nIt defaults to 32 until a person changes it.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -67894,9 +67894,6 @@
               "requester": {
                 "type": "string"
               },
-              "shape": {
-                "type": ["string", "null"]
-              },
               "tasks_by_status": {
                 "additionalProperties": {
                   "format": "uint64",
@@ -68162,33 +68159,35 @@
             "required": ["requester", "harness"],
             "type": "object"
           },
-          "Board": {
+          "BackPass": {
             "additionalProperties": false,
             "properties": {
-              "entry_points": {
-                "description": "Local interfaces when composition hides the points from the root.",
-                "items": {
-                  "type": "string"
-                },
-                "type": ["array", "null"]
+              "control": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/LoopControl"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
-              "exit_points": {
+              "pair": {
                 "items": {
                   "type": "string"
                 },
-                "type": ["array", "null"]
-              },
-              "members": {
-                "items": {
-                  "type": "string"
-                },
+                "maxItems": 2,
+                "minItems": 2,
                 "type": "array"
               },
-              "wake": {
-                "$ref": "#/components/schemas/Wake"
+              "rounds": {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 1,
+                "type": ["integer", "null"]
               }
             },
-            "required": ["members", "wake"],
+            "required": ["pair"],
             "type": "object"
           },
           "CardParticipantActivity": {
@@ -68318,6 +68317,13 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "members": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
               "queue": {
                 "type": "string"
               },
@@ -68347,24 +68353,12 @@
                 "type": "string"
               }
             },
-            "required": ["queue", "completion_criteria", "why"],
+            "required": ["queue", "members", "completion_criteria", "why"],
             "type": "object"
           },
-          "Loop": {
-            "additionalProperties": false,
-            "properties": {
-              "body": {
-                "$ref": "#/components/schemas/Shape"
-              },
-              "rounds": {
-                "format": "uint64",
-                "maximum": 18446744073709551615,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": ["body", "rounds"],
-            "type": "object"
+          "LoopControl": {
+            "enum": ["fixed", "break_continue"],
+            "type": "string"
           },
           "ManifestEntry": {
             "properties": {
@@ -68403,57 +68397,6 @@
             },
             "required": ["item_id", "wave", "status", "output_dir"],
             "type": "object"
-          },
-          "Mesh": {
-            "additionalProperties": false,
-            "properties": {
-              "entry_points": {
-                "description": "Local interfaces when composition hides the points from the root.",
-                "items": {
-                  "type": "string"
-                },
-                "type": ["array", "null"]
-              },
-              "exit_points": {
-                "items": {
-                  "type": "string"
-                },
-                "type": ["array", "null"]
-              },
-              "members": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "pairs": {
-                "items": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "maxItems": 2,
-                  "minItems": 2,
-                  "type": "array"
-                },
-                "type": ["array", "null"]
-              }
-            },
-            "required": ["members", "pairs"],
-            "type": "object"
-          },
-          "ParallelSpec": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/Shape"
-                },
-                "minItems": 2,
-                "type": "array"
-              },
-              {
-                "$ref": "#/components/schemas/QueuedShape"
-              }
-            ]
           },
           "ParticipantWork": {
             "properties": {
@@ -68561,237 +68504,9 @@
               }
             ]
           },
-          "QueuedShape": {
-            "additionalProperties": false,
-            "properties": {
-              "body": {
-                "$ref": "#/components/schemas/Shape"
-              },
-              "queue": {
-                "type": "string"
-              }
-            },
-            "required": ["queue", "body"],
-            "type": "object"
-          },
-          "Ring": {
-            "additionalProperties": false,
-            "properties": {
-              "order": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "rounds": {
-                "format": "uint64",
-                "maximum": 18446744073709551615,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": ["order", "rounds"],
-            "type": "object"
-          },
           "ScalingMode": {
             "enum": ["dynamic"],
             "type": "string"
-          },
-          "Shape": {
-            "anyOf": [
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "one": {
-                    "type": "string"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["one", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "chain": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["chain", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "star": {
-                    "$ref": "#/components/schemas/Star"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["star", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "tree": {
-                    "$ref": "#/components/schemas/Tree"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["tree", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "ring": {
-                    "$ref": "#/components/schemas/Ring"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["ring", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "mesh": {
-                    "$ref": "#/components/schemas/Mesh"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["mesh", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "board": {
-                    "$ref": "#/components/schemas/Board"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["board", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "series": {
-                    "items": {
-                      "$ref": "#/components/schemas/Shape"
-                    },
-                    "minItems": 2,
-                    "type": "array"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["series", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "parallel": {
-                    "$ref": "#/components/schemas/ParallelSpec"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["parallel", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "substitute": {
-                    "$ref": "#/components/schemas/Substitute"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["substitute", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "loop": {
-                    "$ref": "#/components/schemas/Loop"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["loop", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "overlay": {
-                    "items": {
-                      "$ref": "#/components/schemas/Shape"
-                    },
-                    "maxItems": 2,
-                    "minItems": 2,
-                    "type": "array"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["overlay", "why"],
-                "type": "object"
-              }
-            ]
           },
           "SharedOutageHold": {
             "description": "ADR 0184 Shared Outage hold (e.g. ACP subscription allowance exhaustion or provider outage).",
@@ -68828,48 +68543,6 @@
               }
             },
             "required": ["profile", "request_id"],
-            "type": "object"
-          },
-          "Star": {
-            "additionalProperties": false,
-            "properties": {
-              "hub": {
-                "type": "string"
-              },
-              "spokes": {
-                "items": {
-                  "$ref": "#/components/schemas/StarSpoke"
-                },
-                "type": "array"
-              }
-            },
-            "required": ["hub", "spokes"],
-            "type": "object"
-          },
-          "StarSpoke": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "$ref": "#/components/schemas/QueuedShape"
-              }
-            ]
-          },
-          "Substitute": {
-            "additionalProperties": false,
-            "properties": {
-              "in": {
-                "$ref": "#/components/schemas/Shape"
-              },
-              "replace": {
-                "type": "string"
-              },
-              "with": {
-                "$ref": "#/components/schemas/Shape"
-              }
-            },
-            "required": ["in", "replace", "with"],
             "type": "object"
           },
           "TaskGoalDetail": {
@@ -68954,7 +68627,7 @@
               },
               "rounds_cap": {
                 "default": 0,
-                "description": "The person-owned maximum rounds a Topology ring or loop may choose\n(ADR 0193). The Graph View shows it and never raises it itself.",
+                "description": "The Tenant rounds ceiling for bounded and unbounded Back Passes.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -69101,9 +68774,6 @@
                 },
                 "type": "array"
               },
-              "shape": {
-                "$ref": "#/components/schemas/Shape"
-              },
               "threads": {
                 "items": {
                   "$ref": "#/components/schemas/TopologyThread"
@@ -69118,7 +68788,6 @@
             },
             "required": [
               "participants",
-              "shape",
               "threads",
               "entry_points",
               "exit_points",
@@ -69228,6 +68897,12 @@
                 },
                 "type": "array"
               },
+              "back": {
+                "items": {
+                  "$ref": "#/components/schemas/BackPass"
+                },
+                "type": "array"
+              },
               "id": {
                 "type": "string"
               },
@@ -69271,25 +68946,6 @@
               }
             },
             "required": ["id", "participants", "writers", "ask", "pass", "why"],
-            "type": "object"
-          },
-          "Tree": {
-            "additionalProperties": false,
-            "properties": {
-              "children": {
-                "additionalProperties": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                "type": "object"
-              },
-              "root": {
-                "type": "string"
-              }
-            },
-            "required": ["root", "children"],
             "type": "object"
           },
           "Verdict": {
@@ -69519,33 +69175,35 @@
             "required": ["requester", "harness"],
             "type": "object"
           },
-          "Board": {
+          "BackPass": {
             "additionalProperties": false,
             "properties": {
-              "entry_points": {
-                "description": "Local interfaces when composition hides the points from the root.",
-                "items": {
-                  "type": "string"
-                },
-                "type": ["array", "null"]
+              "control": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/LoopControl"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
-              "exit_points": {
+              "pair": {
                 "items": {
                   "type": "string"
                 },
-                "type": ["array", "null"]
-              },
-              "members": {
-                "items": {
-                  "type": "string"
-                },
+                "maxItems": 2,
+                "minItems": 2,
                 "type": "array"
               },
-              "wake": {
-                "$ref": "#/components/schemas/Wake"
+              "rounds": {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 1,
+                "type": ["integer", "null"]
               }
             },
-            "required": ["members", "wake"],
+            "required": ["pair"],
             "type": "object"
           },
           "CardParticipantActivity": {
@@ -69697,6 +69355,13 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "members": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
               "queue": {
                 "type": "string"
               },
@@ -69726,24 +69391,12 @@
                 "type": "string"
               }
             },
-            "required": ["queue", "completion_criteria", "why"],
+            "required": ["queue", "members", "completion_criteria", "why"],
             "type": "object"
           },
-          "Loop": {
-            "additionalProperties": false,
-            "properties": {
-              "body": {
-                "$ref": "#/components/schemas/Shape"
-              },
-              "rounds": {
-                "format": "uint64",
-                "maximum": 18446744073709551615,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": ["body", "rounds"],
-            "type": "object"
+          "LoopControl": {
+            "enum": ["fixed", "break_continue"],
+            "type": "string"
           },
           "ManifestEntry": {
             "properties": {
@@ -69824,57 +69477,6 @@
               "snapshot"
             ],
             "type": "object"
-          },
-          "Mesh": {
-            "additionalProperties": false,
-            "properties": {
-              "entry_points": {
-                "description": "Local interfaces when composition hides the points from the root.",
-                "items": {
-                  "type": "string"
-                },
-                "type": ["array", "null"]
-              },
-              "exit_points": {
-                "items": {
-                  "type": "string"
-                },
-                "type": ["array", "null"]
-              },
-              "members": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "pairs": {
-                "items": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "maxItems": 2,
-                  "minItems": 2,
-                  "type": "array"
-                },
-                "type": ["array", "null"]
-              }
-            },
-            "required": ["members", "pairs"],
-            "type": "object"
-          },
-          "ParallelSpec": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/Shape"
-                },
-                "minItems": 2,
-                "type": "array"
-              },
-              {
-                "$ref": "#/components/schemas/QueuedShape"
-              }
-            ]
           },
           "ParticipantWork": {
             "properties": {
@@ -69982,237 +69584,9 @@
               }
             ]
           },
-          "QueuedShape": {
-            "additionalProperties": false,
-            "properties": {
-              "body": {
-                "$ref": "#/components/schemas/Shape"
-              },
-              "queue": {
-                "type": "string"
-              }
-            },
-            "required": ["queue", "body"],
-            "type": "object"
-          },
-          "Ring": {
-            "additionalProperties": false,
-            "properties": {
-              "order": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "rounds": {
-                "format": "uint64",
-                "maximum": 18446744073709551615,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": ["order", "rounds"],
-            "type": "object"
-          },
           "ScalingMode": {
             "enum": ["dynamic"],
             "type": "string"
-          },
-          "Shape": {
-            "anyOf": [
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "one": {
-                    "type": "string"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["one", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "chain": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["chain", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "star": {
-                    "$ref": "#/components/schemas/Star"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["star", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "tree": {
-                    "$ref": "#/components/schemas/Tree"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["tree", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "ring": {
-                    "$ref": "#/components/schemas/Ring"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["ring", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "mesh": {
-                    "$ref": "#/components/schemas/Mesh"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["mesh", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "board": {
-                    "$ref": "#/components/schemas/Board"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["board", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "series": {
-                    "items": {
-                      "$ref": "#/components/schemas/Shape"
-                    },
-                    "minItems": 2,
-                    "type": "array"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["series", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "parallel": {
-                    "$ref": "#/components/schemas/ParallelSpec"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["parallel", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "substitute": {
-                    "$ref": "#/components/schemas/Substitute"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["substitute", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "loop": {
-                    "$ref": "#/components/schemas/Loop"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["loop", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "overlay": {
-                    "items": {
-                      "$ref": "#/components/schemas/Shape"
-                    },
-                    "maxItems": 2,
-                    "minItems": 2,
-                    "type": "array"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["overlay", "why"],
-                "type": "object"
-              }
-            ]
           },
           "SharedOutageHold": {
             "description": "ADR 0184 Shared Outage hold (e.g. ACP subscription allowance exhaustion or provider outage).",
@@ -70249,48 +69623,6 @@
               }
             },
             "required": ["profile", "request_id"],
-            "type": "object"
-          },
-          "Star": {
-            "additionalProperties": false,
-            "properties": {
-              "hub": {
-                "type": "string"
-              },
-              "spokes": {
-                "items": {
-                  "$ref": "#/components/schemas/StarSpoke"
-                },
-                "type": "array"
-              }
-            },
-            "required": ["hub", "spokes"],
-            "type": "object"
-          },
-          "StarSpoke": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "$ref": "#/components/schemas/QueuedShape"
-              }
-            ]
-          },
-          "Substitute": {
-            "additionalProperties": false,
-            "properties": {
-              "in": {
-                "$ref": "#/components/schemas/Shape"
-              },
-              "replace": {
-                "type": "string"
-              },
-              "with": {
-                "$ref": "#/components/schemas/Shape"
-              }
-            },
-            "required": ["in", "replace", "with"],
             "type": "object"
           },
           "TaskGoalDetail": {
@@ -70375,7 +69707,7 @@
               },
               "rounds_cap": {
                 "default": 0,
-                "description": "The person-owned maximum rounds a Topology ring or loop may choose\n(ADR 0193). The Graph View shows it and never raises it itself.",
+                "description": "The Tenant rounds ceiling for bounded and unbounded Back Passes.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -70522,9 +69854,6 @@
                 },
                 "type": "array"
               },
-              "shape": {
-                "$ref": "#/components/schemas/Shape"
-              },
               "threads": {
                 "items": {
                   "$ref": "#/components/schemas/TopologyThread"
@@ -70539,7 +69868,6 @@
             },
             "required": [
               "participants",
-              "shape",
               "threads",
               "entry_points",
               "exit_points",
@@ -70649,6 +69977,12 @@
                 },
                 "type": "array"
               },
+              "back": {
+                "items": {
+                  "$ref": "#/components/schemas/BackPass"
+                },
+                "type": "array"
+              },
               "id": {
                 "type": "string"
               },
@@ -70692,25 +70026,6 @@
               }
             },
             "required": ["id", "participants", "writers", "ask", "pass", "why"],
-            "type": "object"
-          },
-          "Tree": {
-            "additionalProperties": false,
-            "properties": {
-              "children": {
-                "additionalProperties": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                "type": "object"
-              },
-              "root": {
-                "type": "string"
-              }
-            },
-            "required": ["root", "children"],
             "type": "object"
           },
           "Verdict": {
@@ -72711,9 +72026,6 @@
               },
               "requester": {
                 "type": "string"
-              },
-              "shape": {
-                "type": ["string", "null"]
               },
               "tasks_by_status": {
                 "additionalProperties": {
