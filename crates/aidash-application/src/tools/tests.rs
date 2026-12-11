@@ -723,14 +723,12 @@ fn conducted_goal_can_omit_the_topology_but_cannot_name_an_empty_one() {
 	for input in [
 		json!({"goal":"Publish the report"}),
 		json!({"goal":"Publish the report","saved_topology":null}),
+		json!({"goal":"Publish the report","saved_topology":{"id":"report-team"}}),
 		json!({"goal":"Publish the report","saved_topology":{"id":"report-team","version":"1.0.0"}}),
 	] {
 		super::check_call_arguments("test", &schema, &input).unwrap();
 	}
-	for input in [
-		json!({"goal":"Publish the report","saved_topology":{"id":"","version":""}}),
-		json!({"goal":"Publish the report","saved_topology":{"id":"report-team"}}),
-	] {
+	for input in [json!({"goal":"Publish the report","saved_topology":{"id":"","version":""}})] {
 		assert!(matches!(
 			super::check_call_arguments("test", &schema, &input),
 			Err(Error::Invalid(_))

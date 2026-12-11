@@ -328,6 +328,10 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
+	let registry_conductor =
+		conductor::definitions_for_version(NODE, conductor::REGISTRY_VERSION).unwrap();
+	let research_conductor =
+		conductor::definitions_for_version(NODE, conductor::RESEARCH_VERSION).unwrap();
 	let topology_conductor =
 		conductor::definitions_for_version(NODE, conductor::TOPOLOGY_VERSION).unwrap();
 	let skills = skills::definitions().unwrap();
@@ -344,6 +348,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
+		registry_conductor.as_slice(),
+		research_conductor.as_slice(),
 		topology_conductor.as_slice(),
 		skills.as_slice(),
 	] {
