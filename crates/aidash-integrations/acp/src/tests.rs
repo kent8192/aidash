@@ -936,7 +936,8 @@ async fn a_broker_that_times_out_rejects() {
 	let sink = crate::stdio_permissions::StdioPermissions::new(
 		std::io::sink(),
 		std::time::Instant::now() + Duration::from_secs(3600),
-		Duration::from_secs(5),
+		// Let the broker reject before the five-second exchange deadline.
+		Duration::from_secs(1),
 	);
 	let outcome = permission_outcome(
 		Some(Arc::new(sink)),
