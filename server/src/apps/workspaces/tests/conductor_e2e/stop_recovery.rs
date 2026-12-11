@@ -206,6 +206,11 @@ fn queued_plan(items: &[&str]) -> Value {
 			"completion_criteria": "Each chapter is summarized.",
 			"scaling": {"mode": "dynamic"},
 			"why": "One child Task per chapter"
+		}, {
+			"queue": "followup",
+			"members": ["boundary"],
+			"completion_criteria": "Verify the assigned summary.",
+			"why": "Keep the boundary seat queued so the plan has only item Tasks."
 		}],
 		"entry_points": ["worker"],
 		"exit_points": ["worker"],
@@ -663,7 +668,6 @@ fn star_script() -> Vec<Value> {
 		p["id"] = json!(id);
 		p
 	}));
-
 	doc["entry_points"] = json!(["lead"]);
 	doc["exit_points"] = json!(["lead"]);
 	doc["threads"] = json!(["writer", "reviewer"].map(|to| json!({

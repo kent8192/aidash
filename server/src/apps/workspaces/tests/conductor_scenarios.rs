@@ -2846,17 +2846,17 @@ async fn requester_confirms_only_the_exact_graph_edit(
 }
 
 #[rstest::rstest]
-#[case::tree("tree")]
-#[case::ring("ring")]
-#[case::mesh("mesh")]
+#[case::delegated_ask("delegated ask")]
+#[case::bounded_return("bounded return to entry")]
+#[case::reciprocal_asks("reciprocal asks")]
 #[case::board("board")]
-#[case::parallel("parallel")]
-#[case::parallel_into_one_critic("series")]
-#[case::substituted_spoke("substitute")]
-#[case::loop_body("loop")]
-#[case::overlay("overlay")]
+#[case::independent_entries("independent entries")]
+#[case::two_entries_join("two entries join")]
+#[case::passed_ask("asked work passes before returning")]
+#[case::fixed_back_pass("fixed Back Pass")]
+#[case::ask_then_pass("ask then pass")]
 #[tokio::test]
-async fn composed_team_returns_to_the_conductor(
+async fn written_thread_graph_returns_to_the_conductor(
 	#[case] name: &str,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -2927,7 +2927,7 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 		"/../crates/aidash-domain/src/topology/tests/runtime_cases.json"
 	)))
 	.unwrap();
-	let doc = &cases.iter().find(|c| c["name"] == "tree").unwrap()["document"];
+	let doc = &cases.iter().find(|c| c["name"] == "delegated ask").unwrap()["document"];
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -4705,9 +4705,16 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 	let queue = &team_card["work_queues"][0];
 	assert_eq!(queue["total"], 2, "{team_card}");
 	assert_eq!(queue["completed"], 0, "{team_card}");
-	// Item Tasks are never waited on: their results alone do not wake the
-	// Conductor, and a queue-only Task has no member Task to wait on (#1418).
-	assert_eq!(wait["team_tasks"], json!([]), "{wait}");
+	// Only the boundary member's Task is tracked. Item results alone do
+	// not wake the Conductor (#1418).
+	let waited_on = wait["team_tasks"].as_array().unwrap();
+	assert_eq!(waited_on.len(), 1, "{wait}");
+	let items = queue["items"].as_array().unwrap();
+	assert_eq!(items.len(), 2, "{queue}");
+	for item in items {
+		assert!(item["child_task_id"].is_string(), "{item}");
+		assert!(!waited_on.contains(&item["child_task_id"]), "{wait}");
+	}
 	let read = authority
 		.task_plan_call(
 			&scenario.runtime,
