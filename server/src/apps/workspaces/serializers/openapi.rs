@@ -95,6 +95,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		contracts.path(document, view::create, &["Uuid"])?;
 		contracts.request::<_, TriggerKind>(document, view::create)?;
 		contracts.response::<_, TriggerView>(document, view::create, 200, json)?;
+		contracts.path(document, view::replace_secret, &["Uuid", "Uuid"])?;
 		contracts.response::<_, TriggerView>(document, view::replace_secret, 200, json)?;
 		contracts.path(document, view::remove, &["Uuid", "Uuid"])?;
 		contracts.response::<_, DeletedView>(document, view::remove, 200, json)?;
