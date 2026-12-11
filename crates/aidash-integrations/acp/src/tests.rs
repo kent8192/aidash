@@ -930,6 +930,7 @@ async fn an_allow_decision_without_an_allow_once_option_gives_nothing_broader() 
 	assert_eq!(outcome, json!({"outcome": "cancelled"}));
 }
 
+#[cfg(feature = "process")]
 #[tokio::test(start_paused = true)]
 async fn a_broker_that_times_out_rejects() {
 	let sink = crate::stdio_permissions::StdioPermissions::new(

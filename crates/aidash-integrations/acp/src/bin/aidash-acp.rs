@@ -57,8 +57,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 	// Runner keeps stdin open for a prompt job and writes permission answers on
 	// the lines after it.
 	let mut input = Vec::new();
-	let mut stdin = io::stdin().lock();
-	(&mut stdin)
+	io::stdin()
+		.lock()
 		.take(MAX_INPUT_BYTES + 1)
 		.read_until(b'\n', &mut input)?;
 	if input.len() as u64 > MAX_INPUT_BYTES {
@@ -82,7 +82,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 		// A blocking thread reads the answers: stdin was opened through std, whose
 		// buffer holds what follows the job line.
 		std::thread::spawn(move || {
-			for line in stdin.lines() {
+			for line in io::stdin().lock().lines() {
 				match line {
 					Ok(line) => answers.answer_line(&line),
 					Err(_) => break,
