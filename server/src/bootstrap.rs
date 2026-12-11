@@ -1262,8 +1262,17 @@ pub(crate) fn pinned_system_declarations(
 	node: &str,
 	reference: &aidash_domain::registry::EntityRef,
 ) -> Result<Vec<aidash_domain::registry::Entry>> {
-	use aidash_domain::registry::Entry;
-	type Declarations = (String, Vec<Entry>);
+	Ok(pinned_system_catalog(node)?
+		.iter()
+		.filter(|entry| entry.id == reference.id && entry.version == reference.version)
+		.cloned()
+		.collect())
+}
+
+/// Keep one Deployment's declarations for a whole Catalog read, even if another
+/// Deployment uses the shared cache between its database queries.
+pub(crate) fn pinned_system_catalog(node: &str) -> Result<Arc<[aidash_domain::registry::Entry]>> {
+	type Declarations = (String, Arc<[aidash_domain::registry::Entry]>);
 	static DECLARATIONS: std::sync::Mutex<Option<Declarations>> = std::sync::Mutex::new(None);
 
 	let mut cache = DECLARATIONS.lock().expect("system declaration cache lock");
@@ -1281,11 +1290,7 @@ pub(crate) fn pinned_system_declarations(
 	let (_, entries) = cache
 		.as_ref()
 		.expect("system declarations for this Deployment");
-	Ok(entries
-		.iter()
-		.filter(|entry| entry.id == reference.id && entry.version == reference.version)
-		.cloned()
-		.collect())
+	Ok(Arc::clone(entries))
 }
 
 struct NativeCoreToolCatalog;

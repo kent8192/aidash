@@ -20,7 +20,7 @@ fn agent_tail_matches(tail: &str, reference: &EntityRef) -> bool {
 
 async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<Value>> {
 	if aidash_application::registry::system::builtin_reference(reference) {
-		return system_document(access, reference).await.map(Some);
+		return system_document(access, reference, None).await.map(Some);
 	}
 	if (reference.id.starts_with("aidash.") || reference.id.starts_with("provider.openrouter."))
 		&& let Some(expected) =
@@ -36,7 +36,7 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 			}
 		}
 		if aidash_application::registry::system::can_admit_without_catalog_approval(&expected) {
-			return system_document(access, reference).await.map(Some);
+			return system_document(access, reference, None).await.map(Some);
 		}
 	}
 	let node = access.catalog_node().await?;
@@ -300,6 +300,7 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 			.into_iter()
 			.filter(aidash_application::registry::system::can_admit_without_catalog_approval),
 	);
+	let pinned = crate::bootstrap::pinned_system_catalog(&access.node_id)?;
 	for entry in declared.into_iter().filter(|entry| {
 		!aidash_application::registry::system::is_preinstalled(entry)
 			|| aidash_application::registry::system::can_admit_without_catalog_approval(entry)
@@ -308,7 +309,7 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 			id: entry.id,
 			version: entry.version,
 		};
-		let document = system_document(access, &reference).await?;
+		let document = system_document(access, &reference, Some(&pinned)).await?;
 		if !documents.iter().any(|existing| {
 			existing["id"] == document["id"] && existing["version"] == document["version"]
 		}) {
@@ -327,15 +328,29 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 }
 
 /// Reserved spelling alone is insufficient: persisted bytes must match Node composition.
-async fn system_document(access: &mut Access, reference: &EntityRef) -> Result<Value> {
+async fn system_document(
+	access: &mut Access,
+	reference: &EntityRef,
+	pinned: Option<&[Entry]>,
+) -> Result<Value> {
 	if let Some(definition) = aidash_domain::registry::bindings::memory_defaults::definition(
 		&reference.id,
 		&reference.version,
 	)? {
 		return Ok(serde_json::to_value(definition)?);
 	}
-	let expected = crate::bootstrap::pinned_system_declarations(&access.node_id, reference)?;
-	if expected.is_empty() {
+	let catalog;
+	let pinned = if let Some(pinned) = pinned {
+		pinned
+	} else {
+		catalog = crate::bootstrap::pinned_system_catalog(&access.node_id)?;
+		&catalog
+	};
+	let mut expected = pinned
+		.iter()
+		.filter(|entry| entry.id == reference.id && entry.version == reference.version)
+		.peekable();
+	if expected.peek().is_none() {
 		return Err(crate::Error::Forbidden);
 	}
 	let entry: Entry = if let Some(entry) = access.state_definition(reference) {
@@ -349,7 +364,7 @@ async fn system_document(access: &mut Access, reference: &EntityRef) -> Result<V
 		.await?;
 		serde_json::from_value(stored.metadata.0)?
 	};
-	if !expected.contains(&entry) {
+	if !expected.any(|expected| expected == &entry) {
 		return Err(crate::Error::Conflict(
 			"system declaration bytes differ from admitted Node composition".into(),
 		));

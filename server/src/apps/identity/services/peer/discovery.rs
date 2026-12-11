@@ -193,7 +193,8 @@ async fn discover_scoped(
 	while let Some((node, response)) = responses.next().await {
 		let entries = match response {
 			Ok(entries) => entries,
-			Err(_) => {
+			Err(error) => {
+				tracing::warn!(%node, %error, "authorized peer discovery unavailable");
 				result.errors.push(PeerError {
 					node_id: node,
 					error: "authorized peer discovery unavailable".into(),
