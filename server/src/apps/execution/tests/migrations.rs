@@ -887,7 +887,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		167
+		168
 	);
 	let tables = migrations
 		.iter()
@@ -2140,6 +2140,28 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 		assert!(index.contains("(published_seq, generation)"), "{index}");
 		assert!(index.contains("state = 'pending'::text"), "{index}");
 		assert!(index.contains("published_at IS NOT NULL"), "{index}");
+		for (table, name, column) in [
+			(
+				"subnode_journal_items",
+				"subnode_journal_items_child_task",
+				"child_task",
+			),
+			(
+				"subnode_journal_participants",
+				"subnode_journal_participants_member_task",
+				"member_task",
+			),
+		] {
+			let query = Query::select()
+				.column(Alias::new("indexdef"))
+				.from((Alias::new("pg_catalog"), Alias::new("pg_indexes")))
+				.and_where(Expr::col("schemaname").eq("public"))
+				.and_where(Expr::col("tablename").eq(table))
+				.and_where(Expr::col("indexname").eq(name))
+				.to_string(PostgresQueryBuilder);
+			let index: String = sqlx::query_scalar(&query).fetch_one(&pool).await.unwrap();
+			assert!(index.contains(&format!("{column} IS NOT NULL")), "{index}");
+		}
 	}
 	let applied = DatabaseMigrationRecorder::new(fixture.connection)
 		.get_applied_migrations_if_present()
@@ -2158,7 +2180,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		167
+		168
 	);
 }
 
