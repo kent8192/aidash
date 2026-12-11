@@ -1,289 +1,138 @@
-import {
-  shapeName,
-  type QueuedShape,
-  type Shape,
-  type Topology,
-} from "./document.ts";
-export type Region = {
-  name: string;
-  why: string;
-  ids: string[];
-  children: Region[];
-  rounds?: number;
-  copies?: number;
-  queue?: string;
-  source: Shape;
-};
-const isQueuedShape = (value: unknown): value is QueuedShape =>
-  typeof value === "object" &&
-  value !== null &&
-  "queue" in value &&
-  typeof (value as QueuedShape).queue === "string" &&
-  "body" in value;
-export function region(shape: Shape): Region {
-  const queue =
-    "parallel" in shape && !Array.isArray(shape.parallel)
-      ? shape.parallel.queue
-      : undefined;
-  let children: Region[] = [];
-  if ("series" in shape) {
-    children = shape.series.map(region);
-  } else if ("parallel" in shape) {
-    children = Array.isArray(shape.parallel)
-      ? shape.parallel.map(region)
-      : [region(shape.parallel.body)];
-  } else if ("overlay" in shape) {
-    children = shape.overlay.map(region);
-  } else if ("substitute" in shape) {
-    children = [shape.substitute.in, shape.substitute.with].map(region);
-  } else if ("loop" in shape) {
-    children = [region(shape.loop.body)];
-  } else if ("star" in shape) {
-    children = shape.star.spokes.filter(isQueuedShape).map((spoke) => {
-      const bodyRegion = region(spoke.body);
-      if (bodyRegion.queue !== undefined) {
-        return {
-          source: spoke.body,
-          name: "queue",
-          why: spoke.body.why,
-          ids: [],
-          children: [bodyRegion],
-          queue: spoke.queue,
-        };
-      }
-      return { ...bodyRegion, queue: spoke.queue };
-    });
-  }
-  const ids =
-    "one" in shape
-      ? [shape.one]
-      : "chain" in shape
-        ? shape.chain
-        : "star" in shape
-          ? [
-              shape.star.hub,
-              ...shape.star.spokes.filter(
-                (spoke): spoke is string => typeof spoke === "string",
-              ),
-            ]
-          : "ring" in shape
-            ? shape.ring.order
-            : "tree" in shape
-              ? [
-                  shape.tree.root,
-                  ...Object.keys(shape.tree.children),
-                  ...Object.values(shape.tree.children).flat(),
-                ]
-              : "board" in shape
-                ? shape.board.members
-                : "mesh" in shape
-                  ? shape.mesh.members
-                  : [];
-  return {
-    source: shape,
-    name: shapeName(shape),
-    why: shape.why,
-    ids: [...new Set(ids)],
-    children,
-    queue,
-    rounds:
-      "loop" in shape
-        ? shape.loop.rounds
-        : "ring" in shape
-          ? shape.ring.rounds
-          : undefined,
-  };
-}
+import type { Topology } from "./document.ts";
+
 export type Point = { x: number; y: number };
+const columnWidth = 232;
+const rowHeight = 116;
+
 export function layout(doc: Topology) {
   const positions = new Map<string, Point>();
-  const regions: {
-    path: string;
-    shape: Region;
+  const participants = doc.participants.map(({ id }) => id);
+  const known = new Set(participants);
+  const frames: {
+    queue: string;
     x: number;
     y: number;
     width: number;
     height: number;
   }[] = [];
-  const members = new Set(doc.participants.map((p) => p.id));
-  const root = region(doc.shape);
-  const aliases = new Map<string, string>();
-  if (members.size > 80) {
-    const definitions = new Map(doc.participants.map((m) => [m.id, m]));
-    function memberIds(r: Region): string[] {
-      return [...r.ids, ...r.children.flatMap(memberIds)];
-    }
-    function signature(r: Region) {
-      const ids = [...new Set(memberIds(r))],
-        index = new Map(ids.map((id, i) => [id, i]));
-      function names(value: unknown): unknown {
-        if (typeof value === "string")
-          return index.has(value) ? { slot: index.get(value) } : value;
-        if (Array.isArray(value)) return value.map(names);
-        if (value && typeof value === "object")
-          return Object.fromEntries(
-            Object.entries(value).map(([key, val]) => [
-              index.has(key) ? "slot:" + index.get(key) : key,
-              key === "why" ? val : names(val),
-            ]),
-          );
-        return value;
-      }
-      return JSON.stringify([
-        r.queue ?? null,
-        names(r.source),
-        ids.map((id) => ({ ...definitions.get(id), id: undefined })),
-        doc.threads
-          .filter((l) => l.participants.every((id) => index.has(id)))
-          .map((l) => names({ ...l, id: undefined })),
-      ]);
-    }
-    function stack(r: Region) {
-      if (r.name === "parallel") {
-        const groups = new Map<string, Region>();
-        for (const child of r.children) {
-          const key = signature(child),
-            existing = groups.get(key);
-          if (existing) {
-            existing.copies = (existing.copies ?? 1) + 1;
-            const representatives = memberIds(existing);
-            memberIds(child).forEach((id, i) => {
-              if (id !== representatives[i])
-                aliases.set(id, representatives[i]);
-            });
-          } else groups.set(key, child);
-        }
-        r.children = [...groups.values()];
-      }
-      r.children.forEach(stack);
-    }
-    stack(root);
-  }
-  function place(
-    r: Region,
-    x: number,
-    y: number,
-    path: string,
-  ): { width: number; height: number } {
-    const visible = r.ids.filter((id) => members.has(id) && !positions.has(id));
-    const cols = Math.min(4, Math.max(1, Math.ceil(Math.sqrt(visible.length))));
-    let height = 76,
-      width = 240;
-    visible.forEach((id, i) =>
+  let width = 256;
+  let y = 16;
+
+  function place(ids: string[], queue?: string) {
+    if (!ids.length) return;
+    const columns = Math.min(4, Math.ceil(Math.sqrt(ids.length)));
+    ids.forEach((id, index) =>
       positions.set(id, {
-        x: x + 120 + (i % cols) * 208,
-        y: y + 100 + Math.floor(i / cols) * 104,
+        x: 16 + columnWidth * (0.5 + (index % columns)),
+        y: y + 48 + rowHeight * (0.5 + Math.floor(index / columns)),
       }),
     );
-    if (visible.length) {
-      width = 32 + cols * 208;
-      height = 76 + Math.ceil(visible.length / cols) * 104;
-    }
-    r.children.forEach((child, i) => {
-      const size = place(child, x + 16, y + height, path + "." + i);
-      width = Math.max(width, size.width + 32);
-      height += size.height + 16;
+    const bounds = {
+      x: 16,
+      y,
+      width: columnWidth * columns,
+      height: 48 + rowHeight * Math.ceil(ids.length / columns),
+    };
+    if (queue !== undefined) frames.push({ queue, ...bounds });
+    y += bounds.height + 16;
+    width = Math.max(width, bounds.width + 32);
+  }
+
+  for (const queue of doc.load_balancing ?? []) {
+    place(
+      [...new Set(queue.members ?? [])].filter(
+        (id) => known.has(id) && !positions.has(id),
+      ),
+      queue.queue,
+    );
+  }
+  place(participants.filter((id) => !positions.has(id)));
+
+  const sharedEdges = new Map<string, number>();
+  const edges = doc.threads.flatMap((thread) => {
+    const members = [...new Set(thread.participants)].flatMap((id) => {
+      const position = positions.get(id);
+      return position ? [{ id, ...position }] : [];
     });
-    regions.push({ path, shape: r, x, y, width, height });
-    return { width, height };
-  }
-  const size = place(root, 0, 0, "0");
-  function positionFor(id: string): Point | undefined {
-    const seen = new Set<string>();
-    while (!positions.has(id) && aliases.has(id) && !seen.has(id)) {
-      seen.add(id);
-      id = aliases.get(id)!;
+    const [first, second] = members;
+    if (!first) return [];
+    const key = JSON.stringify(members.map(({ id }) => id).sort());
+    const index = sharedEdges.get(key) ?? 0;
+    sharedEdges.set(key, index + 1);
+    const offset =
+      index === 0 ? 0 : Math.ceil(index / 2) * (index % 2 ? 1 : -1) * 32;
+    const centroid = {
+      x: members.reduce((sum, p) => sum + p.x, 0) / members.length,
+      y: members.reduce((sum, p) => sum + p.y, 0) / members.length,
+    };
+    if (!second) {
+      const radius = 30 + Math.min(26, Math.abs(offset) / 2);
+      const endOffset = radius / Math.SQRT2;
+      const endY = first.y - 17;
+      const cy = endY - endOffset;
+      return [
+        {
+          thread,
+          point: false,
+          label: { x: first.x, y: cy - radius },
+          segments: [
+            {
+              from: first.id,
+              to: first.id,
+              path: `M${first.x - endOffset},${endY} A${radius},${radius} 0 1 1 ${first.x + endOffset},${endY}`,
+              marksAt: (t: number) => {
+                const angle = 135 + 270 * t;
+                const radians = (angle * Math.PI) / 180;
+                return {
+                  x: first.x + radius * Math.cos(radians),
+                  y: cy + radius * Math.sin(radians),
+                  angle: angle + 90,
+                };
+              },
+            },
+          ],
+        },
+      ];
     }
-    return positions.get(id);
-  }
-  return { positions, positionFor, regions: regions.reverse(), ...size };
-}
-// Interfaces follow the composition operators, including substituted back pairs.
-type Ports = {
-  entry: string[];
-  exit: string[];
-  backs: [string, string, number][];
-};
-export function roundLabels(
-  doc: Pick<Topology, "shape" | "entry_points" | "exit_points">,
-) {
-  function expand(s: Shape): Ports {
-    if ("parallel" in s && !Array.isArray(s.parallel))
-      return expand(s.parallel.body);
-    if ("series" in s || "parallel" in s || "overlay" in s) {
-      const list =
-        "series" in s
-          ? s.series
-          : "parallel" in s
-            ? (s.parallel as Shape[])
-            : s.overlay;
-      const parts = list.map(expand);
-      const entry =
-        "parallel" in s
-          ? parts.flatMap((p) => p.entry)
-          : (parts[0]?.entry ?? []);
-      const exit =
-        "parallel" in s
-          ? parts.flatMap((p) => p.exit)
-          : (("series" in s ? parts.at(-1) : parts[0])?.exit ?? []);
-      return { entry, exit, backs: parts.flatMap((p) => p.backs) };
-    }
-    if ("substitute" in s) {
-      const { replace } = s.substitute,
-        base = expand(s.substitute.in),
-        child = expand(s.substitute.with);
-      const rewrite = (ids: string[], withIds: string[]) =>
-        ids.flatMap((id) => (id === replace ? withIds : [id]));
-      const backs: Ports["backs"] = [...child.backs];
-      for (const [a, b, n] of base.backs)
-        for (const from of rewrite([a], child.exit))
-          for (const to of rewrite([b], child.entry)) backs.push([from, to, n]);
+
+    const point = members.length >= 3;
+    const length = Math.hypot(second.x - first.x, second.y - first.y);
+    const perpendicular = {
+      x: (first.y - second.y) / length,
+      y: (second.x - first.x) / length,
+    };
+    const center = {
+      x: centroid.x + (point ? offset : perpendicular.x * offset),
+      y: centroid.y + (point ? -34 : perpendicular.y * offset),
+    };
+    const segments = (point ? members : [first]).map((member) => {
+      const end = point ? center : second;
+      const bend = point
+        ? { x: (member.x + end.x) / 2, y: (member.y + end.y) / 2 }
+        : center;
       return {
-        entry: rewrite(base.entry, child.entry),
-        exit: rewrite(base.exit, child.exit),
-        backs,
+        from: member.id,
+        to: point ? undefined : second.id,
+        path: `M${member.x},${member.y} Q${bend.x},${bend.y} ${end.x},${end.y}`,
+        marksAt: (t: number) => {
+          const u = 1 - t;
+          return {
+            x: u * u * member.x + 2 * u * t * bend.x + t * t * end.x,
+            y: u * u * member.y + 2 * u * t * bend.y + t * t * end.y,
+            angle:
+              (Math.atan2(
+                u * (bend.y - member.y) + t * (end.y - bend.y),
+                u * (bend.x - member.x) + t * (end.x - bend.x),
+              ) *
+                180) /
+              Math.PI,
+          };
+        },
       };
-    }
-    if ("loop" in s) {
-      const body = expand(s.loop.body);
-      if (body.entry.length === 1 && body.exit.length === 1)
-        body.backs.push([body.exit[0], body.entry[0], s.loop.rounds]);
-      return body;
-    }
-    if ("mesh" in s || "board" in s) {
-      const local = "mesh" in s ? s.mesh : s.board;
-      return {
-        entry:
-          local.entry_points ??
-          doc.entry_points.filter((id) => local.members.includes(id)),
-        exit:
-          local.exit_points ??
-          doc.exit_points.filter((id) => local.members.includes(id)),
-        backs: [],
-      };
-    }
-    if ("chain" in s)
-      return { entry: s.chain.slice(0, 1), exit: s.chain.slice(-1), backs: [] };
-    if ("ring" in s) {
-      const [first] = s.ring.order,
-        last = s.ring.order.at(-1);
-      return {
-        entry: [first],
-        exit: [first],
-        backs: last ? [[last, first, s.ring.rounds]] : [],
-      };
-    }
-    if ("star" in s) {
-      const backs = s.star.spokes.flatMap((spoke) =>
-        typeof spoke === "string" ? [] : expand(spoke.body).backs,
-      );
-      return { entry: [s.star.hub], exit: [s.star.hub], backs };
-    }
-    const id = "tree" in s ? s.tree.root : s.one;
-    return { entry: [id], exit: [id], backs: [] };
-  }
-  const backs = new Map(
-    expand(doc.shape).backs.map(([a, b, n]) => [JSON.stringify([a, b]), n]),
-  );
-  return (a: string, b: string) => backs.get(JSON.stringify([a, b]));
+    });
+    const label = point ? center : segments[0].marksAt(0.5);
+    return [{ thread, point, label, segments }];
+  });
+
+  return { positions, frames, edges, width, height: Math.max(100, y) };
 }

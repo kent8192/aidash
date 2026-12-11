@@ -179,7 +179,7 @@ async fn check_handoff_visibility(
 	)))
 }
 
-pub(crate) const SUPPORTED: topology::Support<'static> = topology::STAGE_THREE;
+pub(crate) const SUPPORTED: topology::Support<'static> = topology::ALL_PARTICIPANTS;
 
 async fn check(
 	access: &mut Access,
@@ -404,7 +404,7 @@ pub(crate) async fn agent_document(
 		.map(|s| format!("{}@{}", s.model.id, s.model.version));
 	Ok(serde_json::from_value(json!({
 		"participants":[{"id":"worker","agent":format!("{}@{}",agent.id,agent.version),"model":model,"why":reason}],
-		"shape":{"one":"worker","why":reason},"threads":[],
+		"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":reason
 	}))?)
 }

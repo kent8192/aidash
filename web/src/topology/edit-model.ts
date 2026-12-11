@@ -1,7 +1,9 @@
-import { region } from "./layout.ts";
 import {
+  effectiveControl,
   memberKind,
-  roundsOf,
+  pairKey,
+  type BackPass,
+  type Link,
   type Member,
   type Topology,
   type Pair,
@@ -9,7 +11,6 @@ import {
 export const emptyDocument: Topology = {
   participants: [],
   threads: [],
-  shape: { one: "", why: "" },
   entry_points: [],
   exit_points: [],
   why_entry_exit: "",
@@ -100,101 +101,44 @@ const VALID_ITEM_ID = /^[A-Za-z0-9._-]{1,128}$/;
 function validItemId(id: string) {
   return id !== "." && id !== ".." && VALID_ITEM_ID.test(id);
 }
-function validQueuedShape(q: unknown): boolean {
-  return (
-    record(q) &&
-    typeof q.queue === "string" &&
-    validShape(q.body) &&
-    Object.keys(q).every((k) => k === "queue" || k === "body")
-  );
-}
-function walk(starts: string[], edges: Pair[]) {
-  const seen = new Set(starts),
-    queue = [...starts],
-    out = new Map<string, string[]>();
+function adjacency(edges: Pair[]) {
+  const out = new Map<string, string[]>();
   for (const [a, b] of edges) {
     const list = out.get(a) ?? [];
     list.push(b);
     out.set(a, list);
   }
-  for (let i = 0; i < queue.length; i++)
-    for (const next of out.get(queue[i]) ?? [])
+  return out;
+}
+function walk(starts: string[], out: Map<string, string[]>) {
+  const seen = new Set(starts);
+  const queue = [...seen];
+  for (let i = 0; i < queue.length; i++) {
+    for (const next of out.get(queue[i]) ?? []) {
       if (!seen.has(next)) {
         seen.add(next);
         queue.push(next);
       }
+    }
+  }
   return seen;
 }
-function validShape(shape: unknown): boolean {
-  if (!record(shape) || typeof shape.why !== "string") return false;
-  const ops = Object.keys(shape).filter((k) => k !== "why");
-  // A Work Queue binds a position inside parallel or a star spoke (#1397).
-  if (ops.length !== 1) return false;
-  const op = ops[0],
-    args = shape[op];
-  switch (op) {
-    case "one":
-      return typeof args === "string";
-    case "chain":
-      return strings(args) && args.length > 0;
-    case "series":
-    case "overlay":
-      return (
-        Array.isArray(args) &&
-        args.length >= 2 &&
-        (op !== "overlay" || args.length === 2) &&
-        args.every(validShape)
-      );
-    case "parallel":
-      return (
-        (Array.isArray(args) && args.length >= 2 && args.every(validShape)) ||
-        validQueuedShape(args)
-      );
-    case "star":
-      return (
-        record(args) &&
-        typeof args.hub === "string" &&
-        Array.isArray(args.spokes) &&
-        args.spokes.every((s) => typeof s === "string" || validQueuedShape(s))
-      );
-    case "ring":
-      return (
-        record(args) && strings(args.order) && Number.isSafeInteger(args.rounds)
-      );
-    case "tree":
-      return (
-        record(args) &&
-        typeof args.root === "string" &&
-        record(args.children) &&
-        Object.values(args.children).every(strings)
-      );
-    case "loop":
-      return (
-        record(args) &&
-        validShape(args.body) &&
-        Number.isSafeInteger(args.rounds)
-      );
-    case "substitute":
-      return (
-        record(args) &&
-        validShape(args.in) &&
-        validShape(args.with) &&
-        typeof args.replace === "string"
-      );
-    case "board":
-    case "mesh":
-      return (
-        record(args) &&
-        strings(args.members) &&
-        (args.entry_points === undefined || strings(args.entry_points)) &&
-        (args.exit_points === undefined || strings(args.exit_points)) &&
-        (op === "mesh"
-          ? args.pairs == null || pairs(args.pairs)
-          : validWake(args.wake))
-      );
-    default:
-      return false;
+function hasCycle(edges: Pair[]) {
+  const indegree = new Map<string, number>();
+  const out = adjacency(edges);
+  for (const [from, to] of edges) {
+    if (!indegree.has(from)) indegree.set(from, 0);
+    indegree.set(to, (indegree.get(to) ?? 0) + 1);
   }
+  const ready = [...indegree.keys()].filter((id) => indegree.get(id) === 0);
+  for (let i = 0; i < ready.length; i++) {
+    for (const to of out.get(ready[i]) ?? []) {
+      const next = indegree.get(to)! - 1;
+      indegree.set(to, next);
+      if (next === 0) ready.push(to);
+    }
+  }
+  return ready.length !== indegree.size;
 }
 function validWake(w: unknown) {
   return (
@@ -223,6 +167,7 @@ function validLoadBalancingEntry(lb: unknown): boolean {
   return (
     record(lb) &&
     typeof lb.queue === "string" &&
+    strings(lb.members) &&
     typeof lb.why === "string" &&
     typeof lb.completion_criteria === "string" &&
     (lb.scaling === undefined || record(lb.scaling)) &&
@@ -234,7 +179,7 @@ export function editableDocument(text: string): Topology | null {
     const d = JSON.parse(text);
     if (
       !record(d) ||
-      !record(d.shape) ||
+      "shape" in d ||
       !strings(d.entry_points) ||
       !strings(d.exit_points) ||
       typeof d.why_entry_exit !== "string"
@@ -259,7 +204,8 @@ export function editableDocument(text: string): Topology | null {
           strings(l.writers) &&
           pairs(l.ask) &&
           pairs(l.pass) &&
-          (l.wake === undefined || validWake(l.wake)),
+          (l.wake == null || validWake(l.wake)) &&
+          (l.back === undefined || validBack(l.back)),
       )
     )
       return null;
@@ -268,9 +214,70 @@ export function editableDocument(text: string): Topology | null {
     return null;
   }
 }
-export function drawableDocument(text: string): Topology | null {
-  const doc = editableDocument(text);
-  return doc && validShape(doc.shape) ? doc : null;
+function validBack(value: unknown): value is BackPass[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (back) =>
+        record(back) &&
+        pairs([back.pair]) &&
+        (back.rounds == null || typeof back.rounds === "number") &&
+        (back.control == null ||
+          back.control === "fixed" ||
+          back.control === "break_continue") &&
+        Object.keys(back).every((key) =>
+          ["pair", "rounds", "control"].includes(key),
+        ),
+    )
+  );
+}
+
+export function connectThread(
+  doc: Topology,
+  member: string,
+  target: { kind: "participant" | "thread"; id: string },
+): { doc: Topology; id: string } | undefined {
+  if (!doc.participants.some(({ id }) => id === member)) return;
+  if (target.kind === "thread") {
+    const thread = doc.threads.find(({ id }) => id === target.id);
+    if (!thread || thread.participants.includes(member)) return;
+    return {
+      id: thread.id,
+      doc: {
+        ...doc,
+        threads: doc.threads.map((entry) =>
+          entry === thread
+            ? {
+                ...thread,
+                participants: [...thread.participants, member],
+                ...(thread.participants.length >= 2 && !thread.wake
+                  ? { wake: "named" }
+                  : {}),
+              }
+            : entry,
+        ),
+      },
+    };
+  }
+  if (
+    member === target.id ||
+    !doc.participants.some(({ id }) => id === target.id)
+  )
+    return;
+  const used = new Set(
+    [...doc.participants, ...doc.threads].map(({ id }) => id),
+  );
+  let n = 1;
+  while (used.has("thread-" + n)) n++;
+  const link: Link = {
+    id: "thread-" + n,
+    participants: [member, target.id],
+    writers: [member, target.id],
+    ask: [],
+    pass: [],
+    why: "",
+  };
+  return { id: link.id, doc: { ...doc, threads: [...doc.threads, link] } };
 }
 /**
  * The server's checks, in the editor. `maxRounds` is the Tenant's person-owned
@@ -285,18 +292,20 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
   try {
     if (new TextEncoder().encode(text).length > 256 * 1024)
       return ["Document exceeds 256 KiB."];
-    const d: Topology = JSON.parse(text);
+    const raw: unknown = JSON.parse(text);
+    if (record(raw) && "shape" in raw)
+      return [
+        "/shape: Remove shape. Write the structure as threads, declare Back Passes in back, and bind Work Queues with load_balancing[].members.",
+      ];
+    const d = raw as Topology;
     if (
       !record(d) ||
       !Array.isArray(d.participants) ||
       !Array.isArray(d.threads) ||
-      !record(d.shape) ||
       !strings(d.entry_points) ||
       !strings(d.exit_points)
     )
-      return [
-        "Expected participants, threads, shape, entry_points and exit_points.",
-      ];
+      return ["Expected participants, threads, entry_points and exit_points."];
     const ids = new Set<string>(),
       kinds = new Map<string, string>();
     for (const p of d.participants) {
@@ -307,12 +316,6 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
       reason(p.why, p.id);
     }
     reason(d.why_entry_exit, "why_entry_exit");
-    if (maxRounds !== undefined)
-      for (const rounds of roundsOf(d.shape))
-        if (rounds > maxRounds)
-          errors.push(
-            `A person sets the maximum rounds; lower rounds to ${maxRounds} or ask them to raise the cap.`,
-          );
     for (const [key, values] of [
       ["entry_points", d.entry_points],
       ["exit_points", d.exit_points],
@@ -325,9 +328,12 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
     }
     const asks: Pair[] = [],
       passes: Pair[] = [],
+      ordinaryPasses: Pair[] = [],
       boardEdges: Pair[] = [],
       notes: Pair[] = [];
-    for (const l of d.threads) {
+    const backs = new Map<string, BackPass>();
+    const controlled: Array<{ holder: string; path: string }> = [];
+    for (const [i, l] of d.threads.entries()) {
       if (
         !record(l) ||
         typeof l.id !== "string" ||
@@ -370,8 +376,48 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
           (typeof l.wake === "object" && !l.writers.includes(l.wake.moderator)))
       )
         errors.push(l.id + ": Check board size, writers and wake mode.");
+      if (l.back !== undefined && !validBack(l.back))
+        return [...errors, l.id + ": Invalid Back Pass fields."];
+      const threadPasses = new Set(l.pass.map(pairKey));
+      for (const [j, back] of (l.back ?? []).entries()) {
+        const key = pairKey(back.pair);
+        const path = l.id + "/back " + back.pair.join(" → ");
+        if (!threadPasses.has(key))
+          errors.push(
+            path + ": A Back Pass must also be a pass in this Thread.",
+          );
+        else if (effectiveControl(back) === "break_continue")
+          controlled.push({
+            holder: back.pair[0],
+            path: `/threads/${i}/back/${j}`,
+          });
+        if (backs.has(key)) errors.push(path + ": Duplicate Back Pass.");
+        backs.set(key, back);
+        if (back.rounds == null && back.control === "fixed")
+          errors.push(
+            path + ": An unbounded Back Pass requires break/continue.",
+          );
+        if (
+          back.rounds != null &&
+          (!Number.isSafeInteger(back.rounds) || back.rounds < 1)
+        )
+          errors.push(path + ": Rounds must be a positive integer.");
+        if (
+          back.rounds != null &&
+          maxRounds !== undefined &&
+          back.rounds > maxRounds
+        )
+          errors.push(
+            path +
+              `: A person sets the maximum rounds; lower rounds to ${maxRounds} or ask them to raise the cap.`,
+          );
+      }
       asks.push(...l.ask);
       passes.push(...l.pass);
+      const backPairs = new Set(l.back?.map(({ pair }) => pairKey(pair)));
+      ordinaryPasses.push(
+        ...l.pass.filter((pair) => !backPairs.has(pairKey(pair))),
+      );
       const notifications: Pair[] = [
         ...l.writers.map((id): Pair => [id, l.id]),
         ...Array.from(members, (id): Pair => [l.id, id]),
@@ -379,55 +425,48 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
       notes.push(...notifications);
       if (members.size >= 3 || l.wake) boardEdges.push(...notifications);
     }
-    if (!validShape(d.shape))
-      return [...errors, "Invalid shape operator or arguments."];
-    const root = region(d.shape);
-    const shapeQueues = new Set<string>();
-    function inspect(r: typeof root, inQueue = false) {
-      reason(r.why, r.name);
-      if (
-        ![
-          "one",
-          "chain",
-          "star",
-          "tree",
-          "mesh",
-          "ring",
-          "board",
-          "series",
-          "parallel",
-          "substitute",
-          "loop",
-          "overlay",
-          "queue",
-        ].includes(r.name)
-      )
-        errors.push("Unknown shape.");
-      if (
-        r.rounds !== undefined &&
-        (!Number.isSafeInteger(r.rounds) || r.rounds < 1)
-      )
-        errors.push(r.name + ": Invalid rounds.");
-      if (r.queue !== undefined) {
-        if (!VALID_QUEUE_NAME.test(r.queue))
-          errors.push(
-            r.queue +
-              ": Invalid Work Queue identifier (use ^[a-z][a-z0-9_-]{0,63}$).",
-          );
-        if (inQueue)
-          errors.push(
-            r.queue + ": Work Queue cannot nest inside another Work Queue.",
-          );
-        if (shapeQueues.has(r.queue))
-          errors.push(r.queue + ": Duplicate Work Queue name in shape.");
-        shapeQueues.add(r.queue);
-      }
-      r.children.forEach((child) =>
-        inspect(child, inQueue || r.queue !== undefined),
-      );
+    const forwardHolders = new Set(ordinaryPasses.map(([from]) => from));
+    const exits = new Set(d.exit_points);
+    for (const { holder, path } of controlled) {
+      if (!forwardHolders.has(holder) && !exits.has(holder))
+        errors.push(
+          `${path}: ${holder} closes a break/continue loop but has nowhere to go on break. Give it a pass pair that is not a Back Pass, or make it an Exit Point.`,
+        );
     }
-    inspect(root);
+    if (hasCycle(ordinaryPasses))
+      errors.push("Declare a Back Pass for every pass cycle.");
+    const unbounded = [...backs.values()].filter(
+      ({ rounds }) => rounds == null,
+    );
+    if (unbounded.length) {
+      const out = adjacency(passes);
+      const incoming = adjacency(passes.map(([a, b]) => [b, a]));
+      const canExit = walk(d.exit_points, incoming);
+      const checked = new Set<string>();
+      for (const {
+        pair: [from, to],
+      } of unbounded) {
+        if (checked.has(from)) continue;
+        const forward = walk([from], out);
+        const reverse = walk([from], incoming);
+        const component = new Set([...forward].filter((v) => reverse.has(v)));
+        if (!component.has(to)) continue;
+        for (const member of component) checked.add(member);
+        if (
+          ![...component].some((member) =>
+            out
+              .get(member)
+              ?.some((next) => !component.has(next) && canExit.has(next)),
+          )
+        )
+          errors.push(
+            from +
+              ": An unbounded cycle needs a pass out towards an Exit Point.",
+          );
+      }
+    }
     const lbQueues = new Set<string>();
+    const queuedMembers = new Set<string>();
     if (d.load_balancing !== undefined) {
       if (!Array.isArray(d.load_balancing))
         return [...errors, "load_balancing must be an array."];
@@ -447,6 +486,58 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
             path + ": Duplicate load_balancing entry for " + lb.queue,
           );
         lbQueues.add(lb.queue);
+        if (!strings(lb.members) || !lb.members.length) {
+          errors.push(path + "/members: Choose at least one Participant.");
+        } else {
+          const members = new Set(lb.members);
+          for (const member of members) {
+            if (!kinds.has(member))
+              errors.push(path + "/members: Unknown Participant " + member);
+            if (queuedMembers.has(member))
+              errors.push(
+                path + "/members: Work Queues cannot overlap at " + member,
+              );
+            queuedMembers.add(member);
+          }
+          const entries = new Set(
+            passes
+              .filter(([a, b]) => !members.has(a) && members.has(b))
+              .map(([, b]) => b),
+          );
+          const exits = new Set(
+            passes
+              .filter(([a, b]) => members.has(a) && !members.has(b))
+              .map(([a]) => a),
+          );
+          if (!entries.size || !exits.size)
+            errors.push(
+              path + ": A Work Queue needs incoming and outgoing passes.",
+            );
+          if (
+            asks.some(
+              ([a, b]) =>
+                (members.has(a) && !members.has(b) && !exits.has(a)) ||
+                (!members.has(a) && members.has(b) && !entries.has(b)),
+            )
+          )
+            errors.push(
+              path +
+                ": Pairs must cross the Work Queue boundary through its entries or exits.",
+            );
+          for (const thread of d.threads) {
+            if (
+              (thread.participants.length >= 3 || thread.wake) &&
+              thread.participants.some((id) => members.has(id)) &&
+              thread.participants.some((id) => !members.has(id))
+            )
+              errors.push(
+                path +
+                  ": Board " +
+                  thread.id +
+                  " cannot cross a Work Queue boundary.",
+              );
+          }
+        }
         reason(lb.why, path);
         if (
           typeof lb.completion_criteria !== "string" ||
@@ -534,75 +625,19 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
         }
       });
     }
-    for (const q of shapeQueues) {
-      if (!lbQueues.has(q))
-        errors.push(
-          q +
-            ": Add a matching load_balancing entry with a why and a completion_criteria.",
-        );
-    }
-    for (const q of lbQueues) {
-      if (!shapeQueues.has(q))
-        errors.push(q + ": Queue is not declared anywhere in shape.");
-    }
-    const work = walk(d.entry_points, [...asks, ...passes, ...boardEdges]),
+    const work = walk(
+        d.entry_points,
+        adjacency([...asks, ...passes, ...boardEdges]),
+      ),
       notified = walk(
         [...work].filter((id) =>
           ["agent", "external_agent"].includes(kinds.get(id) ?? ""),
         ),
-        notes,
+        adjacency(notes),
       );
     for (const [id, k] of kinds)
       if (!(k === "person" ? notified : work).has(id))
         errors.push(id + ": Unreachable from Entry Points.");
-    const simpleStar =
-      "star" in d.shape &&
-      d.shape.star.spokes.every((s) => typeof s === "string");
-    if (root.name === "one" || root.name === "chain" || simpleStar) {
-      const sorted = (values: string[]) => [...new Set(values)].sort();
-      const fingerprint = (
-        members: string[],
-        writers: string[],
-        ask: Pair[],
-        pass: Pair[],
-        wake: unknown = null,
-      ) =>
-        JSON.stringify([
-          sorted(members),
-          sorted(writers),
-          sorted(ask.map((p) => JSON.stringify(p))),
-          sorted(pass.map((p) => JSON.stringify(p))),
-          wake,
-        ]);
-      const wires: string[] = [];
-      const link = (a: string, b: string, ask: boolean) => {
-        const traffic: Pair[] = kinds.get(b) === "person" ? [] : [[a, b]];
-        wires.push(
-          fingerprint([a, b], [a, b], ask ? traffic : [], ask ? [] : traffic),
-        );
-      };
-      if ("star" in d.shape)
-        for (const b of d.shape.star.spokes)
-          if (typeof b === "string") link(d.shape.star.hub, b, true);
-      if ("chain" in d.shape)
-        for (let i = 1; i < d.shape.chain.length; i++)
-          link(d.shape.chain[i - 1], d.shape.chain[i], false);
-      const written = d.threads.map((t) =>
-        fingerprint(t.participants, t.writers, t.ask, t.pass, t.wake),
-      );
-      if (
-        !same(sorted(wires), sorted(written)) ||
-        !root.ids.length ||
-        root.ids.some((id) => !kinds.has(id)) ||
-        !same(d.entry_points, [root.ids[0]]) ||
-        !same(d.exit_points, [
-          root.name === "chain" ? root.ids.at(-1) : root.ids[0],
-        ])
-      )
-        errors.push(
-          "Shape: Participants, work pairs or endpoints differ from the expansion.",
-        );
-    }
   } catch (e) {
     errors.push(e instanceof Error ? e.message : "Invalid Topology document.");
   }

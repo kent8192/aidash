@@ -103,7 +103,7 @@ pub(crate) async fn get(tx: &mut dyn TransactionExecutor, tenant: &str) -> Resul
 	read(tx, tenant).await
 }
 
-/// The person-owned maximum rounds for a Topology ring or loop (ADR 0193).
+/// The Tenant rounds ceiling for bounded and unbounded Back Passes.
 /// A Tenant that never stored settings reads the default.
 pub(crate) async fn topology_max_rounds(
 	tx: &mut dyn TransactionExecutor,

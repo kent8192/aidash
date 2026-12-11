@@ -1,6 +1,6 @@
 [
   {
-    "name": "tree",
+    "name": "delegated ask",
     "document": {
       "participants": [
         {
@@ -19,16 +19,6 @@
           "why": "standard"
         }
       ],
-      "shape": {
-        "tree": {
-          "root": "a",
-          "children": {
-            "a": ["b"],
-            "b": ["c"]
-          }
-        },
-        "why": "standard"
-      },
       "threads": [
         {
           "id": "link-ab",
@@ -54,7 +44,7 @@
     "steps": ["ask:ab:b", "ask:bc:c", "return", "return", "return"]
   },
   {
-    "name": "ring",
+    "name": "bounded return to entry",
     "document": {
       "participants": [
         {
@@ -68,13 +58,6 @@
           "why": "standard"
         }
       ],
-      "shape": {
-        "ring": {
-          "order": ["a", "b"],
-          "rounds": 2
-        },
-        "why": "standard"
-      },
       "threads": [
         {
           "id": "link-ab",
@@ -90,17 +73,23 @@
           "writers": ["a", "b"],
           "ask": [],
           "pass": [["b", "a"]],
-          "why": "standard"
+          "why": "standard",
+          "back": [
+            {
+              "pair": ["b", "a"],
+              "rounds": 2
+            }
+          ]
         }
       ],
       "entry_points": ["a"],
-      "exit_points": ["a"],
+      "exit_points": ["a", "b"],
       "why_entry_exit": "standard"
     },
-    "steps": ["pass", "pass", "pass", "pass", "return"]
+    "steps": ["pass", "pass", "pass", "pass", "pass", "return"]
   },
   {
-    "name": "mesh",
+    "name": "reciprocal asks",
     "document": {
       "participants": [
         {
@@ -114,12 +103,6 @@
           "why": "standard"
         }
       ],
-      "shape": {
-        "mesh": {
-          "members": ["a", "b"]
-        },
-        "why": "standard"
-      },
       "threads": [
         {
           "id": "link-ab",
@@ -159,13 +142,6 @@
           "why": "standard"
         }
       ],
-      "shape": {
-        "board": {
-          "members": ["a", "b", "c"],
-          "wake": "named"
-        },
-        "why": "standard"
-      },
       "threads": [
         {
           "id": "link-abc",
@@ -191,7 +167,7 @@
     "steps": ["ask:abc:c", "return", "return"]
   },
   {
-    "name": "parallel",
+    "name": "independent entries",
     "document": {
       "participants": [
         {
@@ -205,19 +181,6 @@
           "why": "standard"
         }
       ],
-      "shape": {
-        "parallel": [
-          {
-            "one": "a",
-            "why": "standard"
-          },
-          {
-            "one": "b",
-            "why": "standard"
-          }
-        ],
-        "why": "standard"
-      },
       "threads": [],
       "entry_points": ["a", "b"],
       "exit_points": ["a", "b"],
@@ -226,7 +189,7 @@
     "steps": ["return", "return"]
   },
   {
-    "name": "series",
+    "name": "two entries join",
     "document": {
       "participants": [
         {
@@ -245,28 +208,6 @@
           "why": "standard"
         }
       ],
-      "shape": {
-        "series": [
-          {
-            "parallel": [
-              {
-                "one": "a",
-                "why": "standard"
-              },
-              {
-                "one": "b",
-                "why": "standard"
-              }
-            ],
-            "why": "standard"
-          },
-          {
-            "one": "c",
-            "why": "standard"
-          }
-        ],
-        "why": "standard"
-      },
       "threads": [
         {
           "id": "link-ac",
@@ -292,7 +233,7 @@
     "steps": ["pass", "pass", "return"]
   },
   {
-    "name": "substitute",
+    "name": "asked work passes before returning",
     "document": {
       "participants": [
         {
@@ -311,23 +252,6 @@
           "why": "standard"
         }
       ],
-      "shape": {
-        "substitute": {
-          "in": {
-            "star": {
-              "hub": "a",
-              "spokes": ["b"]
-            },
-            "why": "standard"
-          },
-          "replace": "b",
-          "with": {
-            "chain": ["b", "c"],
-            "why": "standard"
-          }
-        },
-        "why": "standard"
-      },
       "threads": [
         {
           "id": "link-ab",
@@ -353,7 +277,7 @@
     "steps": ["ask:ab:b", "pass", "return", "return"]
   },
   {
-    "name": "loop",
+    "name": "fixed Back Pass",
     "document": {
       "participants": [
         {
@@ -367,16 +291,6 @@
           "why": "standard"
         }
       ],
-      "shape": {
-        "loop": {
-          "body": {
-            "chain": ["a", "b"],
-            "why": "standard"
-          },
-          "rounds": 1
-        },
-        "why": "standard"
-      },
       "threads": [
         {
           "id": "link-ab",
@@ -392,7 +306,13 @@
           "writers": ["a", "b"],
           "ask": [],
           "pass": [["b", "a"]],
-          "why": "standard"
+          "why": "standard",
+          "back": [
+            {
+              "pair": ["b", "a"],
+              "rounds": 1
+            }
+          ]
         }
       ],
       "entry_points": ["a"],
@@ -402,7 +322,7 @@
     "steps": ["pass", "pass", "pass", "return"]
   },
   {
-    "name": "overlay",
+    "name": "ask then pass",
     "document": {
       "participants": [
         {
@@ -416,22 +336,6 @@
           "why": "standard"
         }
       ],
-      "shape": {
-        "overlay": [
-          {
-            "chain": ["a", "b"],
-            "why": "standard"
-          },
-          {
-            "star": {
-              "hub": "a",
-              "spokes": ["b"]
-            },
-            "why": "standard"
-          }
-        ],
-        "why": "standard"
-      },
       "threads": [
         {
           "id": "link-ab",

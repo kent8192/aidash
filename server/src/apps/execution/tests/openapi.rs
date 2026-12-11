@@ -396,7 +396,7 @@ fn openapi_retains_dashboard_component_names(document: Value) {
 		("Participant", &["agent"][..]),
 		(
 			"KanbanCard",
-			&["number", "conducted", "shape", "why", "participant_count"][..],
+			&["number", "conducted", "why", "participant_count"][..],
 		),
 		("KanbanPage", &["cards", "next_cursor"][..]),
 		("ThreadDetail", &["card_number", "conducted"][..]),
@@ -545,5 +545,34 @@ fn openapi_describes_declining_a_paused_call(document: Value) {
 	assert!(
 		document["paths"]["/api/tasks/{task}/remote-grants/{id}/declined-calls"]["post"]
 			.is_object()
+	);
+}
+
+#[rstest]
+fn openapi_exposes_thread_back_passes_and_work_queue_members(document: Value) {
+	let schemas = &document["components"]["schemas"];
+	for name in ["Topology", "KanbanCard", "ScratchThreadCard"] {
+		assert!(schemas[name]["properties"].is_object(), "{name}");
+		assert!(schemas[name]["properties"].get("shape").is_none(), "{name}");
+	}
+	assert!(schemas.get("Shape").is_none());
+	assert_eq!(
+		schemas["TopologyThread"]["properties"]["back"]["items"]["$ref"],
+		"#/components/schemas/BackPass"
+	);
+	assert_eq!(schemas["BackPass"]["required"], json!(["pair"]));
+	assert_eq!(
+		schemas["LoopControl"]["enum"],
+		json!(["fixed", "break_continue"])
+	);
+	assert_eq!(
+		schemas["LoadBalancing"]["properties"]["members"]["minItems"],
+		1
+	);
+	assert!(
+		schemas["LoadBalancing"]["required"]
+			.as_array()
+			.unwrap()
+			.contains(&json!("members"))
 	);
 }

@@ -1206,12 +1206,20 @@ _Avoid_: Workspace, goal, project
 The team that carries out a Task, with Participants linked by Threads as its Topology specifies. Under ADR 0177, each Task with its own deliverable and completion criteria can have its own team, including within a larger Root Task. The Conductor stands outside the team and creates or changes it. It has no leader. An Agent Participant uses the capabilities of its Agent version under the authority inherited from the requester. It is not a Node: it has no identity or address of its own.
 _Avoid_: team (unqualified), sub-Node, child Node, Crew
 
-**Topology** (from stage 1 for one Agent; star and chain from stage 2; the other shapes, compositions, and Work Queues from stage 3; ADR 0193):
-The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, its Entry Points and Exit Points, and any Work Queues bound inside its shape with matching `load_balancing` declarations. The Conductor writes it as one document, which names a shape and also writes the structure out, and the host validates the whole document.
-_Avoid_: shape (one part of it), team structure, Graph View (the picture of it), Cluster Node topology
+**Topology** (from stage 1 for one Agent; any structure from #1513, ADR 0207):
+The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, the Back Passes that close its intended cycles, its Entry Points and Exit Points, and any Work Queues bound to their members by `load_balancing` declarations. The Conductor writes it as one document, and the written Threads are the whole structure: it names no shape, and the host validates the whole document without checking it against any shape.
+_Avoid_: team structure, Graph View (the picture of it), Cluster Node topology
+
+**Shape** (ADR 0207):
+A named example structure (one, chain, star, tree, ring, mesh, board) that the conducting guide offers the Conductor. It is not part of a Topology, and the host never checks whether a Topology matches one; the Conductor departs from them whenever another structure fits the task better.
+_Avoid_: team type, archetype
+
+**Back Pass** (ADR 0207):
+A pass pair declared as closing an intended cycle in a Topology. Every cycle contains at least one. It may carry a number of rounds, the most times one piece of work can take it; without one the loop is unbounded. It is either fixed, taken with the holder's other passes until its rounds are used up, or break/continue, where the holder's Agent chooses on each pass to go round again or to leave. An unbounded Back Pass is always break/continue, and the Tenant's round limit stops it as an emergency stop.
+_Avoid_: back edge, loop (the whole cycle), ring
 
 **Work Queue** (ADR 0193, #1403):
-A named queue bound to a position in a Topology's shape whose structured Task items run as independent child Tasks. It is not a shape: it appears only as the value of `parallel` or as a `star` spoke, and the structure is the shape around it. Its concurrency grows with healthy model responses and shrinks on congestion signals, never on how items turn out. Each item succeeds when its Goal is met, taken from the item's own Completion Criteria or else the queue's, and completed items Fold their Task Layers before a combined manifest returns. A stopped Card's queues close and dispatch nothing new.
+A named queue, bound by its `load_balancing` declaration to member Participants of a Topology, whose structured Task items run as independent child Tasks. Its entries, exits and upstream follow from the pass pairs that cross its members' boundary (ADR 0207). Its concurrency grows with healthy model responses and shrinks on congestion signals, never on how items turn out. Each item succeeds when its Goal is met, taken from the item's own Completion Criteria or else the queue's, and completed items Fold their Task Layers before a combined manifest returns. A stopped Card's queues close and dispatch nothing new.
 _Avoid_: Worker Pool, Batch, Job Queue
 
 **External Agent** (the ACP delegation ADR proposed in #1321, ADR 0193):

@@ -706,7 +706,7 @@ impl QualifiedRef {
 				| "duty_create" | "duty_update" | "agent_discover" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "skill_read" | "goal_propose" | "work_handoff" => "1.1.0",
+				| "skill_read" | "goal_propose" | "work_handoff" | "pass" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),

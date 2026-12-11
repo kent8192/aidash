@@ -129,7 +129,7 @@ fn script_plan_participant(scenario: &Scenario, content: &'static str, result: O
 
 fn document() -> Value {
 	json!({"participants":[{"id":"worker","agent":"research@1.0.0","why":"standard"}],
-		"shape":{"one":"worker","why":"standard"},"threads":[],"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"})
+		"threads":[],"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"})
 }
 
 /// A board where every member may write: widening adds a member, which adds a
@@ -150,7 +150,6 @@ fn board_team(members: &[&str], why: &str) -> Value {
 		.collect();
 	json!({
 		"participants": participants,
-		"shape":{"board":{"members":members,"wake":"named"},"why":why},
 		"threads":[{
 			"id":"room","participants":members,"writers":members,"ask":asks,"pass":[],
 			"wake":"named","why":why
@@ -178,9 +177,8 @@ fn star_team(spokes: &[&str], why: &str) -> Value {
 		.collect();
 	json!({
 		"participants": participants,
-		"shape":{"star":{"hub":"a","spokes":spokes},"why":why},
 		"threads":threads,
-		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard"
+		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":why
 	})
 }
 
@@ -191,10 +189,9 @@ fn ring_team(rounds: u64) -> Value {
 			{"id":"a","agent":"research@1.0.0","why":"standard"},
 			{"id":"b","agent":"research@1.0.0","why":"standard"}
 		],
-		"shape":{"ring":{"order":["a","b"],"rounds":rounds},"why":"standard"},
 		"threads":[
 			{"id":"link-ab","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[["a","b"]],"why":"standard"},
-			{"id":"link-ba","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[["b","a"]],"why":"standard"}
+			{"id":"link-ba","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[["b","a"]],"back":[{"pair":["b","a"],"rounds":rounds}],"why":"standard"}
 		],
 		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard"
 	})
@@ -851,7 +848,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 	let team = document();
 	let mut bad = document();
 	bad["participants"][0]["agent"] = json!("missing@1.0.0");
-	bad["shape"]["why"] = json!("");
+	bad["why_entry_exit"] = json!("");
 	let mut missing_ext = document();
 	missing_ext["participants"][0] =
 		json!({"id":"worker","external_agent":"missing-acp@1.0.0","why":"standard"});
@@ -947,7 +944,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 			.unwrap()
 			.iter()
 			.any(|c| c["thread_id"] == json!(scenario.thread)
-				&& c["shape"] == "one"
+				&& c.get("shape").is_none()
 				&& c["why"] == "standard"
 				&& c["participant_count"] == 1),
 		"{board}"
@@ -1350,7 +1347,6 @@ async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
 		.as_array_mut()
 		.unwrap()
 		.push(json!({"id":"reviewer","person":"requester","why":"The requester must review it."}));
-	team["shape"] = json!({"star":{"hub":"worker","spokes":["reviewer"]},"why":"The worker asks the reviewer."});
 	team["threads"] = json!([{"id":"review","participants":["worker","reviewer"],"writers":["worker","reviewer"],"ask":[],"pass":[],"why":"Review the report."}]);
 	let mut private = team.clone();
 	private["participants"][1]["person"] = json!("bob");
@@ -1419,7 +1415,7 @@ async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
 			.any(|c| c["thread_id"] == json!(scenario.thread)
 				&& c["open_questions"] == 1
 				&& c["participant_count"] == 2
-				&& c["shape"] == "star")
+				&& c["why"] == "standard")
 	);
 	let (status, answer) = common::post(
 		&scenario.app,
@@ -1459,14 +1455,13 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	let an = NodeAddress::derived(a.config.deployment.as_str(), "acme");
 	let bn = NodeAddress::derived(b.config.deployment.as_str(), "acme");
 	let goal = "Review only the twelve receipts.";
-	let doc = |node: &NodeAddress| json!({"participants":[{"id":"auditor","node":node,"why":"The supplier keeps the receipts."}],"shape":{"one":"auditor","why":"One supplier owns the records."},"threads":[],"entry_points":["auditor"],"exit_points":["auditor"],"why_entry_exit":"Return the audit."});
+	let doc = |node: &NodeAddress| json!({"participants":[{"id":"auditor","node":node,"why":"The supplier keeps the receipts."}],"threads":[],"entry_points":["auditor"],"exit_points":["auditor"],"why_entry_exit":"Return the audit."});
 	let mut team = doc(&bn);
 	if by_member {
 		team["participants"]
 			.as_array_mut()
 			.unwrap()
 			.push(document()["participants"][0].clone());
-		team["shape"] = json!({"star":{"hub":"worker","spokes":["auditor"]},"why":"The reviewer asks the supplier."});
 		team["threads"] = json!([{"id":"audit","participants":["worker","auditor"],"writers":["worker","auditor"],"ask":[["worker","auditor"]],"pass":[],"why":"Ask for the supplier audit."}]);
 		team["entry_points"] = json!(["worker"]);
 		team["exit_points"] = json!(["worker"]);
@@ -2108,7 +2103,6 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 		.as_array_mut()
 		.unwrap()
 		.push(json!({"id":"reviewer","person":"bob","why":"Bob can confirm the total."}));
-	team["shape"] = json!({"star":{"hub":"worker","spokes":["reviewer"]},"why":"The worker needs the reviewer."});
 	team["threads"] = json!([{"id":"review","participants":["worker","reviewer"],"writers":["worker","reviewer"],"ask":[],"pass":[],"why":"Confirm the total."}]);
 	let scenario = Scenario::open_on(
 		runtime,
@@ -2248,7 +2242,6 @@ async fn a_saved_parallel_team_receives_the_same_request_and_goal_at_both_entry_
 	let mut second = doc["participants"][0].clone();
 	second["id"] = json!("reviewer");
 	doc["participants"].as_array_mut().unwrap().push(second);
-	doc["shape"] = json!({"parallel":[{"one":"worker","why":"independent review"},{"one":"reviewer","why":"independent review"}],"why":"Check in parallel"});
 	doc["entry_points"] = json!(["worker", "reviewer"]);
 	doc["exit_points"] = doc["entry_points"].clone();
 	let scenario = Scenario::start(
@@ -2301,7 +2294,6 @@ async fn a_requester_message_reaches_and_wakes_a_conductor_waiting_on_its_team(
 	let mut second = doc["participants"][0].clone();
 	second["id"] = json!("reviewer");
 	doc["participants"].as_array_mut().unwrap().push(second);
-	doc["shape"] = json!({"parallel":[{"one":"worker","why":"independent review"},{"one":"reviewer","why":"independent review"}],"why":"Check in parallel"});
 	doc["entry_points"] = json!(["worker", "reviewer"]);
 	doc["exit_points"] = doc["entry_points"].clone();
 	let scenario = Scenario::start(
@@ -2384,7 +2376,7 @@ async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(
 			.contains("report-team")
 	);
 
-	assert_eq!(card["topology"]["document"]["shape"], doc["shape"]);
+	assert_eq!(card["topology"]["document"], doc);
 	let (status, draft) = common::post(
 		&scenario.app,
 		&scenario.token,
@@ -2434,7 +2426,7 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 	assert_eq!(doc["participants"].as_array().unwrap().len(), 1);
 	assert_eq!(doc["participants"][0]["agent"], configurator);
 	assert_eq!(doc["entry_points"], doc["exit_points"]);
-	assert_eq!(doc["shape"]["one"], doc["participants"][0]["id"]);
+	assert_eq!(doc["entry_points"][0], doc["participants"][0]["id"]);
 	assert!(team["participants"][0]["current_work"].is_null());
 	let root = scenario.advance_until(|run| run.recovery.team_wait).await;
 	let task = root.recovery.team_tasks[0];
@@ -2529,11 +2521,6 @@ async fn three_participants_return_a_single_handoff(
 		p["id"] = json!(id);
 		p
 	}));
-	doc["shape"] = if star {
-		json!({"star":{"hub":"lead","spokes":["writer","reviewer"]},"why":"independent checks"})
-	} else {
-		json!({"chain":ids,"why":"ordered checks"})
-	};
 	doc["entry_points"] = json!(["lead"]);
 	doc["exit_points"] = json!([if star { "lead" } else { "reviewer" }]);
 	doc["threads"]=json!((1..3).map(|i|{
@@ -2637,7 +2624,6 @@ async fn a_request_in_a_named_space_keeps_its_team_threads_in_that_space(
 		p["id"] = json!(id);
 		p
 	}));
-	doc["shape"] = json!({"star":{"hub":"lead","spokes":["writer"]},"why":"one check"});
 	doc["entry_points"] = json!(["lead"]);
 	doc["exit_points"] = json!(["lead"]);
 	doc["threads"] = json!([{"id":"to-writer","participants":["lead","writer"],
@@ -2745,7 +2731,7 @@ async fn graph_edit_is_a_request_and_history_starts_before_the_team(
 		1
 	);
 	let (status, _)=common::post(&scenario.app,&scenario.token,&path,json!({
-        "expected_revision":0,"document":document(),"changes":[{"path":"/shape","before":null,"after":{"one":"worker"}}],
+        "expected_revision":0,"document":document(),"changes":[{"path":"/entry_points","before":null,"after":["worker"]}],
         "reason":"One reviewer is enough.","summary":"Try one reviewer."
     })).await;
 	assert_eq!(status, 200);
@@ -2807,7 +2793,7 @@ async fn requester_confirms_only_the_exact_graph_edit(
 	assert_eq!(status, 200, "{appr}");
 	let mut doc = json!({
 		"participants":[{"id":"worker","external_agent":"claude-ext@1.0.0","why":"standard"}],
-		"shape":{"one":"worker","why":"standard"},"threads":[],
+		"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"
 	});
 	let (status, posted) = common::post(&scenario.app, &scenario.token,
@@ -2862,17 +2848,17 @@ async fn requester_confirms_only_the_exact_graph_edit(
 }
 
 #[rstest::rstest]
-#[case::tree("tree")]
-#[case::ring("ring")]
-#[case::mesh("mesh")]
+#[case::delegated_ask("delegated ask")]
+#[case::bounded_return("bounded return to entry")]
+#[case::reciprocal_asks("reciprocal asks")]
 #[case::board("board")]
-#[case::parallel("parallel")]
-#[case::parallel_into_one_critic("series")]
-#[case::substituted_spoke("substitute")]
-#[case::loop_body("loop")]
-#[case::overlay("overlay")]
+#[case::independent_entries("independent entries")]
+#[case::two_entries_join("two entries join")]
+#[case::passed_ask("asked work passes before returning")]
+#[case::fixed_back_pass("fixed Back Pass")]
+#[case::ask_then_pass("ask then pass")]
 #[tokio::test]
-async fn composed_team_returns_to_the_conductor(
+async fn written_thread_graph_returns_to_the_conductor(
 	#[case] name: &str,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -2943,7 +2929,7 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 		"/../crates/aidash-domain/src/topology/tests/runtime_cases.json"
 	)))
 	.unwrap();
-	let doc = &cases.iter().find(|c| c["name"] == "tree").unwrap()["document"];
+	let doc = &cases.iter().find(|c| c["name"] == "delegated ask").unwrap()["document"];
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -3008,7 +2994,6 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 	assert_eq!(invalid_posts, 0);
 	// The hand-off still held by `a` is the unfinished work the removal must refuse.
 	let mut replacement = document();
-	replacement["shape"]["why"] = json!("The requester asked for one reviewer.");
 	replacement["why_entry_exit"] = json!("All checks would go to the new reviewer.");
 	scenario.responses.lock().unwrap().extend([
 		call(
@@ -3054,17 +3039,16 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 ) {
 	let doc = json!({
 		"participants": [
-			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"}
+			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"},
+			{"id":"boundary","agent":"research@1.0.0","why":"The independent queue can also be fed by the surrounding team."}
 		],
-		"shape": {
-			"parallel": {
-				"queue": "chapters",
-				"body": {"one": "worker", "why": "One worker summarizes each chapter"}
-			},
-			"why": "Fan out chapters through a bounded Work Queue"
-		},
+		"threads": [
+			{"id":"queue-exit","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["worker","boundary"]],"why":"Queue exit to the surrounding team."},
+			{"id":"queue-entry","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["boundary","worker"]],"back":[{"pair":["boundary","worker"],"rounds":1}],"why":"Queue input from the surrounding team."}
+		],
 		"load_balancing": [{
 			"queue": "chapters",
+			"members":["worker"],
 			"source": {
 				"items": [
 					{"item_id": "ch-1", "instruction": "Summarize chapter 1"},
@@ -3074,7 +3058,6 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			"completion_criteria": "The chapter summary cites its sections",
 			"why": "Process both chapters concurrently through one worker template"
 		}],
-		"threads": [],
 		"entry_points": ["worker"],
 		"exit_points": ["worker"],
 		"why_entry_exit": "Each queued chapter runs through worker and returns to Conductor"
@@ -3962,7 +3945,6 @@ fn star_with_link() -> Value {
 	let mut helper = doc["participants"][0].clone();
 	helper["id"] = json!("helper");
 	doc["participants"].as_array_mut().unwrap().push(helper);
-	doc["shape"] = json!({"star":{"hub":"worker","spokes":["helper"]},"why":"standard"});
 	doc["threads"] = json!([{"id":"exchange","participants":["worker","helper"],
 		"writers":["worker","helper"],"ask":[["worker","helper"]],"pass":[],"why":"standard"}]);
 	doc
@@ -3974,10 +3956,6 @@ fn parallel_without_link() -> Value {
 	let mut helper = doc["participants"][0].clone();
 	helper["id"] = json!("helper");
 	doc["participants"].as_array_mut().unwrap().push(helper);
-	doc["shape"] = json!({"parallel":[
-		{"one":"worker","why":"Independent check"},
-		{"one":"helper","why":"Independent check"}
-	],"why":"Two independent checks"});
 	doc["entry_points"] = json!(["worker", "helper"]);
 	doc["exit_points"] = json!(["worker", "helper"]);
 	doc["why_entry_exit"] = json!("Both independent checks return");
@@ -4221,10 +4199,6 @@ async fn saved_team(fixture: &common::ApplicationFixture) -> SavedTeam {
 		.as_array_mut()
 		.unwrap()
 		.push(second);
-	duty_document["shape"] = json!({"parallel":[
-		{"one":"worker","why":"independent check"},
-		{"one":"reviewer","why":"independent check"}
-	],"why":"Two independent checks"});
 	duty_document["entry_points"] = json!(["worker", "reviewer"]);
 	duty_document["exit_points"] = duty_document["entry_points"].clone();
 	let reference = json!({"id":"duty-team","version":"1.0.0"});
@@ -4670,24 +4644,22 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 		.unwrap();
 	let queued = json!({
 		"participants": [
-			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"}
+			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"},
+			{"id":"boundary","agent":"research@1.0.0","why":"The independent queue can also be fed by the surrounding team."}
 		],
-		"shape": {
-			"parallel": {
-				"queue": "chapters",
-				"body": {"one": "worker", "why": "One worker summarizes each chapter"}
-			},
-			"why": "Fan out chapters through a Work Queue"
-		},
+		"threads": [
+			{"id":"queue-exit","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["worker","boundary"]],"why":"Queue exit to the surrounding team."},
+			{"id":"queue-entry","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["boundary","worker"]],"back":[{"pair":["boundary","worker"],"rounds":1}],"why":"Queue input from the surrounding team."}
+		],
 		"load_balancing": [{
 			"queue": "chapters",
 			"completion_criteria": "The chapter summary cites its sections",
+			"members":["worker"],
 			"source": {"items": ["ch-1", "ch-2"]},
 			"scaling": {"mode": "dynamic"},
 			"completion_criteria": "The chapter is summarized.",
 			"why": "One child Task per chapter"
 		}],
-		"threads": [],
 		"entry_points": ["worker"],
 		"exit_points": ["worker"],
 		"why_entry_exit": "Each chapter returns to the Conductor"
@@ -4736,9 +4708,16 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 	let queue = &team_card["work_queues"][0];
 	assert_eq!(queue["total"], 2, "{team_card}");
 	assert_eq!(queue["completed"], 0, "{team_card}");
-	// Item Tasks are never waited on: their results alone do not wake the
-	// Conductor, and a queue-only Task has no member Task to wait on (#1418).
-	assert_eq!(wait["team_tasks"], json!([]), "{wait}");
+	// Only the boundary member's Task is tracked. Item results alone do
+	// not wake the Conductor (#1418).
+	let waited_on = wait["team_tasks"].as_array().unwrap();
+	assert_eq!(waited_on.len(), 1, "{wait}");
+	let items = queue["items"].as_array().unwrap();
+	assert_eq!(items.len(), 2, "{queue}");
+	for item in items {
+		assert!(item["child_task_id"].is_string(), "{item}");
+		assert!(!waited_on.contains(&item["child_task_id"]), "{wait}");
+	}
 	let read = authority
 		.task_plan_call(
 			&scenario.runtime,
@@ -5288,24 +5267,22 @@ async fn stopping_a_queued_task_closes_its_work_queue(
 		.unwrap();
 	let queued = json!({
 		"participants": [
-			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"}
+			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"},
+			{"id":"boundary","agent":"research@1.0.0","why":"The independent queue can also be fed by the surrounding team."}
 		],
-		"shape": {
-			"parallel": {
-				"queue": "chapters",
-				"body": {"one": "worker", "why": "One worker summarizes each chapter"}
-			},
-			"why": "Fan out chapters through a Work Queue"
-		},
+		"threads": [
+			{"id":"queue-exit","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["worker","boundary"]],"why":"Queue exit to the surrounding team."},
+			{"id":"queue-entry","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["boundary","worker"]],"back":[{"pair":["boundary","worker"],"rounds":1}],"why":"Queue input from the surrounding team."}
+		],
 		"load_balancing": [{
 			"queue": "chapters",
 			"completion_criteria": "The chapter summary cites its sections",
+			"members":["worker"],
 			"source": {"items": ["ch-1", "ch-2", "ch-3"]},
 			"scaling": {"mode": "dynamic"},
 			"completion_criteria": "The chapter is summarized.",
 			"why": "One child Task per chapter"
 		}],
-		"threads": [],
 		"entry_points": ["worker"],
 		"exit_points": ["worker"],
 		"why_entry_exit": "Each chapter returns to the Conductor"

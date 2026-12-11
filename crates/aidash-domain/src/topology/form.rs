@@ -112,6 +112,15 @@ fn describe(root: &Value, error: &ValidationError<'_>, out: &mut Vec<Violation>)
 		ValidationErrorKind::AdditionalProperties { unexpected } => {
 			let accepted = accepted_fields(root, &error.schema_path.to_string());
 			for key in unexpected {
+				if path.is_empty() && key == "shape" {
+					out.push(Violation::new(
+						Rule::Form,
+						"shape_removed",
+						"/shape",
+						"Topologies no longer name a shape. Remove `shape` and write the structure as `threads`; declare each intended cycle with a Back Pass in `back`, and bind Work Queues with `load_balancing[].members`.",
+					));
+					continue;
+				}
 				let message = if accepted.is_empty() {
 					format!("Remove the unrecognised field {key:?}.")
 				} else {
