@@ -1,0 +1,79 @@
+//! The Playbooks a Thread uses (contract section 3, #1497).
+//!
+//! The record lives in `threads.playbooks`. A Thread with no Playbook keeps
+//! `NULL`; the Tenant Configurator keeps its fixed bare string
+//! (`"tenant_configurator"`) instead of this object.
+use crate::registry::EntityRef;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// A Thread uses at most three Playbooks.
+pub const MAX_ITEMS: usize = 3;
+
+/// How a Thread uses the Playbooks recorded on it. Adapted is the default:
+/// the Conductor designs the Task Plan and the Playbooks are reference
+/// material. As written keeps the structure and the host runs it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybookUse {
+	/// The Conductor designs the Task Plan; the Playbooks are reference material.
+	#[default]
+	Adapted,
+	/// The host keeps the Playbook's structure and runs it.
+	AsWritten,
+}
+
+impl PlaybookUse {
+	/// The wire name, as stored in `threads.playbooks.use`.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Adapted => "adapted",
+			Self::AsWritten => "as_written",
+		}
+	}
+}
+
+/// The Playbooks one Thread uses: the way (`use`), one to three exact
+/// references, and the reasons the host recorded for each departure. A
+/// Playbook a person chose at start cannot be replaced later.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadPlaybooks {
+	/// `adapted` or `as_written` (contract section 3).
+	pub r#use: PlaybookUse,
+	/// One to three exact Playbook versions.
+	pub items: Vec<EntityRef>,
+	/// Departure key to the Conductor's reason, recorded from part 2 on.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub reasons: BTreeMap<String, String>,
+}
+
+impl ThreadPlaybooks {
+	/// The record of a Thread that runs one Playbook as written.
+	pub fn as_written(reference: EntityRef) -> Self {
+		Self {
+			r#use: PlaybookUse::AsWritten,
+			items: vec![reference],
+			reasons: BTreeMap::new(),
+		}
+	}
+
+	/// The record of a Thread whose Conductor adapts the given Playbooks.
+	pub fn adapted(items: Vec<EntityRef>) -> Self {
+		Self {
+			r#use: PlaybookUse::Adapted,
+			items,
+			reasons: BTreeMap::new(),
+		}
+	}
+
+	/// The one reference an as-written Thread runs, when the record is
+	/// exactly that. An adapted record, or one with several items, is `None`.
+	pub fn as_written_item(&self) -> Option<&EntityRef> {
+		match (self.r#use, self.items.as_slice()) {
+			(PlaybookUse::AsWritten, [item]) => Some(item),
+			_ => None,
+		}
+	}
+}
