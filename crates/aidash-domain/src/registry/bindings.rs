@@ -607,6 +607,9 @@ fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedB
 				(target.id.as_str(), target.version.as_str()),
 				("aidash.task_create" | "aidash.task_delegate", "1.2.0")
 					| ("aidash.subnode_task", "1.3.0")
+					// The Duty tools' 1.2.0 names the saved Topology kind that
+					// Playbooks replaced (#1497), so it resolves to today's (#1518).
+					| ("aidash.duty_create" | "aidash.duty_update", "1.2.0")
 			) {
 			target.version =
 				QualifiedRef::builtin(node, target.id.trim_start_matches("aidash.")).version;
