@@ -492,6 +492,11 @@ pub struct ExecutionPodSettings {
 	/// Size of a new Task Pod, resolved independently of this Space's limits.
 	#[serde(skip)]
 	pub task_capacity: Option<aidash_domain::scratch::execution_pod::PodCapacity>,
+	/// How the Pod's requests start and the floor they may shrink to (#1503).
+	/// The Runner falls back to the built-in values when an older server
+	/// omits it.
+	#[serde(default)]
+	pub task_reservation: aidash_domain::scratch::execution_pod::TaskPodReservation,
 	pub memory_bytes: u64,
 	pub capacity_bytes: u64,
 	pub docker_enabled: bool,
@@ -508,6 +513,13 @@ impl ExecutionPodSettings {
 			memory_bytes: self.memory_bytes,
 			storage_bytes: self.capacity_bytes,
 		}
+	}
+
+	pub fn use_task_placement(&mut self, placement: &crate::scratch::space_base::TaskPlacement) {
+		self.use_task_capacity(placement.capacity);
+		self.task_reservation = placement
+			.reservation
+			.unwrap_or_else(|| self.task_reservation.within(placement.capacity));
 	}
 
 	pub fn use_task_capacity(

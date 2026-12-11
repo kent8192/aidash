@@ -403,11 +403,14 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			archive["destination"],
 			format!("private/alice/tasks/{}/exchanges", root.task_id)
 		);
-		assert_eq!(
-			archive["changes"][0]["digest"],
-			aidash_server::capabilities::objects::digest(bytes)
-		);
-		let path = archive["changes"][0]["path"].as_str().unwrap();
+		let changes: Vec<aidash_application::drive::Change> =
+			serde_json::from_value(archive["changes"].clone()).unwrap();
+		let [change] = changes.as_slice() else {
+			panic!("Expected one archived file: {archive}");
+		};
+		let digest = aidash_server::capabilities::objects::digest(bytes);
+		assert_eq!(change.digest(), Some(digest.as_str()));
+		let path = change.path();
 		let download = format!("/api/nodes/{}/drive/file?path={path}", address.node);
 		loop {
 			let response = client

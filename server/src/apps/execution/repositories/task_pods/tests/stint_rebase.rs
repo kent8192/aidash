@@ -149,6 +149,7 @@ impl Rig {
 			cpu: 1,
 			cpu_millis: None,
 			task_capacity: None,
+			task_reservation: Default::default(),
 			memory_bytes: 2 << 30,
 			capacity_bytes: 40 << 30,
 			docker_enabled: false,
@@ -210,12 +211,15 @@ impl Rig {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		assert!(
 			!renew(
-				&mut *tx,
-				first.fence.pod_id,
-				first.fence.pod_generation.get() as i64,
-				Utc::now(),
-				true,
-				Some(PodEnd::Stopped)
+				&mut tx,
+				&Renewal {
+					pod_id: first.fence.pod_id,
+					generation: first.fence.pod_generation.get() as i64,
+					ready: true,
+					ended: Some(PodEnd::Stopped),
+					..Default::default()
+				},
+				Utc::now()
 			)
 			.await
 			.unwrap()
@@ -224,10 +228,44 @@ impl Rig {
 		self.advance_base(&first.base_manifest).await;
 		let second = self.place().await;
 		self.expire(&second).await;
-		let third = self.place().await;
+		let third = self.place_after_backoff().await;
 		assert!(third.fence.pod_generation > second.fence.pod_generation);
 		assert!(third.fence.pod_generation.get() >= 3);
 		third
+	}
+
+	/// The first `place` observes the lapsed lease and refuses while the
+	/// placement backoff runs (#1503 D12). Rewind that wait and place again.
+	async fn place_after_backoff(&self) -> TaskPlacement {
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		let refused = place(
+			&self.store,
+			&mut tx,
+			"acme",
+			self.space,
+			self.task,
+			&self.settings,
+		)
+		.await
+		.unwrap();
+		assert!(
+			refused.is_none(),
+			"a lapsed lease waits out the placement backoff"
+		);
+		let mut pod = TaskPod::objects()
+			.filter(TaskPod::field_task_id().eq(Some(self.task)))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		pod.next_placement_at = Some(Utc::now() - chrono::Duration::seconds(1));
+		TaskPod::objects()
+			.save_with_executor(&mut *tx, &pod)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		self.place().await
 	}
 
 	async fn expire(&self, placement: &TaskPlacement) {
@@ -344,9 +382,18 @@ async fn a_runner_that_cannot_adopt_pins_the_stint_and_the_next_stint_retries(
 	let lost = rig.pod().await;
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	assert!(
-		!renew(&mut *tx, lost.id, lost.generation, Utc::now(), true, None)
-			.await
-			.unwrap()
+		!renew(
+			&mut tx,
+			&Renewal {
+				pod_id: lost.id,
+				generation: lost.generation,
+				ready: true,
+				..Default::default()
+			},
+			Utc::now()
+		)
+		.await
+		.unwrap()
 	);
 	tx.commit().await.unwrap();
 	assert_eq!(rig.pod().await.state, "lost");
@@ -360,7 +407,7 @@ async fn a_runner_that_cannot_adopt_pins_the_stint_and_the_next_stint_retries(
 	// The Runner recovers; the pinned Task Layer takes in the Space Base at the next Stint.
 	*behavior.lock().unwrap() = Behavior::Adopts;
 	let third = Uuid::new_v4();
-	rig.place().await;
+	rig.place_after_backoff().await;
 	let notices = rig.start(third).await;
 	assert!(notices.is_empty(), "{notices:?}");
 	assert_ne!(rig.layer().await.base_version_id, before.base_version_id);
