@@ -370,7 +370,8 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 		"runtime_class":"fixture","namespace":"fixture"}))
 		.unwrap(),
 	);
-	rig.f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	let (runtime, _tls) = common::runner_stub(profile).await;
+	rig.f.store.capabilities = runtime;
 	let queried = rig
 		.call(
 			member,
@@ -1251,7 +1252,8 @@ async fn member_journal_query_rechecks_the_creator_journal_it_read(
 		"runtime_class":"fixture","namespace":"fixture"}))
 		.unwrap(),
 	);
-	rig.f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	let (runtime, _tls) = common::runner_stub(profile).await;
+	rig.f.store.capabilities = runtime;
 	let input = json!({"run_id":rig.creator_run,"code":"journal()",
 		"journal_range":{"from_seq":first,"through_seq":second}});
 

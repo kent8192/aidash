@@ -413,7 +413,8 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 		}))
 		.unwrap(),
 	);
-	store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	let (runtime, _runner_tls) = common::runner_stub(profile).await;
+	store.capabilities = runtime;
 	store.preview_domain = Some("preview.example.test".into());
 	let authority =
 		aidash_server::authorization::services::execution::StepAuthority::begin(&c.f, &run)
@@ -689,7 +690,13 @@ async fn preview_runner(address: String) -> MockServiceWorker {
 }
 
 /// A store that reaches `runner` and offers previews, as the worker's would.
-fn runner_store(c: &CoreFixture, runner: &MockServiceWorker) -> aidash_server::store::Store {
+async fn runner_store(
+	c: &CoreFixture,
+	runner: &MockServiceWorker,
+) -> (
+	aidash_server::store::Store,
+	aidash_integrations::runner::fixture::Fixture,
+) {
 	let mut store = c.f.store.clone();
 	let mut profile = (*c.f.store.capabilities.0).clone();
 	profile.runner = Some(
@@ -699,9 +706,10 @@ fn runner_store(c: &CoreFixture, runner: &MockServiceWorker) -> aidash_server::s
 		}))
 		.unwrap(),
 	);
-	store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	let (runtime, tls) = common::runner_stub(profile).await;
+	store.capabilities = runtime;
 	store.preview_domain = Some("localhost".into());
-	store
+	(store, tls)
 }
 
 /// Start the Run's Live preview through the tool's path, after its admission.
@@ -868,7 +876,7 @@ async fn a_live_preview_reaches_its_pod_only_through_the_gateway_and_stops_when_
 	let app = pod_web_server().await;
 	let port = port_of(&app);
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
-	let store = runner_store(&c, &runner);
+	let (store, _runner_tls) = runner_store(&c, &runner).await;
 	offer_previews(&c);
 	let gateway = PreviewGateway::start(&c, None).await;
 
@@ -1029,7 +1037,7 @@ async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_sett
 	let app = pod_web_server().await;
 	let port = port_of(&app);
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
-	let mut store = runner_store(&c, &runner);
+	let (mut store, _runner_tls) = runner_store(&c, &runner).await;
 	offer_previews(&c);
 	let gateway = PreviewGateway::start(&c, None).await;
 
@@ -1123,7 +1131,7 @@ async fn a_viewer_who_loses_read_stops_the_live_preview_at_the_next_request(
 	let app = pod_web_server().await;
 	let port = port_of(&app);
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
-	let store = runner_store(&c, &runner);
+	let (store, _runner_tls) = runner_store(&c, &runner).await;
 	offer_previews(&c);
 	let gateway = PreviewGateway::start(&c, None).await;
 	let started = start_live(&c, &store, &run, port).await.unwrap();
@@ -1234,7 +1242,7 @@ async fn a_hot_reload_socket_is_tunnelled_and_keeps_its_preview_slot_until_it_cl
 	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	let (port, heads) = hot_reload_server().await;
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
-	let store = runner_store(&c, &runner);
+	let (store, _runner_tls) = runner_store(&c, &runner).await;
 	offer_previews(&c);
 	// One slot for the preview, so the tunnel's hold on it is visible.
 	let gateway = PreviewGateway::start(&c, Some((8, 8, 1))).await;
@@ -1333,7 +1341,7 @@ async fn connection_slots_bound_unsigned_clients_and_each_preview(
 	let pod = pod_web_server().await;
 	let port = port_of(&pod);
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
-	let store = runner_store(&c, &runner);
+	let (store, _runner_tls) = runner_store(&c, &runner).await;
 	let start = async |run| {
 		let started = start_live(&c, &store, &run, port).await.unwrap();
 		serde_json::from_value::<Uuid>(started["status"]["id"].clone()).unwrap()

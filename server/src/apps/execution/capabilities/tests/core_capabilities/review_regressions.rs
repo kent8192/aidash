@@ -784,11 +784,6 @@ async fn cleanup_runner_with_discard(
 	let router = reinhardt::ServerRouter::new().handler(
 		"/{*rest}",
 		upstream_fixtures::any_handler(move |request: reinhardt::Request| {
-			assert_eq!(
-				request.headers.get("authorization").unwrap(),
-				"Bearer aidash-command-cleanup-fixture",
-				"cleanup fixtures require the token provisioned by scripts/test-rust.sh"
-			);
 			let path = request.uri.path().to_owned();
 			let body = request.json::<Value>().unwrap_or(Value::Null);
 			observed
@@ -846,7 +841,9 @@ async fn cleanup_runner_with_discard(
 	let guard = upstream_fixtures::upstream(Arc::new(router)).await;
 	let mut profile = (*c.f.store.capabilities.0).clone();
 	profile.runner = Some(serde_json::from_value(json!({"endpoint":guard.url,"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","runtime_class":"fixture","namespace":"fixture"})).unwrap());
-	c.f.store.capabilities = Runtime::new(profile).unwrap();
+	let (runtime, tls) = common::runner_stub(profile).await;
+	c.f.store.capabilities = runtime;
+	c._runner_fixture = Some(Arc::new(tls));
 	(guard, confirmed, requests, instance)
 }
 
@@ -1313,7 +1310,10 @@ async fn node_deletion_retries_original_terminal_writer_without_rewriting_output
 		let profile = (*c.f.store.capabilities.0).clone();
 		let mut constrained = profile.clone();
 		constrained.working_bytes = 4;
-		c.f.store.capabilities = Runtime::new(constrained).unwrap();
+		let tls = c.f.store.capabilities.runner_tls();
+		c.f.store.capabilities = Runtime::new(constrained)
+			.unwrap()
+			.with_runner_tls(tls.clone());
 		// A Deployment Administrator limits the Tenant's storage (#1168).
 		sqlx::query(
 			"INSERT INTO core_capacity_limits (tenant, retained_bytes, revision) VALUES ('acme', 4, 1)",
@@ -1378,7 +1378,7 @@ async fn node_deletion_retries_original_terminal_writer_without_rewriting_output
 			objects, 0,
 			"failed adoption rolls back objects and quota together"
 		);
-		c.f.store.capabilities = Runtime::new(profile).unwrap();
+		c.f.store.capabilities = Runtime::new(profile).unwrap().with_runner_tls(tls);
 		sqlx::query("DELETE FROM core_capacity_limits WHERE tenant = 'acme'")
 			.execute(c.f.store.pool.fixture_driver())
 			.await

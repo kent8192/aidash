@@ -4272,14 +4272,15 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 			Position::Conductor
 		))
 	);
-	let topology_json: Value = sqlx::query_scalar("SELECT topology FROM threads WHERE id = $1")
-		.bind(handoff.thread.id)
-		.fetch_one(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	let members = topology_json["runtime"]["members"].as_object().unwrap();
-	let member_run_id =
-		|name: &str| -> Uuid { serde_json::from_value(members[name]["run"].clone()).unwrap() };
+	let events = sqlx::query_scalar::<_, sqlx::types::Json<Vec<_>>>(
+		"SELECT jsonb_agg(event ORDER BY sequence) FROM subnode_journal_events WHERE subnode = $1",
+	)
+	.bind(handoff.thread.id)
+	.fetch_one(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let topology = aidash_domain::topology::journal::fold(&events.0).unwrap();
+	let member_run_id = |name: &str| topology.members[name].run.unwrap();
 	let lead_run =
 		c.f.store
 			.run(&TEST_FIXTURE, member_run_id("lead"))

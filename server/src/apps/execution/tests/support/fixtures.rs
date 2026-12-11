@@ -25,6 +25,23 @@ fn relax_the_request_budget() {
 	unsafe { std::env::set_var("AIDASH_FEDERATION_HOME_TIMEOUT_SECONDS", "120") };
 }
 
+/// Put an HTTP protocol stub behind the same mutual TLS boundary as a Runner.
+#[allow(dead_code)] // Shared by integration binaries with and without a Runner.
+pub async fn runner_stub(
+	mut profile: aidash_server::capabilities::Profile,
+) -> (
+	aidash_server::capabilities::Runtime,
+	aidash_integrations::runner::fixture::Fixture,
+) {
+	let runner = profile.runner.as_mut().expect("Runner stub profile");
+	let fixture = aidash_integrations::runner::fixture::Fixture::new(&runner.endpoint).await;
+	runner.endpoint.clone_from(&fixture.endpoint);
+	let runtime = aidash_server::capabilities::Runtime::new(profile)
+		.unwrap()
+		.with_runner_tls(fixture.tls());
+	(runtime, fixture)
+}
+
 /// Advance the Run and its elected Provider retry without sleeping.
 #[allow(dead_code)] // Shared by the Provider and Plan Connection journeys.
 pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run, at_bound: bool) {

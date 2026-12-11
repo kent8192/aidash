@@ -1663,7 +1663,7 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 	fixture: WorkerEffectBoundarySerializesRevocationAndPersistsAuditBeforeTheEffectProvider,
 ) {
 	use std::time::Duration;
-	let (f, url, schema) = fixture.application.runtime.parts();
+	let (f, url, _) = fixture.application.runtime.parts();
 	let app = fixture.application.application;
 	let server = fixture.server;
 	let endpoint = server.url.clone();
@@ -1803,13 +1803,27 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 		let credential: Uuid = revoke_id.parse().unwrap();
 		async move { service.revoke_credential("acme", credential).await }
 	});
-	tokio::time::timeout(Duration::from_secs(5),async {
-        loop {
-            let waiting:i64={ let query_bind_1 = &schema; sqlx::query_scalar(&reinhardt::query::Query::select().expr(reinhardt::query::Expr::cust("COUNT(*)")).from(reinhardt::query::Alias::new("pg_stat_activity")).and_where(SimpleExpr::CustomWithExpr("(application_name = ? AND wait_event_type = 'Lock' AND (wait_event = 'advisory' OR query LIKE '%authorization_bundles%' OR query LIKE '%authorization_credentials%'))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder)).fetch_one(worker_federation.store.pool.fixture_driver()).await }.unwrap();
-            if waiting==12 {break;}
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await.expect("revocation was not serialized with the in-flight effect boundary");
+	tokio::time::timeout(Duration::from_secs(5), async {
+		loop {
+			let waiting: i64 = sqlx::query_scalar(
+				"SELECT count(*) FROM pg_stat_activity
+				 WHERE datname = current_database() AND wait_event_type = 'Lock'
+				   AND (wait_event = 'advisory' OR query LIKE '%authorization_bundles%'
+				        OR query LIKE '%authorization_credentials%'
+				        OR query LIKE '%aidash_lock_policy(%'
+				        OR query LIKE '%aidash_lock_credential(%')",
+			)
+			.fetch_one(worker_federation.store.pool.fixture_driver())
+			.await
+			.unwrap();
+			if waiting == 12 {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("revocation was not serialized with the in-flight effect boundary");
 	release.notify_one();
 	assert!(
 		tokio::time::timeout(Duration::from_secs(5), worker)
@@ -9114,7 +9128,10 @@ struct LateFiles {
 	space: Uuid,
 	attachment: Uuid,
 	files: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
-	_runner: reinhardt::test::fixtures::server::TestServerGuard,
+	_runner: (
+		reinhardt::test::fixtures::server::TestServerGuard,
+		aidash_integrations::runner::fixture::Fixture,
+	),
 }
 
 impl LateFiles {
@@ -9193,14 +9210,15 @@ impl LateFiles {
 			}))
 			.unwrap(),
 		);
-		rig.f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+		let (runtime, tls) = common::runner_stub(profile).await;
+		rig.f.store.capabilities = runtime;
 		let (_, attachment) = post_pixel(rig, late.thread, "A pixel").await;
 		Self {
 			late,
 			space,
 			attachment,
 			files,
-			_runner: runner,
+			_runner: (runner, tls),
 		}
 	}
 
