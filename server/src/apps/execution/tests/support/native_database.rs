@@ -117,6 +117,15 @@ pub struct DatabaseFixture {
 
 #[allow(dead_code)] // Shared by integration binaries without a crash test.
 impl DatabaseFixture {
+	pub fn workload_directory(&self) -> PathBuf {
+		let url = reqwest::Url::parse(&self.url).unwrap();
+		let (_, certificate) = url.query_pairs().find(|(key, _)| key == "sslcert").unwrap();
+		PathBuf::from(certificate.into_owned())
+			.parent()
+			.unwrap()
+			.to_owned()
+	}
+
 	/// A pool on the server role, for code that opens scoped transactions.
 	pub async fn pool(&self) -> aidash_server::database::native::Pool {
 		aidash_server::database::native::Pool::from(

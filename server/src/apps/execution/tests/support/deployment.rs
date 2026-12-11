@@ -2,7 +2,7 @@
 use std::{fs, path::Path};
 use tokio::process::Command;
 #[path = "process_authority.rs"]
-mod authority;
+pub(super) mod authority;
 
 pub fn deployment_command(database_url: &str, directory: &Path) -> Command {
 	deployment_command_excluding(database_url, directory, &[])
