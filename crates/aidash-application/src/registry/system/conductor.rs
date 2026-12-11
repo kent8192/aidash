@@ -68,6 +68,9 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	let mut plan_tools: &[&str] = &[];
 	if version == VERSION {
 		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
+			// Keep the schema-bearing tools eager and leave room for a
+			// discoverable tool beside the Conductor's initial tool set.
+			schema_bytes: 54_000,
 			skill_bytes: 50_000,
 			..Default::default()
 		});
