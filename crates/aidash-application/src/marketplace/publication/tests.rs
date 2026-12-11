@@ -33,6 +33,7 @@ fn command() -> PublishCommand {
 		author: "Fixture".into(),
 		permissions: vec![],
 		dependencies: vec![],
+		document_digest: None,
 		idempotency_key: Uuid::nil(),
 	}
 }

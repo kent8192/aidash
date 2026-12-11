@@ -79,6 +79,11 @@ pub struct InstallationRevision {
 pub struct PublicationPreview {
 	pub allowed: bool,
 	pub version: Option<String>,
+	/// The digest of the Playbook document this preview showed. A publication
+	/// request must echo it, and a digest that does not match the stored
+	/// document is refused (contract section 6). Absent for every other kind.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub document_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -111,7 +116,7 @@ pub struct Version {
 	pub lineage: BTreeSet<ConsentEdge>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Dependency {
 	pub reference: EntityRef,
 	pub kind: String,
