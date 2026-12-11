@@ -252,6 +252,7 @@ class TaskPods:
         self.unready_seen = {}
         self.orphans_deleted = 0
         self.resize_blocked = {}
+        self.infeasible_seen = set()
 
     def confirm(self, key, deadline):
         from execution_pod import stale_generation
@@ -763,14 +764,22 @@ class TaskPods:
             binding, _ = self._bound_pod(pod)
             if binding is None:
                 continue
-            live_keys.add((binding['pod_id'], binding['pod_generation']))
+            key = (binding['pod_id'], binding['pod_generation'])
+            live_keys.add(key)
+            for condition in (pod.get('status', {}) or {}).get('conditions') or []:
+                if (condition.get('type') == 'PodResizePending'
+                        and condition.get('reason') == 'Infeasible' and key not in self.infeasible_seen):
+                    # D9: Infeasible is recorded, never a capacity wait.
+                    self.infeasible_seen.add(key)
+                    log.warning('Task Pod resize infeasible: ' + str(condition.get('message') or ''))
             try:
                 if self._startup_deadline(pod, binding, now):
                     continue
                 self._resize(pod, binding, now)
             except Exception as exc:
                 log.warning('Task Pod reservation service failed: ' + str(exc))
-        for table in (self.reservation_samples, self.reservation_state, self.resize_blocked):
+        for table in (self.reservation_samples, self.reservation_state, self.resize_blocked,
+                      self.infeasible_seen):
             for key in list(table):
                 if key not in live_keys:
                     table.pop(key, None)

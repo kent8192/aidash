@@ -7,6 +7,7 @@ from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 from control import scratch_resource_name
@@ -193,6 +194,21 @@ class TaskPodServiceTest(unittest.TestCase):
         )
         manager.service({'items': [live_pod(b)]}, now=NOW)
         self.assertEqual(stopped, [])
+
+    def test_an_infeasible_resize_is_recorded_once_and_is_not_a_capacity_wait(self):
+        b = binding()
+        manager = self.manager()
+        self.place(manager, b)
+        pod = live_pod(b, conditions=[
+            {'type': 'Ready', 'status': 'True'},
+            {'type': 'PodResizePending', 'status': 'True', 'reason': 'Infeasible',
+             'message': 'Node didn\'t have enough memory'},
+        ])
+        with patch('task_pods.log.warning') as warning:
+            manager.service({'items': [pod]}, now=NOW)
+            manager.service({'items': [pod]}, now=NOW + 10)
+        self.assertEqual(warning.call_count, 1)
+        self.assertNotIn('capacity', manager.renewals({'items': [pod]})['pods'][0])
 
     def test_an_orphan_pod_is_deleted_after_two_minutes_and_counted(self):
         calls = []
