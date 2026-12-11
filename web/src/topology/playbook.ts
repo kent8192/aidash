@@ -85,6 +85,8 @@ export type PlaybookFile = {
 /** A rule the document breaks, with the path the server uses. */
 export type Violation = {
   rule?: string;
+  /** The server's machine-readable code, e.g. `agent_missing`. */
+  code?: string;
   path: string;
   message: string;
 };
@@ -575,19 +577,18 @@ export type PlaybookFileReading =
   | { ok: true; file: PlaybookFile; violations: Violation[] }
   | { ok: false; problem: PlaybookFileProblem };
 
-/** Read one Playbook file, as import does. */
-export function readPlaybookFile(
-  source: string,
-  registry: readonly { id: string; version: string; kind: string }[],
-): PlaybookFileReading {
+/** A file the browser can read; missing Agents are left to the server. */
+export type PlaybookUpload =
+  | { ok: true; file: PlaybookFile; violations: Violation[] }
+  | { ok: false; message: string };
+
+/** The browser's pre-check before `POST /api/registry/playbooks/import`. */
+export function readPlaybookUpload(source: string): PlaybookUpload {
   let parsed: unknown;
   try {
     parsed = JSON.parse(source);
   } catch {
-    return {
-      ok: false,
-      problem: { kind: "invalid", message: "This file is not JSON." },
-    };
+    return { ok: false, message: "This file is not JSON." };
   }
   if (
     !record(parsed) ||
@@ -598,45 +599,47 @@ export function readPlaybookFile(
   )
     return {
       ok: false,
-      problem: {
-        kind: "invalid",
-        message:
-          "A Playbook file holds an id, a version, a name, a description and a config.",
-      },
+      message:
+        "A Playbook file holds an id, a version, a name, a description and a config.",
     };
   const config = parsed.config;
   if (!record(config) || !Array.isArray(config.tasks))
     return {
       ok: false,
-      problem: {
-        kind: "invalid",
-        message: "The file's config is not a Playbook document.",
-      },
+      message: "The file's config is not a Playbook document.",
     };
   if (bytes(source) > MAX_DOCUMENT_BYTES)
-    return {
-      ok: false,
-      problem: { kind: "invalid", message: "The file is larger than 1 MiB." },
-    };
+    return { ok: false, message: "The file is larger than 1 MiB." };
   const playbook = editablePlaybook(config);
   if (!playbook)
     return {
       ok: false,
-      problem: {
-        kind: "invalid",
-        message: "The file's config is not a Playbook document.",
-      },
+      message: "The file's config is not a Playbook document.",
     };
-  const violations = playbookViolations(playbook);
-  if (violations.length)
-    return { ok: true, file: playbookFile(parsed, playbook), violations };
-  const missing = missingAgents(playbook, registry);
+  return {
+    ok: true,
+    file: playbookFile(parsed, playbook),
+    violations: playbookViolations(playbook),
+  };
+}
+
+/** Read one Playbook file, including the Agents the Registry lacks. */
+export function readPlaybookFile(
+  source: string,
+  registry: readonly { id: string; version: string; kind: string }[],
+): PlaybookFileReading {
+  const upload = readPlaybookUpload(source);
+  if (!upload.ok)
+    return { ok: false, problem: { kind: "invalid", message: upload.message } };
+  if (upload.violations.length)
+    return { ok: true, file: upload.file, violations: upload.violations };
+  const missing = missingAgents(upload.file.config, registry);
   if (missing.length)
     return {
       ok: false,
       problem: { kind: "missing_agents", agents: missing },
     };
-  return { ok: true, file: playbookFile(parsed, playbook), violations: [] };
+  return { ok: true, file: upload.file, violations: [] };
 }
 
 function playbookFile(
@@ -677,6 +680,46 @@ export function playbookExport(entry: {
   };
 }
 
+/** What one violation says, whether it carries a message, a code or a rule. */
+export function violationText(violation: Violation): string {
+  return violation.message || violation.code || violation.rule || "";
+}
+
+/** The missing recommended Agents, each with the seat that recommends it. */
+export type MissingAgentRow = {
+  seat: string;
+  agent: string;
+  path: string;
+  message: string;
+};
+export function agentMissingRows(
+  playbook: Playbook,
+  violations: readonly Violation[],
+): MissingAgentRow[] {
+  return violations.flatMap((violation) => {
+    if (violation.code !== "agent_missing") return [];
+    const match = violation.path.match(
+      /\/tasks\/([^/]+)\/topology\/participants\/([^/]+)/,
+    );
+    if (!match) return [];
+    const byId = playbook.tasks.find((candidate) => candidate.id === match[1]);
+    const byIndex = playbook.tasks[Number(match[1])];
+    const task = byId ?? byIndex;
+    const seats = task?.topology?.participants ?? [];
+    const seat =
+      seats.find((candidate) => candidate.id === match[2]) ??
+      seats[Number(match[2])];
+    return [
+      {
+        seat: `${task?.id ?? match[1]}/${seat?.id ?? match[2]}`,
+        agent: seat?.ref ?? "",
+        path: violation.path,
+        message: violationText(violation),
+      },
+    ];
+  });
+}
+
 /** Server violations from an error envelope, when it carries them. */
 export function violationsFromError(error: unknown): Violation[] {
   const detail = (error as { detail?: unknown })?.detail;
@@ -689,10 +732,13 @@ export function violationsFromError(error: unknown): Violation[] {
         message:
           typeof item.message === "string"
             ? item.message
-            : typeof item.rule === "string"
-              ? item.rule
-              : "The server refused this field.",
+            : typeof item.code === "string"
+              ? item.code
+              : typeof item.rule === "string"
+                ? item.rule
+                : "The server refused this field.",
         ...(typeof item.rule === "string" ? { rule: item.rule } : {}),
+        ...(typeof item.code === "string" ? { code: item.code } : {}),
       },
     ];
   });

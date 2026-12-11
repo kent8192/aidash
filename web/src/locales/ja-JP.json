@@ -1620,5 +1620,19 @@
   "playbookDutyHelp": "職務はプレイブックを書かれたとおりに実行します。オープンシートのあるプレイブックは選べません。",
   "dutyPlaybook": "プレイブック",
   "playbookNewTaskId": "新しい Task ID",
-  "playbookSeatWhy": "シートの理由"
+  "playbookSeatWhy": "シートの理由",
+  "topDraftPending": "Conductor がプレイブックの文を書いています。準備ができると Registry に下書きとして現れます（未承認）。",
+  "playbookAsWritten": "書かれたとおり",
+  "playbookAdapted": "適応",
+  "playbookDepartures": "変更",
+  "playbookPlanPanel": "プレイブックからの変更",
+  "playbookPlanItems": "使用したプレイブック",
+  "playbookPlanOther": "計画",
+  "playbookNoDepartures": "プレイブックからの変更はありません。",
+  "playbookReason": "理由",
+  "playbookNotStarted": "未開始",
+  "playbookLeftOut": "理由なく除外",
+  "playbookSeatsFilled": "Conductor が埋めたシート",
+  "playbookImportedRegistered": "プレイブックを Registry に読み込みました",
+  "playbookNotApproved": "未承認"
 }

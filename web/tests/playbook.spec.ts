@@ -904,7 +904,7 @@ test("a Playbook version is read in full and exported as one file", async ({
   expect(download.suggestedFilename()).toBe("books-1.0.0.json");
 });
 
-test("Playbook import lists missing Agents and loads a valid file", async ({
+test("Playbook import sends the file and lists the missing Agents", async ({
   page,
 }) => {
   await setup(page, { subject: true, locale: "en-US" });
@@ -914,9 +914,9 @@ test("Playbook import lists missing Agents and loads a valid file", async ({
     .click();
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("Entity type").selectOption("playbook");
-  const field = dialog.getByLabel("Playbook document");
   const ghost = playbookDoc();
   ghost.tasks[0].topology.participants[0].ref = "ghost-writer@2.0.0";
+  ghost.tasks[0].topology.participants[1].ref = "ghost-checker@2.0.0";
   const file = (config: unknown) => ({
     id: "books",
     version: "1.0.0",
@@ -924,24 +924,55 @@ test("Playbook import lists missing Agents and loads a valid file", async ({
     description: { en: "Turn books into Skills" },
     config,
   });
+  let missing = true;
+  let posted: unknown;
+  await page.route("**/api/registry/playbooks/import", (route) => {
+    posted = route.request().postDataJSON();
+    if (!missing)
+      return route.fulfill({ json: { id: "books", version: "1.0.0" } });
+    missing = false;
+    return route.fulfill({
+      status: 400,
+      json: {
+        error: "The Playbook recommends Agents this Node does not have.",
+        violations: [
+          {
+            rule: "marketplace",
+            code: "agent_missing",
+            path: "/tasks/write/topology/participants/writer/ref",
+            message: "ghost-writer is not approved on this Node.",
+          },
+          {
+            rule: "marketplace",
+            code: "agent_missing",
+            path: "/tasks/write/topology/participants/checker/ref",
+            message: "ghost-checker is not approved on this Node.",
+          },
+        ],
+      },
+    });
+  });
   await dialog.getByLabel("Import Playbook").setInputFiles({
     name: "ghost.json",
     mimeType: "application/json",
     buffer: Buffer.from(JSON.stringify(file(ghost))),
   });
   await expect(dialog.getByText("The import is refused.")).toBeVisible();
-  await expect(
-    dialog.getByRole("list", { name: "Missing recommended Agents" }),
-  ).toContainText("ghost-writer@2.0.0");
-  const imported = playbookDoc();
-  imported.description = "An imported description.";
+  const agents = dialog.getByRole("list", {
+    name: "Missing recommended Agents",
+  });
+  await expect(agents).toContainText("ghost-writer@2.0.0");
+  await expect(agents).toContainText("write/writer");
+  await expect(agents).toContainText("ghost-checker@2.0.0");
+  await expect(agents).toContainText("write/checker");
   await dialog.getByLabel("Import Playbook").setInputFiles({
     name: "books.json",
     mimeType: "application/json",
-    buffer: Buffer.from(JSON.stringify(file(imported))),
+    buffer: Buffer.from(JSON.stringify(file(ghost))),
   });
-  await expect(dialog.getByText("Imported into the editor.")).toBeVisible();
-  expect(JSON.parse(await field.inputValue()).description).toBe(
-    "An imported description.",
-  );
+  await expect(
+    dialog.getByText(/Playbook imported into the Registry/),
+  ).toBeVisible();
+  await expect(dialog.getByText(/not approved/)).toBeVisible();
+  expect(posted).toMatchObject({ id: "books", config: ghost });
 });

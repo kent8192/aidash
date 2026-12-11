@@ -1012,10 +1012,7 @@ export function EntityForm({
             </Check>
           </>
         ) : kind === "playbook" ? (
-          <PlaybookAuthoringField
-            registry={data.registry}
-            violations={violations}
-          />
+          <PlaybookAuthoringField violations={violations} />
         ) : (
           <EntityConfiguration kind={kind} data={data} />
         )}

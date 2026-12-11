@@ -81,6 +81,10 @@ export function SaveDraft({ id, revision }: { id: string; revision: number }) {
               String(data.get("description")),
               attempt.current.key,
             );
+            if ("pending" in saved) {
+              setNotice(t("topDraftPending"));
+              return;
+            }
             setNotice(t("saved") + " · " + saved.id + "@" + saved.version);
             void client.invalidateQueries({ queryKey: ["registry-versions"] });
           } catch (err) {

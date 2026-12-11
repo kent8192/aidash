@@ -9,10 +9,33 @@ import { drawableDocument } from "./edit-model";
 import {
   playbookExport,
   playbookTopology,
+  taskViolations,
+  violationsAt,
+  violationText,
   type Playbook,
   type Seat,
+  type Violation,
 } from "./playbook";
 import { TopologyPicture } from "./picture";
+
+function ViolationList({
+  violations,
+  label,
+}: {
+  violations: Violation[];
+  label: string;
+}) {
+  if (!violations.length) return null;
+  return (
+    <ul aria-label={label} className="text-xs text-destructive">
+      {violations.map((violation, index) => (
+        <li key={index}>
+          {violation.path || "/"}: {violationText(violation)}
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 function Field({ label, value }: { label: string; value?: string }) {
   return (
@@ -25,10 +48,20 @@ function Field({ label, value }: { label: string; value?: string }) {
   );
 }
 
-function SeatReading({ seat }: { seat: Seat }) {
+function SeatReading({
+  seat,
+  violations = [],
+}: {
+  seat: Seat;
+  violations?: Violation[];
+}) {
   const { t } = useI18n();
   return (
     <li className="grid gap-1 rounded border border-border p-2">
+      <ViolationList
+        violations={violations}
+        label={t("playbookSeatViolations")}
+      />
       <div className="flex flex-wrap items-center gap-2">
         <span className="font-mono text-xs">{seat.id}</span>
         <span className="text-xs">{t(seat.kind)}</span>
@@ -63,9 +96,11 @@ function SeatReading({ seat }: { seat: Seat }) {
 export function PlaybookReading({
   playbook,
   name,
+  violations = [],
 }: {
   playbook: Playbook;
   name?: string;
+  violations?: Violation[];
 }) {
   const { t } = useI18n();
   return (
@@ -98,11 +133,12 @@ export function PlaybookReading({
       </section>
       <section className="grid gap-2">
         <h4 className="text-sm font-medium">{t("playbookTasks")}</h4>
-        {playbook.tasks.map((task) => {
+        {playbook.tasks.map((task, taskIndex) => {
           const topology = task.topology;
           const drawable = topology
             ? drawableDocument(JSON.stringify(playbookTopology(task)))
             : null;
+          const taskPath = `/tasks/${task.id}`;
           return (
             <article
               key={task.id}
@@ -111,6 +147,12 @@ export function PlaybookReading({
               <h5 className="text-sm font-semibold">
                 {t("playbookTask")} · {task.id}
               </h5>
+              <ViolationList
+                violations={taskViolations(violations, task, taskIndex).filter(
+                  (violation) => !violation.path.includes("/participants/"),
+                )}
+                label={t("playbookTaskViolations")}
+              />
               <dl className="grid gap-2 sm:grid-cols-2">
                 <Field
                   label={t("playbookDeliverable")}
@@ -146,7 +188,14 @@ export function PlaybookReading({
                 {topology?.participants.length ? (
                   <ul className="grid gap-1">
                     {topology.participants.map((seat) => (
-                      <SeatReading key={seat.id} seat={seat} />
+                      <SeatReading
+                        key={seat.id}
+                        seat={seat}
+                        violations={violationsAt(
+                          violations,
+                          `${taskPath}/topology/participants/${seat.id}`,
+                        )}
+                      />
                     ))}
                   </ul>
                 ) : (

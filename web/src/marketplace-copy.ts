@@ -83,6 +83,26 @@ export const marketplaceCopy = {
     selectionChanged:
       "The reviewed selection changed. Reload the list and review it again.",
     approvalUnavailable: "Current approval state is unavailable.",
+    recalled: "Recalled",
+    recalledHelp:
+      "This version is recalled. No new Thread or Duty Task can use it; running Threads continue.",
+    recalledInstall: "Install is disabled because this version is recalled:",
+    recall: "Recall this version",
+    recallReason: "Reason for the Recall",
+    recallConfirm:
+      "This stops every new Thread and every new Duty Task that would use this version, in every Tenant. Running Threads continue untouched. It cannot be undone.",
+    recallDone: "Version recalled",
+    recallPackages: "Playbook packages",
+    recallPackagesHelp:
+      "Read one published Playbook, then recall its exact version for every Tenant.",
+    recallAdminOnly: "A Deployment Administrator recalls a Playbook version.",
+    recommendedAgents: "Recommended Agents (dependencies)",
+    recommendedAgentsHelp:
+      "These are the Agents this Playbook recommends. They are published with it; there is nothing to choose here.",
+    playbookText: "The Playbook as it will be published",
+    noDependencies: "This Playbook recommends no Agent.",
+    digestPending:
+      "The preview has not returned the document digest yet. The publish request must echo it.",
   },
   "ja-JP": {
     publicationVersion: "公開するバージョン",
@@ -166,5 +186,26 @@ export const marketplaceCopy = {
     selectionChanged:
       "承認対象が変更されました。一覧を再読み込みし、内容を再確認してください。",
     approvalUnavailable: "現在の承認状態を取得できません。",
+    recalled: "回収済み",
+    recalledHelp:
+      "このバージョンは回収されています。新しい Thread と Duty の Task はこれを使えません。実行中の Thread はそのまま続きます。",
+    recalledInstall: "このバージョンは回収されているため、導入できません:",
+    recall: "このバージョンを回収",
+    recallReason: "回収の理由",
+    recallConfirm:
+      "すべての Tenant で、このバージョンを使う新しい Thread と新しい Duty の Task を停止します。実行中の Thread はそのまま続きます。元に戻せません。",
+    recallDone: "バージョンを回収しました",
+    recallPackages: "プレイブックのパッケージ",
+    recallPackagesHelp:
+      "公開済みのプレイブックを読み、その正確なバージョンをすべての Tenant で回収します。",
+    recallAdminOnly:
+      "プレイブックのバージョンを回収できるのは Deployment Administrator です。",
+    recommendedAgents: "推奨エージェント（依存関係）",
+    recommendedAgentsHelp:
+      "このプレイブックが推奨するエージェントです。プレイブックと一緒に公開されるため、ここで選ぶものはありません。",
+    playbookText: "公開されるプレイブック",
+    noDependencies: "このプレイブックはエージェントを推奨していません。",
+    digestPending:
+      "プレビューがまだ文書のダイジェストを返していません。公開の要求にはダイジェストが必要です。",
   },
 } as const;
