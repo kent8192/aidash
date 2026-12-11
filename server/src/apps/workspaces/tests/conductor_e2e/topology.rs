@@ -2049,7 +2049,7 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 		let runs = c.store.runs(&TEST_FIXTURE).await.unwrap();
 		if let Some(run) = runs.iter().find(|run| run.agent_id == "research") {
 			assert_eq!(run.agent_version, "1.0.0");
-			let mut receiver_tx = b.store.pool.fixture_driver().begin().await.unwrap();
+			let mut receiver_tx = c.store.pool.fixture_driver().begin().await.unwrap();
 			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
 				.execute(&mut *receiver_tx)
 				.await
@@ -2130,12 +2130,9 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 	assert_eq!(repeated, 0, "C never rechecks A's discovery of D");
 
 	// A's person cannot discover D; knowing D's address does not admit it.
-	let (status, current) = common::get(
-		&scenario.app,
-		&a.config.api_token,
-		"/api/authorization/acme",
-	)
-	.await;
+	let administrator = common::administrator_token(&a.store.pool).await;
+	let (status, current) =
+		common::get(&scenario.app, &administrator, "/api/authorization/acme").await;
 	assert_eq!(status, 200, "{current}");
 	let mut policy = current["bundle"].clone();
 	policy["policies"].as_array_mut().unwrap().push(json!({
