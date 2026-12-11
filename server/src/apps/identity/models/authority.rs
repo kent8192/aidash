@@ -163,7 +163,9 @@ impl AuthorizationBundle {
 			.columns(["revision", "document"].map(Alias::new))
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)));
-		if matches!(lock, LockType::Share) {
+		if matches!(lock, LockType::Share)
+			&& !crate::database::gateway_locks::in_deployment_scope(tx).await?
+		{
 			if !crate::database::gateway_locks::found(tx, "public.aidash_lock_policy()", vec![])
 				.await?
 			{

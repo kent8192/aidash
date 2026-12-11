@@ -13,6 +13,11 @@ pub(crate) fn deployment(tx: &Transaction) -> bool {
 	matches!(tx.scope(), Some(TenancyScope::Deployment(_)))
 }
 
+/// Check the database scope when a caller has only the transaction executor.
+pub(crate) async fn in_deployment_scope(tx: &mut dyn TransactionExecutor) -> Result<bool> {
+	found(tx, "public.aidash_deployment_scope()", vec![]).await
+}
+
 pub(crate) async fn found(
 	tx: &mut dyn TransactionExecutor,
 	function: &'static str,
