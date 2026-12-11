@@ -77,3 +77,48 @@ impl ThreadPlaybooks {
 		}
 	}
 }
+
+/// The Playbook projection shared by the Task Plan and the Kanban card.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PlaybookView {
+	pub r#use: PlaybookUse,
+	pub items: Vec<PlaybookItem>,
+	pub departures: Vec<crate::playbook::Departure>,
+	pub seat_filled: Vec<FilledSeat>,
+	pub tasks: Vec<PendingTask>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PlaybookItem {
+	#[serde(flatten)]
+	pub reference: EntityRef,
+	pub name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct FilledSeat {
+	pub key: String,
+	pub playbook: EntityRef,
+	pub description: String,
+	pub seat: SeatAssignment,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SeatAssignment {
+	pub kind: crate::topology::ParticipantKind,
+	pub r#ref: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PendingTask {
+	pub playbook: EntityRef,
+	pub task: String,
+	pub status: PendingTaskStatus,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingTaskStatus {
+	NotStarted,
+	LeftOut,
+}

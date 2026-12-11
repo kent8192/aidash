@@ -35,7 +35,7 @@ impl CollaborationManagement {
 		scope.task_page(page.offset).await
 	}
 	/// Open a Thread and its Root Task from a request to a Node or a
-	/// Conductor, with a saved Topology when supplied.
+	/// Conductor, with Playbooks when supplied.
 	pub(crate) async fn thread_create(
 		&self,
 		actor: Actor,

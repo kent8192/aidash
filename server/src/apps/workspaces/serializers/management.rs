@@ -30,6 +30,7 @@ pub(crate) struct ThreadInput {
 	/// Approved Playbooks the Thread uses, adapted or as written (contract
 	/// section 3). At most three; as written takes exactly one.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	#[schemars(length(max = 3))]
 	pub(crate) playbooks: Vec<EntityRef>,
 	/// `adapted` by default; `as_written` keeps the Playbook's structure.
 	#[serde(default)]

@@ -532,7 +532,7 @@ impl WorkerAuthority {
 					),
 				);
 			}
-			context.playbook_envelopes = Some(json!({"playbooks": envelopes}));
+			context.playbook_envelopes = Some(json!({"use": record.r#use, "items": envelopes}));
 		}
 		Ok(context)
 	}

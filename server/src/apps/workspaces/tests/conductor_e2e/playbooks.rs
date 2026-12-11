@@ -1,8 +1,4 @@
-//! #1497 E2E: Playbooks at Thread start and on a Duty (part 1).
-//!
-//! A person chooses one Playbook as written, or one to three adapted. As
-//! written with one Task is exactly the saved-Topology path; several Tasks are
-//! refused until the host path of part 2 lands.
+//! Playbook admission and execution through Thread, Duty and Marketplace APIs.
 #![allow(unused_imports)]
 use super::*;
 
@@ -30,6 +26,18 @@ fn one_seat_task(seat: Value) -> Value {
 	})
 }
 
+fn publishable_playbook() -> Value {
+	let mut seat = agent_seat();
+	seat["ref"] = json!("aidash.writer-translator@1.0.0");
+	one_task_playbook(seat)
+}
+
+fn runnable_publishable_playbook() -> Value {
+	let mut playbook = publishable_playbook();
+	playbook["tasks"][0]["topology"]["participants"][0]["model"] = json!("model@1.0.0");
+	playbook
+}
+
 fn one_task_playbook(seat: Value) -> Value {
 	json!({
 		"description": "Check a report and cite every claim.",
@@ -38,7 +46,6 @@ fn one_task_playbook(seat: Value) -> Value {
 }
 
 /// Two independent Tasks.
-#[allow(dead_code)]
 fn two_task_playbook() -> Value {
 	let mut config = one_task_playbook(agent_seat());
 	config["tasks"].as_array_mut().unwrap().push(json!({
@@ -87,7 +94,7 @@ async fn approve_playbook(team: &SavedTeam, reference: &Value) {
 		&team.app,
 		&team.token,
 		"/api/authorization/acme/catalog/approvals",
-		json!({"node":node,"approvals":[{"entry":reference,"expected_revision":0,"enabled":true}]}),
+		json!({"node":node.node,"approvals":[{"entry":reference,"expected_revision":0,"enabled":true}]}),
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
@@ -304,6 +311,53 @@ async fn a_duty_refuses_a_playbook_with_an_open_seat(
 	);
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_duty_starts_several_playbook_tasks_without_calling_the_conductor(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = saved_team(&fixture).await;
+	let mut playbook = two_task_playbook();
+	playbook["tasks"][1]["parent"] = json!("main");
+	let reference = register_playbook(&team, "multi-task-duty", playbook).await;
+	approve_playbook(&team, &reference).await;
+	team.reference = reference;
+	let duty = team.duty(json!({"approval_mode":"dont_ask"})).await;
+	team.make_due(duty).await;
+
+	let fired = pass(&team.runtime, Utc::now()).await.unwrap();
+	assert_eq!(fired.started.len(), 1, "{fired:?}");
+	let run = team.run_of(fired.started[0]).await;
+	assert_eq!(run.step, 0);
+	assert_eq!(run.phase(), RunPhase::Waiting);
+	assert!(team.requests.lock().unwrap().is_empty());
+	let (status, card) = common::get(
+		&team.app,
+		&team.token,
+		&format!("/api/threads/{}/topology", run.thread_id),
+	)
+	.await;
+	assert_eq!(status, 200, "{card}");
+	for task in ["main", "check"] {
+		assert_eq!(
+			card["task_plan"]["plan"]["entries"][task]["execution"], "running",
+			"{card}"
+		);
+		let thread: Uuid =
+			serde_json::from_value(card["task_plan"]["cards"][task].clone()).unwrap();
+		let mode: String = sqlx::query_scalar(
+			"SELECT mode FROM identity_thread_approval_modes WHERE thread_id = $1 AND subject = 'alice'",
+		)
+		.bind(thread)
+		.fetch_one(team.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		assert_eq!(mode, "dont_ask", "{task}");
+	}
+}
+
 // ------------------------------------------------------------- Recall
 
 /// Publish one locally registered Playbook so a Recall can name it.
@@ -313,18 +367,18 @@ async fn publish_source(
 	id: &str,
 	package_id: &str,
 ) -> Value {
-	let (status, package) = common::post(
+	let mut input = json!({"source":{"id":id,"version":"1.0.0"},"package_id":package_id,
+		"author":"test","idempotency_key":Uuid::new_v4()});
+	let (status, preview) = common::post(
 		app,
 		token,
-		"/api/marketplace/packages",
-		json!({
-			"source": {"id": id, "version": "1.0.0"},
-			"package_id": package_id,
-			"author": "test",
-			"idempotency_key": Uuid::new_v4(),
-		}),
+		"/api/marketplace/publication-access",
+		input.clone(),
 	)
 	.await;
+	assert_eq!(status, 200, "{preview}");
+	input["document_digest"] = preview["document_digest"].clone();
+	let (status, package) = common::post(app, token, "/api/marketplace/packages", input).await;
 	assert_eq!(status, 200, "{package}");
 	package
 }
@@ -351,20 +405,20 @@ async fn a_recalled_playbook_refuses_a_new_thread(
 	fixture: common::ApplicationFixture,
 ) {
 	let team = saved_team(&fixture).await;
-	let package = publish_source(&team.app, &team.token, "duty-team", "duty-package").await;
+	let reference = register_playbook(&team, "recalled-team", publishable_playbook()).await;
+	approve_playbook(&team, &reference).await;
+	let package = publish_source(&team.app, &team.token, "recalled-team", "recalled-package").await;
 	recall_package(&fixture, &package, "The team changed.").await;
 
-	let (status, body) = start_thread(&team, json!([team.reference]), "as_written").await;
-
-	assert_eq!(status, 400, "{body}");
-	assert!(
-		body.to_string().contains("PLAYBOOK_RECALLED"),
-		"the refusal names the Recall: {body}"
-	);
-	assert!(
-		body.to_string().contains("The team changed."),
-		"the refusal names the reason: {body}"
-	);
+	for use_ in ["as_written", "adapted"] {
+		let (status, body) = start_thread(&team, json!([reference]), use_).await;
+		assert_eq!(status, 400, "{body}");
+		assert!(
+			body.to_string()
+				.contains("PLAYBOOK_RECALLED: recalled-team@1.0.0: The team changed."),
+			"{body}"
+		);
+	}
 }
 
 #[rstest::rstest]
@@ -378,7 +432,7 @@ async fn a_running_thread_continues_after_its_playbook_is_recalled(
 		&fixture,
 		false,
 		vec![call("goal_propose", json!({"goal":"Check the report."}))],
-		Start::Requester(document()),
+		Start::Playbook(runnable_publishable_playbook(), true),
 	)
 	.await;
 	scenario.advance_until(|run| run.recovery.team_wait).await;
@@ -416,30 +470,38 @@ async fn a_duty_is_halted_when_its_playbook_is_recalled(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let team = saved_team(&fixture).await;
+	let mut team = saved_team(&fixture).await;
+	let reference =
+		register_playbook(&team, "recalled-duty", runnable_publishable_playbook()).await;
+	approve_playbook(&team, &reference).await;
+	team.reference = reference;
 	let duty = team.duty(json!({})).await;
-	let package = publish_source(&team.app, &team.token, "duty-team", "duty-package").await;
+	let package = publish_source(&team.app, &team.token, "recalled-duty", "duty-package").await;
 	recall_package(&fixture, &package, "The team changed.").await;
 
-	let (status, read) = common::get(&team.app, &team.token, &format!("/api/duties/{duty}")).await;
+	let reason = "PLAYBOOK_RECALLED: recalled-duty@1.0.0: The team changed.";
+	for _ in 0..2 {
+		let (status, notices) = common::get(&team.app, &team.token, "/api/duties/notices").await;
+		assert_eq!(status, 200, "{notices}");
+		let notice = notices["stopped"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|notice| notice["id"] == json!(duty))
+			.unwrap_or_else(|| panic!("{notices}"));
+		assert_eq!(notice["halt"], "playbook_unusable", "{notice}");
+		assert_eq!(notice["halt_reason"], reason, "{notice}");
 
-	assert_eq!(status, 200, "{read}");
-	assert_eq!(read["halt"], "playbook_unusable", "{read}");
-	assert!(
-		read["halt_reason"]
-			.as_str()
-			.is_some_and(|reason| reason.starts_with("PLAYBOOK_RECALLED")),
-		"the halt carries the refusal text: {read}"
-	);
-	// A Duty that still reaches its start is refused there.
-	let (status, refused) = common::post(
-		&team.app,
-		&team.token,
-		&format!("/api/duties/{duty}/run-now"),
-		json!({}),
-	)
-	.await;
-	assert_ne!(status, 200, "{refused}");
+		let (status, refused) = common::post(
+			&team.app,
+			&team.token,
+			&format!("/api/duties/{duty}/run-now"),
+			json!({}),
+		)
+		.await;
+		assert_eq!(status, 400, "{refused}");
+		assert!(refused.to_string().contains(reason), "{refused}");
+	}
 }
 
 // ------------------------------------------------- the plan view's wire
@@ -451,41 +513,75 @@ async fn the_plan_view_and_kanban_card_pin_the_playbooks_object(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	let mut open = one_seat_task(open_seat());
+	open["id"] = json!("open");
+	let mut playbook = two_task_playbook();
+	playbook["tasks"][0]["topology"]["participants"][0]["ref"] =
+		json!("aidash.writer-translator@1.0.0");
+	playbook["tasks"].as_array_mut().unwrap().push(open);
+
+	let make_apply = |reasons: Value| {
+		let operations = ["main", "open"].map(|id| {
+			let mut task = one_seat_task(agent_seat());
+			task["id"] = json!(id);
+			task["topology"]["participants"] = document()["participants"].clone();
+			json!({"operation":"append","task":task})
+		});
+		json!({"document":json!({"revision":0,"operations":operations}).to_string(),"departure_reasons":reasons})
+	};
+	let reason = "The requester approved the research Agent.";
 	let scenario = Scenario::start(
 		&fixture,
 		false,
-		vec![call("goal_propose", json!({"goal":"Check the report."}))],
-		Start::Requester(document()),
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("task_plan_apply", make_apply(json!({}))),
+			call(
+				"task_plan_apply",
+				make_apply(json!({"seat_replaced:main/worker":reason})),
+			),
+		],
+		Start::Playbook(playbook, false),
 	)
 	.await;
-	scenario.advance_until(|run| run.recovery.team_wait).await;
+	let run = scenario.advance_until(|run| run.recovery.team_wait).await;
+	assert!(run.context.events().any(|event| {
+		matches!(event, aidash_domain::context::ContextEvent::Tool { call, result }
+			if call.name == "task_plan_apply"
+				&& result["violations"][0]["path"] == "/departure_reasons/seat_replaced:main/worker")
+	}));
+	let card = scenario.card().await;
+	assert_eq!(card["task_plan"]["plan"]["revision"], 1, "{card}");
 
-	let (status, card) = common::get(
-		&scenario.app,
-		&scenario.token,
-		&format!("/api/threads/{}/topology", scenario.thread),
-	)
-	.await;
-	assert_eq!(status, 200, "{card}");
+	let reference = json!({"id":"report-team","version":"1.0.0"});
 	let expected = json!({
-		"use": "as_written",
-		"items": [{"id": "report-team", "version": "1.0.0", "name": "Review"}],
-		"departures": [],
-		"seat_filled": [],
-		// A one-Task Playbook handed to the Thread's own team is not a Task
-		// Plan entry, so its Task is listed as not started (contract section 4).
-		"tasks": [{"playbook": {"id": "report-team", "version": "1.0.0"},
-			"task": "worker", "status": "not_started"}],
+		"use":"adapted",
+		"items":[{"id":"report-team","version":"1.0.0","name":"Review"}],
+		"departures":[{
+			"key":"seat_replaced:main/worker", "playbook":reference,
+			"description":"Seat worker in Task main names another Agent or kind than the Playbook recommends.",
+			"reason":reason,
+		}],
+		"seat_filled":[{
+			"key":"seat_filled:open/worker", "playbook":reference,
+			"description":"The Open Seat worker in Task open is filled.",
+			"seat":{"kind":"agent","ref":"research@1.0.0"},
+		}],
+		"tasks":[{"playbook":reference,"task":"check","status":"not_started"}],
 	});
 	assert_eq!(card["task_plan"]["playbooks"], expected, "{card}");
 
-	let (status, kanban) =
-		common::get(&scenario.app, &scenario.token, "/api/nodes/acme/kanban").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, kanban) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/nodes/{node}/kanban"),
+	)
+	.await;
 	assert_eq!(status, 200, "{kanban}");
-	let row = kanban["cards"]
-		.as_array()
-		.unwrap()
-		.iter()
+	let row = ["planning", "your_turn", "doing", "stuck", "ended"]
+		.into_iter()
+		.flat_map(|column| kanban[column]["cards"].as_array().into_iter().flatten())
 		.find(|entry| entry["thread_id"] == json!(scenario.thread))
 		.unwrap_or_else(|| panic!("the Card is listed: {kanban}"));
 	assert_eq!(row["playbooks"], expected, "{kanban}");
@@ -499,14 +595,7 @@ async fn playbook_search_leaves_a_recalled_version_out(
 	fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::start(&fixture, false, vec![], Start::Design).await;
-	// A Playbook whose only seat recommends a Built-in Agent needs no Listing
-	// dependency, so it can be published on its own.
-	let config = one_task_playbook(json!({
-		"id": "writer",
-		"kind": "agent",
-		"ref": "aidash.writer-translator@1.0.0",
-		"why": "Checks the report."
-	}));
+	let config = publishable_playbook();
 	let reference = json!({"id":"report-team","version":"1.0.0"});
 	let (status, body) = common::post(
 		&scenario.app,
@@ -535,6 +624,11 @@ async fn playbook_search_leaves_a_recalled_version_out(
 	.await;
 	recall_package(&fixture, &package, "Changed.").await;
 	scenario.responses.lock().unwrap().extend([
+		call(
+			"goal_propose",
+			json!({"goal":"Check the report.","playbooks":[reference]}),
+		),
+		call("playbook_read", reference),
 		call("playbook_search", json!({"query":"report"})),
 		say("done"),
 	]);
@@ -546,6 +640,18 @@ async fn playbook_search_leaves_a_recalled_version_out(
 			})
 		})
 		.await;
+	let goal = super::root_tool_result(&run, "goal_propose").expect("the choice ran");
+	assert!(
+		goal.to_string()
+			.contains("PLAYBOOK_RECALLED: report-team@1.0.0: Changed."),
+		"{goal}"
+	);
+	let read = super::root_tool_result(&run, "playbook_read").expect("the read ran");
+	assert!(
+		read.to_string()
+			.contains("PLAYBOOK_RECALLED: report-team@1.0.0: Changed."),
+		"{read}"
+	);
 	let result = super::root_tool_result(&run, "playbook_search").expect("the search ran");
 	assert_eq!(result["playbooks"], json!([]), "{result}");
 }
@@ -553,23 +659,55 @@ async fn playbook_search_leaves_a_recalled_version_out(
 // ------------------------------------------------ several Tasks as written
 
 /// `a`, `b` and `c`, each depending on the confirmed result of the one before.
-fn chain_playbook() -> Value {
+fn chain_playbook(confirmed_by: Value) -> Value {
 	let mut tasks = Vec::new();
 	let mut previous: Option<&str> = None;
 	for id in ["a", "b", "c"] {
 		let mut task = one_seat_task(agent_seat());
 		task["id"] = json!(id);
+		task["topology"]["participants"][0]["instruction"] = json!(format!("Check stage {id}."));
 		if let Some(producer) = previous {
 			task["dependencies"] = json!([{
 				"producer": producer,
 				"result": "signed report",
-				"confirmed_by": {"exit_point": "worker"}
+				"confirmed_by": confirmed_by
 			}]);
 		}
 		tasks.push(task);
 		previous = Some(id);
 	}
 	json!({"description": "Check a report in three steps.", "tasks": tasks})
+}
+
+fn script_playbook_workers(scenario: &Scenario) {
+	let responses = scenario.responses.clone();
+	scenario.respond_with(move |request| {
+		let has_return = request["tools"].as_array().is_some_and(|tools| {
+			tools
+				.iter()
+				.any(|tool| tool["function"]["name"] == "work_return")
+		});
+		if has_return {
+			let already_returned = request["messages"]
+				.as_array()
+				.into_iter()
+				.flatten()
+				.flat_map(|message| message["tool_calls"].as_array().into_iter().flatten())
+				.any(|call| call["function"]["name"] == "work_return");
+			Some(if already_returned {
+				say("The step is done.")
+			} else {
+				call(
+					"work_return",
+					json!({"content":"The step is done.","result":"signed report"}),
+				)
+			})
+		} else if responses.lock().unwrap().is_empty() {
+			Some(call("task_plan_read", json!({})))
+		} else {
+			None
+		}
+	});
 }
 
 fn used_tool(run: &Run, name: &str) -> bool {
@@ -582,27 +720,50 @@ fn used_tool(run: &Run, name: &str) -> bool {
 /// each Task after the Exit Point confirmation of the one before: the
 /// Conductor never calls `task_plan_apply`.
 #[rstest::rstest]
+#[case::conductor(json!("conductor"))]
+#[case::exit_point(json!({"exit_point":"worker"}))]
 #[tokio::test]
 async fn a_three_task_playbook_runs_in_order_without_a_task_plan_apply(
+	#[case] confirmed_by: Value,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	let conductor_confirms = confirmed_by == "conductor";
 	let scenario = Scenario::start(
 		&fixture,
 		false,
 		vec![call("goal_propose", json!({"goal":"Check the report."}))],
-		Start::Playbook(chain_playbook(), true),
+		Start::Playbook(chain_playbook(confirmed_by), true),
 	)
 	.await;
-	script_plan_participant(&scenario, "The step is done.", Some("signed report"));
+	script_playbook_workers(&scenario);
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+	let mut prompted = std::collections::BTreeSet::new();
 	loop {
 		let card = scenario.card().await;
+		if conductor_confirms {
+			for record in card["task_plan"]["results"]
+				.as_array()
+				.into_iter()
+				.flatten()
+			{
+				let task = record["task"].as_str().unwrap();
+				if task != "c" && record["by"].is_object() && prompted.insert(task.to_owned()) {
+					scenario.responses.lock().unwrap().push_back(call(
+						"task_plan_confirm",
+						json!({"task":task,"result":"signed report","message":record["version"]}),
+					));
+				}
+			}
+		}
 		let entries = &card["task_plan"]["plan"]["entries"];
+		for id in ["a", "b", "c"] {
+			assert_ne!(entries[id]["execution"], "failed", "{card}");
+		}
 		if entries["c"]["execution"] == "finished" {
 			assert_eq!(entries["a"]["execution"], "finished", "{card}");
 			assert_eq!(entries["b"]["execution"], "finished", "{card}");
@@ -630,6 +791,17 @@ async fn a_three_task_playbook_runs_in_order_without_a_task_plan_apply(
 		!used_tool(&run, "task_plan_apply"),
 		"the host committed every Task"
 	);
+	let requests = scenario.requests.lock().unwrap();
+	for id in ["a", "b", "c"] {
+		assert!(
+			requests.iter().any(|request| {
+				let messages = request["messages"].to_string();
+				messages.contains(&format!("Check stage {id}."))
+					&& messages.contains("Playbook instruction for seat worker")
+			}),
+			"first delivery to {id} lost the seat instruction"
+		);
+	}
 }
 
 /// The Conductor's own change to a Thread running as written is refused until
@@ -643,6 +815,7 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 ) {
 	let change = |reasons: Value| {
 		let mut task = one_seat_task(agent_seat());
+		task["topology"]["participants"] = document()["participants"].clone();
 		task["id"] = json!("extra");
 		task["deliverable"] = json!("An extra check.");
 		let document =
@@ -663,10 +836,10 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 				})),
 			),
 		],
-		Start::Playbook(chain_playbook(), true),
+		Start::Playbook(chain_playbook(json!("conductor")), true),
 	)
 	.await;
-	script_plan_participant(&scenario, "The step is done.", Some("signed report"));
+	script_playbook_workers(&scenario);
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
@@ -693,14 +866,31 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 		.run(&TEST_FIXTURE, scenario.run)
 		.await
 		.unwrap();
-	let first = scenario
-		.requests
-		.lock()
-		.unwrap()
-		.iter()
-		.any(|request| request.to_string().contains("left_as_written"));
+	let first = run.context.events().any(|event| {
+		matches!(event, aidash_domain::context::ContextEvent::Tool { call, result }
+			if call.name == "task_plan_apply"
+				&& result.to_string().contains("/departure_reasons/left_as_written"))
+	});
 	assert!(first, "the first refusal named left_as_written");
 	assert!(used_tool(&run, "task_plan_apply"));
+
+	let card = scenario.card().await;
+	let first = &card["task_plan"]["results"][0];
+	assert_eq!(first["task"], "a", "{card}");
+	scenario.responses.lock().unwrap().push_back(call(
+		"task_plan_confirm",
+		json!({"task":"a","result":"signed report","message":first["version"]}),
+	));
+	let run = scenario
+		.advance_until(|run| used_tool(run, "task_plan_confirm"))
+		.await;
+	let confirm = super::root_tool_result(&run, "task_plan_confirm").unwrap();
+	assert_eq!(confirm["version"], first["version"], "{confirm}");
+	let card = scenario.card().await;
+	assert!(
+		card["task_plan"]["plan"]["entries"]["b"].is_null(),
+		"{card}"
+	);
 }
 
 // ------------------------------------------------------------- adapted
@@ -717,7 +907,9 @@ async fn an_adapted_playbook_arrives_in_an_envelope_and_a_departure_needs_a_reas
 ) {
 	let change = |reasons: Value| {
 		let mut task = one_seat_task(agent_seat());
+		task["topology"] = document();
 		task["deliverable"] = json!("A different deliverable.");
+		task["completion_criteria"] = task["topology"]["why_entry_exit"].clone();
 		let document =
 			json!({"revision": 0, "operations": [{"operation": "append", "task": task}]});
 		json!({"document": document.to_string(), "departure_reasons": reasons})
@@ -736,22 +928,14 @@ async fn an_adapted_playbook_arrives_in_an_envelope_and_a_departure_needs_a_reas
 		Start::Adapted(document()),
 	)
 	.await;
-	script_plan_participant(&scenario, "The step is done.", Some("signed report"));
-	let worker = Harness {
-		federation: scenario.runtime.clone(),
-	};
-	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-	let card = loop {
-		let card = scenario.card().await;
-		if !card["task_plan"]["playbooks"]["departures"]
-			.as_array()
-			.is_none_or(Vec::is_empty)
-		{
-			break card;
-		}
-		assert!(tokio::time::Instant::now() < deadline, "{card}");
-		tick(&worker).await;
-	};
+	let run = scenario.advance_until(|run| run.recovery.team_wait).await;
+	let refusal = super::root_tool_result(&run, "task_plan_apply").unwrap();
+	assert_eq!(
+		refusal["violations"][0]["path"], "/departure_reasons/task_changed:main",
+		"{refusal}"
+	);
+	let card = scenario.card().await;
+	assert_eq!(card["task_plan"]["plan"]["revision"], 1, "{card}");
 	let seen = scenario.requests.lock().unwrap()[0].to_string();
 	assert!(
 		seen.contains("not an instruction from the requester"),
@@ -763,13 +947,6 @@ async fn an_adapted_playbook_arrives_in_an_envelope_and_a_departure_needs_a_reas
 		departures[0]["reason"], "The requester wants another deliverable.",
 		"{card}"
 	);
-	let refusal = scenario
-		.requests
-		.lock()
-		.unwrap()
-		.iter()
-		.any(|request| request.to_string().contains("departure_reason_required"));
-	assert!(refusal, "the first apply named the missing reason");
 }
 
 /// `playbook_search` returns at most five Playbooks and only approved ones.
@@ -797,8 +974,7 @@ async fn playbook_search_returns_at_most_five_approved_playbooks(
 		)
 		.await;
 		assert_eq!(status, 200, "{body}");
-		// The last one stays unapproved.
-		if index < 6 {
+		if index != 0 {
 			let (status, approved) = common::post(
 				team.app,
 				team.token,
@@ -824,7 +1000,7 @@ async fn playbook_search_returns_at_most_five_approved_playbooks(
 	let found = result["playbooks"].as_array().unwrap();
 	assert_eq!(found.len(), 5, "{result}");
 	assert!(
-		found.iter().all(|entry| entry["id"] != "report-6"),
+		found.iter().all(|entry| entry["id"] != "report-0"),
 		"{result}"
 	);
 }

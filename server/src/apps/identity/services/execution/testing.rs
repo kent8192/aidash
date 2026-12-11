@@ -101,7 +101,10 @@ pub async fn start_conducted_handoff(
 			&run,
 			&task,
 			&document,
-			conductor::Handoff::Work(goal),
+			conductor::Handoff::Work {
+				goal,
+				seat_instructions: Default::default(),
+			},
 			&format!("test-handoff:{}", thread.id),
 		)
 		.await

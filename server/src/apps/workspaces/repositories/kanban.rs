@@ -650,7 +650,7 @@ async fn card(
 		closed_at: at,
 		closes_at,
 		capacity_wait,
-		playbooks: Some(playbooks),
+		playbooks,
 	}))
 }
 

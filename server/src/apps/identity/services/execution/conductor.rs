@@ -210,8 +210,8 @@ pub(crate) fn playbook_envelope(
 /// Taking over a Thread that runs as written: the Conductor must give
 /// `departure_reasons.left_as_written`, and from then on the Thread is adapted
 /// and the host commits nothing more (contract section 3).
-async fn take_over(access: &mut Access, thread: Uuid, input: &Value) -> Result<()> {
-	let reason = input["departure_reasons"]["left_as_written"]
+fn takeover_reason(input: &Value) -> Result<&str> {
+	input["departure_reasons"]["left_as_written"]
 		.as_str()
 		.map(str::trim)
 		.filter(|reason| !reason.is_empty() && reason.chars().count() <= 500)
@@ -220,18 +220,7 @@ async fn take_over(access: &mut Access, thread: Uuid, input: &Value) -> Result<(
 				"Give departure_reasons.left_as_written (1 to 500 characters) to change the plan of a Thread running as written."
 					.into(),
 			)
-		})?;
-	let PlaybookChoice::Chosen(mut record) = choice(access, thread).await? else {
-		return Ok(());
-	};
-	if record.r#use == aidash_domain::threads::playbooks::PlaybookUse::AsWritten {
-		record.r#use = aidash_domain::threads::playbooks::PlaybookUse::Adapted;
-		record
-			.reasons
-			.insert("left_as_written".into(), reason.to_owned());
-		write_playbooks(access, thread, &record).await?;
-	}
-	Ok(())
+		})
 }
 
 fn reference(text: &str) -> Option<EntityRef> {
@@ -932,10 +921,36 @@ impl WorkerAuthority {
 			let model = serde_json::from_value(dispatch["model"].clone())?;
 			let child = serde_json::from_value(dispatch["task_id"].clone())?;
 			if run.is_local(f.config.deployment.as_str()) {
+				let tenant = lease.identity.tenancy()?;
 				drop(lease);
-				let delegated = self
-					.delegate_selected(f, run, child, node, &nodes::executor(), Some(&model))
-					.await;
+				let delegated = if let Some(conductor) = dispatch.get("playbook_conductor") {
+					// This child belongs to the Root Conductor. The Participant
+					// confirmed a result in a different Thread.
+					let conductor = f
+						.store
+						.run(&tenant, serde_json::from_value(conductor.clone())?)
+						.await?;
+					let access = super::access_for_run(&f.store, &conductor.metadata(), true)
+						.await?
+						.ok_or(Error::Forbidden)?;
+					let authority = WorkerAuthority {
+						access: std::sync::Arc::new(tokio::sync::RwLock::new(access)),
+						remote: None,
+					};
+					authority
+						.delegate_selected(
+							f,
+							&conductor,
+							child,
+							node,
+							&nodes::executor(),
+							Some(&model),
+						)
+						.await
+				} else {
+					self.delegate_selected(f, run, child, node, &nodes::executor(), Some(&model))
+						.await
+				};
 				match delegated {
 					Err(
 						error @ (Error::NodeUnreachable { .. } | Error::RemoteExecutionRefused(_)),
@@ -1110,9 +1125,6 @@ async fn invoke(
 		if !chosen.is_empty() {
 			match &picked {
 				PlaybookChoice::None => {
-					for reference in &chosen {
-						approved_playbook(access, reference).await?;
-					}
 					choose_playbooks(
 						access,
 						run.thread_id,
@@ -1158,10 +1170,22 @@ async fn invoke(
 			return Ok(output);
 		}
 		if let Some(reference) = selected {
-			let (_, playbook) = approved_playbook(access, &reference).await?;
+			let (_, playbook) = playbook_document(access, &reference).await?;
 			let mut output = if let Some(document) = playbook.single_topology() {
 				let task = goals::task(&mut **access.tx, task.id, false).await?;
-				handoff_document(access, f, run, &task, &document, Handoff::Work(goal), key).await?
+				handoff_document(
+					access,
+					f,
+					run,
+					&task,
+					&document,
+					Handoff::Work {
+						goal,
+						seat_instructions: playbook.seat_instructions(&playbook.tasks[0].id),
+					},
+					key,
+				)
+				.await?
 			} else {
 				// The host commits the Playbook's Tasks itself, with no model
 				// call; this result wakes it in the same way a Task Plan apply
@@ -1173,11 +1197,6 @@ async fn invoke(
 		}
 		return Ok(json!({"goal":detail.goal}));
 	}
-	// A Conductor that changes a Thread running as written takes it over, and
-	// must say why. The Thread is adapted from then on.
-	if op == "topology_apply" && selected.is_some() {
-		take_over(access, run.thread_id, &input).await?;
-	}
 	if op != "topology_check" && task.goal.is_none() {
 		return Err(Error::Refused(
 			"Agree the Goal with the requester first.".into(),
@@ -1186,7 +1205,11 @@ async fn invoke(
 
 	match op {
 		"task_plan_apply" => return plan::apply(access, f, run, input, key).await,
-		"task_plan_read" => return plan::view(access, run.thread_id).await,
+		"task_plan_read" => {
+			return Ok(serde_json::to_value(
+				plan::view(access, run.thread_id).await?,
+			)?);
+		}
 		"task_plan_confirm" => return plan::confirm(access, f, run, input).await,
 		"task_plan_reject" => return plan::reject(access, run, input).await,
 		"task_plan_observe" => return plan::observe(access, run, input, key).await,
@@ -1224,7 +1247,24 @@ async fn invoke(
 		}
 	}
 
-	team_operation(access, f, run, &task, TeamCall::Tool(op), input, key).await
+	let takeover = if op == "topology_apply"
+		&& let PlaybookChoice::Chosen(mut record) = picked
+		&& record.as_written_item().is_some()
+	{
+		let reason = takeover_reason(&input)?.to_owned();
+		record.r#use = aidash_domain::threads::playbooks::PlaybookUse::Adapted;
+		record.reasons.insert("left_as_written".into(), reason);
+		Some(record)
+	} else {
+		None
+	};
+	let output = team_operation(access, f, run, &task, TeamCall::Tool(op), input, key).await?;
+	if output["revision"].is_number()
+		&& let Some(record) = takeover
+	{
+		write_playbooks(access, run.thread_id, &record).await?;
+	}
+	Ok(output)
 }
 
 async fn check_task_plan(
@@ -1251,10 +1291,14 @@ async fn check_task_plan(
 }
 
 pub(crate) enum Handoff<'a> {
-	Work(&'a str),
+	Work {
+		goal: &'a str,
+		seat_instructions: BTreeMap<String, String>,
+	},
 	Duty {
 		goal: &'a str,
 		script: Option<aidash_domain::duties::scripts::Role>,
+		seat_instructions: BTreeMap<String, String>,
 	},
 }
 
@@ -1274,7 +1318,15 @@ pub(crate) async fn handoff_document(
 		.transpose()?
 		== Some(serde_json::to_value(document)?);
 	if !matches {
-		let mut input = json!({"document":serde_json::to_string(document)?});
+		let seat_instructions = match &handoff {
+			Handoff::Work {
+				seat_instructions, ..
+			}
+			| Handoff::Duty {
+				seat_instructions, ..
+			} => seat_instructions,
+		};
+		let mut input = json!({"document":serde_json::to_string(document)?, "playbook_instructions":seat_instructions});
 		if let Some(state) = state {
 			input["revision"] = json!(state.revision);
 		}
@@ -1293,7 +1345,10 @@ pub(crate) async fn handoff_document(
 		}
 	}
 	let goal = match handoff {
-		Handoff::Work(goal) | Handoff::Duty { goal, script: None } => goal,
+		Handoff::Work { goal, .. }
+		| Handoff::Duty {
+			goal, script: None, ..
+		} => goal,
 		Handoff::Duty {
 			script: Some(_), ..
 		} => {
