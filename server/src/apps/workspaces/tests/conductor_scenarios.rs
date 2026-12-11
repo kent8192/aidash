@@ -178,7 +178,7 @@ fn star_team(spokes: &[&str], why: &str) -> Value {
 	json!({
 		"participants": participants,
 		"threads":threads,
-		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard"
+		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":why
 	})
 }
 
