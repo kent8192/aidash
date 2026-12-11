@@ -364,6 +364,48 @@ def sentry_cgroup(pid):
     return CGROUP_ROOT / hierarchy.lstrip('/')
 
 
+def pod_cgroup(sentry, pod_uid):
+    """The Sentry's pod-level ancestor, named after the Kubernetes Pod UID.
+
+    cgroup names use the UID with underscores (systemd escaping); the Sentry itself
+    sits in the container scope one level below.  Never return an ancestor outside
+    the configured cgroup root.
+    """
+    expected = 'pod' + str(uuid.UUID(pod_uid)).replace('-', '_') + '.slice'
+    for parent in (sentry, *sentry.parents):
+        if not parent.is_relative_to(CGROUP_ROOT):
+            break
+        if parent.name.endswith(expected):
+            return parent
+    raise ValueError('execution pod cgroup not found')
+
+
+def read_pod_usage(sentry, pod_uid):
+    """Read the host-side memory and CPU counters of the Pod from its cgroup."""
+    group = pod_cgroup(sentry, pod_uid)
+    memory_current = int((group / 'memory.current').read_text().strip())
+    peak = group / 'memory.peak'
+    memory_peak = int(peak.read_text().strip()) if peak.exists() else memory_current
+    maximum = (group / 'memory.max').read_text().strip()
+    usage = None
+    for line in (group / 'cpu.stat').read_text().splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == 'usage_usec':
+            usage = int(fields[1])
+            break
+    if usage is None or memory_current < 0:
+        raise ValueError('execution pod cgroup usage unavailable')
+    return {
+        'memory_current_bytes': memory_current,
+        'memory_peak_bytes': memory_peak,
+        'memory_limit_bytes': None if maximum == 'max' else int(maximum),
+        'cpu_usage_usec': usage,
+        # Informational: the Runner timestamps its own sample ring so a node
+        # clock skew cannot reorder samples.
+        'sampled_at': time.time(),
+    }
+
+
 def pid_counter(directory):
     """Read the local Sentry controller and its file identity together."""
     try:
@@ -685,6 +727,10 @@ def handle(request):
             # independently checked by the immutable admission probe.
             result['processes'] = request['processes']
             return result
+        if op == 'v2_usage':
+            if request.get('protocol') != 'aidash-runner/2':
+                raise ValueError('Execution Pod protocol required')
+            return read_pod_usage(sentry_cgroup(state['pid']), pod)
         if op == 'status':
             return {'status': state['status'], 'termination_confirmed':state['status']=='stopped'}
         if op == 'freeze':

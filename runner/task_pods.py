@@ -244,6 +244,14 @@ class TaskPods:
         self.controllers = {}
         self.pool_workers = set()
         self.deadlines = {}
+        # Reservation samples and shrink state live per Pod incarnation; the
+        # restart path rebuilds samples from the next guard reading.
+        self.reservation_samples = {}
+        self.reservation_state = {}
+        self.orphan_seen = {}
+        self.unready_seen = {}
+        self.orphans_deleted = 0
+        self.resize_blocked = {}
 
     def confirm(self, key, deadline):
         from execution_pod import stale_generation
@@ -313,6 +321,7 @@ class TaskPods:
             total['max_crashes_last_hour'] = max(total['max_crashes_last_hour'], sample['max_crashes_last_hour'])
             for field in ('sampled', 'over_memory'):
                 total[field] += sample[field]
+        total['orphans_deleted'] = self.orphans_deleted
         return total
 
     def request(self, task, path, body, dispatch):
@@ -565,22 +574,121 @@ class TaskPods:
 
         materialize(backend, guard, request, self.staging(backend.binding))
 
-    def renewals(self):
+    @staticmethod
+    def _placement_identity(pod):
+        """Parse the immutable placement annotation without trusting path components."""
+        raw = (pod.get('metadata', {}).get('annotations') or {}).get('aidash.run/task-placement')
+        if not isinstance(raw, str):
+            return None
+        try:
+            identity = json.loads(raw)
+        except ValueError:
+            return None
+        required = ('pod_id', 'pod_generation', 'task_id', 'task_generation',
+                    'scratch_space_id', 'layer_id')
+        if not isinstance(identity, dict) or any(key not in identity for key in required):
+            return None
+        try:
+            if str(UUID(identity['pod_id'])) != identity['pod_id']:
+                return None
+            if identity['task_id'] is not None and str(UUID(identity['task_id'])) != identity['task_id']:
+                return None
+            if str(UUID(identity['layer_id'])) != identity['layer_id']:
+                return None
+            if str(UUID(identity['scratch_space_id'])) != identity['scratch_space_id']:
+                return None
+        except (KeyError, ValueError, TypeError):
+            return None
+        return identity
+
+    def _bound_pod(self, pod):
+        """The local binding for a live Pod, when its marker still names this incarnation."""
+        identity = self._placement_identity(pod)
+        if identity is None:
+            return None, None
+        marker = self.root / identity['pod_id'] / 'placement.json'
+        try:
+            binding = json.loads(marker.read_bytes())
+        except (FileNotFoundError, OSError, ValueError):
+            return None, None
+        if pod_identity(binding) != pod_identity(identity):
+            return None, None
+        return binding, marker
+
+    @staticmethod
+    def _reservation_reading(pod):
+        from execution_pod import quantity_bytes
+        from task_pod_reservation import cpu_millis
+
+        requests = (pod.get('spec', {}).get('resources') or {}).get('requests')
+        if not isinstance(requests, dict):
+            return None
+        try:
+            return {
+                'cpu_millis': cpu_millis(requests['cpu']),
+                'memory_bytes': int(quantity_bytes(requests['memory'])),
+            }
+        except (KeyError, ValueError, TypeError):
+            return None
+
+    @staticmethod
+    def _capacity_reading(pod):
+        conditions = (pod.get('status', {}) or {}).get('conditions') or []
+        for condition in conditions:
+            if (condition.get('type') == 'PodScheduled' and condition.get('status') == 'False'
+                    and condition.get('reason') == 'Unschedulable'):
+                return 'unschedulable'
+        for condition in conditions:
+            if (condition.get('type') == 'PodResizePending' and condition.get('status') == 'True'
+                    and condition.get('reason') == 'Deferred'):
+                return 'resize_deferred'
+        return None
+
+    @staticmethod
+    def _evicted(pod):
+        status = pod.get('status', {}) or {}
+        if status.get('reason') == 'Evicted':
+            return True
+        for key in ('initContainerStatuses', 'containerStatuses'):
+            for container in status.get(key) or []:
+                terminated = (container.get('state') or {}).get('terminated') or {}
+                if terminated.get('reason') in ('OOMKilled', 'Evicted'):
+                    return True
+        return False
+
+    def renewals(self, live=None):
         """Generate a renewal only for the observed, non-terminating Pod incarnation."""
         import time
         from control import scratch_resource_name
 
-        live = self.runner.kube_json(['get', 'pods', '-l', 'aidash.run/task-layer', '-o', 'json'])
+        if live is None:
+            live = self.runner.kube_json(['get', 'pods', '-l', 'aidash.run/task-layer', '-o', 'json'])
+        items = [pod for pod in live.get('items', []) if isinstance(pod, dict)]
+        present = {pod.get('metadata', {}).get('name') for pod in items}
         rows = []
-        for pod in live['items']:
-            meta = pod['metadata']
-            if meta.get('deletionTimestamp') or pod.get('status', {}).get('phase') not in (
-                'Running',
-                'Pending',
-            ):
+        for pod in items:
+            meta = pod.get('metadata', {})
+            phase = pod.get('status', {}).get('phase')
+            if meta.get('deletionTimestamp'):
                 continue
-            identity = json.loads(meta['annotations']['aidash.run/task-placement'])
-            if meta['name'] != scratch_resource_name(allocation_key(identity)):
+            if phase not in ('Running', 'Pending'):
+                # A Pod the kubelet evicted or OOM-ended must still reach the
+                # server as a capacity wait (D10); the marker proves this
+                # incarnation owned it.
+                binding, _ = self._bound_pod(pod)
+                if binding is not None and phase in ('Failed', 'Succeeded') and self._evicted(pod):
+                    rows.append({
+                        'pod_id': binding['pod_id'],
+                        'generation': binding['pod_generation'],
+                        'ready': False,
+                        'ended': 'lost',
+                        'capacity': 'evicted',
+                    })
+                continue
+            identity = self._placement_identity(pod)
+            if identity is None:
+                continue
+            if meta.get('name') != scratch_resource_name(allocation_key(identity)):
                 continue
             marker = self.root / identity['pod_id'] / 'placement.json'
             if not marker.exists():
@@ -597,32 +705,268 @@ class TaskPods:
             if binding['task_id'] is None:
                 warm = marker.parent / allocation_key(binding) / 'pool-ready.json'
                 ready = warm.exists() and json.loads(warm.read_bytes()) == meta['uid']
-            rows.append(
-                {
-                    'pod_id': binding['pod_id'],
-                    'generation': binding['pod_generation'],
-                    'ready': ready,
-                }
-            )
+            row = {
+                'pod_id': binding['pod_id'],
+                'generation': binding['pod_generation'],
+                'ready': ready,
+            }
+            reservation = self._reservation_reading(pod)
+            if reservation is not None:
+                row['reservation'] = reservation
+            capacity = self._capacity_reading(pod)
+            if capacity is not None:
+                row['capacity'] = capacity
+            rows.append(row)
         for marker in self.root.glob('*/placement.json'):
             binding = json.loads(marker.read_bytes())
             journal = marker.parent / allocation_key(binding)
             stopped = journal / 'stopped.json'
             if stopped.is_file():
                 reason = json.loads(stopped.read_bytes()).get('reason')
-                rows.append(
-                    {
-                        'pod_id': binding['pod_id'],
-                        'generation': binding['pod_generation'],
-                        'ready': False,
-                        'ended': 'lost' if reason == 'pod_lost' else 'stopped',
-                    }
-                )
+                row = {
+                    'pod_id': binding['pod_id'],
+                    'generation': binding['pod_generation'],
+                    'ready': False,
+                    'ended': 'startup_failed' if reason == 'startup_failed'
+                             else 'lost' if reason in ('pod_lost', 'pod_oom', 'pod_evicted')
+                             else 'stopped',
+                }
+                if reason in ('pod_oom', 'pod_evicted'):
+                    row['capacity'] = 'evicted'
+                name = scratch_resource_name(allocation_key(binding))
+                if (row['ended'] != 'startup_failed' and 'capacity' not in row
+                        and name not in present):
+                    # D15: the server may release a lost row's Scratch Space
+                    # budget now that Kubernetes confirms the Pod is gone. A row
+                    # that carries an end reason or a capacity wait keeps it:
+                    # the server must record those before the Pod is released.
+                    row['gone'] = True
+                rows.append(row)
         return {
             'observed_at': int(time.time()),
             'pods': rows,
             'warm_pool_size': self.runner.execution_pods.config.get('warm_pool_size', 2),
         }
+
+    def service(self, live, now=None):
+        """Apply D13 (readiness deadline), D14 (orphans) and D4-D6 (resize) each tick."""
+        import time
+
+        now = time.time() if now is None else now
+        items = [pod for pod in live.get('items', []) if isinstance(pod, dict)]
+        self._sweep_orphans(items, now)
+        live_keys = set()
+        for pod in items:
+            meta = pod.get('metadata', {})
+            if meta.get('deletionTimestamp'):
+                continue
+            binding, _ = self._bound_pod(pod)
+            if binding is None:
+                continue
+            live_keys.add((binding['pod_id'], binding['pod_generation']))
+            try:
+                if self._startup_deadline(pod, binding, now):
+                    continue
+                self._resize(pod, binding, now)
+            except Exception as exc:
+                log.warning('Task Pod reservation service failed: ' + str(exc))
+        for table in (self.reservation_samples, self.reservation_state, self.resize_blocked):
+            for key in list(table):
+                if key not in live_keys:
+                    table.pop(key, None)
+
+    def _sweep_orphans(self, items, now):
+        """Delete a labelled Task Pod with neither a local marker nor a live lease (D14)."""
+        for pod in items:
+            meta = pod.get('metadata', {})
+            name = meta.get('name')
+            if not name or meta.get('deletionTimestamp'):
+                continue
+            binding, _ = self._bound_pod(pod)
+            key = (binding['pod_id'], binding['pod_generation']) if binding is not None else None
+            lease = self.deadlines.get(key, 0) if key is not None else 0
+            if binding is not None or lease > now:
+                self.orphan_seen.pop(name, None)
+                continue
+            first = self.orphan_seen.setdefault(name, now)
+            if now - first < 120:
+                continue
+            result = self.runner.kube(
+                ['delete', 'pod', name, '--ignore-not-found', '--wait=false'], check=False
+            )
+            if getattr(result, 'returncode', 1) == 0:
+                self.orphans_deleted += 1
+                self.orphan_seen.pop(name, None)
+                log.info('deleted orphan Task Pod ' + name)
+            # A refused delete stays subscribed; the next tick retries it.
+        return self.orphans_deleted
+
+    def _startup_deadline(self, pod, binding, now):
+        """A Pod Running five minutes without the bootstrap receipt is startup_failed (D13)."""
+        from control import scratch_resource_name
+
+        status = pod.get('status', {}) or {}
+        if status.get('phase') != 'Running':
+            self.unready_seen.pop((binding['pod_id'], binding['pod_generation']), None)
+            return False
+        conditions = status.get('conditions') or []
+        if any(c.get('type') == 'Ready' and c.get('status') == 'True' for c in conditions):
+            self.unready_seen.pop((binding['pod_id'], binding['pod_generation']), None)
+            return False
+        key = (binding['pod_id'], binding['pod_generation'])
+        # Count from the first unready observation, not only from startTime:
+        # startTime can precede a long image pull, and a Runner restart must not
+        # delete a bootstrap that just began.
+        started = self.unready_seen.setdefault(key, now)
+        observed_start = self._timestamp(status.get('startTime'))
+        if observed_start is not None:
+            started = max(started, observed_start)
+        if now - started < 300:
+            return False
+        controller = self.controller(binding)
+        if (controller.backend.root / 'stopped.json').exists():
+            return True
+        log.warning('Task Pod ran five minutes without the bootstrap receipt; deleting ' +
+                    scratch_resource_name(allocation_key(binding)))
+        controller.stop(allocation_key(binding), reason='startup_failed')
+        self.unready_seen.pop(key, None)
+        return True
+
+    @staticmethod
+    def _timestamp(value):
+        from datetime import datetime
+
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            return datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _reservation_policy(pod):
+        from task_pod_reservation import RESERVATION_FIELDS
+
+        raw = (pod.get('metadata', {}).get('annotations') or {}).get('aidash.run/task-reservation')
+        if not isinstance(raw, str):
+            return None
+        try:
+            policy = json.loads(raw)
+        except ValueError:
+            return None
+        if (not isinstance(policy, dict) or set(policy) != set(RESERVATION_FIELDS)
+                or any(type(policy[key]) is not int or policy[key] <= 0 for key in RESERVATION_FIELDS)):
+            return None
+        if (policy['floor_cpu_millis'] > policy['start_cpu_millis']
+                or policy['floor_memory_bytes'] > policy['start_memory_bytes']):
+            return None
+        return policy
+
+    def _reservation_journal(self, binding):
+        return self.root / binding['pod_id'] / allocation_key(binding) / 'reservation.json'
+
+    def _load_reservation_state(self, binding):
+        path = self._reservation_journal(binding)
+        try:
+            state = json.loads(path.read_bytes())
+        except (FileNotFoundError, OSError, ValueError):
+            return {}
+        return state if isinstance(state, dict) else {}
+
+    def _save_reservation_state(self, binding, state):
+        from runner_journal import save
+
+        path = self._reservation_journal(binding)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        save(path, state)
+
+    def _resize(self, pod, binding, now):
+        """One requests-only resize decision per Pod per tick (D4-D6)."""
+        from execution_pod import quantity_bytes
+        from task_pod_reservation import (
+            ReservationSamples, cpu_millis, cpu_quantity, decide,
+        )
+
+        spec = pod.get('spec', {}) or {}
+        resources = spec.get('resources') or {}
+        requests = resources.get('requests') or {}
+        limits = resources.get('limits') or {}
+        if not isinstance(requests, dict) or not isinstance(limits, dict):
+            return
+        try:
+            current_cpu = cpu_millis(requests['cpu'])
+            current_memory = int(quantity_bytes(requests['memory']))
+            capacity_cpu = cpu_millis(limits['cpu'])
+            capacity_memory = int(quantity_bytes(limits['memory']))
+        except (KeyError, ValueError, TypeError):
+            return
+        policy = self._reservation_policy(pod)
+        if policy is None:
+            return
+        status = pod.get('status', {}) or {}
+        execution = next(
+            (item for item in status.get('containerStatuses') or []
+             if item.get('name') == 'execution'), None
+        )
+        if not execution or 'running' not in (execution.get('state') or {}):
+            return
+        container_id = str(execution.get('containerID', '')).removeprefix('containerd://')
+        try:
+            epoch = int((pod.get('metadata', {}).get('annotations') or {}).get('aidash.run/epoch', '0'))
+        except (TypeError, ValueError):
+            return
+        if len(container_id) != 64 or epoch < 1:
+            return
+        key = (binding['pod_id'], binding['pod_generation'])
+        samples = self.reservation_samples.setdefault(key, ReservationSamples())
+        usage = self.runner.guard_pod_usage(pod, 'execution', container_id, epoch)
+        # Timestamp with the Runner clock: the guard runs on the node and its
+        # wall clock may differ by a few seconds, which would reorder samples.
+        samples.add(now, usage['memory_current_bytes'], usage['cpu_usage_usec'])
+        state = self.reservation_state.get(key)
+        if state is None:
+            state = self._load_reservation_state(binding)
+            self.reservation_state[key] = state
+        target = decide(
+            current_cpu_millis=current_cpu,
+            current_memory_bytes=current_memory,
+            capacity_cpu_millis=capacity_cpu,
+            capacity_memory_bytes=capacity_memory,
+            floor_cpu_millis=policy['floor_cpu_millis'],
+            floor_memory_bytes=policy['floor_memory_bytes'],
+            samples=samples,
+            now=now,
+            last_shrink_at=state.get('last_shrink_at'),
+        )
+        if target is None:
+            return
+        wanted = (target['cpu_millis'], target['memory_bytes'])
+        blocked = self.resize_blocked.get(key)
+        if blocked is not None and blocked[0] == wanted and now < blocked[1]:
+            return
+        patch = {'spec': {'resources': {'requests': {
+            'cpu': cpu_quantity(target['cpu_millis']),
+            'memory': str(target['memory_bytes']),
+        }}}}
+        name = pod.get('metadata', {}).get('name')
+        result = self.runner.kube(
+            ['patch', 'pod', name, '--subresource', 'resize', '--type=merge',
+             '-p', json.dumps(patch)], check=False
+        )
+        if getattr(result, 'returncode', 1) != 0:
+            detail = (getattr(result, 'stderr', b'') or b'').decode(errors='replace')[-500:]
+            self.resize_blocked[key] = (wanted, now + 300)
+            log.warning('Task Pod resize refused for %s: %s' % (name, detail))
+            return
+        self.resize_blocked.pop(key, None)
+        if target['shrank']:
+            state['last_shrink_at'] = now
+            self._save_reservation_state(binding, state)
+            log.info('Task Pod %s reservation shrank to %sm/%s bytes' % (
+                name, target['cpu_millis'], target['memory_bytes']))
+        else:
+            log.info('Task Pod %s reservation grew to %sm/%s bytes' % (
+                name, target['cpu_millis'], target['memory_bytes']))
 
     def start_monitor(self):
         import time
@@ -640,6 +984,20 @@ class TaskPods:
                     self.last_renewals = self.renewals()
                 except Exception as exc:
                     log.warning('Task Pod lease renewal failed: ' + str(exc))
+                time.sleep(max(0.1, 10 - (time.monotonic() - started)))
+
+        def reservation():
+            # Separate from lease renewal: a slow guard read or resize patch must
+            # not delay renewals past the server's 30-second lease.
+            while True:
+                started = time.monotonic()
+                try:
+                    live = self.runner.kube_json(
+                        ['get', 'pods', '-l', 'aidash.run/task-layer', '-o', 'json']
+                    )
+                    self.service(live)
+                except Exception as exc:
+                    log.warning('Task Pod reservation service failed: ' + str(exc))
                 time.sleep(max(0.1, 10 - (time.monotonic() - started)))
 
         def idle():
@@ -660,6 +1018,7 @@ class TaskPods:
                 time.sleep(30)
 
         Thread(target=monitor, name='task-pod-leases', daemon=True).start()
+        Thread(target=reservation, name='task-pod-reservation', daemon=True).start()
         Thread(target=idle, name='task-pod-idle', daemon=True).start()
 
 
