@@ -266,6 +266,8 @@ pub async fn set_peer_mapping(
 
 #[path = "administrator.rs"]
 mod administrator;
+#[allow(unused_imports)] // Most suites need only the bearer token.
+pub use administrator::issued_administrator;
 #[allow(unused_imports)]
 pub use administrator::{administrator_token, administrator_token_for_issuer};
 

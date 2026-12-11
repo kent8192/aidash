@@ -17,13 +17,15 @@ struct World {
 	receiver: Uuid,
 	subject: String,
 	administrator_token: String,
+	administrator_identity: Uuid,
 	_runtime: common::RuntimeFixture,
 }
 
 async fn world(fixture: common::ApplicationFixture) -> World {
 	let (f, _, _) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let administrator_token = common::administrator_token(&f.store.pool).await;
+	let administrator =
+		common::issued_administrator(&f.store.pool, "https://accounts.google.com").await;
 	let subject = common::tenant_token(&f.store, "acme").await;
 	common::tenant_root(&f, "other").await;
 	let acme = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
@@ -91,7 +93,8 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		run: run.id,
 		receiver: receiver.id,
 		subject,
-		administrator_token,
+		administrator_token: administrator.token,
+		administrator_identity: administrator.identity_id,
 		_runtime: fixture.runtime,
 	}
 }
@@ -370,7 +373,7 @@ async fn a_stop_pauses_replays_and_never_resumes(
 	.unwrap();
 	assert_eq!(
 		(actor.as_str(), identity, reason.as_str()),
-		("shared_bearer", None, "runaway spend")
+		("browser", Some(w.administrator_identity), "runaway spend")
 	);
 
 	// The Tenant resumes; the identical retry has no second effect.

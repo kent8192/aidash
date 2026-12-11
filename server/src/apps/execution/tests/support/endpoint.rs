@@ -9,7 +9,7 @@ mod administrator;
 #[path = "browser_context.rs"]
 mod browser_context;
 #[allow(unused_imports)]
-pub use administrator::administrator_token;
+pub use administrator::{administrator_identity, administrator_token};
 
 #[path = "settings.rs"]
 mod settings;

@@ -2562,9 +2562,10 @@ async fn tenant_administrator_confers_only_assignable_groups_and_is_audited(
 		.unwrap();
 	assert_eq!(approved.status(), 200);
 	let carol_mapping: Value = approved.json().await.unwrap();
+	let deployment_administrator = fixture_administrator(&f).await;
 	let snapshot: Value = browser()
 		.get(app.url("/api/authorization/acme"))
-		.bearer_auth(&fixture_administrator(&f).await.token)
+		.bearer_auth(&deployment_administrator.token)
 		.send()
 		.await
 		.unwrap()
@@ -2724,7 +2725,7 @@ async fn tenant_administrator_confers_only_assignable_groups_and_is_audited(
 			(
 				"registration.approve".into(),
 				"deployment_administrator".into(),
-				None,
+				Some(deployment_administrator.identity_id),
 				None
 			),
 			(
