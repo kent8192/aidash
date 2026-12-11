@@ -26,6 +26,10 @@ pub fn deployment_command_excluding(
 		"base_dir".into(),
 		toml::Value::String(directory.to_string_lossy().into_owned()),
 	);
+	defaults["core"].as_table_mut().unwrap().insert(
+		"secret_key".into(),
+		toml::Value::String("deployment-fixture-key-with-no-production-use".into()),
+	);
 	fs::write(
 		settings.join("base.toml"),
 		toml::to_string(&defaults).unwrap(),
@@ -64,10 +68,6 @@ pub fn deployment_command_excluding(
 		.env("PATH", std::env::var_os("PATH").unwrap_or_default())
 		.env("REINHARDT_SETTINGS_DIR", settings)
 		.env("REINHARDT_ENV", "container")
-		.env(
-			"REINHARDT_SECRET_KEY",
-			"deployment-fixture-key-with-no-production-use",
-		)
 		.env("AIDASH_BASE_DIR", directory)
 		.env("DATABASE_URL", database_url)
 		.env("AIDASH_DEPLOYMENT_ID", "aidash://manage-fixture")

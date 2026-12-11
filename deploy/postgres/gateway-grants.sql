@@ -3,6 +3,10 @@
 DO $grants$
 DECLARE g record;
 BEGIN
+  -- Historical replay can stop before the gateway schema was introduced.
+  IF to_regprocedure('public.aidash_lock_credential(uuid,text,boolean)') IS NULL THEN
+    RETURN;
+  END IF;
   FOR g IN SELECT * FROM (VALUES
     ('aidash_egress', 'SELECT', ARRAY['reinhardt_migrations','workload_egress_credentials','tenant_secrets','scratch_spaces','scratch_space_settings','scratch_space_members','tenant_deletions','node_deletions','egress_run_revocations','subnodes','authorization_remote_admissions','core_operations','registry','authorization_catalog','marketplace_plugin_recalls','agent_plugin_copies','authorization_execution','authorization_bundles','budgets','budget_lineage','threads']),
     ('aidash_egress', 'SELECT, UPDATE (pinned_version, scopes, access_expires_at, state, updated_at, revision)', ARRAY['oauth_connections']),
