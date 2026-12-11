@@ -90,7 +90,6 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 	assert_eq!(status, 200, "{admitted}");
 	let mine = admitted["operation_id"].clone();
 	p.poll_until(run.id, &mine, &["running"]).await;
-	worker.stop().await;
 	// Another Run's process in the same Pod.
 	let other = Uuid::new_v4().to_string();
 	p.runner.lock().commands.insert(
@@ -112,10 +111,8 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 		call("process_stop", json!({"operation_id":mine})),
 	]);
 
-	// The Pod transport refuses to send on an expired lease, so every stop
-	// carries a deadline later than this. With the capability worker stopped
-	// nothing renews the lease, and a loaded runner can outlast it before the
-	// assertions run.
+	// Keep the worker renewing the lease while the model drives the calls.
+	// The stop must carry a valid deadline for the running Pod.
 	let driven_at = chrono::Utc::now().timestamp();
 	let current = p.drive(run.id).await;
 
@@ -189,8 +186,7 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 			.all(|body| body["scratch_space_id"] == space.to_string())
 	);
 	assert_eq!(p.runner.lock().commands[&other].result["status"], "running");
-	// The worker, running again, then records the process's end.
-	let worker = CapabilityWorker::start(&p);
+	// The worker records the process's end.
 	let result = p.operation_until(&mine, "cancelled").await;
 	assert_eq!(result["termination_confirmed"], true, "{result}");
 	worker.stop().await;
