@@ -207,7 +207,7 @@ async fn missing_credentials_keep_the_existing_runtime_unavailable_error() {
 	let (_server, client, keys) = fixture().await;
 	std::fs::remove_file(keys.tls().directory.join("tls.key")).unwrap();
 	assert!(
-		matches!(client.request("GET","/v1/health",None).await,Err(Error::Conflict(message)) if message=="RUNTIME_UNAVAILABLE: runner credential unavailable")
+		matches!(client.request("GET","/v1/health",None).await,Err(Error::Conflict(message)) if message=="RUNTIME_UNAVAILABLE: Workload certificate unavailable")
 	);
 }
 #[rstest]
@@ -241,7 +241,7 @@ async fn the_configured_cluster_runner_requires_a_credential_before_connecting()
 
 #[tokio::test]
 async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
-	let (_server, client, _) = fixture().await;
+	let (_server, client, _keys) = fixture().await;
 	let request = CommandRequest {
 		operation_id: "op".into(),
 		scratch_space_id: "space-a".into(),

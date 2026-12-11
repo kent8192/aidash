@@ -121,6 +121,7 @@ default = ["cloud-adapters"]
 cloud-adapters = [
   "dep:aidash-runtime",
   "dep:async-nats",
+  "dep:tokio-rustls",
   "dep:hayro",
   "dep:rmcp",
 ]

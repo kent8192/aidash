@@ -41,9 +41,9 @@ pub(super) fn migration() -> Migration {
             table: "workload_egress_credentials".into(),
             constraint: Constraint::ForeignKey {
                 name: "workload_egress_credentials_space_id_fkey".into(),
-                columns: vec!["space_id".into()],
+                columns: vec!["tenant".into(), "space_id".into()],
                 referenced_table: "scratch_spaces".into(),
-                referenced_columns: vec!["id".into()],
+                referenced_columns: vec!["tenant".into(), "id".into()],
                 on_delete: ForeignKeyAction::Cascade,
                 on_update: ForeignKeyAction::NoAction,
                 deferrable: None,
@@ -53,9 +53,9 @@ pub(super) fn migration() -> Migration {
             table: "workload_egress_credentials".into(),
             constraint: Constraint::ForeignKey {
                 name: "workload_egress_credentials_run_id_fkey".into(),
-                columns: vec!["run_id".into()],
+                columns: vec!["tenant".into(), "run_id".into()],
                 referenced_table: "task_executions".into(),
-                referenced_columns: vec!["id".into()],
+                referenced_columns: vec!["tenant".into(), "id".into()],
                 on_delete: ForeignKeyAction::Cascade,
                 on_update: ForeignKeyAction::NoAction,
                 deferrable: None,

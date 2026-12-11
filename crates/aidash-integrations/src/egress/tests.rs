@@ -2277,6 +2277,7 @@ impl Observed {
 		let writer = logs.clone();
 		let subscriber = tracing_subscriber::fmt()
 			.with_max_level(tracing::Level::TRACE)
+			.with_ansi(false)
 			.with_writer(move || Writer(writer.clone()))
 			.finish();
 		let recorder = Box::leak(Box::new(
