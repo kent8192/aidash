@@ -495,6 +495,22 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 	assert!(budget_refused(&result), "{result:?}");
 	let result = rig.durable.check_active(&sibling, &credential).await;
 	assert!(budget_refused(&result), "{result:?}");
+
+	// Failure and cancellation withdraw command authority even when the
+	// previously completed Run would otherwise reach the Hard Limit check.
+	for phase in ["FAILED", "CANCELLED"] {
+		sqlx::query("UPDATE task_executions SET phase = $2 WHERE id = $1")
+			.bind(rig.run)
+			.bind(phase)
+			.execute(rig.pool())
+			.await
+			.unwrap();
+		let result = rig.durable.check_active(&rig.scope, &rig.credential).await;
+		assert!(
+			matches!(result, Err(aidash_application::Error::Forbidden)),
+			"{phase}: {result:?}"
+		);
+	}
 }
 
 /// A Sleep Hard Limit lets the Run wait for its Budget (ADR 0143), so egress

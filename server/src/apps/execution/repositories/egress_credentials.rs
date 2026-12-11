@@ -100,10 +100,12 @@ pub(super) async fn lookup(store: &Store, token: &str) -> Result<EgressCredentia
 			.map_err(reinhardt::core::exception::Error::from)?
 			.pop()
 			.is_some_and(|r| {
-				!matches!(
-					r.phase,
-					RunPhase::Completed | RunPhase::Failed | RunPhase::Cancelled
-				) && r.control != RunControl::Cancelled
+				// ADR 0148 lets Background processes keep the Run's command
+				// credential after normal completion. Runner deadlines and the
+				// gateway's Run revocation check still apply.
+				!matches!(r.phase, RunPhase::Failed | RunPhase::Cancelled)
+					&& r.control != RunControl::Cancelled
+					&& (r.phase != RunPhase::Completed || kind == RUN)
 			});
 		if !active {
 			return Err(Error::Forbidden);
