@@ -321,6 +321,8 @@ pub(crate) enum UnitChanges {
 	/// left reports a withdrawn source (revoked or expired Research, a removed
 	/// Journal range, message, Run or publication).
 	Forgive,
+	/// Follow a Built-in Memory fact's sources as a reader of derived content.
+	SourcesOnly,
 }
 
 pub(super) async fn drive_file_origin(
@@ -332,6 +334,32 @@ pub(super) async fn drive_file_origin(
 	let node = access.thread_node(thread).await?;
 	let (origin, _) = crate::apps::drives::repository::memory_file(access, &node, file).await?;
 	Ok(origin)
+}
+
+/// The existing Run provenance under the reader's authority, without opening
+/// the Run's memory bank. The caller checks the source Thread.
+pub(super) async fn run_source(lease: &mut Lease<'_>, thread: Uuid, id: Uuid) -> Result<()> {
+	let run: aidash_domain::RunMetadata = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.lock(LockType::KeyShare)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **lease.tx())
+	.await?
+	.ok_or_else(|| Error::Conflict("memory Run source removed".into()))?;
+	let access = lease.access().ok_or(Error::Forbidden)?;
+	use aidash_application::ports::authorization::visibility::provenance::ReadProvenanceScope;
+	let base = crate::bootstrap::run_visibility_scope(access)
+		.run_dependency_visible(&run)
+		.await?;
+	if !base || !Box::pin(access.run_reads_visible(id)).await? {
+		return Err(Error::Forbidden);
+	}
+	Ok(())
 }
 
 /// [`current_in_reader`] with a choice of how changed Units count.
@@ -633,63 +661,67 @@ pub(crate) fn sources_in_reader<'a>(
 						{
 							return Err(Error::Forbidden);
 						}
-						// A Run can carry an admitted unit into extracted candidates or
-						// later memory. Preserve this exact dependency for Deployment Administrator
-						// maintenance as well as subject disclosure, within the same
-						// traversal budget and ancestry (no recursive budget reset).
-						let reads = native::query(
-							&Query::select()
-								.columns(
-									["unit_id", "revision", "source_references"].map(Alias::new),
-								)
-								.from(Alias::new("memory_run_reads"))
-								.and_where(Expr::col("run_id").eq(Expr::value(id)))
-								.limit(max_visits as u64 + 1)
-								.lock(LockType::Share)
-								.to_string(PostgresQueryBuilder),
-						)
-						.fetch_all(&mut **lease.tx())
-						.await?;
-						if reads.len() > max_visits {
-							return Err(Error::Invalid(
-								"Run memory support exceeds its bound".into(),
-							));
-						}
-						if !reads.is_empty() {
-							let binding = super::bindings::load(&mut **lease.tx(), &run.metadata())
-								.await?
-								.ok_or(Error::Forbidden)?;
-							authorize(lease, &binding.bank, "memory.read").await?;
-						}
-						for read in reads {
-							if forgive
-								&& let Some(snapshot) = read.try_get::<Option<
-									super::memory_reads::ReadSources,
-								>>("source_references")?
-							{
-								if snapshot.bank.thread != thread {
-									return Err(Error::Forbidden);
-								}
-								authorize(lease, &snapshot.bank, "memory.read").await?;
-								pending.extend(
-									snapshot
-										.evidence
-										.into_iter()
-										.map(|source| (source, ancestry.clone())),
-								);
-								continue;
+						if changes != UnitChanges::SourcesOnly {
+							// A Run can carry an admitted unit into extracted candidates or
+							// later memory. Preserve this exact dependency for Deployment Administrator
+							// maintenance as well as subject disclosure, within the same
+							// traversal budget and ancestry (no recursive budget reset).
+							let reads = native::query(
+								&Query::select()
+									.columns(
+										["unit_id", "revision", "source_references"]
+											.map(Alias::new),
+									)
+									.from(Alias::new("memory_run_reads"))
+									.and_where(Expr::col("run_id").eq(Expr::value(id)))
+									.limit(max_visits as u64 + 1)
+									.lock(LockType::Share)
+									.to_string(PostgresQueryBuilder),
+							)
+							.fetch_all(&mut **lease.tx())
+							.await?;
+							if reads.len() > max_visits {
+								return Err(Error::Invalid(
+									"Run memory support exceeds its bound".into(),
+								));
 							}
-							let unit = load(lease, read.try_get("unit_id")?, false)
-								.await?
-								.ok_or(Error::Forbidden)?;
-							pending.push_back((
-								Evidence::Unit {
-									bank: unit.bank,
-									id: unit.id,
-									revision: read.try_get("revision")?,
-								},
-								ancestry.clone(),
-							));
+							if !reads.is_empty() {
+								let binding =
+									super::bindings::load(&mut **lease.tx(), &run.metadata())
+										.await?
+										.ok_or(Error::Forbidden)?;
+								authorize(lease, &binding.bank, "memory.read").await?;
+							}
+							for read in reads {
+								if forgive
+									&& let Some(snapshot) = read.try_get::<Option<
+										super::memory_reads::ReadSources,
+									>>("source_references")?
+								{
+									if snapshot.bank.thread != thread {
+										return Err(Error::Forbidden);
+									}
+									authorize(lease, &snapshot.bank, "memory.read").await?;
+									pending.extend(
+										snapshot
+											.evidence
+											.into_iter()
+											.map(|source| (source, ancestry.clone())),
+									);
+									continue;
+								}
+								let unit = load(lease, read.try_get("unit_id")?, false)
+									.await?
+									.ok_or(Error::Forbidden)?;
+								pending.push_back((
+									Evidence::Unit {
+										bank: unit.bank,
+										id: unit.id,
+										revision: read.try_get("revision")?,
+									},
+									ancestry.clone(),
+								));
+							}
 						}
 						let effects = native::query(
 							&Query::select()
@@ -713,7 +745,9 @@ pub(crate) fn sources_in_reader<'a>(
 									.into(),
 							));
 						}
-						if let Some(access) = lease.access()
+						if changes == UnitChanges::SourcesOnly {
+							Box::pin(run_source(lease, thread, id)).await?;
+						} else if let Some(access) = lease.access()
 							&& !access.run_visible(&run).await?
 						{
 							return Err(Error::Forbidden);

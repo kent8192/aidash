@@ -816,6 +816,26 @@ pub(crate) struct MemoryFileOrigin {
 	pub run_id: Option<Uuid>,
 }
 
+/// A threadless source is resolved by its recorded Drive.
+pub(crate) async fn memory_file_by_id(
+	access: &mut Access,
+	proof: &drive::FileEvidence,
+) -> Result<()> {
+	let node: String = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("node"))
+			.from(Alias::new("drives"))
+			.and_where(col("tenant").eq(Expr::value(access.identity.tenant.as_str())))
+			.and_where(col("id").eq(Expr::value(proof.drive_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?
+	.ok_or_else(|| Error::Conflict("memory Drive source removed".into()))?;
+	memory_file(access, &NodeName::parse(&node)?, proof).await?;
+	Ok(())
+}
+
 /// Resolve a retained snapshot member and recheck the original producer's sources.
 pub(crate) async fn memory_file(
 	access: &mut Access,

@@ -407,3 +407,239 @@ async fn a_rejected_record_moves_the_lock_epoch_of_its_transaction() {
 	);
 	assert_eq!(tx.lock_epoch(), 1);
 }
+
+/// The same memory check the read walk uses for a reader of derived content.
+async fn walk_cause(
+	store: &Store,
+	actor: &Actor,
+	thread: Uuid,
+	run: Uuid,
+) -> (
+	Option<Failure>,
+	Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause>,
+) {
+	let mut lease = Lease::begin(store, actor, thread).await.unwrap();
+	let result = walk_invalidity(&mut lease, run).await;
+	let cause = lease.access().and_then(|access| access.memory_cause);
+	(lease.finish(result).await.unwrap(), cause)
+}
+
+/// #1449: a reader that only depends on what a Run recalled judges each Built-in Memory fact by
+/// its sources. The recall rule (same Agent, Tenant scope, Duty) still decides the Run's own
+/// recall, so the same fact is refused to `recall` and passes the walk.
+#[rstest]
+#[case::same_thread(true, false, false, false)]
+#[case::readable_other_thread(false, false, false, false)]
+#[case::unreadable_other_thread(false, true, false, false)]
+#[case::redacted_other_thread(false, true, true, false)]
+#[case::unreadable_journal_dependency(false, false, false, true)]
+#[tokio::test]
+async fn a_consumer_judges_a_recalled_fact_by_its_sources(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+	#[case] same_thread: bool,
+	#[case] deny_thread: bool,
+	#[case] redact_thread: bool,
+	#[case] deny_journal_read: bool,
+) {
+	// Arrange
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let other = store
+		.create_thread(
+			&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+			"alice",
+			"Other",
+		)
+		.await
+		.unwrap()
+		.id;
+	let provider = aidash_domain::registry::bindings::memory_defaults::MEMORY_ID;
+	let source_thread = if same_thread { thread } else { other };
+	let source_bank = memory::create_participant(
+		&store,
+		&administrator(&store).await,
+		source_thread,
+		memory::CreateParticipant {
+			agent: reference("a"),
+		},
+	)
+	.await
+	.unwrap()
+	.bank;
+	let provenance = bound_run(&store, &source_bank, provider, None).await;
+	let id = Uuid::now_v7();
+	memory::mutate(
+		&store,
+		&administrator(&store).await,
+		mutation(
+			&source_bank,
+			Change::Add {
+				id,
+				content: Content {
+					evidence: vec![journal_range(&store, provenance).await],
+					..content("Rotate the signing key every quarter.")
+				},
+			},
+		),
+	)
+	.await
+	.unwrap();
+	// The member Run recalled that fact while working in the first Thread.
+	let own_bank = if same_thread {
+		source_bank.clone()
+	} else {
+		memory::create_participant(
+			&store,
+			&administrator(&store).await,
+			thread,
+			memory::CreateParticipant {
+				agent: reference("a"),
+			},
+		)
+		.await
+		.unwrap()
+		.bank
+	};
+	let (member, actor) = reader(&store, &own_bank, id, provider).await;
+	if !same_thread {
+		assert_eq!(
+			cause(&store, &actor, thread, member).await,
+			Some(Failure::Authority)
+		);
+	}
+	// The Conductor read a member's published Message. Record the same journal
+	// edges the output and read paths record, then use the handoff service.
+	use crate::apps::identity::models::AuthorizationRunRead;
+	let conductor = bound_run(&store, &own_bank, provider, None).await;
+	let tenancy = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let mut tx = store.pool.begin(&tenancy).await.unwrap();
+	let message = store
+		.message_in(&mut tx, thread, "member", "Work returned", None)
+		.await
+		.unwrap();
+	let output = Query::select()
+		.expr(Expr::value(member))
+		.expr(Expr::value(thread))
+		.expr(Expr::value("message"))
+		.expr(Expr::value(message.id))
+		.expr(Expr::value("acme"))
+		.to_owned();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("authorization_run_outputs"))
+			.columns(
+				[
+					"run_id",
+					"thread_id",
+					"resource_kind",
+					"resource_id",
+					"tenant",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(output)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	AuthorizationRunRead::record_sources(
+		&mut *tx,
+		conductor,
+		thread,
+		&[("message".into(), message.id)],
+	)
+	.await
+	.unwrap();
+	let journal_input = store
+		.message_in(&mut tx, source_thread, "alice", "Request", None)
+		.await
+		.unwrap();
+	AuthorizationRunRead::record_sources(
+		&mut *tx,
+		provenance,
+		source_thread,
+		&[("message".into(), journal_input.id)],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let node = aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme");
+	let recipient = aidash_domain::qualified_agent(&node, "b", "1.0.0");
+	let node_name = aidash_domain::nodes::NodeName::derived("acme");
+	let mut policy = json!({"tenant":"acme","subjects":{
+		"alice":{"kind":"user"},(recipient.as_str()):{"kind":"agent","node":node_name}
+	},"policies":[
+		{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},
+		{"id":"private-bank","effect":"deny","subjects":{"ids":[recipient]},"actions":["memory.read"],"resources":{"kinds":["*"]}}
+	]});
+	let policies = policy["policies"].as_array_mut().unwrap();
+	if deny_thread {
+		let subjects = if redact_thread {
+			json!({"any":true})
+		} else {
+			json!({"ids":[recipient]})
+		};
+		policies.push(
+			json!({"id":"hide-thread","effect":"deny","subjects":subjects,
+			"actions":["thread.read"],"resources":{"kinds":["thread"],"ids":[other]}}),
+		);
+	}
+	if deny_journal_read {
+		policies.push(
+			json!({"id":"hide-journal-input","effect":"deny","subjects":{"ids":[recipient]},
+			"actions":["message.read"],"resources":{"kinds":["message"],"ids":[journal_input.id]}}),
+		);
+	}
+	Authorization {
+		pool: store.pool.clone(),
+	}
+	.replace(
+		"acme",
+		2,
+		serde_json::from_value(policy).unwrap(),
+		"deployment_administrator",
+	)
+	.await
+	.unwrap();
+	let recalled = walk_cause(&store, &actor, thread, member).await;
+	assert_eq!(recalled, (
+		redact_thread.then_some(Failure::Authority),
+		redact_thread.then_some(aidash_application::ports::authorization::visibility::provenance::MemoryCause::Thread(other)),
+	));
+
+	let conductor = store.run(&tenancy, conductor).await.unwrap().metadata();
+	let task = store.task(&tenancy, conductor.task_id).await.unwrap();
+	let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
+	let access = lease.access().unwrap();
+	access.read_run = Some(conductor.id);
+	let result = crate::authorization::execution::conductor::require_handoff_reads(
+		access,
+		&conductor,
+		&reference("b"),
+		&node.to_string(),
+		&task,
+	)
+	.await;
+	if deny_thread || deny_journal_read {
+		let source = if redact_thread {
+			"another Thread".to_owned()
+		} else {
+			format!("Thread `{other}`")
+		};
+		let Err(Error::Refused(message)) = result else {
+			panic!("expected handoff refusal, got {result:?}");
+		};
+		assert_eq!(
+			message,
+			format!(
+				"Cannot hand work to b@1.0.0: the recipient cannot read a Built-in Memory fact that member Run `{member}` recalled (its source: {source}). This recipient can never be handed work in this Run: choose a recipient that does not refuse, or finish and report."
+			)
+		);
+	} else {
+		result.unwrap();
+	}
+	lease.finish(Ok(())).await.unwrap();
+}
