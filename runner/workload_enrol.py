@@ -127,7 +127,7 @@ def run(config, child_args):
                     child_env = os.environ.copy()
                     if role == 'egress-gateway':
                         child_env.setdefault('AIDASH_SECRET_ATTACHER_HOST', config['host'])
-                    if role in {'preview-gateway', 'egress-gateway'}:
+                    if role in {'preview-gateway', 'egress-gateway', 'memory-recovery'}:
                         # These processes expose no API session or transaction issuer.
                         child_env['REINHARDT_SECRET_KEY'] = secrets.token_hex(32)
                     child = subprocess.Popen(child_args, env=child_env)

@@ -175,9 +175,9 @@ async fn scheduled_backup_revalidates_subject_authority_with_the_actual_read_onl
 		receipt.complete,
 		"Subject-origin authority checks must not require audit writes under the read-only Job login"
 	);
-	// Start the actual command with only the maintenance credentials and public
-	// settings, as a CronJob does. No serving Node token or session secret is inherited.
-	use sqlx::ConnectOptions as _;
+	// A CronJob gets its own key from Workload enrolment and uses the
+	// maintenance login's certificate.
+	let database_url = crate::native_database::with_login(&database.url, "aidash_memory_recovery");
 	let settings = tempfile::tempdir().unwrap();
 	std::fs::write(
 		settings.path().join("base.toml"),
@@ -197,9 +197,10 @@ async fn scheduled_backup_revalidates_subject_authority_with_the_actual_read_onl
 			.env("REINHARDT_SETTINGS_DIR", settings.path())
 			.env("TOKIO_WORKER_THREADS", "2")
 			.env(
-				"DATABASE_URL",
-				job.pool.connect_options().to_url_lossy().as_str(),
+				"REINHARDT_SECRET_KEY",
+				format!("memory-recovery-fixture-{}", Uuid::new_v4()),
 			)
+			.env("DATABASE_URL", &database_url)
 			.env("AIDASH_DEPLOYMENT_ID", job.deployment.as_str());
 		if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
 			command.env("LLVM_PROFILE_FILE", profile);
