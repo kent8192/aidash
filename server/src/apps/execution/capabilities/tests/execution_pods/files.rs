@@ -338,11 +338,16 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 				"id":attachment,"idempotency_key":Uuid::new_v4(),"path":path
 			}),
 		)]);
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 		while !p.runner.lock().files.contains_key(&path) {
-			assert!(
-				tokio::time::Instant::now() < deadline,
-				"The hub did not import {filename}."
-			);
+			if tokio::time::Instant::now() >= deadline {
+				let run = p.f.store.run(&TEST_FIXTURE, hub_run).await.unwrap();
+				panic!(
+					"The hub did not import {filename}. Phase: {:?}. Last tool: {:?}",
+					run.phase(),
+					tool_results(&run).last()
+				);
+			}
 			if !harness.worker_once().await.unwrap() {
 				tokio::time::sleep(Duration::from_millis(30)).await;
 			}

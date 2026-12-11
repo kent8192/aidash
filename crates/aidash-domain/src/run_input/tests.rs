@@ -30,6 +30,7 @@ fn only_the_bound_delivery_can_replay_a_message_from_another_thread() {
 	message.idempotency_key = Some(input.idempotency_key.clone());
 	assert!(!input.binds_message(thread, &message));
 	input.is_data = true;
+	assert!(input.is_thread_record());
 	assert!(input.binds_message(thread, &message));
 	message.idempotency_key = Some("other message key".into());
 	assert!(!input.binds_message(thread, &message));
@@ -37,6 +38,7 @@ fn only_the_bound_delivery_can_replay_a_message_from_another_thread() {
 	input.idempotency_key = format!("{CONFIRMED_PLAN_INPUT_PREFIX}{}", Uuid::new_v4());
 	assert!(!input.binds_message(thread, &message));
 	input.idempotency_key = format!("{CONFIRMED_PLAN_INPUT_PREFIX}{}", message.id);
+	assert!(input.is_thread_record());
 	assert!(input.binds_message(thread, &message));
 	input.message_id = Some(Uuid::new_v4());
 	assert!(!input.binds_message(thread, &message));

@@ -49,6 +49,27 @@ impl RunInput {
 			|| self.idempotency_key.starts_with(THREAD_CONTINUATION_PREFIX)
 	}
 
+	/// The existing Thread record keeps its attachments for explicit reads.
+	pub fn is_thread_record(&self) -> bool {
+		self.is_channel_message() || self.is_file_exchange() || self.is_confirmed_plan_input()
+	}
+
+	fn is_file_exchange(&self) -> bool {
+		self.is_data
+			&& self.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)
+			&& self.idempotency_key.ends_with(TEAM_FILE_EXCHANGE_SUFFIX)
+	}
+
+	fn is_confirmed_plan_input(&self) -> bool {
+		self.is_data
+			&& self
+				.idempotency_key
+				.starts_with(CONFIRMED_PLAN_INPUT_PREFIX)
+			&& self.message_id.is_some_and(|message| {
+				self.idempotency_key == format!("{CONFIRMED_PLAN_INPUT_PREFIX}{message}")
+			})
+	}
+
 	/// Match a message returned by the authorized Home read to this input. An
 	/// explicitly delivered result or file exchange keeps its source Thread.
 	pub fn binds_message(&self, run_thread: Uuid, message: &crate::Message) -> bool {
@@ -58,12 +79,9 @@ impl RunInput {
 		if message.thread_id == run_thread {
 			return true;
 		}
-		let key = self.idempotency_key.as_str();
-		self.is_data
-			&& (key == format!("{CONFIRMED_PLAN_INPUT_PREFIX}{}", message.id)
-				|| key.starts_with(TEAM_NOTICE_PREFIX)
-					&& key.ends_with(TEAM_FILE_EXCHANGE_SUFFIX)
-					&& message.idempotency_key.as_deref() == Some(key))
+		self.is_confirmed_plan_input()
+			|| (self.is_file_exchange()
+				&& message.idempotency_key.as_deref() == Some(self.idempotency_key.as_str()))
 	}
 }
 
