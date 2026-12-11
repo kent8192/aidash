@@ -177,7 +177,14 @@ pub async fn validate_references(
 	};
 	for (reference, kind) in memory_references {
 		let referenced = scope.definition(&reference.id, &reference.version).await?;
-		if referenced.kind != kind || referenced.installation.is_some() {
+		// Memory role references need a Tenant Registry row. The built-in
+		// Memory and its internal roles are available only as declarations.
+		let declared_only = aidash_domain::registry::bindings::memory_defaults::definition(
+			&reference.id,
+			&reference.version,
+		)?
+		.is_some();
+		if referenced.kind != kind || referenced.installation.is_some() || declared_only {
 			return Err(Error::Invalid(format!(
 				"memory role {} requires an immutable local {kind} definition",
 				reference.id

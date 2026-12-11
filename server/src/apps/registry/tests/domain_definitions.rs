@@ -464,12 +464,25 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 	.await;
 	for source in [
 		json!({"scope": "thread", "memory": {"id": "aidash.memory", "version": "1.0.0"}, "max_tokens": 0}),
-		json!({"scope": "thread", "memory": {"id": "aidash.memory", "version": "latest"}, "max_tokens": 1000}),
+		json!({"scope": "thread", "memory": {"id": "aidash.memory", "version": "1.invalid.0"}, "max_tokens": 1000}),
 	] {
 		refused(
 			&registrar,
 			&definition("source", "domain-source-invalid", "1.0.0", source),
 			"memory source requires a versioned provider and positive context cap",
+		)
+		.await;
+	}
+	for version in ["1.0.0", "latest"] {
+		refused(
+			&registrar,
+			&definition(
+				"source",
+				"domain-source-invalid",
+				"1.0.0",
+				json!({"scope": "thread", "memory": {"id": "aidash.memory", "version": version}, "max_tokens": 1000}),
+			),
+			"memory role aidash.memory requires an immutable local memory definition",
 		)
 		.await;
 	}
