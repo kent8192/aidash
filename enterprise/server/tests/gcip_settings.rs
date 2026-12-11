@@ -4,7 +4,39 @@
 
 //! The managed GCIP settings that Cloud Environments write reach the
 //! Enterprise sign-in, which refuses invalid ones before connecting to anything.
-use std::process::Command;
+use std::{
+	path::Path,
+	process::{Command, Output},
+};
+
+#[path = "../../../server/src/apps/execution/tests/support/process_authority.rs"]
+mod process_authority;
+#[path = "../../../server/src/apps/execution/tests/support/workload_pki.rs"]
+mod workload_pki;
+
+fn serve(settings: &Path, managed: &Path) -> Output {
+	let certificates = workload_pki::provision();
+	let database_url = workload_pki::database_url(
+		"postgres://127.0.0.1:1/unreachable".parse().unwrap(),
+		certificates.path(),
+		"aidash_server",
+	);
+	Command::new(env!("CARGO_BIN_EXE_aidash"))
+		.arg("serve")
+		.env_clear()
+		.env("REINHARDT_ENV", "local")
+		.env("REINHARDT_SETTINGS_DIR", settings)
+		.env("AIDASH_GCIP_SETTINGS", managed)
+		.env(
+			"AIDASH_PROVIDER_FINGERPRINT_KEY",
+			"gcip-fixture-fingerprint-key-of-32-bytes",
+		)
+		.env("AIDASH_PROVIDER_STORE_MASTER_KEY", "1f".repeat(32))
+		.envs(process_authority::environment(&database_url, settings))
+		.env("DATABASE_URL", database_url)
+		.output()
+		.unwrap()
+}
 
 #[test]
 fn managed_gcip_settings_are_validated_at_startup() {
@@ -31,20 +63,7 @@ fn managed_gcip_settings_are_validated_at_startup() {
 	)
 	.unwrap();
 	// Act
-	let output = Command::new(env!("CARGO_BIN_EXE_aidash"))
-		.arg("serve")
-		.env_clear()
-		.env("REINHARDT_ENV", "local")
-		.env("REINHARDT_SETTINGS_DIR", settings.path())
-		.env("AIDASH_GCIP_SETTINGS", &managed)
-		.env(
-			"AIDASH_PROVIDER_FINGERPRINT_KEY",
-			"gcip-fixture-fingerprint-key-of-32-bytes",
-		)
-		.env("AIDASH_PROVIDER_STORE_MASTER_KEY", "1f".repeat(32))
-		.env("DATABASE_URL", "postgres://aidash@127.0.0.1:1/unreachable")
-		.output()
-		.unwrap();
+	let output = serve(settings.path(), &managed);
 	// Assert
 	let stderr = String::from_utf8_lossy(&output.stderr);
 	assert!(!output.status.success());
@@ -112,20 +131,7 @@ fn managed_direct_gcip_cannot_be_combined_with_another_sign_in(
 		.unwrap(),
 	)
 	.unwrap();
-	let output = Command::new(env!("CARGO_BIN_EXE_aidash"))
-		.arg("serve")
-		.env_clear()
-		.env("REINHARDT_ENV", "local")
-		.env("REINHARDT_SETTINGS_DIR", directory.path())
-		.env("AIDASH_GCIP_SETTINGS", managed)
-		.env(
-			"AIDASH_PROVIDER_FINGERPRINT_KEY",
-			"gcip-fixture-fingerprint-key-of-32-bytes",
-		)
-		.env("AIDASH_PROVIDER_STORE_MASTER_KEY", "1f".repeat(32))
-		.env("DATABASE_URL", "postgres://fixture@127.0.0.1:1/unreachable")
-		.output()
-		.unwrap();
+	let output = serve(directory.path(), &managed);
 	let stderr = String::from_utf8_lossy(&output.stderr);
 	assert!(!output.status.success());
 	assert!(stderr.contains(refusal), "{stderr}");

@@ -728,12 +728,11 @@ fn conducted_goal_can_omit_the_topology_but_cannot_name_an_empty_one() {
 	] {
 		super::check_call_arguments("test", &schema, &input).unwrap();
 	}
-	for input in [json!({"goal":"Publish the report","saved_topology":{"id":"","version":""}})] {
-		assert!(matches!(
-			super::check_call_arguments("test", &schema, &input),
-			Err(Error::Invalid(_))
-		));
-	}
+	let input = json!({"goal":"Publish the report","saved_topology":{"id":"","version":""}});
+	assert!(matches!(
+		super::check_call_arguments("test", &schema, &input),
+		Err(Error::Invalid(_))
+	));
 }
 
 #[test]
