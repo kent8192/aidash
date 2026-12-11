@@ -1961,8 +1961,7 @@ impl<'a> Executor<'a> {
 					let record = home.read_record("message", &id.to_string()).await?;
 					let cited = cited_versions(&record);
 					let message: Message = serde_json::from_value(record)?;
-					if message.thread_id != run.thread_id || message.content != input.content
-					{
+					if !input.binds_message(run.thread_id, &message) {
 						return Err(Error::Conflict("run input message binding changed".into()));
 					}
 					if *reference_only {
@@ -2102,9 +2101,9 @@ impl<'a> Executor<'a> {
 				let mut new_messages = Vec::new();
 				for (position, (index, _)) in page.entries.iter().enumerate() {
 					let input = &inputs[*index];
-					// Thread attachments are available through Thread reads and
-					// explicit media selection, as with any other channel post.
-					if input.seq > context.media_inferred_seq && !input.is_channel_message() {
+					// Thread attachments stay on their records for explicit reads
+					// or import, including files delivered by another Participant.
+					if input.seq > context.media_inferred_seq && !input.is_thread_record() {
 						let id = input.message_id.ok_or_else(|| {
 							Error::Unavailable("run message home delivery is pending".into())
 						})?;

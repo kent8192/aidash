@@ -6463,8 +6463,11 @@ async fn memory_learning_roles_enter_catalog_approval_without_a_grant(
 	let (status, source) = post(
 		&app,
 		&alice,
-		&format!("/api/threads/{thread}/messages"),
-		json!({"content":"Remember that the Kestrel tracker is on channel four."}),
+		&format!("/api/threads/{thread}/channel-messages"),
+		json!({
+			"content":"Remember that the Kestrel tracker is on channel four.",
+			"idempotency_key":Uuid::new_v4(),
+		}),
 	)
 	.await;
 	assert_eq!(status, 200, "{source}");

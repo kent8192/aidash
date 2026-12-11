@@ -363,7 +363,14 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 		assert_eq!(settled.control, aidash_domain::RunControl::Paused);
 		assert_eq!(
 			settled.error.as_deref(),
-			Some("memory_recall: an authority check refused this step")
+			Some("step admission: run.read was denied")
+		);
+		assert!(
+			!settled.context.events().any(|event| matches!(
+				event,
+				aidash_domain::context::ContextEvent::Tool { call, .. } if call.id == "recall"
+			)),
+			"revoked Run authority stops the recall before dispatch"
 		);
 		return;
 	}
