@@ -2225,7 +2225,7 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let team = board_team(&["a", "b"], "Review the report.");
+	let team = board_team(&["a", "b", "c"], "Review the report.");
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -2246,7 +2246,11 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 	scenario.advance_until(|run| run.recovery.team_wait).await;
 	script_participants_then(
 		&scenario,
-		vec![("a", (0..4).map(|_| note()).collect())],
+		vec![
+			("a", (0..4).map(|_| note()).collect()),
+			("b", vec![]),
+			("c", vec![]),
+		],
 		vec![],
 		ask_user("Standing by."),
 	);
@@ -2288,6 +2292,23 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 		"/api/threads/{}/topology/send-holds/{id}/lift",
 		scenario.thread
 	);
+	let (status, child) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/credentials",
+		json!({"subject":"alice","child":true,"expires_in_seconds":300}),
+	)
+	.await;
+	assert_eq!(status, 200);
+	let (status, refusal) = common::post(
+		&scenario.app,
+		child["token"].as_str().unwrap(),
+		&path,
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 403, "{refusal}");
+	assert_eq!(scenario.card().await["send_holds"][0]["id"], id);
 	for _ in 0..2 {
 		let (status, body) = common::post(&scenario.app, &scenario.token, &path, json!({})).await;
 		assert_eq!(status, 200, "{body}");

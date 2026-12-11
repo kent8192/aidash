@@ -1089,6 +1089,11 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		json!({"id":"peer","node":"aidash://peer/brave-otter-k3m9q2xa","why":"External service"});
 	document["participants"][2] =
 		json!({"id":"reviewer","person":"requester","why":"Owns the request"});
+	// A person can write to the Board, but the shape has no ask edge into a person.
+	document["threads"][0]["ask"]
+		.as_array_mut()
+		.unwrap()
+		.retain(|edge| edge[1] != "reviewer");
 	let links = std::collections::BTreeMap::from([
 		("room".into(), nested),
 		("removed".into(), Uuid::new_v4()),

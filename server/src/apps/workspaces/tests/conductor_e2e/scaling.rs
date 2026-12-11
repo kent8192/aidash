@@ -505,6 +505,7 @@ async fn slow_start_doubles_once_per_evaluation_after_a_full_round_of_responses(
 		// Between passes, a loaded CI host can spend more than the permitted
 		// gap driving one item even though the production loop runs separately.
 		now += Span::seconds(5);
+		let finished_at = now - Span::seconds(1);
 		exec(
 			&s,
 			&format!(
@@ -514,9 +515,9 @@ async fn slow_start_doubles_once_per_evaluation_after_a_full_round_of_responses(
 				   JOIN tasks t ON t.id = r.task_id AND t.tenant = r.tenant
 				   WHERE t.work_queue_item_task_id IS NOT NULL
 				     AND a.outcome = 'accepted' AND a.throttle_status IS NULL
-				   ORDER BY a.finished_at DESC LIMIT 1
+				   ORDER BY a.started_at DESC LIMIT 1
 				 )
-				 UPDATE inference_attempts SET finished_at = '{now}'
+				 UPDATE inference_attempts SET finished_at = '{finished_at}'
 				 WHERE id IN (SELECT id FROM latest)",
 			),
 		)
