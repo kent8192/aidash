@@ -26,6 +26,7 @@ pub(super) fn command(
 		author: input.author.clone(),
 		permissions: input.permissions.clone(),
 		dependencies: input.dependencies.clone(),
+		document_digest: input.document_digest.clone(),
 		idempotency_key: input.idempotency_key,
 	}
 }

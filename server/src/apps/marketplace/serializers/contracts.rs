@@ -18,6 +18,10 @@ pub struct Publish {
 	pub permissions: Vec<String>,
 	#[serde(default)]
 	pub dependencies: Vec<EntityRef>,
+	/// The digest of the Playbook document the person was shown. A Playbook
+	/// publication requires it; every other kind has none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub document_digest: Option<String>,
 	pub idempotency_key: Uuid,
 }
 

@@ -123,6 +123,32 @@ impl<Events: Send> DefinitionScope for NativeDefinitions<'_, Events> {
 			.map(|_| ())
 			.map_err(Into::into)
 	}
+	/// A Playbook seat that recommends an Agent without a version resolves to
+	/// the newest one this Tenant has registered, so the package records one
+	/// exact version (contract section 6).
+	async fn newest_version(&mut self, id: &str, kind: &str) -> Result<Option<String>> {
+		let versions: Vec<String> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("version"))
+				.from(Alias::new("registry"))
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(tenant=current_setting('aidash.tenant', true) AND id=? AND kind=?)"
+						.to_owned(),
+					vec![
+						Expr::value(id.to_owned()).into(),
+						Expr::value(kind.to_owned()).into(),
+					],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut **self.access.tx)
+		.await?;
+		Ok(versions.into_iter().max_by(|a, b| {
+			semver::Version::parse(a)
+				.ok()
+				.cmp(&semver::Version::parse(b).ok())
+		}))
+	}
 	async fn tenant_secret_hosts(&mut self, name: &str) -> Result<Option<Vec<String>>> {
 		crate::apps::identity::repositories::tenant_secrets::active_hosts(
 			&mut **self.access.tx,
