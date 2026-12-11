@@ -3,7 +3,7 @@ use aidash_domain::registry::{
 	Entry,
 	bindings::{QualifiedRef, builtin_agents},
 };
-pub use aidash_domain::tool::conductor::{ID, TOPOLOGY_VERSION, VERSION};
+pub use aidash_domain::tool::conductor::{ID, INTAKE_VERSION, TOPOLOGY_VERSION, VERSION};
 use aidash_domain::{
 	exposure::ExposurePolicy,
 	tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, TOOLS},
@@ -17,7 +17,10 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
 	let guide_text = include_str!("conducting-guide.md");
+	let intake = aidash_domain::tool::conductor::is_intake_version(version);
 	let mut instructions = if version == VERSION {
+		include_str!("conducting-guide-0.1.5.txt").to_owned()
+	} else if version == INTAKE_VERSION {
 		include_str!("conducting-guide-0.1.4.txt").to_owned()
 	} else if matches!(
 		version,
@@ -54,7 +57,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	} else {
 		guide_text.to_owned()
 	};
-	if version == VERSION {
+	if intake {
 		instructions.push_str(include_str!("conducting-request-research.md"));
 	}
 	let guide = json!({"id":GUIDE,"kind":"skill","version":version,
@@ -66,7 +69,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	];
 	let mut exposure = ExposurePolicy::Legacy;
 	let mut plan_tools: &[&str] = &[];
-	if version == VERSION {
+	if intake {
 		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
 			// Keep the schema-bearing tools eager and leave room for a
 			// discoverable tool beside the Conductor's initial tool set.
@@ -135,6 +138,33 @@ mod tests {
 	}
 
 	#[test]
+	fn the_intake_version_keeps_its_own_guide_and_the_same_tools() {
+		let [current_guide, current] = definitions("aidash://test").unwrap();
+		let [intake_guide, intake] =
+			definitions_for_version("aidash://test", INTAKE_VERSION).unwrap();
+		assert_eq!(
+			intake_guide.config["instructions"],
+			format!(
+				"{}{}",
+				include_str!("conducting-guide-0.1.4.txt"),
+				include_str!("conducting-request-research.md")
+			)
+		);
+		assert_ne!(
+			intake_guide.config["instructions"],
+			current_guide.config["instructions"]
+		);
+		let strip = |agent: &Entry| {
+			let mut config = agent.config.clone();
+			for binding in config["bindings"].as_array_mut().unwrap() {
+				binding["target"]["version"] = json!(null);
+			}
+			config
+		};
+		assert_eq!(strip(&intake), strip(&current));
+	}
+
+	#[test]
 	fn page_reading_is_deferred_and_the_existing_guide_stays_resident() {
 		let [guide, agent] = definitions("aidash://test").unwrap();
 		assert_eq!(
@@ -142,7 +172,7 @@ mod tests {
 				.as_str()
 				.unwrap()
 				.strip_suffix(include_str!("conducting-request-research.md")),
-			Some(include_str!("conducting-guide-0.1.4.txt"))
+			Some(include_str!("conducting-guide-0.1.5.txt"))
 		);
 		assert_eq!(agent.config["exposure"]["version"], "deferred@1");
 		assert_eq!(agent.config["bindings"][0]["exposure"], "eager");
@@ -264,7 +294,7 @@ mod tests {
 			current.config["instructions"].as_str().unwrap(),
 			format!(
 				"{}{}",
-				include_str!("conducting-guide-0.1.4.txt"),
+				include_str!("conducting-guide-0.1.5.txt"),
 				include_str!("conducting-request-research.md")
 			)
 		);
