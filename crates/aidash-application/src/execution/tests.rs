@@ -48,6 +48,8 @@ fn stale_response_requeues_media_and_restores_its_inference_marker() {
 		media_inferred_seq: 5,
 		..Default::default()
 	};
+	context.media_replay.left_out_through =
+		Some(aidash_domain::media::MediaKey { seq: 4, index: 0 });
 	let mut observed_input_seq = 5;
 	let required = Uuid::new_v4();
 	let pending = pending(json!({
@@ -60,6 +62,7 @@ fn stale_response_requeues_media_and_restores_its_inference_marker() {
 	}));
 	let next = super::stale_media_pending(&mut context, &pending, &mut observed_input_seq);
 	assert_eq!(context.media_inferred_seq, 3);
+	assert_eq!(context.media_replay.left_out_through.unwrap().seq, 4);
 	assert_eq!(observed_input_seq, 3);
 	assert_eq!(json!(next.selected_media), json!([first, second]));
 	assert_eq!(next.media_intake_through_seq, Some(2));

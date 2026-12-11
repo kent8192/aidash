@@ -126,7 +126,11 @@ pub enum NativeMessage {
 	Human { request: Envelope, response: Value },
 	/// Data-derived history that is not a tool result, sent as an enveloped
 	/// user message.
-	Data { envelope: Envelope },
+	Data {
+		envelope: Envelope,
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		media: Vec<crate::media::AnchoredMedia>,
+	},
 	/// The response that opened a Model Turn, with the calls it made.
 	Assistant {
 		#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,6 +146,8 @@ pub enum NativeMessage {
 	Tool {
 		tool_call_id: String,
 		envelope: Envelope,
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		media: Vec<crate::media::AnchoredMedia>,
 	},
 	/// A step's bookkeeping (#942), sent as a user message at the position it
 	/// was recorded: the state as data, then the Harness requirements of a
@@ -291,11 +297,32 @@ fn pending_evidence(context: &Context, pinned: &Value) -> Vec<EvidenceItem> {
 /// [`native_context`] reads them, so history never holds a second copy.
 /// Returns how many items it refused. Only Native Runs record evidence.
 pub fn record_evidence(context: &mut Context, pinned: &mut Value, quota: usize) -> usize {
+	record_evidence_with_media(context, pinned, quota, &[])
+}
+
+pub fn record_evidence_with_media(
+	context: &mut Context,
+	pinned: &mut Value,
+	quota: usize,
+	media: &[(i64, crate::media::MediaReference)],
+) -> usize {
 	let projected = crate::context::source::project(context, pinned).snapshot;
 	let mut admitted = Vec::new();
 	let mut refused = BTreeSet::new();
 	let mut used = 0_usize;
-	for item in pending_evidence(context, &projected) {
+	for mut item in pending_evidence(context, &projected) {
+		if item.key == "run_messages"
+			&& let Some(seq) = item.content["seq"]
+				.as_i64()
+				.or_else(|| item.content["content"]["seq"].as_i64())
+		{
+			item.media.extend(
+				media
+					.iter()
+					.filter(|(sequence, _)| *sequence == seq)
+					.map(|(_, reference)| reference.clone()),
+			);
+		}
 		let size = item.content.to_string().len();
 		// The Harness's quota already leaves out the Run messages.
 		if MANDATORY_EVIDENCE.contains(&item.key.as_str()) {
@@ -395,7 +422,10 @@ pub fn delivered_evidence(context: &Context, pinned: &Value, key: &str) -> Optio
 /// How admitted evidence renders: one data envelope whose content groups the
 /// items by key and field in admission order. Its revision stays `null`, so
 /// the pending and the recorded form are the same bytes.
-fn evidence_message(items: &[EvidenceItem]) -> NativeMessage {
+fn evidence_message(
+	items: &[EvidenceItem],
+	media: Vec<crate::media::AnchoredMedia>,
+) -> NativeMessage {
 	let mut content = serde_json::Map::new();
 	for item in items {
 		let value = item.content.clone();
@@ -420,6 +450,7 @@ fn evidence_message(items: &[EvidenceItem]) -> NativeMessage {
 		}
 	}
 	NativeMessage::Data {
+		media,
 		envelope: Envelope::data(
 			Source::Evidence,
 			json!({"scope": "step"}),
@@ -464,7 +495,7 @@ pub fn native_context(context: &Context, pinned: &Value) -> NativeContext {
 	}
 	let evidence = pending_evidence(context, &pinned);
 	if !evidence.is_empty() {
-		history.push(evidence_message(&evidence));
+		history.push(evidence_message(&evidence, Vec::new()));
 	}
 	let attachments = run_attachments(context, &pinned, projected.run);
 	if let Some(fields) = pinned.as_object_mut() {
@@ -659,7 +690,9 @@ fn render_history(
 				.executed
 				.iter()
 				.filter_map(|&index| match &entries[index].event {
-					ContextEvent::Tool { call, result } => Some((entries[index].seq, call, result)),
+					ContextEvent::Tool { call, result, .. } => {
+						Some((&entries[index], call, result))
+					}
 					_ => None,
 				})
 				.collect::<Vec<_>>();
@@ -694,10 +727,11 @@ fn render_history(
 					_ => None,
 				},
 			});
-			for (seq, call, result) in results {
+			for (entry, call, result) in results {
 				history.push(NativeMessage::Tool {
 					tool_call_id: call.id.clone(),
-					envelope: tool_envelope(seq, call, result.clone()),
+					envelope: tool_envelope(entry.seq, call, result.clone()),
+					media: entry.media().collect(),
 				});
 			}
 			if let ContextEvent::Assistant {
@@ -834,6 +868,7 @@ fn single<'a>(
 ) {
 	match &entry.event {
 		ContextEvent::MemoryDeletionNotice { notice } => history.push(NativeMessage::Data {
+			media: Vec::new(),
 			envelope: Envelope::data(
 				Source::MemoryDeletionNotice,
 				json!({}),
@@ -845,6 +880,7 @@ fn single<'a>(
 			),
 		}),
 		ContextEvent::MemoryRecall { content, .. } => history.push(NativeMessage::Data {
+			media: Vec::new(),
 			envelope: Envelope::data(
 				Source::MemoryRecall,
 				json!({}),
@@ -859,6 +895,7 @@ fn single<'a>(
 			response,
 			..
 		} if request_kind == crate::setting_requests::KIND => history.push(NativeMessage::Data {
+			media: Vec::new(),
 			envelope: Envelope::data(
 				Source::HumanRequest,
 				json!({"request_kind":request_kind}),
@@ -884,6 +921,7 @@ fn single<'a>(
 			through_seq,
 			truncated,
 		} => history.push(NativeMessage::Data {
+			media: Vec::new(),
 			envelope: Envelope::data(
 				Source::ModelMediaObservation,
 				json!({"through_seq": through_seq}),
@@ -893,7 +931,8 @@ fn single<'a>(
 		}),
 		// A result outside its Model Turn cannot be a tool message without a
 		// call before it; it stays visible as enveloped data instead.
-		ContextEvent::Tool { call, result } => history.push(NativeMessage::Data {
+		ContextEvent::Tool { call, result, .. } => history.push(NativeMessage::Data {
+			media: entry.media().collect(),
 			envelope: tool_envelope(entry.seq, call, json!({"call": call, "result": result})),
 		}),
 		ContextEvent::RunMessageReadRequired { .. }
@@ -904,7 +943,7 @@ fn single<'a>(
 		ContextEvent::StepState { .. } => {
 			history.extend(step_message(&entry.event));
 		}
-		ContextEvent::Evidence { items } => history.push(evidence_message(items)),
+		ContextEvent::Evidence { items } => history.push(evidence_message(items, entry.media().collect())),
 		// Only reached for an Assistant event without a turn, which cannot happen.
 		ContextEvent::Assistant { .. } => {}
 	}
@@ -965,7 +1004,9 @@ impl NativeContext {
 	pub(crate) fn chat_messages(
 		&self,
 		media: impl Iterator<Item = Value>,
+		anchors: &std::collections::BTreeMap<crate::media::MediaKey, std::ops::Range<usize>>,
 		breakpoint: bool,
+		inline_tool_media: bool,
 	) -> Vec<Value> {
 		let mut messages = Vec::with_capacity(self.history.len() + 2);
 		if !self.attachments.is_empty() {
@@ -976,15 +1017,71 @@ impl NativeContext {
 				.collect();
 			messages.push(json!({"role": "user", "content": Value::Array(parts)}));
 		}
-		messages.extend(self.history.iter().map(NativeMessage::chat));
+		let mut frames = media.map(Some).collect::<Vec<_>>();
+		let mut tool_media = Vec::new();
+		for (index, message) in self.history.iter().enumerate() {
+			let mut wire = message.chat();
+			let parts = message
+				.media()
+				.iter()
+				.flat_map(|media| {
+					if let Some(range) = anchors.get(&media.key)
+						&& let Some(frames) = frames.get_mut(range.clone())
+					{
+						return frames
+							.iter_mut()
+							.filter_map(Option::take)
+							.map(media_part)
+							.collect::<Vec<_>>();
+					}
+					let text = media
+						.reference
+						.omission_text(crate::media::MediaOmission::Limit);
+					vec![media_part(json!({"type":"text","text":text}))]
+				})
+				.collect::<Vec<_>>();
+			match message {
+				NativeMessage::Tool { .. } if inline_tool_media && !parts.is_empty() => {
+					let mut content = vec![json!({"type":"text","text":wire["content"].take()})];
+					content.extend(parts);
+					wire["content"] = Value::Array(content);
+				}
+				NativeMessage::Tool { .. } => tool_media.extend(parts),
+				_ if !parts.is_empty() => {
+					let mut content = vec![json!({"type":"text","text":wire["content"].take()})];
+					content.extend(parts);
+					wire["content"] = Value::Array(content);
+				}
+				_ => {}
+			}
+			messages.push(wire);
+			if !tool_media.is_empty()
+				&& !matches!(
+					self.history.get(index + 1),
+					Some(NativeMessage::Tool { .. })
+				) {
+				messages.push(json!({"role":"user","content":std::mem::take(&mut tool_media)}));
+			}
+		}
+		// Anchored parts must not fall back to the trailing message if their
+		// anchor is absent from this projection.
+		for range in anchors.values() {
+			if let Some(frames) = frames.get_mut(range.clone()) {
+				frames.fill(None);
+			}
+		}
 		if breakpoint
-			&& let Some(last) = messages
-				.iter_mut()
-				.rev()
-				.find(|message| !message["content"].is_null())
-		{
+			&& let Some(last) =
+				messages
+					.iter_mut()
+					.rev()
+					.find(|message| match &message["content"] {
+						Value::String(_) => true,
+						Value::Array(parts) => parts.iter().any(|part| part["type"] == "text"),
+						_ => false,
+					}) {
 			let part = match &mut last["content"] {
-				Value::Array(parts) => parts.last_mut(),
+				Value::Array(parts) => parts.iter_mut().rev().find(|part| part["type"] == "text"),
 				content @ Value::String(_) => {
 					*content = json!([{"type": "text", "text": content.take()}]);
 					content.as_array_mut().and_then(|parts| parts.last_mut())
@@ -995,7 +1092,7 @@ impl NativeContext {
 				part["cache_control"] = crate::provider::cache_control();
 			}
 		}
-		let mut media = media.map(media_part).peekable();
+		let mut media = frames.into_iter().flatten().map(media_part).peekable();
 		if self.volatile == "{}" && self.harness.is_none() && media.peek().is_none() {
 			return messages;
 		}
@@ -1038,6 +1135,13 @@ pub(crate) fn media_part(part: Value) -> Value {
 }
 
 impl NativeMessage {
+	fn media(&self) -> &[crate::media::AnchoredMedia] {
+		match self {
+			Self::Tool { media, .. } | Self::Data { media, .. } => media,
+			_ => &[],
+		}
+	}
+
 	fn chat(&self) -> Value {
 		match self {
 			Self::Human { request, response } => json!({"role": "user", "content": format!(
@@ -1047,7 +1151,7 @@ impl NativeMessage {
 			Self::ProviderActivity { items } => {
 				json!({"role":"assistant","content":null,"_provider_activity":items})
 			}
-			Self::Data { envelope } => json!({"role": "user", "content": envelope.text()}),
+			Self::Data { envelope, .. } => json!({"role": "user", "content": envelope.text()}),
 			Self::Assistant {
 				text,
 				tool_calls,
@@ -1073,6 +1177,7 @@ impl NativeMessage {
 			Self::Tool {
 				tool_call_id,
 				envelope,
+				..
 			} => json!({"role": "tool", "tool_call_id": tool_call_id, "content": envelope.text()}),
 			Self::StepState {
 				state,

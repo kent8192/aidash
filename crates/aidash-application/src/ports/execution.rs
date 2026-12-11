@@ -113,6 +113,7 @@ impl ToolSlots {
 	}
 }
 pub struct HumanMediaBatch {
+	pub references: Vec<(i64, aidash_domain::media::MediaReference)>,
 	pub parts: Vec<ContentPart>,
 	pub through_seq: Option<i64>,
 	pub has_more: bool,

@@ -10,7 +10,7 @@ mod common;
 use aidash_server::{federation::Federation, harness::Harness};
 
 use base64::Engine;
-use common::{bootstrap_subject, cleanup, current_chat_parts, request};
+use common::{bootstrap_subject, chat_media_parts, cleanup, request};
 use serde_json::{Value, json};
 use std::sync::{
 	Arc,
@@ -210,7 +210,7 @@ async fn verify_audio_batches(
 				.error
 		);
 		while let Ok(body) = received.try_recv() {
-			let parts = current_chat_parts(&body);
+			let parts = chat_media_parts(&body);
 			let audio: Vec<String> = parts
 				.iter()
 				.filter_map(|part| part["input_audio"]["data"].as_str().map(str::to_owned))
@@ -559,7 +559,7 @@ async fn verify_separate_format_routes(
 	for _ in 0..12 {
 		assert!(worker.worker_once().await.unwrap());
 		while let Ok(body) = received.try_recv() {
-			let parts = current_chat_parts(&body);
+			let parts = chat_media_parts(&body);
 			let urls: Vec<_> = parts
 				.iter()
 				.filter_map(|part| part["image_url"]["url"].as_str())
@@ -821,7 +821,7 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	for _ in 0..6 {
 		assert!(worker.worker_once().await.unwrap());
 		if let Ok(body) = received.try_recv() {
-			let parts = current_chat_parts(&body);
+			let parts = chat_media_parts(&body);
 			let types: Vec<_> = parts
 				.iter()
 				.map(|part| part["type"].as_str().unwrap())
@@ -869,7 +869,7 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	);
 	assert!(worker.worker_once().await.unwrap());
 	let retried = received.try_recv().expect("stale media was not reinferred");
-	let retried_types: Vec<_> = current_chat_parts(&retried)
+	let retried_types: Vec<_> = chat_media_parts(&retried)
 		.iter()
 		.map(|part| part["type"].as_str().unwrap())
 		.collect();
@@ -969,7 +969,7 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	for _ in 0..12 {
 		let advanced = worker.worker_once().await.unwrap();
 		while let Ok(body) = received.try_recv() {
-			let parts = current_chat_parts(&body);
+			let parts = chat_media_parts(&body);
 			let urls: Vec<String> = parts
 				.iter()
 				.filter_map(|part| part["image_url"]["url"].as_str().map(str::to_owned))
@@ -1142,7 +1142,7 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	for _ in 0..8 {
 		assert!(worker.worker_once().await.unwrap());
 		if let Ok(body) = received.try_recv() {
-			let parts = current_chat_parts(&body);
+			let parts = chat_media_parts(&body);
 			assert!(
 				parts
 					.iter()
@@ -1222,7 +1222,7 @@ fn media_router(
 			let sent = sent.clone();
 			let empty_media_observation = empty_media_observation.clone();
 			async move {
-				let image_count = current_chat_parts(&body)
+				let image_count = chat_media_parts(&body)
 					.iter()
 					.filter(|part| part["type"] == "image_url")
 					.count();
@@ -1313,6 +1313,7 @@ async fn register_image_agents(
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
 	model.version = "1.0.1".into();
+	model.config["max_images_per_request"] = json!(100);
 	model.config["modalities"] = json!(["text", "image"]);
 	model.config["media_routes"] = json!([{"tag":"fixture/verified", "formats":["image/png"], "source":"fixture", "verified_at":chrono::Utc::now() - chrono::Duration::hours(1), "expires_at":chrono::Utc::now() + chrono::Duration::hours(1)}]);
 	let (status, body) = common::post(app, &token, "/api/registry", json!(model)).await;
@@ -1389,7 +1390,7 @@ async fn drive_model_input_reaches_inference(
 				base64::engine::general_purpose::STANDARD.encode(PNG)
 			);
 			assert!(
-				current_chat_parts(&request)
+				chat_media_parts(&request)
 					.iter()
 					.any(|part| part["image_url"]["url"] == image_url),
 				"{request}"
@@ -1457,7 +1458,7 @@ async fn named_space(app: &common::TestApplication, token: &str) -> Value {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn visible_thread_attachment_is_selected_for_the_next_model_request(
+async fn visible_thread_attachment_is_replayed_at_its_tool_result(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -1551,6 +1552,22 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 		"{}",
 		requests[2]
 	);
+	for request in &requests[2..=4] {
+		let messages = request["messages"].as_array().unwrap();
+		let anchor = messages
+			.iter()
+			.position(|message| message["tool_call_id"] == "call-1")
+			.expect("the selected attachment's read result");
+		assert!(
+			messages[anchor + 1]["content"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|part| part["type"] == "image_url"),
+			"{request}"
+		);
+	}
+
 	let observed_run = f
 		.store
 		.runs(&TEST_FIXTURE)
@@ -1677,7 +1694,7 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 	assert!(
 		requests[8]
 			.to_string()
-			.contains("Thread Attachment unavailable"),
+			.contains("image no longer available"),
 		"{}",
 		requests[8]
 	);

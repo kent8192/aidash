@@ -138,7 +138,7 @@ pub fn eligible_ranges(entries: &[HistoryEntry], coverage: &Coverage) -> Vec<Ran
 
 fn eligible(entry: &HistoryEntry, final_turn: Option<u64>) -> bool {
 	match &entry.event {
-		ContextEvent::Tool { call, result } => {
+		ContextEvent::Tool { call, result, .. } => {
 			!call.name.starts_with("memory_")
 				&& !call.name.starts_with("journal_")
 				&& super::citable_tool_result(result)

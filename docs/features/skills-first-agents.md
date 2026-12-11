@@ -116,6 +116,12 @@ formulas or preserve formatting. The original is kept privately by its digest, s
 an Agent can read a PDF page as an image with `file_read` `representation=page_image`
 in scope `reference_documents`. Old `.xls` files must first be converted to `.xlsx`.
 
+The Run keeps each image or audio clip with the read result or Run message that
+introduced it. Later inference requests include it while the Run can still read
+the source and the item fits the model's limits. When older media no longer fit,
+the request substitutes a note. Read the page or attachment again to see it.
+Compaction folds the media with the rest of its turn. [ADR 0197](../adr/0197-images-the-model-was-shown-stay-in-the-runs-history.md)
+
 There is no limit on the number of documents, their size, their pages, their
 extracted text or their image bytes (#1168). The Tenant's storage bounds what a
 set holds. No content is silently truncated. A PDF without a text layer, such as
