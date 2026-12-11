@@ -51,6 +51,7 @@ export type Halt =
   | "failures"
   | "requester_left"
   | "agent_version_unusable"
+  | "playbook_unusable"
   | "thread_deleted"
   | "scratch_space_unusable"
   | "tenant_deleted";
@@ -484,6 +485,10 @@ export const haltCopy: Record<Halt, { ja: string; en: string }> = {
     ja: "Agent のバージョンが使えなくなったため停止しました",
     en: "Stopped: its Agent version can no longer be started",
   },
+  playbook_unusable: {
+    ja: "プレイブックのバージョンが回収されたため停止しました",
+    en: "Stopped: its Playbook version was recalled",
+  },
   thread_deleted: {
     ja: "職務のスレッドが削除されたため停止しました",
     en: "Stopped: its Thread was deleted",
@@ -614,6 +619,8 @@ export function haltText(
   reason: string | null,
   ja: boolean,
 ): string {
+  // The server's refusal text already names the Playbook and the reason.
+  if (halt === "playbook_unusable" && reason) return reason;
   const text = haltCopy[halt][ja ? "ja" : "en"];
   return reason ? `${text} (${reason})` : text;
 }
