@@ -92,6 +92,8 @@ pub enum Error {
 	Unauthorized,
 	#[error("forbidden")]
 	Forbidden,
+	#[error("SCRATCH_ACCESS_DENIED: {0}")]
+	ScratchAccessDenied(&'static str),
 	/// The Run's authority refused a tool call; it pauses naming the tool and
 	/// the check. Everywhere else it is a [`Error::Forbidden`].
 	#[error("forbidden")]
@@ -179,6 +181,13 @@ pub enum Error {
 	InferenceStalled,
 	#[error("semantic backend unavailable or invalid; inspect index status and retry")]
 	SemanticUnavailable,
+	/// The Tenant had no Provider Credential bound for `provider` when the
+	/// Run was admitted, so the Run holds no pin for it (ADR 0041). This is
+	/// a missing binding, not a missing permission (#1476).
+	#[error(
+		"PROVIDER_UNAVAILABLE: the Tenant has no Provider Credential bound for provider {provider}, so this Run cannot use it; this is not an access problem and retrying will not help"
+	)]
+	ProviderUnbound { provider: String },
 	/// Native memory of this Home is closed while a write's outcome is unknown
 	/// (ADR 0083). It reopens by itself once reconciled, so a Run waits for it
 	/// (ADR 0129).

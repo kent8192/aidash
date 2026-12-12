@@ -77,6 +77,8 @@ pub enum Error {
 	CredentialUnauthorized(CredentialReason),
 	#[error("forbidden")]
 	Forbidden,
+	#[error("SCRATCH_ACCESS_DENIED: {0}")]
+	ScratchAccessDenied(&'static str),
 	#[error("forbidden")]
 	CredentialForbidden(CredentialReason),
 	/// A tool call the Run's authority refused; the API answers it like [`Error::Forbidden`].
@@ -145,6 +147,12 @@ pub enum Error {
 	StaleInference,
 	#[error("semantic backend unavailable or invalid; inspect index status and retry")]
 	SemanticUnavailable,
+	/// See [`aidash_application::Error::ProviderUnbound`]. Tools see code
+	/// `PROVIDER_UNAVAILABLE` and `retryable: false`.
+	#[error(
+		"PROVIDER_UNAVAILABLE: the Tenant has no Provider Credential bound for provider {provider}, so this Run cannot use it; this is not an access problem and retrying will not help"
+	)]
+	ProviderUnbound { provider: String },
 	#[error("native memory is closed until its last write is reconciled; it reopens by itself")]
 	MemoryClosed,
 	#[error("{message}")]
@@ -278,6 +286,7 @@ impl Error {
 				(StatusCode::UNAUTHORIZED, "unauthorized".into())
 			}
 			Self::Connection(cause) => (StatusCode::CONFLICT, cause.code().into()),
+			Self::ScratchAccessDenied(_) => (StatusCode::FORBIDDEN, self.to_string()),
 			Self::Forbidden
 			| Self::CredentialForbidden(_)
 			| Self::AuthorityRefused(_)
@@ -318,6 +327,7 @@ impl Error {
 			| Self::SemanticUnavailable
 			| Self::MemoryClosed
 			| Self::OrchestrationUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
+			Self::ProviderUnbound { .. } => (StatusCode::CONFLICT, self.to_string()),
 			Self::BudgetExhausted { .. } => (StatusCode::PAYMENT_REQUIRED, self.to_string()),
 			Self::RemoteSemantic(reason) => (
 				if reason.transient() || matches!(reason, crate::semantic::remote::Failure::Pending)
@@ -723,6 +733,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Refused(code) => Self::Refused(code),
 			ApplicationError::Unauthorized => Self::Unauthorized,
 			ApplicationError::Forbidden => Self::Forbidden,
+			ApplicationError::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			ApplicationError::IdentityDisabled => {
 				Self::CredentialForbidden(CredentialReason::IdentityDisabled)
 			}
@@ -779,6 +790,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::DeciderOutage => Self::DeciderOutage,
 			ApplicationError::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
 			ApplicationError::SemanticUnavailable => Self::SemanticUnavailable,
+			ApplicationError::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
 			ApplicationError::MemoryClosed => Self::MemoryClosed,
 			ApplicationError::BudgetExhausted { stop, message } => {
 				Self::BudgetExhausted { stop, message }
@@ -944,6 +956,7 @@ impl From<Error> for aidash_application::Error {
 			Error::Unprocessable(message) => Self::Unprocessable(message),
 			Error::FederationDisabled => Self::FederationDisabled,
 			Error::Forbidden => Self::Forbidden,
+			Error::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			// The reason is for the HTTP caller; work refused by a credential pauses
 			// like any other refused authority (ADR 0131).
 			Error::CredentialForbidden(_) => Self::Forbidden,
@@ -987,6 +1000,7 @@ impl From<Error> for aidash_application::Error {
 				Self::MediaRouteUnavailable { model, candidates }
 			}
 			Error::SemanticUnavailable => Self::SemanticUnavailable,
+			Error::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
 			Error::MemoryClosed => Self::MemoryClosed,
 			Error::BudgetExhausted { stop, message } => Self::BudgetExhausted { stop, message },
 			Error::IdentityStatusUnavailable => Self::IdentityStatusUnavailable,

@@ -1,6 +1,6 @@
 //! External input boundaries and canonical intake through an explicitly
 //! selected Tool version and Connection.
-use super::access::Lease;
+use super::{access::Lease, units::RunVisibility};
 use crate::{Error, Result, authorization::access::Access, database::native};
 use aidash_domain::{
 	Run,
@@ -173,10 +173,11 @@ pub(crate) async fn require_scope(access: &mut Access, scope: &ExternalScope) ->
 	require_connection(access, scope.connection, &endpoint, scopes.as_deref()).await
 }
 
-pub(crate) async fn source(
+pub(super) async fn source(
 	lease: &mut Lease<'_>,
 	thread: Uuid,
 	key: &str,
+	visibility: RunVisibility,
 ) -> Result<(Evidence, String)> {
 	let invocation = native::query(
 		&crate::database::gateway_locks::select(
@@ -227,11 +228,10 @@ pub(crate) async fn source(
 		})
 		.ok_or(Error::Forbidden)?;
 	let access = lease.access().ok_or(Error::Forbidden)?;
-	if binding.identity.registry_deployment != access.node_id
-		|| !Box::pin(access.run_visible(&run)).await?
-	{
+	if binding.identity.registry_deployment != access.node_id {
 		return Err(Error::Forbidden);
 	}
+	visibility.require(Some(access), run.metadata()).await?;
 	let (endpoint, scopes) = read_only_mcp(&binding.definition)?;
 	let scope = ExternalScope {
 		tool: EntityRef {

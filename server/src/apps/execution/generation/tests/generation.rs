@@ -365,6 +365,204 @@ async fn approval_activation_and_stop_are_atomic_and_audited(
 	cleanup(f, &url, &schema).await;
 }
 
+async fn index_drive_path(store: &aidash_server::store::Store, path: &str) {
+	use aidash_server::apps::drives::models::{
+		DriveEntriesRow, DriveIndexRequestsRow, DriveVersionsRow, DrivesRow,
+	};
+	use reinhardt::db::orm::{Model, execution::convert_values};
+
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut drive = DrivesRow::objects()
+		.filter(DrivesRow::field_tenant().eq("acme"))
+		.all_with_executor(tx.as_mut())
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	drive.head = 1;
+	DrivesRow::objects()
+		.save_with_executor(tx.as_mut(), &drive)
+		.await
+		.unwrap();
+	let digest = "a".repeat(64);
+	let (sql, values) = Query::insert()
+		.into_table(Alias::new("core_blobs"))
+		.columns(["tenant", "digest", "size"].map(Alias::new))
+		.values_panic([
+			Expr::value("acme"),
+			Expr::value(&digest),
+			Expr::value(1_i64),
+		])
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await.unwrap();
+	let version = DriveVersionsRow::build()
+		.tenant("acme")
+		.drive_id(drive.id)
+		.version(drive.head)
+		.author("alice")
+		.created_at(chrono::Utc::now())
+		.change_count(1)
+		.task_id(None)
+		.run_id(None)
+		.operation_id(None)
+		.finish();
+	DriveVersionsRow::objects()
+		.insert_with_executor(tx.as_mut(), &version)
+		.await
+		.unwrap();
+	let entry = DriveEntriesRow::build()
+		.tenant("acme")
+		.drive_id(drive.id)
+		.path(path)
+		.digest(digest)
+		.size(1)
+		.media_type("text/plain")
+		.added_in_version(drive.head)
+		.removed_in_version(None)
+		.indexed(true)
+		.owner_departed_at(None)
+		.finish();
+	DriveEntriesRow::objects()
+		.insert_with_executor(tx.as_mut(), &entry)
+		.await
+		.unwrap();
+	let request = DriveIndexRequestsRow::build()
+		.tenant("acme")
+		.drive_id(drive.id)
+		.version(drive.head)
+		.requester("alice")
+		.estimated_micros(None)
+		.state("ready")
+		.attempts(0)
+		.retry_at(None)
+		.finish();
+	DriveIndexRequestsRow::objects()
+		.insert_with_executor(tx.as_mut(), &request)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn unpinned_drive_search_returns_paths_twice_without_spending_the_embedding_budget(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	assert!(f.store.provider_credentials.is_none());
+	let model = MockServiceWorker::new();
+	for id in ["search-1", "search-2"] {
+		let call = json!({
+			"id":id, "type":"function",
+			"function":{"name":"drive_search","arguments":json!({"query":"ledger"}).to_string()}
+		});
+		let response = json!({
+			"choices":[{"index":0,"finish_reason":"tool_calls",
+				"message":{"role":"assistant","content":null,"tool_calls":[call]}}],
+			"usage":{"prompt_tokens":1,"completion_tokens":1}
+		});
+		model.handle(
+			rest::post("/v1/chat/completions")
+				.once()
+				.respond(MockResponse::json(response)),
+		);
+	}
+	model.handle(
+		rest::post("/v1/chat/completions").respond(MockResponse::json(json!({
+			"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Done"}}],
+			"usage":{"prompt_tokens":1,"completion_tokens":1}
+		}))),
+	);
+	model.start().await;
+	let (_, token) = bootstrap_subject(&f, &app, &model.url()).await;
+	let path = "accounts/Ledger.txt";
+	index_drive_path(&f.store, path).await;
+	let provider = aidash_application::embedding::default_embedding();
+	let (status, approval) = post(
+		&app,
+		&token,
+		"/api/authorization/acme/catalog",
+		json!({
+			"node":aidash_domain::nodes::NodeName::derived("acme"), "entry":provider,
+			"expected_revision":0, "enabled":true
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approval}");
+	let mut spec = definition(&app, &token).await;
+	spec["approval_required"] = json!(false);
+	spec["embedding"] = json!({"provider":provider,"calls_per_agent":1,"call_budget":1});
+	let (status, policy) = post(
+		&app,
+		&token,
+		"/api/generation/acme/policies/research",
+		json!({"expected_revision":0,"spec":spec}),
+	)
+	.await;
+	assert_eq!(status, 200, "{policy}");
+	let task = missing_task(&app, &token).await;
+	let (status, assignment) = post(
+		&app,
+		&token,
+		&format!("/api/generation/acme/tasks/{task}/assign"),
+		json!({"policy_id":"research","reason":"specialist missing"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{assignment}");
+	assert_eq!(assignment["kind"], "generated");
+	let request = assignment["generation"]["id"].as_str().unwrap();
+	let usage_path = format!("/api/generation/acme/requests/{request}/usage");
+	aidash_server::generation::provision::reconcile(&f)
+		.await
+		.unwrap();
+	let (status, before) = get(&app, &token, &usage_path).await;
+	assert_eq!(status, 200, "{before}");
+	assert_eq!(before["embedding_call_limit"], 1);
+	assert_eq!(before["embedding_calls"], 0);
+
+	let worker = aidash_server::harness::Harness {
+		federation: f.clone(),
+	};
+	for _ in 0..12 {
+		worker.worker_once().await.unwrap();
+	}
+	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let results = run
+		.context
+		.events()
+		.filter_map(|event| match event {
+			aidash_domain::context::ContextEvent::Tool { call, result }
+				if call.name == "drive_search" =>
+			{
+				Some(result)
+			}
+			_ => None,
+		})
+		.collect::<Vec<_>>();
+	let (status, after) = get(&app, &token, &usage_path).await;
+	assert_eq!(status, 200, "{after}");
+	assert_eq!(
+		after["embedding_calls"], before["embedding_calls"],
+		"{results:?}"
+	);
+	assert_eq!(results.len(), 2, "{results:?} {:?}", run.error);
+	for result in results {
+		assert_eq!(
+			result["semantic"],
+			json!({"state":"unavailable","reason":"embedding_provider_unbound"}),
+			"{result}"
+		);
+		assert_eq!(result["matches"].as_array().unwrap().len(), 1);
+		assert_eq!(result["matches"][0]["path"], path);
+	}
+	cleanup(f, &url, &schema).await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn generated_agent_completes_with_pinned_definition_and_refunds_unused_allowance(
