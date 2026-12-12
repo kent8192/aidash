@@ -3234,7 +3234,12 @@ connection: None,
 								return Ok(());
 							}
 						};
-						let holding = home.local() && store.holds_team_work(run).await?;
+						let revision = if home.local() { store.held_work_revision(run).await? } else { None };
+						if run.recovery.held_work_revision != revision {
+							run.recovery.held_work_revision = revision;
+							run.recovery.held_work_notices = 0;
+						}
+						let holding = revision.is_some();
 						if holding && run.recovery.held_work_notices < 2 {
 							record_model_turn(run, &result.text, &[])?;
 							run.recovery.held_work_notices += 1;
@@ -3898,13 +3903,6 @@ connection: None,
 					&& !matches!(framework, FrameworkResult::Approval(id) if Some(id) == run.state.tool()?.approval)
 				{
 					run.recovery.home_poll.observe(true);
-				}
-				if (call.name == "pass" && output["team_wait"] == true)
-					|| (call.name == "work_return" && call.arguments.get("question").is_none_or(Value::is_null)
-						&& call.arguments["continue_work"] != true && (output["sent"] == true || output["team_wait"] == true))
-					|| (call.name == "queue_enqueue" && output["enqueued"].as_u64().is_some_and(|n| n > 0))
-				{
-					run.recovery.held_work_notices = 0;
 				}
 				// The operation's end wakes the Run, so the wait is not cut at the
 				// command's deadline: saving its files comes after the stop, and a

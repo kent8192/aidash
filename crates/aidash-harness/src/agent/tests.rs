@@ -117,7 +117,7 @@ struct State {
 	requests: Mutex<Vec<ModelRequest>>,
 	workspace_events: Mutex<Vec<ThreadEvent>>,
 	/// The Task Plan activity the store reports for a Conductor Run.
-	holds_team_work: bool,
+	held_work_revision: Mutex<Option<u64>>,
 	plan_activity: Mutex<Option<aidash_application::ports::execution::PlanActivity>>,
 	/// How many older events the store left out of `workspace_events`.
 	events_dropped: AtomicU64,
@@ -434,8 +434,8 @@ fn unexpected(operation: &str) -> ! {
 
 #[async_trait]
 impl ExecutionStore for Backend {
-	async fn holds_team_work(&self, _: &Run) -> Result<bool> {
-		Ok(self.0.holds_team_work)
+	async fn held_work_revision(&self, _: &Run) -> Result<Option<u64>> {
+		Ok(*self.0.held_work_revision.lock().unwrap())
 	}
 	async fn task_plan_activity(
 		&self,
@@ -1863,7 +1863,7 @@ fn fixture() -> Fixture {
 		semantic_failure: Mutex::new(None),
 		requests: Mutex::new(vec![]),
 		workspace_events: Mutex::new(vec![]),
-		holds_team_work: false,
+		held_work_revision: Mutex::new(None),
 		plan_activity: Mutex::new(None),
 		events_dropped: AtomicU64::new(0),
 		owned_tasks_pending: AtomicBool::new(false),

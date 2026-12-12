@@ -7,7 +7,10 @@ use crate::{
 use aidash_domain::{Task, TaskStatus, deliverable::Completion, run_input::TEAM_NOTICE_PREFIX};
 use reinhardt::{db::backends::TransactionExecutor, query::LockType};
 
-pub(crate) async fn holds_work(tx: &mut dyn TransactionExecutor, run: &Run) -> Result<bool> {
+pub(crate) async fn held_work_revision(
+	tx: &mut dyn TransactionExecutor,
+	run: &Run,
+) -> Result<Option<u64>> {
 	let topology: Option<Value> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("topology"))
@@ -27,15 +30,18 @@ pub(crate) async fn holds_work(tx: &mut dyn TransactionExecutor, run: &Run) -> R
 	.await?
 	.flatten();
 	let Some(topology) = topology else {
-		return Ok(false);
+		return Ok(None);
 	};
 	let team: Saved = serde_json::from_value(topology)?;
-	Ok(team.runtime.stopped.is_none()
-		&& team.runtime.members.iter().any(|(seat, member)| {
-			member.run == Some(run.id)
-				&& member.task == run.task_id
-				&& team.runtime.work.unfinished(seat)
-		}))
+	if team.runtime.stopped.is_some() {
+		return Ok(None);
+	}
+	Ok(team
+		.runtime
+		.members
+		.iter()
+		.find(|(_, member)| member.run == Some(run.id) && member.task == run.task_id)
+		.and_then(|(seat, _)| team.runtime.work.held_revision(seat)))
 }
 
 pub(crate) enum End {

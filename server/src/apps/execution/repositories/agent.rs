@@ -84,14 +84,15 @@ impl ExecutionStore for RunStore {
 		tx.commit().await?;
 		Ok(u64::try_from(pending).unwrap_or_default())
 	}
-	async fn holds_team_work(&self, run: &Run) -> Result<bool> {
+	async fn held_work_revision(&self, run: &Run) -> Result<Option<u64>> {
 		if run.agent_id == aidash_domain::tool::conductor::ID {
-			return Ok(false);
+			return Ok(None);
 		}
 		let mut tx = self.store.pool.begin(&self.scope).await?;
-		let held =
-			crate::authorization::execution::conductor::settlement::holds_work(&mut *tx, run)
-				.await?;
+		let held = crate::authorization::execution::conductor::settlement::held_work_revision(
+			&mut *tx, run,
+		)
+		.await?;
 		tx.commit().await?;
 		Ok(held)
 	}

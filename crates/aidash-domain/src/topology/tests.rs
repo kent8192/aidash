@@ -630,7 +630,16 @@ fn host_return_routes_each_piece_and_only_passes_to_a_unique_target() {
 	let mut doc = decode(&doc.to_string()).unwrap();
 	let mut work = team::Work::default();
 	work.handoff(&doc, "request").unwrap();
+	let a_before = work.held_revision("a").unwrap();
+	let b_before = work.held_revision("b").unwrap();
+	assert!(work.answer(&doc, "b", "premature").is_err());
+	assert_eq!(work.held_revision("b"), Some(b_before));
 	work.ask(&doc, "a", "ab", "b", "review").unwrap();
+	assert_eq!(work.held_revision("a"), Some(a_before));
+	assert_ne!(work.held_revision("b"), Some(b_before));
+	let b_after_ask = work.held_revision("b").unwrap();
+	work.enqueued("b");
+	assert_ne!(work.held_revision("b"), Some(b_after_ask));
 	let (after, notices) = work.host_return(&doc, "b", "report").unwrap();
 	assert_eq!(notices.len(), 2);
 	for target in ["a", "c"] {

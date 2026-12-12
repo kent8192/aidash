@@ -388,10 +388,8 @@ async fn unresolved_publish_fails_a_could_not_task_and_keeps_the_declaration() {
 #[tokio::test]
 async fn held_work_gets_two_notices_then_finishes_without_a_goal_judgment() {
 	let mut fixture = goal_fixture();
-	Arc::get_mut(&mut fixture.backend.0)
-		.unwrap()
-		.holds_team_work = true;
-	for _ in 0..2 {
+	for revision in [1, 1, 2, 2] {
+		*fixture.backend.0.held_work_revision.lock().unwrap() = Some(revision);
 		respond(&mut fixture.run, vec![]);
 		advance_sources(&mut fixture).await.unwrap();
 		assert_eq!(last_write(&fixture).0, "execution.held_work_notice");

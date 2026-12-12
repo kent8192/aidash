@@ -501,6 +501,9 @@ pub(crate) async fn enqueue(
 		(wave_id, added, queue_rt.slot.entries.iter().next().cloned())
 	};
 	let (wave_id, added, entry_id) = entry_seat;
+	// enqueue_wave rejects empty or duplicate items. A receipt replay
+	// never reaches this point, so only a new wave resets the notice count.
+	state.runtime.work.enqueued(caller);
 	let entry_id = entry_id.ok_or(Error::Forbidden)?;
 	let dispatched = dispatch_queue_batch(
 		access,

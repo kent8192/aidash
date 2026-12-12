@@ -1152,7 +1152,6 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 	assert_eq!(notices, 2);
 	assert_eq!(holder["thread_id"], json!(participant.thread_id));
 	if corrected {
-		assert_eq!(participant.recovery.held_work_notices, 0);
 		assert_eq!(
 			root_tool_result(&participant, "work_return").unwrap()["sent"],
 			true
@@ -1169,6 +1168,7 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 			move || async move { run_of(s, id).await.phase() == RunPhase::Completed },
 		)
 		.await;
+		assert_eq!(run_of(s, id).await.recovery.held_work_notices, 0);
 		return;
 	}
 	let completion = &holder["completion_message_id"];

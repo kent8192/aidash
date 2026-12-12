@@ -15,6 +15,8 @@ pub struct Work {
 	pieces: Vec<Piece>,
 	waiting: BTreeSet<String>,
 	answers: BTreeMap<String, Vec<String>>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	revisions: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +90,28 @@ impl Work {
 
 	pub fn unfinished(&self, member: &str) -> bool {
 		self.waiting.contains(member) || self.pieces.iter().any(|p| p.holder == member)
+	}
+
+	/// A turn-end notice applies only to this delivery of the held pieces.
+	/// Waiting for another seat or receiving a board note is not a delivery.
+	pub fn held_revision(&self, member: &str) -> Option<u64> {
+		self.pieces
+			.iter()
+			.any(|piece| piece.holder == member && piece.message.is_empty())
+			.then(|| self.revisions.get(member).copied().unwrap_or_default())
+	}
+
+	fn moved(&mut self, member: &str) {
+		let revision = self.revisions.entry(member.into()).or_default();
+		*revision = revision.saturating_add(1);
+	}
+
+	/// A successfully enqueued wave advances its feeder's held work,
+	/// even though the feeder stays responsible for returning the result.
+	pub fn enqueued(&mut self, member: &str) {
+		if self.held_revision(member).is_some() {
+			self.moved(member);
+		}
 	}
 
 	/// Every outstanding ask must still have its return Thread. Work from
@@ -224,6 +248,7 @@ impl Work {
 		self.pieces
 			.retain(|p| p.holder != from || !p.message.is_empty());
 		self.pieces.extend(next);
+		self.moved(from);
 		Ok(self.wake(doc))
 	}
 
@@ -362,6 +387,7 @@ impl Work {
 			.map(|p| p.asker.clone())
 			.collect();
 		self.pieces.retain(|p| !held(p));
+		self.moved(from);
 		for address in &addresses {
 			self.answers
 				.entry(address.clone().unwrap_or_default())
@@ -413,6 +439,7 @@ impl Work {
 			{
 				continue;
 			}
+			self.moved(id);
 			let messages = self
 				.pieces
 				.iter_mut()

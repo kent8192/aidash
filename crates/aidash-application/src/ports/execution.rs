@@ -166,8 +166,9 @@ pub struct PlanActivity {
 
 #[async_trait]
 pub trait ExecutionStore: Send + Sync {
-	async fn holds_team_work(&self, _run: &Run) -> Result<bool> {
-		Ok(false)
+	/// The revision of the Participant's currently delivered work.
+	async fn held_work_revision(&self, _run: &Run) -> Result<Option<u64>> {
+		Ok(None)
 	}
 
 	/// The Task Plan activity of a Conductor Run; `None` when the Run is no
