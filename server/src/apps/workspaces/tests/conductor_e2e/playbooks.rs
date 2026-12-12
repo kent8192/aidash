@@ -1193,3 +1193,47 @@ async fn host_playbook_apply_accepts_a_group_larger_than_a_tool_document(
 		2
 	);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_adapted_playbook_needs_reasons_for_omissions_before_finishing(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let explain = |reason: &str| {
+		call(
+			"task_plan_apply",
+			json!({
+			"document":json!({"revision":0,"operations":[]}).to_string(),
+			"departure_reasons":{"task_removed:report-team.main":reason,"task_removed:report-team.check":"The requester waived the second check."}
+			}),
+		)
+	};
+	let scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			say("The requester cancelled both checks."),
+			explain(&"x".repeat(501)),
+			explain("The report was withdrawn."),
+		],
+		Start::Playbook(two_task_playbook(), false),
+	)
+	.await;
+	let run=scenario.advance_until(|run|run.context.events().filter(|event|matches!(event,aidash_domain::context::ContextEvent::Tool{call,..} if call.name=="task_plan_apply")).count()==2).await;
+	assert!(run.context.events().any(|event|matches!(event,aidash_domain::context::ContextEvent::GoalFeedback{instruction} if instruction.contains("task_removed:report-team.main") && instruction.contains("task_removed:report-team.check"))));
+	assert!(run.context.events().any(|event|matches!(event,aidash_domain::context::ContextEvent::Tool{result,..} if result.to_string().contains("500"))));
+	let card = scenario.card().await;
+	let view = &card["task_plan"]["playbooks"];
+	assert_eq!(
+		view["departures"][0]["reason"], "The report was withdrawn.",
+		"{card}"
+	);
+	assert_eq!(
+		view["departures"][1]["key"],
+		"task_removed:report-team.check"
+	);
+	assert_eq!(view["tasks"], json!([]));
+}

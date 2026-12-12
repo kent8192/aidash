@@ -515,3 +515,30 @@ fn only_a_matching_open_seat_needs_person_confirmation() {
 	let summary = approval_summary(&json!({"document":document}));
 	assert!(summary.contains("alice") && !summary.contains("Private context."));
 }
+
+#[test]
+fn retiring_a_playbook_task_supplies_the_removal_reason_without_a_declaration() {
+	let book = decode(&full_playbook());
+	let mut plan = active_plan(&book.task_plan().unwrap());
+	let reason = "The requester dropped this step.";
+	let change = crate::topology::task_plan::Change {
+		revision: plan.revision,
+		operations: vec![crate::topology::task_plan::Operation::Replace {
+			id: "themes".into(),
+			reason: reason.into(),
+			successor: None,
+		}],
+	};
+	plan = plan.transition(change).unwrap().plan;
+	let report = compare(
+		&[(reference(), book)],
+		&plan,
+		&BTreeSet::new(),
+		&BTreeMap::new(),
+	);
+	assert_eq!(
+		report.keys().collect::<Vec<_>>(),
+		vec!["task_removed:books.themes"]
+	);
+	assert_eq!(report.departures[0].reason.as_deref(), Some(reason));
+}
