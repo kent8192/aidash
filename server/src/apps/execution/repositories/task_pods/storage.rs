@@ -298,9 +298,12 @@ pub(super) async fn size(
 				ceiling,
 			});
 		};
-		policy.restore(saved as u64,State::read(row)?.peak).ok_or_else(|| Error::Conflict(format!(
-            "Task Layer restore needs at least {saved} bytes plus filesystem overhead, ceiling {ceiling} bytes. The saved copy has been retained."
-        )))?
+		policy.restore(saved as u64,State::read(row)?.peak).ok_or_else(|| Error::TaskPodCapacityPending(
+            aidash_application::CapacityPending{
+                reason:format!("Task Layer restore needs at least {saved} bytes plus filesystem overhead, ceiling {ceiling} bytes. The saved copy has been retained."),
+                waited_seconds:0,
+            }
+        ))?
 	} else if let Some(key) = &key
 		&& let Some((_, h)) = history(&mut **tx, space, key).await?
 	{

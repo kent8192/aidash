@@ -54,10 +54,15 @@ pub(super) fn observe(store: &Store, reply: &serde_json::Value) -> Option<u64> {
 /// publishes nothing, or a Runner that cannot be reached. Unknown admits as
 /// before.
 pub(crate) async fn largest_free_bytes(store: &Store) -> Option<u64> {
-	use aidash_application::ports::capabilities::runner::RunnerTransport;
 	if let Some(reading) = cached(store) {
 		return reading.free;
 	}
+	refresh(store).await
+}
+
+/// A confirmed purge invalidates the pre-placement capacity reading.
+pub(crate) async fn refresh(store: &Store) -> Option<u64> {
+	use aidash_application::ports::capabilities::runner::RunnerTransport;
 	store.capabilities.0.runner.as_ref()?;
 	let runner = crate::bootstrap::operation_runner(store).ok()?;
 	let value = runner

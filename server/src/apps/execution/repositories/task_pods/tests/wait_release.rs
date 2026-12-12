@@ -4,14 +4,14 @@
 use super::{final_completion::running, *};
 use crate::apps::execution::models::RunInput;
 use crate::apps::execution::models::task_pods::LayerCheckpoint;
-use aidash_application::scratch::space_base::SpaceBaseManifest;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::capabilities::Digest;
 use aidash_domain::deliverable::Completion;
+use aidash_domain::scratch::space_base::SpaceBaseManifest;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1881,8 +1881,10 @@ async fn reclaim_storage_orders_terminal_saved_then_waiting_then_paused_excludin
 			&Query::update()
 				.table("execution_task_pods")
 				.value("state", "stopped")
-				.value("ended_at", Utc::now())
-				.and_where(Expr::col("task_id").is_in([ended_saved.id, ended_unsaved.id]))
+				.and_where(
+					Expr::col("task_id")
+						.is_in([Expr::value(ended_saved.id), Expr::value(ended_unsaved.id)]),
+				)
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut *tx)
@@ -1911,8 +1913,8 @@ async fn reclaim_storage_orders_terminal_saved_then_waiting_then_paused_excludin
 					.tenant("acme".to_owned())
 					.scratch_space_id(rig.space)
 					.layer_id(saved_pod.layer_id)
-					.pod_id(saved_pod.pod_id)
-					.pod_generation(0)
+					.pod_id(saved_pod.fence.pod_id)
+					.pod_generation(saved_pod.fence.pod_generation.get() as i64)
 					.task_generation(saved_layer.task_generation)
 					.ended_at(Utc::now())
 					.retry_at(Utc::now())
@@ -2090,7 +2092,7 @@ async fn reclaim_storage_skips_non_dependency_waits_paused_leases_and_live_proce
 		.lock()
 		.unwrap()
 		.live_blocked_on_pods
-		.push(live_paused_pod.pod_id);
+		.push(live_paused_pod.fence.pod_id);
 
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
@@ -2108,7 +2110,10 @@ async fn reclaim_storage_skips_non_dependency_waits_paused_leases_and_live_proce
 			&Query::update()
 				.table("task_executions")
 				.value("control", "PAUSED")
-				.and_where(Expr::col("id").is_in([leased_paused_run, live_paused_run]))
+				.and_where(
+					Expr::col("id")
+						.is_in([Expr::value(leased_paused_run), Expr::value(live_paused_run)]),
+				)
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut *tx)
@@ -2124,7 +2129,7 @@ async fn reclaim_storage_skips_non_dependency_waits_paused_leases_and_live_proce
 	);
 	let runner = rig.runner.lock().unwrap();
 	assert!(runner.deleted_spaces.is_empty());
-	assert_eq!(runner.live_blocked_pods, vec![live_paused_pod.pod_id]);
+	assert_eq!(runner.live_blocked_pods, vec![live_paused_pod.fence.pod_id]);
 }
 
 #[rstest::rstest]
@@ -2189,8 +2194,8 @@ async fn reclaim_storage_protects_missing_volume_without_recoverable_checkpoint(
 					.tenant("acme".to_owned())
 					.scratch_space_id(rig.space)
 					.layer_id(stale_pod.layer_id)
-					.pod_id(stale_pod.pod_id)
-					.pod_generation(0)
+					.pod_id(stale_pod.fence.pod_id)
+					.pod_generation(stale_pod.fence.pod_generation.get() as i64)
 					.task_generation(stale_layer.task_generation)
 					.ended_at(Utc::now())
 					.retry_at(Utc::now())
@@ -2205,8 +2210,8 @@ async fn reclaim_storage_protects_missing_volume_without_recoverable_checkpoint(
 
 	{
 		let mut runner = rig.runner.lock().unwrap();
-		runner.layer_gone_pods.push(prov_pod.pod_id);
-		runner.layer_gone_pods.push(stale_pod.pod_id);
+		runner.layer_gone_pods.push(prov_pod.fence.pod_id);
+		runner.layer_gone_pods.push(stale_pod.fence.pod_id);
 	}
 
 	assert!(
@@ -2317,8 +2322,8 @@ async fn reclaim_storage_recovers_missing_volume_via_verified_checkpoint_and_siz
 					.tenant("acme".to_owned())
 					.scratch_space_id(rig.space)
 					.layer_id(target_pod.layer_id)
-					.pod_id(target_pod.pod_id)
-					.pod_generation(0)
+					.pod_id(target_pod.fence.pod_id)
+					.pod_generation(target_pod.fence.pod_generation.get() as i64)
 					.task_generation(layer.task_generation)
 					.ended_at(Utc::now())
 					.retry_at(Utc::now())
@@ -2334,7 +2339,7 @@ async fn reclaim_storage_recovers_missing_volume_via_verified_checkpoint_and_siz
 		.lock()
 		.unwrap()
 		.layer_gone_pods
-		.push(target_pod.pod_id);
+		.push(target_pod.fence.pod_id);
 
 	assert!(
 		super::super::wait_release::reclaim_storage(&rig.store, "acme", rig.space, requester.id)
@@ -2368,10 +2373,15 @@ async fn reclaim_storage_recovers_missing_volume_via_verified_checkpoint_and_siz
 	};
 
 	// Released layers report non-work system changes cleanly.
-	let sys_changes = super::super::inspection::system_changes(&rig.store, "acme", target.id)
-		.await
-		.unwrap();
-	assert_eq!(sys_changes, vec!["custom/env.json".to_owned()]);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let sys_changes =
+		super::super::inspection::system_changes_in(&rig.store, &mut tx, rig.space, target.id)
+			.await
+			.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(sys_changes.len(), 1);
+	assert_eq!(sys_changes[0].path, "/custom/env.json");
+	assert!(!sys_changes[0].removed);
 
 	// Restoring onto a fresh Pod carries the exact base_manifest, inherited snapshot, and patch.
 	let restored = rig.place_task(target.id).await.unwrap();
@@ -2393,7 +2403,7 @@ async fn reclaim_storage_recovers_missing_volume_via_verified_checkpoint_and_siz
 			&Query::update()
 				.table("execution_task_pods")
 				.value("state", "stopped")
-				.and_where(Expr::col("id").eq(Expr::value(restored.pod_id)))
+				.and_where(Expr::col("id").eq(Expr::value(restored.fence.pod_id)))
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut *tx)
@@ -2405,7 +2415,7 @@ async fn reclaim_storage_recovers_missing_volume_via_verified_checkpoint_and_siz
 		.lock()
 		.unwrap()
 		.layer_gone_pods
-		.push(restored.pod_id);
+		.push(restored.fence.pod_id);
 	assert!(
 		super::super::wait_release::reclaim_storage(&rig.store, "acme", rig.space, requester.id)
 			.await

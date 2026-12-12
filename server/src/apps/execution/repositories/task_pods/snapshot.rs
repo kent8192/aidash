@@ -275,8 +275,8 @@ pub(super) fn read_tar_members(
 	file.seek(SeekFrom::Start(0))?;
 	let mut entries = BTreeMap::new();
 	let mut seen_files: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-	let mut global_pax = BTreeMap::new();
-	let mut next_pax = BTreeMap::new();
+	let mut global_pax = BTreeMap::<String, String>::new();
+	let mut next_pax = BTreeMap::<String, String>::new();
 	let mut gnu_long_name: Option<String> = None;
 	let mut gnu_long_link: Option<String> = None;
 	let mut offset = 0u64;

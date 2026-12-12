@@ -603,6 +603,10 @@ async fn release_waiting_or_paused_holder(
 		{
 			return Ok(ReleaseStep::Skipped);
 		}
+		// A checkpoint names the writer being fenced. end_incarnation advances
+		// both generations to fence that writer before the capture is read.
+		let writer = pod.clone();
+		let written_layer = layer.clone();
 		// WAITING/PAUSED may mean that the first command is queued. Quiescing before
 		// ensure can create a Runner placement marker without its Layer volume.
 		if pod.state == "provisioning" && has_prepared_command(&mut *tx, holder.task_id).await? {
@@ -659,7 +663,7 @@ async fn release_waiting_or_paused_holder(
 			.all_with_executor(&mut *tx)
 			.await
 			.map_err(DbError::from)?;
-		let recoverable = recoverable_checkpoint_digest(&pod, &layer, &checkpoints);
+		let recoverable = recoverable_checkpoint_digest(&writer, &written_layer, &checkpoints);
 		let uninstalled = fold::uninstalled_patch(&layer)?;
 		let binding = pinned_placement(&mut *tx, &pod).await?;
 		let result = (
@@ -1017,6 +1021,10 @@ pub(crate) async fn release_for_capacity(
 	cluster_wide: bool,
 	need: Option<&ExecutionPodSettings>,
 ) -> Result<ReleaseOutcome> {
+	// Do not evict a saved Task while an idle Warm Pod can still free room.
+	if pool::drain_unused(store, tenant, space).await? {
+		return Ok(ReleaseOutcome::default());
+	}
 	let candidates =
 		find_candidates(store, tenant, space, waiting_task, cluster_wide, true).await?;
 	let mut outcome = ReleaseOutcome::default();
@@ -1027,7 +1035,9 @@ pub(crate) async fn release_for_capacity(
 		{
 			break;
 		}
-		if cluster_wide && need.is_none() && outcome.released_any {
+		// The next attempt samples CSI again. A single failed placement
+		// should not offload every eligible Task in the Deployment.
+		if cluster_wide && outcome.released_any {
 			break;
 		}
 		match step_holder(store, &holder).await? {

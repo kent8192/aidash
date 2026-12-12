@@ -262,12 +262,21 @@ pub(crate) async fn system_changes(
 	space: Uuid,
 	task: Uuid,
 ) -> Result<Vec<SystemChange>> {
-	let binding = match existing(&mut **access.tx, space, task).await {
+	system_changes_in(store, access.tx.native_mut(), space, task).await
+}
+
+pub(super) async fn system_changes_in(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	space: Uuid,
+	task: Uuid,
+) -> Result<Vec<SystemChange>> {
+	let binding = match existing(&mut **tx, space, task).await {
 		Err(Error::NotFound(_)) => {
 			if let Some(layer) = TaskLayer::objects()
 				.filter(TaskLayer::field_scratch_space_id().eq(space))
 				.filter(TaskLayer::field_task_id().eq(task))
-				.all_with_executor(&mut **access.tx)
+				.all_with_executor(&mut **tx)
 				.await
 				.map_err(DbError::from)?
 				.pop()
@@ -275,7 +284,6 @@ pub(crate) async fn system_changes(
 				if layer.discarded_at.is_none()
 					&& let Some(inherited_id) = layer.inherited_version_id
 				{
-					let tx = access.tx.native_mut();
 					let inherited = stint::version(tx, inherited_id).await?;
 					let manifest = fold::load_base(
 						store,

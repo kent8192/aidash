@@ -1120,7 +1120,7 @@ pub(super) struct AcquiredBlob {
 pub(super) struct AcquiredRelease {
 	pub work: Files,
 	pub layout: BTreeMap<String, serde_json::Value>,
-	pub files: BTreeMap<Digest, AcquiredBlob>,
+	pub files: std::collections::HashMap<Digest, AcquiredBlob>,
 	pub from_checkpoint: bool,
 }
 
@@ -1260,7 +1260,7 @@ pub(super) async fn acquire_release_from_snapshot(
 		let key = format!("work/{p}");
 		!hidden(&entries, &key) && !entries.contains_key(&key)
 	});
-	let mut files = BTreeMap::new();
+	let mut files = std::collections::HashMap::new();
 	for (p, member) in members {
 		aidash_domain::registry::rules::validate_path(&p)?;
 		let file_digest = if let Entry::File { offset, size } = member.entry {
@@ -1317,7 +1317,7 @@ pub(super) async fn acquire_release_from_checkpoint(
 		let key = format!("work/{p}");
 		!hidden(&entries, &key) && !entries.contains_key(&key)
 	});
-	let mut files = BTreeMap::new();
+	let mut files = std::collections::HashMap::new();
 	for (p, member) in members {
 		aidash_domain::registry::rules::validate_path(&p)?;
 		let file_digest = if let Entry::File { offset, size } = member.entry {
@@ -1729,7 +1729,7 @@ pub(crate) async fn compute_restore_bytes(
 			.files()
 			.map(|(p, d)| (p.to_owned(), d))
 			.collect();
-		let mut needed: BTreeSet<Digest> = base_files.values().copied().collect();
+		let mut needed: std::collections::HashSet<Digest> = base_files.values().copied().collect();
 
 		let layout = if let Some(inherited_id) = layer.inherited_version_id {
 			let inherited_row = stint::version(tx, inherited_id).await?;
@@ -1829,7 +1829,8 @@ pub(crate) async fn compute_restore_bytes(
 		)
 		.await
 		{
-			let needed: BTreeSet<Digest> = manifest.files().map(|(_, d)| d).collect();
+			let needed: std::collections::HashSet<Digest> =
+				manifest.files().map(|(_, d)| d).collect();
 			let sizes = optional_blob_sizes(blobs.as_ref(), tx, tenant, &needed).await?;
 			let mut total = 0u64;
 			for (_, d) in manifest.files() {
@@ -1911,7 +1912,7 @@ async fn optional_blob_sizes(
 	blobs: &dyn aidash_application::ports::blob_store::BlobStore,
 	tx: &mut Transaction,
 	tenant: &str,
-	digests: &BTreeSet<Digest>,
+	digests: &std::collections::HashSet<Digest>,
 ) -> Result<std::collections::HashMap<Digest, u64>> {
 	use reinhardt::query::{
 		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,

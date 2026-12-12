@@ -202,7 +202,7 @@ async fn context(
 		.await?;
 		live_blocked = release.live_blocked;
 		if release.released_any && cluster.is_some() {
-			let free = storage::largest_free_bytes(store).await;
+			let free = storage::refresh(store).await;
 			cluster = storage::refusal(
 				free,
 				requested.task_capacity.unwrap_or_default().storage_bytes,
