@@ -5,14 +5,32 @@ use reinhardt::commands::{
 };
 use std::path::{Path, PathBuf};
 
+mod playbooks;
+
 pub struct MigrationSeeds;
 
-fn assets() -> [(&'static str, String); 53] {
+fn assets() -> [(&'static str, String); 57] {
 	use crate::apps::{
 		federation::services::migration_seed as federation,
 		marketplace::services::migration_seed as marketplace,
 	};
 	[
+		(
+			"registry/sql/forward/0119_playbooks_backfill.sql",
+			playbooks::registry("topology", "playbook"),
+		),
+		(
+			"registry/sql/backward/0119_playbooks_backfill.sql",
+			playbooks::registry("playbook", "topology"),
+		),
+		(
+			"workspaces/sql/forward/0097_playbooks_backfill.sql",
+			playbooks::threads_forward(),
+		),
+		(
+			"workspaces/sql/backward/0097_playbooks_backfill.sql",
+			playbooks::threads_backward(),
+		),
 		(
 			"federation/sql/forward/0005_seed.sql",
 			format!(

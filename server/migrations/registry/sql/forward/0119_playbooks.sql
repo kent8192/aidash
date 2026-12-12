@@ -3,7 +3,7 @@
 -- Participant a filled seat, and a Work Queue declaration without the source
 -- a requester supplies at start. The kind checks must allow both kinds while
 -- the rows change, and the JSONB construction is outside Reinhardt Query, so
--- the whole physical change is SQL. The model enum is recorded by
+-- a temporary SQL function builds the new metadata. The model enum is recorded by
 -- registry/0120_playbooks_state.
 
 -- The rows belong to every Tenant, so the rewrite opens Deployment Scope.
@@ -17,10 +17,11 @@ ALTER TABLE public.registry ADD CONSTRAINT registry_kind_check
 ALTER TABLE public.registry ADD CONSTRAINT registry_kind_model_enum_check
  CHECK (kind IN ('agent', 'bundle', 'cluster', 'decider', 'embedding', 'external_agent', 'external_service', 'memory', 'model', 'node', 'playbook', 'reranker', 'skill', 'source', 'tokenizer', 'tool', 'topology')) NOT VALID;
 
--- 2. Rewrite the definitions.
-UPDATE public.registry
-SET kind = 'playbook',
-    metadata = jsonb_set(
+-- Reinhardt Query cannot express ordered WITH ORDINALITY aggregation of
+-- JSONB participants. The next operation calls this pure row conversion.
+CREATE FUNCTION pg_temp.aidash_convert_team(metadata jsonb) RETURNS jsonb
+LANGUAGE sql IMMUTABLE STRICT AS $convert$
+SELECT jsonb_set(
         jsonb_set(metadata, '{kind}', to_jsonb('playbook'::text)),
         '{config}',
         jsonb_build_object(
@@ -85,15 +86,5 @@ SET kind = 'playbook',
                 )
             )
         )
-    )
-WHERE kind = 'topology';
-
--- 3. Keep only the new kind.
-ALTER TABLE public.registry DROP CONSTRAINT registry_kind_check;
-ALTER TABLE public.registry DROP CONSTRAINT registry_kind_model_enum_check;
-ALTER TABLE public.registry ADD CONSTRAINT registry_kind_check
- CHECK (kind IN ('agent', 'bundle', 'cluster', 'decider', 'embedding', 'external_agent', 'external_service', 'memory', 'model', 'node', 'playbook', 'reranker', 'skill', 'source', 'tokenizer', 'tool'));
-ALTER TABLE public.registry ADD CONSTRAINT registry_kind_model_enum_check
- CHECK (kind IN ('agent', 'bundle', 'cluster', 'decider', 'embedding', 'external_agent', 'external_service', 'memory', 'model', 'node', 'playbook', 'reranker', 'skill', 'source', 'tokenizer', 'tool'));
-ALTER TABLE public.registry ADD CONSTRAINT registry_active_kind
- CHECK (kind IN ('agent', 'bundle', 'embedding', 'external_agent', 'external_service', 'model', 'playbook', 'skill', 'source', 'tool')) NOT VALID;
+    );
+$convert$;

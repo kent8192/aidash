@@ -1,4 +1,6 @@
 -- Retain the validator while stored definitions still use the new operations.
+-- The rollback guard reads tool declarations across all Tenants.
+SET LOCAL aidash.scope = 'deployment';
 DO $$
 DECLARE original text; restored text;
 BEGIN

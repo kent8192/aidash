@@ -17,10 +17,3 @@ BEGIN
         RAISE EXCEPTION 'an adapted Thread or one with several Playbooks cannot become a saved Topology';
     END IF;
 END $$;
-
-UPDATE threads
-SET playbooks = CASE
-    WHEN playbooks IS NULL THEN NULL
-    WHEN jsonb_typeof(playbooks) = 'string' THEN playbooks
-    ELSE playbooks -> 'items' -> 0
-END;

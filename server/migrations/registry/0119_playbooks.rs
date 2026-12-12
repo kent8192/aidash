@@ -5,7 +5,7 @@
 // seat, and a Work Queue declaration without its person-supplied source.
 //
 // The kind checks must allow both kinds while the data changes, and the JSONB
-// rewrite is outside Reinhardt Query, so the whole physical change is SQL.
+// aggregation needs function DDL. migrationseeds generates the Query backfill.
 // `registry/0120_playbooks_state` records the model enum in the ORM state, as
 // `registry/0107_saved_topology_state` did for `topology`.
 use reinhardt::db::migrations::prelude::*;
@@ -17,6 +17,14 @@ pub(super) fn migration() -> Migration {
 		.database_only(true)
 		.add_operation(Operation::RunSQL {
 			sql: include_str!("sql/forward/0119_playbooks.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0119_playbooks_finish.sql").into()),
+		})
+		.add_operation(Operation::RunSQL {
+			sql: include_str!("sql/forward/0119_playbooks_backfill.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0119_playbooks_backfill.sql").into()),
+		})
+		.add_operation(Operation::RunSQL {
+			sql: include_str!("sql/forward/0119_playbooks_finish.sql").into(),
 			reverse_sql: Some(include_str!("sql/backward/0119_playbooks.sql").into()),
 		})
 }

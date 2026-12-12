@@ -5,15 +5,3 @@
 -- the typed operation before this asset runs.
 -- The rows belong to every Tenant, so the rewrite opens Deployment Scope.
 SET LOCAL aidash.scope = 'deployment';
-UPDATE threads
-SET playbooks = CASE
-    WHEN playbooks IS NULL THEN NULL
-    WHEN jsonb_typeof(playbooks) = 'string'
-        AND playbooks #>> '{}' = 'tenant_configurator'
-        THEN playbooks
-    WHEN jsonb_typeof(playbooks) = 'object'
-        AND playbooks ? 'id'
-        AND playbooks ? 'version'
-        THEN jsonb_build_object('use', 'as_written', 'items', jsonb_build_array(playbooks))
-    ELSE NULL
-END;

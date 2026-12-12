@@ -73,9 +73,12 @@ person-owned ceiling); `registry/0120_playbooks_state` records the ORM enum.
 `threads.playbooks` and rewrites a one-reference row as
 `{"use":"as_written","items":[the reference]}`, keeping the Tenant
 Configurator's fixed value, and renames `duties.saved_topology` to
-`duties.playbook`. The JSONB rewrites need SQL, and both open Deployment Scope
-because the rows belong to every Tenant. Rollback refuses while a
-Playbook has several Tasks, an Open Seat or a seat a Topology cannot express,
+`duties.playbook`. Both migrations open Deployment Scope to reach every Tenant.
+The `migrationseeds` command renders the forward and reverse updates with
+Reinhardt Query. Registry conversion uses a transaction-local PostgreSQL
+function for ordered JSONB array aggregation with `WITH ORDINALITY`, which
+the builder cannot express. The migration drops the function after the update.
+Rollback refuses while a Playbook has several Tasks, an Open Seat or a seat a Topology cannot express,
 and while a Thread records an adapted or several-reference choice.
 
 `execution/0242_external_agent_history` (after `0241_generation_actual_usage_state`) adds `external_agent_exchanges` for
