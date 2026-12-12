@@ -728,7 +728,7 @@ pub(crate) async fn notify_unresolvable(
 				.columns(["since", "reason"])
 				.from("execution_task_capacity_waits")
 				.and_where(Expr::col("task_id").eq(Expr::value(waiting_task)))
-				.and_where(Expr::col("kind").is_not_in(["returned", "backoff"]))
+				.and_where(Expr::col("kind").is_not_in(waits::NON_PRESSURE_WAITS))
 				.to_string(PostgresQueryBuilder),
 		)
 		.fetch_optional(&mut *tx)
@@ -923,7 +923,7 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 			)
 			.and_where(
 				Expr::col(("execution_task_capacity_waits", "kind"))
-					.is_not_in(["returned", "backoff"]),
+					.is_not_in(waits::NON_PRESSURE_WAITS),
 			)
 			.to_string(PostgresQueryBuilder),
 	)

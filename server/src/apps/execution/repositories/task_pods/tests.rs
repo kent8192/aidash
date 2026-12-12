@@ -1504,7 +1504,7 @@ async fn capacity_wait_with_live_preserves_evicted_and_retires_queue_item(
 		waiter.id,
 		&settings,
 		&policy,
-		None,
+		PlacementWait::Budget,
 		&live_blocked,
 	)
 	.await
@@ -1531,7 +1531,7 @@ async fn capacity_wait_with_live_preserves_evicted_and_retires_queue_item(
 		waiter.id,
 		&settings,
 		&policy,
-		None,
+		PlacementWait::Budget,
 		&live_blocked,
 	)
 	.await
@@ -1559,7 +1559,7 @@ async fn capacity_wait_with_live_preserves_evicted_and_retires_queue_item(
 		waiter.id,
 		&settings,
 		&policy,
-		None,
+		PlacementWait::Budget,
 		&live_blocked,
 	)
 	.await

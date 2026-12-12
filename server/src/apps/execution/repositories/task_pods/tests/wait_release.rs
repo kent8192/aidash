@@ -72,7 +72,11 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> String {
 					.nth(1)
 					.unwrap_or_default()
 					.to_owned();
-				let route = path.splitn(5, '/').nth(4).unwrap_or_default().to_owned();
+				let route = if path == "/v2/storage-capacity" {
+					"storage-capacity".to_owned()
+				} else {
+					path.splitn(5, '/').nth(4).unwrap_or_default().to_owned()
+				};
 
 				let (pause, entered, release) = {
 					let mut s = state.lock().unwrap();
@@ -96,6 +100,7 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> String {
 				let reply = {
 					let mut s = state.lock().unwrap();
 					match route.as_str() {
+						"storage-capacity" => json!({"largest_free_bytes": null}),
 						"layer/quiesce" => {
 							if !s.quiescent {
 								if let Some(id) = body["placement"]["pod_id"]
@@ -333,6 +338,144 @@ impl Rig {
 	}
 }
 
+async fn pending_checkpoint(
+	rig: &Rig,
+	reader_run: Uuid,
+	reader_pod: &TaskPlacement,
+) -> LayerCheckpoint {
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let stint_id = Uuid::new_v4();
+	let now = Utc::now();
+	crate::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("stints"))
+			.columns([
+				Alias::new("id"),
+				Alias::new("tenant"),
+				Alias::new("run_id"),
+				Alias::new("agent_id"),
+				Alias::new("agent_version"),
+				Alias::new("node"),
+				Alias::new("started_at"),
+				Alias::new("ended_at"),
+				Alias::new("end_reason"),
+			])
+			.values_panic([
+				Expr::value(stint_id),
+				Expr::value("acme"),
+				Expr::value(reader_run),
+				Expr::value("reader"),
+				Expr::value("1"),
+				Expr::value(rig.node.as_str()),
+				Expr::value(now),
+				Expr::value(now),
+				Expr::value("task_wait"),
+			])
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let cp = LayerCheckpoint::build()
+		.id(stint_id)
+		.tenant("acme")
+		.scratch_space_id(rig.space)
+		.layer_id(reader_pod.layer_id)
+		.pod_id(reader_pod.fence.pod_id)
+		.pod_generation(1)
+		.task_generation(1)
+		.ended_at(now)
+		.retry_at(now)
+		.state("pending")
+		.digest(None)
+		.finish();
+	LayerCheckpoint::objects()
+		.insert_with_executor(&mut *tx, &cp)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	cp
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn pending_checkpoint_retries_without_capacity_pressure(#[future] database: DatabaseFixture) {
+	use crate::apps::execution::repositories::{operations::pods, work_queue_signals};
+	let db = database.await;
+	let rig = Rig::new(&db, StubState::default()).await;
+	let conductor = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let inbox = rig
+		.insert_run(
+			conductor.id,
+			aidash_domain::tool::conductor::ID,
+			"WAITING",
+			None,
+		)
+		.await;
+	let reader = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let run = rig.insert_run(reader.id, "reader", "TOOL_CALL", None).await;
+	let pod = rig.place_task(reader.id).await.unwrap();
+	let mut checkpoint = pending_checkpoint(&rig, run, &pod).await;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	work_queue_signals::mark_work_queue_item(&mut tx, "acme", reader.id)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	let err = pods::test_placement(&rig.store, rig.space, run, reader.id)
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(&err, Error::TaskPodCapacityPending(wait) if wait.reason.contains("checkpoint")),
+		"{err:?}"
+	);
+	super::super::wait_release::maintain(&rig.store)
+		.await
+		.unwrap();
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let notices = RunInput::objects()
+		.filter(RunInput::field_run_id().eq(inbox))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	assert!(
+		notices.is_empty(),
+		"unexpected Conductor capacity notifications: {}",
+		notices.len()
+	);
+	let now = Utc::now();
+	let signals = work_queue_signals::queue_signals(
+		&mut tx,
+		"acme",
+		&[reader.id],
+		now - chrono::Duration::minutes(1),
+		now,
+	)
+	.await
+	.unwrap();
+	assert!(!signals.capacity_waiting);
+	checkpoint.state = "uploaded".into();
+	checkpoint.digest = Some("a".repeat(64));
+	LayerCheckpoint::objects()
+		.save_with_executor(&mut *tx, &checkpoint)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(rig.place_task(reader.id).await.unwrap().fence, pod.fence);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let wait = crate::database::native::query_scalar::<String>(
+		&Query::select()
+			.column("kind")
+			.from("execution_task_capacity_waits")
+			.and_where(Expr::col("task_id").eq(Expr::value(reader.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(wait, None);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn waiting_holder_releases_preserves_layer_and_folds_on_podless_completion(
@@ -364,59 +507,7 @@ async fn waiting_holder_releases_preserves_layer_and_folds_on_podless_completion
 
 	let reader_pod = rig.place_task(reader.id).await.expect("reader placed");
 	// Insert a pending checkpoint to verify release cleans it up without blocking or stranding.
-	{
-		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		let stint_id = Uuid::new_v4();
-		let now = Utc::now();
-		crate::database::native::query(
-			&Query::insert()
-				.into_table(Alias::new("stints"))
-				.columns([
-					Alias::new("id"),
-					Alias::new("tenant"),
-					Alias::new("run_id"),
-					Alias::new("agent_id"),
-					Alias::new("agent_version"),
-					Alias::new("node"),
-					Alias::new("started_at"),
-					Alias::new("ended_at"),
-					Alias::new("end_reason"),
-				])
-				.values_panic([
-					Expr::value(stint_id),
-					Expr::value("acme"),
-					Expr::value(reader_run),
-					Expr::value("reader"),
-					Expr::value("1"),
-					Expr::value(rig.node.as_str()),
-					Expr::value(now),
-					Expr::value(now),
-					Expr::value("task_wait"),
-				])
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-		let cp = LayerCheckpoint::build()
-			.id(stint_id)
-			.tenant("acme")
-			.scratch_space_id(rig.space)
-			.layer_id(reader_pod.layer_id)
-			.pod_id(reader_pod.fence.pod_id)
-			.pod_generation(1)
-			.task_generation(1)
-			.ended_at(now)
-			.retry_at(now)
-			.state("pending")
-			.digest(None)
-			.finish();
-		LayerCheckpoint::objects()
-			.insert_with_executor(&mut *tx, &cp)
-			.await
-			.unwrap();
-		tx.commit().await.unwrap();
-	}
+	pending_checkpoint(&rig, reader_run, &reader_pod).await;
 
 	assert!(rig.place_task(reviewer.id).await.is_none());
 	let outcome = super::super::wait_release::release_for_capacity(

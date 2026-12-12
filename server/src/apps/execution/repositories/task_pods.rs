@@ -431,7 +431,7 @@ pub(crate) async fn hand_over(
 	Ok(true)
 }
 
-/// Returns None when capacity is occupied. A later worker turn can try again.
+/// A wipe can retry any deferred placement without reclaiming other Pods.
 pub(crate) async fn place(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -440,6 +440,29 @@ pub(crate) async fn place(
 	task: Uuid,
 	settings: &ExecutionPodSettings,
 ) -> Result<Option<TaskPlacement>> {
+	Ok(try_place(store, tx, tenant, space, task, settings)
+		.await?
+		.ok())
+}
+
+/// An expected placement delay. Only resource shortages can benefit from
+/// releasing another Task's Pod.
+pub(crate) enum PlacementWait {
+	Budget,
+	Cluster(String),
+	Checkpoint,
+}
+
+/// Preserve the decision made under the Space lock even if a checkpoint
+/// finishes before the caller records the wait.
+pub(crate) async fn try_place(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
 	lock_space(&mut **tx, tenant, space).await?;
 	let now = Utc::now();
 	let mut pods = TaskPod::objects()
@@ -492,7 +515,7 @@ pub(crate) async fn place(
 	)
 	.await?
 	{
-		return Ok(None);
+		return Ok(Err(PlacementWait::Budget));
 	}
 	if existing.is_some_and(|pod| {
 		matches!(pod.state.as_str(), "lost" | "stopped")
@@ -506,7 +529,7 @@ pub(crate) async fn place(
 			"The Task's Pod is waiting out the backoff between consecutive placements after it ended early.",
 		)
 		.await?;
-		return Ok(None);
+		return Ok(Err(PlacementWait::Budget));
 	}
 	let start = settings
 		.task_reservation
@@ -532,7 +555,7 @@ pub(crate) async fn place(
 	if let Some(p) = existing {
 		// Reusing the row would overwrite the old charge before its retirement.
 		if p.state == "lost" && occupies(p, now) {
-			return Ok(None);
+			return Ok(Err(PlacementWait::Budget));
 		}
 		if matches!(p.state.as_str(), "lost" | "stopped") {
 			// The retained volume is already in `occupied`; only the Pod's
@@ -550,7 +573,7 @@ pub(crate) async fn place(
 						.await
 						.map_err(DbError::from)?;
 				}
-				return Ok(None);
+				return Ok(Err(PlacementWait::Budget));
 			}
 		}
 	} else if pooled.is_none() && !budget.can_place(occupied(&pods, now), first) {
@@ -564,7 +587,7 @@ pub(crate) async fn place(
 				.await
 				.map_err(DbError::from)?;
 		}
-		return Ok(None);
+		return Ok(Err(PlacementWait::Budget));
 	}
 	if let Some(id) = existing.and_then(|p| p.layer_id) {
 		use crate::apps::execution::models::task_pods::LayerCheckpoint;
@@ -577,7 +600,7 @@ pub(crate) async fn place(
 			.map_err(DbError::from)?
 			.is_empty()
 		{
-			return Ok(None);
+			return Ok(Err(PlacementWait::Checkpoint));
 		}
 	}
 	let prior = existing.or(pooled);
@@ -701,7 +724,7 @@ pub(crate) async fn place(
 		.pop()
 		.ok_or_else(|| Error::Conflict("pinned Space Base missing".into()))?;
 	waits::clear_placement_wait(tx, task).await?;
-	Ok(Some(to_binding(&p, &layer, version)?))
+	Ok(Ok(to_binding(&p, &layer, version)?))
 }
 
 /// Fence a Pod that never finished provisioning. The caller holds the
