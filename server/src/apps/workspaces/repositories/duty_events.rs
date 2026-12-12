@@ -1101,7 +1101,7 @@ pub(crate) async fn claim_deletions(
 			native::query(
 				&Query::update()
 					.table(Alias::new(DELETIONS))
-					.value(
+					.value_expr(
 						Alias::new("due_at"),
 						Expr::value(now + chrono::Duration::seconds(60)),
 					)
