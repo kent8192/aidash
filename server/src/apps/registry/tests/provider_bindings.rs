@@ -695,6 +695,12 @@ async fn startup_upgrades_stored_system_declarations_without_changing_tenant_acc
 	.unwrap()
 	.collect();
 
+	let guide = build
+		.iter()
+		.find(|entry| entry.id == system::conductor::GUIDE && entry.version == "0.1.4")
+		.unwrap();
+	let guide_path = format!("/api/registry/{}/{}", guide.id, guide.version);
+
 	// Each lazy endpoint starts a new application against the same database.
 	for startup in [upgrade, restart] {
 		let app = startup.await;
@@ -726,17 +732,11 @@ async fn startup_upgrades_stored_system_declarations_without_changing_tenant_acc
 				.set_header("Authorization", &format!("Bearer {token}"))
 				.await
 				.unwrap();
-			let response = app
-				.anonymous
-				.get("/api/registry/aidash.conducting-guide/0.1.4")
-				.await
-				.unwrap();
+			let response = app.anonymous.get(&guide_path).await.unwrap();
 			let body = support::assert_json(response, status);
 			if status == 200 {
-				assert_eq!(
-					body["config"],
-					system::conductor::definitions("aidash://node").unwrap()[0].config
-				);
+				assert_eq!(body["version"], guide.version);
+				assert_eq!(body["config"], guide.config);
 			}
 		}
 	}
