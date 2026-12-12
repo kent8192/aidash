@@ -1066,7 +1066,7 @@ fn only_the_incremental_conductor_binds_task_plan_calls() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let current = entries(&validation, NODE).unwrap();
 	let [_, current_conductor] = conductor::definitions(NODE).unwrap();
-	let [_, intake_conductor] =
+	let [_, topology_conductor] =
 		conductor::definitions_for_version(NODE, aidash_domain::tool::conductor::TOPOLOGY_VERSION)
 			.unwrap();
 	for operation in aidash_domain::tool::conductor::TASK_PLAN_TOOLS {
@@ -1075,7 +1075,7 @@ fn only_the_incremental_conductor_binds_task_plan_calls() {
 		assert_eq!(entry.config["provider"], "core.conductor@1");
 		assert_eq!(entry.config["operation"], *operation);
 		assert!(
-			intake_conductor.config["bindings"]
+			topology_conductor.config["bindings"]
 				.as_array()
 				.unwrap()
 				.iter()

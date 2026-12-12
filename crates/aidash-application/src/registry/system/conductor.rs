@@ -143,7 +143,7 @@ mod tests {
 	use aidash_domain::tool::conductor::PREVIOUS_VERSION;
 
 	#[test]
-	fn the_intake_version_keeps_its_own_guide_and_the_same_tools() {
+	fn the_intake_version_keeps_its_guide_and_original_goal_proposal_binding() {
 		let [current_guide, current] = definitions("aidash://test").unwrap();
 		let [intake_guide, mut intake] =
 			definitions_for_version("aidash://test", INTAKE_VERSION).unwrap();
@@ -159,6 +159,20 @@ mod tests {
 		assert_eq!(guide["id"], GUIDE);
 		assert_eq!(guide["version"], intake_guide.version);
 		guide["version"] = json!(current_guide.version);
+		// Registry selection added optional versions to goal_propose 1.2.
+		// All other tools must still have their exact original bindings.
+		let bindings = intake.config["bindings"].as_array_mut().unwrap();
+		let index = bindings
+			.iter()
+			.position(|b| b["alias"] == "goal_propose")
+			.unwrap();
+		let goal = &mut bindings[index]["target"];
+		assert_eq!(goal["version"], "1.1.0");
+		assert_eq!(
+			current.config["bindings"][index]["target"]["version"],
+			"1.2.0"
+		);
+		goal["version"] = json!("1.2.0");
 		assert_eq!(intake.config, current.config);
 	}
 
