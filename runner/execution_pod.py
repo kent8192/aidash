@@ -2002,7 +2002,7 @@ print(json.dumps(r))'''
             state['termination_unconfirmed'] = True
             save(path, state)
 
-    def delete(self, scratch_space_id):
+    def delete(self, scratch_space_id, *, defer_storage=False):
         import json
         import time
         from concurrent.futures import wait
@@ -2027,7 +2027,7 @@ print(json.dumps(r))'''
             if pending:
                 raise ExecutionPodError('purge_unconfirmed', 'Command workers have not finished')
         with self._space_lock(scratch_space_id):
-            result = self._delete(scratch_space_id)
+            result = self._delete(scratch_space_id, defer_storage=defer_storage)
             self._purge_local_state(scratch_space_id)
             return result
 
@@ -2061,14 +2061,15 @@ print(json.dumps(r))'''
             self.foreground_jobs.pop(scratch_space_id, None)
             self.viewers.pop(scratch_space_id, None)
 
-    def _delete(self, scratch_space_id):
+    def _delete(self, scratch_space_id, *, defer_storage=False):
         import json
         import time
         from control import scratch_resource_name
         name = scratch_resource_name(scratch_space_id)
         path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
         state = json.loads(path.read_bytes()) if path.exists() else {}
-        claim = self._get('pvc', self.config.get('claim_name', name))
+        claim_name = self.config.get('claim_name', name)
+        claim = self._get('pvc', claim_name)
         volume = self._volume_for_purge(claim) if claim and claim.get('spec', {}).get('volumeName') else None
         if volume:
             self._record_volume(scratch_space_id, volume)
@@ -2080,7 +2081,13 @@ print(json.dumps(r))'''
         self._terminate_recorded_pod(scratch_space_id)
         self.backend.kube(['delete', 'pod', name, '--ignore-not-found', '--wait=true'])
         self._clear_space_unconfirmed(scratch_space_id)
-        self.backend.kube(['delete', 'pvc', self.config.get('claim_name', name), '--ignore-not-found', '--wait=true'])
+        # Task Layer cleanup holds the Space lock that other Pods need to
+        # renew their leases. Recheck on the next pass while a reader holds
+        # the claim or the provisioner is still deleting its volume.
+        wait = '--wait=false' if defer_storage else '--wait=true'
+        self.backend.kube(['delete', 'pvc', claim_name, '--ignore-not-found', wait])
+        if defer_storage and self._get('pvc', claim_name):
+            raise ExecutionPodError('purge_unconfirmed', 'Task Layer claim deletion is pending')
         if volume:
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline:
@@ -2088,6 +2095,8 @@ print(json.dumps(r))'''
                 if not current or current.get('metadata', {}).get('uid') != volume['uid']:
                     self._mark_purged(scratch_space_id)
                     return {'deleted': True}
+                if defer_storage:
+                    break
                 time.sleep(.5)
             raise ExecutionPodError('purge_unconfirmed', 'Persistent volume deletion was not confirmed')
         if state.get('guard') and not state.get('purged'):

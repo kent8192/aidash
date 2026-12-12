@@ -2042,7 +2042,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/v2/pods/stop':
             return controller.stop(request['scratch_space_id'])
         if path == '/v2/pods/delete':
-            return controller.delete(request['scratch_space_id'])
+            # Only the server's Task Layer cleanup retries a pending purge.
+            # Admission and local maintenance call delete directly and wait.
+            return controller.delete(
+                request['scratch_space_id'], defer_storage='claim_name' in controller.config
+            )
         if path == '/v2/commands/submit':
             return controller.submit_command(request)
         if path == '/v2/commands/result':
