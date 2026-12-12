@@ -429,7 +429,11 @@ pub async fn search(
 		after,
 		seconds: limits.search_seconds,
 	};
-	let found = in_pod!(context, context.runtime.file_search(&request))?;
+	let found = in_pod!(
+		context,
+		context.runtime.file_search(&request),
+		retried_read_error
+	)?;
 	let (page, cut) = within_bytes(
 		found.matches.iter().map(|item| {
 			let mut result =
