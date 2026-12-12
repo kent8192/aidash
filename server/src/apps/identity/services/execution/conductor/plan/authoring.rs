@@ -15,7 +15,7 @@ use crate::{
 };
 use aidash_domain::{
 	Run,
-	playbook::{DraftStructure, copied_text, draft_structure, merge_draft},
+	playbook::{DraftStructure, copied_draft_text, draft_structure, merge_draft},
 };
 use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use serde::{Deserialize, Serialize};
@@ -117,6 +117,11 @@ pub(crate) async fn request(
 	if seen.is_some() {
 		return Ok(true);
 	}
+	if state.draft.is_some() {
+		return Err(Error::Conflict(
+			"A Playbook draft is already pending for this Thread.".into(),
+		));
+	}
 	if u64::try_from(revision).ok() != Some(state.plan.revision) {
 		return Err(Error::Conflict(
 			"Read the current Task Plan before saving.".into(),
@@ -183,7 +188,7 @@ pub(crate) async fn complete(
 		.draft
 		.take()
 		.ok_or_else(|| Error::Refused("No Playbook draft is pending.".into()))?;
-	// A call inferred before a replacement must not complete the newer draft.
+	// Only a turn that saw the draft request can complete it.
 	let turn = run.state.tool()?;
 	let seen = turn
 		.media_inferred_through_seq
@@ -197,18 +202,7 @@ pub(crate) async fn complete(
 		Ok(playbook) => playbook,
 		Err(violations) => return Ok(json!({"violations":violations})),
 	};
-	let messages: Vec<String> = native::query_scalar(
-		&Query::select()
-			.column("content")
-			.from("messages")
-			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-			.and_where(Expr::col("run_id").is_null())
-			.and_where(Expr::col("sender").ne("system"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_all(&mut **access.tx)
-	.await?;
-	let violations = copied_text(&playbook, &messages);
+	let violations = check_copy(access, run.thread_id, &playbook, &pending.name).await?;
 	if !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}
@@ -272,4 +266,25 @@ pub(crate) async fn complete(
 		)
 		.await?;
 	Ok(result)
+}
+
+pub(crate) async fn check_copy(
+	access: &mut Access,
+	thread: Uuid,
+	playbook: &aidash_domain::playbook::Playbook,
+	name: &str,
+) -> Result<Vec<aidash_domain::topology::Violation>> {
+	let messages: Vec<String> = native::query_scalar(
+		&Query::select()
+			.column("content")
+			.from("messages")
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.and_where(Expr::col("run_id").is_null())
+			.and_where(Expr::col("sender").ne("system"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **access.tx)
+	.await?;
+
+	Ok(copied_draft_text(playbook, name, messages))
 }

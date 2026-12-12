@@ -51,9 +51,46 @@ pub struct SeatText {
 	pub instruction: Option<String>,
 }
 
+/// A Thread without a plan saves its team immediately, without asking a model
+/// for text or carrying the team's private explanations into the draft.
+pub fn draft_team(topology: &crate::topology::Topology, description: &str) -> Playbook {
+	let mut team = Team::for_draft(topology);
+	for seat in team.draft_seats() {
+		seat.why = "Complete the work assigned to this seat.".into();
+		if seat.is_open() {
+			seat.description = Some(format!("Choose a {} for this role.", seat.kind.name()));
+		}
+	}
+	team.refresh_draft_participants();
+	let description = if description.trim().is_empty() {
+		"Complete the team's assigned work."
+	} else {
+		description
+	};
+	Playbook {
+		description: description.into(),
+		inputs: Vec::new(),
+		goal_example: None,
+		tasks: vec![Task {
+			id: "main".into(),
+			parent: None,
+			deliverable: description.into(),
+			completion_criteria: "The Exit Points return the completed work.".into(),
+			required_byproducts: Vec::new(),
+			topology: team,
+			dependencies: Vec::new(),
+		}],
+	}
+}
+
 /// Extract the committed graph without the plan's text, evidence or file paths.
 pub fn draft_structure(plan: &ActivePlan) -> Result<DraftStructure, Vec<Violation>> {
-	if plan.entries.is_empty() || plan.entries.len() > super::MAX_TASKS {
+	let active: Vec<_> = plan
+		.entries
+		.values()
+		.filter(|entry| entry.retired.is_none())
+		.collect();
+	if active.is_empty() || active.len() > super::MAX_TASKS {
 		return Err(vec![violation(
 			"task_count",
 			"/tasks".into(),
@@ -62,8 +99,29 @@ pub fn draft_structure(plan: &ActivePlan) -> Result<DraftStructure, Vec<Violatio
 	}
 	let mut tasks = Vec::new();
 	let mut violations = Vec::new();
-	for entry in plan.entries.values() {
+	let live = |id: &str| {
+		plan.entries
+			.get(id)
+			.is_some_and(|entry| entry.retired.is_none())
+	};
+	for entry in active {
 		let task = &entry.task;
+		if task.parent.as_deref().is_some_and(|parent| !live(parent)) {
+			violations.push(violation(
+				"unknown_task_parent",
+				format!("/tasks/{}/parent", task.id),
+				"The parent must name a current Task.",
+			));
+		}
+		for (index, dependency) in task.dependencies.iter().enumerate() {
+			if !live(&dependency.producer) {
+				violations.push(violation(
+					"unknown_task_producer",
+					format!("/tasks/{}/dependencies/{index}/producer", task.id),
+					"The producer must name a current Task.",
+				));
+			}
+		}
 		let Some(topology) = &task.topology else {
 			violations.push(violation(
 				"draft_task_without_topology",
@@ -209,8 +267,16 @@ pub fn copied_text<S: AsRef<str>>(
 	playbook: &Playbook,
 	messages: impl IntoIterator<Item = S>,
 ) -> Vec<Violation> {
+	copied_draft_text(playbook, "", messages)
+}
+
+pub fn copied_draft_text<S: AsRef<str>>(
+	playbook: &Playbook,
+	name: &str,
+	messages: impl IntoIterator<Item = S>,
+) -> Vec<Violation> {
 	let document = serde_json::to_value(playbook).expect("a Playbook serializes");
-	let mut fields = Vec::new();
+	let mut fields = vec![("/name".to_owned(), name)];
 	text_fields(&document, "", &mut fields);
 	let mut candidates: HashMap<&str, Vec<usize>> = HashMap::new();
 	for (index, (_, field)) in fields.iter().enumerate() {

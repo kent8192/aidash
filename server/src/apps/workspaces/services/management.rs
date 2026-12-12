@@ -148,8 +148,24 @@ impl CollaborationManagement {
 				"Read the current Topology before saving.".into(),
 			));
 		}
-		let playbook =
-			aidash_domain::playbook::Playbook::from_topology(&team.document, &input.description);
+		let playbook = aidash_domain::playbook::draft_team(&team.document, &input.description);
+		let Actor::Subject(identity) = &actor else {
+			return Err(Error::Forbidden);
+		};
+		let mut access =
+			crate::authorization::access::Access::begin(&self.runtime.store, identity).await?;
+		access.require_thread(id, "thread.read").await?;
+		let checked = crate::authorization::execution::conductor::plan::authoring::check_copy(
+			&mut access,
+			id,
+			&playbook,
+			&input.name,
+		)
+		.await;
+		let violations = access.finish(checked).await?;
+		if !violations.is_empty() {
+			return Err(Error::InvalidDocument(violations));
+		}
 		let entry = serde_json::from_value(serde_json::json!({
 			"id":"","version":"1.0.0","kind":aidash_domain::playbook::KIND,
 			"name":{"en":input.name}, "description":{"en":input.description},
