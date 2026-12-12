@@ -14,6 +14,17 @@ pub(super) fn identifier(name: &str) -> String {
 	format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+// Reinhardt has no CREATE TEMP TABLE ... ON COMMIT DROP operation. The
+// transaction must discard payloads before this connection returns to the pool.
+async fn create_stage(tx: &mut dyn TransactionExecutor, stage: &str) -> Result<()> {
+	tx.execute(
+		&format!("CREATE TEMP TABLE {stage} (payload text NOT NULL) ON COMMIT DROP"),
+		vec![],
+	)
+	.await?;
+	Ok(())
+}
+
 pub(super) async fn transfer(
 	source: &mut dyn TransactionExecutor,
 	target: &mut dyn TransactionExecutor,
@@ -42,14 +53,7 @@ pub(super) async fn transfer(
 				break;
 			}
 			if !nonempty {
-				target
-					.execute(
-						&format!(
-							"CREATE TEMP TABLE {stage} (payload text NOT NULL) ON COMMIT DROP"
-						),
-						vec![],
-					)
-					.await?;
+				create_stage(target, &stage).await?;
 				nonempty = true;
 			}
 			let mut append = Query::insert();
@@ -71,12 +75,7 @@ pub(super) async fn transfer(
 				continue;
 			}
 			// This table became empty between staging and the final snapshot.
-			target
-				.execute(
-					&format!("CREATE TEMP TABLE {stage} (payload text NOT NULL) ON COMMIT DROP"),
-					vec![],
-				)
-				.await?;
+			create_stage(target, &stage).await?;
 		}
 		// A row-locking query also takes a relation lock, excluding concurrent
 		// table rewrites while we inspect the trigger metadata. The first ALTER
@@ -215,15 +214,12 @@ pub(super) async fn transfer(
 			.max(target_high)
 			.checked_add(1)
 			.ok_or_else(|| Error::Conflict("Cell sequence exhausted".into()))?;
-		target
-			.execute(
-				&format!(
-					"ALTER SEQUENCE public.{} RESTART WITH {next}",
-					identifier(&seq)
-				),
-				vec![],
-			)
-			.await?;
+		let restart = Query::alter_sequence()
+			.schema(Alias::new("public"))
+			.name(Alias::new(seq))
+			.restart(Some(next))
+			.to_string(PostgresQueryBuilder);
+		target.execute(&restart, vec![]).await?;
 	}
 	Ok(())
 }
