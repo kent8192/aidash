@@ -2302,7 +2302,7 @@ async fn delayed_reply_with_concurrency_one_and_single_pod_allows_unaffected_pro
 	)
 	.unwrap();
 	record_capacity_wait(&scenario_b, slow_task, "single-pod-held").await;
-	work_queue_evaluation_pass(&scenario_b.runtime)
+	work_queue_evaluation_pass(&scenario_b.runtime, Utc::now())
 		.await
 		.unwrap();
 	let cap_card = scenario_b.card().await;
@@ -2354,7 +2354,7 @@ async fn delayed_reply_with_concurrency_one_and_single_pod_allows_unaffected_pro
 
 	// Clear Pod capacity wait -> evaluation pass clears capacity_waiting and dispatches p3-queued.
 	clear_capacity_waits(&scenario_b).await;
-	work_queue_evaluation_pass(&scenario_b.runtime)
+	work_queue_evaluation_pass(&scenario_b.runtime, Utc::now())
 		.await
 		.unwrap();
 	let resumed_card = tick_until_card(&scenario_b, "p3-queued completed", 300, |c| {

@@ -185,12 +185,14 @@ struct Rig {
 	settings: ExecutionPodSettings,
 	runner: Arc<Mutex<StubState>>,
 	_blobs: tempfile::TempDir,
+	_transport: aidash_integrations::runner::fixture::Fixture,
 }
 
 impl Rig {
 	async fn new(db: &DatabaseFixture, runner_state: StubState) -> Self {
 		let runner = Arc::new(Mutex::new(runner_state));
 		let endpoint = start_stub_runner(runner.clone()).await;
+		let transport = aidash_integrations::runner::fixture::Fixture::new(&endpoint).await;
 		db.tenant("acme").await;
 		let mut store = Store::from_pool(
 			db.connection.clone().into_postgres().unwrap(),
@@ -202,8 +204,7 @@ impl Rig {
 		let mut profile = (*store.capabilities.0).clone();
 		profile.runner = Some(
 			serde_json::from_value(json!({
-				"endpoint": endpoint,
-				"token_env": "AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+				"endpoint": transport.endpoint,
 				"image": format!("sandbox@sha256:{}", "a".repeat(64)),
 				"runtime_class": "fixture",
 				"namespace": "fixture"
@@ -215,7 +216,8 @@ impl Rig {
 			.unwrap()
 			.with_blob_store(Arc::new(
 				aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
-			));
+			))
+			.with_runner_tls(transport.tls());
 		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let thread = store
 			.create_thread(&scope, "alice", "Wait Release")
@@ -246,6 +248,7 @@ impl Rig {
 			settings,
 			runner,
 			_blobs: blobs,
+			_transport: transport,
 		}
 	}
 

@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Conductor scenarios and the authorized state Card read.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 
