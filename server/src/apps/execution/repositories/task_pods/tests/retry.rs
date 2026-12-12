@@ -248,3 +248,60 @@ async fn a_retry_without_a_surviving_layer_says_so(#[future] database: DatabaseF
 	assert!(files.is_empty());
 	tx.commit().await.unwrap();
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_host_owned_item_pins_its_input_for_later_participants(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let f = RetryFixture::new(&db).await;
+	let space = f.thread.scratch_space_id;
+	let feeder = f.task(None, None, "RUNNING").await;
+	let item = f.task(None, None, "RUNNING").await;
+	let reader = f.task(Some(item.id), None, "RUNNING").await;
+	let reviewer = f.task(Some(item.id), None, "RUNNING").await;
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	let lower = base(&f.store, &mut tx, "acme", space).await.unwrap();
+	let mut source = new_layer(
+		Uuid::new_v4(),
+		"acme",
+		space,
+		feeder.id,
+		lower.id,
+		&lower,
+		None,
+		0,
+	);
+	source.retained_version_id = Some(lower.id);
+	TaskLayer::objects()
+		.insert_with_executor(&mut *tx, &source)
+		.await
+		.unwrap();
+	record_layer_source(&mut tx, "acme", item.id, feeder.id)
+		.await
+		.unwrap();
+	let (_, first, _, _) = fold::child_base(&f.store, &mut tx, "acme", space, reader.id, lower)
+		.await
+		.unwrap();
+	let newer = bases::version(
+		&f.store,
+		&mut tx,
+		"acme",
+		space,
+		&SpaceBaseManifest::default(),
+		false,
+	)
+	.await
+	.unwrap();
+	assert_ne!(newer.id, first.id);
+	source.retained_version_id = Some(newer.id);
+	TaskLayer::objects()
+		.save_with_executor(&mut *tx, &source)
+		.await
+		.unwrap();
+	let (_, second, _, _) = fold::child_base(&f.store, &mut tx, "acme", space, reviewer.id, newer)
+		.await
+		.unwrap();
+	assert_eq!(first.id, second.id);
+}

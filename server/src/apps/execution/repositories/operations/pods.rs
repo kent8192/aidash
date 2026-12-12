@@ -102,7 +102,7 @@ async fn context(
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
 	let mut cluster = None;
-	let binding = if allocate {
+	let mut binding = if allocate {
 		settings.task_capacity = Some(
 			crate::apps::identity::repositories::execution_settings::task_pod_capacity(
 				&mut *placement_tx,
@@ -112,20 +112,21 @@ async fn context(
 			.await?
 			.capacity,
 		);
-		// A new Task Layer needs a new volume: refuse it while the cluster
-		// cannot provision one (#1384 decision 12).
+		// A new Task Layer or released Layer needs a new volume: refuse it while
+		// the cluster cannot provision one (#1384 decision 12).
 		use crate::apps::execution::{
-			models::task_pods::TaskLayer, repositories::task_pods::cluster as storage,
+			models::task_pods::TaskPod,
+			repositories::task_pods::{cluster as storage, place},
 		};
 		use reinhardt::db::orm::Model as _;
-		let has_layer = !TaskLayer::objects()
-			.filter(TaskLayer::field_task_id().eq(task))
+		let has_pod = !TaskPod::objects()
+			.filter(TaskPod::field_task_id().eq(Some(task)))
 			.limit(1)
 			.all_with_executor(&mut *placement_tx)
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?
 			.is_empty();
-		if !has_layer {
+		if !has_pod {
 			cluster = storage::refusal(
 				cluster_free,
 				settings.task_capacity.unwrap_or_default().storage_bytes,
@@ -134,15 +135,7 @@ async fn context(
 		if cluster.is_some() {
 			None
 		} else {
-			crate::apps::execution::repositories::task_pods::place(
-				store,
-				&mut placement_tx,
-				tenant,
-				space.id,
-				task,
-				&settings,
-			)
-			.await?
+			place(store, &mut placement_tx, tenant, space.id, task, &settings).await?
 		}
 	} else {
 		Some(
@@ -154,8 +147,39 @@ async fn context(
 			.await?,
 		)
 	};
+	let mut live_blocked = std::collections::HashSet::new();
+	if binding.is_none() && allocate {
+		use crate::apps::execution::repositories::task_pods::{
+			cluster as storage, place, wait_release,
+		};
+		placement_tx.rollback().await?;
+		let release = wait_release::release_for_capacity(
+			store,
+			tenant,
+			space.id,
+			task,
+			cluster.is_some(),
+			Some(&settings),
+		)
+		.await?;
+		live_blocked = release.live_blocked;
+		if release.released_any && cluster.is_some() {
+			let free = storage::largest_free_bytes(store).await;
+			cluster = storage::refusal(
+				free,
+				settings.task_capacity.unwrap_or_default().storage_bytes,
+			);
+		}
+		placement_tx = store
+			.control_pool
+			.begin(&TenancyScope::tenant(tenant)?)
+			.await?;
+		if release.released_any && cluster.is_none() {
+			binding = place(store, &mut placement_tx, tenant, space.id, task, &settings).await?;
+		}
+	}
 	let Some(binding) = binding else {
-		let error = capacity_wait(
+		let error = capacity_wait_with_live(
 			&mut placement_tx,
 			tenant,
 			space.id,
@@ -163,9 +187,18 @@ async fn context(
 			&settings,
 			policy,
 			cluster,
+			&live_blocked,
 		)
 		.await?;
 		placement_tx.commit().await?;
+		crate::apps::execution::repositories::task_pods::wait_release::maybe_notify_unresolvable(
+			store,
+			tenant,
+			space.id,
+			task,
+			&live_blocked,
+		)
+		.await?;
 		return Err(error);
 	};
 	// The requested capacity is used only to select a new placement. Compare
@@ -616,6 +649,31 @@ impl PodOperationRepository for Repository<'_> {
 			.await?;
 		}
 		tx.commit().await?;
+		if run.is_some() && result["pod_admission_pending"] == true {
+			crate::apps::execution::repositories::task_pods::wait_release::notify();
+		}
+		if let Some(run_id) = run
+			&& admitted
+		{
+			let mut clear_tx = self.store.pool.begin(&MAINTENANCE).await?;
+			if let Some(task_id) = crate::database::native::query_scalar::<Uuid>(
+				&Query::select()
+					.column("task_id")
+					.from("task_executions")
+					.and_where(Expr::col("id").eq(Expr::value(run_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *clear_tx)
+			.await?
+			{
+				crate::apps::execution::repositories::task_pods::waits::clear(
+					&mut clear_tx,
+					task_id,
+				)
+				.await?;
+				clear_tx.commit().await?;
+			}
+		}
 		if run.is_some()
 			&& let Some(seconds) = seconds
 		{
@@ -629,6 +687,7 @@ impl PodOperationRepository for Repository<'_> {
 /// waited longer than the Deployment allows, end the tool call instead
 /// (#1384 decisions 10 and 11). The Run goes on, and a later call waits
 /// afresh.
+#[allow(dead_code)]
 pub(crate) async fn capacity_wait(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
@@ -638,8 +697,33 @@ pub(crate) async fn capacity_wait(
 	policy: &ScratchOperatorPolicy,
 	cluster: Option<String>,
 ) -> NativeResult<NativeError> {
+	capacity_wait_with_live(
+		tx,
+		tenant,
+		space,
+		task,
+		settings,
+		policy,
+		cluster,
+		&std::collections::HashSet::new(),
+	)
+	.await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn capacity_wait_with_live(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	settings: &aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings,
+	policy: &ScratchOperatorPolicy,
+	cluster: Option<String>,
+	live_blocked: &std::collections::HashSet<Uuid>,
+) -> NativeResult<NativeError> {
 	use crate::apps::execution::repositories::task_pods::waits;
-	let wait = waits::record(tx, tenant, space, task, settings, cluster).await?;
+	let wait =
+		waits::record_with_live(tx, tenant, space, task, settings, cluster, live_blocked).await?;
 	let waited = (chrono::Utc::now() - wait.since)
 		.to_std()
 		.unwrap_or_default();

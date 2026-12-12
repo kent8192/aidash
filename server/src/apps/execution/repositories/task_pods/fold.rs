@@ -461,9 +461,6 @@ pub(crate) async fn complete(
 		.await
 		.map_err(DbError::from)?
 		.pop();
-	if pod.is_none() && waiting.is_empty() {
-		return Ok(());
-	}
 	let mut layer = TaskLayer::objects()
 		.filter(TaskLayer::field_task_id().eq(task.id))
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
@@ -472,6 +469,12 @@ pub(crate) async fn complete(
 		.await
 		.map_err(DbError::from)?
 		.pop();
+	let released_with_patch = layer
+		.as_ref()
+		.is_some_and(|l| l.released_at.is_some() && l.patch_version_id.is_some());
+	if pod.is_none() && waiting.is_empty() && !released_with_patch {
+		return Ok(());
+	}
 	if layer.is_none() {
 		// A parent may have delegated all work without ever provisioning a Pod.
 		let current = base(store, tx, &tenant, space).await?;
@@ -507,21 +510,35 @@ pub(crate) async fn complete(
 		let lower = stint::version(tx, layer.base_version_id).await?;
 		let ancestor =
 			load_base(store, &tenant, &lower.digest, lower.manifest_bytes as u64).await?;
-		let final_children = if waiting.is_empty() {
+		let final_children = if waiting.is_empty() && !released_with_patch {
 			FinalChildren::default()
 		} else {
 			let (before, special) = match &snapshot {
 				Some(snapshot) => effective_work(store, tx, &tenant, snapshot).await?,
+				None if released_with_patch => {
+					recovered_work(store, tx, &tenant, &layer, &ancestor).await?
+				}
 				None => (ancestor.clone(), BTreeSet::new()),
 			};
 			let mut after = before.clone();
-			let folded =
-				stint::children(store, tx, &tenant, waiting, &mut after, &special, true).await?;
-			for notice in folded.notices {
-				report.push_str("\n\n");
-				report.push_str(&notice);
-			}
-			FinalChildren::from_views(before, &after, folded.conflicts)
+			let conflicts = if waiting.is_empty() {
+				Vec::new()
+			} else {
+				let folded =
+					stint::children(store, tx, &tenant, waiting, &mut after, &special, true)
+						.await?;
+				for notice in folded.notices {
+					report.push_str("\n\n");
+					report.push_str(&notice);
+				}
+				folded.conflicts
+			};
+			let baseline = if snapshot.is_some() {
+				before
+			} else {
+				ancestor.clone()
+			};
+			FinalChildren::from_views(baseline, &after, conflicts)
 		};
 		let accepted = publish(
 			store,
@@ -687,6 +704,44 @@ pub(super) async fn child_base(
 				}
 			};
 		}
+	}
+	// A host-owned Item Task never acquires a Pod. Under the Space lock,
+	// materialize its base once, so later reviewers see the same input even
+	// if the submitter has changed files since the first Reader started.
+	if let Some(source) = super::layer_source(tx, parent).await? {
+		let existing = TaskLayer::objects()
+			.filter(TaskLayer::field_scratch_space_id().eq(space))
+			.filter(TaskLayer::field_task_id().eq(parent))
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(DbError::from)?
+			.pop();
+		if let Some(layer) = existing {
+			let version = stint::version(tx, layer.base_version_id).await?;
+			return Ok((
+				layer.space_ancestor_id.unwrap_or(version.id),
+				version,
+				None,
+				None,
+			));
+		}
+		let (ancestor, version, inherited, notice) =
+			snapshot_of(store, tx, tenant, space, source, base, true).await?;
+		let logical = new_layer(
+			Uuid::new_v4(),
+			tenant,
+			space,
+			parent,
+			ancestor,
+			&version,
+			inherited.as_ref(),
+			0,
+		);
+		TaskLayer::objects()
+			.insert_with_executor(&mut **tx, &logical)
+			.await
+			.map_err(DbError::from)?;
+		return Ok((ancestor, version, None, notice));
 	}
 	snapshot_of(store, tx, tenant, space, parent, base, false).await
 }
@@ -880,21 +935,13 @@ async fn retry_source(
 	Ok(RetrySource::Layer(Box::new((pod, layer))))
 }
 
-/// The predecessor's last verified tree: its folded result, a retained result,
-/// or its base with the latest observed patch applied. `None` when it never
-/// wrote anything verifiable.
-pub(super) async fn recovered_version(
+pub(super) async fn apply_saved_patch(
 	store: &Store,
 	tx: &mut Transaction,
 	tenant: &str,
-	space: Uuid,
 	layer: &TaskLayer,
-) -> Result<Option<SpaceBaseVersion>> {
-	if let Some(id) = layer.result_version_id.or(layer.retained_version_id) {
-		return Ok(Some(stint::version(tx, id).await?));
-	}
-	let lower = stint::version(tx, layer.base_version_id).await?;
-	let mut work = load_base(store, tenant, &lower.digest, lower.manifest_bytes as u64).await?;
+	mut work: Files,
+) -> Result<(Files, bool)> {
 	let mut patched = false;
 	if let Some(id) = layer.patch_version_id {
 		let patch = stint::version(tx, id).await?;
@@ -920,6 +967,60 @@ pub(super) async fn recovered_version(
 			}
 		}
 	}
+	Ok((work, patched))
+}
+
+pub(super) async fn recovered_work(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	layer: &TaskLayer,
+	ancestor: &Files,
+) -> Result<(Files, BTreeSet<String>)> {
+	let (work, _) = apply_saved_patch(store, tx, tenant, layer, ancestor.clone()).await?;
+	let mut special = BTreeSet::new();
+	if let Some(id) = layer.inherited_version_id {
+		let inherited = stint::version(tx, id).await?;
+		let manifest = load_base(
+			store,
+			tenant,
+			&inherited.digest,
+			inherited.manifest_bytes as u64,
+		)
+		.await?;
+		if let Some(layout) = manifest.get("layout.json") {
+			let meta: BTreeMap<String, serde_json::Value> =
+				serde_json::from_slice(&blob(store, tenant, *layout, MAX_BYTES).await?)?;
+			for (path, item) in meta {
+				if let Some(p) = work_path(&path)
+					&& matches!(
+						item["kind"].as_str(),
+						Some("opaque" | "symlink" | "fifo" | "deleted")
+					) {
+					special.insert(p.to_owned());
+				}
+			}
+		}
+	}
+	Ok((work, special))
+}
+
+/// The predecessor's last verified tree: its folded result, a retained result,
+/// or its base with the latest observed patch applied. `None` when it never
+/// wrote anything verifiable.
+pub(super) async fn recovered_version(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	layer: &TaskLayer,
+) -> Result<Option<SpaceBaseVersion>> {
+	if let Some(id) = layer.result_version_id.or(layer.retained_version_id) {
+		return Ok(Some(stint::version(tx, id).await?));
+	}
+	let lower = stint::version(tx, layer.base_version_id).await?;
+	let base_files = load_base(store, tenant, &lower.digest, lower.manifest_bytes as u64).await?;
+	let (work, patched) = apply_saved_patch(store, tx, tenant, layer, base_files).await?;
 	if work.is_empty() && !patched {
 		return Ok(None);
 	}
@@ -934,6 +1035,15 @@ pub(super) async fn recovered_version(
 		)
 		.await?,
 	))
+}
+
+pub(super) async fn capture_layer_for_release(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	snapshot: &Snapshot,
+) -> Result<(Files, SpaceBaseVersion)> {
+	capture_parent(store, tx, tenant, snapshot).await
 }
 
 async fn capture_parent(

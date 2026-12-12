@@ -42,28 +42,51 @@ pub(crate) async fn record(
 	settings: &ExecutionPodSettings,
 	cluster: Option<String>,
 ) -> Result<CapacityWait> {
+	record_with_live(tx, tenant, space, task, settings, cluster, &HashSet::new()).await
+}
+
+pub(crate) async fn record_with_live(
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+	cluster: Option<String>,
+	live_blocked: &HashSet<Uuid>,
+) -> Result<CapacityWait> {
+	let pods = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?;
+	let named = named_holders(&pods, task);
+	let details = details(tx, &named).await?;
+	let unsaved = TaskLayer::objects()
+		.filter(TaskLayer::field_scratch_space_id().eq(space))
+		.filter(TaskLayer::field_unsaved_at().is_not_null())
+		.filter(TaskLayer::field_discarded_at().is_null())
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.into_iter()
+		.map(|layer| layer.id)
+		.collect();
 	let reason = match cluster {
-		Some(reason) => reason,
-		None => {
-			let pods = TaskPod::objects()
-				.filter(TaskPod::field_scratch_space_id().eq(space))
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(DbError::from)?;
-			let named = named_holders(&pods, task);
-			let details = details(tx, &named).await?;
-			let unsaved = TaskLayer::objects()
-				.filter(TaskLayer::field_scratch_space_id().eq(space))
-				.filter(TaskLayer::field_unsaved_at().is_not_null())
-				.filter(TaskLayer::field_discarded_at().is_null())
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(DbError::from)?
-				.into_iter()
-				.map(|layer| layer.id)
-				.collect();
-			describe(&pods, task, settings, &details, &unsaved)
+		Some(reason) => {
+			let (_, held, _, hint) =
+				summarize_holders(&pods, task, &details, &unsaved, live_blocked);
+			if held.is_empty() {
+				reason
+			} else {
+				format!(
+					"{} Held by: {}.{}",
+					reason.trim_end(),
+					held.join(", "),
+					hint
+				)
+			}
 		}
+		None => describe_with_live(&pods, task, settings, &details, &unsaved, live_blocked),
 	};
 	let now = Utc::now();
 	crate::database::native::query(
@@ -184,15 +207,13 @@ fn lower(state: &str) -> String {
 	state.to_lowercase().replace('_', " ")
 }
 
-fn describe(
+fn summarize_holders(
 	pods: &[TaskPod],
 	task: Uuid,
-	settings: &ExecutionPodSettings,
 	details: &HashMap<Uuid, Detail>,
 	unsaved: &HashSet<Uuid>,
-) -> String {
-	let budget = settings.capacity();
-	let need = settings.task_capacity.unwrap_or_default();
+	live_blocked: &HashSet<Uuid>,
+) -> (PodCapacity, Vec<String>, bool, &'static str) {
 	let mut used = PodCapacity {
 		cpu_millis: 0,
 		memory_bytes: 0,
@@ -233,7 +254,15 @@ fn describe(
 								};
 								format!("Task {}, ", lower(&detail.status)) + &run + ", "
 							});
-							format!("Task {short_id}…{card}: {size} ({what}Pod {})", pod.state)
+							let live = if live_blocked.contains(&id) {
+								", live process prevents release"
+							} else {
+								""
+							};
+							format!(
+								"Task {short_id}…{card}: {size} ({what}Pod {}{live})",
+								pod.state
+							)
 						}
 					}
 					None => format!("spare Pod: {}", gib(pod.storage_bytes as u64)),
@@ -241,6 +270,46 @@ fn describe(
 			));
 		}
 	}
+	holders.sort_by_key(|holder| std::cmp::Reverse(holder.0));
+	let more = holders.len().saturating_sub(NAMED_HOLDERS);
+	let mut named: Vec<String> = holders
+		.into_iter()
+		.take(NAMED_HOLDERS)
+		.map(|(_, text)| text)
+		.collect();
+	if more > 0 {
+		named.push(format!("{more} more"));
+	}
+	let hint = if unsaved.is_empty() {
+		""
+	} else {
+		" A Task Layer that could not be saved is listed on the Scratch Space page, where a person can discard it."
+	};
+	(used, named, !unsaved.is_empty(), hint)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn describe(
+	pods: &[TaskPod],
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+	details: &HashMap<Uuid, Detail>,
+	unsaved: &HashSet<Uuid>,
+) -> String {
+	describe_with_live(pods, task, settings, details, unsaved, &HashSet::new())
+}
+
+fn describe_with_live(
+	pods: &[TaskPod],
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+	details: &HashMap<Uuid, Detail>,
+	unsaved: &HashSet<Uuid>,
+	live_blocked: &HashSet<Uuid>,
+) -> String {
+	let budget = settings.capacity();
+	let need = settings.task_capacity.unwrap_or_default();
+	let (used, named, _, hint) = summarize_holders(pods, task, details, unsaved, live_blocked);
 	let mut short = Vec::new();
 	let free = budget.storage_bytes.saturating_sub(used.storage_bytes);
 	if free < need.storage_bytes {
@@ -270,21 +339,6 @@ fn describe(
 	if short.is_empty() {
 		return "The Task's Pod cannot be placed until its Task Layer checkpoint is saved.".into();
 	}
-	holders.sort_by_key(|holder| std::cmp::Reverse(holder.0));
-	let more = holders.len().saturating_sub(NAMED_HOLDERS);
-	let mut named: Vec<String> = holders
-		.into_iter()
-		.take(NAMED_HOLDERS)
-		.map(|(_, text)| text)
-		.collect();
-	if more > 0 {
-		named.push(format!("{more} more"));
-	}
-	let hint = if unsaved.is_empty() {
-		""
-	} else {
-		" A Task Layer that could not be saved is listed on the Scratch Space page, where a person can discard it."
-	};
 	format!(
 		"The Task's Pod does not fit in its Scratch Space: {}. Held by: {}.{hint}",
 		short.join("; "),

@@ -1,0 +1,756 @@
+//! ADR 0209 Q38 tests: waiting team participants release safe Pod/PVC resources
+//! under capacity pressure while preserving Task Layers and live processes, and
+//! resume seamlessly with or without reopening a Pod.
+use super::{final_completion::running, *};
+use crate::apps::execution::models::RunInput;
+use crate::apps::execution::models::task_pods::LayerCheckpoint;
+use aidash_application::tenancy::TenancyScope;
+use aidash_domain::deliverable::Completion;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::Notify;
+
+#[derive(Default)]
+struct StubState {
+	quiescent: bool,
+	live_blocked_pods: Vec<Uuid>,
+	deleted_spaces: Vec<String>,
+	calls: Vec<String>,
+	files: BTreeMap<String, Vec<u8>>,
+	pause_manifest: bool,
+	manifest_entered: Option<Arc<Notify>>,
+	manifest_release: Option<Arc<Notify>>,
+}
+
+async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> String {
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("http://{}", listener.local_addr().unwrap());
+	tokio::spawn(async move {
+		loop {
+			let Ok((mut stream, _)) = listener.accept().await else {
+				break;
+			};
+			let state = state.clone();
+			tokio::spawn(async move {
+				let mut raw = Vec::new();
+				let (head, length) = loop {
+					let mut chunk = [0; 4096];
+					let read = stream.read(&mut chunk).await.unwrap();
+					if read == 0 {
+						return;
+					}
+					raw.extend_from_slice(&chunk[..read]);
+					if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+						let head = String::from_utf8_lossy(&raw[..end]).to_string();
+						let length = head
+							.lines()
+							.find_map(|l| {
+								l.to_ascii_lowercase()
+									.strip_prefix("content-length:")
+									.map(|v| v.trim().parse::<usize>().unwrap())
+							})
+							.unwrap_or(0);
+						break (head, (end + 4, length));
+					}
+				};
+				while raw.len() < length.0 + length.1 {
+					let mut chunk = [0; 4096];
+					let read = stream.read(&mut chunk).await.unwrap();
+					if read == 0 {
+						break;
+					}
+					raw.extend_from_slice(&chunk[..read]);
+				}
+				let body: Value = serde_json::from_slice(&raw[length.0..length.0 + length.1])
+					.unwrap_or(Value::Null);
+				let path = head
+					.split_whitespace()
+					.nth(1)
+					.unwrap_or_default()
+					.to_owned();
+				let route = path.splitn(5, '/').nth(4).unwrap_or_default().to_owned();
+
+				let (pause, entered, release) = {
+					let mut s = state.lock().unwrap();
+					s.calls.push(route.clone());
+					if route == "layer/manifest" && s.pause_manifest {
+						s.pause_manifest = false;
+						(true, s.manifest_entered.clone(), s.manifest_release.clone())
+					} else {
+						(false, None, None)
+					}
+				};
+				if pause {
+					if let Some(n) = entered {
+						n.notify_one();
+					}
+					if let Some(n) = release {
+						n.notified().await;
+					}
+				}
+
+				let reply = {
+					let mut s = state.lock().unwrap();
+					match route.as_str() {
+						"layer/quiesce" => {
+							if !s.quiescent {
+								if let Some(id) = body["placement"]["pod_id"]
+									.as_str()
+									.and_then(|v| Uuid::parse_str(v).ok())
+								{
+									s.live_blocked_pods.push(id);
+								}
+							}
+							json!({"quiescent": s.quiescent})
+						}
+						"layer/checkpoint" => json!({"local": true}),
+						"layer/manifest" => {
+							let mut offset: u64 = 0;
+							let mut entries = Vec::new();
+							for (p, bytes) in &s.files {
+								let size = bytes.len() as u64;
+								entries.push(json!({
+									"path": p,
+									"kind": "file",
+									"offset": offset,
+									"size": size,
+									"metadata": {}
+								}));
+								offset += size;
+							}
+							json!({"entries": entries, "next": null})
+						}
+						"layer/read" => {
+							let offset = body["offset"].as_u64().unwrap_or(0) as usize;
+							let limit = body["limit"].as_u64().unwrap_or(0) as usize;
+							let mut combined = Vec::new();
+							for bytes in s.files.values() {
+								combined.extend_from_slice(bytes);
+							}
+							let end = combined.len().min(offset.saturating_add(limit));
+							let slice = &combined[offset.min(end)..end];
+							json!({"data": STANDARD.encode(slice)})
+						}
+						"layer/release" => json!({"released": true}),
+						"pods/delete" => {
+							if let Some(space) = body["scratch_space_id"].as_str() {
+								s.deleted_spaces.push(space.to_owned());
+							}
+							json!({"deleted": true})
+						}
+						other => panic!("unexpected stub Runner route {other}"),
+					}
+				};
+				let payload = reply.to_string();
+				let response = format!(
+					"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+					payload.len()
+				);
+				let _ = stream.write_all(response.as_bytes()).await;
+				let _ = stream.shutdown().await;
+			});
+		}
+	});
+	url
+}
+
+struct Rig {
+	store: Store,
+	scope: TenancyScope,
+	thread_id: Uuid,
+	space: Uuid,
+	settings: ExecutionPodSettings,
+	runner: Arc<Mutex<StubState>>,
+	_blobs: tempfile::TempDir,
+}
+
+impl Rig {
+	async fn new(db: &DatabaseFixture, runner_state: StubState) -> Self {
+		let runner = Arc::new(Mutex::new(runner_state));
+		let endpoint = start_stub_runner(runner.clone()).await;
+		db.tenant("acme").await;
+		let mut store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			DeploymentId::parse("aidash://wait-release").unwrap(),
+		)
+		.await
+		.unwrap();
+		let blobs = tempfile::tempdir().unwrap();
+		let mut profile = (*store.capabilities.0).clone();
+		profile.runner = Some(
+			serde_json::from_value(json!({
+				"endpoint": endpoint,
+				"token_env": "AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+				"image": format!("sandbox@sha256:{}", "a".repeat(64)),
+				"runtime_class": "fixture",
+				"namespace": "fixture"
+			}))
+			.unwrap(),
+		);
+		profile.storage = blobs.path().join("storage");
+		store.capabilities = crate::capabilities::Runtime::new(profile)
+			.unwrap()
+			.with_blob_store(Arc::new(
+				aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+			));
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let thread = store
+			.create_thread(&scope, "alice", "Wait Release")
+			.await
+			.unwrap();
+		let space = thread.scratch_space_id;
+		let settings = ExecutionPodSettings {
+			fallback_images: Vec::new(),
+			command_slots: 8,
+			scratch_space_id: space.to_string(),
+			image: format!("host/image@sha256:{}", "a".repeat(64)),
+			cpu: 1,
+			cpu_millis: None,
+			task_capacity: None,
+			memory_bytes: 2 << 30,
+			// Fits exactly 1 default Pod (20 GiB).
+			capacity_bytes: 20 << 30,
+			docker_enabled: false,
+			tenant_id: Some("acme".into()),
+		};
+		Self {
+			store,
+			scope,
+			thread_id: thread.id,
+			space,
+			settings,
+			runner,
+			_blobs: blobs,
+		}
+	}
+
+	async fn insert_run(
+		&self,
+		task_id: Uuid,
+		agent_id: &str,
+		phase: &str,
+		lease_owner: Option<Uuid>,
+	) -> Uuid {
+		let run_id = Uuid::new_v4();
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("task_executions"))
+				.columns([
+					Alias::new("id"),
+					Alias::new("tenant"),
+					Alias::new("task_id"),
+					Alias::new("thread_id"),
+					Alias::new("node"),
+					Alias::new("home_node"),
+					Alias::new("agent_id"),
+					Alias::new("agent_version"),
+					Alias::new("phase"),
+					Alias::new("control"),
+					Alias::new("pending"),
+					Alias::new("lease_owner"),
+					Alias::new("lease_until"),
+				])
+				.values_panic([
+					Expr::value(run_id),
+					Expr::value("acme"),
+					Expr::value(task_id),
+					Expr::value(self.thread_id),
+					Expr::value("aidash://wait-release"),
+					Expr::value("aidash://wait-release"),
+					Expr::value(agent_id),
+					Expr::value("1"),
+					Expr::value(phase),
+					Expr::value("ACTIVE"),
+					Expr::value(json!({"data":{"reason":"task_wait"},"state_version":1})),
+					Expr::value(lease_owner),
+					Expr::value(lease_owner.map(|_| Utc::now() + chrono::Duration::minutes(5))),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		run_id
+	}
+
+	async fn place_task(&self, task_id: Uuid) -> Option<TaskPlacement> {
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		let placed = place(
+			&self.store,
+			&mut tx,
+			"acme",
+			self.space,
+			task_id,
+			&self.settings,
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		placed
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn waiting_holder_releases_preserves_layer_and_folds_on_podless_completion(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(
+		&db,
+		StubState {
+			quiescent: true,
+			files: BTreeMap::from([
+				("work/reader.txt".into(), b"drafted by reader\n".to_vec()),
+				("tmp/tool.cache".into(), b"non-work state\n".to_vec()),
+			]),
+			..Default::default()
+		},
+	)
+	.await;
+
+	let reader = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let reviewer = running(&rig.store, &rig.scope, rig.thread_id, Some(reader.id)).await;
+	let _reader_run = rig.insert_run(reader.id, "reader", "WAITING", None).await;
+	let _reviewer_run = rig
+		.insert_run(reviewer.id, "reviewer", "THINKING", Some(Uuid::new_v4()))
+		.await;
+
+	let reader_pod = rig.place_task(reader.id).await.expect("reader placed");
+	// Insert a pending checkpoint to verify release cleans it up without blocking or stranding.
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let cp = LayerCheckpoint::build()
+			.id(Uuid::new_v4())
+			.tenant("acme".into())
+			.scratch_space_id(rig.space)
+			.layer_id(reader_pod.layer_id)
+			.pod_id(reader_pod.fence.pod_id)
+			.pod_generation(1)
+			.task_generation(1)
+			.ended_at(Utc::now())
+			.retry_at(Utc::now())
+			.state("pending".into())
+			.digest(None)
+			.finish();
+		LayerCheckpoint::objects()
+			.insert_with_executor(&mut *tx, &cp)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	assert!(rig.place_task(reviewer.id).await.is_none());
+	let outcome = super::super::wait_release::release_for_capacity(
+		&rig.store,
+		"acme",
+		rig.space,
+		reviewer.id,
+		false,
+		Some(&rig.settings),
+	)
+	.await
+	.unwrap();
+	assert!(outcome.released_any);
+	assert!(outcome.live_blocked.is_empty());
+
+	// Reviewer can now claim the 1-Pod Scratch Space.
+	assert!(rig.place_task(reviewer.id).await.is_some());
+
+	// Reader's TaskPod and pending checkpoint are deleted, while its TaskLayer is preserved.
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		assert!(
+			TaskPod::objects()
+				.filter(TaskPod::field_task_id().eq(Some(reader.id)))
+				.all_with_executor(&mut *tx)
+				.await
+				.unwrap()
+				.is_empty()
+		);
+		assert!(
+			LayerCheckpoint::objects()
+				.filter(LayerCheckpoint::field_layer_id().eq(reader_pod.layer_id))
+				.all_with_executor(&mut *tx)
+				.await
+				.unwrap()
+				.is_empty()
+		);
+		let layer = TaskLayer::objects()
+			.filter(TaskLayer::field_id().eq(reader_pod.layer_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		assert!(layer.released_at.is_some());
+		assert!(layer.inherited_version_id.is_some());
+		assert!(layer.inherited_snapshot.is_some());
+		assert!(layer.patch_version_id.is_some());
+		assert!(layer.boot_patch.is_some());
+	}
+
+	// Reader resumes and finishes WITHOUT opening a second Pod: fold::complete still folds
+	// `work/reader.txt` into the Space Base!
+	rig.store
+		.complete_from_run(
+			&rig.scope,
+			reader.id,
+			"alice",
+			"complete-reader-no-pod",
+			&Completion::new(reader.id, "complete-reader-no-pod", "done".into(), None),
+			Default::default(),
+			None,
+			&[],
+		)
+		.await
+		.unwrap();
+
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let current = base(&rig.store, &mut tx, "acme", rig.space).await.unwrap();
+	let files = fold::load_base(
+		&rig.store,
+		"acme",
+		&current.digest,
+		current.manifest_bytes as u64,
+	)
+	.await
+	.unwrap();
+	assert!(
+		files.contains_key("reader.txt"),
+		"expected work/reader.txt to fold even without reopening a Pod: {files:?}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn released_layer_rebases_cleanly_at_next_stint_and_replaces_pod(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(
+		&db,
+		StubState {
+			quiescent: true,
+			files: BTreeMap::from([("work/prewait.txt".into(), b"reader edit\n".to_vec())]),
+			..Default::default()
+		},
+	)
+	.await;
+
+	let reader = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let _reader_run = rig.insert_run(reader.id, "reader", "WAITING", None).await;
+	let reader_pod = rig.place_task(reader.id).await.unwrap();
+
+	let outcome = super::super::wait_release::release_for_capacity(
+		&rig.store,
+		"acme",
+		rig.space,
+		Uuid::new_v4(),
+		false,
+		Some(&rig.settings),
+	)
+	.await
+	.unwrap();
+	assert!(outcome.released_any);
+
+	// Advance Space Base while Reader's TaskPod is released.
+	let new_digest = {
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let old = base(&rig.store, &mut tx, "acme", rig.space).await.unwrap();
+		let d = aidash_domain::capabilities::Digest::from_bytes(
+			<sha2::Sha256 as sha2::Digest>::digest(b"from base").into(),
+		);
+		bases::store_content(
+			&rig.store,
+			&mut tx,
+			"acme",
+			d,
+			9,
+			Box::pin(std::io::Cursor::new(b"from base".to_vec())),
+		)
+		.await
+		.unwrap();
+		let mut next = fold::load_base(&rig.store, "acme", &old.digest, old.manifest_bytes as u64)
+			.await
+			.unwrap();
+		next.insert("base-added.txt".into(), d);
+		let v = bases::replace(
+			&rig.store,
+			&mut tx,
+			"acme",
+			rig.space,
+			Some(old),
+			&aidash_domain::scratch::space_base::SpaceBaseManifest::new(next).unwrap(),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		v.id
+	};
+
+	// Reader wakes into a new stint BEFORE opening a Pod: stint::start_task rebases DB state.
+	stint::start_task(&rig.store, reader.id, "acme", Uuid::new_v4())
+		.await
+		.unwrap();
+
+	let resumed = rig.place_task(reader.id).await.expect("resumed Pod placed");
+	assert_eq!(resumed.layer_id, reader_pod.layer_id);
+	assert_ne!(resumed.fence.pod_id, reader_pod.fence.pod_id);
+	assert!(resumed.inherited.is_some());
+	assert!(resumed.patch.is_some());
+
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(resumed.layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert!(layer.released_at.is_none());
+	assert_eq!(layer.space_ancestor_id, Some(new_digest));
+	let recovered = fold::recovered_version(&rig.store, &mut tx, "acme", rig.space, &layer)
+		.await
+		.unwrap()
+		.unwrap();
+	let recovered_files = fold::load_base(
+		&rig.store,
+		"acme",
+		&recovered.digest,
+		recovered.manifest_bytes as u64,
+	)
+	.await
+	.unwrap();
+	assert!(recovered_files.contains_key("prewait.txt"));
+	assert!(recovered_files.contains_key("base-added.txt"));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn live_process_blocks_release_identifies_holder_and_notifies_conductor_once(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(
+		&db,
+		StubState {
+			quiescent: false,
+			..Default::default()
+		},
+	)
+	.await;
+
+	let conductor_task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let conductor_run = rig
+		.insert_run(
+			conductor_task.id,
+			aidash_domain::tool::conductor::ID,
+			"WAITING",
+			None,
+		)
+		.await;
+	let reader = running(
+		&rig.store,
+		&rig.scope,
+		rig.thread_id,
+		Some(conductor_task.id),
+	)
+	.await;
+	let reviewer = running(
+		&rig.store,
+		&rig.scope,
+		rig.thread_id,
+		Some(conductor_task.id),
+	)
+	.await;
+	let _reader_run = rig.insert_run(reader.id, "reader", "WAITING", None).await;
+	let _reviewer_run = rig
+		.insert_run(reviewer.id, "reviewer", "THINKING", Some(Uuid::new_v4()))
+		.await;
+
+	let _reader_pod = rig.place_task(reader.id).await.unwrap();
+	let outcome = super::super::wait_release::release_for_capacity(
+		&rig.store,
+		"acme",
+		rig.space,
+		reviewer.id,
+		false,
+		Some(&rig.settings),
+	)
+	.await
+	.unwrap();
+	assert!(!outcome.released_any);
+	assert!(outcome.live_blocked.contains(&reader.id));
+	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
+
+	// Both Scratch Space wait recording and Cluster wait recording name live process + Card + Task.
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let space_wait = waits::record_with_live(
+			&mut tx,
+			"acme",
+			rig.space,
+			reviewer.id,
+			&rig.settings,
+			None,
+			&outcome.live_blocked,
+		)
+		.await
+		.unwrap();
+		assert!(space_wait.reason.contains(&reader.id.to_string()[..8]));
+		assert!(space_wait.reason.contains(&rig.thread_id.to_string()));
+		assert!(space_wait.reason.contains("live process prevents release"));
+
+		let cluster_wait = waits::record_with_live(
+			&mut tx,
+			"acme",
+			rig.space,
+			reviewer.id,
+			&rig.settings,
+			Some("Pod admission pending in cluster.".into()),
+			&outcome.live_blocked,
+		)
+		.await
+		.unwrap();
+		assert!(
+			cluster_wait
+				.reason
+				.contains("Pod admission pending in cluster.")
+		);
+		assert!(
+			cluster_wait
+				.reason
+				.contains("live process prevents release")
+		);
+		tx.commit().await.unwrap();
+	}
+
+	// Notify twice in the same wait episode -> exactly one Conductor input emitted.
+	super::super::wait_release::maybe_notify_unresolvable(
+		&rig.store,
+		"acme",
+		rig.space,
+		reviewer.id,
+		&outcome.live_blocked,
+	)
+	.await
+	.unwrap();
+	super::super::wait_release::maybe_notify_unresolvable(
+		&rig.store,
+		"acme",
+		rig.space,
+		reviewer.id,
+		&outcome.live_blocked,
+	)
+	.await
+	.unwrap();
+
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let notices: Vec<_> = RunInput::objects()
+		.filter(RunInput::field_run_id().eq(conductor_run))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|input| {
+			input
+				.idempotency_key
+				.starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX)
+		})
+		.collect();
+	assert_eq!(notices.len(), 1);
+	assert!(notices[0].content.contains("live process prevents release"));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn concurrent_wake_during_snapshot_aborts_release_without_deleting_pod(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let entered = Arc::new(Notify::new());
+	let release = Arc::new(Notify::new());
+	let rig = Rig::new(
+		&db,
+		StubState {
+			quiescent: true,
+			files: BTreeMap::from([("work/inprogress.txt".into(), b"keep\n".to_vec())]),
+			pause_manifest: true,
+			manifest_entered: Some(entered.clone()),
+			manifest_release: Some(release.clone()),
+			..Default::default()
+		},
+	)
+	.await;
+
+	let reader = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let reviewer = running(&rig.store, &rig.scope, rig.thread_id, Some(reader.id)).await;
+	let reader_run = rig.insert_run(reader.id, "reader", "WAITING", None).await;
+	let _reader_pod = rig.place_task(reader.id).await.unwrap();
+
+	let store = rig.store.clone();
+	let space = rig.space;
+	let settings = rig.settings.clone();
+	let reviewer_id = reviewer.id;
+	let task = tokio::spawn(async move {
+		super::super::wait_release::release_for_capacity(
+			&store,
+			"acme",
+			space,
+			reviewer_id,
+			false,
+			Some(&settings),
+		)
+		.await
+		.unwrap()
+	});
+
+	// Wait until Phase 2-4 is outside lock_space reading the Snapshot manifest.
+	entered.notified().await;
+	// Reader concurrently wakes up into TOOL_CALL with an active worker lease.
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		crate::database::native::query(
+			&Query::update()
+				.table("task_executions")
+				.value("phase", "TOOL_CALL")
+				.value("lease_owner", Uuid::new_v4())
+				.and_where(Expr::col("id").eq(Expr::value(reader_run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	release.notify_one();
+
+	let outcome = task.await.unwrap();
+	assert!(!outcome.released_any);
+	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
+
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let pods = TaskPod::objects()
+		.filter(TaskPod::field_task_id().eq(Some(reader.id)))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(pods.len(), 1);
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_task_id().eq(reader.id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert!(layer.released_at.is_none());
+}
