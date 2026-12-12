@@ -10,7 +10,7 @@ pub mod reasoning;
 pub mod responses;
 pub mod usage;
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolSpec {
 	pub name: String,
 	pub description: String,
@@ -79,6 +79,19 @@ pub struct ModelRequest {
 	/// Mark the end of `system` and the Stable Prefix (ADR 0019).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub cache_breakpoints: bool,
+	/// The model may not call a tool this turn, though `tools` stays as the
+	/// Request Head has it: the wire says `tool_choice: "none"`. An in-history
+	/// Run sets it for media intake instead of clearing the tools (ADR 0188).
+	/// Omitted when false, so other requests keep their bytes and digests.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub tool_choice_none: bool,
+	/// The Run delivers Load/Unload as Exposure Entries (ADR 0188). The wire
+	/// then keeps the Request Head fixed: no top-level tools on a Responses
+	/// route, a fixed `capability_call` dispatcher on a Chat route. Set by the
+	/// Harness from the Run's delivery mode; omitted when false, so other
+	/// requests keep their bytes and digests.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub in_history_exposure: bool,
 	/// The Run this request belongs to. With a Cache Scope, the transport
 	/// adapter derives an opaque sticky-routing id from it (ADR 0115). Never
 	/// serialized, so the request metadata and inference digest keep their bytes.
@@ -535,6 +548,7 @@ impl ModelRequest {
 		for message in body["messages"].as_array_mut().into_iter().flatten() {
 			if let Some(object) = message.as_object_mut() {
 				object.remove("_provider_activity");
+				object.remove(crate::projection::native::EXPOSURE_KEY);
 				// Responses reasoning items never go to a Chat route.
 				object.remove(reasoning::RESPONSES_ITEMS_KEY);
 			}
@@ -550,7 +564,15 @@ impl ModelRequest {
 
 	fn estimate_body(&self, parts: &[ContentPart]) -> Result<Value> {
 		let mut body = match self.input_format {
-			InputFormat::Chat => self.body(parts.iter().map(ContentPart::estimate_frame), true),
+			InputFormat::Chat => {
+				let mut body = self.body(parts.iter().map(ContentPart::estimate_frame), true);
+				for message in body["messages"].as_array_mut().into_iter().flatten() {
+					if let Some(object) = message.as_object_mut() {
+						object.remove(crate::projection::native::EXPOSURE_KEY);
+					}
+				}
+				body
+			}
 			InputFormat::Responses => {
 				responses::estimate_input_body(self, parts.iter().map(ContentPart::estimate_frame))?
 			}
@@ -595,8 +617,16 @@ impl ModelRequest {
 			}
 		}
 		let mut body = json!({ "messages": messages });
-		if !self.tools.is_empty() {
-			body["tools"] = Value::Array(self.tools.iter().map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect());
+		// A Chat route cannot add a definition mid-conversation, so an in-history
+		// Run always sends the dispatcher beside its head tools (ADR 0188).
+		let dispatcher = self
+			.in_history_exposure
+			.then(crate::exposure::capability_call_spec);
+		if !self.tools.is_empty() || dispatcher.is_some() {
+			body["tools"] = Value::Array(self.tools.iter().chain(dispatcher.as_ref()).map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect());
+		}
+		if self.tool_choice_none && body.get("tools").is_some() {
+			body["tool_choice"] = json!("none");
 		}
 		if let Some(format) = &self.response_format {
 			body["response_format"] = format.clone();
@@ -776,6 +806,10 @@ impl ModelRequest {
 		if !self.input_format.is_chat() {
 			identity["input_format"] = json!(self.input_format);
 		}
+		// The head of an in-history Run is laid out differently on the wire.
+		if self.in_history_exposure {
+			identity["in_history_exposure"] = json!(true);
+		}
 		Some(crate::registry::rules::digest(&identity))
 	}
 
@@ -824,3 +858,5 @@ mod cache_breakpoint_tests;
 mod encoded_image_tests;
 #[cfg(test)]
 mod fit_output_tests;
+#[cfg(test)]
+mod in_history_tests;

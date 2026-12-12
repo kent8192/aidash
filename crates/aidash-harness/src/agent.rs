@@ -1377,6 +1377,11 @@ impl<'a> Executor<'a> {
 					.execution_summary
 					.as_ref()
 					.map(|summary| summary.digest.clone());
+				// Compaction rewrites the Request Head of an in-history Run: the next
+				// request rebuilds it from the current Exposure set and the earlier
+				// Exposure Entries leave the projection (ADR 0188).
+				let mut candidate = candidate;
+				candidate.exposure.rewrite_head();
 				let previous = std::mem::replace(&mut run.context, candidate);
 				if let Err(error) = store
 					.adopt_compaction(run, token, attempt.id, &adopted)
@@ -1751,18 +1756,67 @@ impl<'a> Executor<'a> {
 				let mut prepared_sources = vec![];
 				// Exposure activation is independent of context providers. The native
 				// provider receives prepared, attributed resident blocks in the frame.
-				run.context.exposure.activate();
+				// An in-history Run applies the staged updates after its catalog is
+				// known, because the Exposure Entry it appends carries definitions.
+				let deferred = deferred_exposure(run)?.is_some();
+				if deferred {
+					run.context
+						.exposure
+						.decide_delivery(
+							model_cfg.supports_in_history_exposure(),
+							// Fixed at Run start: a Run that already took a step or
+							// had inference keeps head rebuild even if its route is
+							// switched on.
+							run.step == 0
+								&& run.context.usage.is_none()
+								&& !run.context.history.iter().any(|entry| {
+									matches!(entry.event, ContextEvent::Assistant { .. })
+								}),
+						);
+				}
+				let in_history = deferred && run.context.exposure.in_history();
+				if !in_history {
+					run.context.exposure.activate();
+				}
+				if in_history && let Some((snapshot, budgets)) = deferred_exposure(run)? {
+					let catalog = exposure_catalog(self.environment, run, snapshot, &tools).await?;
+					let mut state = run.context.exposure.clone();
+					let advance = state.advance(&budgets, &catalog)?;
+					let entry = match &advance.entry {
+						Some(plan) => Some(
+							exposure_entry(self.environment, run, snapshot, &catalog, &tools, plan, state.head_generation)
+								.await?,
+						),
+						None => None,
+					};
+					run.context.exposure = state;
+					if let Some(entry) = entry {
+						run.context.push(ContextEvent::ExposureEntry { entry });
+					}
+					if advance.rebased {
+						tracing::info!(run = %run.id, "Request Head rewritten: the visible exposure budget was exceeded");
+					}
+				}
 				let mut exposure = match deferred_exposure(run)? {
 					Some((snapshot, budgets)) => {
 						let catalog = exposure_catalog(self.environment, run, snapshot, &tools).await?;
 						let selection = exposure::select(&budgets, &catalog, &run.context.exposure)?;
+						// The head of an in-history Run carries what it carried at the
+						// last rewrite; the rest of the Exposure set is in Entries.
+						let mut head_selection = selection.clone();
+						if let Some(head) = run.context.exposure.head_view() {
+							head_selection.skills = head.skills.clone();
+						}
 						prepared_sources =
-							prepared_skill_sources(self.environment, run, snapshot, &catalog, &selection)
+							prepared_skill_sources(self.environment, run, snapshot, &catalog, &head_selection)
 								.await?;
 						Some(selection)
 					}
 					None => None,
 				};
+				// What the request's head shows: the Exposure set, or for an
+				// in-history Run the head fixed at its last rewrite.
+				let head_tools = run.context.exposure.head_view().map(|head| head.tools.clone());
 				let source_frame = ContextSourceFrame {
 					task: &task,
 					entry: &entry,
@@ -1798,10 +1852,13 @@ impl<'a> Executor<'a> {
 					};
 					instruction_fragments.push((source.contribution_slot.as_str(), text));
 				}
-				let index = exposure
-					.as_ref()
-					.map(|selection| selection.index.clone())
-					.unwrap_or_default();
+				let index = match run.context.exposure.head_view() {
+					Some(head) => head.index.clone(),
+					None => exposure
+						.as_ref()
+						.map(|selection| selection.index.clone())
+						.unwrap_or_default(),
+				};
 				let fragments = instruction_fragments
 					.iter()
 					.map(|(slot, text)| (*slot, text.as_str()))
@@ -2071,8 +2128,13 @@ impl<'a> Executor<'a> {
 				}
 				let mut specifications = tools
 					.iter()
-					.filter(|(alias, _)| exposure.as_ref().is_none_or(|selection| selection.tools.contains(*alias)))
-					.filter(|(_, tool)| !run_message_catchup || tool.contract().behavior.permits(ToolUseMode::MessageCatchUp))
+					.filter(|(alias, _)| match &head_tools {
+						Some(head) => head.contains(*alias),
+						None => exposure.as_ref().is_none_or(|selection| selection.tools.contains(*alias)),
+					})
+					// An in-history Run keeps its tools; calls the catch-up does not
+					// permit are refused before dispatch instead.
+					.filter(|(_, tool)| head_tools.is_some() || !run_message_catchup || tool.contract().behavior.permits(ToolUseMode::MessageCatchUp))
 					.map(|(_, tool)| tool)
 					.map(|t| t.specification())
 					.collect::<Vec<_>>();
@@ -2131,11 +2193,15 @@ impl<'a> Executor<'a> {
 				let has_run_message_references = !required_run_message_reads.is_empty();
 				let media_intake = media.defer_human || media.defer_selected;
 				if media_intake {
-					specifications.clear();
+					// The head's tools precede the cache breakpoint, so an in-history
+					// Run keeps them and forbids calls on the wire instead.
+					if head_tools.is_none() {
+						specifications.clear();
+					}
 					push_turn_paragraph("\nMedia intake is continuing. For this interim turn, postpone required thread reads and the cumulative run-message summary. Preserve the user goals, constraints, and corrections in these run messages and describe the media in this request as plain text. Do not call tools or complete the task; deferred media will be provided in the next request.");
 				}
 				// Catch-up and media intake send fewer tools; usage measures those sent.
-				if (run_message_catchup || media_intake) && let Some(selection) = exposure.as_mut() {
+				if (run_message_catchup || media_intake) && head_tools.is_none() && let Some(selection) = exposure.as_mut() {
 					selection.restrict_tools(&specifications)?;
 				}
 				let media_reservation =
@@ -2451,9 +2517,10 @@ impl<'a> Executor<'a> {
 				// which precede the cached prefix, so a cache write there would
 				// never be read; they carry no breakpoints (ADR 0019).
 				request.cache_breakpoints = explicit_cache
-					&& !run_message_catchup
-					&& !media.defer_human
-					&& !media.defer_selected;
+					&& (head_tools.is_some()
+						|| !run_message_catchup && !media.defer_human && !media.defer_selected);
+				request.tool_choice_none = head_tools.is_some() && media_intake;
+				request.in_history_exposure = head_tools.is_some();
 				request.routing_run = Some(run.id);
 				request.disable_provider_transforms = true;
 				request
@@ -2583,6 +2650,11 @@ impl<'a> Executor<'a> {
 						None if matches!(error, Error::ContextOverflow) => UsageOutcome::Rejected {
 							class: "context_overflow".into(),
 						},
+						// The Usage Record of the refused attempt names the fallback to head
+						// rebuild (ADR 0188, decision 13).
+						None if matches!(error, Error::ProviderRejected { reason, .. } if reason.starts_with(exposure::EXPOSURE_ENTRIES_REJECTED)) => UsageOutcome::Rejected {
+							class: exposure::EXPOSURE_ENTRIES_REJECTED.into(),
+						},
 						None if matches!(error, Error::ProviderRejected { .. }) => UsageOutcome::Rejected {
 							class: "provider_rejected".into(),
 						},
@@ -2603,6 +2675,13 @@ impl<'a> Executor<'a> {
 						// so a Run records it on every turn or on none.
 						if !model_cfg.reasoning_passback() {
 							response.reasoning = None;
+						}
+						// An in-history Chat route calls appended tools through the
+						// dispatcher; every later check sees the call it wraps.
+						if run.context.exposure.in_history() {
+							for call in &mut response.tool_calls {
+								exposure::unwrap_capability_call(call);
+							}
 						}
 						response
 					}
@@ -2668,6 +2747,19 @@ impl<'a> Executor<'a> {
 							return self
 								.context_overflowed(run, token, request_tokens, request_bytes, &policy)
 								.await;
+						}
+						// A provider that refuses Exposure Entries: this Run rebuilds
+						// its head from now on and retries without them (ADR 0188).
+						if run.context.exposure.in_history()
+							&& matches!(&error, Error::ProviderRejected { reason, .. } if reason.starts_with(exposure::EXPOSURE_ENTRIES_REJECTED))
+						{
+							tracing::warn!(run = %run.id, route = ?model_cfg.exposure_route(), "Provider refused Exposure Entries; the Run falls back to head rebuild");
+							if let Some(guard) = guard {
+								guard.resume().await?;
+							}
+							recorded?;
+							run.context.exposure.fall_back();
+							return store.save_run(run, token, "exposure.fallback").await;
 						}
 						// A failed record write never hides the inference error.
 						return Err(error.settled());
@@ -2754,7 +2846,12 @@ impl<'a> Executor<'a> {
 					output_tokens: result.output_tokens,
 					context_window: window,
 					compactions: context.compactions,
-					exposure: exposure.map(|selection| selection.usage),
+					exposure: exposure.map(|selection| {
+						let mut usage = selection.usage;
+						usage.delivery = run.context.exposure.delivery.filter(|d| *d == exposure::ExposureDelivery::InHistory);
+						usage.fallback = run.context.exposure.fallback;
+						usage
+					}),
 				});
 				run.context = context.clone();
 				let references_read_at_inference = required_run_message_reads
@@ -3423,6 +3520,15 @@ connection: None,
 						};
 						return self.record_refusal(run, token, &call, cursor, message, true).await;
 					}
+				}
+				// An in-history Run sends its tools during catch-up too, so the calls the
+				// catch-up does not permit are refused here instead of left out.
+				if run_message_catchup
+					&& run.context.exposure.in_history()
+					&& !tool.contract().behavior.permits(ToolUseMode::MessageCatchUp)
+				{
+					let message = format!("{} cannot be used while the run-message catch-up is summarizing", call.name);
+					return self.record_refusal(run, token, &call, cursor, message, true).await;
 				}
 				// Arguments that do not match the schema the model was shown make a Rejected Call
 				// before any check reads them (#1165).
@@ -4813,8 +4919,24 @@ async fn prepared_skill_sources(
 	catalog: &[exposure::Capability],
 	selection: &exposure::Selection,
 ) -> Result<Vec<PreparedSkillSource>> {
+	Ok(
+		skill_blocks(environment, run, snapshot, catalog, &selection.skills)
+			.await?
+			.into_iter()
+			.map(|(_, source)| source)
+			.collect(),
+	)
+}
+/// The resident block of each named Skill, with its alias.
+async fn skill_blocks(
+	environment: &dyn ExecutionEnvironment,
+	run: &Run,
+	snapshot: &BindingSnapshot,
+	catalog: &[exposure::Capability],
+	skills: &[String],
+) -> Result<Vec<(String, PreparedSkillSource)>> {
 	let mut blocks = vec![];
-	for alias in &selection.skills {
+	for alias in skills {
 		let capability = catalog
 			.iter()
 			.find(|capability| &capability.alias == alias)
@@ -4835,14 +4957,55 @@ async fn prepared_skill_sources(
 			}
 		};
 		let Some(body) = body else { continue };
-		blocks.push(PreparedSkillSource {
-			identity: capability.identity.clone(),
-			digest: capability.digest.clone(),
-			text: exposure::resident_block(capability, &body),
-			preview: capability.description.clone(),
-		});
+		blocks.push((
+			alias.clone(),
+			PreparedSkillSource {
+				identity: capability.identity.clone(),
+				digest: capability.digest.clone(),
+				text: exposure::resident_block(capability, &body),
+				preview: capability.description.clone(),
+			},
+		));
 	}
 	Ok(blocks)
+}
+/// The Exposure Entry for the updates a step applied: the definitions of
+/// newly visible tools and the bodies of newly loaded Skills, as the head
+/// would have carried them.
+async fn exposure_entry(
+	environment: &dyn ExecutionEnvironment,
+	run: &Run,
+	snapshot: &BindingSnapshot,
+	catalog: &[exposure::Capability],
+	tools: &Tools,
+	plan: &exposure::EntryPlan,
+	generation: u32,
+) -> Result<exposure::ExposureEntry> {
+	let definitions = plan
+		.tools
+		.iter()
+		.map(|name| {
+			tools
+				.get(name)
+				.map(|tool| tool.specification())
+				.ok_or_else(|| Error::Invalid(format!("loaded tool {name} is not bound")))
+		})
+		.collect::<Result<Vec<_>>>()?;
+	let skills = skill_blocks(environment, run, snapshot, catalog, &plan.skills)
+		.await?
+		.into_iter()
+		.map(|(alias, source)| exposure::EntrySkill {
+			alias,
+			text: source.text,
+		})
+		.collect();
+	Ok(exposure::ExposureEntry {
+		generation,
+		tools: definitions,
+		skills,
+		withdrawn: plan.unavailable.clone(),
+		available_again: plan.available_again.clone(),
+	})
 }
 /// How this step obtained the Run's revisioned Skill context.
 enum SkillRead {
