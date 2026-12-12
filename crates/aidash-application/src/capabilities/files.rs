@@ -940,7 +940,11 @@ pub async fn search(
 		input.path,
 		&area.manifest
 	]));
-	let mut cursor = match &input.cursor {
+	let mut cursor = match input
+		.cursor
+		.as_deref()
+		.filter(|value| !value.trim().is_empty())
+	{
 		Some(encoded) if encoded.len() <= 2048 => serde_json::from_slice::<Cursor>(
 			&URL_SAFE_NO_PAD
 				.decode(encoded)

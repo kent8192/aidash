@@ -128,6 +128,16 @@ async fn a_line_search_runs_one_slice_and_keeps_the_runners_matches() {
 	assert_eq!(request.max_results as usize, SEARCH_RESULTS);
 	assert_eq!(request.seconds, 5);
 	assert_eq!(request.after, None);
+	// Strict model outputs send an omitted cursor as "": the first page.
+	search(
+		&context,
+		line_search(Some(SEARCH_RESULTS + 1), Some(String::new())),
+		limits(32_768),
+	)
+	.await
+	.unwrap();
+	assert_eq!(runtime.searches.lock().unwrap()[1].after, None);
+	runtime.searches.lock().unwrap().remove(1);
 	assert!(!request.regex);
 	assert_eq!(request.path.as_deref(), Some("src"));
 	assert_eq!(result["matches"][0]["path"], "src/main.rs");
