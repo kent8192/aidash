@@ -201,7 +201,9 @@ class TaskPodServiceTest(unittest.TestCase):
         runner.prepare_helper_exec = lambda args: (args, b'')
         runner.execution_pods.admitted = False
         runner.terminate_execution_pod = lambda guard: {'termination_confirmed': guard_available}
-        folder = self.place(manager, b)
+        folder = manager.root / b['pod_id']
+        if not (folder / 'placement.json').exists():
+            self.place(manager, b)
         controller = manager.controller(b)
         key = allocation_key(b)
         path = folder / key / 'execution-v2-spaces' / (scratch_resource_name(key) + '.json')
@@ -269,12 +271,105 @@ class TaskPodServiceTest(unittest.TestCase):
                                                          'pod_uid': pod['metadata']['uid']}))
             for _ in range(2):
                 self.assertTrue(restarted.renewals(live)['pods'][0]['gone'])
-            new = dict(b, pod_generation=2, task_generation=2)
-            answer = restarted.request(b['task_id'], '/v2/pods/ensure',
-                                       dict(placement=new, lease_expires_at=int(later) + 30),
-                                       lambda controller, route, body: {'accepted': True})
-            self.assertTrue(answer['accepted'])
+            self.assertTrue(self.ensure_successor(restarted, b, later)['accepted'])
         self.assertEqual(len(deletions), 1)
+
+    def pending_retirement(self):
+        b = binding()
+        pod = live_pod(b, phase='Pending', conditions=[
+            {'type': 'PodScheduled', 'status': 'False', 'reason': 'Unschedulable'}])
+        pod['spec'].pop('nodeName')
+        pod['status'].update(initContainerStatuses=[], containerStatuses=[])
+        live, deletions = {'items': [pod]}, []
+        manager, controller = self.retirement_fixture(b, live, deletions)
+        controller.touch_space(allocation_key(b), now=NOW)
+        self.assertEqual(manager.renewals(live)['pods'][0]['capacity'], 'unschedulable')
+        return b, pod, live, deletions, manager
+
+    def ensure_successor(self, manager, b, now):
+        new = dict(b, pod_generation=2, task_generation=2)
+        with patch('time.time', return_value=now):
+            return manager.request(b['task_id'], '/v2/pods/ensure',
+                                   dict(placement=new, lease_expires_at=int(now) + 30),
+                                   lambda controller, route, body: {'accepted': True})
+
+    def assert_retired_after_restart(self, b, live, deletions, uid):
+        restarted, _ = self.retirement_fixture(b, live, deletions)
+        for _ in range(2):
+            rows = [row for row in restarted.renewals(live)['pods'] if row['pod_id'] == b['pod_id']]
+            self.assertEqual(rows, [dict(pod_id=b['pod_id'], generation=1,
+                                         ready=False, ended='lost', gone=True)])
+        self.assertTrue(self.ensure_successor(restarted, b, NOW + 3600)['accepted'])
+        self.assertEqual(deletions, [uid])
+
+    def test_eviction_before_guard_registration_releases_the_capacity_wait(self):
+        b, pod, live, deletions, manager = self.pending_retirement()
+        pod['spec']['nodeName'] = 'node'
+        pod['status'].update(phase='Failed', reason='Evicted', conditions=[])
+        self.assertEqual(manager.renewals(live)['pods'][0]['capacity'], 'evicted')
+        manager.service(live, now=NOW)
+        self.assertEqual(deletions, [pod['metadata']['uid']])
+        self.assert_retired_after_restart(b, live, deletions, pod['metadata']['uid'])
+
+    def test_unguarded_eviction_with_execution_evidence_stays_fenced(self):
+        from execution_pod import ExecutionPodError
+
+        for field, container in (
+                ('containerStatuses', {'name': 'execution', 'lastState': {'terminated': {'exitCode': 1}}}),
+                ('initContainerStatuses', {'name': 'image-root', 'state': {'running': {}}}),
+                ('initContainerStatuses', {'name': 'helpers', 'state': {'terminated': {'exitCode': 0}}})):
+            with self.subTest(container=container):
+                b, pod, live, deletions, manager = self.pending_retirement()
+                pod['spec']['nodeName'] = 'node'
+                pod['status'].update(phase='Failed', reason='Evicted', conditions=[])
+                pod['status'][field] = [container]
+                with patch('time.time', return_value=NOW):
+                    manager.service(live, now=NOW)
+                self.assertFalse(deletions)
+                live['items'].clear()
+                restarted, _ = self.retirement_fixture(b, live, deletions)
+                with self.assertRaises(ExecutionPodError) as denied:
+                    self.ensure_successor(restarted, b, NOW + 3600)
+                self.assertEqual(denied.exception.code, 'termination_unconfirmed')
+
+    def test_pending_delete_recovers_lost_reply_or_wait_after_restart(self):
+        for lost in ('delete', 'wait'):
+            with self.subTest(lost=lost):
+                b, pod, live, deletions, manager = self.pending_retirement()
+                manager.retire(b['pod_id'], b['pod_generation'])
+                kube = manager.runner.kube
+
+                def lose_reply(args, *rest, **kwargs):
+                    result = kube(args, *rest, **kwargs)
+                    if args[0] == lost or (args[0] == 'get' and deletions):
+                        raise TimeoutError('reply lost after deletion')
+                    return result
+
+                with patch.object(manager.runner, 'kube', lose_reply), patch('time.time', return_value=NOW):
+                    manager.service(live, now=NOW)
+                self.assertEqual(deletions, [pod['metadata']['uid']])
+                self.assert_retired_after_restart(b, live, deletions, pod['metadata']['uid'])
+
+    def test_refused_pending_delete_does_not_prove_a_later_disappearance(self):
+        from execution_pod import ExecutionPodError
+
+        b, pod, live, deletions, manager = self.pending_retirement()
+        manager.retire(b['pod_id'], b['pod_generation'])
+        kube = manager.runner.kube
+
+        def refuse(args, *rest, **kwargs):
+            if args[0] == 'delete':
+                raise RuntimeError('Error from server (Forbidden): deletion refused')
+            return kube(args, *rest, **kwargs)
+
+        with patch.object(manager.runner, 'kube', refuse):
+            manager.service(live, now=NOW)
+        self.assertEqual(live['items'], [pod])
+        live['items'].clear()
+        restarted, _ = self.retirement_fixture(b, live, deletions)
+        with self.assertRaises(ExecutionPodError) as denied:
+            self.ensure_successor(restarted, b, NOW + 60)
+        self.assertEqual(denied.exception.code, 'termination_unconfirmed')
 
     def test_returned_pending_pod_stops_by_generation_after_restart(self):
         from http.client import HTTPConnection
@@ -283,14 +378,7 @@ class TaskPodServiceTest(unittest.TestCase):
 
         from control import Handler
 
-        b = binding()
-        pod = live_pod(b, phase='Pending', conditions=[
-            {'type': 'PodScheduled', 'status': 'False', 'reason': 'Unschedulable'}])
-        pod['status']['containerStatuses'] = []
-        live, deletions = {'items': [pod]}, []
-        manager, _ = self.retirement_fixture(b, live, deletions)
-        self.assertEqual(manager.renewals(live)['pods'][0]['capacity'], 'unschedulable')
-
+        b, pod, live, deletions, manager = self.pending_retirement()
         server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         server.runner = manager.runner
         Thread(target=server.serve_forever, daemon=True).start()
