@@ -1081,7 +1081,9 @@ pub(crate) async fn claim_deletions(
 	pool: &Pool,
 	now: DateTime<Utc>,
 ) -> Result<Vec<WebhookDeletion>> {
-	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
+	// DutyTicks is a read-only discovery scope. Leasing a cleanup job
+	// requires a writable transaction across Tenants.
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::SecretStoreRecovery);
 	pool.atomic(&scope, async |tx| {
 		let jobs: Vec<WebhookDeletion> = native::query_as(
 			&Query::select()
@@ -1117,7 +1119,7 @@ pub(crate) async fn claim_deletions(
 }
 
 pub(crate) async fn finish_deletion(pool: &Pool, job: WebhookDeletion) -> Result<()> {
-	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
+	let scope = TenancyScope::tenant(&job.tenant)?;
 	native::query(
 		&Query::delete()
 			.from_table(Alias::new(DELETIONS))

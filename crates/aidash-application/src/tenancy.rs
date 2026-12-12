@@ -277,6 +277,8 @@ mod tests {
 				.read_only()
 		);
 		assert!(TenancyScope::Deployment(DeploymentScopeReason::ScratchSpaceTenant).read_only());
+		assert!(TenancyScope::Deployment(DeploymentScopeReason::DutyTicks).read_only());
+		assert!(!TenancyScope::Deployment(DeploymentScopeReason::SecretStoreRecovery).read_only());
 		assert!(!TenancyScope::Deployment(DeploymentScopeReason::Retention).read_only());
 		assert!(!TenancyScope::tenant("acme").unwrap().read_only());
 		assert!(!TenancyScope::NoTenant.read_only());
