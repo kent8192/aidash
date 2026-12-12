@@ -3,6 +3,7 @@ import type { Topology } from "./document.ts";
 export type Point = { x: number; y: number };
 const columnWidth = 232;
 const rowHeight = 116;
+export const threadLabelWidth = 88;
 
 export function layout(doc: Topology) {
   const positions = new Map<string, Point>();
@@ -48,7 +49,35 @@ export function layout(doc: Topology) {
   }
   place(participants.filter((id) => !positions.has(id)));
 
-  const sharedEdges = new Map<string, number>();
+  // The button sits above its mark. The drop target covers both.
+  const reserved = [...positions.values()].map(({ x, y }) => ({
+    x,
+    y,
+    halfWidth: 64,
+    halfHeight: 30,
+  }));
+  function reserveLabel(ideal: Point) {
+    const halfWidth = threadLabelWidth / 2;
+    const halfHeight = 20;
+    const x = Math.max(halfWidth, Math.min(ideal.x, width - halfWidth));
+    for (let i = 0; ; i++) {
+      const offset = Math.ceil(i / 2) * (i % 2 ? -1 : 1) * 2 * halfHeight;
+      const cy = ideal.y - 9 + offset;
+      if (
+        cy < halfHeight ||
+        reserved.some(
+          (box) =>
+            Math.abs(x - box.x) < halfWidth + box.halfWidth &&
+            Math.abs(cy - box.y) < halfHeight + box.halfHeight,
+        )
+      )
+        continue;
+      reserved.push({ x, y: cy, halfWidth, halfHeight });
+      y = Math.max(y, cy + halfHeight + 8);
+      return { x, y: cy + 9 };
+    }
+  }
+
   const edges = doc.threads.flatMap((thread) => {
     const members = [...new Set(thread.participants)].flatMap((id) => {
       const position = positions.get(id);
@@ -56,39 +85,25 @@ export function layout(doc: Topology) {
     });
     const [first, second] = members;
     if (!first) return [];
-    const key = JSON.stringify(members.map(({ id }) => id).sort());
-    const index = sharedEdges.get(key) ?? 0;
-    sharedEdges.set(key, index + 1);
-    const offset =
-      index === 0 ? 0 : Math.ceil(index / 2) * (index % 2 ? 1 : -1) * 32;
     const centroid = {
       x: members.reduce((sum, p) => sum + p.x, 0) / members.length,
       y: members.reduce((sum, p) => sum + p.y, 0) / members.length,
     };
     if (!second) {
-      const radius = 30 + Math.min(26, Math.abs(offset) / 2);
-      const endOffset = radius / Math.SQRT2;
-      const endY = first.y - 17;
-      const cy = endY - endOffset;
+      const label = reserveLabel({ x: first.x, y: first.y - 70 });
+      const endY = first.y + (label.y < first.y ? -17 : 17);
+      const controlY = (4 * label.y - endY) / 3;
       return [
         {
           thread,
           point: false,
-          label: { x: first.x, y: cy - radius },
+          label,
           segments: [
             {
               from: first.id,
               to: first.id,
-              path: `M${first.x - endOffset},${endY} A${radius},${radius} 0 1 1 ${first.x + endOffset},${endY}`,
-              marksAt: (t: number) => {
-                const angle = 135 + 270 * t;
-                const radians = (angle * Math.PI) / 180;
-                return {
-                  x: first.x + radius * Math.cos(radians),
-                  y: cy + radius * Math.sin(radians),
-                  angle: angle + 90,
-                };
-              },
+              path: `M${first.x - 16},${endY} C${first.x - 54},${controlY} ${first.x + 54},${controlY} ${first.x + 16},${endY}`,
+              marksAt: () => ({ ...label, angle: 0 }),
             },
           ],
         },
@@ -96,20 +111,15 @@ export function layout(doc: Topology) {
     }
 
     const point = members.length >= 3;
-    const length = Math.hypot(second.x - first.x, second.y - first.y);
-    const perpendicular = {
-      x: (first.y - second.y) / length,
-      y: (second.x - first.x) / length,
-    };
-    const center = {
-      x: centroid.x + (point ? offset : perpendicular.x * offset),
-      y: centroid.y + (point ? -34 : perpendicular.y * offset),
-    };
+    const label = reserveLabel({
+      x: centroid.x,
+      y: centroid.y - (point ? 34 : 0),
+    });
     const segments = (point ? members : [first]).map((member) => {
-      const end = point ? center : second;
+      const end = point ? label : second;
       const bend = point
         ? { x: (member.x + end.x) / 2, y: (member.y + end.y) / 2 }
-        : center;
+        : { x: 2 * label.x - centroid.x, y: 2 * label.y - centroid.y };
       return {
         from: member.id,
         to: point ? undefined : second.id,
@@ -130,7 +140,6 @@ export function layout(doc: Topology) {
         },
       };
     });
-    const label = point ? center : segments[0].marksAt(0.5);
     return [{ thread, point, label, segments }];
   });
 

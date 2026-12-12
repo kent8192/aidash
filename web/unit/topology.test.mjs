@@ -463,3 +463,20 @@ test("crossing and repeated edges reserve separate targets clear of Participants
     }
   }
 });
+
+test("a pair needs a writer and one holder needs consistent loop controls", () => {
+  const doc = cyclic({
+    pair: ["b", "a"],
+    rounds: 1,
+    control: "break_continue",
+  });
+  doc.threads[0].writers = ["b"];
+  assert.match(validate(doc).join(), /Only a writer may ask or pass from a/);
+  doc.threads[0].writers.push("a");
+  doc.participants.push(participant("c"));
+  doc.threads.push(
+    { ...thread("bc", "b", "c"), back: [{ pair: ["b", "c"], rounds: 1 }] },
+    thread("cb", "c", "b"),
+  );
+  assert.match(validate(doc).join(), /same control for every Back Pass from b/);
+});

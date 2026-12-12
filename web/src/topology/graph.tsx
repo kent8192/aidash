@@ -7,7 +7,7 @@ import {
   memberKind,
   type Topology,
 } from "./document";
-import { layout, type Point } from "./layout";
+import { layout, threadLabelWidth, type Point } from "./layout";
 
 const icons = {
   agent: Bot,
@@ -287,11 +287,15 @@ export function TopologyGraph({
                 ? "touch-none select-none after:absolute after:inset-x-0 after:top-full after:h-4 "
                 : "")
             }
-            style={{ left: label.x, top: label.y - (point ? 14 : 17) }}
+            style={{
+              left: label.x,
+              top: label.y - (point ? 14 : 17),
+              maxWidth: threadLabelWidth,
+            }}
             title={thread.why}
             onClick={() => selectThread(thread.id)}
           >
-            {thread.id}
+            <span className="truncate">{thread.id}</span>
           </button>
         ))}
         {doc.participants.map((member) => {

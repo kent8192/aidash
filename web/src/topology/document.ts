@@ -39,7 +39,7 @@ export type LoopControl = "fixed" | "break_continue";
 export type BackPass = {
   pair: Pair;
   rounds?: number | null;
-  control?: LoopControl | null;
+  control?: LoopControl;
 };
 export type Link = {
   id: string;

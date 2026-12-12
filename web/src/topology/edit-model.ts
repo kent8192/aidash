@@ -222,8 +222,8 @@ function validBack(value: unknown): value is BackPass[] {
         record(back) &&
         pairs([back.pair]) &&
         (back.rounds == null || typeof back.rounds === "number") &&
-        (back.control == null ||
-          back.control === "fixed" ||
+        (back.control === undefined ||
+          (back.rounds != null && back.control === "fixed") ||
           back.control === "break_continue") &&
         Object.keys(back).every((key) =>
           ["pair", "rounds", "control"].includes(key),
@@ -332,6 +332,7 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
       boardEdges: Pair[] = [],
       notes: Pair[] = [];
     const backs = new Map<string, BackPass>();
+    const fixed = new Set<string>();
     const controlled: Array<{ holder: string; path: string }> = [];
     for (const [i, l] of d.threads.entries()) {
       if (
@@ -343,6 +344,9 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
         !pairs(l.pass)
       )
         return [...errors, "Invalid Thread fields."];
+      for (const [from] of [...l.ask, ...l.pass])
+        if (!l.writers.includes(from))
+          errors.push(`${l.id}: Only a writer may ask or pass from ${from}.`);
       if (l.wake != null && !validWake(l.wake))
         errors.push(l.id + ": Invalid wake mode.");
       if (ids.has(l.id)) errors.push(l.id + ": Duplicate ID.");
@@ -376,6 +380,20 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
           (typeof l.wake === "object" && !l.writers.includes(l.wake.moderator)))
       )
         errors.push(l.id + ": Check board size, writers and wake mode.");
+      if (Array.isArray(l.back)) {
+        for (const [j, back] of l.back.entries()) {
+          if (
+            record(back) &&
+            back.rounds == null &&
+            "control" in back &&
+            back.control !== "break_continue"
+          )
+            return [
+              ...errors,
+              `/threads/${i}/back/${j}/control: An unbounded Back Pass requires break/continue.`,
+            ];
+        }
+      }
       if (l.back !== undefined && !validBack(l.back))
         return [...errors, l.id + ": Invalid Back Pass fields."];
       const threadPasses = new Set(l.pass.map(pairKey));
@@ -391,12 +409,9 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
             holder: back.pair[0],
             path: `/threads/${i}/back/${j}`,
           });
+        else fixed.add(back.pair[0]);
         if (backs.has(key)) errors.push(path + ": Duplicate Back Pass.");
         backs.set(key, back);
-        if (back.rounds == null && back.control === "fixed")
-          errors.push(
-            path + ": An unbounded Back Pass requires break/continue.",
-          );
         if (
           back.rounds != null &&
           (!Number.isSafeInteger(back.rounds) || back.rounds < 1)
@@ -428,6 +443,10 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
     const forwardHolders = new Set(ordinaryPasses.map(([from]) => from));
     const exits = new Set(d.exit_points);
     for (const { holder, path } of controlled) {
+      if (fixed.has(holder))
+        errors.push(
+          `${path}: Use the same control for every Back Pass from ${holder}.`,
+        );
       if (!forwardHolders.has(holder) && !exits.has(holder))
         errors.push(
           `${path}: ${holder} closes a break/continue loop but has nowhere to go on break. Give it a pass pair that is not a Back Pass, or make it an Exit Point.`,
