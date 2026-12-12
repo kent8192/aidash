@@ -360,6 +360,64 @@ async fn put_limit(s: &Scenario, body: Value) -> (u16, Value) {
 
 #[rstest::rstest]
 #[tokio::test]
+async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let document = json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"batch","deliverable":"Processed items","completion_criteria":"Every item is processed.",
+		"topology":queue_document(1),"dependencies":[]
+	}}]});
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let plan = Plan {
+		conductor: VecDeque::from([
+			call("goal_propose", json!({"goal":"Process every item."})),
+			call("task_plan_apply", json!({"document":document.to_string()})),
+		]),
+		..Plan::default()
+	};
+	scenario.respond_with(serve(Arc::new(Mutex::new(plan))));
+	let worker = worker(&scenario);
+	let store = &scenario.runtime.store;
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let inputs = loop {
+		let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
+		if inputs.iter().any(|i| i.content == "Task batch finished.") {
+			break inputs;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"{}",
+			scenario.card().await
+		);
+		tick(&worker).await;
+	};
+	let card = scenario.card().await;
+	let team: Uuid = serde_json::from_value(card["task_plan"]["cards"]["batch"].clone()).unwrap();
+	assert_ne!(team, scenario.thread);
+	let home = store
+		.snapshot(&TEST_FIXTURE, scenario.thread)
+		.await
+		.unwrap();
+	assert!(inputs.iter().any(|i| i.content.starts_with("Work Queue ")));
+	for input in inputs
+		.iter()
+		.filter(|i| i.content.starts_with("Work Queue ") || i.content == "Task batch finished.")
+	{
+		assert_eq!(input.sender, "system");
+		assert!(
+			home.messages
+				.iter()
+				.any(|m| input.binds_message(scenario.thread, m)),
+			"unreadable notice in input {}",
+			input.seq
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn a_queue_starts_with_four_items_in_flight_and_the_rest_pending(
 	#[future(awt)]
 	#[from(common::native_application)]
