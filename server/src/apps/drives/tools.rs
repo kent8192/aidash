@@ -353,6 +353,7 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 	let resume = input
 		.cursor
 		.as_deref()
+		.filter(|cursor| !cursor.trim().is_empty())
 		.map(|cursor| SearchCursor::decode(cursor, &query))
 		.transpose()?;
 	let tenant = access.identity.tenant.clone();
