@@ -273,6 +273,16 @@ impl FileScopePort for Scope {
 		self.cache_entry = Some((key, digest.to_owned(), result.clone()));
 		Ok(())
 	}
+	async fn complete_patch(
+		&mut self,
+		key: Uuid,
+		digest: &str,
+		claim: Uuid,
+		result: &Value,
+	) -> Result<()> {
+		assert_eq!(self.cached(key, digest).await?, Some(json!(claim)));
+		self.cache(key, digest, result).await
+	}
 }
 fn fixture(bytes: &[u8]) -> (Scope, Area, FileEntry) {
 	let file = FileEntry {
@@ -1567,7 +1577,7 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 	let runtime = Arc::new(Runtime::default());
 	runtime.file("notes.md", b"notes");
 	let (mut scope, run, _) = invoke_fixture("apply_patch", json!({}));
-	scope.pod = Some(context(runtime));
+	scope.pod = Some(context(runtime.clone()));
 	scope.storage_write_hold = Some(crate::CapacityPending {
 		reason: "node storage pressure".into(),
 		waited_seconds: 120,
@@ -1584,11 +1594,10 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 		}),
 		"test",
 	)
-	.await
-	.expect_err("add patch must wait during storage write hold");
+	.await;
 	assert!(matches!(
 		&deferred,
-		Error::TaskPodCapacityPending(pending)
+		Err(Error::TaskPodCapacityPending(pending))
 			if pending.reason == "node storage pressure" && pending.waited_seconds == 120
 	));
 	assert!(
@@ -1606,9 +1615,8 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 		}),
 		"test",
 	)
-	.await
-	.expect_err("mixed delete+add patch must still wait during hold");
-	assert!(matches!(mixed, Error::TaskPodCapacityPending(_)));
+	.await;
+	assert!(matches!(mixed, Err(Error::TaskPodCapacityPending(_))));
 
 	let delete_ok = super::invoke(
 		&mut scope,
@@ -1631,13 +1639,20 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 		.await
 		.unwrap();
 	assert!(settled.result["changed"].as_array().is_some());
+	assert_eq!(scope.cache_entry.as_ref().unwrap().2, settled.result);
+	{
+		let requests = runtime.patches.lock().unwrap();
+		assert_eq!(requests.len(), 1);
+		assert!(requests[0].apply && requests[0].delete_only);
+	}
 
 	// Receipt recovery for an already-claimed patch proceeds during hold.
 	let pending_key = Uuid::new_v4();
 	let pending_patch = "*** Begin Patch\n*** Add File: in_flight.txt\n+ok\n*** End Patch";
 	let pending_digest =
 		aidash_domain::registry::rules::digest(&json!(["scratch_patch", run.id, pending_patch]));
-	scope.cache_entry = Some((pending_key, pending_digest, json!(Uuid::new_v4())));
+	let pending_claim = Uuid::new_v4();
+	scope.cache_entry = Some((pending_key, pending_digest, json!(pending_claim)));
 	let recovered = super::invoke(
 		&mut scope,
 		&run,
@@ -1650,7 +1665,16 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 	)
 	.await
 	.expect("in-flight patch receipt harvest must not be blocked by storage hold");
-	assert!(matches!(recovered, Invocation::Pod(_)));
+	let Invocation::Pod(recovery) = recovered else {
+		panic!("expected receipt recovery from the Runner");
+	};
+	recovery.execute(&run).await.unwrap();
+	{
+		let requests = runtime.patches.lock().unwrap();
+		assert_eq!(requests.len(), 2);
+		assert_eq!(requests[1].claim_id, pending_claim);
+		assert!(!requests[1].apply);
+	}
 
 	let runtime2 = Arc::new(Runtime::default());
 	runtime2.file("notes.md", b"notes");
@@ -1694,7 +1718,6 @@ async fn delete_only_apply_patch_requires_write_authority_during_storage_hold() 
 		}),
 		"test",
 	)
-	.await
-	.expect_err("inactive run must not delete during hold");
-	assert!(matches!(err, Error::Conflict(ref msg) if msg == "RUN_NOT_ACTIVE"));
+	.await;
+	assert!(matches!(err, Err(Error::Conflict(ref msg)) if msg == "RUN_NOT_ACTIVE"));
 }
