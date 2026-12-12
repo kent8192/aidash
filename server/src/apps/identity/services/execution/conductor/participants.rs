@@ -282,9 +282,19 @@ async fn ask(
 		.scalar_optional(&mut **access.tx)
 		.await?;
 		let caller = format!("{}@{}", run.agent_id, run.agent_version);
-		let permitted = saved.document.participants.iter().any(|seat| {
-			let matches_member = if let Some(m) = saved.runtime.members.get(seat.id()) {
+		let doc = super::work_queues::pinned_document_for_task(&saved, run.task_id);
+		let queue_participant =
+			super::work_queues::participant_for_task(&saved.runtime, run.task_id);
+		let permitted = doc.participants.iter().any(|seat| {
+			let matches_member = if let Some(m) = saved
+				.runtime
+				.members
+				.get(seat.id())
+				.or_else(|| saved.runtime.draining_members.get(seat.id()))
+			{
 				m.run == Some(run.id) && m.task == run.task_id
+			} else if let Some(qp) = queue_participant.as_deref() {
+				qp == seat.id()
 			} else {
 				match seat {
 					Participant::Agent { agent, .. } => agent == &caller,
@@ -293,7 +303,7 @@ async fn ask(
 				}
 			};
 			matches_member
-				&& saved.document.threads.iter().any(|thread| {
+				&& doc.threads.iter().any(|thread| {
 					thread.writers.iter().any(|writer| writer == seat.id())
 						&& thread
 							.participants

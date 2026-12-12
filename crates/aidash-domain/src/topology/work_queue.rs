@@ -460,6 +460,9 @@ pub struct QueueItemRecord {
 	pub spec: QueueItemSpec,
 	pub output_dir: String,
 	pub status: QueueItemStatus,
+	/// Park a corrective handoff without occupying a slot or closing its wave.
+	#[serde(default)]
+	pub awaiting_correction: bool,
 	pub attempts: u32,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub child_task_id: Option<uuid::Uuid>,
@@ -666,6 +669,7 @@ impl WorkQueueState {
 					spec,
 					output_dir,
 					status: QueueItemStatus::Pending,
+					awaiting_correction: false,
 					attempts: 0,
 					child_task_id: None,
 					source_task_id: None,
@@ -695,7 +699,7 @@ impl WorkQueueState {
 		}
 		self.items
 			.values()
-			.filter(|item| item.status == QueueItemStatus::Pending)
+			.filter(|item| item.status == QueueItemStatus::Pending && !item.awaiting_correction)
 			.count()
 	}
 
@@ -741,7 +745,7 @@ impl WorkQueueState {
 		let ids: Vec<String> = self
 			.items
 			.values()
-			.filter(|item| item.status == QueueItemStatus::Pending)
+			.filter(|item| item.status == QueueItemStatus::Pending && !item.awaiting_correction)
 			.take(slots)
 			.map(|item| item.item_id.clone())
 			.collect();
@@ -1028,7 +1032,8 @@ impl QueueItemRecord {
 		ManifestEntry {
 			wave_name: self.wave_name.clone(),
 			attempts: self.attempts,
-			wait_reason: None,
+			wait_reason: (self.awaiting_correction && !self.status.is_terminal())
+				.then(|| "Waiting for a corrective Back Pass".into()),
 			revision: None,
 			participants: Vec::new(),
 			history: Vec::new(),
@@ -1056,6 +1061,28 @@ mod tests {
 			inputs: vec![format!("docs/{id}.pdf")],
 			completion_criteria: Some("Verified markdown report".into()),
 		}
+	}
+
+	#[test]
+	fn corrective_wait_releases_its_slot_without_completing_the_wave() {
+		let mut queue = WorkQueueState::new("review", Some(1));
+		let (wave, _) = queue
+			.enqueue_wave("reviewer", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		assert_eq!(queue.next_dispatch_batch(admit(t(0))), ["a"]);
+		let item = queue.items.get_mut("a").unwrap();
+		item.status = QueueItemStatus::Pending;
+		item.awaiting_correction = true;
+		let mut restored: WorkQueueState =
+			serde_json::from_value(serde_json::to_value(&queue).unwrap()).unwrap();
+		assert_eq!(restored.running_count(), 0);
+		assert_eq!(restored.runnable_count(), 1);
+		assert_eq!(restored.next_dispatch_batch(admit(t(1))), ["b"]);
+		restored.record_success("b", Some("verified".into()), None);
+		assert!(!restored.wave_complete(&wave));
+		assert!(restored.next_dispatch_batch(admit(t(2))).is_empty());
+		restored.items.get_mut("a").unwrap().awaiting_correction = false;
+		assert_eq!(restored.next_dispatch_batch(admit(t(3))), ["a"]);
 	}
 
 	#[test]

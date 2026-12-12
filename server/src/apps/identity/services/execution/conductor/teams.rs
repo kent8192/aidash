@@ -11,10 +11,15 @@ use aidash_domain::{
 	topology::team::{Notice, Work},
 };
 use reinhardt::query::LockType;
+use std::collections::BTreeSet;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Runtime {
 	pub members: BTreeMap<String, Member>,
+	/// Persistent downstream members (e.g. Collectors) removed by a Topology edit while
+	/// active Work Queue items still depend on them; kept alive until those items drain.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub draining_members: BTreeMap<String, Member>,
 	#[serde(default)]
 	pub allowances: BTreeMap<String, Allowance>,
 	/// The model chosen for each seat whose Agent names none; queued items
@@ -43,6 +48,7 @@ pub(crate) struct Runtime {
 impl Saved {
 	pub(super) fn is_team(&self) -> bool {
 		!self.runtime.members.is_empty()
+			|| !self.runtime.draining_members.is_empty()
 			|| !self.runtime.queues.is_empty()
 			|| (self.subnode.is_none() && self.runtime.conductor.is_some())
 	}
@@ -94,15 +100,7 @@ async fn record_work(
 }
 
 pub(crate) async fn persist(access: &mut Access, root: Uuid, state: &Saved) -> Result<()> {
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("topology"), serde_json::to_value(state)?)
-			.and_where(Expr::col("id").eq(Expr::value(root)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **access.tx)
-	.await?;
+	state.persist_in(&mut **access.tx, root).await?;
 	Ok(())
 }
 
@@ -184,7 +182,7 @@ pub(crate) async fn lock_root(access: &mut Access, root: Uuid) -> Result<()> {
 	Ok(())
 }
 
-async fn link(
+pub(super) async fn link(
 	access: &mut Access,
 	f: &Federation,
 	run: &Run,
@@ -518,6 +516,7 @@ pub(super) async fn conduct(
 				old.state = aidash_domain::subnodes::State::Dissolved;
 			}
 			if old.state == aidash_domain::subnodes::State::Active {
+				let referenced = work_queues::referenced_member_ids(&runtime);
 				let mut removed = Vec::new();
 				for (id, member) in &runtime.members {
 					if team
@@ -537,24 +536,46 @@ pub(super) async fn conduct(
 					removed.push(id.clone());
 				}
 				for id in removed {
-					if let Some(member) = runtime.members.remove(&id)
-						&& let Some(member_run) = member.run
-					{
-						f.store
-							.control_in(
-								&mut management.access.tx,
-								member_run,
-								aidash_domain::RunControlAction::Cancel,
-							)
-							.await?;
+					if let Some(member) = runtime.members.remove(&id) {
+						if referenced.contains(&id) {
+							runtime.draining_members.insert(id, member);
+						} else if let Some(member_run) = member.run {
+							f.store
+								.control_in(
+									&mut management.access.tx,
+									member_run,
+									aidash_domain::RunControlAction::Cancel,
+								)
+								.await?;
+						}
 					}
 				}
 				if old.leader.is_none() {
+					let pinned_agents: Vec<EntityRef> = runtime
+						.queues
+						.values()
+						.flat_map(|q| q.executions.values())
+						.filter(|exec| !exec.phase.is_terminal())
+						.filter_map(|exec| exec.document.as_ref())
+						.flat_map(|d| d.participants.iter())
+						.filter_map(|p| match p {
+							Participant::Agent { agent, .. }
+							| Participant::ExternalAgent {
+								external_agent: agent,
+								..
+							} => super::reference(agent),
+							_ => None,
+						})
+						.chain(runtime.draining_members.values().map(|m| m.agent.clone()))
+						.collect();
 					for member in &old.members {
-						if !participants
+						let still_needed = participants
 							.values()
 							.any(|a| a.id == member.agent_id && a.version == member.agent_version)
-						{
+							|| pinned_agents.iter().any(|a| {
+								a.id == member.agent_id && a.version == member.agent_version
+							});
+						if !still_needed {
 							management
 								.remove_member(
 									&old,
@@ -639,14 +660,29 @@ pub(super) async fn conduct(
 	.await?;
 	work_queues::sync_queues(&doc, &limits, &mut runtime)?;
 	let queued_members = work_queues::queued_member_ids(&runtime);
-	runtime.allowances = team
-		.iter()
-		.map(|(id, t)| (id.clone(), t.allowance.clone()))
-		.collect();
-	runtime.models = team
-		.iter()
-		.filter_map(|(id, t)| Some((id.clone(), t.model.clone()?)))
-		.collect();
+	let referenced = work_queues::referenced_member_ids(&runtime);
+	let mut next_allowances = BTreeMap::new();
+	for (id, allowance) in std::mem::take(&mut runtime.allowances) {
+		if referenced.contains(&id) || runtime.draining_members.contains_key(&id) {
+			next_allowances.insert(id, allowance);
+		}
+	}
+	for (id, t) in &team {
+		next_allowances.insert(id.clone(), t.allowance.clone());
+	}
+	runtime.allowances = next_allowances;
+	let mut next_models = BTreeMap::new();
+	for (id, model) in std::mem::take(&mut runtime.models) {
+		if referenced.contains(&id) || runtime.draining_members.contains_key(&id) {
+			next_models.insert(id, model);
+		}
+	}
+	for (id, t) in &team {
+		if let Some(model) = &t.model {
+			next_models.insert(id.clone(), model.clone());
+		}
+	}
+	runtime.models = next_models;
 	let subjects = management.access.subjects.clone();
 	let mut members = BTreeMap::new();
 	let mut updates = Vec::new();
@@ -756,7 +792,12 @@ pub(super) async fn conduct(
 	// Every replaced Task that no member keeps ends now; its Layer either went
 	// to the replacement above or is released after its prune (#1384).
 	for (_, old) in replaced {
-		if !members.values().any(|m: &Member| m.task == old) {
+		if !members.values().any(|m: &Member| m.task == old)
+			&& !runtime
+				.draining_members
+				.values()
+				.any(|m: &Member| m.task == old)
+		{
 			end_replaced_task(management.access, f, old).await?;
 		}
 	}
@@ -769,7 +810,19 @@ pub(super) async fn conduct(
 		};
 		links.insert(written.id.clone(), thread);
 	}
-	for id in runtime.links.values() {
+	let active_pinned_threads: BTreeSet<String> = runtime
+		.queues
+		.values()
+		.flat_map(|q| q.executions.values())
+		.filter(|exec| !exec.phase.is_terminal())
+		.filter_map(|exec| exec.document.as_ref())
+		.flat_map(|d| d.threads.iter().map(|t| t.id.clone()))
+		.collect();
+	for (thread_name, id) in std::mem::take(&mut runtime.links) {
+		if active_pinned_threads.contains(&thread_name) {
+			links.insert(thread_name, id);
+			continue;
+		}
 		// A link the new document drops becomes read-only from now on:
 		// `conducted::read_only` refuses every write to a closed nested Thread,
 		// and its Card's archive and deletion carry it. Keep the first drop time.
@@ -777,7 +830,7 @@ pub(super) async fn conduct(
 			&Query::update()
 				.table(Alias::new("threads"))
 				.value(Alias::new("closed_at"), chrono::Utc::now())
-				.and_where(Expr::col("id").eq(Expr::value(*id)))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
 				.and_where(Expr::col("closed_at").is_null())
 				.and_where(Expr::col("deleted_at").is_null())
 				.to_string(PostgresQueryBuilder),
@@ -837,7 +890,7 @@ fn content<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
 		.ok_or_else(|| Error::Invalid(format!("A nonempty {key} is required.")))
 }
 
-fn participant_position(doc: &Topology, id: &str) -> Position {
+pub(super) fn participant_position(doc: &Topology, id: &str) -> Position {
 	let moderator = doc.threads.iter().any(
 		|thread| matches!(&thread.wake, Some(topology::Wake::Moderator(member)) if member == id),
 	);
@@ -1007,9 +1060,18 @@ async fn deliver(
 	node_inputs: &[ConfirmedInput],
 ) -> Result<Vec<Value>> {
 	let mut dispatch = vec![];
+	let touched_queues =
+		work_queues::enqueue_pass_notices(state, &notices, sender.task_id, None, None)?;
+	for queue in &touched_queues {
+		work_queues::dispatch_queue_batch(access, f, state, sender, queue, key).await?;
+	}
+	let queued_members = work_queues::queued_member_ids(&state.runtime);
 	for (i, notice) in notices.into_iter().enumerate() {
-		if let Some(queue) = work_queues::enqueue_pass(state, &notice, sender.task_id)? {
-			work_queues::dispatch_queue_batch(access, f, state, sender, &queue, key).await?;
+		if notice
+			.recipient
+			.as_deref()
+			.is_some_and(|r| queued_members.contains(r))
+		{
 			continue;
 		}
 		if let Some(who) = &notice.recipient
@@ -1077,31 +1139,24 @@ pub(super) fn is_settled(state: &Saved) -> bool {
 			.participants
 			.iter()
 			.all(|p| !state.runtime.work.unfinished(p.id()))
+		&& state
+			.runtime
+			.draining_members
+			.keys()
+			.all(|id| !state.runtime.work.unfinished(id))
 }
 
-/// Complete the Task of every member that returned its work and end its Run,
-/// once the team has settled (ADR 0195). A Task that cannot complete here, for
-/// example one that carries a Goal, keeps its state and the team stays as it was.
-/// `caller` is the Task whose own tool call settled the team: it is left to end
-/// through its own turn, so its Run is never cancelled under its tool call.
-/// Returns the Tasks completed.
-pub(crate) async fn complete_returned_members(
+/// Complete every member Task in `targets` that can now end cleanly and cancel its Run.
+async fn complete_member_tasks(
 	store: &crate::store::Store,
 	tx: &mut crate::database::native::Transaction,
-	state: &mut Saved,
-	caller: Option<Uuid>,
+	targets: Vec<(Uuid, Option<Uuid>)>,
 ) -> Result<Vec<Uuid>> {
 	let mut ended = Vec::new();
-	let returned: Vec<(Uuid, Option<Uuid>)> = state
-		.runtime
-		.members
-		.values()
-		.filter(|member| member.returned && Some(member.task) != caller)
-		.map(|member| (member.task, member.run))
-		.collect();
-	for (id, run) in returned {
+	for (id, run) in targets {
 		let task = goals::task(&mut **tx, id, false).await?;
 		if task.status.is_terminal() {
+			ended.push(id);
 			continue;
 		}
 		let Some(owner) = task.owner.clone() else {
@@ -1150,6 +1205,120 @@ pub(crate) async fn complete_returned_members(
 	Ok(ended)
 }
 
+/// Complete the Task of every member that returned its work and end its Run,
+/// once the team has settled (ADR 0195). A Task that cannot complete here, for
+/// example one that carries a Goal, keeps its state and the team stays as it was.
+/// `caller` is the Task whose own tool call settled the team: it is left to end
+/// through its own turn, so its Run is never cancelled under its tool call.
+/// Returns the Tasks completed.
+pub(crate) async fn complete_returned_members(
+	store: &crate::store::Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	caller: Option<Uuid>,
+) -> Result<Vec<Uuid>> {
+	let returned: Vec<(Uuid, Option<Uuid>)> = state
+		.runtime
+		.members
+		.values()
+		.filter(|member| member.returned && Some(member.task) != caller)
+		.map(|member| (member.task, member.run))
+		.collect();
+	complete_member_tasks(store, tx, returned).await
+}
+
+/// Complete and retire any draining member removed in a previous Topology revision once
+/// no active Work Queue items reference it and it holds no unfinished work.
+pub(crate) async fn complete_draining_members(
+	store: &crate::store::Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+) -> Result<()> {
+	complete_draining_members_except(store, tx, state, None).await?;
+	Ok(())
+}
+
+fn eligible_draining_members(
+	state: &Saved,
+	caller: Option<Uuid>,
+) -> Vec<(String, Uuid, Option<Uuid>)> {
+	if state.runtime.draining_members.is_empty() {
+		return Vec::new();
+	}
+	let referenced = work_queues::referenced_member_ids(&state.runtime);
+	state
+		.runtime
+		.draining_members
+		.iter()
+		.filter(|(id, m)| {
+			Some(m.task) != caller
+				&& !referenced.contains(*id)
+				&& !state.runtime.work.unfinished(id)
+				&& !work_queues::holds_external_item_request(&state.runtime, id)
+		})
+		.map(|(id, m)| (id.clone(), m.task, m.run))
+		.collect()
+}
+
+async fn complete_draining_members_except(
+	store: &crate::store::Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	caller: Option<Uuid>,
+) -> Result<Vec<Uuid>> {
+	let eligible = eligible_draining_members(state, caller);
+	if eligible.is_empty() {
+		return Ok(Vec::new());
+	}
+	let tasks: Vec<(Uuid, Option<Uuid>)> = eligible.iter().map(|(_, t, r)| (*t, *r)).collect();
+	let ended = complete_member_tasks(store, tx, tasks).await?;
+	for (id, task_id, _) in eligible {
+		if ended.contains(&task_id) {
+			state.runtime.draining_members.remove(&id);
+		}
+	}
+	Ok(ended)
+}
+
+fn update_member_returned(state: &mut Saved, who: &str, task_id: Uuid, returned: bool) {
+	if let Some(member) = state
+		.runtime
+		.members
+		.get_mut(who)
+		.filter(|member| member.task == task_id)
+	{
+		member.returned = returned;
+	}
+	if let Some(member) = state
+		.runtime
+		.draining_members
+		.get_mut(who)
+		.filter(|member| member.task == task_id)
+	{
+		member.returned = returned;
+	}
+}
+
+fn can_settle_draining_caller(state: &Saved, who: &str, task_id: Uuid) -> bool {
+	state
+		.runtime
+		.draining_members
+		.get(who)
+		.is_some_and(|member| member.task == task_id)
+		&& !state.runtime.work.unfinished(who)
+		&& !work_queues::holds_external_item_request(&state.runtime, who)
+		&& !work_queues::referenced_member_ids(&state.runtime).contains(who)
+}
+
+fn settle_draining_caller(state: &mut Saved, who: &str, task_id: Uuid) -> bool {
+	if can_settle_draining_caller(state, who, task_id) {
+		state.runtime.draining_members.remove(who);
+		true
+	} else {
+		false
+	}
+}
+
 /// A Task that carries the team of its own Thread (a root team, or a Task
 /// Plan's Card) has just completed: its members that returned their work end
 /// with it, so none stays RUNNING in a team wait (ADR 0195). Members still
@@ -1186,21 +1355,12 @@ pub(crate) async fn complete_returned_members_of_thread(
 	if !state.is_team() || !is_settled(&state) {
 		return Ok(());
 	}
-	if complete_returned_members(store, tx, &mut state, None)
-		.await?
-		.is_empty()
-	{
+	let ended_returned = complete_returned_members(store, tx, &mut state, None).await?;
+	let ended_draining = complete_draining_members_except(store, tx, &mut state, None).await?;
+	if ended_returned.is_empty() && ended_draining.is_empty() {
 		return Ok(());
 	}
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("topology"), serde_json::to_value(&state)?)
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **tx)
-	.await?;
+	state.persist_in(&mut **tx, thread).await?;
 	Ok(())
 }
 
@@ -1216,30 +1376,44 @@ pub(super) async fn deliver_queue_notice(
 	store: &crate::store::Store,
 	tx: &mut crate::database::native::Transaction,
 	state: &mut Saved,
-	root: Uuid,
+	_root: Uuid,
 	notice: Notice,
 	key: String,
 ) -> Result<()> {
 	let content = notice.messages.join("\n\n");
 	let Some(who) = notice.recipient else {
 		let conductor = state.runtime.conductor.ok_or(Error::Forbidden)?;
-		return work_queues::deliver_notice_in(store, tx, root, conductor, &content, key).await;
+		return work_queues::notify_run(store, tx, conductor, &content, key).await;
 	};
 	let member = state
 		.runtime
 		.members
 		.get_mut(&who)
+		.or_else(|| state.runtime.draining_members.get_mut(&who))
 		.ok_or(Error::Forbidden)?;
 	member.returned = false;
 	let thread = goals::task(&mut **tx, member.task, false).await?.thread_id;
 	if let Some(run) = member.run {
-		work_queues::deliver_notice_in(store, tx, thread, run, &content, key).await?;
+		work_queues::notify_run(store, tx, run, &content, key).await?;
 	} else {
 		let (message, _) =
 			Message::append_keyed(&mut **tx, thread, "system", &content, &key, None).await?;
 		member.pending.push((message.id, key));
 	}
 	Ok(())
+}
+
+fn append_exchange_summary(content: &mut String, files: &[ChannelAttachment], key: &str) {
+	use std::fmt::Write as _;
+	content.push_str("\n\nThread Attachments:");
+	for file in files {
+		let attachment = ChannelAttachment::exchanged_id(file.id, key);
+		let _ = write!(
+			content,
+			"\n- {:?} · attachment {attachment} · SHA-256 {} ({} bytes)",
+			file.filename, file.sha256, file.size_bytes
+		);
+	}
 }
 
 async fn deliver_local(
@@ -1252,16 +1426,21 @@ async fn deliver_local(
 	key: String,
 ) -> Result<()> {
 	// New input ends a member's wait after `work_return`.
-	if let Some(member) = notice
-		.recipient
-		.as_ref()
-		.and_then(|who| state.runtime.members.get_mut(who))
-	{
-		member.returned = false;
+	if let Some(who) = notice.recipient.as_deref() {
+		if let Some(member) = state.runtime.members.get_mut(who) {
+			member.returned = false;
+		} else if let Some(member) = state.runtime.draining_members.get_mut(who) {
+			member.returned = false;
+		}
 	}
 	let (id, mut source) = match &notice.recipient {
 		Some(who) => {
-			let member = state.runtime.members.get(who).ok_or(Error::Forbidden)?;
+			let member = state
+				.runtime
+				.members
+				.get(who)
+				.or_else(|| state.runtime.draining_members.get(who))
+				.ok_or(Error::Forbidden)?;
 			let task = goals::task(&mut **access.tx, member.task, false).await?;
 			(member.run, task.thread_id)
 		}
@@ -1287,16 +1466,7 @@ async fn deliver_local(
 			source = link;
 		}
 		key.push_str(aidash_domain::run_input::TEAM_FILE_EXCHANGE_SUFFIX);
-		content.push_str("\n\nThread Attachments:");
-		for file in files {
-			use std::fmt::Write as _;
-			let attachment = ChannelAttachment::exchanged_id(file.id, &key);
-			let _ = write!(
-				content,
-				"\n- {:?} · attachment {attachment} · SHA-256 {} ({} bytes)",
-				file.filename, file.sha256, file.size_bytes
-			);
-		}
+		append_exchange_summary(&mut content, files, &key);
 	}
 
 	let publisher = match origin {
@@ -1321,7 +1491,13 @@ async fn deliver_local(
 	} else {
 		let member = notice
 			.recipient
-			.and_then(|who| state.runtime.members.get_mut(&who))
+			.and_then(|who| {
+				state
+					.runtime
+					.members
+					.get_mut(&who)
+					.or_else(|| state.runtime.draining_members.get_mut(&who))
+			})
 			.ok_or(Error::Forbidden)?;
 		member.pending.push((message.id, key));
 	}
@@ -1330,6 +1506,649 @@ async fn deliver_local(
 			.await?;
 	}
 	Ok(())
+}
+
+struct ExternalItemTarget {
+	queue: String,
+	item: String,
+	request_id: String,
+	asker: String,
+	thread: String,
+	link_thread: Option<Uuid>,
+	asker_task: Uuid,
+	asker_run: Option<Uuid>,
+	asker_agent: Option<EntityRef>,
+}
+
+fn find_external_item_request(
+	state: &Saved,
+	who: &str,
+	request_id: Option<&str>,
+) -> Result<Option<ExternalItemTarget>> {
+	let outer_held = !state.runtime.work.held_requests(who).is_empty();
+	let mut matches = Vec::new();
+	for (queue, rt) in &state.runtime.queues {
+		for (item, exec) in &rt.executions {
+			if exec.phase.is_terminal() {
+				continue;
+			}
+			for req in &exec.open_requests {
+				if req.target == who
+					&& req.kind == work_queues::OpenRequestKind::ExternalMember
+					&& request_id.is_none_or(|key| req.request_id == key)
+				{
+					matches.push((queue, item, exec, req));
+				}
+			}
+		}
+	}
+	let Some((queue, item, exec, req)) = matches.first().copied() else {
+		return Ok(None);
+	};
+	if request_id.is_none() && (matches.len() > 1 || outer_held) {
+		return Err(Error::Refused(
+			"Multiple requests are waiting for a reply. Specify request_id.".into(),
+		));
+	}
+	let link_thread = exec
+		.links
+		.get(&req.thread)
+		.or_else(|| state.runtime.links.get(&req.thread))
+		.copied();
+	let part = exec.participants.get(&req.asker);
+	let asker_task = part.map_or(req.asker_task, |p| p.task);
+	let asker_run = part.and_then(|p| p.run);
+	let doc = exec.document.as_ref().unwrap_or(&state.document);
+	let asker_agent = doc.participants.iter().find_map(|p| match p {
+		Participant::Agent { id, agent, .. }
+		| Participant::ExternalAgent {
+			id,
+			external_agent: agent,
+			..
+		} if id == &req.asker => super::reference(agent),
+		_ => None,
+	});
+	Ok(Some(ExternalItemTarget {
+		queue: queue.clone(),
+		item: item.clone(),
+		request_id: req.request_id.clone(),
+		asker: req.asker.clone(),
+		thread: req.thread.clone(),
+		link_thread,
+		asker_task,
+		asker_run,
+		asker_agent,
+	}))
+}
+
+fn parse_named_result(input: &Value) -> Result<Option<&str>> {
+	input
+		.get("result")
+		.map(|result| {
+			result
+				.as_str()
+				.filter(|name| !name.trim().is_empty())
+				.ok_or_else(|| Error::Invalid("Name the confirmed result.".into()))
+		})
+		.transpose()
+}
+
+async fn check_file_exchange_recipient(
+	access: &mut Access,
+	sender_run: &Run,
+	link_thread: Uuid,
+	recipient_task: Uuid,
+	recipient_run: Uuid,
+	recipient_agent: &EntityRef,
+) -> Result<()> {
+	let receiver = goals::task(&mut **access.tx, recipient_task, false).await?;
+	let chain = super::recipient_subjects(access, recipient_run).await?;
+	let context = std::mem::replace(
+		&mut access.context,
+		json!({"thread_id": link_thread, "task_id": sender_run.task_id}),
+	);
+	let can_publish = async {
+		let link = access.thread(link_thread).await?;
+		access.require(&link, "message.create").await
+	}
+	.await;
+	access.context = context;
+	can_publish?;
+	super::check_handoff_visibility(
+		access,
+		&sender_run.metadata(),
+		recipient_agent,
+		&receiver,
+		chain,
+		Some(link_thread),
+	)
+	.await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stage_and_archive_exchange(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	root: Uuid,
+	plan_root: Option<Uuid>,
+	key: &str,
+	text: &str,
+	exchange_id: Option<Uuid>,
+	input: &Value,
+) -> Result<(aidash_domain::Message, Vec<ChannelAttachment>)> {
+	access
+		.require_thread(run.thread_id, "message.create")
+		.await?;
+	let sender = run.executor_subject(f.config.deployment.as_str());
+	let publication_key = if exchange_id.is_some() {
+		format!("team-file-source:{key}")
+	} else {
+		format!("team-result:{key}")
+	};
+	let (message, _) = Message::append_keyed(
+		&mut **access.tx,
+		run.thread_id,
+		&sender,
+		text,
+		&publication_key,
+		Some(run.id),
+	)
+	.await?;
+	crate::store::Store::insert_output_in(
+		&mut access.tx,
+		run.id,
+		run.thread_id,
+		"message",
+		message.id,
+	)
+	.await?;
+	let Some(id) = exchange_id else {
+		return Ok((message, Vec::new()));
+	};
+	let paths: Vec<String> = serde_json::from_value(input["files"].clone())?;
+	let ids = paths
+		.iter()
+		.map(|path| Uuid::new_v5(&id, path.as_bytes()))
+		.collect::<Vec<_>>();
+	let files =
+		ChannelAttachment::attach_exchange(&mut **access.tx, &message, id, &ids, &f.store.capacity)
+			.await?;
+	let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	let root_task = if let Some(plan_root) = plan_root {
+		crate::apps::workspaces::repositories::conducted::latest_root(access, plan_root)
+			.await?
+			.ok_or(Error::Forbidden)?
+			.id
+	} else {
+		task.id
+	};
+	crate::apps::drives::jobs::archive_exchange(access, run, root_task, id, &message, &files)
+		.await?;
+	Ok((message, files))
+}
+
+async fn post_to_thread(
+	access: &mut Access,
+	run: &Run,
+	sender: &str,
+	thread: Uuid,
+	text: &str,
+	post_key: &str,
+) -> Result<(aidash_domain::Message, bool)> {
+	let (message, inserted) = Message::append_keyed(
+		&mut **access.tx,
+		thread,
+		sender,
+		text,
+		post_key,
+		Some(run.id),
+	)
+	.await?;
+	crate::store::Store::insert_output_in(&mut access.tx, run.id, thread, "message", message.id)
+		.await?;
+	Ok((message, inserted))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn participate_external_item_reply(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	run: &Run,
+	root: Uuid,
+	plan_root: Option<Uuid>,
+	key: &str,
+	who: &str,
+	request_id: Option<&str>,
+	text: &str,
+	input: &Value,
+	file_exchange: Option<Uuid>,
+	target: ExternalItemTarget,
+) -> Result<Value> {
+	let named_result = parse_named_result(input)?;
+	let exit_return = state.document.exit_points.contains(&who.to_owned());
+	if named_result.is_some() && (!exit_return || plan_root.is_none()) {
+		return Err(Error::Refused(
+			"Only a planned Task's Exit Point can confirm a result.".into(),
+		));
+	}
+	let board_readers: Vec<String> = {
+		let pinned = state
+			.runtime
+			.queues
+			.get(&target.queue)
+			.and_then(|q| q.executions.get(&target.item))
+			.and_then(|e| e.document.as_ref())
+			.unwrap_or(&state.document);
+		pinned
+			.threads
+			.iter()
+			.find(|t| t.id == target.thread && t.wake.is_some())
+			.map(|board| {
+				let readers = match &board.wake {
+					Some(topology::Wake::All) => board.participants.clone(),
+					Some(topology::Wake::Moderator(m)) if m != who => vec![m.clone()],
+					_ => Vec::new(),
+				};
+				readers
+					.into_iter()
+					.filter(|r| {
+						r != who
+							&& r != &target.asker && (state.runtime.members.contains_key(r)
+							|| state.runtime.draining_members.contains_key(r))
+					})
+					.collect()
+			})
+			.unwrap_or_default()
+	};
+
+	let mut files = Vec::new();
+	let mut archive = None;
+	let mut confirmed = None;
+	let sender_subject = run
+		.metadata()
+		.executor_subject(f.config.deployment.as_str());
+
+	if file_exchange.is_some() || named_result.is_some() {
+		if file_exchange.is_some() {
+			let link_thread = target.link_thread.ok_or_else(|| {
+				Error::Refused(
+					"The file exchange requires a local recipient on a declared relationship."
+						.into(),
+				)
+			})?;
+			let receiver_run = target.asker_run.ok_or_else(|| {
+				Error::Refused(format!(
+					"The file recipient {} has no local Run.",
+					target.asker
+				))
+			})?;
+			let receiver_agent = target.asker_agent.as_ref().ok_or(Error::Forbidden)?;
+			check_file_exchange_recipient(
+				access,
+				run,
+				link_thread,
+				target.asker_task,
+				receiver_run,
+				receiver_agent,
+			)
+			.await?;
+			for reader in &board_readers {
+				let member = state
+					.runtime
+					.members
+					.get(reader)
+					.or_else(|| state.runtime.draining_members.get(reader))
+					.filter(|member| member.run.is_some())
+					.ok_or_else(|| {
+						Error::Refused(format!("The file recipient {reader} has no local Run."))
+					})?;
+				let member_run = member.run.ok_or(Error::Forbidden)?;
+				check_file_exchange_recipient(
+					access,
+					run,
+					link_thread,
+					member.task,
+					member_run,
+					&member.agent,
+				)
+				.await?;
+			}
+		}
+		let (source_msg, attached) = stage_and_archive_exchange(
+			access,
+			f,
+			run,
+			root,
+			plan_root,
+			key,
+			text,
+			file_exchange,
+			input,
+		)
+		.await?;
+		files = attached;
+		archive = file_exchange;
+		if let (Some(name), Some(plan_root)) = (named_result, plan_root) {
+			super::plan::confirm_exit(access, plan_root, root, who, name, &source_msg).await?;
+			confirmed = Some(source_msg.id);
+		}
+	}
+
+	let mut output = if files.is_empty() {
+		if let Some(link_thread) = target.link_thread {
+			post_to_thread(
+				access,
+				run,
+				&sender_subject,
+				link_thread,
+				text,
+				&format!("team-post:{key}:{link_thread}"),
+			)
+			.await?;
+		}
+		work_queues::answer_external_item_request(access, f, state, run, who, request_id, text)
+			.await?
+			.ok_or(Error::Forbidden)?
+	} else {
+		let link_thread = target.link_thread.ok_or(Error::Forbidden)?;
+		let receiver_run = target.asker_run.ok_or(Error::Forbidden)?;
+		let receiver_task = goals::task(&mut **access.tx, target.asker_task, false).await?;
+		let receiver_run_row = RunInput::locked_run(&mut **access.tx, receiver_run).await?;
+		let receiver_live = !receiver_task.status.is_terminal()
+			&& !receiver_run_row.metadata().phase.is_terminal()
+			&& receiver_run_row.control != aidash_domain::RunControl::Cancelled;
+		let post_key = format!("team-post:{key}:{link_thread}");
+
+		let (preview_wakes_asker, doc) = {
+			let exec = state
+				.runtime
+				.queues
+				.get(&target.queue)
+				.and_then(|q| q.executions.get(&target.item))
+				.ok_or(Error::Forbidden)?;
+			let doc = exec
+				.document
+				.clone()
+				.unwrap_or_else(|| state.document.clone());
+			let mut preview_work = exec.work.clone();
+			let preview_notices = preview_work
+				.answer_request(&doc, who, &target.request_id, text)
+				.map_err(refusal)?;
+			let wakes_asker = preview_notices
+				.iter()
+				.any(|n| n.recipient.as_deref() == Some(target.asker.as_str()));
+			(wakes_asker, doc)
+		};
+
+		if receiver_live && preview_wakes_asker {
+			post_to_thread(access, run, &sender_subject, link_thread, text, &post_key).await?;
+			let notices = {
+				let exec = state
+					.runtime
+					.queues
+					.get_mut(&target.queue)
+					.and_then(|q| q.executions.get_mut(&target.item))
+					.ok_or(Error::Forbidden)?;
+				let notices = exec
+					.work
+					.answer_request(&doc, who, &target.request_id, text)
+					.map_err(refusal)?;
+				exec.open_requests
+					.retain(|r| r.request_id != target.request_id);
+				exec.push_event(
+					"work_return",
+					Some(who.to_owned()),
+					notices.first().and_then(|n| n.recipient.clone()),
+					None,
+					None,
+					Some(target.request_id.clone()),
+					None,
+				);
+				notices
+			};
+			let exchange_key = format!(
+				"{}{}:{key}:0{}",
+				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+				run.id,
+				aidash_domain::run_input::TEAM_FILE_EXCHANGE_SUFFIX
+			);
+			let mut exchange_content = notices
+				.iter()
+				.find(|n| n.recipient.as_deref() == Some(target.asker.as_str()))
+				.map(|n| n.messages.join("\n\n"))
+				.unwrap_or_else(|| text.to_owned());
+			append_exchange_summary(&mut exchange_content, &files, &exchange_key);
+			let (exchange_msg, inserted) = Message::append_keyed(
+				&mut **access.tx,
+				link_thread,
+				&sender_subject,
+				&exchange_content,
+				&exchange_key,
+				Some(run.id),
+			)
+			.await?;
+			if inserted {
+				ChannelAttachment::copy_exchange(
+					&mut **access.tx,
+					&files,
+					&exchange_msg,
+					&exchange_key,
+				)
+				.await?;
+			}
+			crate::store::Store::insert_output_in(
+				&mut access.tx,
+				run.id,
+				link_thread,
+				"message",
+				exchange_msg.id,
+			)
+			.await?;
+			admit_notice(access, f, receiver_run, &exchange_msg, &exchange_key).await?;
+			let mut deliver_other = false;
+			if let Some(exec) = state
+				.runtime
+				.queues
+				.get_mut(&target.queue)
+				.and_then(|q| q.executions.get_mut(&target.item))
+			{
+				if let Some(part) = exec.participants.get_mut(&target.asker) {
+					part.status = work_queues::ItemParticipantStatus::Working;
+					part.wait_reason = None;
+				}
+				for notice in notices {
+					if notice.recipient.as_deref() != Some(target.asker.as_str())
+						&& notice.recipient.is_some()
+					{
+						exec.pending_notices.push(work_queues::PendingItemNotice {
+							recipient: notice.recipient,
+							messages: notice.messages,
+						});
+						deliver_other = true;
+					}
+				}
+			}
+			if deliver_other {
+				work_queues::deliver_pending_item_work(
+					access,
+					f,
+					state,
+					run,
+					&target.queue,
+					&target.item,
+				)
+				.await?;
+			}
+		} else {
+			let mut post_text = text.to_owned();
+			append_exchange_summary(&mut post_text, &files, &post_key);
+			let (post_msg, inserted) = post_to_thread(
+				access,
+				run,
+				&sender_subject,
+				link_thread,
+				&post_text,
+				&post_key,
+			)
+			.await?;
+			if inserted {
+				ChannelAttachment::copy_exchange(&mut **access.tx, &files, &post_msg, &post_key)
+					.await?;
+			}
+			crate::apps::identity::models::AuthorizationRunRead::record_sources(
+				&mut **access.tx,
+				receiver_run,
+				link_thread,
+				&[("message".into(), post_msg.id)],
+			)
+			.await?;
+			let mut deliver_any = false;
+			if let Some(exec) = state
+				.runtime
+				.queues
+				.get_mut(&target.queue)
+				.and_then(|q| q.executions.get_mut(&target.item))
+			{
+				let notices = exec
+					.work
+					.answer_request(&doc, who, &target.request_id, &post_text)
+					.map_err(refusal)?;
+				exec.open_requests
+					.retain(|r| r.request_id != target.request_id);
+				exec.push_event(
+					"work_return",
+					Some(who.to_owned()),
+					notices.first().and_then(|n| n.recipient.clone()),
+					None,
+					None,
+					Some(target.request_id.clone()),
+					None,
+				);
+				for notice in notices {
+					if notice.recipient.is_some() {
+						exec.pending_notices.push(work_queues::PendingItemNotice {
+							recipient: notice.recipient,
+							messages: notice.messages,
+						});
+						deliver_any = true;
+					}
+				}
+			}
+			if deliver_any {
+				work_queues::deliver_pending_item_work(
+					access,
+					f,
+					state,
+					run,
+					&target.queue,
+					&target.item,
+				)
+				.await?;
+			}
+		}
+
+		let more = !state.runtime.work.held_requests(who).is_empty()
+			|| work_queues::holds_external_item_request(&state.runtime, who);
+		let mut out = json!({
+			"status": "returned",
+			"sent": true,
+			"request_id": target.request_id,
+			"team_wait": !more,
+		});
+		if !more {
+			out["wait_seconds"] = json!(3600);
+		}
+		out
+	};
+
+	if !board_readers.is_empty()
+		&& let Some(link_thread) = target.link_thread
+	{
+		let origin = if files.is_empty() {
+			NoticeOrigin::Run(run.id)
+		} else {
+			NoticeOrigin::Exchange(run.id, &files, Some(link_thread))
+		};
+		for (idx, reader) in board_readers.into_iter().enumerate() {
+			deliver_local(
+				access,
+				f,
+				state,
+				Notice {
+					recipient: Some(reader),
+					messages: vec![format!("Board note from {who}: {text}")],
+				},
+				&sender_subject,
+				origin,
+				format!(
+					"{}{}:{key}:board:{idx}",
+					aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+					run.id
+				),
+			)
+			.await?;
+		}
+	}
+
+	if let Some(version) = confirmed {
+		output["confirmed_version"] = json!(version);
+		let name = named_result.unwrap_or("");
+		deliver_local(
+			access,
+			f,
+			state,
+			Notice {
+				recipient: None,
+				messages: vec![format!(
+					"Exit Point {who} confirmed result {name}. Thread {} Message {version}.",
+					run.thread_id
+				)],
+			},
+			&sender_subject,
+			if files.is_empty() {
+				NoticeOrigin::Run(run.id)
+			} else {
+				NoticeOrigin::Exchange(run.id, &files, None)
+			},
+			format!(
+				"{}{}:{key}:confirm",
+				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+				run.id
+			),
+		)
+		.await?;
+	}
+	if let Some(job) = archive {
+		output["drive_archive"] = json!({"job_id": job, "status": "pending"});
+	}
+
+	let returned_flag = output["team_wait"] == true;
+	update_member_returned(state, who, run.task_id, returned_flag);
+	state.runtime.last_change_at = Some(chrono::Utc::now());
+	complete_draining_members_except(&f.store, access.tx.native_mut(), state, Some(run.task_id))
+		.await?;
+	let caller_drained = returned_flag && settle_draining_caller(state, who, run.task_id);
+	let settled = if caller_drained {
+		true
+	} else if returned_flag && plan_root.is_some() && is_settled(state) {
+		complete_returned_members(&f.store, access.tx.native_mut(), state, Some(run.task_id))
+			.await?;
+		true
+	} else {
+		false
+	};
+	if settled {
+		output["team_settled"] = json!(true);
+		if let Some(obj) = output.as_object_mut() {
+			obj.remove("team_wait");
+			obj.remove("wait_seconds");
+		}
+	}
+	Ok(output)
 }
 
 pub(super) async fn participate(
@@ -1368,10 +2187,11 @@ pub(super) async fn participate(
 	.fetch_optional(&mut **access.tx)
 	.await?
 	.ok_or(Error::Forbidden)?;
-	let who = if let Some(id) = state
+	let (who, in_queue_item) = if let Some(id) = state
 		.runtime
 		.members
 		.iter()
+		.chain(state.runtime.draining_members.iter())
 		.find(|(_, m)| {
 			m.run == Some(run.id)
 				&& m.task == run.task_id
@@ -1380,15 +2200,12 @@ pub(super) async fn participate(
 		})
 		.map(|(id, _)| id.clone())
 	{
-		id
+		(id, false)
 	} else {
-		work_queues::participant_for_task(&state.runtime, run.task_id).ok_or(Error::Forbidden)?
+		let id = work_queues::participant_for_task(&state.runtime, run.task_id)
+			.ok_or(Error::Forbidden)?;
+		(id, true)
 	};
-	if op == "work_return"
-		&& work_queues::participant_for_task(&state.runtime, run.task_id).is_some()
-	{
-		return Err(Error::Forbidden);
-	}
 	let file_exchange = input
 		.get("files")
 		.map(|_| file_exchange_id(run.id, key, &input));
@@ -1403,6 +2220,39 @@ pub(super) async fn participate(
 	)
 	.await?
 	{
+		return Ok(result);
+	}
+	if in_queue_item {
+		let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		let result = work_queues::participate_in_item(
+			access,
+			f,
+			&mut state,
+			run,
+			root,
+			&task,
+			&key,
+			&who,
+			op,
+			&input,
+			file_exchange,
+		)
+		.await?;
+		SubnodeOperationReceipt::save(
+			&mut **access.tx,
+			&access.identity.tenant,
+			run.id,
+			&key,
+			&signature,
+			result.clone(),
+		)
+		.await?;
+		persist(access, root, &state).await?;
+		if matches!(op, "ask" | "pass" | "work_return") {
+			record_work(access, f, &state, run, &format!("{who}: {op}")).await?;
+		}
 		return Ok(result);
 	}
 	if op == "queue_enqueue" {
@@ -1513,10 +2363,49 @@ pub(super) async fn participate(
 		_ if input.get("thread").is_some() => return Err(Error::Forbidden),
 		_ => None,
 	};
+	let request_id = input
+		.get("request_id")
+		.and_then(Value::as_str)
+		.map(str::trim)
+		.filter(|s| !s.is_empty());
 	let mut posts = BTreeMap::<Uuid, Vec<String>>::new();
 	let mut returned_work = op == "work_return" && !continue_work;
 	if returned_work {
-		for (written, askers) in state.runtime.work.return_links(&who) {
+		if let Some(target) = find_external_item_request(&state, &who, request_id)? {
+			let output = participate_external_item_reply(
+				access,
+				f,
+				&mut state,
+				run,
+				root,
+				plan_root,
+				&key,
+				&who,
+				request_id,
+				text,
+				&input,
+				file_exchange,
+				target,
+			)
+			.await?;
+			SubnodeOperationReceipt::save(
+				&mut **access.tx,
+				&access.identity.tenant,
+				run.id,
+				&key,
+				&signature,
+				output.clone(),
+			)
+			.await?;
+			persist(access, root, &state).await?;
+			record_work(access, f, &state, run, &format!("{who}: {op}")).await?;
+			return Ok(output);
+		}
+		let return_links = match request_id {
+			Some(req_id) => state.runtime.work.return_links_for_request(&who, req_id),
+			None => state.runtime.work.return_links(&who),
+		};
+		for (written, askers) in return_links {
 			let id = *state.runtime.links.get(&written).ok_or(Error::Forbidden)?;
 			posts.insert(id, askers.into_iter().collect());
 		}
@@ -1550,6 +2439,44 @@ pub(super) async fn participate(
 	let mut notices = match op {
 		"ask" => {
 			let to = content(&input, "to")?;
+			if work_queues::queued_member_ids(&state.runtime).contains(to) {
+				return Err(Error::Refused(
+					"Cannot ask into a Work Queue from outside; use pass or queue_enqueue instead."
+						.into(),
+				));
+			}
+			if let Err(cycle) = work_queues::check_outside_ask(&state, &who, to) {
+				let notice = format!(
+					"The ask from {who} to {to} on {written} would deadlock with outstanding work: {cycle}"
+				);
+				deliver_local(
+					access,
+					f,
+					&mut state,
+					Notice {
+						recipient: None,
+						messages: vec![notice.clone()],
+					},
+					&run.executor_subject(f.config.deployment.as_str()),
+					NoticeOrigin::Run(run.id),
+					format!(
+						"{}deadlock:{key}",
+						aidash_domain::run_input::TEAM_NOTICE_PREFIX
+					),
+				)
+				.await?;
+				let result = json!({"status":"refused","code":"circular_wait","reason":notice});
+				SubnodeOperationReceipt::save(
+					&mut **access.tx,
+					&access.identity.tenant,
+					run.id,
+					&key,
+					&signature,
+					result.clone(),
+				)
+				.await?;
+				return Ok(result);
+			}
 			match state
 				.runtime
 				.work
@@ -1662,11 +2589,18 @@ pub(super) async fn participate(
 			pass.notices
 		}
 		"work_return" if continue_work => Vec::new(),
-		"work_return" => state
-			.runtime
-			.work
-			.answer(&state.document, &who, text)
-			.map_err(refusal)?,
+		"work_return" => match request_id {
+			Some(req_id) => state
+				.runtime
+				.work
+				.answer_request(&state.document, &who, req_id, text)
+				.map_err(refusal)?,
+			None => state
+				.runtime
+				.work
+				.answer(&state.document, &who, text)
+				.map_err(refusal)?,
+		},
 		"write_note" => {
 			let thread = state
 				.document
@@ -1708,15 +2642,7 @@ pub(super) async fn participate(
 	let mut exchange = None;
 	let mut archive = None;
 	let mut confirmed = None;
-	let named_result = input
-		.get("result")
-		.map(|result| {
-			result
-				.as_str()
-				.filter(|name| !name.trim().is_empty())
-				.ok_or_else(|| Error::Invalid("Name the confirmed result.".into()))
-		})
-		.transpose()?;
+	let named_result = parse_named_result(&input)?;
 	let exit_return = op == "work_return" && state.document.exit_points.contains(&who);
 	if named_result.is_some() && (!exit_return || plan_root.is_none()) {
 		return Err(Error::Refused(
@@ -1744,86 +2670,35 @@ pub(super) async fn participate(
 				.runtime
 				.members
 				.get(recipient)
+				.or_else(|| state.runtime.draining_members.get(recipient))
 				.filter(|member| member.run.is_some())
 				.ok_or_else(|| {
 					Error::Refused(format!("The file recipient {recipient} has no local Run."))
 				})?;
-			let receiver = goals::task(&mut **access.tx, member.task, false).await?;
-			let chain =
-				super::recipient_subjects(access, member.run.ok_or(Error::Forbidden)?).await?;
-			let context = std::mem::replace(
-				&mut access.context,
-				json!({"thread_id":thread,"task_id":run.task_id}),
-			);
-			let can_publish = async {
-				let link = access.thread(*thread).await?;
-				access.require(&link, "message.create").await
-			}
-			.await;
-			access.context = context;
-			can_publish?;
-			super::check_handoff_visibility(
+			let member_run = member.run.ok_or(Error::Forbidden)?;
+			check_file_exchange_recipient(
 				access,
-				&run.metadata(),
+				run,
+				*thread,
+				member.task,
+				member_run,
 				&member.agent,
-				&receiver,
-				chain,
-				Some(*thread),
 			)
 			.await?;
 		}
-		access
-			.require_thread(run.thread_id, "message.create")
-			.await?;
-		let sender = run.executor_subject(f.config.deployment.as_str());
-		let publication_key = if file_exchange.is_some() {
-			format!("team-file-source:{key}")
-		} else {
-			format!("team-result:{key}")
-		};
-		let (message, _) = Message::append_keyed(
-			&mut **access.tx,
-			run.thread_id,
-			&sender,
+		let (message, files) = stage_and_archive_exchange(
+			access,
+			f,
+			run,
+			root,
+			plan_root,
+			&key,
 			text,
-			&publication_key,
-			Some(run.id),
-		)
-		.await?;
-		crate::store::Store::insert_output_in(
-			&mut access.tx,
-			run.id,
-			run.thread_id,
-			"message",
-			message.id,
+			file_exchange,
+			&input,
 		)
 		.await?;
 		if let Some(id) = file_exchange {
-			let paths: Vec<String> = serde_json::from_value(input["files"].clone())?;
-			let ids = paths
-				.iter()
-				.map(|path| Uuid::new_v5(&id, path.as_bytes()))
-				.collect::<Vec<_>>();
-			let files = ChannelAttachment::attach_exchange(
-				&mut **access.tx,
-				&message,
-				id,
-				&ids,
-				&f.store.capacity,
-			)
-			.await?;
-			let root_task = if let Some(plan_root) = plan_root {
-				crate::apps::workspaces::repositories::conducted::latest_root(access, plan_root)
-					.await?
-					.ok_or(Error::Forbidden)?
-					.id
-			} else {
-				task.id
-			};
-			crate::apps::drives::jobs::archive_exchange(
-				access, run, root_task, id, &message, &files,
-			)
-			.await?;
 			archive = Some(id);
 			exchange = Some(FileExchange {
 				conductor: to_conductor,
@@ -1874,7 +2749,8 @@ pub(super) async fn participate(
 			};
 			for reader in readers {
 				if reader != who
-					&& state.runtime.members.contains_key(&reader)
+					&& (state.runtime.members.contains_key(&reader)
+						|| state.runtime.draining_members.contains_key(&reader))
 					&& !members.contains(&reader)
 				{
 					members.push(reader.clone());
@@ -1892,30 +2768,23 @@ pub(super) async fn participate(
 		}
 	}
 	for thread in posts.into_keys() {
-		let (message, _) = Message::append_keyed(
-			&mut **access.tx,
-			thread,
+		post_to_thread(
+			access,
+			run,
 			&run.metadata()
 				.executor_subject(f.config.deployment.as_str()),
+			thread,
 			text,
 			&format!("team-post:{key}:{thread}"),
-			Some(run.id),
-		)
-		.await?;
-		crate::store::Store::insert_output_in(
-			&mut access.tx,
-			run.id,
-			thread,
-			"message",
-			message.id,
 		)
 		.await?;
 	}
 	if op == "write_note" {
 		notices.retain(|n| {
-			n.recipient
-				.as_ref()
-				.is_none_or(|id| state.runtime.members.contains_key(id))
+			n.recipient.as_ref().is_none_or(|id| {
+				state.runtime.members.contains_key(id)
+					|| state.runtime.draining_members.contains_key(id)
+			})
 		});
 	}
 	if let Some(cycle) = state.runtime.work.wait_cycle() {
@@ -1942,11 +2811,28 @@ pub(super) async fn participate(
 	// A settled planned team has no work left to ask of its members: complete
 	// those parked after returning work, so the Conductor's wait sees the end
 	// (ADR 0195). Until then a member may be asked again and keeps waiting.
+	let caller_is_draining = state
+		.runtime
+		.draining_members
+		.get(&who)
+		.is_some_and(|member| member.task == run.task_id);
 	let mut team_settled = false;
-	if op == "work_return" || returned_work {
+	if op == "work_return" || returned_work || (caller_is_draining && op == "pass") {
 		state.runtime.last_change_at = Some(chrono::Utc::now());
-		if returned_work && let Some(member) = state.runtime.members.get_mut(&who) {
-			member.returned = true;
+		if returned_work {
+			update_member_returned(&mut state, &who, run.task_id, true);
+		}
+		if !continue_work {
+			complete_draining_members_except(
+				&f.store,
+				access.tx.native_mut(),
+				&mut state,
+				Some(run.task_id),
+			)
+			.await?;
+			if settle_draining_caller(&mut state, &who, run.task_id) {
+				team_settled = true;
+			}
 		}
 		if returned_work && plan_root.is_some() && is_settled(&state) {
 			complete_returned_members(
@@ -2336,6 +3222,18 @@ pub(crate) async fn returned(
 	{
 		return Ok(());
 	}
+	if work_queues::answer_external_node_ask_in_item(&mut state, child.id, &seat, text).await? {
+		SubnodeOperationReceipt::save(
+			&mut **access.tx,
+			&access.identity.tenant,
+			asking,
+			&key,
+			&signature,
+			json!({"returned":true}),
+		)
+		.await?;
+		return persist(access, root, &state).await;
+	}
 	let notices = state
 		.runtime
 		.work
@@ -2388,4 +3286,324 @@ async fn generation_pending(access: &mut Access, task: Uuid) -> Result<bool> {
 	)
 	.scalar_one(&mut **access.tx)
 	.await
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::apps::identity::services::execution::conductor::work_queues::{
+		ItemExecution, ItemParticipant, ItemParticipantKind, ItemParticipantStatus, ItemPhase,
+		OpenRequest, OpenRequestKind, WorkQueueRuntime,
+	};
+	use aidash_domain::topology::{
+		Topology,
+		team::{QueuedSlot, queued_slots},
+	};
+	use serde_json::json;
+
+	fn queue_with_external_expert_doc() -> Topology {
+		serde_json::from_value(json!({
+			"participants": [
+				{"id": "feeder", "agent": "feeder@1.0.0", "why": "Submits work"},
+				{"id": "reader", "agent": "reader@1.0.0", "why": "Reads item"},
+				{"id": "expert", "agent": "expert@1.0.0", "why": "Shared external expert"},
+				{"id": "collector", "agent": "collector@1.0.0", "why": "Collects completed items"},
+			],
+			"threads": [
+				{
+					"id": "intake",
+					"why": "Feeder passes items into queue",
+					"participants": ["feeder", "reader"],
+					"writers": ["feeder"],
+					"pass": [["feeder", "reader"]],
+				},
+				{
+					"id": "expert_consult",
+					"why": "Queue member asks outside expert",
+					"participants": ["reader", "expert"],
+					"writers": ["reader", "expert"],
+					"ask": [["reader", "expert"]],
+				},
+				{
+					"id": "out",
+					"why": "Queue exit passes to collector",
+					"participants": ["reader", "collector"],
+					"writers": ["reader"],
+					"pass": [["reader", "collector"]],
+				},
+			],
+			"load_balancing": [
+				{
+					"queue": "pages",
+					"members": ["reader"],
+					"completion_criteria": "Extract page.",
+				}
+			],
+			"entry_points": ["feeder"],
+			"exit_points": ["collector"],
+		}))
+		.unwrap()
+	}
+
+	fn make_member(task: Uuid, run: Uuid, agent_id: &str, version: &str) -> Member {
+		Member {
+			task,
+			run: Some(run),
+			pending: vec![],
+			allowance: Allowance::default(),
+			agent: EntityRef {
+				id: agent_id.into(),
+				version: version.into(),
+			},
+			receives_node_inputs: false,
+			model: None,
+			role_prompt: None,
+			returned: false,
+		}
+	}
+
+	fn make_saved(doc: Topology) -> Saved {
+		Saved {
+			document: doc,
+			revision: 1,
+			subnode: None,
+			key: "k".into(),
+			runtime: Runtime::default(),
+		}
+	}
+
+	#[test]
+	fn find_external_item_request_prefers_item_link_and_disambiguates_multiple_requests() {
+		let doc = queue_with_external_expert_doc();
+		let mut state = make_saved(doc.clone());
+		let team_link = Uuid::new_v4();
+		let item_link = Uuid::new_v4();
+		state
+			.runtime
+			.links
+			.insert("expert_consult".into(), team_link);
+
+		let slot: QueuedSlot = queued_slots(&doc).into_iter().next().unwrap();
+		let mut q_rt = WorkQueueRuntime::new("pages", Some(2), slot);
+
+		let reader_task_1 = Uuid::new_v4();
+		let reader_run_1 = Uuid::new_v4();
+		let mut exec1 = ItemExecution::new("p1", 1, BTreeSet::from(["reader".into()]));
+		exec1.document = Some(doc.clone());
+		exec1.phase = ItemPhase::Running;
+		exec1.links.insert("expert_consult".into(), item_link);
+		exec1.participants.insert(
+			"reader".into(),
+			ItemParticipant {
+				name: "reader".into(),
+				kind: ItemParticipantKind::Agent,
+				task: reader_task_1,
+				run: Some(reader_run_1),
+				status: ItemParticipantStatus::Waiting,
+				attempts: 1,
+				wait_reason: Some("Waiting for answer from expert".into()),
+				role_prompt: None,
+			},
+		);
+		exec1.open_requests.push(OpenRequest {
+			request_id: "req-1".into(),
+			asker: "reader".into(),
+			asker_task: reader_task_1,
+			target: "expert".into(),
+			thread: "expert_consult".into(),
+			kind: OpenRequestKind::ExternalMember,
+			child_task_id: None,
+		});
+		q_rt.executions.insert("p1".into(), exec1);
+
+		// Terminal execution must be ignored even if it still lists an old request.
+		let mut exec_done = ItemExecution::new("p0", 1, BTreeSet::from(["reader".into()]));
+		exec_done.document = Some(doc.clone());
+		exec_done.phase = ItemPhase::Completed;
+		exec_done.open_requests.push(OpenRequest {
+			request_id: "req-0".into(),
+			asker: "reader".into(),
+			asker_task: Uuid::new_v4(),
+			target: "expert".into(),
+			thread: "expert_consult".into(),
+			kind: OpenRequestKind::ExternalMember,
+			child_task_id: None,
+		});
+		q_rt.executions.insert("p0".into(), exec_done);
+		state.runtime.queues.insert("pages".into(), q_rt);
+
+		let single = find_external_item_request(&state, "expert", None)
+			.unwrap()
+			.expect("single open request matches");
+		assert_eq!(single.item, "p1");
+		assert_eq!(single.request_id, "req-1");
+		assert_eq!(single.link_thread, Some(item_link));
+		assert_eq!(single.asker_task, reader_task_1);
+		assert_eq!(single.asker_run, Some(reader_run_1));
+		assert_eq!(
+			single.asker_agent,
+			Some(EntityRef {
+				id: "reader".into(),
+				version: "1.0.0".into(),
+			})
+		);
+
+		// Add a second active item asking the same expert; falls back to team_link when item has no link.
+		let reader_task_2 = Uuid::new_v4();
+		let mut exec2 = ItemExecution::new("p2", 1, BTreeSet::from(["reader".into()]));
+		exec2.document = Some(doc);
+		exec2.phase = ItemPhase::Running;
+		exec2.open_requests.push(OpenRequest {
+			request_id: "req-2".into(),
+			asker: "reader".into(),
+			asker_task: reader_task_2,
+			target: "expert".into(),
+			thread: "expert_consult".into(),
+			kind: OpenRequestKind::ExternalMember,
+			child_task_id: None,
+		});
+		state
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.executions
+			.insert("p2".into(), exec2);
+
+		let err = find_external_item_request(&state, "expert", None)
+			.err()
+			.expect("ambiguous unkeyed return must refuse");
+		assert!(matches!(err, Error::Refused(_)));
+
+		let targeted = find_external_item_request(&state, "expert", Some("req-2"))
+			.unwrap()
+			.expect("explicit request_id selects p2");
+		assert_eq!(targeted.item, "p2");
+		assert_eq!(targeted.link_thread, Some(team_link));
+	}
+
+	#[test]
+	fn draining_member_eligibility_and_caller_settlement_follow_item_and_work_state() {
+		let doc = queue_with_external_expert_doc();
+		let mut state = make_saved(doc.clone());
+
+		let old_collector_task = Uuid::new_v4();
+		let old_collector_run = Uuid::new_v4();
+		let new_collector_task = Uuid::new_v4();
+		let new_collector_run = Uuid::new_v4();
+		let expert_task = Uuid::new_v4();
+		let expert_run = Uuid::new_v4();
+
+		state.runtime.members.insert(
+			"collector".into(),
+			make_member(new_collector_task, new_collector_run, "collector", "2.0.0"),
+		);
+		state.runtime.draining_members.insert(
+			"collector".into(),
+			make_member(old_collector_task, old_collector_run, "collector", "1.0.0"),
+		);
+		state.runtime.draining_members.insert(
+			"expert".into(),
+			make_member(expert_task, expert_run, "expert", "1.0.0"),
+		);
+
+		let slot: QueuedSlot = queued_slots(&doc).into_iter().next().unwrap();
+		let mut q_rt = WorkQueueRuntime::new("pages", Some(2), slot);
+		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["reader".into()]));
+		exec.document = Some(doc.clone());
+		exec.phase = ItemPhase::Running;
+		q_rt.executions.insert("p1".into(), exec);
+		state.runtime.queues.insert("pages".into(), q_rt);
+
+		// While p1 is still Running and references doc, neither draining member can retire.
+		assert!(eligible_draining_members(&state, None).is_empty());
+		assert!(!can_settle_draining_caller(
+			&state,
+			"collector",
+			old_collector_task
+		));
+
+		// p1 finishes and delivers work to collector; expert is now unreferenced and idle,
+		// while collector still holds unfinished work in runtime.work.
+		state
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.executions
+			.get_mut("p1")
+			.unwrap()
+			.phase = ItemPhase::Completed;
+		state
+			.runtime
+			.work
+			.handoff_to(&doc, "collector", "Reviewed page 1");
+
+		let eligible_without_caller = eligible_draining_members(&state, None);
+		assert_eq!(
+			eligible_without_caller,
+			vec![("expert".to_owned(), expert_task, Some(expert_run))]
+		);
+		assert!(eligible_draining_members(&state, Some(expert_task)).is_empty());
+		assert!(!settle_draining_caller(
+			&mut state,
+			"collector",
+			old_collector_task
+		));
+
+		// update_member_returned only updates the draining member matching old_collector_task,
+		// leaving the replacement collector in runtime.members untouched.
+		update_member_returned(&mut state, "collector", old_collector_task, true);
+		assert!(state.runtime.draining_members["collector"].returned);
+		assert!(!state.runtime.members["collector"].returned);
+
+		// Once collector finishes its held work, it can settle even if another queue item exists.
+		state
+			.runtime
+			.work
+			.answer(&doc, "collector", "Done")
+			.unwrap();
+		assert!(settle_draining_caller(
+			&mut state,
+			"collector",
+			old_collector_task
+		));
+		assert!(!state.runtime.draining_members.contains_key("collector"));
+	}
+
+	#[test]
+	fn append_exchange_summary_preserves_exchanged_attachment_ids() {
+		let file_id = Uuid::new_v4();
+		let key = "team-notice:run:k:0:files";
+		let expected_id = ChannelAttachment::exchanged_id(file_id, key);
+		let file = ChannelAttachment {
+			id: file_id,
+			tenant: "acme".into(),
+			thread: reinhardt::db::associations::ForeignKeyField::new(),
+			thread_id: Uuid::new_v4(),
+			uploaded_by: "expert".into(),
+			idempotency_key: file_id,
+			filename: "report.pdf".into(),
+			media_type: "application/pdf".into(),
+			sha256: "deadbeef".into(),
+			size_bytes: 256,
+			position: 0,
+			content: None,
+			object_id: Some(Uuid::new_v4()),
+			width: None,
+			height: None,
+			duration_ms: None,
+			wav_object_id: None,
+			wav_sha256: None,
+			wav_size_bytes: None,
+			message_key: None,
+			planned_completion: None,
+			description: None,
+		};
+		let mut content = String::from("Reply text");
+		append_exchange_summary(&mut content, &[file], key);
+		assert!(content.contains("Thread Attachments:"));
+		assert!(content.contains(&format!("attachment {expected_id}")));
+		assert!(content.contains("SHA-256 deadbeef (256 bytes)"));
+	}
 }

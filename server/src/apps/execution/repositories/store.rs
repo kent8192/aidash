@@ -1972,6 +1972,34 @@ impl Store {
 		owner: &str,
 		next: TaskStatus,
 	) -> Result<Task> {
+		let task = self
+			.transition_item_task_in(tx, id, revision, owner, next)
+			.await?;
+		if next == TaskStatus::Cancelled
+			&& super::work_queue_signals::task_is_queue_item(&mut **tx, id).await?
+		{
+			crate::authorization::execution::conductor::work_queues::on_task_cancelled_in_tx(
+				self,
+				tx,
+				task.thread_id,
+				task.id,
+				"Task cancelled",
+			)
+			.await?;
+		}
+		Ok(task)
+	}
+
+	/// The queue controller already owns the Card state when it transitions
+	/// siblings. Calling back into that controller would reload stale state.
+	pub(crate) async fn transition_item_task_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		id: Uuid,
+		revision: i64,
+		owner: &str,
+		next: TaskStatus,
+	) -> Result<Task> {
 		let task: Task = {
 			let query_bind_1 = id;
 			aidash_server::database::query_as(

@@ -52,6 +52,39 @@ pub(crate) struct Saved {
 	pub runtime: teams::Runtime,
 }
 
+impl Saved {
+	/// The Card lock covers both the team's next state and the replay marks
+	/// that describe it, including updates made outside a Participant Run.
+	async fn persist_in(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		card: Uuid,
+	) -> Result<()> {
+		native::query(
+			&Query::update()
+				.table(Alias::new("threads"))
+				.value(Alias::new("topology"), serde_json::to_value(self)?)
+				.and_where(Expr::col("id").eq(Expr::value(card)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?;
+		{
+			let summaries = self
+				.runtime
+				.queues
+				.values()
+				.map(work_queues::WorkQueueRuntime::summary)
+				.collect();
+			crate::apps::workspaces::repositories::topology_history::record_queues(
+				tx, card, summaries,
+			)
+			.await?;
+		}
+		Ok(())
+	}
+}
+
 pub(crate) async fn saved(access: &mut Access, thread: Uuid) -> Result<Option<Saved>> {
 	let value: Option<Value> = native::query_scalar(
 		&Query::select()
@@ -799,6 +832,21 @@ impl WorkerAuthority {
 			output["team_wait"] = json!(false);
 			if let Some(output) = output.as_object_mut() {
 				output.remove("wait_seconds");
+			}
+		}
+		if participant && matches!(op, "pass" | "work_return") {
+			// The tool receipt is already committed. Recovery must never turn a
+			// successful transfer into a retry of the originating operation.
+			let scope = lease.tenancy()?;
+			drop(lease);
+			if let Err(error) = Box::pin(work_queues::dispatch_pending_for_thread(
+				f,
+				&scope,
+				local.thread_id,
+			))
+			.await
+			{
+				tracing::warn!(task = %local.task_id, %error, "Work Queue settlement deferred until the next evaluation");
 			}
 		}
 		Ok(output)
