@@ -14,6 +14,21 @@ use async_trait::async_trait;
 use std::collections::BTreeSet;
 use uuid::Uuid;
 pub type RecordedRead = (Uuid, String, Uuid);
+/// Why the sources of a Built-in Memory fact a Run recalled stopped a reader. The fact is judged
+/// by its sources alone, never by who recalled it (#1449).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryCause {
+	/// A source in this Thread is not readable to the reader.
+	Thread(Uuid),
+	/// The only sources are Drive files the reader may not read.
+	File,
+	/// The sources could not all be checked within the shared traversal bound.
+	Bound,
+	/// The fact names no source the reader could check.
+	Unsourced,
+	/// A recorded source was withdrawn or could no longer be resolved.
+	Unavailable,
+}
 #[async_trait]
 pub trait ReadProvenanceScope: ResourceVisibilityScope {
 	/// Open the Subnode Threads that `run` created or works in while its reads
@@ -39,6 +54,11 @@ pub trait ReadProvenanceScope: ResourceVisibilityScope {
 	async fn catalog_read(&mut self, run: Uuid, reference: &EntityRef) -> Result<()>;
 	async fn remote_reads(&mut self, run: Uuid) -> Result<RemoteReads>;
 	async fn semantic_reads(&mut self, run: Uuid) -> Result<bool>;
+	/// Why the [`Self::semantic_reads`] that just refused did, when the refusal came from the
+	/// sources of a recalled Built-in Memory fact. Taking it clears it.
+	fn take_memory_cause(&mut self) -> Option<MemoryCause> {
+		None
+	}
 	async fn semantic_invalidity(
 		&mut self,
 		run: Uuid,

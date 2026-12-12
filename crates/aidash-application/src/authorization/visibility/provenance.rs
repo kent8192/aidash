@@ -4,7 +4,7 @@ use crate::ports::authorization::visibility::resources::ResourceVisibilityScope;
 use crate::{
 	Error, Result,
 	ports::{
-		authorization::visibility::provenance::{ReadProvenanceScope, RecordedRead},
+		authorization::visibility::provenance::{MemoryCause, ReadProvenanceScope, RecordedRead},
 		federation::registry_reads::RemoteReads,
 	},
 };
@@ -20,6 +20,11 @@ pub enum ReadBlock {
 	Definition(EntityRef),
 	RemoteRead,
 	SemanticRead,
+	/// A Built-in Memory fact that `run` recalled, whose sources the reader may not see.
+	Memory {
+		run: Uuid,
+		cause: MemoryCause,
+	},
 	/// A recorded read of a source (`kind` and `id`) the reader may no longer see.
 	Source {
 		kind: String,
@@ -134,10 +139,16 @@ async fn one_run_reads_block(
 			}
 		}
 	}
-	if !scope.semantic_reads(run).await?
-		&& let Some(block) = hold_or_refuse(scope, &mut silent, ReadBlock::SemanticRead)
-	{
-		return Ok(Some(block));
+	if !scope.semantic_reads(run).await? {
+		let block = scope
+			.take_memory_cause()
+			.map_or(ReadBlock::SemanticRead, |cause| ReadBlock::Memory {
+				run,
+				cause,
+			});
+		if let Some(block) = hold_or_refuse(scope, &mut silent, block) {
+			return Ok(Some(block));
+		}
 	}
 	if !scope.received_semantic(run).await?
 		&& let Some(block) = hold_or_refuse(scope, &mut silent, ReadBlock::SemanticRead)

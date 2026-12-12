@@ -185,7 +185,10 @@ async fn dispatch(
 	let (mut access, run) = run_access(&f, actor, id).await?;
 	let result = async {
 		if access.snapshot.revision != policy_revision {
-			return Err(Error::Forbidden);
+			return Err(
+				aidash_application::capabilities::files::scratch_policy_changed(run.id, name)
+					.into(),
+			);
 		}
 		if writes {
 			subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
