@@ -230,3 +230,35 @@ fn item_criteria_override_the_queue_criteria() {
 	item.completion_criteria = None;
 	assert_eq!(lb.effective_criteria(&item), "queue rule");
 }
+
+#[test]
+fn queue_settlement_forwards_only_its_own_piece_through_the_written_members() {
+	let doc = parse(&queue_document().to_string(), &ALL_PARTICIPANTS).unwrap();
+	let mut work = team::Work::default();
+	for id in ["first", "second"] {
+		work.handoff(&doc, "start").unwrap();
+		work.pass(&doc, "lead", id, None, 32).unwrap();
+		work.bind_queue("a", id).unwrap();
+	}
+	assert!(work.pass(&doc, "a", "early", None, 32).is_err());
+	for (id, other_pending) in [("second", true), ("first", false)] {
+		let step = work.settle_queue(&doc, "a", id, "author done", 32).unwrap();
+		assert_eq!(step.notices[0].recipient.as_deref(), Some("b"));
+		work.bind_queue("b", id).unwrap();
+		let step = work.settle_queue(&doc, "b", id, "review done", 32).unwrap();
+		assert_eq!(step.notices[0].recipient.as_deref(), Some("finish"));
+		assert_eq!(work.unfinished("a"), other_pending);
+		let replies = work.answer(&doc, "finish", id).unwrap();
+		if other_pending {
+			assert!(replies.is_empty());
+		} else {
+			assert_eq!(
+				replies,
+				[team::Notice {
+					recipient: None,
+					messages: vec!["second".into(), "first".into()]
+				}]
+			);
+		}
+	}
+}

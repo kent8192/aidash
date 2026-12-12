@@ -16,6 +16,8 @@ pub struct Work {
 struct Piece {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	node_task: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	queue_item: Option<String>,
 	holder: String,
 	// None is the Conductor. A Participant may ask once per waiting turn.
 	asker: Option<String>,
@@ -120,6 +122,7 @@ impl Work {
 	) {
 		self.pieces.push(Piece {
 			node_task: None,
+			queue_item: None,
 			holder: holder.into(),
 			asker,
 			ask_thread,
@@ -134,7 +137,7 @@ impl Work {
 			|| self
 				.pieces
 				.iter()
-				.all(|p| p.holder != who || !p.message.is_empty())
+				.all(|p| p.holder != who || !p.message.is_empty() || p.queue_item.is_some())
 		{
 			return Err("No delivered work is ready for this Participant.");
 		}
@@ -184,19 +187,33 @@ impl Work {
 		max_rounds: u64,
 	) -> Result<PassResult, &'static str> {
 		self.can_act(from)?;
-		let edges: Vec<_> = routes(doc).into_iter().filter(|e| e.from == from).collect();
-		let pieces: Vec<_> = self
-			.pieces
-			.iter()
-			.filter(|p| p.holder == from && p.message.is_empty())
-			.collect();
-		let controlled = edges.iter().any(Route::controlled);
+		self.pass_held(doc, from, text, choice, max_rounds, None)
+	}
+
+	fn pass_held(
+		&mut self,
+		doc: &Topology,
+		from: &str,
+		text: &str,
+		choice: Option<LoopChoice>,
+		max_rounds: u64,
+		item: Option<&str>,
+	) -> Result<PassResult, &'static str> {
+		let held =
+			|p: &Piece| p.holder == from && p.message.is_empty() && p.queue_item.as_deref() == item;
+		let pieces: Vec<_> = self.pieces.iter().filter(|p| held(p)).collect();
+		if pieces.is_empty() {
+			return Err("No delivered work belongs to this queue item.");
+		}
+		let routes = routes(doc);
+		let edges: Vec<_> = routes.iter().filter(|e| e.from == from).collect();
+		let controlled = edges.iter().any(|e| e.controlled());
 		let active = |piece: &Piece| {
 			edges
 				.iter()
 				.any(|e| e.controlled() && e.enabled(piece, max_rounds))
 		};
-		if controlled && pieces.iter().any(|p| active(p)) {
+		if controlled && item.is_none() && pieces.iter().any(|p| active(p)) {
 			if choice.is_none() {
 				return Err(
 					"This participant closes a loop. Call pass with loop: \"continue\" to go round again or loop: \"break\" to leave it.",
@@ -212,13 +229,15 @@ impl Work {
 
 		let mut next = Vec::new();
 		let mut returned = Vec::new();
-		let can_return_on_break = controlled && doc.exit_points.iter().any(|id| id == from);
+		let can_return_on_break =
+			(controlled || item.is_some()) && doc.exit_points.iter().any(|id| id == from);
 		let mut destinations = BTreeMap::<String, BTreeSet<String>>::new();
 		let mut ceilings_reached = BTreeSet::new();
 		for piece in pieces {
 			let continuing = choice == Some(LoopChoice::Continue) && active(piece);
+			let can_return = remaining_carriers(doc, &routes, piece, max_rounds);
 			let mut targets = BTreeMap::<&str, Vec<&Route<'_>>>::new();
-			for edge in &edges {
+			for &edge in &edges {
 				let selected = if controlled {
 					if continuing {
 						edge.controlled()
@@ -228,7 +247,13 @@ impl Work {
 				} else {
 					true
 				};
-				if selected && edge.enabled(piece, max_rounds) {
+				if selected
+					&& edge.enabled(piece, max_rounds)
+					&& can_return.as_ref().is_none_or(|ids| ids.contains(edge.to))
+				{
+					if !edge.writable {
+						return Err("Only a writer can pass work on this Thread.");
+					}
 					destinations
 						.entry(edge.thread.into())
 						.or_default()
@@ -248,6 +273,7 @@ impl Work {
 			for (target, routes) in targets {
 				let mut copy = piece.clone();
 				copy.holder = target.into();
+				copy.queue_item = None;
 				copy.message = text.into();
 				for route in routes {
 					if let Some((back, key)) = &route.back {
@@ -267,8 +293,7 @@ impl Work {
 		}
 		let returned_links = (!returned.is_empty()).then(|| return_links(returned.iter().copied()));
 		let addresses = returned.into_iter().map(|p| p.asker.clone()).collect();
-		self.pieces
-			.retain(|p| p.holder != from || !p.message.is_empty());
+		self.pieces.retain(|p| !held(p));
 		self.pieces.extend(next);
 		Ok(PassResult {
 			notices: self.complete_answers(doc, text, addresses),
@@ -282,7 +307,7 @@ impl Work {
 		return_links(
 			self.pieces
 				.iter()
-				.filter(|p| p.holder == holder && p.message.is_empty()),
+				.filter(|p| p.holder == holder && p.message.is_empty() && p.queue_item.is_none()),
 		)
 	}
 
@@ -300,14 +325,44 @@ impl Work {
 		self.answer_held(doc, from, text, None)
 	}
 
+	/// Keep the original return addresses and lap counts while an item runs.
+	pub fn bind_queue(&mut self, holder: &str, item: &str) -> Result<(), &'static str> {
+		self.can_act(holder)?;
+		for piece in &mut self.pieces {
+			if piece.holder == holder && piece.message.is_empty() && piece.queue_item.is_none() {
+				piece.queue_item = Some(item.into());
+			}
+		}
+		Ok(())
+	}
+
+	pub fn holds_item(&self, holder: &str, item: &str) -> bool {
+		self.pieces
+			.iter()
+			.any(|p| p.holder == holder && p.queue_item.as_deref() == Some(item))
+	}
+
+	/// A completed wave leaves the queue along its written pass pairs.
+	pub fn settle_queue(
+		&mut self,
+		doc: &Topology,
+		holder: &str,
+		item: &str,
+		manifest: &str,
+		max_rounds: u64,
+	) -> Result<PassResult, &'static str> {
+		self.pass_held(doc, holder, manifest, None, max_rounds, Some(item))
+	}
+
 	/// Bind just the pieces delivered in this Node notice to the source Task.
 	pub fn bind_node(&mut self, from: &str, task: uuid::Uuid) -> Result<(), &'static str> {
 		let mut found = false;
-		for piece in self
-			.pieces
-			.iter_mut()
-			.filter(|p| p.holder == from && p.message.is_empty() && p.node_task.is_none())
-		{
+		for piece in self.pieces.iter_mut().filter(|p| {
+			p.holder == from
+				&& p.message.is_empty()
+				&& p.queue_item.is_none()
+				&& p.node_task.is_none()
+		}) {
 			piece.node_task = Some(task);
 			found = true;
 		}
@@ -335,7 +390,12 @@ impl Work {
 		task: Option<uuid::Uuid>,
 	) -> Result<Vec<Notice>, &'static str> {
 		self.can_act(from)?;
-		let held = |p: &Piece| p.holder == from && p.message.is_empty() && p.node_task == task;
+		let held = |p: &Piece| {
+			p.holder == from
+				&& p.message.is_empty()
+				&& p.queue_item.is_none()
+				&& p.node_task == task
+		};
 		if !self.pieces.iter().any(held) {
 			return Err("No matching handoff is ready for this return.");
 		}
@@ -428,6 +488,7 @@ struct Route<'a> {
 	from: &'a str,
 	to: &'a str,
 	thread: &'a str,
+	writable: bool,
 	back: Option<(&'a BackPass, String)>,
 }
 
@@ -468,13 +529,44 @@ fn routes(doc: &Topology) -> Vec<Route<'_>> {
 				from,
 				to,
 				thread: &thread.id,
+				writable: thread.writers.contains(from),
 				back: backs
 					.get(pair)
-					.map(|&back| (back, format!("{}/{from}/{to}", thread.id))),
+					.map(|&back| (back, serde_json::json!([thread.id, from, to]).to_string())),
 			});
 		}
 	}
 	routes
+}
+
+// An ordinary first leg can lose its only way back when a later Back Pass
+// runs out. Asked work can return to its asker from any holder.
+fn remaining_carriers<'a>(
+	doc: &'a Topology,
+	edges: &[Route<'a>],
+	piece: &Piece,
+	max_rounds: u64,
+) -> Option<BTreeSet<&'a str>> {
+	if piece.asker.is_some()
+		|| piece.rounds.is_empty()
+		|| edges.iter().all(|e| e.enabled(piece, max_rounds))
+	{
+		return None;
+	}
+	let mut incoming = BTreeMap::<_, Vec<_>>::new();
+	for edge in edges.iter().filter(|e| e.enabled(piece, max_rounds)) {
+		incoming.entry(edge.to).or_default().push(edge.from);
+	}
+	let mut todo: Vec<_> = doc.exit_points.iter().map(String::as_str).collect();
+	let mut seen = BTreeSet::new();
+	while let Some(id) = todo.pop() {
+		if seen.insert(id)
+			&& let Some(parents) = incoming.get(id)
+		{
+			todo.extend(parents);
+		}
+	}
+	Some(seen)
 }
 
 fn can_reach(edges: &[Route<'_>], piece: &Piece, join: &str) -> bool {
@@ -606,13 +698,13 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 			"ask",
 			doc.threads
 				.iter()
-				.any(|l| l.ask.iter().any(|[a, _]| a == id)),
+				.any(|l| l.writers.iter().any(|w| w == id) && l.ask.iter().any(|[a, _]| a == id)),
 		),
 		(
 			"pass",
 			doc.threads
 				.iter()
-				.any(|l| l.pass.iter().any(|[a, _]| a == id)),
+				.any(|l| l.writers.iter().any(|w| w == id) && l.pass.iter().any(|[a, _]| a == id)),
 		),
 		(
 			"write_note",

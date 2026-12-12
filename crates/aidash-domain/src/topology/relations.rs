@@ -132,6 +132,7 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 	let mut backs = Vec::new();
 	let mut asks = Vec::new();
 	let mut controlled = BTreeSet::new();
+	let mut fixed = Vec::new();
 	let mut unbounded = Vec::new();
 	let mut acyclic = vec![vec![]; n];
 	let mut notes = vec![vec![]; n + doc.threads.len()];
@@ -217,6 +218,15 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 		for (key, pairs) in [("ask", &t.ask), ("pass", &t.pass)] {
 			for (j, [from, to]) in pairs.iter().enumerate() {
 				let p = format!("{path}/{key}/{j}");
+				if members.contains(from)
+					&& !writers.contains(from)
+					&& matches!(
+						c.kinds.get(from.as_str()),
+						Some(ParticipantKind::Agent | ParticipantKind::ExternalAgent)
+					) {
+					c.error(Rule::Authority, "writer_required", format!("{p}/0"),
+						format!("{from} cannot {key} on this Thread. Choose a writer as the sender or request writing rights."));
+				}
 				if c.kinds.get(from.as_str()) == Some(&ParticipantKind::Node) {
 					c.error(
 						Rule::PeopleAndNodes,
@@ -253,6 +263,8 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 							backs.push(pair);
 							if back.control() == LoopControl::BreakContinue {
 								controlled.insert((i, *index, a));
+							} else {
+								fixed.push((i, *index, a));
 							}
 							if back.rounds.is_none() {
 								unbounded.push((a, b, format!("{path}/back/{index}")));
@@ -268,6 +280,14 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 					work[a].push(b);
 				}
 			}
+		}
+	}
+	let holders: BTreeSet<_> = controlled.iter().map(|&(_, _, id)| id).collect();
+	for (thread, back, from) in fixed {
+		if holders.contains(&from) {
+			let holder = doc.participants[from].id();
+			c.error(Rule::SimplePassing,"mixed_back_controls",format!("/threads/{thread}/back/{back}"),
+				format!("Neither continue nor break can take this fixed Back Pass. Use the same control for every Back Pass from {holder}."));
 		}
 	}
 	for (thread, back, from) in controlled {
