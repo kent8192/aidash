@@ -531,6 +531,77 @@ impl Scenario {
 
 #[rstest::rstest]
 #[tokio::test]
+async fn rolling_update_pins_the_local_conducting_guide_for_a_new_run(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_application::registry::system::conductor;
+	use aidash_domain::registry::rules::digest;
+	use aidash_server::apps::registry::models::Definition;
+	use reinhardt::db::orm::{Model, OrmExecutor, execution::convert_values};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+
+	let scenario = Scenario::open(&fixture, false, vec![]).await;
+	let store = &scenario.runtime.store;
+	let [guide, _] = conductor::definitions(store.deployment.as_str()).unwrap();
+	let mut other = guide.clone();
+	other.config["instructions"] = json!("Guide from another Pod");
+	let (sql, values) = Query::update()
+		.table(Alias::new(Definition::table_name()))
+		.value(Alias::new("metadata"), Expr::value(json!(other)))
+		.and_where(Expr::col("tenant").eq("acme"))
+		.and_where(Expr::col("id").eq(conductor::GUIDE))
+		.and_where(Expr::col("version").eq(conductor::VERSION))
+		.build(PostgresQueryBuilder);
+	store
+		.pool
+		.atomic(&TEST_FIXTURE, async |tx| {
+			assert_eq!(
+				tx.execute(&sql, convert_values(values))
+					.await?
+					.rows_affected,
+				1
+			);
+			Ok(())
+		})
+		.await
+		.unwrap();
+
+	let (status, opened) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/threads",
+		json!({
+			"request":"Check the updated report.",
+			"node":aidash_domain::nodes::NodeName::derived("acme"),
+			"task_model":{"model":{"id":"model","version":"1.0.0"}}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+	let run = store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.thread_id == thread)
+		.unwrap();
+	let snapshot = run.context.binding_snapshot.unwrap();
+	let pinned = snapshot
+		.definitions
+		.iter()
+		.find(|entry| entry.identity.id == conductor::GUIDE)
+		.unwrap();
+	assert_eq!(pinned.definition, guide);
+	assert_eq!(pinned.digest, digest(&json!(guide)));
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn words_only_closes_without_team_and_reopening_uses_the_same_run(
 	#[future(awt)]
 	#[from(common::native_application)]

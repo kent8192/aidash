@@ -570,6 +570,34 @@ async fn seeding_overwrites_a_system_declaration_whose_bytes_differ() {
 }
 
 #[tokio::test]
+async fn seeding_repairs_legacy_agent_discovery_only_when_already_installed() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let reference = EntityRef {
+		id: "aidash.agent_discover".into(),
+		version: "1.1.0".into(),
+	};
+	let expected = pinned_declaration(&validation, NODE, &reference)
+		.unwrap()
+		.unwrap();
+	let mut writer = Writer::default();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	assert!(matches!(
+		writer.definition(&reference.id, &reference.version).await,
+		Err(crate::Error::NotFound(_))
+	));
+
+	let mut old = expected.clone();
+	old.description.insert("en".into(), "Another build".into());
+	writer.insert_definition(&old).await.unwrap();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	let saved = writer
+		.definition(&reference.id, &reference.version)
+		.await
+		.unwrap();
+	assert_eq!(saved, expected);
+}
+
+#[tokio::test]
 async fn seeding_replaces_an_old_file_reader_variant_with_the_builds() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let current = pdf_reader_declaration(&validation, NODE).unwrap();
