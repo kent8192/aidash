@@ -725,7 +725,10 @@ pub(crate) async fn propose(
 	if let Some(prior) = state.proposals.iter().find(|proposal| proposal.id == id) {
 		return Ok(json!({"proposal":id,"status":prior.status}));
 	}
-	let change: Change = serde_json::from_value(change)?;
+	let change = match topology::task_plan::decode_change(&serde_json::to_string(&change)?) {
+		Ok(change) => change,
+		Err(violations) => return Ok(json!({"status":"refused","violations":violations})),
+	};
 	if change.revision != state.plan.revision {
 		return Err(Error::Conflict("The Task Plan revision changed.".into()));
 	}
@@ -1132,7 +1135,10 @@ async fn apply_next_group(
 	}
 	let mut state = read(&mut **access.tx, run.thread_id).await?;
 	refresh(&mut **access.tx, &mut state).await?;
-	let change: Change = serde_json::from_str(document)?;
+	let change = match topology::task_plan::decode_change(document) {
+		Ok(change) => change,
+		Err(violations) => return Ok(json!({"violations":violations})),
+	};
 	if change.operations.is_empty() && input["proposal"].is_null() {
 		if change.revision != state.plan.revision {
 			return Err(Error::Conflict("The Task Plan revision changed.".into()));

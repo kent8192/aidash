@@ -267,7 +267,6 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 	});
 	let doc = json!({
 		"participants": participants,
-		"shape":{"star":{"hub":"hub","spokes":["first","second"]},"why":"Integrate both files"},
 		"threads":[
 			{"id":"first-file","participants":["hub","first"],"writers":["hub","first"],"ask":[["hub","first"]],"pass":[],"why":"Receive the first file"},
 			{"id":"second-file","participants":["hub","second"],"writers":["hub","second"],"ask":[["hub","second"]],"pass":[],"why":"Receive the second file"}
@@ -524,7 +523,7 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			panic!("Expected one archived file: {archive}");
 		};
 		let digest = aidash_server::capabilities::objects::digest(bytes);
-		assert_eq!(change.digest(), Some(digest.as_str()));
+		assert_eq!(change.digest(), Some(digest.as_str()), "{archive}");
 		let path = change.path();
 		let download = format!("/api/nodes/{}/drive/file?path={path}", address.node);
 		loop {
@@ -671,7 +670,7 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 	}
 	let doc = json!({
 		"participants":[{"id":"worker","agent":"skill-author@1.0.0","why":"standard"}],
-		"shape":{"one":"worker","why":"standard"},"threads":[],
+		"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"
 	});
 	let (status, opened) = p

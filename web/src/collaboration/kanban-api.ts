@@ -13,7 +13,6 @@ export type KanbanCard = {
   thread_id: string;
   number: number;
   title: string;
-  shape?: string;
   participant_count?: number;
   why?: string;
   requester: string;

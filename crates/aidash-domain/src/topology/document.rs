@@ -1,12 +1,10 @@
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, Serialize, de};
-use std::{collections::BTreeMap, fmt};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Topology {
 	pub participants: Vec<Participant>,
-	pub shape: Shape,
 	pub threads: Vec<Thread>,
 	pub entry_points: Vec<String>,
 	pub exit_points: Vec<String>,
@@ -79,6 +77,8 @@ pub struct Thread {
 	pub writers: Vec<String>,
 	pub ask: Vec<Pair>,
 	pub pass: Vec<Pair>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub back: Vec<BackPass>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub wake: Option<Wake>,
 	#[schemars(length(min = 1, max = 500))]
@@ -95,91 +95,68 @@ pub enum Wake {
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct QueuedShape {
-	pub queue: String,
-	pub body: Box<Shape>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(untagged)]
-pub enum StarSpoke {
-	Member(String),
-	Queued(QueuedShape),
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Star {
-	pub hub: String,
-	pub spokes: Vec<StarSpoke>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(untagged)]
-pub enum ParallelSpec {
-	Parts(#[schemars(length(min = 2))] Vec<Shape>),
-	Queued(QueuedShape),
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Tree {
-	pub root: String,
-	pub children: BTreeMap<String, Vec<String>>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Ring {
-	pub order: Vec<String>,
+#[schemars(transform = back_pass_schema)]
+pub struct BackPass {
+	pub pair: Pair,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	#[schemars(range(min = 1, max = u64::MAX))]
-	pub rounds: u64,
+	pub rounds: Option<u64>,
+	#[serde(
+		default,
+		deserialize_with = "explicit_control",
+		skip_serializing_if = "Option::is_none"
+	)]
+	#[schemars(with = "LoopControl")]
+	pub control: Option<LoopControl>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Mesh {
-	/// Local interfaces when composition hides the points from the root.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub entry_points: Option<Vec<String>>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub exit_points: Option<Vec<String>>,
-	pub members: Vec<String>,
-	pub pairs: Option<Vec<Pair>>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopControl {
+	Fixed,
+	BreakContinue,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Board {
-	/// Local interfaces when composition hides the points from the root.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub entry_points: Option<Vec<String>>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub exit_points: Option<Vec<String>>,
-	pub members: Vec<String>,
-	pub wake: Wake,
+// The OpenAPI exporter reads a schema as either an object or a union.
+// Keep each complete object in its own branch so both constraints survive.
+fn back_pass_schema(schema: &mut schemars::Schema) {
+	use serde_json::json;
+	let mut bounded = schema.as_value().clone();
+	let mut unbounded = bounded.clone();
+	bounded["required"] = json!(["pair", "rounds"]);
+	bounded["properties"]["rounds"]["type"] = json!("integer");
+	unbounded["properties"]["rounds"] = json!({"type":"null"});
+	unbounded["properties"]["control"] = json!({"type":"string","enum":["break_continue"]});
+	*schema = schemars::json_schema!({"anyOf": [bounded, unbounded]});
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Substitute {
-	pub r#in: Box<Shape>,
-	pub replace: String,
-	pub with: Box<Shape>,
+fn explicit_control<'de, D: serde::Deserializer<'de>>(
+	input: D,
+) -> Result<Option<LoopControl>, D::Error> {
+	LoopControl::deserialize(input).map(Some)
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Loop {
-	pub body: Box<Shape>,
-	#[schemars(range(min = 1, max = u64::MAX))]
-	pub rounds: u64,
+impl BackPass {
+	pub fn control(&self) -> LoopControl {
+		match self.rounds {
+			Some(_) => self.control.unwrap_or(LoopControl::Fixed),
+			None => LoopControl::BreakContinue,
+		}
+	}
+}
+
+impl Thread {
+	pub(super) fn is_board(&self) -> bool {
+		self.participants.len() >= 3 || self.wake.is_some()
+	}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LoadBalancing {
 	pub queue: String,
+	#[schemars(length(min = 1))]
+	pub members: Vec<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub source: Option<QueueSource>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -266,247 +243,5 @@ pub fn drop_person_limits(document: &mut serde_json::Value) {
 		};
 		scaling.remove("max_concurrency");
 		scaling.remove("why_limit");
-	}
-}
-
-// Read the operator and its reason in either order without buffering a
-// subtree or dropping duplicate keys. Derive the schema from the same list.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Operator {
-	One,
-	Chain,
-	Star,
-	Tree,
-	Ring,
-	Mesh,
-	Board,
-	Series,
-	Parallel,
-	Substitute,
-	Loop,
-	Overlay,
-	Queue,
-}
-
-impl Operator {
-	pub fn name(self) -> &'static str {
-		match self {
-			Self::One => "one",
-			Self::Chain => "chain",
-			Self::Star => "star",
-			Self::Tree => "tree",
-			Self::Ring => "ring",
-			Self::Mesh => "mesh",
-			Self::Board => "board",
-			Self::Series => "series",
-			Self::Parallel => "parallel",
-			Self::Substitute => "substitute",
-			Self::Loop => "loop",
-			Self::Overlay => "overlay",
-			Self::Queue => "queue",
-		}
-	}
-}
-
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-#[serde(untagged, deny_unknown_fields)]
-pub enum Shape {
-	One {
-		one: String,
-		#[schemars(length(min = 1, max = 500))]
-		why: String,
-	},
-	Chain {
-		chain: Vec<String>,
-		#[schemars(length(min = 1, max = 500))]
-		why: String,
-	},
-	Star {
-		star: Star,
-		#[schemars(length(min = 1, max = 500))]
-		why: String,
-	},
-	Tree {
-		tree: Tree,
-		#[schemars(length(min = 1, max = 500))]
-		why: String,
-	},
-	Ring {
-		ring: Ring,
-		#[schemars(length(min = 1, max = 500))]
-		why: String,
-	},
-	Mesh {
-		mesh: Mesh,
-		#[schemars(length(min = 1, max = 500))]
-		why: String,
-	},
-	Board {
-		board: Board,
-		#[schemars(length(min = 1, max = 500))]
-		why: String,
-	},
-	Series {
-		#[schemars(length(min = 2))]
-		series: Vec<Shape>,
-		#[schemars(length(min = 1, max = 500))]
-		why: String,
-	},
-	Parallel {
-		parallel: ParallelSpec,
-		#[schemars(length(min = 1, max = 500))]
-		why: String,
-	},
-	Substitute {
-		substitute: Substitute,
-		#[schemars(length(min = 1, max = 500))]
-		why: String,
-	},
-	Loop {
-		r#loop: Loop,
-		#[schemars(length(min = 1, max = 500))]
-		why: String,
-	},
-	Overlay {
-		overlay: [Box<Shape>; 2],
-		#[schemars(length(min = 1, max = 500))]
-		why: String,
-	},
-}
-
-/// A Work Queue binds scaling to a position; it is not a structure (#1397).
-pub(super) const QUEUE_IS_NOT_A_SHAPE: &str = "a Work Queue is not a shape: write { \"queue\", \"body\" } as the value of parallel or as a star spoke";
-
-impl Shape {
-	pub fn operator(&self) -> Operator {
-		match self {
-			Self::One { .. } => Operator::One,
-			Self::Chain { .. } => Operator::Chain,
-			Self::Star { .. } => Operator::Star,
-			Self::Tree { .. } => Operator::Tree,
-			Self::Ring { .. } => Operator::Ring,
-			Self::Mesh { .. } => Operator::Mesh,
-			Self::Board { .. } => Operator::Board,
-			Self::Series { .. } => Operator::Series,
-			Self::Parallel { .. } => Operator::Parallel,
-			Self::Substitute { .. } => Operator::Substitute,
-			Self::Loop { .. } => Operator::Loop,
-			Self::Overlay { .. } => Operator::Overlay,
-		}
-	}
-
-	pub fn why(&self) -> &str {
-		match self {
-			Self::One { why, .. }
-			| Self::Chain { why, .. }
-			| Self::Star { why, .. }
-			| Self::Tree { why, .. }
-			| Self::Ring { why, .. }
-			| Self::Mesh { why, .. }
-			| Self::Board { why, .. }
-			| Self::Series { why, .. }
-			| Self::Parallel { why, .. }
-			| Self::Substitute { why, .. }
-			| Self::Loop { why, .. }
-			| Self::Overlay { why, .. } => why,
-		}
-	}
-}
-
-impl<'de> Deserialize<'de> for Shape {
-	fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-		struct Visitor;
-		impl<'de> de::Visitor<'de> for Visitor {
-			type Value = Shape;
-			fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-				f.write_str("one shape or composition and its why")
-			}
-			fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Shape, M::Error> {
-				enum Body {
-					One(String),
-					Chain(Vec<String>),
-					Star(Star),
-					Tree(Tree),
-					Ring(Ring),
-					Mesh(Mesh),
-					Board(Board),
-					Series(Vec<Shape>),
-					Parallel(ParallelSpec),
-					Substitute(Substitute),
-					Loop(Loop),
-					Overlay([Box<Shape>; 2]),
-				}
-				let mut op_body: Option<Body> = None;
-				let mut reason: Option<String> = None;
-				#[derive(Deserialize)]
-				#[serde(field_identifier, rename_all = "snake_case")]
-				enum Key {
-					Why,
-					One,
-					Chain,
-					Star,
-					Tree,
-					Ring,
-					Mesh,
-					Board,
-					Series,
-					Parallel,
-					Substitute,
-					Loop,
-					Overlay,
-					Queue,
-					Body,
-				}
-				while let Some(key) = map.next_key::<Key>()? {
-					match key {
-						Key::Why if reason.is_none() => reason = Some(map.next_value()?),
-						Key::Why => return Err(de::Error::duplicate_field("why")),
-						Key::Queue | Key::Body => {
-							return Err(de::Error::custom(QUEUE_IS_NOT_A_SHAPE));
-						}
-						other => {
-							if op_body.is_some() {
-								return Err(de::Error::custom(
-									"use exactly one shape or composition per object",
-								));
-							}
-							op_body = Some(match other {
-								Key::One => Body::One(map.next_value()?),
-								Key::Chain => Body::Chain(map.next_value()?),
-								Key::Star => Body::Star(map.next_value()?),
-								Key::Tree => Body::Tree(map.next_value()?),
-								Key::Ring => Body::Ring(map.next_value()?),
-								Key::Mesh => Body::Mesh(map.next_value()?),
-								Key::Board => Body::Board(map.next_value()?),
-								Key::Series => Body::Series(map.next_value()?),
-								Key::Parallel => Body::Parallel(map.next_value()?),
-								Key::Substitute => Body::Substitute(map.next_value()?),
-								Key::Loop => Body::Loop(map.next_value()?),
-								Key::Overlay => Body::Overlay(map.next_value()?),
-								Key::Why | Key::Queue | Key::Body => unreachable!(),
-							});
-						}
-					}
-				}
-				let why = reason.ok_or_else(|| de::Error::missing_field("why"))?;
-				match op_body {
-					Some(Body::One(one)) => Ok(Shape::One { one, why }),
-					Some(Body::Chain(chain)) => Ok(Shape::Chain { chain, why }),
-					Some(Body::Star(star)) => Ok(Shape::Star { star, why }),
-					Some(Body::Tree(tree)) => Ok(Shape::Tree { tree, why }),
-					Some(Body::Ring(ring)) => Ok(Shape::Ring { ring, why }),
-					Some(Body::Mesh(mesh)) => Ok(Shape::Mesh { mesh, why }),
-					Some(Body::Board(board)) => Ok(Shape::Board { board, why }),
-					Some(Body::Series(series)) => Ok(Shape::Series { series, why }),
-					Some(Body::Parallel(parallel)) => Ok(Shape::Parallel { parallel, why }),
-					Some(Body::Substitute(substitute)) => Ok(Shape::Substitute { substitute, why }),
-					Some(Body::Loop(r#loop)) => Ok(Shape::Loop { r#loop, why }),
-					Some(Body::Overlay(overlay)) => Ok(Shape::Overlay { overlay, why }),
-					None => Err(de::Error::custom("add a shape or composition beside why")),
-				}
-			}
-		}
-		d.deserialize_map(Visitor)
 	}
 }

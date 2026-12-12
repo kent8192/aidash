@@ -1,7 +1,6 @@
-mod compositions;
+mod back_passes;
 mod joins;
 mod limits;
-mod shapes;
 mod simulator;
 mod work_queues;
 
@@ -13,8 +12,36 @@ fn agent(id: &str) -> Value {
 }
 
 fn one() -> Value {
-	json!({"participants":[agent("a")],"threads":[],"shape":{"one":"a","why":"standard"},
+	json!({"participants":[agent("a")],"threads":[],
         "entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard"})
+}
+
+fn directed_thread(a: &str, b: &str, ask: bool, i: usize) -> Value {
+	let mut thread = json!({"id":format!("link-{i}"),"participants":[a,b],"writers":[a,b],"ask":[],"pass":[],"why":"standard"});
+	thread[if ask { "ask" } else { "pass" }] = json!([[a, b]]);
+	thread
+}
+
+fn flow(
+	names: &[&str],
+	entries: &[&str],
+	exits: &[&str],
+	ask: &[(&str, &str)],
+	pass: &[(&str, &str)],
+) -> Topology {
+	let mut doc = one();
+	doc["participants"] = json!(names.iter().map(|s| agent(s)).collect::<Vec<_>>());
+	doc["entry_points"] = json!(entries);
+	doc["exit_points"] = json!(exits);
+	doc["threads"] = json!(
+		ask.iter()
+			.map(|p| (p, true))
+			.chain(pass.iter().map(|p| (p, false)))
+			.enumerate()
+			.map(|(i, (&(a, b), is_ask))| directed_thread(a, b, is_ask, i))
+			.collect::<Vec<_>>()
+	);
+	decode(&doc.to_string()).unwrap()
 }
 
 fn link() -> Value {
@@ -23,7 +50,7 @@ fn link() -> Value {
 
 fn errors(v: &Value) -> Vec<Violation> {
 	match decode(&v.to_string()) {
-		Ok(doc) => validate(&doc, &STAGE_ONE),
+		Ok(doc) => validate(&doc, &ALL_PARTICIPANTS),
 		Err(e) => e,
 	}
 }
@@ -40,16 +67,16 @@ fn has(errors: &[Violation], rule: Rule, code: &str, path: &str) {
 #[test]
 fn one_round_trips_and_matches_schema() {
 	let value = one();
-	let doc = parse(&value.to_string(), &STAGE_ONE).unwrap();
+	let doc = parse(&value.to_string(), &ALL_PARTICIPANTS).unwrap();
 	let schema = serde_json::to_value(schemars::schema_for!(Topology)).unwrap();
 	let validator = jsonschema::validator_for(&schema).unwrap();
 	assert!(validator.is_valid(&value));
-	assert!(parse(&serde_json::to_string(&doc).unwrap(), &STAGE_ONE).is_ok());
-	for path in ["/shape", "/participants/0", ""] {
+	assert!(parse(&serde_json::to_string(&doc).unwrap(), &ALL_PARTICIPANTS).is_ok());
+	for path in ["/participants/0", ""] {
 		let mut bad = value.clone();
 		bad.pointer_mut(path).unwrap()["unknown"] = json!(true);
 		assert!(!validator.is_valid(&bad));
-		assert!(parse(&bad.to_string(), &STAGE_ONE).is_err());
+		assert!(parse(&bad.to_string(), &ALL_PARTICIPANTS).is_err());
 	}
 }
 
@@ -59,9 +86,9 @@ fn size_counts_bytes_before_parsing_and_text_counts_scalars() {
 	doc["participants"][0]["why"] = json!("界".repeat(500));
 	let mut input = doc.to_string();
 	input.push_str(&" ".repeat(MAX_DOCUMENT_BYTES - input.len()));
-	assert!(parse(&input, &STAGE_ONE).is_ok());
+	assert!(parse(&input, &ALL_PARTICIPANTS).is_ok());
 	assert_eq!(
-		parse(&("!".repeat(MAX_DOCUMENT_BYTES + 1)), &STAGE_ONE).unwrap_err()[0].code,
+		parse(&("!".repeat(MAX_DOCUMENT_BYTES + 1)), &ALL_PARTICIPANTS).unwrap_err()[0].code,
 		"document_size"
 	);
 	doc["participants"][0]["why"] = json!("界".repeat(501));
@@ -73,88 +100,6 @@ fn size_counts_bytes_before_parsing_and_text_counts_scalars() {
 	] {
 		has(&e, Rule::Form, code, path);
 	}
-}
-
-#[test]
-fn vocabulary_is_decoded_before_host_support_is_checked() {
-	let child = one()["shape"].clone();
-	for mut shape in [
-		json!({"chain":["a","b"]}),
-		json!({"star":{"hub":"a","spokes":["b"]}}),
-		json!({"tree":{"root":"a","children":{"a":["b"]}}}),
-		json!({"ring":{"order":["a","b"],"rounds":2}}),
-		json!({"mesh":{"members":["a","b"]}}),
-		json!({"board":{"members":["a","b"],"wake":{"moderator":"a"}}}),
-		json!({"parallel":[child,child]}),
-		json!({"series":[child,child]}),
-		json!({"overlay":[child,child]}),
-		json!({"loop":{"body":child,"rounds":1}}),
-		json!({"substitute":{"in":child,"replace":"a","with":child}}),
-	] {
-		shape["why"] = json!("standard");
-		let mut doc = one();
-		doc["shape"] = shape;
-		has(&errors(&doc), Rule::Form, "not_supported_yet", "/shape");
-	}
-	for (key, value) in [
-		("person", json!("requester")),
-		("node", json!("remote")),
-		("external_agent", json!("claude-code@1.0.0")),
-	] {
-		let mut doc = one();
-		let p = doc["participants"][0].as_object_mut().unwrap();
-		p.remove("agent");
-		p.insert(key.into(), value);
-		has(
-			&errors(&doc),
-			Rule::Form,
-			"not_supported_yet",
-			"/participants/0",
-		);
-	}
-}
-
-#[test]
-fn rounds_fit_u64_and_references_include_nested_shapes() {
-	let mut doc = one();
-	doc["shape"] = json!({"loop":{"body":{"ring":{"order":["x"],"rounds":0},"why":" "},"rounds":12345},"why":"standard"});
-	let raw = doc.to_string().replace("12345", &u64::MAX.to_string());
-	assert!(decode(&raw).is_ok());
-	for invalid in ["18446744073709551616", "-1", "1.5"] {
-		assert!(decode(&doc.to_string().replace("12345", invalid)).is_err());
-	}
-	let e = parse(&raw, &STAGE_ONE).unwrap_err();
-	has(
-		&e,
-		Rule::Form,
-		"round_count",
-		"/shape/loop/body/ring/rounds",
-	);
-	has(
-		&e,
-		Rule::Form,
-		"unknown_participant",
-		"/shape/loop/body/ring/order/0",
-	);
-	has(&e, Rule::Form, "why_length", "/shape/loop/body/why");
-	assert_eq!(e.iter().filter(|e| e.code == "round_count").count(), 1);
-}
-
-#[test]
-fn malformed_shape_and_participant_fields_are_rejected() {
-	for shape in [
-		r#"{"one":"a","why":"x","one":"a"}"#,
-		r#"{"one":"a","why":"x","chain":[]}"#,
-		r#"{"one":"a"}"#,
-	] {
-		let input = one()
-			.to_string()
-			.replace(&one()["shape"].to_string(), shape);
-		assert!(parse(&input, &STAGE_ONE).is_err());
-	}
-	let mut doc = one();
-	doc["participants"][0]["person"] = json!("requester");
-	assert!(parse(&doc.to_string(), &STAGE_ONE).is_err());
 }
 
 #[test]
@@ -170,8 +115,6 @@ fn reports_independent_violations_together() {
 	has(&e, Rule::Reachability, "unreachable", "/participants/2");
 	has(&e, Rule::Carriers, "stranded_carrier", "/participants/1");
 	assert!(e.iter().any(|e| e.rule == Rule::Cycles));
-	has(&e, Rule::Expansion, "unexpected_thread", "/threads/0");
-	has(&e, Rule::Expansion, "different_points", "/exit_points");
 }
 
 #[test]
@@ -181,7 +124,7 @@ fn asked_spoke_can_return_without_being_an_exit_but_passed_work_cannot() {
 	let mut thread = link();
 	thread["ask"] = json!([["a", "b"]]);
 	doc["threads"] = json!([thread]);
-	assert!(errors(&doc).iter().all(|v| v.rule == Rule::Expansion));
+	assert!(errors(&doc).is_empty());
 	doc["threads"][0]["ask"] = json!([]);
 	has(
 		&errors(&doc),
@@ -254,7 +197,14 @@ fn agent_only_stage_refuses_people_nodes_and_external_agents() {
 	] {
 		let mut doc = one();
 		doc["participants"] = json!([participant]);
-		let violations = parse(&doc.to_string(), &STAGE_THREE_AGENTS).unwrap_err();
+		let violations = parse(
+			&doc.to_string(),
+			&Support {
+				participants: &[ParticipantKind::Agent],
+				..ALL_PARTICIPANTS
+			},
+		)
+		.unwrap_err();
 		let refusal = violations
 			.iter()
 			.find(|violation| violation.code == "not_supported_yet")
@@ -274,11 +224,11 @@ fn malformed_objects_report_the_independent_field_paths() {
 		.as_object_mut()
 		.unwrap()
 		.remove("why");
-	doc["shape"]["typo/why"] = json!("text");
+	doc["typo/why"] = json!("text");
 	doc["extra"] = json!([]);
 	let e = errors(&doc);
 	has(&e, Rule::Form, "missing_field", "/participants/0/why");
-	has(&e, Rule::Form, "unknown_field", "/shape/typo~1why");
+	has(&e, Rule::Form, "unknown_field", "/typo~1why");
 	has(&e, Rule::Form, "unknown_field", "/extra");
 }
 
@@ -290,7 +240,6 @@ fn board_uses_distinct_members_and_writers_for_reachability() {
 	doc["participants"] = json!(names.iter().map(|s| agent(s)).collect::<Vec<_>>());
 	doc["entry_points"] = json!([names[0]]);
 	doc["exit_points"] = json!([names[0]]);
-	doc["shape"]["one"] = json!(names[0]);
 	board["participants"] = json!(names);
 	board["writers"] = json!([names[0]]);
 	board["wake"] = json!("all");
@@ -309,16 +258,15 @@ fn admission_collects_one_stage_before_interpreting_its_output() {
 	let mut doc = one();
 	doc["threads"] = json!([link()]);
 	doc["entry_points"] = json!([]);
-	let e = parse(&doc.to_string(), &STAGE_ONE).unwrap_err();
+	let e = parse(&doc.to_string(), &ALL_PARTICIPANTS).unwrap_err();
 	assert!(e.len() >= 2 && e.iter().all(|v| v.rule == Rule::Form));
 	doc["participants"] = json!([agent("a"), agent("b")]);
-	let e = parse(&doc.to_string(), &STAGE_ONE).unwrap_err();
-	assert_eq!(e.len(), 2);
-	assert!(e.iter().all(|v| v.rule == Rule::Expansion));
+	let e = parse(&doc.to_string(), &ALL_PARTICIPANTS).unwrap_err();
+	has(&e, Rule::EntryExit, "empty_points", "/entry_points");
 	doc["threads"] = json!([]);
 	doc["entry_points"] = json!(["a"]);
 	has(
-		&parse(&doc.to_string(), &STAGE_ONE).unwrap_err(),
+		&parse(&doc.to_string(), &ALL_PARTICIPANTS).unwrap_err(),
 		Rule::Reachability,
 		"unreachable",
 		"/participants/1",
@@ -346,41 +294,6 @@ fn duplicate_ids_and_thread_local_references_are_reported_at_their_use() {
 }
 
 #[test]
-fn a_wider_host_can_admit_a_root_only_tree() {
-	let mut doc = one();
-	doc["shape"] = json!({"tree":{"root":"a","children":{}},"why":"standard"});
-	assert!(parse(&doc.to_string(), &STAGE_THREE).is_ok());
-	has(
-		&parse(&doc.to_string(), &STAGE_TWO).unwrap_err(),
-		Rule::Form,
-		"not_supported_yet",
-		"/shape",
-	);
-}
-
-#[test]
-fn composition_arity_matches_the_guide_and_schema() {
-	let schema = schemars::schema_for!(Topology);
-	let validator = jsonschema::validator_for(schema.as_value()).unwrap();
-	for key in ["series", "parallel", "overlay"] {
-		for n in 0..=4 {
-			let mut doc = one();
-			doc["shape"] = json!({key:vec![one()["shape"].clone();n],"why":"standard"});
-			let valid = n >= 2 && (key != "overlay" || n == 2);
-			assert_eq!(validator.is_valid(&doc), valid);
-			if key == "overlay" {
-				assert_eq!(decode(&doc.to_string()).is_ok(), valid);
-			} else {
-				assert_eq!(
-					errors(&doc).iter().any(|e| e.code == "composition_arity"),
-					!valid
-				);
-			}
-		}
-	}
-}
-
-#[test]
 fn routed_star_returns_to_each_asker_and_chain_keeps_the_conductors_address() {
 	for star in [true, false] {
 		let ids = ["lead", "second", "third"];
@@ -391,11 +304,6 @@ fn routed_star_returns_to_each_asker_and_chain_keeps_the_conductors_address() {
 			json!(["lead"])
 		} else {
 			json!(["third"])
-		};
-		doc["shape"] = if star {
-			json!({"star":{"hub":"lead","spokes":["second","third"]},"why":"standard"})
-		} else {
-			json!({"chain":ids,"why":"standard"})
 		};
 		doc["threads"] = json!(
 			(1..3)
@@ -411,7 +319,7 @@ fn routed_star_returns_to_each_asker_and_chain_keeps_the_conductors_address() {
 				})
 				.collect::<Vec<_>>()
 		);
-		let doc = parse(&doc.to_string(), &STAGE_TWO).unwrap();
+		let doc = parse(&doc.to_string(), &ALL_PARTICIPANTS).unwrap();
 		let mut work = team::Work::default();
 		let wake = work.handoff(&doc, "request").unwrap();
 		assert_eq!(wake[0].recipient.as_deref(), Some("lead"));
@@ -440,13 +348,17 @@ fn routed_star_returns_to_each_asker_and_chain_keeps_the_conductors_address() {
 		} else {
 			assert!(work.answer(&doc, "lead", "too early").is_err());
 			assert_eq!(
-				work.pass(&doc, "lead", "draft").unwrap()[0]
+				work.pass(&doc, "lead", "draft", None, DEFAULT_MAX_ROUNDS)
+					.unwrap()
+					.notices[0]
 					.recipient
 					.as_deref(),
 				Some("second")
 			);
 			assert_eq!(
-				work.pass(&doc, "second", "edited").unwrap()[0]
+				work.pass(&doc, "second", "edited", None, DEFAULT_MAX_ROUNDS)
+					.unwrap()
+					.notices[0]
 					.recipient
 					.as_deref(),
 				Some("third")
@@ -465,7 +377,7 @@ fn routed_fixtures_deliver_every_copy_and_join_once() {
 	let cases: Vec<Value> = serde_json::from_str(include_str!("tests/runtime_cases.json")).unwrap();
 	for case in cases {
 		let name = case["name"].as_str().unwrap();
-		let doc = parse(&case["document"].to_string(), &STAGE_THREE)
+		let doc = parse(&case["document"].to_string(), &ALL_PARTICIPANTS)
 			.unwrap_or_else(|v| panic!("{name}: {v:?}"));
 		let mut work = team::Work::default();
 		let mut ready: VecDeque<_> = work.handoff(&doc, "Check the report.").unwrap().into();
@@ -478,10 +390,15 @@ fn routed_fixtures_deliver_every_copy_and_join_once() {
 			let fields: Vec<_> = step.as_str().unwrap().split(':').collect();
 			let notices = match fields.as_slice() {
 				["ask", link, to] => work.ask(&doc, &from, &format!("link-{link}"), to, "Review"),
-				["pass"] => work.pass(&doc, &from, "Draft"),
+				["pass"] => work
+					.pass(&doc, &from, "Draft", None, DEFAULT_MAX_ROUNDS)
+					.map(|pass| pass.notices),
 				["return"] => {
-					if name == "ring" {
-						assert!(work.pass(&doc, &from, "extra round").is_err());
+					if name == "bounded return to entry" {
+						assert!(
+							work.pass(&doc, &from, "extra round", None, DEFAULT_MAX_ROUNDS)
+								.is_err()
+						);
 					}
 					work.answer(&doc, &from, "Checked")
 				}
@@ -506,9 +423,8 @@ fn board_posts_wake_the_declared_readers() {
 		(json!({"moderator":"b"}), "b", vec!["c"], vec!["c"]),
 	] {
 		let mut doc = doc.clone();
-		doc["shape"]["board"]["wake"] = wake.clone();
 		doc["threads"][0]["wake"] = wake;
-		let doc = parse(&doc.to_string(), &STAGE_THREE).unwrap();
+		let doc = parse(&doc.to_string(), &ALL_PARTICIPANTS).unwrap();
 		let named: Vec<String> = named.into_iter().map(str::to_owned).collect();
 		assert_eq!(
 			team::note_recipients(&doc.threads[0], from, &named).unwrap(),
@@ -522,8 +438,11 @@ fn board_posts_wake_the_declared_readers() {
 #[test]
 fn outstanding_mesh_asks_keep_their_thread_and_cannot_wait_on_each_other() {
 	let cases: Vec<Value> = serde_json::from_str(include_str!("tests/runtime_cases.json")).unwrap();
-	let mesh = &cases.iter().find(|case| case["name"] == "mesh").unwrap()["document"];
-	let doc = parse(&mesh.to_string(), &STAGE_THREE).unwrap();
+	let mesh = &cases
+		.iter()
+		.find(|case| case["name"] == "reciprocal asks")
+		.unwrap()["document"];
+	let doc = parse(&mesh.to_string(), &ALL_PARTICIPANTS).unwrap();
 	let mut work = team::Work::default();
 	work.handoff(&doc, "Review").unwrap();
 	work.ask(&doc, "a", "link-ab", "b", "Check the details")
@@ -543,8 +462,11 @@ fn outstanding_mesh_asks_keep_their_thread_and_cannot_wait_on_each_other() {
 #[test]
 fn replacement_keeps_an_exit_point_reachable_for_held_work() {
 	let cases: Vec<Value> = serde_json::from_str(include_str!("tests/runtime_cases.json")).unwrap();
-	let mesh = &cases.iter().find(|case| case["name"] == "mesh").unwrap()["document"];
-	let doc = parse(&mesh.to_string(), &STAGE_THREE).unwrap();
+	let mesh = &cases
+		.iter()
+		.find(|case| case["name"] == "reciprocal asks")
+		.unwrap()["document"];
+	let doc = parse(&mesh.to_string(), &ALL_PARTICIPANTS).unwrap();
 	let mut work = team::Work::default();
 	work.handoff(&doc, "Review").unwrap();
 	assert!(work.check_replacement(&doc).is_ok());
@@ -555,7 +477,7 @@ fn replacement_keeps_an_exit_point_reachable_for_held_work() {
 
 #[test]
 fn a_second_handoff_waits_for_the_other_handoffs_copies() {
-	let d = parse(&one().to_string(), &STAGE_THREE).unwrap();
+	let d = parse(&one().to_string(), &ALL_PARTICIPANTS).unwrap();
 	let mut work = team::Work::default();
 	assert_eq!(work.handoff(&d, "first").unwrap().len(), 1);
 	assert_eq!(work.handoff(&d, "second").unwrap().len(), 1);
@@ -568,16 +490,16 @@ fn a_second_handoff_waits_for_the_other_handoffs_copies() {
 
 #[test]
 fn replacing_a_changed_agent_needs_its_own_reason() {
-	let original = parse(&one().to_string(), &STAGE_THREE).unwrap();
+	let original = parse(&one().to_string(), &ALL_PARTICIPANTS).unwrap();
 	let mut edited = one();
 	edited["participants"][0]["agent"] = json!("reviewer@2");
-	let changed = parse(&edited.to_string(), &STAGE_THREE).unwrap();
+	let changed = parse(&edited.to_string(), &ALL_PARTICIPANTS).unwrap();
 	assert_eq!(
 		team::stale_reason(&original, &changed).as_deref(),
 		Some("participants/a")
 	);
 	edited["participants"][0]["why"] = json!("The requester wants an independent review.");
-	let changed = parse(&edited.to_string(), &STAGE_THREE).unwrap();
+	let changed = parse(&edited.to_string(), &ALL_PARTICIPANTS).unwrap();
 	assert!(team::stale_reason(&original, &changed).is_none());
 	assert_eq!(
 		team::change_reasons(Some(&original), &changed),
@@ -590,14 +512,14 @@ fn concurrent_handoffs_to_one_node_keep_their_own_returns() {
 	let mut doc = one();
 	doc["participants"][0] =
 		json!({"id":"a","node":"aidash://peer/brave-otter-k3m9q2xa","why":"Keeps the receipts."});
-	let doc = parse(&doc.to_string(), &STAGE_THREE).unwrap();
+	let doc = parse(&doc.to_string(), &ALL_PARTICIPANTS).unwrap();
 	let first = uuid::Uuid::from_u128(1);
 	let second = uuid::Uuid::from_u128(2);
 	let mut work = team::Work::default();
 	work.handoff(&doc, "first").unwrap();
-	work.bind_node("a", first).unwrap();
+	work.bind_node("a", first, None).unwrap();
 	work.handoff(&doc, "second").unwrap();
-	work.bind_node("a", second).unwrap();
+	work.bind_node("a", second, None).unwrap();
 	assert!(
 		work.answer_node(&doc, "a", uuid::Uuid::nil(), "wrong")
 			.is_err()
@@ -621,9 +543,8 @@ fn concurrent_handoffs_to_one_node_keep_their_own_returns() {
 
 fn queued(item: Value) -> Value {
 	json!({"participants":[agent("ocr")],
-		"shape":{"parallel":{"queue":"books","body":{"one":"ocr","why":"standard"}},"why":"standard"},
 		"threads":[],"entry_points":["ocr"],"exit_points":["ocr"],"why_entry_exit":"standard",
-		"load_balancing":[{"queue":"books","why":"standard","completion_criteria":"standard",
+		"load_balancing":[{"queue":"books","members":["ocr"],"why":"standard","completion_criteria":"standard",
 			"source":{"items":[item]}}]})
 }
 
@@ -676,6 +597,42 @@ fn task_plans_name_the_fields_of_their_malformed_topologies() {
 }
 
 #[test]
+fn legacy_shapes_keep_independent_queue_item_diagnostics() {
+	let mut topology = queued(json!({"item_id":"growth","payload":"draft"}));
+	topology["shape"] = json!({"one":"ocr"});
+	let plan = json!({"tasks":[{"id":"t","deliverable":"d","completion_criteria":"c","topology":topology}]});
+	let change =
+		json!({"revision":0,"operations":[{"operation":"append","task":plan["tasks"][0]}]});
+	for (errors, prefix) in [
+		(
+			task_plan::decode(&plan.to_string()).unwrap_err(),
+			"/tasks/0/topology",
+		),
+		(
+			task_plan::decode_change(&change.to_string()).unwrap_err(),
+			"/operations/0/task/topology",
+		),
+	] {
+		let shape = format!("{prefix}/shape");
+		has(&errors, Rule::Form, "shape_removed", &shape);
+		assert_eq!(errors.iter().filter(|error| error.path == shape).count(), 1);
+		let item = format!("{prefix}/load_balancing/0/source/items/0");
+		has(
+			&errors,
+			Rule::Form,
+			"unknown_field",
+			&format!("{item}/payload"),
+		);
+		has(
+			&errors,
+			Rule::Form,
+			"missing_field",
+			&format!("{item}/instruction"),
+		);
+	}
+}
+
+#[test]
 fn unknown_fields_list_what_the_object_accepts() {
 	let e = errors(&queued(
 		json!({"item_id":"growth","payload":"x","instruction":"y"}),
@@ -689,10 +646,8 @@ fn unknown_fields_list_what_the_object_accepts() {
 		message,
 		"Remove the unrecognised field \"payload\". This object accepts: item_id, instruction, completion_criteria, inputs."
 	);
-	let e = errors(
-		&json!({"participants":[agent("a")],"threads":[],"shape":{"one":"a","why":"standard"},
-		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard","extra":1}),
-	);
+	let e = errors(&json!({"participants":[agent("a")],"threads":[],
+		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard","extra":1}));
 	let message = e.iter().find(|v| v.code == "unknown_field").unwrap();
 	assert_eq!(message.path, "/extra");
 	assert!(
