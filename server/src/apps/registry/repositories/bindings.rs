@@ -453,7 +453,7 @@ async fn preview_mode(
 
 /// System visibility returns this build's declaration and grants no resource
 /// permission. The stored row must exist, but its bytes are not compared: the
-/// running build owns its system declarations (ADR 0200), so during a rolling
+/// running build owns its system declarations (ADR 0202), so during a rolling
 /// deploy each server serves its own text.
 pub(crate) async fn system_definition(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,

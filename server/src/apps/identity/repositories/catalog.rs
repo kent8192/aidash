@@ -339,7 +339,7 @@ async fn system_document(access: &mut Access, reference: &EntityRef) -> Result<V
 		return Err(crate::Error::Forbidden);
 	}
 	// The row must exist, but this build's declaration is the one served: the
-	// running build owns its system declarations (ADR 0200).
+	// running build owns its system declarations (ADR 0202).
 	if let Some(stored) = access.state_definition(reference) {
 		stored?;
 	} else {

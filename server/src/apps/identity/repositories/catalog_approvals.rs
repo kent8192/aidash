@@ -179,7 +179,7 @@ impl CatalogApprovalScope for TenantCatalog<'_> {
 					.all(aidash_application::registry::system::can_admit_without_catalog_approval)
 			{
 				// The stored row must exist; its bytes are not compared, because
-				// the running build owns its system declarations (ADR 0200).
+				// the running build owns its system declarations (ADR 0202).
 				definition(&mut self.access.tx, reference).await?;
 				return Ok(true);
 			}

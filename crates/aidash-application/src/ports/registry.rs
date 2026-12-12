@@ -98,7 +98,7 @@ pub struct DefinitionDocument {
 pub trait DefinitionWriter: DefinitionLookup {
 	async fn insert_definition(&mut self, entry: &Entry) -> Result<bool>;
 	/// Overwrites the stored bytes of a system declaration with the running
-	/// build's (ADR 0200). Only startup seeding calls this. A writer that
+	/// build's (ADR 0202). Only startup seeding calls this. A writer that
 	/// serves Tenant registration keeps the default, which refuses: Tenant
 	/// entries stay immutable per version.
 	async fn replace_system_definition(&mut self, _entry: &Entry) -> Result<()> {

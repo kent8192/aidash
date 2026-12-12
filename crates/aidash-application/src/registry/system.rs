@@ -725,7 +725,7 @@ fn tenant_default_embedding() -> Result<Entry> {
 
 /// Seeds the Tenant's built-in definitions and the groups the Deployment offers
 /// for Tenant approval. The caller owns one transaction. A stored system
-/// declaration whose bytes differ from this build's is overwritten (ADR 0200).
+/// declaration whose bytes differ from this build's is overwritten (ADR 0202).
 pub async fn seed(
 	scope: &mut dyn DefinitionWriter,
 	validation: &DefinitionValidation,
@@ -782,7 +782,7 @@ pub async fn seed(
 		match scope.definition(&entry.id, &entry.version).await {
 			Ok(saved) if saved == entry => continue,
 			Ok(_) => {
-				// The running build owns its system declarations (ADR 0200). An
+				// The running build owns its system declarations (ADR 0202). An
 				// older build, a newer build or an edit without a version bump
 				// left other bytes behind; this build's bytes replace them.
 				tracing::warn!(

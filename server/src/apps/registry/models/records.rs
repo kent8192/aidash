@@ -93,7 +93,7 @@ pub(crate) async fn insert_definition<E: OrmExecutor>(
 }
 
 /// Overwrites a system declaration's stored bytes with the running build's.
-/// Only startup seeding calls this (ADR 0200); Tenant registration never does.
+/// Only startup seeding calls this (ADR 0202); Tenant registration never does.
 pub(crate) async fn replace_definition<E: OrmExecutor>(
 	db: &mut E,
 	tenant: &TenantName,

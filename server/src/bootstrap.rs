@@ -1167,7 +1167,7 @@ pub fn registry_validation_for(
 }
 /// Expected system declarations come from the built-in Tool specifications
 /// and the Deployment ID. Reads serve these bytes, not the stored row's: the
-/// running build owns its system declarations (ADR 0200). The generated
+/// running build owns its system declarations (ADR 0202). The generated
 /// declarations are reused across transactions.
 pub(crate) fn validate_disabled_preinstalled_tools(
 	node: &str,
