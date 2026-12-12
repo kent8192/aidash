@@ -1063,6 +1063,47 @@ struct SavedTeamAccess<'a> {
 }
 
 #[rstest::rstest]
+#[tokio::test]
+async fn a_direct_team_must_explain_replacing_the_recommended_agent(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let book = publishable_playbook();
+	let mut team = book["tasks"][0]["topology"].clone();
+	team["participants"] = document()["participants"].clone();
+	let reason = "The research Agent can check these sources.";
+	let scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call(
+				"topology_apply",
+				json!({"document":team.to_string(),
+				"departure_reasons":{"seat_replaced:main/worker":reason}}),
+			),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+		],
+		Start::Playbook(book, false),
+	)
+	.await;
+	let run = scenario.advance_until(|run| run.recovery.team_wait).await;
+	assert!(run.context.events().any(|event| matches!(event,
+		aidash_domain::context::ContextEvent::Tool { call, result }
+			if call.name == "topology_apply"
+				&& result["violations"][0]["path"] == "/departure_reasons/seat_replaced:main/worker"
+	)));
+	let card = scenario.card().await;
+	assert_eq!(card["topology"]["revision"], 1, "{card}");
+	let view = &card["task_plan"]["playbooks"];
+	assert_eq!(view["departures"][0]["key"], "seat_replaced:main/worker");
+	assert_eq!(view["departures"][0]["reason"], reason);
+	assert_eq!(view["tasks"], json!([]));
+}
+
+#[rstest::rstest]
 #[case("topology_apply", "allow_once")]
 #[case("topology_apply", "deny")]
 #[case("task_plan_apply", "allow_once")]
@@ -1133,6 +1174,15 @@ async fn playbook_open_person_seat_needs_requester_confirmation(
 	}
 	let card = scenario.card().await;
 	assert_eq!(applied(&card), decision == "allow_once", "{card}");
+	if decision == "allow_once" {
+		let view = &card["task_plan"]["playbooks"];
+		assert_eq!(view["departures"], json!([]), "{card}");
+		assert_eq!(view["seat_filled"][0]["key"], "seat_filled:main/reviewer");
+		assert_eq!(
+			view["seat_filled"][0]["seat"],
+			json!({"kind":"person","ref":"requester"})
+		);
+	}
 }
 
 #[rstest::rstest]
@@ -1177,6 +1227,7 @@ async fn a_pinned_conductor_resumes_with_a_migrated_playbook(
 	let card = scenario.card().await;
 	assert_eq!(card["task_plan"]["playbooks"]["use"], "adapted", "{card}");
 	assert_eq!(card["topology"]["document"]["shape"], document()["shape"]);
+	assert_eq!(card["task_plan"]["playbooks"]["departures"], json!([]));
 }
 
 #[rstest::rstest]
