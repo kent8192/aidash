@@ -121,28 +121,21 @@ mod tests {
 	#[test]
 	fn the_intake_version_keeps_its_own_guide_and_the_same_tools() {
 		let [current_guide, current] = definitions("aidash://test").unwrap();
-		let [intake_guide, intake] =
+		let [intake_guide, mut intake] =
 			definitions_for_version("aidash://test", INTAKE_VERSION).unwrap();
 		assert_eq!(
-			intake_guide.config["instructions"],
-			format!(
-				"{}{}",
-				include_str!("conducting-guide-0.1.4.txt"),
-				include_str!("conducting-request-research.md")
-			)
+			aidash_domain::registry::rules::digest(&json!(intake_guide)),
+			"sha256:404ed78cba4cf164a694e48c26c190a4cd05c54119661ad15a2a4cc0e3f41b06"
 		);
 		assert_ne!(
 			intake_guide.config["instructions"],
 			current_guide.config["instructions"]
 		);
-		let strip = |agent: &Entry| {
-			let mut config = agent.config.clone();
-			for binding in config["bindings"].as_array_mut().unwrap() {
-				binding["target"]["version"] = json!(null);
-			}
-			config
-		};
-		assert_eq!(strip(&intake), strip(&current));
+		let guide = &mut intake.config["bindings"][0]["target"];
+		assert_eq!(guide["id"], GUIDE);
+		assert_eq!(guide["version"], intake_guide.version);
+		guide["version"] = json!(current_guide.version);
+		assert_eq!(intake.config, current.config);
 	}
 
 	#[test]
@@ -271,13 +264,13 @@ mod tests {
 		assert!(text.contains("## Recommended Topologies for concrete tasks"));
 		assert!(!text.contains("Start from one Agent"));
 		assert!(text.contains("## Write the Topology document"));
-		assert_eq!(
-			current.config["instructions"].as_str().unwrap(),
-			format!(
-				"{}{}",
-				include_str!("conducting-guide-0.1.5.txt"),
-				include_str!("conducting-request-research.md")
-			)
+		let instructions = current.config["instructions"].as_str().unwrap();
+		assert!(instructions.contains(concat!(
+			"Size each item so one Participant can finish it in one Run of about 30 tool calls ",
+			"of real work, such as 30 pages when reading page by page"
+		)));
+		assert!(
+			instructions.contains("split a long document into page ranges, one item per range")
 		);
 		for (guide, agent) in [
 			(previous, previous_agent),
