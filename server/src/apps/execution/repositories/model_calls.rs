@@ -490,8 +490,10 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 		)
 		.await
 		.unwrap_or_else(|_| {
-			Err(aidash_application::Error::External(
-				"Workbench model request timed out".into(),
+			Err(aidash_application::Error::upstream(
+				aidash_application::upstream::Service::ModelProvider,
+				"infer",
+				"Workbench model request timed out",
 			))
 		});
 		let usage = model_calls::usage(&result);

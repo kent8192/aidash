@@ -92,7 +92,7 @@ impl ExternalAgentWait {
 	}
 }
 fn missing() -> Error {
-	Error::External("approval repository scope invariant".into())
+	Error::Internal("approval repository scope invariant".into())
 }
 impl From<NativeOutbound> for Outbound {
 	fn from(value: NativeOutbound) -> Self {
@@ -160,6 +160,11 @@ impl ApprovalScope for Scope<'_> {
 			approval_seconds: profile.approval_seconds,
 			grant_seconds: profile.grant_seconds,
 		})
+	}
+	async fn confirmed_team_edit(&mut self, run: &RunMetadata, input: &Value) -> Result<bool> {
+		crate::apps::workspaces::repositories::topology_requests::confirmed(self.access, run, input)
+			.await
+			.map_err(Into::into)
 	}
 	async fn run_context(&mut self, id: Uuid) -> Result<RunMetadata> {
 		let result: NativeResult<Run> = async {

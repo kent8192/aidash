@@ -586,6 +586,18 @@ pub struct RecoveryState {
 		alias = "workspace_event_cursor"
 	)]
 	pub thread_event_cursor: Option<i64>,
+	/// The single Entry Point Task whose return may wake this Conductor.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub handoff_task: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub team_wait: bool,
+	/// The Conductor was told once that Task Plan Tasks have not started. A tool call
+	/// resets it; a second tool-less turn end then reaches the Goal judge.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub plan_not_started_told: bool,
+	/// The active team's Task failures also wake its Conductor.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub team_tasks: Vec<uuid::Uuid>,
 	/// Fingerprint of remote terminal child Tasks observed before inference.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub remote_task_fingerprint: Option<String>,

@@ -237,6 +237,10 @@ class Tree:
                 if mask & DIRECTORY and mask & REMOVE:
                     for descendant, directory in list(self.directories.items()):
                         if directory == path or directory.startswith(path + '/'):
+                            if self.libc.inotify_rm_watch(self.fd, descendant) < 0:
+                                error = ctypes.get_errno()
+                                if error != errno.EINVAL:  # Kernel already removed the watch on deletion.
+                                    raise OSError(error, 'inotify_rm_watch')
                             del self.directories[descendant]
             if any(changes.values()):
                 runs = sorted({run for _, run in active.values()})
@@ -246,7 +250,10 @@ class Tree:
                     operation_ids=sorted(op for op, _ in active.values()), **ownership)
 
 
-def publish_usage(state):
+def publish_usage(state, process_limit):
+    # `process_limit` is the guest ceiling each command receives (the guard-verified
+    # value), not this sampler's own RLIMIT_NPROC: PID 1 can run under a tighter
+    # bound, and admission would then refuse commands far below the real limit.
     memory = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines())
     threads = 0
     for status in Path('/proc').glob('[0-9]*/status'):
@@ -255,18 +262,16 @@ def publish_usage(state):
         except (FileNotFoundError, ProcessLookupError):
             continue
     total, available = (int(memory[k].split()[0])*1024 for k in ('MemTotal', 'MemAvailable'))
-    import resource
-    process_limit = resource.getrlimit(resource.RLIMIT_NPROC)[0]
     temp = state / 'pod-usage.new'
     temp.write_text(json.dumps(dict(memory_bytes=total-available, memory_limit=total, threads=threads, process_limit=process_limit,
                                     sampled_at=time.time(), pod_uid=os.environ['AIDASH_POD_UID'])))
     os.replace(temp, state / 'pod-usage.json')
 
 
-def publish_usage_forever(state):
+def publish_usage_forever(state, process_limit):
     while True:
         try:
-            publish_usage(state)
+            publish_usage(state, process_limit)
         except (OSError, KeyError, ValueError, StopIteration) as error:
             log(state, gap=f'Pod usage sample unavailable: {error}')
         time.sleep(1)
@@ -320,10 +325,10 @@ def observe(root, state):
             client.close()
 
 
-def serve():
+def serve(process_limit):
     state = Path('/scratch-system')
     # Keep sampling throughout observation retries and baseline scans.
-    threading.Thread(target=publish_usage_forever, args=(state,), name='pod-usage', daemon=True).start()
+    threading.Thread(target=publish_usage_forever, args=(state, process_limit), name='pod-usage', daemon=True).start()
     delay = 1
     while True:
         try:

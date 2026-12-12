@@ -114,7 +114,7 @@ impl AccountStatus for Scope {
 				disabled: false,
 				valid_since: Some(state.now - Duration::seconds(60)),
 			}),
-			ProviderResult::Offline => Err(Error::External("provider unavailable".into())),
+			ProviderResult::Offline => Err(Error::Internal("provider unavailable".into())),
 		}
 	}
 }

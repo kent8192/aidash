@@ -1339,7 +1339,7 @@ mod database_failure_tests {
 			"relation does not exist",
 		));
 		assert!(
-			matches!(error, aidash_application::Error::External(message) if message == "authentication persistence unavailable")
+			matches!(error, aidash_application::Error::Unavailable(message) if message == "authentication persistence unavailable")
 		);
 	}
 }

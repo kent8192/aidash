@@ -25,11 +25,10 @@ async fn oauth_connections_answer_only_unanswered_requests_of_the_resource_and_c
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status,created)=common::post(&app, &token, "/api/threads", json!({"title":"Connect MCP","request":"Use the connected server","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"})).await;
-	assert_eq!(status, 200, "{created}");
+	let (_, token, handoff) =
+		common::bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let run = f.store.runs(&scope).await.unwrap().pop().unwrap();
+	let run = handoff.agent_run;
 	let ids: [Uuid; 6] = std::array::from_fn(|_| Uuid::now_v7());
 	let resource = "https://mcp.example/mcp";
 	let prompts = [
@@ -349,7 +348,11 @@ impl aidash_application::ports::oauth::OAuthTokens for FixtureOAuth {
 	> {
 		Err(
 			aidash_application::plan_connections::RefreshFailure::Unavailable(
-				aidash_application::Error::External("offline".into()),
+				aidash_application::Error::upstream(
+					aidash_application::upstream::Service::OAuth,
+					"refresh token",
+					"offline",
+				),
 			),
 		)
 	}
@@ -359,7 +362,11 @@ impl aidash_application::ports::oauth::OAuthTokens for FixtureOAuth {
 		_: &aidash_application::ports::oauth::ClientCredentials,
 		_: &secrecy::SecretString,
 	) -> aidash_application::Result<()> {
-		Err(aidash_application::Error::External("offline".into()))
+		Err(aidash_application::Error::upstream(
+			aidash_application::upstream::Service::OAuth,
+			"revoke token",
+			"offline",
+		))
 	}
 }
 #[rstest::rstest]
@@ -627,13 +634,26 @@ async fn oauth_connections_refusal_checkpoint_is_lease_fenced_and_preserves_othe
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status,created)=common::post(&app, &token, "/api/threads", json!({"title":"Connect MCP","request":"Use the connected server","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"})).await;
-	assert_eq!(status, 200, "{created}");
+	let (_, _, handoff) =
+		common::bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let worker = Uuid::now_v7();
 	let mut run = f.store.lease_run(worker, 600).await.unwrap().unwrap();
-	run.state = aidash_domain::RunState::ToolCall(Box::default());
+	assert_eq!(run.id, handoff.agent_run.id);
+	let included_input_seq = f
+		.store
+		.run_inputs(&scope, run.id)
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|input| input.seq)
+		.max()
+		.expect("the handoff delivered the first Run input");
+	run.state =
+		aidash_domain::RunState::ToolCall(Box::new(aidash_domain::run_state::ToolCallState {
+			included_input_seq,
+			..Default::default()
+		}));
 	for key in ["refused", "other-started", "already-completed"] {
 		f.store
 			.invocation_start(&scope, &run, worker, key, "crm", &json!({}), false)
@@ -724,3 +744,100 @@ mod external;
 #[allow(dead_code)] // The fixture also supports credential retirement tests.
 #[path = "support/personal_credentials.rs"]
 mod personal_credentials;
+
+/// A person may decline a connection request, which resolves it the way its
+/// deadline would; only a completed OAuth authorization connects (#1417).
+#[rstest::rstest]
+#[tokio::test]
+async fn oauth_connections_a_person_can_decline_but_not_connect(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Arrange
+	let (f, _, _) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, handoff) =
+		common::bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let run = handoff.agent_run;
+	let request = Uuid::now_v7();
+	let mut tx = f
+		.store
+		.pool
+		.begin(&scope)
+		.await
+		.unwrap()
+		.into_executor()
+		.await
+		.unwrap();
+	let (sql, values) = Query::insert()
+		.into_table(Alias::new("human_requests"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"thread_id",
+				"run_id",
+				"kind",
+				"prompt",
+				"request_key",
+				"created_at",
+			]
+			.map(Alias::new),
+		)
+		.values_panic([
+			request.into_value(),
+			"acme".into_value(),
+			run.thread_id.into_value(),
+			run.id.into_value(),
+			aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND.into_value(),
+			json!({"resource":"https://mcp.example/mcp"})
+				.to_string()
+				.into_value(),
+			format!("oauth-{request}").into_value(),
+			chrono::Utc::now().into_value(),
+		])
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await.unwrap();
+	let mut waiting_run = run.clone();
+	waiting_run.state =
+		aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::Human {
+			request_id: request,
+			answer_by: Some(chrono::Utc::now() + chrono::Duration::hours(24)),
+			resume: aidash_domain::ResumeState::Thinking(Default::default()),
+		}));
+	let (sql, values) = Query::update()
+		.table(Alias::new("task_executions"))
+		.value(Alias::new("phase"), "WAITING")
+		.value(Alias::new("pending"), waiting_run.stored_pending().unwrap())
+		.and_where(reinhardt::query::ExprTrait::eq(
+			Expr::col("id"),
+			Expr::value(run.id),
+		))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await.unwrap();
+	tx.commit().await.unwrap();
+	let path = format!("/api/human-requests/{request}/answer");
+
+	// Act / Assert: an ordinary answer cannot claim a connection.
+	let (status, _) = common::post(&app, &token, &path, json!({"connected":true})).await;
+	assert_eq!(status, 400);
+	// Act / Assert: declining is accepted and recorded.
+	let (status, body) = common::post(&app, &token, &path, json!({"connected":false})).await;
+	assert!(status < 300, "{status} {body}");
+	let saved: Option<Value> = aidash_server::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("response"))
+			.from(Alias::new("human_requests"))
+			.and_where(reinhardt::query::ExprTrait::eq(
+				Expr::col("id"),
+				Expr::value(request),
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(f.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	assert_eq!(saved, Some(json!({"connected":false})));
+}

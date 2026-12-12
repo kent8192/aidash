@@ -12,6 +12,10 @@ use url::{Host, Url};
 /// or https on port 443, no credentials, and no name or address that is
 /// non-public by construction. Resolved addresses are checked again at dispatch.
 pub fn admit_public_url(url: &Url) -> Result<(), Failure> {
+	admit_public_http_url(url, true)
+}
+
+pub(crate) fn admit_public_http_url(url: &Url, standard_ports_only: bool) -> Result<(), Failure> {
 	#[cfg(feature = "test-support")]
 	if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default())
 		&& url.scheme() == "http"
@@ -21,10 +25,12 @@ pub fn admit_public_url(url: &Url) -> Result<(), Failure> {
 	{
 		return Ok(());
 	}
-	if !matches!(
-		(url.scheme(), url.port_or_known_default()),
-		("http", Some(80)) | ("https", Some(443))
-	) || !url.username().is_empty()
+	if !matches!(url.scheme(), "http" | "https")
+		|| (standard_ports_only
+			&& !matches!(
+				(url.scheme(), url.port_or_known_default()),
+				("http", Some(80)) | ("https", Some(443))
+			)) || !url.username().is_empty()
 		|| url.password().is_some()
 	{
 		return Err(Failure::NonPublicDestination);

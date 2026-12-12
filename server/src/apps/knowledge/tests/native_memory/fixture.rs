@@ -221,6 +221,7 @@ async fn setup_endpoint_policy_with_window(
 	store.keyless.permit_origin_of(endpoint).unwrap();
 	// Every row of a Tenant references its root record (ADR 0050).
 	let tenant = Tenant::build()
+		.conductor_model(None)
 		.goal_judge_model(None)
 		.name("acme".to_owned())
 		.label(Some("acme".to_owned()))
@@ -276,9 +277,9 @@ async fn setup_endpoint_policy_with_window(
 	}
 	let mut bundle: aidash_domain::policy::PolicyBundle =
 		serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap();
-	// Like `tenants::create`, the first policy holds the Tenant Configurator's
-	// subject, so a later `seed_system` leaves the revision alone.
-	aidash_application::registry::system::configurator::install_subject(
+	// Like `tenants::create`, the first policy holds all built-in Agent subjects,
+	// so a later `seed_system` leaves the revision alone.
+	aidash_application::registry::system::install_subjects(
 		&mut bundle,
 		&store
 			.deployment

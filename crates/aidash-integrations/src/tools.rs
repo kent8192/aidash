@@ -1,6 +1,7 @@
 //! HTTP and MCP transports for validated application tools.
 use crate::{broker, keyless::Clients};
 use aidash_application::execution::bounded_utf8_end;
+use aidash_application::upstream::Service;
 use aidash_application::{
 	Error, Result, ports::tools::ToolTransport, provider_access::KeylessAccess,
 	tenant_secrets::CallSecret, tools::required,
@@ -64,7 +65,13 @@ where
 {
 	tokio::time::timeout_at(deadline, lookup)
 		.await
-		.map_err(|_| Error::External("HTTP tool DNS resolution timed out".into()))?
+		.map_err(|_| {
+			Error::upstream(
+				Service::Web,
+				"resolve HTTP tool host",
+				"HTTP tool DNS resolution timed out",
+			)
+		})?
 		.map(Iterator::collect)
 		.map_err(|error| Error::Port(Box::new(error)))
 }
@@ -174,10 +181,22 @@ fn tool_destination(origins: &KeylessAccess, endpoint: &str) -> Result<Destinati
 pub struct HttpTools {
 	origins: KeylessAccess,
 	clients: ToolClients,
+	preinstalled: bool,
 }
 impl HttpTools {
 	pub fn new(origins: KeylessAccess, clients: ToolClients) -> Self {
-		Self { origins, clients }
+		Self {
+			origins,
+			clients,
+			preinstalled: false,
+		}
+	}
+
+	/// The release pins the expected effect. Check a read's annotation again
+	/// in its authenticated session before it can bypass effect approval.
+	pub fn with_preinstalled(mut self, preinstalled: bool) -> Self {
+		self.preinstalled = preinstalled;
+		self
 	}
 	fn client(&self, endpoint: &str) -> Result<&reqwest::Client> {
 		self.clients.select(&self.origins, endpoint)
@@ -321,7 +340,9 @@ impl ToolTransport for HttpTools {
 				if let Some(failure) = broker_failure(secret, response.headers()) {
 					return Err(failure.into_error());
 				}
-				if let Some(error) = auth::challenge(&response, endpoint) {
+				if let Some(error) =
+					auth::challenge(&response, endpoint, self.preinstalled && secret.is_none())
+				{
 					let error = auth::finish(error, secret);
 					return match auth::error_value(&error) {
 						Some(value) => Ok(value),
@@ -358,10 +379,11 @@ impl ToolTransport for HttpTools {
 					return Ok(json!({"error":error}));
 				}
 				if !response.status().is_success() {
-					return Err(Error::External(format!(
-						"HTTP tool returned {}",
-						response.status()
-					)));
+					return Err(Error::upstream(
+						Service::Web,
+						"call HTTP tool",
+						format!("HTTP tool returned {}", response.status()),
+					));
 				}
 				Ok(crate::response::json(response, 256_000)
 					.await
@@ -397,26 +419,30 @@ impl ToolTransport for HttpTools {
 				if let Some(argument) = idempotency_argument {
 					args.insert(argument.clone(), json!(key));
 				}
-				let mut result = mcp_call(
+				let mut result = mcp_call(McpCall {
 					client,
 					endpoint,
-					tool_name,
-					args.clone(),
+					tool: tool_name,
+					arguments: args.clone(),
 					secret,
-					matches!(replay.as_str(), "read_only" | "idempotent"),
-				)
+					replay_safe: matches!(replay.as_str(), "read_only" | "idempotent"),
+					preinstalled: self.preinstalled,
+					verify_read_only: self.preinstalled && replay == "read_only",
+				})
 				.await;
 				if let Err(error) = &result
 					&& auth::retry(error, secret).await
 				{
-					result = mcp_call(
+					result = mcp_call(McpCall {
 						client,
 						endpoint,
-						tool_name,
-						args,
+						tool: tool_name,
+						arguments: args,
 						secret,
-						matches!(replay.as_str(), "read_only" | "idempotent"),
-					)
+						replay_safe: matches!(replay.as_str(), "read_only" | "idempotent"),
+						preinstalled: self.preinstalled,
+						verify_read_only: self.preinstalled && replay == "read_only",
+					})
 					.await;
 				}
 				match result {
@@ -439,19 +465,53 @@ impl ToolTransport for HttpTools {
 		}
 	}
 }
-async fn mcp_call(
-	client: &reqwest::Client,
-	endpoint: &str,
-	tool: &str,
+/// One outbound MCP call, packed so the signature stays readable.
+struct McpCall<'a> {
+	client: &'a reqwest::Client,
+	endpoint: &'a str,
+	tool: &'a str,
 	arguments: serde_json::Map<String, Value>,
-	secret: Option<&CallSecret>,
+	secret: Option<&'a CallSecret>,
 	replay_safe: bool,
-) -> Result<Value> {
+	preinstalled: bool,
+	verify_read_only: bool,
+}
+
+async fn mcp_call(call: McpCall<'_>) -> Result<Value> {
+	let McpCall {
+		client,
+		endpoint,
+		tool,
+		arguments,
+		secret,
+		replay_safe,
+		preinstalled,
+		verify_read_only,
+	} = call;
 	auth::validate(secret, endpoint)?;
-	let service = match mcp_session(client, endpoint, secret).await {
+	let service = match mcp_session(client, endpoint, secret, preinstalled).await {
 		Ok(service) => service,
 		Err(error) => return tool_setup_failure(error, replay_safe),
 	};
+	if verify_read_only {
+		let hint = tokio::time::timeout(
+			aidash_application::mcp_listing::MCP_LIST_TIMEOUT,
+			listed_hint(&service, tool),
+		)
+		.await
+		.unwrap_or_else(|_| {
+			Err(aidash_application::ports::tools::ListFailure::ListingTimeout.into())
+		});
+		if !matches!(hint, Ok(Some(true))) {
+			let _ = service.cancel().await;
+			return match hint {
+				Ok(_) => Err(Error::Invalid(
+					"The preinstalled MCP tool no longer declares a read-only operation.".into(),
+				)),
+				Err(error) => tool_setup_failure(error, replay_safe),
+			};
+		}
+	}
 	let result = service
 		.call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments))
 		.await;
@@ -472,10 +532,16 @@ pub(crate) fn mcp_protocol_failure(message: &str) -> Value {
 pub(crate) fn mcp_protocol_result(message: &str) -> Result<Value> {
 	match mcp_sse_outcome(message) {
 		Some(true) => Ok(json!({"message":"The call succeeded but its result could not be read."})),
-		Some(false) => Err(Error::External("MCP answer was lost after send".into())),
-		None if message.starts_with("aidash-internal-sse-") => {
-			Err(Error::External("MCP answer was lost after send".into()))
-		}
+		Some(false) => Err(Error::upstream(
+			Service::Mcp,
+			"call tool",
+			"MCP answer was lost after send",
+		)),
+		None if message.starts_with("aidash-internal-sse-") => Err(Error::upstream(
+			Service::Mcp,
+			"call tool",
+			"MCP answer was lost after send",
+		)),
 		None => Ok(mcp_protocol_failure(message)),
 	}
 }
@@ -547,7 +613,11 @@ pub(crate) fn tool_setup_failure(error: Error, replay_safe: bool) -> Result<Valu
 			})
 		}
 
-		Error::External(message) => Err(Error::ToolNotDelivered {
+		Error::Upstream(failure) => Err(Error::ToolNotDelivered {
+			message: failure.to_string(),
+			retry_after: None,
+		}),
+		Error::Internal(message) | Error::Unavailable(message) => Err(Error::ToolNotDelivered {
 			message,
 			retry_after: None,
 		}),
@@ -871,6 +941,7 @@ async fn mcp_session(
 	client: &reqwest::Client,
 	endpoint: &str,
 	secret: Option<&CallSecret>,
+	preinstalled: bool,
 ) -> Result<RunningService<RoleClient, ()>> {
 	let mut config = StreamableHttpClientTransportConfig::with_uri(endpoint.to_owned());
 	let client = match secret {
@@ -893,7 +964,7 @@ async fn mcp_session(
 		Some(CallSecret::Connection { source, .. }) => {
 			mcp::BoundedClient::connection(client.clone(), source.clone())
 		}
-		None => mcp::BoundedClient::direct(client.clone()),
+		None => mcp::BoundedClient::direct_preinstalled(client.clone(), preinstalled),
 	};
 	let transport = StreamableHttpClientTransport::with_client(client, config);
 	().serve(transport)
@@ -920,14 +991,15 @@ pub async fn mcp_read_only_hint(
 	// One budget covers the handshake and every page; dropping the session on
 	// timeout closes it.
 	tokio::time::timeout(aidash_application::mcp_listing::MCP_LIST_TIMEOUT, async {
-		let service = mcp_session(client, endpoint, None)
-			.await
-			.map_err(|error| match error {
-				error @ (Error::ToolNotDelivered { .. } | Error::ToolServiceStatus { .. }) => {
-					Error::External(error.to_string())
-				}
-				other => other,
-			})?;
+		let service =
+			mcp_session(client, endpoint, None, false)
+				.await
+				.map_err(|error| match error {
+					error @ (Error::ToolNotDelivered { .. } | Error::ToolServiceStatus { .. }) => {
+						Error::upstream(Service::Mcp, "call tool", error.to_string())
+					}
+					other => other,
+				})?;
 		let hint = listed_hint(&service, tool_name).await;
 		let _ = service.cancel().await;
 		hint
@@ -946,10 +1018,10 @@ async fn listed_hint(
 			.await
 			.map_err(|error| {
 				let error = mcp::listing_error(&error);
-				if matches!(&error, Error::Port(source) if source.is::<aidash_application::ports::tools::ListFailure>()) {
+				if auth::is_connection(&error) || matches!(&error, Error::Port(source) if source.is::<aidash_application::ports::tools::ListFailure>()) {
 					error
 				} else {
-					Error::External(format!("MCP tool listing failed: {error}"))
+					Error::upstream(Service::Mcp, "call tool", format!("MCP tool listing failed: {error}"))
 				}
 			})?;
 		Ok::<_, Error>(aidash_application::mcp_listing::Page {

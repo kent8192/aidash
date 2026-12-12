@@ -321,8 +321,13 @@ async fn mail(
 	mail.username = settings.username.clone();
 	mail.password = settings.password.clone();
 	mail.use_tls = settings.starttls;
-	let backend =
-		backend_from_settings(&mail).map_err(|error| Error::External(error.to_string()))?;
+	let backend = backend_from_settings(&mail).map_err(|error| {
+		Error::upstream(
+			aidash_application::upstream::Service::Mail,
+			"configure backend",
+			error.to_string(),
+		)
+	})?;
 	let credits = |nanocredits: i64| format!("{:.2}", nanocredits as f64 / 1e9);
 	let scope = match &budget.definition.scope {
 		Scope::Tenant => format!("Tenant {}", budget.tenant),
@@ -348,14 +353,26 @@ async fn mail(
 		.from(&mail.from_email)
 		.to(budget.definition.recipients.clone())
 		.build()
-		.map_err(|error| Error::External(error.to_string()))?;
+		.map_err(|error| Error::Internal(error.to_string()))?;
 	// The entire attempt must finish before the database lease can expire.
 	tokio::time::timeout(
 		std::time::Duration::from_secs(30),
 		backend.send_messages(&[message]),
 	)
 	.await
-	.map_err(|error| Error::External(error.to_string()))?
-	.map_err(|error| Error::External(error.to_string()))?;
+	.map_err(|error| {
+		Error::upstream(
+			aidash_application::upstream::Service::Mail,
+			"send message",
+			error.to_string(),
+		)
+	})?
+	.map_err(|error| {
+		Error::upstream(
+			aidash_application::upstream::Service::Mail,
+			"send message",
+			error.to_string(),
+		)
+	})?;
 	Ok(())
 }

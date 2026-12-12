@@ -190,7 +190,7 @@ pub trait StdioPluginSessions: Send + Sync {
 	/// session started for this call first refuses with `Error::Invalid("CAPABILITY_CHANGED: …")`
 	/// when the tool's schema digest moved. A failure before the request reached the server is
 	/// [`Error::ToolNotDelivered`](crate::Error::ToolNotDelivered); a lost answer is
-	/// [`Error::External`](crate::Error::External) and is never sent again.
+	/// [`Error::Upstream`](crate::Error::Upstream) and is never sent again.
 	#[allow(clippy::too_many_arguments)]
 	async fn call(
 		&self,
@@ -288,13 +288,22 @@ pub trait ToolOperations: Send + Sync {
 		Ok(None)
 	}
 
+	/// Cloud shares an anonymous allowance across unrelated Tenants.
+	fn allows_anonymous_preinstalled_calls(&self) -> bool {
+		true
+	}
+
 	/// Only locally owned Runs whose chain root is a person can request a connection.
 	async fn connection_person(&self) -> Result<bool> {
 		Ok(false)
 	}
 	async fn registered_skills(&self) -> Result<Vec<EntityRef>>;
 	async fn skill_files(&self, reference: &EntityRef) -> Result<Vec<SkillFile>>;
-	async fn discover(&self, search: &Search) -> Result<Value>;
+	async fn discover(
+		&self,
+		search: &Search,
+		target: Option<&aidash_domain::nodes::NodeAddress>,
+	) -> Result<Value>;
 	async fn create_task(&self, key: &str, input: &NewTask) -> Result<Task>;
 	async fn assign(
 		&self,
@@ -397,6 +406,9 @@ pub trait ToolOperations: Send + Sync {
 	/// A Node tool call (#1012, ADR 0143). The Home acts for the person at the
 	/// root of the Run's chain and refuses a federated Run and a Run whose
 	/// chain starts at no person.
+	async fn conduct(&self, _operation: &str, _input: Value, _key: &str) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn configure(&self, _operation: &str, _input: Value) -> Result<Value> {
 		Err(crate::Error::Forbidden)
 	}
@@ -416,6 +428,15 @@ pub trait ToolOperations: Send + Sync {
 		query: &aidash_domain::memory::RecallQuery,
 		reflect: bool,
 	) -> Result<Value>;
+	async fn ask_participant(
+		&self,
+		_participant: &str,
+		_kind: &str,
+		_prompt: &str,
+		_key: &str,
+	) -> Result<HumanRequest> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn memory_query(
 		&self,
 		_key: &str,
@@ -428,6 +449,13 @@ pub trait ToolOperations: Send + Sync {
 	/// Model-visible specifications of the Run's aliased tool Bindings, by alias,
 	/// exactly as dispatch advertises them (`bound_specification`).
 	async fn binding_specifications(&self) -> Result<BTreeMap<String, ToolSpec>>;
+	/// Constrain discovery to the same Run authority as dispatch.
+	async fn filter_exposure_specifications(
+		&self,
+		_specs: &mut BTreeMap<String, ToolSpec>,
+	) -> Result<()> {
+		Ok(())
+	}
 	/// Intrinsic tools present in this Run: Subnode coordination tools, and
 	/// Journal retrieval tools once the Run has offloaded material or a
 	/// handed Journal range.
@@ -458,6 +486,21 @@ pub trait ToolOperations: Send + Sync {
 		Err(crate::Error::Invalid(
 			aidash_domain::oauth_connections::CONNECTION_REQUIRED.into(),
 		))
+	}
+
+	/// Resolve a Preinstalled service key, with absence distinct from a
+	/// registered key that cannot be used.
+	async fn preinstalled_secret(
+		&self,
+		name: &str,
+		endpoint: &str,
+		owner: aidash_domain::tool::SecretOwner,
+		call: SecretCall,
+		key: &str,
+	) -> Result<Option<CallSecret>> {
+		self.tenant_secret_for(name, endpoint, owner, call, key)
+			.await
+			.map(Some)
 	}
 
 	/// The Run's Tenant's Tenant Secret `name` for one call to `endpoint`.

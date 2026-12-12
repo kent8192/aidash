@@ -9,14 +9,37 @@ use aidash_application::{
 	},
 };
 use aidash_domain::{
-	Conversation, Message, RunMetadata, Task, generation::requests::Request, registry::EntityRef,
+	Conversation, Message, RunMetadata, Task,
+	generation::requests::Request,
+	registry::{EntityRef, bindings::BindingSnapshot},
 };
 use async_trait::async_trait;
 use reinhardt::query::{
 	Alias, ColumnRef, Condition, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
+use serde_json::Value;
 use uuid::Uuid;
+/// Historical pins can still supply the Registry ids required by a read
+/// check. The execution decoder keeps rejecting the old shape and Run details
+/// report its state error. The stored snapshot and its digests stay intact.
+fn inspection_snapshot(mut snapshot: Value) -> serde_json::Result<BindingSnapshot> {
+	for collection in ["bindings", "definitions"] {
+		if let Some(entries) = snapshot.get_mut(collection).and_then(Value::as_array_mut) {
+			for entry in entries {
+				if let Some(definition) = entry.get_mut("definition").and_then(Value::as_object_mut)
+					&& definition
+						.get("skills")
+						.and_then(Value::as_array)
+						.is_some_and(|skills| skills.iter().all(Value::is_string))
+				{
+					definition.remove("skills");
+				}
+			}
+		}
+	}
+	serde_json::from_value(snapshot)
+}
 #[async_trait]
 impl ReadProvenanceScope for Reads<'_> {
 	async fn output_producers(
@@ -34,6 +57,12 @@ impl ReadProvenanceScope for Reads<'_> {
 	}
 	async fn open_run_reads(&mut self, run: Uuid) -> Result<bool> {
 		self.access.open_run_reads(run).await.map_err(Into::into)
+	}
+	fn enter_run(&mut self, run: Uuid) -> Option<Uuid> {
+		self.access.walking_run.replace(run)
+	}
+	fn leave_run(&mut self, outer: Option<Uuid>) {
+		self.access.walking_run = outer;
 	}
 	fn close_run_reads(&mut self) {
 		self.access.close_run_reads();
@@ -69,6 +98,11 @@ impl ReadProvenanceScope for Reads<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	fn take_memory_cause(
+		&mut self,
+	) -> Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause> {
+		self.access.memory_cause.take()
+	}
 	async fn semantic_invalidity(
 		&mut self,
 		run: Uuid,
@@ -102,8 +136,8 @@ impl ReadProvenanceScope for Reads<'_> {
 			return Ok(true);
 		}
 		let visible = if !run.is_local(&self.access.node_id)
-			|| crate::apps::knowledge::repositories::memory_reads::has_reads(
-				&mut **self.access.tx,
+			|| crate::apps::knowledge::repositories::memory_reads::requires_bank_read(
+				self.access,
 				run.id,
 			)
 			.await?
@@ -132,13 +166,17 @@ impl ReadProvenanceScope for Reads<'_> {
 			)
 			.await;
 		}
-		let has_reads = crate::apps::knowledge::repositories::memory_reads::has_reads(
-			&mut **self.access.tx,
-			run.id,
-		)
-		.await?;
+		let require_memory =
+			crate::apps::knowledge::repositories::memory_reads::requires_bank_read(
+				self.access,
+				run.id,
+			)
+			.await?;
 		aidash_application::authorization::visibility::classified_local_dependency_visible(
-			self, run, pending, has_reads,
+			self,
+			run,
+			pending,
+			require_memory,
 		)
 		.await
 	}
@@ -187,8 +225,7 @@ impl ReadProvenanceScope for Reads<'_> {
 					.await?
 				};
 			if let Some(snapshot) = snapshot.filter(|snapshot| !snapshot.is_null()) {
-				let snapshot: aidash_domain::registry::bindings::BindingSnapshot =
-					serde_json::from_value(snapshot)?;
+				let snapshot = inspection_snapshot(snapshot)?;
 				for definition in snapshot.definitions {
 					if definition.identity.registry_deployment != this.node_id {
 						continue;
@@ -224,6 +261,12 @@ impl ReadProvenanceScope for Reads<'_> {
 		}
 		.await;
 		result.map_err(Into::into)
+	}
+	async fn own_outputs(&mut self, run: Uuid) -> Result<std::collections::BTreeSet<RecordedRead>> {
+		crate::apps::identity::models::AuthorizationRunOutput::of_run(self.access.tx.as_mut(), run)
+			.await
+			.map(|rows| rows.into_iter().collect())
+			.map_err(Into::into)
 	}
 	async fn sources(&mut self, run: Uuid) -> Result<Vec<RecordedRead>> {
 		if let Some(sources) = self.access.state_sources(run) {
@@ -517,6 +560,12 @@ impl ReadProvenanceScope for NativeReads<'_> {
 	async fn open_run_reads(&mut self, run: Uuid) -> Result<bool> {
 		self.access.open_run_reads(run).await.map_err(Into::into)
 	}
+	fn enter_run(&mut self, run: Uuid) -> Option<Uuid> {
+		self.access.walking_run.replace(run)
+	}
+	fn leave_run(&mut self, outer: Option<Uuid>) {
+		self.access.walking_run = outer;
+	}
 	fn close_run_reads(&mut self) {
 		self.access.close_run_reads();
 	}
@@ -549,6 +598,11 @@ impl ReadProvenanceScope for NativeReads<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	fn take_memory_cause(
+		&mut self,
+	) -> Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause> {
+		self.access.memory_cause.take()
+	}
 	async fn semantic_invalidity(
 		&mut self,
 		run: Uuid,
@@ -557,6 +611,12 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		self.access
 			.semantic_reads_invalidity(run, pending)
 			.await
+			.map_err(Into::into)
+	}
+	async fn own_outputs(&mut self, run: Uuid) -> Result<std::collections::BTreeSet<RecordedRead>> {
+		crate::apps::identity::models::AuthorizationRunOutput::of_run(self.access.tx.as_mut(), run)
+			.await
+			.map(|rows| rows.into_iter().collect())
 			.map_err(Into::into)
 	}
 	async fn sources(&mut self, run: Uuid) -> Result<Vec<RecordedRead>> {
@@ -661,8 +721,8 @@ impl ReadProvenanceScope for NativeReads<'_> {
 			return Ok(true);
 		}
 		let visible = if !run.is_local(&self.access.node_id)
-			|| crate::apps::knowledge::repositories::memory_reads::has_reads(
-				&mut **self.access.tx,
+			|| crate::apps::knowledge::repositories::memory_reads::requires_bank_read(
+				self.access,
 				run.id,
 			)
 			.await?
@@ -686,8 +746,8 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		pending: &mut Vec<Uuid>,
 	) -> Result<bool> {
 		let require_memory = !run.is_local(&self.access.node_id)
-			|| crate::apps::knowledge::repositories::memory_reads::has_reads(
-				&mut **self.access.tx,
+			|| crate::apps::knowledge::repositories::memory_reads::requires_bank_read(
+				self.access,
 				run.id,
 			)
 			.await?;

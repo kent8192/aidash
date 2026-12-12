@@ -1,4 +1,5 @@
 //! File adapters retain verified handles, pending-object guards and native publication statements.
+use super::operations::pods::context_for_tool;
 use crate::apps::execution::capabilities::{
 	serializers::contracts::{Area as NativeArea, FileEntry},
 	services::{approvals, operations, sessions, skills},
@@ -12,6 +13,7 @@ use crate::{
 };
 use aidash_application::{
 	Error, Result,
+	capabilities::files::scratch_access_denied,
 	ports::capabilities::files::{Action, FileScopePort, Limits, VerifiedFile},
 };
 use aidash_domain::{
@@ -49,7 +51,7 @@ pub(crate) fn run_read_bytes(run: Option<&Run>) -> usize {
 		)
 }
 fn missing() -> Error {
-	Error::External("file repository scope invariant".into())
+	Error::Internal("file repository scope invariant".into())
 }
 
 pub(crate) mod reference_documents;
@@ -104,10 +106,13 @@ impl VerifiedFile for Reader {
 			.await?
 			.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
 		let mut bytes = vec![];
-		reader
-			.read_to_end(&mut bytes)
-			.await
-			.map_err(|e| Error::External(e.to_string()))?;
+		reader.read_to_end(&mut bytes).await.map_err(|e| {
+			Error::upstream(
+				aidash_application::upstream::Service::BlobStore,
+				"read file",
+				e.to_string(),
+			)
+		})?;
 		if bytes.len() as u64 != end - offset {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
@@ -205,14 +210,22 @@ impl FileScopePort for Scope<'_> {
 		run: &RunMetadata,
 	) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
 		let store = self.store.ok_or_else(missing)?;
-		super::operations::pods::tool_context(store, self.access, run).await
+		context_for_tool(store, self.access, run, true, scratch_access_denied).await
+	}
+	async fn scratch_source(
+		&mut self,
+		run: &RunMetadata,
+		task: Option<&str>,
+	) -> Result<aidash_application::ports::capabilities::files::ScratchSource> {
+		let store = self.store.ok_or_else(missing)?;
+		super::task_pods::view::scratch_source(store, self.access, run, task).await
 	}
 	async fn recheck_pod(
 		&mut self,
 		run: &RunMetadata,
 	) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
 		let store = self.store.ok_or_else(missing)?;
-		super::operations::pods::settle_file_context(store, self.access, run).await
+		context_for_tool(store, self.access, run, false, scratch_access_denied).await
 	}
 	async fn authorize(&mut self, area: &Area, action: &str) -> Result<()> {
 		aidash_application::capabilities::sessions::authorize(

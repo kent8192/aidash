@@ -177,7 +177,7 @@ fn named<T>(
 fn allowed_in_subnode(
 	repository: &dyn AgentToolRepository,
 	contract: &ToolContract,
-	allowance: &aidash_domain::subnodes::Allowance,
+	member: &crate::ports::authorization::tools::MemberAuthority,
 ) -> Result<bool> {
 	let journal = matches!(&contract.identity, ToolIdentity::Builtin(name)
 		if ["builtin:journal_query", "builtin:journal_search", "builtin:journal_read"].contains(&name.as_str()));
@@ -228,10 +228,35 @@ fn allowed_in_subnode(
 		}
 		ToolIdentity::AgentPlugin(_) => return Ok(false),
 	};
-	Ok((journal
-		|| aidash_domain::subnodes::COORDINATION_TOOLS.contains(&name.as_str())
-		|| allowance.tools.contains(&name))
-		&& secret.is_none_or(|secret| allowance.secrets.contains(&secret)))
+	// A conducted Participant reads the Skills its Agent version binds even when
+	// its ordinary tool allowance is narrower (#1339). Only the support operations
+	// of a Skill this Run actually holds are added; an unrelated Skill stays out.
+	use aidash_domain::registry::bindings::{EXPOSURE_TOOLS, SKILL_ASSET_READ, SKILL_TOOLS};
+	let skill_support = member.conducted
+		&& (SKILL_TOOLS.contains(&name.as_str())
+			|| EXPOSURE_TOOLS.contains(&name.as_str())
+			|| name == SKILL_ASSET_READ)
+		&& repository.binding_snapshot().is_some_and(|snapshot| {
+			snapshot
+				.agent_plugins
+				.iter()
+				.any(|plugin| !plugin.skills.is_empty())
+				|| snapshot.bindings.iter().any(|binding| {
+					binding.excluded_reason.is_none()
+						&& (binding.definition.kind == "skill"
+							|| aidash_domain::registry::bindings::sources::validate_definition(
+								&binding.definition,
+							)
+							.is_ok_and(|source| {
+								source.is_some_and(|source| source.requires_skill_support())
+							}))
+				})
+		});
+	Ok(((journal && !member.conducted)
+		|| skill_support
+		|| member.coordination().contains(&name.as_str())
+		|| member.allowance.tools.contains(&name))
+		&& secret.is_none_or(|secret| member.allowance.secrets.contains(&secret)))
 }
 
 pub async fn authorize(
@@ -293,7 +318,17 @@ pub async fn authorize(
 			)?;
 			let descriptor: aidash_domain::tool::providers::ToolDescriptor =
 				serde_json::from_value(entry.config)?;
-			current = descriptor.declared_contract(reference.clone())?;
+			current = descriptor
+				.declared_contract(reference.clone())?
+				.for_call(&call.arguments);
+			if current.is_web_request() && current.behavior.tool_call_approval {
+				named(
+					scope.require_effect_approval(&reference.local()).await,
+					call,
+					RefusalCheck::Catalog,
+					Some("tool.invoke"),
+				)?;
+			}
 			// Registry narrowing (or a Run pinned before the provider declared
 			// it) may only lower Concurrency; every other attribute must match.
 			current.behavior.concurrency = current
@@ -684,17 +719,17 @@ pub async fn filter_subnode<T: Send>(
 	repository: &dyn AgentToolRepository,
 	tools: &mut BTreeMap<String, T>,
 	contract: impl Fn(&T) -> ToolContract,
-) -> Result<bool> {
+) -> Result<Option<Vec<&'static str>>> {
 	let mut scope = repository.lease().await?;
 	let Some(allowance) = scope.subnode_allowance().await? else {
-		return Ok(false);
+		return Ok(None);
 	};
 	for name in tools.keys().cloned().collect::<Vec<_>>() {
 		if !allowed_in_subnode(repository, &contract(&tools[&name]), &allowance)? {
 			tools.remove(&name);
 		}
 	}
-	Ok(true)
+	Ok(Some(allowance.coordination().to_vec()))
 }
 
 /// The operation `list_key` needs for a tool, read from the Run's pinned Binding snapshot the

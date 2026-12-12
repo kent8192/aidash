@@ -1,10 +1,12 @@
 //! File tools share current authority, immutable content and generation-bound search cursors.
+pub mod documents;
+
 use super::pod::files as pod_files;
 use crate::{
 	Error, Result,
 	ports::capabilities::{
 		execution_pod::ManifestFile,
-		files::{Action, FileScopePort, VerifiedFile},
+		files::{Action, FileScopePort, ScratchSource, VerifiedFile},
 		pod_operations::PodContext,
 	},
 };
@@ -101,6 +103,12 @@ async fn admit(
 	settings(scope, run).await?;
 	let binding = scope.binding_snapshot()?.operation(name)?.clone();
 	if binding.identity.registry_deployment != scope.local_node() {
+		if aidash_domain::tool::concurrency::pod_file_call(name, &input) {
+			return Err(scratch_access_denied(
+				run.id,
+				"the Binding belongs to a different Registry Deployment",
+			));
+		}
 		return Err(Error::Forbidden);
 	}
 	let current = scope
@@ -152,12 +160,52 @@ pub async fn invoke(
 	) {
 		return Err(Error::NotFound(format!("retired file tool: {name}")));
 	}
-	let input = admit(scope, run, name, input).await?;
-	let mut area = scope.for_run(run).await?;
+	let scratch_run =
+		aidash_domain::tool::concurrency::pod_file_call(name, &input).then_some(run.id);
+	let input = admit(scope, run, name, input)
+		.await
+		.map_err(scratch_check(scratch_run, "tool admission failed"))?;
+	let mut area = scope
+		.for_run(run)
+		.await
+		.map_err(scratch_check(scratch_run, "Working Area access was denied"))?;
 	// Tools on the Scratch Space reach the Run's Execution Pod (#745).
 	let scratch = aidash_domain::tool::concurrency::scratch_file_read(name, &input);
+	// A Run without a Task Layer reads the Space Base, and a named Task's Layer
+	// is read in place: neither places a Layer or a Pod for this Run (#1384).
+	if scratch && matches!(name, "file_read" | "file_search") {
+		let named = input["task"].as_str().map(str::to_owned);
+		if let ScratchSource::Elsewhere {
+			context,
+			read,
+			unfolded,
+		} = scope
+			.scratch_source(run, named.as_deref())
+			.await
+			.map_err(scratch_check(
+				scratch_run,
+				"Scratch source access was denied",
+			))? {
+			require_scratch_read(scope, run, &area).await?;
+			let limits = scope.limits()?;
+			let mut value = if name == "file_read" {
+				pod_files::read(&context, parse(input)?, limits.read_bytes).await
+			} else {
+				pod_files::search(&context, parse(input)?, limits).await
+			}
+			.map_err(stale_read)?;
+			value["read"] = read;
+			if !unfolded.is_empty() {
+				value["unfolded"] = json!(unfolded);
+			}
+			return Ok(Invocation::Complete(envelope(scope, &area, key, value)?));
+		}
+	}
 	let pod = if scratch || POD_TOOLS.contains(&name) {
-		scope.pod(run).await?
+		scope.pod(run).await.map_err(scratch_check(
+			scratch_run,
+			"Execution Pod access was denied",
+		))?
 	} else {
 		None
 	};
@@ -256,20 +304,77 @@ struct PodFileAccess {
 	policy_revision: i64,
 }
 
-impl PodFileAccess {
-	async fn recheck(&self, scope: &mut dyn FileScopePort, run: &RunMetadata) -> Result<Area> {
-		if scope.policy_revision() != self.policy_revision {
-			return Err(Error::Forbidden);
+pub fn scratch_access_denied(run: Uuid, check: &'static str) -> Error {
+	tracing::warn!(%run, check, "Scratch Space access denied");
+	Error::ScratchAccessDenied(check)
+}
+
+fn scratch_check(run: Option<Uuid>, check: &'static str) -> impl FnOnce(Error) -> Error {
+	move |error| match (run, error) {
+		(Some(run), Error::Forbidden) => scratch_access_denied(run, check),
+		(_, error) => error,
+	}
+}
+
+pub fn scratch_policy_changed(run: Uuid, name: &str) -> Error {
+	scratch_context_changed(run, name, "the Tenant policy")
+}
+
+fn scratch_context_changed(run: Uuid, name: &str, moved: &str) -> Error {
+	tracing::warn!(%run, name, moved, "Scratch Space result withheld at settlement");
+	let advice = match name {
+		"apply_patch" => {
+			"The patch may already have been applied. Check the affected files before retrying."
 		}
-		let area = scope.for_run(run).await?;
-		let pod = scope.recheck_pod(run).await?.ok_or(Error::Forbidden)?;
-		if pod.settings != self.pod.settings
-			|| pod.credential != self.pod.credential
-			|| area.id != self.area.id
-			|| area.generation != self.area.generation
-			|| area.epoch != self.area.epoch
-		{
-			return Err(Error::Forbidden);
+		"file_search" => "No results were returned. Submit the search again.",
+		_ => "No content was returned. Submit the read again.",
+	};
+	Error::Conflict(format!(
+		"SCRATCH_CONTEXT_CHANGED: {moved} changed while {name} ran. {advice}"
+	))
+}
+
+impl PodFileAccess {
+	async fn recheck(
+		&self,
+		scope: &mut dyn FileScopePort,
+		run: &RunMetadata,
+		name: &str,
+		input: Value,
+	) -> Result<Area> {
+		if scope.policy_revision() != self.policy_revision {
+			return Err(scratch_policy_changed(run.id, name));
+		}
+		admit(scope, run, name, input)
+			.await
+			.map_err(scratch_check(Some(run.id), "tool admission failed"))?;
+		let area = scope.for_run(run).await.map_err(scratch_check(
+			Some(run.id),
+			"Working Area access was denied",
+		))?;
+		let pod = scope.recheck_pod(run).await.map_err(scratch_check(
+			Some(run.id),
+			"Execution Pod access was denied",
+		))?;
+		let moved = match &pod {
+			None => Some("the Run's Execution Pod"),
+			Some(pod) if !pod.settings.same_pod(&self.pod.settings) => {
+				Some("the Execution Pod settings")
+			}
+			Some(pod) if pod.credential != self.pod.credential => {
+				Some("the Execution Pod credential")
+			}
+			Some(_)
+				if area.id != self.area.id
+					|| area.generation != self.area.generation
+					|| area.epoch != self.area.epoch =>
+			{
+				Some("the Working Area")
+			}
+			Some(_) => None,
+		};
+		if let Some(moved) = moved {
+			return Err(scratch_context_changed(run.id, name, moved));
 		}
 		Ok(area)
 	}
@@ -306,11 +411,11 @@ async fn prepare_pod_file(
 ) -> Result<Prepared<PodFile>> {
 	Ok(Prepared::Call(match name {
 		"file_read" => {
-			scope.authorize(area, "file.read").await?;
+			require_scratch_read(scope, run, area).await?;
 			PodFile::Read(parse(input.clone())?, scope.limits()?.read_bytes)
 		}
 		"file_search" => {
-			scope.authorize(area, "file.read").await?;
+			require_scratch_read(scope, run, area).await?;
 			PodFile::Search(parse(input.clone())?, scope.limits()?)
 		}
 		"apply_patch" => {
@@ -347,12 +452,26 @@ async fn prepare_pod_file(
 	}))
 }
 
+async fn require_scratch_read(
+	scope: &mut dyn FileScopePort,
+	run: &RunMetadata,
+	area: &Area,
+) -> Result<()> {
+	scope
+		.authorize(area, "file.read")
+		.await
+		.map_err(scratch_check(Some(run.id), "file.read was denied"))
+}
+
 async fn require_scratch_write(
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
 	area: &Area,
 ) -> Result<()> {
-	scope.authorize(area, "file.write").await?;
+	scope
+		.authorize(area, "file.write")
+		.await
+		.map_err(scratch_check(Some(run.id), "file.write was denied"))?;
 	if run.phase.is_terminal() || run.control != aidash_domain::RunControl::Active {
 		return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
 	}
@@ -368,14 +487,24 @@ impl DeferredPodFile {
 			input,
 		} = self;
 		let pod = &access.pod;
+		// Every Scratch Space read says what it read (#1384 decision 4).
+		let own = || json!({"source": "own_task_layer", "task": run.task_id});
 		let result = match operation {
-			PodFile::Read(read, bytes) => {
-				PodFileResult::Read(pod_files::read(pod, read, bytes).await?)
-			}
+			PodFile::Read(read, bytes) => PodFileResult::Read({
+				let mut value = pod_files::read(pod, read, bytes)
+					.await
+					.map_err(stale_read)?;
+				value["read"] = own();
+				value
+			}),
 			// The Runner stops at the slice and answers with a cursor; it never refuses for time.
-			PodFile::Search(search, limits) => {
-				PodFileResult::Read(pod_files::search(pod, search, limits).await?)
-			}
+			PodFile::Search(search, limits) => PodFileResult::Read({
+				let mut value = pod_files::search(pod, search, limits)
+					.await
+					.map_err(stale_read)?;
+				value["read"] = own();
+				value
+			}),
 			PodFile::Patch {
 				patch,
 				key,
@@ -397,6 +526,24 @@ impl DeferredPodFile {
 	}
 }
 
+/// A stale fenced read has no effects to recover. Finish this invocation
+/// with a recoverable tool result so the Run can use a current placement or
+/// verify an already published attachment.
+fn stale_read(error: Error) -> Error {
+	use crate::ports::capabilities::execution_pod::{ExecutionPodErrorCode, PodOutage};
+	if let Error::Port(source) = &error
+		&& source
+			.downcast_ref::<PodOutage>()
+			.is_some_and(|outage| outage.code == ExecutionPodErrorCode::StaleGeneration)
+	{
+		return Error::Conflict(
+			"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
+				.into(),
+		);
+	}
+	error
+}
+
 impl CompletedPodFile {
 	/// Recheck the Run's authority before disclosing bytes or committing results.
 	pub async fn settle(
@@ -406,11 +553,10 @@ impl CompletedPodFile {
 		name: &str,
 		key: &str,
 	) -> Result<Envelope> {
-		admit(scope, run, name, self.input).await?;
-		let area = self.access.recheck(scope, run).await?;
+		let area = self.access.recheck(scope, run, name, self.input).await?;
 		let value = match self.result {
 			PodFileResult::Read(value) => {
-				scope.authorize(&area, "file.read").await?;
+				require_scratch_read(scope, run, &area).await?;
 				value
 			}
 			PodFileResult::Patch {
@@ -443,11 +589,14 @@ async fn dispatch(
 	key: &str,
 ) -> Result<Value> {
 	Ok(match name {
-		"code_interpreter" | "shell" => {
-			let kind = if name == "shell" {
-				super::pod::SHELL
-			} else {
-				super::pod::PYTHON
+		"code_interpreter" | "shell" | "document_read" | "document_create" => {
+			let (kind, input) = match name {
+				"shell" => (super::pod::SHELL, input),
+				"code_interpreter" => (super::pod::PYTHON, input),
+				_ => {
+					let command = parse::<documents::Convert>(input)?.command(name)?;
+					("document", serde_json::to_value(command)?)
+				}
 			};
 			// Commands run only in the Execution Pod of the Run's Scratch Space (#745).
 			let pod = scope.pod(run).await?.ok_or_else(|| {
@@ -463,16 +612,17 @@ async fn dispatch(
 		"skill_list" | "skill_load" | "skill_read" => {
 			scope.execute(Action::Skill(name), area, input, key).await?
 		}
-		"shell_poll" | "shell_cancel" | "python_poll" | "python_cancel" => {
+		"shell_poll" | "shell_cancel" | "python_poll" | "python_cancel" | "document_poll"
+		| "document_cancel" => {
 			scope
 				.execute(
 					Action::Control {
-						kind: if name.starts_with("python_") {
-							"code_interpreter"
-						} else {
-							"shell"
+						kind: match name {
+							"python_poll" | "python_cancel" => super::pod::PYTHON,
+							"document_poll" | "document_cancel" => "document",
+							_ => super::pod::SHELL,
 						},
-						cancel: matches!(name, "shell_cancel" | "python_cancel"),
+						cancel: name.ends_with("_cancel"),
 					},
 					area,
 					input,
@@ -881,7 +1031,11 @@ pub async fn search(
 		input.path,
 		&area.manifest
 	]));
-	let mut cursor = match &input.cursor {
+	let mut cursor = match input
+		.cursor
+		.as_deref()
+		.filter(|value| !value.trim().is_empty())
+	{
 		Some(encoded) if encoded.len() <= 2048 => serde_json::from_slice::<Cursor>(
 			&URL_SAFE_NO_PAD
 				.decode(encoded)

@@ -404,7 +404,11 @@ pub(crate) async fn reconcile(
 		} else {
 			let health = scope.request("GET", JOBS_PATH, None).await?;
 			if health["protocol"] != "aidash-external-agent-jobs/1" || health["verified"] != true {
-				return Err(Error::External("External Agent runner is not ready".into()));
+				return Err(Error::upstream(
+					crate::upstream::Service::Runner,
+					"check External Agent runner readiness",
+					"External Agent runner is not ready",
+				));
 			}
 			let identity = scope.request("GET", "/v1/health", None).await?;
 			operation.runner_instance = Some(instance(&identity)?.to_owned());
@@ -491,9 +495,13 @@ pub(crate) async fn reconcile(
 			}
 		}
 		State::Completed => {
-			let reply = observation
-				.reply
-				.ok_or_else(|| Error::External("missing ACP reply".into()))?;
+			let reply = observation.reply.ok_or_else(|| {
+				Error::upstream(
+					crate::upstream::Service::Runner,
+					"read External Agent reply",
+					"missing ACP reply",
+				)
+			})?;
 			let mut result = reply.result(&operation);
 			if !observation.artifacts.is_empty() && !cancelling {
 				match scope
@@ -624,15 +632,28 @@ fn instance(health: &Value) -> Result<&str> {
 	health["instance"]
 		.as_str()
 		.filter(|value| !value.is_empty())
-		.ok_or_else(|| Error::External("invalid External Agent runner identity".into()))
+		.ok_or_else(|| {
+			Error::upstream(
+				crate::upstream::Service::Runner,
+				"read External Agent runner identity",
+				"invalid External Agent runner identity",
+			)
+		})
 }
 
 fn verify_observation(id: Uuid, value: Value) -> Result<Observation> {
-	let observed: Observation = serde_json::from_value(value)
-		.map_err(|_| Error::External("invalid External Agent runner response".into()))?;
+	let observed: Observation = serde_json::from_value(value).map_err(|_| {
+		Error::upstream(
+			crate::upstream::Service::Runner,
+			"read External Agent runner observation",
+			"invalid External Agent runner response",
+		)
+	})?;
 	if !matches!(observed.state, State::Absent) && observed.operation_id != Some(id) {
-		return Err(Error::External(
-			"External Agent runner operation changed".into(),
+		return Err(Error::upstream(
+			crate::upstream::Service::Runner,
+			"read External Agent runner observation",
+			"External Agent runner operation changed",
 		));
 	}
 	Ok(observed)
@@ -711,8 +732,10 @@ async fn acknowledge(scope: &mut dyn OperationReconciliationScope, job: Uuid) ->
 		.request("POST", &runner_acknowledgement(job), None)
 		.await?;
 	if reply["acknowledged"] != true {
-		return Err(Error::External(
-			"External Agent runner did not acknowledge".into(),
+		return Err(Error::upstream(
+			crate::upstream::Service::Runner,
+			"acknowledge External Agent job",
+			"External Agent runner did not acknowledge",
 		));
 	}
 	Ok(())

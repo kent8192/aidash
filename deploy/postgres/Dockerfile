@@ -39,7 +39,7 @@ COPY --from=memory-build /staging/usr/share/postgresql/17/extension/ /usr/share/
 COPY --from=memory-build /usr/lib/libgroonga* /usr/lib/
 # Crash-safer resets PGroonga WAL positions; its WAL implementation requires
 # MessagePack at build time and the matching shared library at runtime.
-RUN apt-get update && apt-get install -y --no-install-recommends liblz4-1 libzstd1 libmsgpackc2 && rm -rf /var/lib/apt/lists/* && ldconfig
+RUN apt-get update && (apt-get install -y --no-install-recommends liblz4-1 libzstd1 libmsgpackc2 || apt-get install -y --no-install-recommends liblz4-1 libzstd1 libmsgpack-c2) && rm -rf /var/lib/apt/lists/* && ldconfig
 
 ARG PG_JSONSCHEMA_VERSION=0.3.4
 

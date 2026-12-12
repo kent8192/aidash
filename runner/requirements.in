@@ -8,4 +8,7 @@ pypdf==6.19.0
 defusedxml==0.7.1
 lxml==6.2.1
 markitdown[docx,pptx,xlsx]==0.1.10
+python-docx==1.2.0
 python-pptx==1.0.2
+reportlab==4.4.10
+PyYAML==6.0.3

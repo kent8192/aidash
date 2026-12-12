@@ -186,6 +186,19 @@ async fn a_tick_starts_one_run_as_its_requester_across_two_schedulers(
 	.await;
 	assert_eq!(status, 200, "{detail}");
 	assert_eq!(detail["ticks"].as_array().unwrap().len(), 2);
+	// Settle the handoff and clear the Goal before publishing directly through
+	// the Store. This test exercises the dashboard projection without a model.
+	finish_task(&c, entry_run(&c, task.id).await.task_id).await;
+	let (status, goal) = request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&format!("/api/tasks/{}/goal", task.id),
+		json!({"goal":null,"expected_revision":task.revision,"resume":false}),
+	)
+	.await;
+	assert_eq!(status, 200, "{goal}");
+	let task = c.f.store.task(&TEST_FIXTURE, task.id).await.unwrap();
 	// The dashboard can learn about completion from State before polling notices.
 	let owner = task.owner.as_deref().unwrap();
 	c.f.store
@@ -311,6 +324,19 @@ async fn duty_thread(c: &CoreFixture, duty: Uuid) -> Uuid {
 		.unwrap()
 }
 
+async fn entry_run(c: &CoreFixture, root: Uuid) -> aidash_domain::Run {
+	let runs = c.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	// Every Topology runs as a team, so the Entry Point is the team's one
+	// member Task (#1384).
+	let entry = runs
+		.iter()
+		.find(|run| run.task_id == root)
+		.unwrap()
+		.recovery
+		.team_tasks[0];
+	runs.into_iter().find(|run| run.task_id == entry).unwrap()
+}
+
 /// Ends a Duty's open Task so its next tick is not skipped as an overlap.
 async fn finish_task(c: &CoreFixture, task: Uuid) {
 	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
@@ -341,9 +367,11 @@ async fn a_duty_works_in_its_own_thread_and_stops_when_it_is_deleted(
 	let second = pass(&c.f, next_fire_at(&c, id).await).await.unwrap();
 	assert_eq!(second.started.len(), 1, "{second:?}");
 	// Every Task the Duty started lives in its own Thread.
+	let mut cards = std::collections::BTreeSet::new();
 	for task in [first.started[0], second.started[0]] {
 		let task = c.f.store.task(&TEST_FIXTURE, task).await.unwrap();
-		assert_eq!(task.thread_id, own, "{task:?}");
+		assert_ne!(task.thread_id, own, "{task:?}");
+		assert!(cards.insert(task.thread_id));
 	}
 	let threads: Vec<Uuid> =
 		sqlx::query_scalar("SELECT thread_id FROM duty_ticks WHERE duty_id = $1")
@@ -457,6 +485,36 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 	let shown: Uuid = serde_json::from_value(shown["id"].clone()).unwrap();
 	let (hidden_thread, shown_thread) =
 		(duty_thread(&c, hidden).await, duty_thread(&c, shown).await);
+	let (status, started) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{hidden}/run-now"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{started}");
+	let hidden_card: Uuid = serde_json::from_value(started["thread_id"].clone()).unwrap();
+	let hidden_root: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
+	let participant_thread = entry_run(&c, hidden_root).await.thread_id;
+	for thread in [hidden_card, participant_thread] {
+		let (status, rows) = request(
+			&c.app,
+			&c.token,
+			"GET",
+			&format!("/api/threads/{thread}/duties"),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, 200, "{rows}");
+		assert!(
+			rows.as_array()
+				.unwrap()
+				.iter()
+				.any(|row| row["id"] == json!(hidden)),
+			"{rows}"
+		);
+	}
 	let mut policy = c.policy.clone();
 	policy["policies"].as_array_mut().unwrap().push(json!({
 		"id": "hide-one-duty",
@@ -471,8 +529,10 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 	common::replace_policy(&c.f.store, "acme", policy).await;
 	let get = async |path: String| request(&c.app, &c.token, "GET", &path, Value::Null).await;
 	// Act + Assert: a single read.
-	let (status, refused) = get(format!("/api/threads/{hidden_thread}")).await;
-	assert!(status == 403 || status == 404, "{status} {refused}");
+	for denied in [hidden_thread, hidden_card, participant_thread] {
+		let (status, refused) = get(format!("/api/threads/{denied}")).await;
+		assert!(status == 403 || status == 404, "{status} {refused}");
+	}
 	for visible in [origin, shown_thread] {
 		let (status, snapshot) = get(format!("/api/threads/{visible}")).await;
 		assert_eq!(status, 200, "{snapshot}");
@@ -487,6 +547,7 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 		.map(|thread| thread["id"].clone())
 		.collect();
 	assert!(!listed.contains(&json!(hidden_thread)), "{page}");
+	assert!(!listed.contains(&json!(hidden_card)), "{page}");
 	assert!(listed.contains(&json!(shown_thread)), "{page}");
 	assert!(listed.contains(&json!(origin)), "{page}");
 	// `/api/state`, whose owner preload reads the Duty in the same statement.
@@ -499,6 +560,7 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 		.map(|thread| thread["id"].clone())
 		.collect();
 	assert!(!threads.contains(&json!(hidden_thread)), "{state}");
+	assert!(!threads.contains(&json!(hidden_card)), "{state}");
 	assert!(threads.contains(&json!(shown_thread)), "{state}");
 	// The events of the hidden Thread.
 	let (status, events) = get(format!("/api/events?thread_id={hidden_thread}&after=0")).await;
@@ -532,7 +594,13 @@ async fn a_duty_set_back_to_the_default_mode_clears_its_threads_mode(
 	make_due(&c, id).await;
 	let first = pass(&c.f, Utc::now()).await.unwrap();
 	assert_eq!(first.started.len(), 1, "{first:?}");
-	let thread = json!({"id": duty_thread(&c, id).await});
+	let first_card =
+		c.f.store
+			.task(&TEST_FIXTURE, first.started[0])
+			.await
+			.unwrap()
+			.thread_id;
+	let thread = json!({"id":first_card});
 	assert_eq!(thread_mode(&c, &thread).await.as_deref(), Some("dont_ask"));
 	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
 		.bind(first.started[0])
@@ -560,7 +628,14 @@ async fn a_duty_set_back_to_the_default_mode_clears_its_threads_mode(
 	let second = pass(&c.f, Utc::now()).await.unwrap();
 	// Assert: the next tick runs in the person's default, not the old mode.
 	assert_eq!(second.started.len(), 1, "{second:?}");
-	assert_eq!(thread_mode(&c, &thread).await, None);
+	let next_card =
+		c.f.store
+			.task(&TEST_FIXTURE, second.started[0])
+			.await
+			.unwrap()
+			.thread_id;
+	assert_ne!(first_card, next_card);
+	assert_eq!(thread_mode(&c, &json!({"id":next_card})).await, None);
 	c.close().await;
 }
 
@@ -602,7 +677,7 @@ async fn an_agent_registers_for_its_person_and_so_may_a_run_a_duty_started(
 		&c.token,
 		"POST",
 		"/api/threads",
-		json!({"title": "Elsewhere"}),
+		json!({"title":"Elsewhere","request":"A separate Duty","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{other}");
@@ -631,14 +706,7 @@ async fn an_agent_registers_for_its_person_and_so_may_a_run_a_duty_started(
 	// A Run a Duty started may set up Duties too (#1012).
 	let report = pass(&c.f, next_fire_at(&c, id).await).await.unwrap();
 	assert_eq!(report.started.len(), 1, "{report:?}");
-	let scheduled =
-		c.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|candidate| candidate.task_id == report.started[0])
-			.unwrap();
+	let scheduled = entry_run(&c, report.started[0]).await;
 	let mut again = input;
 	again["title"] = json!("Set up by a Duty");
 	let created = agent_tool(&c.f, &scheduled, "call-4", "duty_create", again).await;
@@ -702,10 +770,12 @@ async fn a_refused_start_is_a_failed_tick_with_its_reason_and_is_not_retried(
 	assert_eq!(recorded.len(), 1, "{recorded:?}");
 	assert_eq!(recorded[0].0, "failed");
 	assert!(
-		recorded[0]
-			.1
-			.as_deref()
-			.is_some_and(|reason| reason == aidash_server::Error::Forbidden.to_string()),
+		recorded[0].1.as_deref().is_some_and(|reason| reason
+			== aidash_domain::TaskModelRefusal::TaskModelNotApproved {
+				model: serde_json::from_value(model.clone()).unwrap(),
+				can_approve: true,
+			}
+			.to_string()),
 		"{recorded:?}"
 	);
 	let (next, failures): (chrono::DateTime<Utc>, i32) =
@@ -751,7 +821,7 @@ async fn three_failed_runs_in_a_row_pause_a_duty_and_the_bell_says_so(
 		if round == 0 {
 			// The Duty's mode is its Thread's mode for the Requester.
 			let mode: String = sqlx::query_scalar(
-				"SELECT m.mode FROM identity_thread_approval_modes m JOIN duty_ticks k ON k.thread_id = m.thread_id WHERE k.task_id = $1",
+				"SELECT m.mode FROM identity_thread_approval_modes m JOIN tasks t ON t.thread_id = m.thread_id WHERE t.id = $1",
 			)
 			.bind(task)
 			.fetch_one(c.f.store.pool.fixture_driver())
@@ -2276,13 +2346,20 @@ async fn a_duty_task_works_under_its_procedure_however_it_starts(
 		pinned_brief(&c, manual).await.as_deref(),
 		Some(expected.as_str())
 	);
-	// Every one records its Duty, for Budgets.
-	let marked: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE duty_id = $1")
-		.bind(id)
-		.fetch_one(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	assert_eq!(marked, 3);
+	// The three invocation roots and all three participants share the Duty budget.
+	let mut expected_tasks = Vec::new();
+	for root in [ticked.started[0], event_task, manual] {
+		expected_tasks.push(root);
+		expected_tasks.push(entry_run(&c, root).await.task_id);
+	}
+	expected_tasks.sort();
+	let marked: Vec<Uuid> =
+		sqlx::query_scalar("SELECT id FROM tasks WHERE duty_id = $1 ORDER BY id")
+			.bind(id)
+			.fetch_all(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(marked, expected_tasks);
 	c.close().await;
 }
 
@@ -3208,14 +3285,7 @@ async fn a_hard_limit_on_a_duty_stops_the_duty_its_agent_set_up(
 	make_due(&c, parent).await;
 	let report = pass(&c.f, Utc::now()).await.unwrap();
 	assert_eq!(report.started.len(), 1, "{report:?}");
-	let run =
-		c.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|candidate| candidate.task_id == report.started[0])
-			.unwrap();
+	let run = entry_run(&c, report.started[0]).await;
 	let created = agent_tool(
 		&c.f,
 		&run,
@@ -3302,7 +3372,7 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let start = |selection: Value| json!({"title":"Task Model test","request":"Summarize.","target_kind":"agent","target":target,"task_model":selection});
+	let start = |selection: Value| json!({"request":"Summarize.","task_model":selection});
 	let pending = json!({"id":"task-model-awaiting-approval","version":model.version});
 	for (selection, code) in [
 		(Value::Null, "task_model_required"),
@@ -3328,12 +3398,9 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 			assert!(!body["reasons"].as_array().unwrap().is_empty());
 		}
 	}
-	// An agent with its own model runs that model, so a selection it inherits
-	// or receives is not checked, even one that is not approved.
-	let fixed = json!({"title":"Fixed model","request":"Summarize.","target_kind":"agent",
-		"target":{"id":"research","version":"1.1.0"},"task_model":{"model":pending}});
-	let (status, body) = request(&c.app, &c.token, "POST", "/api/threads", fixed).await;
-	assert_eq!(status, 200, "{body}");
+	// The direct start's fixed-Agent case moved to the saved-Topology path:
+	// a team's Agent runs its own pinned model, while the Thread's Task Model
+	// chooses only the Conductor's model and is always checked.
 	c.policy["policies"].as_array_mut().unwrap().push(json!({
 		"id":"cannot-approve-this-model", "effect":"deny", "subjects":{"ids":["alice"]},
 		"actions":["catalog.approve"], "resources":{"kinds":["registry"],"ids":[
@@ -3413,6 +3480,9 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 			.await
 			.unwrap();
 	assert_eq!(json!(task.task_model), selected);
+	let participant = entry_run(&c, task.id).await.task_id;
+	let assigned = c.f.store.task(&TEST_FIXTURE, participant).await.unwrap();
+	assert_eq!(json!(assigned.task_model), selected);
 	finish_task(&c, task.id).await;
 	let edited = json!({"model":original,"reasoning_effort":"low"});
 	let (status, changed) = request(
@@ -3445,6 +3515,9 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 		),
 		edited
 	);
+	let participant = entry_run(&c, manual).await.task_id;
+	let assigned = c.f.store.task(&TEST_FIXTURE, participant).await.unwrap();
+	assert_eq!(json!(assigned.task_model), edited);
 	c.close().await;
 }
 
@@ -3564,5 +3637,666 @@ async fn revoked_requester_prevents_completed_router_and_watcher_scripts_from_st
 		assert!(event["task_id"].is_null());
 	}
 	assert!(ticks(&c, id).await.is_empty());
+	c.close().await;
+}
+
+// #1274: a Duty's named Scratch Space is checked when it is set, every
+// Task the Duty starts works there, and "default" returns it to the Node's space.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_duty_starts_its_tasks_in_its_named_scratch_space(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange
+	let c = capability_fixture.await;
+	let pool = c.f.store.pool.fixture_driver();
+	let host = thread(&c).await;
+	let node: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")
+		.bind(host)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	let (status, space) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/scratch-spaces",
+		json!({"node":node,"name":"Duty work"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{space}");
+	let space: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
+	let card_space = |card: Uuid| async move {
+		sqlx::query_scalar::<_, Uuid>("SELECT scratch_space_id FROM threads WHERE id = $1")
+			.bind(card)
+			.fetch_one(pool)
+			.await
+			.unwrap()
+	};
+
+	// Act / Assert: a space the Requester may not pick is refused.
+	let mut input = definition("Named space", 3600);
+	input["scratch_space_id"] = json!(Uuid::new_v4());
+	let (status, refused) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/threads/{host}/duties"),
+		input.clone(),
+	)
+	.await;
+	assert_ne!(status, 200, "{refused}");
+
+	// Act / Assert: "Run now" opens its Card in the named space.
+	input["scratch_space_id"] = json!(space);
+	let registered = register(&c, host, input).await;
+	assert_eq!(registered["scratch_space_id"], json!(space));
+	let duty: Uuid = serde_json::from_value(registered["id"].clone()).unwrap();
+	let run_now = || async {
+		let (status, started) = request(
+			&c.app,
+			&c.token,
+			"POST",
+			&format!("/api/duties/{duty}/run-now"),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, 200, "{started}");
+		let card: Uuid = serde_json::from_value(started["thread_id"].clone()).unwrap();
+		let task: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
+		(card, task)
+	};
+	let (card, task) = run_now().await;
+	assert_eq!(card_space(card).await, space);
+	finish_task(&c, task).await;
+
+	// Act / Assert: "default" moves later Tasks back to the Node's space.
+	let (status, changed) = request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&format!("/api/duties/{duty}"),
+		json!({"scratch_space_id":"default"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{changed}");
+	assert!(changed["scratch_space_id"].is_null(), "{changed}");
+	let (card, _) = run_now().await;
+	assert_eq!(
+		card_space(card).await,
+		card_space(duty_thread(&c, duty).await).await
+	);
+	c.close().await;
+}
+
+// #1377: deleting a Duty's named Scratch Space stops the Duty, naming the
+// space, and lists it beforehand; it resumes only once it names a usable space.
+#[rstest::rstest]
+#[tokio::test]
+async fn deleting_a_duty_scratch_space_stops_the_duty_naming_the_space(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange
+	let c = capability_fixture.await;
+	let pool = c.f.store.pool.fixture_driver();
+	let host = thread(&c).await;
+	let node: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")
+		.bind(host)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	let (status, space) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/scratch-spaces",
+		json!({"node":node,"name":"Nightly reports"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{space}");
+	let space: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
+	let mut input = definition("Nightly report", 3600);
+	input["scratch_space_id"] = json!(space);
+	let registered = register(&c, host, input).await;
+	let duty: Uuid = serde_json::from_value(registered["id"].clone()).unwrap();
+
+	// Act / Assert: the delete confirmation's list names the Duty.
+	let (status, listed) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/scratch-spaces/{space}/duties"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{listed}");
+	assert_eq!(listed["total"], 1, "{listed}");
+	assert_eq!(listed["duties"][0]["id"], json!(duty), "{listed}");
+	assert_eq!(listed["duties"][0]["title"], "Nightly report", "{listed}");
+	assert!(listed["next_cursor"].is_null(), "{listed}");
+
+	// Act: delete the space.
+	let (status, deleted) = request(
+		&c.app,
+		&c.token,
+		"DELETE",
+		&format!("/api/scratch-spaces/{space}?confirmed_tasks="),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{deleted}");
+
+	// Assert: the Duty stopped with a reason naming the space.
+	let (status, read) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/duties/{duty}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{read}");
+	assert_eq!(read["duty"]["halt"], "scratch_space_unusable", "{read}");
+	assert_eq!(
+		read["duty"]["halt_reason"], "the Duty's Scratch Space \"Nightly reports\" was deleted",
+		"{read}"
+	);
+
+	// Assert: resuming and "Run now" refuse, naming the space.
+	for (method, path) in [
+		("POST", format!("/api/duties/{duty}/resume")),
+		("POST", format!("/api/duties/{duty}/run-now")),
+	] {
+		let (status, refused) = request(&c.app, &c.token, method, &path, Value::Null).await;
+		assert_ne!(status, 200, "{path}: {refused}");
+		assert!(
+			refused.to_string().contains("Nightly reports"),
+			"{path}: {refused}"
+		);
+	}
+
+	// Act / Assert: moved back to the Node's space, it resumes.
+	let (status, changed) = request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&format!("/api/duties/{duty}"),
+		json!({"scratch_space_id":"default"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{changed}");
+	assert_eq!(changed["halt"], "scratch_space_unusable", "{changed}");
+	let (status, resumed) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{duty}/resume"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{resumed}");
+	assert!(resumed["halt"].is_null(), "{resumed}");
+	c.close().await;
+}
+
+/// #1377 (#1439): registers a Duty naming a new named Scratch Space and returns
+/// both ids. The space is created by the fixture person.
+async fn duty_in_named_space(c: &CoreFixture, name: &str) -> (Uuid, Uuid) {
+	let host = thread(c).await;
+	let node: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")
+		.bind(host)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (status, space) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/scratch-spaces",
+		json!({"node":node,"name":name}),
+	)
+	.await;
+	assert_eq!(status, 200, "{space}");
+	let space: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
+	let mut input = definition(name, 3600);
+	input["scratch_space_id"] = json!(space);
+	let duty = register(c, host, input).await;
+	(serde_json::from_value(duty["id"].clone()).unwrap(), space)
+}
+
+/// Rewrites one Scratch Space row the way an old release or a membership change
+/// would have left it. `set` is the SET clause.
+async fn rewrite_space(c: &CoreFixture, space: Uuid, set: &str) {
+	let mut tx = c.f.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(&format!("UPDATE scratch_spaces SET {set} WHERE id = $1"))
+		.bind(space)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+}
+
+async fn halt_reason(c: &CoreFixture, duty: Uuid) -> Value {
+	let (status, read) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/duties/{duty}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{read}");
+	read["duty"]["halt_reason"].clone()
+}
+
+// #1377 G2: a tick re-checks the named space before it starts work. A
+// Requester who is no longer a member, or a legacy cleared space, stops the
+// Duty naming the space instead of failing every tick.
+#[rstest::rstest]
+#[case::requester_left(
+	"creator = 'bob'",
+	"the Requester is no longer a member of the Duty's Scratch Space \"Tick check\""
+)]
+#[case::legacy_cleared(
+	"state = 'cleared'",
+	"the Duty's Scratch Space \"Tick check\" was cleared and can no longer be used"
+)]
+#[tokio::test]
+async fn a_tick_stops_a_duty_whose_scratch_space_is_no_longer_usable(
+	#[case] change: &str,
+	#[case] reason: &str,
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let (duty, space) = duty_in_named_space(&c, "Tick check").await;
+	rewrite_space(&c, space, change).await;
+	make_due(&c, duty).await;
+
+	let report = pass(&c.f, Utc::now()).await.unwrap();
+
+	assert!(report.started.is_empty(), "{report:?}");
+	assert_eq!(
+		halt(&c, duty).await.as_deref(),
+		Some("scratch_space_unusable")
+	);
+	assert_eq!(halt_reason(&c, duty).await, reason);
+	let recorded = ticks(&c, duty).await;
+	assert_eq!(recorded.len(), 1, "{recorded:?}");
+	assert_eq!(recorded[0].0, "failed");
+	assert_eq!(recorded[0].1.as_deref(), Some(reason));
+	// Stopped for good: a later tick does not fire it again.
+	make_due(&c, duty).await;
+	assert!(pass(&c.f, Utc::now()).await.unwrap().started.is_empty());
+	assert_eq!(ticks(&c, duty).await.len(), 1);
+	c.close().await;
+}
+
+// #1377 G7: a Duty already paused keeps its pause when its space is deleted,
+// and resuming it refuses, naming the space.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_paused_duty_keeps_its_pause_when_its_scratch_space_is_deleted(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let (duty, space) = duty_in_named_space(&c, "Paused space").await;
+	let (status, paused) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{duty}/pause"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{paused}");
+	let before = halt(&c, duty).await;
+	assert_eq!(before.as_deref(), Some("paused"));
+
+	let (status, deleted) = request(
+		&c.app,
+		&c.token,
+		"DELETE",
+		&format!("/api/scratch-spaces/{space}?confirmed_tasks="),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{deleted}");
+
+	assert_eq!(halt(&c, duty).await, before, "the pause keeps its reason");
+	let (status, refused) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{duty}/resume"),
+		Value::Null,
+	)
+	.await;
+	assert_ne!(status, 200, "{refused}");
+	assert!(refused.to_string().contains("Paused space"), "{refused}");
+	c.close().await;
+}
+
+// #1377 G2, G10: an ordinary Clear empties the space and keeps it active, so
+// no Duty naming it stops and its next tick starts.
+#[rstest::rstest]
+#[tokio::test]
+async fn clearing_a_scratch_space_leaves_the_duty_naming_it_running(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let (duty, space) = duty_in_named_space(&c, "Cleared by hand").await;
+
+	let (status, cleared) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/scratch-spaces/{space}/clear"),
+		json!({"confirmed_tasks":[]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{cleared}");
+	assert_eq!(cleared["sent"], true, "{cleared}");
+
+	let state: String = sqlx::query_scalar("SELECT state FROM scratch_spaces WHERE id = $1")
+		.bind(space)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(state, "active");
+	assert_eq!(halt(&c, duty).await, None);
+	make_due(&c, duty).await;
+	assert_eq!(pass(&c.f, Utc::now()).await.unwrap().started.len(), 1);
+	assert_eq!(halt(&c, duty).await, None);
+	c.close().await;
+}
+
+/// Delegates a Task to the fixture Agent and returns the Run it opened.
+async fn delegate(c: &CoreFixture, task: Uuid, version: &str) -> aidash_domain::Run {
+	let (status, result) = common::request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/tasks/{task}/delegate"),
+		json!({
+			"node_id": c.f.config.deployment,
+			"agent": {"id": "research", "version": version}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	c.f.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task)
+		.expect("the delegated Task has a Run")
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_enabled(
+	#[future] capability_fixture: CoreFixture,
+) {
+	use aidash_domain::role_prompts::{Participant, Pinned, Position, Requester};
+	use aidash_server::authorization::{
+		Authorization, identity::Actor, services::execution::testing::start_conducted_handoff,
+	};
+	let c = capability_fixture.await;
+	let origin = thread(&c).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+
+	// 1. Default off: direct Run pins no role_prompt.
+	let direct_off =
+		c.f.store
+			.create_task(
+				&TEST_FIXTURE,
+				origin,
+				&aidash_domain::NewTask {
+					task_model: None,
+					title: "Direct off".into(),
+					description: "Test role prompt off".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: None,
+				},
+				"alice",
+				None,
+			)
+			.await
+			.unwrap();
+	let off_run = delegate(&c, direct_off.id, "1.0.0").await;
+	assert!(off_run.context.role_prompt.is_none());
+
+	// 2. Enabled: Direct Run pins PersonDirect + Direct.
+	c.f.store.set_role_prompts(true);
+	let direct_on =
+		c.f.store
+			.create_task(
+				&TEST_FIXTURE,
+				origin,
+				&aidash_domain::NewTask {
+					task_model: None,
+					title: "Direct on".into(),
+					description: "Test role prompt on".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: None,
+				},
+				"alice",
+				None,
+			)
+			.await
+			.unwrap();
+	let on_run = delegate(&c, direct_on.id, "1.0.0").await;
+	assert_eq!(
+		on_run.context.role_prompt,
+		Some(Pinned::new(Requester::PersonDirect, Position::Direct))
+	);
+
+	// 3. Enabled: Duty Run pins Requester::Duty + Position::Conductor (and entry Participant).
+	let duty = register(&c, origin, definition("Role prompt duty", 604_800)).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let report = pass(&c.f, next_fire_at(&c, id).await).await.unwrap();
+	assert_eq!(report.started.len(), 1, "{report:?}");
+	let duty_conductor = c
+		.f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| {
+			run.task_id == report.started[0] && run.agent_id == aidash_domain::tool::conductor::ID
+		})
+		.expect("duty conductor run");
+	assert_eq!(
+		duty_conductor.context.role_prompt,
+		Some(Pinned::new(Requester::Duty, Position::Conductor))
+	);
+	let duty_entry = entry_run(&c, report.started[0]).await;
+	// The handoff work Task inherits the Duty origin. Its seat position is
+	// pinned on the Conductor's member Task by `participant_position`.
+	assert_eq!(
+		duty_entry
+			.context
+			.role_prompt
+			.as_ref()
+			.map(|prompt| prompt.requester()),
+		Some(Requester::Duty)
+	);
+
+	// 4. Enabled: Conducted Board team pins Conductor, board-moderator, and non-moderator board-participant.
+	let board_id = format!("board-team-{}", Uuid::new_v4().simple());
+	let board_doc = json!({
+		"participants":[
+			{"id":"lead","agent":"research@1.0.0","why":"Lead"},
+			{"id":"member","agent":"research@1.0.0","why":"Contributor"},
+			{"id":"final","agent":"research@1.0.0","why":"Exit"}
+		],
+		// The moderator receives hand-overs; as an Exit Point it can return
+		// them, which the Carriers rule requires.
+		"shape":{
+			"board":{
+				"members":["lead","member","final"],
+				"wake":{"moderator":"lead"}
+			},
+			"why":"Three-member board"
+		},
+		"threads":[{
+			"id":"board",
+			"participants":["final","lead","member"],
+			"writers":["final","lead","member"],
+			"ask":[["final","lead"],["final","member"],["lead","final"],["lead","member"],["member","final"],["member","lead"]],
+			"pass":[],
+			"wake":{"moderator":"lead"},
+			"why":"Lead moderates the board"
+		}],
+		"entry_points":["lead"],
+		"exit_points":["lead","final"],
+		"why_entry_exit":"Lead opens and closes, Final also closes"
+	});
+	c.f.registry
+		.register(
+			&tenant,
+			serde_json::from_value(json!({
+				"id": board_id, "version": "1.0.0", "kind": "topology",
+				"name": {"en": "Board team"}, "description": {"en": "Board team"},
+				"config": board_doc
+			}))
+			.unwrap(),
+		)
+		.await
+		.unwrap();
+	let board_ref = aidash_domain::registry::EntityRef {
+		id: board_id.clone(),
+		version: "1.0.0".into(),
+	};
+	aidash_server::authorization::Authorization {
+		pool: c.f.store.pool.clone(),
+	}
+	.set_catalog(
+		"acme",
+		&aidash_domain::nodes::NodeName::derived("acme"),
+		&board_ref,
+		0,
+		true,
+		"deployment_administrator",
+	)
+	.await
+	.unwrap();
+	let Actor::Subject(identity) = (Authorization {
+		pool: c.f.store.pool.clone(),
+	})
+	.authenticate(&c.token)
+	.await
+	.unwrap() else {
+		panic!("fixture subject credential");
+	};
+	let handoff = start_conducted_handoff(
+		&c.f,
+		&identity,
+		"Board role prompt",
+		"Run board team",
+		"Verify board role prompts.",
+		&board_ref,
+		Some(aidash_domain::TaskModel {
+			model: aidash_domain::registry::EntityRef {
+				id: "model".into(),
+				version: "1.0.0".into(),
+			},
+			reasoning_effort: None,
+		}),
+		None,
+	)
+	.await
+	.unwrap();
+	let conductor =
+		c.f.store
+			.run(&TEST_FIXTURE, handoff.conductor_run.id)
+			.await
+			.unwrap();
+	assert_eq!(
+		conductor.context.role_prompt,
+		Some(Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Conductor
+		))
+	);
+	let topology_json: Value = sqlx::query_scalar("SELECT topology FROM threads WHERE id = $1")
+		.bind(handoff.thread.id)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let members = topology_json["runtime"]["members"].as_object().unwrap();
+	let member_run_id =
+		|name: &str| -> Uuid { serde_json::from_value(members[name]["run"].clone()).unwrap() };
+	let lead_run =
+		c.f.store
+			.run(&TEST_FIXTURE, member_run_id("lead"))
+			.await
+			.unwrap();
+	assert_eq!(
+		lead_run.context.role_prompt,
+		Some(Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Participant(Participant {
+				entry: true,
+				exit: true,
+				moderator: true,
+				board: false,
+			})
+		))
+	);
+	let member_run =
+		c.f.store
+			.run(&TEST_FIXTURE, member_run_id("member"))
+			.await
+			.unwrap();
+	assert_eq!(
+		member_run.context.role_prompt,
+		Some(Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Participant(Participant {
+				entry: false,
+				exit: false,
+				moderator: false,
+				board: true,
+			})
+		))
+	);
+	assert!(
+		member_run
+			.context
+			.role_prompt
+			.as_ref()
+			.unwrap()
+			.text()
+			.contains("participating on a board")
+	);
+	let final_run =
+		c.f.store
+			.run(&TEST_FIXTURE, member_run_id("final"))
+			.await
+			.unwrap();
+	assert_eq!(
+		final_run.context.role_prompt,
+		Some(Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Participant(Participant {
+				entry: false,
+				exit: true,
+				moderator: false,
+				board: true,
+			})
+		))
+	);
+
 	c.close().await;
 }

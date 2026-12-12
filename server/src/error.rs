@@ -56,7 +56,7 @@ pub enum Error {
 	#[error("QUEUE_LIMIT")]
 	QueueLimit,
 	#[error("Waiting for Task Pod capacity")]
-	TaskPodCapacityPending,
+	TaskPodCapacityPending(aidash_application::CapacityPending),
 	/// Someone else decided the approval first (ADR 0135); 409 naming who and how.
 	#[error("APPROVAL_ALREADY_DECIDED")]
 	ApprovalDecided {
@@ -77,6 +77,8 @@ pub enum Error {
 	CredentialUnauthorized(CredentialReason),
 	#[error("forbidden")]
 	Forbidden,
+	#[error("SCRATCH_ACCESS_DENIED: {0}")]
+	ScratchAccessDenied(&'static str),
 	#[error("forbidden")]
 	CredentialForbidden(CredentialReason),
 	/// A tool call the Run's authority refused; the API answers it like [`Error::Forbidden`].
@@ -116,13 +118,11 @@ pub enum Error {
 	#[error(transparent)]
 	DependencyWait(aidash_application::recovery::DependencyWait),
 	#[error(transparent)]
+	ProviderThrottle(aidash_application::recovery::ProviderThrottle),
+	#[error(transparent)]
 	PodOutage(aidash_application::ports::capabilities::execution_pod::PodOutage),
 	#[error(transparent)]
 	RunnerTimeout(aidash_application::ports::capabilities::execution_pod::RunnerTimeout),
-	/// A Runner call failed and the caller needs the typed cause, for example to
-	/// pin a Stint Rebase instead of retrying it. Anywhere else it reads as [`Error::External`].
-	#[error(transparent)]
-	Runner(aidash_application::ports::capabilities::execution_pod::ExecutionPodError),
 	#[error(transparent)]
 	McpListing(aidash_application::ports::tools::ListFailure),
 	#[error(transparent)]
@@ -147,6 +147,12 @@ pub enum Error {
 	StaleInference,
 	#[error("semantic backend unavailable or invalid; inspect index status and retry")]
 	SemanticUnavailable,
+	/// See [`aidash_application::Error::ProviderUnbound`]. Tools see code
+	/// `PROVIDER_UNAVAILABLE` and `retryable: false`.
+	#[error(
+		"PROVIDER_UNAVAILABLE: the Tenant has no Provider Credential bound for provider {provider}, so this Run cannot use it; this is not an access problem and retrying will not help"
+	)]
+	ProviderUnbound { provider: String },
 	#[error("native memory is closed until its last write is reconciled; it reopens by itself")]
 	MemoryClosed,
 	#[error("{message}")]
@@ -161,8 +167,23 @@ pub enum Error {
 	ContextOverflow,
 	#[error("Kubernetes observations unavailable; check service account and API connectivity")]
 	OrchestrationUnavailable,
+	/// A call to an outside service failed (ADR 0196); see
+	/// [`aidash_application::Error::Upstream`].
+	#[error(transparent)]
+	Upstream(Box<aidash_application::upstream::UpstreamFailure>),
+	/// An invariant this process relies on broke.
 	#[error("{0}")]
-	External(String),
+	Internal(String),
+	/// Another transaction holds the Run row during an activation claim.
+	#[error("Run row lock contended")]
+	RunLockContended,
+	/// A local dependency this process needs is not available.
+	#[error("{0}")]
+	Unavailable(String),
+	/// A Runner refusal with the call it answered (#1428): handled like
+	/// [`Error::Upstream`], logged with its route, Task and generations.
+	#[error(transparent)]
+	Runner(Box<aidash_application::ports::capabilities::execution_pod::RunnerRefusal>),
 	/// The configured Secret Store does not support MCP OAuth Connections.
 	#[error("connection_unavailable")]
 	ConnectionStoreUnavailable,
@@ -246,9 +267,9 @@ impl Error {
 				tracing::debug!(reason = s, "request conflicts with current state");
 				(StatusCode::CONFLICT, s.clone())
 			}
-			Self::TaskPodCapacityPending => (
+			Self::TaskPodCapacityPending(pending) => (
 				StatusCode::SERVICE_UNAVAILABLE,
-				"TASK_POD_CAPACITY_PENDING".into(),
+				format!("TASK_POD_CAPACITY_PENDING: {}", pending.reason),
 			),
 			Self::QueueLimit | Self::ApprovalDecided { .. } => {
 				(StatusCode::CONFLICT, self.to_string())
@@ -260,6 +281,7 @@ impl Error {
 				(StatusCode::UNAUTHORIZED, "unauthorized".into())
 			}
 			Self::Connection(cause) => (StatusCode::CONFLICT, cause.code().into()),
+			Self::ScratchAccessDenied(_) => (StatusCode::FORBIDDEN, self.to_string()),
 			Self::Forbidden
 			| Self::CredentialForbidden(_)
 			| Self::AuthorityRefused(_)
@@ -281,6 +303,10 @@ impl Error {
 				},
 				self.to_string(),
 			),
+			Self::ProviderThrottle(throttle) => (
+				StatusCode::from_u16(throttle.status).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
+				self.to_string(),
+			),
 			Self::DependencyWait(_)
 			| Self::MediaDecoderBusy
 			| Self::PodOutage(_)
@@ -296,6 +322,7 @@ impl Error {
 			| Self::SemanticUnavailable
 			| Self::MemoryClosed
 			| Self::OrchestrationUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
+			Self::ProviderUnbound { .. } => (StatusCode::CONFLICT, self.to_string()),
 			Self::BudgetExhausted { .. } => (StatusCode::PAYMENT_REQUIRED, self.to_string()),
 			Self::RemoteSemantic(reason) => (
 				if reason.transient() || matches!(reason, crate::semantic::remote::Failure::Pending)
@@ -390,6 +417,25 @@ impl Error {
 				(
 					StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::BAD_REQUEST),
 					"invalid request".into(),
+				)
+			}
+			Self::Upstream(failure) => {
+				tracing::error!(
+					error = %failure,
+					service = %failure.service,
+					operation = failure.operation,
+					"request failed"
+				);
+				(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"operation failed; see server logs".into(),
+				)
+			}
+			Self::Runner(refusal) => {
+				tracing::error!(error = %refusal, call = ?refusal.call, "request failed");
+				(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"operation failed; see server logs".into(),
 				)
 			}
 			_ => {
@@ -635,7 +681,12 @@ mod tests;
 impl From<reqwest::Error> for Error {
 	fn from(e: reqwest::Error) -> Self {
 		// URLs can contain credentials; provider response bodies are never exposed.
-		Self::External(e.without_url().to_string())
+		// A URL can carry credentials; the source keeps none.
+		Self::upstream(
+			aidash_application::upstream::Service::Web,
+			"send HTTP request",
+			e.without_url(),
+		)
 	}
 }
 
@@ -659,7 +710,9 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Json(error) => Self::Json(error),
 			ApplicationError::Invalid(message) => Self::Invalid(message),
 			ApplicationError::Conflict(message) => Self::Conflict(message),
-			ApplicationError::TaskPodCapacityPending => Self::TaskPodCapacityPending,
+			ApplicationError::TaskPodCapacityPending(pending) => {
+				Self::TaskPodCapacityPending(pending)
+			}
 			ApplicationError::QueueLimit => Self::QueueLimit,
 			ApplicationError::ApprovalDecided {
 				decided_by,
@@ -675,6 +728,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Refused(code) => Self::Refused(code),
 			ApplicationError::Unauthorized => Self::Unauthorized,
 			ApplicationError::Forbidden => Self::Forbidden,
+			ApplicationError::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			ApplicationError::IdentityDisabled => {
 				Self::CredentialForbidden(CredentialReason::IdentityDisabled)
 			}
@@ -684,7 +738,10 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::RemoteExecutionRefused(reason) => {
 				Self::RemoteExecutionRefused(reason)
 			}
-			ApplicationError::External(message) => Self::External(message),
+			ApplicationError::Upstream(failure) => Self::Upstream(failure),
+			ApplicationError::Internal(message) => Self::Internal(message),
+			ApplicationError::Unavailable(message) => Self::Unavailable(message),
+			ApplicationError::Runner(refusal) => Self::Runner(refusal),
 			ApplicationError::ConnectionStoreUnavailable => Self::ConnectionStoreUnavailable,
 			ApplicationError::ToolNotDelivered {
 				message,
@@ -696,9 +753,11 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::NodeUnreachable { node, after_effect } => {
 				Self::NodeUnreachable { node, after_effect }
 			}
-			ApplicationError::ToolServiceStatus { status, .. } => {
-				Self::External(format!("tool service returned HTTP {status}"))
-			}
+			error @ ApplicationError::ToolServiceStatus { .. } => Self::upstream(
+				aidash_application::upstream::Service::Mcp,
+				"call tool",
+				error,
+			),
 			ApplicationError::ToolRetry {
 				message,
 				count,
@@ -726,6 +785,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::DeciderOutage => Self::DeciderOutage,
 			ApplicationError::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
 			ApplicationError::SemanticUnavailable => Self::SemanticUnavailable,
+			ApplicationError::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
 			ApplicationError::MemoryClosed => Self::MemoryClosed,
 			ApplicationError::BudgetExhausted { stop, message } => {
 				Self::BudgetExhausted { stop, message }
@@ -741,10 +801,14 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::TransactionPending => Self::TransactionPending,
 			ApplicationError::VisibilityChanged => Self::StaleInference,
 			ApplicationError::PolicyBusy { retry_after } => Self::PolicyBusy { retry_after },
-			ApplicationError::RunLockContended => Self::External("Run row lock contended".into()),
+			ApplicationError::RunLockContended => Self::RunLockContended,
 			// The broker fault keeps its generic Deployment Administrator message and correlation.
 			error @ (ApplicationError::BrokerUnavailable { .. }
-			| ApplicationError::BrokerRejected { .. }) => Self::External(error.to_string()),
+			| ApplicationError::BrokerRejected { .. }) => Self::upstream(
+				aidash_application::upstream::Service::Broker,
+				"serve Tenant Secret",
+				error,
+			),
 			ApplicationError::Port(error)
 				if error.is::<aidash_application::recovery::ProviderBackoff>() =>
 			{
@@ -755,6 +819,11 @@ impl From<aidash_application::Error> for Error {
 					status: backoff.status,
 					reason: "Provider requested a delayed retry".into(),
 				}
+			}
+			ApplicationError::Port(error)
+				if error.is::<aidash_application::recovery::ProviderThrottle>() =>
+			{
+				Self::ProviderThrottle(*error.downcast().expect("checked ProviderThrottle type"))
 			}
 			ApplicationError::Port(error)
 				if error.is::<aidash_application::recovery::DependencyWait>() =>
@@ -797,9 +866,63 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Port(error) | ApplicationError::TemporaryDatabase(error) => {
 				match error.downcast::<Self>() {
 					Ok(error) => *error,
-					Err(error) => Self::External(error.to_string()),
+					Err(error) => Self::Unavailable(error.to_string()),
 				}
 			}
+		}
+	}
+}
+
+/// A Runner refusal stays typed; a transport failure keeps its own error.
+impl From<aidash_application::ports::capabilities::execution_pod::ExecutionPodError> for Error {
+	fn from(
+		error: aidash_application::ports::capabilities::execution_pod::ExecutionPodError,
+	) -> Self {
+		aidash_application::Error::from(error).into()
+	}
+}
+
+impl Error {
+	/// An outside call failed, a Runner refused, or a local failure occurred
+	/// that callers retrying outside failures treat the same way (ADR 0196).
+	pub(crate) fn is_external(&self) -> bool {
+		matches!(
+			self,
+			Self::Upstream(_)
+				| Self::Internal(_)
+				| Self::Unavailable(_)
+				| Self::RunLockContended
+				| Self::Runner(_)
+		)
+	}
+
+	/// The text of a failure that was once `External(String)`; see
+	/// [`aidash_application::Error::flattened_text`].
+	pub(crate) fn flattened_text(&self) -> Option<String> {
+		match self {
+			Self::Upstream(failure) => Some(failure.to_string()),
+			Self::Internal(message) | Self::Unavailable(message) => Some(message.clone()),
+			Self::RunLockContended => Some(self.to_string()),
+			_ => None,
+		}
+	}
+
+	/// A failed call to an outside service, keeping its source (ADR 0196).
+	pub(crate) fn upstream(
+		service: aidash_application::upstream::Service,
+		operation: &'static str,
+		source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+	) -> Self {
+		Self::Upstream(Box::new(
+			aidash_application::upstream::UpstreamFailure::new(service, operation, source),
+		))
+	}
+
+	/// What makes two failures "the same" for repeated-warning suppression.
+	pub(crate) fn repeat_key(&self) -> String {
+		match self {
+			Self::Runner(refusal) => refusal.repeat_key(),
+			error => error.to_string().chars().take(160).collect(),
 		}
 	}
 }
@@ -815,7 +938,7 @@ impl From<Error> for aidash_application::Error {
 			}
 			Error::Conflict(message) => Self::Conflict(message),
 			Error::QueueLimit => Self::QueueLimit,
-			Error::TaskPodCapacityPending => Self::TaskPodCapacityPending,
+			Error::TaskPodCapacityPending(pending) => Self::TaskPodCapacityPending(pending),
 			Error::ApprovalDecided {
 				decided_by,
 				outcome,
@@ -828,6 +951,7 @@ impl From<Error> for aidash_application::Error {
 			Error::Unprocessable(message) => Self::Unprocessable(message),
 			Error::FederationDisabled => Self::FederationDisabled,
 			Error::Forbidden => Self::Forbidden,
+			Error::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			// The reason is for the HTTP caller; work refused by a credential pauses
 			// like any other refused authority (ADR 0131).
 			Error::CredentialForbidden(_) => Self::Forbidden,
@@ -850,11 +974,15 @@ impl From<Error> for aidash_application::Error {
 			Error::RemoteExecutionRefused(reason) => Self::RemoteExecutionRefused(reason),
 			Error::Refused(code) => Self::Refused(code),
 			Error::Unauthorized => Self::Unauthorized,
-			Error::External(message) => Self::External(message),
+			Error::Upstream(failure) => Self::Upstream(failure),
+			Error::Internal(message) => Self::Internal(message),
+			Error::Unavailable(message) => Self::Unavailable(message),
+			Error::RunLockContended => Self::RunLockContended,
+			Error::Runner(refusal) => Self::Runner(refusal),
+			Error::ProviderThrottle(error) => Self::Port(Box::new(error)),
 			Error::DependencyWait(error) => Self::Port(Box::new(error)),
 			Error::PodOutage(error) => Self::Port(Box::new(error)),
 			Error::RunnerTimeout(error) => Self::Port(Box::new(error)),
-			Error::Runner(error) => Self::External(error.to_string()),
 			Error::McpListing(error) => error.into(),
 			Error::McpSessionMemoryShort(error) => Self::Port(Box::new(error)),
 			Error::Json(error) => Self::Json(error),
@@ -867,6 +995,7 @@ impl From<Error> for aidash_application::Error {
 				Self::MediaRouteUnavailable { model, candidates }
 			}
 			Error::SemanticUnavailable => Self::SemanticUnavailable,
+			Error::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
 			Error::MemoryClosed => Self::MemoryClosed,
 			Error::BudgetExhausted { stop, message } => Self::BudgetExhausted { stop, message },
 			Error::IdentityStatusUnavailable => Self::IdentityStatusUnavailable,

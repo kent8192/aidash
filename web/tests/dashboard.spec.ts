@@ -3,7 +3,7 @@ import {
   installBearerDashboard,
   selectDashboardLanguage,
 } from "./auth-fixture";
-import { acceptanceSubject } from "./tenant-fixture";
+import { acceptanceSubject, defaultNode } from "./tenant-fixture";
 
 test.beforeEach(async ({ page }) => {
   await installBearerDashboard(page, "acceptance-access-token");
@@ -96,17 +96,10 @@ test(
     await expect(
       page.getByRole("button", { name: "新しい依頼", exact: true }),
     ).toBeVisible();
-    await page.goto("/graph");
-    await page
-      .getByLabel("グラフの視点", { exact: true })
-      .selectOption("neighborhood");
-    // Node topology draws the Tenant's own agents and tasks, so it belongs to
-    // the Tenant subject, not the Deployment Administrator (#599).
-    await page
-      .getByRole("button", { name: "ノード構成と通信", exact: true })
-      .click();
-    await expect(page.locator(".mesh-canvas svg > g")).toHaveCount(1);
-    await expect(page.locator(".collab-run-grid button")).not.toHaveCount(0);
+    await page.goto("/kanban");
+    await expect(
+      page.getByRole("heading", { name: "カンバン", exact: true }),
+    ).toBeVisible();
     for (const view of ["agents", "registry", "marketplace", "node"]) {
       await page.goto(`/settings?view=${view}`);
       await expect(page.locator(".collab-settings-select select")).toHaveValue(
@@ -154,11 +147,14 @@ test("creates a thread and task and receives live assignment changes", async ({
   await page.goto("/collaboration");
   await page.getByRole("button", { name: "設定", exact: true }).click();
   await page.getByRole("button", { name: "準備用チャンネル" }).click();
-  // A prepared channel is a Thread with a title alone (#1008).
   await page
     .getByRole("dialog")
     .getByLabel("タイトル", { exact: true })
     .fill(name);
+  await page
+    .getByRole("dialog")
+    .getByLabel("依頼", { exact: true })
+    .fill("Prepare the browser workflow");
   await page
     .getByRole("dialog")
     .getByRole("button", { name: "作成", exact: true })
@@ -182,6 +178,10 @@ test("creates a thread and task and receives live assignment changes", async ({
     .getByRole("dialog")
     .getByLabel("説明", { exact: true })
     .fill("Research the browser workflow");
+  await page
+    .getByRole("dialog")
+    .getByLabel("親タスク", { exact: true })
+    .selectOption({ label: name });
   await page
     .getByRole("dialog")
     .getByLabel("タスクの要件", { exact: true })
@@ -251,9 +251,15 @@ test("preserves a draft after a failed message request and clears it after succe
   });
   // The draft needs a Thread of its own: an empty Tenant opens the Thread
   // dashboard, which has no composer.
+  const node = await defaultNode(page.request, subject.token, subject.tenant);
   const opened = await page.request.post("/api/threads", {
     headers: { authorization: `Bearer ${subject.token}` },
-    data: { title: `Draft ${Date.now()}` },
+    data: {
+      title: `Draft ${Date.now()}`,
+      request: "Open a composer",
+      target_kind: "node",
+      target: { id: node.name, version: "1" },
+    },
   });
   expect(opened.status(), await opened.text()).toBe(200);
   const thread = await opened.json();
@@ -291,10 +297,15 @@ test("creates task dependencies and a parent through the dashboard", async ({
   });
   const headers = { authorization: `Bearer ${subject.token}` };
   const name = `Relationships ${Date.now()}`;
-  // A Thread opened without a target takes a title alone (#1008).
+  const node = await defaultNode(page.request, subject.token, subject.tenant);
   const opened = await page.request.post("/api/threads", {
     headers,
-    data: { title: name },
+    data: {
+      title: name,
+      request: "Prepare related tasks",
+      target_kind: "node",
+      target: { id: node.name, version: "1" },
+    },
   });
   expect(opened.status(), await opened.text()).toBe(200);
   const thread = await opened.json();
@@ -309,7 +320,7 @@ test("creates task dependencies and a parent through the dashboard", async ({
           description: title,
           requirements: {},
           dependencies: [],
-          parent_id: null,
+          parent_id: thread.task.id,
         },
       },
     );

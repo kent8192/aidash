@@ -6,6 +6,7 @@ use crate::{
 		marketplace::models::{InstalledPackage, InstalledRevision},
 	},
 };
+use aidash_domain::registry::bindings::builtin_agents::optional_tool;
 use aidash_domain::{
 	marketplace::{Installation, Revision, definitions::key},
 	registry::Projection,
@@ -377,12 +378,7 @@ async fn authorized_mode(
 		};
 		let reference = definition.identity.local();
 		let serial = access.decision_serial;
-		let current = if aidash_application::registry::system::configurator::sandbox_operation(
-			&snapshot.agent,
-			&definition.identity,
-		)
-		.is_some()
-		{
+		let current = if optional_tool(&snapshot.agent, &definition.identity) {
 			// Pin readable metadata before the first Catalog Approval. Dispatch
 			// still requires the ordinary approval on each use.
 			crate::authorization::catalog::readable(access, &reference).await
@@ -479,9 +475,10 @@ pub(crate) async fn system_definition(
 	.await?;
 	let entry: aidash_domain::registry::Entry = serde_json::from_value(saved.metadata.0)?;
 	if !expected.contains(&entry) {
-		return Err(crate::Error::Conflict(
-			"system declaration bytes changed".into(),
-		));
+		return Err(crate::Error::Conflict(format!(
+			"system declaration bytes changed for {}@{}",
+			reference.id, reference.version
+		)));
 	}
 	Ok(entry)
 }

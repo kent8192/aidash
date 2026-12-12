@@ -230,7 +230,7 @@ pub async fn review(
 				.map(|d| (d.id.clone(), d.version.clone()))
 				.collect::<Vec<_>>(),
 		);
-		let needs_approval = !system::is_builtin(&entry);
+		let needs_approval = !system::approval_exempt(&entry);
 		let readable = scope.can_read(&entry).await?;
 		if !readable && needs_approval && key != (root.id.clone(), root.version.clone()) {
 			hidden += 1;
@@ -259,7 +259,7 @@ pub async fn review(
 	// hidden ones, so a client cannot hide a change behind a shorter set.
 	let mut digest_parts = vec![];
 	for (key, entry) in &entries {
-		if !system::is_builtin(entry) {
+		if !system::approval_exempt(entry) {
 			digest_parts.push(format!(
 				"{}@{}:{}",
 				key.0,
@@ -313,7 +313,7 @@ pub async fn review(
 		.collect();
 	let mut items = vec![];
 	for (key, entry) in &entries {
-		if system::is_builtin(entry) {
+		if system::approval_exempt(entry) {
 			continue;
 		}
 		if !readability.get(key).copied().unwrap_or(false)
@@ -394,7 +394,7 @@ pub async fn review(
 	// only be approved where all of its prerequisites are (or can become) ready.
 	let mut limits: BTreeMap<_, _> = entries
 		.iter()
-		.filter(|(_, e)| system::is_builtin(e))
+		.filter(|(_, e)| system::approval_exempt(e))
 		.map(|(key, _)| (key.clone(), Some(ApprovalScope::Deployment)))
 		.collect();
 	for item in &items {

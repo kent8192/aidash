@@ -95,10 +95,10 @@ async fn admit(
 	tool: Option<&str>,
 	users: &[EntityRef],
 ) -> Result<Entry> {
-	if scope.inherited_lease()
-		&& !scope.approved(reference)
-		&& !crate::registry::system::builtin_reference(reference)
-	{
+	use crate::registry::system::{can_admit_without_catalog_approval, may_have_implicit_approval};
+
+	let requires_implicit_approval = scope.inherited_lease() && !scope.approved(reference);
+	if requires_implicit_approval && !may_have_implicit_approval(reference) {
 		return Err(catalog_refusal(action));
 	}
 	// A cache hit already holds the distribution lock taken by its first
@@ -126,10 +126,14 @@ async fn admit(
 	// The distribution, catalog and policy locks taken by the first admission keep it
 	// current for the rest of the scope's transaction; repeating it re-proves nothing.
 	if let Some(entry) = scope.admitted(reference, action) {
+		if requires_implicit_approval && !can_admit_without_catalog_approval(&entry) {
+			return Err(catalog_refusal(action));
+		}
 		scope.remember(reference);
 		return Ok(entry);
 	}
-	let entry = current_definition(scope, reference, action, tool).await?;
+	let entry =
+		current_definition(scope, reference, action, tool, requires_implicit_approval).await?;
 	scope.remember(reference);
 	scope.admit(reference, action, &entry);
 	Ok(entry)
@@ -141,6 +145,7 @@ async fn current_definition(
 	reference: &EntityRef,
 	action: &str,
 	tool: Option<&str>,
+	requires_implicit_approval: bool,
 ) -> Result<Entry> {
 	let document = match scope.document(reference).await? {
 		Some(document) => document,
@@ -156,6 +161,11 @@ async fn current_definition(
 		None => return Err(catalog_refusal(action)),
 	};
 	let entry: Entry = serde_json::from_value(document)?;
+	if requires_implicit_approval
+		&& !crate::registry::system::can_admit_without_catalog_approval(&entry)
+	{
+		return Err(catalog_refusal(action));
+	}
 	if let Some(projection) = &entry.installation
 		&& (projection.contract != 1 || projection.tenant != scope.tenant())
 	{
@@ -197,7 +207,7 @@ pub async fn list(scope: &mut dyn CatalogScope, search: &Search) -> Result<Vec<E
 		let direct_user = scope.direct_user(&reference);
 		if (!scope.inherited_lease()
 			|| scope.approved(&reference)
-			|| crate::registry::system::is_builtin(&entry))
+			|| crate::registry::system::can_admit_without_catalog_approval(&entry))
 			&& scope.permits_restriction(&reference, &direct_user).await?
 			&& scope.active(&entry).await?
 			&& search.matches(&entry)

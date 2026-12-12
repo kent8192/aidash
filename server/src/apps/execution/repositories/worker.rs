@@ -466,7 +466,9 @@ const MEMORY: &str = "Native memory";
 pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 	match error {
 		NativeError::QueueLimit => ExecutionFailure::QueueLimit,
-		NativeError::TaskPodCapacityPending => ExecutionFailure::TaskPodCapacityPending,
+		NativeError::TaskPodCapacityPending(pending) => {
+			ExecutionFailure::TaskPodCapacityPending(pending.clone())
+		}
 		// A local embedding or vector outage is typed `Unavailable` where it
 		// occurs, so it retries and pauses like a Home one. `SemanticUnavailable`
 		// also reports invariant and allowance violations, which never retry.
@@ -532,6 +534,8 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			}
 		},
 		NativeError::MemoryClosed => ExecutionFailure::ServiceOutage(MEMORY.into()),
+		// A missing binding at admission does not heal while the Run waits.
+		NativeError::ProviderUnbound { .. } => ExecutionFailure::Other(error.to_string()),
 		NativeError::BudgetExhausted { stop, message } => ExecutionFailure::Budget {
 			stop: *stop,
 			message: message.clone(),
@@ -546,6 +550,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			aidash_domain::context::recovery::Failure::OverflowRetriesExhausted,
 		),
 		NativeError::Forbidden
+		| NativeError::ScratchAccessDenied(_)
 		| NativeError::Unauthorized
 		| NativeError::CredentialForbidden(_) => {
 			ExecutionFailure::Authority(AuthorityFailure::Denied(None))
@@ -575,13 +580,21 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			count: *count,
 			retry_after: *retry_after,
 		},
-		NativeError::External(_) | NativeError::Runner(_) | NativeError::InferenceStalled => {
-			ExecutionFailure::Inference {
-				transport: true,
-				status: None,
-				message: error.to_string(),
-			}
-		}
+		NativeError::Upstream(_)
+		| NativeError::Internal(_)
+		| NativeError::Unavailable(_)
+		| NativeError::RunLockContended
+		| NativeError::Runner(_)
+		| NativeError::InferenceStalled => ExecutionFailure::Inference {
+			transport: true,
+			status: None,
+			message: error.to_string(),
+		},
+		NativeError::ProviderThrottle(throttle) => ExecutionFailure::Throttle {
+			status: throttle.status,
+			retry_after: throttle.retry_after,
+			message: error.to_string(),
+		},
 		NativeError::ProviderRejected { status, .. } => ExecutionFailure::Inference {
 			transport: false,
 			status: Some(*status),

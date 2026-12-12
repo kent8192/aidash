@@ -183,6 +183,49 @@ async fn thread_wait_selects_input_or_a_coalesced_task_event(
 	);
 }
 
+/// #1418 decision 4: only an event that can end a team wait makes the Run due; other
+/// thread events do not.
+#[rstest]
+#[case::member_step_only(Some(2), None, 300)]
+#[case::team_event(Some(2), Some(5), 5)]
+#[tokio::test]
+async fn a_team_wait_is_due_only_for_events_that_can_end_it(
+	now: DateTime<Utc>,
+	repository: Repository,
+	#[case] thread_event_in: Option<i64>,
+	#[case] team_event_in: Option<i64>,
+	#[case] expected_in: i64,
+) {
+	let mut row = raw(now);
+	row.metadata.phase = RunPhase::Waiting;
+	let recovery = aidash_domain::run_state::RecoveryState {
+		team_wait: true,
+		team_tasks: vec![Uuid::from_u128(9)],
+		..Default::default()
+	};
+	row.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::TaskWait {
+			wake_at: now + chrono::Duration::minutes(5),
+			cursor: 4,
+			resume: aidash_domain::ResumeState::ToolCall(Box::default()),
+		})),
+		&recovery,
+	)
+	.unwrap();
+	*repository.0.thread_event.lock().unwrap() =
+		thread_event_in.map(|seconds| now + chrono::Duration::seconds(seconds));
+	*repository.0.team_event.lock().unwrap() =
+		team_event_in.map(|seconds| now + chrono::Duration::seconds(seconds));
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+	let due = due(&mut scope, &row, now, repository.node_id())
+		.await
+		.unwrap();
+	assert_eq!(due, Some(now + chrono::Duration::seconds(expected_in)));
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_thread_wait_on_a_remote_home_is_polled_without_waiting_for_the_ceiling(
@@ -376,6 +419,7 @@ struct State {
 	input: AtomicBool,
 	operation_done: AtomicBool,
 	thread_event: Mutex<Option<DateTime<Utc>>>,
+	team_event: Mutex<Option<DateTime<Utc>>>,
 	dependencies: AtomicBool,
 	claimable: AtomicBool,
 	repairable: AtomicBool,
@@ -421,6 +465,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 		input: AtomicBool::new(false),
 		operation_done: AtomicBool::new(false),
 		thread_event: Mutex::new(None),
+		team_event: Mutex::new(None),
 		dependencies: AtomicBool::new(false),
 		claimable: AtomicBool::new(true),
 		repairable: AtomicBool::new(true),
@@ -493,6 +538,14 @@ impl SchedulingScope for Scope {
 	}
 	async fn thread_event_after(&mut self, _: Uuid, _: i64) -> Result<Option<DateTime<Utc>>> {
 		Ok(*self.state.thread_event.lock().unwrap())
+	}
+	async fn team_event_after(
+		&mut self,
+		_: Uuid,
+		_: i64,
+		_: &[Uuid],
+	) -> Result<Option<DateTime<Utc>>> {
+		Ok(*self.state.team_event.lock().unwrap())
 	}
 	async fn approval(&mut self, _: Uuid) -> Result<Option<Approval>> {
 		self.state.record("approval");
@@ -708,7 +761,7 @@ impl ActivationRepository for Repository {
 		assert_eq!(sequence, Some(11));
 		self.0.record(format!("quarantine:{}", reason.as_str()));
 		if self.0.quarantine_error.load(Ordering::Acquire) {
-			Err(crate::Error::External("storage unavailable".into()))
+			Err(crate::Error::Internal("storage unavailable".into()))
 		} else {
 			Ok(())
 		}

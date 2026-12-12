@@ -111,7 +111,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"subnode_members" => Link("subnode_id", Subnode),
 		"scratch_space_settings" | "scratch_space_members" => Link("space_id", ScratchSpace),
 		"agent_plugin_data" => Link("scratch_space_id", ScratchSpace),
-		"identity_thread_approval_modes" => Link("thread_id", Thread),
+		"identity_thread_approval_modes" | "thread_queue_limits" => Link("thread_id", Thread),
 		"approval_observations" | "approval_observation_population" => Approvals,
 		"approval_observation_attempts" => Link("observation", Observation),
 		"tasks"
@@ -120,6 +120,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "duty_triggers"
 		| "duty_events"
 		| "duty_bookings"
+		| "task_plan_revisions"
 		| "messages"
 		| "conversations"
 		| "channel_attachments"
@@ -138,6 +139,8 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"duty_script_versions" | "duty_script_runs" | "duty_deliveries" | "duty_pending_events" => {
 			Link("duty_id", Duty)
 		}
+		"task_plan_node_stops" => Link("card_id", Thread),
+		"duty_plan_waits" => Either("thread_id", Thread, "duty_id", Duty),
 		"core_operations" => Link("area_id", Area),
 		"core_runs" | "egress_run_revocations" | "stints" => Link("run_id", Run),
 		"model_calls" => Node("node"),
@@ -145,7 +148,9 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"delegations"
 		| "memory_task_participants"
 		| "generation_remote_intents" => Link("task_id", Task),
-		"authorization_task_origins" => Link("task_id", Task),
+		"authorization_task_origins"
+		| "execution_task_layer_sources"
+		| "execution_task_capacity_waits" => Link("task_id", Task),
 		"url_intents"
 		| "authorization_execution"
 		| "authorization_run_reads"
@@ -170,6 +175,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "decision_evidence"
 		| "generation_usage"
 		| "human_requests"
+	| "external_agent_exchanges"
 		| "inference_attempts"
 		| "invocations"
 		| "run_inputs"

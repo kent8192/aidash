@@ -14,7 +14,6 @@ use reinhardt::{get, patch, post};
 use uuid::Uuid;
 
 use crate::apps::workspaces::serializers::management::AbandonInput;
-use crate::apps::workspaces::serializers::management::MessageInput;
 use crate::apps::workspaces::serializers::management::ThreadInput;
 use crate::apps::workspaces::serializers::management::TitleInput;
 use crate::apps::workspaces::services::management::CollaborationManagement;
@@ -81,20 +80,6 @@ pub async fn task_create(
 	)
 }
 
-#[post(
-	"/api/threads/{id}/messages",
-	name = "message-create",
-	auth = "protected"
-)]
-pub async fn message_create(
-	#[inject] service: Depends<CollaborationManagement>,
-	#[inject] actor: Actor,
-	Path(id): Path<Uuid>,
-	Json(input): Json<MessageInput>,
-) -> ViewResult<Response> {
-	crate::http::json(service.message_create(actor, id, input).await)
-}
-
 #[post("/api/tasks/{id}/abandon", name = "task-abandon", auth = "protected")]
 pub async fn task_abandon(
 	#[inject] service: Depends<CollaborationManagement>,
@@ -122,4 +107,110 @@ pub async fn task_goal_change(
 	Json(change): Json<crate::apps::workspaces::repositories::goals::Change>,
 ) -> ViewResult<Response> {
 	crate::http::json(service.task_goal(actor, id, Some(change)).await)
+}
+
+#[get("/api/nodes/{node}/kanban", name = "node-kanban", auth = "protected")]
+pub async fn kanban(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path(node): Path<String>,
+	Query(cursors): Query<aidash_domain::threads::kanban::Cursors>,
+) -> ViewResult<Response> {
+	crate::http::json(service.kanban(actor, node, cursors).await)
+}
+
+#[reinhardt::put(
+	"/api/nodes/{node}/thread-visibility",
+	name = "node-thread-visibility-update",
+	auth = "protected"
+)]
+pub async fn set_thread_visibility(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path(node): Path<String>,
+	Json(input): Json<super::super::serializers::management::ThreadVisibility>,
+) -> ViewResult<Response> {
+	crate::http::json(service.set_thread_visibility(actor, node, input).await)
+}
+
+#[reinhardt::get(
+	"/api/threads/{id}/topology",
+	name = "thread-topology",
+	auth = "protected"
+)]
+pub async fn topology(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+) -> ViewResult<Response> {
+	crate::http::json(service.topology(actor, id).await)
+}
+
+#[post(
+	"/api/threads/{id}/topology/drafts",
+	name = "thread-topology-save",
+	auth = "protected"
+)]
+pub async fn save_topology(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	request: Request,
+	Json(input): Json<super::super::serializers::management::SaveTopology>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		service
+			.save_topology(actor, id, request.headers.clone(), input)
+			.await,
+	)
+}
+
+#[post(
+	"/api/threads/{id}/topology/requests",
+	name = "thread-topology-request",
+	auth = "protected"
+)]
+pub async fn topology_request(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	request: Request,
+	Json(input): Json<super::super::repositories::topology_requests::EditRequest>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		service
+			.topology_request(actor, id, request.headers.clone(), input)
+			.await,
+	)
+}
+
+/// A person sets, replaces or clears a Work Queue's protective concurrency
+/// ceiling (ADR 0193). The Conductor never chooses it; a clear returns the
+/// queue to unbounded-but-scaled slow-start/AIMD.
+#[reinhardt::put(
+	"/api/threads/{id}/queues/{queue}/limit",
+	name = "thread-queue-limit",
+	auth = "protected"
+)]
+pub async fn queue_limit(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path((id, queue)): Path<(Uuid, String)>,
+	Json(input): Json<super::super::serializers::management::QueueLimitInput>,
+) -> ViewResult<Response> {
+	crate::http::json(service.queue_limit(actor, id, queue, input).await)
+}
+
+#[get(
+	"/api/threads/{id}/topology/history",
+	name = "thread-topology-history",
+	auth = "protected"
+)]
+pub async fn topology_history(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	Query(query): Query<super::super::repositories::topology_history::HistoryQuery>,
+) -> ViewResult<Response> {
+	crate::http::json(service.topology_history(actor, id, query).await)
 }

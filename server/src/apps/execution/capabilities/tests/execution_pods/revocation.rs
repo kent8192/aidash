@@ -6,6 +6,121 @@
 use super::runner::refusal;
 use super::*;
 
+#[rstest::rstest]
+#[case::membership_revoked(true)]
+#[case::membership_retained(false)]
+#[tokio::test]
+async fn goal_evidence_rechecks_membership_after_pod_ensure(
+	#[case] revoke: bool,
+	#[future] pod: Pod,
+) {
+	use aidash_domain::{RunControl, RunPhase};
+	use tokio::time::{sleep, timeout};
+
+	let mut p = pod.await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let owner = common::subject_credential(&p.f.store, "acme", "bob").await;
+	let space = common::expect(
+		common::post(
+			&p.app,
+			&owner,
+			"/api/scratch-spaces",
+			json!({"node":node,"name":"Reports"}),
+		)
+		.await,
+		200,
+	);
+	let members = format!(
+		"/api/scratch-spaces/{}/members",
+		space["id"].as_str().unwrap()
+	);
+	common::expect(
+		common::post(&p.app, &owner, &members, json!({"subject":"alice"})).await,
+		200,
+	);
+	let opened = common::expect(
+		p.post(
+			"/api/threads",
+			json!({
+				"title":"Report","request":"Attach the report.","goal":"Deliver report.txt.",
+				"target_kind":"node","target":{"id":node,"version":"1"},"scratch_space_id":space["id"]
+			}),
+		)
+		.await,
+		200,
+	);
+	p.task = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
+	let run = p.admit().await;
+	{
+		let mut runner = p.runner.lock();
+		runner.files.insert("report.txt".into(), b"report".to_vec());
+		runner.next_manifest_error = Some(refusal(409, "stale_generation"));
+		runner.ensure_error = Some(refusal(409, "space_base_staging"));
+	}
+	p.runner.script([
+		json!({"role":"assistant","content":r#"{"text":"Report attached.","attachments":["report.txt"]}"#}),
+		json!({"role":"assistant","content":r#"{"verdict":"met","reason":"The report is attached."}"#}),
+	]);
+
+	let advance = async {
+		let harness = aidash_server::harness::Harness {
+			federation: p.f.clone(),
+		};
+		loop {
+			let worked = harness.worker_once().await.unwrap();
+			let current = p.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+			if current.control == RunControl::Paused || current.phase().is_terminal() {
+				break current;
+			}
+			if !worked {
+				sleep(Duration::from_millis(50)).await;
+			}
+		}
+	};
+	let release = async {
+		while p.runner.calls("/v2/pods/ensure") == 0 {
+			sleep(Duration::from_millis(50)).await;
+		}
+		assert_eq!(p.runner.calls("/v2/files/manifest"), 1);
+		if revoke {
+			let removed = timeout(
+				Duration::from_secs(10),
+				common::post(
+					&p.app,
+					&owner,
+					&format!("{members}/remove"),
+					json!({"subject":"alice"}),
+				),
+			)
+			.await
+			.expect("membership removal blocked on pending Pod ensure");
+			common::expect(removed, 200);
+		}
+		p.runner.lock().ensure_error = None;
+	};
+	let (current, ()) = timeout(Duration::from_secs(120), async {
+		tokio::join!(advance, release)
+	})
+	.await
+	.expect("the Run did not settle after Pod ensure");
+	let judged = p.runner.lock().model_requests.iter().any(|request| {
+		request["messages"]
+			.to_string()
+			.contains("aidash_deliverable_record")
+	});
+	if revoke {
+		assert_eq!(current.control, RunControl::Paused, "{:?}", current.error);
+		assert_eq!(p.runner.calls("/v2/files/manifest"), 2);
+		assert!(!judged, "revoked evidence reached the Goal judge");
+		assert_eq!(p.runner.calls("/v2/files/read"), 0);
+	} else {
+		assert_eq!(current.phase(), RunPhase::Completed, "{:?}", current.error);
+		assert!(judged);
+		assert_eq!(p.runner.calls("/v2/files/read"), 1);
+	}
+	p.close().await;
+}
+
 async fn revocation(p: &Pod, run: Uuid) -> Option<(String, Option<chrono::DateTime<chrono::Utc>>)> {
 	sqlx::query_as("SELECT reason, stopped_at FROM egress_run_revocations WHERE run_id = $1")
 		.bind(run)
@@ -51,7 +166,7 @@ async fn a_revoked_run_is_stopped_in_the_pod_and_starts_nothing_new(
 	assert_eq!(status, 200, "{admitted}");
 	let operation = admitted["operation_id"].clone();
 	p.poll_until(run.id, &operation, &["running"]).await;
-	drop(worker);
+	worker.stop().await;
 
 	// Act: the Tenant withdraws reading the Run's Task.
 	let mut policy = p.policy.clone();

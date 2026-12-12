@@ -671,15 +671,12 @@ impl Environment<'_> {
 				}
 				Slot::RegistrySkills => {
 					let mut offset = 0;
-					for skill in snapshot.bindings.iter().filter(|binding| {
-						binding.excluded_reason.is_none() && binding.definition.kind == "skill"
-					}) {
-						let block = format!(
-							"\nSkill {}@{}:\n{}",
-							skill.identity.id,
-							skill.identity.version,
-							self.catalog().skill_instructions(&skill.definition)?
-						);
+					for skill in snapshot
+						.bindings
+						.iter()
+						.filter(|binding| Slot::RegistrySkills.matches(binding))
+					{
+						let block = self.registry_skill_block(run, skill).await?;
 						let end = offset + block.len();
 						if &skill.identity == source {
 							if content.as_str().and_then(|text| text.get(offset..end))
@@ -698,12 +695,8 @@ impl Environment<'_> {
 										revision: pin.revision_digest.clone(),
 										range: None,
 									},
-									content: json!(block),
-									preview: utf8_prefix(
-										&self.catalog().skill_instructions(&skill.definition)?,
-										MAX_PREVIEW_BYTES,
-									)
-									.into(),
+									content: json!(&block),
+									preview: utf8_prefix(&block, MAX_PREVIEW_BYTES).into(),
 									provenance: vec![pin.clone()],
 									dependencies: vec![pin.clone()],
 									completeness: Completeness::Complete,

@@ -1,3 +1,5 @@
+import { useTenantActions } from "../tenant-administration";
+import type { KanbanCard } from "./kanban-api";
 import { useWindowPages } from "../use-window-pages";
 import { ThreadCapabilities } from "../capabilities/thread";
 import { ReferenceName, RecordView } from "../record-view";
@@ -12,7 +14,6 @@ import {
   ChevronRight,
   FileText,
   MoreHorizontal,
-  Network,
   PanelRight,
   PanelRightClose,
   PanelRightOpen,
@@ -20,6 +21,7 @@ import {
   Play,
   Plus,
 } from "lucide-react";
+import { ThreadTopology } from "../topology/thread-view";
 import { threadGet, threadExecutions } from "../generated/aidash";
 import type {
   Discovery,
@@ -43,7 +45,6 @@ import { answeredAtDeadline } from "../approval-settings-model";
 import { collaborationCopy } from "./copy";
 import { threadCopy } from "./thread-copy";
 import { taskProgress } from "./model";
-import { entityKey } from "../agent-graph/model";
 import type { Selection } from "./details";
 import { ChannelConversation, type SystemLine } from "./conversation";
 import { ChannelStatus, useRunControl } from "./status";
@@ -204,22 +205,22 @@ const channelState = {
 const noEvents: MeshEvent[] = [];
 
 export function Channel({
+  card: initialCard,
   thread,
   data,
   discovery,
   runs,
   requests,
   open,
-  graph,
   tools,
 }: {
+  card?: Pick<KanbanCard, "number" | "conducted">;
   discovery?: Discovery;
   thread: Thread;
   data: State;
   runs: { run: Run; node: string }[];
   requests: { request: HumanRequest; node: string }[];
   open: (selection: Selection) => void;
-  graph: (focus?: string) => void;
   tools: (view: "files" | "progress") => void;
 }) {
   const { locale, t } = useI18n();
@@ -231,8 +232,18 @@ export function Channel({
   const client = useQueryClient();
   const desktop = useDesktop();
   const [tab, setTab] = useState<
-    "conversation" | "canvas" | "tasks" | "results" | "schedules"
+    "conversation" | "canvas" | "graph" | "tasks" | "results" | "schedules"
   >("conversation");
+  const [copyStatus, setCopyStatus] = useState("");
+  const copyReference = async () => {
+    if (!card) return;
+    try {
+      await navigator.clipboard.writeText(`@T-${card.number}`);
+      setCopyStatus(t("kanbanCopied"));
+    } catch {
+      setCopyStatus(`${t("kanbanCopyFailed")} @T-${card.number}`);
+    }
+  };
   const [dockOpen, setDockOpen] = useState(true);
   const [sheetTab, setSheetTab] = useState<
     "overview" | "work" | "results" | "activity"
@@ -270,10 +281,36 @@ export function Channel({
     refetchInterval: 2000,
     retry: false,
   });
+  const detail = query.data as typeof query.data & {
+    card_number?: number;
+    conducted?: boolean;
+  };
+  const card = query.isError
+    ? undefined
+    : detail?.card_number != null && detail.conducted != null
+      ? { number: detail.card_number, conducted: detail.conducted }
+      : initialCard;
+  const { can } = useTenantActions(data.access);
+  const graphNote = card?.conducted ? (
+    <ThreadTopology
+      key={thread.id}
+      id={thread.id}
+      canSave={can("registry.create")}
+      exchange={() => {
+        setDockOpen(true);
+        setTab("conversation");
+      }}
+    />
+  ) : (
+    <p className="p-5 text-sm">{t("kanbanNoConductor")}</p>
+  );
   const tasks: Task[] = query.isError
     ? []
     : (query.data?.tasks ??
       data.tasks.filter((task) => task.thread_id === thread.id));
+  const exchangeGoal = card?.conducted
+    ? tasks.find((task) => task.parent_id == null)?.goal
+    : undefined;
   const liveRuns = useQuery({
     queryKey: ["thread-live-runs", thread.id],
     queryFn: async ({ signal }) => {
@@ -402,7 +439,8 @@ export function Channel({
     setStatusOpen(false);
     open(selection);
   };
-  const shownTab = desktop && tab === "canvas" ? "conversation" : tab;
+  const shownTab =
+    desktop && (tab === "canvas" || tab === "graph") ? "conversation" : tab;
   const unavailable = query.isError && (
     <Alert
       className="mx-5 mt-3"
@@ -416,7 +454,12 @@ export function Channel({
   const decisions = (
     <>
       <UnconfirmedNotice className="mt-3" lines={missingRequests} />
-      <ChannelRequests className="mt-3" requests={scopedRequests} open={open} />
+      <ChannelRequests
+        className="mt-3"
+        requests={scopedRequests}
+        open={open}
+        tenant={data.access.kind === "subject" ? data.access.tenant : undefined}
+      />
     </>
   );
   const canvas = (
@@ -588,7 +631,21 @@ export function Channel({
       <header className="flex shrink-0 flex-wrap items-center gap-x-6 gap-y-2 border-b border-border px-4 py-2.5 md:px-5 md:py-3">
         <div className="min-w-0 flex-1 basis-60">
           <div className="flex items-center gap-1.5 text-[11px]">
-            <span className="truncate font-mono text-faint">{thread.id}</span>
+            <span className="truncate font-mono text-faint">
+              {card ? `T-${card.number}` : thread.id}
+            </span>
+            {card && (
+              <>
+                <button
+                  type="button"
+                  className="text-muted-foreground underline"
+                  onClick={() => void copyReference()}
+                >
+                  {t("kanbanCopyReference")}
+                </button>
+                <span role="status">{copyStatus}</span>
+              </>
+            )}
             <span aria-hidden className="text-faint">
               ·
             </span>
@@ -641,15 +698,6 @@ export function Channel({
           <Button
             variant="ghost"
             size="sm"
-            aria-label={copy.graphLink}
-            onClick={() => graph()}
-          >
-            <Network />
-            <span className="hidden lg:inline">{copy.graphLink}</span>
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
             aria-label={view.files}
             onClick={() => tools("files")}
           >
@@ -675,9 +723,6 @@ export function Channel({
             <DropdownMenuContent align="end">
               <DropdownMenuItem onSelect={() => open({ kind: "task", thread })}>
                 {copy.newTask}
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => graph()}>
-                {copy.graphLink}
               </DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem
@@ -717,6 +762,9 @@ export function Channel({
                 {view.conversation}
               </TabsTrigger>
               <TabsTrigger value="canvas">{view.canvas}</TabsTrigger>
+              {card && (
+                <TabsTrigger value="graph">{t("kanbanGraph")}</TabsTrigger>
+              )}
               <TabsTrigger value="tasks">
                 {view.tasks}
                 {count(tasks.length)}
@@ -728,7 +776,28 @@ export function Channel({
           {desktop ? (
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
               {unavailable}
-              {canvas}
+              {card ? (
+                <Tabs
+                  defaultValue="canvas"
+                  className="flex min-h-0 flex-1 flex-col"
+                >
+                  <TabsList>
+                    <TabsTrigger value="canvas">{view.canvas}</TabsTrigger>
+                    <TabsTrigger value="graph">{t("kanbanGraph")}</TabsTrigger>
+                  </TabsList>
+                  <TabsContent
+                    value="canvas"
+                    className="flex min-h-0 flex-1 flex-col"
+                  >
+                    {canvas}
+                  </TabsContent>
+                  <TabsContent value="graph" className="min-h-0 overflow-auto">
+                    {graphNote}
+                  </TabsContent>
+                </Tabs>
+              ) : (
+                canvas
+              )}
             </div>
           ) : (
             <TabsContent
@@ -737,6 +806,11 @@ export function Channel({
             >
               {unavailable}
               {canvas}
+            </TabsContent>
+          )}
+          {!desktop && card && (
+            <TabsContent value="graph" className="min-h-0 overflow-auto">
+              {graphNote}
             </TabsContent>
           )}
           {preview && shownTab === "conversation" && (
@@ -748,7 +822,7 @@ export function Channel({
           )}
           <aside
             aria-label={view.details}
-            hidden={desktop ? !dockOpen : tab === "canvas"}
+            hidden={desktop ? !dockOpen : tab === "canvas" || tab === "graph"}
             className="flex min-h-0 flex-1 flex-col bg-surface md:w-[400px] md:flex-none md:border-l md:border-border"
           >
             {desktop && (
@@ -783,6 +857,11 @@ export function Channel({
               forceMount
               className="flex min-h-0 flex-1 flex-col data-[state=inactive]:hidden"
             >
+              {exchangeGoal && (
+                <p className="border-b px-3 py-2 text-sm">
+                  <strong>{t("taskGoal")}</strong> · {exchangeGoal}
+                </p>
+              )}
               {conversation}
             </TabsContent>
             <TabsContent value="tasks" className="flex min-h-0 flex-1 flex-col">
@@ -945,21 +1024,9 @@ export function Channel({
                     );
                     return (
                       <li key={`${item.node}:${JSON.stringify(ref)}`}>
-                        {item.node === data.node.id ? (
-                          <button
-                            className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left transition-colors hover:bg-accent"
-                            type="button"
-                            onClick={() =>
-                              graph(entityKey(item.node, "agent", ref))
-                            }
-                          >
-                            {label}
-                          </button>
-                        ) : (
-                          <div className="flex items-center justify-between gap-3 px-3 py-2">
-                            {label}
-                          </div>
-                        )}
+                        <div className="flex items-center justify-between gap-3 px-3 py-2">
+                          {label}
+                        </div>
                       </li>
                     );
                   })}
@@ -977,7 +1044,7 @@ export function Channel({
               className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto px-5 py-4"
             >
               <p className="text-xs text-muted-foreground">
-                {copy.limitedHistory}
+                {t("threadActivityHistory")}
               </p>
               <UnconfirmedNotice lines={missingRuns} />
               {scopedRuns.length > 0 && (

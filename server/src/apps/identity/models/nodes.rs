@@ -34,6 +34,10 @@ pub struct Node {
 	pub created_by_kind: String,
 	#[field(null = true)]
 	pub created_by_identity: Option<uuid::Uuid>,
+	#[field(default = 0)]
+	pub last_card_number: i64,
+	#[field(default = false)]
+	pub threads_node_readable: bool,
 }
 
 impl Node {

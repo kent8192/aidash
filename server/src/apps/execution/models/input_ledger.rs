@@ -10,24 +10,64 @@ use crate::apps::workspaces::serializers::entities::{
 };
 use crate::domain::nonempty;
 use crate::{Error, Result};
+use aidash_domain::run_input::{
+	CONFIRMED_PLAN_INPUT_PREFIX, TEAM_FILE_EXCHANGE_SUFFIX, TEAM_NOTICE_PREFIX,
+};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, LockType, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Condition, Expr, ExprTrait, IntoIden, LockType, OnConflict, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr,
 };
 use uuid::Uuid;
 
-const BACKGROUND_EXIT_PREFIX: &str = "background_exit:";
+pub(crate) const BACKGROUND_EXIT_PREFIX: &str = "background_exit:";
 
 enum Publication {
 	Append { publisher: Option<Uuid> },
 	Existing(Uuid),
+	Team(Uuid),
 }
 
 impl RunInput {
+	pub(crate) async fn request_wake(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		reason: &str,
+	) -> Result<()> {
+		// The lock orders this producer as the Thread wait triggers order
+		// theirs (`aidash_thread_task_activation`).
+		crate::database::native::query(
+			&Query::select()
+				.expr(SimpleExpr::FunctionCall(
+					"pg_advisory_xact_lock".into_iden(),
+					vec![SimpleExpr::FunctionCall(
+						"hashtextextended".into_iden(),
+						vec![
+							Expr::value(format!("aidash:thread-wait:{run}")).into(),
+							Expr::value(71_500_644_i64).into(),
+						],
+					)],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?;
+		crate::database::native::query(
+			&Query::select()
+				.expr(SimpleExpr::FunctionCall(
+					"aidash_request_activation".into_iden(),
+					vec![Expr::value(run).into(), Expr::value(reason).into()],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?;
+		Ok(())
+	}
+
 	pub(crate) async fn for_run(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
@@ -43,7 +83,14 @@ impl RunInput {
 				let is_data = record
 					.idempotency_key
 					.starts_with(aidash_domain::run_input::SUBNODE_RESULT_PREFIX)
-					|| record.idempotency_key.starts_with(BACKGROUND_EXIT_PREFIX);
+					|| record
+						.idempotency_key
+						.starts_with(aidash_domain::run_input::NODE_QUESTION_PREFIX)
+					|| record.idempotency_key.starts_with(BACKGROUND_EXIT_PREFIX)
+					|| record.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)
+					|| record
+						.idempotency_key
+						.starts_with(aidash_domain::run_input::TEAM_CONTEXT_PREFIX);
 				InputContract {
 					seq: record.seq,
 					sender: record.sender,
@@ -205,10 +252,21 @@ impl RunInput {
 			tx.execute(&sql, convert_values(values)).await?;
 		}
 		let (_, used) = Self::with_budget(tx, run_id, limit).await?;
-		if used.saturating_add(input_size(sender, content)) > limit {
-			return Err(Error::Invalid(
-				"run messages exceed the selected model's input limit".into(),
-			));
+		let reference_only = used.saturating_add(input_size(sender, content)) > limit;
+		if reference_only {
+			match publication {
+				Publication::Team(message) if reference_size(sender, message) <= limit => (),
+				Publication::Team(_) => {
+					return Err(Error::Invalid(format!(
+						"Recipient Run {run_id} cannot fit a team message reference. Retain the source result and retry with a recipient that has enough input capacity."
+					)));
+				}
+				_ => {
+					return Err(Error::Invalid(
+						"run messages exceed the selected model's input limit".into(),
+					));
+				}
+			}
 		}
 		// PostgreSQL allocates the input sequence; omit its generated key.
 		let (sql, values) = Query::insert()
@@ -218,6 +276,7 @@ impl RunInput {
 				Alias::new("sender"),
 				Alias::new("content"),
 				Alias::new("idempotency_key"),
+				Alias::new("reference_only"),
 				Alias::new("tenant"),
 			])
 			.values_expr(vec![
@@ -225,19 +284,20 @@ impl RunInput {
 				IntoValue::into_value(sender).into(),
 				IntoValue::into_value(content).into(),
 				IntoValue::into_value(key).into(),
+				IntoValue::into_value(reference_only).into(),
 				crate::database::scope::tenant_of("task_executions", "id", run_id),
 			])
 			.expect("one value per column")
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
-		if run.is_local(node) {
+		if run.is_local(node) || matches!(publication, Publication::Team(_)) {
 			let message = match publication {
 				Publication::Append { publisher } => {
 					Message::append_in(tx, run.thread_id, sender, content, key, publisher)
 						.await?
 						.id
 				}
-				Publication::Existing(id) => id,
+				Publication::Existing(id) | Publication::Team(id) => id,
 			};
 			Self::bind_message(tx, run_id, key, message).await?;
 		}
@@ -349,6 +409,130 @@ impl RunInput {
 
 	/// Admit what another Run writes to `run`. Its copy in `run`'s Thread names
 	/// the writing Run, as that Run's own messages do.
+	pub(crate) async fn team_message(
+		tx: &mut dyn TransactionExecutor,
+		node: &str,
+		run: Uuid,
+		message: &MessageContract,
+		key: &str,
+		limit: usize,
+	) -> Result<()> {
+		let media =
+			crate::apps::workspaces::models::ChannelAttachment::has_media_in(tx, message.id)
+				.await?;
+		Self::admit_with_media(
+			tx,
+			node,
+			run,
+			(&message.sender, &message.content, key),
+			limit,
+			media,
+			Publication::Team(message.id),
+		)
+		.await?;
+		Ok(())
+	}
+
+	pub(crate) fn plan_input_key(message: Uuid) -> String {
+		format!("{CONFIRMED_PLAN_INPUT_PREFIX}{message}")
+	}
+
+	pub(super) fn delivered_inputs(run: Uuid) -> reinhardt::query::SelectStatement {
+		use reinhardt::query::JoinType;
+		Query::select()
+			.from(Alias::new("run_inputs"))
+			.join(
+				JoinType::InnerJoin,
+				Alias::new("messages"),
+				Expr::col((Alias::new("run_inputs"), Alias::new("message_id")))
+					.equals((Alias::new("messages"), Alias::new("id"))),
+			)
+			.and_where(Expr::col(("run_inputs", "run_id")).eq(Expr::value(run)))
+			.cond_where(
+				Condition::any()
+					.add(
+						Expr::col(("run_inputs", "idempotency_key"))
+							.like(format!("{CONFIRMED_PLAN_INPUT_PREFIX}%")),
+					)
+					.add(
+						Expr::col(("run_inputs", "idempotency_key"))
+							.like(format!("{TEAM_NOTICE_PREFIX}%{TEAM_FILE_EXCHANGE_SUFFIX}")),
+					),
+			)
+			.to_owned()
+	}
+
+	pub(crate) async fn delivered_input_thread(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		kind: &str,
+		id: Uuid,
+	) -> Result<Option<Uuid>> {
+		let mut query = Self::delivered_inputs(run);
+		match kind {
+			"message" => query.and_where(Expr::col(("messages", "id")).eq(Expr::value(id))),
+			"attachment" => query.and_where(Expr::exists(
+				Query::select()
+					.expr(Expr::val(1))
+					.from("channel_attachments")
+					.and_where(Expr::col(("channel_attachments", "id")).eq(Expr::value(id)))
+					.and_where(
+						Expr::col(("channel_attachments", "message_id")).equals(("messages", "id")),
+					)
+					.and_where(
+						Expr::col(("channel_attachments", "thread_id"))
+							.equals(("messages", "thread_id")),
+					)
+					.to_owned(),
+			)),
+			_ => return Ok(None),
+		};
+		crate::database::native::query_scalar(
+			&query
+				.column(("messages", "thread_id"))
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(tx)
+		.await
+	}
+
+	/// A file publication may be read by its publisher and the Runs to which
+	/// it was delivered. The normal Thread and message policies still apply.
+	pub(crate) async fn exchange_visible(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		message: &MessageContract,
+	) -> Result<bool> {
+		let denied = Query::select()
+			.expr(Expr::val(true))
+			.from("messages")
+			.and_where(Expr::col("id").eq(Expr::value(message.id)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(message.thread_id)))
+			.cond_where(
+				Condition::any()
+					.add(Expr::col("idempotency_key").like("team-file-source:%"))
+					.add(
+						Expr::col("idempotency_key")
+							.like(format!("{TEAM_NOTICE_PREFIX}%{TEAM_FILE_EXCHANGE_SUFFIX}")),
+					),
+			)
+			.and_where(
+				Expr::exists(
+					Self::delivered_inputs(run)
+						.expr(Expr::val(1))
+						.and_where(Expr::col(("messages", "id")).eq(Expr::value(message.id)))
+						.to_owned(),
+				)
+				.not(),
+			)
+			.to_string(PostgresQueryBuilder);
+		Ok(!crate::database::native::query_scalar::<bool>(&denied)
+			.scalar_optional(tx)
+			.await?
+			.unwrap_or(false))
+	}
+
 	pub(crate) async fn admit_from_run(
 		tx: &mut dyn TransactionExecutor,
 		node: &str,

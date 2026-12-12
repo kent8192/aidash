@@ -33,7 +33,7 @@ const SECRET_CALL: &str = "x-aidash-secret-call";
 /// 1 GiB budget takes at most 1,024 debits per direction, while a stream can
 /// exceed its budget by at most one batch plus one chunk before the debit that
 /// reaches the limit stops it.
-const BATCH_BYTES: u64 = 1024 * 1024;
+pub const BATCH_BYTES: u64 = 1024 * 1024;
 /// How long a failed or interrupted stream may take to debit its remainder.
 const FLUSH_GRACE: Duration = Duration::from_secs(5);
 /// How long a finished request keeps trying to settle its last debit and its
@@ -1917,7 +1917,12 @@ async fn forward_external_agent_gateway(
 		Err(aidash_application::Error::Invalid(message)) if message == "secret_unavailable" => {
 			return refuse(StatusCode::FAILED_DEPENDENCY, "secret_unavailable");
 		}
-		Err(aidash_application::Error::Invalid(_) | aidash_application::Error::External(_)) => {
+		Err(
+			aidash_application::Error::Invalid(_)
+			| aidash_application::Error::Upstream(_)
+			| aidash_application::Error::Internal(_)
+			| aidash_application::Error::Unavailable(_),
+		) => {
 			return refuse(StatusCode::SERVICE_UNAVAILABLE, "broker_unavailable");
 		}
 		Err(error) => {
@@ -2148,6 +2153,35 @@ mod tests;
 
 mod progress;
 mod proxy;
+
+/// Share API replica connections by Tenant under the same process resource
+/// pressure rule as the Egress gateway. The caller holds the permit through
+/// the final response body.
+#[cfg(feature = "cloud-adapters")]
+pub async fn web_request_slot(
+	scope: &aidash_domain::egress::ScopeId,
+	memory_limit: Option<u64>,
+) -> aidash_application::Result<impl Send + use<>> {
+	static MANAGER: std::sync::LazyLock<(tokio::sync::watch::Sender<bool>, proxy::TunnelManager)> =
+		std::sync::LazyLock::new(|| {
+			let (sender, receiver) = tokio::sync::watch::channel(false);
+			(sender, proxy::TunnelManager::new(receiver))
+		});
+	let (_, manager) = &*MANAGER;
+	let memory_limit = resources::memory_limit(memory_limit);
+	let mut samples = tokio::time::interval(resources::SAMPLE_INTERVAL);
+	let acquire = manager.acquire_watched_for(scope, || None);
+	tokio::pin!(acquire);
+	resources::sample(manager, memory_limit);
+	loop {
+		tokio::select! {
+			result = &mut acquire => return result
+				.map(|(permit, _)| permit)
+				.map_err(|(_, reason)| aidash_application::Error::Refused(reason.into())),
+			_ = samples.tick() => resources::sample(manager, memory_limit),
+		}
+	}
+}
 
 mod buffers;
 mod resources;

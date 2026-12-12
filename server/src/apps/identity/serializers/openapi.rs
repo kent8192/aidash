@@ -205,6 +205,35 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 			200,
 			"application/json",
 		)?;
+		contracts.path(document, view::configurator_thread, &["String"])?;
+		contracts.request::<_, super::execution_settings::ConfiguratorThread>(
+			document,
+			view::configurator_thread,
+		)?;
+		contracts.response::<_, aidash_domain::threads::ThreadOpened>(
+			document,
+			view::configurator_thread,
+			200,
+			"application/json",
+		)?;
+		contracts.path(document, view::conductor_get, &["String"])?;
+		contracts.path(document, view::conductor_update, &["String"])?;
+		contracts.request::<_, super::execution_settings::ConductorModel>(
+			document,
+			view::conductor_update,
+		)?;
+		contracts.response::<_, super::execution_settings::ConductorModel>(
+			document,
+			view::conductor_get,
+			200,
+			"application/json",
+		)?;
+		contracts.response::<_, super::execution_settings::ConductorModel>(
+			document,
+			view::conductor_update,
+			200,
+			"application/json",
+		)?;
 		contracts.response::<_, TenantExecutionSettings>(
 			document,
 			view::get,
@@ -1249,26 +1278,6 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.path(document, views::remote_grants::revoke, &["Uuid", "Uuid"])?;
-	contracts.response::<_, Vec<crate::apps::identity::serializers::peer_graph::GraphPeer>>(
-		document,
-		views::graph::peers,
-		200,
-		"application/json",
-	)?;
-	contracts.query::<_, crate::apps::federation::peer::views::management::SendingNode>(
-		document,
-		views::graph::peers,
-	)?;
-	contracts.response::<_, crate::apps::identity::serializers::peer_graph::GraphPage>(
-		document,
-		views::graph::expand,
-		200,
-		"application/json",
-	)?;
-	contracts.request::<_, crate::apps::identity::serializers::peer_graph::GraphExpandInput>(
-		document,
-		views::graph::expand,
-	)?;
 	contracts.response::<_, crate::apps::identity::serializers::remote_execution::RemoteExecutionMessageReceipt>(document,views::remote_execution::message,200,"application/json")?;
 	contracts
 		.request::<_, crate::apps::identity::serializers::remote_execution::RemoteExecutionMessageInput>(
@@ -1349,16 +1358,6 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		document,
 		views::remote_execution::activate,
 		&["Uuid", "Uuid"],
-	)?;
-	contracts.response::<_, crate::apps::identity::serializers::peer_graph::GraphPage>(
-		document,
-		views::graph::project,
-		200,
-		"application/json",
-	)?;
-	contracts.request::<_, crate::apps::identity::serializers::peer_graph::GraphRequest>(
-		document,
-		views::graph::project,
 	)?;
 	contracts.response::<_, aidash_domain::federation::execution::admission::Activation>(
 		document,

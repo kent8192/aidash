@@ -79,6 +79,7 @@ fn scope() -> Scope {
         "name":{"en":"Agent"},"description":{}}))
 		.unwrap();
 	let description = Description {
+		node_handoff: None,
 		authorization_details: Vec::new(),
 		grant_id: Uuid::from_u128(5),
 		source_node: intent.home_node.clone(),
@@ -146,7 +147,7 @@ impl Scope {
 	async fn point(&mut self, name: &'static str) -> Result<()> {
 		self.events.push(name);
 		if self.failure == Some(name) {
-			return Err(Error::External(format!("{name} failed")));
+			return Err(Error::Internal(format!("{name} failed")));
 		}
 		if self.pause == Some(name) {
 			std::future::pending::<()>().await;

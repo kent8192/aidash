@@ -75,14 +75,23 @@ spec:
 {{- $maxConnections -}}
 {{- end -}}
 
+{{- define "aidash.workerMaxReplicas" -}}
+{{- $replicas := int .Values.worker.replicas -}}
+{{- if .Values.worker.autoscaling.enabled -}}
+{{- $replicas = max $replicas (int .Values.worker.autoscaling.maxReplicas) -}}
+{{- end -}}
+{{- $replicas -}}
+{{- end -}}
+
 {{- define "aidash.databaseConnectionBudget" -}}
-{{- $replicas := add .Values.server.replicas .Values.worker.replicas -}}
+{{- $workerReplicas := include "aidash.workerMaxReplicas" . | int -}}
+{{- $replicas := add .Values.server.replicas $workerReplicas -}}
 {{- /* A rolling Deployment update surges one extra server and one extra worker
       Pod (maxSurge: 1 in workloads.yaml) while the old Pods still hold their
       connections. Colocated releases use Recreate and StatefulSets do not surge. */ -}}
 {{- $colocated := or .Values.memoryRecovery.existingClaim .Values.capabilities.storage.existingClaim -}}
 {{- if and (eq (include "aidash.workloadKind" .) "Deployment") (not $colocated) -}}
-  {{- range $count := list .Values.server.replicas .Values.worker.replicas -}}
+  {{- range $count := list .Values.server.replicas $workerReplicas -}}
     {{- if gt (int $count) 0 -}}{{- $replicas = add $replicas 1 -}}{{- end -}}
   {{- end -}}
 {{- end -}}

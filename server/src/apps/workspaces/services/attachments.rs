@@ -39,7 +39,7 @@ async fn decode_bounded<T: Send + 'static>(
 	let permit = tokio::time::timeout(SLOT_WAIT, slots.acquire_owned())
 		.await
 		.map_err(|_| crate::Error::MediaDecoderBusy)?
-		.map_err(|_| crate::Error::External("media decoder semaphore closed".into()))?;
+		.map_err(|_| crate::Error::Internal("media decoder semaphore closed".into()))?;
 	let (started, ready) = tokio::sync::oneshot::channel();
 	let worker = tokio::task::spawn_blocking(move || {
 		let _permit = permit;
@@ -48,11 +48,11 @@ async fn decode_bounded<T: Send + 'static>(
 	});
 	let started_at = ready
 		.await
-		.map_err(|_| crate::Error::External("media decoder worker did not start".into()))?;
+		.map_err(|_| crate::Error::Internal("media decoder worker did not start".into()))?;
 	tokio::time::timeout_at(started_at + deadline, worker)
 		.await
 		.map_err(|_| crate::Error::MediaDecodeTimeout)?
-		.map_err(|error| crate::Error::External(format!("media decoder worker failed: {error}")))?
+		.map_err(|error| crate::Error::Internal(format!("media decoder worker failed: {error}")))?
 		.map_err(|refusal| match refusal {
 			aidash_integrations::media::Refusal::Undecodable => {
 				crate::Error::Invalid("MEDIA_UNDECODABLE".into())
@@ -86,6 +86,7 @@ pub(crate) async fn from_upload(
 	use aidash_application::threads::channels::{
 		AttachmentUpload, MediaMeasurements, replayed, upload_stored,
 	};
+	crate::apps::workspaces::repositories::conducted::require_open(lease.tx(), thread).await?;
 	let file =
 		crate::apps::uploads::service::uploaded(store, lease.access_mut(), input.upload_id).await?;
 	let claim = serde_json::json!({"thread_id": thread});
@@ -286,6 +287,7 @@ pub(crate) async fn describe(
 	attachment: Uuid,
 	description: &str,
 ) -> Result<ChannelAttachment> {
+	crate::apps::workspaces::repositories::conducted::require_open(lease.tx(), thread).await?;
 	aidash_application::threads::channels::describe(
 		&mut crate::bootstrap::channel_scope(store, lease),
 		thread,

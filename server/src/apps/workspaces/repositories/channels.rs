@@ -146,6 +146,25 @@ impl ChannelScope for NativeChannels<'_> {
 		content: &str,
 		key: &str,
 	) -> Result<Message> {
+		if super::conducted::closed(self.lease.tx(), thread).await? {
+			if self.run_id.is_some() {
+				return Err(aidash_application::Error::Conflict(
+					"thread is closed".into(),
+				));
+			}
+			return Ok(super::conducted::request_reopen(
+				self.store,
+				self.lease.tx(),
+				thread,
+				sender,
+				content,
+				key,
+			)
+			.await?);
+		}
+		if self.run_id.is_none() {
+			super::scratch::require_thread_space(self.lease.tx().as_mut(), thread).await?;
+		}
 		if let Some(run) = self.run_id {
 			let message = MessageRecord::append_in(
 				self.lease.tx().as_mut(),
@@ -717,6 +736,14 @@ pub(crate) async fn root_execution(
 	lease: &mut Lease,
 	thread: Uuid,
 ) -> crate::Result<Option<(aidash_domain::Run, aidash_domain::Task)>> {
+	root_execution_in(lease.access_mut(), thread).await
+}
+
+/// [`root_execution`] inside an `Access` transaction that holds no `Lease`.
+pub(crate) async fn root_execution_in(
+	access: &mut crate::apps::identity::services::access::Access,
+	thread: Uuid,
+) -> crate::Result<Option<(aidash_domain::Run, aidash_domain::Task)>> {
 	use aidash_domain::Task;
 	use reinhardt::query::JoinType;
 
@@ -739,14 +766,14 @@ pub(crate) async fn root_execution(
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **lease.tx())
+	.scalar_optional(&mut **access.tx)
 	.await?;
 	let Some(id) = selected else {
 		return Ok(None);
 	};
 	// Arbitrate against the same row that fences terminal delivery. Read the
 	// Task after waiting for the lock so a concurrent completion is visible.
-	let run = crate::apps::execution::models::RunInput::locked_run(&mut **lease.tx(), id).await?;
+	let run = crate::apps::execution::models::RunInput::locked_run(&mut **access.tx, id).await?;
 	let task: Task = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -754,24 +781,7 @@ pub(crate) async fn root_execution(
 			.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut **lease.tx())
+	.fetch_one(&mut **access.tx)
 	.await?;
 	Ok(Some((run, task)))
-}
-
-pub(crate) async fn conversation_target(
-	lease: &mut Lease,
-	thread: Uuid,
-) -> crate::Result<Option<(String, String)>> {
-	crate::database::native::query_as(
-		&Query::select()
-			.columns([Alias::new("target"), Alias::new("target_kind")])
-			.from(Alias::new("conversations"))
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.columns(&["target", "target_kind"])
-	.fetch_optional(&mut **lease.tx())
-	.await
 }

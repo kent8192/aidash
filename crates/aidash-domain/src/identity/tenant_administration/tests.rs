@@ -145,3 +145,24 @@ fn duties_never_run_on_the_tenant_configurator() {
 	assert!(duty_agent_refusal("shop-reels", Some(CONFIGURATOR_ID)).is_some());
 	assert!(duty_agent_refusal("shop-reels", None).is_none());
 }
+
+#[test]
+fn builtin_agent_subject_guard_covers_configurator_conductor_and_all_eight_agents() {
+	assert!(is_builtin_agent_subject(
+		"aidash://d/n/agents/aidash.tenant-configurator@1.0.0"
+	));
+	assert!(is_builtin_agent_subject(
+		"aidash://d/n/agents/aidash.conductor@1.0.0"
+	));
+	for id in crate::registry::bindings::builtin_agents::IDS {
+		let subject = format!("aidash://d/n/agents/{id}@1.0.0");
+		assert!(is_builtin_agent_subject(&subject), "{subject}");
+	}
+	assert!(!is_builtin_agent_subject(
+		"aidash://d/n/agents/custom@1.0.0"
+	));
+	assert!(!is_builtin_agent_subject(
+		"aidash://d/n/agents/aidash.secretary@"
+	));
+	assert!(!is_builtin_agent_subject("alice"));
+}

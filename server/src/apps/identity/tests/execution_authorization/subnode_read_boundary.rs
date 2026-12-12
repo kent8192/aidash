@@ -22,38 +22,13 @@ impl SubnodeRig {
 		app: &common::TestApplication,
 		files: bool,
 	) -> Self {
-		let (mut policy, token, node, _) =
+		let (mut policy, token, node, task_id) =
 			Self::register(f, app, &MEMBERS, true, files, "http://127.0.0.1:9").await;
 		policy["policies"][0]["actions"] = json!(aidash_domain::identity::tenancy::MEMBER_ACTIONS);
 		set_policy(f, app, &policy).await;
-		let (status, created) = request(
-			app,
-			&token,
-			"POST",
-			"/api/threads",
-			json!({"title":"Coordinate","request":"Coordinate the work","target":{"id":"subnode-creator","version":"1.0.0"},"target_kind":"agent"}),
-		)
-		.await;
-		assert_eq!(status, 200, "conversation: {created}");
-		let thread = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
-		let creator_run = f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.thread_id == thread)
-			.expect("the conversation started the creator")
-			.id;
-		Self {
-			f: f.clone(),
-			app: app.clone(),
-			token,
-			node,
-			creator_run,
-			policy,
-			epoch: std::cell::Cell::new(0),
-		}
+		// The bootstrap Node conversation has an unassigned Task. Claim it
+		// under the member policy, which includes the Subnode operations.
+		Self::claim_registered(f, app, policy, token, node, task_id).await
 	}
 
 	/// Run a tool call that is expected to succeed.

@@ -25,7 +25,11 @@ fn permanent_denials_never_reflect_peer_body(#[case] status: u16) {
 #[rstest]
 fn a_receiver_that_did_not_find_it_is_no_denial() {
 	let mut response = reply(404);
-	response.body = Err(Error::External("private receiver text".into()));
+	response.body = Err(Error::upstream(
+		crate::upstream::Service::Federation,
+		"call peer",
+		"private receiver text",
+	));
 	assert!(matches!(
 		classify(response),
 		Err(Error::NotFound(message)) if message == "the target Node did not find it"
@@ -93,7 +97,11 @@ fn success_ignores_failure_header() {
 #[rstest]
 fn malformed_success_payload_retains_invalid_response_error() {
 	let mut response = reply(200);
-	response.body = Err(Error::External("private parse diagnostics".into()));
+	response.body = Err(Error::upstream(
+		crate::upstream::Service::Federation,
+		"call peer",
+		"private parse diagnostics",
+	));
 	assert_eq!(
 		classify(response).unwrap_err().to_string(),
 		"invalid remote authority response"
@@ -494,7 +502,11 @@ async fn home_authority_waits_out_transport_and_gateway_failures(
 			match self.0 {
 				Some(status) => Ok(reply(status)),
 				None if path.ends_with("/describe") => std::future::pending().await,
-				None => Err(Error::External("connection reset".into())),
+				None => Err(Error::upstream(
+					crate::upstream::Service::Federation,
+					"call peer",
+					"connection reset",
+				)),
 			}
 		}
 	}
@@ -504,7 +516,7 @@ async fn home_authority_waits_out_transport_and_gateway_failures(
 		.await;
 	match (path, status) {
 		("/scoped/execution/inspect", _) | (_, Some(500)) => {
-			assert!(matches!(result, Err(Error::External(_))));
+			assert!(matches!(result, Err(Error::Upstream(_))));
 		}
 		(_, Some(403)) => assert!(matches!(result, Err(Error::Forbidden))),
 		(_, Some(404)) => assert!(matches!(result, Err(Error::NotFound(_)))),

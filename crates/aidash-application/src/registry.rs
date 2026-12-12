@@ -104,11 +104,10 @@ pub async fn validate_references(
 				let companion = scope.definition(&reference.id, &reference.version).await?;
 				let companion: aidash_domain::tool::providers::ToolDescriptor =
 					serde_json::from_value(companion.config)?;
-				let operation = if descriptor.operation == "shell" {
-					format!("shell_{suffix}")
-				} else {
-					format!("python_{suffix}")
-				};
+				let operation = format!(
+					"{}_{suffix}",
+					aidash_domain::tool::providers::lifecycle_stem(&descriptor.operation)
+				);
 				if companion.provider != descriptor.provider
 					|| companion.operation != operation
 					|| companion.lifecycle.is_some()

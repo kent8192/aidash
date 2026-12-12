@@ -294,3 +294,22 @@ pub(crate) async fn answer(
 ) -> Result<HumanRequest> {
 	answer_in(tx, grant, admission, id, response, actor).await
 }
+
+/// Loaded from the child created by the approved topology; peer commands cannot choose a recipient.
+pub(crate) async fn asking_run(
+	tx: &mut dyn TransactionExecutor,
+	task: Uuid,
+) -> Result<Option<Uuid>> {
+	let value: Option<Value> = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("node_handoff"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(tx)
+	.await?;
+	let route: Option<aidash_domain::federation::execution::node_handoff::NodeHandoff> =
+		value.map(serde_json::from_value).transpose()?;
+	Ok(route.map(|r| r.asking_run))
+}

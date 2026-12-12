@@ -526,7 +526,7 @@ class VisibilityOracleTests(unittest.TestCase):
 class NativeEvaluationOracleTests(unittest.TestCase):
     def evaluate(self, useful_recall):
         cluster = object.__new__(NativeMemory)
-        cluster.thread = Mock(return_value=("thread", None))
+        cluster.thread = Mock(return_value=({"id": "thread"}, None))
         cluster.scale = Mock()
         cluster.entries = [{"research": {"id": "research", "version": "1.0.0"}, "native-memory": {}}]
         cluster.args = Mock(image="test-image")

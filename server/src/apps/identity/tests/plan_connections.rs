@@ -158,7 +158,11 @@ impl Authorization for FakeOpenAi {
 			.revoke_unavailable
 			.load(std::sync::atomic::Ordering::SeqCst)
 		{
-			return Err(Error::External("fixture revocation unavailable".into()));
+			return Err(Error::upstream(
+				aidash_application::upstream::Service::OAuth,
+				"revoke token",
+				"fixture revocation unavailable",
+			));
 		}
 		self.calls
 			.lock()

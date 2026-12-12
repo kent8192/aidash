@@ -111,13 +111,6 @@ impl Fixture {
 		nibble: Option<&str>,
 		operation: Uuid,
 	) -> db::Publication {
-		let mut access = Access::begin(&self.store, &self.identity).await.unwrap();
-		let deps = observations(access.tx.as_mut(), "acme", run.id)
-			.await
-			.unwrap();
-		let (drive, grant, evidence) = lock_and_validate(&mut access, &self.node, &deps)
-			.await
-			.unwrap();
 		let change = match nibble {
 			None => Change::Trash { path: path.into() },
 			Some(n) => Change::Put {
@@ -128,6 +121,25 @@ impl Fixture {
 				index: false,
 			},
 		};
+		self.publish_change(run, base, path, change, operation)
+			.await
+	}
+
+	async fn publish_change(
+		&self,
+		run: &Run,
+		base: BaseVersion,
+		path: &str,
+		change: Change,
+		operation: Uuid,
+	) -> db::Publication {
+		let mut access = Access::begin(&self.store, &self.identity).await.unwrap();
+		let deps = observations(access.tx.as_mut(), "acme", run.id)
+			.await
+			.unwrap();
+		let (drive, grant, evidence) = lock_and_validate(&mut access, &self.node, &deps)
+			.await
+			.unwrap();
 		let result = db::publish_checked(
 			access.tx.as_mut(),
 			&drive,
@@ -158,6 +170,94 @@ fn conflicts(result: db::Publication) -> Vec<Evidence> {
 		panic!("{result:?}")
 	};
 	evidence
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn drive_file_read_paginates_from_inside_a_utf8_character(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	use aidash_application::ports::blob_store::BlobStore;
+	use aidash_domain::capabilities::Digest;
+	use aidash_integrations::blob_store::LocalBlobStore;
+	use sha2::Digest as _;
+
+	let mut f = Fixture::new(database.await).await;
+	let directory = tempfile::tempdir().unwrap();
+	let blobs = std::sync::Arc::new(LocalBlobStore::new(directory.path()).unwrap());
+	f.store.capabilities = f.store.capabilities.clone().with_blob_store(blobs.clone());
+	let bytes = "a日本語z".as_bytes();
+	let digest = Digest::from_bytes(sha2::Sha256::digest(bytes).into());
+	let size = bytes.len();
+	blobs
+		.put_if_absent(
+			"acme",
+			digest,
+			size as u64,
+			Box::pin(std::io::Cursor::new(bytes)),
+		)
+		.await
+		.unwrap();
+	let mut tx = f.database.begin_fixture().await;
+	db::insert(
+		tx.as_mut(),
+		"core_blobs",
+		["tenant", "digest", "size"],
+		[
+			"acme".into(),
+			digest.to_string().into(),
+			(size as i64).into(),
+		],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let seed = f.run().await;
+	let path = "multibyte.txt";
+	let version = published(
+		f.publish_change(
+			&seed,
+			BaseVersion::New(NewFile::New),
+			path,
+			Change::Put {
+				path: path.into(),
+				digest: digest.to_string(),
+				size: size as i64,
+				media_type: "text/plain".into(),
+				index: false,
+			},
+			Uuid::new_v4(),
+		)
+		.await,
+	);
+	let reader = f.run().await;
+	let mut offset = 2;
+	for (effective, next, content) in [(1, Some(4), "日"), (4, Some(7), "本"), (7, None, "語z")]
+	{
+		let access = Access::begin(&f.store, &f.identity).await.unwrap();
+		let page = tools::invoke(
+			&f.store,
+			access,
+			&reader,
+			"file_read",
+			json!({
+				"drive":{"node":f.node,"path":path,"version":version},
+				"representation":"text",
+				"offset":offset,
+				"max_bytes":4
+			}),
+			"read",
+		)
+		.await
+		.unwrap();
+		assert_eq!(page["encoding"], "utf8");
+		assert_eq!(page["content"], content);
+		assert_eq!(page["offset"], effective);
+		assert_eq!(page["next_offset"], json!(next));
+		if let Some(next) = page["next_offset"].as_u64() {
+			offset = next;
+		}
+	}
 }
 
 #[rstest::rstest]

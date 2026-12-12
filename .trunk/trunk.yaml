@@ -46,6 +46,8 @@ lint:
         - web/src/generated/**
         # Pinned, licensed upstream browser modules; packaging verifies their digests.
         - enterprise/auth/static/assets/vendor/**
+        # Pinned Anthropic Skill files retain the upstream blob bytes.
+        - crates/aidash-application/src/registry/system/skills/skill-creator/**
         # Pinned Anthropic Office Skill bodies and license notices are upstream bytes.
         - crates/aidash-application/src/registry/office/**
         - third_party/anthropic-office-skills/**

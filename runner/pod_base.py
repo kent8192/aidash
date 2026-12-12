@@ -362,7 +362,7 @@ def bootstrap():
         import threading
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from system_changes import serve
-        threading.Thread(target=serve, name='system-changes', daemon=True).start()
+        threading.Thread(target=serve, args=(guest_process_limit(),), name='system-changes', daemon=True).start()
     while True:
         signal.pause()
 

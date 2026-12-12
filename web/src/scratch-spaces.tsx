@@ -26,6 +26,7 @@ import {
   scratchClear,
   scratchLayers,
   scratchLayerClear,
+  scratchTaskLayerDiscard,
   scratchLayerSystemChanges,
   scratchDelete,
   threadScratchClear,
@@ -43,6 +44,14 @@ import { NativeSelect } from "./components/ui/native-select";
 import { Textarea } from "./components/ui/textarea";
 import { Field } from "./ui";
 import { Hint, Notice } from "./components/patterns";
+import {
+  DefaultSpaceThreads,
+  SpaceThreads,
+  affectedLines,
+  readScratchDuties,
+  readScratchThreads,
+  useScratchThreads,
+} from "./scratch-threads";
 
 const gib = 1024 ** 3;
 const split = (value: string) =>
@@ -94,6 +103,20 @@ function TaskLayers({ space }: { space: string }) {
       setClearing(false);
     }
   }
+  async function discard(layer: string, id: string) {
+    if (!window.confirm(t("scratchLayerDiscardConfirm").replace("{task}", id)))
+      return;
+    setClearing(true);
+    setFailed(false);
+    try {
+      await scratchTaskLayerDiscard(space, layer);
+      await layers.refetch();
+    } catch {
+      setFailed(true);
+    } finally {
+      setClearing(false);
+    }
+  }
   return (
     <section className="grid gap-2">
       <strong>{t("scratchLayers")}</strong>
@@ -115,6 +138,24 @@ function TaskLayers({ space }: { space: string }) {
           >
             {t("scratchLayerChanges")}
           </Button>
+          {layer.unsaved && !layer.discarded_at && (
+            <Notice>{t("scratchLayerUnsaved")}</Notice>
+          )}
+          {layer.discarded_at && (
+            <Hint>
+              {t("scratchLayerDiscarded")
+                .replace("{by}", layer.discarded_by ?? "")
+                .replace("{at}", new Date(layer.discarded_at).toLocaleString())}
+            </Hint>
+          )}
+          {layer.may_discard && (
+            <Button
+              disabled={clearing}
+              onClick={() => void discard(layer.layer_id, layer.task_id)}
+            >
+              {t("scratchLayerDiscard")}
+            </Button>
+          )}
           {layer.may_clear && (
             <Button
               disabled={clearing}
@@ -303,6 +344,11 @@ function Edit({
     settings.external_services.join("\n"),
   );
   const [member, setMember] = useState("");
+  const threads = useScratchThreads(space.id, !space.is_default);
+  // A confirmation reads its lists when it opens, not from the list as last
+  // rendered; a failed read is said in the confirmation (#1377).
+  const firstThreads = () => readScratchThreads(space.id).catch(() => null);
+  const firstDuties = () => readScratchDuties(space.id).catch(() => null);
   const [error, setError] = useState<"save" | "conflict" | null>(null);
   const [saving, setSaving] = useState(false);
   const change = <K extends keyof Settings>(key: K, value: Settings[K]) =>
@@ -363,6 +409,20 @@ function Edit({
           }
         />
       </Field>
+      {limits.cluster_free_bytes != null && (
+        // The cluster's storage bounds what the capacity can hold, so the
+        // Space can use the smaller of the two (#1384 decision 9).
+        <p className="text-xs text-muted-foreground">
+          {t("scratchEffectiveCapacity")}{" "}
+          {Math.floor(
+            (Math.min(settings.capacity_bytes, limits.cluster_free_bytes) /
+              gib) *
+              10,
+          ) / 10}{" "}
+          GiB · {t("scratchClusterFree")}{" "}
+          {Math.floor((limits.cluster_free_bytes / gib) * 10) / 10} GiB
+        </p>
+      )}
       <Field label={t("scratchHosts")}>
         <Textarea
           value={hosts}
@@ -528,7 +588,10 @@ function Edit({
         {t("scratchSave")}
       </Button>
       {space.is_default ? (
-        <Hint>{t("scratchNodeVisibility")}</Hint>
+        <>
+          <Hint>{t("scratchNodeVisibility")}</Hint>
+          <DefaultSpaceThreads />
+        </>
       ) : (
         <>
           <div>
@@ -563,6 +626,7 @@ function Edit({
           >
             {t("scratchAdd")}
           </Button>
+          <SpaceThreads threads={threads} />
         </>
       )}
       <TaskLayers key={space.id} space={space.id} />
@@ -572,15 +636,19 @@ function Edit({
         onClick={() =>
           void act(async () => {
             const { running_tasks } = await scratchClear(space.id, {});
-            const tasks = running_tasks.length
-              ? `
+            // A named space names the Threads it holds (#724); the Node's
+            // space lists only the running Tasks, as before.
+            const tasks = space.is_default
+              ? running_tasks.length
+                ? `
 
 ${t("scratchRunningTasks")}
 ${running_tasks.join("\n")}`
-              : "";
+                : ""
+              : affectedLines(t, await firstThreads(), running_tasks);
             if (
               window.confirm(
-                `${space.name} · ${t("scratchClearConfirm")}${tasks}`,
+                `${space.name} · ${t(space.is_default ? "scratchClearConfirm" : "scratchClearNamedConfirm")}${tasks}`,
               )
             )
               return scratchClear(space.id, { confirmed_tasks: running_tasks });
@@ -592,10 +660,25 @@ ${running_tasks.join("\n")}`
       {!space.is_default && (
         <Button
           disabled={saving}
-          onClick={() => {
-            if (window.confirm(`${space.name}: ${t("scratchDeleteConfirm")}`))
-              void act(() => scratchDelete(space.id));
-          }}
+          onClick={() =>
+            void act(async () => {
+              // The server refuses a delete that does not name the running
+              // Tasks it sees, so read them now rather than from the list.
+              const [page, duties] = await Promise.all([
+                firstThreads(),
+                firstDuties(),
+              ]);
+              const running = page?.running_tasks ?? [];
+              if (
+                window.confirm(
+                  `${space.name}: ${t("scratchDeleteConfirm")}${affectedLines(t, page, running, duties)}`,
+                )
+              )
+                return scratchDelete(space.id, {
+                  confirmed_tasks: running.join(","),
+                });
+            })
+          }
         >
           {t("scratchDelete")}
         </Button>

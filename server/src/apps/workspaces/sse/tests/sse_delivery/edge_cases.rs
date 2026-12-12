@@ -26,13 +26,15 @@ async fn audited_frames_allocate_sequences_only_after_serialization_lock(
 	.await
 	.unwrap();
 	let sequence_sql = Query::select()
-		.column(Alias::new("last_value"))
+		.columns([Alias::new("last_value"), Alias::new("is_called")])
 		.from(Alias::new("authorization_decisions_sequence_seq"))
 		.to_string(PostgresQueryBuilder);
-	let before: i64 = sqlx::query_scalar(&sequence_sql)
+	let before: (i64, bool) = sqlx::query_as(&sequence_sql)
 		.fetch_one(fixture.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+	// The first nextval returns last_value itself on an unused sequence.
+	let first_sequence = before.0 + i64::from(before.1);
 	let mut observers = Vec::new();
 	for _ in 0..2 {
 		let mut response = fixture.open(event.sequence - 1, Some(ws), None).await;
@@ -72,7 +74,7 @@ async fn audited_frames_allocate_sequences_only_after_serialization_lock(
 	})
 	.await
 	.expect("both per-frame audits must wait for serialization");
-	let blocked: i64 = sqlx::query_scalar(&sequence_sql)
+	let blocked: (i64, bool) = sqlx::query_as(&sequence_sql)
 		.fetch_one(fixture.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
@@ -95,7 +97,7 @@ async fn audited_frames_allocate_sequences_only_after_serialization_lock(
 		&Query::select()
 			.columns([Alias::new("sequence"), Alias::new("action")])
 			.from(Alias::new("authorization_decisions"))
-			.and_where(Expr::col(Alias::new("sequence")).gt(before))
+			.and_where(Expr::col(Alias::new("sequence")).gte(first_sequence))
 			.order_by(Alias::new("sequence"), reinhardt::query::Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -112,7 +114,7 @@ async fn audited_frames_allocate_sequences_only_after_serialization_lock(
 		]
 		.into_iter()
 		.enumerate()
-		.map(|(n, action)| (before + n as i64 + 1, action.to_owned()))
+		.map(|(n, action)| (first_sequence + n as i64, action.to_owned()))
 		.collect::<Vec<_>>()
 	);
 	fixture.finish().await;

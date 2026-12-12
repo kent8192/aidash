@@ -1,0 +1,252 @@
+//! Test seams for the conducted-Thread retirement (stage 3 of #1271).
+//!
+//! These functions exist so that the server test targets can start the
+//! retirement path without driving the Conductor through a model call. They
+//! are not production entry points: no route calls them.
+use super::{Access, Error, Federation, Result, conductor};
+use crate::apps::identity::services::{identity::SubjectIdentity, interaction};
+use crate::apps::workspaces::repositories::goals;
+use aidash_domain::{
+	Run, Task, TaskModel, Thread, nodes::NodeName, registry::EntityRef, run_state::WaitingState,
+};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use uuid::Uuid;
+
+/// What [`start_conducted_handoff`] leaves behind.
+pub struct ConductedHandoff {
+	/// The conducted Thread that now holds the request and the Goal.
+	pub thread: Thread,
+	/// Its one Root Task, the Conductor's.
+	pub root: Task,
+	/// The Conductor's delegation of the Root Task.
+	pub delegation: Option<aidash_domain::federation::Delegation>,
+	/// The Conductor Run, already waiting for the hand-over to return.
+	pub conductor_run: Run,
+	/// The Agent Task the host handed the request and the Goal to.
+	pub agent_task: Uuid,
+	/// The Agent's Run, ready for the worker to lease.
+	pub agent_run: Run,
+}
+
+/// Start a conducted Thread from an approved saved Topology, write its Goal
+/// without a model call, and hand the request and the Goal to the Entry Point,
+/// exactly as the host does when the Conductor's `goal_propose` returns.
+///
+/// The caller approves `reference` through the ordinary Catalog Approval path
+/// first. This is the seam the retirement uses to replace `target_kind: agent`
+/// in the server tests.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)] // a test seam that mirrors the start request's fields one to one
+pub async fn start_conducted_handoff(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	title: &str,
+	request: &str,
+	goal: &str,
+	reference: &EntityRef,
+	task_model: Option<TaskModel>,
+	node: Option<&NodeName>,
+) -> Result<ConductedHandoff> {
+	let opened = interaction::conducted(
+		f,
+		identity,
+		interaction::ConductedStart {
+			title,
+			request,
+			node,
+			task_model,
+			topology: interaction::StartTopology::Saved(reference),
+			scratch_space_id: None,
+		},
+	)
+	.await
+	.map_err(|error| Error::Invalid(format!("conducted start: {error:?}")))?;
+	let thread = opened.thread;
+	let delegation = opened.delegation;
+	let root = opened
+		.task
+		.ok_or_else(|| Error::NotFound("Conducted Root Task".into()))?;
+	let mut access = Access::begin(&f.store, identity).await?;
+	let result = async {
+		let task = access.task_read(root.id).await?;
+		let scope = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
+		let mut run = f
+			.store
+			.runs(&scope)
+			.await?
+			.into_iter()
+			.find(|run| run.task_id == task.id && run.thread_id == thread.id)
+			.ok_or_else(|| Error::NotFound("Conductor Run".into()))?;
+		goals::change(
+			&mut **access.tx,
+			&task,
+			&identity.subject,
+			goals::Change {
+				goal: Some(goal.into()),
+				expected_revision: task.revision,
+				resume: false,
+			},
+		)
+		.await
+		.map_err(|error| Error::Invalid(format!("goal: {error:?}")))?;
+		let document = conductor::approved_document(&mut access, reference).await?;
+		let handoff = conductor::handoff_document(
+			&mut access,
+			f,
+			&run,
+			&task,
+			&document,
+			conductor::Handoff::Work(goal),
+			&format!("test-handoff:{}", thread.id),
+		)
+		.await
+		.map_err(|error| Error::Invalid(format!("handoff: {error:?}")))?;
+		// Every Topology runs as a team (#1384), so the hand-over names the
+		// member Tasks the Conductor waits on.
+		let team_tasks: Vec<Uuid> = serde_json::from_value(handoff["team_tasks"].clone())
+			.map_err(|error| Error::Invalid(format!("handoff: {error}")))?;
+		let agent_task = *team_tasks
+			.first()
+			.ok_or_else(|| Error::Refused("The hand-over created no Agent Task.".into()))?;
+		// The worker would park the Conductor after a hand-over; do it here so
+		// the test's `worker_once` leases the Agent, never the Conductor.
+		run.recovery.team_wait = true;
+		run.recovery.team_tasks = team_tasks;
+		run.suspend(|resume| WaitingState::TaskWait {
+			wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+			cursor: 0,
+			resume,
+		})?;
+		crate::database::native::query(
+			&Query::update()
+				.table(Alias::new("task_executions"))
+				.value(Alias::new("phase"), "WAITING")
+				.value(Alias::new("pending"), run.stored_pending()?)
+				.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("revision").eq(Expr::value(run.revision)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **access.tx)
+		.await?;
+		Ok((thread, task, run, agent_task))
+	}
+	.await;
+	let (thread, task, run, agent_task) = access.finish(result).await?;
+	// The delegation ran inside the transaction just committed, so read the
+	// Agent's Run in a fresh transaction.
+	let scope = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
+	let agent_run = f
+		.store
+		.runs(&scope)
+		.await?
+		.into_iter()
+		.find(|candidate| candidate.task_id == agent_task)
+		.ok_or_else(|| Error::NotFound("Agent Run".into()))?;
+	Ok(ConductedHandoff {
+		thread,
+		root: task,
+		delegation,
+		conductor_run: run,
+		agent_task,
+		agent_run,
+	})
+}
+
+impl super::StepAuthority {
+	/// Exercise the host's Task Plan operations under an admitted Conductor's lease.
+	/// A test can verify the runtime while the model-facing guide is being evaluated.
+	pub async fn task_plan_call(
+		&self,
+		f: &Federation,
+		run: &Run,
+		operation: &str,
+		input: serde_json::Value,
+		key: &str,
+	) -> Result<serde_json::Value> {
+		if !aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&operation) {
+			return Err(Error::Forbidden);
+		}
+		// The harness opens the execution lease again before dispatching a tool.
+		{
+			let mut access = self.0.access.write().await;
+			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+		}
+		let result = self.0.conduct(f, run, operation, input, key).await;
+		let mut access = self.0.access.write().await;
+		if access.tx.is_active() {
+			access.suspend().await?;
+		}
+		result
+	}
+
+	/// Run one of the Conductor's team operations (`goal_propose`,
+	/// `topology_check`, `topology_apply`, `work_handoff`) under its lease with a call key the
+	/// caller chooses, so a test can replay the key as a retried call would
+	/// (#1439). Not a production entry point.
+	pub async fn team_call(
+		&self,
+		f: &Federation,
+		run: &Run,
+		operation: &str,
+		input: serde_json::Value,
+		key: &str,
+	) -> Result<serde_json::Value> {
+		if !matches!(
+			operation,
+			"goal_propose" | "topology_check" | "topology_apply" | "work_handoff"
+		) {
+			return Err(Error::Forbidden);
+		}
+		{
+			let mut access = self.0.access.write().await;
+			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+		}
+		let result = self.0.conduct(f, run, operation, input, key).await;
+		let mut access = self.0.access.write().await;
+		if access.tx.is_active() {
+			access.suspend().await?;
+		}
+		result
+	}
+
+	/// `team_stop` as the Conductor Run calls it.
+	pub async fn team_stop(
+		&self,
+		f: &Federation,
+		run: &Run,
+		reason: &str,
+		key: &str,
+	) -> Result<serde_json::Value> {
+		{
+			let mut access = self.0.access.write().await;
+			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+		}
+		let result = self
+			.0
+			.conduct(
+				f,
+				run,
+				"team_stop",
+				serde_json::json!({"reason":reason}),
+				key,
+			)
+			.await;
+		let mut access = self.0.access.write().await;
+		if access.tx.is_active() {
+			access.suspend().await?;
+		}
+		result
+	}
+}
+
+/// Run one Work Queue evaluation pass, exactly as the server's 5 s loop does
+/// (#1403). Lets an end-to-end test scale and dispatch a queue on demand
+/// instead of waiting for the loop. Not a production entry point: no route
+/// calls it.
+#[doc(hidden)]
+pub async fn work_queue_evaluation_pass(f: &Federation) -> Result<()> {
+	conductor::work_queues::evaluation_pass(f).await
+}

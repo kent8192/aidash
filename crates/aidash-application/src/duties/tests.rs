@@ -29,6 +29,8 @@ struct Fake {
 	scratch_gone: bool,
 	/// Threads opened in place of a deleted one: (deleted, new, title).
 	reopened: Vec<(Uuid, Uuid, String)>,
+	/// Named Scratch Spaces the Requester can no longer use, with why.
+	unusable_spaces: BTreeMap<Uuid, String>,
 }
 
 impl Fake {
@@ -55,6 +57,7 @@ impl Fake {
 			deleted: BTreeMap::new(),
 			scratch_gone: false,
 			reopened: vec![],
+			unusable_spaces: BTreeMap::new(),
 		}
 	}
 
@@ -101,6 +104,9 @@ impl DutyScope for Fake {
 	async fn mode_allowed(&mut self, mode: ApprovalMode) -> Result<bool> {
 		Ok(mode != ApprovalMode::Bypass || self.bypass)
 	}
+	async fn require_topology(&mut self, _: &EntityRef) -> Result<()> {
+		Err(Error::Forbidden)
+	}
 	async fn require_agent(
 		&mut self,
 		agent: &EntityRef,
@@ -140,6 +146,16 @@ impl DutyScope for Fake {
 		let own = Uuid::new_v4();
 		self.threads.insert(own);
 		Ok(own)
+	}
+	async fn require_scratch_space(&mut self, duty: &Duty) -> Result<()> {
+		match duty
+			.definition
+			.scratch_space_id
+			.and_then(|space| self.unusable_spaces.get(&space))
+		{
+			Some(reason) => Err(Error::Invalid(reason.clone())),
+			None => Ok(()),
+		}
 	}
 	async fn thread_deleted_at(&mut self, thread: Uuid) -> Result<Option<DateTime<Utc>>> {
 		Ok(self.deleted.get(&thread).copied())
@@ -217,6 +233,7 @@ impl DutyScope for Fake {
 				}
 				Listing::Mine => duty.requester == self.subject,
 				Listing::Tenant => true,
+				Listing::ScratchSpace(space) => duty.definition.scratch_space_id == Some(space),
 			})
 			.cloned()
 			.collect())
@@ -233,15 +250,17 @@ impl DutyScope for Fake {
 
 fn definition() -> Definition {
 	Definition {
+		scratch_space_id: None,
+		saved_topology: None,
 		task_model: None,
 		title: "Weekly dependency check".into(),
 		mission: "List outdated dependencies.".into(),
 		procedure: "1. Check every manifest.".into(),
 		goal: None,
-		agent: EntityRef {
+		agent: Some(EntityRef {
 			id: "reporter".into(),
 			version: "1.0.0".into(),
-		},
+		}),
 		trigger: Some(Trigger::Cron {
 			expression: "0 9 * * mon".into(),
 			time_zone: "Asia/Tokyo".into(),
@@ -267,7 +286,7 @@ async fn no_duty_is_staffed_by_the_tenant_configurator() {
 	let thread = Uuid::new_v4();
 	let mut scope = alice_in(thread);
 	let mut on_configurator = definition();
-	on_configurator.agent.id =
+	on_configurator.agent.as_mut().unwrap().id =
 		aidash_domain::identity::tenant_administration::CONFIGURATOR_ID.into();
 	// Act
 	let refused = register(&mut scope, thread, on_configurator, Origin::Person).await;
@@ -351,7 +370,7 @@ async fn only_a_person_registers_a_duty() {
 async fn a_duty_names_only_what_its_requester_may_use() {
 	let thread = Uuid::new_v4();
 	let mut unknown_agent = definition();
-	unknown_agent.agent.version = "9.9.9".into();
+	unknown_agent.agent.as_mut().unwrap().version = "9.9.9".into();
 	let mut bypass = definition();
 	bypass.approval_mode = Some(ApprovalMode::Bypass);
 	let mut negative = definition();
@@ -720,7 +739,7 @@ mod templates {
 		)
 		.await
 		.unwrap();
-		assert_eq!(duty.definition.agent, chosen);
+		assert_eq!(duty.definition.agent, Some(chosen));
 		// A suggested Agent this Node never approved is refused, as any is.
 		let mut foreign = template();
 		foreign.agent.as_mut().unwrap().id = "unknown".into();
@@ -1045,4 +1064,74 @@ async fn budget_manage_deletes_a_duty_with_anyones_budget() {
 	delete(&mut alice, duty.id).await.unwrap();
 	// Assert
 	assert!(!alice.duties.contains_key(&duty.id));
+}
+
+/// A Duty stopped because its named Scratch Space went resumes only once the
+/// Requester can use a space again, and says which space it was (#1377).
+#[rstest]
+#[tokio::test]
+async fn resuming_refuses_while_the_named_scratch_space_is_unusable() {
+	// Arrange
+	let thread = Uuid::new_v4();
+	let space = Uuid::new_v4();
+	let mut alice = alice_in(thread);
+	let mut duty = register(&mut alice, thread, definition(), Origin::Person)
+		.await
+		.unwrap();
+	duty.definition.scratch_space_id = Some(space);
+	duty.stop_because(
+		Halt::ScratchSpaceUnusable,
+		Some("the Duty's Scratch Space \"Reports\" was deleted".into()),
+		alice.now,
+	);
+	alice.duties.insert(duty.id, duty.clone());
+	alice.unusable_spaces.insert(
+		space,
+		"the Duty's Scratch Space \"Reports\" was deleted".into(),
+	);
+	// Act
+	let refused = resume(&mut alice, duty.id).await;
+	// Assert
+	match refused {
+		Err(Error::Invalid(reason)) => assert!(reason.contains("\"Reports\" was deleted")),
+		other => panic!("expected a refusal naming the space, got {other:?}"),
+	}
+	assert_eq!(
+		alice.duties[&duty.id].halt,
+		Some(Halt::ScratchSpaceUnusable)
+	);
+	// Once the space can be used again, as after being added back, it resumes.
+	alice.unusable_spaces.clear();
+	let resumed = resume(&mut alice, duty.id).await.unwrap();
+	assert_eq!(resumed.halt, None);
+}
+
+/// The delete confirmation lists only the Duties the person could open (#1377).
+#[rstest]
+#[tokio::test]
+async fn duties_of_a_scratch_space_are_only_those_the_person_sees() {
+	// Arrange
+	let (mine, theirs, space) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	let mut alice = alice_in(mine);
+	let mut named = definition();
+	named.scratch_space_id = Some(space);
+	let own = register(&mut alice, mine, named.clone(), Origin::Person)
+		.await
+		.unwrap();
+	let mut bob = alice_in(theirs).acting_as("bob");
+	let hidden = register(&mut bob, theirs, named, Origin::Person)
+		.await
+		.unwrap();
+	let elsewhere = register(&mut alice, mine, definition(), Origin::Person)
+		.await
+		.unwrap();
+	alice.duties.insert(hidden.id, hidden.clone());
+	alice.duties.insert(elsewhere.id, elsewhere);
+	// Act
+	let listed = list(&mut alice, Listing::ScratchSpace(space))
+		.await
+		.unwrap();
+	// Assert
+	let ids: Vec<Uuid> = listed.iter().map(|duty| duty.id).collect();
+	assert_eq!(ids, vec![own.id]);
 }

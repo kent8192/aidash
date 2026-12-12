@@ -147,7 +147,6 @@ fn federation_registration_retains_the_previous_undocumented_peer_protocol() {
 		("POST", "/federation/v0.1/scoped/generation/cancel"),
 		("POST", "/federation/v0.1/scoped/generation/describe"),
 		("POST", "/federation/v0.1/scoped/generation/prepare"),
-		("POST", "/federation/v0.1/scoped/graph"),
 		("POST", "/federation/v0.1/scoped/previews/inspect"),
 		("POST", "/federation/v0.1/scoped/previews/tickets"),
 		("POST", "/federation/v0.1/scoped/registry/verify"),

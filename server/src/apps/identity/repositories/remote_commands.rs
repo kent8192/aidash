@@ -10,6 +10,8 @@ pub(crate) struct Scope<'a> {
 	pub(crate) access: &'a mut Access,
 	pub(crate) runtime: &'a crate::federation::Federation,
 	pub(crate) bindings: Option<&'a aidash_domain::registry::bindings::BindingSnapshot>,
+	pub(crate) confirmed_input:
+		Option<&'a aidash_domain::federation::execution::node_handoff::ConfirmedInput>,
 }
 #[async_trait]
 impl RemoteCommandScope for Scope<'_> {

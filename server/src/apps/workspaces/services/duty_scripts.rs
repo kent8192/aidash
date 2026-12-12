@@ -51,14 +51,24 @@ async fn start_script(
 		),
 	};
 	// Each start has a key of its own: several may start in one pass.
-	let task = start_with(
+	let root = start_with(
 		f,
 		lease,
 		duty,
 		(Utc::now(), ""),
 		(title, description.to_owned()),
+		Some(role),
 	)
 	.await?;
+	let run = crate::apps::execution::capabilities::services::endpoints::run_of_task(
+		lease.access_mut(),
+		root,
+	)
+	.await?;
+	let task = run
+		.recovery
+		.handoff_task
+		.ok_or_else(|| Error::Conflict("Duty script has no Entry Point Task".into()))?;
 	let tenant = lease.access_mut().identity.tenant.clone();
 	repository::insert_run(
 		lease.tx(),
@@ -531,6 +541,7 @@ async fn decide(
 					duty,
 					(Utc::now(), ""),
 					(duty.definition.title.clone(), description),
+					None,
 				)
 				.await?;
 				duty_repository::insert_tick(

@@ -1194,9 +1194,8 @@ class FakeNode:
         if method == "GET" and path.startswith("/api/tenants/") and path.endswith("/nodes"):
             return 200, [{"name": "default-12345678", "address": "aidash://live/default-12345678", "default": True}]
         if path == "/api/threads" and method == "POST":
-            return 200, {"id": "ws-1"}
-        if path.endswith("/tasks"):
-            return 200, {"id": "task-uuid", "revision": 0}
+            assert body["target_kind"] == "node" and body["target"]["id"] and body["request"]
+            return 200, {"id": "ws-1", "task": {"id": "task-uuid", "revision": 0}}
         if path.endswith("/claim"):
             return 200, {}
         if path == "/api/tasks/task-uuid/executions":

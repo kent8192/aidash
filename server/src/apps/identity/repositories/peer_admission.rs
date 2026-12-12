@@ -209,6 +209,12 @@ where
 			.node(self.receiver.clone())
 			.to_string()
 	}
+	async fn conductor_model(&mut self) -> Result<Option<aidash_domain::TaskModel>> {
+		let tenant = self.access.identity.tenant.clone();
+		super::conductor_model::read(&mut **self.access.tx, &tenant)
+			.await
+			.map_err(Into::into)
+	}
 	async fn receiver_resource(&mut self) -> Result<Resource> {
 		self.access
 			.node_resource(&self.receiver)
@@ -774,6 +780,14 @@ impl PeerAdmissionScope for Owned {
 		let result: NativeResult<()> = async {
 			let access = &mut *self.access;
 			let d = description;
+			crate::apps::workspaces::repositories::conducted::receive(
+				access,
+				&self.runtime,
+				&self.receiver,
+				id,
+				d,
+			)
+			.await?;
 			let node = access.node_id.clone();
 			let snapshot = d.inspection.binding_snapshot.clone();
 			snapshot.validate()?;
@@ -797,7 +811,19 @@ impl PeerAdmissionScope for Owned {
 				self.receiver.as_str(),
 			)
 			.await?;
+			use aidash_domain::role_prompts::{Pinned, Position, Requester};
 			let context = crate::context::Context {
+				role_prompt: self
+					.runtime
+					.store
+					.role_prompts
+					.load(std::sync::atomic::Ordering::Relaxed)
+					.then(|| {
+						Pinned::new(
+							Requester::AnotherNode,
+							Position::for_agent(&snapshot.agent.id),
+						)
+					}),
 				binding_snapshot: Some(Box::new(snapshot)),
 				standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
 				..Default::default()

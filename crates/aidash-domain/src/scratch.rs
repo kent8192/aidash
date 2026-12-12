@@ -458,7 +458,13 @@ impl ScratchSettings {
 #[serde(rename_all = "snake_case")]
 pub enum ScratchState {
 	Active,
+	/// Contents were wiped while the space stayed in service, such as the
+	/// one-time wipe of the named spaces that predate Node default spaces
+	/// (`workspaces/0071_node_scratch_spaces`). It is not a deletion.
 	Cleared,
+	/// The creator deleted the space. The row stays as a tombstone so the
+	/// Threads bound to it can still report that their space is gone (#724).
+	Deleted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -487,6 +493,25 @@ impl ScratchSpace {
 			&& (self.is_default || self.creator == person || self.members.contains(person))
 	}
 
+	/// Why a Duty whose Requester is `requester` can no longer work in this
+	/// named space, naming it, or None while it can (#1377). Node access and
+	/// execution policy are checked where the Duty starts work.
+	pub fn duty_refusal(&self, requester: &str) -> Option<String> {
+		let name = &self.name;
+		match self.state {
+			ScratchState::Deleted => {
+				Some(format!("the Duty's Scratch Space \"{name}\" was deleted"))
+			}
+			ScratchState::Cleared => Some(format!(
+				"the Duty's Scratch Space \"{name}\" was cleared and can no longer be used"
+			)),
+			ScratchState::Active if !self.may_use(requester) => Some(format!(
+				"the Requester is no longer a member of the Duty's Scratch Space \"{name}\""
+			)),
+			ScratchState::Active => None,
+		}
+	}
+
 	/// Agents inherit the authority of the person who started their conversation.
 	pub fn agent_may_use(&self, conversation_starter: &str) -> bool {
 		self.may_use(conversation_starter)
@@ -497,7 +522,7 @@ impl ScratchSpace {
 	}
 
 	pub fn tombstone(&mut self) {
-		self.state = ScratchState::Cleared;
+		self.state = ScratchState::Deleted;
 	}
 }
 

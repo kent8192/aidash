@@ -62,6 +62,9 @@ pub async fn invoke_input(
 			// A Keyless endpoint the Deployment does not permit (ADR 0036) is
 			// refused, not unavailable.
 			Error::Forbidden => error,
+			// The Run holds no pin for this provider (#1476): a missing binding,
+			// not an outage, so callers can fall back without retrying.
+			Error::ProviderUnbound { .. } => error,
 			// Tenant access failures are admission/state failures, never a retryable
 			// provider outage. Preserve them without changing self-hosted diagnostics.
 			Error::Invalid(_) | Error::NotFound(_) | Error::Conflict(_)
@@ -71,9 +74,10 @@ pub async fn invoke_input(
 			}
 			// Transport failures, timeouts and 408/429/5xx are a transient outage,
 			// typed so a Run retries them; nothing else is (#233).
-			Error::RemoteSemantic(_) | Error::External(_) => {
-				Error::RemoteSemantic(Failure::Unavailable)
-			}
+			Error::RemoteSemantic(_)
+			| Error::Upstream(_)
+			| Error::Internal(_)
+			| Error::Unavailable(_) => Error::RemoteSemantic(Failure::Unavailable),
 			_ => Error::SemanticUnavailable,
 		})?;
 	if let Some(reservation) = reservation {

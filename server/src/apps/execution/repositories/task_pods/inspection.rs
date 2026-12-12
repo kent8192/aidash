@@ -7,16 +7,24 @@ use futures_util::{StreamExt as _, stream};
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct LayerUsage {
+	pub layer_id: Uuid,
 	pub task_id: Uuid,
 	/// Allocated PVC bytes, absent if the measurement could not be obtained.
 	pub used_bytes: Option<u64>,
 	pub may_clear: bool,
+	/// The ended Task's checkpoint could not be saved, so its volume is kept
+	/// until a person discards it (#1402).
+	pub unsaved: bool,
+	pub may_discard: bool,
+	pub discarded_at: Option<chrono::DateTime<chrono::Utc>>,
+	pub discarded_by: Option<String>,
 }
 
 pub(crate) async fn list(
 	store: &Store,
 	access: &mut Access,
 	space: Uuid,
+	administrator: bool,
 ) -> Result<Vec<LayerUsage>> {
 	let stored = TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
@@ -41,17 +49,22 @@ pub(crate) async fn list(
 		};
 		let task_id = layer.task_id;
 		let details = task_info(&mut **access.tx, task_id, false).await?;
-		let may_clear = if let Some((thread, status)) = details {
-			status.is_terminal()
+		let (may_clear, may_discard) = if let Some((thread, status)) = details {
+			let ended = status.is_terminal();
+			let participant = ended
 				&& access.allowed(thread, "thread.read").await?
-				&& access.allowed(thread, "message.create").await?
+				&& access.allowed(thread, "message.create").await?;
+			let open = layer.unsaved_at.is_some()
+				&& layer.released_at.is_none()
+				&& layer.discarded_at.is_none();
+			(participant, ended && open && (administrator || participant))
 		} else {
-			false
+			(false, false)
 		};
-		layers.push((binding, layer, may_clear));
+		layers.push((binding, layer, may_clear, may_discard));
 	}
 	let mut results: Vec<_> = stream::iter(layers)
-		.map(|(binding, layer, may_clear)| async move {
+		.map(|(binding, layer, may_clear, may_discard)| async move {
 			let task_id = layer.task_id;
 			let retained = layer.retained_bytes.unwrap_or_default() as u64;
 			let used_bytes = match binding {
@@ -64,9 +77,14 @@ pub(crate) async fn list(
 				None => Some(retained),
 			};
 			Ok::<_, Error>(LayerUsage {
+				layer_id: layer.id,
 				task_id,
 				used_bytes,
 				may_clear,
+				unsaved: layer.unsaved_at.is_some(),
+				may_discard,
+				discarded_at: layer.discarded_at,
+				discarded_by: layer.discarded_by,
 			})
 		})
 		.buffer_unordered(4)
@@ -169,7 +187,7 @@ pub(super) async fn purge(
 			.await?
 			.delete(&space.to_string())
 			.await
-			.map_err(|e| Error::External(e.to_string()))?;
+			.map_err(Error::from)?;
 		TaskPod::objects()
 			.delete_with_executor(&mut *tx, pod.id)
 			.await

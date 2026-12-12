@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 const NODE: &str = "aidash://node-a/brave-otter-k3m9q2xa";
 
 struct Fixture {
+	direct_person: bool,
 	definitions: BTreeMap<(String, String), Entry>,
 	approved: BTreeSet<(String, String)>,
 	actions: BTreeSet<&'static str>,
@@ -73,6 +74,7 @@ fn subject() -> String {
 impl Fixture {
 	fn new(entries: Vec<Entry>) -> Self {
 		Self {
+			direct_person: true,
 			definitions: entries
 				.into_iter()
 				.map(|entry| ((entry.id.clone(), entry.version.clone()), entry))
@@ -144,6 +146,9 @@ impl CatalogApprovalScope for Fixture {
 	}
 	fn actor(&self) -> &str {
 		"owner"
+	}
+	fn direct_person(&self) -> bool {
+		self.direct_person
 	}
 	async fn definition(&mut self, reference: &EntityRef) -> Result<Entry> {
 		self.definitions
@@ -543,4 +548,18 @@ async fn a_reviewed_closure_can_exceed_the_direct_batch_limit() {
 			.await
 			.unwrap();
 	assert_eq!(bindings.len(), 129);
+}
+
+#[tokio::test]
+async fn an_agent_cannot_approve_a_saved_topology() {
+	let mut topology = model();
+	topology.id = "saved-team".into();
+	topology.kind = "topology".into();
+	let mut scope = Fixture::new(vec![topology]);
+	scope.direct_person = false;
+	assert!(matches!(
+		approve(&mut scope, &[approval("saved-team", true)]).await,
+		Err(Error::Forbidden)
+	));
+	assert!(scope.writes.is_empty());
 }

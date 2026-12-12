@@ -5,6 +5,9 @@ import { SafetyStopPanel } from "./safety-stop";
 import { SettingRequest } from "./setting-request";
 import { ElicitationForm, elicitationMessage } from "./elicitation";
 import { BrowserHandover } from "./browser-handover";
+import { ConnectionRequestActions } from "../connections/connection-actions";
+import { connectionAction } from "../notifications/connection";
+import { useTenantAdministration } from "../tenant-administration";
 import { ExternalAgentSignIn } from "./external-agent-sign-in";
 import { RunPlanUsage } from "../model-source";
 import { X } from "lucide-react";
@@ -93,6 +96,7 @@ import {
 } from "./conversation-model";
 
 export type Selection = {
+  configurator?: boolean;
   kind: string;
   task?: Task;
   entity?: Entry;
@@ -174,6 +178,17 @@ export function OperationsDialog({
   const continues = request ? continuesAt(request) : null;
   const isDeploymentAdministrator =
     data.access.kind === "deployment_administrator";
+  const subjectTenant =
+    data.access.kind === "subject" ? data.access.tenant : undefined;
+  const administration = useTenantAdministration(subjectTenant ?? null);
+  const canSaveTenantKey =
+    Boolean(subjectTenant) &&
+    administration.data?.actions.includes("tenant.update") === true &&
+    administration.data.actions.includes("secret.manage");
+  const pendingConnection =
+    request?.kind === "MCP_CONNECTION"
+      ? connectionAction(request, subjectTenant)
+      : null;
   const unavailable = isDeploymentAdministrator && d.kind === "entity";
   const execution = ["thread", "goal", "task", "assign", "human"].includes(
     d.kind,
@@ -281,9 +296,7 @@ export function OperationsDialog({
               <RequestForm
                 data={data}
                 submit={submit}
-                initialAgent={
-                  d.entity ? `${d.entity.id}@${d.entity.version}` : undefined
-                }
+                configurator={d.configurator}
               />
             )}
             {d.kind === "task" && (
@@ -353,6 +366,28 @@ export function OperationsDialog({
                   />
                 ) : request.kind === "MCP_ELICITATION" ? (
                   <ElicitationForm request={request} submit={submit} />
+                ) : pendingConnection ? (
+                  <div className="grid min-w-0 justify-items-start gap-3">
+                    <Badge value={request.kind} />
+                    <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-foreground [overflow-wrap:anywhere]">
+                      {elicitationMessage(request)}
+                    </p>
+                    {continues && (
+                      <Hint>
+                        {copy.continuesAt.replace(
+                          "{time}",
+                          deadlineTime(continues, locale),
+                        )}
+                      </Hint>
+                    )}
+                    <ConnectionRequestActions
+                      action={pendingConnection}
+                      locale={locale}
+                      canSaveTenantKey={canSaveTenantKey}
+                      onResolved={close}
+                      inline
+                    />
+                  </div>
                 ) : (
                   <form
                     className={formClass}

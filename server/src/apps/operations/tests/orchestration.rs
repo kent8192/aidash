@@ -40,7 +40,7 @@ async fn simultaneous_replica_startup_reuses_the_preapplied_native_schema(
 			&token,
 			"POST",
 			"/api/threads",
-			json!({"title":"Replica startup"}),
+			json!({"title":"Replica startup","request":"Replica startup","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 		)
 		.await;
 		assert_eq!(status, 200, "{thread}");

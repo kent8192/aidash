@@ -1,6 +1,5 @@
-//! Page reading (#987): the `research.page@1` built-in, bound into Runs as an
-//! ordinary tool. Each call reads the page again through Aidash's own page
-//! reader; the harness has already obtained its Tool call approval.
+//! The `research.page@1` Preinstalled tool (ADR 0187). Each call reads the
+//! page again through the Deployment’s own page reader.
 use crate::{
 	Error, Result,
 	apps::execution::serializers::research_providers::ResearchProviderSettings,

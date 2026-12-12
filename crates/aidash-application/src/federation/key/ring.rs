@@ -253,7 +253,13 @@ impl ScheduledDeploymentKeys {
 		successor
 			.sign(b"aidash Deployment Key source validation")
 			.await
-			.map_err(|_| Error::External("the successor Deployment Key could not sign".into()))?;
+			.map_err(|_| {
+				Error::upstream(
+					crate::upstream::Service::Cloud,
+					"sign with Deployment Key",
+					"the successor Deployment Key could not sign",
+				)
+			})?;
 		let schedule = RolloverSchedule::new(time)?;
 		let successor_public = DeploymentPublicKey::of(successor.as_ref())?;
 		let claims = RolloverClaims {
@@ -268,7 +274,11 @@ impl ScheduledDeploymentKeys {
 		let transition = mint_transition(&claims, &Signing(predecessor.as_ref()))
 			.await
 			.map_err(|_| {
-				Error::External("the current Deployment Key could not sign the transition".into())
+				Error::upstream(
+					crate::upstream::Service::Cloud,
+					"sign with Deployment Key",
+					"the current Deployment Key could not sign the transition",
+				)
 			})?;
 		let next = DeploymentKeyRollover {
 			deployment: self.deployment.clone(),

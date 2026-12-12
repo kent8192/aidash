@@ -228,7 +228,14 @@ async fn an_identical_write_changes_nothing_but_still_checks_its_revision(
 ) {
 	// Arrange
 	let database = database.await;
-	let (store, _, thread) = setup(&database, bounds).await;
+	let (store, _, thread) = setup_endpoint_flags_with_window(
+		&database,
+		bounds,
+		"http://127.0.0.1:9/v1",
+		(false, false, false),
+		65_536,
+	)
+	.await;
 	let actor = administrator(&store).await;
 	let bank = memory::create_participant(
 		&store,
@@ -258,6 +265,10 @@ async fn an_identical_write_changes_nothing_but_still_checks_its_revision(
 	// Fencing the reader of a changed Unit is the case above; this reader read
 	// only the Unit the batch repeats.
 	let (scope, kept_reader) = recorded_run(&store, &bank, &[kept]).await;
+	assert!(
+		run_visible(&scope, &store, kept_reader).await,
+		"the reader is visible before any mutation"
+	);
 	let history = |unit: Uuid| {
 		let store = store.clone();
 		async move {

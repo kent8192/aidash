@@ -180,7 +180,7 @@ async fn refused_allowance_stops_before_provider_effects() {
 	assert!(scope.reported.lock().unwrap().is_empty());
 }
 #[rstest]
-#[case::transport(|| Error::External("sensitive provider diagnostic".into()))]
+#[case::transport(|| Error::upstream(crate::upstream::Service::Semantic, "embed", "sensitive provider diagnostic"))]
 #[case::provider_status(|| Error::RemoteSemantic(aidash_domain::semantic::Failure::Unavailable))]
 #[tokio::test]
 async fn provider_outage_keeps_conservative_charge_and_hides_provider_details(
@@ -277,6 +277,26 @@ async fn a_refused_keyless_destination_is_not_an_outage(#[case] failure: fn() ->
 	assert_eq!(error.to_string(), reason);
 	assert!(matches!(error, Error::Forbidden | Error::Domain(_)));
 	assert_eq!(*calls.lock().unwrap(), ["reserve", "provider"]);
+}
+/// A Run without a pin for the provider keeps the typed outcome, so Drive
+/// search can fall back to name and path matches (#1476).
+#[tokio::test]
+async fn an_unbound_provider_keeps_its_typed_outcome() {
+	let (_, mut scope, mut provider) = fixture();
+	provider.failure = Some(|| Error::ProviderUnbound {
+		provider: "openrouter".into(),
+	});
+	let error = invoke(
+		&mut scope,
+		&provider,
+		Uuid::from_u128(1),
+		&configuration(),
+		"query",
+		Origin::Query(Some(Uuid::from_u128(2))),
+	)
+	.await
+	.unwrap_err();
+	assert!(matches!(error, Error::ProviderUnbound { .. }));
 }
 #[rstest]
 #[tokio::test]

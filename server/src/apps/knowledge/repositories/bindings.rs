@@ -18,6 +18,9 @@ pub(crate) async fn claimed(
 	task: Uuid,
 	agent: &Entry,
 ) -> Result<Option<Binding>> {
+	if agent.id == aidash_domain::tool::conductor::ID {
+		return Ok(None);
+	}
 	let run: Option<aidash_domain::Run> = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -72,6 +75,9 @@ pub(crate) async fn for_run(
 	lease: &mut Lease<'_>,
 	run: &aidash_domain::Run,
 ) -> Result<Option<Binding>> {
+	if run.agent_id == aidash_domain::tool::conductor::ID {
+		return Ok(None);
+	}
 	if let Some(binding) = load(&mut **lease.tx(), &run.metadata()).await? {
 		return Ok(Some(binding));
 	}

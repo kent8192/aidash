@@ -429,6 +429,51 @@ test("failed-extraction originals stay private and downloadable", async ({
   expect(errors).toEqual([]);
 });
 
+test("a capacity refusal ends the upload before a new status or data request", async ({
+  page,
+}) => {
+  await core(page);
+  const methods: string[] = [];
+  const upload = "11111111-1111-4111-8111-111111111111";
+  await page.route("**/api/uploads**", (route) => {
+    const method = route.request().method();
+    methods.push(method);
+    if (method === "POST")
+      return route.fulfill({
+        status: 201,
+        headers: {
+          "Tus-Resumable": "1.0.0",
+          Location: `/api/uploads/${upload}`,
+          "Upload-Offset": "0",
+        },
+      });
+    if (method === "HEAD")
+      return route.fulfill({
+        status: 200,
+        headers: {
+          "Tus-Resumable": "1.0.0",
+          "Upload-Offset": "0",
+          "Upload-Length": "7",
+        },
+      });
+    return route.fulfill({
+      status: 409,
+      headers: { "Tus-Resumable": "1.0.0" },
+      json: { error: "object_storage_full: Deployment limit reached" },
+    });
+  });
+  await page.goto("/settings?view=agents");
+  await page
+    .getByLabel("Add PDF, Word, PowerPoint, Excel or text")
+    .setInputFiles({
+      name: "sample.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("example"),
+    });
+  await expect(page.getByText(/object_storage_full/)).toBeVisible();
+  expect(methods).toEqual(["POST", "PATCH"]);
+});
+
 /** Opens the Agent work of the Thread `thread-one`, which #1008 moved from
  *  the reply-thread pane to the Thread's Results tab. */
 async function openThread(page: Page) {
@@ -584,6 +629,30 @@ test("a Tool call approval shows the exact call and is allowed once, for this Ru
     Array.from({ length: 80 }, (_, i) => [`field_${i}`, `value ${i}`]),
   );
   const cards = [
+    toolApproval("team-approval", {
+      tool: "aidash.topology_apply",
+      operation: "topology_apply",
+      call: {
+        id: "team-call",
+        name: "topology_apply",
+        arguments: {
+          document: JSON.stringify({
+            shape: { one: "review", why: "Focused review" },
+            participants: [
+              {
+                id: "review",
+                agent: "reviewer@1",
+                why: "Expertise",
+              },
+            ],
+            threads: [],
+            entry_points: ["review"],
+            exit_points: ["review"],
+            why_entry_exit: "standard",
+          }),
+        },
+      },
+    }),
     toolApproval("tool-once"),
     toolApproval("tool-run", {
       call: { id: "call-1", name: "lookup_account", arguments: { id: "run" } },
@@ -629,6 +698,9 @@ test("a Tool call approval shows the exact call and is allowed once, for this Ru
     name: "Approvals for this Thread",
   });
 
+  await expect(
+    inline.getByRole("list", { name: "Participant lanes" }),
+  ).toContainText("review");
   const once = inline
     .getByRole("article", { name: "Tool call approval" })
     .filter({
@@ -740,7 +812,7 @@ test("a Tool call approval shows the exact call and is allowed once, for this Ru
   });
   await expect(
     inbox.getByRole("article", { name: "Tool call approval" }),
-  ).toHaveCount(4);
+  ).toHaveCount(5);
   await expect(
     page
       .getByRole("region", { name: "Run grants you gave", exact: true })

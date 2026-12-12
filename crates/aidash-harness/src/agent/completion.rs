@@ -154,7 +154,11 @@ impl Executor<'_> {
 			};
 			progress.last = Some(Box::new(record));
 			record_model_turn(run, answer, &[])?;
-			let instruction = format!("The Goal is not yet met. {source}: {reason}");
+			// The directive keeps the Agent working instead of re-wording a report
+			// of unfinished work (#1496).
+			let instruction = format!(
+				"The Goal is not yet met. {source}: {reason}\nContinue the remaining work with your tools now. Do not answer with a progress or status report until the Goal is met or a blocker outside your control stops you; then name that blocker."
+			);
 			run.context.push(ContextEvent::GoalFeedback { instruction });
 			if run.context.goal_judging.consecutive_not_yet < 3 {
 				run.step += 1;
@@ -170,7 +174,7 @@ impl Executor<'_> {
 				.map(|error| error.to_string())
 				.unwrap_or_default();
 			format!(
-				"The Goal judge could not give a verdict. {detail}\nPlease advise how to proceed."
+				"The Goal judge could not give a verdict after retrying. {detail}\nPlease advise how to proceed."
 			)
 		};
 		if let Some(guard) = guard {
@@ -201,7 +205,16 @@ impl Executor<'_> {
 		agent: &ExecutionAgent,
 		goal: &str,
 	) -> Result<(EntityRef, ModelConfig)> {
-		let definition = match self.environment.goal_judge_model(run).await? {
+		let remote = self
+			.environment
+			.authority()
+			.is_some_and(|authority| authority.is_remote());
+		let judge = if remote {
+			None
+		} else {
+			self.environment.goal_judge_model(run).await?
+		};
+		let definition = match judge {
 			Some(definition) => definition,
 			None => {
 				self.environment
@@ -259,8 +272,9 @@ impl Executor<'_> {
 
 /// The judge's request. A long Run's transcript may not fit the judge model's window, so the
 /// oldest history messages are left out first, then the Run-stable attachments; the judge
-/// always sees the newest turns, their tool results and the answer, and is told how many
-/// messages were left out.
+/// receives as many recent turns as fit, sees the answer, and is told how many
+/// messages were left out. Captured command output is shortened if it still
+/// prevents the request from fitting, while retaining the command and exit code.
 pub(super) fn judge_request(
 	goal: &str,
 	transcript: &ModelContext,
@@ -270,7 +284,7 @@ pub(super) fn judge_request(
 ) -> Result<ModelRequest> {
 	let deliverable = evidence.deliverable_block()?;
 	let commands = evidence.command_block();
-	let build = |omitted: usize, attachments: bool, output: u32| {
+	let build = |omitted: usize, attachments: bool, output: u32, commands: &[Value]| {
 		let mut transcript = transcript.clone();
 		let mut omitted_attachments = 0;
 		if let ModelContext::Native(native) = &mut transcript {
@@ -304,40 +318,85 @@ pub(super) fn judge_request(
 		request.fit_output(window, config.provider_max_output_tokens as usize)?;
 		Ok(request)
 	};
+	let full_commands = judge_commands(&commands, usize::MAX);
+	let longest_output = commands
+		.iter()
+		.map(|command| command.output.len())
+		.max()
+		.unwrap_or(0);
+	let limits = std::iter::once(usize::MAX).chain(
+		[4096, 1024, 256, 0]
+			.into_iter()
+			.filter(|&limit| limit < longest_output),
+	);
 	let history = match transcript {
 		ModelContext::Native(native) => native.history.len(),
 		ModelContext::Sampling(_) => 0,
 	};
-	// Prefer Reply Room by trimming optional material. If the mandatory input
-	// needs part of that room, fit the call with whatever output space remains.
+	// Preserve command evidence and prefer the configured Reply Room when it fits.
 	for reserve in [config.reply_room(window).max(1), 1] {
-		let full = build(0, true, reserve);
+		let full = build(0, true, reserve, &full_commands);
 		if full.ensure_fits(window).is_ok() {
 			return fit_output(full);
 		}
-		for attachments in [true, false] {
-			if build(history, attachments, reserve)
-				.ensure_fits(window)
-				.is_err()
-			{
-				continue;
-			}
-			let (mut fits, mut low) = (history, 0);
-			while low < fits {
-				let middle = low + (fits - low) / 2;
-				if build(middle, attachments, reserve)
+		for limit in limits.clone() {
+			let shortened;
+			let commands = if limit == usize::MAX {
+				&full_commands
+			} else {
+				shortened = judge_commands(&commands, limit);
+				&shortened
+			};
+			// Leaving out more messages never makes the request larger, so search for the fewest.
+			for attachments in [true, false] {
+				if build(history, attachments, reserve, commands)
 					.ensure_fits(window)
-					.is_ok()
+					.is_err()
 				{
-					fits = middle;
-				} else {
-					low = middle + 1;
+					continue;
 				}
+				let (mut fits, mut low) = (history, 0);
+				while low < fits {
+					let middle = low + (fits - low) / 2;
+					if build(middle, attachments, reserve, commands)
+						.ensure_fits(window)
+						.is_ok()
+					{
+						fits = middle;
+					} else {
+						low = middle + 1;
+					}
+				}
+				return fit_output(build(fits, attachments, reserve, commands));
 			}
-			return fit_output(build(fits, attachments, reserve));
 		}
 	}
-	fit_output(build(history, false, 1))
+	fit_output(build(history, false, 1, &judge_commands(&commands, 0)))
+}
+
+fn judge_commands(
+	commands: &[&aidash_domain::goal::evidence::CommandResult],
+	max_output_bytes: usize,
+) -> Vec<Value> {
+	commands
+		.iter()
+		.map(|command| {
+			if command.output.len() <= max_output_bytes {
+				return json!(command);
+			}
+			let head = command.cut_after_bytes.unwrap_or(command.output.len());
+			let end = command
+				.output
+				.floor_char_boundary(head.min(max_output_bytes));
+			json!({
+				"command": command.command,
+				"exit_code": command.exit_code,
+				"output": &command.output[..end],
+				"output_truncated_for_judge": true,
+				"runner_output_incomplete": command.runner_output_incomplete,
+			})
+		})
+		.collect()
 }
 
 /// Keep outcomes and failures outside model history so context compaction cannot erase them.

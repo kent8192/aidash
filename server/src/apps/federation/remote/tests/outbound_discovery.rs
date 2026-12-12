@@ -31,6 +31,15 @@ async fn discover(client: &APIClient, search: Value) -> Value {
 	)
 }
 
+fn research_agents(result: &Value) -> Vec<&Value> {
+	result["agents"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|agent| agent["entity"]["id"] == "research")
+		.collect()
+}
+
 #[rstest]
 #[case::label("/label", json!("Default"))]
 #[case::default("/default", json!(true))]
@@ -62,61 +71,6 @@ async fn discovery_uses_conditional_node_attributes(
 		!discovered["agents"].as_array().unwrap().is_empty(),
 		"{discovered}"
 	);
-}
-
-#[rstest]
-#[case::peers(false)]
-#[case::expand(true)]
-#[tokio::test]
-async fn outbound_graph_requires_use_of_its_sending_node(
-	#[future] discovery_pair: DiscoveryPair,
-	#[case] expand: bool,
-) {
-	let pair = Box::pin(discovery_pair).await;
-	let source = endpoint::default_node(&pair.source_runtime.store, "acme").await;
-	let target = endpoint::default_node(&pair.destination_runtime.store, "acme").await;
-	let issued = deployment_administrator(
-		&pair.destination.app,
-		"/api/authorization/acme/credentials",
-		json!({"subject":"alice"}),
-	)
-	.await;
-	deployment_administrator(
-		&pair.destination.app,
-		"/api/authorization/acme/peer-mappings",
-		json!({
-			"node":target.node,"source_node":source,"source_subject":"alice",
-			"credential_id":issued["credential"]["id"],"expected_revision":0,"enabled":true,
-		}),
-	)
-	.await;
-	let path = format!("/api/federation/graph/peers?node={}", source.node);
-	let input = json!({"node_id":target,"sending_node":source.node,"scope_thread":null,"mode":"mesh","kinds":["thread"],"relations":[],"hours":0,"limit":80,"cursor":null});
-	for denied in [false, true] {
-		if denied {
-			let mut policy = pair.source.policy.clone();
-			policy["policies"].as_array_mut().unwrap().push(json!({
-				"id":"no-sender-use","effect":"deny","subjects":{"any":true},
-				"actions":["node.use"],"resources":{"kinds":["node"],"ids":[source.node]},
-			}));
-			deployment_administrator(
-				&pair.source.app,
-				"/api/authorization/acme",
-				json!({"expected_revision":1,"bundle":policy}),
-			)
-			.await;
-		}
-		let response = if expand {
-			pair.source
-				.subject
-				.post("/api/federation/graph", &input, "json")
-				.await
-				.unwrap()
-		} else {
-			pair.source.subject.get(&path).await.unwrap()
-		};
-		assert_json(response, if denied { 403 } else { 200 });
-	}
 }
 
 #[rstest]
@@ -199,16 +153,13 @@ async fn sibling_discovery_uses_the_receiving_nodes_catalog_and_policy_resource(
 		)
 		.await
 		.unwrap();
-	// Act: only the sibling has an approved Agent.
+	// Act: only the sibling has the approved research Agent.
 	let discovered = discover(&fixture.subject, json!({})).await;
 	// Assert
 	assert_eq!(discovered["errors"], json!([]), "{discovered}");
-	assert_eq!(
-		discovered["agents"].as_array().unwrap().len(),
-		1,
-		"{discovered}"
-	);
-	assert_eq!(discovered["agents"][0]["node_id"], second["address"]);
+	let research = research_agents(&discovered);
+	assert_eq!(research.len(), 1, "{discovered}");
+	assert_eq!(research[0]["node_id"], second["address"]);
 
 	// A deployment-wide ID must not replace the receiving Node in a decision.
 	let mut policy = fixture.policy.clone();
@@ -677,7 +628,7 @@ async fn discovery_intersects_both_nodes_without_forwarding_subject_tokens(
 	// Act
 	let result = discover(subject, json!({})).await;
 	// Assert
-	assert_eq!(result["agents"].as_array().unwrap().len(), 1);
+	assert_eq!(research_agents(&result).len(), 1);
 	assert_eq!(
 		result["errors"][0]["error"],
 		"authorized peer discovery unavailable"
@@ -700,7 +651,7 @@ async fn discovery_intersects_both_nodes_without_forwarding_subject_tokens(
 	)
 	.await;
 	let result = discover(subject, json!({})).await;
-	assert_eq!(result["agents"].as_array().unwrap().len(), 2);
+	assert_eq!(research_agents(&result).len(), 2);
 	assert_eq!(result["errors"], json!([]));
 	// Identical local IDs must still be authorized within the remote namespace.
 	policy["policies"].as_array_mut().unwrap().push(json!({
@@ -714,10 +665,11 @@ async fn discovery_intersects_both_nodes_without_forwarding_subject_tokens(
 	)
 	.await;
 	let result = discover(subject, json!({})).await;
-	assert_eq!(result["agents"].as_array().unwrap().len(), 1);
+	let research = research_agents(&result);
+	assert_eq!(research.len(), 1);
 	// The Deployment's own agents are the sending Node's, named by its address.
 	assert_eq!(
-		result["agents"][0]["node_id"],
+		research[0]["node_id"],
 		endpoint::default_node(&a.runtime.store, "acme")
 			.await
 			.to_string()
@@ -812,7 +764,7 @@ async fn discovery_intersects_both_nodes_without_forwarding_subject_tokens(
 	.await
 	.unwrap();
 	let result = discover(subject, json!({})).await;
-	assert_eq!(result["agents"].as_array().unwrap().len(), 1);
+	assert_eq!(research_agents(&result).len(), 1);
 	assert_eq!(result["errors"], json!([]));
 	deployment_administrator(
 		b,
@@ -824,7 +776,7 @@ async fn discovery_intersects_both_nodes_without_forwarding_subject_tokens(
 	)
 	.await;
 	let result = discover(subject, json!({})).await;
-	assert_eq!(result["agents"].as_array().unwrap().len(), 1);
+	assert_eq!(research_agents(&result).len(), 1);
 	assert_eq!(result["errors"].as_array().unwrap().len(), 1);
 }
 
@@ -854,10 +806,8 @@ async fn discovery_from_a_named_node_reports_agents_by_node_addresses(
 		)
 	};
 	let named = |result: &Value| -> Vec<String> {
-		result["agents"]
-			.as_array()
-			.unwrap()
-			.iter()
+		research_agents(result)
+			.into_iter()
 			.map(|agent| agent["node_id"].as_str().unwrap().to_owned())
 			.collect()
 	};
@@ -869,8 +819,8 @@ async fn discovery_from_a_named_node_reports_agents_by_node_addresses(
 		named(&from_default).contains(&default.to_string()),
 		"the sending Node's own agents carry its address: {from_default}"
 	);
-	// The second Node holds no approvals, and its sibling's agents carry the
-	// sibling's address.
+	// The second Node holds no approval for research, so the Agent carries
+	// its sibling's address.
 	assert_eq!(named(&from_second), [default.to_string()], "{from_second}");
 }
 
@@ -945,7 +895,7 @@ async fn in_flight_discovery_retains_source_authority_and_subsequent_requests_ho
 			.unwrap(),
 		200,
 	);
-	assert_eq!(result["agents"].as_array().unwrap().len(), 2);
+	assert_eq!(research_agents(&result).len(), 2);
 	let (status, revoked) = timeout(Duration::from_secs(5), revoker).await.unwrap();
 	assert_eq!(status, 200, "{revoked}");
 	assert_json(
@@ -975,9 +925,10 @@ async fn source_filters_search_results_and_rejects_invalid_peer_metadata(
 	for selected in 1..=3 {
 		fixture.mode.store(selected, Ordering::SeqCst);
 		let result = discover(subject, json!({})).await;
-		assert_eq!(result["agents"].as_array().unwrap().len(), 1);
+		let research = research_agents(&result);
+		assert_eq!(research.len(), 1);
 		assert_eq!(
-			result["agents"][0]["node_id"],
+			research[0]["node_id"],
 			endpoint::default_node(&fixture.execution.app.runtime.store, "acme")
 				.await
 				.to_string()

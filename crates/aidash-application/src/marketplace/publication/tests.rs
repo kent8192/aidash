@@ -679,15 +679,17 @@ mod duty_templates {
 
 	fn template() -> Template {
 		let duty = Definition {
+			scratch_space_id: None,
+			saved_topology: None,
 			task_model: None,
 			title: "GitHub CI duty".into(),
 			mission: "Fix failing CI runs.".into(),
 			procedure: "1. Read the failed job.".into(),
 			goal: None,
-			agent: EntityRef {
+			agent: Some(EntityRef {
 				id: "ci-fixer".into(),
 				version: "1.0.0".into(),
-			},
+			}),
 			trigger: None,
 			approval_mode: None,
 			max_lateness_seconds: 3600,

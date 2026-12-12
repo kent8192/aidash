@@ -70,12 +70,23 @@ impl Reads<'_> {
 		if let Some(node) = self.node {
 			query.and_where(node_filter(&self.access.identity.tenant, node));
 		}
-		let query = query.to_string(PostgresQueryBuilder);
-		crate::database::native::query_scalar(&query)
-			.scalar_optional(&mut **self.access.tx)
+		query.expr_as(
+			super::state::conducted_candidate(table),
+			Alias::new("conducted_id"),
+		);
+		let row = crate::database::native::query(&query.to_string(PostgresQueryBuilder))
+			.fetch_optional(&mut **self.access.tx)
 			.await
 			.map_err(Error::from)?
-			.ok_or_else(|| Error::Invalid("invalid cursor".into()))
+			.ok_or_else(|| Error::Invalid("invalid cursor".into()))?;
+		if let Some(id) = row
+			.try_get::<Option<Uuid>>("conducted_id")
+			.map_err(Error::from)?
+			&& !self.access.allowed(id, "thread.read").await?
+		{
+			return Err(Error::Invalid("invalid cursor".into()));
+		}
+		row.try_get("created_at").map_err(Into::into)
 	}
 }
 
@@ -275,10 +286,15 @@ impl Scope for Reads<'_> {
 		if let Some((at, id)) = position {
 			query.cond_where(before(at, id));
 		}
-		aidash_server::database::query_as(&query.to_string(PostgresQueryBuilder))
-			.fetch_all(&mut **self.access.tx)
+		super::state::readable_window(self.access, query, "human_requests", "created_at")
 			.await
 			.map_err(Into::into)
+	}
+	async fn addressed_to_reader(&mut self, id: Uuid) -> Result<bool> {
+		let recipient =
+			crate::apps::execution::models::HumanRequest::recipient(self.access.tx.as_mut(), id)
+				.await?;
+		Ok(recipient.as_deref() == Some(self.access.identity.subject.as_str()))
 	}
 	async fn thread_allowed(&mut self, id: Uuid) -> Result<bool> {
 		self.access

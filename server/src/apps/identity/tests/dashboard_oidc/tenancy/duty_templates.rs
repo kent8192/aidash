@@ -55,7 +55,7 @@ impl Fixture {
 					"POST",
 					"/api/threads",
 					Some(context),
-					json!({"title":"Operations"}),
+					json!({"title":"Operations","request":"Operate the team","target_kind":"node","target":{"id":common::default_node(&d.federation.store, &tenant).await.node,"version":"1"}}),
 				)
 				.await;
 			assert_eq!(status, 200, "{thread}");

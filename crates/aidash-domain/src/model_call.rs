@@ -13,6 +13,7 @@ use uuid::Uuid;
 pub enum Purpose {
 	CompactionSummary,
 	GoalJudge,
+	ReopenJudge,
 	MemoryRole,
 	WorkbenchTest,
 	McpSampling,
@@ -29,6 +30,7 @@ impl Purpose {
 	pub const fn as_str(self) -> &'static str {
 		match self {
 			Self::GoalJudge => "goal_judge",
+			Self::ReopenJudge => "reopen_judge",
 			Self::CompactionSummary => "compaction_summary",
 			Self::MemoryRole => "memory_role",
 			Self::WorkbenchTest => "workbench_test",

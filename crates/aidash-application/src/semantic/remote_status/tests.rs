@@ -242,7 +242,7 @@ struct Repository {
 impl StatusRepository for Repository {
 	async fn latest(&self, _: Uuid) -> Result<Option<Record>> {
 		self.calls.fetch_add(1, Ordering::SeqCst);
-		Err(Error::External("must not query disabled binding".into()))
+		Err(Error::Internal("must not query disabled binding".into()))
 	}
 }
 #[rstest]

@@ -11,6 +11,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const BINDING_SCHEMA: u8 = 1;
+pub mod builtin_agents;
+pub mod builtin_skills;
 pub mod memory_defaults;
 mod snapshot;
 pub mod source_defaults;
@@ -70,7 +72,6 @@ pub fn memory_provider(kind: &str, config: &serde_json::Value) -> bool {
 	kind == "memory" && config.get("schema_version").is_none()
 }
 pub const SKILL_TOOLS: &[&str] = &["skill_list", "skill_load", "skill_read"];
-pub const COORDINATOR_TOOLS: &[&str] = &["task_create", "task_delegate", "agent_discover"];
 /// Required under `deferred@1` only, with canonical aliases.
 pub const EXPOSURE_TOOLS: &[&str] = &[
 	"capability_search",
@@ -286,15 +287,14 @@ impl AgentBindings {
 			return Err(Error::Invalid("Provide nonempty Agent instructions, an Agent Plugin Skill, or a Skill or Source Binding".into()));
 		}
 		// Saved definitions name the Workspace tools the Thread tools replace.
-		if self
-			.remove_default
-			.iter()
-			.any(|name| !defaults.contains(&crate::tool::thread_tools::current(name)))
-			|| self.remove_default.iter().collect::<BTreeSet<_>>().len()
-				!= self.remove_default.len()
+		if self.remove_default.iter().any(|name| {
+			!defaults.contains(&crate::tool::thread_tools::current(name))
+				&& !builtin_skills::IDS.contains(&name.as_str())
+		}) || self.remove_default.iter().collect::<BTreeSet<_>>().len()
+			!= self.remove_default.len()
 		{
 			return Err(Error::Invalid(format!(
-				"remove_default accepts unique names from the exposure policy defaults: {}",
+				"remove_default accepts unique built-in Skill IDs or Tool names from the exposure policy defaults: {}",
 				defaults.join(", ")
 			)));
 		}
@@ -449,6 +449,8 @@ impl AgentBindings {
 				"workspace_search" if matches!(mode, 0 | 5) => &["1.0.0", "1.1.0"],
 				"file_read" => &["1.0.0", "1.0.1", "1.1.0", "1.2.0"],
 				"file_search" | "attachment_copy" => &["1.0.0", "1.0.1"],
+				"memory_mutate" => &["1.0.0", "1.1.0", "1.2.0"],
+				"skill_read" => &["1.0.0"],
 				"thread_read" | "thread_search" | "thread_message" => &["1.0.0"],
 				_ => &[],
 			};
@@ -583,6 +585,8 @@ impl Entry {
 /// rule that a pinned tool does not change. `workspace_wait` 1.0.0 binds as
 /// 1.1.0 on the same grounds: 1.1.0 only adds the optional `on_trigger` and a
 /// longer maximum wait (#1011, lead's call recorded in PR #1014).
+/// `human_request` 1.0.0 binds as 1.1.0 for the same reason: 1.1.0 only adds
+/// the optional person Participant, so an earlier call behaves the same.
 /// `workspace_read` keeps its pins: its versions decide whether an Agent can
 /// select a Thread Attachment at all.
 fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
@@ -594,6 +598,7 @@ fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedB
 				("aidash.workspace_message", "1.0.1")
 					| ("aidash.workspace_search", "1.0.0")
 					| ("aidash.workspace_wait", "1.0.0")
+					| ("aidash.human_request", "1.0.0")
 			) {
 			target.version = "1.1.0".into();
 		}
@@ -690,14 +695,18 @@ impl QualifiedRef {
 			registry_deployment: node.into(),
 			id: format!("aidash.{operation}"),
 			// Task Goals (#1020) and Task Models (#1155) each changed the task
-			// tools; the versions before both are kept as legacy entries.
+			// tools; the versions before both are kept as legacy entries. The
+			// versioned learning sources (#1205) added Evidence kinds to
+			// memory_mutate after the Topology's 1.2.0.
 			version: match operation {
 				"subnode_task" => "1.4.0",
-				"workspace_read" | "task_create" | "task_delegate" | "file_read" => "1.3.0",
-				"workspace_search" | "workspace_message" | "thread_read" | "file_search" => "1.2.0",
+				"workspace_read" | "task_create" | "task_delegate" | "memory_mutate"
+				| "file_read" => "1.3.0",
+				"workspace_search" | "workspace_message" | "thread_read" | "file_search"
+				| "duty_create" | "duty_update" | "agent_discover" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
-				| "attachment_copy" | "memory_mutate" | "task_assign" | "workspace_wait"
-				| "duty_create" | "duty_update" => "1.1.0",
+				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
+				| "skill_read" | "goal_propose" | "work_handoff" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),
@@ -1253,11 +1262,11 @@ impl BindingSnapshot {
 			for (reference, kind) in
 				definition_references(&definition.identity, &definition.definition)?
 			{
-				// An unavailable Configurator sandbox operation has no snapshot
+				// An unavailable optional tool has no snapshot
 				// definition or dispatch. All retained edges must match their type.
 				if definition.identity == self.agent
-					&& crate::tool::configurator::sandbox_operation(&self.agent, &reference)
-						.is_some() && !definitions.contains_key(&reference)
+					&& builtin_agents::optional_tool(&self.agent, &reference)
+					&& !definitions.contains_key(&reference)
 				{
 					continue;
 				}
@@ -1408,7 +1417,18 @@ impl BindingSnapshot {
 					"context Bindings cannot declare Tool dispatch fields".into(),
 				));
 			}
-			if binding.excluded_reason.is_some() && binding.origin != BindingOrigin::Default {
+			let receiving_conductor_tool = self.remote
+				&& self.agent.id == crate::tool::conductor::ID
+				&& binding
+					.identity
+					.id
+					.strip_prefix("aidash.")
+					.and_then(crate::tool::conductor::remote_exclusion)
+					.is_some();
+			if binding.excluded_reason.is_some()
+				&& binding.origin != BindingOrigin::Default
+				&& !receiving_conductor_tool
+			{
 				return Err(Error::Invalid(
 					"only implicit defaults may be excluded".into(),
 				));

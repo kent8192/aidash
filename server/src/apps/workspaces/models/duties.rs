@@ -33,12 +33,18 @@ pub struct DutyRecord {
 	pub procedure: String,
 	#[field(field_type = "text", null = true)]
 	pub goal: Option<String>,
-	#[field(field_type = "text")]
-	pub agent_id: String,
-	#[field(field_type = "text")]
-	pub agent_version: String,
+	#[field(field_type = "text", null = true)]
+	pub agent_id: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub agent_version: Option<String>,
 	#[field(null = true)]
 	pub task_model: Option<Json<aidash_domain::TaskModel>>,
+	#[field(null = true)]
+	pub saved_topology: Option<Json<aidash_domain::registry::EntityRef>>,
+	/// The named Scratch Space its Tasks work in; None for the Node's default
+	/// space (#1274).
+	#[field(null = true)]
+	pub scratch_space_id: Option<Uuid>,
 	/// The time trigger; None for a Duty that wakes only otherwise.
 	#[field(null = true)]
 	pub trigger: Option<Json<Value>>,

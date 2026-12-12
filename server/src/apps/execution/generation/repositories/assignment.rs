@@ -26,6 +26,7 @@ use reinhardt::query::{Expr, QueryStatementBuilder, SimpleExpr};
 use serde_json::{Value, json};
 use uuid::Uuid;
 pub(crate) struct NativeAssignment<'a> {
+	pub reserved_id: Option<Uuid>,
 	pub runtime: &'a Federation,
 	pub access: &'a mut Access,
 }
@@ -71,7 +72,7 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 		Utc::now()
 	}
 	fn request_id(&self) -> Uuid {
-		Uuid::new_v4()
+		self.reserved_id.unwrap_or_else(Uuid::new_v4)
 	}
 	async fn catalog_entry(
 		&mut self,
@@ -699,6 +700,7 @@ struct Session {
 impl Session {
 	fn scope(&mut self) -> NativeAssignment<'_> {
 		NativeAssignment {
+			reserved_id: None,
 			runtime: &self.runtime,
 			access: &mut self.access,
 		}

@@ -550,7 +550,7 @@ async fn oauth_connections_ambiguous_rotation_requires_reconnect_and_never_repla
 	f.connect().await;
 	f.oauth.mode.store(1, Ordering::SeqCst);
 	assert!(
-		matches!(f.service.bearer(&f.owner,"https://mcp.example/mcp").await,Err(Error::External(s)) if s==domain::CONNECTION_UNAVAILABLE)
+		matches!(f.service.bearer(&f.owner,"https://mcp.example/mcp").await,Err(Error::Upstream(f)) if f.to_string()==domain::CONNECTION_UNAVAILABLE)
 	);
 	assert!(
 		matches!(f.service.bearer(&f.owner,"https://mcp.example/mcp").await,Err(Error::Invalid(s)) if s==domain::CONNECTION_REQUIRED)

@@ -1076,7 +1076,7 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 			"POST",
 			"/api/threads",
 			Some(&context),
-			json!({"title":"Retained receiver", "node":node}),
+			json!({"title":"Retained receiver","request":"Retain receiver data","target_kind":"node","target":{"id":node,"version":"1"}}),
 		)
 		.await;
 	assert_eq!(status, 200, "{thread}");
@@ -1208,6 +1208,10 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 	);
 	assert_eq!(confirmed["enabled"], false);
 	assert_eq!(d.count(&format!("SELECT count(*) FROM dashboard_administration_history WHERE tenant = '{tenant}' AND node = '{node}' AND action IN ('node_registration.key_quarantine','node_registration.key_confirm')")).await, 5);
+	// Settle the Root Task cancelled by the deletion before its Node is purged.
+	aidash_server::generation::provision::reconcile(&d.federation)
+		.await
+		.unwrap();
 	// Public purge followed by the real worker and finite catalog/all-cycle audit
 	// expiry physically removes the Node while its replayable participant remains.
 	use aidash_server::apps::identity::services::node_purge;

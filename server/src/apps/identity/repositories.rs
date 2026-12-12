@@ -133,8 +133,6 @@ pub(crate) mod foreign_reads;
 
 pub(crate) mod execution;
 
-pub(crate) mod graph;
-
 pub(crate) mod admission;
 
 pub(crate) mod visibility;
@@ -185,6 +183,7 @@ pub(crate) mod node_purge;
 pub mod node_recovery;
 
 pub(crate) mod budgets;
+pub(crate) mod conductor_model;
 pub(crate) mod data_protection;
 pub(crate) mod execution_settings;
 pub(crate) mod flows;

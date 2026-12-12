@@ -17,10 +17,11 @@ impl Deployment {
 				"POST",
 				"/api/threads",
 				Some(&context),
-				json!({"title":"Work"}),
+				json!({"title":"Work","request":"Track work","target_kind":"node","target":{"id":common::default_node(&self.federation.store, &tenant).await.node,"version":"1"}}),
 			)
 			.await;
 		assert_eq!(status, 200, "{thread}");
+		let root = thread["task"]["id"].clone();
 		let thread = thread["id"].as_str().unwrap().to_owned();
 		let (status, task) = self
 			.as_person(
@@ -28,7 +29,7 @@ impl Deployment {
 				"POST",
 				&format!("/api/threads/{thread}/tasks"),
 				Some(&context),
-				json!({"title":"work","description":"keep working"}),
+				json!({"title":"work","description":"keep working","parent_id":root}),
 			)
 			.await;
 		assert_eq!(status, 200, "{task}");
@@ -39,7 +40,7 @@ impl Deployment {
 				"POST",
 				&format!("/api/threads/{thread}/tasks"),
 				Some(&context),
-				json!({"title":"after","description":"wait","dependencies":[task["id"]]}),
+				json!({"title":"after","description":"wait","parent_id":root,"dependencies":[task["id"]]}),
 			)
 			.await;
 		assert_eq!(status, 200, "{dependent}");

@@ -226,7 +226,7 @@ pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 		),
 		(
 			"drive_search",
-			"Search authorized Drive passages and paths by meaning. The optional node limits the search to one Node Drive.",
+			"Search authorized Drive passages and paths by meaning. The optional node limits the search to one Node Drive. The result has semantic.state: available, or unavailable with a reason (embedding_not_configured or embedding_provider_unbound) when only name and path matches could be returned.",
 			schema::<crate::apps::drives::tools::Search>(),
 		),
 		(
@@ -248,6 +248,26 @@ pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 			"process_stop",
 			"Stop one of this Run's Background processes.",
 			schema::<pod::ProcessStop>(),
+		),
+		(
+			"document_read",
+			"Extract the text of a DOCX, XLSX, PPTX or PDF in Scratch Space to a new .txt file. Copy a Thread attachment with attachment_copy first. Paths are relative to the Scratch Space root. Read the result with file_read in Scratch scope. Use the current area revision (a new area starts at 1).",
+			schema::<aidash_application::capabilities::files::documents::Convert>(),
+		),
+		(
+			"document_create",
+			"Create a new DOCX, XLSX, PPTX or PDF in Scratch Space. Source is UTF-8 plain text, or CSV for XLSX. For PPTX use blank lines to separate slides and the first line of each slide as its title. Paths are relative to the Scratch Space root. Use the current area revision (a new area starts at 1).",
+			schema::<aidash_application::capabilities::files::documents::Convert>(),
+		),
+		(
+			"document_poll",
+			"Wait for an existing document_read or document_create operation and see its result.",
+			schema::<OperationInput>(),
+		),
+		(
+			"document_cancel",
+			"Cancel a document_read or document_create operation. A file already written remains in Scratch Space.",
+			schema::<OperationInput>(),
 		),
 		(
 			"shell",

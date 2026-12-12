@@ -39,10 +39,9 @@ pub struct Conversation {
 }
 
 impl Conversation {
-	/// Archived conversations can still carry a retired target after migration 0091.
+	/// Read current conversations without decoding archived Agent targets.
 	pub(crate) fn current_target(column: Expr) -> SimpleExpr {
-		use aidash_domain::threads::ThreadTargetKind::{Agent, Node};
-		column.is_in([Agent.as_str(), Node.as_str()])
+		column.eq("node")
 	}
 }
 

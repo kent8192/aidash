@@ -31,14 +31,17 @@ expected_tool = "lookup"
 
             def call(path, body):
                 nonlocal reads
-                if path == "/api/registry" or path.endswith("/delegate"):
+                if path == "/api/session":
+                    return 200, {"access": {"kind": "subject", "tenant": "acme"}}
+                if path == "/api/tenants/acme/nodes":
+                    return 200, [{"name": "default-12345678", "default": True}]
+                if path == "/api/registry" or path.endswith("/claim"):
                     return 200, {}
                 if path == "/api/threads":
-                    # ThreadInput refuses unknown fields and a request without a target.
-                    self.assertEqual(set(body), {"title"})
-                    return 200, {"id": "ws"}
-                if path == "/api/threads/ws/tasks":
-                    return 200, {"id": "task"}
+                    self.assertEqual(body["target_kind"], "node")
+                    self.assertEqual(body["target"], {"id": "default-12345678", "version": "1"})
+                    self.assertEqual(body["request"], "Find it")
+                    return 200, {"id": "ws", "task": {"id": "task", "revision": 0}}
                 if path == "/api/tasks/task/executions":
                     return 200, {"items": [{"id": "run"}], "next_cursor": None}
                 if path == "/api/executions/run":

@@ -126,6 +126,9 @@ pub enum Halt {
 	AgentVersionUnusable,
 	/// Its Thread was deleted.
 	ThreadDeleted,
+	/// The named Scratch Space it works in was deleted, or its Requester may
+	/// no longer use it (#1377). The reason names the space.
+	ScratchSpaceUnusable,
 	/// The Tenant was deleted. A restore leaves it stopped.
 	TenantDeleted,
 }
@@ -138,6 +141,7 @@ impl Halt {
 			Self::RequesterLeft => "requester_left",
 			Self::AgentVersionUnusable => "agent_version_unusable",
 			Self::ThreadDeleted => "thread_deleted",
+			Self::ScratchSpaceUnusable => "scratch_space_unusable",
 			Self::TenantDeleted => "tenant_deleted",
 		}
 	}
@@ -149,6 +153,7 @@ impl Halt {
 			"requester_left" => Self::RequesterLeft,
 			"agent_version_unusable" => Self::AgentVersionUnusable,
 			"thread_deleted" => Self::ThreadDeleted,
+			"scratch_space_unusable" => Self::ScratchSpaceUnusable,
 			"tenant_deleted" => Self::TenantDeleted,
 			other => return Err(Error::Invalid(format!("unknown Duty halt {other}"))),
 		})
@@ -167,6 +172,8 @@ impl Halt {
 pub struct Definition {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub task_model: Option<crate::TaskModel>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub saved_topology: Option<EntityRef>,
 	pub title: String,
 	/// What the Duty is for; every Task it starts is asked this.
 	pub mission: String,
@@ -178,7 +185,8 @@ pub struct Definition {
 	/// Write commands that must run as inline code spans in backticks.
 	pub goal: Option<String>,
 	/// The Agent of the Duty's Tenant and the version it is pinned to.
-	pub agent: EntityRef,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub agent: Option<EntityRef>,
 	/// When the Duty wakes by the clock, if it does.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub trigger: Option<Trigger>,
@@ -199,6 +207,10 @@ pub struct Definition {
 	/// reports events.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub watcher: Option<scripts::Watcher>,
+	/// The named Scratch Space every Task it starts works in; None works in
+	/// its Node's default space (#1274).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub scratch_space_id: Option<Uuid>,
 }
 
 fn default_lateness() -> i64 {
@@ -209,7 +221,31 @@ fn default_pause_after_failures() -> i32 {
 	DEFAULT_PAUSE_AFTER_FAILURES
 }
 
+const DUTY_INVOCATION_GOAL_CHARACTERS: usize = 4_000;
+
 impl Definition {
+	/// The complete procedure accompanies the request even if it exceeds the Goal limit.
+	pub fn invocation_goal(&self) -> String {
+		let procedure = self.procedure.trim();
+		let goal = if procedure.is_empty() {
+			if let Some(goal) = &self.goal {
+				return goal.clone();
+			}
+			&self.mission
+		} else {
+			procedure
+		};
+		let limit = DUTY_INVOCATION_GOAL_CHARACTERS;
+		if goal.chars().count() <= limit {
+			return goal.to_owned();
+		}
+		let suffix = "… (follow the complete procedure in the request)";
+		goal.chars()
+			.take(limit - suffix.chars().count())
+			.collect::<String>()
+			+ suffix
+	}
+
 	pub fn validate(&self, now: DateTime<Utc>) -> Result<()> {
 		crate::goal::validate_goal(self.goal.as_deref())?;
 		if let Some(model) = &self.task_model {
@@ -239,9 +275,15 @@ impl Definition {
 				"pause_after_failures must be from 0 (never) to {MAX_PAUSE_AFTER_FAILURES}"
 			)));
 		}
-		if self.agent.id.trim().is_empty() || self.agent.version.trim().is_empty() {
+		if self.agent.is_some() == self.saved_topology.is_some()
+			|| self
+				.agent
+				.as_ref()
+				.or(self.saved_topology.as_ref())
+				.is_none_or(|r| r.id.trim().is_empty() || r.version.trim().is_empty())
+		{
 			return Err(Error::Invalid(
-				"a Duty names one Agent and its version".into(),
+				"a Duty names one version of an Agent or a saved Topology".into(),
 			));
 		}
 		if !MAX_LATENESS_SECONDS.contains(&self.max_lateness_seconds) {
@@ -281,9 +323,8 @@ pub struct Timing {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Duty {
 	pub id: Uuid,
-	/// The Duty's own Thread, opened when it is registered: its Tasks
-	/// belong there, report there, and its Requester talks to it there
-	/// (#1008, ADR 0140).
+	/// Registration Thread holding the Duty's access boundary and history.
+	/// Each invocation opens a separate conducted Thread (ADR 0176).
 	pub thread_id: Uuid,
 	/// The Thread it was registered from: its Agents list and change the
 	/// Duty there too. None for a Duty from before #1008, whose own Thread
@@ -415,6 +456,8 @@ pub struct Patch {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub task_model: Option<crate::TaskModel>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub saved_topology: Option<EntityRef>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub title: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub mission: Option<String>,
@@ -441,6 +484,24 @@ pub struct Patch {
 	/// A new Watcher, or `{"kind": "none"}` to remove it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub watcher: Option<scripts::WatcherChoice>,
+	/// A named Scratch Space, or `"default"` for the Node's own space.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub scratch_space_id: Option<ScratchChoice>,
+}
+
+/// A named Scratch Space for a Duty's Tasks, or the Node's default space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ScratchChoice {
+	Space(Uuid),
+	Default(NodeDefault),
+}
+
+/// `"default"`: the Node's own Scratch Space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeDefault {
+	Default,
 }
 
 /// A new time trigger, or none: the Duty then wakes only by its other Duty
@@ -508,8 +569,9 @@ impl Patch {
 		if let Some(model) = &self.task_model {
 			next.task_model = Some(model.clone());
 		}
-		if let Some(agent) = &self.agent {
-			next.agent = agent.clone();
+		if self.agent.is_some() || self.saved_topology.is_some() {
+			next.agent = self.agent.clone();
+			next.saved_topology = self.saved_topology.clone();
 		}
 		match &self.trigger {
 			Some(TriggerChoice::Set(trigger)) => next.trigger = Some(trigger.clone()),
@@ -533,6 +595,11 @@ impl Patch {
 		match &self.watcher {
 			Some(scripts::WatcherChoice::Set(watcher)) => next.watcher = Some(watcher.clone()),
 			Some(scripts::WatcherChoice::Remove(_)) => next.watcher = None,
+			None => {}
+		}
+		match self.scratch_space_id {
+			Some(ScratchChoice::Space(id)) => next.scratch_space_id = Some(id),
+			Some(ScratchChoice::Default(_)) => next.scratch_space_id = None,
 			None => {}
 		}
 		let retimed = next.trigger != definition.trigger;

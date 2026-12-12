@@ -1341,14 +1341,15 @@ async fn connection_slots_bound_unsigned_clients_and_each_preview(
 		&c.token,
 		"POST",
 		&format!("/api/threads/{}/tasks", run.thread_id),
-		json!({"title": "Second preview", "description": "Serve another page"}),
+		json!({"title": "Second preview", "description": "Serve another page", "parent_id": run.task_id}),
 	)
 	.await;
 	assert_eq!(status, 200, "{new_task}");
 	let mut second_fixture = c.clone();
 	second_fixture.task = serde_json::from_value(new_task["id"].clone()).unwrap();
-	let first_preview = start(run).await;
+	// Give both Tasks a preview without needing to inherit a live parent layer.
 	let second_preview = start(admit(&second_fixture).await).await;
+	let first_preview = start(run).await;
 	offer_previews(&c);
 	// Two connections before sign-in, three admitted, two for each preview.
 	let gateway = PreviewGateway::start(&c, Some((2, 3, 2))).await;

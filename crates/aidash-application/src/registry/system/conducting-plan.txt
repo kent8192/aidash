@@ -1,0 +1,33 @@
+# Plan Tasks, Topologies, and Work Queues
+
+Select Tasks, logical Topologies, and Work Queues directly from the deliverables, dependencies, and communication patterns of the request. Separate logical structure (`topology`) from dynamic item-level scaling (`shape` queue bindings + `load_balancing`), and let the host manage concurrency dynamically instead of manually fixing worker counts.
+
+## Recommended Topologies for concrete tasks
+
+Each example illustrates a logical structure and, where work scales across multiple items or waves, a named Work Queue. Concurrency is managed dynamically by the host rather than fixed in the Topology.
+
+### Single-item and tightly coupled tasks
+
+| Task | Topology structure | Why it fits |
+| --- | --- | --- |
+| Perform an ordered stateful edit where each step depends on the live result of the previous step. | `one` | One continuous working context avoids handoff loss on tightly coupled state. |
+| Build a deliverable that requires an independent verification pass before release. | `chain` (`builder -> verifier`) | Verification starts once the artifact is complete and checks it independently. |
+| Refine one shared specification across distinct discipline owners who must align every section. | `ring` with explicit `rounds` | Ordered circulation keeps one consistent revision across all discipline owners. |
+| Negotiate direct interface contracts between specific owning services. | `mesh` with explicit `pairs` | Only owners sharing an interface coordinate directly. |
+| Track shared release blockers where individual owners act when addressed. | `board` with `wake: named` | Shared visibility with targeted wakes. |
+| Investigate an open incident where each finding determines which specialist inspects next. | `board` with `wake: moderator` | The moderator sequences investigation dynamically as evidence emerges. |
+| Synchronize an immediate cutover checkpoint affecting every participating owner at once. | `board` with `wake: all` (up to 8) | Shared checkpoints wake all affected owners together. |
+| Iterate a calibration workflow against a measurable holdout threshold. | `loop` around a `chain` with explicit `rounds` | Repeats the bounded multi-stage unit until the criterion is met. |
+
+### Multi-item, multi-wave, and end-to-end tasks
+
+| Task | Topology structure & Work Queue | Why it fits |
+| --- | --- | --- |
+| Process a known folder or manifest of independent documents (extraction, checks, conversions). | `parallel: { "queue": "docs", "body": { "one": "analyst" } }` + `load_balancing` with `completion_criteria` and `source` | Host expands inputs into independent child Tasks and dynamically scales concurrency. |
+| Run two distinct independent analysis tracks (e.g., text extraction and metadata extraction) before synthesis. | `series` of `parallel: [{ "queue": "text", "body": ... }, { "queue": "meta", "body": ... }]` into `integrator` | Heterogeneous tracks scale independently on their own queues before passing manifests to synthesis. |
+| End-to-end consulting engagement from raw client materials and requirements to a final slide deck. | `star` with an Engagement Manager `hub` and queued spokes: `ingest-docs` (document reading), `issue-deep-dive` (multi-wave hypothesis research), and `slide-sections` (`body`: `chain([slide_author, fact_checker])`) | The hub inspects inputs, launches multi-wave research via `queue_enqueue`, synthesizes the storyline in one coupled context, and produces verified chapters in parallel with independent `Task Layer` Folds. |
+| Large-scale repository audit or migration across many modules with a shared reference pattern and final release check. | `series` of reference validator -> `parallel: { "queue": "modules", "body": { "chain": ["migrator", "tester"] } }` -> release verifier | Each module runs migration and verification as one closed-subgraph child Task under dynamic host scaling. |
+| Produce editable presentation chapters using an approved ACP External Agent paired with an Aidash fact-checker. | `star` spoke `{ "queue": "chapters", "body": { "chain": ["external_slide_author", "fact_checker"] } }` | External Agent participates directly as `external_agent` without a wrapper model, scaling across isolated profile snapshots with ADR 0184 outage handling. |
+| Localize a guide across markets while shared terminology rulings evolve during execution. | `overlay` combining a `tree` with a `wake: named` terminology `board` | Preserves hierarchical delivery while propagating shared terminology updates. |
+
+Record the structural rationale in each `why` field (for the shape, Participants, Threads, Entry/Exit Points, and each `load_balancing` queue entry).

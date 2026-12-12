@@ -41,7 +41,7 @@ async fn generation_policy_is_revisioned_and_requests_reserve_deduplicated_quota
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let spec = definition(&app, &token).await;
 	let (status, created) = request(
 		&app,
@@ -70,10 +70,10 @@ async fn generation_policy_is_revisioned_and_requests_reserve_deduplicated_quota
 		&token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Missing agent"}),
+		json!({"title":"Missing agent","request":"Find an approved specialist","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
-	let (_,task)=request(&app,&token,"POST",&format!("/api/threads/{}/tasks",thread["id"].as_str().unwrap()),json!({"title":"Specialist","description":"Find an approved specialist","requirements":{"capability":"special.research"}})).await;
+	let (_,task)=request(&app,&token,"POST",&format!("/api/threads/{}/tasks",thread["id"].as_str().unwrap()),json!({"title":"Specialist","description":"Find an approved specialist","requirements":{"capability":"special.research"},"parent_id":thread["task"]["id"]})).await;
 	let path = format!(
 		"/api/generation/acme/tasks/{}/assign",
 		task["id"].as_str().unwrap()
@@ -169,16 +169,25 @@ async fn generation_policy_is_revisioned_and_requests_reserve_deduplicated_quota
 }
 
 async fn missing_task(app: &common::TestApplication, token: &str) -> String {
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	missing_task_on_node(app, token, &node).await
+}
+
+async fn missing_task_on_node(
+	app: &common::TestApplication,
+	token: &str,
+	node: &aidash_domain::nodes::NodeName,
+) -> String {
 	let (status, ws) = request(
 		app,
 		token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Generated work"}),
+		json!({"title":"Generated work","request":"Find an approved specialist","target_kind":"node","target":{"id":node,"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{ws}");
-	let (status, task) = request(app, token, "POST", &format!("/api/threads/{}/tasks", ws["id"].as_str().unwrap()), json!({"title":"Specialist","description":"Find an approved specialist","requirements":{"capability":"special.research"}})).await;
+	let (status, task) = request(app, token, "POST", &format!("/api/threads/{}/tasks", ws["id"].as_str().unwrap()), json!({"title":"Specialist","description":"Find an approved specialist","requirements":{"capability":"special.research"},"parent_id":ws["task"]["id"]})).await;
 	assert_eq!(status, 200, "{task}");
 	task["id"].as_str().unwrap().to_owned()
 }
@@ -192,7 +201,7 @@ async fn approval_activation_and_stop_are_atomic_and_audited(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let spec = definition(&app, &token).await;
 	assert_eq!(
 		request(
@@ -356,6 +365,204 @@ async fn approval_activation_and_stop_are_atomic_and_audited(
 	cleanup(f, &url, &schema).await;
 }
 
+async fn index_drive_path(store: &aidash_server::store::Store, path: &str) {
+	use aidash_server::apps::drives::models::{
+		DriveEntriesRow, DriveIndexRequestsRow, DriveVersionsRow, DrivesRow,
+	};
+	use reinhardt::db::orm::{Model, execution::convert_values};
+
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut drive = DrivesRow::objects()
+		.filter(DrivesRow::field_tenant().eq("acme"))
+		.all_with_executor(tx.as_mut())
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	drive.head = 1;
+	DrivesRow::objects()
+		.save_with_executor(tx.as_mut(), &drive)
+		.await
+		.unwrap();
+	let digest = "a".repeat(64);
+	let (sql, values) = Query::insert()
+		.into_table(Alias::new("core_blobs"))
+		.columns(["tenant", "digest", "size"].map(Alias::new))
+		.values_panic([
+			Expr::value("acme"),
+			Expr::value(&digest),
+			Expr::value(1_i64),
+		])
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await.unwrap();
+	let version = DriveVersionsRow::build()
+		.tenant("acme")
+		.drive_id(drive.id)
+		.version(drive.head)
+		.author("alice")
+		.created_at(chrono::Utc::now())
+		.change_count(1)
+		.task_id(None)
+		.run_id(None)
+		.operation_id(None)
+		.finish();
+	DriveVersionsRow::objects()
+		.insert_with_executor(tx.as_mut(), &version)
+		.await
+		.unwrap();
+	let entry = DriveEntriesRow::build()
+		.tenant("acme")
+		.drive_id(drive.id)
+		.path(path)
+		.digest(digest)
+		.size(1)
+		.media_type("text/plain")
+		.added_in_version(drive.head)
+		.removed_in_version(None)
+		.indexed(true)
+		.owner_departed_at(None)
+		.finish();
+	DriveEntriesRow::objects()
+		.insert_with_executor(tx.as_mut(), &entry)
+		.await
+		.unwrap();
+	let request = DriveIndexRequestsRow::build()
+		.tenant("acme")
+		.drive_id(drive.id)
+		.version(drive.head)
+		.requester("alice")
+		.estimated_micros(None)
+		.state("ready")
+		.attempts(0)
+		.retry_at(None)
+		.finish();
+	DriveIndexRequestsRow::objects()
+		.insert_with_executor(tx.as_mut(), &request)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn unpinned_drive_search_returns_paths_twice_without_spending_the_embedding_budget(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	assert!(f.store.provider_credentials.is_none());
+	let model = MockServiceWorker::new();
+	for id in ["search-1", "search-2"] {
+		let call = json!({
+			"id":id, "type":"function",
+			"function":{"name":"drive_search","arguments":json!({"query":"ledger"}).to_string()}
+		});
+		let response = json!({
+			"choices":[{"index":0,"finish_reason":"tool_calls",
+				"message":{"role":"assistant","content":null,"tool_calls":[call]}}],
+			"usage":{"prompt_tokens":1,"completion_tokens":1}
+		});
+		model.handle(
+			rest::post("/v1/chat/completions")
+				.once()
+				.respond(MockResponse::json(response)),
+		);
+	}
+	model.handle(
+		rest::post("/v1/chat/completions").respond(MockResponse::json(json!({
+			"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Done"}}],
+			"usage":{"prompt_tokens":1,"completion_tokens":1}
+		}))),
+	);
+	model.start().await;
+	let (_, token) = bootstrap_subject(&f, &app, &model.url()).await;
+	let path = "accounts/Ledger.txt";
+	index_drive_path(&f.store, path).await;
+	let provider = aidash_application::embedding::default_embedding();
+	let (status, approval) = post(
+		&app,
+		&token,
+		"/api/authorization/acme/catalog",
+		json!({
+			"node":aidash_domain::nodes::NodeName::derived("acme"), "entry":provider,
+			"expected_revision":0, "enabled":true
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approval}");
+	let mut spec = definition(&app, &token).await;
+	spec["approval_required"] = json!(false);
+	spec["embedding"] = json!({"provider":provider,"calls_per_agent":1,"call_budget":1});
+	let (status, policy) = post(
+		&app,
+		&token,
+		"/api/generation/acme/policies/research",
+		json!({"expected_revision":0,"spec":spec}),
+	)
+	.await;
+	assert_eq!(status, 200, "{policy}");
+	let task = missing_task(&app, &token).await;
+	let (status, assignment) = post(
+		&app,
+		&token,
+		&format!("/api/generation/acme/tasks/{task}/assign"),
+		json!({"policy_id":"research","reason":"specialist missing"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{assignment}");
+	assert_eq!(assignment["kind"], "generated");
+	let request = assignment["generation"]["id"].as_str().unwrap();
+	let usage_path = format!("/api/generation/acme/requests/{request}/usage");
+	aidash_server::generation::provision::reconcile(&f)
+		.await
+		.unwrap();
+	let (status, before) = get(&app, &token, &usage_path).await;
+	assert_eq!(status, 200, "{before}");
+	assert_eq!(before["embedding_call_limit"], 1);
+	assert_eq!(before["embedding_calls"], 0);
+
+	let worker = aidash_server::harness::Harness {
+		federation: f.clone(),
+	};
+	for _ in 0..12 {
+		worker.worker_once().await.unwrap();
+	}
+	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let results = run
+		.context
+		.events()
+		.filter_map(|event| match event {
+			aidash_domain::context::ContextEvent::Tool { call, result }
+				if call.name == "drive_search" =>
+			{
+				Some(result)
+			}
+			_ => None,
+		})
+		.collect::<Vec<_>>();
+	let (status, after) = get(&app, &token, &usage_path).await;
+	assert_eq!(status, 200, "{after}");
+	assert_eq!(
+		after["embedding_calls"], before["embedding_calls"],
+		"{results:?}"
+	);
+	assert_eq!(results.len(), 2, "{results:?} {:?}", run.error);
+	for result in results {
+		assert_eq!(
+			result["semantic"],
+			json!({"state":"unavailable","reason":"embedding_provider_unbound"}),
+			"{result}"
+		);
+		assert_eq!(result["matches"].as_array().unwrap().len(), 1);
+		assert_eq!(result["matches"][0]["path"], path);
+	}
+	cleanup(f, &url, &schema).await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn generated_agent_completes_with_pinned_definition_and_refunds_unused_allowance(
@@ -368,7 +575,7 @@ async fn generated_agent_completes_with_pinned_definition_and_refunds_unused_all
 	let server = fixture.server;
 	let endpoint = server.url.clone();
 
-	let (_, token, _) = bootstrap(&f, &app, &endpoint).await;
+	let (_, token) = bootstrap_subject(&f, &app, &endpoint).await;
 	let mut spec = definition(&app, &token).await;
 	spec["approval_required"] = json!(false);
 	assert_eq!(
@@ -542,7 +749,7 @@ async fn a_generated_agent_serves_its_persons_chains_and_retires_when_none_uses_
 	let app = fixture.application.application;
 	let server = fixture.server;
 	let endpoint = server.url.clone();
-	let (mut policy, token, _) = bootstrap(&f, &app, &endpoint).await;
+	let (mut policy, token) = bootstrap_subject(&f, &app, &endpoint).await;
 	policy["subjects"]["bob"] = json!({"kind":"user"});
 	common::replace_policy(&f.store, "acme", policy).await;
 	let bob = common::subject_credential(&f.store, "acme", "bob").await;
@@ -760,7 +967,7 @@ async fn concurrent_requests_obey_quota_and_denial_releases_it_once(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let mut spec = definition(&app, &token).await;
 	spec["limits"]["max_concurrent"] = json!(1);
 	assert_eq!(
@@ -854,7 +1061,7 @@ async fn agent_created_tasks_keep_generation_depth_when_requested_by_root(
 	let server = fixture.server;
 	let endpoint = server.url.clone();
 
-	let (_, token, _) = bootstrap(&f, &app, &endpoint).await;
+	let (_, token) = bootstrap_subject(&f, &app, &endpoint).await;
 	let mut spec = definition(&app, &token).await;
 	spec["approval_required"] = json!(false);
 	spec["limits"]["max_depth"] = json!(1);
@@ -971,7 +1178,7 @@ async fn revoked_requester_cannot_activate_and_failed_admission_leaves_no_agent(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let mut spec = definition(&app, &token).await;
 	spec["approval_required"] = json!(false);
 	assert_eq!(
@@ -1047,6 +1254,84 @@ async fn revoked_requester_cannot_activate_and_failed_admission_leaves_no_agent(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn missing_usage_stops_before_another_model_call(
+	#[future(awt)]
+	#[from(provider_3)]
+	fixture: Provider3Fixture,
+) {
+	let (f, url, schema) = fixture.application.runtime.parts();
+	let app = fixture.application.application;
+	let server = fixture.server;
+	let endpoint = server.url.clone();
+	let calls = fixture.calls;
+	let (_, token) = bootstrap_subject(&f, &app, &endpoint).await;
+	let mut spec = definition(&app, &token).await;
+	spec["approval_required"] = json!(false);
+	assert_eq!(
+		request(
+			&app,
+			&token,
+			"POST",
+			"/api/generation/acme/policies/research",
+			json!({"expected_revision":0,"spec":spec})
+		)
+		.await
+		.0,
+		200
+	);
+	let task = missing_task(&app, &token).await;
+	assert_eq!(
+		request(
+			&app,
+			&token,
+			"POST",
+			&format!("/api/generation/acme/tasks/{task}/assign"),
+			json!({"policy_id":"research","reason":"bounded work"})
+		)
+		.await
+		.0,
+		200
+	);
+	aidash_server::generation::provision::reconcile(&f)
+		.await
+		.unwrap();
+	let worker = aidash_server::harness::Harness {
+		federation: f.clone(),
+	};
+	// Failure delivery is scheduled by wake_at and compared with PostgreSQL's
+	// clock. Allow concurrent fixture I/O while waiting for the durable transition.
+	let run = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+		loop {
+			worker.worker_once().await.unwrap();
+			let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+			if run.phase().as_str() == "FAILED" {
+				break run;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.unwrap();
+	assert_eq!(run.phase().as_str(), "FAILED");
+	assert_eq!(calls.load(Ordering::SeqCst), 1);
+	aidash_server::generation::provision::reconcile(&f)
+		.await
+		.unwrap();
+	let (_, policies) = request(
+		&app,
+		&token,
+		"GET",
+		"/api/generation/acme/policies",
+		Value::Null,
+	)
+	.await;
+	assert!(policies[0].get("allocated_tokens").is_none());
+	drop(server);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn worker_can_request_nested_generation_without_dropping_parent_authority(
 	#[future(awt)]
 	#[from(provider_4)]
@@ -1057,7 +1342,7 @@ async fn worker_can_request_nested_generation_without_dropping_parent_authority(
 	let server = fixture.server;
 	let endpoint = server.url.clone();
 
-	let (_, token, _) = bootstrap(&f, &app, &endpoint).await;
+	let (_, token) = bootstrap_subject(&f, &app, &endpoint).await;
 	let assignment_tool = json!({"id":"aidash.task_assign","version":"1.0.0"});
 	let mut spec = definition(&app, &token).await;
 	spec["approval_required"] = json!(false);
@@ -1143,7 +1428,7 @@ async fn generation_reads_and_events_respect_denial_and_tenant_boundaries(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (mut policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let spec = definition(&app, &token).await;
 	assert_eq!(
 		request(
@@ -1308,7 +1593,7 @@ async fn expiration_cancels_generated_run_before_any_provider_call(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let mut spec = definition(&app, &token).await;
 	spec["approval_required"] = json!(false);
 	assert_eq!(
@@ -1406,7 +1691,7 @@ async fn stop_commits_during_inflight_inference_and_discards_its_result(
 	let endpoint = server.url.clone();
 	let entered = fixture.entered;
 	let release = fixture.release;
-	let (_, token, _) = bootstrap(&f, &app, &endpoint).await;
+	let (_, token) = bootstrap_subject(&f, &app, &endpoint).await;
 	let mut spec = definition(&app, &token).await;
 	spec["approval_required"] = json!(false);
 	assert_eq!(
@@ -1532,7 +1817,7 @@ async fn atomic_commit_discards_generated_output_but_settles_its_usage(
 	let entered = fixture.entered;
 	let release = fixture.release;
 	let calls = fixture.calls;
-	let (_, token, _) = bootstrap(&f, &app, &endpoint).await;
+	let (_, token) = bootstrap_subject(&f, &app, &endpoint).await;
 	let mut spec = definition(&app, &token).await;
 	spec["approval_required"] = json!(false);
 	let (status, response) = request(
@@ -1670,6 +1955,18 @@ async fn matching_ordinary_agent_is_reused_without_generation_or_quota(
 			"ids":["aidash.workspace-observation"]
 		}
 	}));
+	// Every Agent is bound to the built-in Skills (#1349 decision 15), so
+	// admission reads their metadata too.
+	bundle["policies"].as_array_mut().unwrap().push(json!({
+		"id":"builtin-skill-metadata",
+		"effect":"allow",
+		"subjects":{"any":true},
+		"actions":["registry.read"],
+		"resources":{
+			"kinds":["skill"],
+			"ids":aidash_domain::registry::bindings::builtin_skills::IDS
+		}
+	}));
 	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"task-owner","effect":"allow","subjects":{"any":true},"actions":["task.read","task.execute","task.delegate"],"resources":{"kinds":["task"]},"condition":{"op":"eq","left":{"source":"resource","path":"/created_by"},"right":{"source":"literal","value":"alice"}}}));
 	assert_eq!(
 		request(
@@ -1734,7 +2031,7 @@ async fn disabling_an_existing_policy_remains_possible_after_component_revocatio
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let mut spec = definition(&app, &token).await;
 	assert_eq!(
 		request(
@@ -1801,7 +2098,7 @@ async fn policy_history_constraint_failure_rolls_back_revision_and_preserves_ret
 	// to reject history after the policy CAS has already updated its row.
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	// Only a Tenant Subject writes Generation policy (#484).
 	let actor = &token;
 	let spec = definition(&app, &token).await;
@@ -1918,7 +2215,7 @@ async fn count_and_concurrency_limits_are_independent(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let mut spec = definition(&app, &token).await;
 	spec["limits"][limit] = json!(1);
 	if limit == "max_agents" {
@@ -2017,7 +2314,7 @@ async fn generated_permission_attributes_deny_tools_without_losing_the_pending_c
 	let server = fixture.server;
 	let endpoint = server.url.clone();
 	let effects = fixture.effects;
-	let (mut bundle, token, _) = bootstrap(&f, &app, &endpoint).await;
+	let (mut bundle, token) = bootstrap_subject(&f, &app, &endpoint).await;
 	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"deny-research-tools","effect":"deny","subjects":{"kinds":["agent"]},"actions":["tool.invoke"],"resources":{"kinds":["tool"]},"condition":{"op":"eq","left":{"source":"subject","path":"/team"},"right":{"source":"literal","value":"research"}}}));
 	assert_eq!(
 		request(
@@ -2452,6 +2749,62 @@ fn provider_2(
 }
 
 #[rstest::fixture]
+fn provider_3_calls() -> Arc<std::sync::atomic::AtomicUsize> {
+	Arc::new(AtomicUsize::new(0))
+}
+
+#[rstest::fixture]
+fn provider_3_router(
+	#[from(provider_3_calls)] calls: Arc<std::sync::atomic::AtomicUsize>,
+) -> upstream_fixtures::RouterFuture {
+	async move {
+		let count = calls.clone();
+		let server = reinhardt::test::stub::StubRouter::new()
+			.route("/v1/chat/completions", http::Method::POST, reply(move |_request: reinhardt::Request| {
+				let count = count.clone();
+				async move {
+					count.fetch_add(1, Ordering::SeqCst);
+					reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"observe","type":"function","function":{"name":"thread_observe","arguments":"{}"}}]}}],"usage":{"completion_tokens":1}})).unwrap()
+				}
+			}))
+			.into_server_router();
+		Arc::new(server)
+	}
+	.boxed()
+	.shared()
+}
+
+struct Provider3Fixture {
+	application: common::ApplicationFixture,
+	server: Arc<reinhardt::test::fixtures::server::TestServerGuard>,
+	calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[rstest::fixture]
+fn provider_3(
+	#[from(provider_3_calls)] calls: Arc<std::sync::atomic::AtomicUsize>,
+	#[from(common::runtime)] _runtime: common::RuntimeFuture,
+	#[from(provider_3_router)]
+	#[with(calls.clone())]
+	_router: upstream_fixtures::RouterFuture,
+	#[from(async_upstream)]
+	#[with(_router.clone())]
+	server: upstream_fixtures::UpstreamFuture,
+	#[from(common::native_application)]
+	#[with(Default::default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), _runtime.clone())]
+	application: common::ApplicationFuture,
+) -> BoxFuture<'static, Provider3Fixture> {
+	async move {
+		Provider3Fixture {
+			application: application.await,
+			server: server.await,
+			calls,
+		}
+	}
+	.boxed()
+}
+
+#[rstest::fixture]
 fn provider_4_router() -> upstream_fixtures::RouterFuture {
 	async move {
 
@@ -2733,7 +3086,7 @@ async fn node_deletion_settles_generation_once_after_restore(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let spec = definition(&app, &token).await;
 	let (status, body) = request(
 		&app,
@@ -2805,7 +3158,7 @@ async fn node_deletion_settles_generation_once_after_restore(
 		.await
 		.unwrap();
 	}
-	let sibling_task = missing_task(&app, &token).await;
+	let sibling_task = missing_task_on_node(&app, &token, &sibling).await;
 	let (status, sibling_assignment) = request(
 		&app,
 		&token,
@@ -2815,6 +3168,10 @@ async fn node_deletion_settles_generation_once_after_restore(
 	)
 	.await;
 	assert_eq!(status, 200, "{sibling_assignment}");
+	assert_eq!(
+		sibling_assignment["kind"], "generated",
+		"{sibling_assignment}"
+	);
 	let sibling_id = sibling_assignment["generation"]["id"].as_str().unwrap();
 	let (status, body) = request(
 		&app,
@@ -2932,7 +3289,7 @@ async fn deployment_administrators_cannot_read_write_or_control_agent_generation
 	// Arrange: a Tenant Subject has saved one Generation policy.
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let spec = definition(&app, &token).await;
 	let (status, created) = request(
 		&app,
@@ -3022,5 +3379,74 @@ async fn deployment_administrators_cannot_read_write_or_control_agent_generation
 	)
 	.await;
 	assert_eq!(status, 403, "{response}");
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn generated_agent_policy_accepts_and_discards_legacy_reservation_limits(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let mut spec = definition(&app, &token).await;
+	spec["approval_required"] = json!(false);
+	spec["limits"]["token_budget"] = json!(2_000_000);
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/generation/acme/policies/research",
+		json!({"expected_revision":0,"spec":spec}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let model = json!({
+		"id":"large-output-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Large output model"},"description":{"en":"Budget fixture"},
+		"capabilities":[],"languages":["en"],"tags":[],
+		"schema":{"type":"object"},
+		"config":{"provider":"openai_compatible","model_id":"google/gemini-3.8-flash",
+			"endpoint":"https://openrouter.ai/api/v1","context_window":1048576,"provider_max_output_tokens":65536,
+			"modalities":["text"],"cost":{}}
+	});
+	let (status, body) = request(&app, &token, "POST", "/api/registry", model).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/authorization/acme/catalog",
+		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"large-output-model","version":"1.0.0"},"expected_revision":0,"enabled":true}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	spec["template"]["config"]["model"] = json!({"id":"large-output-model","version":"1.0.0"});
+	spec["limits"]["tokens_per_agent"] = json!(1_114_111);
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/generation/acme/policies/research",
+		json!({"expected_revision":1,"spec":spec}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+
+	let (status, policies) = request(
+		&app,
+		&token,
+		"GET",
+		"/api/generation/acme/policies",
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{policies}");
+	let limits = policies[0]["spec"]["limits"].as_object().unwrap();
+	assert!(!limits.contains_key("tokens_per_agent"));
+	assert!(!limits.contains_key("token_budget"));
 	cleanup(f, &url, &schema).await;
 }

@@ -15,7 +15,7 @@ fn patch_dispatch() -> PatchDispatch {
 
 // Registry provider availability reads the Deployment profile from the process
 // environment. Give this test its own profile so it can seed the Scratch tools.
-async fn with_runner_profile() {
+pub(super) async fn with_runner_profile() {
 	let root = tempfile::tempdir().unwrap();
 	let profile = root.path().join("profile.json");
 	std::fs::write(

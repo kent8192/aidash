@@ -198,7 +198,13 @@ async function sendFile(
       // A refused rate (429) clears with time, so it is retried like a
       // dropped connection; other client errors are not.
       onShouldRetry: (error) => {
-        const status = error.originalResponse?.getStatus() ?? 0;
+        const response = error.originalResponse;
+        const status = response?.getStatus() ?? 0;
+        if (
+          status === 409 &&
+          /\bobject_storage_full\b/.test(response?.getBody() ?? "")
+        )
+          return false;
         return (
           status === 429 ||
           status === 409 ||

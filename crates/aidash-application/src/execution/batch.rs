@@ -42,6 +42,11 @@ pub fn plan_tool_batch(
 		if exposed.is_some_and(|exposed| !exposed.contains(&call.name)) {
 			break;
 		}
+		// A call whose arguments did not parse runs alone, so it is rejected
+		// before any tool sees the marker object.
+		if call.unparsed_arguments().is_some() {
+			break;
+		}
 		let Some(tool) = tools.get(&call.name) else {
 			break;
 		};

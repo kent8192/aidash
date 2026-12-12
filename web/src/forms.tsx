@@ -1,7 +1,5 @@
-import {
-  useConfiguratorAccess,
-  TENANT_CONFIGURATOR,
-} from "./tenant-administration";
+import { SavedFields, SavedPreview } from "./topology/saved";
+import { startThread } from "./topology/api";
 import {
   useTaskModel,
   useRemoteTaskModel,
@@ -54,7 +52,6 @@ import { RegistryModelPicker } from "./registry-model-picker";
 import { PlanModelPicker } from "./plan-model-picker";
 import { OpenRouterModelPicker } from "./openrouter-model-picker";
 import { EmbeddingModelFields } from "./embedding-model-fields";
-import { useForm } from "@tanstack/react-form";
 import { Field, useAgentLabel, useEntityLabel, useI18n } from "./ui";
 import type { State, EntityRef, Discovery, Task } from "./types";
 import {
@@ -111,30 +108,33 @@ const ref = (s: string): EntityRef => {
   const index = s.lastIndexOf("@");
   return { id: s.slice(0, index), version: s.slice(index + 1) };
 };
-// Cloudflare's Clef on its three zero-retention OpenRouter hosts, asked only
-// when Jev is unavailable (ADR 0066). Its threshold 0.2 (as binary64
-// bits) comes from docs/decisions/decider-route-thresholds.md, and only Jev
-// has a long-context mode.
 export function RequestForm({
   data,
   submit,
-  initialAgent,
+  configurator = false,
 }: {
   data: State;
   submit: Submit;
-  initialAgent?: string;
+  configurator?: boolean;
 }) {
-  const admin = useConfiguratorAccess(data.access);
   const { t } = useI18n();
   const where = useNodeChoice();
-  // A preselected agent (Tenant settings opens the Tenant Configurator) needs
-  // its Task Model picker before the person touches the select.
-  const [targetKey, setTargetKey] = useState(initialAgent ?? "");
   const taskModel = useTaskModel(
     data,
-    data.registry.find((e) => e.id + "@" + e.version === targetKey),
+    undefined,
     where.node,
+    undefined,
+    true,
+    true,
   );
+  const [request, setRequest] = useState("");
+  const [missing, setMissing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState("");
+  const label = useEntityLabel(data.registry);
+  const topologies = data.registry.filter((e) => String(e.kind) === "topology");
+  // A named Scratch Space keeps this request's files apart from the Node's
+  // shared space; the Conductor cannot change it later (#1271 decision 44).
   const [scratchChoice, setScratchChoice] = useState<{
     node: string | undefined;
     id: string;
@@ -147,161 +147,124 @@ export function RequestForm({
       dashboardContext(),
       transportGeneration(),
     ],
-    enabled: Boolean(where.node),
+    enabled: !configurator && Boolean(where.node),
     queryFn: () => scratchList({ node: where.node ?? "" }),
-  });
-  const entityLabel = useEntityLabel(data.registry);
-  const targets = data.registry.filter(
-    (e) => e.kind === "agent" && (e.id !== TENANT_CONFIGURATOR || admin),
-  );
-  const form = useForm({
-    defaultValues: {
-      title: "",
-      request: "",
-      goal: "",
-      target: initialAgent ?? "",
-    },
-    onSubmit: async ({ value }) => {
-      const target = targets.find(
-        (e) => `${e.id}@${e.version}` === value.target,
-      );
-      const nodeTarget = value.target === "node" && where.node;
-      if (!target && !nodeTarget) throw new Error(t("choose"));
-      if (
-        await submit(() =>
-          taskModel.run((fields) =>
-            threadCreate({
-              ...fields,
-              ...value,
-              goal: value.goal.trim() || undefined,
-              target: nodeTarget
-                ? { id: nodeTarget, version: "" }
-                : ref(value.target),
-              target_kind: nodeTarget ? "node" : "agent",
-              node: where.node,
-              scratch_space_id: scratchId || undefined,
-            }),
-          ),
-        )
-      )
-        where.follow();
-    },
   });
   return (
     <form
       className={formClass}
-      onSubmit={(e) => {
-        e.preventDefault();
-        void form.handleSubmit();
+      onSubmit={async (event) => {
+        event.preventDefault();
+        if (saving || !request.trim()) return;
+        setSaving(true);
+        setMissing(false);
+        try {
+          if (
+            await submit(() =>
+              taskModel.run(async (fields) => {
+                try {
+                  return await startThread(
+                    configurator && data.access.kind === "subject"
+                      ? data.access.tenant
+                      : null,
+                    {
+                      ...fields,
+                      request: request.trim(),
+                      node: where.node,
+                      saved_topology: saved ? ref(saved) : undefined,
+                      scratch_space_id:
+                        !configurator && scratchId ? scratchId : undefined,
+                    },
+                  );
+                } catch (e) {
+                  if (
+                    e instanceof ApiError &&
+                    e.detail?.code === "task_model_required"
+                  )
+                    setMissing(true);
+                  throw e;
+                }
+              }),
+            )
+          )
+            where.follow();
+        } finally {
+          setSaving(false);
+        }
       }}
     >
-      <form.Field name="title">
-        {(f) => (
-          <Field label={t("title")}>
-            <Input
-              required
-              value={f.state.value}
-              onChange={(e) => f.handleChange(e.target.value)}
-              placeholder={t("requestTitle")}
-            />
-          </Field>
-        )}
-      </form.Field>
-      <form.Field name="request">
-        {(f) => (
-          <Field label={t("request")}>
-            <Textarea
-              required
-              value={f.state.value}
-              onChange={(e) => f.handleChange(e.target.value)}
-              placeholder={t("requestPlaceholder")}
-              rows={5}
-            />
-          </Field>
-        )}
-      </form.Field>
-      <form.Field name="goal">
-        {(field) => (
-          <>
-            <Hint>{t("taskGoalCommands")}</Hint>
-            <Field label={t("taskGoal")}>
-              <Textarea
-                value={field.state.value}
-                onChange={(event) => field.handleChange(event.target.value)}
-                rows={3}
-              />
-            </Field>
-          </>
-        )}
-      </form.Field>
-      <form.Field name="target">
-        {(f) => (
-          <Field label={t("target")}>
-            <NativeSelect
-              required
-              value={f.state.value}
-              onChange={(e) => {
-                f.handleChange(e.target.value);
-                setTargetKey(e.target.value);
-              }}
-            >
-              <option value="">{t("choose")}</option>
-              {where.node && (
-                <option value="node">
-                  {t("node")} · {where.node}
-                </option>
-              )}
-              {targets.map((e) => (
-                <option
-                  key={`${e.id}@${e.version}`}
-                  value={`${e.id}@${e.version}`}
-                >
-                  {entityLabel(e)} ({t(e.kind)})
-                </option>
-              ))}
-            </NativeSelect>
-          </Field>
-        )}
-      </form.Field>
-      {taskModel.fields}
-      {taskModel.dialog}
+      <Field label={t("request")}>
+        <Textarea
+          required
+          rows={5}
+          value={request}
+          placeholder={t("requestPlaceholder")}
+          onChange={(e) => setRequest(e.target.value)}
+        />
+      </Field>
       {where.field}
-      <Field label={t("scratchSpace")}>
-        <NativeSelect
-          aria-label={t("scratchSpace")}
-          value={scratchId}
-          onChange={(event) =>
-            setScratchChoice({ node: where.node, id: event.target.value })
-          }
-        >
-          <option value="">{t("scratchNodeDefault")}</option>
-          {spaces.data
-            ?.filter((space) => !space.is_default)
-            .map((space) => (
-              <option key={space.id} value={space.id}>
-                {space.name} · {space.id.slice(0, 8)}
+      {!configurator && topologies.length > 0 && (
+        <Field label={t("topSaved")}>
+          <NativeSelect
+            value={saved}
+            onChange={(e) => setSaved(e.target.value)}
+          >
+            <option value="">{t("topDesign")}</option>
+            {topologies.map((e) => (
+              <option
+                key={e.id + "@" + e.version}
+                value={e.id + "@" + e.version}
+              >
+                {label(e)} · {e.version}
               </option>
             ))}
-        </NativeSelect>
-      </Field>
-      {!scratchId && <Hint>{t("scratchNodeVisibility")}</Hint>}
-      {spaces.isLoading && <Hint>{t("scratchLoading")}</Hint>}
-      {spaces.isError && <Notice role="alert">{t("scratchLoadError")}</Notice>}
-      <form.Subscribe selector={(s) => s.isSubmitting}>
-        {(pending) => (
-          <Button
-            disabled={
-              pending ||
-              !taskModel.ready ||
-              (targets.length === 0 && !where.node)
-            }
-            className="justify-self-end"
-            type="submit"
-          >
-            {t("newRequest")}
-          </Button>
-        )}
-      </form.Subscribe>
+          </NativeSelect>
+        </Field>
+      )}
+      {saved && <SavedPreview reference={ref(saved)} />}
+      {!configurator && (
+        <>
+          <Field label={t("scratchSpace")}>
+            <NativeSelect
+              aria-label={t("scratchSpace")}
+              value={scratchId}
+              onChange={(event) =>
+                setScratchChoice({ node: where.node, id: event.target.value })
+              }
+            >
+              <option value="">{t("scratchNodeDefault")}</option>
+              {spaces.data
+                ?.filter((space) => !space.is_default)
+                .map((space) => (
+                  <option key={space.id} value={space.id}>
+                    {space.name} · {space.id.slice(0, 8)}
+                  </option>
+                ))}
+            </NativeSelect>
+          </Field>
+          {!scratchId && <Hint>{t("scratchNodeVisibility")}</Hint>}
+          {spaces.isLoading && <Hint>{t("scratchLoading")}</Hint>}
+          {spaces.isError && (
+            <Notice role="alert">{t("scratchLoadError")}</Notice>
+          )}
+        </>
+      )}
+      <details open={missing || undefined}>
+        <summary>{t("topModel")}</summary>
+        {taskModel.fields}
+      </details>
+      {taskModel.dialog}
+      {missing && (
+        <a
+          className="underline"
+          href="/trust?view=authorization#conductor-model"
+        >
+          {t("topDefaultModel")}
+        </a>
+      )}
+      <Button type="submit" disabled={saving || !request.trim()}>
+        {t("newRequest")}
+      </Button>
     </form>
   );
 }
@@ -313,11 +276,15 @@ export function ThreadForm({ submit }: { submit: Submit }) {
       className={formClass}
       onSubmit={(e) => {
         e.preventDefault();
+        const node = where.node;
+        if (!node) return;
         const d = new FormData(e.currentTarget);
         void submit(() =>
           threadCreate({
             title: String(d.get("title")),
-            node: where.node,
+            request: String(d.get("request")).trim(),
+            target_kind: "node",
+            target: { id: node, version: "1" },
           }),
         ).then((created) => {
           if (created) where.follow();
@@ -327,8 +294,13 @@ export function ThreadForm({ submit }: { submit: Submit }) {
       <Field label={t("title")}>
         <Input name="title" required />
       </Field>
+      <Field label={t("request")}>
+        <Textarea name="request" required rows={3} />
+      </Field>
       {where.field}
-      <Button className="justify-self-end">{t("create")}</Button>
+      <Button className="justify-self-end" disabled={!where.node}>
+        {t("create")}
+      </Button>
     </form>
   );
 }
@@ -357,6 +329,7 @@ export function TaskForm({
       className={formClass}
       onSubmit={(e) => {
         e.preventDefault();
+        if (!parent) return;
         const d = new FormData(e.currentTarget);
         let requirements;
         try {
@@ -374,7 +347,7 @@ export function TaskForm({
             goal: String(d.get("goal") ?? "").trim() || undefined,
             requirements,
             dependencies: d.getAll("dependencies").map(String),
-            parent_id: parent || null,
+            parent_id: parent,
           }),
         );
       }}
@@ -406,10 +379,11 @@ export function TaskForm({
       <Field label={t("parentTask")}>
         <NativeSelect
           name="parent_id"
+          required
           value={parent}
           onChange={(event) => setParent(event.target.value)}
         >
-          <option value="">{t("noParent")}</option>
+          <option value="">{t("choose")}</option>
           {tasks.map((task) => (
             <option key={task.id} value={task.id}>
               {task.title}
@@ -650,6 +624,7 @@ export function EntityForm({
               "source",
               "bundle",
               "embedding",
+              "topology",
             ].map((k) => (
               <option key={k}>{k}</option>
             ))}
@@ -933,6 +908,8 @@ export function EntityForm({
               {ja ? "画像入力に対応" : "Accept image input"}
             </Check>
           </>
+        ) : kind === "topology" ? (
+          <SavedFields />
         ) : (
           <EntityConfiguration kind={kind} data={data} />
         )}

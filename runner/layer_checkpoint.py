@@ -17,7 +17,7 @@ import time
 from uuid import UUID, uuid5
 
 
-def archive(root, output):
+def archive(root, output, *, allow_uninitialized=False):
     """PAX keeps file metadata and xattrs; overlay whiteouts are device entries."""
     links = {}
     observed = {}
@@ -116,6 +116,14 @@ def archive(root, output):
     root = Path(root)
     parent = os.open(root.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        if allow_uninitialized:
+            entries = set(os.listdir(parent))
+            if root.name not in entries and entries <= {'lost+found', '.space-reserve'}:
+                # A failed first startup can stop before the upper exists. An
+                # initialized layer has other state and must still have an upper.
+                with tarfile.open(fileobj=output, mode='w|', format=tarfile.PAX_FORMAT):
+                    pass
+                return
         with tarfile.open(fileobj=output, mode='w|', format=tarfile.PAX_FORMAT) as tar:
             visit(tar, parent, root.name, '.')
         # Every recorded inode version must span the instant between the two walks.
@@ -167,6 +175,14 @@ def archive_command(controller, name, stint, action="read-layer"):
     reader = 'layer-read-' + stint
     claim = controller.config['claim_name']
     config = controller.config
+    if controller._get('pvc', claim) is None:
+        # The Layer bytes are already gone (for example an operator deleted the
+        # claim). A reader on the missing claim would stay Pending forever and
+        # make the caller retry the same prune; report the loss as its own code.
+        from execution_pod import ExecutionPodError
+        if controller._get('pod', reader):
+            backend.kube(['delete', 'pod', reader, '--ignore-not-found', '--wait=false'])
+        raise ExecutionPodError('layer_gone', 'Task Layer volume no longer exists')
     spec = {
         'apiVersion': 'v1',
         'kind': 'Pod',
@@ -183,7 +199,7 @@ def archive_command(controller, name, stint, action="read-layer"):
             'nodeSelector': config.get('node_selector', {}),
             'tolerations': config.get('tolerations', []),
             'volumes': [
-                {'name': 'layer', 'persistentVolumeClaim': {'claimName': claim, 'readOnly': not writable}}
+                {'name': 'layer', 'persistentVolumeClaim': {'claimName': claim}}
             ],
             'containers': [
                 {
@@ -211,9 +227,13 @@ def archive_command(controller, name, stint, action="read-layer"):
     if old:
         if old['metadata'].get('labels', {}).get('aidash.run/checkpoint') != stint:
             raise ValueError('checkpoint reader identity differs')
+        legacy_claim_mount = any(
+            volume.get('persistentVolumeClaim', {}).get('readOnly') is True
+            for volume in old.get('spec', {}).get('volumes', []) if volume.get('name') == 'layer'
+        )
         if old['metadata'].get('annotations', {}).get(
             'aidash.run/task-placement'
-        ) != manifest or old.get('status', {}).get('phase') in ('Failed', 'Succeeded'):
+        ) != manifest or old.get('status', {}).get('phase') in ('Failed', 'Succeeded') or legacy_claim_mount:
             backend.kube(['delete', 'pod', reader, '--wait=true'])
             old = None
     if not old:
@@ -226,10 +246,14 @@ def archive_command(controller, name, stint, action="read-layer"):
         key = (binding['pod_id'], binding['pod_generation'])
         deadline = backend.runner.task_pods.deadlines.get(key, 0)
         if deadline <= time.time() + 1:
-            from execution_pod import ExecutionPodError
+            from execution_pod import stale_generation
 
             keep = True
-            raise ExecutionPodError('stale_generation', 'renew the checkpoint reader lease')
+            raise stale_generation(
+                'checkpoint_reader_lease_short', 'renew the checkpoint reader lease',
+                pod_id=key[0], pod_generation=key[1], lease_expires_at=deadline or None,
+                now=int(time.time()),
+            )
         yield (
             [
                 'exec',
@@ -357,15 +381,27 @@ def prune_layer(volume, receipt):
 
 
 def offline_operation(controller, route, request):
+    backend = controller.backend
+    binding = backend.binding
+    action = 'prune-layer' if route == '/v2/layer/prune' else 'usage-layer'
+    ident = str(uuid5(UUID(binding['layer_id']), action + str(binding['task_generation'])))
+    try:
+        return _offline_operation(controller, backend, action, ident, request)
+    except Exception as error:
+        from execution_pod import ExecutionPodError
+        # The volume is gone, so it holds no bytes; usage is zero rather than stale.
+        if action == 'usage-layer' and isinstance(error, ExecutionPodError) and error.code == 'layer_gone':
+            return {'bytes': 0}
+        raise
+
+
+def _offline_operation(controller, backend, action, ident, request):
     from control import scratch_resource_name
     from base_transfer import active_transfer
     from node_cache import digest
 
-    backend = controller.backend
     binding = backend.binding
     name = scratch_resource_name(request['scratch_space_id'])
-    action = 'prune-layer' if route == '/v2/layer/prune' else 'usage-layer'
-    ident = str(uuid5(UUID(binding['layer_id']), action + str(binding['task_generation'])))
     with archive_command(controller, name, ident, action) as (args, _):
         if action == 'prune-layer':
             folder = backend.runner.task_pods.staging(binding)
@@ -461,7 +497,7 @@ if __name__ == '__main__':
         ) or time.time() >= int(sys.argv[3]):
             raise SystemExit('stale checkpoint reader generation')
         if sys.argv[1] == 'read-layer':
-            archive('/task-layer/upper', sys.stdout.buffer)
+            archive('/task-layer/upper', sys.stdout.buffer, allow_uninitialized=True)
         else:
             if sys.argv[1] == 'prune-layer':
                 lease = os.open('/task-layer', os.O_DIRECTORY | os.O_NOFOLLOW)

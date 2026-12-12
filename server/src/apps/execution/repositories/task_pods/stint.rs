@@ -5,9 +5,7 @@ use super::{
 	*,
 };
 use crate::database::native::Transaction;
-use aidash_application::ports::capabilities::execution_pod::{
-	ExecutionPodError, ExecutionPodErrorCode,
-};
+use aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::scratch::fold::children::{ChildConflict, diff};
 use aidash_domain::{
@@ -406,19 +404,21 @@ pub(crate) const RUNNER_PIN_NOTICE: &str = "The Task is pinned to its previous S
 
 /// Whether the Runner, not the database or the request, failed: it refused a placement it
 /// has not adopted, did not answer in time, or could not be reached.
-fn runner_side(error: &ExecutionPodError) -> bool {
-	use aidash_application::Error as Application;
+fn runner_side(error: &Error) -> bool {
 	match error {
-		ExecutionPodError::Remote { code, .. } => matches!(
-			code,
+		Error::Runner(refusal) => matches!(
+			refusal.code,
 			ExecutionPodErrorCode::StaleGeneration | ExecutionPodErrorCode::Timeout
 		),
-		ExecutionPodError::Transport(Application::Port(cause)) => {
-			cause.is::<aidash_application::ports::capabilities::execution_pod::RunnerTimeout>()
+		Error::RunnerTimeout(_) => true,
+		// A failed connection or response to the Runner (ADR 0196).
+		Error::Upstream(failure) => {
+			matches!(
+				failure.service,
+				aidash_application::upstream::Service::Runner
+			)
 		}
-		// `http_error` reports a failed connection or response as External.
-		ExecutionPodError::Transport(Application::External(_)) => true,
-		ExecutionPodError::Transport(_) => false,
+		_ => false,
 	}
 }
 
@@ -496,8 +496,13 @@ pub(super) async fn start_task(
 					return Box::pin(start_task(store, task_id, tenant, stint)).await;
 				}
 				Ok(false) => notices.push("The Task is pinned to its previous Space Base while a command or Live preview uses the layer.".into()),
-				Err(error) if runner_side(&error) => notices.push(RUNNER_PIN_NOTICE.into()),
-				Err(error) => return Err(Error::Runner(error)),
+				Err(error) => {
+					let error = Error::from(error);
+					if !runner_side(&error) {
+						return Err(error);
+					}
+					notices.push(RUNNER_PIN_NOTICE.into());
+				}
 			}
 		}
 		let read = if notices.is_empty() {
@@ -514,7 +519,7 @@ pub(super) async fn start_task(
 			};
 			match read {
 				Ok(read) => Some(read),
-				Err(Error::Runner(error)) if runner_side(&error) => {
+				Err(error) if runner_side(&error) => {
 					notices.push(RUNNER_PIN_NOTICE.into());
 					None
 				}

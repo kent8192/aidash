@@ -1,5 +1,6 @@
 use super::*;
 use aidash_application::Result;
+use aidash_application::upstream::Service;
 use aidash_domain::{egress::ExternalService, keyless::Destination};
 use async_trait::async_trait;
 use axum::{Router, body::Body as AxumBody, extract::State, routing::any};
@@ -218,7 +219,7 @@ fn debit_refusals_use_their_public_codes_and_store_failures_are_temporary() {
 		assert!(!refusal.temporary());
 	}
 	for error in [
-		Error::External("unavailable".into()),
+		Error::upstream(Service::Egress, "call Egress gateway", "unavailable"),
 		Error::Conflict("other".into()),
 		Error::Refused("other".into()),
 	] {
@@ -262,8 +263,10 @@ impl Meter for Audit {
 			})
 			.is_ok()
 		{
-			return Err(aidash_application::Error::External(
-				"authority unavailable".into(),
+			return Err(aidash_application::Error::upstream(
+				Service::Egress,
+				"call Egress gateway",
+				"authority unavailable",
 			));
 		}
 		if self.stopped.load(Ordering::Acquire) {
@@ -2306,9 +2309,11 @@ struct UnavailableAuthority;
 #[async_trait]
 impl Authority for UnavailableAuthority {
 	async fn admit(&self, token: &str, _: &str, _: &str, path: &str, _: &str) -> Result<Admission> {
-		Err(aidash_application::Error::External(format!(
-			"pool timed out while admitting {token} for {path}"
-		)))
+		Err(aidash_application::Error::upstream(
+			Service::Egress,
+			"call Egress gateway",
+			format!("pool timed out while admitting {token} for {path}"),
+		))
 	}
 }
 
@@ -2435,7 +2440,11 @@ impl FlakyMeter {
 }
 fn take_failure(left: &AtomicU64) -> Result<()> {
 	match left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)) {
-		Ok(_) => Err(aidash_application::Error::External("pool timed out".into())),
+		Ok(_) => Err(aidash_application::Error::upstream(
+			Service::Egress,
+			"call Egress gateway",
+			"pool timed out",
+		)),
 		Err(_) => Ok(()),
 	}
 }
@@ -2960,9 +2969,11 @@ impl Meter for RefusedUpload {
 			Direction::Sent => Err(aidash_application::Error::Conflict(
 				aidash_domain::egress::LIMIT_EXCEEDED.into(),
 			)),
-			Direction::Received => {
-				Err(aidash_application::Error::External("pool timed out".into()))
-			}
+			Direction::Received => Err(aidash_application::Error::upstream(
+				Service::Egress,
+				"call Egress gateway",
+				"pool timed out",
+			)),
 		}
 	}
 	async fn finish(&self, status: u16, times: RequestTimes, error: Option<&str>) -> Result<()> {

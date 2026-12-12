@@ -35,6 +35,10 @@ pub struct Task {
 	#[field(field_type = "text", null = true)]
 	pub outcome_reason: Option<String>,
 	#[field(null = true)]
+	pub node_handoff: Option<Json<Value>>,
+	#[field(null = true)]
+	pub node_handoff_card_id: Option<Uuid>,
+	#[field(null = true)]
 	pub goal_history: Option<Json<Value>>,
 	#[field(null = true)]
 	pub goal_verdicts: Option<Json<Value>>,

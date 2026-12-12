@@ -1,6 +1,5 @@
-//! Page reading as this Deployment offers it (#987). It is a Built-in
-//! definition every Tenant may approve; a change takes effect when the server
-//! restarts. Brave and the fixture provider are gone.
+//! Deployment settings for Preinstalled Page reading (ADR 0187). Changes
+//! take effect when the server restarts.
 use reinhardt::conf::settings::{
 	fragment::SettingsValidation,
 	profile::Profile,

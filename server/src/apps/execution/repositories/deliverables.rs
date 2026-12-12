@@ -141,7 +141,7 @@ pub(crate) async fn stage_attachments(
 		.scratch_upload_slots
 		.acquire()
 		.await
-		.map_err(|error| Error::External(error.to_string()))?;
+		.map_err(|error| Error::Internal(error.to_string()))?;
 	let mut tx = store
 		.scratch_upload_pool
 		.begin(&TenancyScope::tenant(tenant)?)
@@ -172,10 +172,20 @@ pub(crate) async fn stage_attachments(
 					limit: (file.size - offset).min(64 * 1024) as u32,
 				})
 				.await
-				.map_err(|error| Error::External(error.to_string()))?;
-			let bytes = STANDARD
-				.decode(chunk.data)
-				.map_err(|_| Error::External("Invalid Runner file encoding".into()))?;
+				.map_err(|error| {
+					Error::upstream(
+						aidash_application::upstream::Service::Runner,
+						"read file",
+						error.to_string(),
+					)
+				})?;
+			let bytes = STANDARD.decode(chunk.data).map_err(|_| {
+				Error::upstream(
+					aidash_application::upstream::Service::Runner,
+					"read file",
+					"Invalid Runner file encoding",
+				)
+			})?;
 			if bytes.is_empty()
 				|| chunk.size != file.size
 				|| bytes.len() as u64 > file.size - offset
@@ -203,28 +213,4 @@ pub(crate) async fn stage_attachments(
 	Ok((staged, tx))
 }
 
-pub(crate) async fn attachment_file(
-	pod: &aidash_application::ports::capabilities::pod_operations::PodContext,
-	path: &str,
-) -> Result<aidash_application::ports::capabilities::execution_pod::ManifestFile> {
-	use aidash_application::ports::capabilities::execution_pod::FileManifestRequest;
-	let manifest = pod
-		.runtime
-		.file_manifest(&FileManifestRequest {
-			scratch_space_id: pod.scratch_space_id().to_owned(),
-			root: path.to_owned(),
-			ignore_files: Vec::new(),
-			exclude: Vec::new(),
-			include: Vec::new(),
-			max_files: Some(1),
-			after: None,
-			missing_ok: false,
-		})
-		.await
-		.map_err(|error| Error::External(error.to_string()))?;
-	manifest
-		.files
-		.into_iter()
-		.find(|file| file.path == path)
-		.ok_or_else(|| Error::Invalid(format!("{path} is not a regular Scratch Space file")))
-}
+pub(crate) use aidash_application::capabilities::pod::files::snapshot_file as attachment_file;

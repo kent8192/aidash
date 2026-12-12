@@ -620,7 +620,8 @@ async fn command_cleanup_fixture(
 ) -> (CoreFixture, Uuid, Uuid) {
 	let (mut f, url, schema) = application.runtime.parts();
 	let app = application.application;
-	let (policy, token, task) = bootstrap(&f, &app, "http://localhost:19999").await;
+	let (policy, token, task) =
+		common::bootstrap_unassigned(&f, &app, "http://localhost:19999", false, false).await;
 	let (status, response) = request(
 		&app,
 		&token,

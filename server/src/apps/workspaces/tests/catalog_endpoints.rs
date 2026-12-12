@@ -11,17 +11,7 @@ async fn task_pages_preserve_timestamp_ties_and_public_fields(#[future] endpoint
 	let app = endpoint.await;
 	let member = crate::endpoint::tenant_subject(&app, "member").await;
 	let thread = thread(&member, "Task discovery").await;
-	let created = assert_json(
-		member
-			.post(
-				&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-				&json!({"title":"First task", "description":"Discovery boundary"}),
-				"json",
-			)
-			.await
-			.unwrap(),
-		200,
-	);
+	let created = &thread["task"];
 	let id: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
 	let db = &mut app.database.lease.handle();
 	let original = Task::objects()

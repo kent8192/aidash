@@ -153,6 +153,8 @@ pub const TABLES: &[Table] = &[
 	table("execution", "execution_task_layers", TenantOwned),
 	table("execution", "execution_space_base_blobs", TenantOwned),
 	table("execution", "execution_layer_checkpoints", TenantOwned),
+	table("execution", "execution_task_layer_sources", TenantOwned),
+	table("execution", "execution_task_capacity_waits", TenantOwned),
 	table("execution", "execution_space_base_versions", TenantOwned),
 	table("execution", "core_objects", TenantOwned),
 	table("execution", "core_previews", TenantOwned),
@@ -171,6 +173,7 @@ pub const TABLES: &[Table] = &[
 	table("execution", "agent_plugin_data", TenantOwned),
 	table("execution", "egress_scope_events", TenantOwned),
 	table("execution", "egress_scope_refusals", TenantOwned),
+	table("execution", "external_agent_exchanges", TenantOwned),
 	table("execution", "core_quotas", TenantOwned),
 	// The Deployment's row and Deployment Administrators' per-Tenant overrides (#1168).
 	named("execution", "core_capacity_limits"),
@@ -479,14 +482,18 @@ pub const TABLES: &[Table] = &[
 	table("workspaces", "duty_script_runs", TenantOwned),
 	table("workspaces", "duty_deliveries", TenantOwned),
 	table("workspaces", "duty_pending_events", TenantOwned),
+	table("workspaces", "duty_plan_waits", TenantOwned),
 	table("workspaces", "scratch_spaces", TenantOwned),
 	table("workspaces", "scratch_space_settings", TenantOwned),
 	table("workspaces", "scratch_space_members", TenantOwned),
 	table("workspaces", "messages", TenantOwned),
 	table("workspaces", "message_file_versions", TenantOwned),
 	table("workspaces", "task_dependencies", TenantOwned),
+	table("workspaces", "task_plan_node_stops", TenantOwned),
+	table("workspaces", "task_plan_revisions", TenantOwned),
 	table("workspaces", "tasks", TenantOwned),
 	table("workspaces", "threads", TenantOwned),
+	table("workspaces", "thread_queue_limits", TenantOwned),
 ];
 
 #[cfg(test)]

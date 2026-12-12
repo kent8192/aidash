@@ -155,6 +155,9 @@ impl ToolOperations for Operations {
 			.await?;
 		aidash_application::tools::connection_outcome(value, false)
 	}
+	fn allows_anonymous_preinstalled_calls(&self) -> bool {
+		crate::bootstrap::build::offering() != aidash_domain::offering::Offering::Cloud
+	}
 
 	async fn book_trigger(&self, trigger: Uuid) -> Result<Value> {
 		crate::apps::workspaces::services::duty_events::book(&self.0.store, &self.0.run, trigger)
@@ -185,6 +188,16 @@ impl ToolOperations for Operations {
 		.map_err(Into::into)
 	}
 
+	async fn conduct(&self, op: &str, input: Value, key: &str) -> Result<Value> {
+		let home = &self.0.home;
+		home.authority
+			.as_ref()
+			.or(home.receiver.as_ref())
+			.ok_or(aidash_application::Error::Forbidden)?
+			.conduct(&home.federation, &self.0.run, op, input, key)
+			.await
+			.map_err(operation_error)
+	}
 	async fn configure(&self, operation: &str, input: Value) -> Result<Value> {
 		configurator::execute(&self.0.home.federation, &self.0.run, operation, input)
 			.await
@@ -262,9 +275,13 @@ impl ToolOperations for Operations {
 			.ok_or(aidash_application::Error::Forbidden)?;
 		crate::registry::skill_files(&entry.definition).map_err(Into::into)
 	}
-	async fn discover(&self, input: &Search) -> Result<Value> {
+	async fn discover(
+		&self,
+		input: &Search,
+		target: Option<&aidash_domain::nodes::NodeAddress>,
+	) -> Result<Value> {
 		// A model chooses an Agent by its card; the whole definition stays with people.
-		Ok(json!(self.0.home.discover_cards(input).await?))
+		Ok(json!(self.0.home.discover_cards_on(input, target).await?))
 	}
 	async fn create_task(&self, key: &str, input: &NewTask) -> Result<Task> {
 		self.0
@@ -459,7 +476,7 @@ impl ToolOperations for Operations {
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
 		authority
-			.copy_thread_attachment(&self.0.store, &self.0.run, input)
+			.copy_thread_attachment(&self.0.store, &self.0.run, &self.0.home, input)
 			.await
 			.map_err(|error| match error {
 				crate::Error::Forbidden => error.into(),
@@ -488,21 +505,38 @@ impl ToolOperations for Operations {
 	}
 	async fn thread_search(&self, input: Value) -> Result<Value> {
 		let ctx = &self.0;
-		if !ctx.run.is_local(ctx.store.deployment.as_str()) {
-			// The Home searches its own Thread by text.
+		let local;
+		let (authority, run) = if ctx.run.is_local(ctx.store.deployment.as_str()) {
+			(
+				ctx.home
+					.authority
+					.as_ref()
+					.ok_or(aidash_application::Error::Forbidden)?,
+				&ctx.run,
+			)
+		} else if ctx.run.agent_id == aidash_domain::tool::conductor::ID {
+			let authority = ctx
+				.home
+				.receiver
+				.as_ref()
+				.ok_or(aidash_application::Error::Forbidden)?;
+			let root = authority.receiving_card(ctx.run.id).await?;
+			local = {
+				let mut copy = ctx.run.clone();
+				copy.task_id = root.id;
+				copy.thread_id = root.thread_id;
+				copy
+			};
+			(authority, &local)
+		} else {
 			return ctx
 				.home
 				.forward_thread_search(input)
 				.await
 				.map_err(Into::into);
-		}
-		let authority = ctx
-			.home
-			.authority
-			.as_ref()
-			.ok_or(aidash_application::Error::Forbidden)?;
+		};
 		authority
-			.thread_search(&ctx.store, &ctx.run, input)
+			.thread_search(&ctx.store, run, input)
 			.await
 			.map_err(Into::into)
 	}
@@ -586,6 +620,28 @@ impl ToolOperations for Operations {
 		.await;
 		Ok(json!(lease.finish(result).await?))
 	}
+	async fn ask_participant(
+		&self,
+		participant: &str,
+		kind: &str,
+		prompt: &str,
+		key: &str,
+	) -> Result<HumanRequest> {
+		let home = &self.0.home;
+		home.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?
+			.ask_participant(
+				&home.federation,
+				&self.0.run,
+				participant,
+				kind,
+				prompt,
+				key,
+			)
+			.await
+			.map_err(operation_error)
+	}
 	async fn memory_query(
 		&self,
 		key: &str,
@@ -631,6 +687,20 @@ impl ToolOperations for Operations {
 		}
 		.specifications(&self.0.run)
 	}
+	async fn filter_exposure_specifications(
+		&self,
+		specs: &mut BTreeMap<String, ToolSpec>,
+	) -> Result<()> {
+		let authority = self
+			.0
+			.home
+			.tool_authority()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		authority
+			.filter_exposure_specifications(&self.0.run, specs)
+			.await
+			.map_err(Into::into)
+	}
 	async fn intrinsic_subnode_specifications(&self) -> Result<BTreeMap<String, ToolSpec>> {
 		let providers = super::bindings::Providers {
 			federation: self.0.home.federation.clone(),
@@ -638,6 +708,9 @@ impl ToolOperations for Operations {
 			scope: self.0.scope.clone(),
 		};
 		let mut specifications = BTreeMap::new();
+		if self.0.run.agent_id == aidash_domain::tool::conductor::ID {
+			return Ok(specifications);
+		}
 		// Journal retrieval, as the Run's tool map receives it (#850 decision 6).
 		let handed =
 			super::context_journal::handed_to_run(&self.0.store, &self.0.scope, &self.0.run)
@@ -658,10 +731,10 @@ impl ToolOperations for Operations {
 		let Some(authority) = &self.0.home.authority else {
 			return Ok(specifications);
 		};
-		if !authority.is_subnode_member(&self.0.run).await? {
+		let Some(coordination) = authority.subnode_coordination(&self.0.run).await? else {
 			return Ok(specifications);
-		}
-		for name in aidash_domain::subnodes::COORDINATION_TOOLS {
+		};
+		for name in &coordination {
 			specifications.insert(
 				(*name).to_owned(),
 				providers
@@ -743,6 +816,53 @@ impl ToolOperations for Operations {
 				secret.record().expect("Tenant Secret record"),
 			)
 			.await?;
+		Ok(secret)
+	}
+	async fn preinstalled_secret(
+		&self,
+		name: &str,
+		endpoint: &str,
+		owner: aidash_domain::tool::SecretOwner,
+		call: aidash_application::tenant_secrets::SecretCall,
+		key: &str,
+	) -> Result<Option<aidash_application::tenant_secrets::CallSecret>> {
+		let Some(tenant) = self.0.scope.tenant_name() else {
+			return Err(aidash_application::Error::Forbidden);
+		};
+		let Some(service) = &self.0.store.tenant_secrets else {
+			return Ok(None);
+		};
+		let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(
+			&self.0.store,
+			&self.0.run,
+		)
+		.await?;
+		if person
+			.as_ref()
+			.is_some_and(|person| person.tenant != tenant.as_str())
+		{
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let secret = service
+			.call_secret_if_registered(
+				tenant.as_str(),
+				person.as_ref().map(|person| person.subject.as_str()),
+				name,
+				owner,
+				endpoint,
+				call,
+			)
+			.await?;
+		if let Some(secret) = &secret {
+			self.0
+				.store
+				.invocation_secret(
+					&self.0.scope,
+					key,
+					secret.record().expect("Tenant Secret record"),
+				)
+				.await?;
+		}
 		Ok(secret)
 	}
 }

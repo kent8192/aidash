@@ -2,7 +2,7 @@
 use super::{DependencyBinding, Installation, Version};
 use crate::{
 	Error, Result,
-	registry::{ClusterConfig, EntityRef, Entry, Package},
+	registry::{EntityRef, Entry, Package},
 	tool::ToolConfig,
 };
 use serde::Serialize;
@@ -125,11 +125,6 @@ pub fn rewrite(entry: &mut Entry, bindings: &[DependencyBinding], node: &str) ->
 			if let crate::memory::RerankerConfig::Model { model } = &mut c {
 				bind(model, bindings);
 			}
-			entry.config = serde_json::to_value(c)?;
-		}
-		"cluster" => {
-			let mut c: ClusterConfig = serde_json::from_value(entry.config.clone())?;
-			bind(&mut c.coordinator, bindings);
 			entry.config = serde_json::to_value(c)?;
 		}
 		_ => {}

@@ -60,6 +60,7 @@ impl Catalog {
 					| "workspace_message"
 					| "memory_mutate"
 					| "subnode_task"
+					| "skill_read" | "agent_discover"
 					| "task_create" | "task_delegate"
 			) {
 				result.insert(entry(
@@ -378,6 +379,8 @@ async fn previously_normalized_agent_resolves_without_rewriting_its_builtin_bind
 				| "aidash.subnode_task"
 				| "aidash.file_read"
 				| "aidash.file_search"
+				| "aidash.skill_read"
+				| "aidash.agent_discover"
 				| "aidash.workspace_wait"
 		) {
 			binding.binding.target.version = "1.0.0".into();
@@ -2734,4 +2737,62 @@ async fn task_model_pins_the_run_without_changing_the_reviewed_agent() {
 	let child = fixed.inherited_model_with_effort(override_effort).unwrap();
 	assert_eq!(child.model, reference("model").local());
 	assert_eq!(child.reasoning_effort, override_effort);
+}
+
+#[tokio::test]
+async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
+	use crate::registry::system::conductor;
+	let [guide, agent] = conductor::definitions(NODE).unwrap();
+	let mut catalog = Catalog::new();
+	catalog.insert(guide);
+	let page = aidash_domain::registry::bindings::builtin_agents::page_target(NODE);
+	let mut reader = entry(
+		&page.id,
+		"tool",
+		serde_json::to_value(
+			aidash_domain::tool::providers::research_descriptor(NODE, "research.page@1", "fetch")
+				.unwrap(),
+		)
+		.unwrap(),
+	);
+	reader.version = page.version.clone();
+	catalog.insert(reader);
+	for &operation in aidash_domain::tool::conductor::TOOLS {
+		catalog.core(operation);
+	}
+	let root = QualifiedRef {
+		registry_deployment: NODE.into(),
+		id: agent.id.clone(),
+		version: agent.version.clone(),
+	};
+	let snapshot = resolve(
+		&mut catalog,
+		&Providers { unavailable: None },
+		root,
+		&agent,
+		false,
+	)
+	.await
+	.unwrap();
+	snapshot.validate().unwrap();
+	assert!(
+		snapshot
+			.bindings
+			.iter()
+			.any(|binding| binding.identity == page && binding.excluded_reason.is_none())
+	);
+	for binding in snapshot.bindings {
+		assert_ne!(binding.definition.kind, "memory");
+		if binding.definition.kind == "tool" {
+			let descriptor: ToolDescriptor =
+				serde_json::from_value(binding.definition.config).unwrap();
+			let contract = descriptor.declared_contract(binding.identity).unwrap();
+			assert!(aidash_domain::tool::conductor::permits_tool(
+				conductor::ID,
+				conductor::VERSION,
+				&descriptor,
+				&contract,
+			));
+		}
+	}
 }

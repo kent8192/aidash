@@ -111,6 +111,111 @@ impl ChannelAttachment {
 			.map_err(FrameworkError::from)?
 			.is_empty())
 	}
+	/// Attach the existing content objects (or legacy bytes) to a new
+	/// same-Tenant message. Both the message and its references commit together.
+	pub(crate) async fn copy_message(
+		tx: &mut dyn TransactionExecutor,
+		source: &aidash_domain::Message,
+		destination: &aidash_domain::Message,
+	) -> Result<()> {
+		let attachments = Self::objects()
+			.filter(Self::field_thread_id().eq(source.thread_id))
+			.filter(Self::field_message_key().eq(Some(source.id)))
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(FrameworkError::from)?;
+		for mut attachment in attachments {
+			attachment.id = Uuid::new_v4();
+			attachment.idempotency_key = attachment.id;
+			attachment.thread_id = destination.thread_id;
+			attachment.thread = ForeignKeyField::new();
+			attachment.message_key = Some(destination.id);
+			attachment.planned_completion = None;
+			Self::objects()
+				.insert_with_executor(&mut *tx, &attachment)
+				.await
+				.map_err(FrameworkError::from)?;
+		}
+		Ok(())
+	}
+
+	/// Bind the previously verified local snapshots to the sender's private Thread.
+	pub(crate) async fn attach_exchange(
+		tx: &mut dyn TransactionExecutor,
+		sender: &aidash_domain::Message,
+		exchange: Uuid,
+		ids: &[Uuid],
+		capacity: &aidash_domain::capacity::DeploymentCapacity,
+	) -> Result<Vec<Self>> {
+		let mut files = Self::objects()
+			.filter(Self::field_thread_id().eq(sender.thread_id))
+			.filter(Self::field_uploaded_by().eq(sender.sender.clone()))
+			.filter(Self::field_planned_completion().eq(Some(exchange)))
+			.filter(Self::field_id().is_in(ids.to_vec()))
+			.select_for_update()
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(FrameworkError::from)?;
+		if files.len() != ids.len()
+			|| files
+				.iter()
+				.any(|file| file.message_key.is_some() || file.object_id.is_none())
+		{
+			return Err(Error::Conflict(
+				"The staged file exchange is unavailable.".into(),
+			));
+		}
+		let limits = crate::apps::execution::repositories::capacity_limits::effective(
+			&mut *tx,
+			&files[0].tenant,
+			capacity,
+		)
+		.await?;
+		let bytes = files.iter().fold(0u64, |total, file| {
+			total.saturating_add(file.size_bytes as u64)
+		});
+		limits.check_completion_attachments(files.len(), bytes)?;
+		files.sort_by_key(|file| ids.iter().position(|id| id == &file.id));
+		for (position, file) in files.iter_mut().enumerate() {
+			let (sql, values) = Query::update()
+				.table(Alias::new("channel_attachments"))
+				.value_expr(Alias::new("message_id"), Expr::value(sender.id))
+				.value_expr(Alias::new("position"), Expr::value(position as i32))
+				.and_where(Expr::col("id").eq(Expr::value(file.id)))
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(values)).await?;
+			file.message_key = Some(sender.id);
+			file.position = position as i32;
+		}
+		Ok(files)
+	}
+
+	pub(crate) fn exchanged_id(source: Uuid, destination_key: &str) -> Uuid {
+		Uuid::new_v5(&source, destination_key.as_bytes())
+	}
+
+	pub(crate) async fn copy_exchange(
+		tx: &mut dyn TransactionExecutor,
+		files: &[Self],
+		destination: &aidash_domain::Message,
+		key: &str,
+	) -> Result<()> {
+		for file in files {
+			let mut file = file.clone();
+			file.id = Self::exchanged_id(file.id, key);
+			file.idempotency_key = file.id;
+			file.thread_id = destination.thread_id;
+			file.thread = ForeignKeyField::new();
+			file.message_key = Some(destination.id);
+			file.planned_completion = None;
+			Self::objects()
+				.insert_with_executor(&mut *tx, &file)
+				.await
+				.map_err(FrameworkError::from)?;
+		}
+		Ok(())
+	}
+
 	pub(crate) async fn stage_completion(
 		tx: &mut dyn TransactionExecutor,
 		input: CompletionAttachment<'_>,

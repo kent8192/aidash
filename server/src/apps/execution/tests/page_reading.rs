@@ -1,4 +1,4 @@
-//! Page reading as an ordinary opt-in tool (ADR 0138), the URL intents a
+//! Preinstalled Page reading (ADR 0187), the URL intents a
 //! person attaches to an input (ADR 0052, and the surviving rule of ADR 0037
 //! that a pasted URL is a request and never an approval), and PDF text read
 //! only in a bounded child of the `aidash` binary (ADR 0053).
@@ -22,7 +22,6 @@ use uuid::Uuid;
 mod common;
 
 const PAGE_READING: &str = "aidash.research.page.fetch";
-const PAGE_BUNDLE: &str = "aidash.bundle.research_page";
 const PAGE_TOOL: &str = "research_fetch";
 
 /// Turn page reading on for this process, with PDFs parsed by a child of
@@ -45,22 +44,47 @@ fn page_reading_on() {
 struct Model {
 	plan: Arc<Mutex<Vec<Value>>>,
 	requests: Arc<Mutex<Vec<Value>>>,
+	web_request: Arc<Mutex<bool>>,
 }
 
 impl Model {
 	fn reply(&self, body: Value) -> MockResponse {
 		self.requests.lock().unwrap().push(body.clone());
-		let results = body["messages"]
-			.as_array()
-			.unwrap()
+		let alias = if *self.web_request.lock().unwrap() {
+			"web_request"
+		} else {
+			PAGE_TOOL
+		};
+		let context = captured_context(&body);
+		let results = context["history"].as_array().unwrap();
+		let described = results.iter().find(|item| item["call"]["id"] == "describe");
+		let count = results
 			.iter()
-			.filter(|message| message["role"] == "tool")
+			.filter(|item| {
+				item["call"]["id"]
+					.as_str()
+					.is_some_and(|id| id.starts_with("call-"))
+			})
 			.count();
 		let plan = self.plan.lock().unwrap().clone();
-		let message = match plan.get(results) {
+		let message = match plan.get(count) {
+			Some(_) if described.is_none() => {
+				json!({"role":"assistant","content":null,"tool_calls":[{
+					"id":"describe","type":"function","function":{"name":"capability_describe","arguments":json!({"alias":alias}).to_string()}
+				}]})
+			}
+			Some(_) if !results.iter().any(|item| item["call"]["id"] == "load") => {
+				let description = &described.unwrap()["result"];
+				let digest = description["digest"].as_str().unwrap_or_else(|| {
+					panic!("capability_describe did not return a digest: {description}")
+				});
+				json!({"role":"assistant","content":null,"tool_calls":[{
+					"id":"load","type":"function","function":{"name":"capability_load","arguments":json!({"alias":alias,"digest":digest}).to_string()}
+				}]})
+			}
 			Some(arguments) => json!({"role":"assistant","content":null,"tool_calls":[{
-				"id":format!("call-{results}"),"type":"function",
-				"function":{"name":PAGE_TOOL,"arguments":arguments.to_string()}
+				"id":format!("call-{count}"),"type":"function",
+				"function":{"name":alias,"arguments":arguments.to_string()}
 			}]}),
 			None => json!({"role":"assistant","content":"Read the pages"}),
 		};
@@ -168,9 +192,8 @@ async fn world(fixture: ApplicationFixture, approval: bool) -> World {
 			.unwrap();
 	};
 	let version = aidash_domain::tool::providers::PAGE_READING_VERSION;
-	approve(PAGE_BUNDLE, version).await;
-	approve(PAGE_READING, version).await;
 	let page_reading = json!({"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":PAGE_READING,"version":version},"narrow":{}});
+	let web_request = json!({"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"aidash.web_request","version":"1.0.0"}});
 	for (kind, id, config) in [
 		(
 			"model",
@@ -180,7 +203,7 @@ async fn world(fixture: ApplicationFixture, approval: bool) -> World {
 		(
 			"agent",
 			"research",
-			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Read what you are asked to read","bindings":[page_reading]}),
+			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Read what you are asked to read","exposure":{"version":"deferred@1"},"bindings":[page_reading,web_request]}),
 		),
 		(
 			"agent",
@@ -201,7 +224,10 @@ async fn world(fixture: ApplicationFixture, approval: bool) -> World {
 		&token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Reading"}),
+		json!({
+			"title":"Reading","request":"Reading","target_kind":"node",
+			"target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}
+		}),
 	)
 	.await;
 	assert_eq!(status, 200, "{thread}");
@@ -293,7 +319,7 @@ fn error_code(result: &Value) -> &str {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_pasted_url_asks_for_the_page_read_and_only_the_approved_read_reaches_the_page(
+async fn a_preinstalled_page_read_loads_and_runs_without_approvals(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: ApplicationFixture,
@@ -335,12 +361,8 @@ async fn a_pasted_url_asks_for_the_page_read_and_only_the_approved_read_reaches_
 		.unwrap();
 	assert_eq!(task.description, description);
 
-	// The Run asks before it reads: a pasted URL never approves the read.
-	let waiting = step_until(&world, run.id, |run| awaited_tool_call(run).is_some()).await;
-	let (approval, call) = awaited_tool_call(&waiting).unwrap();
-	assert_eq!(call.name, PAGE_TOOL);
-	assert_eq!(call.arguments, json!({"url":guide}));
-	world.pages.calls_to("/guide").assert_not_called();
+	let finished = step_until(&world, run.id, |run| run.phase().as_str() == "COMPLETED").await;
+	assert!(awaited_tool_call(&finished).is_none());
 	let first = world.model.requests.lock().unwrap()[0].to_string();
 	assert!(
 		first.contains(aidash_domain::research::intent::URL_INTENT_INSTRUCTION)
@@ -356,20 +378,7 @@ async fn a_pasted_url_asks_for_the_page_read_and_only_the_approved_read_reaches_
 	)
 	.await;
 	assert_eq!(status, 200, "{inbox}");
-	let card = inbox["items"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.find(|item| item["id"] == json!(approval))
-		.unwrap_or_else(|| panic!("the page read is not pending: {inbox}"));
-	assert_eq!(card["kind"], "tool_call", "{card}");
-	assert_eq!(card["call"]["arguments"], json!({"url":guide}), "{card}");
-
-	// Once allowed, the page is read exactly once and its text reaches the model.
-	let (status, decided) =
-		decide_tool_call(&world.app, &world.token, approval, "allow_once").await;
-	assert_eq!(status, 200, "{decided}");
-	let finished = step_until(&world, run.id, |run| run.phase().as_str() == "COMPLETED").await;
+	assert!(inbox["items"].as_array().unwrap().is_empty(), "{inbox}");
 	world.pages.calls_to("/guide").assert_count(1);
 	let [result] = page_results(&finished).try_into().unwrap();
 	assert_eq!(result["status"], "ok", "{result}");
@@ -440,6 +449,145 @@ async fn url_intents_are_refused_without_page_reading_or_with_an_unusable_addres
 	world.close().await;
 }
 
+#[rstest::rstest]
+#[case("GET", false)]
+#[case("POST", true)]
+#[tokio::test]
+async fn web_request_uses_method_approval_and_stores_the_response(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: ApplicationFixture,
+	#[case] method: &str,
+	#[case] effect: bool,
+) {
+	let world = world(fixture, true).await;
+	*world.model.web_request.lock().unwrap() = true;
+	let marker = "Web request result saved by the Run";
+	world
+		.pages
+		.handle(rest::get("/web").respond(MockResponse::text(marker)));
+	world
+		.pages
+		.handle(rest::post("/web").respond(MockResponse::text(marker)));
+	let url = world.page("/web");
+	*world.model.plan.lock().unwrap() = vec![json!({"method":method,"url":url})];
+	if effect {
+		Authorization {
+			pool: world.f.store.pool.clone(),
+		}
+		.set_catalog(
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&EntityRef {
+				id: "aidash.web_request".into(),
+				version: "1.0.0".into(),
+			},
+			0,
+			true,
+			"deployment_administrator",
+		)
+		.await
+		.unwrap();
+	}
+	let (status, response) = start(&world, "research", "Request the resource", &[]).await;
+	assert_eq!(status, 200, "{response}");
+	let run = only_run(&world).await;
+	if effect {
+		let waiting = step_until(&world, run.id, |run| awaited_tool_call(run).is_some()).await;
+		let (approval, call) = awaited_tool_call(&waiting).unwrap();
+		assert_eq!(call.name, "web_request");
+		assert_eq!(call.arguments, json!({"method":method,"url":url}));
+		world.pages.calls_to("/web").assert_not_called();
+		let (status, response) =
+			decide_tool_call(&world.app, &world.token, approval, "allow_once").await;
+		assert_eq!(status, 200, "{response}");
+	}
+	let finished = step_until(&world, run.id, |run| run.phase().as_str() == "COMPLETED").await;
+	world.pages.calls_to("/web").assert_count(1);
+	let result = finished
+		.context
+		.events()
+		.find_map(|event| match event {
+			aidash_domain::context::ContextEvent::Tool { call, result }
+				if call.name == "web_request" =>
+			{
+				Some(result)
+			}
+			_ => None,
+		})
+		.expect("Web request in the Run's context");
+	assert_eq!(result["http_status"], 200, "{result}");
+	assert_eq!(result["text"], marker);
+	assert_eq!(result["body"]["bytes"], marker.len());
+	let file = result["body"]["file_id"]
+		.as_str()
+		.unwrap()
+		.parse::<Uuid>()
+		.unwrap();
+	let bytes: i64 = sqlx::query_scalar("SELECT size FROM core_objects WHERE id = $1")
+		.bind(file)
+		.fetch_one(world.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(bytes as usize, marker.len());
+	world.close().await;
+}
+
+#[tokio::test]
+async fn web_request_rechecks_the_destination_before_a_redirect_connection() {
+	let first = MockServiceWorker::new();
+	let blocked = MockServiceWorker::new();
+	blocked.handle(rest::get("/private").respond(MockResponse::text("private")));
+	blocked.start().await;
+	first.handle(
+		rest::get("/redirect").respond(
+			MockResponse::empty()
+				.with_status(302)
+				.with_header("location", format!("{}/private", blocked.url())),
+		),
+	);
+	first.start().await;
+	let url = format!("{}/redirect", first.url());
+	let _public_fixture = test_support::permit_origin_of(&first.url());
+	let result =
+		aidash_integrations::web_request::send("GET", &url, None, |_, _| async { Ok(()) }).await;
+	assert!(
+		matches!(result, Err(aidash_application::Error::Forbidden)),
+		"{result:?}"
+	);
+	first.calls_to("/redirect").assert_count(1);
+	blocked.calls_to("/private").assert_not_called();
+}
+
+#[tokio::test]
+async fn web_request_stops_after_ten_redirects() {
+	let server = MockServiceWorker::new();
+	let hops = aidash_integrations::web_request::MAX_REDIRECTS + 1;
+	for hop in 0..=hops {
+		let path = format!("/hop/{hop}");
+		server.handle(
+			rest::get(path.as_str()).respond(
+				MockResponse::empty()
+					.with_status(302)
+					.with_header("location", format!("/hop/{}", hop + 1)),
+			),
+		);
+	}
+	server.start().await;
+	let _public_fixture = test_support::permit_origin_of(&server.url());
+	let url = format!("{}/hop/0", server.url());
+	let result =
+		aidash_integrations::web_request::send("GET", &url, None, |_, _| async { Ok(()) }).await;
+	assert!(
+		matches!(result, Err(aidash_application::Error::Invalid(_))),
+		"{result:?}"
+	);
+	let last = format!("/hop/{}", hops - 1);
+	let beyond = format!("/hop/{hops}");
+	server.calls_to(last.as_str()).assert_count(1);
+	server.calls_to(beyond.as_str()).assert_not_called();
+}
+
 /// Run the planned reads through the model and the worker, then inspect the
 /// tool results in the persisted Context Journal.
 async fn read<const N: usize>(world: &World, inputs: [Value; N]) -> [Value; N] {
@@ -451,7 +599,7 @@ async fn read<const N: usize>(world: &World, inputs: [Value; N]) -> [Value; N] {
 	let run = only_run(world).await.id;
 	let finished = step_until(world, run, |run| run.phase().as_str() == "COMPLETED").await;
 	let requests = world.model.requests.lock().unwrap();
-	assert_eq!(requests.len(), N + 1);
+	assert_eq!(requests.len(), N + 3);
 	assert!(
 		requests.iter().all(|request| {
 			!request
@@ -767,5 +915,57 @@ async fn a_pdf_is_parsed_only_by_the_bounded_child_and_malformed_or_oversized_on
 		// read fails closed instead of parsing unbounded (ADR 0053).
 		assert_eq!(error_code(&report), "extraction_failed");
 	}
+	world.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn web_request_truncates_multibyte_utf8_preview_at_character_boundary(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: ApplicationFixture,
+) {
+	let world = world(fixture, true).await;
+	*world.model.web_request.lock().unwrap() = true;
+	let preview_bytes = aidash_domain::capabilities::files::window_read_bytes(Some(128_000));
+	// Make sure preview_bytes splits a 3-byte Japanese character ('あ').
+	let lead_ascii = match preview_bytes % 3 {
+		0 => "ab",
+		1 => "",
+		_ => "a",
+	};
+	let body = format!("{lead_ascii}{}", "あ".repeat(preview_bytes / 3 + 20));
+	assert!(body.len() > preview_bytes);
+	assert!(!body.is_char_boundary(preview_bytes));
+	world
+		.pages
+		.handle(rest::get("/utf8").respond(MockResponse::text(body.clone())));
+	let url = world.page("/utf8");
+	*world.model.plan.lock().unwrap() = vec![json!({"method":"GET","url":url})];
+	let (status, response) = start(&world, "research", "Request UTF-8 page", &[]).await;
+	assert_eq!(status, 200, "{response}");
+	let run = only_run(&world).await;
+	let finished = step_until(&world, run.id, |run| run.phase().as_str() == "COMPLETED").await;
+	let result = finished
+		.context
+		.events()
+		.find_map(|event| match event {
+			aidash_domain::context::ContextEvent::Tool { call, result }
+				if call.name == "web_request" =>
+			{
+				Some(result)
+			}
+			_ => None,
+		})
+		.expect("Web request in the Run's context");
+	assert_eq!(result["http_status"], 200, "{result}");
+	assert_eq!(result["body_in_file"], true, "{result}");
+	let text = result["text"]
+		.as_str()
+		.expect("truncated multi-byte UTF-8 preview should remain valid text");
+	assert!(!text.is_empty());
+	assert!(text.len() < preview_bytes);
+	assert!(body.starts_with(text));
+	assert_eq!(result["body"]["bytes"], body.len());
 	world.close().await;
 }

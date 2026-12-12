@@ -31,4 +31,31 @@ pub struct Thread {
 	pub scratch_wipe_requested: bool,
 	#[field(auto_now_add = true)]
 	pub created_at: DateTime<Utc>,
+	#[field(default = false)]
+	pub conducted: bool,
+	#[field(default = false)]
+	pub node_readable: bool,
+	#[field(null = true)]
+	pub card_number: Option<i64>,
+	#[field(null = true)]
+	pub card_thread_id: Option<uuid::Uuid>,
+	#[field(null = true)]
+	pub closed_at: Option<DateTime<Utc>>,
+	/// When its Root Task entered failed. Cleared when the Root leaves failed,
+	/// so reopening and failing again starts a fresh idle-failure window
+	/// (#1271 decision 4).
+	#[field(null = true)]
+	pub root_failed_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub archived_at: Option<DateTime<Utc>>,
+	#[field(null = true, unique = true)]
+	pub incoming_admission: Option<uuid::Uuid>,
+	#[field(null = true)]
+	pub topology: Option<reinhardt::db::orm::Json<serde_json::Value>>,
+	#[field(null = true)]
+	pub task_plan: Option<reinhardt::db::orm::Json<serde_json::Value>>,
+	#[field(null = true)]
+	pub saved_topology: Option<reinhardt::db::orm::Json<serde_json::Value>>,
+	#[field(null = true)]
+	pub reference_snapshots: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 }

@@ -383,8 +383,10 @@ async function createGenerationScenario(
     await page
       .getByRole("button", { name: "準備用チャンネル", exact: true })
       .click();
-    // A prepared channel is a Thread with a title alone (#1008).
     await dialog.getByLabel("タイトル", { exact: true }).fill(id);
+    await dialog
+      .getByLabel("依頼", { exact: true })
+      .fill("Prepare semantic research");
     await dialog.getByRole("button", { name: "作成", exact: true }).click();
     // The dialog closes once the refreshed state lists the new channel (#404).
     await expect(dialog).toHaveCount(0, { timeout: 30000 });
@@ -443,6 +445,9 @@ async function createGenerationScenario(
         .getByLabel("スレッド", { exact: true })
         .selectOption({ label: id });
       await dialog.getByLabel("タイトル", { exact: true }).fill(title);
+      await dialog
+        .getByLabel("親タスク", { exact: true })
+        .selectOption({ label: id });
       await dialog
         .getByLabel("説明", { exact: true })
         .fill("Research with a generated specialist");

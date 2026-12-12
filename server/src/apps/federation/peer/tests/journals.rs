@@ -102,6 +102,7 @@ async fn run_invocations_page_in_hundreds_and_keep_durable_payloads(
 			.response(Some(Json(json!({"content":"r".repeat(4096)}))))
 			.request_key(format!("question:{home}"))
 			.answered_by(None::<String>)
+			.participant_recipient(None)
 			.finish();
 		HumanRequest::objects()
 			.create_with_conn(&mut db, &human)

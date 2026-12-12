@@ -176,7 +176,7 @@ async fn a_missing_operation_is_distinct_from_a_missing_collection() {
 		json!({"status":"absent"})
 	);
 	assert!(
-		matches!(client.request("GET","/v1/operations",None).await,Err(Error::External(message)) if message=="runner 404: \"missing\"")
+		matches!(client.request("GET","/v1/operations",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 404: \"missing\"")
 	);
 }
 #[rstest]
@@ -186,7 +186,7 @@ async fn a_missing_operation_is_distinct_from_a_missing_collection() {
 async fn runner_error_status_and_json_error_text_are_preserved(#[case] status: u16) {
 	let (_server, client, _keys) = fixture().await;
 	assert!(
-		matches!(client.request("GET",&format!("/error/{status}"),None).await,Err(Error::External(message)) if message==format!("runner {status}: \"fixture error\""))
+		matches!(client.request("GET",&format!("/error/{status}"),None).await,Err(Error::Upstream(message)) if message.to_string()==format!("runner {status}: \"fixture error\""))
 	);
 }
 #[rstest]
@@ -194,7 +194,7 @@ async fn runner_error_status_and_json_error_text_are_preserved(#[case] status: u
 async fn redirects_are_rejected_without_forwarding_credentials_to_another_endpoint() {
 	let (_server, client, _keys) = fixture().await;
 	assert!(
-		matches!(client.request("GET","/redirect",None).await,Err(Error::External(message)) if message=="runner 307: \"redirect rejected\"")
+		matches!(client.request("GET","/redirect",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 307: \"redirect rejected\"")
 	);
 }
 #[rstest]
@@ -205,7 +205,7 @@ async fn invalid_json_does_not_masquerade_as_an_absent_operation() {
 		client
 			.request("GET", "/v1/operations/invalid-json", None)
 			.await,
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 }
 #[rstest]
@@ -214,7 +214,7 @@ async fn oversized_runner_response_is_rejected_before_json_decoding() {
 	let (_server, client, _keys) = fixture().await;
 	assert!(matches!(
 		client.request("GET", "/oversize", None).await,
-		Err(Error::External(message)) if message.contains("response exceeds 33554432 bytes")
+		Err(Error::Upstream(message)) if message.to_string().contains("response exceeds 33554432 bytes")
 	));
 }
 #[rstest]
@@ -277,7 +277,7 @@ async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
 	assert_eq!(accepted.run_id.as_deref(), Some("run-a"));
 	client.cancel_waiting("space-a", "run-a").await.unwrap();
 	assert!(
-		matches!(client.stop("space-a").await, Err(ExecutionPodError::Remote { code, message }) if code == ExecutionPodErrorCode::TerminationUnconfirmed && message == "guard unavailable")
+		matches!(client.stop("space-a").await, Err(ExecutionPodError::Remote { code, message, .. }) if code == ExecutionPodErrorCode::TerminationUnconfirmed && message == "guard unavailable")
 	);
 	assert!(client.delete("space-a").await.is_err());
 }
@@ -424,4 +424,56 @@ async fn execution_pod_routes_exchange_their_v2_wire_contracts() {
 	.unwrap();
 	assert_eq!(client.mcp_call(&call).await.unwrap().message["id"], 1);
 	client.mcp_stop("op").await.unwrap();
+}
+
+#[tokio::test]
+async fn prune_reports_a_missing_layer_volume_as_already_gone() {
+	use aidash_application::scratch::space_base::TaskPlacement;
+	use aidash_domain::scratch::execution_pod::ExecutionFence;
+	use std::num::NonZeroU64;
+
+	let app = Router::new()
+		.route(
+			"/v3/tasks/00000000-0000-0000-0000-000000000000/layer/prune-chunk",
+			post(|| async { Json(json!(true)) }),
+		)
+		.route(
+			"/v3/tasks/00000000-0000-0000-0000-000000000000/layer/prune",
+			post(|| async {
+				(
+					StatusCode::CONFLICT,
+					Json(
+						json!({"code":"layer_gone","message":"Task Layer volume no longer exists"}),
+					),
+				)
+			}),
+		);
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let endpoint = format!("http://{}", listener.local_addr().unwrap());
+	let _server = Server(tokio::spawn(async move {
+		axum::serve(listener, app).await.unwrap()
+	}));
+	let client = RunnerHttp {
+		directory: None,
+		placement: None,
+		endpoint,
+		credential_env: "RUNNER_KEY".into(),
+		credentials: Arc::new(Keys(RwLock::new(Some("before-rotation".into())))),
+	};
+	let placement = TaskPlacement {
+		fence: ExecutionFence {
+			pod_id: uuid::Uuid::nil(),
+			pod_generation: NonZeroU64::new(1).unwrap(),
+			task_id: uuid::Uuid::nil(),
+			task_generation: NonZeroU64::new(1).unwrap(),
+		},
+		scratch_space_id: uuid::Uuid::nil(),
+		layer_id: uuid::Uuid::nil(),
+		base_manifest: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e4c7a1c11a0a5f2a7a8f7c9".into(),
+		patch: None,
+		inherited: None,
+		manifest_bytes: 2,
+		capacity: aidash_domain::scratch::execution_pod::PodCapacity::default(),
+	};
+	assert!(!client.prune_layer(&placement, &json!({})).await.unwrap());
 }

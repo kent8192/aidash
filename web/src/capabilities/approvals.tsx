@@ -1,3 +1,5 @@
+import { TopologyPicture } from "../topology/picture";
+import { drawableDocument } from "../topology/edit-model";
 import { Input } from "../components/ui/input";
 import { panelClass } from "./display";
 import {
@@ -63,6 +65,19 @@ function FactList({ rows }: { rows: readonly (readonly [string, string])[] }) {
   );
 }
 
+function ProposedTopology({ args }: { args: string }) {
+  let doc;
+  try {
+    const value = JSON.parse(args).document;
+    doc = drawableDocument(
+      typeof value === "string" ? value : JSON.stringify(value),
+    );
+  } catch {
+    return null;
+  }
+  return doc ? <TopologyPicture doc={doc} /> : null;
+}
+
 /** What an approver needs to decide one call of a Tenant's tool without the Run. */
 function ToolFacts({ item, ja }: { item: Approval; ja: boolean }) {
   const none = ja ? "なし" : "None";
@@ -91,6 +106,9 @@ function ToolFacts({ item, ja }: { item: Approval; ja: boolean }) {
       <FactList rows={facts} />
       {call && (
         <>
+          {item.tool === "aidash.topology_apply" && call.arguments && (
+            <ProposedTopology args={call.arguments} />
+          )}
           <Hint id={`${item.id}-arguments`}>
             {ja
               ? "引数（許可すると、この内容のまま実行されます）"

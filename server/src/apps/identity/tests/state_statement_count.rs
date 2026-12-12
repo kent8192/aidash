@@ -16,7 +16,8 @@ async fn state_statement_count_does_not_grow_with_runs(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, first_task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token, first_task) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let mut few = 0;
 	for index in 0..30 {
 		let task = if index == 0 {
@@ -27,21 +28,11 @@ async fn state_statement_count_does_not_grow_with_runs(
 				&token,
 				"POST",
 				"/api/threads",
-				json!({"title":"Measured"}),
+				json!({"title":"Measured","request":"Create a run","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 			)
 			.await;
 			assert_eq!(status, 200, "{thread}");
-			let thread = thread["id"].as_str().unwrap();
-			let (status, task) = common::request(
-				&app,
-				&token,
-				"POST",
-				&format!("/api/threads/{thread}/tasks"),
-				json!({"title":"Measured task", "description":"Create a run"}),
-			)
-			.await;
-			assert_eq!(status, 200, "{task}");
-			task["id"].as_str().unwrap().to_owned()
+			thread["task"]["id"].as_str().unwrap().to_owned()
 		};
 		let (status, run) = common::request(
 			&app,
@@ -100,7 +91,8 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut bundle, token, first_task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (mut bundle, token, first_task) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let db = f.store.pool.fixture_driver();
 	let thread: Uuid = sqlx::query_scalar("SELECT thread_id FROM tasks WHERE id = $1")
 		.bind(first_task)
@@ -137,7 +129,7 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 				&token,
 				"POST",
 				&format!("/api/threads/{thread}/tasks"),
-				json!({"title":"Measured task", "description":"Create a run"}),
+				json!({"title":"Measured task","description":"Create a run","parent_id":first_task}),
 			)
 			.await;
 			assert_eq!(status, 200, "{task}");
@@ -252,7 +244,8 @@ async fn state_statement_count_does_not_grow_with_runs_waiting_on_a_person(
 
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, first_task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token, first_task) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let db = f.store.pool.fixture_driver();
 	let thread: Uuid = sqlx::query_scalar("SELECT thread_id FROM tasks WHERE id = $1")
 		.bind(first_task)
@@ -269,7 +262,7 @@ async fn state_statement_count_does_not_grow_with_runs_waiting_on_a_person(
 				&token,
 				"POST",
 				&format!("/api/threads/{thread}/tasks"),
-				json!({"title":"Measured task", "description":"Create a run"}),
+				json!({"title":"Measured task","description":"Create a run","parent_id":first_task}),
 			)
 			.await;
 			assert_eq!(status, 200, "{task}");

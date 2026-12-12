@@ -29,6 +29,7 @@ use uuid::Uuid;
 pub mod files;
 pub mod previews;
 pub mod processes;
+pub mod version;
 
 pub const SHELL: &str = "shell";
 pub const PYTHON: &str = "code_interpreter";
@@ -180,6 +181,9 @@ pub fn observe(operation: &PodOperation, reply: &CommandResult, now: f64) -> (St
 	let status = reply.status.as_str();
 	let object = result.as_object_mut().expect("object result");
 	object.remove("dispatch_pending");
+	object.remove("pod_admission_pending");
+	// The Runner admitted the command, so nothing is waited for any more.
+	object.remove("waiting_reason");
 	// The Runner's journal holds the output; there is no `/v1` receipt to ACK.
 	object.insert("runner_acknowledged".into(), json!(true));
 	object.insert("pod_status".into(), json!(status));
@@ -359,6 +363,8 @@ fn refused(operation: &PodOperation, code: &str, message: &str) -> Value {
 	}
 	let object = result.as_object_mut().expect("object result");
 	object.remove("dispatch_pending");
+	object.remove("pod_admission_pending");
+	object.remove("waiting_reason");
 	object.insert("runner_acknowledged".into(), json!(true));
 	object.insert("termination_confirmed".into(), json!(true));
 	object.insert("effects_may_have_occurred".into(), json!(false));
@@ -374,7 +380,7 @@ fn now() -> f64 {
 /// its code, so an Agent reads `INVALID_PATH` or `PYTHON_UNAVAILABLE`.
 pub fn tool_error(error: ExecutionPodError) -> Error {
 	match error {
-		ExecutionPodError::Remote { code, message } => {
+		ExecutionPodError::Remote { code, message, .. } => {
 			let RecoveryOwner::Agent(guidance) = code.recovery_owner() else {
 				return Error::Port(Box::new(PodOutage {
 					code,
@@ -398,12 +404,33 @@ pub fn tool_error(error: ExecutionPodError) -> Error {
 	}
 }
 
+/// One admission attempt that waits out a running Space Base transfer. For
+/// callers that are not durable operations and cannot yield to the sweep: the
+/// transfer runs in its own job (#1424), so they poll it. A stalled or failed
+/// transfer ends the wait.
+pub async fn try_ensure_staged(
+	runtime: &dyn crate::ports::capabilities::execution_pod::ExecutionPodRuntime,
+	settings: &crate::ports::capabilities::execution_pod::ExecutionPodSettings,
+) -> std::result::Result<crate::ports::capabilities::execution_pod::PodReceipt, ExecutionPodError> {
+	loop {
+		match runtime.try_ensure(settings).await {
+			Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::SpaceBaseStaging,
+				..
+			}) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+			result => return result,
+		}
+	}
+}
+
 /// Start the Pod if needed. Never call this inside an authority transaction:
 /// a first start waits for the Pod to become ready.
 pub async fn ensure(context: &PodContext) -> std::result::Result<(), ExecutionPodError> {
 	context.ensure().await.map(|_| ())
 }
 
+/// Record why the command waits. #1384 bounds the wait with the Deployment's
+/// capacity wait limit.
 async fn waiting_for_capacity(
 	repository: &dyn PodOperationRepository,
 	operation: &PodOperation,
@@ -417,6 +444,70 @@ async fn waiting_for_capacity(
 			.await?;
 	}
 	Ok(())
+}
+
+/// Wait for the background Space Base transfer. The 600 s placement clock does
+/// not run meanwhile: a lapsed lease during staging is re-placed at once and the
+/// transfer resumes (#1424).
+async fn waiting_for_space_base(
+	repository: &dyn PodOperationRepository,
+	operation: &PodOperation,
+) -> Result<()> {
+	const REASON: &str = "Space Base staging";
+	let mut result = operation.result.as_object().cloned().unwrap_or_default();
+	let had_clock = result.remove("placement_stale_since").is_some();
+	if had_clock || result.get("waiting_reason").and_then(Value::as_str) != Some(REASON) {
+		result.insert("waiting_reason".into(), json!(REASON));
+		repository
+			.save(operation.id, "prepared", "prepared", &Value::Object(result))
+			.await?;
+	}
+	Ok(())
+}
+
+/// How long a command that was never sent waits for a stale Task Pod placement.
+/// A stopped Pod is replaced once the Runner reports its end and the server
+/// places a new generation, which takes a few lease intervals. A placement still
+/// stale after this will not heal by waiting (#1376).
+const STALE_PLACEMENT_SECONDS: f64 = 600.0;
+
+/// Wait for the server to place a new Task Pod generation, or end the command
+/// unsent once the wait has lasted [`STALE_PLACEMENT_SECONDS`]. Only for a
+/// command the Runner has not admitted, so ending it has no effects.
+async fn stale_placement(
+	repository: &dyn PodOperationRepository,
+	operation: &PodOperation,
+) -> Result<()> {
+	let current = now();
+	match operation.result["placement_stale_since"].as_f64() {
+		Some(since) if current - since >= STALE_PLACEMENT_SECONDS => repository
+			.save(
+				operation.id,
+				&operation.state,
+				"failed",
+				&refused(
+					operation,
+					"TASK_POD_PLACEMENT_CHANGED",
+					"The Task Pod was replaced and no new Pod became available, so the command did not run. Submit it again.",
+				),
+			)
+			.await
+			.map(|_| ()),
+		Some(_) => Ok(()),
+		None => {
+			let mut result = operation.result.as_object().cloned().unwrap_or_default();
+			result.insert("placement_stale_since".into(), json!(current));
+			repository
+				.save(
+					operation.id,
+					&operation.state,
+					&operation.state,
+					&Value::Object(result),
+				)
+				.await
+				.map(|_| ())
+		}
+	}
 }
 
 async fn submit(
@@ -466,7 +557,7 @@ async fn submit(
 				.await?;
 			Ok(())
 		}
-		Err(ExecutionPodError::Remote { code, message })
+		Err(ExecutionPodError::Remote { code, message, .. })
 			if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_))
 				&& code != ExecutionPodErrorCode::SessionReset =>
 		{
@@ -480,35 +571,53 @@ async fn submit(
 					| ExecutionPodErrorCode::AdmissionUnverified
 					| ExecutionPodErrorCode::PodUpdating
 			);
-			if code == ExecutionPodErrorCode::QueueFull
-				&& current.result["admission_wait_since"].is_null()
-			{
+			if code == ExecutionPodErrorCode::QueueFull {
+				// Command Admission has its own deadline, starting at the first refusal.
+				let now = chrono::Utc::now();
+				let mut current = current;
+				// The Agent sees the reason while the command waits; re-save when it changes.
+				if current.result["admission_wait_since"].is_null()
+					|| current.result["waiting_reason"].as_str() != Some(message.as_str())
+				{
+					let mut result = current.result.clone();
+					if current.result["admission_wait_since"].is_null() {
+						result["admission_wait_since"] =
+							json!(now.timestamp_millis() as f64 / 1000.0);
+					}
+					result["waiting_reason"] = json!(message);
+					repository
+						.save(operation.id, &current.state, &current.state, &result)
+						.await?;
+					current = repository.load(operation.id).await?;
+				}
+				let started_at = current.result["admission_wait_since"]
+					.as_f64()
+					.and_then(|seconds| {
+						chrono::DateTime::from_timestamp_millis((seconds * 1000.0).round() as i64)
+					})
+					.unwrap_or(now);
+				return Err(Error::Port(Box::new(crate::recovery::DependencyWait {
+					service: "Scratch Space".into(),
+					reason: message,
+					asked: None,
+					started_at,
+					next_try: now + chrono::Duration::seconds(10),
+				})));
+			}
+			if code == ExecutionPodErrorCode::PodUnavailable {
 				let mut result = current.result.clone();
-				result["admission_wait_since"] = json!(now());
+				result["pod_admission_pending"] = json!(true);
 				repository
 					.save(operation.id, &current.state, &current.state, &result)
 					.await?;
 			} else if !unsent {
 				let mut result = current.result.clone();
-				result
-					.as_object_mut()
-					.expect("submitted operation")
-					.remove("dispatch_pending");
+				let object = result.as_object_mut().expect("submitted operation");
+				object.remove("dispatch_pending");
+				object.remove("pod_admission_pending");
 				repository
 					.save(operation.id, &operation.state, "submitted", &result)
 					.await?;
-			}
-			if code == ExecutionPodErrorCode::QueueFull {
-				// Waiting for room in the Scratch Space is a Command Admission wait,
-				// not a dependency Outage: wake at most every ten seconds.
-				let now = chrono::Utc::now();
-				return Err(Error::Port(Box::new(crate::recovery::DependencyWait {
-					service: "Scratch Space".into(),
-					reason: message,
-					asked: None,
-					started_at: now,
-					next_try: now + chrono::Duration::seconds(10),
-				})));
 			}
 			if let Some(wait) = context.refused(&code, &message).await {
 				return Err(Error::Port(Box::new(wait)));
@@ -519,7 +628,7 @@ async fn submit(
 				may_have_run: !unsent,
 			})))
 		}
-		Err(ExecutionPodError::Remote { code, message }) => {
+		Err(ExecutionPodError::Remote { code, message, .. }) => {
 			// The Runner answered, so it holds nothing for this operation.
 			let message = match code.recovery_owner() {
 				RecoveryOwner::Agent(guidance) => format!("{message}. {guidance}"),
@@ -592,8 +701,27 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 	}
 	let context = match repository.context(&operation).await {
 		Ok(context) => context,
-		Err(Error::TaskPodCapacityPending) if operation.state == "prepared" => {
-			return waiting_for_capacity(repository, &operation, "Task Pod capacity").await;
+		Err(Error::TaskPodCapacityPending(pending)) if operation.state == "prepared" => {
+			return waiting_for_capacity(repository, &operation, &pending.reason).await;
+		}
+		// The Task waited longer than the Deployment allows (#1384 decision 11).
+		// The command was never sent, so it ends without effects.
+		Err(Error::Conflict(message))
+			if operation.state == "prepared" && message.starts_with("TASK_CAPACITY_EXHAUSTED") =>
+		{
+			let detail = message
+				.trim_start_matches("TASK_CAPACITY_EXHAUSTED")
+				.trim_start_matches(':')
+				.trim();
+			repository
+				.save(
+					operation.id,
+					"prepared",
+					"failed",
+					&refused(&operation, "TASK_CAPACITY_EXHAUSTED", detail),
+				)
+				.await?;
+			return Ok(());
 		}
 		Err(Error::Forbidden | Error::NotFound(_) | Error::Unauthorized)
 			if operation.state == "prepared" =>
@@ -670,12 +798,50 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 					ExecutionPodError::Remote {
 						code: ExecutionPodErrorCode::StaleGeneration,
 						..
-					} => Ok(()),
+					} => stale_placement(repository, &operation).await,
 					ExecutionPodError::Remote {
 						code: ExecutionPodErrorCode::NodeCacheFull,
 						..
 					} => waiting_for_capacity(repository, &operation, "node cache full").await,
-					ExecutionPodError::Remote { code, message }
+					ExecutionPodError::Remote {
+						code: ExecutionPodErrorCode::SpaceBaseStaging,
+						..
+					} => waiting_for_space_base(repository, &operation).await,
+					ExecutionPodError::Remote {
+						code: ExecutionPodErrorCode::SpaceBaseStagingStalled,
+						..
+					} => repository
+						.save(
+							operation.id,
+							"prepared",
+							"failed",
+							&refused(
+								&operation,
+								"SPACE_BASE_STAGING_STALLED",
+								"The Space Base could not reach the Runner, so the command did not run. Submit it again.",
+							),
+						)
+						.await
+						.map(|_| ()),
+					// A pre-dispatch admission refusal is definite: the command never
+					// reached the Runner, so it is never sent again. Ending the operation
+					// with the Runner's code tells the Agent now. Waiting instead would
+					// leave the row pending with only a sweep warning, because no sweep
+					// records an outage for a command that was never admitted.
+					ExecutionPodError::Remote { code, message, .. }
+						if code == ExecutionPodErrorCode::AdmissionFailed =>
+					{
+						repository
+							.save(
+								operation.id,
+								"prepared",
+								"failed",
+								&refused(&operation, &code.to_string(), &message),
+							)
+							.await
+							.map(|_| ())
+					}
+					ExecutionPodError::Remote { code, message, .. }
 						if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
 					{
 						Err(Error::Port(Box::new(PodOutage {
@@ -684,7 +850,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 							may_have_run: false,
 						})))
 					}
-					ExecutionPodError::Remote { code, message } => repository
+					ExecutionPodError::Remote { code, message, .. } => repository
 						.save(
 							operation.id,
 							"prepared",
@@ -709,6 +875,10 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 				.as_object_mut()
 				.expect("object")
 				.remove("waiting_reason");
+			pending
+				.as_object_mut()
+				.expect("object")
+				.remove("placement_stale_since");
 			pending["dispatch_pending"] = json!(true);
 			pending["runner_acknowledged"] = json!(true);
 			if !repository
@@ -730,6 +900,37 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 				&& !operation.run_cancelled
 				&& !operation.admission_disabled =>
 		{
+			// A confirmed pre-dispatch refusal can restart admission on the same
+			// fenced placement. A lost dispatch reply still follows Runner idempotency.
+			if operation.result["pod_admission_pending"] == true
+				&& let Err(error) = context.runtime.try_ensure(&context.settings).await
+			{
+				return match error {
+					// The Runner refused admission before this command reached it.
+					ExecutionPodError::Remote {
+						code: ExecutionPodErrorCode::StaleGeneration,
+						..
+					} => stale_placement(repository, &operation).await,
+					// The command is already admitted, so it is never refused here.
+					// Staging resumes on the next sweep, with a fresh job after a stall.
+					ExecutionPodError::Remote {
+						code:
+							ExecutionPodErrorCode::SpaceBaseStaging
+							| ExecutionPodErrorCode::SpaceBaseStagingStalled,
+						..
+					} => Ok(()),
+					ExecutionPodError::Remote { code, message, .. }
+						if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
+					{
+						Err(Error::Port(Box::new(PodOutage {
+							code,
+							message,
+							may_have_run: false,
+						})))
+					}
+					other => Err(tool_error(other)),
+				};
+			}
 			submit(repository, &operation, &context).await
 		}
 		"cancelling" | "submitted" | "running" => {

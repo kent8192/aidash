@@ -81,7 +81,11 @@ impl Scope {
 	) -> Result<(Entry, Vec<Vec<f32>>)> {
 		self.trace.push("image_embedding".into());
 		if self.fail_image_embedding {
-			return Err(Error::External("embedding unavailable".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::Semantic,
+				"embed images",
+				"embedding unavailable",
+			));
 		}
 		let entry = self
 			.entries
@@ -375,7 +379,23 @@ async fn registration_rejects_wrong_reference_kind_before_any_write(
 	// model first (#532); reference validation reads the model again.
 	assert_eq!(
 		scope.trace,
-		["read:agent@1.0.0", "read:model@1.0.0", "read:model@1.0.0"]
+		[
+			"read:agent@1.0.0",
+			"read:model@1.0.0",
+			"read:aidash.word@1.0.0",
+			"read:aidash.excel@1.0.0",
+			"read:aidash.powerpoint@1.0.0",
+			"read:aidash.pdf@1.0.0",
+			"read:aidash.web-research@1.0.0",
+			"read:aidash.data-analysis@1.0.0",
+			"read:aidash.request-and-thread@1.0.0",
+			"read:aidash.working-in-a-team@1.0.0",
+			"read:aidash.approvals-and-sign-in@1.0.0",
+			"read:aidash.scratch-space-and-drives@1.0.0",
+			"read:aidash.memory-and-history@1.0.0",
+			"read:aidash.skill-creator@1.0.0",
+			"read:model@1.0.0",
+		]
 	);
 	assert!(scope.events.is_empty());
 }

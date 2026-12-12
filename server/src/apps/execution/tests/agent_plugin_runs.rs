@@ -312,18 +312,19 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 	}
 
 	let token = common::subject_credential(&f.store, "acme", "alice").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let (status, thread) = request(
 		&app,
 		&token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Plugin work"}),
+		json!({"title":"Plugin work","request":"Look it up, then update it","target_kind":"node",
+			"target":{"id":node,"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{thread}");
 	// Threads work in the Node's shared default Scratch Space (ADR 0162),
 	// which exists before any Run reaches worker admission.
-	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let (status, spaces) = request(
 		&app,
 		&token,
@@ -340,15 +341,7 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 			.iter()
 			.any(|space| space["is_default"] == true && space["node"] == node.as_str())
 	);
-	let (status, task) = request(
-		&app,
-		&token,
-		"POST",
-		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-		json!({"title":"Research","description":"Look it up, then update it"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{task}");
+	let task = &thread["task"];
 	let (status, claimed) = request(
 		&app,
 		&token,
@@ -2152,7 +2145,8 @@ async fn thread_api_binds_a_selected_existing_scratch_space(
 		&world.token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Reuse","scratch_space_id":selected}),
+		json!({"title":"Reuse","request":"Reuse the selected space","scratch_space_id":selected,
+			"target_kind":"node","target":{"id":node,"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{thread}");

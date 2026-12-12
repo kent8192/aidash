@@ -616,3 +616,15 @@ utility; this branch measures only the first deterministically.
 - The live tier refuses legacy compaction Decider approvals. Its auxiliary
   reservations are declared amounts, not provider-enforced monetary caps.
 - The deterministic tier does not measure context recovery quality.
+
+## Role prompt evaluation
+
+Set `AIDASH_ROLE_PROMPTS=true` on the executing Deployment to opt in for new Runs.
+The default is off. A Run pins the selected template IDs, versions and exact
+text at admission. Conducted Participants inherit the request origin and opt-in
+from their Conductor. A receiving Deployment uses its own setting for Runs
+admitted from another Node.
+
+Compare the two settings with the same model, effort, Task, Topology, tools and
+budget. Capture the Run's `role_prompt` inspection field with the evaluation
+results and include conducted, direct, Duty and cross-Node requests.

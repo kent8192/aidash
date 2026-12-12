@@ -8,11 +8,15 @@ use std::collections::BTreeSet;
 
 pub const CONFIGURATOR_ID: &str = "aidash.tenant-configurator";
 /// All release versions of the reserved Node-qualified subject are Run-only.
-pub fn is_configurator_subject(subject: &str) -> bool {
+pub fn is_builtin_agent_subject(subject: &str) -> bool {
 	subject
 		.rsplit_once("/agents/")
 		.and_then(|(_, agent)| agent.split_once('@'))
-		.is_some_and(|(id, version)| id == CONFIGURATOR_ID && !version.is_empty())
+		.is_some_and(|(id, version)| {
+			!version.is_empty()
+				&& (matches!(id, CONFIGURATOR_ID | crate::tool::conductor::ID)
+					|| crate::registry::bindings::builtin_agents::IDS.contains(&id))
+		})
 }
 
 /// Recurring work never runs on the Tenant Configurator: its Tasks would carry

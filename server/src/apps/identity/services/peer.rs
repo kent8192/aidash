@@ -8,8 +8,6 @@ pub(crate) mod admission;
 pub(crate) mod discovery;
 #[path = "peer/execution.rs"]
 pub(crate) mod execution;
-#[path = "peer/graph.rs"]
-pub(crate) mod graph;
 #[path = "peer/reads.rs"]
 pub(crate) mod reads;
 

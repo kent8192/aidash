@@ -331,10 +331,14 @@ impl Template {
 			router: definition.router.clone(),
 			watcher: definition.watcher.clone(),
 			triggers,
-			agent: suggest_agent.then(|| SuggestedAgent {
-				id: definition.agent.id.clone(),
-				version: definition.agent.version.clone(),
-			}),
+			agent: definition
+				.agent
+				.as_ref()
+				.filter(|_| suggest_agent)
+				.map(|a| SuggestedAgent {
+					id: a.id.clone(),
+					version: a.version.clone(),
+				}),
 		}
 	}
 
@@ -438,18 +442,20 @@ impl Template {
 	/// pick for an Agent without its own model.
 	pub fn definition(&self, agent: EntityRef, task_model: Option<crate::TaskModel>) -> Definition {
 		Definition {
+			saved_topology: None,
 			task_model,
 			title: self.title.trim().to_owned(),
 			mission: self.mission.clone(),
 			procedure: self.procedure.clone(),
 			goal: self.goal.clone(),
-			agent,
+			agent: Some(agent),
 			trigger: self.time_trigger(),
 			approval_mode: None,
 			max_lateness_seconds: DEFAULT_MAX_LATENESS_SECONDS,
 			pause_after_failures: DEFAULT_PAUSE_AFTER_FAILURES,
 			router: self.router.clone(),
 			watcher: self.watcher.clone(),
+			scratch_space_id: None,
 		}
 	}
 

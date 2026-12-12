@@ -1,3 +1,8 @@
+#[path = "execution/conductor.rs"]
+pub(crate) mod conductor;
+#[doc(hidden)]
+#[path = "execution/testing.rs"]
+pub mod testing;
 use super::{access::Access, catalog, identity::SubjectIdentity};
 use crate::apps::identity::repositories::execution::Grant;
 use crate::{
@@ -10,6 +15,7 @@ use crate::{
 	registry::{AgentConfig, EntityRef, Search},
 	store::Store,
 };
+use aidash_application::capabilities::files::{scratch_access_denied, scratch_policy_changed};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -40,8 +46,11 @@ fn authority_gone_after_effect(error: Error) -> Error {
 /// operation, blocked, with the error as an Agent reads it. Anything else is the call's failure.
 fn blocked(key: &str, error: Error) -> Result<Value> {
 	match error {
-		error
-		@ (Error::Invalid(_) | Error::Conflict(_) | Error::NotFound(_) | Error::Forbidden) => {
+		error @ (Error::Invalid(_)
+		| Error::Conflict(_)
+		| Error::NotFound(_)
+		| Error::Forbidden
+		| Error::ScratchAccessDenied(_)) => {
 			let status = match &error {
 				Error::Invalid(_) => 400,
 				Error::Conflict(_) => 409,
@@ -498,7 +507,53 @@ mod attachment_copy_arguments {
 }
 
 impl WorkerAuthority {
-	pub(crate) async fn is_subnode_member(&self, run: &Run) -> Result<bool> {
+	pub(crate) async fn conductor_context(
+		&self,
+		thread: Uuid,
+	) -> Result<crate::apps::workspaces::repositories::conducted::RequestContext> {
+		let mut access = self.access.write().await;
+		crate::apps::workspaces::repositories::conducted::request_context(&mut access, thread).await
+	}
+	pub(crate) async fn filter_exposure_specifications(
+		&self,
+		run: &Run,
+		specs: &mut std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec>,
+	) -> Result<()> {
+		use aidash_application::authorization::tools::filter_subnode;
+		use aidash_domain::tool::providers::ToolDescriptor;
+		let snapshot = run
+			.context
+			.binding_snapshot
+			.as_ref()
+			.ok_or(Error::Forbidden)?;
+		let mut contracts = std::collections::BTreeMap::new();
+		for binding in &snapshot.bindings {
+			if let Some(alias) = &binding.alias
+				&& binding.excluded_reason.is_none()
+				&& specs.contains_key(alias)
+			{
+				let descriptor: ToolDescriptor =
+					serde_json::from_value(binding.definition.config.clone())?;
+				contracts.insert(
+					alias.clone(),
+					descriptor.declared_contract(binding.identity.clone())?,
+				);
+			}
+		}
+		let repository = crate::bootstrap::agent_tool_repository(None, &self.access, run);
+		if filter_subnode(&repository, &mut contracts, Clone::clone)
+			.await?
+			.is_some()
+		{
+			specs.retain(|alias, _| contracts.contains_key(alias));
+		}
+		Ok(())
+	}
+
+	pub(crate) async fn subnode_coordination(
+		&self,
+		run: &Run,
+	) -> Result<Option<Vec<&'static str>>> {
 		let mut none = std::collections::BTreeMap::<String, ()>::new();
 		aidash_application::authorization::tools::filter_subnode(
 			&crate::bootstrap::agent_tool_repository(None, &self.access, run),
@@ -518,7 +573,17 @@ impl WorkerAuthority {
 		// A search leaves a Node that did not answer alone for a while, like the
 		// lists a person reads; the Run's other reads still ask it (#770, Q16).
 		let lists = std::mem::replace(&mut access.lists, true);
-		let result = Self::thread_search_in(&mut access, store, run, input).await;
+		let result = async {
+			let mut result = Self::thread_search_in(&mut access, store, run, input.clone()).await?;
+			if let Some(matches) =
+				crate::apps::workspaces::repositories::team_search::search(&mut access, run, &input)
+					.await?
+			{
+				result["card_matches"] = json!(matches);
+			}
+			Ok(result)
+		}
+		.await;
 		access.lists = lists;
 		result
 	}
@@ -766,7 +831,23 @@ impl WorkerAuthority {
 						.map_err(|error| aidash_application::Error::Invalid(error.to_string()))?;
 				let mut scope = crate::bootstrap::approval_scope(Some(store), &mut access);
 				scope.run = Some(Box::new(run.clone()));
-				let begun = home_begin(&mut scope, &metadata, area.id, outbound).await?;
+				let read = run
+					.context
+					.binding_snapshot
+					.as_deref()
+					.map(aidash_domain::exposure::ExposurePolicy::of_snapshot)
+					.transpose()?
+					.is_some_and(|policy| policy.is_deferred());
+				let begun = if read {
+					HomeOutbound::Settled(
+						aidash_application::capabilities::approvals::prepare_read(
+							&mut scope, &metadata, area.id, outbound,
+						)
+						.await?,
+					)
+				} else {
+					home_begin(&mut scope, &metadata, area.id, outbound).await?
+				};
 				Ok((area, begun))
 			}
 			.await;
@@ -949,6 +1030,7 @@ impl WorkerAuthority {
 		&self,
 		store: &Store,
 		run: &Run,
+		home: &Home,
 		input: Value,
 	) -> Result<Value> {
 		use crate::apps::{
@@ -962,6 +1044,7 @@ impl WorkerAuthority {
 		use aidash_domain::registry::rules::validate_path;
 
 		let (attachment_id, key) = attachment_copy_ids(&input)?;
+		let remote_attachment = home.download_confirmed_attachment(attachment_id).await?;
 		let mut outer = self.access.write().await;
 		let was_active = outer.tx.is_active();
 		let result = async {
@@ -981,53 +1064,97 @@ impl WorkerAuthority {
 				{
 					return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
 				}
-				let record = access
-					.tool_thread_record(run.thread_id, run.thread_id, "attachment", attachment_id)
-					.await?;
+				let local_input = crate::apps::execution::models::RunInput::delivered_input_thread(
+					&mut **access.tx,
+					run.id,
+					"attachment",
+					attachment_id,
+				)
+				.await?;
+				let source_thread = local_input.unwrap_or(run.thread_id);
+				if let Some(source) = local_input {
+					access.context["subnode_read_threads"] =
+						json!(conductor::teams::delivery_proof_threads(access, source).await?);
+				}
+				let record = match &remote_attachment {
+					Some((record, _)) => {
+						if conductor::teams::node_input_admission(access, &metadata).await?.is_none() {
+							return Err(Error::Forbidden);
+						}
+						record.clone()
+					}
+					None => access
+						.tool_thread_record(run.thread_id, source_thread, "attachment", attachment_id)
+						.await?,
+				};
+				// The recipient may require the exact bytes the sender named (#1341).
+				aidash_application::tools::attachment_copy_digest(
+					&input,
+					record["sha256"].as_str().unwrap_or_default(),
+				)?;
 				// A copy can be the Task's first Pod use, so it places the Task Pod.
 				let pod = pods::tool_context(store, access, &metadata)
 					.await?
 					.ok_or_else(|| {
 						Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into())
 					})?;
-				let space_id =
-					Uuid::parse_str(pod.scratch_space_id()).map_err(|_| Error::Forbidden)?;
-				let tenant = access.identity.tenant.clone();
-				let space = scratch::read(&mut **access.tx, &tenant, space_id)
-					.await?
-					.ok_or(Error::Forbidden)?;
-				let Some(readers) = scratch::copy_audience(access, &space).await? else {
-					return Ok(copy_would_disclose());
-				};
-				for subject in readers {
-					if !access
-						.snapshot
-						.bundle
-						.subjects
-						.get(&subject)
-						.is_some_and(|value| value.enabled)
-					{
-						continue;
+				use reinhardt::query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
+				let message: Uuid = serde_json::from_value(record["message_id"].clone())?;
+				let exchange = remote_attachment.is_some() || local_input.is_some() || crate::database::native::query(
+					&Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("messages"))
+						.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+						.and_where(Expr::col("id").eq(Expr::value(message)))
+						.and_where(Expr::col("run_id").is_not_null())
+						.and_where(Expr::col("idempotency_key").like(format!("{}%:exchange-files",
+							aidash_domain::run_input::TEAM_NOTICE_PREFIX)))
+						.to_string(PostgresQueryBuilder),
+				).fetch_optional(&mut **access.tx).await?.is_some();
+				if exchange {
+					if pod.runtime.execution_fence().is_none_or(|fence| fence.task_id != run.task_id) {
+						return Err(Error::Forbidden);
 					}
-					let audit = access.audit;
-					let mut reader = access.scratch_reader_view(subject).await?;
-					reader.audit = false;
-					let readable = reader
-						.tool_thread_record(
-							run.thread_id,
-							run.thread_id,
-							"attachment",
-							attachment_id,
-						)
-						.await;
-					drop(reader);
-					access.audit = audit;
-					match readable {
-						Ok(_) => {}
-						Err(Error::NotFound(_) | Error::Forbidden) => {
-							return Ok(copy_would_disclose());
+				} else {
+					let space_id =
+						Uuid::parse_str(pod.scratch_space_id()).map_err(|_| Error::Forbidden)?;
+					let tenant = access.identity.tenant.clone();
+					let space = scratch::read(&mut **access.tx, &tenant, space_id)
+						.await?
+						.ok_or(Error::Forbidden)?;
+					let Some(readers) = scratch::copy_audience(access, &space).await? else {
+						return Ok(copy_would_disclose());
+					};
+					for subject in readers {
+						if !access
+							.snapshot
+							.bundle
+							.subjects
+							.get(&subject)
+							.is_some_and(|value| value.enabled)
+						{
+							continue;
 						}
-						Err(error) => return Err(error),
+						let audit = access.audit;
+						let mut reader = access.scratch_reader_view(subject).await?;
+						reader.audit = false;
+						let readable = reader
+							.tool_thread_record(
+								run.thread_id,
+								run.thread_id,
+								"attachment",
+								attachment_id,
+							)
+							.await;
+						drop(reader);
+						access.audit = audit;
+						match readable {
+							Ok(_) => {}
+							Err(Error::NotFound(_) | Error::Forbidden) => {
+								return Ok(copy_would_disclose());
+							}
+							Err(error) => return Err(error),
+						}
 					}
 				}
 				let path = match input["path"].as_str() {
@@ -1041,6 +1168,9 @@ impl WorkerAuthority {
 						format!("threads/{}/{filename}", run.thread_id)
 					}
 				};
+				if exchange && !path.starts_with(&format!("threads/{}/", run.thread_id)) {
+					return Err(Error::Invalid("Import team files below the receiving Task Layer's Thread directory.".into()));
+				}
 				validate_path(&path)?;
 				let digest = crate::registry::digest(&json!([
 					"attachment_copy",
@@ -1052,16 +1182,25 @@ impl WorkerAuthority {
 				if let Some(cached) = sessions::cached(access, key, &digest).await? {
 					return Ok(cached);
 				}
-				let (attachment, content) = aidash_application::threads::channels::download(
-					&mut crate::bootstrap::channel_scope(store, &mut lease),
-					run.thread_id,
-					attachment_id,
-				)
-				.await?;
+				let (media_type, content) = match remote_attachment {
+					Some((_, content)) => (
+						serde_json::from_value::<String>(record["attachment"]["media_type"].clone())?,
+						content,
+					),
+					None => {
+						let (attachment, content) = aidash_application::threads::channels::download(
+							&mut crate::bootstrap::channel_scope(store, &mut lease),
+							source_thread,
+							attachment_id,
+						)
+						.await?;
+						(attachment.media_type, content)
+					}
+				};
 				let size = files::write(&pod, &run.id.to_string(), &path, &content, None).await?;
 				let value = json!({
-					"status":"completed", "location":"scratch", "path":path, "size":size,
-					"digest":record["sha256"], "media_type":attachment.media_type,
+					"status":"completed", "location":if exchange {"task_layer"} else {"scratch"}, "path":path, "size":size,
+					"digest":record["sha256"], "media_type":media_type,
 					"source":{"message_id":record["message_id"],"attachment_id":attachment_id},
 				});
 				sessions::cache(lease.access_mut(), key, &digest, &value).await?;
@@ -1095,6 +1234,22 @@ impl WorkerAuthority {
 		key: &str,
 		shared_read: bool,
 	) -> Result<Value> {
+		if matches!(name, "skill_list" | "skill_load" | "skill_read") {
+			let outer = self.access.write().await;
+			let mut access = Access::under_lease(&outer).await?;
+			let result =
+				Self::release_skill_tool(store, &mut access, run, name, input.clone()).await;
+			match access.finish(result).await {
+				Ok(Some(mut result)) => {
+					result["status"] = json!("completed");
+					result["operation_id"] = json!(key);
+					return Ok(result);
+				}
+				Ok(None) => {}
+				Err(error) => return blocked(key, error),
+			}
+		}
+
 		if matches!(name, "live_preview_start" | "live_preview_stop") {
 			return self.live_preview_tool(store, run, name, input).await;
 		}
@@ -1102,6 +1257,11 @@ impl WorkerAuthority {
 		if aidash_domain::tool::concurrency::pod_file_call(name, &input) {
 			return match self.pod_file_tool(store, run, name, input, key).await {
 				Ok(result) => Ok(result),
+				Err(Error::Forbidden) => blocked(
+					key,
+					scratch_access_denied(run.id, "the Run lacks authority for this Scratch tool")
+						.into(),
+				),
 				Err(error) => blocked(key, error),
 			};
 		}
@@ -1113,6 +1273,209 @@ impl WorkerAuthority {
 			)),
 			Err(error) => blocked(key, error),
 		}
+	}
+
+	fn release_skill_tool<'a>(
+		store: &'a Store,
+		access: &'a mut Access,
+		run: &'a Run,
+		name: &'a str,
+		input: Value,
+	) -> futures_util::future::BoxFuture<'a, Result<Option<Value>>> {
+		Box::pin(async move {
+			crate::apps::execution::repositories::subnodes::require_writable(
+				access.tx.native_mut(),
+				run.thread_id,
+			)
+			.await?;
+			crate::capabilities::skills::release_tool(store, access, run, name, input).await
+		})
+	}
+
+	async fn admit_web_request(
+		store: &Store,
+		access: &mut Access,
+		run: &Run,
+		input: Value,
+	) -> Result<aidash_domain::capabilities::sessions::Area> {
+		use aidash_application::ports::capabilities::files::FileScopePort as _;
+		use aidash_domain::tool::preinstalled::WEB_REQUEST_OPERATION;
+
+		let metadata = run.metadata();
+		let mut scope = crate::bootstrap::file_scope(Some(store), access, Some(run));
+		aidash_application::capabilities::files::admit_tool(
+			&mut scope,
+			&metadata,
+			WEB_REQUEST_OPERATION,
+			input,
+		)
+		.await?;
+		Ok(scope.for_run(&metadata).await?)
+	}
+
+	pub(crate) async fn web_request(
+		&self,
+		store: &Store,
+		run: &Run,
+		input: Value,
+	) -> Result<Value> {
+		use crate::apps::execution::repositories::scope_egress::post_web_traffic;
+		use crate::apps::identity::repositories::{budgets, catalog_approvals};
+		use aidash_application::egress::Direction;
+		use aidash_domain::tool::preinstalled::{WEB_REQUEST_OPERATION, web_request_effect};
+		use futures_util::TryFutureExt as _;
+		use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+		if !run.is_local(store.deployment.as_str()) {
+			return Err(Error::Forbidden);
+		}
+		let arguments: aidash_application::web_request::Input =
+			serde_json::from_value(input.clone())?;
+		let mut outer = self.access.write().await;
+		let tenant = outer.identity.tenant.clone();
+		outer.suspend().await?;
+		drop(outer);
+		let budget_scope = aidash_domain::egress::ScopeId {
+			tenant: tenant.clone(),
+			node: run.node.as_str().into(),
+			scratch_space: run.id,
+		};
+		let memory = store
+			.capabilities
+			.0
+			.egress
+			.as_ref()
+			.and_then(|settings| settings.memory_limit_bytes);
+		let slot = aidash_integrations::egress::web_request_slot(&budget_scope, memory).await?;
+		let mut outer = self.access.write().await;
+		self.refresh_pod_file_authority(&mut outer, store, run)
+			.await?;
+		Self::remember_file_catalog(&mut outer, run, Some(WEB_REQUEST_OPERATION)).await?;
+		let mut access = Access::under_lease(&outer).await?;
+		let admitted = async {
+			let area = Self::admit_web_request(store, &mut access, run, input.clone()).await?;
+			let snapshot = run
+				.context
+				.binding_snapshot
+				.as_ref()
+				.ok_or(Error::Forbidden)?;
+			if web_request_effect(&arguments.method) != aidash_domain::tool::ToolEffect::ReadOnly {
+				let binding = snapshot.operation(WEB_REQUEST_OPERATION)?;
+				let node = access.catalog_node().await?;
+				catalog_approvals::require_current(
+					&mut access.tx,
+					&access.identity.tenant,
+					&node,
+					&binding.identity.local(),
+				)
+				.await?;
+			}
+			let (gate, _) = budgets::gate(access.tx.as_mut(), run.id, chrono::Utc::now()).await?;
+			budgets::admit(gate)?;
+			let free_bytes = store.capabilities.free_bytes(&mut access).await?;
+			Ok((area, free_bytes))
+		}
+		.await;
+		let (area, free_bytes) = access.finish(admitted).await?;
+		outer.suspend().await?;
+		drop(outer);
+		let tenant_name = tenant.as_str();
+		let run_id = run.id;
+		let mut response = aidash_integrations::web_request::send(
+			&arguments.method,
+			&arguments.url,
+			arguments.body,
+			|previous, total| {
+				post_web_traffic(store, tenant_name, run_id, Direction::Sent, previous, total)
+					.err_into()
+			},
+		)
+		.await?;
+		let status = response.status().as_u16();
+		let final_origin = response.url().origin().ascii_serialization();
+		let media_type = response
+			.headers()
+			.get(reqwest::header::CONTENT_TYPE)
+			.and_then(|value| value.to_str().ok())
+			.map(str::to_owned);
+		tokio::fs::create_dir_all(&store.capabilities.0.storage).await?;
+		let path = store.capabilities.0.storage.clone();
+		let temp = tokio::task::spawn_blocking(move || tempfile::tempfile_in(path))
+			.await
+			.map_err(|error| Error::Internal(error.to_string()))??;
+		let mut body = tokio::fs::File::from_std(temp);
+		let mut bytes = 0u64;
+		let mut charged = 0u64;
+		let download: Result<()> = async {
+			while let Some(chunk) = response
+				.chunk()
+				.await
+				.map_err(aidash_integrations::http_error)?
+			{
+				bytes = bytes
+					.checked_add(chunk.len() as u64)
+					.ok_or(Error::Forbidden)?;
+				if bytes - charged >= aidash_integrations::egress::BATCH_BYTES {
+					let previous = std::mem::replace(&mut charged, bytes);
+					post_web_traffic(store, &tenant, run.id, Direction::Received, previous, bytes)
+						.await?;
+				}
+				if let Some(free) = free_bytes
+					&& bytes > free
+				{
+					return Err(Error::Conflict(
+						"Web request response exceeds the Tenant's remaining storage".into(),
+					));
+				}
+				body.write_all(&chunk).await?;
+			}
+			Ok(())
+		}
+		.await;
+		if bytes > charged {
+			post_web_traffic(store, &tenant, run.id, Direction::Received, charged, bytes).await?;
+		}
+		download?;
+		drop(slot);
+		body.rewind().await?;
+		let preview_bytes = crate::apps::execution::repositories::files::run_read_bytes(Some(run));
+		let mut preview = Vec::new();
+		(&mut body)
+			.take(preview_bytes as u64)
+			.read_to_end(&mut preview)
+			.await?;
+		let text = preview_utf8_prefix(preview, bytes > preview_bytes as u64);
+		body.rewind().await?;
+		let mut outer = self.access.write().await;
+		self.refresh_pod_file_authority(&mut outer, store, run)
+			.await?;
+		Self::remember_file_catalog(&mut outer, run, Some(WEB_REQUEST_OPERATION)).await?;
+		let mut access = Access::under_lease(&outer).await?;
+		let published = async {
+			let current = Self::admit_web_request(store, &mut access, run, input).await?;
+			if current.id != area.id {
+				return Err(Error::Conflict("Web request output area changed".into()));
+			}
+			let mut pending = store
+				.capabilities
+				.begin_object(&mut access, Some(area.id), "network_output", bytes)
+				.await?;
+			let mut buffer = vec![0; 64 * 1024];
+			loop {
+				let read = body.read(&mut buffer).await?;
+				if read == 0 {
+					break;
+				}
+				pending.write_block(&buffer[..read]).await?;
+			}
+			let (file_id, digest) = pending.finish(&mut access, None).await?;
+			Ok(
+				json!({"http_status":status,"origin":final_origin,"content_type":media_type,
+				"text":text,"body_in_file":bytes > preview_bytes as u64 || text.is_none(),
+				"body":{"area_id":area.id,"file_id":file_id,"digest":digest,"bytes":bytes}}),
+			)
+		}
+		.await;
+		access.finish(published).await
 	}
 
 	pub(crate) async fn external_agent_findings(
@@ -1469,6 +1832,7 @@ impl WorkerAuthority {
 		outer: &mut Access,
 		store: &Store,
 		run: &Run,
+		policy_changed: impl FnOnce() -> Error,
 		wait: impl std::future::Future<Output = aidash_application::Result<T>>,
 	) -> Result<(T, VisibilityEpoch)> {
 		let identity = outer.identity.clone();
@@ -1491,7 +1855,7 @@ impl WorkerAuthority {
 			return Err(authority_gone_after_effect(Error::Forbidden));
 		}
 		if outer.snapshot.revision != policy_revision {
-			return Err(Error::Forbidden);
+			return Err(policy_changed());
 		}
 		Ok((result?, visibility))
 	}
@@ -1528,14 +1892,22 @@ impl WorkerAuthority {
 			let metadata = run.metadata();
 			drop(visibility);
 			let (completed, _visibility) = self
-				.without_pod_file_authority(&mut outer, store, run, request.execute(&metadata))
+				.without_pod_file_authority(
+					&mut outer,
+					store,
+					run,
+					|| scratch_policy_changed(run.id, name).into(),
+					request.execute(&metadata),
+				)
 				.await?;
 			Self::remember_file_catalog(&mut outer, run, Some(name)).await?;
 			let mut access = Access::under_lease(&outer).await?;
 			let result = async {
 				subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 				if remote_tools::withdrawn(access.tx.as_mut(), run.id, name).await? {
-					return Err(Error::Forbidden);
+					return Err(
+						scratch_access_denied(run.id, "the remote tool was withdrawn").into(),
+					);
 				}
 				let mut scope = crate::bootstrap::file_scope(Some(store), &mut access, Some(run));
 				let envelope = completed
@@ -2343,15 +2715,6 @@ impl WorkerAuthority {
 				f.store.provider_credentials.is_some(),
 			)
 			.await?;
-			if snapshot
-				.definitions
-				.iter()
-				.any(|definition| definition.definition.kind == "cluster")
-			{
-				return Err(Error::Refused(
-					"Subnode members cannot bind a Cluster".into(),
-				));
-			}
 			if !snapshot.agent_plugins.is_empty() {
 				return Err(Error::Refused(
 					"Agent Plugin tools cannot be constrained by a Subnode allowance".into(),
@@ -2372,6 +2735,7 @@ impl WorkerAuthority {
 				access: &mut access,
 				federation: f,
 				node_address,
+				card_thread_id: None,
 				creator_authority,
 				members,
 			},
@@ -2447,7 +2811,7 @@ impl WorkerAuthority {
 		}
 		let candidate = match command {
 			Command::Add { agent, .. } => Some((agent, Some("subnode_add_member"))),
-			Command::Task { .. } => Some((&subnode.leader, None)),
+			Command::Task { .. } => Some((subnode.leader.as_ref().ok_or(Error::Forbidden)?, None)),
 			_ => None,
 		};
 		if let Some((candidate, tool)) = candidate {
@@ -2469,15 +2833,6 @@ impl WorkerAuthority {
 				f.store.provider_credentials.is_some(),
 			)
 			.await?;
-			if snapshot
-				.definitions
-				.iter()
-				.any(|definition| definition.definition.kind == "cluster")
-			{
-				return Err(Error::Refused(
-					"Subnode members cannot bind a Cluster".into(),
-				));
-			}
 			if !snapshot.agent_plugins.is_empty() {
 				return Err(Error::Refused(
 					"Agent Plugin tools cannot be constrained by a Subnode allowance".into(),
@@ -2689,6 +3044,18 @@ impl WorkerAuthority {
 		result
 	}
 
+	pub(crate) async fn release_skill_loaded(
+		&self,
+		run: &Run,
+		binding: &aidash_domain::registry::bindings::ResolvedBinding,
+	) -> Result<bool> {
+		let outer = self.access.read().await;
+		let mut access = Access::under_lease(&outer).await?;
+		access.shared_area = true;
+		let result = crate::capabilities::skills::release_loaded(&mut access, run, binding).await;
+		access.finish(result).await
+	}
+
 	pub async fn skill_context(&self, store: &Store, run: &Run) -> Result<String> {
 		let mut access = self.access.write().await;
 		crate::capabilities::skills::context(store, &mut access, run).await
@@ -2736,6 +3103,14 @@ impl WorkerAuthority {
 		crate::capabilities::skills::direct_file(store, &mut access, run, skill_id, digest, path)
 			.await
 	}
+	pub(crate) async fn node_input_admission(&self, run: &RunMetadata) -> Result<Option<Uuid>> {
+		let mut access = self.access.write().await;
+		if access.read_run != Some(run.id) {
+			return Err(Error::Forbidden);
+		}
+		conductor::teams::node_input_admission(&mut access, run).await
+	}
+
 	pub(crate) async fn subnode_thread_record(
 		&self,
 		run: &Run,
@@ -2754,7 +3129,11 @@ impl WorkerAuthority {
 			.all_with_executor(lease.tx.native_mut())
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?;
-		if matching.is_empty() {
+		if matching.is_empty()
+			&& !crate::apps::workspaces::repositories::team_search::scope(&mut lease, run)
+				.await?
+				.contains(&thread)
+		{
 			use crate::apps::identity::repositories::visibility::records;
 			if records::in_creator_thread(&mut lease, run.thread_id, kind, id).await? {
 				return Err(records::creator_thread_boundary());
@@ -2777,19 +3156,45 @@ impl WorkerAuthority {
 		kind: &str,
 		id: Uuid,
 	) -> Result<Value> {
-		self.access
-			.write()
-			.await
-			.tool_thread_record(thread, thread, kind, id)
-			.await
+		self.worker_thread_record(thread, kind, id, true).await
 	}
 
 	pub async fn thread_record(&self, thread: Uuid, kind: &str, id: Uuid) -> Result<Value> {
-		self.access
-			.write()
-			.await
-			.thread_record(thread, kind, id)
-			.await
+		self.worker_thread_record(thread, kind, id, false).await
+	}
+
+	async fn worker_thread_record(
+		&self,
+		thread: Uuid,
+		kind: &str,
+		id: Uuid,
+		tool: bool,
+	) -> Result<Value> {
+		let mut access = self.access.write().await;
+		let source = if let Some(run) = access.read_run {
+			crate::apps::execution::models::RunInput::delivered_input_thread(
+				&mut **access.tx,
+				run,
+				kind,
+				id,
+			)
+			.await?
+		} else {
+			None
+		};
+		let context = access.context.clone();
+		if let Some(source) = source {
+			access.context["subnode_read_threads"] =
+				json!(conductor::teams::delivery_proof_threads(&mut access, source).await?);
+		}
+		let source = source.unwrap_or(thread);
+		let result = if tool {
+			access.tool_thread_record(thread, source, kind, id).await
+		} else {
+			access.thread_record(source, kind, id).await
+		};
+		access.context = context;
+		result
 	}
 
 	pub async fn thread_child_summary(
@@ -2920,6 +3325,20 @@ impl WorkerAuthority {
 		let mut access = self.access.write().await;
 		let node = access.node.clone();
 		super::peer::discovery::discover_in(f, &mut access, node, search).await
+	}
+	pub(crate) async fn discover_for_conductor(
+		&self,
+		f: &Federation,
+		search: &Search,
+		target: Option<&aidash_domain::nodes::NodeAddress>,
+	) -> Result<Discovery> {
+		let mut access = self.access.write().await;
+		let node = access.node.clone();
+		if let Some(target) = target {
+			super::peer::discovery::discover_from(f, &mut access, node, search, Some(target)).await
+		} else {
+			super::peer::discovery::discover_local(f, &mut access, node, search).await
+		}
 	}
 }
 
@@ -3057,13 +3476,23 @@ impl Guard {
 	}
 
 	pub async fn begin(f: &Federation, run: &Run) -> Result<Self> {
-		let entry = aidash_application::authorization::worker_entry::execution(
+		let mut entry = aidash_application::authorization::worker_entry::execution(
 			&crate::bootstrap::worker_entry_repository(f),
 			run,
 		)
 		.await?;
+		if !entry.remote {
+			Self::require_node_inputs(f, &mut entry.scope, &run.metadata()).await?;
+		}
 		Ok(Self {
-			scratch_space_id: entry.scratch_space_id.ok_or(Error::Forbidden)?,
+			scratch_space_id: entry.scratch_space_id.ok_or_else(|| {
+				Error::from(
+					aidash_application::authorization::worker_entry::unliftable_refusal(
+						"scratch_space",
+						"the Run's Scratch Space was not resolved",
+					),
+				)
+			})?,
 			tenancy: entry.scope.tenancy()?,
 			remote: entry.remote.then(|| f.clone()),
 			access: Arc::new(RwLock::new(entry.scope)),
@@ -3093,10 +3522,9 @@ impl Guard {
 			.await?
 			.ok_or(Error::Forbidden)?;
 		let fence = pod.runtime.execution_fence().ok_or(Error::Forbidden)?;
-		pod.runtime
-			.try_ensure(&pod.settings)
+		aidash_application::capabilities::pod::try_ensure_staged(&*pod.runtime, &pod.settings)
 			.await
-			.map_err(|e| Error::External(e.to_string()))?;
+			.map_err(Error::from)?;
 		stint::mounted(store, tenant, fence).await?;
 		Ok(())
 	}
@@ -3118,8 +3546,38 @@ impl Guard {
 				self.scratch_space_id,
 			),
 		)
-		.await
-		.map_err(Into::into)
+		.await?;
+		if self.remote.is_none() {
+			Self::require_node_inputs(f, &mut *self.access.write().await, &self.run.metadata())
+				.await?;
+		}
+		Ok(())
+	}
+
+	fn require_node_inputs<'a>(
+		f: &'a Federation,
+		access: &'a mut Access,
+		run: &'a RunMetadata,
+	) -> futures_util::future::BoxFuture<'a, Result<()>> {
+		Box::pin(async move {
+			let Some(admission) = conductor::teams::node_input_admission(access, run).await? else {
+				return Ok(());
+			};
+			let parent = f.store.run(&access.tenancy()?, admission).await?;
+			// The Run that admitted this Node's inputs no longer holds a lease: no person
+			// changes that, so the Run fails and says which check refused.
+			let (lease, _) = super::peer::admission::worker_lease(f, &parent.metadata())
+				.await?
+				.ok_or_else(|| {
+					Error::from(
+						aidash_application::authorization::worker_entry::unliftable_refusal(
+							"require_node_inputs",
+							"the Run that admitted this Node's inputs holds no lease",
+						),
+					)
+				})?;
+			lease.finish(Ok(())).await
+		})
 	}
 
 	pub fn local_authority(&self) -> Option<WorkerAuthority> {
@@ -3520,7 +3978,7 @@ impl Guard {
 	pub(crate) async fn subnode_tool_filter(
 		&self,
 		tools: &mut aidash_application::ports::execution::Tools,
-	) -> Result<bool> {
+	) -> Result<Option<Vec<&'static str>>> {
 		aidash_application::authorization::tools::filter_subnode(
 			&crate::bootstrap::agent_tool_repository(self.remote.as_ref(), &self.access, &self.run),
 			tools,
@@ -3727,11 +4185,54 @@ mod plugin_stdio;
 pub(crate) mod subnodes;
 
 impl WorkerAuthority {
+	pub(crate) async fn goal_attachments(
+		&self,
+		store: &Store,
+		run: &Run,
+		paths: &[String],
+	) -> Result<Vec<aidash_domain::goal::evidence::Attachment>> {
+		use crate::apps::execution::repositories::{deliverables, operations::pods};
+		use aidash_domain::goal::evidence::Attachment;
+
+		let mut outer = self.access.write().await;
+		let metadata = run.metadata();
+		let pod = pods::tool_context(store, &mut outer, &metadata)
+			.await?
+			.ok_or_else(|| Error::Conflict("Scratch Space Execution Pod is unavailable".into()))?;
+		let (attachments, _visibility) = self
+			.without_pod_file_authority(&mut outer, store, run, || Error::Forbidden, async {
+				let mut attachments = Vec::with_capacity(paths.len());
+				for path in paths.iter().rev() {
+					let file = deliverables::attachment_file(&pod, path).await?;
+					attachments.push(Attachment {
+						name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+						bytes: file.size,
+					});
+				}
+				Ok(attachments)
+			})
+			.await?;
+		pods::recheck_attachment_space(store, &mut outer, &metadata, &pod).await?;
+		Ok(attachments)
+	}
+
 	pub(crate) async fn completion_attachments(
 		&self,
 		store: &Store,
 		run: &Run,
 		home: &Home,
+		message: Uuid,
+		paths: &[String],
+	) -> Result<Vec<Uuid>> {
+		self.completion_attachments_for(store, run, Some(home), message, paths)
+			.await
+	}
+
+	async fn completion_attachments_for(
+		&self,
+		store: &Store,
+		run: &Run,
+		home: Option<&Home>,
 		message: Uuid,
 		paths: &[String],
 	) -> Result<Vec<Uuid>> {
@@ -3741,22 +4242,46 @@ impl WorkerAuthority {
 		};
 
 		let mut outer = self.access.write().await;
-		if home.local() {
+		if home.is_none_or(Home::local) {
 			let thread = outer.thread(run.thread_id).await?;
 			outer.require(&thread, "message.create").await?;
+		}
+		if home.is_none() && !paths.is_empty() {
+			let ids: Vec<_> = paths
+				.iter()
+				.map(|path| Uuid::new_v5(&message, path.as_bytes()))
+				.collect();
+			let existing: Vec<Uuid> = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("channel_attachments"))
+					.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+					.and_where(Expr::col("planned_completion").eq(Expr::value(message)))
+					.and_where(
+						Expr::col("uploaded_by")
+							.eq(Expr::value(run.executor_subject(store.deployment.as_str()))),
+					)
+					.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_all(&mut **outer.tx)
+			.await?;
+			if existing.len() == ids.len() {
+				return Ok(ids);
+			}
 		}
 		let tenant = outer.identity.tenant.clone();
 		let pod = pods::tool_context(store, &mut outer, &run.metadata())
 			.await?
 			.ok_or_else(|| Error::Conflict("Scratch Space Execution Pod is unavailable".into()))?;
 		let ((staged, uploads), _visibility) = self
-			.without_pod_file_authority(&mut outer, store, run, async {
+			.without_pod_file_authority(&mut outer, store, run, || Error::Forbidden, async {
 				deliverables::stage_attachments(store, &tenant, &pod, message, paths)
 					.await
 					.map_err(Into::into)
 			})
 			.await?;
-		if !home.local() {
+		if let Some(home) = home.filter(|home| !home.local()) {
 			drop(outer);
 			let ids = home
 				.deliver_completion_attachments(&tenant, message, &staged)
@@ -3768,12 +4293,7 @@ impl WorkerAuthority {
 		let result = async {
 			let thread = access.thread(run.thread_id).await?;
 			access.require(&thread, "message.create").await?;
-			let current = pods::settle_file_context(store, &mut access, &run.metadata())
-				.await?
-				.ok_or(Error::Forbidden)?;
-			if pod.scratch_space_id() != current.scratch_space_id() {
-				return Err(Error::Conflict("Task Scratch Space changed".into()));
-			}
+			pods::recheck_attachment_space(store, &mut access, &run.metadata(), &pod).await?;
 			let mut ids = Vec::with_capacity(staged.len());
 			let sender = run.executor_subject(store.deployment.as_str());
 			for attachment in staged {
@@ -3810,5 +4330,36 @@ impl WorkerAuthority {
 		let ids = access.finish(result).await?;
 		uploads.commit().await?;
 		Ok(ids)
+	}
+}
+
+fn preview_utf8_prefix(preview: Vec<u8>, truncated: bool) -> Option<String> {
+	match String::from_utf8(preview) {
+		Ok(text) => Some(text),
+		Err(error) if truncated && error.utf8_error().error_len().is_none() => {
+			let valid = error.utf8_error().valid_up_to();
+			let mut bytes = error.into_bytes();
+			bytes.truncate(valid);
+			String::from_utf8(bytes).ok()
+		}
+		Err(_) => None,
+	}
+}
+
+#[cfg(test)]
+mod preview_tests {
+	use super::preview_utf8_prefix;
+
+	#[test]
+	fn truncates_multibyte_utf8_at_valid_character_boundary() {
+		let text = "aあいうえお";
+		let bytes = text.as_bytes();
+		// Cut inside the 3-byte Japanese character 'う' (1 + 3 + 3 + 2 = 9 bytes).
+		let preview = bytes[..9].to_vec();
+		assert_eq!(preview_utf8_prefix(preview, true).as_deref(), Some("aあい"));
+		// An untruncated response with trailing incomplete bytes stays binary (`None`).
+		assert_eq!(preview_utf8_prefix(bytes[..9].to_vec(), false), None);
+		// Invalid UTF-8 in the middle of the body stays binary (`None`).
+		assert_eq!(preview_utf8_prefix(vec![0xff, 0xfe, b'a'], true), None);
 	}
 }

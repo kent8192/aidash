@@ -295,9 +295,7 @@ impl HarnessManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		let mut details = execution::details_page(&f, &identity, id, page.into_page()?).await?;
-		details.media_input_routes = f.run_media_input_routes(&details.run).await?;
-		Ok(details)
+		execution::details_page(&f, &identity, id, page.into_page()?).await
 	}
 	pub(crate) async fn run_subnodes(
 		&self,

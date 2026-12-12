@@ -208,6 +208,7 @@ async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 				.ok_or_else(|| Error::Invalid("invalid cursor".into()))
 		})
 		.transpose()?
+		.filter(|cursor| !cursor.trim().is_empty())
 		.unwrap_or("0")
 		.parse::<usize>()
 		.map_err(|_| Error::Invalid("invalid cursor".into()))?;
@@ -373,6 +374,7 @@ impl Plugin {
 			}
 			ToolConfig::Native { .. } => Err(Error::Invalid("unknown native tool".into())),
 			ToolConfig::Http { secret_owner, .. } | ToolConfig::Mcp { secret_owner, .. } => {
+				let preinstalled = crate::registry::system::is_preinstalled(&self.entry);
 				let (endpoint, tool_name, kind, secret) = match &self.config {
 					ToolConfig::Mcp {
 						endpoint,
@@ -408,6 +410,12 @@ impl Plugin {
 						aidash_domain::identity::commands::connections::Kind::PersonalSecret,
 						Some(secret.clone()),
 					),
+					ToolConfig::Http { endpoint, .. } if preinstalled => (
+						endpoint,
+						"",
+						aidash_domain::identity::commands::connections::Kind::Connection,
+						None,
+					),
 					_ => return transport.invoke(&self.config, input, key, None).await,
 				};
 				use aidash_domain::identity::commands::connections::Kind;
@@ -424,7 +432,7 @@ impl Plugin {
 					(Kind::Connection, None) => (kind, None),
 					(Kind::PersonalSecret, _) => (kind, Some(endpoint.clone())),
 				};
-				if let Some(resource) = resource {
+				if let Some(resource) = resource.as_ref() {
 					let call = aidash_domain::identity::commands::connections::ConnectionCall {
 						tool_key:
 							aidash_domain::identity::commands::connections::ToolKey::Registry {
@@ -442,7 +450,7 @@ impl Plugin {
 								id: self.entry.id.clone(),
 								version: self.entry.version.clone(),
 							},
-						resource,
+						resource: resource.clone(),
 						tool_name: tool_name.into(),
 						arguments: input.clone(),
 						idempotency_key: key.into(),
@@ -476,7 +484,7 @@ impl Plugin {
 								))
 							})?,
 					)
-				} else if let ToolConfig::Mcp { endpoint, .. } = &self.config {
+				} else if matches!(self.config, ToolConfig::Mcp { .. }) || preinstalled {
 					let call = tenant_secret_call(&self.config, ctx.run, endpoint)?;
 					connection_for(ctx.operations, endpoint, call, key).await?
 				} else {
@@ -489,20 +497,38 @@ impl Plugin {
 					(Some(connection), _) => Some(connection),
 					(None, Some((name, endpoint))) => {
 						let call = tenant_secret_call(&self.config, ctx.run, endpoint)?;
-						match ctx
-							.operations
-							.tenant_secret_for(name, endpoint, *secret_owner, call, key)
-							.await
-						{
-							Ok(secret) => Some(secret),
-							Err(error) => {
-								return crate::tenant_secrets::personal_error_value(&error)
-									.ok_or(error);
+						if preinstalled {
+							ctx.operations
+								.preinstalled_secret(name, endpoint, *secret_owner, call, key)
+								.await?
+						} else {
+							match ctx
+								.operations
+								.tenant_secret_for(name, endpoint, *secret_owner, call, key)
+								.await
+							{
+								Ok(secret) => Some(secret),
+								Err(error) => {
+									return crate::tenant_secrets::personal_error_value(&error)
+										.ok_or(error);
+								}
 							}
 						}
 					}
 					(None, None) => None,
 				};
+				if preinstalled
+					&& secret.is_none()
+					&& !ctx.operations.allows_anonymous_preinstalled_calls()
+				{
+					let resource = resource.ok_or(Error::Forbidden)?;
+					let resource = aidash_domain::oauth_connections::canonical_resource(&resource)?;
+					return Err(Error::Connection(
+						aidash_domain::agent_plugin::ConnectionCause::ConnectionRequired {
+							resource,
+						},
+					));
+				}
 				transport
 					.invoke(&self.config, input, key, secret.as_ref())
 					.await
@@ -526,8 +552,8 @@ impl Plugin {
 		}
 	}
 }
-pub use arguments::check_call_arguments;
 pub(crate) use arguments::validate_arguments;
+pub use arguments::{check_call_arguments, with_selector_rule};
 use arguments::{parse, parse_memory_arguments};
 
 fn child_task_model(run: &Run, input: &Value) -> Result<Option<aidash_domain::TaskModel>> {
@@ -570,6 +596,7 @@ impl Builtin {
 	pub fn specification(&self) -> ToolSpec {
 		let mut parameters = self.schema.clone();
 		arguments::nullable_optional_properties(&mut parameters);
+		arguments::with_selector_rule(self.name, &mut parameters);
 		ToolSpec {
 			name: self.name.into(),
 			description: self.description.into(),
@@ -589,6 +616,13 @@ impl Builtin {
 		mut input: Value,
 		key: &str,
 	) -> Result<Value> {
+		if !aidash_domain::tool::conductor::permits(
+			&ctx.run.agent_id,
+			&ctx.run.agent_version,
+			self.name,
+		) {
+			return Err(Error::Forbidden);
+		}
 		arguments::omit_optional_placeholders(&self.schema, &mut input);
 		validate_arguments(&self.schema, &input)?;
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
@@ -699,7 +733,7 @@ impl Builtin {
 				let allowance = serde_json::from_value(input["allowance"].clone())
 					.map_err(|error| Error::Invalid(error.to_string()))?;
 				let create = crate::subnodes::Create {
-					leader,
+					leader: Some(leader),
 					members,
 					allowance,
 					title: input["title"].as_str().map(str::to_owned),
@@ -736,9 +770,30 @@ impl Builtin {
 					json!({"path":path,"text":text,"encoding":file.encoding.as_deref().unwrap_or("utf8"),"offset":start,"total_chars":total,"next_offset":if end < total { Some(end) } else { None }}),
 				)
 			}
-			"agent_discover" => Ok(json!(
-				ctx.operations.discover(&parse::<Search>(input)?).await?
-			)),
+			"agent_discover" => {
+				let mut input = input;
+				let target = input
+					.as_object_mut()
+					.and_then(|fields| fields.remove("node"))
+					.map(|node| {
+						let node = node
+							.as_str()
+							.ok_or_else(|| Error::Invalid("node must be a Node address".into()))?;
+						Ok::<_, Error>(aidash_domain::nodes::NodeAddress::parse(node)?)
+					})
+					.transpose()?;
+				let mut search: Search = parse(input)?;
+				for filter in [
+					&mut search.query,
+					&mut search.capability,
+					&mut search.language,
+					&mut search.tag,
+					&mut search.model,
+				] {
+					*filter = filter.take().filter(|value| !value.trim().is_empty());
+				}
+				ctx.operations.discover(&search, target.as_ref()).await
+			}
 			"task_create" => {
 				let assignee = input.get("assignee").cloned();
 				let delegate = if assignee.is_some() {
@@ -1086,10 +1141,14 @@ impl Builtin {
 						"use browser_handover to hand the browser to a person".into(),
 					));
 				}
-				let request = ctx
-					.operations
-					.human_request(kind, required(&input, "prompt")?, key)
-					.await?;
+				let prompt = required(&input, "prompt")?;
+				let request = if let Some(participant) = named_participant(&input)? {
+					ctx.operations
+						.ask_participant(participant, kind, prompt, key)
+						.await?
+				} else {
+					ctx.operations.human_request(kind, prompt, key).await?
+				};
 				Ok(json!({"human_request_id":request.id}))
 			}
 			"capability_search"
@@ -1099,6 +1158,12 @@ impl Builtin {
 			| "skill_asset_read" => exposure::invoke(self.name, ctx, input).await,
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
 				ctx.operations.duty(key, self.name, input).await
+			}
+			op if aidash_domain::tool::conductor::TOOLS.contains(&op)
+				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)
+				|| aidash_domain::topology::team::TOOLS.contains(&op) =>
+			{
+				ctx.operations.conduct(op, input, key).await
 			}
 			op if aidash_domain::tool::configurator::TOOLS.contains(&op) => {
 				ctx.operations.configure(op, input).await
@@ -1198,8 +1263,8 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "agent_discover",
 			contract: aidash_domain::tool::builtin_contract("agent_discover")
 				.expect("declared builtin"),
-			description: "Find local and federated agents by capability, skill, tag, language or model. Choose an exact node_id, entity id and version from these results.",
-			schema: json!({"type":"object","properties":{"capability":string,"language":string,"skill":string,"tag":string,"model":string,"query":string},"additionalProperties":false}),
+			description: "Find local and federated agents by query, capability, tag, language or model. Choose an exact node_id, entity id and version from these results.",
+			schema: json!({"type":"object","properties":{"capability":string,"language":string,"tag":string,"model":string,"query":string,"node":{"type":"string","description":"For a Conductor, scope this lookup to a full Node address. Omit to search the current Node."}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "task_create",
@@ -1261,8 +1326,8 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "attachment_copy",
 			contract: aidash_domain::tool::builtin_contract("attachment_copy")
 				.expect("declared builtin"),
-			description: "Copy a Thread Attachment into the Scratch Space if all readers can read the source. Provide a path relative to the Scratch Space root, or omit the path to use the attachment filename in the Thread folder.",
-			schema: json!({"type":"object","required":["id","idempotency_key"],"properties":{"id":string,"path":string,"idempotency_key":string},"additionalProperties":false}),
+			description: "Copy a Thread Attachment into the Scratch Space if all readers can read the source. Provide a path relative to the Scratch Space root, or omit the path to use the attachment filename in the Thread folder. Pass expected_sha256 to refuse a copy whose stored bytes do not match the digest the sender reported.",
+			schema: json!({"type":"object","required":["id","idempotency_key"],"properties":{"id":string,"path":string,"idempotency_key":string,"expected_sha256":{"type":"string","pattern":"^(sha256:)?[0-9a-fA-F]{64}$","description":"The SHA-256 digest the recipient expects. The copy fails on a mismatch."}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "workspace_wait",
@@ -1423,7 +1488,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			contract: aidash_domain::tool::builtin_contract("human_request")
 				.expect("declared builtin"),
 			description: "Ask the human for input and wait for a response. Approval requests do not grant permission until answered.",
-			schema: json!({"type":"object","required":["kind","prompt"],"properties":{"kind":{"enum":["QUESTION","APPROVAL_REQUIRED","CONFIRMATION","INFORMATION_REQUEST"]},"prompt":string},"additionalProperties":false}),
+			schema: json!({"type":"object","required":["kind","prompt"],"properties":{"kind":{"enum":["QUESTION","APPROVAL_REQUIRED","CONFIRMATION","INFORMATION_REQUEST"]},"prompt":string,"participant":{"type":"string","description":"The id of a person Participant in this Topology."}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "capability_search",
@@ -1464,18 +1529,56 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 	entries
 		.into_iter()
 		.chain(configurator::builtins())
+		.chain(conductor::builtins())
+		.chain(conductor::team_tools())
 		.map(|t| (t.name.to_owned(), t))
 		.collect()
 }
 
 pub mod agent_plugin;
 mod arguments;
+mod conductor;
 pub mod configurator;
 pub mod exposure;
+/// The person Participant a `human_request` names. `null` and a blank string
+/// count as omitted: strict structured outputs fill every optional property,
+/// so some models cannot leave `participant` out (#1482).
+fn named_participant(input: &Value) -> Result<Option<&str>> {
+	match input.get("participant") {
+		None | Some(Value::Null) => Ok(None),
+		Some(Value::String(participant)) if participant.trim().is_empty() => Ok(None),
+		Some(Value::String(participant)) => Ok(Some(participant)),
+		Some(_) => Err(Error::Invalid("Name a person Participant.".into())),
+	}
+}
+
 #[cfg(test)]
 mod tests;
 
 /// Validate a primitive elicitation form answer through the tool argument validator.
 pub fn validate_form_answer(schema: &Value, content: &Value) -> Result<()> {
 	validate_arguments(schema, content)
+}
+
+/// Check the optional `expected_sha256` of `attachment_copy` against the stored digest.
+///
+/// Omitted leaves the existing copy behaviour unchanged. Supplied, it must be the
+/// attachment's SHA-256 in hexadecimal, optionally prefixed with `sha256:`; a
+/// different digest is refused before anything is written.
+pub fn attachment_copy_digest(input: &Value, actual: &str) -> Result<()> {
+	let Some(expected) = input.get("expected_sha256").and_then(Value::as_str) else {
+		return Ok(());
+	};
+	let expected = expected.strip_prefix("sha256:").unwrap_or(expected);
+	if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+		return Err(Error::Invalid(
+			"expected_sha256 must be a SHA-256 digest in hexadecimal".into(),
+		));
+	}
+	if !actual.eq_ignore_ascii_case(expected) {
+		return Err(Error::Invalid(format!(
+			"ATTACHMENT_DIGEST_MISMATCH: the attachment is {actual}, not {expected}"
+		)));
+	}
+	Ok(())
 }

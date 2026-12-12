@@ -58,7 +58,11 @@ impl RunnerTransport for Runner {
 		}
 		if path.contains("/inputs/") {
 			if self.refuse_inputs {
-				return Err(Error::External("staging refused".into()));
+				return Err(Error::upstream(
+					crate::upstream::Service::Runner,
+					"call Runner",
+					"staging refused",
+				));
 			}
 			let data = STANDARD
 				.decode(body.unwrap()["data"].as_str().unwrap())
@@ -273,7 +277,7 @@ async fn an_operation_given_up_on_is_cancelled_and_acknowledged() {
 		.unwrap_err();
 
 	// Assert
-	assert!(matches!(&error, Error::External(_)), "{error:?}");
+	assert!(matches!(&error, Error::Upstream(_)), "{error:?}");
 	let calls = runner.calls();
 	let tail = &calls[calls.len() - 2..];
 	assert!(tail[0].ends_with("/cancel"), "{calls:?}");

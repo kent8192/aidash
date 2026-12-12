@@ -118,7 +118,7 @@ impl RealDispatchRepository for Repository {
 			"simulated fixtures must not dispatch real tools"
 		);
 		s.session.scenario["pending_approval"] = json!({"state":"pending"});
-		Err(Error::External("database unavailable".into()))
+		Err(Error::Internal("database unavailable".into()))
 	}
 }
 #[async_trait]
@@ -224,6 +224,7 @@ fn workbench_disclosure_approvals_name_the_actual_destination_without_a_run() {
 		("outbound", "https://example.com", "network.get")
 	);
 	assert!(result.resource.attributes.get("run_id").is_none());
+	assert!(!result.requires_approval);
 	let page = make(
 		aidash_domain::tool::providers::research_descriptor(
 			"aidash://local",
@@ -249,6 +250,7 @@ fn workbench_disclosure_approvals_name_the_actual_destination_without_a_run() {
 		("tool", "aidash.research.page.fetch", "tool.call_unapproved")
 	);
 	assert!(result.resource.attributes.get("thread_id").is_none());
+	assert!(!result.requires_approval);
 }
 #[async_trait]
 impl SandboxScope for Scope<'_> {
@@ -406,7 +408,11 @@ impl ModelProvider for Model {
 			return std::future::pending().await;
 		}
 		if self.failure {
-			return Err(Error::External("inference failed".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::ModelProvider,
+				"run inference",
+				"inference failed",
+			));
 		}
 		Ok(self
 			.responses
@@ -836,7 +842,11 @@ async fn completion_classifies_failure_from_durable_evidence(
 	let failure = if timeout {
 		Failure::TimedOut
 	} else {
-		Failure::Execution(Error::External("inference failed".into()))
+		Failure::Execution(Error::upstream(
+			crate::upstream::Service::ModelProvider,
+			"run inference",
+			"inference failed",
+		))
 	};
 	settle(
 		repository.as_ref(),

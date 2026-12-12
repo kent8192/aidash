@@ -92,5 +92,5 @@ fn integrity() -> Error {
 }
 
 fn io_error(error: std::io::Error) -> Error {
-	Error::External(error.to_string())
+	Error::Internal(error.to_string())
 }

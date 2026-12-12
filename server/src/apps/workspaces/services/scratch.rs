@@ -1,10 +1,15 @@
 //! Transactional, Tenant-authorized Scratch Space operations.
 use super::super::repositories::scratch::service_states;
 use super::super::{
-	repositories::scratch::{NativeScratchServices, ScratchAdapter, running_tasks_in_default},
+	repositories::scratch::{
+		NativeScratchServices, ScratchAdapter, duty_titles, running_tasks_in_default,
+		running_tasks_in_named,
+	},
 	serializers::scratch::{
-		ScratchClear, ScratchClearResult, ScratchCreate, ScratchLimits, ScratchSettingsUpdate,
-		ScratchView, SystemChangeRow, SystemChangeRun, SystemChangesPage,
+		ScratchCardDuty, ScratchClear, ScratchClearResult, ScratchCreate, ScratchDeleteQuery,
+		ScratchDuties, ScratchDutiesQuery, ScratchLimits, ScratchSettingsUpdate, ScratchThreadCard,
+		ScratchThreads, ScratchThreadsQuery, ScratchView, SystemChangeRow, SystemChangeRun,
+		SystemChangesPage,
 	},
 };
 use crate::{
@@ -22,20 +27,36 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// Duties on one page of `GET /api/scratch-spaces/{id}/duties` (#1377).
+const DUTY_PAGE: usize = 50;
+
 pub(crate) enum Operation {
 	Create(ScratchCreate),
 	Layers(Uuid),
 	SystemChanges(Uuid, Uuid),
 	ClearLayer(Uuid, Uuid),
+	DiscardLayer(Uuid, Uuid),
 	List(NodeName),
 	Limits(NodeName),
 	Read(Uuid),
+	Threads(Uuid, ScratchThreadsQuery),
+	Duties(Uuid, ScratchDutiesQuery),
 	Settings(Uuid, ScratchSettingsUpdate),
 	AddMember(Uuid, String),
 	RemoveMember(Uuid, String),
 	Clear(Uuid, ScratchClear),
 	ClearThread(Uuid),
-	Delete(Uuid),
+	Delete(Uuid, ScratchDeleteQuery),
+}
+
+/// Whether the person administers the Scratch Space: its creator, or an
+/// administrator of the node for the node's default one (#1402 decision 8).
+async fn administers(scope: &mut dyn ScratchScope, space: &ScratchSpace) -> bool {
+	if space.is_default {
+		scope.require_node_admin(&space.node).await.is_ok()
+	} else {
+		space.creator == scope.person()
+	}
 }
 
 pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
@@ -49,6 +70,8 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 			| Operation::SystemChanges(_, _)
 			| Operation::List(_)
 			| Operation::Read(_)
+			| Operation::Threads(_, _)
+			| Operation::Duties(_, _)
 			| Operation::Limits(_)
 	);
 	let result: Result<Value> = async {
@@ -104,12 +127,115 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				serde_json::to_value(ScratchLimits {
 					ceilings,
 					tenant_hosts,
+					cluster_free_bytes:
+						crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
+							&f.store,
+						)
+						.await,
 				})?
 			}
 			Operation::Read(id) => {
 				let space = app::read(&mut scope, id, now).await?;
 				let states = service_states(&f.store, scope.access, &space).await?;
 				serde_json::to_value(ScratchView::new(space, states))?
+			}
+			Operation::Threads(id, query) => {
+				let space = app::read(&mut scope, id, now).await?;
+				let threads = if space.is_default {
+					ScratchThreads {
+						node_default: true,
+						cards: Vec::new(),
+						next_cursor: None,
+						total: 0,
+						running_tasks: Vec::new(),
+					}
+				} else {
+					let (cards, next_cursor) = super::super::repositories::kanban::space_cards(
+						scope.access,
+						&space.node,
+						space.id,
+						query.before,
+					)
+					.await?;
+					// The total and the running Tasks serve the confirmations,
+					// which read them from the first page only; later pages skip
+					// the whole-space scans.
+					let first_page = query.before.is_none();
+					let total = if first_page {
+						super::super::repositories::kanban::space_card_total(
+							scope.access,
+							&space.node,
+							space.id,
+						)
+						.await?
+					} else {
+						0
+					};
+					let running_tasks = if first_page {
+						running_tasks_in_named(scope.access, &space).await?
+					} else {
+						Vec::new()
+					};
+					let duties: Vec<Uuid> = cards.iter().filter_map(|(_, duty)| *duty).collect();
+					// Several Cards of one Duty share its title.
+					let titles = duty_titles(scope.access, &duties).await?;
+					ScratchThreads {
+						node_default: false,
+						cards: cards
+							.into_iter()
+							.map(|(card, duty)| ScratchThreadCard {
+								card,
+								duty: duty.and_then(|id| {
+									titles.get(&id).map(|title| ScratchCardDuty {
+										id,
+										title: title.clone(),
+									})
+								}),
+							})
+							.collect(),
+						next_cursor,
+						total,
+						running_tasks,
+					}
+				};
+				serde_json::to_value(threads)?
+			}
+			Operation::Duties(id, query) => {
+				let space = app::read(&mut scope, id, now).await?;
+				let duties = if space.is_default {
+					Vec::new()
+				} else {
+					super::duties::of_scratch_space(scope.access, f, id, now).await?
+				};
+				let total = i64::try_from(duties.len()).unwrap_or(i64::MAX);
+				let start = match query.after {
+					Some(after) => duties
+						.iter()
+						.position(|duty| duty.id == after)
+						.map_or(duties.len(), |index| index + 1),
+					None => 0,
+				};
+				let page: Vec<ScratchCardDuty> = duties
+					.into_iter()
+					.skip(start)
+					.take(DUTY_PAGE + 1)
+					.map(|duty| ScratchCardDuty {
+						id: duty.id,
+						title: duty.definition.title,
+					})
+					.collect();
+				let (page, next_cursor) = if page.len() > DUTY_PAGE {
+					let page: Vec<_> = page.into_iter().take(DUTY_PAGE).collect();
+					let last = page.last().map(|duty| duty.id);
+					(page, last)
+				} else {
+					(page, None)
+				};
+				serde_json::to_value(ScratchDuties {
+					duties: page,
+					next_cursor,
+					total,
+				})?
 			}
 			Operation::Settings(id, value) => {
 				app::update_settings(&mut scope, id, now, value.revision, value.settings).await?;
@@ -128,7 +254,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				let running_tasks = if space.is_default {
 					running_tasks_in_default(scope.access, &space).await?
 				} else {
-					Vec::new()
+					running_tasks_in_named(scope.access, &space).await?
 				};
 				let sent = if let Some(confirmed) = input.confirmed_tasks {
 					if confirmed != running_tasks {
@@ -147,12 +273,14 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				})?
 			}
 			Operation::Layers(id) => {
-				app::read(&mut scope, id, now).await?;
+				let space = app::read(&mut scope, id, now).await?;
+				let administrator = administers(&mut scope, &space).await;
 				serde_json::to_value(
 					crate::apps::execution::repositories::task_pods::inspection::list(
 						&f.store,
 						scope.access,
 						id,
+						administrator,
 					)
 					.await?,
 				)?
@@ -180,12 +308,52 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				.await?;
 				json!({"sent":true})
 			}
+			Operation::DiscardLayer(id, layer) => {
+				let space = app::read(&mut scope, id, now).await?;
+				let administrator = administers(&mut scope, &space).await;
+				crate::apps::execution::repositories::task_pods::unsaved::discard(
+					&f.store,
+					scope.access,
+					id,
+					layer,
+					administrator,
+				)
+				.await?;
+				json!({"sent":true})
+			}
 			Operation::ClearThread(thread) => {
 				super::super::repositories::scratch::request_thread_wipe(scope.access, thread)
 					.await?;
 				json!({"sent":true})
 			}
-			Operation::Delete(id) => {
+			Operation::Delete(id, input) => {
+				// Deleting stops every Thread in the space, so the person names
+				// the running Tasks they can see, as clearing it does (#724).
+				let space = app::read(&mut scope, id, now).await?;
+				// Only the creator may delete; tell anyone else so before
+				// asking them to confirm Tasks. `app::delete` checks again
+				// under the row lock.
+				if space.is_default || space.creator != scope.person() {
+					return Err(Error::Forbidden);
+				}
+				let running = running_tasks_in_named(scope.access, &space).await?;
+				let confirmed = input
+					.confirmed_tasks
+					.as_deref()
+					.unwrap_or_default()
+					.split(',')
+					.map(str::trim)
+					.filter(|task| !task.is_empty())
+					.map(|task| {
+						Uuid::parse_str(task)
+							.map_err(|_| Error::Invalid("confirmed_tasks: not a Task id".into()))
+					})
+					.collect::<Result<Vec<_>>>()?;
+				if confirmed != running {
+					return Err(Error::Conflict(
+						"Tasks are running in this Scratch Space; confirm them again".into(),
+					));
+				}
 				app::delete(&mut scope, id, now).await?;
 				json!({"sent":true})
 			}
@@ -362,21 +530,27 @@ pub(crate) async fn changes(
 	}
 	authorize_generation(f, &identity, id, page.generation).await?;
 	// Resolve names after the page is fixed, so the cursor stays stable.
-	let mut resolved: BTreeMap<Uuid, Option<String>> = BTreeMap::new();
-	for run in names {
-		if let Ok(scope) = f.store.run_tenancy(run).await
-			&& let Ok(record) = f.store.run(&scope, run).await
-		{
-			let name = match f.store.task(&scope, record.task_id).await {
-				Ok(task) if !task.title.trim().is_empty() => Some(task.title),
-				_ => Some(format!("{}@{}", record.agent_id, record.agent_version)),
-			};
-			resolved.insert(run, name);
+	let mut resolved = BTreeMap::new();
+	if !names.is_empty() {
+		let tenancy = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
+		let mut access = Access::begin(&f.store, &identity).await?;
+		for run in names {
+			if let Ok(record) = f.store.run(&tenancy, run).await
+				&& let Ok(task) = access.task_read(record.task_id).await
+			{
+				let name = if task.title.trim().is_empty() {
+					format!("{}@{}", record.agent_id, record.agent_version)
+				} else {
+					task.title
+				};
+				resolved.insert(run, name);
+			}
 		}
+		access.finish(Ok(())).await?;
 	}
 	for row in &mut rows {
 		for run in &mut row.runs {
-			run.name = resolved.get(&run.id).cloned().flatten();
+			run.name = resolved.get(&run.id).cloned();
 		}
 	}
 	Ok(SystemChangesPage {

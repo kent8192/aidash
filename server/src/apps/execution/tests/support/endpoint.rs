@@ -18,6 +18,17 @@ use reinhardt::test::{APIClient, TestResponse};
 use rstest::fixture;
 use serde_json::{Value, json};
 pub use settings::settings_for;
+
+/// The same budget `fixtures.rs` raises: a target that composes endpoints
+/// without it would still answer 504 on a loaded runner instead of the
+/// request's own result.
+#[ctor::ctor]
+fn relax_the_endpoint_request_budget() {
+	// Sound because this runs before `main`, so no other thread reads it yet.
+	unsafe { std::env::set_var("AIDASH_HTTP_TIMEOUT_SECONDS", "300") };
+	// A covered build runs slower, so give a Home command the same room.
+	unsafe { std::env::set_var("AIDASH_FEDERATION_HOME_TIMEOUT_SECONDS", "120") };
+}
 use std::sync::Arc;
 #[allow(unused_imports)] // Only suites that create Tenants under fixed names use these.
 pub use tenant_roots::{
@@ -188,9 +199,20 @@ pub fn assert_json_rejection(response: TestResponse, status: u16) {
 
 #[allow(dead_code)] // Used by thread-oriented endpoint suites.
 pub async fn thread(client: &APIClient, title: &str) -> Value {
+	node_thread(client, "endpoint", title).await
+}
+
+#[allow(dead_code)]
+pub async fn node_thread(client: &APIClient, tenant: &str, title: &str) -> Value {
+	let node = aidash_domain::nodes::NodeName::derived(tenant);
 	assert_json(
 		client
-			.post("/api/threads", &json!({"title": title}), "json")
+			.post(
+				"/api/threads",
+				&json!({"title":title,"request":title,"target_kind":"node",
+				"target":{"id":node,"version":"1"}}),
+				"json",
+			)
 			.await
 			.unwrap(),
 		200,

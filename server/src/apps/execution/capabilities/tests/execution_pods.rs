@@ -136,7 +136,7 @@ fn pod(
 	#[with(endpoint.clone(), pod_storage.clone())]
 	_runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|router|router),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|router|router),_runtime.clone())]
 	application: common::ApplicationFuture,
 ) -> PodFuture {
 	async move {
@@ -166,33 +166,21 @@ fn pod(
 		entry.version = "1.1.0".into();
 		entry.binding_normalization = None;
 		entry.config["remove_default"] = json!([]);
-		let offered: Vec<aidash_server::registry::Entry> = f
-			.registry
-			.list(
-				&tenant,
-				&aidash_server::registry::Search {
-					kind: Some("bundle".into()),
-					..Default::default()
-				},
-			)
-			.await
-			.unwrap()
-			.into_iter()
-			.filter(|bundle| bundle.tags.iter().any(|tag| tag == "sandboxed"))
-			.collect();
+		let validation = aidash_server::bootstrap::registry_validation_for(&f.store);
+		let offered: Vec<_> = aidash_application::registry::system::packages::offered(
+			&validation,
+			&validation,
+			f.config.deployment.as_str(),
+		)
+		.unwrap()
+		.into_iter()
+		.filter(|group| group.bundle.tags.iter().any(|tag| tag == "sandboxed"))
+		.collect();
 		assert!(!offered.is_empty(), "the Deployment offers sandboxed bundles");
 		let approvals: Vec<Value> = offered
 			.iter()
-			.flat_map(|bundle| {
-				std::iter::once(json!({"id":bundle.id,"version":bundle.version})).chain(
-					bundle.config["members"]
-						.as_array()
-						.unwrap()
-						.iter()
-						.map(|member| json!({"id":member["id"],"version":member["version"]})),
-				)
-			})
-			.map(|entry| json!({"entry":entry,"enabled":true,"expected_revision":0,"scope":"node"}))
+			.flat_map(|group| std::iter::once(&group.bundle).chain(&group.operations))
+			.map(|entry| json!({"entry":{"id":entry.id,"version":entry.version},"enabled":true,"expected_revision":0,"scope":"node"}))
 			.collect();
 		let (status, approved) = request(
 			&app,
@@ -203,7 +191,7 @@ fn pod(
 		)
 		.await;
 		assert_eq!(status, 200, "{approved}");
-		entry.config["bindings"] = json!(offered.iter().map(|bundle| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":bundle.id,"version":bundle.version},"narrow":{}})).collect::<Vec<_>>());
+		entry.config["bindings"] = json!(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{}})).collect::<Vec<_>>());
 		let (status, response) = request(&app, &token, "POST", "/api/registry", json!(entry)).await;
 		assert_eq!(status, 200, "{response}");
 		let (status, response) = request(
@@ -248,6 +236,20 @@ impl CapabilityWorker {
 				receiver,
 			)),
 		}
+	}
+}
+
+impl CapabilityWorker {
+	/// Stop the worker and wait for a pass already in flight. Aborting instead
+	/// lets that pass finish concurrently with the next one, which can re-admit
+	/// the Pod under a new generation and make an in-flight command uncertain.
+	async fn stop(mut self) {
+		let _ = self.stop.send(true);
+		let handle = std::mem::replace(
+			&mut self.handle,
+			tokio::spawn(async { Ok::<(), aidash_server::Error>(()) }),
+		);
+		let _ = handle.await;
 	}
 }
 
@@ -424,3 +426,5 @@ mod python;
 mod revocation;
 #[path = "execution_pods/stdio.rs"]
 mod stdio;
+#[path = "execution_pods/task_layers.rs"]
+mod task_layers;

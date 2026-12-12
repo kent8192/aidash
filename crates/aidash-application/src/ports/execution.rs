@@ -129,8 +129,46 @@ pub enum InferenceInterruption {
 	Superseded,
 }
 
+/// Work Queue progress of one Task Plan Task.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QueueProgress {
+	pub done: u32,
+	pub running: u32,
+	pub left: u32,
+}
+
+/// What one Task Plan Task is doing and for how long (#1418 decision 6).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PlanTaskActivity {
+	pub task: String,
+	/// `ready`, `running`, `stopping`, `stopped`, `finished` or `failed`.
+	pub execution: String,
+	pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+	pub started_seconds_ago: Option<i64>,
+	pub last_change_at: Option<chrono::DateTime<chrono::Utc>>,
+	pub last_change_seconds_ago: Option<i64>,
+	pub queue: Option<QueueProgress>,
+}
+
+/// A Conductor's Task Plan as the wait logic and the wake results read it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PlanActivity {
+	pub now: chrono::DateTime<chrono::Utc>,
+	/// Tasks the Conductor waits on: member Tasks of Running or Stopping plan Tasks,
+	/// without Work Queue item Tasks.
+	pub wait_tasks: Vec<Uuid>,
+	/// Plan Tasks that are Ready with all dependencies met.
+	pub not_started: Vec<String>,
+	pub tasks: Vec<PlanTaskActivity>,
+}
+
 #[async_trait]
 pub trait ExecutionStore: Send + Sync {
+	/// The Task Plan activity of a Conductor Run; `None` when the Run is no
+	/// Conductor with a Task Plan.
+	async fn task_plan_activity(&self, _run: &Run) -> Result<Option<PlanActivity>> {
+		Ok(None)
+	}
 	/// Thread task changes after the Run's durable cursor, in generation order.
 	async fn workspace_events(&self, run: &Run, after: i64) -> Result<ThreadEvents>;
 	/// Number of locally created or delegated Tasks that remain unfinished.
@@ -334,7 +372,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// Atomically persists typed refusal state and removes only this attempt's STARTED row.
 	async fn connection_refused(&self, run: &Run, token: Uuid, key: &str) -> Result<()> {
 		let _ = (run, token, key);
-		Err(crate::Error::External(
+		Err(crate::Error::Unavailable(
 			"connection refusal checkpoint is unavailable".into(),
 		))
 	}
@@ -520,6 +558,10 @@ pub trait ExecutionHome: Send + Sync {
 		verdict: &aidash_domain::goal::VerdictRecord,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		Ok(verdict.clone())
+	}
+	/// The visible completion message from an Entry Point the Conductor started.
+	async fn handoff_answer(&self, _task: Uuid) -> Result<Option<String>> {
+		Ok(None)
 	}
 	async fn child_summary(&self, parent: Uuid) -> Result<ChildTaskSummary>;
 	/// Complete the Task, abandoning `abandon` in the same transaction: the

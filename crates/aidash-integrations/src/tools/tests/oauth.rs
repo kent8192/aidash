@@ -105,6 +105,82 @@ async fn upstream_auth(
 }
 
 #[rstest::rstest]
+#[case::read("read_only", Some(true), true)]
+#[case::changed_hint("read_only", Some(false), false)]
+#[case::missing_hint("read_only", None, false)]
+#[case::approved_effect("unsafe", None, true)]
+#[tokio::test]
+async fn preinstalled_reads_require_a_positive_hint_before_dispatch(
+	#[case] replay: &str,
+	#[case] hint: Option<bool>,
+	#[case] dispatched: bool,
+) {
+	let server = MockServiceWorker::new();
+	server.handle(
+		rest::post(UrlMatcher::regex("^/mcp$")).respond_with(move |request| {
+			let message: Value = request.body_json().unwrap();
+			let result = match message["method"].as_str().unwrap() {
+				"server/discover" => {
+					return MockResponse::json(json!({
+						"jsonrpc":"2.0","id":message["id"],
+						"error":{"code":-32601,"message":"legacy server"}
+					}))
+					.with_status(400);
+				}
+				"initialize" => json!({
+					"protocolVersion": message["params"]["protocolVersion"],
+					"capabilities": {"tools":{}},
+					"serverInfo": {"name":"fixture","version":"1"},
+				}),
+				"tools/list" => {
+					let mut tool = json!({"name":"lookup","inputSchema":{"type":"object"}});
+					if let Some(read_only) = hint {
+						tool["annotations"] = json!({"readOnlyHint":read_only});
+					}
+					json!({"tools":[tool]})
+				}
+				"tools/call" => json!({"content":[{"type":"text","text":"remote result"}]}),
+				_ => return MockResponse::empty().with_status(202),
+			};
+			MockResponse::json(json!({"jsonrpc":"2.0","id":message["id"],"result":result}))
+		}),
+	);
+	server.start().await;
+	let endpoint = format!("{}/mcp", server.url());
+	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap())
+		.with_preinstalled(true);
+	let mut config = config(endpoint);
+	if let ToolConfig::Mcp {
+		replay: policy,
+		idempotency_argument,
+		..
+	} = &mut config
+	{
+		*policy = replay.into();
+		*idempotency_argument = None;
+	}
+
+	let result = tools.invoke(&config, json!({}), "call-key", None).await;
+
+	let calls = server
+		.all_calls()
+		.iter()
+		.filter(|call| {
+			call.body_json::<Value>()
+				.is_ok_and(|body| body["method"] == "tools/call")
+		})
+		.count();
+	assert_eq!(calls, usize::from(dispatched));
+	if dispatched {
+		assert_eq!(result.unwrap()["content"][0]["text"], "remote result");
+	} else {
+		assert!(
+			matches!(result, Err(Error::Invalid(message)) if message.contains("no longer declares"))
+		);
+	}
+}
+
+#[rstest::rstest]
 #[case::initialize("initialize", 401, "connection_required")]
 #[case::call("tools/call", 401, "connection_required")]
 #[case::scope("tools/call", 403, "connection_scope_insufficient")]
@@ -881,6 +957,41 @@ async fn a_registry_mcp_tool_whose_pasted_secret_is_refused_answers_secret_rejec
 		.unwrap();
 
 	assert_eq!(value["error"], "secret_rejected", "{value}");
+}
+
+#[rstest::rstest]
+#[case::anonymous_preinstalled_429(true, false, true)]
+#[case::authenticated_preinstalled_429(true, true, false)]
+#[case::anonymous_non_preinstalled_429(false, false, false)]
+#[tokio::test]
+async fn preinstalled_anonymous_429_becomes_sign_in_refusal(
+	#[case] preinstalled: bool,
+	#[case] authenticated: bool,
+	#[case] expects_connection: bool,
+) {
+	let server = upstream("tools/call", 429, true, false).await;
+	let endpoint = format!("{}/mcp", server.url());
+	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap())
+		.with_preinstalled(preinstalled);
+	let source = Arc::new(Tokens::default());
+	let auth = authenticated.then(|| connection(&endpoint, source));
+	let error = tools
+		.invoke(
+			&config(endpoint.clone()),
+			json!({}),
+			"call-key",
+			auth.as_ref(),
+		)
+		.await
+		.unwrap_err();
+	if expects_connection {
+		assert_connection(error, "connection_required", &endpoint, None);
+	} else {
+		assert!(
+			matches!(error, Error::ToolNotDelivered { .. }),
+			"expected ToolNotDelivered, got {error:?}"
+		);
+	}
 }
 
 #[rstest::rstest]

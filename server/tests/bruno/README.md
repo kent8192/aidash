@@ -75,16 +75,13 @@ it never launches a command, connects to a service or inspects application sourc
 From the workspace root, using your own saved paths:
 
 ```bash
-python3 scripts/export-bruno-catalog.py \
-  --showurls notes/bruno-native-showurls.txt \
-  --openapi notes/bruno-native-openapi.json \
-  --metadata server/tests/bruno/contracts.json \
-  --output server/tests/bruno/contracts.json
+scripts/regenerate-bruno-catalog.sh notes/bruno-native-showurls.txt notes/bruno-native-openapi.json
 ```
 
-Use `--check server/tests/bruno/contracts.json` instead of `--output ...` to
-compare JSON structure without writing; repository formatting may compact arrays,
-but value types and array order still have to match. Both native inputs are mandatory. The reviewed catalog
+The script exports the catalog and formats it with the repository's Trunk configuration.
+For a read-only structural comparison, run the Python exporter with the same
+`--showurls`, `--openapi` and `--metadata` inputs and `--check server/tests/bruno/contracts.json`.
+Both native inputs are mandatory. The reviewed catalog
 supplies legacy names/source dispatch metadata, not route inclusion or payload
 schemas. The adapter recognizes eight explicitly reviewed Node/receiving-key
 additions; another unannotated operation is an error requiring review. It also

@@ -654,7 +654,7 @@ impl TenantAdministrator {
 			let mut decisions = vec![];
 			for (id, subject) in candidates {
 				if mapped.contains(id)
-					|| aidash_domain::identity::tenant_administration::is_configurator_subject(id)
+					|| aidash_domain::identity::tenant_administration::is_builtin_agent_subject(id)
 				{
 					continue;
 				}

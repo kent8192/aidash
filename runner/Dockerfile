@@ -12,7 +12,7 @@ ARG UV_SHA256_ARM64=9041c73c99fdc5892cf128140beb354eca9231d502068cc36e6cb53a8e59
 # carries the CJK character maps those pages need.
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl git xz-utils poppler-utils poppler-data libreoffice-writer libreoffice-impress libreoffice-calc python3-uno fonts-liberation fonts-noto-cjk; \
+    apt-get install -y --no-install-recommends ca-certificates curl git xz-utils poppler-utils poppler-data libreoffice-writer libreoffice-impress libreoffice-calc python3-uno fonts-liberation fonts-noto-cjk fonts-dejavu-core; \
     case "${TARGETARCH}" in \
         amd64) node_arch=x64; node_sha="${NODE_SHA256_AMD64}"; uv_arch=x86_64; uv_sha="${UV_SHA256_AMD64}" ;; \
         arm64) node_arch=arm64; node_sha="${NODE_SHA256_ARM64}"; uv_arch=aarch64; uv_sha="${UV_SHA256_ARM64}" ;; \
@@ -66,7 +66,7 @@ RUN set -eux; \
     tar -xzf /tmp/anthropic-office-skills.tar.gz -C 6e83444ffacecd38b93d1be8381967de84a427f6; \
     rm /tmp/anthropic-office-skills.tar.gz
 COPY browser/ctl.py browser/session.py browser/proxy.py browser/tokens.py browser/tabs.py browser/state.mjs /opt/aidash/browser/
-COPY sandbox.py collector.py kernel.py journal_access.py python_cells.py probe.py extract.py render.py render_office.py install.py overlay.py /opt/aidash/
+COPY sandbox.py collector.py kernel.py journal_access.py python_cells.py probe.py extract.py documents.py render.py render_office.py install.py overlay.py /opt/aidash/
 WORKDIR /work
 USER 10000:10000
 ENTRYPOINT ["python", "-I", "/opt/aidash/sandbox.py"]

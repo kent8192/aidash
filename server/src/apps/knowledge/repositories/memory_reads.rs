@@ -1,6 +1,10 @@
 //! Canonical source revisions are independent of disposable search generations.
 use super::{access::Lease, bindings, units};
 use crate::{Error, Result, database::native};
+use aidash_application::{
+	authorization::visibility::provenance::ReadBlock,
+	ports::authorization::visibility::provenance::MemoryCause,
+};
 use aidash_domain::{
 	RunMetadata,
 	memory::{Bank, Evidence, SourceFilter, Unit, UserRole},
@@ -17,12 +21,16 @@ use uuid::Uuid;
 pub struct ReadSources {
 	pub(super) bank: Bank,
 	pub(super) evidence: Vec<Evidence>,
+	/// Old flattened snapshots did not record unsourced supporting Units.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	unsourced_support: Option<bool>,
 }
 
 async fn source_references(lease: &mut Lease<'_>, unit: &Unit, cap: usize) -> Result<ReadSources> {
 	let mut pending = unit.content.evidence.clone();
 	let mut seen = std::collections::BTreeSet::new();
 	let mut evidence = Vec::new();
+	let mut unsourced_support = false;
 	while let Some(source) = pending.pop() {
 		if !seen.insert(source.clone()) {
 			continue;
@@ -39,6 +47,7 @@ async fn source_references(lease: &mut Lease<'_>, unit: &Unit, cap: usize) -> Re
 			if source.revision != revision {
 				return Err(Error::Conflict("memory support revision changed".into()));
 			}
+			unsourced_support |= source.content.evidence.is_empty();
 			pending.extend(source.content.evidence);
 		} else {
 			evidence.push(source);
@@ -47,6 +56,7 @@ async fn source_references(lease: &mut Lease<'_>, unit: &Unit, cap: usize) -> Re
 	Ok(ReadSources {
 		bank: unit.bank.clone(),
 		evidence,
+		unsourced_support: Some(unsourced_support),
 	})
 }
 
@@ -263,8 +273,13 @@ pub(super) async fn matches_filter(
 				}
 			}
 			Evidence::HumanResponse { id, run_id, .. } => {
-				let (record, text) =
-					super::learning::human_response(lease, unit.bank.thread, id).await?;
+				let (record, text) = super::learning::human_response(
+					lease,
+					unit.bank.thread,
+					id,
+					units::RunVisibility::Disclosure,
+				)
+				.await?;
 				runs.insert(run_id);
 				if filter.role.is_none_or(|role| role == UserRole::Author)
 					&& filter.user.as_deref() == record.answered_by.as_deref()
@@ -578,34 +593,43 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 	for read in reads {
 		let revision: i64 = read.try_get("revision")?;
 		let references: Option<ReadSources> = read.try_get("source_references")?;
-		let Some(unit) = units::load(lease, read.try_get("unit_id")?, false).await? else {
+		let id = read.try_get("unit_id")?;
+		let Some(unit) = units::load(lease, id, false).await? else {
 			if builtin {
 				if let Some(references) = references {
-					check_retained_bank(lease, &binding.bank, &references.bank).await?;
+					check_retained_bank(
+						lease,
+						&binding.bank,
+						&references.bank,
+						&references.evidence,
+					)
+					.await?;
 					evidence
 						.entry(references.bank.thread)
 						.or_default()
 						.extend(references.evidence);
+				} else {
+					check_historical_bank(lease, &binding.bank, id, revision).await?;
 				}
 				continue;
 			}
 			return Err(Error::Forbidden);
 		};
-		if builtin && (!unit.visible() || unit.revision != revision) {
-			// A changed Unit is not revalidated, but authority over another
-			// Thread's Unit still is.
-			if unit.bank != binding.bank {
-				if !foreign_read_allowed(
-					lease,
-					&unit,
-					&metadata,
-					&binding.bank.tenant,
-					policy.bounds.max_graph_visits,
-				)
-				.await?
-				{
-					return Err(Error::Forbidden);
-				}
+		if builtin {
+			// The requester and audience are rechecked for every read Unit
+			// (#1274); a Node's shared bank is one audience (ADR 0196).
+			if !read_allowed(
+				lease,
+				&unit,
+				&metadata,
+				&binding.bank.tenant,
+				policy.bounds.max_graph_visits,
+			)
+			.await?
+			{
+				return Err(Error::Forbidden);
+			}
+			if unit.bank.thread != metadata.thread_id || unit.bank != binding.bank {
 				units::authorize(lease, &unit.bank, "memory.read").await?;
 			}
 		}
@@ -646,9 +670,7 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 		)
 		.await
 		{
-			Err(Error::Invalid(message))
-				if message == "memory evidence traversal exceeds its bound" =>
-			{
+			Err(Error::Invalid(message)) if message == units::TRAVERSAL_BOUND => {
 				return Err(Error::Conflict(
 					"Run memory read journal exceeds its provenance bound".into(),
 				));
@@ -659,47 +681,118 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 	Ok(())
 }
 
-async fn check_retained_bank(lease: &mut Lease<'_>, bound: &Bank, source: &Bank) -> Result<()> {
+/// Read journals predating source snapshots may have outlived the current
+/// Unit. Recover only the original bank identity from its recorded revision.
+async fn check_historical_bank(
+	lease: &mut Lease<'_>,
+	bound: &Bank,
+	id: Uuid,
+	revision: i64,
+) -> Result<()> {
+	let bank = historical_sources(lease, &bound.tenant, id, revision)
+		.await?
+		.bank;
+	check_retained_bank(lease, bound, &bank, &[]).await
+}
+
+/// Source evidence retained with the selected revision, for older read journals.
+async fn historical_sources(
+	lease: &mut Lease<'_>,
+	tenant: &str,
+	id: Uuid,
+	revision: i64,
+) -> Result<ReadSources> {
+	let row = native::query(
+		&Query::select()
+			.columns(
+				["home", "tenant", "thread_id", "participant_id"]
+					.map(|name| (Alias::new("memory_banks"), Alias::new(name))),
+			)
+			.column(("memory_history", "evidence"))
+			.from(Alias::new("memory_history"))
+			.inner_join(
+				Alias::new("memory_banks"),
+				Expr::col(("memory_history", "bank_id")).equals(("memory_banks", "id")),
+			)
+			.and_where(Expr::col(("memory_history", "unit_id")).eq(Expr::value(id)))
+			.and_where(Expr::col(("memory_history", "revision")).eq(revision))
+			.and_where(Expr::col(("memory_banks", "tenant")).eq(tenant))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **lease.tx())
+	.await?
+	.ok_or(Error::Forbidden)?;
+	Ok(ReadSources {
+		bank: Bank {
+			home: row.try_get("home")?,
+			tenant: row.try_get("tenant")?,
+			thread: row.try_get("thread_id")?,
+			participant: row.try_get("participant_id")?,
+		},
+		evidence: row.try_get("evidence")?,
+		unsourced_support: Some(false),
+	})
+}
+/// `evidence` is the read's retained source leaves. Sources outside every
+/// Thread (Drive files) need no read of a Node's shared bank's Thread (see
+/// `sharing::Reader`).
+async fn check_retained_bank(
+	lease: &mut Lease<'_>,
+	bound: &Bank,
+	source: &Bank,
+	evidence: &[Evidence],
+) -> Result<()> {
 	if bound.tenant != source.tenant {
 		return Err(Error::Forbidden);
 	}
-	if source.home != bound.home {
-		if !super::sharing::can_read_published_node(lease, source, &bound.home, &bound.tenant)
-			.await?
+	if !super::sharing::may_read(lease, bound.thread, source).await? {
+		let threadless = !evidence.is_empty() && evidence.iter().all(Evidence::threadless);
+		if !threadless
+			|| source.thread == bound.thread
+			|| !super::sharing::can_read_published_node(lease, source, &bound.home, &bound.tenant)
+				.await?
 		{
 			return Err(Error::Forbidden);
 		}
-	} else if source.thread != bound.thread
-		&& source.participant.is_some()
-		&& super::sharing::get(&mut **lease.tx(), &source.tenant)
+		return units::authorize(lease, source, "memory.read").await;
+	}
+	// Another Thread's bank is a Node's shared bank (ADR 0196), or any bank
+	// while the Tenant shares memory per Agent.
+	let shared = source.thread == bound.thread
+		|| super::sharing::can_read_published_node(lease, source, &bound.home, &bound.tenant)
 			.await?
-			.0 != aidash_domain::memory::SharingScope::TenantAgent
-	{
+		|| super::sharing::get(&mut **lease.tx(), &source.tenant)
+			.await?
+			.0 == aidash_domain::memory::SharingScope::TenantAgent;
+	if !shared {
 		return Err(Error::Forbidden);
 	}
 	units::authorize(lease, source, "memory.read").await
 }
 
-/// Recheck the original bank relationship. The caller also rechecks the
-/// current source and `memory.read` authority.
-async fn foreign_read_allowed(
+/// Recheck the requester and the recorded ownership boundary on replay,
+/// including Runs that execute without a credential. A Node's shared bank,
+/// also one of another Node the Run's identity may use, is an audience of its
+/// own (ADR 0196). The caller also rechecks the current source and
+/// `memory.read` authority.
+async fn read_allowed(
 	lease: &mut Lease<'_>,
 	unit: &Unit,
 	run: &RunMetadata,
 	tenant: &str,
 	max_visits: usize,
 ) -> Result<bool> {
-	if unit.bank.home != run.home_node || unit.bank.participant.is_none() {
-		return super::sharing::can_read_published_node(lease, &unit.bank, &run.home_node, tenant)
-			.await;
+	if unit.bank.tenant != tenant {
+		return Ok(false);
 	}
-	Ok(unit.bank.tenant == tenant
-		&& super::sharing::get(&mut **lease.tx(), &unit.bank.tenant)
-			.await?
-			.0 == aidash_domain::memory::SharingScope::TenantAgent
-		&& super::sharing::agent_unit(lease, unit, &run.agent_id, max_visits).await?)
+	match super::sharing::require_unit_in(lease, unit, run, max_visits, true).await {
+		Ok(()) => Ok(true),
+		Err(Error::Forbidden) => Ok(false),
+		Err(error) => Err(error),
+	}
 }
 
+#[cfg(test)]
 pub(crate) async fn visible(lease: &mut Lease<'_>, run_id: Uuid) -> Result<bool> {
 	Ok(invalidity(lease, run_id).await?.is_none())
 }
@@ -732,7 +825,33 @@ pub(crate) async fn has_reads(
 /// a failure: the Run already holds what it read, and Run-start hydration drops
 /// that Unit from later inferences. Lost authority still fails, and so does a
 /// withdrawn source behind a read Unit, such as revoked or expired Research.
+///
+/// This judges the Run's own recall by the recall rule; [`walk_invalidity`] is the read walk's.
 pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Failure>> {
+	own_invalidity(lease, run_id).await
+}
+
+/// The reader comes from the authenticated execution lease. A producer can be
+/// the root of a nested walk, so the traversal's root does not identify its reader.
+pub(crate) async fn walk_invalidity(
+	lease: &mut Lease<'_>,
+	run_id: Uuid,
+) -> Result<Option<Failure>> {
+	let consumer = lease.access().is_some_and(|access| {
+		access.memory_cause = None;
+		access.read_run != Some(run_id)
+	});
+	if consumer && let Some(failure) = consumer_invalidity(lease, run_id).await? {
+		return Ok(failure);
+	}
+	own_invalidity(lease, run_id).await
+}
+
+pub(crate) async fn walk_visible(lease: &mut Lease<'_>, run_id: Uuid) -> Result<bool> {
+	Ok(walk_invalidity(lease, run_id).await?.is_none())
+}
+
+async fn own_invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Failure>> {
 	// Error kinds of the shared helpers: `Conflict` reports a changed or removed
 	// source, `Forbidden` lost authority.
 	let source = |error: Error| match error {
@@ -811,30 +930,9 @@ pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Op
 	// The journal spans the whole Run. Each bounded page still validates every
 	// delivered revision; accumulated dependencies must never be sampled away.
 	let page_size = policy.bounds.max_graph_visits.min(256) as u64;
-	let mut cursor: Option<(Uuid, i64)> = None;
+	let mut cursor = None;
 	loop {
-		let mut query = Query::select();
-		query
-			.columns(["unit_id", "revision", "source_references"].map(Alias::new))
-			.from(Alias::new("memory_run_reads"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
-			.order_by(Alias::new("unit_id"), Order::Asc)
-			.order_by(Alias::new("revision"), Order::Asc)
-			.limit(page_size);
-		if let Some((unit, revision)) = cursor {
-			query.cond_where(
-				Condition::any()
-					.add(Expr::col("unit_id").gt(Expr::value(unit)))
-					.add(
-						Condition::all()
-							.add(Expr::col("unit_id").eq(Expr::value(unit)))
-							.add(Expr::col("revision").gt(Expr::value(revision))),
-					),
-			);
-		}
-		let reads = native::query(&query.to_string(PostgresQueryBuilder))
-			.fetch_all(&mut **lease.tx())
-			.await?;
+		let reads = read_page(lease, run_id, cursor, page_size).await?;
 		if reads.is_empty() {
 			return Ok(None);
 		}
@@ -846,8 +944,13 @@ pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Op
 			let Some(unit) = units::load(lease, id, false).await? else {
 				if builtin {
 					if let Some(references) = references {
-						if let Err(error) =
-							check_retained_bank(lease, &binding.bank, &references.bank).await
+						if let Err(error) = check_retained_bank(
+							lease,
+							&binding.bank,
+							&references.bank,
+							&references.evidence,
+						)
+						.await
 						{
 							return source(error);
 						}
@@ -864,6 +967,10 @@ pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Op
 						{
 							return source(error);
 						}
+					} else if let Err(error) =
+						check_historical_bank(lease, &binding.bank, id, revision).await
+					{
+						return source(error);
 					}
 					continue;
 				}
@@ -871,17 +978,20 @@ pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Op
 			};
 			// Authority over another Thread's Unit is checked before any change
 			// to it is forgiven: losing it fails the Run even then.
+			if builtin
+				&& !read_allowed(
+					lease,
+					&unit,
+					&run,
+					&binding.bank.tenant,
+					policy.bounds.max_graph_visits,
+				)
+				.await?
+			{
+				return Ok(Some(Failure::Authority));
+			}
 			if unit.bank.thread != run.thread_id || (builtin && unit.bank != binding.bank) {
-				if !builtin
-					|| !foreign_read_allowed(
-						lease,
-						&unit,
-						&run,
-						&binding.bank.tenant,
-						policy.bounds.max_graph_visits,
-					)
-					.await?
-				{
+				if !builtin {
 					return Ok(Some(Failure::Authority));
 				}
 				if let Err(error) = units::authorize(lease, &unit.bank, "memory.read").await {
@@ -957,6 +1067,385 @@ pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Op
 			}
 		}
 	}
+}
+
+async fn read_page(
+	lease: &mut Lease<'_>,
+	run_id: Uuid,
+	cursor: Option<(Uuid, i64)>,
+	page_size: u64,
+) -> Result<Vec<native::Row>> {
+	let mut query = Query::select();
+	query
+		.columns(["unit_id", "revision", "source_references"].map(Alias::new))
+		.from(Alias::new("memory_run_reads"))
+		.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
+		.order_by(Alias::new("unit_id"), Order::Asc)
+		.order_by(Alias::new("revision"), Order::Asc)
+		.limit(page_size);
+	if let Some((unit, revision)) = cursor {
+		query.cond_where(
+			Condition::any()
+				.add(Expr::col("unit_id").gt(Expr::value(unit)))
+				.add(
+					Condition::all()
+						.add(Expr::col("unit_id").eq(Expr::value(unit)))
+						.add(Expr::col("revision").gt(Expr::value(revision))),
+				),
+		);
+	}
+	native::query(&query.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut **lease.tx())
+		.await
+}
+
+async fn recorded_builtin(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: Uuid,
+) -> Result<Option<bool>> {
+	let provider = native::query(
+		&Query::select()
+			.columns(["provider_id", "provider_version"].map(Alias::new))
+			.from(Alias::new("memory_run_bindings"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(tx)
+	.await?;
+	use aidash_domain::registry::bindings::memory_defaults::{MEMORY_ID, VERSION};
+	provider
+		.map(|row| {
+			Ok(row.try_get::<String>("provider_id")? == MEMORY_ID
+				&& row.try_get::<String>("provider_version")? == VERSION)
+		})
+		.transpose()
+}
+
+/// Ledgers with an explicit provider retain their private bank gate. Built-in
+/// facts have their own source checks on the Run walk.
+pub(crate) async fn requires_bank_read(
+	access: &mut crate::authorization::access::Access,
+	run: Uuid,
+) -> Result<bool> {
+	if !has_reads(&mut **access.tx, run).await? {
+		return Ok(false);
+	}
+	Ok(
+		access.read_run == Some(run)
+			|| recorded_builtin(&mut **access.tx, run).await? != Some(true),
+	)
+}
+
+/// `None` leaves an explicitly bound provider to its existing checks.
+/// Built-in Memory needs only the recorded provider, not the producer's current participant.
+fn consumer_invalidity<'a>(
+	lease: &'a mut Lease<'_>,
+	run: Uuid,
+) -> futures_util::future::BoxFuture<'a, Result<Option<Option<Failure>>>> {
+	// Journal, message and file evidence can enter the read walk again.
+	Box::pin(async move {
+		let access = lease.access().ok_or(Error::Forbidden)?;
+		if access.state_memory_reads(run) == Some(false) {
+			return Ok(Some(None));
+		}
+		let tenant = access.identity.tenant.clone();
+		let mut reads = read_page(lease, run, None, 256).await?;
+		if reads.is_empty() {
+			return Ok(Some(None));
+		}
+		use aidash_domain::registry::bindings::memory_defaults::{MEMORY_ID, VERSION};
+		match recorded_builtin(&mut **lease.tx(), run).await? {
+			Some(true) => {}
+			Some(false) => return Ok(None),
+			None => return Ok(Some(Some(Failure::Configuration))),
+		}
+		let policy = crate::apps::knowledge::services::native_memory::policy(
+			lease,
+			&tenant,
+			&aidash_domain::registry::EntityRef {
+				id: MEMORY_ID.into(),
+				version: VERSION.into(),
+			},
+		)
+		.await?;
+		let access = lease.access().ok_or(Error::Forbidden)?;
+		let owns_budget = access.memory_source_budget.is_none();
+		if owns_budget {
+			access.memory_source_budget = Some(policy.bounds.max_graph_visits);
+		}
+		let outer_block = access.read_block.take();
+		let result: Result<_> = async {
+			let mut silent = None;
+			while !reads.is_empty() {
+				let mut cursor = None;
+				for read in reads {
+					let id = read.try_get("unit_id")?;
+					let revision = read.try_get("revision")?;
+					cursor = Some((id, revision));
+					match source_read(
+						lease,
+						&tenant,
+						id,
+						revision,
+						read.try_get("source_references")?,
+					)
+					.await?
+					{
+						None => {}
+						Some((failure, cause)) => {
+							if let Some(node) = lease.take_row_silence() {
+								silent.get_or_insert((node, failure, cause));
+								continue;
+							}
+							return Ok(Some((failure, cause)));
+						}
+					}
+				}
+				reads = read_page(lease, run, cursor, 256).await?;
+			}
+			Ok(silent.map(|(node, failure, cause)| {
+				lease.set_row_silence(Some(node));
+				(failure, cause)
+			}))
+		}
+		.await;
+		let access = lease.access().ok_or(Error::Forbidden)?;
+		access.read_block = outer_block;
+		if owns_budget {
+			access.memory_source_budget = None;
+		}
+		let failure = result?.map(|(failure, cause)| {
+			access.memory_cause = Some(cause);
+			failure
+		});
+		Ok(Some(failure))
+	})
+}
+
+fn spend_source_visit(lease: &mut Lease<'_>) -> bool {
+	let Some(remaining) = lease
+		.access()
+		.and_then(|access| access.memory_source_budget.as_mut())
+	else {
+		return false;
+	};
+	if let Some(next) = remaining.checked_sub(1) {
+		*remaining = next;
+		return true;
+	}
+	false
+}
+
+/// Retained snapshots keep the selected revision's evidence. Older rows can
+/// still point to Units, which lead to their own evidence and bank.
+async fn source_read(
+	lease: &mut Lease<'_>,
+	tenant: &str,
+	id: Uuid,
+	revision: i64,
+	references: Option<ReadSources>,
+) -> Result<Option<(Failure, MemoryCause)>> {
+	let refuse = |cause| Ok(Some((Failure::Authority, cause)));
+	let withdrawn = || Ok(Some((Failure::Invalidated, MemoryCause::Unavailable)));
+	if !spend_source_visit(lease) {
+		return refuse(MemoryCause::Bound);
+	}
+	let unit = units::load(lease, id, false).await?;
+	if unit.as_ref().is_some_and(|unit| unit.stale) {
+		return withdrawn();
+	}
+	let ReadSources {
+		bank,
+		evidence,
+		unsourced_support,
+	} = match (references, unit) {
+		(Some(mut references), original) => {
+			// With only file leaves, an older flattened snapshot may have
+			// dropped an unsourced Unit. Recover its supporting Units from
+			// the exact revision. Without that record, require the bank Thread.
+			if references.unsourced_support.is_none()
+				&& !references.evidence.is_empty()
+				&& references.evidence.iter().all(Evidence::threadless)
+			{
+				let evidence = match original {
+					Some(unit) if unit.revision == revision && unit.bank == references.bank => {
+						Some(unit.content.evidence)
+					}
+					_ => match historical_sources(lease, tenant, id, revision).await {
+						Ok(sources) if sources.bank == references.bank => Some(sources.evidence),
+						Ok(_) | Err(Error::Forbidden) => None,
+						Err(error) => return Err(error),
+					},
+				};
+				references.unsourced_support = Some(evidence.is_none());
+				references.evidence.extend(
+					evidence
+						.into_iter()
+						.flatten()
+						.filter(|source| matches!(source, Evidence::Unit { .. })),
+				);
+			}
+			references
+		}
+		(None, Some(unit)) if unit.revision == revision => ReadSources {
+			bank: unit.bank,
+			evidence: unit.content.evidence,
+			unsourced_support: Some(false),
+		},
+		(None, _) => match historical_sources(lease, tenant, id, revision).await {
+			Ok(sources) => sources,
+			Err(Error::Forbidden) => return withdrawn(),
+			Err(error) => return Err(error),
+		},
+	};
+	if bank.tenant != tenant {
+		return refuse(MemoryCause::Unavailable);
+	}
+	let mut pending = evidence;
+	let thread = bank.thread;
+	if (pending.is_empty() || unsourced_support == Some(true))
+		&& let Some(failure) = bank_source(lease, thread).await?
+	{
+		return Ok(Some(failure));
+	}
+	let mut silent = None;
+	while let Some(evidence) = pending.pop() {
+		if !spend_source_visit(lease) {
+			return refuse(MemoryCause::Bound);
+		}
+		let (result, cause) = match evidence {
+			Evidence::Unit { bank, id, revision } => {
+				if bank.tenant != tenant || bank.thread != thread {
+					return refuse(MemoryCause::Unavailable);
+				}
+				let sources = match units::load(lease, id, false).await? {
+					Some(unit) if unit.stale || unit.bank != bank => return withdrawn(),
+					Some(unit) if unit.revision == revision => unit.content.evidence,
+					_ => match historical_sources(lease, tenant, id, revision).await {
+						Ok(sources) if sources.bank == bank => sources.evidence,
+						Ok(_) | Err(Error::Forbidden) => return withdrawn(),
+						Err(error) => return Err(error),
+					},
+				};
+				if sources.is_empty()
+					&& let Some(failure) = bank_source(lease, thread).await?
+				{
+					return Ok(Some(failure));
+				}
+				pending.extend(sources);
+				continue;
+			}
+			Evidence::DriveFile { file } => {
+				let access = lease.access().ok_or(Error::Forbidden)?;
+				let result = Box::pin(crate::apps::drives::repository::memory_file_by_id(
+					access, &file,
+				))
+				.await;
+				(result, MemoryCause::File)
+			}
+			evidence => {
+				if let Some(failure) = bank_source(lease, thread).await? {
+					return Ok(Some(failure));
+				}
+				let access = lease.access().ok_or(Error::Forbidden)?;
+				access.recheck_threads.push(vec![thread]);
+				let result = check_thread_source(lease, thread, evidence).await;
+				lease
+					.access()
+					.ok_or(Error::Forbidden)?
+					.recheck_threads
+					.pop();
+				(result, MemoryCause::Thread(thread))
+			}
+		};
+		// A nested Run walk may report a message or another resource. The
+		// owning dependency at this level is the recalled fact.
+		let access = lease.access().ok_or(Error::Forbidden)?;
+		let nested = access.read_block.take();
+		match result {
+			Ok(()) => continue,
+			Err(Error::Forbidden)
+				if matches!(
+					nested,
+					Some(ReadBlock::Memory {
+						cause: MemoryCause::Bound,
+						..
+					})
+				) =>
+			{
+				return refuse(MemoryCause::Bound);
+			}
+			Err(Error::Forbidden) => {}
+			Err(Error::Conflict(_)) => return withdrawn(),
+			Err(Error::Invalid(message)) if message == units::TRAVERSAL_BOUND => {
+				return refuse(MemoryCause::Bound);
+			}
+			Err(error) => return Err(error),
+		}
+		if let Some(node) = lease.take_row_silence() {
+			silent.get_or_insert((node, cause));
+		} else {
+			return refuse(cause);
+		}
+	}
+	if let Some((node, cause)) = silent {
+		lease.set_row_silence(Some(node));
+		return refuse(cause);
+	}
+	Ok(None)
+}
+
+async fn check_thread_source(
+	lease: &mut Lease<'_>,
+	thread: Uuid,
+	evidence: Evidence,
+) -> Result<()> {
+	if let Evidence::JournalRange { run_id, .. } = evidence {
+		return Box::pin(units::run_source(lease, thread, run_id)).await;
+	}
+	let access = lease.access().ok_or(Error::Forbidden)?;
+	let remaining = access.memory_source_budget.unwrap_or_default();
+	let mut visits = 0;
+	let result = units::sources_in_reader(
+		lease,
+		thread,
+		&[evidence],
+		remaining + 1,
+		&mut visits,
+		None,
+		units::UnitChanges::SourcesOnly,
+	)
+	.await;
+	let access = lease.access().ok_or(Error::Forbidden)?;
+	let budget = access.memory_source_budget.unwrap_or_default();
+	let extra = visits.saturating_sub(1);
+	access.memory_source_budget = Some(budget.saturating_sub(extra));
+	if extra > budget {
+		return Err(Error::Invalid(units::TRAVERSAL_BOUND.into()));
+	}
+	result
+}
+
+async fn bank_source(
+	lease: &mut Lease<'_>,
+	thread: Uuid,
+) -> Result<Option<(Failure, MemoryCause)>> {
+	if thread.is_nil() {
+		return Ok(Some((Failure::Authority, MemoryCause::Unsourced)));
+	}
+	let access = lease.access().ok_or(Error::Forbidden)?;
+	access.recheck_threads.push(vec![thread]);
+	let resource = access.thread(thread).await;
+	access.recheck_threads.pop();
+	let readable = match resource {
+		Ok(resource) => access.decide(&resource, "thread.read").await?,
+		Err(Error::Forbidden | Error::NotFound(_)) => false,
+		Err(error) => return Err(error),
+	};
+	if readable {
+		return Ok(None);
+	}
+	Ok(Some((Failure::Authority, MemoryCause::Thread(thread))))
 }
 
 #[cfg(test)]

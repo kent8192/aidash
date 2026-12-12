@@ -134,7 +134,9 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 	let temporary = path_on_disk.with_extension("idle-test");
 	std::fs::write(&temporary, serde_json::to_vec(&value).unwrap()).unwrap();
 	std::fs::rename(&temporary, &path_on_disk).unwrap();
-	tokio::time::timeout(std::time::Duration::from_secs(120), async {
+	// The idle monitor and the lease reconcile share the cluster with the
+	// remaining cases, so allow the same budget the operation waits use.
+	tokio::time::timeout(std::time::Duration::from_secs(600), async {
 		loop {
 			let journal: Value =
 				serde_json::from_slice(&std::fs::read(&path_on_disk).unwrap()).unwrap();

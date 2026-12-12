@@ -100,6 +100,105 @@ async fn a_command_ensures_the_pod_and_records_what_the_runner_ran(#[future] pod
 	p.close().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_tenant_sized_task_pod_fits_an_eight_gib_scratch_space(#[future] pod: Pod) {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+
+	let p = pod.await;
+	let admin = common::BrowserMapping::new(&p.f, "acme", "alice").await;
+	let path = "/api/tenants/acme/execution-settings";
+	let (status, configured) = admin
+		.send(
+			"PUT",
+			path,
+			json!({
+				"expected_revision": 0,
+				"lease_recovery_limit": 5,
+				"task_pod": {"storage_bytes": 8_u64 << 30, "cpu_millis": 750},
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{configured}");
+	assert_eq!(configured["task_pod"]["memory_source"], "built_in");
+
+	let run = p.admit().await;
+	let space = p.scratch_space(&run).await;
+	let (status, scratch) = request(
+		&p.app,
+		&p.token,
+		"GET",
+		&format!("/api/scratch-spaces/{space}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{scratch}");
+	let mut settings = scratch["settings"].clone();
+	settings["capacity_bytes"] = json!(8_u64 << 30);
+	settings["cpu_millis"] = json!(1000);
+	settings["memory_bytes"] = json!(2_u64 << 30);
+	let (status, saved) = request(
+		&p.app,
+		&p.token,
+		"PUT",
+		&format!("/api/scratch-spaces/{space}/settings"),
+		json!({"revision":scratch["revision"],"settings":settings}),
+	)
+	.await;
+	assert_eq!(status, 200, "{saved}");
+
+	let _worker = CapabilityWorker::start(&p);
+	let (status, started) = p.shell(run.id, shell_input("echo sized pod")).await;
+	assert_eq!(status, 200, "{started}");
+	let done = p
+		.poll_until(run.id, &started["operation_id"], &["completed"])
+		.await;
+	assert_eq!(done["exit_code"], 0);
+	let ensured = p.runner.bodies("/v2/pods/ensure");
+	assert_eq!(ensured[0]["cpu_millis"], 750);
+	assert_eq!(ensured[0]["capacity_bytes"], 8_u64 << 30);
+	assert_eq!(ensured[0]["memory_bytes"], 2_u64 << 30);
+
+	let (status, changed) = admin
+		.send(
+			"PUT",
+			path,
+			json!({
+				"expected_revision": configured["revision"],
+				"lease_recovery_limit": 5,
+				"task_pod": {"storage_bytes": 4_u64 << 30, "cpu_millis": 500},
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{changed}");
+	assert_eq!(
+		changed["task_pod"]["capacity"]["storage_bytes"],
+		4_u64 << 30
+	);
+
+	let (status, started) = p.shell(run.id, shell_input("echo retained pod")).await;
+	assert_eq!(status, 200, "{started}");
+	let done = p
+		.poll_until(run.id, &started["operation_id"], &["completed"])
+		.await;
+	assert_eq!(done["exit_code"], 0);
+	let (cpu, memory, storage): (i32, i64, i64) = aidash_server::database::native::query_as(
+		&Query::select()
+			.columns(["cpu_millis", "memory_bytes", "storage_bytes"].map(Alias::new))
+			.from(Alias::new("execution_task_pods"))
+			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["cpu_millis", "memory_bytes", "storage_bytes"])
+	.fetch_one(p.f.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	assert_eq!((cpu, memory, storage), (750, 2_i64 << 30, 8_i64 << 30));
+	p.close().await;
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Limit {
 	AboveMaximum,
@@ -181,6 +280,7 @@ async fn a_command_stopped_at_its_time_limit_fails_with_the_limit(#[future] pod:
 
 #[derive(Debug, Clone, Copy)]
 enum Refusal {
+	PodAdmission,
 	RefusedId,
 	NotStarted,
 }
@@ -188,6 +288,7 @@ enum Refusal {
 /// An Agent-owned Runner refusal is final: the operation ends with the Runner's code and
 /// no effects, and the command is not sent again.
 #[rstest::rstest]
+#[case::pod_admission_refused(Refusal::PodAdmission, "failed", "ADMISSION_FAILED", 0)]
 #[case::id_already_refused(Refusal::RefusedId, "cancelled", "CANCELLED", 1)]
 #[case::helper_never_started(Refusal::NotStarted, "failed", "COMMAND_FAILED", 1)]
 #[tokio::test]
@@ -204,6 +305,7 @@ async fn a_runner_refusal_ends_the_command_without_effects(
 	{
 		let mut runner = p.runner.lock();
 		match refusal_kind {
+			Refusal::PodAdmission => runner.ensure_error = Some(refusal(409, "admission_failed")),
 			Refusal::RefusedId => runner.submit_error = Some(refusal(409, "command_refused")),
 			Refusal::NotStarted => command = "unknown-binary",
 		}
@@ -227,42 +329,6 @@ async fn a_runner_refusal_ends_the_command_without_effects(
 		submits,
 		"a refused command is never sent again"
 	);
-	p.close().await;
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn a_pod_admission_outage_preserves_the_command_until_admission_recovers(#[future] pod: Pod) {
-	let p = pod.await;
-	let run = p.admit().await;
-	p.runner.lock().ensure_error = Some(refusal(409, "admission_failed"));
-	let _worker = CapabilityWorker::start(&p);
-	let (status, admitted) = p.shell(run.id, shell_input("echo recovered")).await;
-	assert_eq!(status, 200, "{admitted}");
-	let operation = &admitted["operation_id"];
-	tokio::time::timeout(Duration::from_secs(10), async {
-		while p.runner.calls("/v2/pods/ensure") < 2 {
-			tokio::time::sleep(Duration::from_millis(50)).await;
-		}
-	})
-	.await
-	.expect("expected Pod admission to retry");
-	let pending = p.poll_until(run.id, operation, &["prepared"]).await;
-	assert_eq!(pending["effects_may_have_occurred"], false);
-	assert_eq!(pending["termination_confirmed"], false);
-	assert!(pending["error"].is_null());
-	assert_eq!(p.runner.calls("/v2/commands/submit"), 0);
-
-	p.runner.lock().ensure_error = None;
-	let ended = p.poll_until(run.id, operation, &["completed"]).await;
-	assert_eq!(&ended["operation_id"], operation);
-	assert_eq!(ended["exit_code"], 0);
-	let (state, result) = p.operation(operation).await;
-	assert_eq!(state, "completed");
-	assert_eq!(result["runner_acknowledged"], true);
-	let submits = p.runner.bodies("/v2/commands/submit");
-	assert_eq!(submits.len(), 1);
-	assert_eq!(&submits[0]["operation_id"], operation);
 	p.close().await;
 }
 
@@ -483,5 +549,487 @@ async fn cancelling_the_run_stops_its_commands_in_the_pod(#[future] pod: Pod) {
 	assert_eq!(stops[0]["reason"], "run_cancelled");
 	assert_eq!(result["stop_reason"], "run_cancelled", "{result}");
 	assert_eq!(result["termination_confirmed"], true);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_narrow_allowance(
+	#[future] pod: Pod,
+) {
+	use aidash_domain::{context::ContextEvent, registry::EntityRef};
+	use aidash_server::authorization::{
+		Authorization, identity::Actor, services::execution::testing::start_conducted_handoff,
+	};
+
+	let p = pod.await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let agent = EntityRef {
+		id: "research".into(),
+		version: "1.2.0".into(),
+	};
+	let mut author = p.f.registry.get(&tenant, &agent.id, "1.1.0").await.unwrap();
+	author.version.clone_from(&agent.version);
+	author.binding_normalization = None;
+	author.config["bindings"] = json!([{
+		"kind":"tool",
+		"target":{"registry_deployment":p.f.config.deployment,"id":"aidash.shell","version":"1.1.0"},
+		"alias":"shell","narrow":{}
+	}]);
+	let (status, registered) = p.post("/api/registry", json!(author)).await;
+	assert_eq!(status, 200, "{registered}");
+	let (status, approved) = p
+		.post(
+			"/api/authorization/acme/catalog",
+			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":agent,
+				"expected_revision":0,"enabled":true,"carry_over":false,"scope":"node"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{approved}");
+	let topology = common::fixture_topology(&p.f, &agent).await;
+	let Actor::Subject(identity) = (Authorization {
+		pool: p.f.store.pool.clone(),
+	})
+	.authenticate(&p.token)
+	.await
+	.unwrap() else {
+		panic!("fixture subject credential");
+	};
+	let handoff = start_conducted_handoff(
+		&p.f,
+		&identity,
+		"Author a Skill",
+		"Check the authoring workflow.",
+		"Load the authoring Skill and read its validator.",
+		&topology,
+		Some(aidash_domain::TaskModel {
+			model: EntityRef {
+				id: "model".into(),
+				version: "1.0.0".into(),
+			},
+			reasoning_effort: None,
+		}),
+		None,
+	)
+	.await
+	.unwrap();
+	let worker = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+
+	async fn tool_result(
+		p: &Pod,
+		worker: &aidash_server::harness::Harness,
+		run: Uuid,
+		name: &str,
+		args: Value,
+	) -> Value {
+		let id = Uuid::new_v4().to_string();
+		p.runner.state.lock().unwrap().script.push_back(json!({
+			"role":"assistant", "content":null, "tool_calls":[{
+				"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}
+			}]
+		}));
+		for _ in 0..80 {
+			let run = p.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+			if let Some(result) = run
+				.context
+				.history
+				.iter()
+				.find_map(|entry| match &entry.event {
+					ContextEvent::Tool { call, result } if call.name == name => {
+						Some(result.clone())
+					}
+					_ => None,
+				}) {
+				return result;
+			}
+			assert!(!run.phase().is_terminal(), "{:?}", run.error);
+			if !worker.worker_once().await.unwrap() {
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			}
+		}
+		panic!("Participant did not record the {name} result");
+	}
+
+	let run = handoff.agent_run.id;
+	let listed = tool_result(&p, &worker, run, "skill_list", json!({})).await;
+	assert_eq!(listed["status"], "completed", "{listed}");
+	let skill = listed["skills"]
+		.as_array()
+		.unwrap_or_else(|| panic!("{listed}"))
+		.iter()
+		.find(|skill| skill["name"] == "Skill authoring")
+		.expect("the default authoring Skill is discoverable");
+	let loaded = tool_result(
+		&p,
+		&worker,
+		run,
+		"skill_load",
+		json!({
+			"skill_id":skill["skill_id"], "expected_digest":skill["digest"]
+		}),
+	)
+	.await;
+	assert_eq!(loaded["status"], "completed", "{loaded}");
+	assert_eq!(loaded["loaded"], true, "{loaded}");
+	let script = tool_result(
+		&p,
+		&worker,
+		run,
+		"skill_read",
+		json!({
+			"skill":{"id":"aidash.skill-creator","version":"1.0.0"},
+			"path":"scripts/quick_validate.py"
+		}),
+	)
+	.await;
+	assert!(
+		script["text"]
+			.as_str()
+			.is_some_and(|text| text.contains("def validate_skill")),
+		"{script}"
+	);
+
+	let requests = std::mem::take(&mut p.runner.state.lock().unwrap().model_requests);
+	let tools = requests[0]["tools"].as_array().unwrap();
+	for name in [
+		"shell",
+		"file_read",
+		"skill_list",
+		"skill_load",
+		"skill_read",
+	] {
+		assert!(
+			tools.iter().any(|tool| tool["function"]["name"] == name),
+			"missing {name}"
+		);
+	}
+	assert!(
+		!tools
+			.iter()
+			.any(|tool| tool["function"]["name"] == "code_interpreter")
+	);
+	assert!(
+		!requests[0]["messages"]
+			.to_string()
+			.contains("# Skill Creator")
+	);
+	assert!(
+		requests.last().unwrap()["messages"]
+			.to_string()
+			.contains("# Skill Creator")
+	);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn document_create_and_document_read_complete_through_async_pod_operation_poll(
+	#[future] pod: Pod,
+) {
+	use aidash_domain::{RunState, WaitingState, context::ContextEvent, registry::EntityRef};
+	use aidash_server::authorization::{
+		Authorization, identity::Actor, services::execution::testing::start_conducted_handoff,
+	};
+
+	let p = pod.await;
+	p.runner.lock().async_documents = true;
+	let agent = EntityRef {
+		id: "research".into(),
+		version: "1.1.0".into(),
+	};
+	let topology = common::fixture_topology(&p.f, &agent).await;
+	let Actor::Subject(identity) = (Authorization {
+		pool: p.f.store.pool.clone(),
+	})
+	.authenticate(&p.token)
+	.await
+	.unwrap() else {
+		panic!("fixture subject credential");
+	};
+	let handoff = start_conducted_handoff(
+		&p.f,
+		&identity,
+		"Create and read documents",
+		"Verify async document Pod operations.",
+		"Create a DOCX and read it back.",
+		&topology,
+		Some(aidash_domain::TaskModel {
+			model: EntityRef {
+				id: "model".into(),
+				version: "1.0.0".into(),
+			},
+			reasoning_effort: None,
+		}),
+		None,
+	)
+	.await
+	.unwrap();
+	let worker = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+	let _cap_worker = CapabilityWorker::start(&p);
+	let run = handoff.agent_run.id;
+
+	async fn run_async_document(
+		p: &Pod,
+		worker: &aidash_server::harness::Harness,
+		run: Uuid,
+		name: &str,
+		args: Value,
+		runner_stdout: &str,
+	) -> Value {
+		let id = Uuid::new_v4().to_string();
+		p.runner.state.lock().unwrap().script.push_back(json!({
+			"role":"assistant", "content":null, "tool_calls":[{
+				"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}
+			}]
+		}));
+		let operation_id = 'wait_op: {
+			for _ in 0..80 {
+				let current = p.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+				if let RunState::Waiting(wait) = &current.state
+					&& let WaitingState::Operation { operation_id, .. } = wait.as_ref()
+				{
+					break 'wait_op *operation_id;
+				}
+				assert!(!current.phase().is_terminal(), "{:?}", current.error);
+				if !worker.worker_once().await.unwrap() {
+					tokio::time::sleep(Duration::from_millis(50)).await;
+				}
+			}
+			panic!("{name} did not enter WaitingState::Operation");
+		};
+		let op_key = operation_id.to_string();
+		// The capability worker submits the operation after the Run starts
+		// waiting, so a loaded runner can see it a little later.
+		let mut accepted = false;
+		for _ in 0..300 {
+			if p.runner.lock().commands.contains_key(&op_key) {
+				accepted = true;
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+		assert!(accepted, "runner should have accepted {name}");
+		p.runner.complete_command(&op_key, runner_stdout);
+		// The capability worker records the finished operation, and that wakes
+		// the Run's Operation wait; a loaded runner can take a while to get there.
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+		while tokio::time::Instant::now() < deadline {
+			let current = p.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+			if let Some(result) =
+				current
+					.context
+					.history
+					.iter()
+					.find_map(|entry| match &entry.event {
+						ContextEvent::Tool { call, result } if call.name == name => {
+							Some(result.clone())
+						}
+						_ => None,
+					}) {
+				return result;
+			}
+			assert!(!current.phase().is_terminal(), "{:?}", current.error);
+			if !worker.worker_once().await.unwrap() {
+				tokio::time::sleep(Duration::from_millis(50)).await;
+			}
+		}
+		panic!("{name} did not complete after its operation finished");
+	}
+
+	let created = run_async_document(
+		&p,
+		&worker,
+		run,
+		"document_create",
+		json!({
+			"source":"source.txt",
+			"output":"report.docx",
+			"idempotency_key":Uuid::new_v4(),
+			"expected_revision":1
+		}),
+		"{\"state\":\"ready\",\"path\":\"report.docx\",\"bytes\":128}\n",
+	)
+	.await;
+	assert_eq!(created["status"], "completed", "{created}");
+
+	let read = run_async_document(
+		&p,
+		&worker,
+		run,
+		"document_read",
+		json!({
+			"source":"report.docx",
+			"output":"extracted.txt",
+			"idempotency_key":Uuid::new_v4(),
+			"expected_revision":1
+		}),
+		"{\"state\":\"ready\",\"path\":\"extracted.txt\",\"bytes\":42}\n",
+	)
+	.await;
+	assert_eq!(read["status"], "completed", "{read}");
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_bound_working_agent_executes_quick_validate_via_shell_and_preserves_skill_creator_version(
+	#[future] pod: Pod,
+) {
+	use aidash_domain::{context::ContextEvent, registry::EntityRef};
+	use aidash_server::authorization::{
+		Authorization, identity::Actor, services::execution::testing::start_conducted_handoff,
+	};
+
+	let p = pod.await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut bound =
+		p.f.registry
+			.get(&tenant, "research", "1.1.0")
+			.await
+			.unwrap();
+	bound.version = "1.2.0".into();
+	bound.binding_normalization = None;
+	let mut bindings = bound.config["bindings"]
+		.as_array()
+		.cloned()
+		.unwrap_or_default();
+	bindings.push(json!({
+		"kind":"skill",
+		"target":{
+			"registry_deployment":p.f.config.deployment,
+			"id":"aidash.skill-creator",
+			"version":"1.0.0"
+		},
+		"narrow":{}
+	}));
+	bound.config["bindings"] = json!(bindings);
+	let (status, registered) =
+		request(&p.app, &p.token, "POST", "/api/registry", json!(bound)).await;
+	assert_eq!(status, 200, "{registered}");
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, approved) = request(
+		&p.app,
+		&p.token,
+		"POST",
+		"/api/authorization/acme/catalog",
+		json!({"node":node,"entry":{"id":"research","version":"1.2.0"},"expected_revision":0,"enabled":true,"carry_over":false,"scope":"node"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	// Verify explicit binding preserves `aidash.skill-creator@1.0.0`.
+	let saved =
+		p.f.registry
+			.get(&tenant, "research", "1.2.0")
+			.await
+			.unwrap();
+	assert!(
+		saved.config["bindings"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|binding| binding["target"]["id"] == "aidash.skill-creator"
+				&& binding["target"]["version"] == "1.0.0"),
+		"{}",
+		saved.config
+	);
+
+	let agent = EntityRef {
+		id: "research".into(),
+		version: "1.2.0".into(),
+	};
+	let topology = common::fixture_topology(&p.f, &agent).await;
+	let Actor::Subject(identity) = (Authorization {
+		pool: p.f.store.pool.clone(),
+	})
+	.authenticate(&p.token)
+	.await
+	.unwrap() else {
+		panic!("fixture subject credential");
+	};
+	let handoff = start_conducted_handoff(
+		&p.f,
+		&identity,
+		"Validate Skill package",
+		"Run quick_validate.py from bound skill-creator.",
+		"Read quick_validate.py and execute it via shell.",
+		&topology,
+		Some(aidash_domain::TaskModel {
+			model: EntityRef {
+				id: "model".into(),
+				version: "1.0.0".into(),
+			},
+			reasoning_effort: None,
+		}),
+		None,
+	)
+	.await
+	.unwrap();
+	let worker = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+	let _cap_worker = CapabilityWorker::start(&p);
+	let run = handoff.agent_run.id;
+
+	async fn run_tool(
+		p: &Pod,
+		worker: &aidash_server::harness::Harness,
+		run: Uuid,
+		name: &str,
+		args: Value,
+	) -> Value {
+		let id = Uuid::new_v4().to_string();
+		p.runner.state.lock().unwrap().script.push_back(json!({
+			"role":"assistant", "content":null, "tool_calls":[{
+				"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}
+			}]
+		}));
+		for _ in 0..80 {
+			let current = p.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+			if let Some(result) =
+				current
+					.context
+					.history
+					.iter()
+					.find_map(|entry| match &entry.event {
+						ContextEvent::Tool { call, result } if call.name == name => {
+							Some(result.clone())
+						}
+						_ => None,
+					}) {
+				return result;
+			}
+			assert!(!current.phase().is_terminal(), "{:?}", current.error);
+			if !worker.worker_once().await.unwrap() {
+				tokio::time::sleep(Duration::from_millis(50)).await;
+			}
+		}
+		panic!("tool {name} did not record a result");
+	}
+
+	let shell_result = run_tool(
+		&p,
+		&worker,
+		run,
+		"shell",
+		json!({
+			"idempotency_key":Uuid::new_v4(),
+			"command":"python3 scripts/quick_validate.py .",
+			"expected_revision":1,
+			"timeout_seconds":30
+		}),
+	)
+	.await;
+	assert_eq!(shell_result["status"], "completed", "{shell_result}");
+	assert_eq!(shell_result["exit_code"], 0, "{shell_result}");
+	assert!(
+		shell_result["output"]
+			.as_str()
+			.is_some_and(|out| out.contains("Skill is valid!")),
+		"{shell_result}"
+	);
 	p.close().await;
 }

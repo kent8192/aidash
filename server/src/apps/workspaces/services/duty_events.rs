@@ -145,6 +145,15 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 						"a Watcher is set on the Duty itself, not added as a trigger".into(),
 					));
 				}
+				let setup = if matches!(kind, TriggerKind::Webhook) {
+					crate::authorization::execution::conductor::plan::DutySetup::lock(
+						scope.access,
+						id,
+					)
+					.await?
+				} else {
+					None
+				};
 				let duty = app::editable(&mut scope, id).await?;
 				kind.validate()?;
 				if let TriggerKind::DutyCompleted { source_duty_id } = &kind {
@@ -168,6 +177,9 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					&trigger,
 				)
 				.await?;
+				if let Some(setup) = setup {
+					setup.register(scope.access, duty.id, trigger.id).await?;
+				}
 				let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
 				Ok(serde_json::to_value(view(f, trigger, true, &node))?)
 			}
@@ -469,10 +481,7 @@ pub(super) async fn deliver_pending(f: &Federation) -> Result<bool> {
 /// the start or an unavailable peer, which would otherwise answer 409 or 500.
 /// A database outage already answers 503.
 pub(crate) fn sender_retries(error: &Error) -> bool {
-	matches!(
-		error,
-		Error::Conflict(_) | Error::External(_) | Error::Runner(_)
-	) && !super::duties::refused(error)
+	(matches!(error, Error::Conflict(_)) || error.is_external()) && !super::duties::refused(error)
 }
 
 /// What delivering an event did in the Requester's transaction.
@@ -649,7 +658,8 @@ async fn apply(
 			let description =
 				events::task_description(&duty.definition.mission, kind, &event.payload);
 			let title = duty.definition.title.clone();
-			let task = start_with(f, &mut lease, &duty, (now, ""), (title, description)).await?;
+			let task =
+				start_with(f, &mut lease, &duty, (now, ""), (title, description), None).await?;
 			event.outcome = EventOutcome::Started;
 			event.task_id = Some(task);
 			duty_repository::insert_tick(
@@ -670,6 +680,14 @@ async fn apply(
 			.await?;
 		}
 		repository::insert_event(lease.tx(), tenant, duty.thread_id, event, run).await?;
+		if duty.halt.is_none()
+			&& lease
+				.access_mut()
+				.allowed(duty.thread_id, "thread.read")
+				.await?
+		{
+			repository::fanout_observation(lease.tx(), tenant, event).await?;
+		}
 		if let Intake::Direct(Some(delivery)) = intake {
 			repository::record_delivery(lease.tx(), tenant, event, delivery).await?;
 		}
@@ -725,7 +743,8 @@ async fn record(
 }
 
 /// Books the next event of a trigger for the Run's Task (#1011, decision B):
-/// that event wakes this Run instead of starting a new Task. Only a trigger of
+/// that event wakes this Run instead of starting a new Task. A team member
+/// books for the Conductor of its Card, which that event wakes (ADR 0176). Only a trigger of
 /// a Duty of the person at the root of the Run's chain may be booked, in that
 /// person's Tenant; a federated Run books none.
 pub async fn book(
@@ -764,13 +783,15 @@ pub async fn book(
 				.await?
 				.filter(|duty| duty.requester == person)
 				.ok_or_else(|| Error::NotFound("trigger not found".into()))?;
+			let (task, wake) =
+				repository::waking_run(&mut **tx, run.thread_id, run.task_id, run.id).await?;
 			repository::book(
 				&mut **tx,
 				&tenant,
 				duty.thread_id,
 				trigger,
-				run.task_id,
-				run.id,
+				task,
+				wake,
 				Utc::now(),
 			)
 			.await
@@ -807,7 +828,14 @@ mod tests {
 	/// A start that may pass answers 503; a definite refusal does not.
 	#[rstest]
 	#[case(Error::Conflict("authorization revision changed".into()), true)]
-	#[case(Error::External("peer unavailable".into()), true)]
+	#[case(
+		Error::upstream(
+			aidash_application::upstream::Service::Federation,
+			"call peer",
+			"peer unavailable"
+		),
+		true
+	)]
 	#[case(Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into()), false)]
 	#[case(Error::NotFound("webhook not found".into()), false)]
 	#[case(Error::Invalid("payload".into()), false)]

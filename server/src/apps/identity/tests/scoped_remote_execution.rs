@@ -20,6 +20,8 @@ mod previews;
 mod receiver_material;
 #[path = "../../execution/tests/support/sender_schedule.rs"]
 mod sender_schedule;
+#[path = "../../execution/tests/support/statements.rs"]
+mod statements;
 #[path = "../../execution/tests/support/tenant_openrouter.rs"]
 mod tenant_openrouter;
 #[path = "scoped_remote_execution/tool_discovery.rs"]
@@ -687,7 +689,7 @@ async fn remote_runs_can_start_concurrently_on_the_receiving_node(
 		&p.token,
 		"POST",
 		&format!("/api/threads/{}/tasks", first.thread_id),
-		json!({"title":"Follow-up research","description":"Use the same Node Scratch Space"}),
+		json!({"title":"Follow-up research","description":"Use the same Node Scratch Space","parent_id":p.task}),
 	)
 	.await;
 	assert_eq!(status, 200, "{task}");
@@ -2787,8 +2789,8 @@ async fn semantic_dependencies_hide_both_node_outputs_and_journals_after_source_
 		&p.aa,
 		&p.token,
 		"POST",
-		&format!("/api/threads/{thread}/messages"),
-		json!({"content":"independent-stream-tail"}),
+		&format!("/api/threads/{thread}/channel-messages"),
+		json!({"content":"independent-stream-tail","idempotency_key":uuid::Uuid::new_v4()}),
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
@@ -4923,7 +4925,7 @@ async fn home_tool_asks_find_a_waiting_run_beyond_the_first_25_live_grants(
 			&p.token,
 			"POST",
 			&format!("/api/threads/{}/tasks", task.thread_id),
-			json!({"title": format!("Other remote task {index}"), "description": "Unrelated work"}),
+			json!({"title": format!("Other remote task {index}"), "description": "Unrelated work","parent_id":task.id}),
 		)
 		.await;
 		assert_eq!(status, 200, "{created}");
@@ -5960,7 +5962,16 @@ async fn revocation_during_remote_inference_discards_response_and_cancel_closes_
 			.collect::<Vec<_>>()
 			.is_empty()
 	);
-	assert!(snapshot.messages.is_empty());
+	// A conducted Thread records its own request as a message; the discarded
+	// response must not add one published by a Run.
+	assert!(
+		snapshot
+			.messages
+			.iter()
+			.all(|message| message.run_id.is_none()),
+		"{:?}",
+		snapshot.messages
+	);
 	let control = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
 	assert_eq!(
 		request(
@@ -6385,7 +6396,7 @@ async fn prepare_generated_pair(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (status,parent)=request(aa,token,"POST",&format!("/api/threads/{thread}/tasks"),json!({"title":"Generated origin","description":"Delegate scoped memory research","requirements":{"capability":"unique-parent-specialist"}})).await;
+	let (status,parent)=request(aa,token,"POST",&format!("/api/threads/{thread}/tasks"),json!({"title":"Generated origin","description":"Delegate scoped memory research","parent_id":task,"requirements":{"capability":"unique-parent-specialist"}})).await;
 	assert_eq!(status, 200, "{parent}");
 	let parent_id: Uuid = serde_json::from_value(parent["id"].clone()).unwrap();
 	let (status, parent) = request(
@@ -6418,6 +6429,14 @@ async fn prepare_generated_pair(
 	}
 	.unwrap();
 	let parent_run = a.store.run(&TEST_FIXTURE, parent_run).await.unwrap();
+	// A conducted Thread refuses a second Root Task, so the origin sits under the
+	// Task it seeds. Only its Run and authority chain matter here; settle it so
+	// the Task under test does not wait on it as an unfinished child.
+	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
+		.bind(parent_id)
+		.execute(a.store.pool.fixture_driver())
+		.await
+		.unwrap();
 	// Seed the trusted origin to isolate the two-owner allowance assertions.
 	// The cluster driver creates this child through the actual task_create tool.
 	let chain = vec![
@@ -7391,7 +7410,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		&p.a.config.api_token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Independent Deployment Administrator work"}),
+		json!({"title":"Independent Deployment Administrator work","request":"Must be refused","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 403, "{independent}");
@@ -7440,7 +7459,8 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 			break;
 		}
 	}
-	assert_eq!(p.run().await.phase().as_str(), "COMPLETED");
+	let run = p.run().await;
+	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.state);
 	// Retain produced output, then seed the durable worker terminal cut. The
 	// generation lifecycle and every subsequent read use the production paths.
 	if phase != "COMPLETED" {
@@ -7575,7 +7595,21 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 	assert_eq!(view["run"]["phase"], phase);
 	assert_eq!(view["memory"], Value::Null);
 	let home_path = format!("/api/threads/{}", run.thread_id);
-	let (status, output) = request(&p.aa, &p.token, "GET", &home_path, Value::Null).await;
+	// #1294: measure the Thread read; the ceiling is set once the count is known.
+	let ((status, output), recorded) =
+		statements::recorded(request(&p.aa, &p.token, "GET", &home_path, Value::Null)).await;
+	eprintln!(
+		"THREAD_GET_STATEMENTS case={phase}/{expected} count={}",
+		recorded.len()
+	);
+	let mut by_type = std::collections::BTreeMap::new();
+	for statement in &recorded {
+		let summary = statement.split("\" \"").next().unwrap_or(statement);
+		*by_type.entry(summary).or_insert(0_usize) += 1;
+	}
+	for (summary, count) in by_type {
+		eprintln!("THREAD_GET_STATEMENT_TYPE {count} {summary}");
+	}
 	assert_eq!(status, 200, "{output}");
 	assert!(
 		output.to_string().contains("Scoped remote result"),
@@ -9120,7 +9154,7 @@ fn scoped_application(
 	runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
 	// A Thread read can perform several live peer checks under coverage.
-	#[with(aidash_server::http::Settings { timeout: std::time::Duration::from_secs(120), ..Default::default() },aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),runtime.clone())]
+	#[with(aidash_server::http::Settings { timeout: std::time::Duration::from_secs(120), ..aidash_server::http::Settings::from_env().unwrap_or_default() },aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),runtime.clone())]
 	application: common::ApplicationFuture,
 ) -> ScopedApplicationFuture {
 	async move {
@@ -11284,19 +11318,11 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 		&beta_token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Local Home"}),
+		json!({"title":"Local Home","request":"Never activate","target_kind":"node","target":{"id":source.node,"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{thread}");
-	let (status, task) = request(
-		&app,
-		&beta_token,
-		"POST",
-		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-		json!({"title":"Local delegated task","description":"Never activate"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{task}");
+	let task = &thread["task"];
 	let grant = Uuid::new_v4();
 	let (status, prepared) = request(&app, &beta_token, "POST", &format!("/api/tasks/{}/remote-grants",task["id"].as_str().unwrap()), json!({"id":grant,"node_id":receiver,"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300,"semantic":{"mode":"disabled"}})).await;
 	assert_eq!(status, 200, "{prepared}");
@@ -11812,16 +11838,16 @@ async fn flow_root_of_the_delegated_task(p: &Pair) -> Uuid {
 			.await
 			.unwrap()
 			.thread_id;
-	let (status, root) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/threads/{thread}/tasks"),
-		json!({"title": "Flow root", "description": "Hands work on"}),
+	let root = common::seed_thread_root(
+		&p.a.store,
+		"acme",
+		thread,
+		"alice",
+		"Flow root",
+		"Hands work on",
 	)
-	.await;
-	assert_eq!(status, 200, "{root}");
-	let root: Uuid = serde_json::from_value(root["id"].clone()).unwrap();
+	.await
+	.id;
 	sqlx::query("UPDATE tasks SET parent_id = $1 WHERE id = $2")
 		.bind(root)
 		.bind(p.task)
@@ -11985,5 +12011,52 @@ async fn the_root_person_can_stop_a_remote_only_flow_without_node_administration
 	assert_eq!(p.run().await.control, aidash_domain::RunControl::Cancelled);
 	p.step().await;
 	assert_eq!(p.run().await.phase(), aidash_domain::RunPhase::Cancelled);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn cross_node_run_pins_another_node_role_prompt_when_enabled(
+	#[with(false, false, false, false, (false, false, 32), false, false, false, true, true)]
+	#[future(awt)]
+	scoped_pair: Pair,
+) {
+	use aidash_domain::role_prompts::{Pinned, Position, Requester};
+
+	let p = scoped_pair;
+	p.b.store.set_role_prompts(true);
+	let first = p.run().await;
+	let (status, task) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/threads/{}/tasks", first.thread_id),
+		json!({"title":"Cross-node role","description":"Verify AnotherNode role prompt","parent_id":p.task}),
+	)
+	.await;
+	assert_eq!(status, 200, "{task}");
+	let task: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
+	let grant = Uuid::new_v4();
+	let (status, prepared) = request(
+		&p.aa, &p.token, "POST", &format!("/api/tasks/{task}/remote-grants"),
+		json!({"id":grant,"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300,"semantic":{"mode":"disabled"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{prepared}");
+	let (status, activation) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/tasks/{task}/remote-grants/{grant}/activate"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{activation}");
+	let second: Uuid = serde_json::from_value(activation["admission_id"].clone()).unwrap();
+	let started = p.b.store.run(&TEST_FIXTURE, second).await.unwrap();
+	assert_eq!(
+		started.context.role_prompt,
+		Some(Pinned::new(Requester::AnotherNode, Position::Direct))
+	);
 	p.close().await;
 }

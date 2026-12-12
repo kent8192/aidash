@@ -131,7 +131,7 @@ pub(crate) async fn page(
 				&entry.id,
 				&entry.version,
 			),
-			needs_approval: !aidash_application::registry::system::is_builtin(&entry),
+			needs_approval: !aidash_application::registry::system::approval_exempt(&entry),
 			entry,
 			reference_revocations: Vec::new(),
 			approval,

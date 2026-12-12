@@ -1063,7 +1063,7 @@ impl NativeMessage {
 						.map(|call| {
 							json!({"id": call.id, "type": "function", "function": {
 								"name": call.name,
-								"arguments": call.arguments.to_string(),
+								"arguments": call.model_arguments().to_string(),
 							}})
 						})
 						.collect();

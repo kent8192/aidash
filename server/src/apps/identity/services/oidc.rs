@@ -115,7 +115,7 @@ pub(crate) fn set_cookie<'a>(
 		header::SET_COOKIE,
 		cookie
 			.parse()
-			.map_err(|_| Error::External("invalid session cookie".into()))?,
+			.map_err(|_| Error::Internal("invalid session cookie".into()))?,
 	);
 	Ok(())
 }

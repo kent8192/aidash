@@ -548,6 +548,14 @@ class Cluster:
                      "atomic_transactions": True, "enabled": True, "expected_revision": 0})
                 assert status == 200, (local, remote, status, response)
 
+    def node_thread_payload(self, node, title, request):
+        return {
+            "title": title,
+            "request": request,
+            "target_kind": "node",
+            "target": {"id": self.nodes[node]["node"], "version": "1"},
+        }
+
     def inspect(self, node, transaction, thread, key):
         result = self.kube("exec", "-i", "postgres-0", "--", "psql", "-U", "aidash", "-d", f"tx_{node}",
             "-qAt", "-v", "ON_ERROR_STOP=1", "-v", f"transaction={transaction}", "-v", f"thread={thread}",
@@ -592,8 +600,10 @@ class Cluster:
         try:
             threads = []
             for node in range(count):
-                status, body = self.member(node, "/api/threads", {"title": "Transaction acceptance"})
-                assert status == 200, status
+                status, body = self.member(node, "/api/threads", self.node_thread_payload(
+                    node, "Transaction acceptance", "Keep this fixture available for the title transaction."))
+                assert status == 200, (status, body)
+                assert body["revision"] == 0, body
                 threads.append(body["id"])
             manifest = {"id": transaction, "coordinator": self.nodes[0]["address"], "isolation": "serializable",
                 "deadline": (datetime.datetime.now(datetime.UTC) + datetime.timedelta(minutes=10)).isoformat(),

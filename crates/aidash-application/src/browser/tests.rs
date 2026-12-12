@@ -49,6 +49,7 @@ fn gone() -> ExecutionPodError {
 	ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::BrowserNotStarted,
 		message: "no browser".into(),
+		call: None,
 	}
 }
 
@@ -95,6 +96,7 @@ impl ExecutionPodRuntime for Pod {
 			return Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::StopFailed,
 				message: "still running".into(),
+				call: None,
 			});
 		}
 		Ok(BrowserStopped {
@@ -232,6 +234,8 @@ impl BrowserHost for Host {
 				scratch_space_id: "space".into(),
 				image: "image".into(),
 				cpu: 1,
+				cpu_millis: None,
+				task_capacity: None,
 				memory_bytes: 1,
 				capacity_bytes: 1,
 				docker_enabled: false,
@@ -519,20 +523,25 @@ async fn a_lost_answer_is_not_sent_again_and_other_runner_errors_name_their_code
 	// Arrange
 	let (pod, _, host, sessions) = setup();
 	pod.answers.lock().unwrap().extend([
-		Err(ExecutionPodError::Transport(Error::External(
-			"reset".into(),
+		Err(ExecutionPodError::Transport(Error::upstream(
+			crate::upstream::Service::Runner,
+			"call browser",
+			"reset",
 		))),
 		Err(ExecutionPodError::Remote {
 			code: ExecutionPodErrorCode::InvalidRequest,
 			message: "bad tool".into(),
+			call: None,
 		}),
 		Err(ExecutionPodError::Remote {
 			code: ExecutionPodErrorCode::Timeout,
 			message: "slow".into(),
+			call: None,
 		}),
 		Err(ExecutionPodError::Remote {
 			code: ExecutionPodErrorCode::BrowserCallFailed,
 			message: "The browser call outcome is unknown".into(),
+			call: None,
 		}),
 	]);
 
@@ -543,12 +552,12 @@ async fn a_lost_answer_is_not_sent_again_and_other_runner_errors_name_their_code
 	let unknown = call(&sessions, &host, "browser_click", json!({"target": "e1"})).await;
 
 	// Assert
-	assert!(matches!(lost, Err(Error::External(_))));
+	assert!(matches!(lost, Err(Error::Upstream(_))));
 	assert!(matches!(&invalid, Err(Error::Invalid(m)) if m.starts_with("BROWSER_REQUEST_INVALID")));
 	assert!(matches!(&timeout, Err(Error::Invalid(m)) if m.starts_with("BROWSER_ERROR: timeout")));
 	// The Runner sent the call but cannot say whether it ran: uncertain, not a tool error.
 	assert!(
-		matches!(&unknown, Err(Error::External(m)) if m.starts_with("BROWSER_OUTCOME_UNKNOWN"))
+		matches!(&unknown, Err(Error::Upstream(f)) if f.to_string().starts_with("BROWSER_OUTCOME_UNKNOWN"))
 	);
 	assert_eq!(pod.forwarded.lock().unwrap().len(), 4);
 }

@@ -81,7 +81,7 @@ async fn generated_execution_reports_charged_usage_and_releases_unused_quota_ove
 			.subject
 			.post(
 				&format!("/api/threads/{thread}/tasks"),
-				&json!({"title":"Generated specialist","description":"Use approved inference",
+				&json!({"title":"Generated specialist","description":"Use approved inference","parent_id":fixture.task,
 			"requirements":{"capability":"generation.fixture"}}),
 				"json",
 			)

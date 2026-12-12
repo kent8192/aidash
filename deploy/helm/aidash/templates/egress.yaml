@@ -50,8 +50,6 @@ spec:
         aidash.run/metadata-server: allowed
       annotations:
         checksum/settings: {{ printf "%s\n%s\n%s" $profile $provider (toJson $.Values.deployment.settings) | sha256sum }}
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "9090"
     spec:
       hostNetwork: false
       serviceAccountName: {{ $app }}-server
@@ -92,7 +90,7 @@ spec:
             - { name: AIDASH_DEPLOYMENT_ID, value: {{ $.Values.deployment.id | quote }} }
             - { name: AIDASH_EGRESS_IP_GROUP, value: {{ $group | quote }} }
             - { name: AIDASH_CAPABILITY_PROFILE, value: /etc/aidash/capability-profile/profile.json }
-            - { name: AIDASH_METRICS_LISTEN, value: "0.0.0.0:9090" }
+            {{- include "aidash.telemetryEnv" (dict "root" $ "service" "aidash-egress" "metricExportIntervalMs" $.Values.telemetry.metricExportIntervalMs) | nindent 12 }}
             - { name: AIDASH_DATABASE_STATEMENT_TIMEOUT_SECONDS, value: {{ $.Values.database.statementTimeoutSeconds | int64 | toString | quote }} }
             - name: AIDASH_CORE_RUNNER_TOKEN
               valueFrom: { secretKeyRef: { name: {{ $.Values.execution.runner.existingSecret | quote }}, key: {{ $.Values.execution.runner.tokenKey | quote }} } }
@@ -104,7 +102,6 @@ spec:
             {{- end }}
           ports:
             - { name: egress, containerPort: {{ $e.port | int }} }
-            - { name: metrics, containerPort: 9090 }
           readinessProbe: { tcpSocket: { port: egress }, periodSeconds: 3 }
           livenessProbe: { tcpSocket: { port: egress }, periodSeconds: 10 }
           resources:
@@ -175,14 +172,4 @@ spec:
             matchLabels:
               app.kubernetes.io/instance: {{ .Release.Name | quote }}
       ports: [{ protocol: TCP, port: {{ $e.port | int }} }]
-    - from:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/instance: {{ .Release.Name | quote }}
-        {{- range $namespace := $e.metricsScrapeNamespaces }}
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: {{ $namespace | quote }}
-        {{- end }}
-      ports: [{ protocol: TCP, port: 9090 }]
 {{- end }}

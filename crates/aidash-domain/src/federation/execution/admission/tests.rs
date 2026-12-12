@@ -25,6 +25,7 @@ fn binding() -> (Record, ExecutionPrincipal, Description) {
 	};
 	let inspection = super::super::tests::inspection();
 	let description = Description {
+		node_handoff: None,
 		authorization_details: Vec::new(),
 		grant_id: Uuid::from_u128(3),
 		source_node: "aidash://home".into(),

@@ -495,7 +495,7 @@ async fn insert_handover_preview(
 			return Ok(existing);
 		}
 	}
-	Err(NativeError::External(
+	Err(NativeError::Internal(
 		"preview label could not be allocated".into(),
 	))
 }
@@ -542,7 +542,7 @@ async fn insert_live_preview(
 			return Ok(existing);
 		}
 	}
-	Err(NativeError::External(
+	Err(NativeError::Internal(
 		"preview label could not be allocated".into(),
 	))
 }

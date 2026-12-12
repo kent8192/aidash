@@ -12,6 +12,25 @@ use async_trait::async_trait;
 use serde_json::Value;
 use uuid::Uuid;
 
+/// Authority supplied by the Subnode that owns the executing Task.
+pub struct MemberAuthority {
+	pub allowance: aidash_domain::subnodes::Allowance,
+	pub conducted: bool,
+	pub routed: Option<Vec<&'static str>>,
+}
+
+impl MemberAuthority {
+	pub fn coordination(&self) -> &[&'static str] {
+		if let Some(tools) = &self.routed {
+			tools
+		} else if self.conducted {
+			aidash_domain::subnodes::CONDUCTED_TOOLS
+		} else {
+			aidash_domain::subnodes::COORDINATION_TOOLS
+		}
+	}
+}
+
 #[async_trait]
 pub trait AgentToolRepository: Send + Sync {
 	fn is_remote(&self) -> bool;
@@ -28,7 +47,7 @@ pub trait AgentToolRepository: Send + Sync {
 #[async_trait]
 pub trait AgentToolScope: Send {
 	/// None outside a Subnode; a dissolved Subnode or removed member is refused.
-	async fn subnode_allowance(&mut self) -> Result<Option<aidash_domain::subnodes::Allowance>>;
+	async fn subnode_allowance(&mut self) -> Result<Option<MemberAuthority>>;
 	fn transaction_active(&self) -> bool;
 	async fn suspend(&mut self) -> Result<()>;
 	/// Replace the retained authority without releasing this scope's lease.
@@ -46,6 +65,10 @@ pub trait AgentToolScope: Send {
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
 	/// Admit a Registry entry for the call of `tool`; a policy denial names that tool.
 	async fn catalog(&mut self, reference: &EntityRef, action: &str, tool: &str) -> Result<Entry>;
+	/// An effect of a mixed-effect Preinstalled tool needs an explicit approval.
+	async fn require_effect_approval(&mut self, _reference: &EntityRef) -> Result<()> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
 	/// Whether the policy explicitly denies `action` on `resource` for any
 	/// subject of the current authority. A missing allow is not a denial.

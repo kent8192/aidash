@@ -473,7 +473,8 @@ pub async fn reader(scope: &mut dyn ApprovalScope, record: &Record) -> Result<Re
 		// Run grant (ADR 0135).
 		eligible_for_all(scope, &principal, &record.owner, &targets)
 	} else if record.state == "pending" {
-		decides(scope, &principal, &record.owner, &targets)
+		(record.data["requester_only"] != true || principal == record.owner)
+			&& decides(scope, &principal, &record.owner, &targets)
 	} else {
 		// A decided approval leaves the lists of the approvers who did not
 		// decide it (ADR 0135); only who decided or gave it keeps it, while
@@ -501,6 +502,27 @@ pub async fn prepare(
 	area: Uuid,
 	input: Outbound,
 ) -> Result<Value> {
+	prepare_outbound(scope, run, area, input, false).await
+}
+
+/// An admitted Preinstalled outbound_get call needs the same destination and
+/// policy checks, without asking for permission to perform the read.
+pub async fn prepare_read(
+	scope: &mut dyn ApprovalScope,
+	run: &Run,
+	area: Uuid,
+	input: Outbound,
+) -> Result<Value> {
+	prepare_outbound(scope, run, area, input, true).await
+}
+
+async fn prepare_outbound(
+	scope: &mut dyn ApprovalScope,
+	run: &Run,
+	area: Uuid,
+	input: Outbound,
+	preinstalled_read: bool,
+) -> Result<Value> {
 	let limits = scope.limits()?;
 	let (_, origin) = permitted_origin(&input.url, &limits.origins)?;
 	let digest = aidash_domain::registry::rules::digest(&json!(["outbound_get", run.id, input]));
@@ -517,8 +539,12 @@ pub async fn prepare(
 	}
 	let target = resource(scope, &origin, run.id);
 	scope.require(&target, "capability.request").await?;
-	let direct = ordinary(scope, &target, "network.get")?;
-	let grants = scope.grants(run.id).await?;
+	let direct = ordinary(scope, &target, "network.get")? || preinstalled_read;
+	let grants = if preinstalled_read {
+		vec![]
+	} else {
+		scope.grants(run.id).await?
+	};
 	let grant = grants.into_iter().find(|g| {
 		g.data["targets"]
 			.as_array()
@@ -550,6 +576,9 @@ pub async fn prepare(
 	let state = approvals::requested_state(direct, grant.is_some(), approvable);
 	let state = advice.state("approved").unwrap_or(state);
 	let mut data = json!({"run_id":run.id,"agent_id":run.agent_id,"agent_version":run.agent_version,"requester":scope.principal(),"credential_id":scope.credential(),"subjects":scope.subjects(),"url":input.url,"targets":[origin],"action":"network.get","digest":digest,"policy_revision":scope.policy_revision(),"approver":given,"grant_id":grant.map(|g|g.id),"ordinary":direct});
+	if preinstalled_read {
+		data["preinstalled_read"] = json!(true);
+	}
 	advice.record(&mut data);
 	let record = scope
 		.insert(Creation {
@@ -870,7 +899,9 @@ pub async fn decide(
 	let targets = targets_of(scope, &record)
 		.await?
 		.ok_or_else(|| Error::NotFound("approval unavailable".into()))?;
-	if !decides(scope, &principal, &record.owner, &targets) {
+	if (record.data["requester_only"] == true && principal != record.owner)
+		|| !decides(scope, &principal, &record.owner, &targets)
+	{
 		return Err(Error::NotFound("approval unavailable".into()));
 	}
 	// Every Eligible approver is offered it and the first decision counts
@@ -955,6 +986,11 @@ pub async fn decide(
 			record.data["rule_id"] = json!(scope.create_rule(&owner, rule).await?);
 			record.state = "approved".into();
 			record.data["approval_mode"] = json!("allow_once");
+		}
+		ApprovalChoice::AllowRun if record.data["requester_only"] == true => {
+			return Err(Error::Invalid(
+				"Approve this Topology revision with allow_once".into(),
+			));
 		}
 		ApprovalChoice::AllowRun => {
 			let targets = input
@@ -1074,7 +1110,7 @@ pub async fn authorize(scope: &mut dyn ApprovalScope, record: &Record) -> Result
 	// judged above: its origins, `capability.request` and any explicit deny of `network.get`.
 	let home_approved =
 		record.data["approval_mode"] == aidash_domain::capabilities::approvals::HOME_APPROVAL_MODE;
-	if !direct && !home_approved {
+	if !direct && !home_approved && record.data["preinstalled_read"] != true {
 		if !eligible(
 			scope,
 			record.data["approver"].as_str().ok_or(Error::Forbidden)?,
@@ -1186,22 +1222,42 @@ pub async fn tool_call(
 		let record = scope.load(id, TOOL_CALL).await?;
 		return recorded_tool_call(scope, run, record).await;
 	}
+	let conducted = run.agent_id == aidash_domain::tool::conductor::ID;
+	let topology_apply = conducted && request.tool.id() == "aidash.topology_apply";
+	let planned_node = conducted
+		&& request.tool.id() == "aidash.task_plan_apply"
+		&& request.call.arguments["document"]
+			.as_str()
+			.is_some_and(aidash_domain::tool::conductor::plan_names_grants);
+	let requester_only = topology_apply || planned_node;
 	let destination = tool_target(&request.tool, &request.operation, request.host.as_deref());
 	let target = tool_resource(scope, &request.tool, &request.operation, run.id);
 	let direct = match ordinary(scope, &target, CALL_UNAPPROVED) {
+		// The Conductor's whole-team replacement is decided by the requester's
+		// confirmation or by an approval, so a structural request that adds no
+		// authority is not refused here.
+		Err(Error::Forbidden) if requester_only => false,
 		Err(Error::Forbidden) => return Ok(ToolCallApproval::Refused(Refusal::Forbidden)),
 		other => other?,
 	};
 	// A Read-only operation needs no approval and leaves no record; only the
 	// Tenant's policy can still forbid the call.
-	if request.read_only {
+	if (request.read_only && !requester_only)
+		|| (topology_apply
+			&& eligible(scope, scope.principal(), scope.principal(), &target)
+			&& scope
+				.confirmed_team_edit(run, &request.call.arguments)
+				.await?)
+	{
 		return Ok(ToolCallApproval::Approved { approval_id: None });
 	}
 	// A tool grant outlives new user input: the tool's destination is fixed by
 	// the Tenant, not chosen from the conversation. Page reading's host is
 	// chosen from it, so its grant ends at the next user input (#987).
+	let direct = direct && !requester_only;
 	let grant = scope.grants(run.id).await?.into_iter().find(|g| {
-		grants(g, CALL_UNAPPROVED)
+		!requester_only
+			&& grants(g, CALL_UNAPPROVED)
 			&& g.data["targets"]
 				.as_array()
 				.is_some_and(|a| a.contains(&json!(destination)))
@@ -1220,8 +1276,12 @@ pub async fn tool_call(
 	let given = grant
 		.as_ref()
 		.and_then(|g| g.data["approver"].as_str().map(str::to_owned));
-	let approvable = given.is_some() || any_approver(scope, &target);
-	let advice = if direct || grant.is_some() {
+	let approvable = if requester_only {
+		eligible(scope, scope.principal(), scope.principal(), &target)
+	} else {
+		given.is_some() || any_approver(scope, &target)
+	};
+	let advice = if requester_only || direct || grant.is_some() {
 		Advice::Ask
 	} else {
 		let name = tool_rule_target(&request.tool.id(), &request.operation);
@@ -1235,6 +1295,9 @@ pub async fn tool_call(
 		"digest":digest,"policy_revision":scope.policy_revision(),"approver":given,"grant_id":grant.map(|g|g.id),"ordinary":direct});
 	if let (Some(data), Some(target)) = (data.as_object_mut(), request.tool.record().as_object()) {
 		data.extend(target.clone());
+	}
+	if requester_only {
+		data["requester_only"] = json!(true);
 	}
 	advice.record(&mut data);
 	let record = scope

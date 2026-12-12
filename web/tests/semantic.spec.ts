@@ -99,8 +99,12 @@ test("semantic dashboard configures, searches, reconfigures and deletes persiste
     node: node.name,
   });
   expect(setTenantEmbedding(tenant, embedding).active).toEqual(embedding);
-  // A Thread opened without a target takes a title alone (#1008).
-  const thread = await api("/api/threads", { title: "Semantic dashboard" });
+  const thread = await api("/api/threads", {
+    title: "Semantic dashboard",
+    request: "Prepare the semantic index",
+    target_kind: "node",
+    target: { id: node.name, version: "1" },
+  });
   const root = `/api/threads/${thread.id}/semantic`;
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));

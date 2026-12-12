@@ -12,6 +12,21 @@ fn scratch_read(path: &str, offset: Option<u64>, max_bytes: Option<usize>) -> Sc
 		offset,
 		max_bytes,
 		page: None,
+		task: None,
+	}
+}
+
+#[tokio::test]
+async fn a_snapshot_rejects_empty_and_nonempty_directories_as_invalid() {
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("reports/report.txt", b"report");
+	let context = context(runtime);
+	for path in ["empty", "reports"] {
+		let result = snapshot_file(&context, path).await;
+		assert!(
+			matches!(&result, Err(Error::Invalid(message)) if *message == format!("{path} is not a regular Scratch Space file")),
+			"{path}: {result:?}"
+		);
 	}
 }
 
@@ -93,6 +108,7 @@ fn line_search(limit: Option<usize>, cursor: Option<String>) -> ScratchSearch {
 		glob: Some("*.rs".into()),
 		cursor,
 		limit,
+		task: None,
 	}
 }
 
@@ -126,6 +142,16 @@ async fn a_line_search_runs_one_slice_and_keeps_the_runners_matches() {
 	assert_eq!(request.max_results as usize, SEARCH_RESULTS);
 	assert_eq!(request.seconds, 5);
 	assert_eq!(request.after, None);
+	// Strict model outputs send an omitted cursor as "": the first page.
+	search(
+		&context,
+		line_search(Some(SEARCH_RESULTS + 1), Some(String::new())),
+		limits(32_768),
+	)
+	.await
+	.unwrap();
+	assert_eq!(runtime.searches.lock().unwrap()[1].after, None);
+	runtime.searches.lock().unwrap().remove(1);
 	assert!(!request.regex);
 	assert_eq!(request.path.as_deref(), Some("src"));
 	assert_eq!(result["matches"][0]["path"], "src/main.rs");
@@ -215,6 +241,7 @@ async fn a_path_search_lists_matching_paths_from_the_manifest() {
 			glob: Some("src/*.rs".into()),
 			cursor: None,
 			limit: Some(1),
+			task: None,
 		},
 		limits(32_768),
 	)
@@ -238,6 +265,7 @@ async fn a_path_search_lists_matching_paths_from_the_manifest() {
 			glob: Some("src/*.rs".into()),
 			cursor: result["next_cursor"].as_str().map(str::to_owned),
 			limit: Some(1),
+			task: None,
 		},
 		limits(32_768),
 	)
@@ -321,6 +349,50 @@ async fn a_patch_whose_helper_failed_on_a_running_pod_is_never_repeated() {
 		"{result:?}"
 	);
 	assert_eq!(runtime.calls(), ["file_patch"]);
+}
+
+#[tokio::test]
+async fn a_patch_to_a_replaced_pod_starts_the_new_placement_and_is_applied_once() {
+	// #1376: the idle stop retired the Pod and the server placed a new generation. The
+	// Runner adopts it only through an ensure, so the patch must not spin on the refusal.
+	let runtime = Arc::new(Runtime::default());
+	*runtime.stale.lock().unwrap() = 1;
+	let context = context(runtime.clone());
+	let result = patch(
+		&context,
+		"run",
+		"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch".into(),
+		uuid::Uuid::nil(),
+		true,
+	)
+	.await
+	.unwrap();
+	assert_eq!(result["changed"], json!(["a.txt"]));
+	assert_eq!(runtime.calls(), ["file_patch", "ensure", "file_patch"]);
+	assert_eq!(runtime.patches.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_placement_still_stale_after_one_ensure_ends_the_call_for_the_agent() {
+	let runtime = Arc::new(Runtime::default());
+	*runtime.stale.lock().unwrap() = 2;
+	let context = context(runtime.clone());
+	let result = patch(
+		&context,
+		"run",
+		"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch".into(),
+		uuid::Uuid::nil(),
+		true,
+	)
+	.await;
+	// An Invalid result reaches the Agent as a tool answer; an outage would make the Run
+	// retry the same stale placement without end.
+	assert!(
+		matches!(&result, Err(Error::Invalid(message)) if message.starts_with("TASK_POD_PLACEMENT_CHANGED")),
+		"{result:?}"
+	);
+	assert_eq!(runtime.calls(), ["file_patch", "ensure", "file_patch"]);
+	assert!(runtime.patches.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

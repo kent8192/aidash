@@ -13,7 +13,7 @@ Candidate tools stay in the remote Run's Binding behind deferred exposure. A cal
 
 Only the peer can look up an Allowance, through an authenticated `scoped/tools/discover`, and it sees the Allowance minus the Block. A missing, unlisted or blocked tool looks the same to the peer, blocked tools leave its Agent cards, and the receiver records every Federation token id until it expires so a replayed request is refused.
 
-The receiving Node gives a remote Run an authority of its own, the Peer Mapping's mapped subject within the Remote Grant, and a Working Area per Home person, Agent and Home Workspace thread, kept while the Node Registration lasts. Its Reference set lives there, execution runs in the Delegated Run Scratch Space with egress limited to the hosts both sides name, files go back to the Home only, memory and `task_assign` are served by the Home, and Subnodes need `subnode_*` in the Allowance.
+The receiving Node gives a remote Run an authority of its own, the Peer Mapping's mapped subject within the Remote Grant, and a Working Area per Home person, Agent and Home Workspace thread, kept while the Node Registration lasts. Its Reference set lives there, execution runs in the Delegated Run Scratch Space with egress limited to the hosts both sides name, files go back to the Home only, memory and `task_assign` are served by the Home, and a receiving Conductor needs `topology_check`, `topology_apply` and `work_handoff` in the Request and Allowance to build a team and hand it work.
 
 ## Considered Options
 
@@ -29,7 +29,7 @@ The receiving Node gives a remote Run an authority of its own, the Peer Mapping'
 
 - `remote_exposure` and the dead runtime filter are gone; the explicit-set test is replaced by one per Tool Reach.
 - ADR 0109: a Remote Grant is renewed hourly and carries the Home's Federation Tool Request.
-- ADR 0110: `subnode_*` in the Allowance replaces the separate receiving-Tenant setting; members use at most what the creating remote Run may use, checked when they are added and on every call against the creating Run's lists, and they cannot ask a person.
+- ADR 0110: for Agents with pinned Subnode tools, the Allowance for those tools replaces the separate receiving-Tenant setting; members use at most what the creating remote Run may use, checked when they are added and on every call against the creating Run's lists, and they cannot ask a person.
 - ADR 0114: an Area with a Reference set may send files to the Home of its remote Run, and to no other Node.
 - ADR 0118: the receiving Node's people answer asks about their lists, declining included; every other judgment stays with the Home's people.
 - ADR 0126: a remote Run's memory tools are served by the Home, writing only to the Agent's participant bank.
@@ -62,3 +62,5 @@ The Workspace is dissolved into Threads (ADR 0140), so this record's Workspace i
 ## Amendment (2026-11-21)
 
 The receiver admits approved Reference and Skill Sources under ADR 0114. `skill_list` and `skill_load` have Reach `receiver_material` and see only the Skills pinned for the receiving Agent version. A new grant's inspection refuses a required tool missing from the Home's Request or the receiving Node's effective Allowance. Optional tools still ask at call time. Between Nodes of one Tenant, the Tenant's policy decides. The receiver records and logs binding refusals and sends only a closed code, an applicable public tool name and the side of a missing list entry. The Home renders its own message for `tool_never_remote`, `required_tool_not_listed`, `binding_invalid` and unclassified 4xx responses. A transport failure or a 5xx response may still report an unreachable Node.
+
+- ADR 0176: consent for a receiving Conductor names the team operations `topology_check`, `topology_apply` and `work_handoff`. Each call requires the Home Request and receiver Allowance and respects the receiver Block. Receiving team members use `ask`, `pass`, `write_note`, `work_return` and `topology_request` under the same bilateral lists and their written roles. A historical `subnode_*` pattern covers only those older operations. The receiver keeps the Goal in the handoff, so `goal_propose` has Reach never.

@@ -124,9 +124,60 @@ impl PermissionScope for Scope {
 		thread: Uuid,
 		tenant: &str,
 	) -> Result<Option<aidash_application::ports::authorization::threads::ThreadOwner>> {
-		AuthorizationThread::owner_in(self.tx.as_mut(), thread, tenant, true)
-			.await
-			.map_err(Into::into)
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+		let subject = match &self.actor {
+			Actor::Subject(identity) => Some(identity.subject.as_str()),
+			Actor::DeploymentAdministrator => None,
+		};
+		let Some(owner) =
+			AuthorizationThread::owner_in(self.tx.as_mut(), thread, tenant, true, subject).await?
+		else {
+			return Ok(None);
+		};
+		if owner.conducted {
+			let Some(subject) = subject else {
+				return Ok(None);
+			};
+			if subject != owner.owner {
+				let sql = Query::select()
+					.column(Alias::new("node"))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("id").eq(Expr::value(thread)))
+					.to_string(PostgresQueryBuilder);
+				let name: String = crate::database::native::query_scalar(&sql)
+					.scalar_one(self.tx.as_mut())
+					.await?;
+				let node = crate::apps::identity::repositories::nodes::get_live(
+					self.tx.as_mut(),
+					tenant,
+					&name,
+				)
+				.await?;
+				let check = Evaluation {
+					subject: subject.into(),
+					action: "node.use".into(),
+					resource: aidash_domain::policy::Resource {
+						tenant: tenant.into(),
+						kind: "node".into(),
+						id: name,
+						attributes: crate::apps::identity::repositories::nodes::policy_attributes(
+							&node.label,
+							node.default,
+						),
+					},
+					environment: serde_json::json!({"node_id":self.node,"transport":"api"}),
+				};
+				if !Authorization::evaluate_native(self.tx.as_mut(), tenant, &check)
+					.await?
+					.allowed
+				{
+					return Ok(None);
+				}
+			}
+		}
+		Ok(Some(owner))
 	}
 	async fn commit(self: Box<Self>) -> Result<()> {
 		self.tx

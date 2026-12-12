@@ -4,10 +4,14 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from subprocess import TimeoutExpired
 from threading import Lock, RLock, Thread
 from helper_protocol import HELPER_PROTOCOL, LEGACY_HELPER_PROTOCOL, protocol_supported
+from runner_log import get_logger, logfmt
+
+log = get_logger('execution_pod')
 
 STOP_RETRY_SECONDS = 15 * 60
 LATE_RESULT_SECONDS = 24 * 60 * 60
 OUTPUT_RETRY_SECONDS = 60
+FOLD_SCOPE_SECONDS = 2
 # Late result observation lasts 24h; leave one 15-minute stop retry window as
 # margin. RunnerHttp's v2 command calls time out after 30s and its execution_pod
 # adapter does not retry requests itself (crates/aidash-integrations/src/runner).
@@ -329,6 +333,18 @@ def _pod_process_limit_message(limit):
             'Use fewer simultaneous processes, for example make -j4, or stop a Background process and retry.')
 
 
+def pod_cpu_millis(settings):
+    if 'cpu_millis' in settings:
+        millis = settings['cpu_millis']
+        if type(millis) is not int or millis <= 0:
+            raise ValueError('cpu_millis must be a positive integer')
+        return millis
+    cpu = settings['cpu']
+    if type(cpu) is not int or cpu <= 0:
+        raise ValueError('cpu must be a positive integer')
+    return cpu * 1000
+
+
 def execution_manifests(settings, config):
     """Build the durable claim and sandbox Pod for one Scratch Space."""
     import hashlib
@@ -342,11 +358,14 @@ def execution_manifests(settings, config):
     for image in (settings['image'], config['helper_image']):
         if not isinstance(image, str) or not re.search(r'@sha256:[0-9a-f]{64}$', image):
             raise ValueError('execution and helper images must be digest pinned')
-    for key in ('cpu', 'memory_bytes', 'capacity_bytes'):
+    cpu_millis = pod_cpu_millis(settings)
+    max_cpu = config.get('max_cpu', 256)
+    if type(max_cpu) is not int or max_cpu <= 0 or cpu_millis > max_cpu * 1000:
+        raise ValueError('cpu exceeds the Deployment ceiling')
+    for key in ('memory_bytes', 'capacity_bytes'):
         if type(settings[key]) is not int or settings[key] <= 0:
             raise ValueError(key + ' must be a positive integer')
-    for key, ceiling in (('cpu', config.get('max_cpu', 256)),
-                         ('memory_bytes', config.get('max_memory_bytes', 1 << 40)),
+    for key, ceiling in (('memory_bytes', config.get('max_memory_bytes', 1 << 40)),
                          # Unset is no ceiling (#1168 decision 4): the cluster's
                          # storage bounds a volume, and refuses what it cannot provision.
                          ('capacity_bytes', config.get('max_capacity_bytes'))):
@@ -399,27 +418,29 @@ def execution_manifests(settings, config):
     if docker:
         volumes.append({'name': 'docker', 'emptyDir': {'medium': 'Memory'}})
         mounts.append({'name': 'docker', 'mountPath': '/docker-storage'})
-    limits = {'cpu': str(settings['cpu']), 'memory': str(settings['memory_bytes']),
+    cpu_quantity = str(cpu_millis // 1000) if cpu_millis % 1000 == 0 else f'{cpu_millis}m'
+    limits = {'cpu': cpu_quantity, 'memory': str(settings['memory_bytes']),
               'ephemeral-storage': str(1 << 30)}
     podspec = {'runtimeClassName': config['docker_runtime_class'] if docker else config['runtime_class'],
                'restartPolicy': 'Never',
                'automountServiceAccountToken': False, 'enableServiceLinks': False,
                'hostNetwork': False, 'hostPID': False, 'hostIPC': False,
-               'resources': {'limits': {key: limits[key] for key in ('cpu', 'memory')}},
+               'resources': {kind: {key: limits[key] for key in ('cpu', 'memory')}
+                             for kind in ('requests', 'limits')},
                'initContainers': [
                    {'name': 'helpers', 'image': config['helper_image'],
                     'command': ['python3', '-I', '-c',
                                 "import runpy, sys; from pathlib import Path; "
                                 "Path('/opt/aidash/system_changes.py').is_file() or sys.exit(78); "
                                 "runpy.run_path('/opt/aidash/prepare_helpers.py', run_name='__main__')"],
-                    'securityContext': init_security, 'resources': {'limits': limits},
+                    'securityContext': init_security, 'resources': {'requests': limits, 'limits': limits},
                     'volumeMounts': [{'name': 'helpers', 'mountPath': '/helpers'},
                                      {'name': 'scratch', 'mountPath': '/scratch-system'}]},
                    {'name': 'image-root', 'image': settings['image'],
                     'command': base_command('image-environment'), 'terminationMessagePolicy': 'FallbackToLogsOnError',
                     'env': [{'name': key, 'value': ''} for key in ('LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'PYTHONHOME')] +
                            [{'name': 'AIDASH_IMAGE_ID', 'value': settings['image']}],
-                    'securityContext': init_security, 'resources': {'limits': limits},
+                    'securityContext': init_security, 'resources': {'requests': limits, 'limits': limits},
                     'volumeMounts': [{'name': 'image-env', 'mountPath': '/run/aidash-image'},
                                      {'name': 'helpers', 'mountPath': '/.aidash-helpers', 'readOnly': True}]},
                ],
@@ -430,7 +451,7 @@ def execution_manifests(settings, config):
                                'env': [{'name': 'AIDASH_DOCKER_ENABLED', 'value': str(docker).lower()},
                                        {'name': 'AIDASH_POD_UID',
                                         'valueFrom': {'fieldRef': {'fieldPath': 'metadata.uid'}}}],
-                               'securityContext': security, 'resources': {'limits': limits},
+                               'securityContext': security, 'resources': {'requests': limits, 'limits': limits},
                                'volumeMounts': mounts}], 'volumes': volumes}
     podspec['nodeSelector'] = dict(config.get('node_selector', {}))
     podspec['tolerations'] = list(config.get('tolerations', []))
@@ -454,6 +475,26 @@ def execution_manifests(settings, config):
     from task_pods import configure_task_pod
     configure_task_pod(claim, pod, settings, settings['placement'], config)
     return claim, pod
+
+
+def largest_free_bytes(listing, storage_class):
+    """The largest per-node free storage of `storage_class` in a CSIStorageCapacity list."""
+    largest = None
+    for item in listing.get('items', ()):
+        if item.get('storageClassName') != storage_class:
+            continue
+        # A volume must fit both the node's free capacity and its largest
+        # volume, so the smaller of the two bounds what can be created.
+        values = [item.get(field) for field in ('capacity', 'maximumVolumeSize')]
+        try:
+            bounds = [int(quantity_bytes(value)) for value in values if value is not None]
+        except ValueError:
+            continue
+        if not bounds:
+            continue
+        free = min(bounds)
+        largest = free if largest is None else max(largest, free)
+    return largest
 
 
 def quantity_bytes(value):
@@ -495,10 +536,19 @@ def volume_refusal(settings, detail):
 class ExecutionPodError(RuntimeError):
     """Typed failure returned by the Execution Pod protocol."""
 
-    def __init__(self, code, message):
+    def __init__(self, code, message, detail=None):
         super().__init__(message)
         self.code = code
         self.message = message
+        # Optional JSON object of the values the refusal compared; returned to the server as `detail`.
+        self.detail = detail
+
+
+def stale_generation(reason, message, **detail):
+    """Build a `stale_generation` refusal that names its cause and the compared values, and log it."""
+    detail = {'reason': reason, **{key: value for key, value in detail.items() if value is not None}}
+    log.info('stale_generation refused %s', logfmt(**detail, message=message))
+    return ExecutionPodError('stale_generation', message, detail)
 
 
 class PodStartupWait(ExecutionPodError):
@@ -560,6 +610,7 @@ class ExecutionPodController:
         # Runs whose browser start this Runner is running now.
         self.browser_starts = set()
         self.left_result_keys = {}
+        self.fold_warned = {}
         self.background_watches = {}
         self.live_output = {}
         self.saved_previews = {}
@@ -603,8 +654,7 @@ class ExecutionPodController:
                         if directory == 'execution-v2':
                             self.journal_metadata[path.name] = self._prune_metadata(record)
                     except (OSError, ValueError, KeyError, TypeError) as error:
-                        import sys
-                        print('Execution Pod journal index recovery failed: ' + str(error), file=sys.stderr, flush=True)
+                        log.warning('Execution Pod journal index recovery failed: ' + str(error))
                 indexes.append(index)
             # All new records wait for the rebuild before they are written.
             self.session_index = indexes[1]
@@ -868,6 +918,23 @@ class ExecutionPodController:
                     max_crashes_last_hour=worst, sampled=len(samples),
                     over_memory=sum(s['memory_bytes'] * 100 >= 80 * s['memory_limit'] for s in samples))
 
+    def storage_capacity(self):
+        """The largest Task Layer volume the cluster can still provision (#1384 decision 12).
+
+        Drivers such as TopoLVM publish CSIStorageCapacity per node; a volume
+        lands on one node, so the largest free amount bounds the next volume.
+        None when the class is not set, the driver publishes nothing or the
+        objects cannot be read: the server then admits as before.
+        """
+        import json
+        storage_class = self.config.get('storage_class')
+        if not storage_class:
+            return {'largest_free_bytes': None}
+        result = self.backend.kube(['get', 'csistoragecapacities.storage.k8s.io', '-A', '-o', 'json'], check=False)
+        if result.returncode:
+            return {'largest_free_bytes': None}
+        return {'largest_free_bytes': largest_free_bytes(json.loads(result.stdout), storage_class)}
+
     def _retire_lost_node(self, scratch, name, pod, state):
         """Only move a CSI disk after the guard proves the original writer stopped."""
         import json
@@ -932,11 +999,11 @@ class ExecutionPodController:
                 continue
             room = node.get('status', {}).get('allocatable', {})
             if 'cpu' in room and 'memory' in room:
-                choices.add((int(quantity_bytes(room['cpu'])), int(quantity_bytes(room['memory']))))
-        if not choices or any(cpu >= settings['cpu'] and mem >= settings['memory_bytes'] for cpu, mem in choices):
+                choices.add((int(1000 * quantity_bytes(room['cpu'])), int(quantity_bytes(room['memory']))))
+        if not choices or any(cpu >= pod_cpu_millis(settings) and mem >= settings['memory_bytes'] for cpu, mem in choices):
             return None
         # Each pair belongs to an actual node; combining maxima could suggest an impossible size.
-        return ', '.join(f'{cpu} CPU / {mem // (1 << 20)} MiB' for cpu, mem in sorted(choices)
+        return ', '.join(f'{cpu / 1000:g} CPU / {mem // (1 << 20)} MiB' for cpu, mem in sorted(choices)
                          if not any(c >= cpu and m >= mem and (c, m) != (cpu, mem) for c, m in choices))
 
     def _check_startup_problem(self, name, pod, settings):
@@ -1279,6 +1346,17 @@ print(json.dumps(r))'''
                 name = item['metadata']['name']
                 self.backend.kube(['delete', kind, name, '--ignore-not-found', '--wait=true'])
 
+    def sweep_finished_readers(self):
+        """Delete checkpoint readers that have finished (#1411). A reader kept
+        for a lease renewal outlives its caller when the retry never comes, and
+        after its sleep ends it would hold the Task Layer claim for good. A
+        running reader still belongs to its caller."""
+        import json
+        result = self.backend.kube(['get', 'pod', '-l', 'aidash.run/checkpoint', '-o', 'json'])
+        for item in json.loads(result.stdout)['items']:
+            if item.get('status', {}).get('phase') in ('Failed', 'Succeeded'):
+                self.backend.kube(['delete', 'pod', item['metadata']['name'], '--ignore-not-found', '--wait=false'])
+
     @staticmethod
     def _pod_base_image(pod):
         return next((container.get('image') for container in pod.get('spec', {}).get('containers', [])
@@ -1391,7 +1469,7 @@ print(json.dumps(r))'''
             'aidash.run/spec-digest': fingerprint,
             'aidash.run/helper-protocol': HELPER_PROTOCOL,
             'aidash.run/command-admission': '1',
-            'aidash.run/command-slots': str(max(1, min(2 * settings['cpu'], settings['memory_bytes'] // (512 << 20),
+            'aidash.run/command-slots': str(max(1, min(pod_cpu_millis(settings) // 500, settings['memory_bytes'] // (512 << 20),
                                                        settings.get('command_slots', 32), self.config.get('max_command_slots', 32)))),
         }
         if 'placement' in settings:
@@ -1416,7 +1494,10 @@ print(json.dumps(r))'''
         admitted = self._admitted_uid(settings['scratch_space_id'])
         if admitted and (existing_pod or {}).get('metadata', {}).get('uid') != admitted:
             self.stop(settings['scratch_space_id'], reason='pod_lost')
-            raise ExecutionPodError('stale_generation', 'Admitted Pod disappeared or changed')
+            raise stale_generation('admitted_pod_changed', 'Admitted Pod disappeared or changed',
+                                       pod_id=(settings.get('placement') or {}).get('pod_id'),
+                                       admitted_uid=admitted,
+                                       current_uid=(existing_pod or {}).get('metadata', {}).get('uid'))
         if (fallback and existing_pod and existing_pod['metadata']['uid'] == fallback['failed_uid']):
             if not existing_pod['metadata'].get('deletionTimestamp'):
                 if state.get('guard'):
@@ -1451,7 +1532,9 @@ print(json.dumps(r))'''
                 # An OOM kill ended every process in the sandbox, so its commands failed for certain.
                 oom = execution.get('state', {}).get('terminated', {}).get('reason') == 'OOMKilled'
                 self.stop(settings['scratch_space_id'], reason='pod_oom' if oom else 'pod_lost')
-                raise ExecutionPodError('stale_generation', 'Pod ended; waiting for a new server generation')
+                raise stale_generation('pod_ended', 'Pod ended; waiting for a new server generation',
+                                       pod_id=(settings.get('placement') or {}).get('pod_id'),
+                                       phase=status.get('phase'), oom=oom)
         if existing_pod is None:
             if existing_claim is not None and 'placement' in settings:
                 pruners = self.backend.kube_json(['get', 'pods', '-l',
@@ -1509,6 +1592,15 @@ print(json.dumps(r))'''
                 prior_spec['initContainers'][0]['env'] = [entry]
                 prior_spec['containers'][0]['env'].insert(1, entry)
             prior_digest = hashlib.sha256(json.dumps(prior_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            if old_digest != prior_digest:
+                # Builds with explicit scheduling requests used the same
+                # limits and a fixed request for each container.
+                for container in prior_spec['initContainers'] + prior_spec['containers']:
+                    container['resources']['requests'] = {
+                        'cpu': '100m', 'memory': '128Mi', 'ephemeral-storage': '100Mi',
+                    }
+                prior_digest = hashlib.sha256(
+                    json.dumps(prior_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
             if old_digest != prior_digest:
                 raise ExecutionPodError('settings_mismatch', 'Existing Execution Pod has different settings')
         uid = existing_pod.get('metadata', {}).get('uid') if existing_pod else None
@@ -1597,7 +1689,6 @@ print(json.dumps(r))'''
         if not (settings.get('_admission') or settings['scratch_space_id'].startswith('admission-')):
             return
         import json
-        import sys
         parts = []
         # Statuses first: they say which init process ended and how.
         try:
@@ -1636,7 +1727,7 @@ print(json.dumps(r))'''
             if text:
                 parts.append(label + ': ' + text[-1200:])
         if parts:
-            print('Execution Pod canary: ' + ' | '.join(parts)[-6000:], file=sys.stderr, flush=True)
+            log.info('Execution Pod canary: ' + ' | '.join(parts)[-6000:])
 
     def stop(self, scratch_space_id, *, reason='stopped'):
         with self._space_lock(scratch_space_id):
@@ -1867,7 +1958,14 @@ print(json.dumps(r))'''
                                 for item in statuses.get('initContainerStatuses', []) if item.get('name') == 'image-root')
             execution_started = any('running' in item.get('state', {}) or 'terminated' in item.get('state', {})
                                     for item in statuses.get('containerStatuses', []))
-            if statuses.get('phase') != 'Pending' or image_started or execution_started:
+            execution_started = execution_started or any(
+                item.get('restartCount', 0) or 'terminated' in item.get('lastState', {})
+                for item in statuses.get('containerStatuses', []))
+            first_init_failed = statuses.get('phase') == 'Failed' and any(
+                item.get('name') == 'helpers'
+                and item.get('state', {}).get('terminated', {}).get('exitCode', 0) != 0
+                for item in statuses.get('initContainerStatuses', []))
+            if (statuses.get('phase') != 'Pending' and not first_init_failed) or image_started or execution_started:
                 raise ExecutionPodError('termination_unconfirmed', 'No node guard binding exists for the running Pod')
         if state.get('termination_unconfirmed') and not guard and not current:
             raise ExecutionPodError('termination_unconfirmed', 'The previous Pod termination cannot be proven')
@@ -2052,8 +2150,7 @@ print(json.dumps(r))'''
                         self.touch_space(state['scratch_space_id'])
                         self.helper_checks.add(state['scratch_space_id'])
                 except Exception as error:
-                    import sys
-                    print('Execution Pod Space recovery failed: ' + str(error), file=sys.stderr, flush=True)
+                    log.warning('Execution Pod Space recovery failed: ' + str(error))
         directory = self.backend.root / 'execution-v2'
         if not directory.exists():
             return
@@ -2095,8 +2192,7 @@ print(json.dumps(r))'''
                         self.futures[operation] = future
                         future.add_done_callback(lambda done, op=operation: self._cancelled_command(op, done))
             except Exception as error:
-                import sys
-                print('Execution Pod command recovery failed: ' + str(error), file=sys.stderr, flush=True)
+                log.warning('Execution Pod command recovery failed: ' + str(error))
 
     def _command_path(self, operation_id):
         import uuid
@@ -2267,8 +2363,26 @@ print(json.dumps(r))'''
         memory = 100 * sample['memory_bytes'] // sample['memory_limit']
         threads = 100 * sample['threads'] // sample['process_limit']
         if (foreground and running >= limit) or memory >= 80 or threads >= 80:
-            raise ExecutionPodError('queue_full', f'Scratch Space busy: {running}/{limit} commands, '
-                                   f'memory {memory}%, threads {threads}%')
+            message = (f'Scratch Space busy: {running}/{limit} commands, memory {memory}%, '
+                       f"threads {sample['threads']}/{sample['process_limit']}")
+            background = self._running_background_command(scratch_id)
+            if background:
+                message += f', running background command {background}'
+            raise ExecutionPodError('queue_full', message)
+
+    def _running_background_command(self, scratch_id):
+        """A short name for one running background command of this allocation, or None."""
+        import json
+        for path in self._space_journal_paths(scratch_id):
+            try:
+                record = json.loads(path.read_bytes())
+            except (OSError, ValueError):
+                continue
+            if (record.get('background') and record.get('status') == 'running'
+                    and record.get('kind') != 'python_session' and isinstance(record.get('code'), str)):
+                command = ' '.join(record['code'].split())
+                return command if len(command) <= 60 else command[:57] + '...'
+        return None
 
     def _submit_command(self, request, *, kind='shell', session_operation_id=None, client_digest=None, session_replaced=False):
         import hashlib
@@ -2508,9 +2622,8 @@ print(json.dumps(r))'''
 
     @staticmethod
     def _log_background(message, error):
-        import sys
         # Exception strings from exec may include command arguments or user output.
-        print(f'Execution Pod Background {message}: {type(error).__name__}', file=sys.stderr, flush=True)
+        log.warning(f'Execution Pod Background {message}: {type(error).__name__}')
 
     def _watch_background(self, record, *, claim=False, cleanup_timeout=BACKGROUND_POLL_SECONDS):
         pod = (record['pod'], record['pod_uid'])
@@ -3106,6 +3219,8 @@ print(json.dumps(r))'''
             if record.get('background') or left != operation_id + '.left':
                 raise ValueError('invalid adopted operation ID')
             self._adopt_left(record, left, left_auth)
+        if record.get('kind') == 'shell' and not record.get('background'):
+            self._warn_outside_fold_scope(record, output)
         fields = {key: outcome[key] for key in ('exit_code', 'error_code', 'message', 'left_running') if key in outcome}
         if record.get('kind') == 'mcp_session' and outcome['status'] == 'completed' and not fields.get('error_code'):
             from mcp_session import SPAWN_PROCESS_LIMIT_EXIT
@@ -3135,6 +3250,33 @@ print(json.dumps(r))'''
                               helper_command('forget', operation_id, record['pod_uid']), check=False, timeout=5)
         except Exception:
             pass
+
+    def _warn_outside_fold_scope(self, record, output):
+        """Append Fold Scope warnings (#1448) to a foreground command's output.
+
+        Never fails the command: any helper problem leaves the output unchanged.
+        """
+        import fold_scope
+        own = fold_scope.own_directory(record.get('cwd'))
+        if own is None:
+            return
+        try:
+            result = self.backend.kube(['exec', record['pod'], '-c', 'execution', '--'] +
+                                       helper_command('foldscope'), check=False, timeout=FOLD_SCOPE_SECONDS)
+            found = fold_scope.read_listing(result) if result.returncode == 0 else None
+            if found is None:
+                log.debug('fold scope listing unavailable pod=%s', record.get('pod'))
+                return
+            with self.lock:
+                # One set per Task Pod; a Runner restart forgets it and may warn once more.
+                warned = self.fold_warned.setdefault(record.get('pod_uid') or record['pod'], set())
+                if len(self.fold_warned) > 1024:
+                    self.fold_warned.pop(next(iter(self.fold_warned)))
+                text = fold_scope.notice(found, own, warned)
+            if text:
+                fold_scope.append_to_stdout(output, text)
+        except Exception as error:
+            log.debug('fold scope warning skipped pod=%s error=%s', record.get('pod'), error)
 
     def _adopt_left(self, record, operation_id, left_auth=None):
         import time
@@ -4076,6 +4218,12 @@ print(json.dumps(r))'''
             uid = pod.get('metadata', {}).get('uid')
             if not self.admitted or not uid or self._admitted_uid(scratch) != uid:
                 raise ExecutionPodError('admission_unverified', 'Execution Pod has not passed admission')
+            # An Agent reading, searching, writing or patching files is working in the Pod
+            # just as a command is, so the call keeps the Pod from being stopped as idle
+            # (#1375). Usage, manifest and Thread cleanup calls come from the server and
+            # must not keep an unused Pod alive.
+            if operation in ('read', 'search', 'write', 'patch'):
+                self.touch_space(scratch)
             result = self.backend.kube(['exec', '-i', name, '-c', 'execution', '--'] +
                                        helper_command('files', operation, uid),
                                        data=json.dumps(request, separators=(',', ':')).encode(), check=False, timeout=45)
@@ -4287,8 +4435,7 @@ print(json.dumps(r))'''
             try:
                 self.prune_space(scratch_id, now=current)
             except Exception as error:
-                import sys
-                print('Execution Pod journal cleanup failed: ' + str(error), file=sys.stderr, flush=True)
+                log.warning('Execution Pod journal cleanup failed: ' + str(error))
         directory = self.backend.root / 'execution-v2-spaces'
         if not directory.exists():
             return
@@ -4329,11 +4476,9 @@ print(json.dumps(r))'''
                         self.stop(scratch_id, reason='pod_updated' if outdated else 'pod_idle')
                         self.helper_checks.discard(scratch_id)
             except Exception as error:
-                import sys
-                print('Execution Pod idle cleanup failed: ' + str(error), file=sys.stderr, flush=True)
+                log.warning('Execution Pod idle cleanup failed: ' + str(error))
 
     def start_idle_monitor(self):
-        import sys
         import threading
         import time
 
@@ -4342,7 +4487,7 @@ print(json.dumps(r))'''
                 try:
                     self.stop_idle()
                 except Exception as error:
-                    print('Execution Pod idle monitor failed: ' + str(error), file=sys.stderr, flush=True)
+                    log.warning('Execution Pod idle monitor failed: ' + str(error))
                 time.sleep(IDLE_MONITOR_SECONDS)
 
         threading.Thread(target=monitor, name='execution-pod-idle', daemon=True).start()

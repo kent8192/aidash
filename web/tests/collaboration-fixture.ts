@@ -221,6 +221,7 @@ type Message = {
 export async function setup(
   page: Page,
   options: {
+    threadCard?: { card_number: number; conducted: boolean };
     failFirstMessage?: boolean;
     /** A person's Mapping context; the default unless `administrator` is set (ADR 0102). */
     subject?: boolean;
@@ -604,6 +605,18 @@ export async function setup(
           ...(options.omitUnconfirmed ? {} : { unconfirmed: [] }),
         },
       });
+    if (path === `/api/nodes/${defaultNode.name}/kanban`) {
+      const empty = { cards: [], next_cursor: null };
+      return route.fulfill({
+        json: {
+          planning: empty,
+          your_turn: empty,
+          doing: empty,
+          stuck: empty,
+          ended: empty,
+        },
+      });
+    }
     if (path === "/api/tenants/acme/nodes")
       return route.fulfill({
         json: [
@@ -891,6 +904,7 @@ export async function setup(
       return route.fulfill({
         json: {
           thread,
+          ...options.threadCard,
           messages: messages[thread.id],
           tasks: data.tasks.filter((task) => task.thread_id === thread.id),
           events:

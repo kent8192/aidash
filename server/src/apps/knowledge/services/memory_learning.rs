@@ -410,7 +410,7 @@ async fn ensure_duty(
 		if duty.requester != scope.subject() {
 			return Err(Error::Forbidden);
 		}
-		if duty.definition.agent != agent {
+		if duty.definition.agent.as_ref() != Some(&agent) {
 			return Ok(duties::update(
 				&mut scope,
 				duty.id,
@@ -428,19 +428,21 @@ async fn ensure_duty(
 		thread,
 		Definition {
 			task_model: None,
+			saved_topology: None,
 			title: "Built-in Memory learning".into(),
 			mission:
 				"Learn durable facts from authorized Node sources and maintain the memory bank."
 					.into(),
 			procedure: String::new(),
 			goal: None,
-			agent,
+			agent: Some(agent),
 			trigger: None,
 			approval_mode: None,
 			max_lateness_seconds: aidash_domain::duties::DEFAULT_MAX_LATENESS_SECONDS,
 			pause_after_failures: aidash_domain::duties::DEFAULT_PAUSE_AFTER_FAILURES,
 			router: None,
 			watcher: None,
+			scratch_space_id: None,
 		},
 		duties::Origin::Person,
 	)
@@ -499,7 +501,7 @@ pub(crate) async fn authorize_duty(
 		|| duty.requester != requester
 		|| duty.credential_id != access.identity.credential_id
 		|| access.thread_node(duty.thread_id).await? != *node
-		|| duty.definition.agent != selection.extraction_agent
+		|| duty.definition.agent.as_ref() != Some(&selection.extraction_agent)
 	{
 		return Err(Error::Forbidden);
 	}

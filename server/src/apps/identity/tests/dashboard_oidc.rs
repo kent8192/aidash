@@ -1828,7 +1828,7 @@ async fn google_session_provisions_private_access_without_registration(
 		true,
 		Some(&context),
 		false,
-		json!({"title":"Personal work"}),
+		json!({"title":"Personal work","request":"Organize personal work","target_kind":"node","target":{"id":common::default_node(&fixture.federation.store, personal["tenant"].as_str().unwrap()).await.node,"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{own_thread}");
@@ -1876,7 +1876,7 @@ async fn google_session_provisions_private_access_without_registration(
 		true,
 		Some(&shared_context),
 		false,
-		json!({"title":"Shared work"}),
+		json!({"title":"Shared work","request":"Organize shared work","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{shared_thread}");
@@ -2749,7 +2749,7 @@ async fn login_prunes_expired_transactions_and_bounds_pending_browser_logins_fix
 	#[with(_listener.clone())]
 	_runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	application: common::ApplicationFuture,
 	#[future(awt)]
 	#[from(upstream_fixtures::fixed_upstream)]
@@ -2808,7 +2808,7 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 	#[with(_issuer)]
 	_runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	application: common::ApplicationFuture,
 	browser_client: reinhardt::test::APIClientBuilder,
 ) -> common::ApplicationFixture {

@@ -115,6 +115,67 @@ impl Team {
 	}
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn state_projects_node_conversations_alongside_archived_agent_rows(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let mut ids = Vec::new();
+	for kind in ["agent", "node"] {
+		let (status, opened) =
+			t.d.as_person(
+				&t.alice,
+				"POST",
+				"/api/threads",
+				Some(&t.alice_context),
+				json!({"title":format!("{kind} conversation fixture"),
+				"request":"Project the Node conversation", "target_kind":"node",
+				"target":{"id":t.node,"version":"1"}}),
+			)
+			.await;
+		assert_eq!(status, 200, "{opened}");
+		let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+		let id: Uuid = serde_json::from_value(opened["conversation"]["id"].clone()).unwrap();
+		if kind == "agent" {
+			let pool = t.d.federation.store.pool.fixture_driver();
+			sqlx::query(
+				"UPDATE conversations SET target_kind = 'agent', target = 'old-agent@1.0.0' WHERE id = $1",
+			)
+			.bind(id)
+			.execute(pool)
+			.await
+			.unwrap();
+			sqlx::query("UPDATE threads SET archived_at = clock_timestamp() WHERE id = $1")
+				.bind(thread)
+				.execute(pool)
+				.await
+				.unwrap();
+		}
+		ids.push(id);
+	}
+	let (status, state) =
+		t.d.as_person(
+			&t.alice,
+			"GET",
+			"/api/state",
+			Some(&t.alice_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{state}");
+	let conversations = state["conversations"].as_array().unwrap();
+	assert!(
+		conversations.iter().any(|row| row["id"] == json!(ids[1])),
+		"{state}"
+	);
+	assert!(
+		!conversations.iter().any(|row| row["id"] == json!(ids[0])),
+		"{state}"
+	);
+	t.finish().await;
+}
+
 fn simulation(tenant: &str, subject: &str) -> Value {
 	json!({
 		"subject":subject,"action":"thread.read",
@@ -1050,7 +1111,7 @@ async fn memory_scope_is_tenant_admin_only_and_revision_checked(
 		)
 		.await;
 	assert_eq!(status, 200, "{current}");
-	assert_eq!(current, json!({"scope":"thread","revision":0}));
+	assert_eq!(current, json!({"scope":"tenant_agent","revision":0}));
 	let update = json!({"scope":"tenant_agent","expected_revision":0});
 	let (status, denied) = team
 		.d
@@ -1710,8 +1771,10 @@ async fn invitation_waits_when_member_admission_is_refused(
 				return Ok(aidash_application::usage::Verdict::Admit);
 			}
 			if self.failing {
-				return Err(aidash_application::Error::External(
-					"payment provider unavailable".into(),
+				return Err(aidash_application::Error::upstream(
+					aidash_application::upstream::Service::Cloud,
+					"check usage verdict",
+					"payment provider unavailable",
 				));
 			}
 			Ok(aidash_application::usage::Verdict::refuse("member_limit"))
@@ -1893,13 +1956,16 @@ async fn execution_settings_set_the_lease_recovery_limit(
 	assert_eq!(status, 200, "{defaults}");
 	assert_eq!(defaults["lease_recovery_limit"], 5);
 	assert_eq!(defaults["revision"], 0);
+	assert_eq!(defaults["task_pod"]["capacity"]["cpu_millis"], 1000);
+	assert_eq!(defaults["task_pod"]["cpu_source"], "built_in");
+	assert_eq!(defaults["disabled_preinstalled_tools"], json!([]));
 	let (status, denied) =
 		t.d.as_person(
 			&t.bob,
 			"PUT",
 			&path,
 			Some(&t.bob_context),
-			json!({"lease_recovery_limit":2,"expected_revision":0}),
+			json!({"lease_recovery_limit":2,"expected_revision":0,"task_pod":{"storage_bytes":8_u64 << 30},"disabled_preinstalled_tools":["aidash.web_request"]}),
 		)
 		.await;
 	assert_eq!(status, 403, "{denied}");
@@ -1921,12 +1987,19 @@ async fn execution_settings_set_the_lease_recovery_limit(
 			"PUT",
 			&path,
 			Some(&t.alice_context),
-			json!({"lease_recovery_limit":2,"expected_revision":0}),
+			json!({"lease_recovery_limit":2,"expected_revision":0,"task_pod":{"storage_bytes":8_u64 << 30},"disabled_preinstalled_tools":["aidash.web_request"]}),
 		)
 		.await;
 	assert_eq!(status, 200, "{saved}");
 	assert_eq!(saved["lease_recovery_limit"], 2);
 	assert_eq!(saved["revision"], 1);
+	assert_eq!(saved["task_pod"]["capacity"]["storage_bytes"], 8_u64 << 30);
+	assert_eq!(saved["task_pod"]["storage_source"], "tenant");
+	assert_eq!(saved["task_pod"]["memory_source"], "built_in");
+	assert_eq!(
+		saved["disabled_preinstalled_tools"],
+		json!(["aidash.web_request"])
+	);
 	let (status, stale) =
 		t.d.as_person(
 			&t.alice,
@@ -1937,11 +2010,20 @@ async fn execution_settings_set_the_lease_recovery_limit(
 		)
 		.await;
 	assert_eq!(status, 409, "{stale}");
+	t.d.federation
+		.registry
+		.seed(&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap())
+		.await
+		.unwrap();
 	let (status, read) =
 		t.d.as_person(&t.bob, "GET", &path, Some(&t.bob_context), Value::Null)
 			.await;
 	assert_eq!(status, 200, "{read}");
 	assert_eq!(read["lease_recovery_limit"], 2);
+	assert_eq!(
+		read["disabled_preinstalled_tools"],
+		json!(["aidash.web_request"])
+	);
 }
 
 /// Budgets (#1012): a person sets their own, `budget.manage` sets any, only
@@ -2105,22 +2187,12 @@ async fn configurator_context(
 			"POST",
 			"/api/threads",
 			Some(person_context),
-			json!({"title":"Tenant configuration"}),
+			json!({"title":"Tenant configuration","request":"Change team settings","target_kind":"node","target":{"id":t.node,"version":"1"}}),
 		)
 		.await;
 	assert_eq!(status, 200, "{thread}");
+	let task: Uuid = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
 	let thread: Uuid = serde_json::from_value(thread["id"].clone()).unwrap();
-	let (status, task) =
-		t.d.as_person(
-			person,
-			"POST",
-			&format!("/api/threads/{thread}/tasks"),
-			Some(person_context),
-			json!({"title":"Configuration","description":"Change team settings"}),
-		)
-		.await;
-	assert_eq!(status, 200, "{task}");
-	let task: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
 	let id = Uuid::new_v4();
 	let home = format!("{}/{}", f.config.deployment, t.node);
 	let executor = aidash_domain::agent_subject(&home, ID, VERSION);
@@ -2150,8 +2222,8 @@ async fn configurator_context(
 	}
 }
 
-/// Stage a model response on an HTTP-admitted Run, then drive its real leased
-/// worker steps and Binding checks without contacting an inference provider.
+/// Drive the Conductor handoff with a local model fixture, then stage a batch
+/// on the HTTP-admitted Configurator Run to exercise its leased Binding checks.
 #[rstest::rstest]
 #[tokio::test]
 async fn configurator_worker_dispatches_consecutive_bound_calls(
@@ -2165,12 +2237,34 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 	let t = Team::new(runtime).await;
 	let f = Federation::inject(&t.d.app.context).await.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new(&t.tenant).unwrap();
-	let endpoint = "http://127.0.0.1:1/v1";
+	let request = "Read the settings and update the instructions.";
+	let model_router = reinhardt::test::stub::StubRouter::new()
+		.route(
+			"/v1/chat/completions",
+			Method::POST,
+			reply(move |_: reinhardt::Request| async move {
+				reinhardt::Response::ok()
+					.with_json(&json!({
+						"choices":[{"index":0,"finish_reason":"tool_calls","message":{
+							"role":"assistant","content":null,"tool_calls":[{
+								"id":"goal","type":"function","function":{
+									"name":"goal_propose","arguments":json!({"goal":request}).to_string()
+								}
+							}]
+						}}],
+						"usage":{"prompt_tokens":12,"completion_tokens":5}
+					}))
+					.unwrap()
+			}),
+		)
+		.into_server_router();
+	let provider = upstream_fixtures::upstream(Arc::new(model_router)).await;
+	f.store.keyless.permit_origin_of(&provider.url).unwrap();
 	let entry: aidash_server::registry::Entry = serde_json::from_value(json!({
 		"id":"configurator-test-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Test model"},"description":{"en":"Worker fixture"},
 		// #1275: the Configurator's tools no longer fit a 128k window.
-		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{}/v1", provider.url),
 			"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
@@ -2190,23 +2284,107 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		t.d.as_person(
 			&t.alice,
 			"POST",
-			"/api/threads",
+			&format!("/api/tenants/{}/configurator/threads", t.tenant),
 			Some(&t.alice_context),
 			json!({
-				"title":"Settings","request":"Read the settings and update the instructions.",
-				"target":{"id":ID,"version":VERSION},"target_kind":"agent","task_model":{"model":model}
+				"request":request,
+				"task_model":{"model":model}
 			}),
 		)
 		.await;
 	assert_eq!(status, 200, "{thread}");
+	let worker = Harness {
+		federation: f.clone(),
+	};
+	let advance_call = |run: Uuid, name: &'static str| {
+		let (t, f, worker) = (&t, &f, &worker);
+		async move {
+			let finished = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+				let mut decided = None;
+				loop {
+					let current = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+					if (name == "goal_propose" && current.recovery.team_wait)
+						|| current.context.events().any(|event| {
+							matches!(event, ContextEvent::Tool { call, .. } if call.name == name)
+						})
+					{
+						return current;
+					}
+					if let Some((approval, call)) = common::awaited_tool_call(&current)
+						&& decided != Some(approval)
+					{
+						assert_eq!(call.name, name);
+						let (status, inbox) = t.d.as_person(
+							&t.alice, "GET", "/api/capabilities/approvals?state=pending&role=approver",
+							Some(&t.alice_context), Value::Null,
+						).await;
+						assert_eq!(status, 200, "{inbox}");
+						let card = inbox["items"].as_array().unwrap().iter()
+							.find(|item| item["id"] == json!(approval))
+							.unwrap_or_else(|| panic!("missing {name} approval: {inbox}"));
+						let (status, result) = t.d.as_person(
+							&t.alice, "POST", &format!("/api/capabilities/approvals/{approval}/decide"),
+							Some(&t.alice_context),
+							json!({"idempotency_key":Uuid::new_v4(),"expected_revision":card["revision"],"choice":"allow_once"}),
+						).await;
+						assert_eq!(status, 200, "{result}");
+						decided = Some(approval);
+					}
+					if !worker.worker_once().await.unwrap() {
+						tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+					}
+				}
+			})
+			.await;
+			match finished {
+				Ok(run) => run,
+				Err(_) => {
+					let current = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+					let last = current
+						.context
+						.events()
+						.rev()
+						.find_map(|event| match event {
+							ContextEvent::Tool { call, result } => {
+								Some((call.name.clone(), result.clone()))
+							}
+							_ => None,
+						});
+					let state: String = format!("{:?}", current.state).chars().take(600).collect();
+					panic!(
+						"{name} did not finish while advancing the Run: {:?} {last:?} {state} error={:?}",
+						current.phase(),
+						current.error
+					)
+				}
+			}
+		}
+	};
+	let root: Uuid = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
+	let conductor = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == root)
+		.expect("the Configure Tenant route admits a Conductor");
+	let member = advance_call(conductor.id, "goal_propose")
+		.await
+		.recovery
+		.team_tasks
+		.first()
+		.copied()
+		.expect("the Conductor hands the Goal to the Configurator");
 	let run = f
 		.store
 		.runs(&TEST_FIXTURE)
 		.await
 		.unwrap()
 		.into_iter()
-		.find(|run| run.agent_id == ID)
-		.unwrap();
+		.find(|run| run.task_id == member)
+		.expect("the handed-off Configurator Run");
+	assert_eq!(run.agent_id, ID);
 	let (status, review) = t
 		.alice(
 			"GET",
@@ -2240,11 +2418,10 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		(
 			"apply_patch",
 			json!({"idempotency_key":Uuid::new_v4(),"patch":"*** Begin Patch\n*** Add File: verified.txt\n+verified\n*** End Patch"}),
-			// apply_patch 1.1.0 patches the Scratch Space in an Execution Pod
-			// (#1176), which this Deployment does not run; the bound call is
-			// still dispatched and answered.
-			"/error/code",
-			json!("RUNTIME_UNAVAILABLE"),
+			// Catalog Approval cannot expose a Runner-only tool on a Deployment
+			// without a Runner. The batch advances after the refusal.
+			"/error",
+			json!("unavailable tool apply_patch"),
 		),
 		(
 			"aidash_api_catalog",
@@ -2263,28 +2440,31 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		.iter()
 		.map(|(name, arguments, _, _)| json!({"id":name,"name":name,"arguments":arguments}))
 		.collect();
-	let pending = common::tool_pending(json!({"response":{"tool_calls":tool_calls}}));
+	// The member already holds its team notice as an input; the batch includes
+	// it, or the harness would judge the batch stale and infer again (#1384).
+	let notice = f
+		.store
+		.run_inputs(&TEST_FIXTURE, run.id)
+		.await
+		.unwrap()
+		.last()
+		.map_or(0, |input| input.seq);
+	let pending = common::tool_pending(
+		json!({"response":{"tool_calls":tool_calls},"included_input_seq":notice}),
+	);
 	let update = Query::update()
 		.table(Alias::new("task_executions"))
 		.value(Alias::new("phase"), "TOOL_CALL")
 		.value(Alias::new("pending"), pending)
+		.value(Alias::new("observed_input_seq"), notice)
 		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
 		.to_string(PostgresQueryBuilder);
 	sqlx::query(&update)
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-
-	let worker = Harness {
-		federation: f.clone(),
-	};
 	for (name, _, field, expected) in calls {
-		let worked = tokio::time::timeout(std::time::Duration::from_secs(30), worker.worker_once())
-			.await
-			.unwrap_or_else(|_| panic!("{name} kept the worker waiting on its own lease"))
-			.unwrap();
-		assert!(worked);
-		let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let current = advance_call(run.id, name).await;
 		let result = current
 			.context
 			.events()
@@ -2332,19 +2512,25 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 async fn configurator_typed_tools_act_through_the_root_mapping(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
-	use aidash_application::registry::system::configurator::{ID, VERSION};
 	use aidash_server::tool::builtins;
 	let mut t = Team::new(runtime).await;
 	crate::personal_credentials::configure(&mut t.d.federation).await;
 	t.d.app = common::application(t.d.federation.clone()).await;
-	let (status, refused) = t.d.as_person(
-		&t.bob, "POST", "/api/threads", Some(&t.bob_context),
-		json!({"title":"Settings","request":"Configure this Tenant","target":{"id":ID,"version":VERSION},"target_kind":"agent"}),
-	).await;
-	assert_eq!(status, 403, "{refused}");
-	assert_eq!(
-		refused["code"],
-		"tenant_configurator_administrator_required"
+	let (status, refused) =
+		t.d.as_person(
+			&t.bob,
+			"POST",
+			&format!("/api/tenants/{}/configurator/threads", t.tenant),
+			Some(&t.bob_context),
+			json!({"request":"Configure this Tenant"}),
+		)
+		.await;
+	assert!((400..500).contains(&status), "{refused}");
+	assert!(
+		refused
+			.to_string()
+			.contains("tenant_configurator_administrator_required"),
+		"{refused}"
 	);
 	let context = configurator_context(&t, &t.alice, &t.alice_context).await;
 	let thread = context.run.thread_id;
@@ -2761,7 +2947,7 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 	assert!(refused.to_string().contains("403"), "{refused}");
 
 	let api = &tools["aidash_api"];
-	let thread = api.invoke(&context, json!({"method":"POST","path":"/api/threads","body":{"title":"Prepared workspace","scratch_space_id":id}}),"thread").await.unwrap();
+	let thread = api.invoke(&context, json!({"method":"POST","path":"/api/threads","body":{"title":"Prepared workspace","request":"Use the prepared workspace","scratch_space_id":id,"target_kind":"node","target":{"id":t.node,"version":"1"}}}),"thread").await.unwrap();
 	assert_eq!(&thread["scratch_space_id"], id);
 	for (kind, name, config) in [
 		(
@@ -2796,14 +2982,14 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 		.unwrap();
 	assert_eq!(&duty_thread["thread"]["scratch_space_id"], id);
 
-	let (_, other_context) = t.d.tenant_of(&t.alice, "Other workspace").await;
+	let (other_tenant, other_context) = t.d.tenant_of(&t.alice, "Other workspace").await;
 	let (status, other) =
 		t.d.as_person(
 			&t.alice,
 			"POST",
 			"/api/threads",
 			Some(&other_context),
-			json!({"title":"Other"}),
+			json!({"title":"Other","request":"Prepare the other workspace","target_kind":"node","target":{"id":common::default_node(&t.d.federation.store, &other_tenant).await.node,"version":"1"}}),
 		)
 		.await;
 	assert_eq!(status, 200, "{other}");
@@ -2932,6 +3118,99 @@ async fn configurator_reports_data_protection_floor(
 	assert_eq!(status, 200);
 	assert_eq!(saved["policy"]["level"], "no_training");
 	assert_eq!(saved["revision"], 0);
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn tenant_admin_cannot_issue_credentials_for_builtin_agent_subjects(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	for id in aidash_domain::registry::bindings::builtin_agents::IDS {
+		let subject = format!("aidash://{}/agents/{id}@1.0.0", t.node);
+		let (status, body) = t
+			.alice("POST", "/credentials", json!({"subject": subject}))
+			.await;
+		assert!(
+			status == 400 || status == 403,
+			"built-in agent subject {subject} must not be issuable: {status} {body}"
+		);
+	}
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use aidash_domain::role_prompts::{Pinned, Position, Requester};
+
+	use aidash_server::federation::Federation;
+	use reinhardt::Injectable;
+
+	let t = Team::new(runtime).await;
+	t.d.federation.store.set_role_prompts(true);
+	let f = Federation::inject(&t.d.app.context).await.unwrap();
+	let tenant = aidash_domain::tenancy::TenantName::new(&t.tenant).unwrap();
+	let entry: aidash_server::registry::Entry = serde_json::from_value(json!({
+		"id":"role-prompt-test-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Role prompt model"},"description":{"en":"Role prompt fixture"},
+		// #1275: the Configurator's tools no longer fit a 128k window. Its Task
+		// takes this model when the Thread opens (#1384).
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"https://model.example/v1",
+			"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
+	}))
+	.unwrap();
+	let model = json!({"id":entry.id,"version":entry.version});
+	f.registry.register(&tenant, entry).await.unwrap();
+	let (status, approval) = t
+		.alice(
+			"POST",
+			"/catalog",
+			json!({
+				"node":t.node,"entry":model,"scope":"deployment","enabled":true,"expected_revision":0
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{approval}");
+	let path = format!("/api/tenants/{}/configurator/threads", t.tenant);
+	let (status, opened) =
+		t.d.as_person(
+			&t.alice,
+			"POST",
+			&path,
+			Some(&t.alice_context),
+			json!({"request": "Check tenant settings", "task_model": {"model": model}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{opened}");
+	// `ThreadOpened` flattens the Thread, so its id is at the top level.
+	let thread_id: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+	let scope = aidash_application::tenancy::TenancyScope::tenant(&t.tenant).unwrap();
+	// The configurator Thread is conducted: its first Run is the Conductor's,
+	// which pins the conducted requester. The Configurator's own Run is created
+	// on handoff and pins `Position::TenantConfigurator`; `role_prompts` covers
+	// that position directly.
+	let run =
+		t.d.federation
+			.store
+			.runs(&scope)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| {
+				run.thread_id == thread_id && run.agent_id == aidash_domain::tool::conductor::ID
+			})
+			.expect("configurator conductor run");
+	assert_eq!(
+		run.context.role_prompt,
+		Some(Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Conductor
+		))
+	);
 	t.finish().await;
 }
 

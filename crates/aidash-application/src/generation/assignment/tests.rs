@@ -138,7 +138,7 @@ impl Scope {
 			)
 		};
 		if fail {
-			return Err(Error::External(format!("{name} failed")));
+			return Err(Error::Internal(format!("{name} failed")));
 		}
 		if pause {
 			std::future::pending::<()>().await;
@@ -213,7 +213,7 @@ impl GenerationAssignmentSession for Scope {
 		self.finished = true;
 		if result.is_ok() && state.failure.as_deref() == Some("commit") {
 			state.rollbacks += 1;
-			return Err(Error::External("commit failed".into()));
+			return Err(Error::Internal("commit failed".into()));
 		}
 		if result.is_ok() {
 			state.commits += 1;

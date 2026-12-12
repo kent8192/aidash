@@ -538,6 +538,25 @@ pub(crate) async fn default_space_id(
 		.ok_or_else(|| Error::NotFound("Node Scratch Space".into()))
 }
 
+/// The Scratch Space a Thread was opened in. Threads a Card's team or
+/// Subnode works in share it, so their Runs bind to the Card's space.
+pub(crate) async fn thread_space_id(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	thread: Uuid,
+) -> Result<Uuid> {
+	let sql = Query::select()
+		.column(Alias::new("scratch_space_id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("id").eq(Expr::value(thread)))
+		.to_string(PostgresQueryBuilder);
+	crate::database::native::query_scalar(&sql)
+		.scalar_optional(tx)
+		.await?
+		.ok_or_else(|| Error::NotFound("Thread Scratch Space".into()))
+}
+
 pub(crate) async fn create_default(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -597,6 +616,121 @@ pub(crate) async fn running_tasks_in_default(
 	crate::database::native::query_scalar(&sql)
 		.scalar_all(&mut **access.tx)
 		.await
+}
+
+/// The running Tasks in Threads bound to a named space that the caller may
+/// read. A Thread the caller may not read is invisible (#1271 decision 8), so
+/// its Tasks are neither listed nor counted (#724).
+pub(crate) async fn running_tasks_in_named(
+	access: &mut Access,
+	space: &ScratchSpace,
+) -> Result<Vec<Uuid>> {
+	let tenant = access.identity.tenant.clone();
+	let bound_threads = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("tenant").eq(tenant.clone()))
+		.and_where(Expr::col("scratch_space_id").eq(Expr::value(space.id)))
+		.to_owned();
+	let sql = Query::select()
+		.distinct()
+		.columns([Alias::new("task_id"), Alias::new("thread_id")])
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("control").eq("ACTIVE"))
+		.and_where(Expr::col("phase").is_in(["READY", "THINKING", "TOOL_CALL", "WAITING"]))
+		.and_where(Expr::col("thread_id").in_subquery(bound_threads))
+		.order_by(Alias::new("task_id"), reinhardt::query::Order::Asc)
+		.to_string(PostgresQueryBuilder);
+	let rows = crate::database::native::query(&sql)
+		.fetch_all(&mut **access.tx)
+		.await?;
+	let mut tasks = Vec::new();
+	for row in rows {
+		let task: Uuid = row.try_get("task_id")?;
+		let thread: Uuid = row.try_get("thread_id")?;
+		if !tasks.contains(&task) && access.allowed(thread, "thread.read").await? {
+			tasks.push(task);
+		}
+	}
+	Ok(tasks)
+}
+
+/// The titles of the given Duties in the caller's Tenant.
+pub(crate) async fn duty_titles(
+	access: &mut Access,
+	ids: &[Uuid],
+) -> Result<BTreeMap<Uuid, String>> {
+	if ids.is_empty() {
+		return Ok(BTreeMap::new());
+	}
+	let sql = Query::select()
+		.columns([Alias::new("id"), Alias::new("title")])
+		.from(Alias::new("duties"))
+		.and_where(Expr::col("tenant").eq(access.identity.tenant.clone()))
+		.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+		.to_string(PostgresQueryBuilder);
+	let rows = crate::database::native::query(&sql)
+		.fetch_all(&mut **access.tx)
+		.await?;
+	let mut titles = BTreeMap::new();
+	for row in rows {
+		titles.insert(row.try_get("id")?, row.try_get("title")?);
+	}
+	Ok(titles)
+}
+
+/// Refuses a person's message to a Thread whose Scratch Space is out of
+/// service, before it reaches an Agent or the Conductor: the Thread cannot run
+/// there any more (#724 decision 6).
+pub(crate) async fn require_thread_space(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+) -> Result<()> {
+	if thread_space_deleted(tx, thread).await? {
+		return Err(Error::Conflict(
+			"This Thread's Scratch Space was deleted, so it cannot continue. Start a new Thread that references it."
+				.into(),
+		));
+	}
+	Ok(())
+}
+
+/// Whether the Scratch Space a Thread works in is out of service. Deleting a
+/// named space now keeps its row as a tombstone in the `deleted` state. Spaces
+/// deleted before #724 kept `cleared`, as did the named spaces that
+/// `workspaces/0071_node_scratch_spaces` wiped; no `cleared` space returns to
+/// `active` and `ScratchSpace::may_use` refuses it, so it counts as deleted
+/// too. A physical row deletion is not observable from a surviving Thread,
+/// because the foreign key for its space is `ON DELETE NO ACTION`; Tenant purge
+/// removes the Threads too.
+pub(crate) async fn thread_space_deleted(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+) -> Result<bool> {
+	let sql = Query::select()
+		.column(Alias::new("state"))
+		.from(Alias::new("scratch_spaces"))
+		.and_where(
+			Expr::col("id").in_subquery(
+				Query::select()
+					.column(Alias::new("scratch_space_id"))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("id").eq(Expr::value(thread)))
+					.to_owned(),
+			),
+		)
+		.to_string(PostgresQueryBuilder);
+	let state: Option<String> = crate::database::native::query_scalar(&sql)
+		.scalar_optional(tx)
+		.await?;
+	Ok(space_state_deleted(state.as_deref()))
+}
+
+/// Only an `active` space can still run a Thread. A Thread with no space row
+/// (none recorded) is not refused here.
+fn space_state_deleted(state: Option<&str>) -> bool {
+	state.is_some_and(|state| state != "active")
 }
 
 /// Wipes that failed in this process, with their failed attempts and when each may be tried
@@ -669,7 +803,11 @@ pub(crate) async fn wipe_pending_space(store: &Store) -> Result<()> {
 		.await
 		{
 			wipe_failed(id);
-			return Err(Error::External(error.to_string()));
+			return Err(Error::upstream(
+				aidash_application::upstream::Service::Runner,
+				"purge Scratch Space",
+				error.to_string(),
+			));
 		}
 		let (sql, values) = Query::update()
 			.table(Alias::new("scratch_spaces"))
@@ -689,6 +827,7 @@ pub(crate) async fn wipe_pending_space(store: &Store) -> Result<()> {
 pub(crate) async fn request_thread_wipe(access: &mut Access, thread: Uuid) -> Result<()> {
 	access.require_thread(thread, "thread.read").await?;
 	access.require_thread(thread, "message.create").await?;
+	super::conducted::require_open(&mut access.tx, thread).await?;
 	let (sql, values) = Query::update()
 		.table(Alias::new("threads"))
 		.value(Alias::new("scratch_wipe_requested"), true)
@@ -796,7 +935,13 @@ pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
 							RunStopReason::RunCancelled,
 						)
 						.await
-						.map_err(|error| Error::External(error.to_string()))?;
+						.map_err(|error| {
+							Error::upstream(
+								aidash_application::upstream::Service::Runner,
+								"stop Run",
+								error.to_string(),
+							)
+						})?;
 				}
 			}
 			crate::apps::execution::repositories::task_pods::wipe_thread(
@@ -1132,6 +1277,16 @@ impl aidash_application::scratch::ScratchScope for ScratchAdapter<'_> {
 		delete(&mut **self.access.tx, &tenant, id)
 			.await
 			.map_err(Into::into)
+	}
+	async fn stop_duties(&mut self, space: &ScratchSpace) -> aidash_application::Result<()> {
+		let tenant = self.access.identity.tenant.clone();
+		crate::apps::workspaces::services::duties::stop_for_scratch_space(
+			&mut **self.access.tx,
+			&tenant,
+			space,
+		)
+		.await?;
+		Ok(())
 	}
 	async fn clear_contents(&mut self, id: Uuid) -> aidash_application::Result<()> {
 		self.services.clear_contents(self.access, id).await

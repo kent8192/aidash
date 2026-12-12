@@ -65,6 +65,13 @@ async fn tenant(fixture: &EndpointFixture, name: &str) {
 		},
 		condition: None,
 	});
+	aidash_application::registry::system::install_subjects(
+		&mut bundle,
+		&aidash_domain::nodes::NodeAddress::derived(
+			fixture.runtime.config.deployment.as_str(),
+			name,
+		),
+	);
 	bundle.validate().unwrap();
 	assert_json(
 		fixture
@@ -92,6 +99,14 @@ async fn credential(fixture: &EndpointFixture, tenant: &str, subject: &str) -> A
 	Arc::new(client)
 }
 
+fn topology(agent: &str) -> Value {
+	json!({"id":"fixture-team","version":"1.0.0","kind":"topology","name":{"en":"Fixture team"},
+	"description":{"en":"Acceptance"},"schema":{},"config":{
+		"participants":[{"id":"worker","agent":agent,"why":"the acceptance test"}],
+		"shape":{"one":"worker","why":"the acceptance test"},"threads":[],
+		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"the acceptance test"
+	}})
+}
 fn model(id: &str) -> Value {
 	json!({"id":id,"version":"1.0.0","kind":"model","name":{"en":id},"description":{"en":"Acceptance"},"schema":{},
 		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}})
@@ -268,6 +283,7 @@ async fn a_tenant_registers_approves_and_runs_its_own_agent_without_a_deployment
 		model("model"),
 		with_default_compaction(agent("helper", "1.0.0", "model")),
 		with_default_compaction(agent("helper", "1.1.0", "model")),
+		topology("helper@1.1.0"),
 	] {
 		let (status, body) = register(&owner, &entry).await;
 		assert_eq!(status, 200, "{body}");
@@ -279,14 +295,19 @@ async fn a_tenant_registers_approves_and_runs_its_own_agent_without_a_deployment
 		"acme",
 		json!([
 			approval("helper", "1.1.0", true),
-			approval("model", "1.0.0", true)
+			approval("model", "1.0.0", true),
+			approval("fixture-team", "1.0.0", true)
 		]),
 	)
 	.await;
 	let response = owner
 		.post(
 			"/api/threads",
-			&json!({"title":"Mine","request":"Use my agent","target":{"id":"helper","version":"1.1.0"},"target_kind":"agent"}),
+			&json!({
+				"request":"Use my agent",
+				"saved_topology":{"id":"fixture-team","version":"1.0.0"},
+				"task_model":{"model":{"id":"model","version":"1.0.0"}}
+			}),
 			"json",
 		)
 		.await
@@ -577,8 +598,8 @@ async fn a_sandboxed_built_in_is_usable_only_after_the_tenant_approves_it(
 		.as_array()
 		.unwrap()
 		.iter()
-		.find(|version| version["entry"]["id"] == "aidash.bundle.outbound_get")
-		.unwrap_or_else(|| panic!("the Deployment offers outbound requests: {versions}"))
+		.find(|version| version["entry"]["id"] == "aidash.bundle.apply_patch")
+		.unwrap_or_else(|| panic!("the Deployment offers Apply Patch: {versions}"))
 		.clone();
 	assert_eq!(bundle["needs_approval"], true);
 	assert_eq!(bundle["approval"], Value::Null);
@@ -586,15 +607,15 @@ async fn a_sandboxed_built_in_is_usable_only_after_the_tenant_approves_it(
 	let (alone, refusal) = approve(
 		&owner,
 		"acme",
-		json!([approval("aidash.bundle.outbound_get", "1.0.0", true)]),
+		json!([approval("aidash.bundle.apply_patch", "1.1.0", true)]),
 	)
 	.await;
 	let (closure, _) = approve(
 		&owner,
 		"acme",
 		json!([
-			approval("aidash.bundle.outbound_get", "1.0.0", true),
-			approval("aidash.outbound_get", "1.0.0", true)
+			approval("aidash.bundle.apply_patch", "1.1.0", true),
+			approval("aidash.apply_patch", "1.1.0", true)
 		]),
 	)
 	.await;
@@ -1718,4 +1739,97 @@ async fn library_account_authority(
 	})
 	.unwrap();
 	(client, response, running)
+}
+
+#[rstest]
+#[tokio::test]
+async fn builtin_agents_start_on_a_128k_task_model_without_agent_approval(
+	#[future] endpoint: EndpointFixture,
+) {
+	use aidash_application::registry::{bindings::execution::bound_specifications, system::agents};
+	use aidash_domain::{context::estimated_tokens, registry::AgentConfig};
+
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	assert_eq!(register(&owner, &model("model")).await.0, 200);
+	assert_eq!(
+		approve(&owner, "acme", json!([approval("model", "1.0.0", true)]))
+			.await
+			.0,
+		200
+	);
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let versions = all_versions(&owner, &versions_path("acme")).await;
+	for id in agents::IDS {
+		let version = versions["versions"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|version| {
+				version["entry"]["id"] == id && version["entry"]["version"] == agents::VERSION
+			})
+			.unwrap_or_else(|| panic!("{id} is missing from the Tenant Registry"));
+		assert_eq!(version["approval"], Value::Null, "{id}");
+		assert_eq!(version["needs_approval"], false, "{id}");
+		let opened = assert_json(
+			owner
+				.post(
+					"/api/threads",
+					&json!({
+						"title": "Built-in Agent fixture", "request": "Help with this request",
+						"target_kind": "node", "target": {"id": node, "version": "1"},
+						"task_model": {"model": {"id":"model","version":"1.0.0"}}
+					}),
+					"json",
+				)
+				.await
+				.unwrap(),
+			200,
+		);
+		let task = &opened["task"];
+		let task_id: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
+		let claimed = owner
+			.post(
+				&format!("/api/tasks/{task_id}/claim"),
+				&json!({
+					"revision": task["revision"], "agent": {"id": id, "version": agents::VERSION}
+				}),
+				"json",
+			)
+			.await
+			.unwrap();
+		assert_eq!(claimed.status_code(), 200, "{id}: {}", claimed.text());
+
+		let context: Value =
+			sqlx::query_scalar("SELECT context FROM task_executions WHERE task_id = $1")
+				.bind(task_id)
+				.fetch_one(fixture.runtime.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		let context: aidash_domain::context::Context = serde_json::from_value(context).unwrap();
+		let snapshot = context.binding_snapshot.unwrap();
+		assert_eq!(snapshot.agent.id, id);
+		assert_eq!(snapshot.task_model.as_ref().unwrap().model.id, "model");
+		let config = AgentConfig::from_snapshot(&snapshot).unwrap();
+		let specifications = bound_specifications(&snapshot, |binding, _| {
+			Ok(aidash_application::tools::plugin_specification(
+				&binding.definition,
+				binding.alias.as_deref().unwrap(),
+			))
+		})
+		.unwrap();
+		let instructions = &config.instructions;
+		let cost = estimated_tokens(
+			&json!({"instructions": instructions, "tools": specifications}).to_string(),
+		);
+		let headroom = aidash_server::bootstrap::registry_validation()
+			.bound_prompt_headroom(&snapshot, &Value::Null)
+			.unwrap();
+		println!(
+			"{id}: {cost} estimated tokens across instructions and all resolved ToolSpecs, {headroom} tokens of admitted context headroom"
+		);
+		assert!(cost < 128_000, "{id}: {cost}");
+		assert!(headroom > 0, "{id}");
+	}
 }

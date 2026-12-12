@@ -491,7 +491,10 @@ impl ServiceSecrets {
 				{
 					aidash_application::Error::Invalid(message)
 				}
-				aidash_application::Error::Invalid(_) | aidash_application::Error::External(_) => {
+				aidash_application::Error::Invalid(_)
+				| aidash_application::Error::Upstream(_)
+				| aidash_application::Error::Internal(_)
+				| aidash_application::Error::Unavailable(_) => {
 					aidash_application::Error::Invalid("broker_unavailable".into())
 				}
 				other => other,

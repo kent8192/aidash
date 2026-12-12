@@ -462,7 +462,7 @@ async fn media_route_lookup_obeys_the_total_inference_deadline(
 	.await
 	.expect("the configured inference deadline was exceeded");
 	assert!(
-		matches!(result, Err(aidash_application::Error::External(message)) if message == "model inference timed out")
+		matches!(result, Err(aidash_application::Error::Upstream(failure)) if failure.to_string() == "model inference timed out")
 	);
 	drop(server);
 }
@@ -478,21 +478,47 @@ fn refunds_require_complete_usage() {
 }
 
 #[rstest::rstest]
-fn malformed_arguments_and_inconsistent_stop_reasons_are_retryable() {
+fn inconsistent_stop_reasons_are_retryable() {
 	use aidash_server::{Error, provider::parse_openai};
-	for message in [
-		json!({"content":"text"}),
-		json!({"tool_calls":[{"id":"one","function":{"name":"tool","arguments":"{"}}]}),
+	for (finish_reason, message) in [
+		("tool_calls", json!({"content":"text"})),
+		(
+			"stop",
+			json!({"tool_calls":[{"id":"one","function":{"name":"tool","arguments":"{}"}}]}),
+		),
 	] {
 		assert!(matches!(
 			parse_openai(
-				json!({"choices":[{"finish_reason":"tool_calls","message":message}]})
+				json!({"choices":[{"finish_reason":finish_reason,"message":message}]})
 					.to_string()
 					.as_bytes()
 			),
-			Err(Error::External(_))
+			Err(Error::Upstream(_))
 		));
 	}
+}
+
+#[rstest::rstest]
+fn malformed_arguments_are_preserved_for_rejection() {
+	let response = aidash_server::provider::parse_openai(
+		json!({"choices":[{"finish_reason":"tool_calls","message":{
+			"tool_calls":[{"id":"one","function":{"name":"tool","arguments":"{"}}]
+		}}]})
+		.to_string()
+		.as_bytes(),
+	)
+	.unwrap();
+	let [call] = response.tool_calls.as_slice() else {
+		panic!("expected exactly one Tool Call");
+	};
+	assert_eq!(call.id, "one");
+	assert_eq!(call.name, "tool");
+	assert!(
+		call.unparsed_arguments()
+			.unwrap()
+			.starts_with("invalid arguments: not valid JSON (")
+	);
+	assert_eq!(*call.model_arguments(), json!({}));
 }
 
 #[rstest::rstest]

@@ -274,9 +274,11 @@ async fn receiver_preflight_intersects_executor_and_mapping_without_admitting_a_
 	assert_eq!(
 		definitions.len(),
 		// Agent, model and HTTP Tool, plus the required thread Source and
-		// the default Built-in Memory provider (#852).
+		// the default Built-in Memory provider (#852), the default tools and
+		// the twelve built-in Skills (#1355).
 		5 + aidash_domain::registry::bindings::REQUIRED_TOOLS.len()
 			+ aidash_domain::registry::bindings::DEFAULT_TOOLS.len()
+			+ aidash_domain::registry::bindings::builtin_skills::IDS.len()
 	);
 	for definition in definitions {
 		let (id, version) = (

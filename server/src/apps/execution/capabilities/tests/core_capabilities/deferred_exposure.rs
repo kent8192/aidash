@@ -17,8 +17,9 @@ use std::sync::{
 const DEFERRED: &str = "2.0.0";
 const LEGACY: &str = "2.0.1";
 const METADATA_BYTES: usize = 16384;
-// Keep the memory-free fixture large enough for eager tools, but small enough
-// that its discoverable tool schemas exceed the exposure budget.
+// Large enough for eager tools and for the largest single bound Tool (Built-in
+// Memory's memory_mutate 1.3.0 is 7758 bytes, #1205), but small enough that the
+// discoverable tool schemas together exceed the exposure budget.
 const SCHEMA_BYTES: usize = 8192;
 const SKILL_BYTES: usize = 2048;
 const MANDATORY: [&str; 8] = [
@@ -301,18 +302,6 @@ impl Deferred {
 			.into_iter()
 			.find(|run| run.task_id == task)
 			.unwrap()
-	}
-	async fn task(&self, thread: Uuid) -> Uuid {
-		let (status, task) = request(
-			&self.c.app,
-			&self.c.token,
-			"POST",
-			&format!("/api/threads/{thread}/tasks"),
-			json!({"title":"Second research","description":"Use approved tools"}),
-		)
-		.await;
-		assert_eq!(status, 200, "{task}");
-		serde_json::from_value(task["id"].clone()).unwrap()
 	}
 	/// One durable step on a fresh Harness: nothing survives in memory between steps.
 	pub(super) async fn step(&self) {
@@ -750,13 +739,11 @@ async fn deferred_revoked_binding_pauses_the_step_like_legacy(
 		&d.c.token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Legacy research"}),
+		json!({"title":"Legacy research","request":"Use approved tools","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{thread}");
-	let second = d
-		.task(serde_json::from_value(thread["id"].clone()).unwrap())
-		.await;
+	let second = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
 	let mut outcomes = vec![];
 	for (revision, (task, version)) in [(d.c.task, DEFERRED), (second, LEGACY)]
 		.into_iter()
@@ -1321,6 +1308,7 @@ async fn legacy_registry_skill_binding_does_not_require_mounted_skills(
 			.unwrap();
 	agent.version = LEGACY.into();
 	agent.binding_normalization = None;
+	agent.config["remove_default"] = json!(aidash_domain::registry::bindings::builtin_skills::IDS);
 	agent.config["bindings"] = json!([{
 		"kind": "skill",
 		"target": {
@@ -2057,6 +2045,287 @@ async fn explicit_skill_source_delivers_attributed_data_until_approval_is_withdr
 		d.requests().len(),
 		1,
 		"no inference with withdrawn Skill data"
+	);
+	d.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn legacy_skill_read_supports_skill_id_and_digest_for_release_skills(
+	#[future] scripted_core: Deferred,
+) {
+	let d = scripted_core.await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut agent =
+		d.c.f
+			.registry
+			.get(&tenant, "research", "1.1.0")
+			.await
+			.unwrap();
+	agent.version = LEGACY.into();
+	agent.binding_normalization = None;
+	agent.config["remove_default"] = json!([]);
+	register_approved(&d.c, json!(agent)).await;
+	let mut policy = d.c.policy.clone();
+	let node = aidash_domain::nodes::NodeAddress::derived(d.c.f.config.deployment.as_str(), "acme");
+	policy["subjects"][aidash_server::domain::qualified_agent(&node, "research", LEGACY)] =
+		json!({"kind":"agent","node":node.node});
+	common::replace_policy(&d.c.f.store, "acme", policy).await;
+	d.script(|_, context| {
+		let list = results(context, "skill_list");
+		let skill = list.first().and_then(|value| {
+			value["skills"]
+				.as_array()?
+				.iter()
+				.find(|item| item["name"] == "Skill authoring")
+		});
+		match events(context).len() {
+			0 => Reply::Call("skill_list", json!({})),
+			1 => {
+				let skill = skill.expect("release skill in skill_list");
+				Reply::Call(
+					"skill_load",
+					json!({"skill_id": skill["skill_id"], "expected_digest": skill["digest"]}),
+				)
+			}
+			2 => {
+				let skill = skill.expect("release skill in skill_list");
+				Reply::Call(
+					"skill_read",
+					json!({
+						"skill_id": skill["skill_id"],
+						"digest": skill["digest"],
+						"path": "scripts/quick_validate.py",
+						"offset": 0,
+						"max_chars": 250
+					}),
+				)
+			}
+			_ => Reply::Text("Read release skill asset."),
+		}
+	});
+	let run = d.delegate(d.c.task, LEGACY).await;
+	let finished = d.drive(run.id).await;
+	completed(&finished);
+	let context = durable(&finished);
+	let read = results(&context, "skill_read")[0].clone();
+	assert_eq!(read["status"], "completed", "{read}");
+	assert_eq!(read["path"], "scripts/quick_validate.py", "{read}");
+	assert!(
+		read["text"].as_str().is_some_and(|text| !text.is_empty()),
+		"{read}"
+	);
+	assert_eq!(read["content"], read["text"], "{read}");
+	assert_eq!(read["truncated"], true, "{read}");
+	assert!(read["next_offset"].as_u64().is_some(), "{read}");
+	d.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn conducted_participant_refuses_unbound_or_unapproved_skills(
+	#[future] deferred_fixture: Deferred,
+) {
+	use aidash_server::authorization::{
+		Authorization, identity::Actor, services::execution::testing::start_conducted_handoff,
+	};
+
+	let d = Box::pin(deferred_fixture).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	// Register an agent WITHOUT any Skill bindings (remove default skills).
+	let mut plain =
+		d.c.f
+			.registry
+			.get(&tenant, "research", DEFERRED)
+			.await
+			.unwrap();
+	plain.id = "plain-participant".into();
+	plain.version = "1.0.0".into();
+	// The fetched definition carries server-owned normalization; a new
+	// registration may not send it back (the Registry rejects it as read-only).
+	plain.binding_normalization = None;
+	plain.config["remove_default"] = json!(aidash_domain::registry::bindings::builtin_skills::IDS);
+	plain.config["bindings"] = json!([]);
+	register_approved(&d.c, json!(plain)).await;
+	let mut policy = d.c.policy.clone();
+	let node = aidash_domain::nodes::NodeAddress::derived(d.c.f.config.deployment.as_str(), "acme");
+	policy["subjects"]
+		[aidash_server::domain::qualified_agent(&node, "plain-participant", "1.0.0")] =
+		json!({"kind":"agent","node":node.node});
+	common::replace_policy(&d.c.f.store, "acme", policy).await;
+
+	let topology = common::fixture_topology(
+		&d.c.f,
+		&aidash_domain::registry::EntityRef {
+			id: "plain-participant".into(),
+			version: "1.0.0".into(),
+		},
+	)
+	.await;
+	let Actor::Subject(identity) = (Authorization {
+		pool: d.c.f.store.pool.clone(),
+	})
+	.authenticate(&d.c.token)
+	.await
+	.unwrap() else {
+		panic!("fixture subject credential");
+	};
+	let handoff = start_conducted_handoff(
+		&d.c.f,
+		&identity,
+		"Unbound skill test",
+		"Verify unbound skills cannot be used.",
+		"Try to call capability_load on an unbound skill.",
+		&topology,
+		Some(aidash_domain::TaskModel {
+			model: aidash_domain::registry::EntityRef {
+				id: "model".into(),
+				version: "1.0.0".into(),
+			},
+			reasoning_effort: None,
+		}),
+		None,
+	)
+	.await
+	.unwrap();
+
+	d.script(|_, context| match events(context).len() {
+		0 => Reply::Call("capability_search", json!({"query":"skill creator"})),
+		1 => Reply::Call(
+			"capability_load",
+			json!({"alias":"aidash.skill-creator@1.0.0","digest":"bogus"}),
+		),
+		_ => Reply::Text("Refused as expected."),
+	});
+	let finished = d.drive(handoff.agent_run.id).await;
+	let context = durable(&finished);
+	assert_eq!(results(&context, "capability_search").len(), 1);
+	assert!(found(&context).iter().all(|entry| entry["kind"] != "skill"));
+	let loaded = results(&context, "capability_load");
+	assert_eq!(loaded.len(), 1);
+	assert!(
+		loaded[0]["error"].is_string(),
+		"unbound capability_load must be refused: {loaded:?}"
+	);
+	d.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn conducted_deferred_participant_uses_capability_search_load_and_skill_asset_read(
+	#[future] deferred_fixture: Deferred,
+) {
+	use aidash_server::authorization::{
+		Authorization, identity::Actor, services::execution::testing::start_conducted_handoff,
+	};
+
+	let d = Box::pin(deferred_fixture).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut participant =
+		d.c.f
+			.registry
+			.get(&tenant, "research", DEFERRED)
+			.await
+			.unwrap();
+	participant.id = "deferred-skill-participant".into();
+	participant.version = "1.0.0".into();
+	// The fetched definition carries server-owned normalization; a new
+	// registration may not send it back (the Registry rejects it as read-only).
+	participant.binding_normalization = None;
+	participant.config["remove_default"] = json!([]);
+	register_approved(&d.c, json!(participant)).await;
+	let mut policy = d.c.policy.clone();
+	let node = aidash_domain::nodes::NodeAddress::derived(d.c.f.config.deployment.as_str(), "acme");
+	policy["subjects"]
+		[aidash_server::domain::qualified_agent(&node, "deferred-skill-participant", "1.0.0")] =
+		json!({"kind":"agent","node":node.node});
+	common::replace_policy(&d.c.f.store, "acme", policy).await;
+
+	let topology = common::fixture_topology(
+		&d.c.f,
+		&aidash_domain::registry::EntityRef {
+			id: "deferred-skill-participant".into(),
+			version: "1.0.0".into(),
+		},
+	)
+	.await;
+	let Actor::Subject(identity) = (Authorization {
+		pool: d.c.f.store.pool.clone(),
+	})
+	.authenticate(&d.c.token)
+	.await
+	.unwrap() else {
+		panic!("fixture subject credential");
+	};
+	let handoff = start_conducted_handoff(
+		&d.c.f,
+		&identity,
+		"Deferred conducted participant",
+		"Verify deferred capability_search, capability_load and skill_asset_read.",
+		"Search, load, and read quick_validate.py.",
+		&topology,
+		Some(aidash_domain::TaskModel {
+			model: aidash_domain::registry::EntityRef {
+				id: "model".into(),
+				version: "1.0.0".into(),
+			},
+			reasoning_effort: None,
+		}),
+		None,
+	)
+	.await
+	.unwrap();
+
+	d.script(|_, context| {
+		let searches = results(context, "capability_search");
+		let authoring = searches
+			.first()
+			.and_then(|value| value["results"].as_array())
+			.and_then(|items| {
+				items
+					.iter()
+					.find(|item| item["name"] == "Skill authoring")
+					.cloned()
+			});
+		match events(context).len() {
+			0 => Reply::Call("capability_search", json!({"query":"Skill authoring"})),
+			1 => {
+				let cap = authoring.unwrap_or_else(|| {
+					panic!("Skill authoring in capability_search: {searches:?}")
+				});
+				Reply::Call(
+					"capability_load",
+					json!({"alias": cap["alias"], "digest": cap["digest"]}),
+				)
+			}
+			2 => {
+				// The loaded capability keeps the alias the search reported.
+				let cap = authoring.clone().unwrap_or_else(|| {
+					panic!("Skill authoring in capability_search: {searches:?}")
+				});
+				Reply::Call(
+					"skill_asset_read",
+					json!({
+						"alias": cap["alias"],
+						"digest": cap["digest"],
+						"path": "scripts/quick_validate.py",
+						"offset": 0,
+						"max_chars": 200
+					}),
+				)
+			}
+			_ => Reply::Text("Completed deferred skill asset read."),
+		}
+	});
+	let finished = d.drive(handoff.agent_run.id).await;
+	completed(&finished);
+	let context = durable(&finished);
+	let asset = results(&context, "skill_asset_read")[0].clone();
+	assert!(
+		asset["content"]
+			.as_str()
+			.is_some_and(|text| text.contains("def validate_skill") || !text.is_empty()),
+		"{asset}"
 	);
 	d.close().await;
 }

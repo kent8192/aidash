@@ -31,18 +31,52 @@ pub(crate) fn unavailable(error: &ExecutionPodError) -> bool {
 	)
 }
 
-/// Make a Runner call; a stopped Pod is started once and the call repeated.
-/// A file call changes nothing when the Pod is unavailable, so repeating it is safe.
-/// A helper that failed on a running Pod (`file_helper_failed`) may have changed
-/// files, so that call is never repeated.
+/// The Runner refused the call before running it because it holds a different
+/// Task Pod placement: the Pod was stopped and the server placed a new
+/// generation (#1376). Only `/v2/pods/ensure` adopts a new placement, so the
+/// call is safe to repeat after one.
+pub(crate) fn stale(error: &ExecutionPodError) -> bool {
+	matches!(
+		error,
+		ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::StaleGeneration,
+			..
+		}
+	)
+}
+
+/// The error of a call already repeated after an ensure. A placement that is
+/// still stale ends the call with a result the Agent reads, instead of an
+/// outage the Run would retry without end: nothing ran, and the next call
+/// resolves the placement again.
+pub(crate) fn retried_error(error: ExecutionPodError) -> Error {
+	if stale(&error) {
+		return Error::Invalid(
+			"TASK_POD_PLACEMENT_CHANGED: the Task Pod was replaced while this call was sent, and the call did not run. Send the same call again."
+				.into(),
+		);
+	}
+	tool_error(error)
+}
+
+/// Make a Runner call; a stopped or replaced Pod is started once and the call
+/// repeated. A file call changes nothing when the Pod is unavailable or the
+/// placement is stale, so repeating it is safe. A helper that failed on a
+/// running Pod (`file_helper_failed`) may have changed files, so that call is
+/// never repeated.
 macro_rules! in_pod {
 	($context:expr, $call:expr) => {
 		match $call.await {
-			Err(error) if crate::capabilities::pod::files::unavailable(&error) => {
+			Err(error)
+				if crate::capabilities::pod::files::unavailable(&error)
+					|| crate::capabilities::pod::files::stale(&error) =>
+			{
 				crate::capabilities::pod::ensure($context)
 					.await
-					.map_err(crate::capabilities::pod::tool_error)?;
-				$call.await.map_err(crate::capabilities::pod::tool_error)
+					.map_err(crate::capabilities::pod::files::retried_error)?;
+				$call
+					.await
+					.map_err(crate::capabilities::pod::files::retried_error)
 			}
 			other => other.map_err(crate::capabilities::pod::tool_error),
 		}
@@ -118,13 +152,21 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 		limit: u32::try_from(limit.saturating_add(3).min(CHUNK_BYTES)).expect("bounded read"),
 	};
 	let chunk = in_pod!(context, context.runtime.file_read(&request))?;
-	let bytes = STANDARD
-		.decode(&chunk.data)
-		.map_err(|_| Error::External("invalid Runner file encoding".into()))?;
+	let bytes = STANDARD.decode(&chunk.data).map_err(|_| {
+		Error::upstream(
+			crate::upstream::Service::Runner,
+			"decode file",
+			"invalid Runner file encoding",
+		)
+	})?;
 	let base = read_start.min(chunk.size);
 	let mut start = usize::try_from(requested.min(chunk.size) - base).expect("at most three bytes");
 	if start > bytes.len() {
-		return Err(Error::External("incomplete Runner file range".into()));
+		return Err(Error::upstream(
+			crate::upstream::Service::Runner,
+			"read file range",
+			"incomplete Runner file range",
+		));
 	}
 	while !crate::capabilities::projection::boundary(&bytes, start) {
 		start -= 1;
@@ -206,15 +248,12 @@ pub async fn snapshot_file(context: &PodContext, path: &str) -> Result<ManifestF
 		missing_ok: false,
 	};
 	let discovered = in_pod!(context, context.runtime.file_manifest(&manifest))?;
-	let [file] = discovered.files.as_slice() else {
-		return Err(Error::NotFound(format!(
-			"Scratch Space file unavailable: {path}"
-		)));
-	};
-	if file.path != path || discovered.truncated {
-		return Err(Error::Invalid(format!("Path must name one file: {path}")));
+	match discovered.files.as_slice() {
+		[file] if file.path == path && !discovered.truncated => Ok(file.clone()),
+		_ => Err(Error::Invalid(format!(
+			"{path} is not a regular Scratch Space file"
+		))),
 	}
-	Ok(file.clone())
 }
 
 /// The bytes of `file` from `offset`, at most [`CHUNK_BYTES`]; never empty
@@ -227,9 +266,13 @@ pub async fn read_part(context: &PodContext, file: &ManifestFile, offset: u64) -
 		limit: file.size.saturating_sub(offset).min(CHUNK_BYTES as u64) as u32,
 	};
 	let chunk = in_pod!(context, context.runtime.file_read(&input))?;
-	let block = STANDARD
-		.decode(chunk.data)
-		.map_err(|_| Error::External("invalid Runner file encoding".into()))?;
+	let block = STANDARD.decode(chunk.data).map_err(|_| {
+		Error::upstream(
+			crate::upstream::Service::Runner,
+			"decode file",
+			"invalid Runner file encoding",
+		)
+	})?;
 	if chunk.size != file.size || block.is_empty() || block.len() as u64 > u64::from(input.limit) {
 		return Err(Error::Conflict("FILE_CHANGED".into()));
 	}
@@ -269,6 +312,7 @@ pub async fn search(
 	let after = input
 		.cursor
 		.as_deref()
+		.filter(|cursor| !cursor.trim().is_empty())
 		.map(|cursor| decode_cursor(cursor, &query))
 		.transpose()?;
 	if matches!(input.mode, SearchMode::Path) {
@@ -519,7 +563,7 @@ pub async fn write_stream<R: tokio::io::AsyncRead + Unpin + Send>(
 			let read = reader
 				.read(&mut buffer[filled..])
 				.await
-				.map_err(|error| Error::External(error.to_string()))?;
+				.map_err(|error| Error::Internal(error.to_string()))?;
 			if read == 0 {
 				break;
 			}

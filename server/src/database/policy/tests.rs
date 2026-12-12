@@ -101,6 +101,8 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	"execution.0200_detach_run_area_bindings forward",
 	"execution.0200_detach_run_area_bindings backward",
 	"execution.0201_retire_area_holds forward",
+	"execution.0250_invocation_unrecorded backward",
+	"execution.0250_invocation_unrecorded forward",
 	"execution.0113_content_object_references backward",
 	"execution.0113_content_object_references forward",
 	"federation.0033_retire_artifact_reads forward",
@@ -139,6 +141,12 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	"workspaces.0067_task_duty_start backward",
 	"workspaces.0067_task_duty_start forward",
 	"workspaces.0071_node_scratch_spaces forward",
+	// The Card-number backfill runs in Deployment Scope for the same reason.
+	"workspaces.0074_conducted_threads forward",
+	"workspaces.0077_nested_threads forward",
+	// The Root-failure timestamp backfill runs in Deployment Scope for the same reason.
+	"workspaces.0083_thread_root_failed_at forward",
+	"workspaces.0095_drop_unreadable_topologies forward",
 ];
 
 #[rstest::rstest]

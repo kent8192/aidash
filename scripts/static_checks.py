@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|migrations|boundaries|mod-rs|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|runner-codes|flattened-errors|migrations|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -207,6 +207,39 @@ def check_mod_rs(root):
     ]
 
 
+ROUTE_FILE = "server/src/apps/workspaces/urls.rs"
+ENDPOINT = re.compile(r"^\s*\.endpoint\((.*)\)\s*$")
+GUARD = re.compile(r"^\s*\.with_route_middleware\(")
+
+
+def check_route_middleware(root):
+    """Every workspaces route carries the boundary its neighbours carry.
+
+    `ServerRouter::with_route_middleware` attaches to the last registered route
+    only, so inserting a new `.endpoint(...)` before an existing middleware line
+    silently leaves the earlier route without a boundary.
+    """
+    path = root / ROUTE_FILE
+    if not path.exists():
+        return []
+    errors, pending = [], None
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        if GUARD.match(line):
+            pending = None
+        elif found := ENDPOINT.match(line):
+            if pending:
+                errors.append(
+                    f"{ROUTE_FILE}:{pending[0]}: {pending[1]} has no "
+                    f".with_route_middleware before {found.group(1)}; the builder guards only the last route"
+                )
+            pending = (number, found.group(1))
+    if pending:
+        errors.append(
+            f"{ROUTE_FILE}:{pending[0]}: {pending[1]} has no .with_route_middleware; the builder guards only the last route"
+        )
+    return errors
+
+
 def check_clippy_alignment(root):
     community, enterprise = root / "clippy.toml", root / "enterprise" / "clippy.toml"
     if not enterprise.exists() or community.read_bytes() == enterprise.read_bytes():
@@ -261,11 +294,29 @@ def check_runner_codes(root):
     return errors
 
 
+FLATTENED = re.compile(r"^\s*External\(\s*String\s*\)\s*,")
+
+
+def check_flattened_errors(root):
+    """An error variant that holds only text loses where a failure came from (ADR 0196)."""
+    errors = []
+    for name in tracked(root, "*.rs"):
+        for number, line in enumerate((root / name).read_text().splitlines(), 1):
+            if FLATTENED.match(line):
+                errors.append(
+                    f"{name}:{number}: do not add External(String); use Upstream, Internal or "
+                    "Unavailable with the original error kept (ADR 0196)"
+                )
+    return errors
+
+
 CHECKS = {
     "runner-codes": check_runner_codes,
+    "flattened-errors": check_flattened_errors,
     "migrations": check_migrations,
     "boundaries": check_boundaries,
     "mod-rs": check_mod_rs,
+    "route-middleware": check_route_middleware,
     "clippy-alignment": check_clippy_alignment,
     "markers": check_markers,
 }

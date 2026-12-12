@@ -192,8 +192,10 @@ pub(crate) fn answer(
 			"tool reconciliation requires a JSON object containing result".into(),
 		));
 	}
+	// Only a completed OAuth authorization connects. Anyone who may answer can
+	// decline, which resolves the waiting call as the deadline would (#1417).
 	if request.kind == aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND
-		&& (actor != "system" || response != serde_json::json!({"connected":false}))
+		&& response != serde_json::json!({"connected":false})
 	{
 		return Err(Error::Invalid(
 			"connect through the OAuth authorization flow".into(),

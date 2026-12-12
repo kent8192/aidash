@@ -4,6 +4,7 @@ Only the dedicated runner may invoke this executable. It requires host runtime
 control and is deliberately NOT mounted in or reachable from a sandbox. Inputs
 name an observed execution container/pod UUID, never an arbitrary host path.
 """
+from fractions import Fraction
 import base64
 import fcntl
 import json
@@ -599,6 +600,18 @@ def handle(request):
                     request['memory_bytes'], request['node_allocatable_bytes'],
                     int(Path('/proc/sys/kernel/threads-max').read_text()),
                     int(Path('/proc/sys/kernel/pid_max').read_text()))
+                # A tighter ancestor bound still applies outside the Sentry.
+                for parent in current.parents:
+                    if not parent.is_relative_to(root):
+                        break
+                    maximum = parent / 'pids.max'
+                    if maximum.exists():
+                        limit = maximum.read_text().strip()
+                        if limit != 'max':
+                            host_tasks = min(host_tasks, int(limit))
+                guest = (host_tasks - 64) // 3
+                if guest < 1:
+                    raise ValueError('insufficient host tasks for an Execution Pod')
             else:
                 host_tasks = request['host_tasks']
             if type(host_tasks) is not int or host_tasks <= 0:
@@ -616,7 +629,7 @@ def handle(request):
             while current.is_relative_to(root):
                 cpu = (current / 'cpu.max').read_text().split() if (current / 'cpu.max').exists() else ['max']
                 if cpu[0] != 'max':
-                    cpus.append(int(cpu[0]) / int(cpu[1]))
+                    cpus.append(Fraction(int(cpu[0]), int(cpu[1])))
                 for name, values in [('memory.max', memory), ('pids.max', processes)]:
                     if (current / name).exists():
                         value = (current / name).read_text().strip()
@@ -626,9 +639,18 @@ def handle(request):
             if not cpus or not memory or not processes:
                 raise ValueError('cgroup v2 resource ceilings required')
             if op == 'v2_limits':
-                result = {'cpu': min(cpus), 'memory_bytes': min(memory), 'host_tasks': min(processes)}
-                expected = dict(cpu=request['cpu'], memory_bytes=request['memory_bytes'], host_tasks=host_tasks)
-                if result != expected:
+                actual_cpu = min(cpus)
+                requested_millis = request.get('cpu_millis')
+                if requested_millis is not None:
+                    if type(requested_millis) is not int or requested_millis <= 0:
+                        raise ValueError('invalid Execution Pod millicores')
+                    expected_cpu = Fraction(requested_millis, 1000)
+                else:
+                    expected_cpu = Fraction(request['cpu'])
+                observed = (actual_cpu, min(memory), min(processes))
+                expected = (expected_cpu, request['memory_bytes'], host_tasks)
+                result = {'cpu': float(observed[0]), 'memory_bytes': observed[1], 'host_tasks': observed[2]}
+                if observed != expected:
                     raise ValueError('observed cgroup limits differ from execution profile: ' + str(result))
                 result['scratch_capacity_bytes'] = scratch_capacity(pod, request['capacity_bytes'])
                 if guest is not None:
@@ -648,7 +670,8 @@ def handle(request):
             for name in ('work', 'temp'):
                 fs = os.statvfs(volume(pod, name))
                 disk[name] = fs.f_blocks * fs.f_frsize
-            result = {'cpu':min(cpus), 'memory_bytes':min(memory), 'host_tasks':min(processes),
+            # The answer goes out as JSON, so the exact Fraction becomes a float here.
+            result = {'cpu':float(min(cpus)), 'memory_bytes':min(memory), 'host_tasks':min(processes),
                       'working_bytes':disk['work'], 'temporary_bytes':disk['temp']}
             expected = {k: request[k] for k in result}
             page_size = os.sysconf('SC_PAGE_SIZE')

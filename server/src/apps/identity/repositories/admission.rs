@@ -434,7 +434,11 @@ impl ExecutionAdmissionSession for Admission<'_> {
 		task_model: Option<&aidash_domain::TaskModel>,
 		entry: &Entry,
 	) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
-		let caller = self.access.subjects[..self.access.subjects.len().saturating_sub(1)].to_vec();
+		let caller = if entry.id == aidash_domain::tool::conductor::ID {
+			self.access.subjects.clone()
+		} else {
+			self.access.subjects[..self.access.subjects.len().saturating_sub(1)].to_vec()
+		};
 		crate::apps::registry::repositories::bindings::check_task_model(
 			&self.f.store,
 			false,

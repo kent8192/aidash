@@ -19,18 +19,11 @@ async fn same_agent_child_and_a_separate_thread_can_run_alongside_the_parent(
 		&c.app,
 		&c.token,
 		"/api/threads",
-		json!({"title":"Independent"}),
+		json!({"title":"Independent","request":"A separate Thread","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{independent}");
-	let (status, other) = common::post(
-		&c.app,
-		&c.token,
-		&format!("/api/threads/{}/tasks", independent["id"].as_str().unwrap()),
-		json!({"title":"Independent","description":"A separate Thread"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{other}");
+	let other = &independent["task"];
 	let child: Uuid = serde_json::from_value(child["id"].clone()).unwrap();
 	let other: Uuid = serde_json::from_value(other["id"].clone()).unwrap();
 	for id in [child, other] {

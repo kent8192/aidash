@@ -27,6 +27,9 @@ fn compare_develop_builtin_declarations() {
 		.chain(legacy_file_entries(&validation, NODE).unwrap())
 		.chain(pre_scratch_entries(&validation, NODE).unwrap())
 		.chain(legacy_task_model_entries(&validation, NODE).unwrap())
+		.chain(legacy_memory_and_skill_entries(&validation, NODE).unwrap())
+		.chain(legacy_conducted_tool_entries(&validation, NODE).unwrap())
+		.chain(legacy_human_entries(&validation, NODE).unwrap())
 		.collect::<Vec<_>>();
 	let mut seen = std::collections::BTreeSet::new();
 	let mut changed = vec![];
@@ -81,11 +84,14 @@ fn compare_develop_builtin_declarations() {
 		changed,
 		[
 			"aidash.workspace_read",
+			"aidash.human_request",
 			"aidash.workspace_observe",
 			"aidash.workspace_search",
 			"aidash.workspace_wait",
+			"aidash.skill_read",
 			"aidash.task_create",
 			"aidash.task_delegate",
+			"aidash.agent_discover",
 			"aidash.workspace_message",
 			"aidash.attachment_copy",
 			"aidash.memory_mutate",
@@ -93,6 +99,43 @@ fn compare_develop_builtin_declarations() {
 			"aidash.subnode_task"
 		]
 	);
+}
+
+/// The Topology's memory_mutate 1.2.0 (#1271) stays seeded beside 1.3.0,
+/// which adds the versioned learning sources' Evidence (#1205). Its archived
+/// schema is the one the Topology seeded, so a seeded Registry still matches.
+#[test]
+fn memory_mutate_archives_the_topology_schema_beside_the_learning_sources() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let current = entries(&validation, NODE)
+		.unwrap()
+		.into_iter()
+		.find(|entry| entry.id == "aidash.memory_mutate")
+		.unwrap();
+	let legacy = legacy_memory_and_skill_entries(&validation, NODE).unwrap();
+	let archived = |version: &str| {
+		legacy
+			.iter()
+			.find(|entry| entry.id == current.id && entry.version == version)
+			.unwrap_or_else(|| panic!("memory_mutate {version} is not archived"))
+	};
+	assert_eq!(current.version, "1.3.0");
+	let names_drive_files =
+		|schema: &serde_json::Value| schema.to_string().contains(r#""drive_file""#);
+	assert!(names_drive_files(&current.schema));
+	for version in ["1.1.0", "1.2.0"] {
+		let old = archived(version);
+		assert!(builtin_reference(&EntityRef {
+			id: old.id.clone(),
+			version: old.version.clone(),
+		}));
+		assert!(!names_drive_files(&old.schema), "{version}");
+		assert_eq!(
+			(&old.description, &old.config),
+			(&current.description, &current.config)
+		);
+	}
+	assert_ne!(archived("1.1.0").schema, archived("1.2.0").schema);
 }
 
 #[test]
@@ -202,6 +245,8 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 			+ JOURNAL_TOOLS.len()
 			+ NODE_TOOLS.len()
 			+ NOTIFY_TOOLS.len()
+			+ aidash_domain::tool::conductor::TOOLS.len()
+			+ aidash_domain::tool::conductor::TASK_PLAN_TOOLS.len()
 			+ aidash_domain::tool::configurator::TOOLS.len()
 			// The Workspace tools the Thread tools replace stay declared (#1008).
 			+ aidash_domain::tool::thread_tools::WORKSPACE_TOOLS.len()
@@ -279,27 +324,44 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let builtins = entries(&validation, NODE).unwrap();
+	let preinstalled = preinstalled::entries(NODE).unwrap();
+	let roles = configurator::definitions(NODE).unwrap();
+	let agents = agents::definitions(NODE).unwrap();
+	let conductor = conductor::definitions(NODE).unwrap();
+	let topology_conductor =
+		conductor::definitions_for_version(NODE, conductor::TOPOLOGY_VERSION).unwrap();
+	let intake_conductor =
+		conductor::definitions_for_version(NODE, conductor::INTAKE_VERSION).unwrap();
+	let skills = skills::definitions().unwrap();
+	let memory = aidash_domain::registry::bindings::memory_defaults::definitions().unwrap();
 
 	let declared = declarations(&validation, NODE).unwrap();
 
-	assert_eq!(declared.len(), builtins.len() + 7);
-	assert_eq!(declared[..builtins.len()], builtins);
+	// Every release-owned group keeps its own order, and the defaults that
+	// each Tenant needs come after them.
+	let mut offset = 0;
+	for group in [
+		builtins.as_slice(),
+		preinstalled.as_slice(),
+		roles.as_slice(),
+		agents.as_slice(),
+		conductor.as_slice(),
+		topology_conductor.as_slice(),
+		intake_conductor.as_slice(),
+		skills.as_slice(),
+	] {
+		assert_eq!(&declared[offset..offset + group.len()], group);
+		offset += group.len();
+	}
+	assert_eq!(declared[offset], tenant_default_embedding().unwrap());
+	offset += 1;
 	assert_eq!(
-		&declared[builtins.len()..builtins.len() + 2],
-		&configurator::definitions(NODE).unwrap()
-	);
-	assert_eq!(
-		declared[builtins.len() + 2],
-		tenant_default_embedding().unwrap()
-	);
-	assert_eq!(
-		declared[builtins.len() + 3],
+		declared[offset],
 		aidash_domain::registry::bindings::source_defaults::workspace_observation().unwrap()
 	);
-	assert_eq!(
-		&declared[builtins.len() + 4..],
-		aidash_domain::registry::bindings::memory_defaults::definitions().unwrap()
-	);
+	offset += 1;
+	assert_eq!(&declared[offset..], memory.as_slice());
+	assert_eq!(declared.len(), offset + memory.len());
 	assert!(
 		declared.iter().all(|entry| entry.id != APPROVAL_DECIDER_ID),
 		"the built-in approval judge is not a Registry declaration"
@@ -361,6 +423,33 @@ async fn seeding_a_develop_registry_preserves_every_existing_declaration() {
 		writer.insert_definition(entry).await.unwrap();
 	}
 	seed(&mut writer, &validation, NODE).await.unwrap();
+	let mut fresh = Writer::default();
+	seed(&mut fresh, &validation, NODE).await.unwrap();
+	for id in aidash_domain::registry::bindings::builtin_skills::IDS {
+		let upgraded = writer.definition(id, "1.0.0").await.unwrap();
+		assert_eq!(upgraded, fresh.definition(id, "1.0.0").await.unwrap());
+		assert!(is_builtin(&upgraded));
+	}
+	let authoring = writer
+		.definition("aidash.skill-creator", "1.0.0")
+		.await
+		.unwrap();
+	assert_eq!(
+		authoring.config["upstream_revision"],
+		"b9e19e6f44773509fbdd7001d77ff41a49a486c1"
+	);
+	let files = aidash_domain::registry::rules::skill_files(&authoring).unwrap();
+	assert!(
+		files
+			.iter()
+			.any(|file| file.path == "LICENSE.txt" && file.content.contains("Apache License"))
+	);
+	assert!(
+		files
+			.iter()
+			.any(|file| file.path == "scripts/quick_validate.py"
+				&& file.content.contains("def validate_skill"))
+	);
 	for entry in original {
 		assert_eq!(
 			writer.definition(&entry.id, &entry.version).await.unwrap(),
@@ -378,6 +467,65 @@ async fn seeding_a_develop_registry_preserves_every_existing_declaration() {
 		}
 	}
 }
+#[tokio::test]
+async fn a_deferred_agent_can_load_the_release_authoring_skill_and_remove_a_default() {
+	use crate::registry::bindings::{catalog::LookupCatalog, resolve};
+	use aidash_domain::exposure::{self, DeferredBudgets, ExposureState};
+	use aidash_domain::registry::bindings::QualifiedRef;
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut writer = Writer::default();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	let agent: Entry = serde_json::from_value(json!({
+		"id":"author", "version":"1.0.0", "kind":"agent",
+		"name":{"en":"Author"}, "description":{"en":"Write Skills"},
+		"config":{"instructions":"Use Skills when needed.", "exposure":{"version":"deferred@1"},
+			"remove_default":["aidash.excel"]}
+	}))
+	.unwrap();
+	let identity = QualifiedRef {
+		registry_deployment: NODE.into(),
+		id: agent.id.clone(),
+		version: agent.version.clone(),
+	};
+	let snapshot = resolve(
+		&mut LookupCatalog {
+			definitions: &mut writer,
+			node: NODE,
+		},
+		&validation,
+		identity,
+		&agent,
+		false,
+	)
+	.await
+	.unwrap();
+	let catalog = exposure::catalog(&snapshot, &BTreeMap::new(), &[], None).unwrap();
+	assert!(!catalog.iter().any(|capability| capability.name == "Excel"));
+	let authoring = catalog
+		.iter()
+		.find(|capability| capability.name == "Skill authoring")
+		.unwrap();
+	assert!(!authoring.eager);
+	let loaded = exposure::load(
+		&DeferredBudgets::default(),
+		&catalog,
+		&ExposureState::default(),
+		&authoring.alias,
+		&authoring.digest,
+		1,
+	)
+	.unwrap();
+	assert!(loaded["exposure_update"].is_object(), "{loaded}");
+	assert!(
+		authoring.detail["files"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|file| file["path"] == "SKILL.md")
+	);
+}
+
 #[async_trait::async_trait]
 impl DefinitionLookup for Writer {
 	async fn definition(&mut self, id: &str, version: &str) -> Result<Entry> {
@@ -393,6 +541,57 @@ impl DefinitionWriter for Writer {
 		let key = (entry.id.clone(), entry.version.clone());
 		Ok(self.entries.insert(key, entry.clone()).is_none())
 	}
+}
+
+fn saved_task_outcome() -> Entry {
+	serde_json::from_str(include_str!("../tests/fixtures/task-outcome-1.0.0.json")).unwrap()
+}
+
+#[tokio::test]
+async fn seeding_preserves_the_pinned_task_outcome_declaration() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let saved = saved_task_outcome();
+	let mut writer = Writer::default();
+	writer.insert_definition(&saved).await.unwrap();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	assert_eq!(
+		writer.definition(&saved.id, &saved.version).await.unwrap(),
+		saved
+	);
+	let reference = EntityRef {
+		id: saved.id.clone(),
+		version: saved.version.clone(),
+	};
+	assert_eq!(
+		pinned_declaration(&validation, NODE, &reference).unwrap(),
+		Some(saved)
+	);
+}
+
+#[test]
+fn bound_task_outcome_reserves_could_not_for_external_blockers() {
+	use crate::registry::bindings::execution::bound_specification;
+	use crate::test_support::{agent, resolve};
+
+	let snapshot = resolve(NODE, &agent("worker"), false, vec![saved_task_outcome()]);
+	let binding = snapshot
+		.bindings
+		.iter()
+		.find(|binding| binding.alias.as_deref() == Some("task_outcome"))
+		.unwrap();
+	let tool = crate::tools::builtins()["task_outcome"].specification();
+	let spec = bound_specification(binding, tool);
+	assert!(
+		spec.description
+			.contains("Call with could_not and a reason only when a blocker outside your control"),
+		"{}",
+		spec.description
+	);
+	assert!(
+		spec.description
+			.contains("the amount of remaining work is not such a blocker")
+	);
+	assert!(!spec.description.contains("decline"));
 }
 
 #[rstest::rstest]
@@ -819,5 +1018,82 @@ fn configurator_sandbox_metadata_is_limited_to_pinned_local_operations() {
 		},
 	] {
 		assert!(sandbox_operation(&agent, &target).is_none());
+	}
+}
+
+#[test]
+fn only_the_incremental_conductor_binds_task_plan_calls() {
+	use aidash_domain::registry::bindings::QualifiedRef;
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let current = entries(&validation, NODE).unwrap();
+	let [_, current_conductor] = conductor::definitions(NODE).unwrap();
+	let [_, topology_conductor] =
+		conductor::definitions_for_version(NODE, aidash_domain::tool::conductor::TOPOLOGY_VERSION)
+			.unwrap();
+	for operation in aidash_domain::tool::conductor::TASK_PLAN_TOOLS {
+		let id = format!("aidash.{operation}");
+		let entry = current.iter().find(|entry| entry.id == id).unwrap();
+		assert_eq!(entry.config["provider"], "core.conductor@1");
+		assert_eq!(entry.config["operation"], *operation);
+		assert!(
+			topology_conductor.config["bindings"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.all(|binding| binding["target"]["id"] != id)
+		);
+		assert_eq!(
+			current_conductor.config["bindings"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.find(|binding| binding["alias"] == *operation)
+				.unwrap()["target"],
+			serde_json::json!(QualifiedRef::builtin(NODE, operation))
+		);
+	}
+}
+
+#[tokio::test]
+async fn each_builtin_agent_is_seeded_and_canonical() {
+	use aidash_domain::registry::bindings::AgentBindings;
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut writer = Writer::default();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	for id in agents::IDS {
+		let entry = writer.definition(id, agents::VERSION).await.unwrap();
+		assert!(is_builtin(&entry), "{id}");
+		assert!(builtin_reference(&EntityRef {
+			id: id.into(),
+			version: agents::VERSION.into(),
+		}));
+		let config: AgentBindings = serde_json::from_value(entry.config.clone()).unwrap();
+		assert!(config.model.is_none(), "{id}");
+		assert!(config.exposure_policy().is_deferred(), "{id}");
+		let mut changed = entry;
+		changed.config["instructions"] = json!("Different instructions");
+		assert!(!is_builtin(&changed), "{id}");
+	}
+	let reviewer = writer
+		.definition("aidash.code-reviewer", agents::VERSION)
+		.await
+		.unwrap();
+	let aliases = reviewer.normalized_bindings(NODE).unwrap();
+	for binding in aliases {
+		assert!(
+			!matches!(
+				binding.binding.target.id.as_str(),
+				"aidash.shell"
+					| "aidash.apply_patch"
+					| "aidash.code_interpreter"
+					| "aidash.attachment_copy"
+					| "aidash.task_delegate"
+			),
+			"{:?}",
+			binding.binding.target
+		);
 	}
 }

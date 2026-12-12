@@ -99,12 +99,7 @@ impl HttpTransport {
 			) || path.starts_with("/scoped/execution/admissions")
 				|| path.starts_with("/scoped/usage/")
 			{
-				aidash_application::federation::authority::HOME_REQUEST_TIMEOUT
-			} else if path == "/scoped/graph" {
-				// The peer's projection may itself wait up to 10 s on a third Node
-				// that does not answer, and its dependency walk up to 20 s. Outlast
-				// that so the page arrives with its unconfirmed count (#799).
-				Duration::from_secs(30)
+				aidash_application::federation::authority::home_request_budget()
 			} else {
 				Duration::from_secs(10)
 			};
@@ -138,7 +133,7 @@ impl HttpTransport {
 			let token = claims
 				.mint(&Signing(key.as_ref()))
 				.await
-				.map_err(|_| Error::External("the Deployment Key could not sign".into()))?;
+				.map_err(|_| Error::Internal(String::from("the Deployment Key could not sign")))?;
 			let method = reqwest::Method::from_bytes(method.as_bytes())
 				.map_err(|_| Error::Invalid("invalid peer method".into()))?;
 			let mut request = client

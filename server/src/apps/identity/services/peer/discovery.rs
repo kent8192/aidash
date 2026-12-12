@@ -42,6 +42,32 @@ pub(crate) async fn discover_from(
 	search: &Search,
 	target: Option<&NodeAddress>,
 ) -> Result<Discovery> {
+	let scope = target.map_or(DiscoveryScope::All, DiscoveryScope::Node);
+	discover_scoped(f, access, node, search, scope).await
+}
+
+pub(crate) async fn discover_local(
+	f: &Federation,
+	access: &mut Access,
+	node: Option<NodeName>,
+	search: &Search,
+) -> Result<Discovery> {
+	discover_scoped(f, access, node, search, DiscoveryScope::Local).await
+}
+
+enum DiscoveryScope<'a> {
+	All,
+	Local,
+	Node(&'a NodeAddress),
+}
+
+async fn discover_scoped(
+	f: &Federation,
+	access: &mut Access,
+	node: Option<NodeName>,
+	search: &Search,
+	scope: DiscoveryScope<'_>,
+) -> Result<Discovery> {
 	let mut query = search.clone();
 	query.kind = Some("agent".into());
 	let sender = Sender {
@@ -53,7 +79,7 @@ pub(crate) async fn discover_from(
 	let sending = routes::sending_node(&mut *access.tx, &sender).await?;
 	access.use_node(sending.clone()).await?;
 	let own = f.config.deployment.node(sending);
-	let local = if target.is_none_or(|target| target == &own) {
+	let local = if !matches!(scope, DiscoveryScope::Node(target) if target != &own) {
 		catalog::list_in(access, &query).await?
 	} else {
 		Vec::new()
@@ -71,13 +97,18 @@ pub(crate) async fn discover_from(
 	};
 	// Configuration changes wait for this admitted read: the routes are held
 	// with a shared lock until the authority transaction ends.
-	let routes = match target {
-		Some(target) if target == &own => Vec::new(),
-		Some(target) => routes::route(&mut *access.tx, &f.config.deployment, &sender, target, true)
-			.await?
-			.into_iter()
-			.collect(),
-		None => routes::all(&mut *access.tx, &f.config.deployment, &sender, true).await?,
+	let routes = match scope {
+		DiscoveryScope::Local => Vec::new(),
+		DiscoveryScope::Node(target) if target == &own => Vec::new(),
+		DiscoveryScope::Node(target) => {
+			routes::route(&mut *access.tx, &f.config.deployment, &sender, target, true)
+				.await?
+				.into_iter()
+				.collect()
+		}
+		DiscoveryScope::All => {
+			routes::all(&mut *access.tx, &f.config.deployment, &sender, true).await?
+		}
 	};
 	let mut targets = vec![];
 	// Nodes of the caller's own Tenant: their reads are decided by policy alone (#769).
@@ -180,9 +211,12 @@ pub(crate) async fn discover_from(
 
 /// Discovery offers delegation targets. The Tenant Configurator is never one:
 /// only a Tenant Administrator starts it, from the dashboard, and no other Run
-/// or Remote Grant can (ADR 0151), so no Node lists it.
+/// or Remote Grant can (ADR 0151), so no Node lists it. The Conductor is the
+/// caller's own role rather than a delegation target, so it is not listed
+/// either.
 pub(crate) fn discoverable(entity: &Entry) -> bool {
 	entity.id != aidash_application::registry::system::configurator::ID
+		&& entity.id != aidash_application::registry::system::conductor::ID
 }
 
 fn peer_responses<T, F: Future<Output = T>>(

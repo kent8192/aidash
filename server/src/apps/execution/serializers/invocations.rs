@@ -56,6 +56,7 @@ impl From<InvocationRecord> for Invocation {
 				InvocationStatus::Completed => "COMPLETED",
 				InvocationStatus::Uncertain => "UNCERTAIN",
 				InvocationStatus::Refused => "REFUSED",
+				InvocationStatus::Unrecorded => "UNRECORDED",
 			}
 			.into(),
 			result: record.result.map(|value| value.into_inner()),

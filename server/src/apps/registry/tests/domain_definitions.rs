@@ -169,11 +169,11 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 		),
 		(
 			agent_config(None, json!(["not_a_default"])),
-			"remove_default accepts unique names",
+			"remove_default accepts unique built-in Skill IDs or Tool names",
 		),
 		(
 			agent_config(None, json!(["file_read", "file_read"])),
-			"remove_default accepts unique names",
+			"remove_default accepts unique built-in Skill IDs or Tool names",
 		),
 		(
 			agent_config(

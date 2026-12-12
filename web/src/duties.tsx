@@ -1,3 +1,4 @@
+import { SavedPreview } from "./topology/saved";
 import { useTaskModel } from "./task-model-fields";
 import type { State } from "./types";
 import type { TaskModelFields, TaskModel } from "./task-model";
@@ -6,7 +7,8 @@ import type { TaskModelFields, TaskModel } from "./task-model";
  *  acts as its Requester (ADR 0134), so only they edit or resume it. */
 import { useMemo, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { apiFetch } from "./transport";
+import { apiFetch, dashboardContext, transportGeneration } from "./transport";
+import { scratchList, threadGet } from "./generated/aidash";
 import { Field, Panel, useI18n } from "./ui";
 import { Alert, Hint, Loading } from "./components/patterns";
 import { Badge } from "./components/ui/badge";
@@ -400,6 +402,13 @@ export function DutiesPanel({
       {editing ? (
         <DutyEditor
           data={data}
+          thread={
+            editing === "new"
+              ? scope.kind === "thread"
+                ? scope.thread
+                : ""
+              : editing.thread_id
+          }
           saved={
             editing === "new" ? undefined : (editing.task_model ?? undefined)
           }
@@ -472,6 +481,7 @@ function DutyHistory({
   return (
     <div className="grid gap-2 rounded-md border border-border p-3">
       <p className="whitespace-pre-wrap text-sm">{duty.mission}</p>
+      {duty.saved_topology && <SavedPreview reference={duty.saved_topology} />}
       {duty.procedure && (
         <p className="whitespace-pre-wrap text-xs text-faint">
           {duty.procedure}
@@ -787,6 +797,7 @@ function DutyTriggers({
 
 function DutyEditor({
   data,
+  thread,
   saved,
   initial,
   busy,
@@ -794,6 +805,9 @@ function DutyEditor({
   onSave,
 }: {
   data: State;
+  /** The Thread whose Node the Duty works on: its own Thread, or the one it
+   *  is registered from. */
+  thread: string;
   saved?: TaskModel;
   initial: DutyForm;
   busy: boolean;
@@ -825,6 +839,25 @@ function DutyEditor({
   const set = <K extends keyof DutyForm>(key: K, value: DutyForm[K]) =>
     setForm((current) => ({ ...current, [key]: value }));
   const { t } = useI18n();
+  // A Duty's Tasks may work in a named Scratch Space of its Node (#1274).
+  const home = useQuery({
+    queryKey: ["thread", thread],
+    queryFn: () => threadGet(thread),
+    enabled: Boolean(thread),
+    retry: false,
+  });
+  const node = home.data?.thread.node;
+  const spaces = useQuery({
+    queryKey: [
+      "scratch-spaces",
+      node,
+      dashboardContext(),
+      transportGeneration(),
+    ],
+    enabled: Boolean(node),
+    queryFn: () => scratchList({ node: node ?? "" }),
+  });
+  const named = spaces.data?.filter((space) => !space.is_default) ?? [];
   return (
     <form
       className="grid gap-3 rounded-md border border-border p-3"
@@ -947,6 +980,27 @@ function DutyEditor({
           />
         </Field>
       </div>
+      <Field label={t("scratchSpace")}>
+        <NativeSelect
+          aria-label={t("scratchSpace")}
+          value={form.scratchSpace}
+          onChange={(event) => set("scratchSpace", event.target.value)}
+        >
+          <option value="">{t("scratchNodeDefault")}</option>
+          {named.map((space) => (
+            <option key={space.id} value={space.id}>
+              {space.name} · {space.id.slice(0, 8)}
+            </option>
+          ))}
+          {form.scratchSpace &&
+            !named.some((space) => space.id === form.scratchSpace) && (
+              <option value={form.scratchSpace}>
+                {form.scratchSpace.slice(0, 8)}
+              </option>
+            )}
+        </NativeSelect>
+      </Field>
+      {spaces.isError && <Alert>{t("scratchLoadError")}</Alert>}
       <Hint>{words.scriptHint}</Hint>
       <ScriptFields
         label={words.router}

@@ -164,29 +164,26 @@ async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Re
 			if offset > size || !(1..=1024 * 1024).contains(&limit) {
 				return Err(Error::Invalid("invalid Drive read range".into()));
 			}
-			let end = size.min(offset.saturating_add(limit as u64));
-			let text = if end > offset {
-				let mut reader = transfer::open(store, &grant, &entry, Some(offset..end)).await?;
+			let (start, text) = if offset == size {
+				(offset, String::new())
+			} else {
+				// A UTF-8 boundary can be up to three bytes before the requested offset.
+				let start = offset.saturating_sub(3);
+				let end = size.min(offset.saturating_add(limit as u64).saturating_add(3));
+				let mut reader = transfer::open(store, &grant, &entry, Some(start..end)).await?;
 				let mut bytes = Vec::new();
 				reader.read_to_end(&mut bytes).await?;
-				match std::str::from_utf8(&bytes) {
-					Ok(text) => text.to_owned(),
-					Err(error) if error.error_len().is_none() && error.valid_up_to() > 0 => {
-						String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned()
-					}
-					Err(_) => {
-						return Err(Error::Invalid(
-							"Drive file is not readable as UTF-8 at that offset".into(),
-						));
-					}
-				}
-			} else {
-				String::new()
+				let (adjustment, text) = drive_text_range(
+					&bytes,
+					(offset - start) as usize,
+					limit as usize,
+					end == size,
+				)?;
+				(start + adjustment as u64, text.to_owned())
 			};
-			let next = offset + text.len() as u64;
-			Ok(
-				json!({"file":entry.file, "content":text, "encoding":"utf8", "next_offset": (next < size).then_some(next)}),
-			)
+			let next = start + text.len() as u64;
+			Ok(json!({"file":entry.file, "content":text, "encoding":"utf8",
+					"offset":start, "next_offset": (next < size).then_some(next)}))
 		}
 		Representation::ModelInput => {
 			// No size of its own: a provider that refuses the image says so as
@@ -205,6 +202,59 @@ async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Re
 			)
 		}
 	}
+}
+
+/// Return the effective start relative to the fetched window and a complete UTF-8 slice.
+fn drive_text_range(
+	bytes: &[u8],
+	requested: usize,
+	limit: usize,
+	eof: bool,
+) -> Result<(usize, &str)> {
+	fn invalid() -> Error {
+		Error::Invalid("Drive file is not readable as UTF-8 at that offset".into())
+	}
+	let mut start = requested;
+	while bytes.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
+		start = start.checked_sub(1).ok_or_else(invalid)?;
+	}
+	let bytes = bytes
+		.get(start..)
+		.filter(|range| !range.is_empty())
+		.ok_or_else(invalid)?;
+	let wanted = (requested + limit - start).min(bytes.len());
+	let valid = match std::str::from_utf8(bytes) {
+		Ok(text) => text,
+		Err(error)
+			if error.valid_up_to() >= wanted
+				|| (error.error_len().is_none() && !eof && error.valid_up_to() > 0) =>
+		{
+			std::str::from_utf8(&bytes[..error.valid_up_to()]).map_err(|_| invalid())?
+		}
+		Err(_) => return Err(invalid()),
+	};
+	if start < requested && valid.is_char_boundary(requested - start) {
+		return Err(invalid());
+	}
+	let end = valid.floor_char_boundary(wanted.min(valid.len()));
+	// If the first character alone crosses the limit, consume it to ensure progress.
+	let end = if end == 0 {
+		valid.chars().next().ok_or_else(invalid)?.len_utf8()
+	} else {
+		end
+	};
+	Ok((start, &valid[..end]))
+}
+
+#[cfg(test)]
+#[test]
+fn drive_text_range_recovers_inside_a_character_and_paginates() {
+	let bytes = "a日本語".as_bytes();
+	assert_eq!(drive_text_range(bytes, 2, 4, true).unwrap(), (1, "日"));
+	assert_eq!(drive_text_range(bytes, 4, 5, true).unwrap(), (4, "本"));
+	assert_eq!(drive_text_range(bytes, 1, 1, true).unwrap(), (1, "日"));
+	assert!(drive_text_range(&[b'a', 0x80, b'b'], 1, 1, true).is_err());
+	assert!(drive_text_range(&[0xe6, 0x97], 0, 2, true).is_err());
 }
 
 /// Draw one page of a Drive PDF on the Runner for the next inference (#1168
@@ -303,6 +353,7 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 	let resume = input
 		.cursor
 		.as_deref()
+		.filter(|cursor| !cursor.trim().is_empty())
 		.map(|cursor| SearchCursor::decode(cursor, &query))
 		.transpose()?;
 	let tenant = access.identity.tenant.clone();

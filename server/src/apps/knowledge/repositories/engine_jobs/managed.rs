@@ -213,7 +213,7 @@ async fn resume_consolidation(access: &mut Access, duty: &DutyPin) -> Result<()>
 }
 
 enum Candidate {
-	External(String),
+	ExternalSource(String),
 	HumanResponse(Uuid),
 	Message(Uuid),
 	File(FileEvidence),
@@ -533,7 +533,7 @@ async fn candidates(
 		{
 			let key: String = row.try_get("idempotency_key")?;
 			external_cursor = Some(key.clone());
-			sources.push((row.try_get("thread_id")?, Candidate::External(key)));
+			sources.push((row.try_get("thread_id")?, Candidate::ExternalSource(key)));
 		}
 	}
 	Ok(Discovery {
@@ -583,9 +583,14 @@ async fn enqueue_source(
 			version: memory_defaults::VERSION.into(),
 		};
 		let (source, priority) = match candidate {
-			Candidate::External(key) => {
-				let (source, _) =
-					super::super::external_memory::source(&mut lease, thread, &key).await?;
+			Candidate::ExternalSource(key) => {
+				let (source, _) = super::super::external_memory::source(
+					&mut lease,
+					thread,
+					&key,
+					units::RunVisibility::Disclosure,
+				)
+				.await?;
 				if let Evidence::ExternalCall { scope, .. } = &source
 					&& !enrollment
 						.selection
@@ -597,8 +602,13 @@ async fn enqueue_source(
 				(source, false)
 			}
 			Candidate::HumanResponse(id) => {
-				let (record, text) =
-					super::super::learning::human_response(&mut lease, thread, id).await?;
+				let (record, text) = super::super::learning::human_response(
+					&mut lease,
+					thread,
+					id,
+					units::RunVisibility::Disclosure,
+				)
+				.await?;
 				(
 					Evidence::HumanResponse {
 						id,

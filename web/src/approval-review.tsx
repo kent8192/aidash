@@ -1,3 +1,4 @@
+import { SavedPreview } from "./topology/saved";
 import { registryGet } from "./generated/aidash";
 import {
   CatalogCarryOptions,
@@ -591,6 +592,9 @@ export function ApprovalReviewPanel({
                   <span className="font-medium text-foreground">
                     {local(item.name) || item.reference.id}
                   </span>
+                )}
+                {item.kind === "topology" && (
+                  <SavedPreview reference={item.reference} />
                 )}
                 {item.kind === "agent" && <AgentTaskModelNote item={item} />}
                 <Badge value={item.kind} tone="neutral" />

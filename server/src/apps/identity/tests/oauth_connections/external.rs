@@ -150,21 +150,10 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 		);
 	}
 	let (_, token, _) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, result) = common::post(
-		&app,
-		&token,
-		"/api/threads",
-		json!({
-			"title": "OAuth",
-			"request": "Call the service",
-			"target": {"id":"research","version":"1.0.0"},
-			"target_kind": "agent"
-		}),
-	)
-	.await;
-	assert_eq!(status, 200, "{result}");
-	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let run = f.store.runs(&scope).await.unwrap().pop().unwrap();
+	let handoff =
+		common::start_research_handoff(&f, &token, "OAuth", "Call the service", "Call the service")
+			.await;
+	let run = handoff.agent_run;
 	let owner = aidash_server::apps::identity::repositories::oauth_connections::owner_of_run(
 		&f.store, &run,
 	)
@@ -313,6 +302,7 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 		receiver,
 		upstream,
 	));
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let context = ToolContext {
 		home: Home::new(f.clone(), run.clone()),
 		store: f.store.clone(),

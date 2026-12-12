@@ -499,7 +499,7 @@ impl SubjectIdentity {
 								),
 							),
 						)
-						.lock(LockType::Share)
+						.lock(LockType::KeyShare)
 						.to_string(PostgresQueryBuilder),
 				)
 				.columns(&["issuer", "last_valid_at", "disabled_at"])

@@ -267,11 +267,11 @@ def slide_order(archive):
         yield target
 
 
-def extract_office(path, writer):
+def extract_office(path, writer, *, bound_archive=True):
     global page_count
     with zipfile.ZipFile(path) as archive:
         entries = archive.infolist()
-        if len(entries) > MAXIMUM_ENTRIES or sum(e.file_size for e in entries) > MAXIMUM_EXPANDED_BYTES:
+        if bound_archive and (len(entries) > MAXIMUM_ENTRIES or sum(e.file_size for e in entries) > MAXIMUM_EXPANDED_BYTES):
             return 'expanded_size_limit'
         if any(e.flag_bits & 1 for e in entries):
             return 'encrypted'
@@ -311,7 +311,7 @@ def extract_office(path, writer):
     return 'ready' if cells else 'non_extractable'
 
 
-def extract(path, output=OUTPUT, budget=None):
+def extract(path, output=OUTPUT, budget=None, *, bound_archive=True):
     """Extract `path` into `output`; return the extraction state."""
     deadline = None if budget is None else time.monotonic() + budget
     with path.open('rb') as file:
@@ -326,7 +326,7 @@ def extract(path, output=OUTPUT, budget=None):
     if magic.startswith(b'PK'):
         writer = Writer(output)
         try:
-            return extract_office(path, writer)
+            return extract_office(path, writer, bound_archive=bound_archive)
         finally:
             writer.close()
     # Plain text never reaches this parser: Agents read the original.

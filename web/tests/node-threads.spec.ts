@@ -45,6 +45,7 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
     tenant: string;
     target: string;
     sibling: string;
+    model: { id: string; version: string };
     subject: { name: string; token: string };
     administrator: Record<string, string>;
   } = JSON.parse(await readFile(contextPath, "utf8"));
@@ -75,8 +76,12 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
   const store = async (node: string, content: Buffer) => {
     const created = await request.post("/api/threads", {
       headers: subject,
-      // A Thread opened without a target takes no goal or request (#1008).
-      data: { title: `Lifecycle ${node}`, node },
+      data: {
+        title: `Lifecycle ${node}`,
+        request: "Keep the attachment in this Node",
+        target_kind: "node",
+        target: { id: node, version: "1" },
+      },
     });
     expect(created.status()).toBe(200);
     const thread: { id: string; node: string } = await created.json();
@@ -275,9 +280,13 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
   ).toBe(404);
   const fallback = await request.post("/api/threads", {
     headers: subject,
-    data: { title: "Live default fallback" },
+    data: {
+      title: "Live default fallback",
+      request: "Confirm the live default Node can receive a request",
+      task_model: { model: fixture.model },
+    },
   });
-  expect(fallback.status()).toBe(200);
+  expect(fallback.status(), await fallback.text()).toBe(200);
   expect((await fallback.json()).node).toBe(fixture.sibling);
 
   await expect(
@@ -429,6 +438,9 @@ test.fixme(
       second.name,
     );
     await dialog.getByLabel("Title", { exact: true }).fill(title);
+    await dialog
+      .getByLabel("Request", { exact: true })
+      .fill("Work in the second Node");
     const previousChannel = new URL(page.url()).searchParams.get("channel");
     await dialog.getByRole("button", { name: "Create", exact: true }).click();
     await expect(page.getByRole("dialog")).not.toBeVisible({ timeout: 30000 });

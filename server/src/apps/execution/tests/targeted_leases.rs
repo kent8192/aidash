@@ -375,3 +375,70 @@ async fn a_cancelled_run_no_worker_can_load_is_handed_to_cancellation_delivery(
 	assert_eq!(delivery.metadata.id, cancelled.id);
 	assert_eq!(delivery.target, FailureTarget::Cancelled);
 }
+
+#[rstest]
+#[tokio::test]
+async fn candidates_put_the_oldest_run_of_every_card_before_any_second_run(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	// Arrange: Card A has two old Runs, Card B one newer Run.
+	let database = database.await;
+	let store = Store::from_pool(
+		database.connection.into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://fair-claim-test").unwrap(),
+	)
+	.await
+	.unwrap();
+	database.tenant("acme").await;
+	let mut db = database.lease.handle();
+	let (card_a, card_b) = (Uuid::new_v4(), Uuid::new_v4());
+	let mut runs = Vec::new();
+	for (card, age) in [(card_a, 10), (card_a, 9), (card_b, 1)] {
+		let record = Record {
+			id: Uuid::new_v4(),
+			task_id: Uuid::new_v4(),
+			thread_id: card,
+			updated_at: Utc::now() - Duration::minutes(age),
+			..run.clone()
+		};
+		Record::objects()
+			.create_with_conn(&mut db, &record)
+			.await
+			.unwrap();
+		runs.push(record);
+	}
+	let mut tx = store
+		.pool
+		.begin(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_executor()
+		.await
+		.unwrap();
+	let mut scope = crate::bootstrap::activation_scheduling_scope(tx.as_mut(), false);
+
+	// Act: scan from the front, then continue after the oldest Run.
+	let ids = |rows: Vec<aidash_domain::run_state::RawRun>| -> Vec<Uuid> {
+		rows.into_iter().map(|raw| raw.id).collect()
+	};
+	let first = ids(
+		aidash_application::ports::activation::SchedulingScope::candidates(&mut scope, None, None)
+			.await
+			.unwrap(),
+	);
+	let after = ids(
+		aidash_application::ports::activation::SchedulingScope::candidates(
+			&mut scope,
+			None,
+			Some((runs[0].updated_at, runs[0].id)),
+		)
+		.await
+		.unwrap(),
+	);
+	tx.commit().await.unwrap();
+
+	// Assert: Card B's only Run is claimed before Card A's second Run.
+	assert_eq!(first, [runs[0].id, runs[2].id, runs[1].id]);
+	assert_eq!(after, [runs[2].id, runs[1].id]);
+}

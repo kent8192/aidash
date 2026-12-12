@@ -35,7 +35,7 @@ async fn finish<S: HomeScope, T>(scope: S, result: Result<T>) -> Result<T> {
 		}
 		Err(error) => {
 			scope.finish(Err(error)).await?;
-			Err(Error::External(
+			Err(Error::Internal(
 				"source scope accepted a rejected effect".into(),
 			))
 		}
@@ -500,7 +500,13 @@ pub async fn list<R: HomeRepository>(repository: &R, task: Uuid) -> Result<Vec<S
 			),
 		)
 		.await
-		.unwrap_or_else(|_| Err(Error::External("remote status unavailable".into())));
+		.unwrap_or_else(|_| {
+			Err(Error::upstream(
+				crate::upstream::Service::Federation,
+				"read remote status",
+				"remote status unavailable",
+			))
+		});
 		// Keep terminal evidence even if a later semantic read is unavailable.
 		let ended = status
 			.as_ref()
@@ -534,7 +540,11 @@ pub async fn list<R: HomeRepository>(repository: &R, task: Uuid) -> Result<Vec<S
 					Ok(_) => reason = Some(Failure::Authority),
 					Err(_) => {
 						reason = Some(Failure::Unavailable);
-						status = Err(Error::External("remote status unavailable".into()));
+						status = Err(Error::upstream(
+							crate::upstream::Service::Federation,
+							"read remote status",
+							"remote status unavailable",
+						));
 					}
 				}
 			}
@@ -542,7 +552,11 @@ pub async fn list<R: HomeRepository>(repository: &R, task: Uuid) -> Result<Vec<S
 		let (admission, mut human_requests) = match requests {
 			Ok(Ok(value)) => value,
 			Ok(Err(_)) | Err(_) => {
-				status = Err(Error::External("remote status unavailable".into()));
+				status = Err(Error::upstream(
+					crate::upstream::Service::Federation,
+					"read remote status",
+					"remote status unavailable",
+				));
 				if !binding.disabled() {
 					reason = Some(Failure::Unavailable);
 				}
@@ -568,7 +582,13 @@ pub async fn list<R: HomeRepository>(repository: &R, task: Uuid) -> Result<Vec<S
 				finish(reader, result).await
 			})
 			.await
-			.unwrap_or_else(|_| Err(Error::External("remote question cleanup timed out".into())));
+			.unwrap_or_else(|_| {
+				Err(Error::upstream(
+					crate::upstream::Service::Federation,
+					"close remote questions",
+					"remote question cleanup timed out",
+				))
+			});
 			match closed {
 				Ok(requests) => {
 					human_requests = requests;
@@ -662,7 +682,13 @@ pub async fn list<R: HomeRepository>(repository: &R, task: Uuid) -> Result<Vec<S
 				),
 			)
 			.await
-			.unwrap_or_else(|_| Err(Error::External("remote status unavailable".into())));
+			.unwrap_or_else(|_| {
+				Err(Error::upstream(
+					crate::upstream::Service::Federation,
+					"read remote status",
+					"remote status unavailable",
+				))
+			});
 			let Ok(Some(activation)) = status else {
 				return Ok(None);
 			};
@@ -777,9 +803,12 @@ fn refused_after_effect(by_tool: bool, what: &str, error: Error) -> Error {
 		Error::RemoteExecutionRefused(reason) => {
 			after_effect(by_tool, &format!("{what}: {reason}"))
 		}
-		Error::Forbidden | Error::Unauthorized | Error::NotFound(_) | Error::External(_) => {
-			after_effect(by_tool, what)
-		}
+		Error::Forbidden
+		| Error::Unauthorized
+		| Error::NotFound(_)
+		| Error::Upstream(_)
+		| Error::Internal(_)
+		| Error::Unavailable(_) => after_effect(by_tool, what),
 		error => error,
 	}
 }

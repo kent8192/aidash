@@ -44,7 +44,8 @@ fn fixture() -> Fixture {
 		successor: (requester == "bob").then(|| "carol".to_owned()),
 		title: format!("{requester}'s report"),
 		requester: requester.into(),
-		agent: agent("reporter"),
+		agent: Some(agent("reporter")),
+		saved_topology: None,
 		state: "active".into(),
 		created_by_task: (requester == "alice").then_some(creating_task),
 	};

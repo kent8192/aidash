@@ -242,11 +242,8 @@ async fn apply(
 						.ok_or(Error::Forbidden)?;
 					let actual: aidash_domain::tool::providers::ToolDescriptor =
 						serde_json::from_value(companion.config.clone())?;
-					let prefix = if descriptor.operation == "shell" {
-						"shell"
-					} else {
-						"python"
-					};
+					let prefix =
+						aidash_domain::tool::providers::lifecycle_stem(&descriptor.operation);
 					if actual.provider != descriptor.provider
 						|| actual.operation != format!("{prefix}_{suffix}")
 						|| actual.lifecycle.is_some()

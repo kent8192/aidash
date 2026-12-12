@@ -14,7 +14,10 @@ use aidash_domain::{
 	keyless::Destination,
 	model::ModelConfig,
 	nodes::DeploymentId,
-	registry::{AgentConfig, Entry},
+	registry::{
+		AgentConfig, Entry,
+		bindings::{BindingOrigin, builtin_skills},
+	},
 	tool::ToolConfig,
 };
 use serde_json::Value;
@@ -290,6 +293,13 @@ impl DefinitionValidation {
 	fn validate_definition(&self, e: &Entry, local: bool, stored: bool) -> Result<()> {
 		aidash_domain::registry::rules::validate_metadata(e, local)?;
 		match e.kind.as_str() {
+			"topology" => {
+				aidash_domain::topology::parse(
+					&e.config.to_string(),
+					&aidash_domain::topology::STAGE_THREE,
+				)
+				.map_err(|errors| Error::Invalid(serde_json::json!(errors).to_string()))?;
+			}
 			"external_service" => {
 				let service = aidash_domain::egress::definition(e)?;
 				if let Some(limits) = service.limits {
@@ -644,7 +654,11 @@ impl DefinitionValidation {
 						"\nSkill {}@{}:\n{}",
 						binding.identity.id,
 						binding.identity.version,
-						skill_instructions(&binding.definition)?
+						if aidash_domain::registry::rules::is_release_skill(&binding.definition) {
+							crate::capabilities::skills::release_summary(&binding.definition)
+						} else {
+							skill_instructions(&binding.definition)?
+						}
 					),
 				));
 			} else if binding.definition.kind == "tool" {
@@ -722,6 +736,16 @@ impl DefinitionValidation {
 				CapabilityKind::Skill => ("skill_bytes", budgets.skill_bytes),
 			};
 			if capability.definition_bytes > budget {
+				if capability.kind == CapabilityKind::Skill
+					&& !capability.eager
+					&& let CapabilityIdentity::Registry(identity) = &capability.identity
+					&& builtin_skills::contains(&identity.id, &identity.version)
+					&& snapshot.bindings.iter().any(|binding| {
+						binding.identity == *identity && binding.origin == BindingOrigin::Default
+					}) {
+					// Release Skills remain discoverable. Loading charges the Agent's Skill budget.
+					continue;
+				}
 				return Err(Error::Invalid(format!(
 					"{} {} needs {} bytes, over the deferred@1 {name} budget of {budget} bytes",
 					capability.kind.as_str(),

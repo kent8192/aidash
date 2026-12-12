@@ -25,7 +25,8 @@ async fn working_files_require_explicit_agent_settings(
 ) {
 	let (f, url, schema) = application.runtime.parts();
 	let app = application.application;
-	let (mut policy, token, task) = bootstrap(&f, &app, "http://localhost:19999").await;
+	let (mut policy, token, task) =
+		common::bootstrap_unassigned(&f, &app, "http://localhost:19999", false, false).await;
 	let mut stripped = f
 		.registry
 		.get(
@@ -311,7 +312,12 @@ fn core_runtime(
 			.with_keyless_origins(f.store.keyless.clone());
 		let mut profile = match runner {
 			#[cfg(feature = "capability-runtime-tests")]
-			FixtureRunner::Profile => (*Runtime::from_env().unwrap().0).clone(),
+			FixtureRunner::Profile => {
+				// A live capacity check should not wait the default ten minutes
+				// before a tool call gives up on cluster room (#1384).
+				f.config.scratch_policy.task_pods.capacity_wait_minutes = Some(1);
+				(*Runtime::from_env().unwrap().0).clone()
+			}
 			FixtureRunner::Disabled | FixtureRunner::Stub(_) => Profile {
 				admission: true,
 				outbound_origins: vec!["https://example.com".into()],
@@ -345,16 +351,19 @@ fn capability_fixture(
 	#[with(_node,storage.clone(),_runner.clone())]
 	_runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|router|router),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|router|router),_runtime.clone())]
 	application: common::ApplicationFuture,
 	#[from(reinhardt::test::fixtures::http_client)] http_client: reqwest::Client,
 ) -> CoreFuture {
 	async move {let application=application.await;let (f,url,schema)=application.runtime.parts();let owner_url=application.runtime.owner_url().to_owned();let app=application.application;let root=storage.path().to_owned();let endpoint=endpoint.await;
-let (mut policy, token, task) = bootstrap(&f, &app, &endpoint).await;
+let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint, false, false).await;
 	policy["subjects"]
 		[aidash_server::domain::qualified_agent(&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"), "research", "1.1.0")] =
 		json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 	policy["subjects"]["bob"] = json!({"kind":"user"});
+	let mut bundle = serde_json::from_value(policy).unwrap();
+	aidash_application::registry::system::install_subjects(&mut bundle, &aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(),"acme"));
+	let policy = json!(bundle);
 	let (status, response) = request(
 		&app,
 		&f.config.api_token,
@@ -1202,6 +1211,10 @@ mod agent_node_tests;
 #[cfg(feature = "capability-runtime-tests")]
 #[path = "core_capabilities/runtime_faults.rs"]
 mod runtime_fault_tests;
+
+#[cfg(feature = "capability-runtime-tests")]
+#[path = "core_capabilities/task_layer_room.rs"]
+mod task_layer_room_tests;
 
 #[path = "core_capabilities/configuration.rs"]
 mod configuration_tests;

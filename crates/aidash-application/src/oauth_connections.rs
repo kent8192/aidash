@@ -185,7 +185,11 @@ fn seal<T: Serialize>(v: &T) -> Result<SecretString> {
 	Ok(serde_json::to_string(v)?.into())
 }
 fn unavailable() -> Error {
-	Error::External(domain::CONNECTION_UNAVAILABLE.into())
+	Error::upstream(
+		crate::upstream::Service::OAuth,
+		"use connection",
+		domain::CONNECTION_UNAVAILABLE,
+	)
 }
 fn require_space(row: &OAuthConnection, space: Uuid) -> Result<()> {
 	if matches!(&row.client,ClientRef::Configured{scratch_space:Some(approved),..} if *approved==space)

@@ -97,6 +97,7 @@ async fn interruption_store(
 		browser_sessions: Default::default(),
 		keyless,
 		egress: Default::default(),
+		egress_prices: Default::default(),
 		data_protection_floor: aidash_domain::data_protection::Floor::default(),
 		test_limit_ceilings: Default::default(),
 		duty_poll: std::time::Duration::from_secs(15),
@@ -123,5 +124,6 @@ async fn interruption_store(
 		in_process: Default::default(),
 		grant_peer_cache: Default::default(),
 		silent_nodes: Default::default(),
+		role_prompts: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 	}
 }

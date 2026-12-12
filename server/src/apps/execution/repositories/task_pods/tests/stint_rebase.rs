@@ -147,6 +147,8 @@ impl Rig {
 			scratch_space_id: space.to_string(),
 			image: format!("host/image@sha256:{}", "a".repeat(64)),
 			cpu: 1,
+			cpu_millis: None,
+			task_capacity: None,
 			memory_bytes: 2 << 30,
 			capacity_bytes: 40 << 30,
 			docker_enabled: false,

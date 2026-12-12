@@ -304,7 +304,7 @@ test(
         () => document.documentElement.scrollWidth <= window.innerWidth,
       ),
     ).toBe(true);
-    // The graph, including its node topology, is Tenant content (#599). The
+    // The Kanban is Tenant content (#599). The
     // init script restores en-US on every load.
     await page.goto("/graph");
     await expect(
@@ -313,8 +313,8 @@ test(
       ),
     ).toBeVisible();
     await expect(
-      page.getByRole("button", {
-        name: "Node topology and communication",
+      page.getByRole("heading", {
+        name: "Kanban",
         exact: true,
       }),
     ).toHaveCount(0);

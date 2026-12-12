@@ -8,6 +8,22 @@ use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 
 pub const HOME_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
+/// [`HOME_REQUEST_TIMEOUT`], or the budget this deployment was given. A build
+/// that runs slower than the shipped 25 s — an instrumented test binary, or a
+/// small runner — raises it with `AIDASH_FEDERATION_HOME_TIMEOUT_SECONDS`, so a
+/// Home that answers in time is not abandoned and reported unreachable.
+pub fn home_request_budget() -> Duration {
+	use std::sync::OnceLock;
+	static BUDGET: OnceLock<Duration> = OnceLock::new();
+	*BUDGET.get_or_init(|| {
+		std::env::var("AIDASH_FEDERATION_HOME_TIMEOUT_SECONDS")
+			.ok()
+			.and_then(|raw| raw.parse::<u64>().ok())
+			.filter(|seconds| (1..=3600).contains(seconds))
+			.map(Duration::from_secs)
+			.unwrap_or(HOME_REQUEST_TIMEOUT)
+	})
+}
 /// A Home command runs one use case, and that use case may itself ask other
 /// Nodes: discovery reads cards from them, and an onward delegation prepares
 /// and activates the next grant through two bounded authority calls. Budget
@@ -34,10 +50,11 @@ fn home_authority(path: &str) -> bool {
 /// answer one call within [`HOME_REQUEST_TIMEOUT`]. Non-Home paths are bounded
 /// by their transport and answer `None`.
 pub fn home_request_timeout(path: &str) -> Option<Duration> {
+	let budget = home_request_budget();
 	if path == "/scoped/execution/commands" {
-		Some(HOME_COMMAND_TIMEOUT)
+		Some(budget.saturating_mul(3))
 	} else if home_authority(path) {
-		Some(HOME_REQUEST_TIMEOUT)
+		Some(budget)
 	} else {
 		None
 	}
@@ -55,7 +72,7 @@ pub const PEER_DISCOVERY_TIMEOUT: Duration = HOME_REQUEST_TIMEOUT;
 /// The budget a peer discovery read allows, or `None` for every other path,
 /// which stays bounded by its transport.
 pub fn peer_discovery_timeout(path: &str) -> Option<Duration> {
-	(path == "/scoped/discover").then_some(PEER_DISCOVERY_TIMEOUT)
+	(path == "/scoped/discover").then_some(home_request_budget())
 }
 
 /// The response deadline a receiver must allow for a Federation path, with the
@@ -108,7 +125,11 @@ impl Client {
 					retry_after: None,
 				}
 			} else {
-				Error::External("remote execution authority unavailable".into())
+				Error::upstream(
+					crate::upstream::Service::Federation,
+					"call remote authority",
+					"remote execution authority unavailable",
+				)
 			}
 		})?;
 		let home = home_authority(path);
@@ -132,26 +153,36 @@ impl Client {
 			} else if home {
 				home_unreachable(node)
 			} else {
-				Error::External("remote execution authority unavailable".into())
+				Error::upstream(
+					crate::upstream::Service::Federation,
+					"call remote authority",
+					"remote execution authority unavailable",
+				)
 			}
 		})?;
 		let status = reply.status;
 		let value = classify_request(path, reply)
 			.map_err(|error| {
-				if home && matches!(status, 502..=504) && matches!(error, Error::External(_)) {
+				if home && matches!(status, 502..=504) && error.is_flattened() {
 					home_unreachable(node)
 				} else {
 					error
 				}
 			})
 			.inspect_err(|error| {
-				if matches!(error,Error::External(message) if message=="remote execution authority unavailable")
+				if error.flattened_text().as_deref()
+					== Some("remote execution authority unavailable")
 				{
 					tracing::warn!(%node,%path,status,"authority request rejected");
 				}
 			})?;
-		serde_json::from_slice(&value)
-			.map_err(|_| Error::External("invalid remote authority response".into()))
+		serde_json::from_slice(&value).map_err(|_| {
+			Error::upstream(
+				crate::upstream::Service::Federation,
+				"read remote authority response",
+				"invalid remote authority response",
+			)
+		})
 	}
 }
 fn classify_request(path: &str, reply: Reply) -> Result<Vec<u8>> {
@@ -210,9 +241,13 @@ fn classify(reply: Reply) -> Result<Vec<u8>> {
 		});
 	}
 	match reply.status {
-		200..=299 => reply
-			.body
-			.map_err(|_| Error::External("invalid remote authority response".into())),
+		200..=299 => reply.body.map_err(|_| {
+			Error::upstream(
+				crate::upstream::Service::Federation,
+				"read remote authority response",
+				"invalid remote authority response",
+			)
+		}),
 		401 | 403 => Err(Error::Forbidden),
 		// The receiver did not find it. That is no denial: the model hears it as a Rejected
 		// Call, and an authority refresh maps it back to `Forbidden` itself.
@@ -222,8 +257,10 @@ fn classify(reply: Reply) -> Result<Vec<u8>> {
 		503 if reply.policy_busy.is_some() => Err(Error::PolicyBusy {
 			retry_after: reply.policy_busy.unwrap_or(1),
 		}),
-		_ => Err(Error::External(
-			"remote execution authority unavailable".into(),
+		_ => Err(Error::upstream(
+			crate::upstream::Service::Federation,
+			"call remote authority",
+			"remote execution authority unavailable",
 		)),
 	}
 }

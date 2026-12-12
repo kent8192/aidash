@@ -138,6 +138,10 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 		client: runtime_controls.client,
 		notify: runtime_controls.notify,
 	};
+	let target = aidash_domain::registry::EntityRef {
+		id: node.node.to_string(),
+		version: "1".into(),
+	};
 	let conversation = aidash_server::authorization::interaction::conversation(
 		&f,
 		identity,
@@ -146,23 +150,27 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 			title: "Conversation",
 			request: "Delegate research",
 			goal: None,
-			target: &reference("coordinator"),
-			target_kind: "agent",
+			target: &target,
+			target_kind: "node",
 			node: None,
 			scratch_space_id: None,
 		},
 	)
 	.await
 	.unwrap();
-	// Starting the conversation gave the Thread its index with the Tenant
-	// embedding, which Built-in Memory searches with (#1022, #1123). Point that
-	// index at the fixture endpoint instead of the default provider.
-	let index =
-		aidash_server::semantic::service::get_index(&f.store, &actor, conversation.thread.id)
-			.await
-			.unwrap();
+	aidash_server::authorization::execution::delegate(
+		&f,
+		identity,
+		conversation.task.id,
+		&node.to_string(),
+		&reference("coordinator"),
+	)
+	.await
+	.unwrap();
+	// The Node conversation leaves the index unconfigured. Give Built-in Memory
+	// the fixture's embedding endpoint before the Agent recalls from the Thread.
 	aidash_server::semantic::service::configure(&f.store, &actor, conversation.thread.id, aidash_server::semantic::ConfigureIndex {
-        expected_revision: index.revision,
+        expected_revision: 0,
         acknowledge_memory_embeddings: false,
         spec: aidash_server::semantic::IndexSpec {
             embedding: serde_json::from_value(json!({"provider":"openai_compatible","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3})).unwrap(),
@@ -355,7 +363,14 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 		assert_eq!(settled.control, aidash_domain::RunControl::Paused);
 		assert_eq!(
 			settled.error.as_deref(),
-			Some("memory_recall: an authority check refused this step")
+			Some("step admission: run.read was denied")
+		);
+		assert!(
+			!settled.context.events().any(|event| matches!(
+				event,
+				aidash_domain::context::ContextEvent::Tool { call, .. } if call.id == "recall"
+			)),
+			"revoked Run authority stops the recall before dispatch"
 		);
 		return;
 	}

@@ -77,6 +77,7 @@ pub async fn message_visible(
 ) -> Result<bool> {
 	let resource = message_resource(scope, message).await?;
 	Ok(scope.decide(&resource, "message.read").await?
+		&& scope.message_delivery_visible(message).await?
 		&& scope
 			.output_visible(message.thread_id, "message", message.id)
 			.await?)

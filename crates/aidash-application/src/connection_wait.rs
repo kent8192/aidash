@@ -37,6 +37,38 @@ impl Need {
 	pub fn prompt(&self) -> String {
 		json!({"resource":self.resource,"scopes":self.scopes,"reason":self.reason,"tool":self.tool,"message":format!("Connect to {} to continue this task.",self.resource)}).to_string()
 	}
+
+	pub fn prompt_for(&self, run: &Run) -> String {
+		let key = run.context.binding_snapshot.as_ref().and_then(|snapshot| {
+			snapshot.bindings.iter().find_map(|binding| {
+				if binding.alias.as_deref() != Some(self.tool.as_str())
+					|| !crate::registry::system::is_preinstalled(&binding.definition)
+				{
+					return None;
+				}
+				let (name, endpoint) =
+					aidash_domain::tenant_secrets::definition_target(&binding.definition)?;
+				let resource =
+					aidash_domain::oauth_connections::canonical_resource(&endpoint).ok()?;
+				(resource == self.resource).then_some((
+					name,
+					aidash_domain::tenant_secrets::definition_personal_only(&binding.definition),
+				))
+			})
+		});
+		let Some((key, personal_only)) = key else {
+			return self.prompt();
+		};
+		let mut payload = json!({
+			"resource":self.resource,"scopes":self.scopes,"reason":self.reason,"tool":self.tool,
+			"key":key,
+			"message":format!("Connect to {} or enter an API key to continue this task.",self.resource)
+		});
+		if personal_only {
+			payload["secret_owner"] = json!("personal");
+		}
+		payload.to_string()
+	}
 }
 #[derive(Debug, Clone, Copy)]
 pub struct Policy {

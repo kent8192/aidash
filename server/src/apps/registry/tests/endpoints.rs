@@ -1,4 +1,5 @@
 use crate::endpoint::{EndpointFixture, assert_json, endpoint};
+use aidash_application::registry::system::{conductor, configurator};
 use aidash_server::apps::execution::models::Event;
 use aidash_server::apps::registry::models::{
 	AgentKnowledge, AgentKnowledgeText, Definition, RegistryRequest,
@@ -6,6 +7,7 @@ use aidash_server::apps::registry::models::{
 use reinhardt::db::orm::Model;
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 #[fixture]
@@ -71,17 +73,25 @@ async fn registry_validation_and_query_filters_are_applied_before_persistence(
 	assert_json(removed_hook_response, 400);
 	assert_eq!(assert_json(created, 200)["id"], skill["id"]);
 	assert_eq!(assert_json(found, 200)["config"], skill["config"]);
-	// The kind filter leaves no registered Agent; only the built-in Tenant
-	// Configurator is listed (#1155).
+	// The kind filter leaves only the built-in Agents: the Conductor, the
+	// Configurator and the eight release-pinned built-in Agents (#1356).
 	let agents = assert_json(excluded, 200);
-	assert!(
-		agents
-			.as_array()
-			.unwrap()
+	let agent_ids: BTreeSet<_> = agents
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|agent| {
+			assert_eq!(agent["kind"], "agent");
+			agent["id"].as_str().unwrap()
+		})
+		.collect();
+	let mut expected = BTreeSet::from([conductor::ID, configurator::ID]);
+	expected.extend(
+		aidash_domain::registry::bindings::builtin_agents::IDS
 			.iter()
-			.all(|agent| agent["id"] == aidash_application::registry::system::configurator::ID),
-		"{agents}"
+			.copied(),
 	);
+	assert_eq!(agent_ids, expected, "{agents}");
 	let records = Definition::objects()
 		.all()
 		.all_with_db(&mut app.database.lease.handle())

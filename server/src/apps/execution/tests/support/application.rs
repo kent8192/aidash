@@ -82,7 +82,10 @@ pub async fn application_with(
 		reinhardt::di::SelfKey<aidash_server::http::Protection>,
 		aidash_server::http::Protection,
 	>::new(aidash_server::http::Protection::new(
-		aidash_server::http::Settings::default(),
+		// The shipped budget is what production serves. Read it so a test binary
+		// that raises AIDASH_HTTP_TIMEOUT_SECONDS keeps its requests long enough
+		// on a loaded runner instead of answering the gateway's 504.
+		aidash_server::http::Settings::from_env().unwrap_or_default(),
 	)));
 	context.set_singleton(reinhardt::di::KeyedFactoryOutput::<
 		reinhardt::di::SelfKey<aidash_server::sse::Service>,
@@ -194,7 +197,8 @@ pub struct ApplicationFixture {
 
 #[fixture]
 fn application_context(
-	#[default(aidash_server::http::Settings::default())] protection: aidash_server::http::Settings,
+	#[default(aidash_server::http::Settings::from_env().unwrap_or_default())]
+	protection: aidash_server::http::Settings,
 	#[default(aidash_server::sse::Service::new(aidash_server::sse::Settings::default()))]
 	streams: aidash_server::sse::Service,
 	runtime: RuntimeFuture,
@@ -322,7 +326,8 @@ pub type ClientsFuture = Shared<BoxFuture<'static, ApplicationClients>>;
 
 #[fixture]
 fn application_transport(
-	#[default(aidash_server::http::Settings::default())] _protection: aidash_server::http::Settings,
+	#[default(aidash_server::http::Settings::from_env().unwrap_or_default())]
+	_protection: aidash_server::http::Settings,
 	#[default(aidash_server::sse::Service::new(aidash_server::sse::Settings::default()))] _streams: aidash_server::sse::Service,
 	#[default(Arc::new(|router| router))] _transform: RouterTransform,
 	runtime: RuntimeFuture,
@@ -388,7 +393,8 @@ fn application_clients(
 }
 #[fixture]
 pub fn native_application(
-	#[default(aidash_server::http::Settings::default())] _protection: aidash_server::http::Settings,
+	#[default(aidash_server::http::Settings::from_env().unwrap_or_default())]
+	_protection: aidash_server::http::Settings,
 	#[default(aidash_server::sse::Service::new(aidash_server::sse::Settings::default()))] _streams: aidash_server::sse::Service,
 	#[default(Arc::new(|router| router))] _transform: RouterTransform,
 	#[from(runtime)] _runtime: RuntimeFuture,
@@ -448,7 +454,8 @@ fn direct_client(native_application: ApplicationFuture) -> ClientFuture {
 
 #[fixture]
 pub fn direct_application(
-	#[default(aidash_server::http::Settings::default())] _protection: aidash_server::http::Settings,
+	#[default(aidash_server::http::Settings::from_env().unwrap_or_default())]
+	_protection: aidash_server::http::Settings,
 	#[default(aidash_server::sse::Service::new(Default::default()))]
 	_streams: aidash_server::sse::Service,
 	#[default(Arc::new(|router| router))] _transform: RouterTransform,

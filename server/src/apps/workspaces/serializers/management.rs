@@ -7,14 +7,16 @@ use uuid::Uuid;
 /// Opening a Thread (#1008, ADR 0140). With a `target`, the `request` is
 /// a person's request to that Agent or Node: it becomes the first message
 /// and the description of the Root Task, delegated when the target is an Agent. Without a
-/// target the Thread opens empty, and a `request` is refused.
+/// target a request starts the Conductor. A title alone opens an empty Thread.
 #[derive(Deserialize, Serialize, JsonSchema, reinhardt::Validate)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ThreadInput {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub task_model: Option<aidash_domain::TaskModel>,
-	#[serde(deserialize_with = "crate::apps::workspaces::services::validation::trimmed_text")]
-	#[validate(length(min = 1))]
+	#[serde(
+		default,
+		deserialize_with = "crate::apps::workspaces::services::validation::trimmed_text"
+	)]
 	pub(crate) title: String,
 	#[serde(
 		default,
@@ -25,6 +27,9 @@ pub(crate) struct ThreadInput {
 	pub(crate) goal: Option<String>,
 	#[serde(default)]
 	pub(crate) target: Option<EntityRef>,
+	/// Approved Registry Topology to apply when the Conductor settles the Goal.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) saved_topology: Option<EntityRef>,
 	#[serde(default)]
 	pub(crate) target_kind: Option<aidash_domain::threads::ThreadTargetKind>,
 	/// The Node the Thread belongs to. The Tenant's default Node when absent.
@@ -58,4 +63,31 @@ pub(crate) struct AbandonInput {
 #[derive(Default, serde::Deserialize, schemars::JsonSchema)]
 pub struct ThreadSnapshotQuery {
 	pub events_before: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadVisibility {
+	pub node_readable: bool,
+}
+
+/// A person's queue limit edit (ADR 0193). A missing `max_concurrency`
+/// clears the limit; `expected_revision` is the limit revision the person
+/// read (0 when none was set).
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct QueueLimitInput {
+	pub expected_revision: i64,
+	#[serde(default)]
+	pub max_concurrency: Option<u32>,
+	#[serde(default)]
+	pub why_limit: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SaveTopology {
+	pub revision: i64,
+	pub name: String,
+	pub description: String,
 }

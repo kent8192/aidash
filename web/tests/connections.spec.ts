@@ -1,3 +1,4 @@
+import { defaultExecutionSettings } from "./registry-fixture";
 import { expect, test, type Page } from "@playwright/test";
 import { installBearerDashboard } from "./auth-fixture";
 import {
@@ -89,6 +90,22 @@ async function setup(page: Page, actions: string[]) {
       return route.fulfill({ json: [] });
     if (path === "/api/tenants/alpha/org-chart")
       return route.fulfill({ json: emptyOrgChart });
+    if (path === "/api/tenants/alpha/execution-settings")
+      return route.fulfill({ json: defaultExecutionSettings });
+    if (path === "/api/tenants/alpha/embedding-settings")
+      return route.fulfill({
+        json: {
+          settings: {
+            active: { id: "openrouter/text-embedding-3-small", version: "1" },
+            pending: null,
+            revision: 0,
+          },
+          embeddings: [
+            { id: "openrouter/text-embedding-3-small", version: "1" },
+          ],
+          estimate: null,
+        },
+      });
     return route.fulfill({ json: [] });
   });
   await routeTenantActions(page, actions, {
@@ -307,4 +324,77 @@ test("Registry MCP registration bounds scope choices and remains available when 
   expect(registered).toMatchObject({
     config: { transport: { transport: "mcp", scopes: ["read", "admin"] } },
   });
+});
+
+test("Tenant Administrator can disable and re-enable Preinstalled tools in Execution settings", async ({
+  page,
+}) => {
+  let settings = {
+    ...defaultExecutionSettings,
+    disabled_preinstalled_tools: [] as string[],
+    preinstalled_tools: [
+      {
+        id: "aidash.web_request",
+        name: "web_request",
+        description: "Send an HTTP request",
+      },
+      {
+        id: "aidash.preinstalled.exa_search",
+        name: "exa_search",
+        description: "Search the web with Exa",
+      },
+    ],
+  };
+  await setup(page, ["tenant.update"]);
+  await page.route("**/api/tenants/alpha/execution-settings", async (route) => {
+    const request = route.request();
+    if (request.method() === "GET") {
+      return route.fulfill({ json: settings });
+    }
+    if (request.method() === "PUT") {
+      const body = request.postDataJSON() as {
+        lease_recovery_limit: number;
+        disabled_preinstalled_tools?: string[];
+        expected_revision: number;
+      };
+      expect(body.expected_revision).toBe(settings.revision);
+      settings = {
+        ...settings,
+        lease_recovery_limit: body.lease_recovery_limit,
+        disabled_preinstalled_tools: body.disabled_preinstalled_tools ?? [],
+        revision: settings.revision + 1,
+      };
+      return route.fulfill({ json: settings });
+    }
+    return route.fallback();
+  });
+
+  await page.goto("/trust?view=authorization");
+  const executionPanel = panel(page, "Execution settings");
+  const webRequest = executionPanel.getByRole("checkbox", {
+    name: /web_request/,
+  });
+  const exaSearch = executionPanel.getByRole("checkbox", {
+    name: /exa_search/,
+  });
+  await expect(webRequest).toBeChecked();
+  await expect(exaSearch).toBeChecked();
+
+  await webRequest.uncheck();
+  await executionPanel
+    .getByRole("button", { name: "Save", exact: true })
+    .first()
+    .click();
+  await expect(executionPanel.getByRole("status")).toHaveText("Saved.");
+  await expect(webRequest).not.toBeChecked();
+  expect(settings.disabled_preinstalled_tools).toEqual(["aidash.web_request"]);
+
+  await webRequest.check();
+  await executionPanel
+    .getByRole("button", { name: "Save", exact: true })
+    .first()
+    .click();
+  await expect(executionPanel.getByRole("status")).toHaveText("Saved.");
+  await expect(webRequest).toBeChecked();
+  expect(settings.disabled_preinstalled_tools).toEqual([]);
 });

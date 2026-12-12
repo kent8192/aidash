@@ -268,7 +268,13 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 		let (status, body) = discover(app, bearer, subject).await;
 		assert_eq!(status, expected, "{subject}: {body}");
 		if status == 200 {
-			assert_eq!(body.as_array().unwrap().len(), 1);
+			// The mapped Agent plus the eight built-in Agents seeded into every
+			// Tenant Registry (#1356); the newest definition sorts first.
+			assert_eq!(
+				body.as_array().unwrap().len(),
+				1 + aidash_domain::registry::bindings::builtin_agents::IDS.len(),
+				"{subject}: {body}"
+			);
 			assert_eq!(body[0]["id"], "research");
 		}
 	}
@@ -301,12 +307,20 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 	)
 	.await
 	.unwrap();
-	assert_eq!(
-		discover(app, Bearer::Signed(&remote, sender()), "bob")
-			.await
-			.1,
-		json!([])
-	);
+	// Disabling the mapped Agent hides it; the eight seeded built-in Agents
+	// are available to every Tenant and remain discoverable.
+	let (status, body) = discover(app, Bearer::Signed(&remote, sender()), "bob").await;
+	assert_eq!(status, 200, "{body}");
+	let mut ids = body
+		.as_array()
+		.expect("discovery array")
+		.iter()
+		.map(|agent| agent["id"].as_str().expect("agent id"))
+		.collect::<Vec<_>>();
+	ids.sort();
+	let mut builtin = aidash_domain::registry::bindings::builtin_agents::IDS.to_vec();
+	builtin.sort();
+	assert_eq!(ids, builtin);
 	aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	}

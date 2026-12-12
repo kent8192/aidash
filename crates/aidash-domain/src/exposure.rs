@@ -61,6 +61,19 @@ impl From<PolicyFields> for ExposurePolicy {
 	}
 }
 impl ExposurePolicy {
+	/// The exposure policy of the exact Agent definition admitted with a Run.
+	pub fn of_snapshot(snapshot: &BindingSnapshot) -> Result<Self> {
+		let agent = snapshot
+			.definitions
+			.iter()
+			.find(|definition| definition.identity == snapshot.agent)
+			.ok_or_else(|| Error::Invalid("snapshot lacks its Agent definition".into()))?;
+		Ok(
+			serde_json::from_value::<AgentBindings>(agent.definition.config.clone())?
+				.exposure_policy(),
+		)
+	}
+
 	pub fn validate(&self) -> Result<()> {
 		match self {
 			Self::Legacy => Ok(()),
@@ -112,6 +125,13 @@ impl ExposurePolicy {
 	/// budget. Conversely, the `capability_*` tools and `skill_asset_read`
 	/// read the deferred catalog and fail every call under `legacy@1`.
 	pub fn admit_tool(&self, descriptor: &ToolDescriptor) -> Result<()> {
+		if descriptor.tier == crate::tool::providers::ToolTier::Preinstalled && !self.is_deferred()
+		{
+			return Err(Error::Invalid(format!(
+				"{} requires the deferred@1 Exposure policy",
+				descriptor.default_alias
+			)));
+		}
 		if descriptor.transport.is_some() {
 			return Ok(());
 		}
@@ -478,8 +498,12 @@ pub fn catalog(
 		.copied()
 		.collect::<BTreeSet<_>>();
 	let mut mandatory = BTreeSet::new();
+	let mut preinstalled = BTreeSet::new();
 	for (binding, alias) in &tools {
 		let descriptor: ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?;
+		if descriptor.is_preinstalled() {
+			preinstalled.insert(*alias);
+		}
 		if mandatory_operations.contains(descriptor.operation.as_str()) {
 			mandatory.insert(*alias);
 		}
@@ -519,10 +543,11 @@ pub fn catalog(
 			definition_bytes,
 			detail: serde_json::to_value(spec)?,
 			mandatory: mandatory.contains(alias),
-			eager: match explicit.get(&binding.identity) {
-				Some(exposure) => *exposure == BindingExposure::Eager,
-				None => bundle.is_some_and(|(_, eager)| *eager),
-			},
+			eager: !preinstalled.contains(alias)
+				&& match explicit.get(&binding.identity) {
+					Some(exposure) => *exposure == BindingExposure::Eager,
+					None => bundle.is_some_and(|(_, eager)| *eager),
+				},
 		});
 	}
 	for server in plugin_tools.iter().flat_map(|pinned| &pinned.servers) {
@@ -634,8 +659,8 @@ pub fn catalog(
 	Ok(result)
 }
 
-/// Add trusted intrinsic specifications to a Run's catalog: Subnode
-/// coordination tools and Journal retrieval tools. Callers establish
+/// Add trusted intrinsic specifications to a Run's catalog: Subnode and
+/// Topology coordination tools and Journal retrieval tools. Callers establish
 /// membership or offloading, and tool identity, before supplying these specs.
 pub fn include_subnode_intrinsics(
 	snapshot: &BindingSnapshot,
@@ -645,7 +670,7 @@ pub fn include_subnode_intrinsics(
 	for (name, spec) in intrinsic {
 		if !is_intrinsic(name) {
 			return Err(Error::Invalid(format!(
-				"not an intrinsic Subnode or Journal tool: {name}"
+				"not an intrinsic coordination or Journal tool: {name}"
 			)));
 		}
 		if let Some(item) = catalog.iter_mut().find(|item| item.alias == *name) {
@@ -679,6 +704,8 @@ pub fn include_subnode_intrinsics(
 /// Whether `name` is an intrinsic tool a Run may receive outside its Bindings.
 pub fn is_intrinsic(name: &str) -> bool {
 	crate::subnodes::COORDINATION_TOOLS.contains(&name)
+		|| crate::topology::team::TOOLS.contains(&name)
+		|| crate::subnodes::CONDUCTED_TOOLS.contains(&name)
 		|| crate::context::journal_query::TOOLS.contains(&name)
 }
 
@@ -885,7 +912,8 @@ pub fn search(
 		.filter(|(score, _)| tokens.is_empty() || *score > 0)
 		.collect::<Vec<_>>();
 	scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.alias.cmp(&b.1.alias)));
-	let offset = match cursor {
+	// Strict model outputs fill an omitted cursor with "": that is the first page.
+	let offset = match cursor.filter(|cursor| !cursor.trim().is_empty()) {
 		None => 0,
 		Some(cursor) => cursor
 			.parse::<usize>()

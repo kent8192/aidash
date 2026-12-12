@@ -291,20 +291,35 @@ async fn deployment_administrators_create_tenants_under_assigned_names(
 		true
 	);
 	assert_eq!(policy["bundle"]["groups"]["members"]["assignable"], true);
-	// A new Tenant holds only its Tenant Configurator, an administrator (#1155).
+	// A new Tenant grants service and member Agents their respective groups.
+	use aidash_application::registry::system::{conductor, configurator};
+	use aidash_domain::registry::bindings::builtin_agents;
 	let subjects = policy["bundle"]["subjects"].as_object().unwrap();
-	assert_eq!(subjects.len(), 1, "{subjects:?}");
-	let (id, subject) = subjects.iter().next().unwrap();
-	assert!(
-		id.ends_with(&format!(
-			"/agents/{}@{}",
-			aidash_application::registry::system::configurator::ID,
-			aidash_application::registry::system::configurator::VERSION
-		)),
-		"{id}"
+	let services = [
+		(
+			configurator::ID,
+			configurator::VERSION,
+			json!(["administrators"]),
+		),
+		(conductor::ID, conductor::VERSION, json!([])),
+		(conductor::ID, conductor::INTAKE_VERSION, json!([])),
+		(conductor::ID, conductor::TOPOLOGY_VERSION, json!([])),
+	];
+	let members = builtin_agents::IDS.map(|id| (id, builtin_agents::VERSION, json!(["members"])));
+	assert_eq!(
+		subjects.len(),
+		services.len() + members.len(),
+		"{subjects:?}"
 	);
-	assert_eq!(subject["kind"], "agent");
-	assert_eq!(subject["groups"], json!(["administrators"]));
+	for (agent, version, groups) in services.into_iter().chain(members) {
+		let suffix = format!("/agents/{agent}@{version}");
+		let (_, subject) = subjects
+			.iter()
+			.find(|(id, _)| id.ends_with(&suffix))
+			.unwrap_or_else(|| panic!("missing built-in subject {suffix}: {subjects:?}"));
+		assert_eq!(subject["kind"], "agent");
+		assert_eq!(subject["groups"], groups);
+	}
 	// The revision history is Tenant content: refused over HTTP to an Administrator.
 	let (status, refused) = d
 		.as_deployment_administrator(
@@ -1345,6 +1360,38 @@ async fn a_pending_invitation_request_keeps_the_display_attributes_its_administr
 		pending[0]["identity"]["verified_email"], "bob@example.com",
 		"{pending}"
 	);
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn registration_status_coexists_with_an_identity_read_lease(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let person = d.person("registration-status-reader").await;
+	let mut lease = d
+		.federation
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SELECT id FROM dashboard_identities WHERE id = $1 FOR SHARE")
+		.bind(person.identity)
+		.execute(&mut *lease)
+		.await
+		.unwrap();
+	let (status, body) = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		d.as_person(&person, "GET", "/auth/registration", None, Value::Null),
+	)
+	.await
+	.expect("reading registration status must not wait for the identity's read lease");
+	assert_eq!(status, 200, "{body}");
+	assert!(body.is_null(), "{body}");
+	lease.rollback().await.unwrap();
 	d.finish().await;
 }
 

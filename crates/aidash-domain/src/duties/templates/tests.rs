@@ -18,15 +18,17 @@ fn script(source: &str) -> Script {
 
 fn definition() -> Definition {
 	Definition {
+		saved_topology: None,
 		task_model: None,
+		scratch_space_id: None,
 		title: "  GitHub CI duty ".into(),
 		mission: "Fix failing CI runs on main.\nKeep the build green.".into(),
 		procedure: "1. Read the failed job.\n2. Open a pull request.".into(),
 		goal: None,
-		agent: EntityRef {
+		agent: Some(EntityRef {
 			id: "ci-fixer".into(),
 			version: "1.2.0".into(),
-		},
+		}),
 		trigger: Some(Trigger::Cron {
 			expression: "0 9 * * 1-5".into(),
 			time_zone: "Asia/Tokyo".into(),
@@ -236,7 +238,7 @@ fn an_installed_template_is_a_duty_with_its_time_trigger_and_the_chosen_agent() 
 	// Assert: the work and the time trigger as given, the defaults of a new Duty.
 	assert!(duty.validate(now()).is_ok());
 	assert_eq!(duty.title, "GitHub CI duty");
-	assert_eq!(duty.agent, agent);
+	assert_eq!(duty.agent, Some(agent));
 	assert_eq!(duty.trigger, definition().trigger);
 	assert_eq!(duty.router, template.router);
 	assert_eq!(duty.watcher, template.watcher);

@@ -10,6 +10,7 @@ use super::{CacheSaltKeys, MAX_RESPONSE_BYTES, safe_upstream_reason};
 use crate::{Error, Result};
 use aidash_application::ports::{InferenceProgressSink, ModelProvider};
 use aidash_application::provider_access::{Context, Inference, Operation, ProviderAccess, Source};
+use aidash_application::upstream::Service;
 use aidash_domain::provider::responses::{self as input, TOOL_NAMESPACE};
 use aidash_domain::{
 	context::recovery::Failure as ContextFailure,
@@ -165,7 +166,11 @@ pub(crate) fn plan_rejection(status: u16, body: Option<&Value>) -> PlanRejection
 }
 
 fn plan_unavailable() -> Error {
-	Error::External("ChatGPT plan usage is temporarily unavailable".into())
+	Error::upstream(
+		Service::ModelProvider,
+		"call model provider",
+		"ChatGPT plan usage is temporarily unavailable",
+	)
 }
 
 /// The model-visible Responses body is shared with request accounting. The
@@ -326,7 +331,13 @@ impl ModelProvider for ResponsesProvider {
 			}
 		})
 		.await
-		.map_err(|_| Error::External("model inference timed out".into()))?
+		.map_err(|_| {
+			Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"model inference timed out",
+			)
+		})?
 		.map_err(|error| super::name_input_too_large(error, &self.config))
 	}
 }
@@ -617,8 +628,13 @@ fn salt_line(provider: &ResponsesProvider, request: &ModelRequest) -> Result<Opt
 }
 
 fn parse_response(body: &[u8]) -> Result<ModelResponse> {
-	let value: Value = serde_json::from_slice(body)
-		.map_err(|error| Error::External(format!("invalid response JSON: {error}")))?;
+	let value: Value = serde_json::from_slice(body).map_err(|error| {
+		Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			format!("invalid response JSON: {error}"),
+		)
+	})?;
 	let cost = super::provider_cost(body);
 	match value["status"].as_str() {
 		Some("incomplete") => incomplete(&value, cost, true),
@@ -670,13 +686,14 @@ async fn read_stream(
 			return parse_response(&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?);
 		}
 		_ => {
-			return Err(Error::External(
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
 				if openrouter {
 					"Responses API answered without an event stream"
 				} else {
 					"ChatGPT plan usage answered without an event stream"
-				}
-				.into(),
+				},
 			));
 		}
 	}
@@ -757,9 +774,11 @@ impl<'a> Assembler<'a> {
 	pub(crate) fn push(&mut self, mut chunk: &[u8]) -> Result<bool> {
 		let stream_limit = self.limit.saturating_mul(STREAM_ENVELOPE_FACTOR);
 		if chunk.len() > stream_limit.saturating_sub(self.received) {
-			return Err(Error::External(format!(
-				"response stream exceeds {stream_limit} bytes"
-			)));
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				format!("response stream exceeds {stream_limit} bytes"),
+			));
 		}
 		self.received += chunk.len();
 		let mut live = false;
@@ -791,14 +810,20 @@ impl<'a> Assembler<'a> {
 
 	pub(crate) fn finish(self) -> Result<ModelResponse> {
 		self.finished.unwrap_or_else(|| {
-			Err(Error::External(
-				"provider stream ended before completion".into(),
+			Err(Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"provider stream ended before completion",
 			))
 		})
 	}
 
 	fn overflow(&self) -> Error {
-		Error::External(format!("response exceeds {} bytes", self.limit))
+		Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			format!("response exceeds {} bytes", self.limit),
+		)
 	}
 
 	fn field(&mut self, mut line: &[u8]) -> Result<bool> {
@@ -842,8 +867,13 @@ impl<'a> Assembler<'a> {
 		if data == b"[DONE]" {
 			return Ok(());
 		}
-		let event: Value = serde_json::from_slice(data)
-			.map_err(|error| Error::External(format!("invalid response JSON: {error}")))?;
+		let event: Value = serde_json::from_slice(data).map_err(|error| {
+			Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				format!("invalid response JSON: {error}"),
+			)
+		})?;
 		let kind = event["type"].as_str().unwrap_or_default();
 		let output_delta = kind == "response.output_text.delta"
 			|| (self.openrouter && kind == "response.content_part.delta")
@@ -1016,13 +1046,17 @@ fn stream_failure(error: Option<&Value>) -> Error {
 	}
 	let rejection = plan_rejection(status, body.as_ref());
 	match rejection.error {
-		Error::External(_) => Error::External(safe_upstream_reason(
-			error
-				.and_then(|error| error.get("message"))
-				.and_then(Value::as_str)
-				.unwrap_or_default(),
-		)),
-		error => error,
+		rejected if rejected.is_flattened() => Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			safe_upstream_reason(
+				error
+					.and_then(|error| error.get("message"))
+					.and_then(Value::as_str)
+					.unwrap_or_default(),
+			),
+		),
+		rejected => rejected,
 	}
 }
 
@@ -1060,8 +1094,10 @@ fn incomplete(
 		Some("max_output_tokens" | "max_messages") => ContextFailure::OutputTruncated,
 		Some("content_filter") => ContextFailure::Refused,
 		_ => {
-			return Err(Error::External(
-				"provider returned an incomplete response".into(),
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"provider returned an incomplete response",
 			));
 		}
 	};
@@ -1137,14 +1173,20 @@ fn completed_with_cost(
 		.as_str()
 		.is_some_and(|status| status != "completed")
 	{
-		return Err(Error::External(
-			"provider completed a response that is not complete".into(),
+		return Err(Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			"provider completed a response that is not complete",
 		));
 	}
 	let usage = usage_only_with_cost(response, cost, openrouter);
-	let output = response["output"]
-		.as_array()
-		.ok_or_else(|| Error::External("provider returned no output".into()))?;
+	let output = response["output"].as_array().ok_or_else(|| {
+		Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			"provider returned no output",
+		)
+	})?;
 	let mut result = usage.clone();
 	if openrouter {
 		result.provider_activity = super::provider_activity::responses(response);
@@ -1170,8 +1212,10 @@ fn completed_with_cost(
 			}
 			Some("function_call") => {
 				if item.get("subagent_id").is_some() || item.get("subagent_items").is_some() {
-					return Err(Error::External(
-						"Subagent function inheritance is not supported".into(),
+					return Err(Error::upstream(
+						Service::ModelProvider,
+						"call model provider",
+						"Subagent function inheritance is not supported",
 					));
 				}
 				if openrouter
@@ -1183,18 +1227,20 @@ fn completed_with_cost(
 					continue;
 				}
 				let field = |key: &str| {
-					item[key]
-						.as_str()
-						.map(str::to_owned)
-						.ok_or_else(|| Error::External(format!("provider omitted {key}")))
+					item[key].as_str().map(str::to_owned).ok_or_else(|| {
+						Error::upstream(
+							Service::ModelProvider,
+							"call model provider",
+							format!("provider omitted {key}"),
+						)
+					})
 				};
-				result.tool_calls.push(ToolCall {
-					id: field("call_id")?,
-					name: tool_name(field("name")?),
-					arguments: serde_json::from_str(&field("arguments")?).map_err(|error| {
-						Error::External(format!("invalid provider tool arguments: {error}"))
-					})?,
-				});
+				// Argument text that is not a JSON object becomes a Rejected Call (#1193).
+				result.tool_calls.push(ToolCall::from_provider_text(
+					field("call_id")?,
+					tool_name(field("name")?),
+					&field("arguments")?,
+				));
 			}
 			// Reasoning was captured above; other items carry no output.
 			_ => {}
@@ -1212,12 +1258,18 @@ fn completed_with_cost(
 	}
 	let mut ids = std::collections::HashSet::new();
 	if result.text.is_empty() && result.tool_calls.is_empty() {
-		return Err(Error::External("empty model response".into()));
+		return Err(Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			"empty model response",
+		));
 	}
 	for call in &result.tool_calls {
 		if call.id.is_empty() || !ids.insert(&call.id) || !call.arguments.is_object() {
-			return Err(Error::External(
-				"invalid or duplicate model tool call".into(),
+			return Err(Error::upstream(
+				Service::ModelProvider,
+				"call model provider",
+				"invalid or duplicate model tool call",
 			));
 		}
 	}

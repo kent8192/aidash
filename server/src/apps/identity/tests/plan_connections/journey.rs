@@ -172,16 +172,10 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 		&fixture,
 		token,
 		"/api/threads",
-		json!({"title":"Plan journey"}),
+		json!({"title":"Plan journey","request":"Inspect both files","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("alpha"),"version":"1"}}),
 	)
 	.await;
-	let task = owner_request(
-		&fixture,
-		token,
-		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-		json!({"title":"Two files","description":"Inspect both files"}),
-	)
-	.await;
+	let task = &thread["task"];
 
 	// Act: the HTTP claim, rather than a fabricated grant or direct admit call,
 	// must atomically create the executable Run, ExecutionGrant and Plan pin.
@@ -502,11 +496,14 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 	common::approve_agent(&fixture.f, "alpha", &agent).await;
 	let credential = common::issued_credential(&fixture.f.store, "alpha", "alice").await;
 	let token = credential["token"].as_str().unwrap();
-	owner_request(
-		&fixture,
+	common::start_agent_on_node(
+		&fixture.app,
 		token,
-		"/api/threads",
-		json!({"title":"Allowance","request":"Answer once","target":{"id":"allowance-agent","version":"1.0.0"},"target_kind":"agent"}),
+		"alpha",
+		"Allowance",
+		"Answer once",
+		None,
+		"allowance-agent",
 	)
 	.await;
 	let worker = aidash_server::harness::Harness {

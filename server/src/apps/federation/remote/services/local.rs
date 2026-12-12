@@ -344,10 +344,6 @@ async fn dispatch(
 		("POST", ["scoped", "tools", "discover"]) => {
 			respond(boxed(|| identity_peer::tools_discover_for(f, admitted)).await)
 		}
-		("POST", ["scoped", "graph"]) => {
-			let input = checked!(body, identity_peer::graph::GraphRequest);
-			respond(boxed(|| identity_peer::graph::project(f, admitted, input)).await)
-		}
 		("POST", ["scoped", "semantic", "query"]) => {
 			let input = input!(body, crate::semantic::remote::Operation);
 			respond(
@@ -456,6 +452,10 @@ pub(crate) fn classify_transaction<T: DeserializeOwned>(
 		403 => E::Forbidden,
 		409 => E::Conflict("transaction participant rejected its state precondition".into()),
 		503 if outcome.transaction_pending => E::TransactionPending,
-		_ => E::External(format!("transaction participant returned {label}")),
+		_ => E::upstream(
+			aidash_application::upstream::Service::Federation,
+			"call transaction participant",
+			format!("transaction participant returned {label}"),
+		),
 	})
 }

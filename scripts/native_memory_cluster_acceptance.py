@@ -82,8 +82,8 @@ class NativeMemory(RemoteMemory):
             body["spec"].setdefault("remote", {})["memory"] = [self.descriptor(0, "home-embedding")]
         return super().user(node, path, body, method)
 
-    def generated_task(self, thread):
-        return super().generated_task(thread, policy_suffix="-" + self.language.lower())
+    def generated_task(self, opened):
+        return super().generated_task(opened, policy_suffix="-" + self.language.lower())
 
     def configure(self):
         zero = {"input_per_million": 0, "output_per_million": 0}
@@ -144,7 +144,8 @@ class NativeMemory(RemoteMemory):
             "operation_id": str(uuid.uuid4()), "provider": self.memory, "bank": bank, "changes": changes}))
 
     def thread(self):
-        thread = self.ok(self.user(0, "/api/threads", {"title": f"Native memory {self.language}"}))["id"]
+        opened = self.open_node_thread(f"Native memory {self.language}", "Find attributed knowledge / 出典付き知識を探す")
+        thread = opened["id"]
         self.ok(self.user(0, f"/api/threads/{thread}/semantic/index", {"expected_revision": 0, "spec": {
             "embedding": self.embedding, "vector": {"provider": "postgres", "endpoint": "local", "credential_env": None}, "enabled": True,
             "auto_context": False, "max_sources": 100, "max_results": 4, "max_result_tokens": 32768, "max_input_bytes": 32768}}))
@@ -168,7 +169,7 @@ class NativeMemory(RemoteMemory):
         self.scale(0, "worker", 1)
         self.until(lambda: len([entry for entry in self.ok(self.user(0, f"/api/threads/{thread}/semantic/entries"))["entries"] if entry["state"] == "READY"]) == 3, "native index ready")
         self.scale(0, "worker", 0)
-        return thread, source
+        return opened, source
 
     def activate(self, task, agent):
         grant = str(uuid.uuid4())
@@ -182,13 +183,14 @@ class NativeMemory(RemoteMemory):
         self.language = language
         record = {"name": "generated" if generated else "ordinary", "language": language, "started_at": now(), "result": "failed"}
         self.evidence["cases"].append(record)
-        thread, source = self.thread()
+        opened, source = self.thread()
+        thread = opened["id"]
         if generated:
-            child, agent, parent = self.generated_task(thread)
+            child, agent, parent = self.generated_task(opened)
             task = child["id"]
             record["parent"] = parent
         else:
-            task = self.ok(self.user(0, f"/api/threads/{thread}/tasks", {"title": "Remote research", "description": "Find attributed knowledge / 出典付き知識を探す"}))["id"]
+            task = opened["task"]["id"]
             agent = ref(self.entries[1]["research"])
         grant, run = self.activate(task, agent)
         record.update(task=task, run=run, grant=grant)
@@ -237,7 +239,8 @@ class NativeMemory(RemoteMemory):
         record["result"] = "passed"
 
     def evaluation(self):
-        thread, _ = self.thread()
+        opened, _ = self.thread()
+        thread = opened["id"]
         self.scale(0, "worker", 1)
         specification = importlib.util.spec_from_file_location("native_evaluation", ROOT / "scripts/evaluate-native-memory.py")
         module = importlib.util.module_from_spec(specification)
@@ -259,13 +262,16 @@ class NativeMemory(RemoteMemory):
         """Registry, real inference/journal, opted-in extraction and human CAS review."""
         record = {"language": language, "generated": generated, "home": "aidash://tx-00", "started_at": now()}
         self.evidence.setdefault("run_learning", []).append(record)
-        thread = self.ok(self.user(0, "/api/threads", {"title": f"Learning {language}"}))["id"]
+        title = f"Learning {'generated' if generated else 'ordinary'} {language}"
+        description = "Synthetic rollback check failed / 合成データのロールバック検証は失敗"
+        opened = self.open_node_thread(title, description)
+        thread = opened["id"]
         self.ok(self.user(0, f"/api/threads/{thread}/semantic/index", {"expected_revision": 0, "spec": {
             "embedding": self.embedding, "vector": {"provider": "postgres", "endpoint": "local", "credential_env": None}, "enabled": True,
             "auto_context": False, "max_sources": 100, "max_results": 4, "max_result_tokens": 32768, "max_input_bytes": 32768}}))
         capability = "native-learning-generated-" + language.lower() if generated else "native-learning-ordinary"
-        task = self.ok(self.user(0, f"/api/threads/{thread}/tasks", {"title": f"Learning {'generated' if generated else 'ordinary'} {language}",
-            "description": "Synthetic rollback check failed / 合成データのロールバック検証は失敗", "requirements": {"capability": capability}}))
+        task = self.ok(self.user(0, f"/api/threads/{thread}/tasks", {"title": title, "description": description, "parent_id": opened["task"]["id"],
+            "requirements": {"capability": capability}}))
         if generated:
             name = "native-learning-" + language.lower()
             template = copy.deepcopy(self.entries[0]["learning"])

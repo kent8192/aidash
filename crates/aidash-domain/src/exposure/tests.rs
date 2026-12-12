@@ -121,7 +121,8 @@ impl Run {
 		self.bind_tool(
 			reference(alias),
 			alias,
-			core_descriptor(NODE, "outbound_get").unwrap(),
+			// A builtin operation: preinstalled Tools are never eager (#1359).
+			core_descriptor(NODE, "workspace_read").unwrap(),
 			description,
 			pad,
 			BindingOrigin::Explicit,
@@ -304,6 +305,14 @@ fn search_scores_orders_and_pages() {
 	assert_eq!(aliases, ["weather_lookup", "forecast"]);
 	assert_eq!(found["truncated"], false);
 	assert_eq!(found["next_cursor"], Value::Null);
+	// Strict model outputs send an omitted cursor as "".
+	for blank in ["", "  "] {
+		assert_eq!(
+			search(&catalog, &state, "Weather LOOKUP!", Some(blank)).unwrap(),
+			found
+		);
+	}
+	assert!(search(&catalog, &state, "Weather LOOKUP!", Some("next")).is_err());
 	let item = &found["results"][0];
 	assert_eq!(item["kind"], "tool");
 	assert_eq!(item["loaded"], false);
@@ -1020,7 +1029,7 @@ fn the_agent_model_decides_whether_page_images_can_be_delivered(
 }
 
 #[test]
-fn intrinsic_journal_tools_are_mandatory_in_a_deferred_catalog() {
+fn intrinsic_coordination_and_journal_tools_are_mandatory_in_a_deferred_catalog() {
 	let mut run = Run::default();
 	run.mandatory();
 	for index in 0..30 {
@@ -1033,14 +1042,16 @@ fn intrinsic_journal_tools_are_mandatory_in_a_deferred_catalog() {
 		description: format!("Intrinsic {name}"),
 		parameters: json!({"type":"object"}),
 	};
-	let intrinsic: BTreeMap<String, ToolSpec> = ["journal_query", "subnode_message"]
-		.into_iter()
-		.filter(|name| is_intrinsic(name))
-		.map(|name| (name.to_owned(), spec(name)))
-		.collect();
+	let intrinsic: BTreeMap<String, ToolSpec> =
+		["journal_query", "subnode_message", "topology_request"]
+			.into_iter()
+			.filter(|name| is_intrinsic(name))
+			.map(|name| (name.to_owned(), spec(name)))
+			.collect();
 	assert!(intrinsic.contains_key("journal_query"));
 	include_subnode_intrinsics(&snapshot, &mut catalog, &intrinsic).unwrap();
 	assert!(capability(&catalog, "journal_query").mandatory);
+	assert!(capability(&catalog, "topology_request").mandatory);
 	let selection = select(
 		&DeferredBudgets::default(),
 		&catalog,
@@ -1048,6 +1059,7 @@ fn intrinsic_journal_tools_are_mandatory_in_a_deferred_catalog() {
 	)
 	.unwrap();
 	assert!(selection.tools.contains("journal_query"));
+	assert!(selection.tools.contains("topology_request"));
 	let unknown: BTreeMap<String, ToolSpec> = [("tool_00".to_owned(), spec("tool_00"))].into();
 	assert!(include_subnode_intrinsics(&snapshot, &mut catalog, &unknown).is_err());
 }

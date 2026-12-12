@@ -58,6 +58,10 @@ pub trait ScratchScope: Send {
 	/// Record a durable deletion request in this transaction; the adapter must
 	/// prevent the old contents from being used after the transaction commits.
 	async fn clear_contents(&mut self, id: ScratchSpaceId) -> Result<()>;
+	/// Stops, in this transaction, the Duties whose Tasks work in the deleted
+	/// space, with a reason naming it, as deleting a Duty's Thread stops it
+	/// (#1377). A Duty already stopped keeps its reason.
+	async fn stop_duties(&mut self, space: &ScratchSpace) -> Result<()>;
 	async fn run_binding(&mut self, run: &Run) -> Result<(ScratchSpaceId, String)>;
 }
 
@@ -253,6 +257,7 @@ pub async fn delete(
 	}
 	space.tombstone();
 	scope.save(&space).await?;
+	scope.stop_duties(&space).await?;
 	scope.clear_contents(id).await
 }
 

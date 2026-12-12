@@ -316,7 +316,8 @@ impl Batching {
 		f.store.capabilities = Runtime::new(profile).unwrap();
 		f.store.tool_slots = ToolSlots::new(slots);
 		let app = common::application(f.clone()).await;
-		let (mut policy, token, task) = common::bootstrap_with_area(&f, &app, &endpoint).await;
+		let (mut policy, token, task) =
+			common::bootstrap_unassigned(&f, &app, &endpoint, false, true).await;
 		let mut agent = f
 			.registry
 			.get(
@@ -414,23 +415,7 @@ impl Batching {
 	}
 	/// A task in a fresh Thread, so earlier Runs never grow its context.
 	async fn new_task(&self) -> Uuid {
-		let (status, thread) = common::post(
-			&self.app,
-			&self.token,
-			"/api/threads",
-			json!({"title":"Batch"}),
-		)
-		.await;
-		assert_eq!(status, 200, "{thread}");
-		let (status, task) = common::post(
-			&self.app,
-			&self.token,
-			&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-			json!({"title":"Batch","description":"Read files in one response"}),
-		)
-		.await;
-		assert_eq!(status, 200, "{task}");
-		serde_json::from_value(task["id"].clone()).unwrap()
+		task_in_new_thread(self, "Batch", "Read files in one response").await
 	}
 	fn script(&self, calls: &[(&str, &str, Value)]) {
 		let tool_calls = calls
@@ -2208,24 +2193,30 @@ async fn post_memory_source(b: &Batching, token: &str, thread: Uuid, content: &s
 
 /// Create a task in a fresh Thread and return its id.
 async fn task_in_new_thread(b: &Batching, title: &str, description: &str) -> Uuid {
-	let (status, thread) =
-		common::post(&b.app, &b.token, "/api/threads", json!({"title":"Memory"})).await;
-	assert_eq!(status, 200, "{thread}");
-	task_in_thread(
-		b,
-		serde_json::from_value(thread["id"].clone()).unwrap(),
-		title,
-		description,
+	let (status, opened) = common::post(
+		&b.app,
+		&b.token,
+		"/api/threads",
+		json!({"title":title,"request":description,"target_kind":"node",
+			"target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
-	.await
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	serde_json::from_value(opened["task"]["id"].clone()).unwrap()
 }
 
 async fn task_in_thread(b: &Batching, thread: Uuid, title: &str, description: &str) -> Uuid {
+	let snapshot = b.f.store.snapshot(&TEST_FIXTURE, thread).await.unwrap();
+	let root = snapshot
+		.tasks
+		.iter()
+		.find(|task| task.parent_id.is_none())
+		.expect("the Node conversation has a Root Task");
 	let (status, task) = common::post(
 		&b.app,
 		&b.token,
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":title,"description":description}),
+		json!({"title":title,"description":description,"parent_id":root.id}),
 	)
 	.await;
 	assert_eq!(status, 200, "{task}");
@@ -2442,10 +2433,8 @@ async fn a_recalled_builtin_unit_leaving_the_bank_does_not_stop_the_run(
 		.unwrap();
 }
 
-/// #852 decision 6: when the Tenant widens Built-in Memory to the Agent, a
-/// Run in one Thread recalls at start what the same Agent learned in
-/// another Thread, and the fact reaches the model. Under the default
-/// Thread scope it does not.
+/// Run-start recall ranks the Agent's accessible facts across Threads.
+/// Legacy Units follow the pre-migration Tenant setting.
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
@@ -2475,11 +2464,24 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 						"Toner inventory updated. ".repeat(28)
 					);
 					let source = b.delegate(b.task).await;
-					let units = learn(&b, &source, &[weaker, fact, unrelated, &printer], "staging deploy key").await;
+					let units = learn(
+						&b,
+						&source,
+						&[weaker, fact, unrelated, &printer],
+						"staging deploy key",
+					)
+					.await;
 					let title = "Rotate the staging deploy key";
 					let description = "Check who can handle this before Friday.";
 
-					// Act: seed a weak local match and confirm it fits by itself.
+					// Retain the pre-migration local scope while seeding a weak local match.
+					sqlx::query(
+						"INSERT INTO memory_tenant_scope (tenant,scope,revision,updated_at) VALUES ('acme','workspace',1,now())",
+					)
+					.execute(&pool)
+					.await
+					.unwrap();
+					// Seed a weak local match and confirm it fits by itself.
 					let local = b
 						.delegate(task_in_new_thread(&b, title, description).await)
 						.await;
@@ -2491,13 +2493,10 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 					let local_only = b.f.store.run(&TEST_FIXTURE, local_only.id).await.unwrap();
 					assert_eq!(start_recall_units(&local_only), local_units);
 
-					sqlx::query(
-						"INSERT INTO memory_tenant_scope (tenant, scope, revision, updated_at) \
-						 VALUES ('acme', 'tenant_agent', 1, now())",
-					)
-					.execute(&pool)
-					.await
-					.unwrap();
+					sqlx::query("DELETE FROM memory_tenant_scope WHERE tenant='acme'")
+						.execute(&pool)
+						.await
+						.unwrap();
 					let seen = b.requests.lock().unwrap().len();
 					let widened = b
 						.delegate(task_in_thread(&b, local.thread_id, title, description).await)
@@ -2508,7 +2507,7 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 					let local = b.f.store.run(&TEST_FIXTURE, local.id).await.unwrap();
 					assert!(
 						start_recall_units(&local).is_empty(),
-						"the default scope stays within one Thread"
+						"the explicit Thread scope stays within one Thread"
 					);
 					let widened = b.f.store.run(&TEST_FIXTURE, widened.id).await.unwrap();
 					assert_eq!(widened.phase(), RunPhase::Completed, "{:?}", widened.error);
@@ -2524,12 +2523,273 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 							.any(|request| request.to_string().contains(fact)),
 						"the recalled fact must reach the model"
 					);
+					// A row written before the migration has the column default. Keep
+					// its local audience and an existing explicit opt-in to Agent sharing.
+					upgrade_existing_facts(&b).await;
+					let hidden = recall_task(
+						&b,
+						task_in_thread(&b, local.thread_id, title, description).await,
+					)
+					.await;
+					assert_eq!(hidden, local_units);
+					let visible_here = recall_task(
+						&b,
+						task_in_thread(&b, source.thread_id, title, description).await,
+					)
+					.await;
+					assert!(visible_here.contains(&units[1]));
+					sqlx::query(
+						"INSERT INTO memory_tenant_scope (tenant,scope,revision,updated_at) VALUES ('acme','tenant_agent',1,now())",
+					)
+					.execute(&pool)
+					.await
+					.unwrap();
+					let visible_again = recall_task(
+						&b,
+						task_in_thread(&b, local.thread_id, title, description).await,
+					)
+					.await;
+					assert_eq!(visible_again, vec![units[1], units[0]]);
 					b.close().await;
 				});
 		})
 		.unwrap()
 		.join()
 		.unwrap();
+}
+
+/// Replay the actual migration over populated banks in the disposable database.
+async fn upgrade_existing_facts(b: &Batching) {
+	use reinhardt::db::{
+		backends::DatabaseConnection,
+		migrations::{DatabaseMigrationExecutor, FilesystemSource, MigrationSource},
+	};
+	let connection =
+		DatabaseConnection::connect_postgres_with_pool_size(b._runtime.owner_url(), Some(2))
+			.await
+			.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(connection);
+	let source =
+		FilesystemSource::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"));
+	let migration = source
+		.get_migration("knowledge", "0069_memory_request_scope")
+		.await
+		.unwrap();
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	executor.apply_migrations(&[migration]).await.unwrap();
+}
+
+async fn recall_task(b: &Batching, task: Uuid) -> Vec<Uuid> {
+	let reader = b.delegate(task).await;
+	complete(&b.f, reader.id).await;
+	start_recall_units(&b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap())
+}
+
+/// Run the `memory_recall` tool once and return the recalled text it handed
+/// back to the model.
+async fn tool_recall(b: &Batching, task: Uuid, text: &str) -> String {
+	let run = b.delegate(task).await;
+	b.script(&[(
+		"probe",
+		"memory_recall",
+		json!({"text":text,"time":null,"kinds":[],"max_tokens":8192}),
+	)]);
+	let worker = Harness {
+		federation: b.f.clone(),
+	};
+	while b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap().phase() != RunPhase::ToolCall {
+		assert!(worker.worker_once().await.unwrap());
+	}
+	assert!(worker.worker_once().await.unwrap());
+	let run = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let recalled = run
+		.context
+		.history
+		.iter()
+		.filter_map(|entry| match &entry.event {
+			ContextEvent::Tool { call, result } if call.name == "memory_recall" => {
+				Some(result.to_string())
+			}
+			_ => None,
+		})
+		.collect::<Vec<_>>()
+		.join("\n");
+	complete(&b.f, run.id).await;
+	recalled
+}
+
+/// Create a Task in `thread` and place it under `owner`'s Duty.
+async fn duty_task_in(
+	b: &Batching,
+	pool: &sqlx::PgPool,
+	thread: Uuid,
+	owner: Option<Uuid>,
+	title: &str,
+	description: &str,
+) -> Uuid {
+	// The Thread is made straight in the store, with no request and no Root
+	// Task; each case runs its own top-level Task there, which the API would
+	// refuse (a top-level Thread starts from a request).
+	let input: aidash_domain::NewTask =
+		serde_json::from_value(json!({"title":title,"description":description,"parent_id":null}))
+			.unwrap();
+	let task =
+		b.f.store
+			.create_task(&TEST_FIXTURE, thread, &input, "alice", None)
+			.await
+			.unwrap()
+			.id;
+	sqlx::query("UPDATE tasks SET duty_id=$1 WHERE id=$2")
+		.bind(owner)
+		.bind(task)
+		.execute(pool)
+		.await
+		.unwrap();
+	task
+}
+
+/// The execution identity stays the same throughout. Only the requester,
+/// source visibility and Duty of the requesting Task change.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tenant_agent_scope_checks_requester_deletion_and_duty(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	std::thread::Builder::new()
+		.stack_size(16 * 1024 * 1024)
+		.spawn(move || {
+			tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(4)
+				.thread_stack_size(16 * 1024 * 1024)
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(requester_and_duty(runtime, scripted_model));
+		})
+		.unwrap()
+		.join()
+		.unwrap();
+}
+async fn requester_and_duty(runtime: RuntimeFixture, scripted_model: ScriptedModel) {
+	let b = Batching::new(runtime, scripted_model, 1).await;
+	let pool = b.f.store.pool.fixture_driver().clone();
+	let thread =
+		b.f.store
+			.task(&TEST_FIXTURE, b.task)
+			.await
+			.unwrap()
+			.thread_id;
+	let register = |title: &'static str| {
+		let b = &b;
+		async move {
+			let (status, duty) = common::post(
+				&b.app,
+				&b.token,
+				&format!("/api/threads/{thread}/duties"),
+				json!({
+					"title": title,
+					"mission": "Check the staging deploy key",
+					"agent": {"id": "research", "version": AGENT_VERSION},
+				}),
+			)
+			.await;
+			assert_eq!(status, 200, "{duty}");
+			serde_json::from_value::<Uuid>(duty["id"].clone()).unwrap()
+		}
+	};
+	let duty = register("Key rotation").await;
+	let other = register("Release checks").await;
+	// Place the source Task under the Duty so its facts belong to the Duty.
+	sqlx::query("UPDATE tasks SET duty_id=$1 WHERE id=$2")
+		.bind(duty)
+		.bind(b.task)
+		.execute(&pool)
+		.await
+		.unwrap();
+	let source = b.delegate(b.task).await;
+	let title = "Rotate the staging deploy key";
+	let description = "Find the staging deploy key schedule";
+	let fact_text = "The staging deploy key rotates every quarter.";
+	let fact = learn(&b, &source, &[fact_text], "staging deploy key").await[0];
+	let mut policy: Value =
+		sqlx::query_scalar("SELECT document FROM authorization_bundles WHERE tenant='acme'")
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	policy["subjects"]["bob"] = json!({"kind": "user"});
+	common::replace_policy(&b.f.store, "acme", policy.clone()).await;
+	let bob =
+		b.f.store
+			.create_thread(
+				&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+				"bob",
+				"Duty follow-up",
+			)
+			.await
+			.unwrap()
+			.id;
+	let duty_task_id = |owner: Option<Uuid>| {
+		let b = &b;
+		let pool = &pool;
+		async move { duty_task_in(b, pool, bob, owner, title, description).await }
+	};
+	let duty_task = |owner: Option<Uuid>| {
+		let b = &b;
+		let pool = &pool;
+		async move {
+			let task = duty_task_in(b, pool, bob, owner, title, description).await;
+			recall_task(b, task).await
+		}
+	};
+	assert!(duty_task(Some(duty)).await.contains(&fact));
+	assert!(!duty_task(None).await.contains(&fact));
+	assert!(!duty_task(Some(other)).await.contains(&fact));
+	let mut denied = policy.clone();
+	denied["policies"].as_array_mut().unwrap().push(json!({
+		"id": "hide-source",
+		"effect": "deny",
+		"subjects": {"ids": ["bob"]},
+		"actions": ["thread.read"],
+		"resources": {"kinds": ["thread"], "ids": [source.thread_id]},
+	}));
+	common::replace_policy(&b.f.store, "acme", denied).await;
+	assert!(!duty_task(Some(duty)).await.contains(&fact));
+	common::replace_policy(&b.f.store, "acme", policy).await;
+	assert!(duty_task(Some(duty)).await.contains(&fact));
+	// Decision 37: a Duty's facts cross its Threads even under an explicit
+	// per-Thread Tenant scope. A non-Duty requester still does not see them.
+	sqlx::query(
+		"INSERT INTO memory_tenant_scope (tenant,scope,revision,updated_at) VALUES ('acme','workspace',1,now())",
+	)
+	.execute(&pool)
+	.await
+	.unwrap();
+	assert!(duty_task(Some(duty)).await.contains(&fact));
+	assert!(!duty_task(None).await.contains(&fact));
+	assert!(!duty_task(Some(other)).await.contains(&fact));
+	assert!(
+		tool_recall(&b, duty_task_id(Some(duty)).await, "staging deploy key")
+			.await
+			.contains(fact_text)
+	);
+	assert!(
+		!tool_recall(&b, duty_task_id(None).await, "staging deploy key")
+			.await
+			.contains(fact_text)
+	);
+	sqlx::query("UPDATE threads SET deleted_at=now() WHERE id=$1")
+		.bind(source.thread_id)
+		.execute(&pool)
+		.await
+		.unwrap();
+	assert!(!duty_task(Some(duty)).await.contains(&fact));
+	b.close().await;
 }
 
 /// #852 decision 8 keeps lost authority as the one memory failure. A Run that
@@ -2673,8 +2933,20 @@ async fn person_deletion_marks_transitive_facts_and_notifies_the_active_reader(
 				.unwrap()
 				.block_on(async move {
 					let b = Batching::new(runtime, scripted_model, 1).await;
-					let source = b.delegate(b.task).await;
-					let thread = source.thread_id;
+					// Learn under a child: finishing the Root Task would close the
+					// Thread to the children added below.
+					let thread =
+						b.f.store
+							.task(&TEST_FIXTURE, b.task)
+							.await
+							.unwrap()
+							.thread_id;
+					let source = b
+						.delegate(
+							task_in_thread(&b, thread, "Staging deploy key", "Note the rotation.")
+								.await,
+						)
+						.await;
 					let deleted = "The staging deploy key rotates every quarter.";
 					let first = learn(&b, &source, &[deleted], "staging deploy key").await[0];
 					let reader = b
