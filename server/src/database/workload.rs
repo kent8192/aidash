@@ -1,5 +1,6 @@
 //! Workload connections always authenticate through the Deployment trust root.
 use crate::{Error, Result};
+use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
 use std::{path::PathBuf, time::Duration};
 
@@ -105,7 +106,10 @@ pub(crate) fn options(url: &str) -> Result<PgConnectOptions> {
 /// PostgreSQL 17 reports the authentication method of this physical session.
 /// SYSTEM_USER is a SQL value expression, unavailable through the schema builder.
 pub(crate) async fn check(connection: &mut PgConnection) -> std::result::Result<(), sqlx::Error> {
-	let valid: bool = sqlx::query_scalar("SELECT COALESCE(SYSTEM_USER LIKE 'cert:%', false)")
+	let authentication = Query::select()
+		.expr(Expr::cust("COALESCE(SYSTEM_USER LIKE 'cert:%', false)"))
+		.to_string(PostgresQueryBuilder);
+	let valid: bool = sqlx::query_scalar(&authentication)
 		.fetch_one(connection)
 		.await?;
 	if !valid {
@@ -150,9 +154,10 @@ pub(crate) async fn reusable(
 	if age >= Duration::from_secs(3300) {
 		return Ok(false);
 	}
-	let jitter: i64 = sqlx::query_scalar("SELECT abs(hashint4(pg_backend_pid())::bigint) % 901")
-		.fetch_one(c)
-		.await?;
+	let threshold = Query::select()
+		.expr(Expr::cust("abs(hashint4(pg_backend_pid())::bigint) % 901"))
+		.to_string(PostgresQueryBuilder);
+	let jitter: i64 = sqlx::query_scalar(&threshold).fetch_one(c).await?;
 	Ok(age < Duration::from_secs(2400 + jitter as u64))
 }
 

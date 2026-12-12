@@ -7,12 +7,24 @@ use std::path::{Path, PathBuf};
 
 pub struct MigrationSeeds;
 
-fn assets() -> [(&'static str, String); 53] {
+fn assets() -> [(&'static str, String); 54] {
 	use crate::apps::{
 		federation::services::migration_seed as federation,
 		marketplace::services::migration_seed as marketplace,
 	};
+	use reinhardt::query::{Alias, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	[
+		(
+			"identity/sql/forward/0157_cell_seed.sql",
+			format!(
+				"{};\n",
+				Query::insert()
+					.into_table((Alias::new("public"), Alias::new("cell_directory_cells")))
+					.columns([Alias::new("name")])
+					.values_panic(["default".to_owned()])
+					.to_string(PostgresQueryBuilder)
+			),
+		),
 		(
 			"federation/sql/forward/0005_seed.sql",
 			format!(
@@ -316,6 +328,14 @@ mod tests {
 		materialize(&root, false).unwrap();
 		let expected: BTreeMap<_, _> = assets().into_iter().collect();
 		// Act and Assert: filesystem parsing retains the exact generated forward/inverse SQL.
+		let cells = FilesystemSource::new(&root)
+			.get_migration("identity", "0157_cell_names")
+			.await
+			.unwrap();
+		let Operation::RunSQL { sql, .. } = &cells.operations[1] else {
+			panic!("missing default Cell seed");
+		};
+		assert_eq!(sql, &expected["identity/sql/forward/0157_cell_seed.sql"]);
 		for app in ["federation", "marketplace"] {
 			let migration = FilesystemSource::new(&root)
 				.get_migration(app, "0005_seed")

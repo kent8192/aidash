@@ -1,5 +1,3 @@
-INSERT INTO public.cell_directory_cells (name) VALUES ('default');
-
 CREATE FUNCTION public.aidash_keep_cell_name() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     RAISE EXCEPTION 'Cell names are permanent' USING ERRCODE = '23514';
