@@ -1538,6 +1538,18 @@ async fn dispatch_queue_batch_at(
 	Ok(spawned)
 }
 
+/// Only a participant with work ready to hand off needs Host Return.
+/// An outstanding Ask remains live when the asker's current Run ends.
+fn status_without_host_return(exec: &ItemExecution, name: &str) -> Option<ItemParticipantStatus> {
+	if !exec.work.unfinished(name) {
+		Some(ItemParticipantStatus::Completed)
+	} else if !exec.work.waiting_for(name).is_empty() {
+		Some(ItemParticipantStatus::Waiting)
+	} else {
+		None
+	}
+}
+
 /// A capacity return leaves `attempts` where it was, so the key also carries
 /// the return count to ask for a fresh Item Task (#1503 D11).
 fn item_task_key(key: &str, queue_name: &str, item_id: &str, capacity_returns: u32) -> String {
@@ -4604,10 +4616,12 @@ async fn settle_in_tx_inner(
 				.get_mut(&queue_name)
 				.and_then(|q| q.executions.get_mut(&item_id))
 			{
-				if !exec.work.unfinished(&participant_name) {
+				if let Some(status) = status_without_host_return(exec, &participant_name) {
 					if let Some(part) = exec.participants.get_mut(&participant_name) {
-						part.status = ItemParticipantStatus::Completed;
-						part.wait_reason = None;
+						part.status = status;
+						if status == ItemParticipantStatus::Completed {
+							part.wait_reason = None;
+						}
 					}
 				} else if completion.text.trim().is_empty() {
 					host_return_error = Some(format!(
@@ -6940,6 +6954,52 @@ mod tests {
 			"why_entry_exit": "The feeder submits pages and the collector returns results.",
 		});
 		serde_json::from_value(raw).unwrap()
+	}
+
+	#[test]
+	fn an_asker_finishing_before_its_reviewer_keeps_the_request_open() {
+		let mut doc = multi_member_queue_doc();
+		// The review is an Ask, not a join with a second branch.
+		doc.threads
+			.iter_mut()
+			.find(|t| t.id == "internal_review")
+			.unwrap()
+			.pass
+			.truncate(1);
+		let entries = BTreeSet::from(["reader".to_owned()]);
+		let mut exec = ItemExecution::new("page", 1, entries.clone());
+		exec.work
+			.start_item(&doc, &entries, "Check this page")
+			.unwrap();
+		exec.work
+			.ask_request(
+				&doc,
+				"reader",
+				"internal_review",
+				"reviewer",
+				"Check the figures",
+				"check-1",
+			)
+			.unwrap();
+		assert_eq!(
+			status_without_host_return(&exec, "reader"),
+			Some(ItemParticipantStatus::Waiting)
+		);
+		assert!(exec.work.held_by("reviewer"));
+		assert!(!exec.work.held_by("reader"));
+		assert_eq!(status_without_host_return(&exec, "reviewer"), None);
+		let notices = exec
+			.work
+			.answer_request(&doc, "reviewer", "check-1", "Verified")
+			.unwrap();
+		assert_eq!(notices.len(), 1);
+		assert_eq!(notices[0].recipient.as_deref(), Some("reader"));
+		assert!(exec.work.held_by("reader"));
+		assert_eq!(status_without_host_return(&exec, "reader"), None);
+		assert_eq!(
+			status_without_host_return(&exec, "reviewer"),
+			Some(ItemParticipantStatus::Completed)
+		);
 	}
 
 	#[test]
