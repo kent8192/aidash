@@ -11516,32 +11516,59 @@ async fn task_layer_storage_migration_preserves_rows_adds_indexes_and_roundtrips
 		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 			.await
 			.unwrap();
-		sqlx::query(
-			"INSERT INTO execution_space_base_versions \
-			 (id, tenant, scratch_space_id, digest, manifest_bytes, is_current, created_at) \
-			 VALUES ($1, $2, $3, $4, 0, true, now())",
-		)
-		.bind(base_id)
-		.bind(tenant)
-		.bind(space)
-		.bind(format!("sha256:{}", "ab".repeat(32)))
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-		sqlx::query(
-			"INSERT INTO execution_task_layers \
-			 (id, tenant, scratch_space_id, task_id, task_generation, base_version_id, storage_bytes, last_active_at) \
-			 VALUES ($1, $2, $3, $4, 1, $5, $6, now())",
-		)
-		.bind(legacy_layer_id)
-		.bind(tenant)
-		.bind(space)
-		.bind(legacy_task_id)
-		.bind(base_id)
-		.bind(legacy_storage_bytes)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+		let base = Query::insert()
+			.into_table(Alias::new("execution_space_base_versions"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"scratch_space_id",
+					"digest",
+					"manifest_bytes",
+					"is_current",
+					"created_at",
+				]
+				.map(Alias::new),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				base_id.into(),
+				tenant.into(),
+				space.into(),
+				format!("sha256:{}", "ab".repeat(32)).into(),
+				0_i64.into(),
+				true.into(),
+				chrono::Utc::now().into(),
+			])
+			.to_string(PostgresQueryBuilder);
+		let layer = Query::insert()
+			.into_table(Alias::new("execution_task_layers"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"scratch_space_id",
+					"task_id",
+					"task_generation",
+					"base_version_id",
+					"storage_bytes",
+					"last_active_at",
+				]
+				.map(Alias::new),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				legacy_layer_id.into(),
+				tenant.into(),
+				space.into(),
+				legacy_task_id.into(),
+				1_i64.into(),
+				base_id.into(),
+				legacy_storage_bytes.into(),
+				chrono::Utc::now().into(),
+			])
+			.to_string(PostgresQueryBuilder);
+		for statement in [base, layer] {
+			sqlx::query(&statement).execute(&mut *tx).await.unwrap();
+		}
 		tx.commit().await.unwrap();
 	}
 
@@ -11579,13 +11606,16 @@ async fn task_layer_storage_migration_preserves_rows_adds_indexes_and_roundtrips
 		),
 		"generated logical migration state must match the registered TaskLayer schema"
 	);
-	let indexes: Vec<String> = sqlx::query_scalar(
-		"SELECT indexdef FROM pg_catalog.pg_indexes \
-		 WHERE schemaname = 'public' AND tablename = 'execution_task_layers'",
-	)
-	.fetch_all(&pool)
-	.await
-	.unwrap();
+	let index_query = Query::select()
+		.column("indexdef")
+		.from(("pg_catalog", "pg_indexes"))
+		.and_where(Expr::col("schemaname").eq("public"))
+		.and_where(Expr::col("tablename").eq(TaskLayer::table_name()))
+		.to_string(PostgresQueryBuilder);
+	let indexes: Vec<String> = sqlx::query_scalar(&index_query)
+		.fetch_all(&pool)
+		.await
+		.unwrap();
 	assert!(
 		indexes
 			.iter()
@@ -11724,70 +11754,63 @@ async fn task_layer_storage_migration_preserves_rows_adds_indexes_and_roundtrips
 		.await
 		.unwrap();
 
-	let remaining_columns: Vec<String> = sqlx::query_scalar(
-		"SELECT column_name::text FROM information_schema.columns \
-		 WHERE table_schema = 'public' AND table_name = 'execution_task_layers' \
-		 AND column_name IN (\
-		   'storage_ceiling_bytes','restore_bytes','storage_state',\
-		   'storage_pool','pending_bytes','storage_history','history_key'\
-		 )",
-	)
-	.fetch_all(&pool)
-	.await
-	.unwrap();
+	let expected = [
+		"history_key",
+		"pending_bytes",
+		"restore_bytes",
+		"storage_ceiling_bytes",
+		"storage_history",
+		"storage_pool",
+		"storage_state",
+	];
+	let column_query = Query::select()
+		.expr(Expr::col("column_name").cast_as(Alias::new("text")))
+		.from(("information_schema", "columns"))
+		.and_where(Expr::col("table_schema").eq("public"))
+		.and_where(Expr::col("table_name").eq(TaskLayer::table_name()))
+		.and_where(Expr::col("column_name").is_in(expected))
+		.order_by("column_name", reinhardt::query::Order::Asc)
+		.to_string(PostgresQueryBuilder);
+	let remaining_columns: Vec<String> = sqlx::query_scalar(&column_query)
+		.fetch_all(&pool)
+		.await
+		.unwrap();
 	assert!(
 		remaining_columns.is_empty(),
 		"rollback must drop all seven columns: {remaining_columns:?}"
 	);
-	let remaining_indexes: Vec<String> = sqlx::query_scalar(
-		"SELECT indexdef FROM pg_catalog.pg_indexes \
-		 WHERE schemaname = 'public' AND tablename = 'execution_task_layers' \
-		 AND (indexdef LIKE '%history_key%' OR indexdef LIKE '%storage_pool%')",
-	)
-	.fetch_all(&pool)
-	.await
-	.unwrap();
+	let remaining_indexes: Vec<String> = sqlx::query_scalar(&index_query)
+		.fetch_all(&pool)
+		.await
+		.unwrap();
 	assert!(
-		remaining_indexes.is_empty(),
+		remaining_indexes
+			.iter()
+			.all(|definition| !definition.contains("history_key")
+				&& !definition.contains("storage_pool")),
 		"rollback must drop storage_pool and history_key indexes: {remaining_indexes:?}"
 	);
 	{
 		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 			.await
 			.unwrap();
-		let kept_bytes: i64 =
-			sqlx::query_scalar("SELECT storage_bytes FROM execution_task_layers WHERE id = $1")
-				.bind(legacy_layer_id)
-				.fetch_one(&mut *tx)
-				.await
-				.unwrap();
+		let lookup = Query::select()
+			.column("storage_bytes")
+			.from(TaskLayer::table_name())
+			.and_where(Expr::col("id").eq(Expr::value(legacy_layer_id)))
+			.to_string(PostgresQueryBuilder);
+		let kept_bytes: i64 = sqlx::query_scalar(&lookup)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
 		assert_eq!(kept_bytes, legacy_storage_bytes);
 		tx.rollback().await.unwrap();
 	}
 
 	executor.apply_migrations(&[migration]).await.unwrap();
-	let restored_columns: Vec<String> = sqlx::query_scalar(
-		"SELECT column_name::text FROM information_schema.columns \
-		 WHERE table_schema = 'public' AND table_name = 'execution_task_layers' \
-		 AND column_name IN (\
-		   'storage_ceiling_bytes','restore_bytes','storage_state',\
-		   'storage_pool','pending_bytes','storage_history','history_key'\
-		 ) \
-		 ORDER BY column_name",
-	)
-	.fetch_all(&pool)
-	.await
-	.unwrap();
-	assert_eq!(
-		restored_columns,
-		[
-			"history_key",
-			"pending_bytes",
-			"restore_bytes",
-			"storage_ceiling_bytes",
-			"storage_history",
-			"storage_pool",
-			"storage_state",
-		]
-	);
+	let restored_columns: Vec<String> = sqlx::query_scalar(&column_query)
+		.fetch_all(&pool)
+		.await
+		.unwrap();
+	assert_eq!(restored_columns, expected);
 }
