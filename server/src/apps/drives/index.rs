@@ -1041,25 +1041,19 @@ pub(super) async fn search(
 		query.and_where(db::col("node").eq(Expr::value(node)));
 	}
 	let drives = db::rows::<db::Drive>(access.tx.as_mut(), &query).await?;
-	let embedding = {
-		// Name and path search remains available if no model is configured yet.
-		match config(access.tx.as_mut(), &tenant).await {
-			Ok((key, config)) => {
-				let mut lease = crate::semantic::service::Lease::Inherited(access);
-				let vector = crate::semantic::service::embed(
-					store,
-					&mut lease,
-					run.thread_id,
-					&config,
-					&input.query,
-					aidash_domain::generation::embedding::Origin::Query(Some(run.id)),
-				)
-				.await?;
-				Some((key, vector))
-			}
-			Err(Error::NotFound(_)) => None,
+	// Name and path search remains available when semantic search cannot run;
+	// the result says why (#1476).
+	let (embedding, semantic) = match config(access.tx.as_mut(), &tenant).await {
+		Ok((key, config)) => match query_vector(store, access, run, &config, &input.query).await {
+			Ok(vector) => (
+				Some((key, vector)),
+				serde_json::json!({"state": "available"}),
+			),
+			Err(Error::ProviderUnbound { .. }) => (None, unavailable("embedding_provider_unbound")),
 			Err(error) => return Err(error),
-		}
+		},
+		Err(Error::NotFound(_)) => (None, unavailable("embedding_not_configured")),
+		Err(error) => return Err(error),
 	};
 	let query_lower = input.query.to_lowercase();
 	let mut hits = Vec::new();
@@ -1136,7 +1130,46 @@ pub(super) async fn search(
 	});
 	hits.truncate(limit);
 	db::record_reads(access, run, hits.iter().map(|hit| hit.entry)).await?;
-	Ok(serde_json::json!({"matches": hits}))
+	Ok(serde_json::json!({"matches": hits, "semantic": semantic}))
+}
+
+async fn query_vector(
+	store: &Store,
+	access: &mut crate::authorization::access::Access,
+	run: &aidash_domain::Run,
+	config: &EmbeddingConfig,
+	query: &str,
+) -> Result<Vec<f32>> {
+	use crate::apps::identity::repositories::provider_credentials::pinned_credential_id;
+
+	// Embedding reserves a generated Agent's call allowance before provider I/O.
+	if let Some(provider) = &config.provider_credential
+		&& pinned_credential_id(
+			access.tx.as_mut(),
+			&access.identity.tenant,
+			run.id,
+			provider,
+		)
+		.await?
+		.is_none()
+	{
+		return Err(Error::ProviderUnbound {
+			provider: provider.clone(),
+		});
+	}
+	crate::semantic::service::embed(
+		store,
+		&mut crate::semantic::service::Lease::Inherited(access),
+		run.thread_id,
+		config,
+		query,
+		aidash_domain::generation::embedding::Origin::Query(Some(run.id)),
+	)
+	.await
+}
+
+fn unavailable(reason: &str) -> serde_json::Value {
+	serde_json::json!({"state": "unavailable", "reason": reason})
 }
 
 fn cosine(left: &[f32], right: &[f32]) -> Option<f32> {

@@ -7,6 +7,55 @@ use super::*;
 
 #[rstest::rstest]
 #[tokio::test]
+async fn file_read_opens_the_path_returned_by_drive_copy_in_the_same_run(#[future] pod: Pod) {
+	let p = pod.await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let bytes = b"Chapter one";
+	let upload = common::tus_upload(&p.app, &p.token, "book.txt", "text/plain", bytes).await;
+	let (status, body) = p
+		.post(
+			&format!("/api/nodes/{node}/drive/uploads"),
+			json!({"upload_id":upload,"path":"books/book.txt","base_version":"new","index":false}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let run = p.admit().await;
+	p.runner.script([call(
+		"drive_copy",
+		json!({
+			"drive":{"node":node,"path":"books/book.txt"},
+			"idempotency_key":Uuid::new_v4(),
+		}),
+	)]);
+	let harness = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+	let copy = participant_tool_result(&p, &harness, &run.agent_id, "drive_copy", 0).await;
+	assert_eq!(copy["status"], "completed", "{copy}");
+	assert_eq!(copy["path"], "shared/drive/books/book.txt");
+
+	p.runner.script([call(
+		"file_read",
+		json!({"path":copy["path"],"representation":"metadata"}),
+	)]);
+	let current = p.drive(run.id).await;
+
+	let results = tool_results(&current);
+	assert_eq!(result_of(&results, "drive_copy")["path"], copy["path"]);
+	let read = result_of(&results, "file_read");
+	assert_eq!(read["status"], "completed", "{read}");
+	assert_eq!(read["metadata"]["scratch_path"], copy["path"], "{read}");
+	assert_eq!(read["metadata"]["size"], bytes.len());
+	assert_eq!(
+		read["metadata"]["digest"],
+		aidash_server::capabilities::objects::digest(bytes)
+	);
+	assert_eq!(read["read"]["source"], "own_task_layer");
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn scratch_file_tools_read_and_search_through_the_runner(#[future] pod: Pod) {
 	// A write places the Task Layer that the model reads and searches.
 	let p = pod.await;

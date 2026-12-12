@@ -369,7 +369,7 @@ Omit `rounds` to run while true. The holder chooses continue until the exit cond
 
 Each Work Queue lists its `members` in `load_balancing`. A pass from outside to a member marks a queue entry, and a pass from a member to the outside marks a queue exit. Queues need both, must have disjoint members, and external work only crosses at those interfaces. Keep Boards wholly inside or outside a queue. A pass into a queue starts an item at the receiving entry. When the wave settles, the next Participant receives its manifest. An upstream Participant can also use `queue_enqueue` to request a separate wave and receive its manifest directly.
 
-Use a unique lowercase `queue` identifier of at most 64 characters. Give each queue a `why` and `completion_criteria`. An item's own completion criteria override the queue's. Optional `source` is `{"items":[...]}`, `{"manifest_path":"..."}`, or `{"glob":"..."}`. Optional `scaling` is `{"mode":"dynamic"}`. The host runs each item as a child Task under `/work/queues/<queue>/<item_id>/`. A person sets concurrency in the queue limit control.
+Use a unique lowercase `queue` identifier of at most 64 characters. Give each queue a `why` and `completion_criteria`. An item's own completion criteria override the queue's. Optional `source` is `{"items":[...]}`, `{"manifest_path":"..."}`, or `{"glob":"..."}`. Optional `scaling` is `{"mode":"dynamic"}`. The host runs each item as a child Task under `/work/queues/<queue>/<item_id>/`. A person sets concurrency in the queue limit control. Members work in their own Thread folders. Name a member's file in `source.manifest_path` or `source.glob` by its full path from `/work`, such as `threads/<member thread>/manifest.json`, or ask members to write to `shared/`.
 
 ```json
 {

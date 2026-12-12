@@ -62,6 +62,9 @@ pub async fn invoke_input(
 			// A Keyless endpoint the Deployment does not permit (ADR 0036) is
 			// refused, not unavailable.
 			Error::Forbidden => error,
+			// The Run holds no pin for this provider (#1476): a missing binding,
+			// not an outage, so callers can fall back without retrying.
+			Error::ProviderUnbound { .. } => error,
 			// Tenant access failures are admission/state failures, never a retryable
 			// provider outage. Preserve them without changing self-hosted diagnostics.
 			Error::Invalid(_) | Error::NotFound(_) | Error::Conflict(_)
