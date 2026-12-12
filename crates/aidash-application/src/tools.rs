@@ -208,6 +208,7 @@ async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 				.ok_or_else(|| Error::Invalid("invalid cursor".into()))
 		})
 		.transpose()?
+		.filter(|cursor| !cursor.trim().is_empty())
 		.unwrap_or("0")
 		.parse::<usize>()
 		.map_err(|_| Error::Invalid("invalid cursor".into()))?;
@@ -1141,16 +1142,9 @@ impl Builtin {
 					));
 				}
 				let prompt = required(&input, "prompt")?;
-				let request = if let Some(participant) = input.get("participant") {
+				let request = if let Some(participant) = named_participant(&input)? {
 					ctx.operations
-						.ask_participant(
-							participant.as_str().ok_or_else(|| {
-								Error::Invalid("Name a person Participant.".into())
-							})?,
-							kind,
-							prompt,
-							key,
-						)
+						.ask_participant(participant, kind, prompt, key)
 						.await?
 				} else {
 					ctx.operations.human_request(kind, prompt, key).await?
@@ -1546,6 +1540,18 @@ mod arguments;
 mod conductor;
 pub mod configurator;
 pub mod exposure;
+/// The person Participant a `human_request` names. `null` and a blank string
+/// count as omitted: strict structured outputs fill every optional property,
+/// so some models cannot leave `participant` out (#1482).
+fn named_participant(input: &Value) -> Result<Option<&str>> {
+	match input.get("participant") {
+		None | Some(Value::Null) => Ok(None),
+		Some(Value::String(participant)) if participant.trim().is_empty() => Ok(None),
+		Some(Value::String(participant)) => Ok(Some(participant)),
+		Some(_) => Err(Error::Invalid("Name a person Participant.".into())),
+	}
+}
+
 #[cfg(test)]
 mod tests;
 

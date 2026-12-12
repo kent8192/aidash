@@ -276,18 +276,20 @@ class TaskPods:
     def controller(self, binding):
         from execution_pod import ExecutionPodController
 
+        pods = self.runner.execution_pods
         key = allocation_key(binding)
         with self.controllers_lock:
-            if key not in self.controllers or self.controllers[key].backend.binding != binding:
+            controller = self.controllers.get(key)
+            if controller is None or controller.backend.binding != binding:
                 backend = TaskBackend(self.runner, binding, self.root / binding['pod_id'] / key)
-                config = dict(
-                    self.runner.execution_pods.config, claim_name='task-layer-' + binding['layer_id']
-                )
-                self.controllers[key] = ExecutionPodController(
-                    backend, config, admitted=self.runner.execution_pods.admitted
-                )
-            self.controllers[key].admitted = self.runner.execution_pods.admitted
-            return self.controllers[key]
+                config = dict(pods.config, claim_name='task-layer-' + binding['layer_id'])
+                controller = self.controllers[key] = ExecutionPodController(backend, config)
+            # A warm request can cache a controller before the image probe succeeds.
+            admitted = pods.admitted
+            if admitted:
+                controller.config['resolved_image_source'] = pods.config['resolved_image_source']
+            controller.admitted = admitted
+            return controller
 
     def observed_controllers(self):
         from execution_pod import ExecutionPodController
