@@ -1072,7 +1072,7 @@ async fn only_a_readable_playbook_in_an_approvers_review_exposes_the_full_docume
 	"id":"main","deliverable":"Report","completion_criteria":"Check the report.",
 	"required_byproducts":["report.txt"],
 	"topology":{"participants":[{"id":"worker","kind":"agent","ref":"writer","why":"Write."}],
-	"shape":{"one":"worker","why":"One writer."},"threads":[],"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"Only writer."}
+	"threads":[],"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"Only writer."}
 	}]});
 	let book = entry("playbook", "reports", config.clone());
 	let mut scope = Fixture::new(vec![book.clone()]);

@@ -1393,7 +1393,7 @@ pub async fn fixture_topology(f: &Federation, agent: &EntityRef) -> EntityRef {
 	let document = json!({
 		"participants":[{"id":"worker","agent":format!("{}@{}",agent.id,agent.version),
 			"why":"The fixture's one-Agent team"}],
-		"shape":{"one":"worker","why":"The fixture uses one Agent"},"threads":[],
+		"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"The one Agent is the whole team"
 	});
 	let team: aidash_domain::topology::Topology = serde_json::from_value(document).unwrap();

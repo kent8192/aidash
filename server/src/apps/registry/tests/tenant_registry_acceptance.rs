@@ -102,7 +102,7 @@ async fn credential(fixture: &EndpointFixture, tenant: &str, subject: &str) -> A
 fn topology(agent: &str) -> Value {
 	let team: aidash_domain::topology::Topology = serde_json::from_value(json!({
 		"participants":[{"id":"worker","agent":agent,"why":"the acceptance test"}],
-		"shape":{"one":"worker","why":"the acceptance test"},"threads":[],
+		"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"the acceptance test"
 	}))
 	.unwrap();
@@ -1848,7 +1848,7 @@ fn one_task_playbook(seat: Value) -> Value {
 			"completion_criteria": "The summary cites every claim.",
 			"topology": {
 				"participants": [seat],
-				"shape": {"one": "worker", "why": "One Agent writes the summary."},
+
 				"threads": [],
 				"entry_points": ["worker"],
 				"exit_points": ["worker"],

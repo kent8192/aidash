@@ -3871,7 +3871,7 @@ fn one_seat_playbook() -> Entry {
 			"id":"write","deliverable":"One Skill.","completion_criteria":"The Skill passes the check.",
 			"topology":{
 				"participants":[{"id":"writer","kind":"agent","ref":"writer@1.0.0","why":"Writes the Skill."}],
-				"shape":{"one":"writer","why":"One writer."},"threads":[],
+				"threads":[],
 				"entry_points":["writer"],"exit_points":["writer"],
 				"why_entry_exit":"The writer returns the Skill."
 			}}]}}),
@@ -3916,7 +3916,7 @@ async fn a_playbook_publication_refusal_carries_the_seat_violation(
 	topology["participants"].as_array_mut().unwrap().push(
 		json!({"id":"reviewer","kind":"person","ref":"requester","why":"Reviews the Skill."}),
 	);
-	topology["shape"] = json!({"star":{"hub":"writer","spokes":["reviewer"]},"why":"The reviewer reads the Skill."});
+
 	topology["threads"] = json!([{"id":"review","participants":["reviewer","writer"],"writers":["reviewer","writer"],"ask":[],"pass":[],"why":"Review the Skill."}]);
 	let tenant = aidash_domain::tenancy::TenantName::new("a").unwrap();
 	f.registry.register(&tenant, entry).await.unwrap();

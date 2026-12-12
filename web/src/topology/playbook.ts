@@ -3,13 +3,7 @@
 // its own team written as seats. This module is pure: it parses, checks, and
 // turns seats into placeholders so the existing Topology checks can run.
 import { checkDocument } from "./edit-model.ts";
-import type {
-  LoadBalancing,
-  Link,
-  Shape,
-  Topology,
-  Member,
-} from "./document.ts";
+import type { LoadBalancing, Link, Topology, Member } from "./document.ts";
 
 export const MAX_DOCUMENT_BYTES = 1024 * 1024;
 export const DESCRIPTION_MAX = 4000;
@@ -45,7 +39,6 @@ export type Seat = {
 /** A Task's team: seats in place of Participants, the rest as a Topology. */
 export type PlaybookTopology = {
   participants: Seat[];
-  shape: Shape;
   threads: Link[];
   entry_points: string[];
   exit_points: string[];
@@ -144,7 +137,6 @@ function editableTopology(value: unknown): PlaybookTopology | null {
     .filter((seat): seat is Seat => seat !== null);
   return {
     participants: seats,
-    shape: (record(value.shape) ? value.shape : { one: "", why: "" }) as Shape,
     threads: list(value.threads) as Link[],
     entry_points: list(value.entry_points).filter(
       (id): id is string => typeof id === "string",
@@ -303,7 +295,6 @@ export function playbookTopology(task: PlaybookTask): Topology {
   if (!team)
     return {
       participants: [],
-      shape: { one: "", why: "" },
       threads: [],
       entry_points: [],
       exit_points: [],
@@ -311,7 +302,6 @@ export function playbookTopology(task: PlaybookTask): Topology {
     };
   return {
     participants: team.participants.map(placeholderMember),
-    shape: team.shape,
     threads: team.threads,
     entry_points: team.entry_points,
     exit_points: team.exit_points,
@@ -631,6 +621,7 @@ function invalidUploadPath(
     }
     const team = task.topology;
     if (!record(team)) return path + "/topology";
+    if ("shape" in team) return path + "/topology/shape";
     const invalid =
       invalidList(
         team.entry_points,
@@ -877,7 +868,6 @@ export function emptyTask(id: string): PlaybookTask {
     topology: {
       participants: [{ id: "worker", kind: "any", why: "" }],
       threads: [],
-      shape: { one: "worker", why: "" },
       entry_points: ["worker"],
       exit_points: ["worker"],
       why_entry_exit: "",

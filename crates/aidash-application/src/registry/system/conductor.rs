@@ -4,7 +4,7 @@ use aidash_domain::registry::{
 	bindings::{QualifiedRef, builtin_agents},
 };
 pub use aidash_domain::tool::conductor::{
-	ID, INTAKE_VERSION, QUEUE_VERSION, TOPOLOGY_VERSION, VERSION,
+	ID, INTAKE_VERSION, QUEUE_SIZING_VERSION, THREADS_VERSION, TOPOLOGY_VERSION, VERSION,
 };
 use aidash_domain::{
 	exposure::ExposurePolicy,
@@ -21,8 +21,10 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	let guide_text = include_str!("conducting-guide.md");
 	let intake = aidash_domain::tool::conductor::is_intake_version(version);
 	let mut instructions = if version == VERSION {
+		include_str!("conducting-guide-0.1.7.txt").to_owned()
+	} else if version == THREADS_VERSION {
 		include_str!("conducting-guide-0.1.6.txt").to_owned()
-	} else if version == QUEUE_VERSION {
+	} else if version == QUEUE_SIZING_VERSION {
 		include_str!("conducting-guide-0.1.5.txt").to_owned()
 	} else if version == INTAKE_VERSION {
 		include_str!("conducting-guide-0.1.4.txt").to_owned()
@@ -61,7 +63,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	} else {
 		guide_text.to_owned()
 	};
-	if intake {
+	if matches!(version, INTAKE_VERSION | QUEUE_SIZING_VERSION) {
 		instructions.push_str(include_str!("conducting-request-research.md"));
 	}
 	let guide = json!({"id":GUIDE,"kind":"skill","version":version,
@@ -77,7 +79,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
 			// Keep the schema-bearing tools eager and leave room for a
 			// discoverable tool beside the Conductor's initial tool set.
-			schema_bytes: if version == VERSION {
+			schema_bytes: if matches!(version, VERSION | THREADS_VERSION) {
 				54_000
 			} else {
 				aidash_domain::exposure::DeferredBudgets::default().schema_bytes
@@ -159,7 +161,7 @@ mod tests {
 	#[test]
 	fn the_intake_version_keeps_its_own_guide_and_the_same_tools() {
 		let [current_guide, current] =
-			definitions_for_version("aidash://test", QUEUE_VERSION).unwrap();
+			definitions_for_version("aidash://test", QUEUE_SIZING_VERSION).unwrap();
 		let [intake_guide, mut intake] =
 			definitions_for_version("aidash://test", INTAKE_VERSION).unwrap();
 		assert_eq!(
@@ -180,12 +182,13 @@ mod tests {
 	#[test]
 	fn page_reading_is_deferred_and_the_existing_guide_stays_resident() {
 		let [guide, agent] = definitions("aidash://test").unwrap();
+		let text = guide.config["instructions"].as_str().unwrap();
+		assert_eq!(text, include_str!("conducting-guide-0.1.7.txt"));
+		assert!(text.contains("### How to write each example with Threads"));
 		assert_eq!(
-			guide.config["instructions"]
-				.as_str()
-				.unwrap()
-				.strip_suffix(include_str!("conducting-request-research.md")),
-			Some(include_str!("conducting-guide-0.1.6.txt"))
+			text.matches("| Task | Example structure and Participant count | Why it fits |")
+				.count(),
+			2
 		);
 		assert_eq!(agent.config["exposure"]["version"], "deferred@1");
 		assert_eq!(agent.config["bindings"][0]["exposure"], "eager");
@@ -263,16 +266,20 @@ mod tests {
 
 	#[test]
 	fn the_conducting_guide_thread_example_validates() {
-		let example = include_str!("conducting-thread-example.md")
-			.split_once("```json\n")
-			.unwrap()
-			.1
-			.split_once("\n```")
-			.unwrap()
-			.0;
-		let doc = aidash_domain::topology::parse(example, &aidash_domain::topology::STAGE_TWO)
-			.expect("the documented chain must match its expanded threads");
-		assert_eq!(doc.threads[0].id, "draft-review");
+		let examples: Vec<_> = include_str!("conducting-guide-0.1.7.txt")
+			.split("```json\n")
+			.skip(1)
+			.map(|block| block.split_once("\n```").unwrap().0)
+			.collect();
+		assert_eq!(examples.len(), 4);
+		for example in examples {
+			let team =
+				aidash_domain::topology::parse(example, &aidash_domain::topology::ALL_PARTICIPANTS)
+					.unwrap_or_else(|errors| panic!("{example}: {errors:?}"));
+			for seat in team.participants {
+				assert_eq!(seat.model(), Some("approved-model@1.0.0"));
+			}
+		}
 	}
 
 	#[test]
@@ -282,6 +289,14 @@ mod tests {
 		let [planning, planning_agent] = definitions_for_version(node, PLANNING_VERSION).unwrap();
 		let [handoff, handoff_agent] = definitions_for_version(node, HANDOFF_VERSION).unwrap();
 		let [revised, revised_agent] = definitions_for_version(node, TOPOLOGY_VERSION).unwrap();
+		let [sizing, sizing_agent] = definitions_for_version(node, QUEUE_SIZING_VERSION).unwrap();
+		assert_eq!(
+			sizing.config["instructions"].as_str().unwrap(),
+			concat!(
+				include_str!("conducting-guide-0.1.5.txt"),
+				include_str!("conducting-request-research.md")
+			)
+		);
 		let [current, current_agent] = definitions(node).unwrap();
 		assert_eq!(
 			previous.config["instructions"],
@@ -317,6 +332,7 @@ mod tests {
 			(planning, planning_agent),
 			(handoff, handoff_agent),
 			(revised, revised_agent),
+			(sizing, sizing_agent),
 			(current, current_agent),
 		] {
 			assert_eq!(

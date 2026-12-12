@@ -13,6 +13,7 @@ import {
   isBuiltinAgent,
   missingAgents,
   openSeats,
+  playbookTopology,
   playbookViolations,
   agentMissingRows,
   readPlaybookFile,
@@ -33,7 +34,6 @@ const team = () => ({
       why: "Independent check",
     },
   ],
-  shape: { chain: ["writer", "checker"], why: "Check after writing" },
   threads: [
     {
       id: "handover",
@@ -251,6 +251,7 @@ test("a queue source and a person's concurrency limit are refused", () => {
   playbook.tasks[0].topology.load_balancing = [
     {
       queue: "books",
+      members: ["writer"],
       source: { items: ["one"] },
       scaling: { mode: "dynamic", max_concurrency: 4, why_limit: "Cost" },
       completion_criteria: "Every book is done",
@@ -263,7 +264,28 @@ test("a queue source and a person's concurrency limit are refused", () => {
   assert.ok(found.some((v) => v.path.endsWith("/why_limit")));
 });
 
-test("a bad team shape is reported under its Task", () => {
+test("the Graph View keeps the written Back Pass and Work Queue members", () => {
+  const config = base();
+  const team = config.tasks[0].topology;
+  const thread = team.threads[0];
+  thread.pass.push(["checker", "writer"]);
+  thread.back = [{ pair: ["checker", "writer"], rounds: 2 }];
+  team.load_balancing = [
+    {
+      queue: "books",
+      members: ["writer"],
+      why: "One per book",
+      completion_criteria: "A Skill",
+    },
+  ];
+  const doc = decodePlaybook(JSON.stringify(config));
+  const graph = playbookTopology(doc.tasks[0]);
+  assert.deepEqual(graph.threads[0].back, thread.back);
+  assert.deepEqual(graph.load_balancing[0].members, ["writer"]);
+  assert.ok(!("shape" in graph));
+});
+
+test("a bad Entry Point is reported under its Task", () => {
   const playbook = base();
   playbook.tasks[0].topology.entry_points = ["missing"];
   const found = playbookViolations(playbook);
@@ -466,6 +488,12 @@ test("a pretty export round trips at the compact config byte limit", () => {
 test("review and import reject fields that an editable draft would drop", () => {
   for (const [edit, path] of [
     [(config) => config.inputs.push(null), "/inputs/1"],
+    [
+      (config) => {
+        config.tasks[0].topology.shape = { one: "writer" };
+      },
+      "/tasks/write/topology/shape",
+    ],
     [
       (config) => {
         config.goal_example = 7;

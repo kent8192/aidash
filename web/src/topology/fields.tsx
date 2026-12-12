@@ -2,7 +2,11 @@ import { useState } from "react";
 import { useI18n } from "../ui";
 import {
   memberKind,
-  roundsOf,
+  backFor,
+  effectiveControl,
+  pairKey,
+  type BackPass,
+  type LoopControl,
   type LoadBalancing,
   type Topology,
   type Member,
@@ -10,6 +14,8 @@ import {
   type Pair,
   type Wake,
 } from "./document";
+import { connectThread } from "./edit-model";
+import { TopologyGraph } from "./graph";
 import {
   HARNESSES,
   INSTRUCTION_MAX,
@@ -60,38 +66,141 @@ export function TextField({
     </label>
   );
 }
+function BackPassFields({
+  pair,
+  back,
+  change,
+  maxRounds,
+}: {
+  pair: Pair;
+  back?: BackPass;
+  change: (next?: BackPass) => void;
+  maxRounds?: number;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="grid gap-1">
+      <label>
+        <input
+          type="checkbox"
+          checked={!!back}
+          onChange={(event) =>
+            change(event.target.checked ? { pair, rounds: 1 } : undefined)
+          }
+        />{" "}
+        {t("topBackPass")}
+      </label>
+      {back && (
+        <div className="flex flex-wrap gap-2">
+          <label>
+            {t("topBackRounds")}
+            <input
+              key={String(back.rounds)}
+              className={inputStyle}
+              type="number"
+              min={1}
+              max={maxRounds}
+              step={1}
+              placeholder={t("topUnbounded")}
+              defaultValue={back.rounds ?? ""}
+              onBlur={(event) => {
+                const field = event.currentTarget;
+                if (field.validity.badInput) return;
+                const rounds =
+                  field.value === "" ? undefined : field.valueAsNumber;
+                if (rounds === (back.rounds ?? undefined)) return;
+                change({
+                  ...back,
+                  rounds,
+                  control:
+                    rounds === undefined
+                      ? "break_continue"
+                      : (back.control ?? undefined),
+                });
+              }}
+            />
+          </label>
+          <label>
+            {t("topLoopControl")}
+            <select
+              className={inputStyle}
+              value={
+                back.rounds == null ? "break_continue" : effectiveControl(back)
+              }
+              disabled={back.rounds == null}
+              onChange={(event) =>
+                change({ ...back, control: event.target.value as LoopControl })
+              }
+            >
+              <option value="fixed">{t("topFixed")}</option>
+              <option value="break_continue">{t("topBreakContinue")}</option>
+            </select>
+          </label>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function Traffic({
   kind,
-  pairs,
-  ids,
-  change,
+  thread,
+  save,
+  maxRounds,
 }: {
   kind: "ask" | "pass";
-  pairs: Pair[];
-  ids: string[];
-  change: (pairs: Pair[]) => void;
+  thread: Link;
+  save: (thread: Link) => void;
+  maxRounds?: number;
 }) {
   const { t } = useI18n();
   const [from, setFrom] = useState(""),
     [to, setTo] = useState("");
+  const pairs = thread[kind];
+  const ids = thread.participants;
   const options = ids.map((id) => <option key={id}>{id}</option>);
+  const traffic = t(kind === "ask" ? "topAsk" : "topPass");
+  const withoutBack = (pair: Pair) =>
+    (thread.back ?? []).filter((b) => pairKey(b.pair) !== pairKey(pair));
   return (
     <fieldset className="space-y-1">
-      <legend>{kind}</legend>
-      {pairs.map(([a, b], i) => (
-        <div key={i}>
-          {a} → {b}{" "}
+      <legend>{traffic}</legend>
+      {pairs.map((pair, i) => (
+        <fieldset key={pairKey(pair) + i} className="rounded border p-2">
+          <legend>{pair.join(" → ")}</legend>
+          {kind === "pass" && (
+            <BackPassFields
+              pair={pair}
+              back={backFor(thread, pair)}
+              maxRounds={maxRounds}
+              change={(next) => {
+                const back = withoutBack(pair);
+                if (next) back.push(next);
+                save({ ...thread, back: back.length ? back : undefined });
+              }}
+            />
+          )}
           <button
             type="button"
-            onClick={() => change(pairs.filter((_, j) => j !== i))}
+            onClick={() => {
+              const next = {
+                ...thread,
+                [kind]: pairs.filter((_, j) => j !== i),
+              };
+              if (kind === "pass") {
+                const back = withoutBack(pair);
+                next.back = back.length ? back : undefined;
+              }
+              save(next);
+            }}
           >
             {t("remove")}
           </button>
-        </div>
+        </fieldset>
       ))}
       <div className="flex gap-1">
         <select
-          aria-label={kind + " · " + t("topFrom")}
+          aria-label={traffic + " · " + t("topFrom")}
           value={from}
           onChange={(e) => setFrom(e.target.value)}
         >
@@ -100,7 +209,7 @@ export function Traffic({
         </select>
         →
         <select
-          aria-label={kind + " · " + t("topTo")}
+          aria-label={traffic + " · " + t("topTo")}
           value={to}
           onChange={(e) => setTo(e.target.value)}
         >
@@ -114,7 +223,7 @@ export function Traffic({
             !ids.includes(to) ||
             pairs.some(([a, b]) => a === from && b === to)
           }
-          onClick={() => change([...pairs, [from, to]])}
+          onClick={() => save({ ...thread, [kind]: [...pairs, [from, to]] })}
         >
           {t("add")}
         </button>
@@ -407,7 +516,7 @@ export function StructureFields({
   const seat = seats?.find((el) => el.id === p?.id);
   const seatMode = Boolean(seat && changeSeat);
   const ids = doc.participants.map((el) => el.id);
-  const rounds = roundsOf(doc.shape);
+  const hasBack = doc.threads.some((thread) => thread.back?.length);
   const trimmedId = newId.trim();
   const available =
     !!trimmedId &&
@@ -442,6 +551,7 @@ export function StructureFields({
           ...(doc.load_balancing ?? []),
           {
             queue: trimmedId,
+            members: [],
             scaling: { mode: "dynamic" },
             completion_criteria: "",
             why: "",
@@ -501,6 +611,28 @@ export function StructureFields({
     <details className="rounded border p-2">
       <summary>{t("topStructure")}</summary>
       <div className="grid gap-2 py-2">
+        <p className="text-xs text-muted-foreground">{t("topDrawThread")}</p>
+        <TopologyGraph
+          doc={doc}
+          selectMember={(id) => choose("p/" + id)}
+          selectThread={(id) => choose("t/" + id)}
+          queueBadge={(queue) => (
+            <button
+              type="button"
+              className="rounded border bg-surface px-1.5 text-xs"
+              onClick={() => choose("q/" + queue)}
+            >
+              {t("workQueue")} · {queue}
+            </button>
+          )}
+          connect={(member, target) => {
+            const result = connectThread(doc, member, target);
+            if (result) {
+              change(result.doc);
+              choose("t/" + result.id);
+            }
+          }}
+        />
         <label>
           {t("topUnit")}
           <select
@@ -591,9 +723,9 @@ export function StructureFields({
               <Traffic
                 key={l.id + kind}
                 kind={kind}
-                pairs={l[kind]}
-                ids={l.participants}
-                change={(v) => saveThread({ ...l, [kind]: v })}
+                thread={l}
+                save={saveThread}
+                maxRounds={maxRounds}
               />
             ))}
             <label>
@@ -601,7 +733,9 @@ export function StructureFields({
               <select
                 className={inputStyle}
                 value={
-                  typeof l.wake === "object" ? "moderator" : (l.wake ?? "")
+                  l.wake && typeof l.wake === "object"
+                    ? "moderator"
+                    : (l.wake ?? "")
                 }
                 onChange={(e) => {
                   const v = e.target.value;
@@ -621,7 +755,7 @@ export function StructureFields({
                 ))}
               </select>
             </label>
-            {typeof l.wake === "object" && (
+            {l.wake && typeof l.wake === "object" && (
               <TextField
                 label={t("topModerator")}
                 value={l.wake.moderator}
@@ -630,7 +764,7 @@ export function StructureFields({
             )}
           </>
         )}
-        {rounds.length > 0 && (
+        {hasBack && (
           <p className="text-xs text-muted-foreground">
             {t("topRoundsPersonOnly")}
             {maxRounds !== undefined ? ` · ${maxRounds}` : ""}
@@ -645,6 +779,12 @@ export function StructureFields({
                 saveLoadBalancing({ ...q, queue });
                 choose("q/" + queue);
               }}
+            />
+            <Names
+              label={t("topMembers")}
+              values={q.members}
+              ids={ids}
+              change={(members) => saveLoadBalancing({ ...q, members })}
             />
             <TextField
               label={t("topCompletionCriteria")}

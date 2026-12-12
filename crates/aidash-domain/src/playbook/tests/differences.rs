@@ -3,10 +3,10 @@ use super::*;
 use crate::playbook::DepartureReport;
 use crate::playbook::departures as compare;
 use crate::registry::EntityRef;
-use crate::topology::Participant;
 use crate::topology::task_plan::{
 	ActivePlan, Confirmation, Execution, PlanEntry, PlannedTask, TaskDependency, TaskPlan,
 };
+use crate::topology::{Participant, Topology};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -354,19 +354,23 @@ fn another_kind_replaces_a_recommended_seat() {
 	);
 }
 
-#[test]
-fn a_changed_shape_thread_or_point_is_a_structural_change() {
-	let playbook = decode(&full_playbook());
+#[rstest::rstest]
+#[case::entry_point(|team: &mut Topology| team.entry_points = vec!["checker".into()])]
+#[case::back_pass(|team: &mut Topology| team.threads[0].back[0].rounds = Some(4))]
+#[case::queue_members(|team: &mut Topology| team.load_balancing[0].members.push("checker".into()))]
+fn a_changed_team_structure_is_a_departure(#[case] change: fn(&mut Topology)) {
+	let mut value = full_playbook();
+	let team = &mut value["tasks"][0]["topology"];
+	team["threads"][0]["pass"] = json!([["writer", "checker"], ["checker", "writer"]]);
+	team["threads"][0]["back"] = json!([{"pair":["checker","writer"],"rounds":2}]);
+	team["load_balancing"] = json!([{
+		"queue":"books","members":["writer"],"completion_criteria":"Each book has a Skill.",
+		"why":"One item per book."
+	}]);
+	let playbook = decode(&value);
 	let mut active = active_plan(&playbook.task_plan().expect("a full Playbook"));
-	active
-		.entries
-		.get_mut("write")
-		.unwrap()
-		.task
-		.topology
-		.as_mut()
-		.unwrap()
-		.entry_points = vec!["checker".into()];
+	let task = &mut active.entries.get_mut("write").unwrap().task;
+	change(task.topology.as_mut().unwrap());
 	let report = compare(
 		&[(reference(), playbook)],
 		&active,

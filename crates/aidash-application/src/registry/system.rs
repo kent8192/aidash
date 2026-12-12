@@ -32,7 +32,8 @@ pub fn install_subjects(
 		aidash_domain::identity::tenant_administration::default_agent_groups(bundle);
 	for (agent, version) in [
 		(conductor::ID, conductor::VERSION),
-		(conductor::ID, conductor::QUEUE_VERSION),
+		(conductor::ID, conductor::THREADS_VERSION),
+		(conductor::ID, conductor::QUEUE_SIZING_VERSION),
 		(conductor::ID, conductor::INTAKE_VERSION),
 		(conductor::ID, conductor::TOPOLOGY_VERSION),
 	]
@@ -627,11 +628,15 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 	declared.extend(conductor::definitions(node)?);
 	declared.extend(conductor::definitions_for_version(
 		node,
+		conductor::QUEUE_SIZING_VERSION,
+	)?);
+	declared.extend(conductor::definitions_for_version(
+		node,
 		conductor::TOPOLOGY_VERSION,
 	)?);
 	declared.extend(conductor::definitions_for_version(
 		node,
-		conductor::QUEUE_VERSION,
+		conductor::THREADS_VERSION,
 	)?);
 	declared.extend(conductor::definitions_for_version(
 		node,
@@ -816,7 +821,11 @@ pub async fn seed(
 		.chain(conductor::definitions(node)?)
 		.chain(conductor::definitions_for_version(
 			node,
-			conductor::QUEUE_VERSION,
+			conductor::THREADS_VERSION,
+		)?)
+		.chain(conductor::definitions_for_version(
+			node,
+			conductor::QUEUE_SIZING_VERSION,
 		)?)
 		.chain(conductor::definitions_for_version(
 			node,

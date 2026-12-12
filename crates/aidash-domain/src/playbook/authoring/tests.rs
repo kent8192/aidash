@@ -8,7 +8,6 @@ fn task(id: &str) -> Value {
 		"required_byproducts":["private-report.pdf"],
 		"topology":{
 			"participants":[{"id":"worker","agent":"research@1.0.0","why":"Old seat text"}],
-			"shape":{"one":"worker","why":"Old shape text"},
 			"threads":[],"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"Old handoff text"
 		}
 	})
@@ -27,7 +26,7 @@ fn playbook_draft_structure_keeps_the_graph_and_drops_private_execution_data() {
 	let mut first = task("a");
 	first["topology"]["participants"][0]["model"] = json!("private-model@1.0.0");
 	first["topology"]["load_balancing"] = json!([{
-		"queue":"review", "source":{"items":["Private queue item"]},
+		"queue":"review", "members":["worker"], "source":{"items":["Private queue item"]},
 		"completion_criteria":"Private queue criteria", "why":"Private queue reason"
 	}]);
 	first["topology"]["participants"]
@@ -69,7 +68,6 @@ fn playbook_draft_structure_keeps_the_graph_and_drops_private_execution_data() {
 		"private-report.pdf",
 		"Private queue",
 		"Old seat text",
-		"Old shape text",
 		"Old handoff text",
 		"specific figures",
 	] {

@@ -633,10 +633,7 @@ async fn card(
 		title: row.title,
 		conducted: row.conducted,
 		from_another_node: row.from_another_node,
-		shape: team
-			.as_ref()
-			.map(|t| t.document.shape.operator().name().to_owned()),
-		why: team.as_ref().map(|t| t.document.shape.why().to_owned()),
+		why: team.as_ref().map(|t| t.document.why_entry_exit.clone()),
 		participant_count: team
 			.as_ref()
 			.map(|t| u32::try_from(t.document.participants.len()).unwrap_or(u32::MAX)),

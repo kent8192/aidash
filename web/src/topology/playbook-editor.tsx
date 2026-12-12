@@ -110,7 +110,6 @@ function TeamEditor({
         );
         update({
           participants: team.participants.filter((seat) => kept.has(seat.id)),
-          shape: next.shape,
           threads: next.threads,
           entry_points: next.entry_points,
           exit_points: next.exit_points,

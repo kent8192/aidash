@@ -20,12 +20,11 @@ fn open_seat(id: &str, kind: &str, description: &str) -> Value {
 	})
 }
 
-/// A team of one seat, with the `one` shape and no Thread.
+/// A team of one seat, with no Thread.
 fn solo(seat: Value) -> Value {
 	let id = seat["id"].as_str().expect("a seat id").to_owned();
 	json!({
 		"participants": [seat],
-		"shape": {"one": id, "why": "One seat does the work."},
 		"threads": [],
 		"entry_points": [id],
 		"exit_points": [id],
@@ -33,7 +32,7 @@ fn solo(seat: Value) -> Value {
 	})
 }
 
-/// A team whose seats pass work down a chain, with the Thread the shape derives.
+/// A team whose seats pass work down a chain, through a shared Thread.
 fn chain(seats: Vec<Value>, order: &[&str]) -> Value {
 	let pass: Vec<Value> = order
 		.windows(2)
@@ -41,7 +40,6 @@ fn chain(seats: Vec<Value>, order: &[&str]) -> Value {
 		.collect();
 	json!({
 		"participants": seats,
-		"shape": {"chain": order, "why": "Each seat checks the work after the one before it."},
 		"threads": [{
 			"id": "handoff",
 			"participants": order,
@@ -174,7 +172,6 @@ fn contract_example() -> Value {
 							"why": "An independent check before the result returns."
 						}
 					],
-					"shape": {"chain": ["writer", "checker"], "why": "Each Skill is checked after it is written."},
 					"threads": [],
 					"entry_points": ["writer"],
 					"exit_points": ["checker"],
@@ -241,13 +238,12 @@ fn the_contract_example_decodes_and_keeps_what_it_says() {
 	);
 	assert!(playbook.seat_instructions("themes").is_empty());
 	assert!(playbook.seat_instructions("no-such-task").is_empty());
-	// The example writes no Thread for its chain, so the existing checks name
-	// the Thread it must add. That is a team rule, not a decode failure.
+	// Without a Thread from the writer, no work can reach the checker.
 	let violations = playbook.violations();
 	assert!(
 		violations
 			.iter()
-			.any(|violation| violation.code == "missing_thread"
+			.any(|violation| violation.code == "unreachable"
 				&& violation.path.starts_with("/tasks/write/topology"))
 	);
 	lacks(&violations, "unknown_participant");
@@ -553,7 +549,6 @@ fn a_duplicate_seat_id_is_reported_at_the_seat() {
 			agent_seat("worker", "a@1"),
 			agent_seat("worker", "b@1")
 		],
-		"shape": {"one": "worker", "why": "One seat does the work."},
 		"threads": [],
 		"entry_points": ["worker"],
 		"exit_points": ["worker"],
@@ -601,7 +596,7 @@ fn a_seat_cannot_name_a_secret() {
 }
 
 #[test]
-fn a_bad_team_shape_is_reported_under_its_task() {
+fn a_bad_thread_is_reported_under_its_task() {
 	let mut value = playbook(vec![task(
 		"write",
 		chain(
@@ -621,7 +616,7 @@ fn a_bad_team_shape_is_reported_under_its_task() {
 		&violations,
 		Rule::Form,
 		"unknown_participant",
-		"/tasks/write/topology/shape/chain/2",
+		"/tasks/write/topology/threads/0/participants/2",
 	);
 }
 
@@ -685,7 +680,7 @@ fn a_producer_must_name_a_task_and_dependencies_form_no_cycle() {
 fn a_playbook_declares_no_work_queue_source_and_no_concurrency_ceiling() {
 	let mut value = one_task();
 	value["tasks"][0]["topology"]["load_balancing"] = json!([{
-		"queue": "books",
+		"queue": "books", "members": ["worker"],
 		"source": {"items": ["one-book"]},
 		"scaling": {"mode": "dynamic", "max_concurrency": 4, "why_limit": "A person set this."},
 		"completion_criteria": "Each book becomes a Skill.",

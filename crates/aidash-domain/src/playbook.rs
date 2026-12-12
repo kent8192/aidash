@@ -126,7 +126,7 @@ pub enum Harness {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Seat {
-	/// Identifies the seat inside its Task's team; the team's shape and Threads
+	/// Identifies the seat inside its Task's team; the team's Threads
 	/// name it exactly as a Participant `id` is named today.
 	pub id: String,
 	/// What may sit here. `any` is an Open Seat that accepts an Agent or an

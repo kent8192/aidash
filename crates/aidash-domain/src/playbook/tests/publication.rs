@@ -25,10 +25,9 @@ fn publication_starts_from_the_document_rules() {
 	let violations = decode(&value).publication_violations(|_| false, &[]);
 	assert!(codes(&violations).contains(&"description_length"));
 
-	// Check 2: every Task's team passes the shape validation.
+	// Check 2: every Task's team passes Topology validation.
 	let mut value = one_task();
-	value["tasks"][0]["topology"]["shape"] =
-		json!({"chain": ["worker", "ghost"], "why": "A chain."});
+	value["tasks"][0]["topology"]["exit_points"] = json!(["ghost"]);
 	let violations = decode(&value).publication_violations(|_| false, &[]);
 	assert!(
 		violations
@@ -61,8 +60,7 @@ fn a_person_or_node_seat_must_be_an_open_seat() {
 				"why": "A person or peer Node approves."
 			}
 		]);
-		value["tasks"][0]["topology"]["shape"] =
-			json!({"chain": ["worker", "approver"], "why": "The result needs approval."});
+
 		value["tasks"][0]["topology"]["entry_points"] = json!(["worker"]);
 		value["tasks"][0]["topology"]["exit_points"] = json!(["approver"]);
 		value["tasks"][0]["topology"]["threads"] = json!([{
@@ -133,8 +131,7 @@ fn an_external_agent_an_open_seat_and_a_built_in_add_no_dependency() {
 			"why": "The requester fills this seat."
 		}
 	]);
-	value["tasks"][0]["topology"]["shape"] =
-		json!({"chain": ["external", "open"], "why": "An External Agent hands work on."});
+
 	value["tasks"][0]["topology"]["entry_points"] = json!(["external"]);
 	value["tasks"][0]["topology"]["exit_points"] = json!(["open"]);
 	value["tasks"][0]["topology"]["threads"] = json!([{
@@ -164,7 +161,7 @@ fn an_external_agent_an_open_seat_and_a_built_in_add_no_dependency() {
 fn a_published_playbook_declares_no_queue_source_and_no_concurrency_ceiling() {
 	let mut value = one_task();
 	value["tasks"][0]["topology"]["load_balancing"] = json!([{
-		"queue": "books",
+		"queue": "books", "members": ["worker"],
 		"source": {"items": ["one-book"]},
 		"scaling": {"mode": "dynamic", "max_concurrency": 4},
 		"completion_criteria": "Each book becomes a Skill.",

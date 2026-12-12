@@ -109,7 +109,6 @@ fn one_worker() -> Option<Topology> {
 	Some(
 		serde_json::from_value(json!({
 			"participants": [{"id": "author", "agent": "writer@1", "why": "Author"}],
-			"shape": {"one": "author", "why": "Solo"},
 			"threads": [],
 			"entry_points": ["author"],
 			"exit_points": ["author"],
@@ -262,5 +261,46 @@ fn duty_setup_states_a_condition_and_exact_payload_matches() {
 	assert_eq!(
 		validate(&TaskPlan { tasks: vec![setup] })[0].code,
 		"invalid_duty_observation"
+	);
+}
+
+#[test]
+fn legacy_topologies_identify_the_nested_task_in_drafts_and_changes() {
+	let mut old = json!(task("review"));
+	old["topology"] = json!({"shape":{"one":"worker"}});
+	let draft = json!({"tasks":[task("draft"),old]});
+	let issues = decode(&draft.to_string()).unwrap_err();
+	let issue = &issues[0];
+	assert_eq!(issue.code, "shape_removed");
+	assert_eq!(issue.path, "/tasks/1/topology/shape");
+	for (op, field) in [
+		("append", "task"),
+		("edit", "task"),
+		("replace", "successor"),
+	] {
+		let mut change = json!({"revision":0,"operations":[{"operation":op,field:old}]});
+		if op == "replace" {
+			change["operations"][0]["id"] = json!("review");
+			change["operations"][0]["reason"] = json!("Revise the team");
+		}
+		let errors = decode_change(&change.to_string()).unwrap_err();
+		let nested = &errors[0];
+		assert_eq!(nested.code, "shape_removed");
+		assert_eq!(nested.path, format!("/operations/0/{field}/topology/shape"));
+		assert_eq!(nested.message, issue.message);
+	}
+}
+
+#[test]
+fn invalid_controls_keep_the_task_plan_path() {
+	let mut review = json!(task("review"));
+	review["topology"] = json!({"threads":[{"back":[{"pair":["a","b"],"control":null}]}]});
+	let change = json!({"revision":0,"operations":[{"operation":"append","task":review}]});
+	let errors = decode_change(&change.to_string()).unwrap_err();
+	let issue = &errors[0];
+	assert_eq!(issue.code, "unbounded_without_break");
+	assert_eq!(
+		issue.path,
+		"/operations/0/task/topology/threads/0/back/0/control"
 	);
 }

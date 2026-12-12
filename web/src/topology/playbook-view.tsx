@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { registryGet } from "../generated/aidash";
 import { transportGeneration } from "../transport";
 import { useI18n } from "../ui";
-import { drawableDocument } from "./edit-model";
+import { editableDocument } from "./edit-model";
 import {
   playbookExport,
   playbookTopology,
@@ -136,7 +136,7 @@ export function PlaybookReading({
         {playbook.tasks.map((task, taskIndex) => {
           const topology = task.topology;
           const drawable = topology
-            ? drawableDocument(JSON.stringify(playbookTopology(task)))
+            ? editableDocument(JSON.stringify(playbookTopology(task)))
             : null;
           const taskPath = `/tasks/${task.id}`;
           return (

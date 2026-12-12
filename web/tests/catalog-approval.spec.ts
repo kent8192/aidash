@@ -1635,7 +1635,6 @@ for (const available of [false, true]) {
             participants: [
               { id: "writer", kind: "agent", ref: "research", why: "Checks" },
             ],
-            shape: { one: "writer", why: "One reviewer" },
             threads: [],
             entry_points: ["writer"],
             exit_points: ["writer"],

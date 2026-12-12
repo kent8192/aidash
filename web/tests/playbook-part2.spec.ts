@@ -18,7 +18,6 @@ const playbookDoc = () => ({
           { id: "writer", kind: "agent", ref: "researcher", why: "Writes" },
           { id: "checker", kind: "agent", ref: "researcher", why: "Checks" },
         ],
-        shape: { chain: ["writer", "checker"], why: "Check after writing" },
         threads: [
           {
             id: "handover",
@@ -125,7 +124,6 @@ test("a Card names the Playbook, its use and the number of departures", async ({
     column: "doing",
     ending: null,
     conducted: true,
-    shape: "chain",
     participant_count: 2,
     why: "Turn books into Skills",
     requester: "Alice",
@@ -367,7 +365,6 @@ const topologyDoc = {
       why: "Hand the Skill to the check",
     },
   ],
-  shape: { chain: ["writer", "reviewer"], why: "Check after writing" },
   entry_points: ["writer"],
   exit_points: ["reviewer"],
   why_entry_exit: "Work leaves after the check",

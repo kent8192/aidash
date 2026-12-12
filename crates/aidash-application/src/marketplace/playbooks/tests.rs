@@ -33,12 +33,11 @@ fn open_seat(id: &str, kind: &str, description: &str) -> Value {
 	})
 }
 
-/// A team of one seat, with the `one` shape and no Thread.
+/// A team of one seat, with no Thread.
 fn solo(seat: Value) -> Value {
 	let id = seat["id"].as_str().expect("a seat id").to_owned();
 	json!({
 		"participants": [seat],
-		"shape": {"one": id, "why": "One seat does the work."},
 		"threads": [],
 		"entry_points": [id],
 		"exit_points": [id],
@@ -76,7 +75,6 @@ fn chain(seats: Vec<Value>, order: &[&str]) -> Value {
 		.collect();
 	json!({
 		"participants": seats,
-		"shape": {"chain": order, "why": "Each seat checks the work after the one before it."},
 		"threads": threads,
 		"entry_points": [order[0]],
 		"exit_points": [order[order.len() - 1]],
@@ -96,7 +94,7 @@ fn one_task(seats: Vec<Value>, order: &[&str]) -> Value {
 	})
 }
 
-/// A Playbook of one Task whose team is one seat under the `one` shape.
+/// A Playbook of one Task whose team is one seat with no Thread.
 fn solo_task(seat: Value) -> Value {
 	json!({
 		"description": "Use for turning scanned book PDFs into Skills.",
@@ -258,12 +256,11 @@ async fn a_document_over_its_limits_is_refused() {
 }
 
 #[tokio::test]
-async fn a_team_that_fails_the_shape_checks_is_refused() {
+async fn a_team_that_fails_the_topology_checks_is_refused() {
 	// Check 2: every Task's team passes the Topology checks.
 	let mut scope = published();
 	let mut value = one_task(vec![agent_seat("worker", "book-skill-writer")], &["worker"]);
-	value["tasks"][0]["topology"]["shape"] =
-		json!({"chain": ["worker", "ghost"], "why": "A chain."});
+	value["tasks"][0]["topology"]["exit_points"] = json!(["ghost"]);
 	let entry = document(&mut scope, value);
 	let error = prepare(
 		&mut scope,
@@ -382,7 +379,7 @@ async fn a_queue_source_or_a_concurrency_ceiling_is_refused() {
 	let mut scope = published();
 	let mut value = solo_task(agent_seat("worker", "book-skill-writer@1.2.3"));
 	value["tasks"][0]["topology"]["load_balancing"] = json!([{
-		"queue": "books",
+		"queue": "books", "members": ["worker"],
 		"source": {"items": ["one-book"]},
 		"scaling": {"mode": "dynamic", "max_concurrency": 4},
 		"completion_criteria": "Each book becomes a Skill.",

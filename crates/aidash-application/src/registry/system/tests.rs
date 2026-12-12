@@ -73,13 +73,22 @@ fn historical_conductor_declarations_keep_their_bytes() {
 	let current = format!("{}@{}", conductor::ID, conductor::VERSION);
 	let draft = &pinned["aidash.playbook_draft@1.0.0"];
 	for (reference, digest) in [
+		// The base introduced written Threads at 0.1.6 before Playbooks.
 		(
 			"aidash.conductor@0.1.6",
-			"8d43e42969af9f1dd9e916992ebd0ec7967540ec4bf121050491a9bf41f82513",
+			"7142820a2fcb4fef2cef53d050a7cc37a1df1e4ff09bb3d833cdf7736781004d",
 		),
 		(
 			"aidash.conducting-guide@0.1.6",
-			"87971da0086b8ea12cdd06e5064593ae16e678336590e1dcbf6ef102dcde7b2c",
+			"77bfab4901549444afdcb1181355b4c506c137c983a9b11225fdc0c3f1490763",
+		),
+		(
+			"aidash.conductor@0.1.7",
+			"8b388612cc2b1b5a2c3c4858336ff5c08146e645a3c19b30ff123f2d3650162f",
+		),
+		(
+			"aidash.conducting-guide@0.1.7",
+			"9cc97b880f3890bccf9880e8b158727c35fa1b46f44b1265d7589b0395de5bae",
 		),
 		(
 			"aidash.playbook_draft@1.0.0",
@@ -429,10 +438,12 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
+	let sizing_conductor =
+		conductor::definitions_for_version(NODE, conductor::QUEUE_SIZING_VERSION).unwrap();
 	let topology_conductor =
 		conductor::definitions_for_version(NODE, conductor::TOPOLOGY_VERSION).unwrap();
-	let queue_conductor =
-		conductor::definitions_for_version(NODE, conductor::QUEUE_VERSION).unwrap();
+	let threads_conductor =
+		conductor::definitions_for_version(NODE, conductor::THREADS_VERSION).unwrap();
 	let intake_conductor =
 		conductor::definitions_for_version(NODE, conductor::INTAKE_VERSION).unwrap();
 	let skills = skills::definitions().unwrap();
@@ -449,8 +460,9 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
+		sizing_conductor.as_slice(),
 		topology_conductor.as_slice(),
-		queue_conductor.as_slice(),
+		threads_conductor.as_slice(),
 		intake_conductor.as_slice(),
 		skills.as_slice(),
 	] {

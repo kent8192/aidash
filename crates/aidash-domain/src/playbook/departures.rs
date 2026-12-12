@@ -87,7 +87,7 @@ impl DepartureReport {
 				continue;
 			}
 			// A removed seat has no new participant. Use the rationale for
-			// the corresponding change of shape, links or entry points.
+			// the corresponding change of links or entry points.
 			departure.reason = match departure.key.split_once('/') {
 				Some((key, seat))
 					if key.starts_with("seat_added:") || key.starts_with("seat_replaced:") =>
@@ -359,7 +359,7 @@ fn team_departures(
 			reasons,
 			format!("structure_changed:{plan_id}"),
 			format!(
-				"Task {plan_id} changes its shape, Threads, Entry Points, Exit Points or Work Queues."
+				"Task {plan_id} changes its Threads, Entry Points, Exit Points or Work Queues."
 			),
 		);
 	}
@@ -476,15 +476,14 @@ fn definition(participant: &Participant) -> (&'static str, &str) {
 	}
 }
 
-/// Shape, Threads, Entry Points, Exit Points and Work Queue declarations,
+/// Threads, Entry Points, Exit Points and Work Queue declarations,
 /// compared once seats keep their IDs on both sides.
 fn structure(written: &Task, plan: &Topology) -> bool {
 	different_structure(written.topology.placeholders(), plan)
 }
 
 fn different_structure(team: &Topology, plan: &Topology) -> bool {
-	json(&team.shape) != json(&plan.shape)
-		|| json(&team.threads) != json(&plan.threads)
+	json(&team.threads) != json(&plan.threads)
 		|| team.entry_points != plan.entry_points
 		|| team.exit_points != plan.exit_points
 		|| team.load_balancing != plan.load_balancing

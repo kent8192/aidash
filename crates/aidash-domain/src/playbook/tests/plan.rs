@@ -154,7 +154,6 @@ fn saved_team() -> serde_json::Value {
 			{"id": "author", "agent": "writer@1", "why": "Writes the report."},
 			{"id": "reviewer", "agent": "reviewer@2", "why": "Reviews it."}
 		],
-		"shape": {"chain": ["author", "reviewer"], "why": "A review follows the writing."},
 		"threads": [{
 			"id": "handoff",
 			"participants": ["author", "reviewer"],
@@ -213,7 +212,7 @@ fn from_topology_uses_the_teams_own_reason_when_the_description_is_blank() {
 fn from_topology_drops_a_saved_work_queue_source() {
 	let mut value = saved_team();
 	value["load_balancing"] = json!([{
-		"queue": "reports",
+		"queue": "reports", "members": ["author", "reviewer"],
 		"source": {"items": ["one-report"]},
 		"scaling": {"mode": "dynamic"},
 		"completion_criteria": "Each report is reviewed.",

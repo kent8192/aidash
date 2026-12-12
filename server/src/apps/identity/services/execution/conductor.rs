@@ -400,7 +400,7 @@ async fn memory_source(
 	})
 }
 
-pub(crate) const SUPPORTED: topology::Support<'static> = topology::STAGE_THREE;
+pub(crate) const SUPPORTED: topology::Support<'static> = topology::ALL_PARTICIPANTS;
 
 async fn check(
 	access: &mut Access,
@@ -625,7 +625,7 @@ pub(crate) async fn agent_document(
 		.map(|s| format!("{}@{}", s.model.id, s.model.version));
 	Ok(serde_json::from_value(json!({
 		"participants":[{"id":"worker","agent":format!("{}@{}",agent.id,agent.version),"model":model,"why":reason}],
-		"shape":{"one":"worker","why":reason},"threads":[],
+		"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":reason
 	}))?)
 }
@@ -1098,10 +1098,12 @@ async fn invoke(
 	if op == "topology_check" && input["task_plan"] == true {
 		return check_task_plan(access, f, run, input["document"].as_str().unwrap_or("")).await;
 	}
-	use aidash_domain::tool::conductor::{INTAKE_VERSION, QUEUE_VERSION, TOPOLOGY_VERSION};
+	use aidash_domain::tool::conductor::{
+		INTAKE_VERSION, QUEUE_SIZING_VERSION, THREADS_VERSION, TOPOLOGY_VERSION,
+	};
 	let legacy = matches!(
 		run.agent_version.as_str(),
-		TOPOLOGY_VERSION | INTAKE_VERSION | QUEUE_VERSION
+		TOPOLOGY_VERSION | INTAKE_VERSION | QUEUE_SIZING_VERSION | THREADS_VERSION
 	);
 	if op == "playbook_search" || (legacy && op == "topology_search") {
 		let query = input["query"]

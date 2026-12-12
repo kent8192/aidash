@@ -17,7 +17,6 @@ fn one_seat_task(seat: Value) -> Value {
 		"completion_criteria": "Every claim in the report is cited.",
 		"topology": {
 			"participants": [seat],
-			"shape": {"one": "worker", "why": "One Agent checks the report."},
 			"threads": [],
 			"entry_points": ["worker"],
 			"exit_points": ["worker"],
@@ -54,7 +53,6 @@ fn two_task_playbook() -> Value {
 		"completion_criteria": "The check finds no unsupported claim.",
 		"topology": {
 			"participants": [{"id": "worker", "kind": "agent", "ref": "research@1.0.0", "why": "Checks again."}],
-			"shape": {"one": "worker", "why": "One Agent checks again."},
 			"threads": [],
 			"entry_points": ["worker"],
 			"exit_points": ["worker"],
@@ -1287,7 +1285,7 @@ async fn playbook_open_person_seat_needs_requester_confirmation(
 	team["participants"].as_array_mut().unwrap().push(
 		json!({"id":"reviewer","kind":"person","description":"Review the report.","why":"Reviews."}),
 	);
-	team["shape"] = json!({"star":{"hub":"worker","spokes":["reviewer"]},"why":"The worker asks the reviewer."});
+
 	team["threads"] = json!([{"id":"review","participants":["worker","reviewer"],"writers":["worker","reviewer"],"ask":[],"pass":[],"why":"Review."}]);
 	let mut planned = task.clone();
 	planned["topology"]["participants"] = json!([{"id":"worker","agent":"research@1.0.0","why":"Checks the report."},{"id":"reviewer","person":"requester","why":"Reviews."}]);
@@ -1354,6 +1352,7 @@ async fn playbook_open_person_seat_needs_requester_confirmation(
 #[case("0.1.3")]
 #[case("0.1.4")]
 #[case("0.1.5")]
+#[case("0.1.6")]
 #[tokio::test]
 async fn a_pinned_conductor_resumes_with_a_migrated_playbook(
 	#[case] version: &str,
@@ -1391,7 +1390,10 @@ async fn a_pinned_conductor_resumes_with_a_migrated_playbook(
 	);
 	let card = scenario.card().await;
 	assert_eq!(card["task_plan"]["playbooks"]["use"], "adapted", "{card}");
-	assert_eq!(card["topology"]["document"]["shape"], document()["shape"]);
+	assert_eq!(
+		card["topology"]["document"]["participants"],
+		document()["participants"]
+	);
 	assert_eq!(card["task_plan"]["playbooks"]["departures"], json!([]));
 
 	let input = request_writer(&scenario, document()).await;

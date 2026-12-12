@@ -205,6 +205,14 @@ export function TaskPlanGraph({
         },
         crypto.randomUUID(),
       );
+      if (result.plan_review?.status === "refused") {
+        setResponse(
+          result.plan_review.violations
+            .map(({ code, path, message }) => `${code} ${path} — ${message}`)
+            .join("\n"),
+        );
+        return;
+      }
       setResponse(
         result.plan_review?.status === "draft"
           ? t("planDraftSaved") + " " + (result.plan_review.reviewing ?? "")

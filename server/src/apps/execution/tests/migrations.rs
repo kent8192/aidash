@@ -9949,12 +9949,11 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 		"participants": [
 			{"id": "writer", "agent": "research@1.0.0", "why": "Write one Skill per book."}
 		],
-		"shape": {"parallel": {"queue": "books", "body": {"one": "writer", "why": "One book at a time"}}, "why": "Books are independent"},
 		"threads": [],
 		"entry_points": ["writer"], "exit_points": ["writer"],
 		"why_entry_exit": "The writer takes a book and returns its Skill.",
 		"load_balancing": [{
-			"queue": "books", "source": {"items": ["one.pdf"]},
+			"queue": "books", "members": ["writer"], "source": {"items": ["one.pdf"]},
 			"scaling": {"max_concurrency": 2, "why_limit": "Two at once"},
 			"completion_criteria": "Every book has a Skill", "why": "One item per book"
 		}]
@@ -9964,14 +9963,12 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			{"id": "worker", "agent": "research@1.0.0", "why": "The Agent writes the result."},
 			{"id": "reviewer", "person": "alice", "why": "A person checks the result."}
 		],
-		"shape": {"star":{"hub":"worker","spokes":["reviewer"]}, "why": "The person checks the result."},
 		"threads": [{"id":"review","participants":["reviewer","worker"],"writers":["reviewer","worker"],"ask":[],"pass":[],"why":"The Agent shares the result for review."}],
 		"entry_points": ["worker"], "exit_points": ["worker"],
 		"why_entry_exit": "The Agent writes and returns the result."
 	});
 	let undocumented = json!({
 		"participants": [{"id": "worker", "agent": "research@1.0.0", "why": "Writes the report."}],
-		"shape": {"one": "worker", "why": "One Agent writes the report."},
 		"threads": [], "entry_points": ["worker"], "exit_points": ["worker"],
 		"why_entry_exit": "The Agent writes and returns the report."
 	});

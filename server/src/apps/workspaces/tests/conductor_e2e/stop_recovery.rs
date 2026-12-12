@@ -192,23 +192,26 @@ async fn answer_question(s: &Scenario, child: Uuid) {
 fn queued_plan(items: &[&str]) -> Value {
 	let queued = json!({
 		"participants": [
-			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"}
+			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"},
+			{"id":"boundary","agent":"research@1.0.0","why":"The independent queue can also be fed by the surrounding team."}
 		],
-		"shape": {
-			"parallel": {
-				"queue": "chapters",
-				"body": {"one": "worker", "why": "One worker summarizes each chapter"}
-			},
-			"why": "Fan out chapters through a Work Queue"
-		},
+		"threads": [
+			{"id":"queue-exit","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["worker","boundary"]],"why":"Queue exit to the surrounding team."},
+			{"id":"queue-entry","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["boundary","worker"]],"back":[{"pair":["boundary","worker"],"rounds":1}],"why":"Queue input from the surrounding team."}
+		],
 		"load_balancing": [{
 			"queue": "chapters",
+			"members":["worker"],
 			"source": {"items": items},
 			"completion_criteria": "Each chapter is summarized.",
 			"scaling": {"mode": "dynamic"},
 			"why": "One child Task per chapter"
+		}, {
+			"queue": "followup",
+			"members": ["boundary"],
+			"completion_criteria": "Verify the assigned summary.",
+			"why": "Keep the boundary seat queued so the plan has only item Tasks."
 		}],
-		"threads": [],
 		"entry_points": ["worker"],
 		"exit_points": ["worker"],
 		"why_entry_exit": "Each chapter returns to the Conductor"
@@ -665,8 +668,6 @@ fn star_script() -> Vec<Value> {
 		p["id"] = json!(id);
 		p
 	}));
-	doc["shape"] =
-		json!({"star":{"hub":"lead","spokes":["writer","reviewer"]},"why":"independent checks"});
 	doc["entry_points"] = json!(["lead"]);
 	doc["exit_points"] = json!(["lead"]);
 	doc["threads"] = json!(["writer", "reviewer"].map(|to| json!({

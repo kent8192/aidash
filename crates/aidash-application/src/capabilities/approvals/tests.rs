@@ -2926,7 +2926,7 @@ async fn only_the_requester_can_approve_the_exact_playbook_person_assignment(
 	);
 	scope.run.agent_id = aidash_domain::tool::conductor::ID.into();
 	let request = |seat: &str, person: &str| {
-		let team = json!({"participants":[{"id":seat,"person":person,"why":"Review."}],"shape":{"one":seat,"why":"One reviewer."},"threads":[],"entry_points":[seat],"exit_points":[seat],"why_entry_exit":"One review."});
+		let team = json!({"participants":[{"id":seat,"person":person,"why":"Review."}],"threads":[],"entry_points":[seat],"exit_points":[seat],"why_entry_exit":"One review."});
 		let document = if operation == "task_plan_apply" {
 			json!({"revision":0,"operations":[{"operation":"append","task":{"id":"main","deliverable":"Review.","completion_criteria":"Report checked.","topology":team,"approvals":[]}}]})
 		} else {

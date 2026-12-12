@@ -895,7 +895,7 @@ mod duty_templates {
 async fn installed_playbook_confirms_the_frozen_document_on_redistribution() {
 	let mut scope = Fixture::new();
 	let mut command = command();
-	let original = json!({"description":"Review work","tasks":[{"id":"review","deliverable":"Report","completion_criteria":"Checked","required_byproducts":["report.txt"],"topology":{"participants":[{"id":"writer","kind":"agent","ref":"aidash.writer-translator@1.0.0","why":"Writes"}],"shape":{"one":"writer","why":"One writer"},"threads":[],"entry_points":["writer"],"exit_points":["writer"],"why_entry_exit":"Returns the report"}}]});
+	let original = json!({"description":"Review work","tasks":[{"id":"review","deliverable":"Report","completion_criteria":"Checked","required_byproducts":["report.txt"],"topology":{"participants":[{"id":"writer","kind":"agent","ref":"aidash.writer-translator@1.0.0","why":"Writes"}],"threads":[],"entry_points":["writer"],"exit_points":["writer"],"why_entry_exit":"Returns the report"}}]});
 	let root = scope.entries.get_mut("source").unwrap();
 	root.kind = "playbook".into();
 	root.config = original.clone();

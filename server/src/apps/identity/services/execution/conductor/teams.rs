@@ -23,6 +23,8 @@ pub(crate) struct Runtime {
 	pub models: BTreeMap<String, TaskModel>,
 	#[serde(default)]
 	pub node_tasks: BTreeMap<Uuid, String>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub(super) pending_nodes: BTreeMap<String, work_queues::PendingNode>,
 	pub links: BTreeMap<String, Uuid>,
 	pub(crate) work: Work,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -40,6 +42,21 @@ pub(crate) struct Runtime {
 	/// When work was last returned or a Work Queue item last settled (#1418).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub last_change_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl Runtime {
+	pub(super) fn bind_node(
+		&mut self,
+		seat: &str,
+		task: Uuid,
+		queue_key: Option<&str>,
+	) -> Result<()> {
+		self.work
+			.bind_node(seat, task, queue_key)
+			.map_err(refusal)?;
+		self.node_tasks.insert(task, seat.into());
+		Ok(())
+	}
 }
 
 impl Saved {
@@ -1018,6 +1035,10 @@ async fn deliver(
 ) -> Result<Vec<Value>> {
 	let mut dispatch = vec![];
 	for (i, mut notice) in notices.into_iter().enumerate() {
+		if let Some(queue) = work_queues::enqueue_pass(state, &notice, sender.task_id)? {
+			work_queues::dispatch_queue_batch(access, f, state, sender, &queue, key).await?;
+			continue;
+		}
 		if let Some(who) = &notice.recipient
 			&& state.runtime.work.unfinished(who)
 			&& let Some(instruction) = state.runtime.playbook_instructions.remove(who)
@@ -1045,12 +1066,7 @@ async fn deliver(
 				node_inputs,
 			)
 			.await?;
-			state
-				.runtime
-				.work
-				.bind_node(who, task.id)
-				.map_err(refusal)?;
-			state.runtime.node_tasks.insert(task.id, who.clone());
+			state.runtime.bind_node(who, task.id, None)?;
 			dispatch.push(json!({"task_id":task.id,"node":target,"model":model}));
 			continue;
 		}
@@ -1224,6 +1240,52 @@ enum NoticeOrigin<'a> {
 	Exchange(Uuid, &'a [ChannelAttachment], Option<Uuid>),
 	Requester(&'a aidash_domain::Message),
 	System,
+}
+
+pub(super) async fn deliver_queue_notice(
+	store: &crate::store::Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	root: Uuid,
+	notice: Notice,
+	key: String,
+) -> Result<()> {
+	let content = notice.messages.join("\n\n");
+	let Some(who) = notice.recipient else {
+		let conductor = state.runtime.conductor.ok_or(Error::Forbidden)?;
+		return work_queues::deliver_notice_in(store, tx, root, conductor, &content, key).await;
+	};
+	if let Some(Participant::Node { node, .. }) =
+		state.document.participants.iter().find(|p| p.id() == who)
+	{
+		// Settlement has only the store transaction. Reserve these pieces
+		// until the post-commit dispatcher has the creator's live authority.
+		state.runtime.work.bind_queue(&who, &key).map_err(refusal)?;
+		state.runtime.pending_nodes.insert(
+			key,
+			work_queues::PendingNode::Notice {
+				seat: who,
+				target: aidash_domain::nodes::NodeAddress::parse(node)?,
+				content,
+			},
+		);
+		return Ok(());
+	}
+	let member = state
+		.runtime
+		.members
+		.get_mut(&who)
+		.ok_or(Error::Forbidden)?;
+	member.returned = false;
+	let thread = goals::task(&mut **tx, member.task, false).await?.thread_id;
+	if let Some(run) = member.run {
+		work_queues::deliver_notice_in(store, tx, thread, run, &content, key).await?;
+	} else {
+		let (message, _) =
+			Message::append_keyed(&mut **tx, thread, "system", &content, &key, None).await?;
+		member.pending.push((message.id, key));
+	}
+	Ok(())
 }
 
 async fn deliver_local(
@@ -1458,6 +1520,9 @@ pub(super) async fn participate(
 			text,
 		)
 		.await?;
+		if review["status"] == "refused" {
+			return Ok(review);
+		}
 		if review["status"] == "reviewing" {
 			deliver_local(
 				access,
@@ -1498,26 +1563,13 @@ pub(super) async fn participate(
 		_ => None,
 	};
 	let mut posts = BTreeMap::<Uuid, Vec<String>>::new();
-	if op == "work_return" && !continue_work {
+	let mut return_threads = std::collections::BTreeSet::new();
+	let mut returned_work = op == "work_return" && !continue_work;
+	if returned_work {
 		for (written, askers) in state.runtime.work.return_links(&who) {
 			let id = *state.runtime.links.get(&written).ok_or(Error::Forbidden)?;
+			return_threads.insert(id);
 			posts.insert(id, askers.into_iter().collect());
-		}
-	}
-	if op == "pass" {
-		for to in state.runtime.work.pass_targets(&state.document, &who) {
-			let written = state
-				.document
-				.threads
-				.iter()
-				.find(|l| l.pass.iter().any(|[a, b]| a == &who && b == &to))
-				.ok_or(Error::Forbidden)?;
-			let id = *state
-				.runtime
-				.links
-				.get(&written.id)
-				.ok_or(Error::Forbidden)?;
-			posts.entry(id).or_default().push(to);
 		}
 	}
 	let request = if op == "topology_request" {
@@ -1544,6 +1596,7 @@ pub(super) async fn participate(
 	} else {
 		None
 	};
+	let mut ceiling_notices = Vec::new();
 	let mut notices = match op {
 		"ask" => {
 			let to = content(&input, "to")?;
@@ -1588,11 +1641,124 @@ pub(super) async fn participate(
 				Err(error) => return Err(refusal(error)),
 			}
 		}
-		"pass" => state
-			.runtime
-			.work
-			.pass(&state.document, &who, text)
-			.map_err(refusal)?,
+		"pass" => {
+			let choice = input
+				.get("loop")
+				.map(|choice| {
+					serde_json::from_value(choice.clone()).map_err(|_| {
+						Error::Invalid("Choose loop: \"continue\" or \"break\".".into())
+					})
+				})
+				.transpose()?;
+			let max_rounds =
+				crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+					&mut **access.tx,
+					&access.identity.tenant,
+				)
+				.await?;
+			// The child finishes through its Goal judge. Do not park its Run or
+			// publish a pass before the item has actually settled.
+			if let Some(item) = state
+				.runtime
+				.queues
+				.values_mut()
+				.flat_map(|q| q.state.items.values_mut())
+				.find(|item| item.child_task_id == Some(run.task_id))
+			{
+				if item.status != topology::work_queue::QueueItemStatus::Running
+					|| item.entry != who
+				{
+					return Err(Error::Forbidden);
+				}
+				if file_exchange.is_some() {
+					return Err(Error::Refused(
+						"Write Work Queue outputs in the item's assigned directory.".into(),
+					));
+				}
+				state
+					.runtime
+					.work
+					.check_queue_pass(
+						&state.document,
+						&who,
+						&item.item_id,
+						choice,
+						u64::from(max_rounds),
+					)
+					.map_err(refusal)?;
+				if item.pass.is_some() {
+					return Err(Error::Refused(
+						"This item already has a pass. Finish the item.".into(),
+					));
+				}
+				item.pass = Some(topology::work_queue::QueuePass {
+					choice,
+					content: text.into(),
+				});
+				let output = json!({"status":"recorded","message":"Finish the item. The host will pass the result when its wave settles."});
+				SubnodeOperationReceipt::save(
+					&mut **access.tx,
+					&access.identity.tenant,
+					run.id,
+					&key,
+					&signature,
+					output.clone(),
+				)
+				.await?;
+				persist(access, root, &state).await?;
+				return Ok(output);
+			}
+			let pass = state
+				.runtime
+				.work
+				.pass(&state.document, &who, text, choice, u64::from(max_rounds))
+				.map_err(refusal)?;
+			for (thread, recipients) in pass.destinations {
+				let id = *state.runtime.links.get(&thread).ok_or(Error::Forbidden)?;
+				posts.insert(id, recipients.into_iter().collect());
+			}
+			if let Some(links) = pass.returned_links {
+				returned_work = true;
+				for (thread, askers) in links {
+					let id = *state.runtime.links.get(&thread).ok_or(Error::Forbidden)?;
+					return_threads.insert(id);
+					let readers = posts.entry(id).or_default();
+					readers.extend(askers);
+					readers.sort_unstable();
+					readers.dedup();
+				}
+			}
+			for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
+				let thread = *state
+					.runtime
+					.links
+					.get(&stop.thread)
+					.ok_or(Error::Forbidden)?;
+				let notice = stop.message();
+				let (message, _) = Message::append_keyed(
+					&mut **access.tx,
+					thread,
+					&run.executor_subject(f.config.deployment.as_str()),
+					&notice,
+					&format!("team-round-ceiling:{key}:{i}"),
+					Some(run.id),
+				)
+				.await?;
+				crate::store::Store::insert_output_in(
+					&mut access.tx,
+					run.id,
+					thread,
+					"message",
+					message.id,
+				)
+				.await?;
+				ceiling_notices.push(Notice {
+					recipient: None,
+					messages: vec![notice],
+				});
+			}
+			pass.notices
+		}
 		"work_return" if continue_work => Vec::new(),
 		"work_return" => state
 			.runtime
@@ -1634,6 +1800,23 @@ pub(super) async fn participate(
 		};
 		posts.insert(link, recipients);
 	}
+	// An ask can travel beyond its original Thread. Only the host may
+	// relay an answer there when the current holder cannot write to it.
+	let mut relay_threads = std::collections::BTreeSet::new();
+	for id in posts.keys() {
+		let thread = state
+			.document
+			.threads
+			.iter()
+			.find(|thread| state.runtime.links.get(&thread.id) == Some(id))
+			.ok_or(Error::Forbidden)?;
+		if !thread.writers.contains(&who) {
+			if !return_threads.contains(id) {
+				return Err(Error::Forbidden);
+			}
+			relay_threads.insert(*id);
+		}
+	}
 	let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 		.await?
 		.ok_or(Error::Forbidden)?;
@@ -1661,7 +1844,8 @@ pub(super) async fn participate(
 			.iter()
 			.flat_map(|(thread, members)| members.iter().map(move |id| (id.clone(), *thread)))
 			.collect::<BTreeMap<_, _>>();
-		let to_conductor = exit_return && notices.iter().any(|notice| notice.recipient.is_none());
+		let to_conductor = (exit_return || (op == "pass" && returned_work))
+			&& notices.iter().any(|notice| notice.recipient.is_none());
 		if file_exchange.is_some()
 			&& recipients.is_empty()
 			&& !to_conductor
@@ -1672,6 +1856,12 @@ pub(super) async fn participate(
 			));
 		}
 		for (recipient, thread) in &recipients {
+			// An exchange publishes attachments under the sending Run.
+			if file_exchange.is_some() && relay_threads.contains(thread) {
+				return Err(Error::Refused(
+                    "Only a Thread writer can attach files to this reply. Return the answer without files.".into(),
+                ));
+			}
 			let member = state
 				.runtime
 				.members
@@ -1784,10 +1974,14 @@ pub(super) async fn participate(
 			confirmed = Some(message.id);
 		}
 	}
+	notices.extend(ceiling_notices);
 	// Work has its own destination. Other board readers receive the post as
 	// a note, without acquiring another copy or changing the return address.
-	if matches!(op, "ask" | "work_return") {
+	if op == "ask" || returned_work {
 		for (id, members) in &mut posts {
+			if op == "pass" && !return_threads.contains(id) {
+				continue;
+			}
 			let Some(board) = state
 				.document
 				.threads
@@ -1821,13 +2015,20 @@ pub(super) async fn participate(
 		}
 	}
 	for thread in posts.into_keys() {
+		let post_key = format!("team-post:{key}:{thread}");
+		if relay_threads.contains(&thread) {
+			let answer = format!("Answer relayed from {who} (Run {}):\n\n{text}", run.id);
+			Message::append_keyed(&mut **access.tx, thread, "system", &answer, &post_key, None)
+				.await?;
+			continue;
+		}
 		let (message, _) = Message::append_keyed(
 			&mut **access.tx,
 			thread,
 			&run.metadata()
 				.executor_subject(f.config.deployment.as_str()),
 			text,
-			&format!("team-post:{key}:{thread}"),
+			&post_key,
 			Some(run.id),
 		)
 		.await?;
@@ -1871,15 +2072,15 @@ pub(super) async fn participate(
 		.await?,
 	);
 	// A settled planned team has no work left to ask of its members: complete
-	// those parked after `work_return`, so the Conductor's wait sees the end
+	// those parked after returning work, so the Conductor's wait sees the end
 	// (ADR 0195). Until then a member may be asked again and keeps waiting.
 	let mut team_settled = false;
-	if op == "work_return" {
+	if op == "work_return" || returned_work {
 		state.runtime.last_change_at = Some(chrono::Utc::now());
-		if !continue_work && let Some(member) = state.runtime.members.get_mut(&who) {
+		if returned_work && let Some(member) = state.runtime.members.get_mut(&who) {
 			member.returned = true;
 		}
-		if !continue_work && plan_root.is_some() && is_settled(&state) {
+		if returned_work && plan_root.is_some() && is_settled(&state) {
 			complete_returned_members(
 				&f.store,
 				access.tx.native_mut(),

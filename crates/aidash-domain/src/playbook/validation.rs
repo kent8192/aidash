@@ -77,7 +77,7 @@ pub(super) fn seats(playbook: &Playbook, out: &mut Vec<Violation>) {
 					Rule::Form,
 					"seat_id_required",
 					format!("{path}/id"),
-					"Give the seat a nonblank ID that its Task's shape and Threads can name.",
+					"Give the seat a nonblank ID that its Task's Threads can name.",
 				));
 			}
 			if seat.kind == SeatKind::Any && seat.r#ref.is_some() {

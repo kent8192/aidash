@@ -98,7 +98,6 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 	let entries = ["reviewer", "checker"];
 	let document = json!({
 		"participants":entries.map(|id| json!({"id":id,"agent":"research@1.1.0","why":"Read CI results"})),
-		"shape":{"parallel":entries.map(|id| json!({"one":id,"why":"Independent check"})),"why":"Compare independent results"},
 		"threads":[],"entry_points":entries,"exit_points":entries,"why_entry_exit":"Review CI changes"
 	});
 	let playbook_topology: aidash_domain::topology::Topology =

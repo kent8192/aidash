@@ -10,12 +10,6 @@ export type Member = {
   | { person: string }
   | { node: string }
 );
-export type QueuedShape = {
-  queue: string;
-  body: Shape;
-};
-export type StarSpoke = string | QueuedShape;
-export type ParallelSpec = Shape[] | QueuedShape;
 export type QueueItemSpec = {
   item_id: string;
   instruction: string;
@@ -33,6 +27,7 @@ export type QueueScaling = {
 };
 export type LoadBalancing = {
   queue: string;
+  members: string[];
   source?: QueueSource;
   scaling?: QueueScaling;
   /** The queue's shared completion condition; an item's own
@@ -40,46 +35,24 @@ export type LoadBalancing = {
   completion_criteria: string;
   why: string;
 };
-export type Shape = { why: string } & (
-  | { one: string }
-  | { chain: string[] }
-  | { star: { hub: string; spokes: StarSpoke[] } }
-  | { tree: { root: string; children: Record<string, string[]> } }
-  | { ring: { order: string[]; rounds: number } }
-  | {
-      mesh: {
-        members: string[];
-        pairs?: Pair[] | null;
-        entry_points?: string[];
-        exit_points?: string[];
-      };
-    }
-  | {
-      board: {
-        members: string[];
-        wake: Wake;
-        entry_points?: string[];
-        exit_points?: string[];
-      };
-    }
-  | { series: Shape[] }
-  | { parallel: ParallelSpec }
-  | { overlay: [Shape, Shape] }
-  | { substitute: { in: Shape; replace: string; with: Shape } }
-  | { loop: { body: Shape; rounds: number } }
-);
+export type LoopControl = "fixed" | "break_continue";
+export type BackPass = {
+  pair: Pair;
+  rounds?: number | null;
+  control?: LoopControl;
+};
 export type Link = {
   id: string;
   participants: string[];
   writers: string[];
   ask: Pair[];
   pass: Pair[];
-  wake?: Wake;
+  wake?: Wake | null;
+  back?: BackPass[];
   why: string;
 };
 export type Topology = {
   participants: Member[];
-  shape: Shape;
   threads: Link[];
   entry_points: string[];
   exit_points: string[];
@@ -96,32 +69,8 @@ export const memberKind = (p: Member) =>
         : "person";
 export const wakeName = (w: Wake) =>
   typeof w === "string" ? w : "moderator · " + w.moderator;
-export const shapeName = (s: Shape) =>
-  Object.keys(s).find((k) => k !== "why") ?? "";
-
-/** Every `rounds` a shape chooses, including nested rings and loops. A person
- *  owns the ceiling they must stay under (ADR 0193). */
-export function roundsOf(shape: Shape): number[] {
-  const found: number[] = [];
-  if ("ring" in shape) found.push(shape.ring.rounds);
-  else if ("loop" in shape) {
-    found.push(shape.loop.rounds, ...roundsOf(shape.loop.body));
-  } else if ("series" in shape) {
-    for (const part of shape.series) found.push(...roundsOf(part));
-  } else if ("parallel" in shape) {
-    if (Array.isArray(shape.parallel))
-      for (const part of shape.parallel) found.push(...roundsOf(part));
-    else found.push(...roundsOf(shape.parallel.body));
-  } else if ("overlay" in shape) {
-    for (const part of shape.overlay) found.push(...roundsOf(part));
-  } else if ("substitute" in shape) {
-    found.push(
-      ...roundsOf(shape.substitute.in),
-      ...roundsOf(shape.substitute.with),
-    );
-  } else if ("star" in shape) {
-    for (const spoke of shape.star.spokes)
-      if (typeof spoke !== "string") found.push(...roundsOf(spoke.body));
-  }
-  return found;
-}
+export const effectiveControl = (back: BackPass): LoopControl =>
+  back.rounds == null ? "break_continue" : (back.control ?? "fixed");
+export const pairKey = (pair: Pair) => JSON.stringify(pair);
+export const backFor = (thread: Link, pair: Pair) =>
+  thread.back?.find((back) => pairKey(back.pair) === pairKey(pair));
