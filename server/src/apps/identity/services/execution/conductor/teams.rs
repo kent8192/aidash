@@ -1252,7 +1252,7 @@ async fn deliver_local(
 		if let Some(link) = link {
 			source = link;
 		}
-		key.push_str(":exchange-files");
+		key.push_str(aidash_domain::run_input::TEAM_FILE_EXCHANGE_SUFFIX);
 		content.push_str("\n\nThread Attachments:");
 		for file in files {
 			use std::fmt::Write as _;

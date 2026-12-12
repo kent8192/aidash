@@ -521,9 +521,8 @@ fn drive_usage_runner() -> Shared<BoxFuture<'static, Arc<reinhardt_test::msw::Mo
 	async {
 		let runner = MockServiceWorker::new();
 		runner.handle(
-			rest::post("/v3/tasks/:task/files/search").respond(MockResponse::json(
-				json!({"matches": [], "truncated": false}),
-			)),
+			rest::post("/v3/tasks/:task/files/patch")
+				.respond(MockResponse::json(json!({"changed":["scratch.md"]}))),
 		);
 		runner.handle(
 			rest::post("/v3/tasks/:task/files/usage")
@@ -558,17 +557,20 @@ async fn drive_browse_preserves_the_catalog_and_upload_access_when_usage_is_slow
 	}
 	let c = core.await;
 	let run = admit(&c).await;
-	let (status, search) = request(
+	// A Scratch write places the Task Pod that will answer usage requests.
+	let (status, patched) = request(
 		&c.app,
 		&c.token,
 		"POST",
-		&format!("/api/executions/{}/files/search", run.id),
-		// An unnamed search reads the Space Base without placing a Task Pod.
-		json!({"query":"report","mode":"literal","scope":"scratch","task":run.task_id}),
+		&format!("/api/executions/{}/patch", run.id),
+		json!({
+			"idempotency_key":Uuid::new_v4(),
+			"patch":"*** Begin Patch\n*** Add File: scratch.md\n+Scratch contents\n*** End Patch",
+		}),
 	)
 	.await;
-	assert_eq!(status, 200, "{search}");
-	assert_eq!(search["read"]["source"], "own_task_layer");
+	assert_eq!(status, 200, "{patched}");
+	assert_eq!(patched["changed"], json!(["scratch.md"]));
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let drive = format!("/api/nodes/{node}/drive");
 	let upload =

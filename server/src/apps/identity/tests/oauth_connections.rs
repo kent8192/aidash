@@ -634,12 +634,26 @@ async fn oauth_connections_refusal_checkpoint_is_lease_fenced_and_preserves_othe
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, _token, _) =
+	let (_, _, handoff) =
 		common::bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let worker = Uuid::now_v7();
 	let mut run = f.store.lease_run(worker, 600).await.unwrap().unwrap();
-	run.state = aidash_domain::RunState::ToolCall(Box::default());
+	assert_eq!(run.id, handoff.agent_run.id);
+	let included_input_seq = f
+		.store
+		.run_inputs(&scope, run.id)
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|input| input.seq)
+		.max()
+		.expect("the handoff delivered the first Run input");
+	run.state =
+		aidash_domain::RunState::ToolCall(Box::new(aidash_domain::run_state::ToolCallState {
+			included_input_seq,
+			..Default::default()
+		}));
 	for key in ["refused", "other-started", "already-completed"] {
 		f.store
 			.invocation_start(&scope, &run, worker, key, "crm", &json!({}), false)
