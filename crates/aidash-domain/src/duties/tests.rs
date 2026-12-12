@@ -16,7 +16,7 @@ fn cron(expression: &str, zone: &str) -> Trigger {
 
 fn definition(trigger: Trigger) -> Definition {
 	Definition {
-		saved_topology: None,
+		playbook: None,
 		task_model: None,
 		scratch_space_id: None,
 		title: "Daily report".into(),
@@ -341,14 +341,14 @@ fn a_definition_is_checked_whole() {
 			.is_ok()
 	);
 	let mut saved = definition(cron("0 9 * * *", "UTC"));
-	saved.saved_topology = Some(EntityRef {
+	saved.playbook = Some(EntityRef {
 		id: "team".into(),
 		version: "1".into(),
 	});
 	let both = saved.clone();
 	saved.agent = None;
 	assert!(saved.validate(Utc::now()).is_ok());
-	saved.saved_topology = None;
+	saved.playbook = None;
 	for invalid in [long, late, agentless, negative, nul, both, saved] {
 		assert!(matches!(
 			invalid.validate(Utc::now()),
@@ -655,7 +655,7 @@ fn deleting_a_duty_never_lifts_a_budget_someone_else_set(
 }
 
 #[test]
-fn a_saved_topology_replaces_the_agent_and_ambiguous_edits_fail_validation() {
+fn a_playbook_replaces_the_agent_and_ambiguous_edits_fail_validation() {
 	let now = at("2026-11-13T00:00:00Z");
 	let old = definition(cron("0 9 * * *", "UTC"));
 	let topology = EntityRef {
@@ -663,11 +663,11 @@ fn a_saved_topology_replaces_the_agent_and_ambiguous_edits_fail_validation() {
 		version: "1.0.0".into(),
 	};
 	let mut edit = Patch {
-		saved_topology: Some(topology.clone()),
+		playbook: Some(topology.clone()),
 		..Default::default()
 	};
 	let (updated, _) = edit.apply(&old);
-	assert_eq!(updated.saved_topology, Some(topology));
+	assert_eq!(updated.playbook, Some(topology));
 	assert!(updated.agent.is_none());
 	updated.validate(now).unwrap();
 	edit.agent = old.agent.clone();

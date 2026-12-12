@@ -4,11 +4,11 @@ use aidash_domain::registry::{
 	bindings::{QualifiedRef, builtin_agents},
 };
 pub use aidash_domain::tool::conductor::{
-	ID, INTAKE_VERSION, QUEUE_SIZING_VERSION, TOPOLOGY_VERSION, VERSION,
+	ID, INTAKE_VERSION, QUEUE_SIZING_VERSION, THREADS_VERSION, TOPOLOGY_VERSION, VERSION,
 };
 use aidash_domain::{
 	exposure::ExposurePolicy,
-	tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, TOOLS},
+	tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, tools_for},
 };
 use serde_json::json;
 pub const GUIDE: &str = "aidash.conducting-guide";
@@ -21,6 +21,8 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	let guide_text = include_str!("conducting-guide.md");
 	let intake = aidash_domain::tool::conductor::is_intake_version(version);
 	let mut instructions = if version == VERSION {
+		include_str!("conducting-guide-0.1.7.txt").to_owned()
+	} else if version == THREADS_VERSION {
 		include_str!("conducting-guide-0.1.6.txt").to_owned()
 	} else if version == QUEUE_SIZING_VERSION {
 		include_str!("conducting-guide-0.1.5.txt").to_owned()
@@ -77,7 +79,11 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
 			// Keep the schema-bearing tools eager and leave room for a
 			// discoverable tool beside the Conductor's initial tool set.
-			schema_bytes: 54_000,
+			schema_bytes: if matches!(version, VERSION | THREADS_VERSION) {
+				54_000
+			} else {
+				aidash_domain::exposure::DeferredBudgets::default().schema_bytes
+			},
 			skill_bytes: 50_000,
 			..Default::default()
 		});
@@ -93,9 +99,18 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 			.map(|target| json!({"kind":"tool","target":target})),
 		);
 	}
-	for &name in TOOLS.iter().chain(plan_tools) {
-		let mut binding =
-			json!({"kind":"tool","target":QualifiedRef::builtin(node,name),"alias":name});
+	for &name in tools_for(version).iter().chain(plan_tools) {
+		let mut target = QualifiedRef::builtin(node, name);
+		if version != VERSION {
+			match name {
+				"goal_propose" => target.version = "1.1.0".into(),
+				"topology_check" | "topology_apply" | "task_plan_apply" => {
+					target.version = "1.0.0".into()
+				}
+				_ => {}
+			}
+		}
+		let mut binding = json!({"kind":"tool","target":target,"alias":name});
 		if exposure.is_deferred() {
 			binding["exposure"] = json!("eager");
 		}
@@ -145,7 +160,8 @@ mod tests {
 
 	#[test]
 	fn the_intake_version_keeps_its_own_guide_and_the_same_tools() {
-		let [current_guide, current] = definitions("aidash://test").unwrap();
+		let [current_guide, current] =
+			definitions_for_version("aidash://test", QUEUE_SIZING_VERSION).unwrap();
 		let [intake_guide, mut intake] =
 			definitions_for_version("aidash://test", INTAKE_VERSION).unwrap();
 		assert_eq!(
@@ -167,7 +183,7 @@ mod tests {
 	fn page_reading_is_deferred_and_the_existing_guide_stays_resident() {
 		let [guide, agent] = definitions("aidash://test").unwrap();
 		let text = guide.config["instructions"].as_str().unwrap();
-		assert_eq!(text, include_str!("conducting-guide-0.1.6.txt"));
+		assert_eq!(text, include_str!("conducting-guide-0.1.7.txt"));
 		assert!(text.contains("### How to write each example with Threads"));
 		assert_eq!(
 			text.matches("| Task | Example structure and Participant count | Why it fits |")
@@ -250,7 +266,7 @@ mod tests {
 
 	#[test]
 	fn the_conducting_guide_thread_example_validates() {
-		let examples: Vec<_> = include_str!("conducting-guide-0.1.6.txt")
+		let examples: Vec<_> = include_str!("conducting-guide-0.1.7.txt")
 			.split("```json\n")
 			.skip(1)
 			.map(|block| block.split_once("\n```").unwrap().0)

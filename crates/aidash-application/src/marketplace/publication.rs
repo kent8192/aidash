@@ -2,6 +2,7 @@
 use super::{
 	definitions,
 	distribution::{consent, load, readable},
+	playbooks,
 };
 use crate::{
 	Error, Result,
@@ -30,6 +31,12 @@ pub struct PublishCommand {
 	pub author: String,
 	pub permissions: Vec<String>,
 	pub dependencies: Vec<EntityRef>,
+	/// The digest of the Playbook document the person was shown. Publishing a
+	/// Playbook requires it and refuses a digest that does not match the
+	/// stored document (contract section 6); every other kind carries none, so
+	/// their serialized fingerprint is unchanged.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub document_digest: Option<String>,
 	pub idempotency_key: Uuid,
 }
 
@@ -53,6 +60,25 @@ pub async fn prepare(
 	validation: &DefinitionValidation,
 	input: &PublishCommand,
 	node: &str,
+) -> Result<Version> {
+	prepared(
+		scope,
+		validation,
+		input,
+		node,
+		playbooks::Confirmation::Required,
+	)
+	.await
+}
+
+/// [`prepare`], also serving the preview that names the digest a Playbook
+/// publication must confirm.
+async fn prepared(
+	scope: &mut dyn PublicationScope,
+	validation: &DefinitionValidation,
+	input: &PublishCommand,
+	node: &str,
+	confirmation: playbooks::Confirmation,
 ) -> Result<Version> {
 	validate_metadata(
 		&input.package_id,
@@ -101,20 +127,42 @@ pub async fn prepare(
 			source.dependencies,
 		)
 	} else {
-		let deps =
-			definitions::publication_graph(scope, &stored, &input.dependencies, node).await?;
+		// A Playbook's dependencies are its seats' recommended Agents, resolved
+		// against this Registry; the request declares none (contract section 6).
+		let (entity, deps) = if stored.kind == aidash_domain::playbook::KIND {
+			if !input.dependencies.is_empty() {
+				return Err(Error::Invalid(
+					"a Playbook takes its dependencies from the Agents its seats recommend".into(),
+				));
+			}
+			playbooks::prepare(scope, &stored, None, playbooks::Confirmation::Preview, node).await?
+		} else {
+			(
+				stored.clone(),
+				definitions::publication_graph(scope, &stored, &input.dependencies, node).await?,
+			)
+		};
 		// The Tenant Secret the tool names is a slot its installer fills (ADR 0051).
 		let secrets = aidash_domain::tenant_secrets::definition_secret(&stored)
 			.into_iter()
 			.collect();
-		(stored.clone(), secrets, BTreeSet::new(), deps)
+		(entity, secrets, BTreeSet::new(), deps)
 	};
+	if entity.kind == aidash_domain::playbook::KIND {
+		playbooks::confirm(&entity, input.document_digest.as_deref(), confirmation)?;
+	} else if input.document_digest.is_some() {
+		return Err(Error::Invalid(
+			"only a Playbook publishes a document digest".into(),
+		));
+	}
 	if !matches!(
 		entity.kind.as_str(),
 		"agent" | "tool" | "skill" | "bundle" | "memory" | "source" | "external_service"
-	) {
+	) && entity.kind != aidash_domain::playbook::KIND
+	{
 		return Err(Error::Invalid(
-			"only agent, tool, skill, bundle, memory and source packages can be published".into(),
+			"only agent, tool, skill, bundle, memory, source and playbook packages can be published"
+				.into(),
 		));
 	}
 	// Known copies and supported derivation paths retain the original consent.
@@ -339,14 +387,36 @@ pub async fn preview(
 	node: &str,
 ) -> Result<aidash_domain::marketplace::PublicationPreview> {
 	scope.operation("marketplace.publication_preview", json!({"source":input.source,"package_id":input.package_id.chars().take(256).collect::<String>()}), None);
-	match prepare(scope, validation, input, node).await {
-		Ok(version) => Ok(aidash_domain::marketplace::PublicationPreview {
-			allowed: true,
-			version: Some(version.version),
-		}),
+	match prepared(
+		scope,
+		validation,
+		input,
+		node,
+		playbooks::Confirmation::Preview,
+	)
+	.await
+	{
+		Ok(version) => {
+			// A Playbook preview names the document it would publish, which the
+			// publisher confirms when publishing it.
+			let document = if version.kind == aidash_domain::playbook::KIND {
+				Some(manifest(&version)?.entity.config)
+			} else {
+				None
+			};
+			let document_digest = document.as_ref().map(playbooks::document_digest);
+			Ok(aidash_domain::marketplace::PublicationPreview {
+				allowed: true,
+				version: Some(version.version),
+				document,
+				document_digest,
+			})
+		}
 		Err(Error::Forbidden) => Ok(aidash_domain::marketplace::PublicationPreview {
 			allowed: false,
 			version: None,
+			document_digest: None,
+			document: None,
 		}),
 		Err(e) => Err(e),
 	}

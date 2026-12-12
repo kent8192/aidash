@@ -1,6 +1,6 @@
-import { SavedVersionEditor } from "./topology/saved";
-import { TopologyPicture } from "./topology/picture";
-import type { Topology } from "./topology/document";
+import { PlaybookVersionEditor } from "./topology/playbook-editor";
+import { PlaybookExport, PlaybookReading } from "./topology/playbook-view";
+import type { Playbook } from "./topology/playbook";
 import { DocumentExtraction } from "./agent-documents";
 import { Badge as Tag } from "./components/ui/badge";
 import { Facts, Hint } from "./components/patterns";
@@ -115,15 +115,21 @@ export function EntityDetails({
           </span>
         </div>
         <ModelSource entry={current} />
-        {current.kind === "topology" && (
-          <SavedVersionEditor
+        {current.kind === "playbook" && (
+          <PlaybookVersionEditor
             key={current.id + "@" + current.version}
             entry={current}
             access={data.access}
           />
         )}
-        {String(current.kind) === "topology" && (
-          <TopologyPicture doc={current.config as unknown as Topology} />
+        {String(current.kind) === "playbook" && (
+          <>
+            <PlaybookReading
+              playbook={current.config as unknown as Playbook}
+              name={entityName(current)}
+            />
+            <PlaybookExport entry={current} />
+          </>
         )}
         {current.kind === "agent" && current.config?.model === null && (
           <Hint>

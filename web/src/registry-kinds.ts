@@ -9,6 +9,7 @@ export const registryKindOrder = [
   "external_service",
   "bundle",
   "skill",
+  "playbook",
   "source",
   "embedding",
 ];

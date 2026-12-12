@@ -9,6 +9,8 @@ pub mod duty_templates;
 
 pub mod installations;
 
+pub mod playbooks;
+
 pub mod management;
 
 pub mod operations;

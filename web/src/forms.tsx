@@ -1,5 +1,14 @@
-import { SavedFields, SavedPreview } from "./topology/saved";
+import { PlaybookAuthoringField } from "./topology/playbook-editor";
+import { PlaybookReading } from "./topology/playbook-view";
 import { startThread } from "./topology/api";
+import {
+  editablePlaybook,
+  openSeats,
+  playbookViolations,
+  violationsFromError,
+  type Playbook,
+  type Violation,
+} from "./topology/playbook";
 import {
   useTaskModel,
   useRemoteTaskModel,
@@ -130,9 +139,38 @@ export function RequestForm({
   const [request, setRequest] = useState("");
   const [missing, setMissing] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState("");
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [playbookUse, setPlaybookUse] = useState<"adapted" | "as_written">(
+    "adapted",
+  );
   const label = useEntityLabel(data.registry);
-  const topologies = data.registry.filter((e) => String(e.kind) === "topology");
+  const playbooks = data.registry.filter((e) => String(e.kind) === "playbook");
+  const chosenEntries = playbooks.filter((e) =>
+    chosen.includes(e.id + "@" + e.version),
+  );
+  const chosenDoc: Playbook | null =
+    chosenEntries.length === 1
+      ? editablePlaybook(chosenEntries[0].config)
+      : null;
+  const openSeatList = chosenDoc ? openSeats(chosenDoc) : [];
+  // "As written" is a person's choice, and only for one Playbook the host can
+  // run without filling a seat (contract §3).
+  const asWrittenBlocked =
+    chosenEntries.length === 0
+      ? t("playbookAsWrittenNone")
+      : chosenEntries.length > 1
+        ? t("playbookAsWrittenMany")
+        : !chosenDoc
+          ? t("playbookAsWrittenUnreadable")
+          : openSeatList.length
+            ? t("playbookAsWrittenOpenSeat") +
+              ": " +
+              openSeatList.map(([task, seat]) => task + "/" + seat).join(", ")
+            : "";
+  const useMode =
+    playbookUse === "as_written" && !asWrittenBlocked
+      ? "as_written"
+      : "adapted";
   // A named Scratch Space keeps this request's files apart from the Node's
   // shared space; the Conductor cannot change it later (#1271 decision 44).
   const [scratchChoice, setScratchChoice] = useState<{
@@ -171,7 +209,12 @@ export function RequestForm({
                       ...fields,
                       request: request.trim(),
                       node: where.node,
-                      saved_topology: saved ? ref(saved) : undefined,
+                      ...(chosen.length
+                        ? {
+                            playbooks: chosen.map(ref),
+                            playbook_use: useMode,
+                          }
+                        : {}),
                       scratch_space_id:
                         !configurator && scratchId ? scratchId : undefined,
                     },
@@ -203,25 +246,69 @@ export function RequestForm({
         />
       </Field>
       {where.field}
-      {!configurator && topologies.length > 0 && (
-        <Field label={t("topSaved")}>
-          <NativeSelect
-            value={saved}
-            onChange={(e) => setSaved(e.target.value)}
-          >
-            <option value="">{t("topDesign")}</option>
-            {topologies.map((e) => (
-              <option
-                key={e.id + "@" + e.version}
-                value={e.id + "@" + e.version}
-              >
-                {label(e)} · {e.version}
-              </option>
-            ))}
-          </NativeSelect>
-        </Field>
+      {!configurator && playbooks.length > 0 && (
+        <fieldset className="grid gap-1">
+          <legend>{t("playbookChoose")}</legend>
+          {playbooks.map((e) => {
+            const key = e.id + "@" + e.version;
+            const checkbox = chosen.includes(key);
+            const doc = editablePlaybook(e.config);
+            const openCount = doc ? openSeats(doc).length : 0;
+            return (
+              <label key={key} className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={checkbox}
+                  disabled={!checkbox && chosen.length >= 3}
+                  onChange={(event) => {
+                    const next = event.target.checked
+                      ? [...chosen, key]
+                      : chosen.filter((value) => value !== key);
+                    setChosen(next);
+                    if (next.length !== 1) setPlaybookUse("adapted");
+                  }}
+                />
+                {label(e)}
+                {openCount > 0 &&
+                  ` · ${t("playbookOpenSeatCount")} ${openCount}`}
+              </label>
+            );
+          })}
+        </fieldset>
       )}
-      {saved && <SavedPreview reference={ref(saved)} />}
+      {chosen.length > 0 && (
+        <fieldset className="grid gap-1">
+          <legend>{t("playbookUse")}</legend>
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="radio"
+              name="playbook_use"
+              value="adapted"
+              checked={useMode === "adapted"}
+              onChange={() => setPlaybookUse("adapted")}
+            />
+            {t("playbookUseAdapted")}
+          </label>
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="radio"
+              name="playbook_use"
+              value="as_written"
+              checked={useMode === "as_written"}
+              disabled={Boolean(asWrittenBlocked)}
+              onChange={() => setPlaybookUse("as_written")}
+            />
+            {t("playbookUseAsWritten")}
+          </label>
+          {asWrittenBlocked && <Hint>{asWrittenBlocked}</Hint>}
+        </fieldset>
+      )}
+      {chosenDoc && (
+        <details>
+          <summary>{t("playbookRead")}</summary>
+          <PlaybookReading playbook={chosenDoc} />
+        </details>
+      )}
       {!configurator && (
         <>
           <Field label={t("scratchSpace")}>
@@ -487,6 +574,7 @@ export function EntityForm({
   const [pluginConfig, setPluginConfig] = useState<Record<string, unknown>>({});
   const [coordinator, setCoordinator] = useState(false);
   const [readingDocuments, setReadingDocuments] = useState(false);
+  const [violations, setViolations] = useState<Violation[]>([]);
   return (
     <form
       className={formClass}
@@ -577,6 +665,19 @@ export function EntityForm({
             )
           )
             throw new Error(t("agentNeedsSkill"));
+          if (kind === "playbook") {
+            const doc = editablePlaybook(config);
+            const found = doc ? playbookViolations(doc) : [];
+            if (!doc || found.length) {
+              setViolations(
+                doc
+                  ? found
+                  : [{ path: "", message: t("playbookInvalidDocument") }],
+              );
+              throw new Error(t("playbookFixViolations"));
+            }
+            setViolations([]);
+          }
           if (readingDocuments) return;
           const personal = kind === "agent" && documents.length > 0;
           const body = JSON.stringify(personal ? { entry, documents } : entry);
@@ -588,10 +689,17 @@ export function EntityForm({
             (document) => (document as DocumentInput).upload_id,
           );
           void submit(async () => {
-            if (!personal)
-              return registryCreate(entry, {
-                headers: { "Idempotency-Key": key },
-              });
+            if (!personal) {
+              try {
+                return await registryCreate(entry, {
+                  headers: { "Idempotency-Key": key },
+                });
+              } catch (error) {
+                if (kind === "playbook")
+                  setViolations(violationsFromError(error));
+                throw error;
+              }
+            }
             const created = await personalAgentCreate(
               { entry, documents },
               { headers: { "Idempotency-Key": key } },
@@ -601,6 +709,8 @@ export function EntityForm({
             return { ...created, extracting_documents: uploaded };
           });
         } catch (err) {
+          const server = violationsFromError(err);
+          if (server.length) setViolations(server);
           setError(String(err));
         }
       }}
@@ -624,7 +734,7 @@ export function EntityForm({
               "source",
               "bundle",
               "embedding",
-              "topology",
+              "playbook",
             ].map((k) => (
               <option key={k}>{k}</option>
             ))}
@@ -908,8 +1018,8 @@ export function EntityForm({
               {ja ? "画像入力に対応" : "Accept image input"}
             </Check>
           </>
-        ) : kind === "topology" ? (
-          <SavedFields />
+        ) : kind === "playbook" ? (
+          <PlaybookAuthoringField violations={violations} />
         ) : (
           <EntityConfiguration kind={kind} data={data} />
         )}

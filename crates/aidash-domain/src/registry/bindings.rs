@@ -443,7 +443,7 @@ impl AgentBindings {
 			}
 			let pinned: &[&str] = match *operation {
 				"task_create" | "task_delegate" => &["1.0.0", "1.1.0", "1.2.0"],
-				"duty_create" | "duty_update" => &["1.0.0", "1.1.0"],
+				"duty_create" | "duty_update" => &["1.0.0", "1.1.0", "1.2.0"],
 				"workspace_read" if matches!(mode, 0 | 3 | 4 | 5) => &["1.0.0", "1.0.1", "1.1.0"],
 				"workspace_message" if matches!(mode, 0 | 5) => &["1.0.0", "1.0.1", "1.1.0"],
 				"workspace_search" if matches!(mode, 0 | 5) => &["1.0.0", "1.1.0"],
@@ -607,6 +607,9 @@ fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedB
 				(target.id.as_str(), target.version.as_str()),
 				("aidash.task_create" | "aidash.task_delegate", "1.2.0")
 					| ("aidash.subnode_task", "1.3.0")
+					// The Duty tools' 1.2.0 names the saved Topology kind that
+					// Playbooks replaced (#1497), so it resolves to today's (#1518).
+					| ("aidash.duty_create" | "aidash.duty_update", "1.2.0")
 			) {
 			target.version =
 				QualifiedRef::builtin(node, target.id.trim_start_matches("aidash.")).version;
@@ -701,12 +704,14 @@ impl QualifiedRef {
 			version: match operation {
 				"subnode_task" => "1.4.0",
 				"workspace_read" | "task_create" | "task_delegate" | "memory_mutate"
-				| "file_read" => "1.3.0",
+				| "file_read" | "duty_create" | "duty_update" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_search"
-				| "duty_create" | "duty_update" | "agent_discover" => "1.2.0",
+				| "agent_discover" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "skill_read" | "goal_propose" | "work_handoff" | "pass" => "1.1.0",
+				| "skill_read" | "work_handoff" | "topology_check" | "topology_apply"
+				| "task_plan_apply" | "pass" => "1.1.0",
+				"goal_propose" => "1.2.0",
 				_ => "1.0.0",
 			}
 			.into(),

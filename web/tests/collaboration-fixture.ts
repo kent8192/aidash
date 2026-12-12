@@ -234,6 +234,13 @@ export async function setup(
     latestMessageChangesOnPoll?: boolean;
     messageAttachment?: boolean;
     artifacts?: Artifact[];
+    /** Playbook entries this Tenant can use (#1497). */
+    playbooks?: {
+      id: string;
+      name: string;
+      config: Record<string, unknown>;
+      version?: string;
+    }[];
     extraGraphAgent?: boolean;
     referenceLayout?: boolean;
     locale?: "ja-JP" | "en-US";
@@ -277,6 +284,23 @@ export async function setup(
     (!options.administrator && options.dashboardContext === undefined);
   let data = fixture(options.referenceLayout);
   if (options.artifacts) data.artifacts = options.artifacts;
+  if (options.playbooks)
+    data.registry = [
+      ...data.registry,
+      ...options.playbooks.map((playbook) => ({
+        id: playbook.id,
+        kind: "playbook",
+        version: playbook.version ?? "1.0.0",
+        name: { en: playbook.name },
+        description: { en: playbook.name },
+        capabilities: [],
+        tags: [],
+        languages: ["en"],
+        skills: [],
+        schema: {},
+        config: playbook.config,
+      })),
+    ];
   if (options.configuratorRole) {
     data.registry.push({
       ...data.registry[0],

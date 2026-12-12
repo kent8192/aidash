@@ -90,22 +90,11 @@ impl SkillFile {
 	}
 }
 
-fn topology_reason_matches(value: &Value, query: &str) -> bool {
-	match value {
-		Value::Object(fields) => fields.iter().any(|(key, value)| {
-			if matches!(key.as_str(), "why" | "why_entry_exit") {
-				value
-					.as_str()
-					.is_some_and(|why| why.to_lowercase().contains(query))
-			} else {
-				topology_reason_matches(value, query)
-			}
-		}),
-		Value::Array(items) => items
-			.iter()
-			.any(|item| topology_reason_matches(item, query)),
-		_ => false,
-	}
+fn playbook_description_matches(value: &Value, query: &str) -> bool {
+	value
+		.get("description")
+		.and_then(Value::as_str)
+		.is_some_and(|description| description.to_lowercase().contains(query))
 }
 
 impl Search {
@@ -127,7 +116,7 @@ impl Search {
 			&& self.query.as_ref().is_none_or(|s| {
 				let s = s.to_lowercase();
 				e.id.to_lowercase().contains(&s)
-					|| (e.kind == "topology" && topology_reason_matches(&e.config, &s))
+					|| (e.kind == "playbook" && playbook_description_matches(&e.config, &s))
 					|| e.name
 						.values()
 						.chain(e.description.values())

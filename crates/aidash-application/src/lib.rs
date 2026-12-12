@@ -61,6 +61,10 @@ pub enum Error {
 	Json(#[from] serde_json::Error),
 	#[error("{0}")]
 	Invalid(String),
+	/// A document the caller supplied failed its own rules. Each violation
+	/// names the path to fix; the HTTP envelope lists them under `violations`.
+	#[error("the document has {} violations", .0.len())]
+	InvalidDocument(Vec<aidash_domain::topology::Violation>),
 	#[error("{0}")]
 	Conflict(String),
 	#[error("QUEUE_LIMIT")]

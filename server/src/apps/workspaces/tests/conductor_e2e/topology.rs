@@ -935,7 +935,7 @@ async fn the_configurators_fixed_topology_refuses_topology_apply(
 /// one with `goal_propose` (ADR 0176).
 #[rstest::rstest]
 #[tokio::test]
-async fn the_conductor_cannot_replace_the_topology_the_requester_chose(
+async fn the_conductor_cannot_replace_the_playbook_the_requester_chose(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -946,7 +946,7 @@ async fn the_conductor_cannot_replace_the_topology_the_requester_chose(
 		vec![
 			call(
 				"goal_propose",
-				json!({"goal":"Check the report.","saved_topology":{"id":"other-team","version":"1.0.0"}}),
+				json!({"goal":"Check the report.","playbooks":[{"id":"other-team","version":"1.0.0"}]}),
 			),
 			ask_user("Which team should check the report?"),
 		],
@@ -955,7 +955,7 @@ async fn the_conductor_cannot_replace_the_topology_the_requester_chose(
 	.await;
 	scenario.until(RunPhase::Waiting).await;
 	assert!(
-		result_of(&scenario, 0).contains("The requester already chose this Thread's Topology."),
+		result_of(&scenario, 0).contains("The requester already chose this Thread's Playbooks."),
 		"{}",
 		result_of(&scenario, 0)
 	);
@@ -1211,7 +1211,7 @@ async fn a_changed_document_needs_its_request_and_a_new_why(
 // --------------------------------------------------------------- the runtime
 
 /// Every Run input delivered to the Runs of Participant `id`.
-async fn member_inputs(scenario: &Scenario, id: &str) -> Vec<String> {
+pub(super) async fn member_inputs(scenario: &Scenario, id: &str) -> Vec<String> {
 	let store = &scenario.runtime.store;
 	let marker = format!("Your Participant id is {id}.");
 	let mut inputs = Vec::new();
@@ -1844,7 +1844,7 @@ async fn breaking_at_an_exit_point_returns_work_to_the_conductor(
 fn guide_teams() -> Vec<Value> {
 	include_str!(concat!(
 		env!("CARGO_MANIFEST_DIR"),
-		"/../crates/aidash-application/src/registry/system/conducting-guide-0.1.6.txt"
+		"/../crates/aidash-application/src/registry/system/conducting-guide-0.1.7.txt"
 	))
 	.split("```json\n")
 	.skip(1)

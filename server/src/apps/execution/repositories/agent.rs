@@ -742,6 +742,17 @@ impl ExecutionHome for NativeHome {
 			.map_err(Into::into)
 	}
 
+	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
+		let authority = self
+			.0
+			.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		Ok(authority
+			.pending_playbook_omissions(self.0.run.thread_id)
+			.await?)
+	}
+
 	async fn task(&self) -> Result<Task> {
 		let mut task = Home::task(&self.0).await?;
 		if self.0.run.agent_id == aidash_domain::tool::conductor::ID && self.0.local() {
@@ -754,8 +765,10 @@ impl ExecutionHome for NativeHome {
 			if !context.references.is_empty() {
 				task.requirements["referenced_threads"] = serde_json::to_value(context.references)?;
 			}
-			if let Some(choice) = context.saved_topology {
-				task.requirements["saved_topology"] = choice;
+			// A chosen Playbook reaches the Conductor as reference material,
+			// apart from the requester's instructions (contract section 3).
+			if let Some(envelopes) = context.playbook_envelopes {
+				task.requirements["playbooks"] = envelopes;
 			}
 		}
 		Ok(task)

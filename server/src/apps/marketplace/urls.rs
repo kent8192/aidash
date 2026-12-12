@@ -35,6 +35,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::administration)
 			.with_route_middleware(AccessBoundary::deployment_administrator().with_visibility())
+			.endpoint(management::recall)
+			.with_route_middleware(AccessBoundary::deployment_administrator().with_visibility())
 			.endpoint(management::publication_access)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			// Duty templates (#1011 D4).

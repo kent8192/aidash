@@ -6,6 +6,7 @@ use crate::{
 	tool::ToolConfig,
 };
 use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 pub fn key(value: &impl Serialize) -> String {
 	crate::registry::rules::digest(&serde_json::to_value(value).expect("serializable identity"))
@@ -16,6 +17,16 @@ pub fn reference(entry: &Entry) -> EntityRef {
 	EntityRef {
 		id: entry.id.clone(),
 		version: entry.version.clone(),
+	}
+}
+
+/// Split a package or seat reference written as `id` or `id@version`. A
+/// version written as `latest` is no exact version: it resolves when used.
+pub fn reference_parts(reference: &str) -> (&str, Option<&str>) {
+	match reference.split_once('@') {
+		Some((id, version)) if !version.is_empty() && version != "latest" => (id, Some(version)),
+		Some((id, _)) => (id, None),
+		None => (reference, None),
 	}
 }
 pub fn content(entry: &Entry) -> String {
@@ -126,6 +137,43 @@ pub fn rewrite(entry: &mut Entry, bindings: &[DependencyBinding], node: &str) ->
 				bind(model, bindings);
 			}
 			entry.config = serde_json::to_value(c)?;
+		}
+		crate::playbook::KIND => {
+			// A seat's recommendation is resolved through the same bindings as
+			// any other executable edge: the installing Tenant's copy has an ID
+			// of its own, so the installed Playbook names that copy exactly.
+			// A seat without a version matches the one binding of its Agent.
+			let Some(tasks) = entry.config.get_mut("tasks").and_then(Value::as_array_mut) else {
+				return Ok(());
+			};
+			for task in tasks {
+				let Some(seats) = task
+					.pointer_mut("/topology/participants")
+					.and_then(Value::as_array_mut)
+				else {
+					continue;
+				};
+				for seat in seats {
+					if seat.get("kind").and_then(Value::as_str) != Some("agent") {
+						continue;
+					}
+					let Some(recommended) = seat.get("ref").and_then(Value::as_str) else {
+						continue;
+					};
+					let (id, version) = reference_parts(recommended);
+					let binding = bindings.iter().find(|binding| {
+						binding.source.id == id
+							&& version.is_none_or(|version| binding.source.version == version)
+					});
+					let Some(binding) = binding else {
+						continue;
+					};
+					seat["ref"] = serde_json::json!(format!(
+						"{}@{}",
+						binding.target.id, binding.target.version
+					));
+				}
+			}
 		}
 		_ => {}
 	}

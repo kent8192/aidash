@@ -5,14 +5,32 @@ use reinhardt::commands::{
 };
 use std::path::{Path, PathBuf};
 
+mod playbooks;
+
 pub struct MigrationSeeds;
 
-fn assets() -> [(&'static str, String); 53] {
+fn assets() -> [(&'static str, String); 57] {
 	use crate::apps::{
 		federation::services::migration_seed as federation,
 		marketplace::services::migration_seed as marketplace,
 	};
 	[
+		(
+			"registry/sql/forward/0119_playbooks_backfill.sql",
+			playbooks::registry("topology", "playbook"),
+		),
+		(
+			"registry/sql/backward/0119_playbooks_backfill.sql",
+			playbooks::registry("playbook", "topology"),
+		),
+		(
+			"workspaces/sql/forward/0097_playbooks_backfill.sql",
+			playbooks::threads_forward(),
+		),
+		(
+			"workspaces/sql/backward/0097_playbooks_backfill.sql",
+			playbooks::threads_backward(),
+		),
 		(
 			"federation/sql/forward/0005_seed.sql",
 			format!(
@@ -334,6 +352,25 @@ mod tests {
 				reverse_sql.as_deref(),
 				Some(expected[format!("{app}/sql/backward/0005_seed.sql").as_str()].as_str())
 			);
+		}
+		for (app, name, index) in [
+			("registry", "0119_playbooks", 1),
+			("workspaces", "0097_playbooks", 3),
+		] {
+			let migration = FilesystemSource::new(&root)
+				.get_migration(app, name)
+				.await
+				.unwrap();
+			let Operation::RunSQL { sql, reverse_sql } = &migration.operations[index] else {
+				panic!("missing Playbook backfill")
+			};
+			for (direction, actual) in [
+				("forward", sql),
+				("backward", reverse_sql.as_ref().unwrap()),
+			] {
+				let path = format!("{app}/sql/{direction}/{name}_backfill.sql");
+				assert_eq!(actual, &expected[path.as_str()]);
+			}
 		}
 		let migration = FilesystemSource::new(&root)
 			.get_migration("workspaces", "0021_conversation_scratch_space")

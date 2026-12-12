@@ -51,7 +51,7 @@ impl TenantAdministrations {
 				request: &input.request,
 				node: input.node.as_ref(),
 				task_model: input.task_model,
-				topology: super::interaction::StartTopology::Configurator,
+				playbooks: super::interaction::StartPlaybooks::Configurator,
 				scratch_space_id: None,
 			},
 		)

@@ -27,6 +27,8 @@ pub(crate) struct Runtime {
 	pub(super) pending_nodes: BTreeMap<String, work_queues::PendingNode>,
 	pub links: BTreeMap<String, Uuid>,
 	pub(crate) work: Work,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub(super) playbook_instructions: BTreeMap<String, String>,
 	pub(super) conductor: Option<Uuid>,
 	#[serde(default)]
 	pub queues: BTreeMap<String, work_queues::WorkQueueRuntime>,
@@ -499,8 +501,14 @@ pub(super) async fn conduct(
 	// fresh start (#1384 decision 5).
 	let mut replaced: BTreeMap<String, Uuid> = BTreeMap::new();
 	let fresh = input["from"].as_str() == Some("fresh");
+	let mut pending_instructions = BTreeMap::new();
 	if let Some(state) = previous {
 		runtime = state.runtime;
+		let same_document = serde_json::to_value(&state.document)? == serde_json::to_value(&doc)?;
+		if same_document {
+			// Delivery removes each seat's instruction. Keep the rest across a team restart.
+			pending_instructions = std::mem::take(&mut runtime.playbook_instructions);
+		}
 		replaced = runtime
 			.members
 			.iter()
@@ -525,8 +533,7 @@ pub(super) async fn conduct(
 			let mut old = management.lock(old_id).await?.ok_or(Error::Forbidden)?;
 			if old.state == aidash_domain::subnodes::State::Active
 				&& old.leader.is_none()
-				&& ((serde_json::to_value(&state.document)? == serde_json::to_value(&doc)?
-					&& ended_member(management.access, &runtime).await?.is_some())
+				&& ((same_document && ended_member(management.access, &runtime).await?.is_some())
 					|| old.creator_run_id != run.id)
 			{
 				management
@@ -804,6 +811,9 @@ pub(super) async fn conduct(
 	}
 	runtime.links = links;
 	runtime.conductor = Some(run.id);
+	runtime.playbook_instructions =
+		serde_json::from_value::<Option<_>>(input["playbook_instructions"].clone())?
+			.unwrap_or(pending_instructions);
 	runtime.started_at.get_or_insert_with(chrono::Utc::now);
 	let result = json!({"revision":revision+1,"violations":[]});
 	let mut state = Saved {
@@ -1024,10 +1034,18 @@ async fn deliver(
 	node_inputs: &[ConfirmedInput],
 ) -> Result<Vec<Value>> {
 	let mut dispatch = vec![];
-	for (i, notice) in notices.into_iter().enumerate() {
+	for (i, mut notice) in notices.into_iter().enumerate() {
 		if let Some(queue) = work_queues::enqueue_pass(state, &notice, sender.task_id)? {
 			work_queues::dispatch_queue_batch(access, f, state, sender, &queue, key).await?;
 			continue;
+		}
+		if let Some(who) = &notice.recipient
+			&& state.runtime.work.unfinished(who)
+			&& let Some(instruction) = state.runtime.playbook_instructions.remove(who)
+		{
+			notice.messages.push(format!(
+				"Playbook instruction for seat {who}\n\n{instruction}"
+			));
 		}
 		if let Some(who) = &notice.recipient
 			&& let Some(Participant::Node { node, .. }) =
@@ -1805,6 +1823,7 @@ pub(super) async fn participate(
 	let mut exchange = None;
 	let mut archive = None;
 	let mut confirmed = None;
+	let mut dispatch = Vec::new();
 	let named_result = input
 		.get("result")
 		.map(|result| {
@@ -1935,7 +1954,8 @@ pub(super) async fn participate(
 			});
 		}
 		if let (Some(name), Some(plan_root)) = (named_result, plan_root) {
-			super::plan::confirm_exit(access, plan_root, root, &who, name, &message).await?;
+			dispatch =
+				super::plan::confirm_exit(access, f, plan_root, root, &who, name, &message).await?;
 			let text = format!(
 				"Exit Point {who} confirmed result {name}. Thread {} Message {}.",
 				run.thread_id, message.id
@@ -2037,18 +2057,20 @@ pub(super) async fn participate(
 			)],
 		});
 	}
-	let dispatch = deliver(
-		access,
-		f,
-		&mut state,
-		run,
-		&task,
-		&key,
-		notices,
-		exchange.as_ref(),
-		&[],
-	)
-	.await?;
+	dispatch.extend(
+		deliver(
+			access,
+			f,
+			&mut state,
+			run,
+			&task,
+			&key,
+			notices,
+			exchange.as_ref(),
+			&[],
+		)
+		.await?,
+	);
 	// A settled planned team has no work left to ask of its members: complete
 	// those parked after returning work, so the Conductor's wait sees the end
 	// (ADR 0195). Until then a member may be asked again and keeps waiting.
@@ -2078,7 +2100,7 @@ pub(super) async fn participate(
 	} else if !continue_work && matches!(op, "ask" | "pass" | "work_return" | "topology_request") {
 		json!({"team_wait":true,"wait_seconds":3600,"dispatch":dispatch})
 	} else {
-		json!({"sent":true})
+		json!({"sent":true,"dispatch":dispatch})
 	};
 	if let Some(version) = confirmed {
 		result["confirmed_version"] = json!(version);

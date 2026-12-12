@@ -1,6 +1,8 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
-pub const VERSION: &str = "0.1.6";
+pub const VERSION: &str = "0.1.7";
+/// The last version with topology_search, using written Threads.
+pub const THREADS_VERSION: &str = "0.1.6";
 pub const QUEUE_SIZING_VERSION: &str = "0.1.5";
 /// The first release with deferred page reading for request intake. Kept with
 /// its own guide text so Runs and Registry rows pinned to it stay valid.
@@ -17,8 +19,9 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 7] = [
+pub const SUPPORTED_VERSIONS: [&str; 8] = [
 	VERSION,
+	THREADS_VERSION,
 	QUEUE_SIZING_VERSION,
 	INTAKE_VERSION,
 	TOPOLOGY_VERSION,
@@ -32,11 +35,28 @@ pub fn supports_version(version: &str) -> bool {
 }
 
 /// Versions with deferred exposure, the Task Plan and request-intake tools.
-/// They differ only in the Conducting guide text.
 pub fn is_intake_version(version: &str) -> bool {
-	matches!(version, VERSION | QUEUE_SIZING_VERSION | INTAKE_VERSION)
+	matches!(
+		version,
+		VERSION | THREADS_VERSION | QUEUE_SIZING_VERSION | INTAKE_VERSION
+	)
 }
+
+/// The tools the current Conductor version binds. `playbook_search` and
+/// `playbook_read` replace the former `topology_search` (contract section 3).
 pub const TOOLS: &[&str] = &[
+	"goal_propose",
+	"playbook_search",
+	"playbook_read",
+	"playbook_draft",
+	"topology_check",
+	"topology_apply",
+	"work_handoff",
+];
+
+/// The tools the pinned earlier Conductor versions bound. Their declarations
+/// must keep their exact bytes, so they keep `topology_search`.
+pub const LEGACY_TOOLS: &[&str] = &[
 	"goal_propose",
 	"topology_search",
 	"topology_check",
@@ -44,11 +64,21 @@ pub const TOOLS: &[&str] = &[
 	"work_handoff",
 ];
 
+/// The tools one Conductor version binds.
+pub fn tools_for(version: &str) -> &'static [&'static str] {
+	if version == VERSION {
+		TOOLS
+	} else {
+		LEGACY_TOOLS
+	}
+}
+
 /// Operations a peer must consent to for a receiving team.
 pub const TEAM_TOOLS: &[&str] = &["topology_check", "topology_apply", "work_handoff"];
 
 pub fn allows(operation: &str) -> bool {
 	TOOLS.contains(&operation)
+		|| LEGACY_TOOLS.contains(&operation)
 		|| TASK_PLAN_TOOLS.contains(&operation)
 		|| matches!(
 			operation,
@@ -72,7 +102,10 @@ pub fn allows(operation: &str) -> bool {
 pub fn remote_exclusion(operation: &str) -> Option<&'static str> {
 	match operation {
 		"goal_propose" => Some("The receiving Conductor keeps the agreed Goal."),
-		"topology_search" => Some("The receiving Conductor designs its own team."),
+		"topology_search" | "playbook_search" | "playbook_read" => {
+			Some("The receiving Conductor designs its own team.")
+		}
+		"playbook_draft" => Some("A draft belongs to the Thread's home Registry."),
 		_ => None,
 	}
 }
@@ -108,6 +141,39 @@ fn planned_tasks(document: &str) -> impl Iterator<Item = crate::topology::task_p
 		})
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct PersonAssignment {
+	pub task: Option<String>,
+	pub seat: String,
+	pub person: String,
+}
+
+/// Extract the actual people named by an apply call, including replacements.
+pub fn person_assignments(document: &str, planned: bool) -> Vec<PersonAssignment> {
+	let mut people = Vec::new();
+	let mut collect = |task: Option<String>, team: crate::topology::Topology| {
+		for participant in team.participants {
+			if let crate::topology::Participant::Person { id, person, .. } = participant {
+				people.push(PersonAssignment {
+					task: task.clone(),
+					seat: id,
+					person,
+				});
+			}
+		}
+	};
+	if planned {
+		for task in planned_tasks(document) {
+			if let Some(team) = task.topology {
+				collect(Some(task.id), team);
+			}
+		}
+	} else if let Ok(team) = crate::topology::decode(document) {
+		collect(None, team);
+	}
+	people
+}
+
 /// A planned Node or External Agent seat uses the same exact-call approval as
 /// a Topology seat (ADR 0193).
 pub fn plan_names_grants(document: &str) -> bool {
@@ -128,6 +194,7 @@ pub fn plan_names_grants(document: &str) -> bool {
 /// of the receiving Card are never copied into that approval.
 pub fn approval_summary(arguments: &serde_json::Value) -> String {
 	use crate::topology::Participant;
+	let mut people = std::collections::BTreeSet::new();
 	let mut nodes = std::collections::BTreeSet::new();
 	let mut external_agents = std::collections::BTreeSet::new();
 	let mut writers = std::collections::BTreeMap::new();
@@ -158,7 +225,10 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 					Participant::ExternalAgent { external_agent, .. } => {
 						external_agents.insert(external_agent);
 					}
-					Participant::Agent { .. } | Participant::Person { .. } => {}
+					Participant::Person { person, .. } => {
+						people.insert(person);
+					}
+					Participant::Agent { .. } => {}
 				}
 			}
 		}
@@ -166,7 +236,7 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 	inputs.retain(|_, versions| !versions.is_empty());
 	format!(
 		"Approve this receiving team's grants and writing rights once? {}",
-		serde_json::json!({"nodes":nodes,"external_agents":external_agents,"writers":writers,"confirmed_messages":inputs,"call_digest":crate::registry::rules::digest(arguments)})
+		serde_json::json!({"people":people,"nodes":nodes,"external_agents":external_agents,"writers":writers,"confirmed_messages":inputs,"call_digest":crate::registry::rules::digest(arguments)})
 	)
 }
 
@@ -174,12 +244,19 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 	if agent == ID {
 		supports_version(version)
-			&& (allows(operation)
-				|| (is_intake_version(version)
-					&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
-						|| operation == crate::registry::bindings::SKILL_ASSET_READ)))
+			&& ((allows(operation)
+				// Each version keeps the tool set it was declared with.
+				&& if version == VERSION {
+					operation != "topology_search"
+				} else {
+					!matches!(operation, "playbook_search" | "playbook_read" | "playbook_draft")
+				}) || (is_intake_version(version)
+				&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
+					|| operation == crate::registry::bindings::SKILL_ASSET_READ)))
 	} else {
-		!TOOLS.contains(&operation) && !TASK_PLAN_TOOLS.contains(&operation)
+		!TOOLS.contains(&operation)
+			&& !LEGACY_TOOLS.contains(&operation)
+			&& !TASK_PLAN_TOOLS.contains(&operation)
 	}
 }
 

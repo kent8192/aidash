@@ -898,12 +898,19 @@ pub fn widened_writers(old: &Topology, new: &Topology) -> Vec<String> {
 		.collect()
 }
 
-pub fn change_reasons(old: Option<&Topology>, new: &Topology) -> Vec<String> {
+/// The changed units and their Conductor-written rationales, before display formatting.
+pub fn changed_whys(old: Option<&Topology>, new: &Topology) -> BTreeMap<String, String> {
 	let before = old.map(units).unwrap_or_default();
 	units(new)
 		.into_iter()
-		.filter_map(|(path, unit)| {
-			(before.get(&path) != Some(&unit)).then(|| format!("{path}: {}", unit.1))
-		})
+		.filter(|(path, unit)| before.get(path) != Some(unit))
+		.map(|(path, (_, why))| (path, why))
+		.collect()
+}
+
+pub fn change_reasons(old: Option<&Topology>, new: &Topology) -> Vec<String> {
+	changed_whys(old, new)
+		.into_iter()
+		.map(|(path, why)| format!("{path}: {why}"))
 		.collect()
 }
