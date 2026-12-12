@@ -1068,7 +1068,9 @@ class DatabaseRoleTests(unittest.TestCase):
         sql = (Path(__file__).resolve().parents[4] / "deploy/postgres/workload-roles.sql").read_text()
         self.assertIn("NOBYPASSRLS INHERIT PASSWORD NULL", sql)
         self.assertIn("GRANT aidash_dml TO aidash_worker, aidash_server", sql)
-        self.assertIn("SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_dml", sql)
+        self.assertIn("SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_server", sql)
+        self.assertIn("REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES FROM aidash_dml", sql)
+        self.assertNotIn("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_dml", sql)
         self.assertNotIn("TRUNCATE", sql)
         self.assertNotIn("GRANT ALL", sql)
 

@@ -26,6 +26,22 @@ BEGIN
   IF to_regclass('public.node_names') IS NOT NULL THEN
     GRANT SELECT (name, tenant, created_at) ON public.node_names TO aidash_worker;
   END IF;
+  -- Share only the owner's application relations and only the DML actually
+  -- held by the server. This also upgrades retained server-only ACLs.
+  FOR g IN
+    SELECT c.oid::regclass AS relation, c.relkind,
+           string_agg(a.privilege_type, ', ' ORDER BY a.privilege_type) AS privileges
+    FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
+    WHERE c.relnamespace = 'public'::regnamespace AND c.relowner = 'aidash_owner'::regrole
+      AND c.relkind IN ('r','p','S') AND a.grantee = 'aidash_server'::regrole
+      AND c.relname NOT IN ('tenants', 'node_names', 'cell_directory_cells', 'cell_node_copies', 'cell_home_revisions', 'deployment_administrator_tokens')
+      AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'USAGE')
+      AND (c.relname <> 'reinhardt_migrations' OR a.privilege_type = 'SELECT')
+    GROUP BY c.oid, c.relkind
+  LOOP
+    EXECUTE format('GRANT %s ON %s %s TO aidash_dml', g.privileges,
+                   CASE WHEN g.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, g.relation);
+  END LOOP;
   -- Historical replay can stop before the gateway schema was introduced.
   IF to_regprocedure('public.aidash_lock_credential(uuid,text,boolean)') IS NULL THEN
     RETURN;

@@ -95,7 +95,7 @@ def database(args, name):
             input=(
                 "CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector; "
                 "ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner "
-                "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_dml; "
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_server; "
                 "ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner "
                 "GRANT USAGE, SELECT ON SEQUENCES TO aidash_dml;"
             ).encode(),
