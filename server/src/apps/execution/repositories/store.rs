@@ -2652,6 +2652,14 @@ impl Store {
 			Some(&completion),
 		)
 		.await?;
+		// RIG STOPGAP (#1521, #1524): a member that ended holding work.
+		crate::authorization::execution::conductor::work_queues::member_ended_in(
+			self,
+			tx,
+			&t,
+			&completion,
+		)
+		.await?;
 		// A Conductor that completes ends the members of its own Thread's team
 		// that returned their work (ADR 0195). A member's Thread holds no team.
 		if !impossible && t.parent_id.is_none() {

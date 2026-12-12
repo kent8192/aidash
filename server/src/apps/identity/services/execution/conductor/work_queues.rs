@@ -1368,6 +1368,115 @@ async fn deliver_manifest_in(
 
 /// Put a system notice into `root_thread_id` and admit it to the input ledger
 /// of `run_id`, which a team wait treats as a reason to wake.
+/// RIG STOPGAP (#1521, #1524), verification branch only: a team member whose
+/// Task completes while it still holds work never handed it on. An Exit Point's
+/// final text is taken as its `work_return`, so the Conductor receives the
+/// result; any other seat wakes the Conductor with a notice that carries the
+/// last message. Refusals are logged and never fail the completion.
+pub(crate) async fn member_ended_in(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	task: &Task,
+	completion: &Completion,
+) -> Result<()> {
+	let card_thread: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("card_thread_id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(task.thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	.flatten();
+	let Some(root) = card_thread else {
+		return Ok(());
+	};
+	let topology: Option<Value> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("topology"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(root)))
+			.and_where(Expr::col("deleted_at").is_null())
+			.lock(reinhardt::query::LockType::NoKeyUpdate)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	.flatten();
+	let Some(topology) = topology else {
+		return Ok(());
+	};
+	let mut state: Saved = serde_json::from_value(topology)?;
+	let Some(who) = state
+		.runtime
+		.members
+		.iter()
+		.find(|(_, member)| member.task == task.id)
+		.map(|(id, _)| id.clone())
+	else {
+		return Ok(());
+	};
+	if !state.runtime.work.unfinished(&who) || state.runtime.stopped.is_some() {
+		return Ok(());
+	}
+	let Some(conductor) = state.runtime.conductor else {
+		return Ok(());
+	};
+	let text = completion.text.trim();
+	let key = format!(
+		"{}member-end:{}",
+		aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+		task.id
+	);
+	if state.document.exit_points.contains(&who) {
+		match state.runtime.work.answer(&state.document, &who, text) {
+			Ok(notices) => {
+				let to_conductor: Vec<String> = notices
+					.into_iter()
+					.filter(|notice| notice.recipient.is_none())
+					.flat_map(|notice| notice.messages)
+					.collect();
+				if let Some(member) = state.runtime.members.get_mut(&who) {
+					member.returned = true;
+				}
+				state.runtime.last_change_at = Some(Utc::now());
+				let content = if to_conductor.is_empty() {
+					format!("{who} returned its work.\n\n{text}")
+				} else {
+					to_conductor.join("\n\n")
+				};
+				deliver_notice_in(store, tx, root, conductor, &content, key).await?;
+				tracing::warn!(task = %task.id, seat = %who, "rig stopgap: member ended holding work; final text taken as its work_return");
+				if teams::is_settled(&state) {
+					teams::complete_returned_members(store, tx, &mut state, Some(task.id)).await?;
+				}
+			}
+			Err(refusal) => {
+				tracing::warn!(task = %task.id, seat = %who, %refusal, "rig stopgap: final text could not be taken as work_return");
+				return Ok(());
+			}
+		}
+	} else {
+		let content = format!(
+			"Participant {who} ended its Run while still holding work, without passing it on. Its work is not delivered. Its last message:\n\n{text}"
+		);
+		deliver_notice_in(store, tx, root, conductor, &content, key).await?;
+		tracing::warn!(task = %task.id, seat = %who, "rig stopgap: non-exit member ended holding work; Conductor notified");
+		return Ok(());
+	}
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("topology"), serde_json::to_value(&state)?)
+			.and_where(Expr::col("id").eq(Expr::value(root)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
+}
+
 pub(super) async fn deliver_notice_in(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
