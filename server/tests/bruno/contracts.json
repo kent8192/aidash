@@ -30284,6 +30284,17 @@
                 "format": "uuid",
                 "type": ["string", "null"]
               },
+              "held_work_notices": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "held_work_revision": {
+                "description": "A new delivery or movement of held work starts a new notice count.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "home_poll": {
                 "$ref": "#/components/schemas/HomePollBackoff"
               },
@@ -35213,6 +35224,17 @@
                 "description": "The single Entry Point Task whose return may wake this Conductor.",
                 "format": "uuid",
                 "type": ["string", "null"]
+              },
+              "held_work_notices": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "held_work_revision": {
+                "description": "A new delivery or movement of held work starts a new notice count.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
               },
               "home_poll": {
                 "$ref": "#/components/schemas/HomePollBackoff"
@@ -50302,6 +50324,17 @@
                 "format": "uuid",
                 "type": ["string", "null"]
               },
+              "held_work_notices": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "held_work_revision": {
+                "description": "A new delivery or movement of held work starts a new notice count.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "home_poll": {
                 "$ref": "#/components/schemas/HomePollBackoff"
               },
@@ -55151,6 +55184,17 @@
                 "description": "The single Entry Point Task whose return may wake this Conductor.",
                 "format": "uuid",
                 "type": ["string", "null"]
+              },
+              "held_work_notices": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "held_work_revision": {
+                "description": "A new delivery or movement of held work starts a new notice count.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
               },
               "home_poll": {
                 "$ref": "#/components/schemas/HomePollBackoff"
