@@ -3001,7 +3001,9 @@ fn only_an_observed_question_answer_from_a_person_counts_as_input() {
 		});
 		context
 	};
-	let counts = |request, context| observed_question_answer(&fixture.bundle, request, context);
+	let counts = |request: &aidash_domain::HumanRequest, context: &Context| {
+		observed_question_answer(&fixture.bundle, request, context)
+	};
 	let context = observed(&question);
 	assert!(!counts(&question, &Context::default()));
 	assert!(counts(&question, &context));

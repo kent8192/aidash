@@ -1312,6 +1312,23 @@ async fn takeover_block(
 	}) {
 		return Ok(None);
 	}
+	// A local human_request resumes through ContextEvent::Human, without
+	// adding a channel message. Its answer must belong to this very Run.
+	let questions = crate::apps::execution::models::HumanRequest::for_run(
+		&mut **access.tx,
+		run.id,
+		run.thread_id,
+	)
+	.await?;
+	if questions.iter().any(|question| {
+		aidash_application::capabilities::approvals::observed_question_answer(
+			&access.snapshot.bundle,
+			question,
+			&run.context,
+		)
+	}) {
+		return Ok(None);
+	}
 	Ok(Some(Violation::new(
 		Rule::Form,
 		"playbook_takeover_trigger_required",

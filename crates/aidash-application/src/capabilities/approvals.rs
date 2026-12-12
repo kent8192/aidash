@@ -64,6 +64,31 @@ pub fn answer_for_model(response: Value) -> Value {
 	told["message"] = json!(ANSWER_DEADLINE_PASSED);
 	told
 }
+/// Match a question in this Run to the answer the model has actually seen.
+/// Approval decisions and automatic continuations are not instructions.
+pub fn observed_question_answer(
+	bundle: &PolicyBundle,
+	question: &aidash_domain::HumanRequest,
+	context: &aidash_domain::context::Context,
+) -> bool {
+	use aidash_domain::context::ContextEvent;
+	let Some(answer) = &question.response else {
+		return false;
+	};
+	question.kind == "QUESTION"
+		&& question
+			.answered_by
+			.as_deref()
+			.is_some_and(|author| is_person(bundle, author))
+		&& *answer != answer_deadline_response()
+		&& context.events().any(|event| {
+			matches!(event,
+				ContextEvent::Human {request,request_kind,response}
+					if request_kind == &question.kind && request == &question.prompt && response == answer
+			)
+		})
+}
+
 /// What the model is told while the person's Approval Mode is Auto, so a Run
 /// the Decider approves is not held up by questions.
 pub const AUTO_MODE_INSTRUCTION: &str = "\nThe person has chosen the Auto Approval Mode. Do not stop to ask clarifying questions unless the person's input relies on one; make a reasonable assumption and continue.";
