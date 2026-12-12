@@ -384,7 +384,7 @@ class TaskPodServiceTest(unittest.TestCase):
     def test_contradictory_eviction_observation_stays_fenced_after_disappearance(self):
         from execution_pod import ExecutionPodError
 
-        sources = ('lookup', 'monitor', 'during lookup', 'service')
+        sources = ('lookup', 'monitor', 'service', 'during get', 'during delete', 'during wait')
         changes = ('uid', 'execution', 'terminated')
         retirements = ('evicted', 'evicted timeout', 'pending timeout')
         for source, change, retirement in product(sources, changes, retirements):
@@ -398,7 +398,8 @@ class TaskPodServiceTest(unittest.TestCase):
                 if retirement != 'evicted':
                     self.timeout_delete(manager, live, pod)
                 self.observe_conflict(manager, source, live, self.conflicting_pod(pod, change))
-                self.assertFalse(deletions)
+                issued = source in ('during delete', 'during wait')
+                self.assertEqual(deletions, [pod['metadata']['uid']] if issued else [])
                 live['items'].clear()
                 restarted, _ = self.retirement_fixture(b, live, deletions)
                 with self.assertRaises(ExecutionPodError) as denied:
@@ -426,16 +427,16 @@ class TaskPodServiceTest(unittest.TestCase):
             return
         kube = manager.runner.kube
 
-        def lookup(args, *rest, **kwargs):
-            if args[0] == 'get':
-                if source == 'during lookup':
-                    manager.renewals({'items': [other]})
+        def observe(args, *rest, **kwargs):
+            if source == 'lookup' and args[0] == 'get':
+                live['items'] = [other]
+            elif source == 'during ' + args[0]:
+                manager.renewals({'items': [other]})
+                if args[0] == 'get':
                     live['items'].clear()
-                else:
-                    live['items'] = [other]
             return kube(args, *rest, **kwargs)
 
-        with patch.object(manager.runner, 'kube', lookup):
+        with patch.object(manager.runner, 'kube', observe):
             manager.service(live, now=NOW)
 
     def test_external_pre_init_eviction_proof_must_match_the_incarnation(self):
