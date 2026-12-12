@@ -6,8 +6,8 @@
 
 use super::*;
 use aidash_domain::{
-	RunControl, Task, TaskStatus, nodes::NodeName, policy::PolicyBundle,
-	scratch::execution_pod::PodCapacity, tenancy::TenantName,
+	RunControl, Task, nodes::NodeName, policy::PolicyBundle, scratch::execution_pod::PodCapacity,
+	tenancy::TenantName,
 };
 use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
 use aidash_server::database::native::{query, query_scalar};
@@ -438,16 +438,17 @@ async fn set_card_node_readable(s: &Scenario, readable: bool) {
 async fn record_capacity_wait(s: &Scenario, task_id: Uuid, reason: &str) {
 	let sql = Query::insert()
 		.into_table(Alias::new("execution_task_capacity_waits"))
-		.columns(["task_id", "tenant", "since", "reason"].map(Alias::new))
+		.columns(["task_id", "tenant", "since", "reason", "kind"].map(Alias::new))
 		.values_panic([
 			Expr::value(task_id),
 			Expr::value("acme"),
 			Expr::value(Utc::now()),
 			Expr::value(reason),
+			Expr::value("unschedulable"),
 		])
 		.on_conflict(
 			OnConflict::columns(["task_id"])
-				.update_columns(["reason"])
+				.update_columns(["reason", "kind"])
 				.to_owned(),
 		)
 		.to_string(PostgresQueryBuilder);
@@ -500,38 +501,6 @@ async fn item_runs_and_tasks(s: &Scenario, queue: &str, item_id: &str) -> (Vec<T
 		.filter(|r| task_ids.contains(&r.task_id))
 		.collect();
 	(tasks, runs)
-}
-
-async fn backdate_item_retries(s: &Scenario) -> usize {
-	let thread_scope = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("threads"))
-		.and_where(
-			Expr::col("id")
-				.eq(Expr::value(s.thread))
-				.or(Expr::col("card_thread_id").eq(Expr::value(s.thread))),
-		)
-		.to_owned();
-	let task_scope = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("tasks"))
-		.and_where(Expr::col("thread_id").in_subquery(thread_scope))
-		.to_owned();
-	let sql = Query::update()
-		.table(Alias::new("task_executions"))
-		.value(
-			Alias::new("pending"),
-			Expr::cust("jsonb_set(pending, '{recovery,retry,at}', to_jsonb(clock_timestamp()))"),
-		)
-		.and_where(Expr::col("task_id").in_subquery(task_scope))
-		.and_where(Expr::cust("pending->'recovery'->'retry' IS NOT NULL"))
-		.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-		.to_string(PostgresQueryBuilder);
-	query(&sql)
-		.execute(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
-		.await
-		.unwrap()
-		.rows_affected() as usize
 }
 
 // ---------------------------------------------------------------------------
@@ -1556,7 +1525,7 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 	plan_a.item_seats.insert(
 		("retry-ok".into(), "reviewer".into()),
 		VecDeque::from([
-			http_failure(503, None),
+			http_failure(503, Some(1)),
 			call("work_return", json!({"content": "Reviewed after 503."})),
 		]),
 	);
@@ -1575,7 +1544,6 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 		if run.phase() == RunPhase::Completed {
 			break;
 		}
-		backdate_item_retries(&scenario_a).await;
 		tick(&worker_a).await;
 	}
 	assert_eq!(
@@ -2304,7 +2272,13 @@ async fn delayed_reply_with_concurrency_one_and_single_pod_allows_unaffected_pro
 
 	// Record a Pod capacity wait on `p1-slow` and verify capacity_waiting blocks p3-queued.
 	let slow_task: Uuid = serde_json::from_value(
-		item_record(&initial_b, PAGES_QUEUE, "p1-slow")["child_task_id"].clone(),
+		item_record(&initial_b, PAGES_QUEUE, "p1-slow")["participants"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|p| p["id"] == "reviewer")
+			.expect("waiting reviewer")["task_id"]
+			.clone(),
 	)
 	.unwrap();
 	record_capacity_wait(&scenario_b, slow_task, "single-pod-held").await;
