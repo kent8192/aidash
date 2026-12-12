@@ -76,9 +76,17 @@ impl FoldScope {
 	/// one expects those to survive. Entries are sorted by path.
 	pub fn not_folded<'a>(
 		&self,
-		changed: impl IntoIterator<Item = &'a str>,
+		upper_files: impl IntoIterator<Item = &'a str>,
+		children: &'a children::FinalChildren,
 		ignores: &FoldIgnores,
 	) -> Vec<NotFolded> {
+		let changed = upper_files.into_iter().chain(
+			children
+				.edits
+				.iter()
+				.filter(|(_, edit)| edit.is_some())
+				.map(|(path, _)| path.as_str()),
+		);
 		let mut groups: BTreeMap<String, Option<usize>> = BTreeMap::new();
 		for path in changed {
 			// `.aidash/` holds Aidash's own plugin, plugin-data and Duty script
@@ -262,6 +270,7 @@ mod tests {
 				".aidash/plugin-data/p/state",
 				"scratch.tmp",
 			],
+			&children::FinalChildren::default(),
 			&rules,
 		);
 		assert_eq!(
@@ -276,6 +285,36 @@ mod tests {
 					path: "tmp".into(),
 					files: 3
 				},
+			]
+		);
+	}
+
+	#[test]
+	fn not_folded_counts_child_overwrites_once_and_omits_deletions() {
+		use crate::capabilities::Digest;
+
+		let scope = FoldScope::new(Uuid::new_v4(), None, std::iter::empty());
+		let mut children = children::FinalChildren::default();
+		let written = Some(Digest::from_bytes([1; 32]));
+		children.edits.extend([
+			("tmp/updated".into(), written),
+			("removed".into(), None),
+			("added".into(), written),
+		]);
+		let found = scope.not_folded(
+			["tmp/updated", "removed", "untouched"],
+			&children,
+			&FoldIgnores::default(),
+		);
+		assert_eq!(
+			found,
+			vec![
+				NotFolded::File("added".into()),
+				NotFolded::Directory {
+					path: "tmp".into(),
+					files: 1,
+				},
+				NotFolded::File("untouched".into()),
 			]
 		);
 	}
@@ -296,15 +335,15 @@ mod tests {
 			},
 		];
 		let text = not_folded_notice(&few, task).unwrap();
-		assert!(text.starts_with(
-			"\nNot Folded (outside the Fold Scope): /work/ocr_manifest.json, /work/tmp/ (3 files), /work/one/ (1 file)\n"
-		));
-		assert!(text.ends_with(&format!("read them with file_read task={task}.")));
+		assert_eq!(
+			text,
+			"\nNot Folded (outside the Fold Scope): /work/ocr_manifest.json, /work/tmp/ (3 files), /work/one/ (1 file)"
+		);
 		let many: Vec<_> = (0..25)
 			.map(|i| NotFolded::File(format!("f{i:02}")))
 			.collect();
 		let text = not_folded_notice(&many, task).unwrap();
-		assert!(text.contains("/work/f19, and 5 more\n"));
+		assert!(text.ends_with("/work/f19, and 5 more"));
 		assert!(!text.contains("f20"));
 	}
 

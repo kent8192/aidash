@@ -251,14 +251,8 @@ async fn publish(
 		entries
 			.iter()
 			.filter(|(_, e)| matches!(e, Entry::File { .. }))
-			.map(|(p, _)| p.as_str())
-			.chain(
-				children
-					.edits
-					.iter()
-					.filter(|(_, edit)| edit.is_some())
-					.map(|(p, _)| p.as_str()),
-			),
+			.map(|(p, _)| p.as_str()),
+		children,
 		&rules,
 	);
 	let mut changes: BTreeMap<_, _> = changes(&scope, ancestor, &entries, &rules)
