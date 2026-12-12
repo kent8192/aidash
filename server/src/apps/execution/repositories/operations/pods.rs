@@ -228,6 +228,23 @@ pub(crate) async fn settle_file_context(
 	context_for_tool(store, access, run, false, |_, _| Error::Forbidden).await
 }
 
+pub(crate) async fn recheck_attachment_space(
+	store: &Store,
+	access: &mut Access,
+	run: &RunMetadata,
+	pod: &PodContext,
+) -> Result<()> {
+	let current = settle_file_context(store, access, run)
+		.await?
+		.ok_or(aidash_application::Error::Forbidden)?;
+	if pod.scratch_space_id() != current.scratch_space_id() {
+		return Err(aidash_application::Error::Conflict(
+			"Task Scratch Space changed".into(),
+		));
+	}
+	Ok(())
+}
+
 pub(crate) async fn context_for_tool(
 	store: &Store,
 	access: &mut Access,
