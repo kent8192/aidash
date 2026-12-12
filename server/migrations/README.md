@@ -61,13 +61,10 @@ admits the `playbook_unusable` Duty halt; and `registry/0121_playbook_tools`
 admits the Conductor's `playbook_search` and `playbook_read` operations while
 keeping the pinned 0.1.4 `topology_search`.
 
-For #1498, `registry/0122_playbook_draft_tool` admits `playbook_draft`
-in the PostgreSQL descriptor validator. Replacing the function requires
-SQL DDL. Reversal is refused while the operation is registered.
-
-`registry/0123_merge_playbooks_and_model_image_cap` joins the two independent
-`0122` migrations for the Playbook draft tool and the Model image limit.
-It has no operations and keeps both migration names intact.
+For #1498, `registry/0123_playbook_draft_tool` follows both
+`registry/0121_playbook_tools` and `registry/0122_model_image_cap`. It admits
+`playbook_draft` in the PostgreSQL descriptor validator. Replacing the function
+requires SQL DDL. Reversal is refused while the operation is registered.
 
 For #1497, `registry/0119_playbooks` renames the Registry kind `topology` to
 `playbook` and rewrites every saved Topology definition as a one-Task Playbook
