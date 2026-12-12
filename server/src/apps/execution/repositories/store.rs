@@ -2464,8 +2464,8 @@ impl Store {
 		if let settlement::End::Orphaned(reason) = &end {
 			if !completion.failed() {
 				completion.harness_failure = Some(reason.clone());
-			}
-			if completion.outcome_reason.is_none() {
+				completion.outcome_reason = Some(reason.clone());
+			} else if completion.outcome_reason.is_none() {
 				completion.outcome_reason = Some(reason.clone());
 			}
 		}

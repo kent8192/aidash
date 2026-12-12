@@ -1279,3 +1279,46 @@ async fn cancelling_a_holder_records_orphaned_work_without_host_return(
 	assert!(holder["completion_message_id"].is_null());
 	assert_eq!(read["results"], json!([]));
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn orphaned_work_with_an_empty_answer_overrides_a_done_declaration(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the scanned report."})),
+			call(
+				"task_plan_apply",
+				json!({"document":source_plan().to_string()}),
+			),
+			call(
+				"task_outcome",
+				json!({"outcome":"done","reason":"Stopped searching."}),
+			),
+			say("First draft"),
+			say("Second draft"),
+			say(r#"{"text":"","attachments":[]}"#),
+			call("task_plan_read", json!({})),
+		],
+	)
+	.await;
+	let root = scenario
+		.advance_until(|r| root_tool_result(r, "task_plan_read").is_some())
+		.await;
+	let read = root_tool_result(&root, "task_plan_read").unwrap();
+	let entry = &read["plan"]["entries"]["source"];
+	assert_eq!(entry["execution"], "failed", "{read}");
+	let holder = &entry["members"][0];
+	assert_eq!(holder["status"], "FAILED");
+	assert_eq!(holder["outcome"], "done");
+	assert_eq!(
+		holder["outcome_reason"],
+		"ended without work_return and without a final message"
+	);
+	assert_eq!(read["results"], json!([]));
+}

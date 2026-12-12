@@ -145,6 +145,9 @@ impl ExecutionStore for RunStore {
 			.await
 			.map_err(crate::Error::from)?;
 		let mut events = Vec::with_capacity(rows.len());
+		// A Task may be reopened and fail again before this wake. Only its
+		// newest activation can refer to the Task's current completion key.
+		let mut seen = std::collections::BTreeSet::new();
 		for row in rows {
 			let generation: i64 = row
 				.get("generation")
@@ -202,8 +205,11 @@ impl ExecutionStore for RunStore {
 				.map_err(|_| aidash_application::Error::Invalid("invalid thread task".into()))?;
 			let task =
 				crate::apps::workspaces::repositories::goals::task(&mut *tx, task_id, false).await;
+			let newest = seen.insert(task_id);
 			let (thread_id, completion_message_id, outcome, outcome_reason) = match task {
-				Ok(task) if task.status.as_str() == status && task.status.is_terminal() => {
+				Ok(task)
+					if newest && task.status.as_str() == status && task.status.is_terminal() =>
+				{
 					let message =
 						crate::apps::workspaces::repositories::goals::completion_message_id(
 							&mut *tx, &task,

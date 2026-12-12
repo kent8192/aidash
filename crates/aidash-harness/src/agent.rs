@@ -1531,6 +1531,18 @@ impl<'a> Executor<'a> {
 		self.environment.deliver_run_messages(run).await?;
 		let task = home.task().await?;
 		if task.status.is_terminal() {
+			// The Home may have committed an orphaned failure before this
+			// worker saved the published completion. The checkpoint still
+			// contains the Agent's draft on that recovery path.
+			if task.status == TaskStatus::Failed
+				&& run.recovery.held_work_revision.is_some()
+				&& let Some(draft) = run.context.final_completion.as_mut()
+				&& !draft.failed()
+				&& let Some(reason) = &task.outcome_reason
+			{
+				draft.harness_failure = Some(reason.clone());
+				draft.outcome_reason = Some(reason.clone());
+			}
 			run.state = match task.status {
 				TaskStatus::Completed => RunState::Completed(TerminalState {}),
 				TaskStatus::Failed => RunState::Failed(TerminalState {}),
@@ -2919,6 +2931,7 @@ connection: None,
 					match home.complete(&run.completion_key(), &completion, &abandon).await {
 						Ok(message) => {
 							let impossible = message.failed();
+							run.context.final_completion = Some(Box::new(message));
 							run.state = if impossible { RunState::Failed(TerminalState {}) } else { RunState::Completed(TerminalState {}) };
 							run.context.goal_transcript = None;
 							return store.save_run(run, token, if impossible {"execution.failed"} else { "execution.completed" }).await;
@@ -3361,7 +3374,11 @@ connection: None,
 						)?;
 						let abandon_ids: Vec<Uuid> = abandoning.iter().map(|task| task.id).collect();
 						let impossible = match home.complete(&key, &completion, &abandon_ids).await {
-							Ok(published) => published.failed(),
+							Ok(published) => {
+								let failed = published.failed();
+								run.context.final_completion = Some(Box::new(published));
+								failed
+							}
 							Err(error) => {
 								if matches!(error, Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_))) {
 									if home.task().await?.goal != judged_goal {
