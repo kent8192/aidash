@@ -2,7 +2,7 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0254_subnode_journal", "execution")
+	Migration::new("0256_subnode_journal", "execution")
 		.add_dependency("execution", "0253_inference_attempt_throttle")
 		.atomic(true)
 		.add_operation(Operation::CreateTable {
@@ -149,7 +149,7 @@ pub(super) fn migration() -> Migration {
 		})
 		// PostgreSQL forced row-level policies require DDL.
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0254_subnode_journal.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0254_subnode_journal.sql").into()),
+			sql: include_str!("sql/forward/0256_subnode_journal.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0256_subnode_journal.sql").into()),
 		})
 }

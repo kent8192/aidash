@@ -20,7 +20,7 @@ Production stays running on normal capacity.
 
 All Environments share the zonal GKE Standard cluster `aidash` in
 `us-central1-a` (Dataplane V2, Workload Identity, private Cluster Nodes with Cloud
-NAT, Kubernetes 1.34 or later). Each Environment owns:
+NAT, Kubernetes 1.37 or later). Each Environment owns:
 
 - namespaces `aidash-<id>` (app), `aidash-<id>-sandbox` (Execution Pods),
   `aidash-<id>-trusted` (guard, which the Runner may exec into) and

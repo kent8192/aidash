@@ -171,6 +171,35 @@ fn value(state: &State) -> Value {
 	serde_json::to_value(state).unwrap()
 }
 
+#[test]
+fn a_capacity_return_replays_without_spending_an_attempt_or_reusing_the_task() {
+	let (mut state, mut events) = setup(1);
+	let batch = take(&state);
+	events.push(accept(&mut state, batch));
+	let outcome = serde_json::from_value(json!("capacity_returned")).unwrap();
+	let returned = accept(&mut state, settle(0, task(0, 1), outcome));
+	events.extend([returned.clone(), returned]);
+	let mut replayed = fold(&events).unwrap();
+	assert_eq!(value(&state), value(&replayed));
+	let item = &replayed.queues["q"].state.items["0"];
+	assert_eq!(item.status, Status::Pending);
+	assert_eq!(item.attempts, 0);
+	assert_eq!(item.capacity_returns, 1);
+	assert_eq!(item.child_task_id, None);
+	let old = take(&replayed);
+	assert_eq!(step(&mut replayed, old).1, Some(Refusal::DuplicateTask));
+	accept(
+		&mut replayed,
+		Change::Taken {
+			queue: "q".into(),
+			tasks: BTreeMap::from([("0".into(), task(0, 2))]),
+			budget_refused: false,
+		},
+	);
+	accept(&mut replayed, settle(0, task(0, 2), done()));
+	assert_eq!(replayed.queues["q"].state.items["0"].attempts, 1);
+}
+
 proptest! {
 	#[test]
 	fn ended_work_never_returns_and_redo_requires_a_new_task(i in 0usize..3, cancelled in any::<bool>()) {

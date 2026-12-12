@@ -31,8 +31,8 @@ assert hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() == pat
 PY
 tar -xzf "$tools_dir/helm.tar.gz" -C "$tools_dir" "$os-$arch/helm"
 cp "$tools_dir/$os-$arch/helm" "$tools_dir/helm"
-curl -fsSL "https://dl.k8s.io/release/v1.34.0/bin/$os/$arch/kubectl" -o "$tools_dir/kubectl"
-curl -fsSL "https://dl.k8s.io/release/v1.34.0/bin/$os/$arch/kubectl.sha256" -o "$tools_dir/kubectl.sha256"
+curl -fsSL "https://dl.k8s.io/release/v1.37.0/bin/$os/$arch/kubectl" -o "$tools_dir/kubectl"
+curl -fsSL "https://dl.k8s.io/release/v1.37.0/bin/$os/$arch/kubectl.sha256" -o "$tools_dir/kubectl.sha256"
 python3 - "$tools_dir/kubectl" "$tools_dir/kubectl.sha256" <<'PY'
 import hashlib, pathlib, sys
 assert hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() == pathlib.Path(sys.argv[2]).read_text().split()[0]
@@ -47,15 +47,15 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-curl -fsSL "https://kind.sigs.k8s.io/dl/v0.30.0/kind-$os-$arch" -o "$tools_dir/kind"
-curl -fsSL "https://kind.sigs.k8s.io/dl/v0.30.0/kind-$os-$arch.sha256sum" -o "$tools_dir/kind.sha256"
+curl -fsSL "https://kind.sigs.k8s.io/dl/v0.33.0/kind-$os-$arch" -o "$tools_dir/kind"
+curl -fsSL "https://kind.sigs.k8s.io/dl/v0.33.0/kind-$os-$arch.sha256sum" -o "$tools_dir/kind.sha256"
 python3 - "$tools_dir/kind" "$tools_dir/kind.sha256" <<'PY'
 import hashlib, pathlib, sys
 assert hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() == pathlib.Path(sys.argv[2]).read_text().split()[0]
 PY
 chmod +x "$tools_dir/kind"
 created=true
-kind create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --image kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a --wait 180s
+kind create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5 --wait 180s
 helm lint deploy/helm/aidash --set deployment.id=aidash://acceptance --set existingSecret=acceptance
 export AIDASH_CLUSTER_SOURCE_MANIFEST="$PWD/private/platform/$cluster-source.json"
 python3 - <<'SOURCE_MANIFEST'

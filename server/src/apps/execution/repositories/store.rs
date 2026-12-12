@@ -2038,6 +2038,10 @@ impl Store {
 			|| before == TaskStatus::Failed
 		{
 			super::task_pods::stint::park_pending(tx, &t).await?;
+			crate::authorization::execution::conductor::work_queues::settle_in_tx(
+				self, tx, &t, None,
+			)
+			.await?;
 		}
 		self.event(tx, Some(t.thread_id), "task.updated", json!(t))
 			.await?;
@@ -2671,7 +2675,7 @@ impl Store {
 			self,
 			tx,
 			&t,
-			&completion,
+			Some(&completion),
 		)
 		.await?;
 		// A Conductor that completes ends the members of its own Thread's team

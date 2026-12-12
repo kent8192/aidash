@@ -168,9 +168,44 @@ class FullDiskRegressionTest(unittest.TestCase):
                     'capacity_bytes': 8 << 30, 'docker_enabled': False}
         config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
         claim, pod = execution_manifests(settings, config)
-        self.assertEqual(pod['spec']['containers'][0]['resources']['requests']['cpu'], '750m')
-        self.assertEqual(pod['spec']['containers'][0]['resources']['limits']['cpu'], '750m')
+        # The reservation lives at Pod level; container requests would pin it.
+        self.assertEqual(pod['spec']['resources']['requests'],
+                         {'cpu': '250m', 'memory': str(512 << 20)})
+        self.assertEqual(pod['spec']['resources']['limits'],
+                         {'cpu': '750m', 'memory': str(2 << 30)})
+        for container in pod['spec']['initContainers'] + pod['spec']['containers']:
+            self.assertNotIn('cpu', container['resources']['requests'])
+            self.assertNotIn('memory', container['resources']['limits'])
         self.assertEqual(claim['spec']['resources']['requests']['storage'], str(8 << 30))
+
+    def test_task_pod_reservation_settings_shape_the_pod_level_requests(self):
+        from task_pod_fixtures import execution_manifests
+        settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64,
+                    'cpu': 2, 'memory_bytes': 2 << 30, 'capacity_bytes': 2 << 30,
+                    'docker_enabled': False,
+                    'task_reservation': {'start_cpu_millis': 300, 'floor_cpu_millis': 150,
+                                         'start_memory_bytes': 768 << 20,
+                                         'floor_memory_bytes': 300 << 20}}
+        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
+                  'namespace': 'sandbox'}
+        _, pod = execution_manifests(settings, config)
+        self.assertEqual(pod['spec']['resources'], {
+            'requests': {'cpu': '300m', 'memory': str(768 << 20)},
+            'limits': {'cpu': '2', 'memory': str(2 << 30)},
+        })
+
+    def test_task_pod_reservation_cannot_exceed_the_task_pod_capacity(self):
+        from task_pod_fixtures import execution_manifests
+        settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64,
+                    'cpu': 1, 'memory_bytes': 1 << 30, 'capacity_bytes': 2 << 30,
+                    'docker_enabled': False,
+                    'task_reservation': {'start_cpu_millis': 2000, 'floor_cpu_millis': 100,
+                                         'start_memory_bytes': 512 << 20,
+                                         'floor_memory_bytes': 256 << 20}}
+        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
+                  'namespace': 'sandbox'}
+        with self.assertRaisesRegex(ValueError, 'floor <= start <= capacity'):
+            execution_manifests(settings, config)
 
     def test_operations_journal_has_independent_bounded_storage(self):
         from task_pod_fixtures import execution_manifests
@@ -490,6 +525,28 @@ class ChangeLogTest(unittest.TestCase):
 
 
 class PodManifestTest(unittest.TestCase):
+    def test_control_image_copies_all_bundled_and_imported_runner_modules(self):
+        import ast
+        import shlex
+        from pathlib import Path
+        from helper_transport import MODULES
+
+        root = Path(__file__).parent
+        dockerfile = (root / 'control.Dockerfile').read_text().replace('\\\n', ' ')
+        copied = {Path(source).stem for line in dockerfile.splitlines()
+                  if line.startswith('COPY ') and line.endswith(' /opt/aidash/')
+                  for source in shlex.split(line)[1:-1] if source.endswith('.py')}
+        required = {'control', 'node_guard', 'helper_launcher', *MODULES}
+        for module in copied:
+            for node in ast.walk(ast.parse((root / (module + '.py')).read_text())):
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    required.add(node.module.split('.')[0])
+                elif isinstance(node, ast.Import):
+                    required.update(alias.name.split('.')[0] for alias in node.names)
+        local = {path.stem for path in root.glob('*.py')}
+        self.assertEqual((required & local) - copied, set())
+        self.assertTrue(set(MODULES) <= copied)
+
     def test_isolated_pod_and_durable_claim_for_scratch(self):
         from task_pod_fixtures import execution_manifests
 
@@ -4950,8 +5007,13 @@ class StartupAdmissionTest(unittest.TestCase):
         self.assertTrue(runner.execution_pods.admitted)
         controller = runner.task_pods.controller(binding)
         self.assertIs(controller, cached)
-        with patch.object(controller, '_admit_pod'), patch('task_pods.prepare_node_cache'):
-            result = controller.ensure(dict(settings, placement=binding, scratch_space_id=key))
+        warm = {'metadata': {'uid': str(uuid.uuid4())}}
+        placement = dict(settings, placement=binding, scratch_space_id=key)
+        with (patch.object(controller, '_admit_pod'),
+              patch('task_pods.prepare_node_cache', return_value=warm),
+              patch.object(controller, '_verify_execution_guard') as verify):
+            result = controller.ensure(placement)
+        verify.assert_called_once_with(warm, placement)
         self.assertEqual(result, {'pooled': True})
         created = [json.loads(call.args[1]) for call in runner.kube.call_args_list
                    if call.args[0][0] == 'create']

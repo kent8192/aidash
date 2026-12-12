@@ -92,10 +92,17 @@ federation = true
 
 # Per-Task Pod allocation. CPU is in millicores, memory and storage in bytes.
 # Scratch Space settings independently limit the sum of its allocations.
+# A Pod's requests start at the reservation and follow what it uses, between
+# the floor and the capacity; the capacity is the ceiling the Runner never
+# raises. The Scratch Space budget counts the starting requests.
 # [deployment.task_pods.defaults]
 # cpu_millis = 1000
 # memory_bytes = 2147483648
 # storage_bytes = 21474836480
+# start_cpu_millis = 250
+# floor_cpu_millis = 100
+# start_memory_bytes = 536870912
+# floor_memory_bytes = 268435456
 # [deployment.task_pods.minimum]
 # memory_bytes = 67108864
 # [deployment.task_pods.maximum]

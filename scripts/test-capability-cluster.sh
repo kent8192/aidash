@@ -50,8 +50,8 @@ import hashlib, io, pathlib, platform, sys, tarfile, urllib.request
 root=pathlib.Path(sys.argv[1]);osname=platform.system().lower()
 arch={'aarch64':'arm64','arm64':'arm64','x86_64':'amd64'}[platform.machine()]
 for name,url,checksum in [
-    ('kind',f'https://kind.sigs.k8s.io/dl/v0.30.0/kind-{osname}-{arch}', '.sha256sum'),
-    ('kubectl',f'https://dl.k8s.io/release/v1.34.0/bin/{osname}/{arch}/kubectl','.sha256'),
+    ('kind',f'https://kind.sigs.k8s.io/dl/v0.33.0/kind-{osname}-{arch}', '.sha256sum'),
+    ('kubectl',f'https://dl.k8s.io/release/v1.37.0/bin/{osname}/{arch}/kubectl','.sha256'),
     ('helm',f'https://get.helm.sh/helm-v4.1.4-{osname}-{arch}.tar.gz','.sha256sum'),
 ]:
     data=urllib.request.urlopen(url,timeout=120).read()

@@ -94,7 +94,9 @@ impl State {
 					return Err(Refusal::StaleHolder);
 				}
 				outcome.settle_item(&mut q.state, item)?;
-				q.settled_trees.push((*task, now));
+				if !matches!(outcome, Outcome::CapacityReturned) {
+					q.settled_trees.push((*task, now));
+				}
 				self.last_change_at = Some(now);
 			}
 			LimitChanged { limit, .. } => q.state.scaler.set_max_concurrency(*limit),
@@ -132,6 +134,7 @@ impl Outcome {
 	pub fn settle_item(&self, state: &mut WorkQueueState, item: &str) -> Result<(), Refusal> {
 		let attempts = state.items.get(item).ok_or(Refusal::UnknownItem)?.attempts;
 		match self {
+			Outcome::CapacityReturned => state.record_capacity_return(item),
 			Outcome::Completed { summary, acp } => {
 				state.record_success(item, summary.clone(), acp.clone())
 			}

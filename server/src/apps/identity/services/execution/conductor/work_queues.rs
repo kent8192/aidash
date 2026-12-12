@@ -239,6 +239,7 @@ fn settlement_effects(
 ) -> SettleDecision {
 	let record = &queue.items[item];
 	let status = match outcome {
+		JournalOutcome::CapacityReturned => "capacity",
 		JournalOutcome::Completed { .. } => "completed",
 		JournalOutcome::Conflict(_) => "fold_conflict",
 		JournalOutcome::Retry(_) if record.status != QueueItemStatus::Failed => "retried",
@@ -638,6 +639,7 @@ async fn dispatch_queue_batch(
 					spec: rec.spec.clone(),
 					output_dir: rec.output_dir.clone(),
 					attempts: rec.attempts,
+					capacity_returns: rec.capacity_returns,
 					source_task: rec.source_task_id,
 				})
 			})
@@ -655,6 +657,7 @@ async fn dispatch_queue_batch(
 		spec,
 		output_dir,
 		attempts,
+		capacity_returns,
 		source_task,
 		criteria,
 	} in items_to_spawn
@@ -668,7 +671,13 @@ async fn dispatch_queue_batch(
 			&criteria,
 			&doc_json,
 		);
-		let item_key = format!("{key}:wq:{queue_name}:{item_id}:a{attempts}");
+		// A capacity return leaves `attempts` where it was, so the key also
+		// carries the return count to ask for a fresh Task (#1503 D11).
+		let mut item_key = format!("{key}:wq:{queue_name}:{item_id}:a{attempts}");
+		if capacity_returns > 0 {
+			use std::fmt::Write as _;
+			write!(item_key, ":c{capacity_returns}").expect("writing to a String");
+		}
 		let title = format!("{queue_name}/{item_id}");
 		let (child_task_id, _) = management
 			.task_for(
@@ -731,6 +740,7 @@ struct SpawnItem {
 	spec: QueueItemSpec,
 	output_dir: String,
 	attempts: u32,
+	capacity_returns: u32,
 	source_task: Option<Uuid>,
 	criteria: String,
 }
@@ -1108,8 +1118,12 @@ pub(crate) async fn settle_in_tx(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	task: &Task,
-	completion: &Completion,
+	completion: Option<&Completion>,
 ) -> Result<()> {
+	use crate::apps::execution::repositories::task_pods::waits;
+	if completion.is_none() && waits::returned_reason(tx, task.id).await?.is_none() {
+		return Ok(());
+	}
 	let card_thread: Option<Uuid> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("card_thread_id"))
@@ -1121,9 +1135,11 @@ pub(crate) async fn settle_in_tx(
 	.await?
 	.flatten();
 	let Some(root_thread_id) = card_thread else {
+		waits::clear(tx, task.id).await?;
 		return Ok(());
 	};
 	let Some(mut state) = super::journal::read(&mut **tx, root_thread_id).await? else {
+		waits::clear(tx, task.id).await?;
 		return Ok(());
 	};
 	let target = state.runtime.queues.iter().find_map(|(q_name, q)| {
@@ -1136,11 +1152,20 @@ pub(crate) async fn settle_in_tx(
 			.map(|(item_id, _)| (q_name.clone(), item_id.clone()))
 	});
 	let Some((queue_name, item_id)) = target else {
+		waits::clear(tx, task.id).await?;
 		return Ok(());
 	};
 
-	let outcome = classify_outcome(completion);
-	let settled = JournalOutcome::from(outcome);
+	// The Task waited out the Pod capacity deadline: its item goes back to the
+	// queue as "capacity" without counting an attempt or tripping the circuit
+	// breaker, and its next dispatch works on a fresh Task (#1503 decision 11).
+	let settled = if waits::take_returned(tx, task.id).await? {
+		JournalOutcome::CapacityReturned
+	} else if let Some(completion) = completion {
+		JournalOutcome::from(classify_outcome(completion))
+	} else {
+		return Ok(());
+	};
 	let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
 	state
 		.change(
@@ -1156,6 +1181,18 @@ pub(crate) async fn settle_in_tx(
 		.await?;
 	state.runtime.last_change_at = state.state.last_change_at;
 	let queue = sync_queue(&mut state, &queue_name)?;
+	if matches!(settled, JournalOutcome::CapacityReturned) {
+		emit_queue_gauges(&queue.state);
+		store
+			.event(
+				tx,
+				Some(root_thread_id),
+				"work_queue.item_capacity_returned",
+				json!({"queue":queue_name, "item_id":item_id, "task_id":task.id}),
+			)
+			.await?;
+		return Ok(());
+	}
 	let decision = settlement_effects(&queue.state, &item_id, &settled, prior_hold.as_ref());
 	let waiter = queue.waiter.clone();
 
@@ -1221,6 +1258,7 @@ pub(crate) async fn settle_in_tx(
 		}
 	}
 
+	waits::clear(tx, task.id).await?;
 	Ok(())
 }
 

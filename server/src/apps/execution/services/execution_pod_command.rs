@@ -150,15 +150,14 @@ async fn try_place(
 		.control_pool
 		.begin(&TenancyScope::tenant(&tenant)?)
 		.await?;
-	settings.task_capacity = Some(
-		crate::apps::identity::repositories::execution_settings::task_pod_capacity(
-			&mut *tx,
-			&tenant,
-			&policy.task_pods,
-		)
-		.await?
-		.capacity,
-	);
+	let effective = crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+		&mut *tx,
+		&tenant,
+		&policy.task_pods,
+	)
+	.await?;
+	settings.task_capacity = Some(effective.capacity);
+	settings.task_reservation = effective.reservation;
 	let layers = TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(id))
 		.filter(TaskLayer::field_task_id().eq(task))
@@ -184,7 +183,7 @@ async fn try_place(
 			error => Err(error),
 		};
 	};
-	settings.use_task_capacity(binding.capacity);
+	settings.use_task_placement(&binding);
 	tx.commit().await?;
 	let runner = task_pods::bound_runner(store, &tenant, binding).await?;
 	ensure_output(&runner, &settings).await.map(Ok)
@@ -240,6 +239,7 @@ pub(crate) fn pod_settings(
 		cpu,
 		cpu_millis: Some(settings.cpu_millis),
 		task_capacity: None,
+		task_reservation: Default::default(),
 		memory_bytes: settings.memory_bytes,
 		capacity_bytes: settings.capacity_bytes,
 		docker_enabled: settings.docker_enabled,
@@ -406,6 +406,7 @@ mod tests {
 			cpu: 2,
 			cpu_millis: None,
 			task_capacity: None,
+			task_reservation: Default::default(),
 			memory_bytes: 1024,
 			capacity_bytes: 2048,
 			docker_enabled: false,

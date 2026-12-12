@@ -117,6 +117,7 @@ pub enum Route {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
+	CapacityReturned,
 	Completed {
 		summary: Option<String>,
 		acp: Option<AcpItemMetadata>,
