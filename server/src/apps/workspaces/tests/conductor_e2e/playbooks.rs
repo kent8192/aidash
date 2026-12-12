@@ -848,8 +848,7 @@ async fn a_three_task_playbook_runs_in_order_without_a_task_plan_apply(
 	}
 }
 
-/// The Conductor's own change to a Thread running as written is refused until
-/// it gives `left_as_written`; accepting it turns the Thread into an adapted one.
+/// A reason is necessary but cannot stand in for a real instruction.
 #[rstest::rstest]
 #[tokio::test]
 async fn taking_over_a_thread_running_as_written_needs_left_as_written(
@@ -866,24 +865,55 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 			json!({"revision": 1, "operations": [{"operation": "append", "task": task}]});
 		json!({"document": document.to_string(), "departure_reasons": reasons})
 	};
+	let explained = change(json!({
+		"left_as_written": "The requester asked for one more check.",
+		"task_added:extra": "The extra check was asked for."
+	}));
 	let scenario = Scenario::start(
 		&fixture,
 		false,
 		vec![
 			call("goal_propose", json!({"goal":"Check the report."})),
 			call("task_plan_apply", change(json!({}))),
-			call(
-				"task_plan_apply",
-				change(json!({
-					"left_as_written": "The requester asked for one more check.",
-					"task_added:extra": "The extra check was asked for."
-				})),
-			),
+			call("task_plan_apply", explained.clone()),
 		],
 		Start::Playbook(chain_playbook(json!("conductor")), true),
 	)
 	.await;
 	script_playbook_workers(&scenario);
+	let refused = scenario
+		.advance_until(|run| {
+			run.context
+				.events()
+				.filter(|event| {
+					matches!(event,
+						aidash_domain::context::ContextEvent::Tool { call, .. } if call.name == "task_plan_apply"
+					)
+				})
+				.count() == 2
+		})
+		.await;
+	let refusal = super::root_tool_result(&refused, "task_plan_apply").unwrap();
+	assert_eq!(
+		refusal["violations"][0]["code"], "playbook_takeover_trigger_required",
+		"{refusal}"
+	);
+	let card = scenario.card().await;
+	assert_eq!(
+		card["task_plan"]["playbooks"]["use"], "as_written",
+		"{card}"
+	);
+	assert_eq!(card["task_plan"]["plan"]["revision"], 1, "{card}");
+	assert!(card["task_plan"]["plan"]["entries"]["extra"].is_null());
+
+	scenario
+		.followup("Please add one more independent check.")
+		.await;
+	scenario
+		.responses
+		.lock()
+		.unwrap()
+		.push_back(call("task_plan_apply", explained));
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
@@ -913,7 +943,8 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 	let first = run.context.events().any(|event| {
 		matches!(event, aidash_domain::context::ContextEvent::Tool { call, result }
 			if call.name == "task_plan_apply"
-				&& result.to_string().contains("/departure_reasons/left_as_written"))
+				&& result["violations"][0]["code"] == "departure_reason_required"
+				&& result["violations"][0]["path"] == "/departure_reasons/left_as_written")
 	});
 	assert!(first, "the first refusal named left_as_written");
 	assert!(used_tool(&run, "task_plan_apply"));
