@@ -1216,6 +1216,45 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.bind(run).bind(task).bind(thread).bind(&node).bind(format!("aidash://manage-fixture/{node}")).bind(pending).execute(&mut *tx).await.unwrap();
 	sqlx::query("INSERT INTO thread_queue_limits (tenant,thread_id,queue,max_concurrency,why_limit,revision,updated_by,updated_at) VALUES ('acme',$1,'big',2,'Renderer quota',1,'alice',now())")
 		.bind(thread).execute(&mut *tx).await.unwrap();
+	// Cross the page boundary with identical first and second PK components.
+	let mut queues = Query::insert();
+	queues
+		.into_table(Alias::new("thread_queue_limits"))
+		.columns(
+			[
+				"tenant",
+				"thread_id",
+				"queue",
+				"max_concurrency",
+				"why_limit",
+				"revision",
+				"updated_by",
+				"updated_at",
+			]
+			.map(Alias::new),
+		);
+	for index in 0..64 {
+		queues
+			.values_expr(
+				[
+					Expr::value("acme"),
+					Expr::value(thread),
+					Expr::value(format!("queue-{index:02}")),
+					Expr::value(1_i64),
+					Expr::value("Pagination"),
+					Expr::value(1_i64),
+					Expr::value("alice"),
+					Expr::cust("now()"),
+				]
+				.map(Into::into)
+				.to_vec(),
+			)
+			.unwrap();
+	}
+	sqlx::query(&queues.to_string(PostgresQueryBuilder))
+		.execute(&mut *tx)
+		.await
+		.unwrap();
 	sqlx::query("INSERT INTO memory_banks (id,home,tenant,thread_id,revision) VALUES ($1,'aidash://manage-fixture','acme',$2,1)")
 		.bind(bank).bind(thread).execute(&mut *tx).await.unwrap();
 	sqlx::query("INSERT INTO memory_units (id,tenant,bank_id,revision,text,kind,learning,verification,entities,evidence,links,learned_at,updated_at,deleted,stale) VALUES ($1,'acme',$2,1,'cellverification','world','fact','supported','[]','[]','[]',now(),now(),false,false)")
@@ -1253,7 +1292,15 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			"memory_units",
 		] {
 			let entry = report.iter().find(|entry| entry["table"] == table).unwrap();
-			assert_eq!(entry["source"]["rows"], 1, "{table}");
+			assert_eq!(
+				entry["source"]["rows"],
+				if table == "thread_queue_limits" {
+					65
+				} else {
+					1
+				},
+				"{table}"
+			);
 			assert_eq!(entry["source"], entry["target"], "{table}");
 		}
 	}

@@ -1,13 +1,16 @@
 //! Offline snapshot transfer. Source rows are streamed into transaction-local
-//! staging on the destination. A single restore statement accommodates FK
-//! cycles and self-references. Ordinary business triggers must not re-enqueue
-//! already recorded events. Foreign keys, RLS and constraints stay active.
-use super::{Owners, selection};
+//! staging on the destination. Restore parents first, in one transaction.
+//! Ordinary business triggers must not re-enqueue already recorded events.
+//! Every FK is validated before the destination can commit.
+use super::{Owners, page::Pages, selection};
 use crate::{Error, Result};
 use reinhardt::db::{backends::TransactionExecutor, orm::execution::convert_values};
-use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use std::collections::BTreeMap;
 
-fn identifier(name: &str) -> String {
+pub(super) fn identifier(name: &str) -> String {
 	format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -16,7 +19,7 @@ pub(super) async fn transfer(
 	target: &mut dyn TransactionExecutor,
 	owner: &Owners<'_>,
 ) -> Result<()> {
-	let mut inserts = Vec::new();
+	let mut inserts = BTreeMap::new();
 	let mut restore_triggers = Vec::new();
 	let mut sequences = Vec::new();
 	for descriptor in crate::bootstrap::build::current().tables() {
@@ -26,25 +29,10 @@ pub(super) async fn transfer(
 		};
 		let name = identifier(table);
 		let stage = identifier(&format!("stage_{table}"));
-		let (sql, values) = Query::select()
-			.expr_as(
-				Expr::cust(format!("to_jsonb({name})::text")),
-				Alias::new("payload"),
-			)
-			.from(Alias::new(table))
-			.and_where(predicate)
-			.build(PostgresQueryBuilder);
-		source
-			.execute(
-				&format!("DECLARE cell_copy NO SCROLL CURSOR FOR {sql}"),
-				convert_values(values),
-			)
-			.await?;
+		let mut pages = Pages::new(source, table, predicate).await?;
 		let mut nonempty = false;
 		loop {
-			let page = source
-				.fetch_all("FETCH FORWARD 64 FROM cell_copy", vec![])
-				.await?;
+			let page = pages.next(source).await?;
 			if page.is_empty() {
 				break;
 			}
@@ -63,30 +51,36 @@ pub(super) async fn transfer(
 			append
 				.into_table(Alias::new(format!("stage_{table}")))
 				.columns([Alias::new("payload")]);
-			for row in page {
-				let payload = row
-					.get::<String>("payload")
-					.map_err(reinhardt::core::exception::Error::from)?;
+			for payload in page {
 				append.values_panic([payload]);
 			}
 			let (sql, values) = append.build(PostgresQueryBuilder);
 			target.execute(&sql, convert_values(values)).await?;
 		}
-		source.execute("CLOSE cell_copy", vec![]).await?;
 		if !nonempty {
 			continue;
 		}
-		// Operator-only restore DDL. Lock before inspecting trigger modes, so
-		// restoring the exact original modes is race-free and transactional.
-		target
-			.execute(
-				&format!("LOCK TABLE public.{name} IN ACCESS EXCLUSIVE MODE"),
-				vec![],
-			)
-			.await?;
-		let catalog = format!(
-			"SELECT tgname::text AS trigger FROM pg_trigger WHERE tgrelid='public.{name}'::regclass AND NOT tgisinternal AND tgenabled='O' AND tgname <> 'atomic_write_guard'"
-		);
+		// A row-locking query also takes a relation lock, excluding concurrent
+		// table rewrites while we inspect the trigger metadata. The first ALTER
+		// below holds the stronger DDL lock until commit.
+		let lock = Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new(table))
+			.limit(0)
+			.lock_exclusive()
+			.to_string(PostgresQueryBuilder);
+		target.fetch_all(&lock, vec![]).await?;
+		let relation =
+			|| Expr::cust_with_values("?::regclass", [Expr::value(format!("public.{table}"))]);
+		let catalog = Query::select()
+			.expr_as(Expr::cust("tgname::text"), Alias::new("trigger"))
+			.from(Alias::new("pg_trigger"))
+			.and_where(Expr::col("tgrelid").eq(relation()))
+			.and_where(Expr::col("tgisinternal").eq(false))
+			.and_where(Expr::col("tgenabled").eq("O"))
+			.and_where(Expr::col("tgname").ne("atomic_write_guard"))
+			.to_string(PostgresQueryBuilder);
+		// PostgreSQL trigger mode DDL is outside Reinhardt's schema operations.
 		for row in target.fetch_all(&catalog, vec![]).await? {
 			let trigger = identifier(
 				&row.get::<String>("trigger")
@@ -102,62 +96,180 @@ pub(super) async fn transfer(
 				"ALTER TABLE public.{name} ENABLE TRIGGER {trigger}"
 			));
 		}
-		let catalog = format!(
-			"SELECT attname::text AS col, pg_get_serial_sequence('public.{name}', attname) AS seq FROM pg_attribute WHERE attrelid='public.{name}'::regclass AND attnum>0 AND NOT attisdropped AND attgenerated='' ORDER BY attnum"
-		);
+		let catalog = Query::select()
+			.expr_as(Expr::cust("attname::text"), Alias::new("col"))
+			.expr_as(Expr::cust("relname::text"), Alias::new("seq"))
+			.from(Alias::new("pg_attribute"))
+			.left_join(
+				Alias::new("pg_class"),
+				Expr::col(("pg_class", "oid")).eq(Expr::cust_with_values(
+					"pg_get_serial_sequence(?, attname)::regclass",
+					[Expr::value(format!("public.{table}"))],
+				)),
+			)
+			.and_where(Expr::col("attrelid").eq(relation()))
+			.and_where(Expr::col("attnum").gt(0))
+			.and_where(Expr::col("attisdropped").eq(false))
+			.and_where(Expr::col("attgenerated").eq(""))
+			.order_by("attnum", Order::Asc)
+			.to_string(PostgresQueryBuilder);
 		let mut cols = Vec::new();
+		let mut select = Query::select();
 		for row in target.fetch_all(&catalog, vec![]).await? {
-			let col = identifier(
-				&row.get::<String>("col")
-					.map_err(reinhardt::core::exception::Error::from)?,
-			);
+			let col = row
+				.get::<String>("col")
+				.map_err(reinhardt::core::exception::Error::from)?;
 			if let Some(seq) =
 				reinhardt::db::orm::QueryRow::from_backend_row(row).get::<String>("seq")
 			{
-				sequences.push((name.clone(), col.clone(), seq));
+				sequences.push((table, col.clone(), seq));
 			}
-			cols.push(col);
+			select.expr(Expr::cust(format!(
+				"(jsonb_populate_record(NULL::public.{name}, payload::jsonb)).{}",
+				identifier(&col)
+			)));
+			cols.push(Alias::new(col));
 		}
-		// A data-modifying CTE and jsonb_populate_record preserve native
-		// PostgreSQL types. Reinhardt has no bulk restore operation.
-		inserts.push(format!("{stage} AS (INSERT INTO public.{name} ({cols}) OVERRIDING SYSTEM VALUE SELECT {selected} FROM pg_temp.{stage} s CROSS JOIN LATERAL jsonb_populate_record(NULL::public.{name}, s.payload::jsonb) r)",cols=cols.join(","),selected=cols.iter().map(|c| format!("r.{c}")).collect::<Vec<_>>().join(",")));
+		select.from((Alias::new("pg_temp"), Alias::new(format!("stage_{table}"))));
+		let insert = Query::insert()
+			.into_table((Alias::new("public"), Alias::new(table)))
+			.columns(cols)
+			.overriding_system_value()
+			.from_subquery(select)
+			.to_string(PostgresQueryBuilder);
+		inserts.insert(table, insert);
 	}
 	if inserts.is_empty() {
 		return Err(Error::NotFound("source Node".into()));
 	}
-	target
-		.execute(&format!("WITH {} SELECT 1", inserts.join(", ")), vec![])
-		.await?;
-	target
-		.execute("SET CONSTRAINTS ALL IMMEDIATE", vec![])
-		.await?;
+	let order = restore_order(target, &inserts).await?;
+	for table in order.tables {
+		target.execute(&inserts[table], vec![]).await?;
+	}
+	for ddl in order.validate {
+		target.execute(&ddl, vec![]).await?;
+	}
 	for ddl in restore_triggers {
 		target.execute(&ddl, vec![]).await?;
 	}
 	for (table, col, seq) in sequences {
-		// pg_get_serial_sequence returns a server-quoted relation. Never lower
-		// either sequence high-water mark, even if old rows have been purged.
-		let last = format!("SELECT last_value::bigint AS value FROM {seq}");
-		let source_high = source
-			.fetch_one(&last, vec![])
-			.await?
-			.get::<i64>("value")
-			.map_err(reinhardt::core::exception::Error::from)?;
-		let sql = format!(
-			"SELECT greatest((SELECT last_value FROM {seq}), max({col}))::bigint AS value FROM public.{table}"
-		);
-		let target_high = target
-			.fetch_one(&sql, vec![])
-			.await?
-			.get::<i64>("value")
-			.map_err(reinhardt::core::exception::Error::from)?;
+		// Sequence values include reservations even for purged rows.
+		let last = Query::select()
+			.expr_as(Expr::cust("last_value::bigint"), Alias::new("value"))
+			.from((Alias::new("public"), Alias::new(&seq)))
+			.to_string(PostgresQueryBuilder);
+		let source_high = high(source, &last).await?;
+		let target_sequence = high(target, &last).await?;
+		let max = Query::select()
+			.expr_as(
+				Expr::cust(format!("max({})::bigint", identifier(&col))),
+				Alias::new("value"),
+			)
+			.from((Alias::new("public"), Alias::new(table)))
+			.to_string(PostgresQueryBuilder);
+		let target_high = high(target, &max).await?.max(target_sequence);
 		let next = source_high
 			.max(target_high)
 			.checked_add(1)
 			.ok_or_else(|| Error::Conflict("Cell sequence exhausted".into()))?;
 		target
-			.execute(&format!("ALTER SEQUENCE {seq} RESTART WITH {next}"), vec![])
+			.execute(
+				&format!(
+					"ALTER SEQUENCE public.{} RESTART WITH {next}",
+					identifier(&seq)
+				),
+				vec![],
+			)
 			.await?;
 	}
 	Ok(())
+}
+
+async fn high(tx: &mut dyn TransactionExecutor, query: &str) -> Result<i64> {
+	Ok(tx
+		.fetch_one(query, vec![])
+		.await?
+		.get::<i64>("value")
+		.map_err(reinhardt::core::exception::Error::from)?)
+}
+
+struct RestoreOrder {
+	tables: Vec<&'static str>,
+	validate: Vec<String>,
+}
+
+/// Self references work within one INSERT. For cross-table cycles only, hold
+/// the table DDL locks and recreate the closing FK with full validation inside
+/// the same transaction. Reinhardt cannot round-trip PostgreSQL constraint
+/// definitions (including match type, actions and deferrability) as schema DDL.
+async fn restore_order(
+	tx: &mut dyn TransactionExecutor,
+	inserts: &BTreeMap<&'static str, String>,
+) -> Result<RestoreOrder> {
+	let mut pending = BTreeMap::new();
+	for &table in inserts.keys() {
+		let sql = Query::select()
+			.expr_as(Expr::cust("relname::text"), Alias::new("parent"))
+			.expr_as(Expr::cust("conname::text"), Alias::new("constraint_name"))
+			.expr_as(
+				Expr::cust("pg_get_constraintdef(pg_constraint.oid)"),
+				Alias::new("definition"),
+			)
+			.column(Alias::new("convalidated"))
+			.from(Alias::new("pg_constraint"))
+			.inner_join(
+				Alias::new("pg_class"),
+				Expr::col(("pg_class", "oid")).eq(Expr::col("confrelid")),
+			)
+			.and_where(Expr::cust_with_values(
+				"conrelid = ?::regclass",
+				[Expr::value(format!("public.{table}"))],
+			))
+			.and_where(Expr::col("contype").eq("f"))
+			.to_string(PostgresQueryBuilder);
+		let mut edges = Vec::new();
+		for row in tx.fetch_all(&sql, vec![]).await? {
+			let get = |field| {
+				row.get::<String>(field)
+					.map_err(reinhardt::core::exception::Error::from)
+			};
+			let parent = get("parent")?;
+			if parent != table && inserts.contains_key(parent.as_str()) {
+				edges.push((
+					parent,
+					get("constraint_name")?,
+					get("definition")?,
+					row.get::<bool>("convalidated")
+						.map_err(reinhardt::core::exception::Error::from)?,
+				));
+			}
+		}
+		pending.insert(table, edges);
+	}
+	let mut tables = Vec::new();
+	let mut validate = Vec::new();
+	while let Some((&table, _)) = pending.iter().min_by_key(|(_, edges)| {
+		edges
+			.iter()
+			.filter(|(parent, ..)| pending.contains_key(parent.as_str()))
+			.count()
+	}) {
+		for (parent, constraint, definition, valid) in pending.remove(table).unwrap() {
+			if !pending.contains_key(parent.as_str()) {
+				continue;
+			}
+			if !valid {
+				return Err(Error::Conflict(
+					"unvalidated FK in Node restore cycle".into(),
+				));
+			}
+			let alter = format!("ALTER TABLE public.{}", identifier(table));
+			let key = identifier(&constraint);
+			tx.execute(&format!("{alter} DROP CONSTRAINT {key}"), vec![])
+				.await?;
+			validate.push(format!("{alter} ADD CONSTRAINT {key} {definition}"));
+		}
+		tables.push(table);
+	}
+	Ok(RestoreOrder { tables, validate })
 }

@@ -1,6 +1,7 @@
 //! Compare the Node-owned projection in two independently migrated databases.
 //! Both reads take a repeatable snapshot. Run with writers drained for a
 //! cutover comparison. Only counts and digests leave the database sessions.
+mod page;
 mod stage;
 
 use super::{Owners, owners, roles, rows};
@@ -15,12 +16,9 @@ use aidash_domain::nodes::NodeName;
 use reinhardt::commands::{
 	CapabilityCommand, CapabilityContext, CapabilityRequirement, CommandError, CommandResult,
 };
-use reinhardt::db::{
-	backends::{QueryValue, TransactionExecutor},
-	orm::execution::convert_values,
-};
+use reinhardt::db::{backends::TransactionExecutor, orm::execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use sha2::{Digest, Sha256};
 
@@ -54,41 +52,19 @@ async fn digest(
 	table: &'static str,
 	predicate: SimpleExpr,
 ) -> Result<Summary> {
-	// The table identifier comes from the installed build's table inventory.
-	let hash = Expr::cust(format!(
-		"sha256(convert_to(to_jsonb(\"{table}\")::text, 'UTF8'))"
-	));
-	let (sql, values) = Query::select()
-		.expr_as(hash, Alias::new("digest"))
-		.from(Alias::new(table))
-		.and_where(predicate)
-		.order_by(Alias::new("digest"), Order::Asc)
-		.build(PostgresQueryBuilder);
-	// Reinhardt has no server-side cursor API. Fetch fixed-size digests in
-	// batches so the client never materializes a table or its payloads.
-	tx.execute(
-		&format!("DECLARE cell_rows NO SCROLL CURSOR FOR {sql}"),
-		convert_values(values),
-	)
-	.await?;
+	let mut pages = page::Pages::new(tx, table, predicate).await?;
 	let mut combined = Sha256::new();
 	let mut rows = 0;
 	loop {
-		let page = tx
-			.fetch_all("FETCH FORWARD 512 FROM cell_rows", vec![])
-			.await?;
+		let page = pages.next(tx).await?;
 		if page.is_empty() {
 			break;
 		}
 		rows += page.len() as u64;
-		for row in page {
-			let Some(QueryValue::Bytes(hash)) = row.data.get("digest") else {
-				return Err(Error::Invalid("missing PostgreSQL row digest".into()));
-			};
-			combined.update(hash);
+		for payload in page {
+			combined.update(Sha256::digest(payload.as_bytes()));
 		}
 	}
-	tx.execute("CLOSE cell_rows", vec![]).await?;
 	Ok(Summary {
 		rows,
 		sha256: format!("{:x}", combined.finalize()),
@@ -166,12 +142,15 @@ async fn check(args: &clap::ArgMatches, stage: bool) -> Result<()> {
 	// Host names, login roles and URL spellings do not identify a physical database.
 	// Two concurrent sessions in one database cannot both own this lock.
 	let probe = uuid::Uuid::new_v4().as_u64_pair().1 as i64;
+	let (lock_probe, lock_values) = Query::select()
+		.expr_as(
+			Expr::cust_with_values("pg_try_advisory_xact_lock(?)", [Expr::value(probe)]),
+			Alias::new("acquired"),
+		)
+		.build(PostgresQueryBuilder);
 	for tx in [&mut left, &mut right] {
 		let acquired = tx
-			.fetch_one(
-				"SELECT pg_try_advisory_xact_lock($1) AS acquired",
-				vec![QueryValue::Int(probe)],
-			)
+			.fetch_one(&lock_probe, convert_values(lock_values.clone()))
 			.await?
 			.get::<bool>("acquired")
 			.map_err(reinhardt::core::exception::Error::from)?;
@@ -181,10 +160,14 @@ async fn check(args: &clap::ArgMatches, stage: bool) -> Result<()> {
 			));
 		}
 		rows::coverage(&mut **tx).await?;
-		tx.execute("SET LOCAL TIME ZONE 'UTC'", vec![]).await?;
-		tx.execute("SET LOCAL DateStyle = 'ISO, YMD'", vec![])
-			.await?;
-		tx.execute("SET LOCAL bytea_output = 'hex'", vec![]).await?;
+		// Use the scope adapter's transaction-local settings for canonical JSON.
+		use crate::database::scope::set_config;
+		let (sql, values) = Query::select()
+			.expr(set_config("TimeZone", "UTC".into()))
+			.expr(set_config("DateStyle", "ISO, YMD".into()))
+			.expr(set_config("bytea_output", "hex".into()))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
 	}
 	let snapshot = AuthorizationBundle::lock_snapshot(&mut *left, tenant, false).await?;
 	let mut owner = owners(tenant, node.as_str(), &snapshot);
