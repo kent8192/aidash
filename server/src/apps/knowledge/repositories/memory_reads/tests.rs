@@ -17,6 +17,19 @@ use reinhardt::db::orm::{Json, Model};
 use rstest::rstest;
 use serde_json::json;
 
+async fn setup_recall(database: &DatabaseFixture, bounds: Bounds) -> (Store, Uuid) {
+	// Read replay rechecks the Thread requester's Tenant authority.
+	let (store, _, thread) = setup_endpoint_flags_with_window(
+		database,
+		bounds,
+		"http://127.0.0.1:9/v1",
+		(false, false, false),
+		65_536,
+	)
+	.await;
+	(store, thread)
+}
+
 /// A Run of Agent `a` bound to memory `provider` that read revision 1 of
 /// `unit`, and a Subject allowed everything by policy revision 1.
 async fn reader(store: &Store, bank: &Bank, unit: Uuid, provider: &str) -> (Uuid, Actor) {
@@ -256,15 +269,7 @@ async fn builtin_memory_read_journal_fails_only_on_lost_authority(
 ) {
 	// Arrange
 	let database = database.await;
-	// Read replay rechecks the Thread requester's Tenant authority.
-	let (store, _, thread) = setup_endpoint_flags_with_window(
-		&database,
-		bounds,
-		"http://127.0.0.1:9/v1",
-		(false, false, false),
-		65_536,
-	)
-	.await;
+	let (store, thread) = setup_recall(&database, bounds).await;
 	let bank = participant(&store, thread).await;
 	let id = Uuid::now_v7();
 	// Built-in Memory admits a fact only with Journal provenance.
@@ -541,7 +546,7 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 ) {
 	// Arrange
 	let database = database.await;
-	let (store, _, thread) = setup(&database, bounds).await;
+	let (store, thread) = setup_recall(&database, bounds).await;
 	let other = store
 		.create_thread(
 			&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
@@ -824,7 +829,7 @@ async fn recorded_file_and_unsourced_support_still_require_the_bank_thread(
 	bounds: Bounds,
 ) {
 	let database = database.await;
-	let (store, _, thread) = setup(&database, bounds).await;
+	let (store, thread) = setup_recall(&database, bounds).await;
 	let bank = participant(&store, thread).await;
 	let actor = subject(&store).await;
 	let provider = builtin_memory();
