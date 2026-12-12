@@ -64,7 +64,7 @@ pub fn answer_for_model(response: Value) -> Value {
 	told["message"] = json!(ANSWER_DEADLINE_PASSED);
 	told
 }
-/// Match a question in this Run to the answer the model has actually seen.
+/// Match a question or information request in this Run to the answer the model saw.
 /// Approval decisions and automatic continuations are not instructions.
 pub fn observed_question_answer(
 	bundle: &PolicyBundle,
@@ -75,7 +75,7 @@ pub fn observed_question_answer(
 	let Some(answer) = &question.response else {
 		return false;
 	};
-	question.kind == "QUESTION"
+	matches!(question.kind.as_str(), "QUESTION" | "INFORMATION_REQUEST")
 		&& question
 			.answered_by
 			.as_deref()
