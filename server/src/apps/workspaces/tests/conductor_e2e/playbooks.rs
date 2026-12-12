@@ -1130,6 +1130,7 @@ async fn playbook_open_person_seat_needs_requester_confirmation(
 #[rstest::rstest]
 #[case("0.1.3")]
 #[case("0.1.4")]
+#[case("0.1.5")]
 #[tokio::test]
 async fn a_pinned_conductor_resumes_with_a_migrated_playbook(
 	#[case] version: &str,

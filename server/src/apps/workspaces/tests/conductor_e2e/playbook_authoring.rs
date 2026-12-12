@@ -108,7 +108,7 @@ async fn a_legacy_conductor_refuses_a_playbook_draft_without_a_notice(
 	// The fixture starts the current built-in. Pin the recorded Root Run to
 	// the earlier declaration to exercise admission before any further turn.
 	sqlx::query("UPDATE task_executions SET agent_version = $1 WHERE id = $2")
-		.bind(aidash_domain::tool::conductor::TASK_PLAN_VERSION)
+		.bind(aidash_domain::tool::conductor::INTAKE_VERSION)
 		.bind(scenario.run)
 		.execute(scenario.runtime.store.pool.fixture_driver())
 		.await

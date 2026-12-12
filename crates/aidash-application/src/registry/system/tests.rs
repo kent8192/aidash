@@ -57,16 +57,29 @@ fn historical_conductor_declarations_keep_their_bytes() {
 		assert_eq!(actual.get(reference), Some(digest), "{reference}");
 	}
 	assert_eq!(actual.len(), expected.len());
+	// The base shipped the Work Queue guide before Playbooks. Its agent
+	// retains all 0.1.4 bindings except for the exact guide reference.
+	let mut queue = pinned["aidash.conductor@0.1.4"].clone();
+	queue.version = "0.1.5".into();
+	queue.config["bindings"][0]["target"]["version"] = json!("0.1.5");
+	assert_eq!(pinned["aidash.conductor@0.1.5"], queue);
+	let text = pinned["aidash.conducting-guide@0.1.5"].config["instructions"]
+		.as_str()
+		.unwrap();
+	assert_eq!(
+		format!("{:x}", Sha256::digest(text.as_bytes())),
+		"90de7a6f0b1e60b6d3e0431eb262db94b775bdd149371586e63fa8fd29786b54"
+	);
 	let current = format!("{}@{}", conductor::ID, conductor::VERSION);
 	let draft = &pinned["aidash.playbook_draft@1.0.0"];
 	for (reference, digest) in [
 		(
-			"aidash.conductor@0.1.5",
-			"880cb2c80a282a562ca91082f48b0b74422c40939e59f112e3161bab6602541b",
+			"aidash.conductor@0.1.6",
+			"c3107daa6768d27a89ae4bce999a724f7adb7d616bebe191aaa20f067c6e993f",
 		),
 		(
-			"aidash.conducting-guide@0.1.5",
-			"d5345c61062ee12e23f23515bdd9d04280b602f2748067066ec2defc6dd10adf",
+			"aidash.conducting-guide@0.1.6",
+			"c365ed46ea677a68561895fda3d45a6adb1c2ed786f14d9f0b89cc8585e08178",
 		),
 		(
 			"aidash.playbook_draft@1.0.0",
@@ -418,8 +431,10 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let conductor = conductor::definitions(NODE).unwrap();
 	let topology_conductor =
 		conductor::definitions_for_version(NODE, conductor::TOPOLOGY_VERSION).unwrap();
-	let task_plan_conductor =
-		conductor::definitions_for_version(NODE, conductor::TASK_PLAN_VERSION).unwrap();
+	let queue_conductor =
+		conductor::definitions_for_version(NODE, conductor::QUEUE_VERSION).unwrap();
+	let intake_conductor =
+		conductor::definitions_for_version(NODE, conductor::INTAKE_VERSION).unwrap();
 	let skills = skills::definitions().unwrap();
 	let memory = aidash_domain::registry::bindings::memory_defaults::definitions().unwrap();
 
@@ -435,7 +450,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		agents.as_slice(),
 		conductor.as_slice(),
 		topology_conductor.as_slice(),
-		task_plan_conductor.as_slice(),
+		queue_conductor.as_slice(),
+		intake_conductor.as_slice(),
 		skills.as_slice(),
 	] {
 		assert_eq!(&declared[offset..offset + group.len()], group);
@@ -629,6 +645,57 @@ impl DefinitionWriter for Writer {
 		let key = (entry.id.clone(), entry.version.clone());
 		Ok(self.entries.insert(key, entry.clone()).is_none())
 	}
+}
+
+fn saved_task_outcome() -> Entry {
+	serde_json::from_str(include_str!("../tests/fixtures/task-outcome-1.0.0.json")).unwrap()
+}
+
+#[tokio::test]
+async fn seeding_preserves_the_pinned_task_outcome_declaration() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let saved = saved_task_outcome();
+	let mut writer = Writer::default();
+	writer.insert_definition(&saved).await.unwrap();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	assert_eq!(
+		writer.definition(&saved.id, &saved.version).await.unwrap(),
+		saved
+	);
+	let reference = EntityRef {
+		id: saved.id.clone(),
+		version: saved.version.clone(),
+	};
+	assert_eq!(
+		pinned_declaration(&validation, NODE, &reference).unwrap(),
+		Some(saved)
+	);
+}
+
+#[test]
+fn bound_task_outcome_reserves_could_not_for_external_blockers() {
+	use crate::registry::bindings::execution::bound_specification;
+	use crate::test_support::{agent, resolve};
+
+	let snapshot = resolve(NODE, &agent("worker"), false, vec![saved_task_outcome()]);
+	let binding = snapshot
+		.bindings
+		.iter()
+		.find(|binding| binding.alias.as_deref() == Some("task_outcome"))
+		.unwrap();
+	let tool = crate::tools::builtins()["task_outcome"].specification();
+	let spec = bound_specification(binding, tool);
+	assert!(
+		spec.description
+			.contains("Call with could_not and a reason only when a blocker outside your control"),
+		"{}",
+		spec.description
+	);
+	assert!(
+		spec.description
+			.contains("the amount of remaining work is not such a blocker")
+	);
+	assert!(!spec.description.contains("decline"));
 }
 
 #[rstest::rstest]

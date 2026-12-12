@@ -239,15 +239,24 @@ class TaskPodTests(TestCase):
         with self.assertRaises(ValueError):
             placement(changed, str(uuid4()))
 
-    def test_placement_accepts_the_capacity_the_server_sends(self):
-        from task_pods import placement
-
+    def test_placement_accepts_legacy_bindings_and_validates_capacity(self):
         task = binding()
         capacity = {'cpu_millis': 1000, 'memory_bytes': 2 << 30, 'storage_bytes': 10 << 30}
+        self.assertEqual(placement(task, task['task_id']), task)
         self.assertEqual(placement(dict(task, capacity=capacity), task['task_id'])['capacity'], capacity)
-        for bad in ({'cpu_millis': 1000}, dict(capacity, cpu_millis=0), dict(capacity, memory_bytes='2G')):
-            with self.assertRaisesRegex(ValueError, 'capacity'):
+        for bad in (
+            None, {'cpu_millis': 1000}, dict(capacity, extra=1), dict(capacity, cpu_millis=0),
+            dict(capacity, memory_bytes='2G'), dict(capacity, storage_bytes=True),
+        ):
+            with self.subTest(capacity=bad), self.assertRaisesRegex(ValueError, 'capacity'):
                 placement(dict(task, capacity=bad), task['task_id'])
+
+    def test_placement_rejects_unknown_fields_and_invalid_patches(self):
+        task = binding()
+        for field in ('unknown', 'patch', 'inherited'):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                placement({**task, field: {}}, task['task_id'])
+
     def quiesce_manager(self):
         stopped = []
         local_root = self.root / 'controller'

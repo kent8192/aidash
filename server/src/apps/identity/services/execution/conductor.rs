@@ -1035,10 +1035,10 @@ async fn invoke(
 	if op == "topology_check" && input["task_plan"] == true {
 		return check_task_plan(access, f, run, input["document"].as_str().unwrap_or("")).await;
 	}
-	use aidash_domain::tool::conductor::{TASK_PLAN_VERSION, TOPOLOGY_VERSION};
+	use aidash_domain::tool::conductor::{INTAKE_VERSION, QUEUE_VERSION, TOPOLOGY_VERSION};
 	let legacy = matches!(
 		run.agent_version.as_str(),
-		TOPOLOGY_VERSION | TASK_PLAN_VERSION
+		TOPOLOGY_VERSION | INTAKE_VERSION | QUEUE_VERSION
 	);
 	if op == "playbook_search" || (legacy && op == "topology_search") {
 		let query = input["query"]

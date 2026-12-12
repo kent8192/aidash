@@ -533,6 +533,12 @@ async fn journal_fallback_searches_and_reads_only_the_requested_range(fixture: F
 		.unwrap();
 	assert_eq!(first["results"].as_array().unwrap().len(), 20);
 	assert_eq!(first["next_cursor"], "20");
+	// Strict model outputs send an omitted cursor as "": the first page.
+	let blank = search
+		.invoke(&ctx, json!({"query":"repeated","cursor":""}), "")
+		.await
+		.unwrap();
+	assert_eq!(blank, first);
 	let second = search
 		.invoke(
 			&ctx,
@@ -1834,4 +1840,26 @@ fn an_incomplete_attachment_upload_says_what_it_had() {
 		super::check_call_arguments("reference_upload", &schema, &input),
 		Err(Error::Invalid(m)) if m.ends_with("the call had only thread and filename")
 	));
+}
+
+#[test]
+fn a_blank_or_null_participant_asks_the_requester() {
+	use serde_json::json;
+	for omitted in [
+		json!({}),
+		json!({"participant": null}),
+		json!({"participant": ""}),
+		json!({"participant": "  "}),
+	] {
+		assert_eq!(
+			super::named_participant(&omitted).unwrap(),
+			None,
+			"{omitted}"
+		);
+	}
+	assert_eq!(
+		super::named_participant(&json!({"participant": "reviewer"})).unwrap(),
+		Some("reviewer")
+	);
+	assert!(super::named_participant(&json!({"participant": 7})).is_err());
 }
