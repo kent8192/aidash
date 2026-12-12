@@ -1051,7 +1051,7 @@ pub(super) async fn deliver(
 				&notice.messages.join("\n\n"),
 				who,
 				state.revision,
-				node_inputs,
+				&state.runtime.work.node_inputs(who, node_inputs),
 			)
 			.await?;
 			state

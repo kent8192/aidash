@@ -262,10 +262,10 @@ async fn host_return(
 	let reference = json!({"returned_by":"host","completion_message_id":message,
 		"notice":"Ended without work_return; the host returned its last message."})
 	.to_string();
-	let Some((work, notices)) = team
-		.runtime
-		.work
-		.host_return(&team.document, holder, &reference)
+	let Some((work, notices)) =
+		team.runtime
+			.work
+			.host_return(&team.document, holder, &reference, &input)
 	else {
 		return Ok(false);
 	};
@@ -337,10 +337,7 @@ async fn host_return(
 		};
 		let savepoint = "host_return";
 		tx.savepoint(savepoint).await?;
-		let dispatch = Box::pin(dispatch(
-			store, tx, team, card, sender, notice, &key, &input,
-		))
-		.await;
+		let dispatch = Box::pin(dispatch(store, tx, team, card, sender, notice, &key)).await;
 		if dispatch.is_err() {
 			tx.rollback_to_savepoint(savepoint).await?;
 		}
@@ -362,7 +359,6 @@ async fn host_return(
 
 /// Use normal team delivery for pending generation, buffered answers and
 /// Node handoffs. Borrow the transaction so delivery commits with its source.
-#[allow(clippy::too_many_arguments)]
 async fn dispatch(
 	store: &Store,
 	tx: &mut native::Transaction,
@@ -371,7 +367,6 @@ async fn dispatch(
 	sender: Uuid,
 	notice: topology::team::Notice,
 	key: &str,
-	input: &ConfirmedInput,
 ) -> Result<bool> {
 	let Some(bound) = store.in_process.get() else {
 		return Ok(false);
@@ -411,7 +406,7 @@ async fn dispatch(
 			key,
 			vec![notice],
 			None,
-			std::slice::from_ref(input),
+			&[],
 		)
 		.await?;
 		for handoff in handoffs {

@@ -7,6 +7,7 @@ use super::{
 		expansion::{Class, Traffic, expand},
 	},
 };
+use crate::federation::execution::node_handoff::ConfirmedInput;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +24,9 @@ pub struct Work {
 struct Piece {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	node_task: Option<uuid::Uuid>,
+	/// Trusted source of a Host Return waiting to join a Node handoff.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	host_message: Option<(uuid::Uuid, uuid::Uuid)>,
 	holder: String,
 	// None is the Conductor. A Participant may ask once per waiting turn.
 	asker: Option<String>,
@@ -33,6 +37,10 @@ struct Piece {
 }
 
 impl Piece {
+	fn ready_for_node(&self, seat: &str) -> bool {
+		self.holder == seat && self.message.is_empty() && self.node_task.is_none()
+	}
+
 	fn targets<'a>(&self, edges: &'a [Route]) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
 		let mut targets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
 		for edge in edges
@@ -50,6 +58,7 @@ impl Piece {
 	fn passed(&self, target: &str, backs: BTreeSet<&str>, text: &str) -> Self {
 		let mut copy = self.clone();
 		copy.holder = target.into();
+		copy.host_message = None;
 		copy.message = text.into();
 		for path in backs {
 			*copy.rounds.entry(path.into()).or_default() += 1;
@@ -151,6 +160,7 @@ impl Work {
 	) {
 		self.pieces.push(Piece {
 			node_task: None,
+			host_message: None,
 			holder: holder.into(),
 			asker,
 			ask_thread,
@@ -259,6 +269,7 @@ impl Work {
 		doc: &Topology,
 		from: &str,
 		message: &str,
+		input: &ConfirmedInput,
 	) -> Option<(Self, Vec<Notice>)> {
 		self.can_act(from).ok()?;
 		let mut next = self.clone();
@@ -287,7 +298,15 @@ impl Work {
 					pieces.push(piece);
 					continue;
 				}
-				pieces.push(piece.passed(to, backs, message));
+				let mut passed = piece.passed(to, backs, message);
+				if doc
+					.participants
+					.iter()
+					.any(|p| matches!(p, super::Participant::Node { id, .. } if id == to))
+				{
+					passed.host_message = Some((input.thread, input.message));
+				}
+				pieces.push(passed);
 			}
 		}
 		next.pieces = pieces;
@@ -332,15 +351,34 @@ impl Work {
 		self.answer_held(doc, from, text, None)
 	}
 
+	/// Pin only records attached by the host to the pieces being bound.
+	/// An explicit pass may release an earlier, buffered Host Return.
+	pub fn node_inputs(&self, seat: &str, initial: &[ConfirmedInput]) -> Vec<ConfirmedInput> {
+		let mut inputs = initial.to_vec();
+		let mut seen: BTreeSet<_> = initial.iter().map(|pin| pin.message).collect();
+		for (thread, message) in self
+			.pieces
+			.iter()
+			.filter(|piece| piece.ready_for_node(seat))
+			.filter_map(|piece| piece.host_message)
+		{
+			if seen.insert(message) {
+				inputs.push(ConfirmedInput {
+					thread,
+					message,
+					attachments: vec![],
+				});
+			}
+		}
+		inputs
+	}
+
 	/// Bind just the pieces delivered in this Node notice to the source Task.
 	pub fn bind_node(&mut self, from: &str, task: uuid::Uuid) -> Result<(), &'static str> {
 		let mut found = false;
-		for piece in self
-			.pieces
-			.iter_mut()
-			.filter(|p| p.holder == from && p.message.is_empty() && p.node_task.is_none())
-		{
+		for piece in self.pieces.iter_mut().filter(|p| p.ready_for_node(from)) {
 			piece.node_task = Some(task);
+			piece.host_message = None;
 			found = true;
 		}
 		if !found {

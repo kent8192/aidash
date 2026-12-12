@@ -64,6 +64,26 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 	Ok(())
 }
 
+/// A receiver can be activated before its first claim. Check the original
+/// revision under the Task lock, including when a dispatch reports failure.
+async fn started(tx: &mut native::Transaction, task: &aidash_domain::Task) -> Result<bool> {
+	if task.status != TaskStatus::Open {
+		return Ok(true);
+	}
+	let activations: Vec<Option<DateTime<Utc>>> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("activated_at"))
+			.from("authorization_remote_execution")
+			.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
+			.and_where(Expr::col("task_revision").eq(Expr::value(task.revision)))
+			.lock(LockType::NoKeyUpdate)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **tx)
+	.await?;
+	Ok(activations.iter().any(Option::is_some))
+}
+
 pub(super) async fn dispatch_due(f: &Federation, scope: &TenancyScope, card: Uuid) -> Result<()> {
 	let mut tx = f.store.pool.begin(scope).await?;
 	let value: Option<Value> = native::query_scalar(
@@ -87,13 +107,23 @@ pub(super) async fn dispatch_due(f: &Federation, scope: &TenancyScope, card: Uui
 	let conductor = team.runtime.conductor.ok_or(Error::Forbidden)?;
 	let now = Utc::now();
 	let mut jobs = Vec::new();
-	for pending in team.runtime.host_dispatches.values_mut() {
-		if pending.retry_at <= now {
-			pending.retry_at = now + chrono::Duration::seconds(30);
-			jobs.push(pending.clone());
+	let mut completed = Vec::new();
+	for (child, pending) in &mut team.runtime.host_dispatches {
+		if pending.retry_at > now {
+			continue;
 		}
+		let task = goals::locked_task(&mut *tx, *child).await?;
+		if started(&mut tx, &task).await? {
+			completed.push(*child);
+			continue;
+		}
+		pending.retry_at = now + chrono::Duration::seconds(30);
+		jobs.push(pending.clone());
 	}
-	if !jobs.is_empty() {
+	if !jobs.is_empty() || !completed.is_empty() {
+		for child in completed {
+			team.runtime.host_dispatches.remove(&child);
+		}
 		teams::persist_in(&mut *tx, card, &team).await?;
 	}
 	tx.commit().await?;
@@ -115,8 +145,8 @@ pub(super) async fn dispatch_due(f: &Federation, scope: &TenancyScope, card: Uui
 			continue;
 		}
 		let task = goals::locked_task(&mut *tx, child).await?;
-		if task.status == TaskStatus::Open
-			&& let Err(error) = &result
+		if let Err(error) = &result
+			&& !started(&mut tx, &task).await?
 		{
 			if matches!(
 				error,
