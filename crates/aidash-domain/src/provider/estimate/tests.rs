@@ -405,6 +405,7 @@ fn mixed_request() -> ModelRequest {
 		}],
 		max_output_tokens: 4_096,
 		response_format: None,
+		media_anchors: Default::default(),
 		content_parts: vec![ContentPart::Image {
 			media_type: "image/png".into(),
 			bytes: vec![0; 5_000],
@@ -427,6 +428,7 @@ fn the_byte_basis_counts_utf8_bytes_of_the_escaped_body(mixed_request: ModelRequ
 			.iter()
 			.map(ContentPart::estimate_frame),
 		true,
+		false,
 	);
 	assert_eq!(bytes.basis, body.to_string().len());
 	assert!(bytes.basis > body.to_string().chars().count());
@@ -530,6 +532,7 @@ fn tokenized_requests_count_the_body_and_never_exceed_bytes(
 			.iter()
 			.map(ContentPart::estimate_frame),
 		true,
+		false,
 	);
 	assert_eq!(bytes.tokenized, encoding.count_body(&body));
 	assert_eq!(

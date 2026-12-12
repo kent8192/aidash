@@ -411,7 +411,7 @@ fn results(run: &Run) -> Vec<(String, Value)> {
 	run.context
 		.events()
 		.filter_map(|event| match event {
-			aidash_server::context::ContextEvent::Tool { call, result } => {
+			aidash_server::context::ContextEvent::Tool { call, result, .. } => {
 				Some((call.name.clone(), result.clone()))
 			}
 			_ => None,

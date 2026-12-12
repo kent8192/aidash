@@ -33,28 +33,34 @@ pub fn encoded_openrouter_input_body(request: &ModelRequest) -> Result<Value> {
 /// Runtime callers supply encoded media, while budgets supply empty payload
 /// frames and reserve their provider-side media allowance separately.
 pub fn input_body(request: &ModelRequest, parts: impl Iterator<Item = Value>) -> Result<Value> {
-	build(request, parts, true, false)
+	build(request, parts, true, false, true)
 }
 
-/// The body request budgets measure: the namespaced tools of [`input_body`]
-/// plus the replayed Provider activity that only the OpenRouter body carries,
-/// so the estimate covers whichever Responses transport sends the request.
-/// Without Provider activity it equals [`input_body`].
+/// Reserve the larger media framing. The estimate includes namespaced tools
+/// and provider activity so it can cover either Responses transport.
 pub(crate) fn estimate_input_body(
 	request: &ModelRequest,
-	parts: impl Iterator<Item = Value>,
+	parts: impl Iterator<Item = Value> + Clone,
 ) -> Result<Value> {
-	build(request, parts, true, true)
+	let adjacent = build(request, parts.clone(), true, true, false)?;
+	if request.media_anchors.is_empty() {
+		return Ok(adjacent);
+	}
+	let inline = build(request, parts, true, true, true)?;
+	Ok(if inline.to_string().len() > adjacent.to_string().len() {
+		inline
+	} else {
+		adjacent
+	})
 }
 
 /// OpenRouter's Responses API accepts flat function tools and carries no
-/// namespace field on calls, so its transport uses this serialization. The
-/// model-visible messages and media framing are otherwise identical.
+/// namespace field on calls. Tool media follow the tool results in a user message.
 pub fn openrouter_input_body(
 	request: &ModelRequest,
 	parts: impl Iterator<Item = Value>,
 ) -> Result<Value> {
-	build(request, parts, false, true)
+	build(request, parts, false, true, false)
 }
 
 fn build(
@@ -62,8 +68,9 @@ fn build(
 	parts: impl Iterator<Item = Value>,
 	namespaced: bool,
 	replay_activity: bool,
+	inline_tool_media: bool,
 ) -> Result<Value> {
-	let chat = request.body(parts, false);
+	let chat = request.body(parts, false, inline_tool_media);
 	let messages = chat["messages"]
 		.as_array()
 		.ok_or_else(|| Error::Invalid("model request has no messages".into()))?;
@@ -112,11 +119,17 @@ fn build(
 					input.push(item);
 				}
 			}
-			Some("tool") => input.push(json!({
+			Some("tool") => {
+				let output = match &message["content"] {
+					parts @ Value::Array(_) => json!(content(parts)?),
+					text => text.clone(),
+				};
+				input.push(json!({
 				"type":"function_call_output",
 				"call_id":message["tool_call_id"],
-				"output":message["content"],
-			})),
+				"output":output,
+				}));
+			}
 			_ => return Err(Error::Invalid("unsupported Responses message role".into())),
 		}
 	}

@@ -283,9 +283,9 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 					runs.iter()
 						.map(|run| {
 							let tool = run.context.events().rev().find_map(|event| match event {
-								aidash_domain::context::ContextEvent::Tool { call, result } => {
-									Some((&call.name, result))
-								}
+								aidash_domain::context::ContextEvent::Tool {
+									call, result, ..
+								} => Some((&call.name, result)),
 								_ => None,
 							});
 							(&run.agent_id, run.phase(), &run.error, tool)

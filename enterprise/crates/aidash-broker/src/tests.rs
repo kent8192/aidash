@@ -754,6 +754,78 @@ async fn chat_rejects_prompt_cache_directives_recursively_before_key_lookup() {
 	json_body(response).await;
 }
 
+#[rstest::rstest]
+#[case("openai/gpt-5.6")]
+#[case("openai/gpt-6")]
+fn chat_policy_accepts_the_previous_image_steps_text_breakpoint(#[case] model: &str) {
+	use aidash_domain::{
+		context::{Context, ContextEvent},
+		media::{MediaReference, ModelFileSelection, ModelMedia},
+		projection::native::native_context,
+		provider::{ContentPart, ModelContext, ModelRequest, ToolCall},
+	};
+	let config = serde_json::from_value(json!({
+		"provider":"openrouter","model_id":model,"cache_mode":"explicit",
+		"endpoint":"https://openrouter.ai/api/v1","context_window":128000,
+		"provider_max_output_tokens":1024,"modalities":["text","image"],"cost":{}
+	}))
+	.unwrap();
+	let mut context = Context::default();
+	for (epoch, id) in [(1, "image"), (2, "text")] {
+		context.push(ContextEvent::Assistant {
+			epoch,
+			calls: vec![id.into()],
+			text: String::new(),
+			provider_activity: vec![],
+			reasoning: None,
+		});
+		context.push(ContextEvent::Tool {
+			call: ToolCall {
+				id: id.into(),
+				name: "file_read".into(),
+				arguments: json!({}),
+			},
+			result: json!({"status":"completed"}),
+			media: (epoch == 1).then(|| {
+				Box::new(MediaReference {
+					selection: ModelMedia::File(ModelFileSelection {
+						file_id: uuid::Uuid::new_v4(),
+						expected_digest: "digest".into(),
+						thread_id: None,
+						area_id: None,
+					}),
+					name: "sample.png".into(),
+					audio: false,
+				})
+			}),
+		});
+	}
+	let key = context.history[1].media().next().unwrap().key;
+	let request = ModelRequest {
+		context: ModelContext::Native(native_context(&context, &Value::Null)),
+		cache_breakpoints: true,
+		content_parts: vec![
+			ContentPart::Text("sample.png".into()),
+			ContentPart::from_media("image/png", b"\x89PNG\r\n\x1a\nfixture".to_vec()).unwrap(),
+		],
+		media_anchors: [(key, 0..2)].into(),
+		..Default::default()
+	};
+	let body = aidash_integrations::inference::chat_request_body(&config, &request);
+	assert_eq!(body["prompt_cache_options"]["mode"], "explicit");
+	policy::chat_input(&body, true).unwrap();
+	let messages = body["messages"].as_array().unwrap();
+	let last = messages
+		.iter()
+		.rposition(|m| m["role"] == "assistant")
+		.unwrap();
+	let parts = &messages[last - 1]["content"];
+	assert_eq!(parts[0]["type"], "text");
+	assert_eq!(parts[0]["cache_control"], json!({"type":"ephemeral"}));
+	assert_eq!(parts[1]["type"], "image_url");
+	assert!(parts[1].get("cache_control").is_none());
+}
+
 fn marked_text(text: &str) -> Value {
 	json!({"type":"text","text":text,"cache_control":{"type":"ephemeral"}})
 }

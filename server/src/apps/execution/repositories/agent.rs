@@ -13,7 +13,6 @@ use aidash_application::{
 	ports::{ModelProvider, execution::*},
 };
 use aidash_domain::{
-	media::ModelMedia,
 	model::ModelConfig,
 	provider::{
 		ContentPart, ModelRequest, ModelResponse, ToolCall,
@@ -1061,9 +1060,9 @@ impl ExecutionAuthority for Authority<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn model_media(&self, selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
+	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>> {
 		self.guard
-			.model_media(&self.federation.store, selections)
+			.model_media(&self.federation.store, request)
 			.await
 			.map_err(Into::into)
 	}

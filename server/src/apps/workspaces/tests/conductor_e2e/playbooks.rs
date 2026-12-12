@@ -590,7 +590,7 @@ async fn the_plan_view_and_kanban_card_pin_the_playbooks_object(
 	.await;
 	let run = scenario.advance_until(|run| run.recovery.team_wait).await;
 	assert!(run.context.events().any(|event| {
-		matches!(event, aidash_domain::context::ContextEvent::Tool { call, result }
+		matches!(event, aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "task_plan_apply"
 				&& result["violations"][0]["path"] == "/departure_reasons/seat_replaced:main/worker")
 	}));
@@ -975,7 +975,7 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 		)));
 	}
 	let first = run.context.events().any(|event| {
-		matches!(event, aidash_domain::context::ContextEvent::Tool { call, result }
+		matches!(event, aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "task_plan_apply"
 				&& result["violations"][0]["code"] == "departure_reason_required"
 				&& result["violations"][0]["path"] == "/departure_reasons/left_as_written")
@@ -1208,7 +1208,7 @@ async fn a_direct_team_must_explain_replacing_the_recommended_agent(
 	.await;
 	let run = scenario.advance_until(|run| run.recovery.team_wait).await;
 	assert!(run.context.events().any(|event| matches!(event,
-		aidash_domain::context::ContextEvent::Tool { call, result }
+		aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "topology_apply"
 				&& result["violations"][0]["path"] == "/departure_reasons/seat_replaced:main/worker"
 	)));

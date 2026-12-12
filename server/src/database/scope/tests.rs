@@ -126,6 +126,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/registry/sql/backward/0119_playbooks.sql",
 			"migrations/registry/sql/backward/0121_playbook_tools.sql",
 			"migrations/registry/sql/backward/0122_playbook_draft_tool.sql",
+			"migrations/registry/sql/backward/0122_model_image_cap.sql",
 			"migrations/registry/sql/forward/0054_remove_agent_cluster.sql",
 			"migrations/registry/sql/forward/0055_remove_structured_harness_contracts.sql",
 			"migrations/registry/sql/forward/0070_remove_package_index_draft_bindings.sql",

@@ -2345,7 +2345,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 						.events()
 						.rev()
 						.find_map(|event| match event {
-							ContextEvent::Tool { call, result } => {
+							ContextEvent::Tool { call, result, .. } => {
 								Some((call.name.clone(), result.clone()))
 							}
 							_ => None,
@@ -2469,7 +2469,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 			.context
 			.events()
 			.find_map(|event| match event {
-				ContextEvent::Tool { call, result } if call.id == name => Some(result),
+				ContextEvent::Tool { call, result, .. } if call.id == name => Some(result),
 				_ => None,
 			})
 			.unwrap_or_else(|| {

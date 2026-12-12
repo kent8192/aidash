@@ -65,6 +65,10 @@ For #1498, `registry/0122_playbook_draft_tool` admits `playbook_draft`
 in the PostgreSQL descriptor validator. Replacing the function requires
 SQL DDL. Reversal is refused while the operation is registered.
 
+`registry/0123_merge_playbooks_and_model_image_cap` joins the two independent
+`0122` migrations for the Playbook draft tool and the Model image limit.
+It has no operations and keeps both migration names intact.
+
 For #1497, `registry/0119_playbooks` renames the Registry kind `topology` to
 `playbook` and rewrites every saved Topology definition as a one-Task Playbook
 (Task `main`, each Participant a filled seat, no Work Queue source and no
