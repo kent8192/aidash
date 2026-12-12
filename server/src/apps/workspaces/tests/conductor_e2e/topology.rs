@@ -331,7 +331,7 @@ async fn last_tool(scenario: &Scenario) -> String {
 		.await
 		.unwrap();
 	let last = run.context.events().rev().find_map(|event| match event {
-		aidash_domain::context::ContextEvent::Tool { call, result } => {
+		aidash_domain::context::ContextEvent::Tool { call, result, .. } => {
 			Some(format!("{}: {result:?}", call.name))
 		}
 		_ => None,

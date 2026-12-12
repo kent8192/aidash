@@ -10,7 +10,7 @@ mod common;
 use aidash_server::{federation::Federation, harness::Harness};
 
 use base64::Engine;
-use common::{bootstrap_subject, cleanup, current_chat_parts, request};
+use common::{bootstrap_subject, chat_media_parts, cleanup, request};
 use serde_json::{Value, json};
 use std::sync::{
 	Arc,
@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 
 use uuid::Uuid;
 
-// Open a Node conversation and claim its Root Task with the selected media model.
+// Assign the Root Task in a Node conversation to the selected Agent.
 async fn media_run(
 	f: &Federation,
 	app: &common::TestApplication,
@@ -40,14 +40,14 @@ async fn media_run(
 	.await;
 	assert_eq!(status, 200, "{opened}");
 	let task: Uuid = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
-	let (status, claimed) = common::post(
+	let (status, delegated) = common::post(
 		app,
 		token,
-		&format!("/api/tasks/{task}/claim"),
-		json!({"revision":opened["task"]["revision"],"agent":{"id":"research","version":version}}),
+		&format!("/api/tasks/{task}/delegate"),
+		json!({"node_id":f.config.deployment,"agent":{"id":"research","version":version}}),
 	)
 	.await;
-	assert_eq!(status, 200, "{claimed}");
+	assert_eq!(status, 200, "{delegated}");
 	f.store
 		.runs(&TEST_FIXTURE)
 		.await
@@ -210,7 +210,7 @@ async fn verify_audio_batches(
 				.error
 		);
 		while let Ok(body) = received.try_recv() {
-			let parts = current_chat_parts(&body);
+			let parts = chat_media_parts(&body);
 			let audio: Vec<String> = parts
 				.iter()
 				.filter_map(|part| part["input_audio"]["data"].as_str().map(str::to_owned))
@@ -559,7 +559,7 @@ async fn verify_separate_format_routes(
 	for _ in 0..12 {
 		assert!(worker.worker_once().await.unwrap());
 		while let Ok(body) = received.try_recv() {
-			let parts = current_chat_parts(&body);
+			let parts = chat_media_parts(&body);
 			let urls: Vec<_> = parts
 				.iter()
 				.filter_map(|part| part["image_url"]["url"].as_str())
@@ -821,7 +821,7 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	for _ in 0..6 {
 		assert!(worker.worker_once().await.unwrap());
 		if let Ok(body) = received.try_recv() {
-			let parts = current_chat_parts(&body);
+			let parts = chat_media_parts(&body);
 			let types: Vec<_> = parts
 				.iter()
 				.map(|part| part["type"].as_str().unwrap())
@@ -869,7 +869,7 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	);
 	assert!(worker.worker_once().await.unwrap());
 	let retried = received.try_recv().expect("stale media was not reinferred");
-	let retried_types: Vec<_> = current_chat_parts(&retried)
+	let retried_types: Vec<_> = chat_media_parts(&retried)
 		.iter()
 		.map(|part| part["type"].as_str().unwrap())
 		.collect();
@@ -969,7 +969,7 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	for _ in 0..12 {
 		let advanced = worker.worker_once().await.unwrap();
 		while let Ok(body) = received.try_recv() {
-			let parts = current_chat_parts(&body);
+			let parts = chat_media_parts(&body);
 			let urls: Vec<String> = parts
 				.iter()
 				.filter_map(|part| part["image_url"]["url"].as_str().map(str::to_owned))
@@ -1142,7 +1142,7 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	for _ in 0..8 {
 		assert!(worker.worker_once().await.unwrap());
 		if let Ok(body) = received.try_recv() {
-			let parts = current_chat_parts(&body);
+			let parts = chat_media_parts(&body);
 			assert!(
 				parts
 					.iter()
@@ -1222,7 +1222,7 @@ fn media_router(
 			let sent = sent.clone();
 			let empty_media_observation = empty_media_observation.clone();
 			async move {
-				let image_count = current_chat_parts(&body)
+				let image_count = chat_media_parts(&body)
 					.iter()
 					.filter(|part| part["type"] == "image_url")
 					.count();
@@ -1313,6 +1313,7 @@ async fn register_image_agents(
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
 	model.version = "1.0.1".into();
+	model.config["max_images_per_request"] = json!(100);
 	model.config["modalities"] = json!(["text", "image"]);
 	model.config["media_routes"] = json!([{"tag":"fixture/verified", "formats":["image/png"], "source":"fixture", "verified_at":chrono::Utc::now() - chrono::Duration::hours(1), "expires_at":chrono::Utc::now() + chrono::Duration::hours(1)}]);
 	let (status, body) = common::post(app, &token, "/api/registry", json!(model)).await;
@@ -1389,7 +1390,7 @@ async fn drive_model_input_reaches_inference(
 				base64::engine::general_purpose::STANDARD.encode(PNG)
 			);
 			assert!(
-				current_chat_parts(&request)
+				chat_media_parts(&request)
 					.iter()
 					.any(|part| part["image_url"]["url"] == image_url),
 				"{request}"
@@ -1408,34 +1409,96 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 	use sha2::{Digest, Sha256};
 	let files =
 		std::sync::Mutex::new(std::collections::BTreeMap::<(String, String), Vec<u8>>::new());
-	let router = Router::new().handler("/{*rest}", upstream_fixtures::any_handler(move |request: reinhardt::Request| {
-		let input = request.json::<Value>().unwrap();
-		let space = input["scratch_space_id"].as_str().unwrap().to_owned();
-		let mut files = files.lock().unwrap();
-		let response = match request.uri.path().splitn(5, '/').nth(4) {
-			Some("files/write") => {
-				assert_eq!(input["offset"], 0);
-				assert_eq!(input["final"], true);
-				let bytes = STANDARD.decode(input["data"].as_str().unwrap()).unwrap();
-				let size = bytes.len();
-				files.insert((space, input["path"].as_str().unwrap().to_owned()), bytes);
-				json!({"size":size})
+	let instance = Uuid::new_v4();
+	let staged = std::sync::Mutex::new(std::collections::BTreeMap::<String, usize>::new());
+	let handler = upstream_fixtures::any_handler(move |request: reinhardt::Request| {
+		let path = request.uri.path();
+		let response = if path.starts_with("/v3/spaces/")
+			&& let Some((_, digest)) = path.split_once("/base/blobs/")
+		{
+			let mut staged = staged.lock().unwrap();
+			if request.method == http::Method::HEAD {
+				let head = reinhardt::Response::ok().with_header("Tus-Resumable", "1.0.0");
+				match staged.get(digest) {
+					Some(size) => head
+						.with_header("Upload-Offset", &size.to_string())
+						.with_header("Upload-Length", &size.to_string()),
+					None => head.with_header("Upload-Offset", "0"),
+				}
+			} else {
+				assert_eq!(request.method, http::Method::PATCH);
+				assert_eq!(request.headers["upload-offset"], "0");
+				let bytes = request.body();
+				assert_eq!(request.headers["upload-length"], bytes.len().to_string());
+				assert_eq!(format!("{:x}", Sha256::digest(bytes)), digest);
+				staged.insert(digest.to_owned(), bytes.len());
+				reinhardt::Response::no_content()
+					.with_header("Tus-Resumable", "1.0.0")
+					.with_header("Upload-Offset", &bytes.len().to_string())
 			}
-			Some("files/manifest") => {
-				let path = input["root"].as_str().unwrap();
-				let bytes = &files[&(space, path.to_owned())];
-				json!({"files":[{"path":path,"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}],"skipped_symlinks":[],"truncated":false})
-			}
-			Some("files/read") => {
-				let bytes = &files[&(space,input["path"].as_str().unwrap().to_owned())];
-				assert_eq!(input["offset"], 0);
-				json!({"data":STANDARD.encode(bytes),"size":bytes.len(),"next_offset":bytes.len(),"eof":true})
-			}
-			Some("runs/stop") => json!({"stopped": []}),
-			path => panic!("unexpected Pod request {path:?}"),
+		} else {
+			let payload = match path {
+				"/v1/health" => json!({"instance":instance}),
+				"/v2/storage-capacity" => json!({"largest_free_bytes":null}),
+				"/v1/allocations/receipts" => json!({
+					"instance":instance,"receipts":[],"next_after":"","pending_evidence":0,
+				}),
+				"/v3/task-pods/leases" => {
+					json!({"observed_at":chrono::Utc::now().timestamp(),"pods":[]})
+				}
+				"/v3/task-pods/leases/confirm" => json!({"confirmed":true}),
+				_ if path.ends_with("/pods/ensure") => {
+					json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim"})
+				}
+				_ => {
+					let input = request
+						.json::<Value>()
+						.unwrap_or_else(|error| panic!("invalid Runner body for {path}: {error}"));
+					let space = input["scratch_space_id"]
+						.as_str()
+						.or_else(|| input["placement"]["scratch_space_id"].as_str())
+						.unwrap_or_else(|| {
+							panic!("Runner request for {path} omitted scratch_space_id")
+						})
+						.to_owned();
+					let mut files = files.lock().unwrap();
+					match path.splitn(5, '/').nth(4) {
+						Some("files/write") => {
+							assert_eq!(input["offset"], 0);
+							assert_eq!(input["final"], true);
+							let bytes = STANDARD.decode(input["data"].as_str().unwrap()).unwrap();
+							let size = bytes.len();
+							files
+								.insert((space, input["path"].as_str().unwrap().to_owned()), bytes);
+							json!({"size":size})
+						}
+						Some("files/manifest") => {
+							let path = input["root"].as_str().unwrap();
+							let bytes = &files[&(space, path.to_owned())];
+							json!({
+								"files":[{"path":path,"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}],
+								"skipped_symlinks":[],"truncated":false,
+							})
+						}
+						Some("files/read") => {
+							let bytes =
+								&files[&(space, input["path"].as_str().unwrap().to_owned())];
+							assert_eq!(input["offset"], 0);
+							json!({"data":STANDARD.encode(bytes),"size":bytes.len(),"next_offset":bytes.len(),"eof":true})
+						}
+						Some("layer/checkpoint") => json!({"local":input["snapshot"] == true}),
+						Some("layer/manifest") => json!({"entries":[],"next":null}),
+						Some("layer/release") => json!({"released":true}),
+						Some("runs/stop" | "runs/stop_sessions") => json!({"stopped": []}),
+						_ => panic!("unexpected Pod request {path}"),
+					}
+				}
+			};
+			reinhardt::Response::ok().with_json(&payload).unwrap()
 		};
-		async move { reinhardt::Response::ok().with_json(&response).unwrap() }
-	}));
+		async move { response }
+	});
+	let router = Router::new().handler("/{*rest}", handler);
 	let peer = upstream(Arc::new(router)).await;
 	let mut profile = (*f.store.capabilities.0).clone();
 	profile.runner = Some(serde_json::from_value(json!({"endpoint":peer.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN","image":"fixture","runtime_class":"fixture","namespace":"fixture"})).unwrap());
@@ -1457,7 +1520,7 @@ async fn named_space(app: &common::TestApplication, token: &str) -> Value {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn visible_thread_attachment_is_selected_for_the_next_model_request(
+async fn visible_thread_attachment_is_replayed_at_its_tool_result(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -1551,6 +1614,22 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 		"{}",
 		requests[2]
 	);
+	for request in &requests[2..=4] {
+		let messages = request["messages"].as_array().unwrap();
+		let anchor = messages
+			.iter()
+			.position(|message| message["tool_call_id"] == "call-1")
+			.expect("the selected attachment's read result");
+		assert!(
+			messages[anchor + 1]["content"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|part| part["type"] == "image_url"),
+			"{request}"
+		);
+	}
+
 	let observed_run = f
 		.store
 		.runs(&TEST_FIXTURE)
@@ -1677,7 +1756,7 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 	assert!(
 		requests[8]
 			.to_string()
-			.contains("Thread Attachment unavailable"),
+			.contains("image no longer available"),
 		"{}",
 		requests[8]
 	);
