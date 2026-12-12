@@ -332,23 +332,27 @@ class TaskPodServiceTest(unittest.TestCase):
                     self.ensure_successor(restarted, b, NOW + 3600)
                 self.assertEqual(denied.exception.code, 'termination_unconfirmed')
 
-    def test_pending_delete_recovers_lost_reply_or_wait_after_restart(self):
-        for lost in ('delete', 'wait'):
-            with self.subTest(lost=lost):
-                b, pod, live, deletions, manager = self.pending_retirement()
-                manager.retire(b['pod_id'], b['pod_generation'])
-                kube = manager.runner.kube
+    def test_pending_delete_recovers_lost_reply_after_restart(self):
+        self.assert_pending_delete_recovers('delete')
 
-                def lose_reply(args, *rest, **kwargs):
-                    result = kube(args, *rest, **kwargs)
-                    if args[0] == lost or (args[0] == 'get' and deletions):
-                        raise TimeoutError('reply lost after deletion')
-                    return result
+    def test_pending_delete_recovers_failed_wait_after_restart(self):
+        self.assert_pending_delete_recovers('wait')
 
-                with patch.object(manager.runner, 'kube', lose_reply), patch('time.time', return_value=NOW):
-                    manager.service(live, now=NOW)
-                self.assertEqual(deletions, [pod['metadata']['uid']])
-                self.assert_retired_after_restart(b, live, deletions, pod['metadata']['uid'])
+    def assert_pending_delete_recovers(self, lost):
+        b, pod, live, deletions, manager = self.pending_retirement()
+        manager.retire(b['pod_id'], b['pod_generation'])
+        kube = manager.runner.kube
+
+        def lose_reply(args, *rest, **kwargs):
+            result = kube(args, *rest, **kwargs)
+            if args[0] == lost or (args[0] == 'get' and deletions):
+                raise TimeoutError('reply lost after deletion')
+            return result
+
+        with patch.object(manager.runner, 'kube', lose_reply), patch('time.time', return_value=NOW):
+            manager.service(live, now=NOW)
+        self.assertEqual(deletions, [pod['metadata']['uid']])
+        self.assert_retired_after_restart(b, live, deletions, pod['metadata']['uid'])
 
     def test_pending_delete_survives_a_lost_stop_receipt(self):
         b, pod, live, deletions, manager = self.pending_retirement()
