@@ -262,3 +262,20 @@ fn queue_settlement_forwards_only_its_own_piece_through_the_written_members() {
 		}
 	}
 }
+
+#[test]
+fn queued_loop_cannot_settle_without_the_holders_choice() {
+	let mut raw = queue_document();
+	raw["threads"][0]["pass"] = json!([["lead", "a"], ["a", "lead"]]);
+	raw["threads"][0]["back"] = json!([{"pair":["a","lead"]}]);
+	let doc = parse(&raw.to_string(), &ALL_PARTICIPANTS).unwrap();
+	let mut work = team::Work::default();
+	work.handoff(&doc, "start").unwrap();
+	work.pass(&doc, "lead", "draft", None, 1).unwrap();
+	work.bind_queue("a", "first").unwrap();
+	let refusal = work
+		.settle_queue(&doc, "a", "first", "review", 1)
+		.unwrap_err();
+	assert!(refusal.contains("continue") && refusal.contains("break"));
+	assert!(work.holds_item("a", "first"));
+}

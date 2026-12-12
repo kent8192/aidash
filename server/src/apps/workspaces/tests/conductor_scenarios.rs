@@ -1430,10 +1430,11 @@ async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
 }
 
 #[rstest::rstest]
-#[case::conductor(false, false, false)]
-#[case::team_member(true, false, false)]
-#[case::planned_node(false, true, false)]
-#[case::planned_node_with_input(false, true, true)]
+#[case::conductor(false, false, false, false)]
+#[case::team_member(true, false, false, false)]
+#[case::planned_node(false, true, false, false)]
+#[case::planned_node_with_input(false, true, true, false)]
+#[case::queue_to_node(false, false, false, true)]
 #[tokio::test]
 async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	#[future(awt)]
@@ -1446,6 +1447,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	#[case] by_member: bool,
 	#[case] planned: bool,
 	#[case] with_input: bool,
+	#[case] via_queue: bool,
 ) {
 	use aidash_domain::tool::conductor;
 	let (a, _, _) = home.runtime.parts();
@@ -1465,6 +1467,18 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		team["threads"] = json!([{"id":"audit","participants":["worker","auditor"],"writers":["worker","auditor"],"ask":[["worker","auditor"]],"pass":[],"why":"Ask for the supplier audit."}]);
 		team["entry_points"] = json!(["worker"]);
 		team["exit_points"] = json!(["worker"]);
+	}
+	if via_queue {
+		team["participants"].as_array_mut().unwrap().extend([
+			document()["participants"][0].clone(),
+			json!({"id":"finish","agent":"research@1.0.0","why":"Check the draft."}),
+		]);
+		team["entry_points"] = json!(["worker"]);
+		team["threads"] = json!([
+			{"id":"checks","participants":["worker","finish"],"writers":["worker"],"ask":[],"pass":[["worker","finish"]],"why":"Submit for checking."},
+			{"id":"audit","participants":["finish","auditor"],"writers":["finish"],"ask":[],"pass":[["finish","auditor"]],"why":"Submit the manifest."}
+		]);
+		team["load_balancing"] = json!([{"queue":"checks","members":["finish"],"completion_criteria":"Check the report.","why":"Independent review."}]);
 	}
 	let mut script = vec![call("goal_propose", json!({"goal":goal}))];
 	if with_input {
@@ -1501,6 +1515,13 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			"ask",
 			json!({"thread":"audit","to":"auditor","content":"Audit the twelve receipts."}),
 		));
+	}
+	if via_queue {
+		script.extend([
+			call("pass", json!({"content":"Review the twelve receipts."})),
+			say("Verified all receipt amounts."),
+			say(r#"{"verdict":"met","reason":"All amounts were checked."}"#),
+		]);
 	}
 	let scenario = Scenario::open_on(
 		a.clone(),
@@ -1698,6 +1719,17 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	}
 	let received = incoming.expect("receiver starts its Conductor");
 	let child = received.task_id;
+	if via_queue {
+		let source_task = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+		assert!(
+			source_task
+				.description
+				.contains("Verified all receipt amounts."),
+			"{source_task:?}"
+		);
+		assert!(source_task.description.contains("wave"));
+		assert_eq!(scenario.card().await["work_queues"][0]["completed"], 1);
+	}
 	let asker_id = if by_member {
 		let runs = a.store.runs(&TEST_FIXTURE).await.unwrap();
 		runs.iter()
@@ -2022,7 +2054,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		answered,
 		"the asking Participant answered the receiving Conductor"
 	);
-	if by_member {
+	if by_member || via_queue {
 		receiver_responses.lock().unwrap().extend([
 			say("All twelve receipts use yen."),
 			say(r#"{"verdict":"met","reason":"All twelve receipts were checked."}"#),
@@ -2056,6 +2088,31 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			returned,
 			"the asking member receives the Node's final result"
 		);
+		if via_queue {
+			let received = b.store.runs(&TEST_FIXTURE).await.unwrap();
+			assert_eq!(
+				received
+					.iter()
+					.filter(|r| r.agent_id == conductor::ID)
+					.count(),
+				1
+			);
+			let inputs = a
+				.store
+				.run_inputs(&TEST_FIXTURE, scenario.run)
+				.await
+				.unwrap();
+			assert_eq!(
+				inputs
+					.iter()
+					.filter(|input| input
+						.idempotency_key
+						.starts_with("team-notice:node-result:")
+						&& input.content.contains("All twelve receipts use yen."))
+					.count(),
+				1
+			);
+		}
 		let (status, history) = common::get(&aa, &scenario.token, &history_path).await;
 		assert_eq!(status, 200, "{history}");
 		let frames = history["events"].as_array().unwrap();

@@ -756,6 +756,25 @@ test("the Task plan reveals exact dependencies and submits a structural draft", 
   await page.route(
     "**/api/threads/thread-one/topology/requests",
     async (route) => {
+      const task = route.request().postDataJSON().document.operations[0].task;
+      if (task.topology?.shape) {
+        await route.fulfill({
+          json: {
+            message_id: "rejected",
+            plan_review: {
+              status: "refused",
+              violations: [
+                {
+                  code: "shape_removed",
+                  path: "/operations/0/task/topology/shape",
+                  message: "Rewrite using threads and back.",
+                },
+              ],
+            },
+          },
+        });
+        return;
+      }
       expect(route.request().postDataJSON()).toMatchObject({
         expected_revision: 3,
         task_plan: true,
@@ -790,6 +809,24 @@ test("the Task plan reveals exact dependencies and submits a structural draft", 
   await plan.getByLabel("Completion criteria").fill("Cites the ledger");
   await plan.getByRole("button", { name: "Draft Task" }).click();
   await plan.getByLabel("Reason").fill("The source material is ready.");
+  const editor = plan.locator("textarea");
+  const draft = await editor.inputValue();
+  const legacy = JSON.parse(draft);
+  legacy[0].task.topology = { shape: "one" };
+  await editor.fill(JSON.stringify(legacy));
+  await plan.getByRole("button", { name: "Send proposal" }).click();
+  await expect(plan.getByRole("status")).toContainText("shape_removed");
+  await expect(plan.getByRole("status")).toContainText(
+    "/operations/0/task/topology/shape",
+  );
+  await expect(plan.getByRole("status")).toContainText(
+    "Rewrite using threads and back.",
+  );
+  await expect(editor).toHaveValue(JSON.stringify(legacy));
+  await expect(plan.getByLabel("Reason")).toHaveValue(
+    "The source material is ready.",
+  );
+  await editor.fill(draft);
   await plan.getByRole("button", { name: "Send proposal" }).click();
   await expect(plan.getByRole("status")).toContainText("prior-review");
 });
