@@ -6,7 +6,7 @@ BEGIN
   -- The Directory can share the default Cell. Replace inherited and retained
   -- table grants before admitting any Cell-bound connection.
   FOR g IN SELECT * FROM (VALUES
-    ('cell_directory_cells'), ('deployment_administrator_tokens'),
+    ('cell_directory_cells'), ('cell_node_copies'), ('cell_home_revisions'), ('deployment_administrator_tokens'),
     ('tenants'), ('node_names')
   ) AS private(rel) WHERE to_regclass(format('public.%I', rel)) IS NOT NULL
   LOOP

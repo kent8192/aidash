@@ -347,6 +347,8 @@ pub const TABLES: &[Table] = &[
 	// any scope opens (#241)
 	table("identity", "node_names", DeploymentWide),
 	table("identity", "cell_directory_cells", DeploymentWide),
+	table("identity", "cell_node_copies", TenantOwned),
+	table("identity", "cell_home_revisions", TenantOwned),
 	table("identity", "nodes", TenantOwned),
 	// Deletion history outlives Node data and is expired by the audit sweep.
 	audit("identity", "node_deletions"),

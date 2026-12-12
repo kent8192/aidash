@@ -7,13 +7,41 @@ use std::path::{Path, PathBuf};
 
 pub struct MigrationSeeds;
 
-fn assets() -> [(&'static str, String); 54] {
+fn assets() -> [(&'static str, String); 55] {
 	use crate::apps::{
 		federation::services::migration_seed as federation,
 		marketplace::services::migration_seed as marketplace,
 	};
-	use reinhardt::query::{Alias, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
 	[
+		(
+			"identity/sql/forward/0179_cell_notices.sql",
+			format!(
+				r#"CREATE FUNCTION public.aidash_cell_notice() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    {};
+    RETURN NULL;
+END
+$$;
+CREATE TRIGGER cell_notice AFTER INSERT OR UPDATE OR DELETE ON public.authorization_bundles FOR EACH ROW EXECUTE FUNCTION public.aidash_cell_notice();
+CREATE TRIGGER cell_notice AFTER INSERT OR UPDATE OR DELETE ON public.registry FOR EACH ROW EXECUTE FUNCTION public.aidash_cell_notice();
+CREATE TRIGGER cell_notice AFTER INSERT OR UPDATE OR DELETE ON public.authorization_catalog FOR EACH ROW EXECUTE FUNCTION public.aidash_cell_notice();
+CREATE TRIGGER cell_notice AFTER INSERT OR UPDATE OR DELETE ON public.tenant_instructions FOR EACH ROW EXECUTE FUNCTION public.aidash_cell_notice();
+CREATE TRIGGER cell_notice AFTER INSERT OR UPDATE OR DELETE ON public.identity_tenant_approval_settings FOR EACH ROW EXECUTE FUNCTION public.aidash_cell_notice();
+CREATE TRIGGER cell_notice AFTER INSERT OR UPDATE OR DELETE ON public.tenant_execution_settings FOR EACH ROW EXECUTE FUNCTION public.aidash_cell_notice();
+"#,
+				Query::update()
+					.table((Alias::new("public"), Alias::new("cell_home_revisions")))
+					.value_expr("revision", Expr::cust("gen_random_uuid()"))
+					.and_where(
+						Expr::col("tenant").eq(Expr::cust("COALESCE(NEW.tenant, OLD.tenant)"))
+					)
+					.to_string(PostgresQueryBuilder)
+			),
+		),
 		(
 			"identity/sql/forward/0157_cell_seed.sql",
 			format!(
