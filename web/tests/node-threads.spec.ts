@@ -207,21 +207,6 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
   };
   await openManagement();
   const target = page.locator(`[data-lifecycle-node="${fixture.target}"]`);
-  const mutation = (node: string, action: string) =>
-    page
-      .waitForResponse(
-        (response) =>
-          new URL(response.url()).pathname ===
-            `${tenantPath}/${node}/${action}` &&
-          response.request().method() === "POST",
-      )
-      // Playwright discards a page response's body once the page navigates or
-      // renders again. Read it as soon as the response arrives, before the
-      // caller clicks through to the next view.
-      .then(async (response) => ({
-        response,
-        body: (await response.json()) as NodeRecord,
-      }));
   const administer = async (node: string, action: string, data?: object) => {
     const response = await request.post(`${tenantPath}/${node}/${action}`, {
       headers: tenantAdministrator,
@@ -310,14 +295,23 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
   await purgeDialog
     .getByLabel("Type the Node name to confirm")
     .fill(fixture.target);
-  const purging = mutation(fixture.target, "purge");
+  const purging = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname ===
+        `${tenantPath}/${fixture.target}/purge` &&
+      response.request().method() === "POST",
+  );
   await purgeDialog
     .getByRole("button", { name: "Purge Node permanently", exact: true })
     .click();
-  const accepted = await purging;
-  expect(accepted.response.status()).toBe(200);
-  const requested = accepted.body;
+  expect((await purging).status()).toBe(200);
+  // Chromium can discard the POST body. Read the committed deletion before
+  // handing the cycle to the worker.
+  const requested = (await nodes()).find(
+    (node) => node.name === fixture.target,
+  )!;
   expect(requested.state).toBe("deleting");
+  expect(requested.deletion!.purge_step).toBeTruthy();
   expect(requested.deletion!.id).toBe(secondDeletion.deletion!.id);
   expect(requested.deletion!.purge_after).toBe(
     secondDeletion.deletion!.purge_after,
