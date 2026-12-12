@@ -20,6 +20,11 @@ fn scratch_read(path: &str, offset: Option<u64>, max_bytes: Option<usize>) -> Sc
 async fn a_snapshot_rejects_empty_and_nonempty_directories_as_invalid() {
 	let runtime = Arc::new(Runtime::default());
 	runtime.file("reports/report.txt", b"report");
+	runtime
+		.empty_directories
+		.lock()
+		.unwrap()
+		.insert("empty".into());
 	let context = context(runtime);
 	for path in ["empty", "reports"] {
 		let result = snapshot_file(&context, path).await;

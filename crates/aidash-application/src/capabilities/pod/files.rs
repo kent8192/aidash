@@ -282,15 +282,12 @@ pub async fn snapshot_file(context: &PodContext, path: &str) -> Result<ManifestF
 		missing_ok: false,
 	};
 	let discovered = manifest_page(context, &manifest).await?;
-	let [file] = discovered.files.as_slice() else {
-		return Err(Error::NotFound(format!(
-			"Scratch Space file unavailable: {path}"
-		)));
-	};
-	if file.path != path || discovered.truncated {
-		return Err(Error::Invalid(format!("Path must name one file: {path}")));
+	match discovered.files.as_slice() {
+		[file] if file.path == path && !discovered.truncated => Ok(file.clone()),
+		_ => Err(Error::Invalid(format!(
+			"{path} is not a regular Scratch Space file"
+		))),
 	}
-	Ok(file.clone())
 }
 
 /// The bytes of `file` from `offset`, at most [`CHUNK_BYTES`]; never empty
