@@ -921,7 +921,7 @@ class TaskPods:
         from control import scratch_resource_name
 
         layers = []
-        for key, sample in sorted(snapshot.items()):
+        for _, sample in sorted(snapshot.items()):
             marker = self.root / sample['pod_id'] / 'placement.json'
             try:
                 binding = json.loads(marker.read_bytes())

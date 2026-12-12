@@ -2,7 +2,6 @@
 
 import io
 import json
-import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -825,7 +824,10 @@ class AdaptiveStorageTest(unittest.TestCase):
 
     def test_start_monitor_spawns_storage_thread_away_from_lease_renewal(self):
         threads = []
-        fake_thread = lambda **kwargs: threads.append(kwargs['name']) or SimpleNamespace(start=lambda: None)
+
+        def fake_thread(**kwargs):
+            threads.append(kwargs['name'])
+            return SimpleNamespace(start=lambda: None)
         with patch('threading.Thread', side_effect=fake_thread):
             self.cluster.task_pods.start_monitor()
         self.assertIn('task-pod-leases', threads)
