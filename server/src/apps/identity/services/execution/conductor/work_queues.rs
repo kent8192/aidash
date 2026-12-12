@@ -21,7 +21,7 @@ use aidash_domain::{
 	subnodes::{Allowance, SubnodeId},
 	topology::{
 		Participant, QueueItemInput, QueueItemSpec, QueueSource, Topology,
-		team::{QueuedSlot, can_enqueue, queued_slots},
+		team::{Notice, QueuedSlot, can_enqueue, queued_slots},
 		work_queue::{
 			AcpItemMetadata, AcpProfileKey, AcpProfileMode, AggregatedManifest, Congestion,
 			CongestionKind, DispatchAdmission, QueueItemStatus, ScalingChange, ScalingSignals,
@@ -359,6 +359,16 @@ pub(crate) fn sync_queues(
 		let queue = slot.queue.clone();
 		let new_max = limits.get(&queue).copied();
 		if let Some(existing) = runtime.queues.get_mut(&queue) {
+			if existing
+				.state
+				.items
+				.values()
+				.any(|item| !item.status.is_terminal() && !slot.members.contains(&item.entry))
+			{
+				return Err(Error::Conflict(format!(
+					"Work Queue {queue:?} cannot lose a Participant with unfinished items."
+				)));
+			}
 			let prev_limit = existing.state.scaler.current_limit;
 			existing.slot = slot;
 			existing.state.scaler.set_max_concurrency(new_max);
@@ -441,10 +451,48 @@ pub(crate) fn participant_for_task(runtime: &teams::Runtime, task_id: Uuid) -> O
 		q.state
 			.items
 			.values()
-			.any(|item| item.child_task_id == Some(task_id))
-			.then(|| q.slot.entries.iter().next().cloned())
-			.flatten()
+			.find(|item| item.child_task_id == Some(task_id))
+			.map(|item| item.entry.clone())
 	})
+}
+
+/// A pass owns a separate wave. Explicit queue_enqueue waves keep their caller
+/// as the recipient, even if an unrelated pass settles between them.
+pub(super) fn enqueue_pass(
+	state: &mut Saved,
+	notice: &Notice,
+	source: Uuid,
+) -> Result<Option<String>> {
+	let Some(holder) = notice.recipient.as_deref() else {
+		return Ok(None);
+	};
+	let Some(queue) = state
+		.runtime
+		.queues
+		.values_mut()
+		.find(|q| q.slot.members.contains(holder))
+	else {
+		return Ok(None);
+	};
+	let item_id = format!("pass-{}", Uuid::new_v4());
+	state
+		.runtime
+		.work
+		.bind_queue(holder, &item_id)
+		.map_err(|e| Error::Refused(e.into()))?;
+	let spec = QueueItemSpec {
+		item_id: item_id.clone(),
+		instruction: notice.messages.join("\n\n"),
+		inputs: vec![],
+		completion_criteria: None,
+	};
+	let (_, added) = queue
+		.state
+		.enqueue_wave(holder, Some(item_id), vec![spec])
+		.map_err(Error::Invalid)?;
+	queue.state.set_source_task(&added, source);
+	emit_queue_gauges(&queue.state);
+	Ok(Some(queue.slot.queue.clone()))
 }
 
 /// Enqueue a wave into `queue` from an authorized upstream Participant (`queue_enqueue` tool).
@@ -469,16 +517,24 @@ pub(crate) async fn enqueue(
 	let wave = input.get("wave").and_then(Value::as_str).map(str::to_owned);
 	let specs = parse_enqueue_specs(access, f, card_thread_id, input).await?;
 
-	let entry_seat = {
+	let (wave_id, added) = {
 		let queue_rt = state
 			.runtime
 			.queues
 			.get_mut(queue_name)
 			.ok_or_else(|| Error::Invalid(format!("Unknown Work Queue {queue_name:?}.")))?;
+		let entry_id = state
+			.document
+			.threads
+			.iter()
+			.flat_map(|thread| &thread.pass)
+			.find(|[from, to]| from == caller && queue_rt.slot.entries.contains(to))
+			.map(|[_, to]| to)
+			.ok_or(Error::Forbidden)?;
 		queue_rt.waiter = Some(caller.to_owned());
 		let (wave_id, added) = queue_rt
 			.state
-			.enqueue_wave(wave, specs)
+			.enqueue_wave(entry_id, wave, specs)
 			.map_err(Error::Invalid)?;
 		// Items start from the enqueuing Participant's Task Layer (#1386).
 		queue_rt.state.set_source_task(&added, run.task_id);
@@ -489,21 +545,9 @@ pub(crate) async fn enqueue(
 		)
 		.increment(added.len() as u64);
 		emit_queue_gauges(&queue_rt.state);
-		(wave_id, added, queue_rt.slot.entries.iter().next().cloned())
+		(wave_id, added)
 	};
-	let (wave_id, added, entry_id) = entry_seat;
-	let entry_id = entry_id.ok_or(Error::Forbidden)?;
-	let dispatched = dispatch_queue_batch(
-		access,
-		f,
-		state,
-		run,
-		card_thread_id,
-		queue_name,
-		&entry_id,
-		key,
-	)
-	.await?;
+	let dispatched = dispatch_queue_batch(access, f, state, run, queue_name, key).await?;
 
 	f.store
 		.event(
@@ -580,7 +624,7 @@ pub(crate) async fn handoff_sources(
 			queue_rt.waiter = None;
 			let (wave_id, added) = queue_rt
 				.state
-				.enqueue_wave(None, specs)
+				.enqueue_wave(&entry_id, None, specs)
 				.map_err(Error::Invalid)?;
 			metrics::counter!(
 				"aidash_work_queue_items_total",
@@ -591,17 +635,7 @@ pub(crate) async fn handoff_sources(
 			emit_queue_gauges(&queue_rt.state);
 			(wave_id, added)
 		};
-		let batch = dispatch_queue_batch(
-			access,
-			f,
-			state,
-			run,
-			task.thread_id,
-			&queue_name,
-			&entry_id,
-			key,
-		)
-		.await?;
+		let batch = dispatch_queue_batch(access, f, state, run, &queue_name, key).await?;
 		f.store
 			.event(
 				&mut access.tx,
@@ -621,19 +655,15 @@ pub(crate) async fn handoff_sources(
 	Ok(dispatched_tasks)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_queue_batch(
+pub(super) async fn dispatch_queue_batch(
 	access: &mut Access,
 	f: &Federation,
 	state: &mut Saved,
 	creator_run: &Run,
-	card_thread_id: Uuid,
 	queue_name: &str,
-	entry_id: &str,
 	key: &str,
 ) -> Result<Vec<Uuid>> {
 	let subnode_id = state.subnode.ok_or(Error::Forbidden)?;
-	let entry_team = resolve_participant_ref(&state.document, entry_id)?;
 	let now = Utc::now();
 	// Ask the Budgets only when an item could start: the gate reads every
 	// covering Budget.
@@ -686,6 +716,7 @@ async fn dispatch_queue_batch(
 		ids.into_iter()
 			.filter_map(|id| {
 				queue_rt.state.items.get(&id).map(|rec| SpawnItem {
+					entry: rec.entry.clone(),
 					criteria: balancing.effective_criteria(&rec.spec).to_owned(),
 					id,
 					spec: rec.spec.clone(),
@@ -703,6 +734,7 @@ async fn dispatch_queue_batch(
 	let doc_json = serde_json::to_string(&state.document)?;
 	let mut spawned = Vec::with_capacity(items_to_spawn.len());
 	for SpawnItem {
+		entry,
 		id: item_id,
 		spec,
 		output_dir,
@@ -711,6 +743,8 @@ async fn dispatch_queue_batch(
 		criteria,
 	} in items_to_spawn
 	{
+		let entry_id = entry.as_str();
+		let entry_team = resolve_participant_ref(&state.document, entry_id)?;
 		let instruction = item_task_instruction(
 			queue_name,
 			entry_id,
@@ -759,12 +793,12 @@ async fn dispatch_queue_batch(
 		}
 		spawned.push(child_task_id);
 	}
-	let _ = card_thread_id;
 	Ok(spawned)
 }
 
 /// One item picked for dispatch, with the criteria that become its Goal.
 struct SpawnItem {
+	entry: String,
 	id: String,
 	spec: QueueItemSpec,
 	output_dir: String,
@@ -1123,19 +1157,21 @@ pub(crate) async fn settle_in_tx(
 		return Ok(());
 	};
 	// Lock the Card row in the same order as Conductor operations.
-	let topology_val: Option<Value> = native::query_scalar(
+	let Some(card) = native::query(
 		&Query::select()
-			.column(Alias::new("topology"))
+			.columns(["topology", "tenant"].map(Alias::new))
 			.from(Alias::new("threads"))
 			.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
 			.and_where(Expr::col("deleted_at").is_null())
 			.lock(reinhardt::query::LockType::NoKeyUpdate)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **tx)
+	.fetch_optional(&mut **tx)
 	.await?
-	.flatten();
-	let Some(topology_val) = topology_val else {
+	else {
+		return Ok(());
+	};
+	let Some(topology_val) = card.try_get::<Option<Value>>("topology")? else {
 		return Ok(());
 	};
 	let mut state: Saved = serde_json::from_value(topology_val)?;
@@ -1181,15 +1217,67 @@ pub(crate) async fn settle_in_tx(
 		.await?;
 
 	if let Some(manifest) = &decision.wave_completed {
-		deliver_manifest_in(
-			store,
-			tx,
-			&state,
-			root_thread_id,
-			waiter.as_deref(),
-			manifest,
-		)
-		.await?;
+		let entry = state.runtime.queues[&queue_name].state.items[&item_id]
+			.entry
+			.clone();
+		if state.runtime.work.holds_item(&entry, &item_id) {
+			let tenant: String = card.try_get("tenant")?;
+			let max_rounds =
+				crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+					&mut **tx, &tenant,
+				)
+				.await?;
+			let content = manifest_content(manifest)?;
+			let pass = state
+				.runtime
+				.work
+				.settle_queue(
+					&state.document,
+					&entry,
+					&item_id,
+					&content,
+					u64::from(max_rounds),
+				)
+				.map_err(|e| Error::Refused(e.into()))?;
+			for link in pass.destinations.keys() {
+				let thread = *state.runtime.links.get(link).ok_or(Error::Forbidden)?;
+				Message::append_keyed(
+					&mut **tx,
+					thread,
+					"system",
+					&content,
+					&format!("queue-pass:{item_id}:{thread}"),
+					None,
+				)
+				.await?;
+			}
+			for (index, notice) in pass.notices.into_iter().enumerate() {
+				if enqueue_pass(&mut state, &notice, task.id)?.is_none() {
+					teams::deliver_queue_notice(
+						store,
+						tx,
+						&mut state,
+						root_thread_id,
+						notice,
+						format!(
+							"{}queue:{item_id}:{index}",
+							aidash_domain::run_input::TEAM_NOTICE_PREFIX
+						),
+					)
+					.await?;
+				}
+			}
+		} else {
+			deliver_manifest_in(
+				store,
+				tx,
+				&state,
+				root_thread_id,
+				waiter.as_deref(),
+				manifest,
+			)
+			.await?;
+		}
 		store
 			.event(
 				tx,
@@ -1237,6 +1325,15 @@ pub(crate) async fn settle_in_tx(
 	Ok(())
 }
 
+fn manifest_content(manifest: &AggregatedManifest) -> Result<String> {
+	Ok(format!(
+		"Work Queue {:?} wave {:?} settled:\n{}",
+		manifest.queue,
+		manifest.wave,
+		serde_json::to_string_pretty(manifest)?
+	))
+}
+
 async fn deliver_manifest_in(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -1252,12 +1349,7 @@ async fn deliver_manifest_in(
 	let Some(run_id) = target_run else {
 		return Ok(());
 	};
-	let content = format!(
-		"Work Queue {:?} wave {:?} settled:\n{}",
-		manifest.queue,
-		manifest.wave,
-		serde_json::to_string_pretty(manifest)?
-	);
+	let content = manifest_content(manifest)?;
 	let key = format!(
 		"{}{}:wq:{}:{}",
 		aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -1270,7 +1362,7 @@ async fn deliver_manifest_in(
 
 /// Put a system notice into `root_thread_id` and admit it to the input ledger
 /// of `run_id`, which a team wait treats as a reason to wake.
-async fn deliver_notice_in(
+pub(super) async fn deliver_notice_in(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	root_thread_id: Uuid,
@@ -1394,35 +1486,20 @@ async fn card_pass(
 				changes.push((queue_rt.state.queue.clone(), change));
 			}
 		}
-		let pending_queues: Vec<(String, String)> = state
+		let pending_queues: Vec<_> = state
 			.runtime
 			.queues
 			.iter()
 			.filter(|(_, q)| q.state.runnable_count() > 0)
-			.filter_map(|(name, q)| {
-				q.slot
-					.entries
-					.iter()
-					.next()
-					.map(|entry| (name.clone(), entry.clone()))
-			})
+			.map(|(name, _)| name.clone())
 			.collect();
 		if pending_queues.is_empty() && !evaluate {
 			return Ok(());
 		}
-		for (queue_name, entry_id) in pending_queues {
+		for queue_name in pending_queues {
 			let key = format!("wq-next:{}:{queue_name}", creator_run.id);
-			dispatch_queue_batch(
-				&mut access,
-				f,
-				&mut state,
-				&creator_run,
-				root_thread_id,
-				&queue_name,
-				&entry_id,
-				&key,
-			)
-			.await?;
+			dispatch_queue_batch(&mut access, f, &mut state, &creator_run, &queue_name, &key)
+				.await?;
 		}
 		native::query(
 			&Query::update()
@@ -1833,7 +1910,7 @@ mod tests {
 		let mut queue = WorkQueueRuntime::new("sections", Some(1), slot);
 		queue
 			.state
-			.enqueue_wave(None, vec![spec("first"), spec("second")])
+			.enqueue_wave("worker", None, vec![spec("first"), spec("second")])
 			.unwrap();
 		runtime.queues.insert("sections".into(), queue);
 		for (index, expected) in ["first", "first", "second"].into_iter().enumerate() {
@@ -1877,7 +1954,11 @@ mod tests {
 
 		let (wave1, added1) = q
 			.state
-			.enqueue_wave(Some("discover".into()), vec![spec("s1"), spec("s2")])
+			.enqueue_wave(
+				"worker",
+				Some("discover".into()),
+				vec![spec("s1"), spec("s2")],
+			)
 			.unwrap();
 		assert_eq!(wave1, "discover");
 		assert_eq!(added1, vec!["s1", "s2"]);
@@ -1919,7 +2000,7 @@ mod tests {
 		// Wave 2 enqueues into the same Work Queue cleanly.
 		let (wave2, _) = q
 			.state
-			.enqueue_wave(Some("synthesize".into()), vec![spec("s3")])
+			.enqueue_wave("worker", Some("synthesize".into()), vec![spec("s3")])
 			.unwrap();
 		assert_eq!(wave2, "synthesize");
 		assert_eq!(q.state.next_dispatch_batch(admit()), vec!["s3"]);
@@ -1944,7 +2025,7 @@ mod tests {
 			.iter()
 			.map(|id| spec(id))
 			.collect();
-		q.state.enqueue_wave(None, specs).unwrap();
+		q.state.enqueue_wave("worker", None, specs).unwrap();
 		let running = q.state.next_dispatch_batch(admit());
 		assert_eq!(running.len(), 4);
 
@@ -1975,7 +2056,7 @@ mod tests {
 		q.state.scaler.set_max_concurrency(Some(3));
 		q.state.scaler.current_limit = 3;
 		q.state
-			.enqueue_wave(None, vec![spec("a"), spec("b"), spec("c")])
+			.enqueue_wave("worker", None, vec![spec("a"), spec("b"), spec("c")])
 			.unwrap();
 		let running = q.state.next_dispatch_batch(admit());
 		assert_eq!(running.len(), 3);
@@ -1997,7 +2078,7 @@ mod tests {
 		sync_queues(&doc, &caps, &mut runtime).unwrap();
 		let q = runtime.queues.get_mut("sections").unwrap();
 		let specs: Vec<_> = (1..=7).map(|i| spec(&format!("item-{i}"))).collect();
-		q.state.enqueue_wave(None, specs).unwrap();
+		q.state.enqueue_wave("worker", None, specs).unwrap();
 
 		for i in 1..=5 {
 			let batch = q.state.next_dispatch_batch(admit());
@@ -2028,7 +2109,7 @@ mod tests {
 		sync_queues(&doc, &caps, &mut runtime2).unwrap();
 		let q2 = runtime2.queues.get_mut("sections").unwrap();
 		q2.state
-			.enqueue_wave(None, vec![spec("x1"), spec("x2"), spec("x3")])
+			.enqueue_wave("worker", None, vec![spec("x1"), spec("x2"), spec("x3")])
 			.unwrap();
 		let batch = q2.state.next_dispatch_batch(admit());
 		let t1 = Uuid::new_v4();
@@ -2051,7 +2132,7 @@ mod tests {
 		sync_queues(&doc, &caps, &mut runtime).unwrap();
 		let q = runtime.queues.get_mut("sections").unwrap();
 		q.state
-			.enqueue_wave(None, vec![spec("c1"), spec("c2"), spec("c3")])
+			.enqueue_wave("worker", None, vec![spec("c1"), spec("c2"), spec("c3")])
 			.unwrap();
 		let _ = q.state.next_dispatch_batch(admit());
 
@@ -2123,7 +2204,9 @@ mod tests {
 			let mut runtime = teams::Runtime::default();
 			sync_queues(&doc, &caps, &mut runtime).unwrap();
 			let q = runtime.queues.get_mut("sections").unwrap();
-			q.state.enqueue_wave(None, vec![spec("m1")]).unwrap();
+			q.state
+				.enqueue_wave("worker", None, vec![spec("m1")])
+				.unwrap();
 			let _ = q.state.next_dispatch_batch(admit());
 			q.on_item_settled(
 				"m1",
@@ -2205,7 +2288,9 @@ mod tests {
 		let mut runtime = teams::Runtime::default();
 		sync_queues(&queued_doc(), &limits(None), &mut runtime).unwrap();
 		let q = runtime.queues.get_mut("sections").unwrap();
-		q.state.enqueue_wave(None, vec![spec("only")]).unwrap();
+		q.state
+			.enqueue_wave("worker", None, vec![spec("only")])
+			.unwrap();
 		for attempt in 1..=MAX_ITEM_ATTEMPTS {
 			assert_eq!(q.state.next_dispatch_batch(admit()), vec!["only"]);
 			assert_eq!(q.state.items["only"].attempts, attempt);
@@ -2240,7 +2325,7 @@ mod tests {
 		sync_queues(&queued_doc(), &limits(None), &mut runtime).unwrap();
 		let q = runtime.queues.get_mut("sections").unwrap();
 		let specs: Vec<_> = ["a", "b", "c", "d"].iter().map(|id| spec(id)).collect();
-		q.state.enqueue_wave(None, specs).unwrap();
+		q.state.enqueue_wave("worker", None, specs).unwrap();
 		assert_eq!(q.state.next_dispatch_batch(admit()).len(), 4);
 		let before = q.state.scaler.clone();
 		for (id, outcome) in [

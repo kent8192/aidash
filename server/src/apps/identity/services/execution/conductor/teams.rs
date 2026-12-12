@@ -1008,6 +1008,10 @@ async fn deliver(
 ) -> Result<Vec<Value>> {
 	let mut dispatch = vec![];
 	for (i, notice) in notices.into_iter().enumerate() {
+		if let Some(queue) = work_queues::enqueue_pass(state, &notice, sender.task_id)? {
+			work_queues::dispatch_queue_batch(access, f, state, sender, &queue, key).await?;
+			continue;
+		}
 		if let Some(who) = &notice.recipient
 			&& let Some(Participant::Node { node, .. }) =
 				state.document.participants.iter().find(|p| p.id() == who)
@@ -1206,6 +1210,36 @@ enum NoticeOrigin<'a> {
 	Exchange(Uuid, &'a [ChannelAttachment], Option<Uuid>),
 	Requester(&'a aidash_domain::Message),
 	System,
+}
+
+pub(super) async fn deliver_queue_notice(
+	store: &crate::store::Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	root: Uuid,
+	notice: Notice,
+	key: String,
+) -> Result<()> {
+	let content = notice.messages.join("\n\n");
+	let Some(who) = notice.recipient else {
+		let conductor = state.runtime.conductor.ok_or(Error::Forbidden)?;
+		return work_queues::deliver_notice_in(store, tx, root, conductor, &content, key).await;
+	};
+	let member = state
+		.runtime
+		.members
+		.get_mut(&who)
+		.ok_or(Error::Forbidden)?;
+	member.returned = false;
+	let thread = goals::task(&mut **tx, member.task, false).await?.thread_id;
+	if let Some(run) = member.run {
+		work_queues::deliver_notice_in(store, tx, thread, run, &content, key).await?;
+	} else {
+		let (message, _) =
+			Message::append_keyed(&mut **tx, thread, "system", &content, &key, None).await?;
+		member.pending.push((message.id, key));
+	}
+	Ok(())
 }
 
 async fn deliver_local(
