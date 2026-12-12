@@ -162,8 +162,8 @@ async fn playbook_draft_saves_the_plan_as_an_unapproved_definition(
 	let scenario = planned(&fixture).await;
 	let (status, pending) = request(&scenario, "First draft name").await;
 	assert_eq!((status, pending), (202, json!({"pending":true})));
-	let (status, pending) = request(&scenario, "Reusable report review").await;
-	assert_eq!((status, pending), (202, json!({"pending":true})));
+	let (status, refusal) = request(&scenario, "Reusable report review").await;
+	assert_eq!(status, 409, "{refusal}");
 	assert!(scenario.card().await["task_plan"].get("draft").is_none());
 	let result = run_tool(&scenario, draft_text("Review reports of this kind.")).await;
 	let id = result["id"].as_str().unwrap_or_else(|| panic!("{result}"));
@@ -175,7 +175,7 @@ async fn playbook_draft_saves_the_plan_as_an_unapproved_definition(
 		.get(&tenant, id, "1.0.0")
 		.await
 		.unwrap();
-	assert_eq!(entry.name["en"], "Reusable report review");
+	assert_eq!(entry.name["en"], "First draft name");
 	assert_eq!(entry.kind, "playbook");
 	let tasks = entry.config["tasks"].as_array().unwrap();
 	assert_eq!(
@@ -242,7 +242,7 @@ async fn playbook_draft_saves_the_plan_as_an_unapproved_definition(
 				message["message"]["content"]
 					.as_str()
 					.is_some_and(|content| {
-						content.contains("Saved Playbook draft Reusable report review")
+						content.contains("Saved Playbook draft First draft name")
 							&& content.contains(id)
 					})
 			}),

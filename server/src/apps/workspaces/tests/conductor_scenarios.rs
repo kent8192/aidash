@@ -2431,11 +2431,16 @@ async fn saved_team_runs_without_a_design_turn_and_saves_a_one_task_playbook_dra
 	.await;
 	assert_eq!(status, 200, "{draft}");
 	assert_eq!(draft["kind"], "playbook");
-	let expected = aidash_domain::playbook::Playbook::from_topology(
-		&serde_json::from_value(card["topology"]["document"].clone()).unwrap(),
-		"Inspect reports.",
-	);
-	assert_eq!(draft["config"], json!(expected));
+	let saved = &draft["config"]["tasks"][0];
+	assert_eq!(saved["deliverable"], "Inspect reports.");
+	assert_ne!(saved["completion_criteria"], doc["why_entry_exit"]);
+	let seats = saved["topology"]["participants"].as_array().unwrap();
+	for (seat, original) in seats.iter().zip(doc["participants"].as_array().unwrap()) {
+		assert_ne!(seat["why"], original["why"]);
+		if let Some(agent) = original["agent"].as_str() {
+			assert_eq!(seat["ref"], agent.split('@').next().unwrap());
+		}
+	}
 	let (status, hidden) = common::get(
 		&scenario.app,
 		&scenario.token,

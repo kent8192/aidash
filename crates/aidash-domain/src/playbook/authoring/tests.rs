@@ -130,3 +130,51 @@ fn playbook_draft_matches_exactly_eighty_characters_in_each_field() {
 		]
 	);
 }
+
+#[test]
+fn playbook_draft_ignores_retired_tasks_before_counting_and_checks_links() {
+	let mut plan: ActivePlan = serde_json::from_value(
+		json!({"revision":2,"entries":{"current":{"task":task("current")}}}),
+	)
+	.unwrap();
+	for n in 0..32 {
+		let id = format!("old{n}");
+		plan.entries.insert(
+			id.clone(),
+			serde_json::from_value(json!({"task":task(&id),"retired":"Replaced"})).unwrap(),
+		);
+	}
+	let structure = draft_structure(&plan).unwrap();
+	assert_eq!(structure.tasks.len(), 1);
+	assert_eq!(structure.tasks[0].id, "current");
+	plan.entries.get_mut("current").unwrap().task.parent = Some("old1".into());
+	assert!(
+		draft_structure(&plan)
+			.unwrap_err()
+			.iter()
+			.any(|v| v.code == "unknown_task_parent")
+	);
+}
+
+#[test]
+fn playbook_one_team_save_removes_personal_references_and_execution_text() {
+	let mut team = task("main")["topology"].clone();
+	let quote = "私".repeat(80);
+	team["why_entry_exit"] = json!(quote);
+	team["participants"] = json!([
+	{"id":"worker","agent":"research@1.0.0","why":quote},
+	{"id":"partner","external_agent":"writer@2","why":quote},
+	{"id":"owner","person":"alice","why":quote},
+	{"id":"remote","node":"other/private","why":quote}
+	]);
+	let draft = draft_team(&serde_json::from_value(team).unwrap(), "Reusable workflow");
+	let seats = draft.tasks[0].seats();
+	assert_eq!(seats[0].r#ref.as_deref(), Some("research"));
+	assert_eq!(seats[1].r#ref.as_deref(), Some("writer"));
+	for seat in &seats[2..] {
+		assert!(seat.is_open() && seat.description.is_some());
+	}
+	assert!(copied_text(&draft, [quote]).is_empty());
+	let json = serde_json::to_string(&draft).unwrap();
+	assert!(!json.contains("alice") && !json.contains("other/private"));
+}
