@@ -131,16 +131,25 @@ class ReservationSamples:
             raise ValueError('invalid reservation sample')
         if self.rows and sampled_at <= self.rows[-1][0]:
             return
+        if self.rows and cpu_usage_usec < self.rows[-1][2]:
+            self.rows.clear()
+            self.cpu_rates.clear()
         self.rows.append((sampled_at, memory_bytes, cpu_usage_usec))
         self._prune(sampled_at)
         # Keep the rate at its end time so the oldest minute stays complete
         # after its starting sample has left the memory window.
         cutoff = sampled_at - CPU_AVERAGE_SECONDS
-        first = min(self.rows, key=lambda row: abs(row[0] - cutoff))
-        if abs(first[0] - cutoff) <= SAMPLE_INTERVAL_SECONDS / 2:
-            rate = self._millicores(first, self.rows[-1])
-            if rate is not None:
+        for left, right in zip(self.rows, self.rows[1:]):
+            if left[0] <= cutoff < right[0]:
+                gap = right[0] - left[0]
+                if cutoff != left[0] and gap > 2 * SAMPLE_INTERVAL_SECONDS:
+                    break
+                # Interpolate the cumulative counter at the minute boundary.
+                fraction = (cutoff - left[0]) / gap
+                start = left[2] + (right[2] - left[2]) * fraction
+                rate = (cpu_usage_usec - start) / (CPU_AVERAGE_SECONDS * 1000)
                 self.cpu_rates.append((sampled_at, rate))
+                break
 
     def _prune(self, now):
         cutoff = now - self.window_seconds
@@ -160,13 +169,12 @@ class ReservationSamples:
         self._prune(now)
         return max((row[1] for row in self.rows), default=None)
 
-    @staticmethod
-    def _millicores(first, last):
-        seconds = last[0] - first[0]
-        microseconds = last[2] - first[2]
-        if seconds <= 0 or microseconds < 0:
-            return None
-        return (microseconds / seconds) / 1000
+    def covers_window(self, now):
+        if self.span(now) < SAMPLE_WINDOW_SECONDS - SPAN_TOLERANCE_SECONDS:
+            return False
+        max_gap = 2 * SAMPLE_INTERVAL_SECONDS
+        return (now - self.rows[-1][0] <= max_gap
+                and all(b[0] - a[0] <= max_gap for a, b in zip(self.rows, self.rows[1:])))
 
     def cpu_millicores(self, now):
         """The CPU rate over the last minute, ending at the latest sample."""
@@ -224,14 +232,15 @@ def decide(*, current_cpu_millis, current_memory_bytes, capacity_cpu_millis, cap
     # independently, so a memory-heavy Task can grow memory while its CPU share
     # shrinks; one patch carries both.
     cool = last_shrink_at is None or now - last_shrink_at >= SHRINK_COOLDOWN_SECONDS
-    if not memory_grew and cool and samples.span(now) >= SAMPLE_WINDOW_SECONDS - SPAN_TOLERANCE_SECONDS:
+    can_shrink = cool and samples.covers_window(now)
+    if not memory_grew and can_shrink:
         peak = samples.memory_peak(now)
         if peak is not None and peak * 100 < current_memory * SHRINK_PERCENT:
             wanted = max(floor_memory, _ceil_step(peak * 5 // 4, MEMORY_STEP_BYTES))
             wanted = min(wanted, current_memory)
             if wanted < current_memory:
                 target_memory = wanted
-    if not cpu_grew and cool and samples.span(now) >= SAMPLE_WINDOW_SECONDS - SPAN_TOLERANCE_SECONDS:
+    if not cpu_grew and can_shrink and rate is not None:
         cpu_peak = samples.cpu_peak_millicores(now)
         if cpu_peak is not None and cpu_peak * 100 < current_cpu * SHRINK_PERCENT:
             wanted = max(floor_cpu, _ceil_step(_ceil_millis(cpu_peak * 1.25), CPU_STEP_MILLIS))
