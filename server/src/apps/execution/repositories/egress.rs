@@ -270,6 +270,7 @@ async fn usable_version(
 	tenant: &str,
 	node: &str,
 	service: &str,
+	exact: Option<&str>,
 ) -> Result<Usability> {
 	let approvals = AuthorizationCatalog::objects()
 		.filter(AuthorizationCatalog::field_tenant().eq(tenant.to_owned()))
@@ -288,15 +289,22 @@ async fn usable_version(
 			.is_some_and(|value| !value.0.is_null());
 		if restricted {
 			limited = true;
-		} else if let Ok(version) = semver::Version::parse(&approval.entry_version) {
-			open.push((version, approval.entry_version));
+		} else {
+			open.push(approval.entry_version);
 		}
 	}
-	open.sort_by(|a, b| b.0.cmp(&a.0));
-	for (_, version) in open {
+	let versions = match exact {
+		Some(pin) => open
+			.iter()
+			.filter(|v| v.as_str() == pin)
+			.map(String::as_str)
+			.collect(),
+		None => aidash_domain::registry::newest_stable(open.iter().map(String::as_str)),
+	};
+	for version in versions {
 		let reference = EntityRef {
 			id: service.to_owned(),
-			version,
+			version: version.to_owned(),
 		};
 		let entry = match crate::apps::identity::repositories::catalog_approvals::definition(
 			tx, &reference,
@@ -366,7 +374,7 @@ async fn available(
 	let mut usable = Vec::new();
 	for service in services {
 		if let Usability::Usable(_) =
-			usable_version(tx, &scope.tenant, &scope.node, service).await?
+			usable_version(tx, &scope.tenant, &scope.node, service, None).await?
 		{
 			usable.push(service.clone());
 		}
@@ -610,15 +618,15 @@ impl ServiceSecrets {
 			tx.commit().await?;
 			return refusal(SERVICE_NOT_AVAILABLE, available);
 		}
-		let entry = match usable_version(&mut tx, &scope.id.tenant, &scope.id.node, service).await?
-		{
-			Usability::Usable(entry) => *entry,
-			Usability::Refused(code) => {
-				let available = available(&mut tx, &scope.id, &services).await?;
-				tx.commit().await?;
-				return refusal(code, available);
-			}
-		};
+		let entry =
+			match usable_version(&mut tx, &scope.id.tenant, &scope.id.node, service, None).await? {
+				Usability::Usable(entry) => *entry,
+				Usability::Refused(code) => {
+					let available = available(&mut tx, &scope.id, &services).await?;
+					tx.commit().await?;
+					return refusal(code, available);
+				}
+			};
 		let definition = aidash_domain::egress::definition(&entry)?;
 		if !definition.methods.iter().any(|allowed| allowed == method) {
 			tx.commit().await?;
@@ -674,6 +682,7 @@ impl ServiceSecrets {
 			.run_id(run)
 			.via("pod".to_owned())
 			.service(service.to_owned())
+			.service_version(Some(entry.version.clone()))
 			.method(method.to_owned())
 			.path(path.to_owned())
 			.query_digest(query_digest.to_owned())
@@ -934,7 +943,7 @@ pub(crate) async fn usable_services(
 ) -> Result<Vec<(String, std::result::Result<Entry, &'static str>)>> {
 	let mut out = Vec::new();
 	for service in services {
-		let usable = match usable_version(tx, tenant, node, service).await? {
+		let usable = match usable_version(tx, tenant, node, service, None).await? {
 			Usability::Usable(entry) => Ok(*entry),
 			Usability::Refused(reason) => Err(reason),
 		};

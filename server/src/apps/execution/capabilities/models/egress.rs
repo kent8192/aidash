@@ -16,6 +16,11 @@ pub struct RequestRecord {
 	pub run_id: Uuid,
 	#[field(field_type = "text")]
 	pub service: String,
+	/// Older requests without an admission pin cannot authorize attachment.
+	#[field(field_type = "text", null = true)]
+	#[serde(default)]
+	#[schemars(skip)]
+	pub service_version: Option<String>,
 	#[field(field_type = "text")]
 	pub method: String,
 	#[field(field_type = "text")]

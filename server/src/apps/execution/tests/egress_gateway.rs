@@ -450,6 +450,16 @@ impl Rig {
 		ca: &[u8],
 		presenter: &str,
 	) -> Gateway {
+		self.gateway_via(hosts, ca, presenter, None).await
+	}
+
+	async fn gateway_via(
+		&self,
+		hosts: &[(&str, SocketAddr)],
+		ca: &[u8],
+		presenter: &str,
+		barrier: Option<(u16, tokio::sync::oneshot::Sender<u16>)>,
+	) -> Gateway {
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let address = listener.local_addr().unwrap();
 		let (stop, stopping) = tokio::sync::watch::channel(false);
@@ -467,6 +477,10 @@ impl Rig {
 		)
 		.await;
 		settings.attacher.directory = settings.attacher.directory.with_file_name(presenter);
+		if let Some((port, original)) = barrier {
+			original.send(settings.attacher.port).unwrap();
+			settings.attacher.port = port;
+		}
 		let task = tokio::spawn(serve_with_test_upstreams(
 			listener,
 			self.scopes(),
@@ -1152,6 +1166,107 @@ async fn an_external_service_request_carries_its_secret_only_upstream(
 		&rig.credential,
 	])
 	.await;
+}
+
+#[rstest]
+#[case::newer_approval(false)]
+#[case::withdrawn_pin(true)]
+#[timeout(TEST_BOUND)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachment_keeps_the_admitted_service_or_refuses(
+	#[case] withdraw: bool,
+	#[future] endpoint: EndpointFixture,
+) {
+	let rig = rig(endpoint.await, space_settings(None)).await;
+	let pki = pki();
+	let upstream = TlsUpstream::start(pki.server.clone()).await;
+	let barrier = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let (send, port) = tokio::sync::oneshot::channel();
+	let gateway = rig
+		.gateway_via(
+			&[(SERVICE_HOST, upstream.address)],
+			&pki.ca,
+			"egress-gateway",
+			Some((barrier.local_addr().unwrap().port(), send)),
+		)
+		.await;
+	let request = rig
+		.client(&gateway, &pki.ca)
+		.post(format!(
+			"http://{}/{SERVICE}/tiles",
+			aidash_domain::egress::SERVICES_HOST
+		))
+		.body(BODY);
+	let response = tokio::spawn(async move { request.send().await.unwrap() });
+	// The gateway can connect to the attachment listener only after admission commits.
+	let (mut incoming, _) = barrier.accept().await.unwrap();
+	let runtime = &rig._fixture.runtime;
+	let tenant = aidash_domain::tenancy::TenantName::new(TENANT).unwrap();
+	runtime
+		.registry
+		.register(
+			&tenant,
+			serde_json::from_value(json!({
+				"id":SERVICE, "version":"2.0.0", "kind":"external_service",
+				"name":{"en":"Maps"}, "description":{"en":"Different target and allowance"},
+				"config":{"base_url":format!("https://{SERVICE_HOST}/v2/"),"methods":["GET","POST"],
+					"secret":SECRET_NAME,"authentication":{"type":"bearer"},"limits":{"sent_bytes":1}}
+			}))
+			.unwrap(),
+		)
+		.await
+		.unwrap();
+	let auth = Authorization {
+		pool: runtime.store.pool.clone(),
+	};
+	let node = aidash_domain::nodes::NodeName::derived(TENANT);
+	for (version, revision, enabled) in [("2.0.0", 0, true), ("1.0.0", 1, false)] {
+		if enabled || withdraw {
+			auth.set_catalog(
+				TENANT,
+				&node,
+				&EntityRef {
+					id: SERVICE.into(),
+					version: version.into(),
+				},
+				revision,
+				enabled,
+				"deployment_administrator",
+			)
+			.await
+			.unwrap();
+		}
+	}
+	let mut server = tokio::net::TcpStream::connect(("127.0.0.1", port.await.unwrap()))
+		.await
+		.unwrap();
+	let forwarding =
+		tokio::spawn(
+			async move { tokio::io::copy_bidirectional(&mut incoming, &mut server).await },
+		);
+	let response = response.await.unwrap();
+	if withdraw {
+		assert!(!response.status().is_success());
+		assert!(upstream.requests().is_empty());
+	} else {
+		assert_eq!(response.status(), 200);
+		assert_eq!(response.text().await.unwrap(), "hello");
+		let requests = upstream.requests();
+		assert_eq!(requests.len(), 1);
+		assert!(requests[0].starts_with("POST /v1/tiles HTTP/1.1"));
+		let settled = rig.settled_requests(1).await;
+		assert_eq!(settled[0]["service_version"], "1.0.0");
+		assert!(
+			rig.daily()
+				.await
+				.iter()
+				.any(|(service, sent, received)| service == SERVICE
+					&& *sent == BODY.len() as i64
+					&& *received == 5)
+		);
+	}
+	forwarding.abort();
+	gateway.stop().await;
 }
 
 fn client_without_credential(gateway: &Gateway) -> reqwest::Client {

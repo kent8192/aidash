@@ -364,6 +364,42 @@ async fn a_scratch_space_uses_the_newest_version_approved_for_everyone_on_its_no
 	.execute(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	for id in ["images", "pending"] {
+		register(
+			&f,
+			id,
+			"4.0.0-rc.1",
+			"https://candidate.example.test/",
+			None,
+		)
+		.await;
+		set_approval(&f, &node, id, "4.0.0-rc.1", true).await;
+	}
+	let mut tx = f
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	assert!(matches!(
+		super::usable_version(
+			&mut tx,
+			"acme",
+			node.as_str(),
+			"pending",
+			Some("4.0.0-rc.1")
+		)
+		.await
+		.unwrap(),
+		super::Usability::Usable(_)
+	));
+	assert!(matches!(
+		super::usable_version(&mut tx, "acme", node.as_str(), "pending", None)
+			.await
+			.unwrap(),
+		super::Usability::Refused(SERVICE_NOT_APPROVED)
+	));
+	tx.commit().await.unwrap();
 	let space = insert_space(&f, &["images", "secured-images", "limited", "pending"]).await;
 	let run = Uuid::new_v4();
 	let services = ServiceSecrets::new(f.store.clone());

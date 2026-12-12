@@ -287,6 +287,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0289_journal_and_egress_constraint_state"),
 	("execution", "0290_remote_preview_read_locks"),
 	("execution", "0291_journal_tenant_roots"),
+	("execution", "0292_egress_service_version"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -502,6 +503,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0289_journal_and_egress_constraint_state"),
 	("execution", "0290_remote_preview_read_locks"),
 	("execution", "0291_journal_tenant_roots"),
+	("execution", "0292_egress_service_version"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -709,6 +711,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0289_journal_and_egress_constraint_state"),
 	("execution", "0290_remote_preview_read_locks"),
 	("execution", "0291_journal_tenant_roots"),
+	("execution", "0292_egress_service_version"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -879,7 +882,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0118_external_agent_descriptor"]);
 	assert_eq!(head("identity"), ["0178_merge_discovery_reads"]);
-	assert_eq!(head("execution"), ["0291_journal_tenant_roots"]);
+	assert_eq!(head("execution"), ["0292_egress_service_version"]);
 	assert_eq!(
 		head("knowledge"),
 		["0073_merge_topology_and_memory_learning"]
@@ -1443,14 +1446,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0292_policy_probe")
+		.get_migration("execution", "0293_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0291_journal_tenant_roots".to_owned()
+			"0292_egress_service_version".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -1645,6 +1648,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0289_journal_and_egress_constraint_state"),
 			("execution", "0290_remote_preview_read_locks"),
 			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -3702,6 +3706,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0289_journal_and_egress_constraint_state"),
 			("execution", "0290_remote_preview_read_locks"),
 			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6588,6 +6593,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0289_journal_and_egress_constraint_state"),
 	("execution", "0290_remote_preview_read_locks"),
 	("execution", "0291_journal_tenant_roots"),
+	("execution", "0292_egress_service_version"),
 ];
 
 struct SourceLifetimeMigration {
@@ -7232,6 +7238,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0289_journal_and_egress_constraint_state"),
 			("execution", "0290_remote_preview_read_locks"),
 			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7446,6 +7453,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0289_journal_and_egress_constraint_state"),
 			("execution", "0290_remote_preview_read_locks"),
 			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7668,6 +7676,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0289_journal_and_egress_constraint_state"),
 			("execution", "0290_remote_preview_read_locks"),
 			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8337,6 +8346,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0289_journal_and_egress_constraint_state"),
 			("execution", "0290_remote_preview_read_locks"),
 			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -8477,6 +8487,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0289_journal_and_egress_constraint_state"),
 			("execution", "0290_remote_preview_read_locks"),
 			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -8599,6 +8610,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0289_journal_and_egress_constraint_state"),
 			("execution", "0290_remote_preview_read_locks"),
 			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -8721,6 +8733,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0289_journal_and_egress_constraint_state"),
 			("execution", "0290_remote_preview_read_locks"),
 			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -8955,6 +8968,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0289_journal_and_egress_constraint_state"),
 			("execution", "0290_remote_preview_read_locks"),
 			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
 		])
 		.await;
 
@@ -9104,6 +9118,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0289_journal_and_egress_constraint_state"),
 			("execution", "0290_remote_preview_read_locks"),
 			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -9791,6 +9806,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0289_journal_and_egress_constraint_state"),
 			("execution", "0290_remote_preview_read_locks"),
 			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
 		])
 		.await;
 	let tenant = "call-owner";

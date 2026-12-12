@@ -59,12 +59,19 @@ pub(crate) async fn authorize(
 	{
 		return Err(Error::Forbidden);
 	}
-	let Usability::Usable(entry) =
-		usable_version(&mut tx, &scope.id.tenant, &scope.id.node, service).await?
+	let Usability::Usable(entry) = usable_version(
+		&mut tx,
+		&scope.id.tenant,
+		&scope.id.node,
+		service,
+		Some(record.service_version.as_deref().ok_or(Error::Forbidden)?),
+	)
+	.await?
 	else {
 		return Err(Error::Forbidden);
 	};
 	let definition = aidash_domain::egress::definition(&entry)?;
+	check_service_limits(store, &definition)?;
 	if !definition.methods.iter().any(|allowed| allowed == method) {
 		return Err(Error::Forbidden);
 	}
