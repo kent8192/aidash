@@ -6,7 +6,7 @@ use super::{Owners, page::Pages, selection};
 use crate::{Error, Result};
 use reinhardt::db::{backends::TransactionExecutor, orm::execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::collections::BTreeMap;
 
@@ -200,7 +200,12 @@ pub(super) async fn transfer(
 		let target_sequence = high(target, &last).await?;
 		let max = Query::select()
 			.expr_as(
-				Expr::cust(format!("max({})::bigint", identifier(&col))),
+				// Catch-up can remove the last staged row. The sequence
+				// itself still records reservations even when MAX is NULL.
+				Func::coalesce(vec![
+					Func::max(Expr::col(Alias::new(&col)).cast_as(Alias::new("int8"))),
+					Expr::value(0_i64).into(),
+				]),
 				Alias::new("value"),
 			)
 			.from((Alias::new("public"), Alias::new(table)))

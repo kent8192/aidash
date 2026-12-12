@@ -1361,6 +1361,19 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.await
 		.unwrap();
 	assert_eq!(changed.rows_affected(), 1);
+	// The final snapshot must also remove a whole table of staged rows.
+	let drop_queues = Query::delete()
+		.from_table(Alias::new("thread_queue_limits"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+		.to_string(PostgresQueryBuilder);
+	assert_eq!(
+		sqlx::query(&drop_queues)
+			.execute(&mut *tx)
+			.await
+			.unwrap()
+			.rows_affected(),
+		65
+	);
 	tx.commit().await.unwrap();
 	let check = command("check-node-copy").output().await.unwrap();
 	assert!(!check.status.success());
@@ -1439,6 +1452,19 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 		.await
 		.unwrap();
+	let copied_queue = Query::select()
+		.column(Alias::new("queue"))
+		.from(Alias::new("thread_queue_limits"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+		.limit(1)
+		.to_string(PostgresQueryBuilder);
+	assert!(
+		sqlx::query(&copied_queue)
+			.fetch_optional(&mut *tx)
+			.await
+			.unwrap()
+			.is_none()
+	);
 	assert!(
 		sqlx::query_scalar::<_, bool>(&allowed)
 			.fetch_one(&mut *tx)
