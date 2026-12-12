@@ -74,6 +74,31 @@ impl DepartureReport {
 			.map(|departure| departure.key.as_str())
 	}
 
+	/// Pinned topology_apply@1.0.0 has no departure_reasons field. Its
+	/// document already requires a fresh why on every edited unit.
+	pub fn use_legacy_whys(&mut self, previous: Option<&Topology>, team: &Topology) {
+		let changed = crate::topology::team::changed_whys(previous, team);
+		let structure = changed
+			.iter()
+			.find(|(path, _)| !path.starts_with("participants/"))
+			.map(|(_, why)| why);
+		for departure in &mut self.departures {
+			if departure.reason.is_some() {
+				continue;
+			}
+			// A removed seat has no new participant. Use the rationale for
+			// the corresponding change of shape, links or entry points.
+			departure.reason = match departure.key.split_once('/') {
+				Some((key, seat))
+					if key.starts_with("seat_added:") || key.starts_with("seat_replaced:") =>
+				{
+					changed.get(&format!("participants/{seat}")).cloned()
+				}
+				_ => structure.cloned(),
+			};
+		}
+	}
+
 	/// Keep reasons only for changes the host found. An invalid change
 	/// prevents the whole apply, including all reason updates.
 	pub fn checked_reasons(self) -> Result<BTreeMap<String, String>, Vec<Violation>> {
@@ -208,6 +233,34 @@ fn record_takeover(
 		description: "The Conductor took over the Thread that was running as written.".into(),
 		reason: reasons.get("left_as_written").cloned(),
 	});
+}
+
+/// A seat key names its position, not the definition chosen for it.
+/// Discard stale reasons before overlaying this apply's explicit reasons.
+pub fn retain_team_reasons(
+	reasons: &mut BTreeMap<String, String>,
+	task: &str,
+	previous: Option<&Topology>,
+	next: Option<&Topology>,
+) {
+	fn seats(team: Option<&Topology>) -> &[Participant] {
+		team.map_or(&[], |team| &team.participants)
+	}
+	let before = seats(previous);
+	for participant in seats(next) {
+		let id = participant.id();
+		if !before
+			.iter()
+			.any(|old| old.id() == id && definition(old) == definition(participant))
+		{
+			reasons.remove(&format!("seat_replaced:{task}/{id}"));
+			reasons.remove(&format!("seat_added:{task}/{id}"));
+		}
+		reasons.remove(&format!("seat_removed:{task}/{id}"));
+	}
+	if !matches!((previous,next), (Some(old),Some(new)) if !different_structure(old,new)) {
+		reasons.remove(&format!("structure_changed:{task}"));
+	}
 }
 
 /// A single Task can run directly on the Thread. Compare its actual team
@@ -426,7 +479,10 @@ fn definition(participant: &Participant) -> (&'static str, &str) {
 /// Shape, Threads, Entry Points, Exit Points and Work Queue declarations,
 /// compared once seats keep their IDs on both sides.
 fn structure(written: &Task, plan: &Topology) -> bool {
-	let team = written.topology.placeholders();
+	different_structure(&written.topology.placeholders(), plan)
+}
+
+fn different_structure(team: &Topology, plan: &Topology) -> bool {
 	json(&team.shape) != json(&plan.shape)
 		|| json(&team.threads) != json(&plan.threads)
 		|| team.entry_points != plan.entry_points

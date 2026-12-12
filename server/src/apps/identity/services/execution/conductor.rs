@@ -1348,7 +1348,9 @@ async fn invoke(
 	}
 
 	let call = match (op, picked) {
-		("topology_apply", PlaybookChoice::Chosen(record)) => TeamCall::PlaybookApply(record),
+		("topology_apply", PlaybookChoice::Chosen(record)) => {
+			TeamCall::PlaybookApply { record, legacy }
+		}
 		_ => TeamCall::Tool(op),
 	};
 	team_operation(access, f, run, &task, call, input, key).await
@@ -1472,7 +1474,10 @@ async fn handoff_goal(
 
 enum TeamCall<'a> {
 	/// Only an explicit Conductor apply can depart from a Playbook.
-	PlaybookApply(ThreadPlaybooks),
+	PlaybookApply {
+		record: ThreadPlaybooks,
+		legacy: bool,
+	},
 	Tool(&'a str),
 	Handoff,
 }
@@ -1487,7 +1492,7 @@ async fn team_operation(
 	key: &str,
 ) -> Result<Value> {
 	let op = match &call {
-		TeamCall::PlaybookApply(_) => "topology_apply",
+		TeamCall::PlaybookApply { .. } => "topology_apply",
 		TeamCall::Tool(op) => *op,
 		TeamCall::Handoff => "work_handoff",
 	};
@@ -1587,12 +1592,20 @@ async fn team_operation(
 			}
 		}
 	}
-	let update = if let TeamCall::PlaybookApply(mut record) = call
+	let update = if let TeamCall::PlaybookApply { mut record, legacy } = call
 		&& let [reference] = record.items.as_slice()
 	{
 		let (_, book) = playbook_document(access, reference).await?;
+		let previous = saved.as_ref().map(|team| &team.document);
 		if record.as_written_item().is_some() {
-			let reason = takeover_reason(&input)?.to_owned();
+			let reason = if legacy && book.tasks.len() == 1 {
+				topology::team::changed_whys(previous, &doc)
+					.into_values()
+					.next()
+					.ok_or_else(|| Error::Refused("Write a new why for the team change.".into()))?
+			} else {
+				takeover_reason(&input)?.to_owned()
+			};
 			if book.tasks.len() > 1
 				&& let Some(violation) = plan::thread_takeover_block(access, run).await?
 			{
@@ -1603,13 +1616,22 @@ async fn team_operation(
 		}
 		if let [written] = book.tasks.as_slice() {
 			let mut reasons = record.reasons.clone();
+			aidash_domain::playbook::retain_team_reasons(
+				&mut reasons,
+				&written.id,
+				previous,
+				Some(&doc),
+			);
 			let mut supplied = departure_reasons(&input)?;
 			supplied.remove("left_as_written");
 			reasons.extend(supplied);
-			let report =
+			let mut report =
 				aidash_domain::playbook::thread_team_departures(reference, written, &doc, &reasons);
+			if legacy {
+				report.use_legacy_whys(previous, &doc);
+			}
 			match report.checked_reasons() {
-				Ok(checked) => record.reasons.extend(checked),
+				Ok(checked) => record.reasons = checked,
 				Err(violations) => return Ok(json!({"violations": violations})),
 			}
 		}

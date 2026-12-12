@@ -1495,6 +1495,19 @@ async fn apply_next_group(
 			books.push((reference.clone(), playbook));
 		}
 		let mut reasons = record.reasons.clone();
+		for (id, entry) in &transition.plan.entries {
+			let previous = state
+				.plan
+				.entries
+				.get(id)
+				.and_then(|old| old.task.topology.as_ref());
+			aidash_domain::playbook::retain_team_reasons(
+				&mut reasons,
+				id,
+				previous,
+				entry.task.topology.as_ref(),
+			);
+		}
 		reasons.extend(departure_reasons);
 		let mut declared: BTreeSet<_> = reasons.keys().cloned().collect();
 		if record.r#use == PlaybookUse::AsWritten {
