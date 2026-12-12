@@ -4032,14 +4032,34 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 			.iter()
 			.any(|i| i["kind"] == "playbook" && i["playbook"] == entry.config)
 	);
-	let activations=items.iter().filter(|item|item["installation"].is_object()).map(|item|{
- let i=&item["installation"];
- json!({"installation":i["installation"],"revision":i["revision"],"digest":i["digest"],"expected_activation_revision":i["expected_activation_revision"]})
- }).collect::<Vec<_>>();
+	let activations = items
+		.iter()
+		.filter_map(|item| {
+			let i = &item["installation"];
+			i.is_object().then(|| {
+				json!({
+				"installation":i["installation"],
+				"revision":i["revision"],
+				"digest":i["digest"],
+				"expected_activation_revision":i["expected_activation_revision"]
+				})
+			})
+		})
+		.collect::<Vec<_>>();
 	assert_eq!(activations.len(), 2, "{review}");
-	let active=request(&app,&b,"POST","/api/authorization/b/catalog/review",json!({
- "node":node,"root":review["root"],"closure_digest":review["closure_digest"],"installations":activations
- })).await;
+	let active = request(
+		&app,
+		&b,
+		"POST",
+		"/api/authorization/b/catalog/review",
+		json!({
+		"node":node,
+		"root":review["root"],
+		"closure_digest":review["closure_digest"],
+		"installations":activations
+		}),
+	)
+	.await;
 	assert_eq!(active.0, 200, "{active:?}");
 	assert_eq!(active.1["installations"].as_array().unwrap().len(), 2);
 	common::cleanup(f, &url, &schema).await;

@@ -903,3 +903,49 @@ async fn playbook_publication_pins_each_seat_and_refuses_unlisted_or_missing_ver
 		);
 	}
 }
+
+#[tokio::test]
+async fn installing_just_the_playbook_stages_the_listed_writer_once_before_the_parent() {
+	use crate::marketplace::installations::{
+		install,
+		tests::{input, validation},
+	};
+	let mut scope = published();
+	let writer = agent(&mut scope, "writer", "1.0.0");
+	list(&mut scope, &writer, "writer-package");
+	let entry = document(&mut scope, solo_task(agent_seat("write", "writer@1.0.0")));
+	let (frozen, dependencies) = prepare(&mut scope, &entry, None, Confirmation::Preview, NODE)
+		.await
+		.unwrap();
+	let mut book = list(&mut scope, &frozen, "book-package");
+	book.dependencies = dependencies;
+	scope.versions.insert(book.key.clone(), book.clone());
+	scope.entries.clear();
+	let mut command = input(&scope);
+	command.digest = book.digest.clone();
+	let result = install(&mut scope, &validation(), &book.key, &command, NODE)
+		.await
+		.unwrap();
+	let installed = scope
+		.revisions
+		.values()
+		.find(|rev| rev.entry.kind == "agent")
+		.unwrap();
+	let expected = format!("{}@{}", installed.entry.id, installed.entry.version);
+	assert_eq!(
+		result.entry.config["tasks"][0]["topology"]["participants"][0]["ref"],
+		expected
+	);
+	assert!(
+		scope
+			.installations
+			.values()
+			.all(|i| i.active_revision.is_none())
+	);
+	let replay = install(&mut scope, &validation(), &book.key, &command, NODE)
+		.await
+		.unwrap();
+	assert_eq!(replay.entry, result.entry);
+	assert_eq!(scope.revisions.len(), 2);
+	assert_eq!(scope.allocation, 2);
+}
