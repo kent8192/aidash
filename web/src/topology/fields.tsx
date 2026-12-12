@@ -332,7 +332,11 @@ export function SeatFields({
         }
         value={seat.ref ?? ""}
         save={(value) =>
-          patch(value.trim() ? { ref: value } : { ref: undefined, agent: undefined })
+          patch(
+            value.trim()
+              ? { ref: value }
+              : { ref: undefined, agent: undefined },
+          )
         }
       />
       <p className="text-xs text-muted-foreground">

@@ -87,7 +87,9 @@ test("a Node may name a remote Agent but cannot set its model", () => {
   participant.node = "aidash://peer/brave-otter-k3m9q2xa";
   participant.agent = "reviewer@1.2.3";
   assert.equal(memberKind(participant), "node");
-  assert.deepEqual(editableDocument(JSON.stringify(doc)).participants, [participant]);
+  assert.deepEqual(editableDocument(JSON.stringify(doc)).participants, [
+    participant,
+  ]);
   assert.deepEqual(checkDocument(JSON.stringify(doc)), []);
   for (const extra of [{ model: "model" }, { agent: 4 }, { person: "alex" }]) {
     const invalid = { ...doc, participants: [{ ...participant, ...extra }] };
