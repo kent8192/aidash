@@ -946,6 +946,36 @@ fn compile_glob(pattern: &str) -> Result<regex::Regex> {
 	regex::Regex::new(&regex).map_err(|e| Error::Invalid(e.to_string()))
 }
 
+/// The most Space Base paths a "not found" source error suggests.
+const CANDIDATE_LIMIT: usize = 5;
+
+/// Space Base paths whose file name `wanted` accepts, sorted, as stored but
+/// without the `work/` prefix (#1448). Source paths stay full paths from
+/// `/work`; this only helps the Conductor find where a member wrote the file.
+fn candidate_paths<'a>(
+	paths: impl Iterator<Item = &'a str>,
+	wanted: impl Fn(&str) -> bool,
+) -> Vec<String> {
+	let mut found: Vec<String> = paths
+		.map(|path| path.strip_prefix("work/").unwrap_or(path))
+		.filter(|path| wanted(path.rsplit('/').next().unwrap_or(path)))
+		.map(str::to_owned)
+		.collect();
+	found.sort();
+	found.dedup();
+	found.truncate(CANDIDATE_LIMIT);
+	found
+}
+
+fn did_you_mean<'a>(paths: impl Iterator<Item = &'a str>, wanted: impl Fn(&str) -> bool) -> String {
+	let found = candidate_paths(paths, wanted);
+	if found.is_empty() {
+		return String::new();
+	}
+	let quoted: Vec<_> = found.iter().map(|path| format!("{path:?}")).collect();
+	format!(" Did you mean {}?", quoted.join(", "))
+}
+
 async fn resolve_glob(
 	access: &mut Access,
 	f: &Federation,
@@ -964,8 +994,13 @@ async fn resolve_glob(
 	matches.sort();
 	matches.dedup();
 	if matches.is_empty() {
+		let last = pattern.rsplit('/').next().unwrap_or(pattern);
+		let hint = match compile_glob(last) {
+			Ok(name) => did_you_mean(manifest.files().map(|(path, _)| path), |n| name.is_match(n)),
+			Err(_) => String::new(),
+		};
 		return Err(Error::Invalid(format!(
-			"No Scratch Space files matched Work Queue glob {pattern:?}."
+			"No Scratch Space files matched Work Queue glob {pattern:?}.{hint}"
 		)));
 	}
 	Ok(matches
@@ -989,8 +1024,10 @@ async fn resolve_manifest_path(
 		.find(|(path, _)| *path == trimmed || *path == work_prefixed)
 		.map(|(_, d)| d)
 		.ok_or_else(|| {
+			let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+			let hint = did_you_mean(manifest.files().map(|(path, _)| path), |n| n == name);
 			Error::Invalid(format!(
-				"Work Queue manifest {manifest_path:?} was not found in the Scratch Space."
+				"Work Queue manifest {manifest_path:?} was not found in the Scratch Space.{hint}"
 			))
 		})?;
 	let blobs = f.store.capabilities.blob_store().await?;
@@ -1744,12 +1781,37 @@ pub(crate) async fn live_runs(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
 	use aidash_domain::{
 		deliverable::Completion,
 		goal::Judgment,
 		topology::{self, work_queue::QueueItemStatus},
 	};
 	use metrics_exporter_prometheus::PrometheusBuilder;
+
+	#[test]
+	fn candidates_share_the_file_name_and_drop_the_work_prefix() {
+		let paths = [
+			"work/threads/b/ocr_manifest.json",
+			"threads/a/ocr_manifest.json",
+			"work/threads/a/other.json",
+			"work/threads/b/ocr_manifest.json",
+		];
+		assert_eq!(
+			did_you_mean(paths.into_iter(), |n| n == "ocr_manifest.json"),
+			" Did you mean \"threads/a/ocr_manifest.json\", \"threads/b/ocr_manifest.json\"?"
+		);
+		assert_eq!(did_you_mean(paths.into_iter(), |n| n == "none"), "");
+		let name = compile_glob("**/*.json").unwrap();
+		assert_eq!(
+			candidate_paths(paths.into_iter(), |n| name.is_match(n)).len(),
+			3
+		);
+		let many: Vec<String> = (0..9).map(|i| format!("work/t{i}/m.json")).collect();
+		let found = candidate_paths(many.iter().map(String::as_str), |n| n == "m.json");
+		assert_eq!(found.len(), CANDIDATE_LIMIT);
+		assert_eq!(found[0], "t0/m.json");
+	}
 
 	fn star_queued_doc() -> Topology {
 		let raw = json!({

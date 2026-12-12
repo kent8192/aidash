@@ -1317,5 +1317,9 @@ The directory of a Scratch Space (`/work/shared`) that Tasks choose to write whe
 _Avoid_: shared workspace, `/work/shared` (fine in prose), cache (caches are shared differently)
 
 **Fold** (#1240):
-Bringing a completed Task Layer's changes into its parent Task's layer, or into the Space Base for a Task without a parent. Changes another Task made to the same file meanwhile are merged when the file's kind allows it and reported as a conflict otherwise; regenerable trees such as installed dependencies and build output are never Folded.
+Bringing a completed Task Layer's changes into its parent Task's layer, or into the Space Base for a Task without a parent. Changes another Task made to the same file meanwhile are merged when the file's kind allows it and reported as a conflict otherwise; only the Fold Scope is Folded.
 _Avoid_: commit, sync, merge (one step of a Fold), publish (that is the Drive)
+
+**Fold Scope** (#1448):
+The places a Fold carries: the Task's Thread or Duty folder, the Shared Directory and Agent Plugin data, minus regenerable trees such as installed dependencies and build output and paths the Thread folder's `.gitignore` excludes. Anything a Task writes elsewhere in the Scratch Space stays in its Task Layer and is not Folded.
+_Avoid_: fold paths, publish scope

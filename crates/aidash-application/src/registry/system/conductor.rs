@@ -265,6 +265,7 @@ mod tests {
 		assert!(!text.contains("Start from one Agent"));
 		assert!(text.contains("## Write the Topology document"));
 		let instructions = current.config["instructions"].as_str().unwrap();
+		assert!(instructions.contains("`source.manifest_path`"));
 		assert!(instructions.contains(concat!(
 			"Size each item so one Participant can finish it in one Run of about 30 tool calls ",
 			"of real work, such as 30 pages when reading page by page"
