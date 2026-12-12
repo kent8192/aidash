@@ -15,7 +15,7 @@ use crate::{
 	store::Store,
 };
 use aidash_application::{
-	Result,
+	Error, Result,
 	ports::capabilities::{
 		execution_pod::{
 			CommandResult, EgressCredential, ExecutionPodError, ExecutionPodErrorCode,
@@ -216,7 +216,7 @@ pub(crate) async fn tool_context(
 	access: &mut Access,
 	run: &RunMetadata,
 ) -> Result<Option<PodContext>> {
-	context_for_tool(store, access, run, true).await
+	context_for_tool(store, access, run, true, |_, _| Error::Forbidden).await
 }
 
 /// A detached file call keeps the Scratch Space membership stable through settlement.
@@ -225,14 +225,15 @@ pub(crate) async fn settle_file_context(
 	access: &mut Access,
 	run: &RunMetadata,
 ) -> Result<Option<PodContext>> {
-	context_for_tool(store, access, run, false).await
+	context_for_tool(store, access, run, false, |_, _| Error::Forbidden).await
 }
 
-async fn context_for_tool(
+pub(crate) async fn context_for_tool(
 	store: &Store,
 	access: &mut Access,
 	run: &RunMetadata,
 	allocate: bool,
+	denied: fn(Uuid, &'static str) -> Error,
 ) -> Result<Option<PodContext>> {
 	if store.capabilities.0.runner.is_none() {
 		return Ok(None);
@@ -242,13 +243,22 @@ async fn context_for_tool(
 	let (space_id, starter) = services.run_binding_metadata(access, run).await?;
 	let tenant = access.identity.tenant.clone();
 	if run_revoked(&mut **access.tx, &tenant, run.id).await? {
-		return Err(NativeError::Forbidden.into());
+		return Err(denied(run.id, "the Run was revoked"));
 	}
 	let space = scratch::hold_for_use(&mut **access.tx, &tenant, space_id)
 		.await?
 		.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
-	if !space.may_use(&starter) || space.node != run.node {
-		return Err(NativeError::Forbidden.into());
+	if !space.may_use(&starter) {
+		return Err(denied(
+			run.id,
+			"the Run starter cannot use the Scratch Space",
+		));
+	}
+	if space.node != run.node {
+		return Err(denied(
+			run.id,
+			"the Scratch Space belongs to a different Node",
+		));
 	}
 	Ok(Some(
 		context(

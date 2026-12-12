@@ -77,6 +77,8 @@ pub enum Error {
 	CredentialUnauthorized(CredentialReason),
 	#[error("forbidden")]
 	Forbidden,
+	#[error("SCRATCH_ACCESS_DENIED: {0}")]
+	ScratchAccessDenied(&'static str),
 	#[error("forbidden")]
 	CredentialForbidden(CredentialReason),
 	/// A tool call the Run's authority refused; the API answers it like [`Error::Forbidden`].
@@ -273,6 +275,7 @@ impl Error {
 				(StatusCode::UNAUTHORIZED, "unauthorized".into())
 			}
 			Self::Connection(cause) => (StatusCode::CONFLICT, cause.code().into()),
+			Self::ScratchAccessDenied(_) => (StatusCode::FORBIDDEN, self.to_string()),
 			Self::Forbidden
 			| Self::CredentialForbidden(_)
 			| Self::AuthorityRefused(_)
@@ -718,6 +721,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Refused(code) => Self::Refused(code),
 			ApplicationError::Unauthorized => Self::Unauthorized,
 			ApplicationError::Forbidden => Self::Forbidden,
+			ApplicationError::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			ApplicationError::IdentityDisabled => {
 				Self::CredentialForbidden(CredentialReason::IdentityDisabled)
 			}
@@ -939,6 +943,7 @@ impl From<Error> for aidash_application::Error {
 			Error::Unprocessable(message) => Self::Unprocessable(message),
 			Error::FederationDisabled => Self::FederationDisabled,
 			Error::Forbidden => Self::Forbidden,
+			Error::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			// The reason is for the HTTP caller; work refused by a credential pauses
 			// like any other refused authority (ADR 0131).
 			Error::CredentialForbidden(_) => Self::Forbidden,

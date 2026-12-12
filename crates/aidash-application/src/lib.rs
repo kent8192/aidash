@@ -91,6 +91,8 @@ pub enum Error {
 	Unauthorized,
 	#[error("forbidden")]
 	Forbidden,
+	#[error("SCRATCH_ACCESS_DENIED: {0}")]
+	ScratchAccessDenied(&'static str),
 	/// The Run's authority refused a tool call; it pauses naming the tool and
 	/// the check. Everywhere else it is a [`Error::Forbidden`].
 	#[error("forbidden")]
