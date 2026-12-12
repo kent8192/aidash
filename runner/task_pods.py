@@ -155,13 +155,18 @@ def observe_uid(folder, uid):
     return marker.read_text() == uid
 
 
-def retirement(journal, generation):
+def retirement(journal, generation, *, for_stop=False):
     """The kubelet's cause takes precedence over a server-side lease fence."""
     for name in ('evicted.json', 'retire.json'):
         try:
             record = json.loads((journal / name).read_bytes())
         except FileNotFoundError:
             continue
+        if for_stop and (record['generation'] != generation
+                         or record['uid'] != (journal / 'incarnation').read_text()):
+            from execution_pod import ExecutionPodError
+
+            raise ExecutionPodError('termination_unconfirmed', 'Retirement evidence belongs to another Pod')
         if record['generation'] == generation:
             return record
     return None
@@ -177,7 +182,7 @@ class TaskBackend:
         self.environment = runner.environment
 
     def stop_target(self):
-        return retirement(self.root, self.binding['pod_generation'])
+        return retirement(self.root, self.binding['pod_generation'], for_stop=True)
 
     def mark_stopped(self, reason):
         from runner_journal import save
@@ -711,15 +716,30 @@ class TaskPods:
                     evicted = True
         return 'pod_evicted' if evicted else None
 
-    def _record_eviction(self, journal, binding, uid, reason):
-        # Either the lease monitor or the service loop can observe the failure
-        # first. Save its evidence before reporting it or attempting to stop.
+    def _observe_eviction(self, journal, binding, pod):
+        """Persist terminal evidence before Kubernetes can remove the Pod."""
+        from execution_pod import ExecutionPodController
         from runner_journal import save
 
+        reason = self._eviction_reason(pod)
+        path = journal / 'evicted.json'
+        if not reason and not path.exists():
+            return False
+        uid = pod['metadata'].get('uid')
+        status = pod.get('status') or {}
+        unstarted = ExecutionPodController.before_admission(status, allow_evicted=True)
         with self.lease_locks[binding['pod_id']]:
-            path = journal / 'evicted.json'
-            if not path.exists():
-                save(path, {'uid': uid, 'generation': binding['pod_generation'], 'reason': reason})
+            if path.exists():
+                # Never restore evidence contradicted by a later observation.
+                record = json.loads(path.read_bytes())
+                if record.get('evicted_before_admission') and (record['uid'] != uid or not unstarted):
+                    record['evicted_before_admission'] = False
+                    save(path, record)
+            elif reason and observe_uid(journal, uid):
+                terminal = status.get('phase') == 'Failed' and status.get('reason') == 'Evicted'
+                save(path, {'uid': uid, 'generation': binding['pod_generation'],
+                            'reason': reason, 'evicted_before_admission': terminal and unstarted})
+        return True
 
     def renewals(self, live=None):
         """Generate a renewal only for the observed, non-terminating Pod incarnation."""
@@ -739,10 +759,7 @@ class TaskPods:
             if binding is None:
                 continue
             journal = marker.parent / allocation_key(binding)
-            if not observe_uid(journal, meta.get('uid')):
-                continue
-            if reason := self._eviction_reason(pod):
-                self._record_eviction(journal, binding, meta['uid'], reason)
+            if self._observe_eviction(journal, binding, pod) or not observe_uid(journal, meta.get('uid')):
                 continue
             if meta.get('deletionTimestamp') or phase not in ('Running', 'Pending'):
                 continue
@@ -817,21 +834,18 @@ class TaskPods:
         live_keys = set()
         for pod in items:
             meta = pod.get('metadata', {})
-            if meta.get('deletionTimestamp'):
-                continue
             binding, _ = self._bound_pod(pod)
             if binding is None:
                 continue
             key = (binding['pod_id'], binding['pod_generation'])
-            live_keys.add(key)
             journal = self.root / key[0] / allocation_key(binding)
-            if reason := self._eviction_reason(pod):
-                if not observe_uid(journal, meta.get('uid')):
-                    continue
-                self._record_eviction(journal, binding, meta['uid'], reason)
+            evicted = self._observe_eviction(journal, binding, pod)
+            if meta.get('deletionTimestamp'):
+                continue
+            live_keys.add(key)
             terminal = retirement(journal, key[1])
-            if terminal:
-                if terminal['uid'] == meta.get('uid'):
+            if terminal or evicted:
+                if terminal and terminal['uid'] == meta.get('uid'):
                     try:
                         with self.locks[key[0]]:
                             current, _ = self._bound_pod(pod)

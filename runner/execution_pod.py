@@ -1807,15 +1807,22 @@ print(json.dumps(r))'''
         # Keep this proof in the generation's journal even after clearing
         # termination_unconfirmed. The final stopped receipt can also be lost.
         key = 'unstarted_delete_pod_uid'
+        if state.get('eviction_disputed'):
+            raise ExecutionPodError('termination_unconfirmed', 'Conflicting Pod observations before retirement')
         if current is None:
             if state.get(key) == uid:
                 return
-            raise ExecutionPodError('termination_unconfirmed', 'No deletion recorded for the unguarded Pod')
+            # The monitor may have invalidated the eviction while GET was in flight.
+            target = self._stop_target()
+            if target and target['uid'] == uid and target.get('evicted_before_admission') is True:
+                return
+            raise ExecutionPodError('termination_unconfirmed', 'No deletion or pre-admission eviction confirmed')
         if (current['metadata']['uid'] != uid
-                or not self._before_admission(current.get('status', {}), allow_evicted=True)):
-            # A later observation of a writer invalidates an ambiguous earlier attempt.
-            if state.pop(key, None) is not None:
-                save(path, state)
+                or not self.before_admission(current.get('status', {}), allow_evicted=True)):
+            # A conflicting GET supersedes both the list observation and any delete intent.
+            state.pop(key, None)
+            state['eviction_disputed'] = True
+            save(path, state)
             raise ExecutionPodError('termination_unconfirmed', 'Cannot prove the target Pod never started')
         self._delete_with_intent(name, path, state, key, uid)
 
@@ -1997,7 +2004,7 @@ print(json.dumps(r))'''
             save(path, state)
 
     @staticmethod
-    def _before_admission(status, *, allow_evicted=False):
+    def before_admission(status, *, allow_evicted=False):
         # The helpers init container waits for the Runner to record the guard
         # before it can complete. Later containers must never have run.
         def started(item):
@@ -2058,7 +2065,7 @@ print(json.dumps(r))'''
         if expected_uid and current and current.get('metadata', {}).get('uid') != expected_uid:
             return
         if current and (not guard or current.get('metadata', {}).get('uid') != guard['pod_uid']):
-            if not self._before_admission(current.get('status', {})):
+            if not self.before_admission(current.get('status', {})):
                 raise ExecutionPodError('termination_unconfirmed', 'No node guard binding exists for the running Pod')
         if state.get('termination_unconfirmed') and not guard and not current:
             raise ExecutionPodError('termination_unconfirmed', 'The previous Pod termination cannot be proven')
