@@ -59,11 +59,7 @@ pub(super) fn threads_forward() -> String {
 		.when(
 			column.clone().eq(function(
 				"to_jsonb",
-				vec![
-					Expr::value("tenant_configurator")
-						.cast_as(Alias::new("text"))
-						.into(),
-				],
+				vec![Expr::value("tenant_configurator").cast_as(Alias::new("text"))],
 			)),
 			column,
 		)
