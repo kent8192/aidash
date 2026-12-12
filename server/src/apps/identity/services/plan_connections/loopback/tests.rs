@@ -189,3 +189,17 @@ async fn a_capture_expires_at_the_listener_deadline() {
 	tokio::time::advance(Duration::from_secs(901)).await;
 	assert_eq!(captured(&key, &hex_digest("s"), proof), None);
 }
+
+#[tokio::test]
+async fn disconnect_only_retires_attempts_deleted_by_its_transaction() {
+	let first = key(Uuid::new_v4());
+	let other = key(Uuid::new_v4());
+	let port = listen(&first, "deleted").await;
+	let retained = listen(&other, "unrelated").await;
+	disconnect(&HashSet::from([hex_digest("deleted")]));
+	tokio::task::yield_now().await;
+	assert!(TcpStream::connect((LOOPBACK_HOST, port)).await.is_err());
+	let response = get(retained, "/auth/callback?code=c&state=unrelated").await;
+	assert!(response.starts_with("HTTP/1.1 200"));
+	close(&other, &hex_digest("unrelated"));
+}

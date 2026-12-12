@@ -2,7 +2,7 @@
 //! URL stays here. Only the callback browser receives the redemption secret.
 use super::{Owner, callback_state, hex_digest, oidc};
 use aidash_domain::plan_connections::{CALLBACK_PATH, LOOPBACK_HOST, PASTE_PORT};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -70,9 +70,10 @@ pub(crate) async fn lock_owner(owner: &Owner) -> OwnedMutexGuard<()> {
 	mutex.lock_owned().await
 }
 
-pub(crate) fn disconnect(owner: &Owner, provider: &str) {
-	lock(&LISTENERS).retain(|key, entry| {
-		if key.tenant == owner.tenant && key.subject == owner.subject && key.provider == provider {
+/// Retire exactly the state hashes returned by the committed deletion.
+pub(crate) fn disconnect(deleted: &HashSet<String>) {
+	lock(&LISTENERS).retain(|_, entry| {
+		if deleted.contains(&entry.id) {
 			entry.task.abort();
 			return false;
 		}
