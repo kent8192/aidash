@@ -460,6 +460,8 @@ pub struct QueuePass {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct QueueItemRecord {
 	/// The first entry also identifies the receiver of an older single-entry item.
+	/// Before per-item routing only the enclosing queue slot stored the receiver.
+	#[serde(default)]
 	pub entry: String,
 	#[serde(default)]
 	pub entries: BTreeSet<String>,
