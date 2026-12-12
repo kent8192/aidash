@@ -2492,7 +2492,13 @@ mod tests {
 	#[test]
 	fn an_item_that_fails_for_infrastructure_three_times_ends() {
 		let mut runtime = teams::Runtime::default();
-		sync_queues(&queued_doc(), &limits(None), &mut runtime).unwrap();
+		let mut doc = queued_doc();
+		doc.threads[0].back[0].control = Some(topology::LoopControl::BreakContinue);
+		doc.exit_points.push("worker".into());
+		sync_queues(&doc, &limits(None), &mut runtime).unwrap();
+		runtime.work.handoff(&doc, "start").unwrap();
+		runtime.work.pass(&doc, "lead", "draft", None, 1).unwrap();
+		runtime.work.bind_queue("worker", "only").unwrap();
 		let q = runtime.queues.get_mut("sections").unwrap();
 		q.state
 			.enqueue_wave("worker", None, vec![spec("only")])
@@ -2511,6 +2517,24 @@ mod tests {
 			if attempt < MAX_ITEM_ATTEMPTS {
 				assert_eq!(q.state.items["only"].status, QueueItemStatus::Pending);
 				assert!(decision.should_dispatch_more);
+				assert!(decision.wave_completed.is_none());
+				assert!(runtime.work.holds_item("worker", "only"));
+			} else {
+				let manifest = manifest_content(&decision.wave_completed.unwrap()).unwrap();
+				let result = runtime
+					.work
+					.settle_queue(&doc, "worker", "only", &manifest, None, 1)
+					.unwrap();
+				assert_eq!(
+					result.notices,
+					[Notice {
+						recipient: None,
+						messages: vec![manifest]
+					}]
+				);
+				assert!(result.destinations.is_empty());
+				assert!(!runtime.work.unfinished("worker"));
+				assert_eq!(q.state.running_count(), 0);
 			}
 		}
 		let item = &q.state.items["only"];

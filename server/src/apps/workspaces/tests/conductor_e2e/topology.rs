@@ -2352,6 +2352,82 @@ async fn legacy_plan_proposals_are_refused_before_review_or_wait(
 }
 
 #[rstest::rstest]
+#[tokio::test]
+async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = guide_teams().pop().unwrap();
+	team["load_balancing"][0]["members"] = json!(["review", "finish"]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the draft."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Draft the report."})),
+			ask_user("Can you provide the missing source?"),
+		],
+	)
+	.await;
+	let reason = "The review source is missing.";
+	script_participants(
+		&scenario,
+		vec![(
+			"draft",
+			vec![call("pass", json!({"content":"First draft."}))],
+		)],
+		vec![
+			call(
+				"task_outcome",
+				json!({"outcome":"could_not","reason":reason}),
+			),
+			say("I could not review the draft."),
+		],
+	);
+	let card = tick_until(&scenario, |card| card["work_queues"][0]["failed"] == 1).await;
+	let queue = &card["work_queues"][0];
+	assert_eq!(queue["running"], 0, "{queue}");
+	assert_eq!(queue["pending"], 0, "{queue}");
+	assert_eq!(queue["total"], 1, "no follow-up item: {queue}");
+	let item = &queue["items"][0];
+	assert_eq!(item["status"], "failed");
+	assert_eq!(item["error"], reason);
+	let id = serde_json::from_value(item["child_task_id"].clone()).unwrap();
+	let store = &scenario.runtime.store;
+	let task = store.task(&TEST_FIXTURE, id).await.unwrap();
+	assert_eq!(task.status, aidash_domain::TaskStatus::Failed);
+	assert_eq!(
+		task.outcome,
+		Some(aidash_domain::goal::TaskOutcome::CouldNot)
+	);
+	let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
+	assert_eq!(
+		inputs
+			.iter()
+			.filter(|input| input.content.contains(reason))
+			.count(),
+		1
+	);
+	for (link, expected) in [("draft-review", 1), ("review-finish", 0)] {
+		let thread = card["thread_ids"][link].as_str().unwrap();
+		let (status, history) = common::get(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/threads/{thread}/message-history"),
+		)
+		.await;
+		assert_eq!(status, 200, "{history}");
+		assert_eq!(
+			history["messages"].as_array().unwrap().len(),
+			expected,
+			"{history}"
+		);
+	}
+}
+
+#[rstest::rstest]
 #[case::early_break(false)]
 #[case::continue_then_exhausted(true)]
 #[tokio::test]
@@ -2372,7 +2448,10 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	];
 	let scenario = Scenario::open(&fixture, false, script).await;
 	set_round_ceiling(&scenario).await;
-	let mut children = vec![call("pass", json!({"content":"Missing decision."}))];
+	let mut children = vec![
+		say("The draft is ready without a decision."),
+		call("pass", json!({"content":"Missing decision."})),
+	];
 	if again {
 		children.extend([
 			call(
@@ -2439,6 +2518,10 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	assert!(saw(
 		"Participant ID: review",
 		"This participant closes a loop."
+	));
+	assert!(saw(
+		"Participant ID: review",
+		"Before completing this queue item"
 	));
 	assert!(saw("Participant ID: finish", "Finish the review."));
 	assert_eq!(

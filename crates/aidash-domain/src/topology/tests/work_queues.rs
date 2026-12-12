@@ -267,12 +267,68 @@ fn queue_settlement_forwards_only_its_own_piece_through_the_written_members() {
 	}
 }
 
-#[test]
-fn queued_loop_cannot_settle_without_the_holders_choice() {
+fn review_loop() -> Topology {
 	let mut raw = queue_document();
 	raw["threads"][0]["pass"] = json!([["lead", "a"], ["a", "lead"]]);
 	raw["threads"][0]["back"] = json!([{"pair":["a","lead"]}]);
-	let doc = parse(&raw.to_string(), &ALL_PARTICIPANTS).unwrap();
+	parse(&raw.to_string(), &ALL_PARTICIPANTS).unwrap()
+}
+
+fn review_spec(id: &str) -> QueueItemSpec {
+	QueueItemSpec {
+		item_id: id.into(),
+		instruction: "Check the draft.".into(),
+		inputs: vec![],
+		completion_criteria: None,
+	}
+}
+
+#[test]
+fn failed_review_releases_its_slot_and_reports_once_without_a_pass() {
+	use work_queue::{DispatchAdmission, WorkQueueState};
+	let doc = review_loop();
+	let mut work = team::Work::default();
+	let mut queue = WorkQueueState::new("docs", Some(1));
+	for id in ["first", "second"] {
+		work.handoff(&doc, "start").unwrap();
+		work.pass(&doc, "lead", "draft", None, 1).unwrap();
+		work.bind_queue("a", id).unwrap();
+		queue
+			.enqueue_wave("a", Some(id.into()), vec![review_spec(id)])
+			.unwrap();
+	}
+	let admit = || DispatchAdmission {
+		budget_refused: false,
+		capacity_waiting: false,
+		now: chrono::Utc::now(),
+	};
+	assert_eq!(queue.next_dispatch_batch(admit()), ["first"]);
+	queue.bind_child_task("first", uuid::Uuid::from_u128(1));
+	assert!(queue.next_dispatch_batch(admit()).is_empty());
+	queue.record_logical_failure("first", "No source.".into());
+	let manifest = serde_json::to_string(&queue.manifest("first")).unwrap();
+	let item = &queue.items["first"];
+	let result = work
+		.settle_queue(&doc, &item.entry, &item.item_id, &manifest, None, 1)
+		.unwrap();
+	assert_eq!(
+		result.notices,
+		[team::Notice {
+			recipient: None,
+			messages: vec![manifest.clone()]
+		}]
+	);
+	assert!(result.destinations.is_empty() && result.ceilings_reached.is_empty());
+	assert!(!work.holds_item("a", "first"));
+	assert!(work.holds_item("a", "second"));
+	assert!(!work.unfinished("lead") && !work.unfinished("b"));
+	assert_eq!(queue.running_count(), 0);
+	assert_eq!(queue.next_dispatch_batch(admit()), ["second"]);
+}
+
+#[test]
+fn queued_loop_cannot_settle_without_the_holders_choice() {
+	let doc = review_loop();
 	let mut work = team::Work::default();
 	work.handoff(&doc, "start").unwrap();
 	work.pass(&doc, "lead", "draft", None, 1).unwrap();
