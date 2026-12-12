@@ -242,10 +242,14 @@ fn queue_settlement_forwards_only_its_own_piece_through_the_written_members() {
 	}
 	assert!(work.pass(&doc, "a", "early", None, 32).is_err());
 	for (id, other_pending) in [("second", true), ("first", false)] {
-		let step = work.settle_queue(&doc, "a", id, "author done", 32).unwrap();
+		let step = work
+			.settle_queue(&doc, "a", id, "author done", None, 32)
+			.unwrap();
 		assert_eq!(step.notices[0].recipient.as_deref(), Some("b"));
 		work.bind_queue("b", id).unwrap();
-		let step = work.settle_queue(&doc, "b", id, "review done", 32).unwrap();
+		let step = work
+			.settle_queue(&doc, "b", id, "review done", None, 32)
+			.unwrap();
 		assert_eq!(step.notices[0].recipient.as_deref(), Some("finish"));
 		assert_eq!(work.unfinished("a"), other_pending);
 		let replies = work.answer(&doc, "finish", id).unwrap();
@@ -274,8 +278,45 @@ fn queued_loop_cannot_settle_without_the_holders_choice() {
 	work.pass(&doc, "lead", "draft", None, 1).unwrap();
 	work.bind_queue("a", "first").unwrap();
 	let refusal = work
-		.settle_queue(&doc, "a", "first", "review", 1)
+		.settle_queue(&doc, "a", "first", "review", None, 1)
 		.unwrap_err();
 	assert!(refusal.contains("continue") && refusal.contains("break"));
 	assert!(work.holds_item("a", "first"));
+	use team::LoopChoice::{Break, Continue};
+	assert_eq!(
+		work.check_queue_pass(&doc, "a", "first", None, 1)
+			.unwrap_err(),
+		refusal
+	);
+	let mut early = work.clone();
+	let done = early
+		.settle_queue(&doc, "a", "first", "approved", Some(Break), 1)
+		.unwrap();
+	assert_eq!(done.notices[0].recipient.as_deref(), Some("b"));
+	assert!(done.ceilings_reached.is_empty());
+
+	work.check_queue_pass(&doc, "a", "first", Some(Continue), 1)
+		.unwrap();
+	assert!(work.holds_item("a", "first"));
+	let lap = work
+		.settle_queue(&doc, "a", "first", "revise", Some(Continue), 1)
+		.unwrap();
+	assert_eq!(lap.notices[0].recipient.as_deref(), Some("lead"));
+	assert_eq!(lap.ceilings_reached.len(), 1);
+	work.pass(&doc, "lead", "redraft", None, 1).unwrap();
+	work.bind_queue("a", "second").unwrap();
+	let error = work
+		.check_queue_pass(&doc, "a", "second", Some(Continue), 1)
+		.unwrap_err();
+	assert!(error.contains("rounds are used up"));
+	assert_eq!(
+		work.settle_queue(&doc, "a", "second", "again", Some(Continue), 1)
+			.unwrap_err(),
+		error
+	);
+	let done = work
+		.settle_queue(&doc, "a", "second", "finished", None, 1)
+		.unwrap();
+	assert_eq!(done.notices[0].recipient.as_deref(), Some("b"));
+	assert!(done.ceilings_reached.is_empty());
 }

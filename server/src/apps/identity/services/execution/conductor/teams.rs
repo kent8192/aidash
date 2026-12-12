@@ -1610,6 +1610,58 @@ pub(super) async fn participate(
 					&access.identity.tenant,
 				)
 				.await?;
+			// The child finishes through its Goal judge. Do not park its Run or
+			// publish a pass before the item has actually settled.
+			if let Some(item) = state
+				.runtime
+				.queues
+				.values_mut()
+				.flat_map(|q| q.state.items.values_mut())
+				.find(|item| item.child_task_id == Some(run.task_id))
+			{
+				if item.status != topology::work_queue::QueueItemStatus::Running
+					|| item.entry != who
+				{
+					return Err(Error::Forbidden);
+				}
+				if file_exchange.is_some() {
+					return Err(Error::Refused(
+						"Write Work Queue outputs in the item's assigned directory.".into(),
+					));
+				}
+				state
+					.runtime
+					.work
+					.check_queue_pass(
+						&state.document,
+						&who,
+						&item.item_id,
+						choice,
+						u64::from(max_rounds),
+					)
+					.map_err(refusal)?;
+				if item.pass.is_some() {
+					return Err(Error::Refused(
+						"This item already has a pass. Finish the item.".into(),
+					));
+				}
+				item.pass = Some(topology::work_queue::QueuePass {
+					choice,
+					content: text.into(),
+				});
+				let output = json!({"status":"recorded","message":"Finish the item. The host will pass the result when its wave settles."});
+				SubnodeOperationReceipt::save(
+					&mut **access.tx,
+					&access.identity.tenant,
+					run.id,
+					&key,
+					&signature,
+					output.clone(),
+				)
+				.await?;
+				persist(access, root, &state).await?;
+				return Ok(output);
+			}
 			let pass = state
 				.runtime
 				.work
@@ -1636,11 +1688,7 @@ pub(super) async fn participate(
 					.links
 					.get(&stop.thread)
 					.ok_or(Error::Forbidden)?;
-				let [from, to] = stop.pair;
-				let notice = format!(
-					"The loop on Thread {:?} ({from} → {to}) stopped at the Tenant round limit ({}). Continue the work on the break path.",
-					stop.thread, stop.ceiling
-				);
+				let notice = stop.message();
 				let (message, _) = Message::append_keyed(
 					&mut **access.tx,
 					thread,

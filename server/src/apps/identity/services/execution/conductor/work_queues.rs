@@ -745,7 +745,7 @@ pub(super) async fn dispatch_queue_batch(
 	{
 		let entry_id = entry.as_str();
 		let entry_team = resolve_participant_ref(&state.document, entry_id)?;
-		let instruction = item_task_instruction(
+		let mut instruction = item_task_instruction(
 			queue_name,
 			entry_id,
 			&item_id,
@@ -754,6 +754,18 @@ pub(super) async fn dispatch_queue_batch(
 			&criteria,
 			&doc_json,
 		);
+		if state.runtime.work.holds_item(entry_id, &item_id)
+			&& state
+				.document
+				.threads
+				.iter()
+				.flat_map(|thread| &thread.back)
+				.any(|back| {
+					back.pair[0] == entry_id
+						&& back.control() == aidash_domain::topology::LoopControl::BreakContinue
+				}) {
+			instruction.push_str("\n\nBefore finishing, call pass with loop set to continue or break. The host applies your choice when the item settles.");
+		}
 		let item_key = format!("{key}:wq:{queue_name}:{item_id}:a{attempts}");
 		let title = format!("{queue_name}/{item_id}");
 		let (child_task_id, _) = management
@@ -1217,9 +1229,8 @@ pub(crate) async fn settle_in_tx(
 		.await?;
 
 	if let Some(manifest) = &decision.wave_completed {
-		let entry = state.runtime.queues[&queue_name].state.items[&item_id]
-			.entry
-			.clone();
+		let item = &state.runtime.queues[&queue_name].state.items[&item_id];
+		let entry = item.entry.clone();
 		if state.runtime.work.holds_item(&entry, &item_id) {
 			let tenant: String = card.try_get("tenant")?;
 			let max_rounds =
@@ -1227,7 +1238,12 @@ pub(crate) async fn settle_in_tx(
 					&mut **tx, &tenant,
 				)
 				.await?;
-			let content = manifest_content(manifest)?;
+			let mut content = manifest_content(manifest)?;
+			if let Some(pass) = &item.pass {
+				content.push_str("\n\n");
+				content.push_str(&pass.content);
+			}
+			let choice = item.pass.as_ref().and_then(|pass| pass.choice);
 			let pass = state
 				.runtime
 				.work
@@ -1236,6 +1252,7 @@ pub(crate) async fn settle_in_tx(
 					&entry,
 					&item_id,
 					&content,
+					choice,
 					u64::from(max_rounds),
 				)
 				.map_err(|e| Error::Refused(e.into()))?;
@@ -1248,6 +1265,25 @@ pub(crate) async fn settle_in_tx(
 					&content,
 					&format!("queue-pass:{item_id}:{thread}"),
 					None,
+				)
+				.await?;
+			}
+			for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
+				let thread = *state
+					.runtime
+					.links
+					.get(&stop.thread)
+					.ok_or(Error::Forbidden)?;
+				let notice = stop.message();
+				let key = format!("queue-ceiling:{item_id}:{i}");
+				Message::append_keyed(&mut **tx, thread, "system", &notice, &key, None).await?;
+				deliver_notice_in(
+					store,
+					tx,
+					root_thread_id,
+					state.runtime.conductor.ok_or(Error::Forbidden)?,
+					&notice,
+					format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
 				)
 				.await?;
 			}

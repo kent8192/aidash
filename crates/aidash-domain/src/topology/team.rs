@@ -47,6 +47,16 @@ pub struct RoundCeilingReached {
 	pub ceiling: u64,
 }
 
+impl RoundCeilingReached {
+	pub fn message(&self) -> String {
+		let [from, to] = &self.pair;
+		format!(
+			"The loop on Thread {:?} ({from} → {to}) stopped at the Tenant round limit ({}). Continue the work on the break path.",
+			self.thread, self.ceiling
+		)
+	}
+}
+
 #[derive(Debug)]
 pub struct PassResult {
 	pub notices: Vec<Notice>,
@@ -207,26 +217,7 @@ impl Work {
 		}
 		let routes = routes(doc);
 		let edges: Vec<_> = routes.iter().filter(|e| e.from == from).collect();
-		let controlled = edges.iter().any(|e| e.controlled());
-		let active = |piece: &Piece| {
-			edges
-				.iter()
-				.any(|e| e.controlled() && e.enabled(piece, max_rounds))
-		};
-		if controlled && item.is_none() && pieces.iter().any(|p| active(p)) {
-			if choice.is_none() {
-				return Err(
-					"This participant closes a loop. Call pass with loop: \"continue\" to go round again or loop: \"break\" to leave it.",
-				);
-			}
-		} else if controlled && choice == Some(LoopChoice::Continue) {
-			return Err(
-				"This loop's rounds are used up. Call pass with loop: \"break\" to leave it.",
-			);
-		} else if !controlled && choice.is_some() {
-			return Err("loop applies only to a participant that closes a break/continue loop");
-		}
-
+		let controlled = check_choice(&edges, &pieces, choice, max_rounds)?;
 		let mut next = Vec::new();
 		let mut returned = Vec::new();
 		let can_return_on_break =
@@ -234,7 +225,8 @@ impl Work {
 		let mut destinations = BTreeMap::<String, BTreeSet<String>>::new();
 		let mut ceilings_reached = BTreeSet::new();
 		for piece in pieces {
-			let continuing = choice == Some(LoopChoice::Continue) && active(piece);
+			let continuing =
+				choice == Some(LoopChoice::Continue) && can_continue(&edges, piece, max_rounds);
 			let can_return = remaining_carriers(doc, &routes, piece, max_rounds);
 			let mut targets = BTreeMap::<&str, Vec<&Route<'_>>>::new();
 			for &edge in &edges {
@@ -342,6 +334,29 @@ impl Work {
 			.any(|p| p.holder == holder && p.queue_item.as_deref() == Some(item))
 	}
 
+	/// Check an item Run's pass without releasing work before the Goal verdict.
+	pub fn check_queue_pass(
+		&self,
+		doc: &Topology,
+		holder: &str,
+		item: &str,
+		choice: Option<LoopChoice>,
+		max_rounds: u64,
+	) -> Result<(), &'static str> {
+		let pieces: Vec<_> = self
+			.pieces
+			.iter()
+			.filter(|p| p.holder == holder && p.queue_item.as_deref() == Some(item))
+			.collect();
+		if pieces.is_empty() {
+			return Err("No delivered work belongs to this queue item.");
+		}
+		let routes = routes(doc);
+		let edges: Vec<_> = routes.iter().filter(|e| e.from == holder).collect();
+		check_choice(&edges, &pieces, choice, max_rounds)?;
+		Ok(())
+	}
+
 	/// A completed wave leaves the queue along its written pass pairs.
 	pub fn settle_queue(
 		&mut self,
@@ -349,9 +364,10 @@ impl Work {
 		holder: &str,
 		item: &str,
 		manifest: &str,
+		choice: Option<LoopChoice>,
 		max_rounds: u64,
 	) -> Result<PassResult, &'static str> {
-		self.pass_held(doc, holder, manifest, None, max_rounds, Some(item))
+		self.pass_held(doc, holder, manifest, choice, max_rounds, Some(item))
 	}
 
 	/// Bind just the pieces delivered in this Node notice to the source Task.
@@ -517,6 +533,35 @@ impl Route<'_> {
 			piece.rounds.get(key).copied().unwrap_or_default() < back.rounds.unwrap_or(max_rounds)
 		})
 	}
+}
+
+fn can_continue(edges: &[&Route<'_>], piece: &Piece, max_rounds: u64) -> bool {
+	edges
+		.iter()
+		.any(|e| e.controlled() && e.enabled(piece, max_rounds))
+}
+
+fn check_choice(
+	edges: &[&Route<'_>],
+	pieces: &[&Piece],
+	choice: Option<LoopChoice>,
+	max_rounds: u64,
+) -> Result<bool, &'static str> {
+	let controlled = edges.iter().any(|e| e.controlled());
+
+	if controlled && pieces.iter().any(|p| can_continue(edges, p, max_rounds)) {
+		if choice.is_none() {
+			return Err(
+				"This participant closes a loop. Call pass with loop: \"continue\" to go round again or loop: \"break\" to leave it.",
+			);
+		}
+	} else if controlled && choice == Some(LoopChoice::Continue) {
+		return Err("This loop's rounds are used up. Call pass with loop: \"break\" to leave it.");
+	} else if !controlled && choice.is_some() {
+		return Err("loop applies only to a participant that closes a break/continue loop");
+	}
+
+	Ok(controlled)
 }
 
 fn routes(doc: &Topology) -> Vec<Route<'_>> {
