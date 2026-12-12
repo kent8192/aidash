@@ -1151,16 +1151,28 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		.count();
 	assert_eq!(notices, 2);
 	assert_eq!(holder["thread_id"], json!(participant.thread_id));
+	// The guide quotes the notice. Inspect actual deliveries to the Conductor.
+	let host_returns = async || {
+		let prefix = format!(
+			"{}host-return:",
+			aidash_domain::run_input::TEAM_NOTICE_PREFIX
+		);
+		scenario
+			.runtime
+			.store
+			.run_inputs(&TEST_FIXTURE, scenario.run)
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|input| input.idempotency_key.starts_with(&prefix))
+			.map(|input| serde_json::from_str::<Value>(&input.content).unwrap())
+			.collect::<Vec<_>>()
+	};
 	if corrected {
 		assert_eq!(
 			root_tool_result(&participant, "work_return").unwrap()["sent"],
 			true
 		);
-		assert!(!scenario.requests.lock().unwrap().iter().any(|r| {
-			r["messages"]
-				.to_string()
-				.contains("the host returned its last message.")
-		}));
 		let s = &scenario;
 		ticks_until(
 			s,
@@ -1169,6 +1181,7 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		)
 		.await;
 		assert_eq!(run_of(s, id).await.recovery.held_work_notices, 0);
+		assert!(host_returns().await.is_empty());
 		return;
 	}
 	let completion = &holder["completion_message_id"];
@@ -1183,6 +1196,7 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		"{wake}"
 	);
 	if pipeline {
+		assert!(host_returns().await.is_empty());
 		assert_eq!(holder["status"], "FAILED");
 		let reason = holder["outcome_reason"].as_str().unwrap();
 		assert!(
@@ -1200,11 +1214,14 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 	assert_eq!(holder["status"], "COMPLETED");
 	assert!(holder["outcome"].is_null());
 	assert!(!read.to_string().contains("file_read was refused"));
-	assert!(scenario.requests.lock().unwrap().iter().any(|r| {
-		r["messages"]
-			.to_string()
-			.contains("Ended without work_return; the host returned its last message.")
-	}));
+	assert_eq!(
+		host_returns().await,
+		[json!({
+			"returned_by":"host",
+			"completion_message_id":completion,
+			"notice":"Ended without work_return; the host returned its last message."
+		})]
+	);
 	scenario.responses.lock().unwrap().push_front(call(
 		"thread_read",
 		json!({
@@ -1315,6 +1332,10 @@ async fn orphaned_work_with_an_empty_answer_overrides_a_done_declaration(
 	assert_eq!(entry["execution"], "failed", "{read}");
 	let holder = &entry["members"][0];
 	assert_eq!(holder["status"], "FAILED");
+	let id = serde_json::from_value(holder["task_id"].clone()).unwrap();
+	let participant = run_of(&scenario, id).await;
+	let declaration = root_tool_result(&participant, "task_outcome").unwrap();
+	assert_eq!(declaration["outcome"], "done", "{declaration}");
 	assert_eq!(holder["outcome"], "done");
 	assert_eq!(
 		holder["outcome_reason"],

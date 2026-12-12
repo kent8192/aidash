@@ -5964,6 +5964,50 @@ async fn a_woken_shell_can_finish_when_poll_is_not_model_visible(mut fixture: Fi
 }
 
 #[rstest]
+#[case::apply("task_plan_apply")]
+#[case::observe("task_plan_observe")]
+#[tokio::test]
+async fn new_input_keeps_plan_changes_without_running_the_rest_of_the_turn(
+	mut fixture: Fixture,
+	#[case] operation: &str,
+) {
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	respond(
+		&mut fixture.run,
+		vec![
+			call("plan", operation, json!({})),
+			call("stale", "thread_message", json!({"content":"stale"})),
+		],
+	);
+	let changes = json!([{
+		"task_id":Uuid::new_v4(), "status":"COMPLETED",
+		"thread_id":Uuid::new_v4(), "completion_message_id":Uuid::new_v4()
+	}]);
+	fixture.run.state.tool_mut().unwrap().wait_result = Some(json!({
+		"reason":"thread_event","changes":changes,"dropped_changes":2,"open_tasks":0
+	}));
+	fixture.backend.add_input("Please check the transcription.");
+	let observed = fixture.run.observed_input_seq;
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	assert_eq!(fixture.run.observed_input_seq, observed);
+	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
+	let mut results = fixture
+		.run
+		.context
+		.events()
+		.filter_map(|event| match event {
+			ContextEvent::Tool { call, result } => Some((call, result)),
+			_ => None,
+		});
+	let (call, result) = results.next().expect("completed plan wait");
+	assert_eq!(call.id, "plan");
+	assert_eq!(result["changes"], changes);
+	assert_eq!(result["dropped_changes"], 2);
+	assert!(results.next().is_none());
+}
+
+#[rstest]
 #[tokio::test]
 async fn thread_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut fixture: Fixture) {
 	let wait = Scripted::new(
