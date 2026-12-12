@@ -725,7 +725,10 @@ pub(crate) async fn propose(
 	if let Some(prior) = state.proposals.iter().find(|proposal| proposal.id == id) {
 		return Ok(json!({"proposal":id,"status":prior.status}));
 	}
-	let change: Change = serde_json::from_value(change)?;
+	let change = match topology::task_plan::decode_change(&serde_json::to_string(&change)?) {
+		Ok(change) => change,
+		Err(violation) => return Ok(json!({"status":"refused","violations":[violation]})),
+	};
 	if change.revision != state.plan.revision {
 		return Err(Error::Conflict("The Task Plan revision changed.".into()));
 	}

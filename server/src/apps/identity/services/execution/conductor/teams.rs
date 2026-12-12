@@ -1474,6 +1474,9 @@ pub(super) async fn participate(
 			text,
 		)
 		.await?;
+		if review["status"] == "refused" {
+			return Ok(review);
+		}
 		if review["status"] == "reviewing" {
 			deliver_local(
 				access,

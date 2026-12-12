@@ -238,7 +238,13 @@ export type EditRequest = {
 export const sendRequest = (id: string, request: EditRequest, key: string) =>
   apiFetch<{
     message_id: string;
-    plan_review?: { status: string; reviewing?: string };
+    plan_review?:
+      | { status: "draft"; reviewing?: string }
+      | {
+          status: "refused";
+          violations: { code: string; path: string; message: string }[];
+        }
+      | { status: "reviewing" | "withdrawn" | "adopted" | "rejected" };
   }>(base(id) + "/requests", {
     method: "POST",
     headers: { "Content-Type": "application/json", "Idempotency-Key": key },
