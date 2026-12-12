@@ -364,6 +364,7 @@ async fn stored(
 			cpu: 0,
 			cpu_millis: None,
 			task_capacity: None,
+			task_reservation: Default::default(),
 			memory_bytes: 0,
 			capacity_bytes: 0,
 			docker_enabled: false,

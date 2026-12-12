@@ -29,6 +29,20 @@ struct CapacitySample {
 	max_crashes_last_hour: u64,
 	sampled: u64,
 	over_memory: u64,
+	#[serde(default)]
+	orphans_deleted: u64,
+}
+
+impl CapacitySample {
+	fn record_orphans(&self, previous: &mut u64) {
+		// The Runner reports a process total. A decrease starts a new series.
+		let delta = self
+			.orphans_deleted
+			.checked_sub(*previous)
+			.unwrap_or(self.orphans_deleted);
+		metrics::counter!("aidash_task_pod_orphans_deleted_total").increment(delta);
+		*previous = self.orphans_deleted;
+	}
 }
 
 async fn sample_runner(runner: Option<aidash_integrations::runner::RunnerHttp>) {
@@ -36,6 +50,7 @@ async fn sample_runner(runner: Option<aidash_integrations::runner::RunnerHttp>) 
 	let Some(runner) = runner else {
 		return std::future::pending::<()>().await;
 	};
+	let mut previous_orphans = 0;
 	let mut tick = tokio::time::interval(Duration::from_secs(15));
 	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 	loop {
@@ -50,6 +65,7 @@ async fn sample_runner(runner: Option<aidash_integrations::runner::RunnerHttp>) 
 			continue;
 		};
 		metrics::gauge!("aidash_runner_capacity_sample_available").set(1.0);
+		sample.record_orphans(&mut previous_orphans);
 		for reason in [
 			"volume_mount_failed",
 			"volume_attach_failed",
@@ -167,5 +183,37 @@ pub async fn run(
 			_ = &mut sampling => return Ok(()),
 			_ = stopping.recv() => return Ok(()),
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use metrics_exporter_prometheus::PrometheusBuilder;
+
+	#[test]
+	fn orphan_counter_survives_duplicate_samples_and_runner_restart() {
+		let recorder = PrometheusBuilder::new().build_recorder();
+		let mut previous = 0;
+		metrics::with_local_recorder(&recorder, || {
+			for total in [None, Some(3), Some(3), Some(5), Some(1)] {
+				let mut sample = serde_json::json!({
+					"unavailable": {}, "oldest_seconds": {}, "crashes_last_hour": {},
+					"max_crashes_last_hour": 0, "sampled": 0, "over_memory": 0
+				});
+				if let Some(total) = total {
+					sample["orphans_deleted"] = total.into();
+				}
+				let sample: CapacitySample = serde_json::from_value(sample).unwrap();
+				sample.record_orphans(&mut previous);
+			}
+		});
+		assert!(
+			recorder
+				.handle()
+				.render()
+				.lines()
+				.any(|line| line == "aidash_task_pod_orphans_deleted_total 6")
+		);
 	}
 }

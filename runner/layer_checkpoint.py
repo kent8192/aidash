@@ -414,6 +414,25 @@ def _offline_operation(controller, backend, action, ident, request):
     return json.loads(result.stdout)
 
 
+def never_bound(backend, claim):
+    """A Pending first consumer has no local upper to archive."""
+    meta = claim.get('metadata') or {}
+    labels = meta.get('labels') or {}
+    binding = backend.binding
+    if (claim.get('status', {}).get('phase') != 'Pending'
+            or claim.get('spec', {}).get('volumeName')
+            or meta.get('deletionTimestamp')
+            or 'pv.kubernetes.io/bind-completed' in (meta.get('annotations') or {})
+            or labels.get('aidash.run/task-layer') != binding['layer_id']
+            or labels.get('aidash.run/scratch-space') != binding['scratch_space_id']):
+        return False
+    for path in backend.root.parent.glob('task-*/execution-v2-spaces/*.json'):
+        state = json.loads(path.read_bytes())
+        if state.get('volume') or state.get('guard') or state.get('admitted_pod_uid'):
+            return False
+    return True
+
+
 def checkpoint(controller, route, request):
     from control import scratch_resource_name
     from runner_journal import save, sync_directory
@@ -459,6 +478,9 @@ def checkpoint(controller, route, request):
         return json.loads(marker.read_bytes())
     claim = controller._get('pvc', controller.config['claim_name'])
     if not claim or not claim.get('spec', {}).get('volumeName'):
+        if claim and request.get('snapshot') is not True and never_bound(backend, claim):
+            # Leave WaitForFirstConsumer intact for the next Pod to bind.
+            return {'local': False}
         raise ValueError('Task Layer volume unavailable')
     if request.get('snapshot') is not True and not local_disk(controller, claim):
         return {'local': False}

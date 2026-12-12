@@ -469,6 +469,7 @@ async fn prune_reports_a_missing_layer_volume_as_already_gone() {
 		},
 		scratch_space_id: uuid::Uuid::nil(),
 		layer_id: uuid::Uuid::nil(),
+		reservation: None,
 		base_manifest: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e4c7a1c11a0a5f2a7a8f7c9".into(),
 		patch: None,
 		inherited: None,

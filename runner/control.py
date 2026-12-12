@@ -1107,6 +1107,27 @@ class Runner(AllocationJournal):
                           memory_bytes=settings['memory_bytes'], capacity_bytes=settings['capacity_bytes'],
                           **fields)
 
+    def guard_pod_usage(self, pod, container_name, container_id, epoch):
+        """Read the Pod cgroup counters through the node guard (D3).
+
+        The reservation controller calls this every 10 s for a live Task Pod, so
+        it carries no profile fields: ``v2_usage`` only proves the Sentry binding
+        and reads the host cgroup.
+        """
+        name = pod['metadata']['name']
+        if not re.fullmatch(r'scratch-[0-9a-f]{48}', name):
+            raise ValueError('invalid Scratch Space Pod name')
+        area = str(uuid.UUID(hex=name[8:40]))
+        entries = pod['spec']['initContainers'] if container_name == 'helpers' else pod['spec']['containers']
+        image = next(item['image'] for item in entries if item['name'] == container_name)
+        if image != self.execution_pods.config['helper_image']:
+            raise ValueError('Execution Pod helper image differs from the verified image')
+        record = {'operation_id': area, 'area_id': area, 'pod_uid': pod['metadata']['uid'],
+                  'container_id': container_id, 'epoch': epoch, 'image': image,
+                  'cluster_node': pod['spec']['nodeName']}
+        return self.guard(record, 'v2_usage', protocol='aidash-runner/2', pod_name=name,
+                          container_name=container_name)
+
     def terminate_execution_pod(self, guard):
         name = guard['pod_name']
         if not re.fullmatch(r'scratch-[0-9a-f]{48}', name):
@@ -1895,6 +1916,8 @@ class Handler(BaseHTTPRequestHandler):
             batch = json.loads(self.rfile.read(size))
             for row in batch['pods']:
                 runner.task_pods.confirm((identity(row['pod_id']), row['generation']), batch['expires_at'])
+            for row in batch.get('retire', []):
+                runner.task_pods.retire(identity(row['pod_id']), row['generation'])
             return {'confirmed': True}
         if self.command == 'POST' and path == '/v3/task-pool/reconcile':
             size = int(self.headers.get('Content-Length', '0'))
