@@ -766,7 +766,13 @@ pub async fn seed(
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
 		.chain(preinstalled_entries(validation, node)?)
 		.collect();
-	for entry in dependencies_first(entries, node) {
+	let install = dependencies_first(entries, node)
+		.into_iter()
+		.map(|entry| (entry, true));
+	let pinned_only = legacy_agent_discovery_entries(validation, node)?
+		.into_iter()
+		.map(|entry| (entry, false));
+	for (entry, install_if_missing) in install.chain(pinned_only) {
 		// Keep the historical declaration resolvable, and wait for official
 		// documentation before installing this experimental provider tool.
 		if matches!(
@@ -780,23 +786,22 @@ pub async fn seed(
 		// Restart may precede recovery of a prepared transaction. Even an
 		// INSERT that does nothing takes Registry's statement-level write guard.
 		match scope.definition(&entry.id, &entry.version).await {
-			Ok(saved) if saved == entry => continue,
+			Ok(saved) if saved == entry => {}
 			Ok(_) => {
-				// The running build owns its system declarations (ADR 0202). An
-				// older build, a newer build or an edit without a version bump
-				// left other bytes behind; this build's bytes replace them.
 				tracing::warn!(
 					id = %entry.id,
 					version = %entry.version,
 					"system declaration differs from this build; overwriting it with the build's bytes"
 				);
 				scope.replace_system_definition(&entry).await?;
-				continue;
 			}
-			Err(crate::Error::NotFound(_)) => {}
+			Err(crate::Error::NotFound(_)) => {
+				if install_if_missing {
+					scope.insert_definition(&entry).await?;
+				}
+			}
 			Err(error) => return Err(error),
 		}
-		scope.insert_definition(&entry).await?;
 	}
 	Ok(())
 }
