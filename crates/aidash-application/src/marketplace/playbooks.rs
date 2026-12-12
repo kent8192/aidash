@@ -142,41 +142,75 @@ pub fn agent_ids(config: &Value) -> BTreeSet<String> {
 
 /// The exact Agent versions a Playbook's publication depends on. A seat
 /// without a version resolves to the newest version in the publisher's
-/// Registry; one whose Agent the Registry does not hold is left out, so the
-/// publication check names its seat instead of inventing a reference.
-pub async fn seat_dependencies(
+/// Registry. Refuse unresolved seats before walking the dependency graph.
+async fn freeze_seats(
 	scope: &mut dyn DefinitionScope,
-	playbook: &Playbook,
-) -> Result<Vec<EntityRef>> {
-	let mut references = Vec::new();
+	entry: &Entry,
+) -> Result<(Entry, Vec<EntityRef>)> {
+	let mut frozen = entry.clone();
+	let mut missing = Vec::new();
 	let mut seen = BTreeSet::new();
-	for agent in seat_agents(playbook) {
-		let version = match agent.version {
-			Some(version) => version,
-			None => match scope.newest_version(&agent.id, "agent").await? {
-				Some(version) => version,
-				None => continue,
-			},
-		};
-		let reference = EntityRef {
-			id: agent.id,
-			version,
-		};
-		if system::builtin_reference(&reference) {
-			continue;
-		}
-		// A recommendation the publisher's Registry does not hold is no
-		// dependency: the publication check names its seat instead.
-		match scope.catalog(&reference, "registry.read").await {
-			Ok(_) => {}
-			Err(Error::Forbidden | Error::NotFound(_)) => continue,
-			Err(error) => return Err(error),
-		}
-		if seen.insert((reference.id.clone(), reference.version.clone())) {
-			references.push(reference);
+	let mut references = Vec::new();
+	for task in frozen.config["tasks"]
+		.as_array_mut()
+		.ok_or(Error::Forbidden)?
+	{
+		let task_id = task["id"].as_str().ok_or(Error::Forbidden)?.to_owned();
+		for seat in task["topology"]["participants"]
+			.as_array_mut()
+			.ok_or(Error::Forbidden)?
+		{
+			if seat["kind"] != "agent" {
+				continue;
+			}
+			let Some(recommendation) = seat["ref"].as_str() else {
+				continue;
+			};
+			let (id, version) = split(recommendation);
+			if is_built_in_agent(id) {
+				continue;
+			}
+			let version = match version {
+				Some(version) => Some(version.to_owned()),
+				None => scope.newest_version(id, "agent").await?,
+			};
+			let reference = EntityRef {
+				id: id.into(),
+				version: version.unwrap_or_default(),
+			};
+			let available = if reference.version.is_empty() {
+				false
+			} else {
+				match scope.catalog(&reference, "registry.read").await {
+					Ok(agent) => {
+						agent.kind == "agent"
+							&& agent.id == reference.id
+							&& agent.version == reference.version
+					}
+					Err(Error::Forbidden | Error::NotFound(_)) => false,
+					Err(error) => return Err(error),
+				}
+			};
+			if !available {
+				let seat_id = seat["id"].as_str().ok_or(Error::Forbidden)?;
+				missing.push(Violation::new(
+					aidash_domain::topology::Rule::NamedEntities,
+					"missing_agent_dependency",
+					format!("/tasks/{task_id}/topology/participants/{seat_id}/ref"),
+					"Recommend an available listed Agent.",
+				));
+				continue;
+			}
+			seat["ref"] = Value::String(format!("{}@{}", reference.id, reference.version));
+			if seen.insert((reference.id.clone(), reference.version.clone())) {
+				references.push(reference);
+			}
 		}
 	}
-	Ok(references)
+	if !missing.is_empty() {
+		return Err(refusal(missing));
+	}
+	Ok((frozen, references))
 }
 
 pub(super) fn confirm(
@@ -204,7 +238,7 @@ pub(crate) async fn prepare(
 	shown: Option<&str>,
 	confirmation: Confirmation,
 	node: &str,
-) -> Result<Vec<Dependency>> {
+) -> Result<(Entry, Vec<Dependency>)> {
 	if entry.kind != KIND {
 		return Err(Error::Invalid(
 			"only a Playbook publishes a document digest".into(),
@@ -226,8 +260,9 @@ pub(crate) async fn prepare(
 			playbook.publication_violations(is_built_in_agent, &declared),
 		));
 	}
-	let requested = seat_dependencies(scope, &playbook).await?;
-	let graph = definitions::publication_graph(scope, entry, &requested, node).await?;
+	let (frozen, requested) = freeze_seats(scope, entry).await?;
+	let playbook = document(&frozen, None)?;
+	let graph = definitions::publication_graph(scope, &frozen, &requested, node).await?;
 	// Only a seat's Agent that is itself a Listing is a declared dependency.
 	let declared: Vec<EntityRef> = requested
 		.iter()
@@ -242,7 +277,7 @@ pub(crate) async fn prepare(
 	if !violations.is_empty() {
 		return Err(refusal(violations));
 	}
-	Ok(graph)
+	Ok((frozen, graph))
 }
 
 /// The document a Playbook publication hashed, for a publication preview to

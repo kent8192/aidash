@@ -131,14 +131,9 @@ impl<Events: Send> DefinitionScope for NativeDefinitions<'_, Events> {
 			&Query::select()
 				.column(Alias::new("version"))
 				.from(Alias::new("registry"))
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(tenant=current_setting('aidash.tenant', true) AND id=? AND kind=?)"
-						.to_owned(),
-					vec![
-						Expr::value(id.to_owned()).into(),
-						Expr::value(kind.to_owned()).into(),
-					],
-				))
+				.and_where(Expr::col("tenant").eq(Expr::value(&self.access.identity.tenant)))
+				.and_where(Expr::col("id").eq(Expr::value(id.to_owned())))
+				.and_where(Expr::col("kind").eq(Expr::value(kind.to_owned())))
 				.to_string(PostgresQueryBuilder),
 		)
 		.scalar_all(&mut **self.access.tx)

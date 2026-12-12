@@ -447,7 +447,7 @@ async fn a_listed_seat_agent_is_a_dependency_at_the_publishers_version() {
 	list(&mut scope, &theme, "theme-package");
 	let entry = document(&mut scope, two_tasks());
 	// Act
-	let graph = prepare(
+	let (_, graph) = prepare(
 		&mut scope,
 		&entry,
 		Some(&digest(&entry)),
@@ -534,7 +534,7 @@ async fn a_built_in_an_external_agent_and_an_open_seat_add_no_dependency() {
 	);
 	let entry = document(&mut scope, value);
 	// Act
-	let graph = prepare(
+	let (_, graph) = prepare(
 		&mut scope,
 		&entry,
 		Some(&digest(&entry)),

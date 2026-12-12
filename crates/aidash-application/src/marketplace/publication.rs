@@ -129,7 +129,7 @@ async fn prepared(
 	} else {
 		// A Playbook's dependencies are its seats' recommended Agents, resolved
 		// against this Registry; the request declares none (contract section 6).
-		let deps = if stored.kind == aidash_domain::playbook::KIND {
+		let (entity, deps) = if stored.kind == aidash_domain::playbook::KIND {
 			if !input.dependencies.is_empty() {
 				return Err(Error::Invalid(
 					"a Playbook takes its dependencies from the Agents its seats recommend".into(),
@@ -137,13 +137,16 @@ async fn prepared(
 			}
 			playbooks::prepare(scope, &stored, None, playbooks::Confirmation::Preview, node).await?
 		} else {
-			definitions::publication_graph(scope, &stored, &input.dependencies, node).await?
+			(
+				stored.clone(),
+				definitions::publication_graph(scope, &stored, &input.dependencies, node).await?,
+			)
 		};
 		// The Tenant Secret the tool names is a slot its installer fills (ADR 0051).
 		let secrets = aidash_domain::tenant_secrets::definition_secret(&stored)
 			.into_iter()
 			.collect();
-		(stored.clone(), secrets, BTreeSet::new(), deps)
+		(entity, secrets, BTreeSet::new(), deps)
 	};
 	if entity.kind == aidash_domain::playbook::KIND {
 		playbooks::confirm(&entity, input.document_digest.as_deref(), confirmation)?;

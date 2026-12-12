@@ -375,7 +375,7 @@ pub async fn resolve(
 		let target = if let Some(binding) = submitted.iter().find(|b| b.source == dep.reference) {
 			binding.target.clone()
 		} else if let Some(package) = &dep.package
-			&& is_direct(&dep.reference)
+			&& (is_direct(&dep.reference) || source.kind == aidash_domain::playbook::KIND)
 		{
 			let id = installation_id(scope.tenant(), package);
 			let installed = scope.installation(&id).await?;

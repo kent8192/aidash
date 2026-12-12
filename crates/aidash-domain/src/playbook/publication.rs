@@ -1,7 +1,7 @@
 //! The rules contract section 6 adds to the document rules before a Playbook
 //! may be published.
-use super::team::reference_id;
 use super::{Playbook, SeatKind};
+use crate::marketplace::definitions::reference_parts;
 use crate::registry::EntityRef;
 use crate::topology::{Rule, Violation};
 
@@ -43,8 +43,10 @@ pub(super) fn violations(
 			let Some(reference) = &seat.r#ref else {
 				continue;
 			};
-			let id = reference_id(reference);
-			let declared = dependencies.iter().any(|dependency| dependency.id == id);
+			let (id, version) = reference_parts(reference);
+			let declared = dependencies.iter().any(|dependency| {
+				dependency.id == id && version.is_none_or(|v| dependency.version == v)
+			});
 			if !built_in(id) && !declared {
 				out.push(Violation::new(
 					Rule::NamedEntities,
