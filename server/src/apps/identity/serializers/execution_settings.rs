@@ -53,11 +53,51 @@ pub struct TenantExecutionSettingsUpdate {
 	/// Omit to keep the stored ceiling. The Conductor never writes this.
 	#[serde(default)]
 	pub topology_max_rounds: Option<u32>,
-	/// Replace the Tenant override. An empty object uses the Deployment settings.
-	pub task_pod: Option<PodCapacityOverride>,
+	/// Replace the Tenant capacity override. If any reservation field is
+	/// supplied, also replace the reservation override. Use nulls to reset it.
+	#[schemars(with = "Option<PodCapacityOverride>")]
+	pub task_pod: Option<TaskPodOverrideUpdate>,
 	/// Omit to retain the current list. Supply an empty list to enable all tools.
 	pub disabled_preinstalled_tools: Option<Vec<String>>,
 	pub expected_revision: i64,
+}
+
+#[derive(Debug)]
+pub struct TaskPodOverrideUpdate {
+	values: PodCapacityOverride,
+	replaces_reservation: bool,
+}
+
+impl<'de> Deserialize<'de> for TaskPodOverrideUpdate {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = serde_json::Value::deserialize(deserializer)?;
+		let replaces_reservation = [
+			"start_cpu_millis",
+			"floor_cpu_millis",
+			"start_memory_bytes",
+			"floor_memory_bytes",
+		]
+		.iter()
+		.any(|field| value.get(*field).is_some());
+		let values = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+		Ok(Self {
+			values,
+			replaces_reservation,
+		})
+	}
+}
+
+impl TaskPodOverrideUpdate {
+	pub(crate) fn apply(self, previous: PodCapacityOverride) -> PodCapacityOverride {
+		let mut values = self.values;
+		if !self.replaces_reservation {
+			values.start_cpu_millis = previous.start_cpu_millis;
+			values.floor_cpu_millis = previous.floor_cpu_millis;
+			values.start_memory_bytes = previous.start_memory_bytes;
+			values.floor_memory_bytes = previous.floor_memory_bytes;
+		}
+		values
+	}
 }
 
 impl TenantExecutionSettings {

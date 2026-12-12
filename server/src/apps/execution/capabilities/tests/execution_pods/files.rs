@@ -5,10 +5,33 @@
 //! (#1176).
 use super::*;
 
+const LEASE_CONFIRMATIONS: &str = "/v3/task-pods/leases/confirm";
+
+async fn wait_for_confirmation(p: &Pod, placement: &Value, field: &str, after: usize) {
+	let fence = json!({"pod_id": placement["pod_id"], "generation": placement["pod_generation"]});
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+	loop {
+		let batches = p.runner.bodies(LEASE_CONFIRMATIONS);
+		if batches.iter().skip(after).any(|batch| {
+			batch[field]
+				.as_array()
+				.is_some_and(|rows| rows.contains(&fence))
+		}) {
+			return;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"Runner never received {field} for {fence}. Lease batches: {batches:?}"
+		);
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	}
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn file_read_opens_the_path_returned_by_drive_copy_in_the_same_run(#[future] pod: Pod) {
 	let p = pod.await;
+	let worker = CapabilityWorker::start(&p);
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let bytes = b"Chapter one";
 	let upload = common::tus_upload(&p.app, &p.token, "book.txt", "text/plain", bytes).await;
@@ -51,6 +74,7 @@ async fn file_read_opens_the_path_returned_by_drive_copy_in_the_same_run(#[futur
 		aidash_server::capabilities::objects::digest(bytes)
 	);
 	assert_eq!(read["read"]["source"], "own_task_layer");
+	worker.stop().await;
 	p.close().await;
 }
 
@@ -58,7 +82,9 @@ async fn file_read_opens_the_path_returned_by_drive_copy_in_the_same_run(#[futur
 #[tokio::test]
 async fn scratch_file_tools_read_and_search_through_the_runner(#[future] pod: Pod) {
 	// A write places the Task Layer that the model reads and searches.
+	use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	let p = pod.await;
+	let worker = CapabilityWorker::start(&p);
 	let run = p.admit().await;
 	let (status, patched) = p
 		.post(
@@ -72,6 +98,30 @@ async fn scratch_file_tools_read_and_search_through_the_runner(#[future] pod: Po
 	assert_eq!(status, 200, "{patched}");
 	assert_eq!(patched["changed"], json!(["notes/a.txt", "notes/b.txt"]));
 	let space = p.scratch_space(&run).await;
+	let initial = p.runner.bodies("/v2/files/patch").pop().unwrap();
+	let placed = &initial["placement"];
+	assert_eq!(placed["task_id"], run.task_id.to_string());
+	wait_for_confirmation(&p, placed, "pods", 0).await;
+
+	// Lose the writer after its patch. The old generation must retire before
+	// the Run can read the retained Layer from a replacement Pod.
+	let generation = placed["pod_generation"].as_i64().unwrap();
+	let expired = aidash_server::database::native::query(
+		&Query::update()
+			.table("execution_task_pods")
+			.value(
+				"lease_expires_at",
+				chrono::Utc::now() - chrono::Duration::seconds(1),
+			)
+			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.and_where(Expr::col("generation").eq(generation))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(p.f.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	assert_eq!(expired.rows_affected(), 1);
+	wait_for_confirmation(&p, placed, "retire", 0).await;
 	p.runner.script([
 		call("file_read", json!({"path":"notes/a.txt","max_bytes":8})),
 		call(
@@ -122,7 +172,12 @@ async fn scratch_file_tools_read_and_search_through_the_runner(#[future] pod: Po
 	);
 	// The transport includes three bytes for a UTF-8 boundary; the result above stays at eight.
 	assert_eq!(reads[0]["limit"], 11);
+	let replacement = &reads.last().unwrap()["placement"];
+	assert_eq!(replacement["layer_id"], placed["layer_id"]);
+	assert!(replacement["pod_generation"].as_i64().unwrap() > generation);
+	wait_for_confirmation(&p, replacement, "pods", 0).await;
 	assert_eq!(p.runner.calls("/v2/commands/submit"), 0);
+	worker.stop().await;
 	p.close().await;
 }
 
@@ -155,13 +210,12 @@ async fn a_patch_changes_the_scratch_space_through_the_runner(#[future] pod: Pod
 		.await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed["changed"], patched["changed"]);
+	assert_eq!(p.runner.lock().applied_patches, 1);
+	let apply_count =
+		|requests: &[Value]| requests.iter().filter(|body| body["apply"] == true).count();
 	assert_eq!(
-		p.runner
-			.bodies("/v2/files/patch")
-			.iter()
-			.filter(|body| body["apply"] == true)
-			.count(),
-		1
+		apply_count(&p.runner.bodies("/v2/files/patch")),
+		apply_count(&patches)
 	);
 	p.close().await;
 }
@@ -401,6 +455,18 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			}
 		}
 		assert_eq!(p.runner.lock().files[&path], bytes);
+		let hub_id = hub_run.to_string();
+		let write = p
+			.runner
+			.bodies("/v2/files/write")
+			.into_iter()
+			.rev()
+			.find(|body| body["path"] == path && body["run_id"] == hub_id)
+			.expect("the hub imported its own attachment");
+		// The second import may reuse the first generation. Require a new
+		// confirmation for each write, even if both share the same fence.
+		let before = p.runner.calls(LEASE_CONFIRMATIONS);
+		wait_for_confirmation(&p, &write["placement"], "pods", before).await;
 	}
 	let commands = p.runner.bodies("/v2/commands/submit");
 	let [command] = commands.as_slice() else {

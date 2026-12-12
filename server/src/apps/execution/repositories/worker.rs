@@ -269,6 +269,21 @@ impl WorkerStep for Step {
 		Ok(())
 	}
 	async fn invoke(&mut self, token: Uuid) -> Result<()> {
+		if self.run.phase() == aidash_domain::RunPhase::ToolCall
+			&& self.run.is_local(self.federation.store.deployment.as_str())
+			&& let Some(tenant) = self.tenant.as_deref()
+		{
+			let scope = TenancyScope::tenant(tenant).map_err(NativeError::from)?;
+			let mut tx = self.federation.store.pool.begin(&scope).await?;
+			let reason =
+				super::task_pods::waits::returned_reason(&mut tx, self.run.task_id).await?;
+			tx.commit().await?;
+			if let Some(reason) = reason {
+				return Err(Error::Conflict(format!(
+					"TASK_CAPACITY_EXHAUSTED: {reason}"
+				)));
+			}
+		}
 		self.open_stint(token).await?;
 		let environment = crate::bootstrap::execution_environment(
 			&self.federation,
@@ -466,6 +481,9 @@ const MEMORY: &str = "Native memory";
 pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 	match error {
 		NativeError::QueueLimit => ExecutionFailure::QueueLimit,
+		NativeError::Conflict(message) if message.starts_with("TASK_CAPACITY_EXHAUSTED:") => {
+			ExecutionFailure::TaskPodCapacityExhausted(message.clone())
+		}
 		NativeError::TaskPodCapacityPending(pending) => {
 			ExecutionFailure::TaskPodCapacityPending(pending.clone())
 		}

@@ -102,18 +102,18 @@ pub(crate) async fn mark_work_queue_item(
 	Ok(())
 }
 
-/// Whether `task` belongs to a Work Queue item's Task tree.
-pub(crate) async fn task_is_queue_item(executor: impl Executor, task: Uuid) -> Result<bool> {
-	let found: Vec<Present> = rows(
-		executor,
-		Query::select()
-			.expr_as(Expr::value(1_i64), Alias::new("present"))
-			.from(Alias::new("tasks"))
+/// The Task that owns this Work Queue item, for it and its descendants.
+pub(crate) async fn queue_item_root(tx: &mut Transaction, task: Uuid) -> Result<Option<Uuid>> {
+	crate::database::native::query_scalar(
+		&Query::select()
+			.column("work_queue_item_task_id")
+			.from("tasks")
 			.and_where(Expr::col("id").eq(Expr::value(task)))
-			.and_where(Expr::col("work_queue_item_task_id").is_not_null()),
+			.and_where(Expr::col("work_queue_item_task_id").is_not_null())
+			.to_string(PostgresQueryBuilder),
 	)
-	.await?;
-	Ok(!found.is_empty())
+	.scalar_optional(tx)
+	.await
 }
 
 /// Whether the Run's Task belongs to a Work Queue item's Task tree.
@@ -207,7 +207,8 @@ fn in_trees(
 ///   among those recorded since `since` minus ten seconds and those whose
 ///   `Retry-After` has not ended.
 /// - `capacity_waiting` is true while any item Task has a row in
-///   `execution_task_capacity_waits`.
+///   `execution_task_capacity_waits` for a capacity reason. A return or
+///   placement backoff holds no new queue work (#1503 decisions 11 and 12).
 /// - `scheduling_delayed` is true for an item Run in `READY`, `THINKING` or
 ///   `TOOL_CALL`, not paused, no live lease, last written over 10 s ago, and
 ///   without a recovery retry still ahead. Waiting Runs are not counted: their
@@ -282,6 +283,7 @@ pub(crate) async fn queue_signals(
 				.add(Expr::col(("t", "tenant")).equals(("a", "tenant"))),
 		)
 		.and_where(Expr::col(("a", "tenant")).eq(Expr::value(tenant.to_owned())))
+		.and_where(Expr::col(("a", "kind")).is_not_in(["returned", "backoff"]))
 		.and_where(
 			Expr::col(("t", "work_queue_item_task_id"))
 				.is_in(item_task_ids.iter().copied().map(Expr::value)),

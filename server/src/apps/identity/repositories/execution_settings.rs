@@ -182,7 +182,10 @@ pub(crate) async fn set(
 	let retention_days = update
 		.archived_thread_retention_days
 		.unwrap_or(stored.archived_thread_retention_days);
-	let task_pod = update.task_pod.unwrap_or(stored.task_pod);
+	let task_pod = match update.task_pod {
+		Some(update) => update.apply(stored.task_pod),
+		None => stored.task_pod,
+	};
 	policy.check_override(tenant, &task_pod)?;
 	if !(1..=365).contains(&retention_days) {
 		return Err(Error::Invalid(
