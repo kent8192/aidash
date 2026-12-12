@@ -644,6 +644,29 @@ pub(crate) async fn place(
 	Ok(Some(to_binding(&p, &layer, version)?))
 }
 
+/// Fence a Pod that never finished provisioning. The caller holds the
+/// Space lock. The old generation stays charged until the Runner confirms
+/// retirement or its lost budget window expires.
+pub(super) async fn retire_provisioning(
+	tx: &mut crate::database::native::Transaction,
+	space: Uuid,
+	task: Uuid,
+) -> Result<()> {
+	if let Some(mut pod) = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.filter(TaskPod::field_task_id().eq(Some(task)))
+		.filter(TaskPod::field_state().eq("provisioning".to_owned()))
+		.select_for_update()
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	{
+		end_incarnation(&mut **tx, &mut pod, "lost").await?;
+	}
+	Ok(())
+}
+
 async fn end_incarnation(
 	tx: &mut dyn TransactionExecutor,
 	pod: &mut TaskPod,
@@ -948,20 +971,31 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 	lock_pod_spaces(&mut *tx, &reported).await?;
 	batch.pods.sort_by_key(|p| p.pod_id);
 	let mut confirmed = Vec::new();
+	let mut retire = Vec::new();
 	for row in &batch.pods {
 		if renew(&mut tx, row, at).await? {
 			confirmed.push(serde_json::json!({"pod_id":row.pod_id,"generation":row.generation}));
+		} else if !row.gone
+			&& row.ended.is_none()
+			&& reported.iter().any(|pod| {
+				pod.id == row.pod_id && pod.task_id.is_some() && pod.generation > row.generation
+			}) {
+			// Replay the fence on each live report, even after the Work Queue
+			// consumed its return marker or a confirmation was lost.
+			retire.push(serde_json::json!({"pod_id":row.pod_id,"generation":row.generation}));
 		}
 	}
 	tx.commit().await?;
-	if !confirmed.is_empty() {
+	if !confirmed.is_empty() || !retire.is_empty() {
 		crate::bootstrap::operation_runner(store)?
 			.request(
 				"POST",
 				"/v3/task-pods/leases/confirm",
-				Some(
-					&serde_json::json!({"expires_at":(at+LEASE_DURATION).timestamp(),"pods":confirmed}),
-				),
+				Some(&serde_json::json!({
+					"expires_at": (at + LEASE_DURATION).timestamp(),
+					"pods": confirmed,
+					"retire": retire,
+				})),
 			)
 			.await?;
 	}

@@ -101,9 +101,8 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.create_thread(&scope, "alice", "Pod placement")
 		.await
 		.unwrap();
-	let first_task = final_completion::running(&store, &scope, thread.id, None)
-		.await
-		.id;
+	let mut task = final_completion::running(&store, &scope, thread.id, None).await;
+	let first_task = task.id;
 	let allocate = async |task| {
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();
 		let allocation = place(&store, &mut tx, "acme", space, task, &settings)
@@ -231,12 +230,25 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
+	// Cancellation before the capacity deadline also fences a Pending Pod.
+	{
+		let mut tx = store.control_pool.begin(&scope).await.unwrap();
+		task.status = aidash_domain::TaskStatus::Cancelled;
+		stint::park_pending(&mut tx, &task).await.unwrap();
+		let stale = Renewal {
+			pod_id: resumed.fence.pod_id,
+			generation: 2,
+			..Default::default()
+		};
+		assert!(!renew(&mut tx, &stale, Utc::now()).await.unwrap());
+		tx.rollback().await.unwrap();
+	}
 	// A Pending queue item must give its slot to the next child after the
 	// deadline, even if the Runner keeps sending its original renewal.
 	{
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();
 		let mut pending = Renewal {
-			pod_id: a.fence.pod_id,
+			pod_id: resumed.fence.pod_id,
 			generation: 2,
 			capacity: Some(PodCapacityReport::Unschedulable),
 			..Default::default()

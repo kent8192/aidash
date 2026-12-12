@@ -651,6 +651,12 @@ pub(crate) async fn capacity_wait(
 		.unwrap_or_default();
 	let limit = policy.task_pods.capacity_wait();
 	if waited >= limit {
+		// Only a placed Task can be stuck provisioning. A cluster storage
+		// refusal happens before placement and does not take the Space lock.
+		if kind == WaitKind::Budget {
+			crate::apps::execution::repositories::task_pods::retire_provisioning(tx, space, task)
+				.await?;
+		}
 		// A Work Queue item gets the same deadline as a single Task (#1503
 		// decision 11). Its Task is released to the queue as "capacity": the
 		// completion that follows takes the marker and neither counts an
