@@ -5117,6 +5117,54 @@ class PurgeSafetyTest(unittest.TestCase):
             self.assertEqual(error.exception.code, 'purge_unsupported')
             self.assertFalse(any(call[0] == 'delete' for call in backend.calls))
 
+    def test_task_layer_release_retries_while_claim_or_original_volume_is_live(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from execution_pod import ExecutionPodController, ExecutionPodError
+
+        claim = 'task-layer-test'
+        resources = {
+            ('pvc', claim): {'metadata': {'uid': 'claim-uid'}, 'spec': {'volumeName': 'volume-1'}},
+            ('pv', 'volume-1'): {
+                'metadata': {'uid': 'pv-uid', 'finalizers': ['kubernetes.io/pv-controller']},
+                'spec': {'persistentVolumeReclaimPolicy': 'Delete', 'claimRef': {'uid': 'claim-uid'}},
+            },
+        }
+
+        def kube(args, **kwargs):
+            if args[0] == 'get':
+                item = resources.get(tuple(args[1:3]))
+                return SimpleNamespace(stdout=json.dumps(item).encode() if item else b'')
+            if args[:3] == ['delete', 'pvc', claim] and ('pvc', claim) in resources:
+                # A checkpoint reader holds the mount past the kubectl timeout.
+                if '--wait=false' not in args:
+                    raise TimeoutError('claim deletion blocked by a reader')
+                resources['pvc', claim]['metadata']['deletionTimestamp'] = '2026-12-12T07:46:33Z'
+            return SimpleNamespace(stdout=b'')
+
+        with tempfile.TemporaryDirectory() as directory:
+            backend = SimpleNamespace(root=Path(directory), kube=kube)
+            config = {'claim_name': claim}
+            controller = ExecutionPodController(backend, config, admitted=True)
+            controller.touch_space('scratch')
+            with self.assertRaises(ExecutionPodError) as pending:
+                controller.delete('scratch')
+            self.assertEqual(pending.exception.code, 'purge_unconfirmed')
+            self.assertIn('deletionTimestamp', resources['pvc', claim]['metadata'])
+
+            # Retry from disk after the reader exits. The original PV still exists.
+            del resources['pvc', claim]
+            controller = ExecutionPodController(backend, config, admitted=True)
+            with patch('time.sleep', side_effect=AssertionError('blocked waiting for volume deletion')):
+                with self.assertRaises(ExecutionPodError) as pending:
+                    controller.delete('scratch')
+            self.assertEqual(pending.exception.code, 'purge_unconfirmed')
+            del resources['pv', 'volume-1']
+            self.assertEqual(controller.delete('scratch'), {'deleted': True})
+
     def test_purge_waits_for_delete_policy_volume_to_disappear(self):
         import json
         import tempfile
