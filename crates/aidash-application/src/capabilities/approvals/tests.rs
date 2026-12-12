@@ -2977,15 +2977,17 @@ async fn only_the_requester_can_approve_the_exact_playbook_person_assignment(
 	);
 }
 
-#[test]
-fn only_an_observed_question_answer_from_a_person_counts_as_input() {
+#[rstest::rstest]
+#[case::question("QUESTION")]
+#[case::information_request("INFORMATION_REQUEST")]
+fn only_an_observed_answer_from_a_person_counts_as_input(#[case] kind: &str) {
 	use aidash_domain::context::{Context, ContextEvent};
 	let fixture = scope(Value::Null);
 	let mut question = aidash_domain::HumanRequest {
 		id: Uuid::new_v4(),
 		thread_id: fixture.run.thread_id,
 		run_id: fixture.run.id,
-		kind: "QUESTION".into(),
+		kind: kind.into(),
 		prompt: "Should I add a check?".into(),
 		response: Some(json!({"answer":"Add a check."})),
 		answered_by: Some("alice".into()),
@@ -3012,7 +3014,9 @@ fn only_an_observed_question_answer_from_a_person_counts_as_input() {
 	question.answered_by = Some("alice".into());
 	question.response = Some(answer_deadline_response());
 	assert!(!counts(&question, &observed(&question)));
-	question.kind = "APPROVAL_REQUIRED".into();
-	question.response = Some(json!({"approved":true}));
-	assert!(!counts(&question, &observed(&question)));
+	for decision in ["APPROVAL_REQUIRED", "CONFIRMATION"] {
+		question.kind = decision.into();
+		question.response = Some(json!({"approved":true}));
+		assert!(!counts(&question, &observed(&question)));
+	}
 }

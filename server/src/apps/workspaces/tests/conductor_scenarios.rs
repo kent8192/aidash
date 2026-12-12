@@ -4989,34 +4989,50 @@ async fn a_settled_team_completes_the_members_that_returned_their_work(
 /// stopped worker by applying the same document again: the old Task ends
 /// CANCELLED and a new Task takes the Participant's place (#1384 decision 11).
 #[rstest::rstest]
+#[case::designed_team(None)]
+#[case::migrated_as_written(Some("0.1.5"))]
 #[tokio::test]
 async fn a_one_participant_topology_restarts_its_stopped_worker(
+	#[case] pinned: Option<&str>,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
 	let team = document();
-	let scenario = Scenario::open(
-		&fixture,
-		false,
-		vec![
-			call("goal_propose", json!({"goal":"Check the report."})),
+	let mut script = vec![call("goal_propose", json!({"goal":"Check the report."}))];
+	let start = if pinned.is_some() {
+		// The migrated saved Topology is a single as-written Task. Proposing
+		// the Goal already hands it to the worker.
+		Start::Requester(team.clone())
+	} else {
+		script.extend([
 			call("topology_apply", json!({"document":team.to_string()})),
 			call("work_handoff", json!({"instruction":"Check the report."})),
-			call(
-				"topology_apply",
-				json!({"document":team.to_string(),"revision":1}),
-			),
-			call(
-				"work_handoff",
-				json!({"instruction":"Check the report again."}),
-			),
-			call("work_return", json!({"content":"Report checked."})),
-			say("The worker checked the report."),
-			say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
-		],
-	)
-	.await;
+		]);
+		Start::Design
+	};
+	script.extend([
+		call(
+			"topology_apply",
+			json!({"document":team.to_string(),"revision":1}),
+		),
+		call(
+			"work_handoff",
+			json!({"instruction":"Check the report again."}),
+		),
+		call("work_return", json!({"content":"Report checked."})),
+		say("The worker checked the report."),
+		say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
+	]);
+	let scenario = Scenario::start(&fixture, false, script, start).await;
+	if let Some(version) = pinned {
+		sqlx::query("UPDATE task_executions SET agent_version = $1 WHERE id = $2")
+			.bind(version)
+			.bind(scenario.run)
+			.execute(scenario.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
 	let first = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let old_task = first.recovery.team_tasks[0];
 	let store = &scenario.runtime.store;
@@ -5043,6 +5059,14 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 		.await;
 	let new_task = second.recovery.team_tasks[0];
 	assert_ne!(new_task, old_task);
+	if let Some(version) = pinned {
+		assert_eq!(second.agent_version, version);
+		let card = scenario.card().await;
+		assert_eq!(card["topology"]["revision"], 2, "{card}");
+		let playbooks = &card["task_plan"]["playbooks"];
+		assert_eq!(playbooks["use"], "as_written", "{card}");
+		assert_eq!(playbooks["departures"], json!([]), "{card}");
+	}
 	let old = store.task(&TEST_FIXTURE, old_task).await.unwrap();
 	assert_eq!(old.status, aidash_domain::TaskStatus::Cancelled);
 	scenario.until(RunPhase::Completed).await;

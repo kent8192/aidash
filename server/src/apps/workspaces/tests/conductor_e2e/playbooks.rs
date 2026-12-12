@@ -850,11 +850,12 @@ async fn a_three_task_playbook_runs_in_order_without_a_task_plan_apply(
 
 /// A reason is necessary but cannot stand in for a real instruction.
 #[rstest::rstest]
-#[case::channel_message(false)]
-#[case::question_answer(true)]
+#[case::channel_message(None)]
+#[case::question_answer(Some("QUESTION"))]
+#[case::information_request_answer(Some("INFORMATION_REQUEST"))]
 #[tokio::test]
 async fn taking_over_a_thread_running_as_written_needs_left_as_written(
-	#[case] by_answer: bool,
+	#[case] answer_kind: Option<&str>,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -910,10 +911,10 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 	assert!(card["task_plan"]["plan"]["entries"]["extra"].is_null());
 
 	let instruction = "Please add one more independent check.";
-	if by_answer {
+	if let Some(kind) = answer_kind {
 		scenario.responses.lock().unwrap().push_back(call(
 			"human_request",
-			json!({"kind":"QUESTION","prompt":"Should I add a check?"}),
+			json!({"kind":kind,"prompt":"Should I add a check?"}),
 		));
 		let waiting = scenario
 			.advance_until(|run| {
@@ -968,10 +969,10 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 		.run(&TEST_FIXTURE, scenario.run)
 		.await
 		.unwrap();
-	if by_answer {
+	if let Some(kind) = answer_kind {
 		assert!(run.context.events().any(|event| matches!(event,
 			aidash_domain::context::ContextEvent::Human {request_kind,response,..}
-				if request_kind=="QUESTION" && response["answer"]==instruction
+				if request_kind == kind && response["answer"] == instruction
 		)));
 	}
 	let first = run.context.events().any(|event| {
