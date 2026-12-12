@@ -332,6 +332,45 @@ impl SubjectIdentity {
 		self.lock_holder(tx, snapshot, policy).await
 	}
 
+	/// A moved Node owns its non-user credentials. Keep Tenant-wide
+	/// credentials and browser sessions on the separate authority connection
+	/// through the Node commit. Never trust an unrelated local user record.
+	pub(crate) async fn lock_on_copy(
+		&self,
+		directory: &crate::store::Store,
+		tx: &mut dyn TransactionExecutor,
+		node: &str,
+		home: &str,
+		read: bool,
+	) -> Result<(Snapshot, Option<crate::database::native::Transaction>)> {
+		let policy = directory.pool.dashboard_policy();
+		let local = AuthorizationBundle::lock_snapshot(tx, &self.tenant, false).await?;
+		let owners = subject_nodes(&local, &self.subject)?;
+		if owners.iter().any(|owner| *owner != node)
+			|| (!owners.is_empty() && self.http_session.is_some())
+		{
+			return Err(Error::Forbidden);
+		}
+		let local_bearer = !owners.is_empty();
+		if read && local_bearer {
+			return Ok((self.lock_holder(tx, local, policy.as_ref()).await?, None));
+		}
+		let pool = directory.cells.pool(&directory.pool, home).await?;
+		self.check_binding(&pool).await?;
+		let mut authority = pool.begin(&self.tenancy()?).await?;
+		let snapshot = if local_bearer {
+			let current =
+				AuthorizationBundle::lock_snapshot(&mut *authority, &self.tenant, false).await?;
+			if current.revision != local.revision {
+				return Err(Error::Unavailable("Node policy is catching up".into()));
+			}
+			self.lock_holder(tx, current, policy.as_ref()).await?
+		} else {
+			self.lock_with_mode(&mut authority, false).await?
+		};
+		Ok((snapshot, Some(authority)))
+	}
+
 	/// Locks this subject's credential and session under an already-held policy.
 	async fn lock_holder(
 		&self,

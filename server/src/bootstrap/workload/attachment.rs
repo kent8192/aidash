@@ -60,12 +60,14 @@ impl Attacher {
 
 	async fn home(&self, certified: &str, tenant: &str, node: &str) -> Result<&Store> {
 		use crate::database::cells::{Data, resolve, verify_active};
-		let (owner, home) = resolve(&self.federation.store.pool, tenant, Data::Node(node)).await?;
-		if owner != certified {
+		let placement = resolve(&self.federation.store.pool, tenant, Data::Node(node)).await?;
+		if placement.cell != certified {
 			return Err(Error::Forbidden);
 		}
 		let local = self.store(certified).await?;
-		let Some(home) = home else { return Ok(local) };
+		let Some(home) = placement.home else {
+			return Ok(local);
+		};
 		verify_active(&local.pool, tenant, node).await?;
 		self.store(&home).await
 	}

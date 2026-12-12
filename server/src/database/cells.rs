@@ -14,6 +14,17 @@ pub(crate) struct Cells {
 	groups: BTreeMap<String, (String, OnceCell<ProcessPools>)>,
 }
 
+pub(crate) struct Placement {
+	pub cell: String,
+	pub home: Option<String>,
+	pub moved: bool,
+}
+
+pub(crate) struct ThreadLocation {
+	pub node: String,
+	pub placement: Placement,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Data<'a> {
 	Tenant,
@@ -41,24 +52,25 @@ impl Cells {
 		Ok(self.work_with_home(directory, tenant, data).await?.0)
 	}
 
-	/// Return the separate authority pool only to callers that need to lock
-	/// a credential. Sessions and bearer credentials stay at home.
+	/// Defer connecting to home. A Node-owned bearer can authorize a local
+	/// read even while the authority for Tenant-wide sessions is offline.
 	pub(crate) async fn work_with_home(
 		&self,
 		directory: &Pool,
 		tenant: &str,
 		data: Data<'_>,
-	) -> Result<(Pool, Option<Pool>)> {
-		let (cell, home) = resolve(directory, tenant, data).await?;
-		let pool = self.pool(directory, &cell).await?;
-		if let (Some(home), Data::TenantAndNode(node)) = (home, data) {
+	) -> Result<(Pool, Placement)> {
+		let placement = resolve(directory, tenant, data).await?;
+		let pool = self.pool(directory, &placement.cell).await?;
+		if let Data::TenantAndNode(node) = data
+			&& (placement.moved || placement.home.is_some())
+		{
 			verify_active(&pool, tenant, node).await?;
-			return Ok((pool, Some(self.pool(directory, &home).await?)));
 		}
-		Ok((pool, None))
+		Ok((pool, placement))
 	}
 
-	async fn pool(&self, directory: &Pool, cell: &str) -> Result<Pool> {
+	pub(crate) async fn pool(&self, directory: &Pool, cell: &str) -> Result<Pool> {
 		if cell == "default" {
 			return Ok(directory.clone());
 		}
@@ -68,6 +80,71 @@ impl Cells {
 			.work
 			.clone()
 			.with_dashboard_policy(directory.dashboard_policy()))
+	}
+
+	/// Thread IDs carry no Cell. Look only on Cells that own Nodes of this
+	/// Tenant and never accept a retained source row as proof of placement.
+	pub(crate) async fn thread(
+		&self,
+		directory: &Pool,
+		tenant: &str,
+		thread: uuid::Uuid,
+	) -> Result<ThreadLocation> {
+		use futures_util::StreamExt;
+		let scope = TenancyScope::tenant(tenant)?;
+		let claims = Query::select()
+			.columns(["name", "cell"].map(Alias::new))
+			.from(Alias::new("node_names"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.to_string(PostgresQueryBuilder);
+		let mut candidates = BTreeMap::<String, Vec<String>>::new();
+		for row in native::query(&claims)
+			.fetch_all(directory.in_scope(&scope))
+			.await?
+		{
+			candidates
+				.entry(row.try_get("cell")?)
+				.or_default()
+				.push(row.try_get("name")?);
+		}
+		let mut searches = futures_util::stream::FuturesUnordered::new();
+		for (cell, nodes) in candidates {
+			let scope = &scope;
+			searches.push(async move {
+				let pool = self.pool(directory, &cell).await?;
+				let sql = Query::select()
+					.column(Alias::new("node"))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("tenant").eq(tenant))
+					.and_where(Expr::col("id").eq(Expr::value(thread)))
+					.and_where(Expr::col("node").is_in(nodes))
+					.to_string(PostgresQueryBuilder);
+				let found: Option<String> = native::query_scalar(&sql)
+					.scalar_optional(pool.in_scope(scope))
+					.await?;
+				Ok::<_, Error>((cell, found))
+			});
+		}
+		let mut unavailable = false;
+		while let Some(result) = searches.next().await {
+			match result {
+				Ok((cell, Some(node))) => {
+					let placement = resolve(directory, tenant, Data::Node(&node)).await?;
+					if placement.cell != cell {
+						return Err(Error::Unavailable("Thread placement changed".into()));
+					}
+					return Ok(ThreadLocation { node, placement });
+				}
+				Ok((_, None)) => {}
+				Err(_) => unavailable = true,
+			}
+		}
+		if unavailable {
+			return Err(Error::Unavailable(
+				"Thread placement could not be confirmed".into(),
+			));
+		}
+		Err(Error::NotFound("channel unavailable".into()))
 	}
 
 	pub(crate) fn multiple(&self) -> bool {
@@ -101,7 +178,14 @@ impl Cells {
 			let cell: String = row.try_get("cell")?;
 			renewals.push(async move {
 				let update = async {
-					let from = self.pool(directory, &home).await?;
+					// Named sources use recovery capacity. Opposite moves
+					// must never hold both sides' last work connections
+					// while waiting for each other.
+					let from = if home == "default" {
+						directory.clone()
+					} else {
+						self.named(&home).await?.recovery.clone()
+					};
 					let to = self.pool(directory, &cell).await?;
 					crate::apps::identity::services::node_purge::copy::shared::refresh(
 						&from, &to, &tenant, &node,
@@ -136,6 +220,39 @@ pub(crate) async fn follow(store: crate::store::Store) -> Result<()> {
 	}
 }
 
+impl Placement {
+	/// Serialize admission with retirement, including a return to home. Only
+	/// the original home placement can legitimately have no receipt.
+	pub(crate) async fn lock_serving(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		tenant: &str,
+		node: &str,
+	) -> Result<()> {
+		let sql = Query::select()
+			.columns(["phase", "shared_revision"].map(Alias::new))
+			.from(Alias::new("cell_node_copies"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("node").eq(node))
+			.lock(reinhardt::query::LockType::Share)
+			.to_string(PostgresQueryBuilder);
+		let active = match native::query(&sql).fetch_optional(tx).await? {
+			Some(row) => {
+				row.try_get::<String>("phase")? == "active"
+					&& (self.home.is_none()
+						|| row
+							.try_get::<Option<uuid::Uuid>>("shared_revision")?
+							.is_some())
+			}
+			None => !self.moved && self.home.is_none(),
+		};
+		if !active {
+			return Err(Error::Unavailable("Node copy is not active".into()));
+		}
+		Ok(())
+	}
+}
+
 pub(crate) async fn verify_active(pool: &Pool, tenant: &str, node: &str) -> Result<()> {
 	let scope = TenancyScope::tenant(tenant)?;
 	let sql = Query::select()
@@ -157,11 +274,7 @@ pub(crate) async fn verify_active(pool: &Pool, tenant: &str, node: &str) -> Resu
 	Ok(())
 }
 
-pub(crate) async fn resolve(
-	directory: &Pool,
-	tenant: &str,
-	data: Data<'_>,
-) -> Result<(String, Option<String>)> {
+pub(crate) async fn resolve(directory: &Pool, tenant: &str, data: Data<'_>) -> Result<Placement> {
 	let scope = TenancyScope::tenant(tenant)?;
 	directory
 		.atomic(&scope, async |tx| {
@@ -173,6 +286,7 @@ pub(crate) async fn resolve(
 			if let Data::Node(node) | Data::TenantAndNode(node) = data {
 				query
 					.column((Alias::new("node_names"), Alias::new("cell")))
+					.column(("node_names", "cell_generation"))
 					.inner_join(
 						Alias::new("node_names"),
 						Expr::col(("node_names", "tenant")).eq(Expr::col(("tenants", "name"))),
@@ -188,9 +302,17 @@ pub(crate) async fn resolve(
 				Data::Node(_) | Data::TenantAndNode(_) => {
 					let cell: String = row.try_get("cell")?;
 					let separate = (cell != home).then_some(home);
-					Ok((cell, separate))
+					Ok(Placement {
+						cell,
+						home: separate,
+						moved: row.try_get::<i64>("cell_generation")? != 0,
+					})
 				}
-				Data::Tenant => Ok((home, None)),
+				Data::Tenant => Ok(Placement {
+					cell: home,
+					home: None,
+					moved: false,
+				}),
 			}
 		})
 		.await
@@ -223,7 +345,7 @@ pub(crate) async fn command_home(
 		Ok(Pool::from(db.into_postgres().ok_or(Error::Forbidden)?))
 	}
 	let directory = open(default_url).await?;
-	let (home, _) = resolve(&directory, tenant, Data::Tenant).await?;
+	let home = resolve(&directory, tenant, Data::Tenant).await?.cell;
 	if home == "default" {
 		return Ok(directory);
 	}
@@ -300,5 +422,93 @@ mod tests {
 			);
 			tx.commit().await.unwrap();
 		}
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn refresh_restores_an_expired_lease_while_another_cell_stalls(
+		#[future] database: DatabaseFixture,
+		#[future]
+		#[from(database)]
+		second: DatabaseFixture,
+	) {
+		use reinhardt::query::IntoValue;
+		let home = database.await;
+		let second = second.await;
+		let scope = home.tenant("healthy").await;
+		home.tenant("blocked").await;
+		second.tenant("healthy").await;
+		let node = NodeName::derived("healthy");
+		let directory = home.pool().await;
+		let revision = uuid::Uuid::new_v4();
+		let mut admin = home.begin_fixture().await;
+		let register = Query::insert()
+			.into_table(Alias::new("cell_directory_cells"))
+			.columns(["name"])
+			.values_panic(["stalled"])
+			.values_panic(["second"])
+			.to_string(PostgresQueryBuilder);
+		native::query(&register).execute(&mut *admin).await.unwrap();
+		for (tenant, cell) in [("blocked", "stalled"), ("healthy", "second")] {
+			let switch = Query::update()
+				.table(Alias::new("node_names"))
+				.value("cell", cell)
+				.and_where(Expr::col("tenant").eq(tenant))
+				.to_string(PostgresQueryBuilder);
+			native::query(&switch).execute(&mut *admin).await.unwrap();
+		}
+		let subscribe = Query::insert()
+			.into_table(Alias::new("cell_home_revisions"))
+			.columns(["tenant", "revision"])
+			.values_panic(["healthy".into_value(), revision.into_value()])
+			.to_string(PostgresQueryBuilder);
+		native::query(&subscribe)
+			.execute(&mut *admin)
+			.await
+			.unwrap();
+		admin.commit().await.unwrap();
+		let mut tx = second.begin_in(&scope).await;
+		let expired = Query::insert()
+			.into_table(Alias::new("cell_node_copies"))
+			.columns(["tenant", "node", "phase", "move_key", "shared_revision"])
+			.values_panic([
+				"healthy".into_value(),
+				node.as_str().into_value(),
+				"active".into_value(),
+				"moved".into_value(),
+				revision.into_value(),
+			])
+			.to_string(PostgresQueryBuilder);
+		native::query(&expired).execute(&mut *tx).await.unwrap();
+		tx.commit().await.unwrap();
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut stalled = reqwest::Url::parse(&second.url).unwrap();
+		stalled.set_host(Some("127.0.0.1")).unwrap();
+		stalled
+			.set_port(Some(listener.local_addr().unwrap().port()))
+			.unwrap();
+		let cells = Cells::new([
+			("stalled".into(), stalled.to_string()),
+			("second".into(), second.url.clone()),
+		]);
+		let writable = Query::select()
+			.expr(Expr::cust_with_values(
+				"public.aidash_node_writable(?, ?)",
+				[Expr::value("healthy"), Expr::value(node.as_str())],
+			))
+			.to_string(PostgresQueryBuilder);
+		let local = second.pool().await;
+		let can_write = async || {
+			native::query_scalar::<bool>(&writable)
+				.scalar_one(local.in_scope(&scope))
+				.await
+				.unwrap()
+		};
+		assert!(!can_write().await);
+		tokio::time::timeout(std::time::Duration::from_secs(4), cells.refresh(&directory))
+			.await
+			.unwrap()
+			.unwrap();
+		assert!(can_write().await);
 	}
 }

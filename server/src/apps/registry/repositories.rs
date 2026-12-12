@@ -38,6 +38,11 @@ pub struct Registry {
 	tenant_secrets: bool,
 }
 impl Registry {
+	pub(crate) fn with_pool(mut self, pool: Pool) -> Self {
+		self.pool = pool;
+		self
+	}
+
 	/// Share the Store's permitted origins, which tests extend after startup.
 	pub fn with_keyless_origins(
 		mut self,

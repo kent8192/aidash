@@ -4,6 +4,8 @@
 mod deployment;
 #[path = "gateway_row_locks.rs"]
 mod gateway_row_locks;
+#[path = "support/settings.rs"]
+mod settings;
 use aidash_server::apps::workspaces::models::Thread;
 use deployment::{deployment_command, deployment_command_excluding};
 use reinhardt::db::backends::DatabaseConnection as BackendConnection;
@@ -1197,7 +1199,8 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.await
 		.unwrap();
 	sqlx::query("INSERT INTO authorization_bundles (tenant,revision,document) VALUES ('acme',1,$1) ON CONFLICT DO NOTHING")
-		.bind(json!({"tenant":"acme","subjects":{},"policies":[]})).execute(&mut *tx).await.unwrap();
+		.bind(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"local-reader":{"kind":"agent","node":node}},
+            "policies":[{"id":"read-and-post","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).execute(&mut *tx).await.unwrap();
 	sqlx::query("INSERT INTO nodes(name,tenant,label,is_default,created_at,created_by_kind) VALUES ($1,'acme','Source',false,now(),'deployment_administrator')")
 		.bind(&node).execute(&mut *tx).await.unwrap();
 	let register = Query::insert()
@@ -1212,6 +1215,37 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	let thread = Uuid::new_v4();
 	sqlx::query("INSERT INTO threads(id,tenant,node,scratch_space_id,title,created_by,created_at,revision) VALUES ($1,'acme',$2,$3,'Cell copy','alice',now(),0)")
 		.bind(thread).bind(&node).bind(space).execute(&mut *tx).await.unwrap();
+	// A separate Thread has no terminal Run for the composer to resume.
+	let chat = Uuid::new_v4();
+	let create = Query::insert()
+		.into_table(Alias::new("threads"))
+		.columns([
+			"id",
+			"tenant",
+			"node",
+			"scratch_space_id",
+			"title",
+			"created_by",
+			"created_at",
+			"revision",
+		])
+		.values_expr(
+			[
+				Expr::value(chat),
+				Expr::value("acme"),
+				Expr::value(node.as_str()),
+				Expr::value(space),
+				Expr::value("Moved chat"),
+				Expr::value("alice"),
+				Expr::cust("now()"),
+				Expr::value(0_i64),
+			]
+			.map(Into::into)
+			.to_vec(),
+		)
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&create).execute(&mut *tx).await.unwrap();
 	let task = Uuid::new_v4();
 	let run = Uuid::new_v4();
 	let bank = Uuid::new_v4();
@@ -1272,6 +1306,64 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.bind(unit).bind(bank).execute(&mut *tx).await.unwrap();
 	tx.commit().await.unwrap();
 
+	let mut settings = settings::settings_for(&first_db.server_url);
+	settings.deployment.id = "aidash://manage-fixture".into();
+	settings.core.databases.insert(
+		"cell_second".into(),
+		settings::settings_for(&second_db.server_url).core.databases["default"].clone(),
+	);
+	let context = std::sync::Arc::new(reinhardt::test::fixtures::injection_context::default());
+	let runtime = aidash_server::bootstrap::initialize(
+		&context,
+		&settings,
+		BackendConnection::connect_postgres_with_pool_size(&first_db.server_url, Some(8))
+			.await
+			.unwrap(),
+	)
+	.await
+	.unwrap();
+	let auth = aidash_server::authorization::Authorization {
+		pool: runtime.store.pool.clone(),
+	};
+	let alice = auth
+		.issue_credential("acme", "alice", 3600, "operator")
+		.await
+		.unwrap();
+	let reader = auth
+		.issue_credential("acme", "local-reader", 3600, "operator")
+		.await
+		.unwrap();
+	let api = reinhardt::test::fixtures::server::test_server_guard(
+		aidash_server::routes()
+			.with_di_context(context)
+			.into_server(),
+	)
+	.await;
+	let base = format!("{}/api/threads/{chat}", api.url.trim_end_matches('/'));
+	let client = reqwest::Client::new();
+	let post = |content: &str| {
+		client
+			.post(format!("{base}/channel-messages"))
+			.bearer_auth(&alice.token)
+			.json(&json!({"content":content, "idempotency_key":Uuid::new_v4()}))
+	};
+	let history = |token: &str| {
+		client
+			.get(format!("{base}/message-history"))
+			.bearer_auth(token)
+	};
+	let before = post("before cutover")
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap()
+		.json::<serde_json::Value>()
+		.await
+		.unwrap()["message"]["id"]
+		.clone();
+	assert!(before.is_string());
+
 	let command = |action: &str| {
 		let mut cmd = deployment_command(&first_db.owner_url, directory);
 		cmd.args([
@@ -1305,10 +1397,10 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			let entry = report.iter().find(|entry| entry["table"] == table).unwrap();
 			assert_eq!(
 				entry["source"]["rows"],
-				if table == "thread_queue_limits" {
-					65
-				} else {
-					1
+				match table {
+					"thread_queue_limits" => 65,
+					"threads" => 2,
+					_ => 1,
 				},
 				"{table}"
 			);
@@ -1423,12 +1515,15 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.unwrap();
 	// Crash after the Directory commit, before the destination can serve.
 	// Reinhardt cannot express a PostgreSQL row trigger that injects a fault.
-	for ddl in [
-		"CREATE FUNCTION interrupt_activation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'interrupt activation'; END $$",
-		"CREATE TRIGGER interrupt_activation BEFORE UPDATE OF phase ON cell_node_copies FOR EACH ROW WHEN (NEW.phase = 'active') EXECUTE FUNCTION interrupt_activation()",
-	] {
-		sqlx::query(ddl).execute(&pool).await.unwrap();
-	}
+	let interrupt_activation = async |db: &PgPool| {
+		for ddl in [
+			"CREATE FUNCTION interrupt_activation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'interrupt activation'; END $$",
+			"CREATE TRIGGER interrupt_activation BEFORE UPDATE OF phase ON cell_node_copies FOR EACH ROW WHEN (NEW.phase = 'active') EXECUTE FUNCTION interrupt_activation()",
+		] {
+			sqlx::query(ddl).execute(db).await.unwrap();
+		}
+	};
+	interrupt_activation(&pool).await;
 	let crashed = command("move-node").output().await.unwrap();
 	assert!(!crashed.status.success());
 	let stderr = String::from_utf8_lossy(&crashed.stderr);
@@ -1487,6 +1582,37 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		"{}",
 		String::from_utf8_lossy(&fresh.stderr)
 	);
+	let after = post("after cutover")
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap()
+		.json::<serde_json::Value>()
+		.await
+		.unwrap()["message"]["id"]
+		.clone();
+	assert!(after.is_string());
+	assert_ne!(after, before);
+	let page = history(&alice.token)
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap()
+		.json::<serde_json::Value>()
+		.await
+		.unwrap();
+	for expected in [&before, &after] {
+		assert!(
+			page["messages"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|entry| &entry["message"]["id"] == expected),
+			"{page}"
+		);
+	}
 	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 		.await
 		.unwrap();
@@ -1529,6 +1655,70 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		Some("55000")
 	);
 	tx.rollback().await.unwrap();
+	// Keep the Directory live while home is unavailable. A Node credential
+	// can be checked against the active copy. A home-only user cannot.
+	let offline = Query::insert()
+		.into_table(Alias::new("cell_directory_cells"))
+		.columns([Alias::new("name")])
+		.values_panic(["offline"])
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&offline).execute(&source_pool).await.unwrap();
+	let set_home = async |cell: &str| {
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&source_pool)
+			.await
+			.unwrap();
+		let query = Query::update()
+			.table(Alias::new("tenants"))
+			.value("home_cell", cell.to_owned())
+			.and_where(Expr::col("name").eq("acme"))
+			.to_string(PostgresQueryBuilder);
+		assert_eq!(
+			sqlx::query(&query)
+				.execute(&mut *tx)
+				.await
+				.unwrap()
+				.rows_affected(),
+			1
+		);
+		tx.commit().await.unwrap();
+	};
+	set_home("offline").await;
+	let page = history(&reader.token)
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap()
+		.json::<serde_json::Value>()
+		.await
+		.unwrap();
+	assert!(
+		page["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|entry| entry["message"]["id"] == after),
+		"{page}"
+	);
+	assert_eq!(
+		history(&alice.token)
+			.send()
+			.await
+			.unwrap()
+			.status()
+			.as_u16(),
+		503
+	);
+	assert_eq!(
+		post("blocked during outage")
+			.send()
+			.await
+			.unwrap()
+			.status()
+			.as_u16(),
+		503
+	);
+	set_home("default").await;
 	let instructions = Query::insert()
 		.into_table(Alias::new("tenant_instructions"))
 		.columns(["tenant", "text", "revision", "updated_at", "updated_by"].map(Alias::new))
@@ -1599,8 +1789,32 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		]);
 		cmd
 	};
-	for action in ["stage-node-copy", "move-node", "move-node"] {
-		let result = back(action).output().await.unwrap();
+	interrupt_activation(&source_pool).await;
+	let staged = back("stage-node-copy").output().await.unwrap();
+	assert!(
+		staged.status.success(),
+		"{}",
+		String::from_utf8_lossy(&staged.stderr)
+	);
+	let interrupted = back("move-node").output().await.unwrap();
+	assert!(!interrupted.status.success());
+	let stderr = String::from_utf8_lossy(&interrupted.stderr);
+	assert!(stderr.contains("interrupt activation"), "{stderr}");
+	assert_eq!(
+		history(&alice.token)
+			.send()
+			.await
+			.unwrap()
+			.status()
+			.as_u16(),
+		503
+	);
+	sqlx::query("DROP TRIGGER interrupt_activation ON cell_node_copies")
+		.execute(&source_pool)
+		.await
+		.unwrap();
+	for _ in 0..2 {
+		let result = back("move-node").output().await.unwrap();
 		assert!(
 			result.status.success(),
 			"{}",
@@ -1620,6 +1834,28 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		"default"
 	);
 	tokio::time::sleep(std::time::Duration::from_millis(5100)).await;
+	let page = history(&alice.token)
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap()
+		.json::<serde_json::Value>()
+		.await
+		.unwrap();
+	assert!(
+		page["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|entry| entry["message"]["id"] == after)
+	);
+	post("back at home")
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap();
 	for (db, owned) in [(&source_pool, true), (&pool, false)] {
 		let mut tx = aidash_server::database::scope::begin_fixture_deployment(db)
 			.await

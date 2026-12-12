@@ -157,6 +157,31 @@ impl InProcess {
 }
 
 impl Federation {
+	/// Bind the data connections together so callbacks and Registry reads
+	/// follow the same placement as the request transaction.
+	pub(crate) async fn in_cell(&self, cell: &str) -> Result<Self> {
+		let mut runtime = self.clone();
+		if cell == "default" {
+			return Ok(runtime);
+		}
+		let pools = self.store.cells.named(cell).await?;
+		let work = pools
+			.work
+			.clone()
+			.with_dashboard_policy(self.store.pool.dashboard_policy());
+		runtime.registry = runtime.registry.with_pool(work.clone());
+		runtime.store.control_pool = pools
+			.control
+			.clone()
+			.with_dashboard_policy(self.store.control_pool.dashboard_policy());
+		runtime.store.process_recovery_pool = Some(pools.recovery.clone());
+		runtime.store.restoration_pool = work.clone();
+		runtime.store.scratch_upload_pool = work.clone();
+		runtime.store.pool = work;
+		runtime.store.in_process = Default::default();
+		Ok(runtime.bind_in_process())
+	}
+
 	/// Keep protocol work on the pool available to callers holding Work connections.
 	pub(crate) fn using_control_pool(&self) -> Self {
 		let mut runtime = self.clone();

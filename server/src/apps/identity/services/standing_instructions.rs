@@ -76,7 +76,7 @@ impl TenantAdministrations {
 	) -> Result<Instructions> {
 		let administrator = self.administrator(actor, origin, &tenant).await?;
 		let store = &self.runtime.store;
-		let (pool, home) = store
+		let (pool, placement) = store
 			.cells
 			.work_with_home(
 				&store.pool,
@@ -84,18 +84,19 @@ impl TenantAdministrations {
 				crate::database::cells::Data::TenantAndNode(&node),
 			)
 			.await?;
-		// A split operation keeps the live credential and policy locked at
-		// home through the destination's commit. The only write transaction
-		// includes both the Node edit and its authorization decision.
+		// Keep a separate credential lease only if this subject requires one.
 		let scope = administrator.scope()?;
-		let mut policy = match home {
-			Some(pool) => Some(pool.begin(&scope).await?),
-			None => None,
-		};
+		let mut policy = None;
 		let result = pool
 			.atomic(&scope, async |tx| {
-				let snapshot = if let Some(home) = policy.as_mut() {
-					administrator.lock(&mut **home, false).await?
+				placement.lock_serving(tx, &tenant, &node).await?;
+				let snapshot = if let Some(home) = &placement.home {
+					let (snapshot, guard) = administrator
+						.identity
+						.lock_on_copy(store, tx, &node, home, update.is_none())
+						.await?;
+					policy = guard;
+					snapshot
 				} else {
 					administrator.lock(tx, false).await?
 				};

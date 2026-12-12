@@ -38,20 +38,20 @@ together. Execution records carry their Node and Card identities to preserve
 the option of a finer split. One Node must fit in one Cell. Issue #1220 owns
 the measurement of that ceiling.
 
-In phase 2, a request carrying only a Thread id takes the Tenant from its
-session and asks the Directory for the Cells holding that Tenant's Nodes.
-It looks for the Thread within the Tenant on those Cells. Each API process
-can cache up to 100,000 Tenant-scoped Thread-to-Node entries, evicting the
-least recently used entry first. A Thread's Node is immutable. The server
-resolves that Node's current Cell from the Directory for every request.
-If every candidate Cell confirms absence, the server can return 404.
-If any candidate is unreachable and none returns the Thread, the server
-returns 503 because it cannot confirm absence (Issue #751).
+For channel messages and history, the API server looks up the authenticated
+Tenant's Node claims, then checks each candidate Cell for the Thread among
+the Nodes it owns. A retained source row cannot answer that query. The
+server checks the placement again before opening the authorization lease,
+posting or reading messages. It returns 404 for confirmed absence and 503
+if an unavailable Cell prevents that confirmation (Issue #751).
 
-The Node Instructions adapter holds its credential and policy locks at home
-through the commit at the Node. The edit and its authorization decision share
-one destination transaction. This does not provide a distributed transaction
-for operations that must write in both places.
+The Node Instructions and channel adapters use the active copy's verified
+policy for reads with a Node-owned credential and a local delegation chain.
+They check that credential on the Node. Browser sessions and Tenant-wide
+credentials need a live authority check at home. If that check cannot run,
+the request fails closed. Writes retain the home lock through the commit
+at the Node. This does not provide a distributed transaction for operations
+that must write in both places.
 
 ## Moving a Node
 

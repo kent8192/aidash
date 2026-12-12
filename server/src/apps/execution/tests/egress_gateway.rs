@@ -1488,24 +1488,28 @@ async fn destination_attachment_observes_home_revocation_even_with_a_fresh_lease
 			.to_ascii_lowercase()
 			.contains("authorization: bearer home-only-secret")
 	);
+	let renew = async || {
+		let renew = Query::update()
+			.table(Alias::new("cell_node_copies"))
+			.value_expr("home_seen_at", Expr::cust("clock_timestamp()"))
+			.and_where(Expr::col("node").eq(node.as_str()))
+			.to_string(PostgresQueryBuilder);
+		assert_eq!(
+			sqlx::query(&renew)
+				.execute(rig.pool())
+				.await
+				.unwrap()
+				.rows_affected(),
+			1
+		);
+	};
+	renew().await;
 	let (_, second) = attachment_post(&rig, port, "tiles").await;
 	secrets
 		.delete(TENANT, SECRET_NAME, metadata.revision, "alice")
 		.await
 		.unwrap();
-	let renew = Query::update()
-		.table(Alias::new("cell_node_copies"))
-		.value_expr("home_seen_at", Expr::cust("clock_timestamp()"))
-		.and_where(Expr::col("node").eq(node.as_str()))
-		.to_string(PostgresQueryBuilder);
-	assert_eq!(
-		sqlx::query(&renew)
-			.execute(rig.pool())
-			.await
-			.unwrap()
-			.rows_affected(),
-		1
-	);
+	renew().await;
 	assert_eq!(second.send().await.unwrap().status(), 424);
 	assert_eq!(upstream.requests().len(), 1);
 	listener.abort();
