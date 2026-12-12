@@ -3,7 +3,10 @@
 use crate::{
 	Error, Result,
 	apps::{drives, identity::models::AuthorizationRunRead},
-	authorization::{access::Access, execution::access_for_run},
+	authorization::{
+		access::Access,
+		execution::{WorkerAuthority, access_for_run},
+	},
 	store::Store,
 };
 use aidash_application::tenancy::TenancyScope;
@@ -23,6 +26,7 @@ use super::operations::Operation;
 pub(super) async fn collect(
 	store: &Store,
 	scope: &TenancyScope,
+	authority: Option<WorkerAuthority>,
 	run: &Run,
 	goal: Option<&str>,
 	attachments: &[String],
@@ -52,40 +56,27 @@ pub(super) async fn collect(
 	evidence.outside_versions = store.outside_versions(scope, run.task_id).await?;
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
-	if !named.is_empty() || !attachments.is_empty() {
+	if !named.is_empty() {
 		let mut access = access_for_run(store, &run.metadata(), false)
 			.await?
 			.ok_or(Error::Forbidden)?;
 		let result = async {
-			let evidence_runs = if named.is_empty() {
-				BTreeMap::new()
-			} else {
-				command_runs(store, &mut access, run).await?
-			};
+			let evidence_runs = command_runs(store, &mut access, run).await?;
 			for (index, span) in named.into_iter().enumerate() {
 				let result =
 					shell_result(store, &mut access, run, &evidence_runs, &span, index < 8).await?;
 				evidence.commands.push((span, result));
 			}
-			if !attachments.is_empty() && evidence.veto().is_none() {
-				let pod =
-					super::operations::pods::tool_context(store, &mut access, &run.metadata())
-						.await?
-						.ok_or_else(|| {
-							Error::Conflict("Scratch Space Execution Pod is unavailable".into())
-						})?;
-				for path in attachments.iter().rev() {
-					let file = super::deliverables::attachment_file(&pod, path).await?;
-					evidence.attachments.push(evidence::Attachment {
-						name: path.rsplit('/').next().unwrap_or(path).to_owned(),
-						bytes: file.size,
-					});
-				}
-			}
-			Ok(evidence)
+			Ok(())
 		}
 		.await;
-		return access.finish(result).await.map_err(Into::into);
+		access.finish(result).await?;
+	}
+	if !attachments.is_empty() && evidence.veto().is_none() {
+		evidence.attachments = authority
+			.ok_or(Error::Forbidden)?
+			.goal_attachments(store, run, attachments)
+			.await?;
 	}
 	Ok(evidence)
 }
