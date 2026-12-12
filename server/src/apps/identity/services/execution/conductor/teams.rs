@@ -1574,7 +1574,7 @@ pub(super) async fn participate(
 		let output = if let JournalChange::Refused(reason) = &event.change {
 			send_refusal(reason)
 		} else {
-			let mut output = nodes::reply(access, run, question, text).await?;
+			let mut output = nodes::reply(access, run, question, text, Some(&event)).await?;
 			output["team_wait"] = json!(true);
 			notify_send_hold(access, f, &mut state, &event).await?;
 			output

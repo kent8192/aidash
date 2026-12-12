@@ -308,6 +308,7 @@ pub(super) async fn reply(
 	run: &Run,
 	question: &Value,
 	answer: &str,
+	event: Option<&aidash_domain::topology::journal::Event>,
 ) -> Result<Value> {
 	use crate::apps::identity::repositories::{home_execution, remote_commands::humans};
 	let id = |field: &str| {
@@ -355,12 +356,18 @@ pub(super) async fn reply(
 		}) {
 		return Err(Error::Forbidden);
 	}
+	let mut response = json!({"answer":answer});
+	if let Some(event) = event {
+		response["causing_event"] = json!(event.sequence);
+		response["dedup_key"] = json!(event.dedup_key);
+		response["trace_id"] = json!(event.trace_id);
+	}
 	humans::answer_in(
 		&mut **access.tx,
 		grant,
 		binding.admission_id,
 		request,
-		json!({"answer":answer}),
+		response,
 		&run.executor_subject(&access.node_id),
 	)
 	.await?;

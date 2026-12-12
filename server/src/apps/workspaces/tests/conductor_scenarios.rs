@@ -2088,6 +2088,50 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		"the asking Participant answered the receiving Conductor"
 	);
 	if by_member {
+		use reinhardt::query::{
+			Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+		let mut tx = a.store.pool.fixture_driver().begin().await.unwrap();
+		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		let committed = Query::select()
+			.column("event")
+			.from("subnode_journal_events")
+			.and_where(Expr::col("card").eq(Expr::value(scenario.thread)))
+			.and_where(Expr::cust(
+				"event->'change'->'node_question_answered' IS NOT NULL",
+			))
+			.to_string(PostgresQueryBuilder);
+		let event: Value = sqlx::query_scalar(&committed)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+		assert_eq!(
+			event["change"]["node_question_answered"]["question"],
+			json!(child)
+		);
+		let read = Query::select()
+			.column("human_requests")
+			.from("authorization_remote_execution")
+			.and_where(Expr::col("task_id").eq(Expr::value(child)))
+			.to_string(PostgresQueryBuilder);
+		for _ in 0..2 {
+			let records: Value = sqlx::query_scalar(&read).fetch_one(&mut *tx).await.unwrap();
+			let response = &records
+				.as_array()
+				.unwrap()
+				.iter()
+				.find(|r| r["request"]["id"] == json!(request))
+				.unwrap()["request"]["response"];
+			assert_eq!(
+				response,
+				&json!({"answer":"Use yen.", "causing_event":event["sequence"],
+				"dedup_key":event["dedup_key"], "trace_id":event["trace_id"]})
+			);
+		}
+		tx.rollback().await.unwrap();
 		receiver_responses.lock().unwrap().extend([
 			say("All twelve receipts use yen."),
 			say(r#"{"verdict":"met","reason":"All twelve receipts were checked."}"#),

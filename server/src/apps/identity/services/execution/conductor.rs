@@ -1204,6 +1204,7 @@ async fn team_operation(
 			run,
 			question,
 			input["instruction"].as_str().ok_or(Error::Forbidden)?,
+			None,
 		)
 		.await?;
 		if let Some(state) = saved(access, run.thread_id).await?
