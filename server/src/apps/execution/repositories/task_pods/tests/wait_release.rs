@@ -330,7 +330,7 @@ async fn waiting_holder_releases_preserves_layer_and_folds_on_podless_completion
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let cp = LayerCheckpoint::build()
 			.id(Uuid::new_v4())
-			.tenant("acme".into())
+			.tenant("acme")
 			.scratch_space_id(rig.space)
 			.layer_id(reader_pod.layer_id)
 			.pod_id(reader_pod.fence.pod_id)
@@ -338,7 +338,7 @@ async fn waiting_holder_releases_preserves_layer_and_folds_on_podless_completion
 			.task_generation(1)
 			.ended_at(Utc::now())
 			.retry_at(Utc::now())
-			.state("pending".into())
+			.state("pending")
 			.digest(None)
 			.finish();
 		LayerCheckpoint::objects()
@@ -635,21 +635,23 @@ async fn live_process_blocks_release_identifies_holder_and_notifies_conductor_on
 	}
 
 	// Notify twice in the same wait episode -> exactly one Conductor input emitted.
-	super::super::wait_release::maybe_notify_unresolvable(
+	super::super::wait_release::notify_unresolvable(
 		&rig.store,
 		"acme",
 		rig.space,
 		reviewer.id,
 		&outcome.live_blocked,
+		false,
 	)
 	.await
 	.unwrap();
-	super::super::wait_release::maybe_notify_unresolvable(
+	super::super::wait_release::notify_unresolvable(
 		&rig.store,
 		"acme",
 		rig.space,
 		reviewer.id,
 		&outcome.live_blocked,
+		false,
 	)
 	.await
 	.unwrap();
@@ -753,4 +755,462 @@ async fn concurrent_wake_during_snapshot_aborts_release_without_deleting_pod(
 		.pop()
 		.unwrap();
 	assert!(layer.released_at.is_none());
+	assert!(
+		SpaceBaseVersion::objects()
+			.filter(SpaceBaseVersion::field_scratch_space_id().eq(rig.space))
+			.filter(SpaceBaseVersion::field_is_current().eq(false))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.is_empty(),
+		"aborted release must not leave an orphaned SpaceBaseVersion"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn concurrent_resume_and_rewait_during_snapshot_aborts_release(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let entered = Arc::new(Notify::new());
+	let release = Arc::new(Notify::new());
+	let rig = Rig::new(
+		&db,
+		StubState {
+			quiescent: true,
+			files: BTreeMap::from([("work/inprogress.txt".into(), b"keep\n".to_vec())]),
+			pause_manifest: true,
+			manifest_entered: Some(entered.clone()),
+			manifest_release: Some(release.clone()),
+			..Default::default()
+		},
+	)
+	.await;
+
+	let reader = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let reviewer = running(&rig.store, &rig.scope, rig.thread_id, Some(reader.id)).await;
+	let reader_run = rig.insert_run(reader.id, "reader", "WAITING", None).await;
+	let _reader_pod = rig.place_task(reader.id).await.unwrap();
+
+	let store = rig.store.clone();
+	let space = rig.space;
+	let settings = rig.settings.clone();
+	let reviewer_id = reviewer.id;
+	let task = tokio::spawn(async move {
+		super::super::wait_release::release_for_capacity(
+			&store,
+			"acme",
+			space,
+			reviewer_id,
+			false,
+			Some(&settings),
+		)
+		.await
+		.unwrap()
+	});
+
+	entered.notified().await;
+	// Reader wakes, resumes its stopped Pod via `place()`, and returns to WAITING
+	// before Phase 5 runs: Phase 5 must see the non-stopped Pod and abort cleanly.
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		crate::database::native::query(
+			&Query::update()
+				.table("task_executions")
+				.value("phase", "TOOL_CALL")
+				.value("lease_owner", Uuid::new_v4())
+				.and_where(Expr::col("id").eq(Expr::value(reader_run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	assert!(rig.place_task(reader.id).await.is_some());
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		crate::database::native::query(
+			&Query::update()
+				.table("task_executions")
+				.value("phase", "WAITING")
+				.value("lease_owner", Option::<Uuid>::None)
+				.and_where(Expr::col("id").eq(Expr::value(reader_run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	release.notify_one();
+
+	let outcome = task.await.unwrap();
+	assert!(!outcome.released_any);
+	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
+
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let pods = TaskPod::objects()
+		.filter(TaskPod::field_task_id().eq(Some(reader.id)))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(pods.len(), 1);
+	assert_eq!(pods[0].state, "provisioning");
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_task_id().eq(reader.id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert!(layer.released_at.is_none());
+	assert!(
+		SpaceBaseVersion::objects()
+			.filter(SpaceBaseVersion::field_scratch_space_id().eq(rig.space))
+			.filter(SpaceBaseVersion::field_is_current().eq(false))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+}
+
+async fn thread_node(rig: &Rig) -> aidash_domain::nodes::NodeName {
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let node: String = crate::database::native::query_scalar(
+		&Query::select()
+			.column("node")
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	aidash_domain::nodes::NodeName::parse(&node).unwrap()
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn nested_task_plan_card_notifies_root_conductor(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Rig::new(&db, StubState::default()).await;
+	let node = thread_node(&rig).await;
+
+	let conductor_task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let conductor_run = rig
+		.insert_run(
+			conductor_task.id,
+			aidash_domain::tool::conductor::ID,
+			"WAITING",
+			None,
+		)
+		.await;
+
+	let (plan_thread, subnode_thread) = {
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		crate::database::native::query(
+			&Query::update()
+				.table("threads")
+				.value("conducted", true)
+				.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		let plan = rig
+			.store
+			.create_thread_in(
+				&mut tx,
+				crate::store::ThreadInsert {
+					card_thread_id: Some(rig.thread_id),
+					id: Uuid::new_v4(),
+					tenant: "acme",
+					node: &node,
+					title: "Task Plan Card",
+					scratch_space_id: rig.space,
+					created_by: "alice",
+				},
+			)
+			.await
+			.unwrap();
+		rig.store
+			.record_thread_tenant_in(&mut tx, plan.id, "acme", "alice")
+			.await
+			.unwrap();
+		crate::database::native::query(
+			&Query::update()
+				.table("threads")
+				.value("conducted", true)
+				.and_where(Expr::col("id").eq(Expr::value(plan.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		let subnode = rig
+			.store
+			.create_thread_in(
+				&mut tx,
+				crate::store::ThreadInsert {
+					card_thread_id: Some(plan.id),
+					id: Uuid::new_v4(),
+					tenant: "acme",
+					node: &node,
+					title: "Queue Subnode",
+					scratch_space_id: rig.space,
+					created_by: "alice",
+				},
+			)
+			.await
+			.unwrap();
+		rig.store
+			.record_thread_tenant_in(&mut tx, subnode.id, "acme", "alice")
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		(plan.id, subnode.id)
+	};
+	let _ = plan_thread;
+
+	let waiting = running(&rig.store, &rig.scope, subnode_thread, None).await;
+	let holder = running(&rig.store, &rig.scope, subnode_thread, None).await;
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		waits::record_with_live(
+			&mut tx,
+			"acme",
+			rig.space,
+			waiting.id,
+			&rig.settings,
+			None,
+			&std::collections::HashSet::from([holder.id]),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	super::super::wait_release::notify_unresolvable(
+		&rig.store,
+		"acme",
+		rig.space,
+		waiting.id,
+		&std::collections::HashSet::from([holder.id]),
+		false,
+	)
+	.await
+	.unwrap();
+
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let notices: Vec<_> = RunInput::objects()
+		.filter(RunInput::field_run_id().eq(conductor_run))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|input| {
+			input
+				.idempotency_key
+				.starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX)
+		})
+		.collect();
+	assert_eq!(notices.len(), 1);
+	assert!(notices[0].content.contains(&waiting.id.to_string()));
+	let message_thread = crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("thread_id")
+			.from("messages")
+			.and_where(Expr::col("idempotency_key").eq(notices[0].idempotency_key.clone()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(message_thread, rig.thread_id);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn cluster_wide_notify_respects_progressing_holders_in_other_spaces(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, StubState::default()).await;
+	let node = thread_node(&rig).await;
+
+	let conductor_task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let conductor_run = rig
+		.insert_run(
+			conductor_task.id,
+			aidash_domain::tool::conductor::ID,
+			"WAITING",
+			None,
+		)
+		.await;
+	let waiting = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		waits::record(
+			&mut tx,
+			"acme",
+			rig.space,
+			waiting.id,
+			&rig.settings,
+			Some("Pod admission pending in cluster.".into()),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	let other_space = Uuid::new_v4();
+	let other_thread = {
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		crate::apps::workspaces::repositories::scratch::insert(
+			&mut *tx,
+			"acme",
+			&aidash_domain::scratch::ScratchSpace {
+				id: other_space,
+				is_default: false,
+				node: node.clone(),
+				name: "Other Space".into(),
+				creator: "alice".into(),
+				members: Default::default(),
+				state: aidash_domain::scratch::ScratchState::Active,
+				revision: 0,
+				wipe_generation: 0,
+				wipe_completed_generation: 0,
+				settings: aidash_domain::scratch::ScratchSettings::for_node(),
+				created_at: Utc::now(),
+				last_used_at: Utc::now(),
+			},
+		)
+		.await
+		.unwrap();
+		let th = rig
+			.store
+			.create_thread_in(
+				&mut tx,
+				crate::store::ThreadInsert {
+					card_thread_id: None,
+					id: Uuid::new_v4(),
+					tenant: "acme",
+					node: &node,
+					title: "Other Space Thread",
+					scratch_space_id: other_space,
+					created_by: "alice",
+				},
+			)
+			.await
+			.unwrap();
+		rig.store
+			.record_thread_tenant_in(&mut tx, th.id, "acme", "alice")
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		th
+	};
+
+	let other_task = running(&rig.store, &rig.scope, other_thread.id, None).await;
+	let other_run = rig
+		.insert_run(other_task.id, "worker", "TOOL_CALL", Some(Uuid::new_v4()))
+		.await;
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		crate::database::native::query(
+			&Query::update()
+				.table("task_executions")
+				.value("thread_id", other_thread.id)
+				.and_where(Expr::col("id").eq(Expr::value(other_run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		let other_settings = ExecutionPodSettings {
+			scratch_space_id: other_space.to_string(),
+			..rig.settings.clone()
+		};
+		assert!(
+			place(
+				&rig.store,
+				&mut tx,
+				"acme",
+				other_space,
+				other_task.id,
+				&other_settings,
+			)
+			.await
+			.unwrap()
+			.is_some()
+		);
+		tx.commit().await.unwrap();
+	}
+
+	assert!(
+		!super::super::wait_release::release_for_task_outage(&rig.store, "acme", waiting.id)
+			.await
+			.unwrap()
+	);
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let count = RunInput::objects()
+			.filter(RunInput::field_run_id().eq(conductor_run))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|input| {
+				input
+					.idempotency_key
+					.starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX)
+			})
+			.count();
+		assert_eq!(
+			count, 0,
+			"progressing holder in another Space must suppress premature Conductor notification"
+		);
+	}
+
+	// Once the other Space's Run is paused (not progressing and not waiting-idle),
+	// cluster-wide wait has no progressing holder and notifies the Conductor.
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		crate::database::native::query(
+			&Query::update()
+				.table("task_executions")
+				.value("control", "PAUSED")
+				.and_where(Expr::col("id").eq(Expr::value(other_run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	assert!(
+		!super::super::wait_release::release_for_task_outage(&rig.store, "acme", waiting.id)
+			.await
+			.unwrap()
+	);
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let count = RunInput::objects()
+			.filter(RunInput::field_run_id().eq(conductor_run))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|input| {
+				input
+					.idempotency_key
+					.starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX)
+			})
+			.count();
+		assert_eq!(count, 1);
+	}
 }

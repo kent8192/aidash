@@ -276,6 +276,19 @@ async fn publish(
 	} else {
 		load_base(store, tenant, &prior.digest, prior.manifest_bytes as u64).await?
 	};
+	// When a root Task (such as a Work Queue item) started from another Task's
+	// unfolded Layer, `ancestor` tracks its starting snapshot while
+	// `space_ancestor_id` records the Space Base that snapshot was built over.
+	let space_ancestor = if task.parent_id.is_none()
+		&& let Some(id) = layer.space_ancestor_id
+		&& id != layer.base_version_id
+	{
+		let row = stint::version(tx, id).await?;
+		Some(load_base(store, tenant, &row.digest, row.manifest_bytes as u64).await?)
+	} else {
+		None
+	};
+	let merge_ancestor = space_ancestor.as_ref().unwrap_or(ancestor);
 	let mut accepted = BTreeSet::new();
 	let mut receipt = BTreeMap::new();
 	// Apply deletions before file/directory replacements.
@@ -286,7 +299,7 @@ async fn publish(
 			report.push_str(&format!("\nFold conflict: {p:?} (invalid_path)"));
 			continue;
 		}
-		let base = ancestor.get(&p).copied();
+		let base = merge_ancestor.get(&p).copied();
 		let theirs = current.get(&p).copied();
 		let mut input = None;
 		if matches!(
@@ -639,10 +652,14 @@ pub(super) async fn child_base(
 				.pop() && let Some(version) =
 				recovered_version(store, tx, tenant, space, &layer).await?
 			{
+				let inherited = match layer.inherited_version_id {
+					Some(id) => Some(stint::version(tx, id).await?),
+					None => None,
+				};
 				return Ok((
 					layer.space_ancestor_id.unwrap_or(layer.base_version_id),
 					version,
-					None,
+					inherited,
 					Some("This retry continues from the previous attempt's saved tree; its Task Layer volume was released.".into()),
 				));
 			}
@@ -705,6 +722,12 @@ pub(super) async fn child_base(
 			};
 		}
 	}
+	// A retried/reopened child Participant whose predecessor's Pod was released
+	// records `layer_source(task)` via `hand_over`. Continue from that tree
+	// instead of resetting to the parent Item Task's initial base.
+	if let Some(source) = super::layer_source(tx, task).await? {
+		return snapshot_of(store, tx, tenant, space, source, base, true).await;
+	}
 	// A host-owned Item Task never acquires a Pod. Under the Space lock,
 	// materialize its base once, so later reviewers see the same input even
 	// if the submitter has changed files since the first Reader started.
@@ -718,10 +741,14 @@ pub(super) async fn child_base(
 			.pop();
 		if let Some(layer) = existing {
 			let version = stint::version(tx, layer.base_version_id).await?;
+			let inherited = match layer.inherited_version_id {
+				Some(id) => Some(stint::version(tx, id).await?),
+				None => None,
+			};
 			return Ok((
 				layer.space_ancestor_id.unwrap_or(version.id),
 				version,
-				None,
+				inherited,
 				None,
 			));
 		}
@@ -741,7 +768,7 @@ pub(super) async fn child_base(
 			.insert_with_executor(&mut **tx, &logical)
 			.await
 			.map_err(DbError::from)?;
-		return Ok((ancestor, version, None, notice));
+		return Ok((ancestor, version, inherited, notice));
 	}
 	snapshot_of(store, tx, tenant, space, parent, base, false).await
 }
@@ -770,8 +797,20 @@ async fn snapshot_of(
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
-		.pop();
-	let Some(pod) = pod.filter(|pod| pod.layer_id.is_some()) else {
+		.pop()
+		.filter(|pod| pod.layer_id.is_some());
+	let source_layer = if let Some(ref pod) = pod {
+		TaskLayer::objects()
+			.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(DbError::from)?
+			.pop()
+			.filter(|layer| layer.released_at.is_none() && layer.discarded_at.is_none())
+	} else {
+		None
+	};
+	let Some((pod, source_layer)) = pod.zip(source_layer) else {
 		// A released Layer (#1384 decision 6) is read from its stored tree.
 		if let Some(layer) = TaskLayer::objects()
 			.filter(TaskLayer::field_scratch_space_id().eq(space))
@@ -779,16 +818,31 @@ async fn snapshot_of(
 			.all_with_executor(&mut **tx)
 			.await
 			.map_err(DbError::from)?
-			.pop() && let Some(version) = recovered_version(store, tx, tenant, space, &layer).await?
+			.pop()
+			.filter(|layer| layer.discarded_at.is_none())
 		{
-			return Ok((
-				layer.space_ancestor_id.unwrap_or(layer.base_version_id),
-				version,
-				None,
-				Some(format!(
-					"This Task starts from the saved tree of Task {source}, whose Task Layer volume was released."
-				)),
-			));
+			let recovered = recovered_version(store, tx, tenant, space, &layer).await?;
+			let version = match recovered {
+				Some(version) => Some(version),
+				None if layer.released_at.is_some() || layer.inherited_version_id.is_some() => {
+					Some(stint::version(tx, layer.base_version_id).await?)
+				}
+				None => None,
+			};
+			if let Some(version) = version {
+				let inherited = match layer.inherited_version_id {
+					Some(id) => Some(stint::version(tx, id).await?),
+					None => None,
+				};
+				return Ok((
+					layer.space_ancestor_id.unwrap_or(layer.base_version_id),
+					version,
+					inherited,
+					Some(format!(
+						"This Task starts from the saved tree of Task {source}, whose Task Layer volume was released."
+					)),
+				));
+			}
 		}
 		return Ok((
 			base.id,
@@ -801,13 +855,6 @@ async fn snapshot_of(
 			}),
 		));
 	};
-	let source_layer = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-		.ok_or(Error::Forbidden)?;
 	let space_ancestor = source_layer
 		.space_ancestor_id
 		.unwrap_or(source_layer.base_version_id);

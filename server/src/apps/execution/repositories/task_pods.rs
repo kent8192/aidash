@@ -273,6 +273,7 @@ pub(crate) async fn hand_over(
 			.await
 			.map_err(DbError::from)?
 			.pop()
+			.filter(|l| l.discarded_at.is_none())
 		{
 			record_layer_source(tx, &layer.tenant, to, from).await?;
 		}
@@ -315,7 +316,9 @@ pub(crate) async fn hand_over(
 		.pop()
 		.ok_or_else(|| Error::Conflict("Task Layer missing".into()))?;
 	if layer.released_at.is_some() {
-		record_layer_source(tx, &layer.tenant, to, from).await?;
+		if layer.discarded_at.is_none() {
+			record_layer_source(tx, &layer.tenant, to, from).await?;
+		}
 		return Ok(false);
 	}
 	let mut notices: Vec<String> = layer
@@ -343,6 +346,12 @@ pub(crate) async fn hand_over(
 		.await
 		.map_err(DbError::from)?;
 	layer.task_id = to;
+	// Clear completion outputs from the predecessor Task so the reopened Task
+	// is not mistaken for an already-completed child during parent Fold.
+	layer.result_version_id = None;
+	layer.result_parked = None;
+	layer.completion_sequence = None;
+	layer.cleanup_receipt = None;
 	TaskLayer::objects()
 		.save_with_executor(&mut **tx, &layer)
 		.await
@@ -350,6 +359,7 @@ pub(crate) async fn hand_over(
 	pod.task_id = Some(to);
 	pod.layer_id = Some(layer_id);
 	end_incarnation(&mut **tx, &mut pod, state).await?;
+	bases::collect_versions(&mut **tx, pod.scratch_space_id).await?;
 	Ok(true)
 }
 

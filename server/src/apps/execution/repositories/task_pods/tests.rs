@@ -445,6 +445,126 @@ async fn hand_over_moves_a_live_pod_and_its_layer_to_the_new_task(
 	tx.rollback().await.unwrap();
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn hand_over_clears_completed_participant_result_before_reopening(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	db.tenant("acme").await;
+	let mut store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://handover-reopen").unwrap(),
+	)
+	.await
+	.unwrap();
+	let blobs = tempfile::tempdir().unwrap();
+	store.capabilities = store
+		.capabilities
+		.clone()
+		.with_blob_store(std::sync::Arc::new(
+			aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+		));
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let thread = store
+		.create_thread(&scope, "alice", "Reopen")
+		.await
+		.unwrap();
+	let space = thread.scratch_space_id;
+	let item = final_completion::running(&store, &scope, thread.id, None).await;
+	let old = final_completion::running(&store, &scope, thread.id, Some(item.id)).await;
+	let new = final_completion::running(&store, &scope, thread.id, Some(item.id)).await;
+	let settings = ExecutionPodSettings {
+		fallback_images: Vec::new(),
+		command_slots: 8,
+		scratch_space_id: space.to_string(),
+		image: format!("host/image@sha256:{}", "a".repeat(64)),
+		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
+		memory_bytes: 2 << 30,
+		capacity_bytes: 40 << 30,
+		docker_enabled: false,
+		tenant_id: Some("acme".into()),
+	};
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let placed = place(&store, &mut tx, "acme", space, old.id, &settings)
+		.await
+		.unwrap()
+		.unwrap();
+	let bytes = b"first completion";
+	let digest = Digest::from_bytes(sha2::Sha256::digest(bytes).into());
+	bases::store_content(
+		&store,
+		&mut tx,
+		"acme",
+		digest,
+		bytes.len() as u64,
+		Box::pin(std::io::Cursor::new(bytes)),
+	)
+	.await
+	.unwrap();
+	let result_version = bases::version(
+		&store,
+		&mut tx,
+		"acme",
+		space,
+		&SpaceBaseManifest::new([("out.txt".into(), digest)].into()).unwrap(),
+		false,
+	)
+	.await
+	.unwrap();
+	let mut layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(placed.layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	layer.result_version_id = Some(result_version.id);
+	layer.result_parked = Some(false);
+	layer.completion_sequence = Some(42);
+	layer.cleanup_receipt = Some(reinhardt::db::orm::Json(serde_json::json!({"out.txt": {}})));
+	TaskLayer::objects()
+		.save_with_executor(&mut *tx, &layer)
+		.await
+		.unwrap();
+	assert_eq!(
+		stint::pending(&mut tx, space, item.id).await.unwrap().len(),
+		1
+	);
+	assert!(hand_over(&mut tx, old.id, new.id).await.unwrap());
+	tx.commit().await.unwrap();
+
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let moved = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(placed.layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert_eq!(moved.task_id, new.id);
+	assert!(moved.result_version_id.is_none());
+	assert!(moved.result_parked.is_none());
+	assert!(moved.completion_sequence.is_none());
+	assert!(moved.cleanup_receipt.is_none());
+	assert!(
+		stint::pending(&mut tx, space, item.id)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	assert!(
+		SpaceBaseVersion::objects()
+			.filter(SpaceBaseVersion::field_id().eq(result_version.id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+}
+
 mod final_completion;
 mod retry;
 mod unsaved_layers;

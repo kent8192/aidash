@@ -229,37 +229,54 @@ pub(super) async fn replace(
 	Ok(version)
 }
 
-pub(super) async fn collect_versions(tx: &mut dyn TransactionExecutor, space: Uuid) -> Result<()> {
+fn unreferenced_version_filter(space: Uuid) -> reinhardt::query::DeleteStatement {
 	// A layer pins its exact versions until that layer is deleted or rebased.
+	let mut stmt = Query::delete();
+	stmt.from_table("execution_space_base_versions")
+		.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
+		.and_where(Expr::col("is_current").eq(false))
+		.and_where(Expr::not_exists(
+			Query::select()
+				.expr(Expr::value(1))
+				.from("execution_task_layers")
+				.and_where(
+					Expr::col(("execution_task_layers", "base_version_id"))
+						.equals(("execution_space_base_versions", "id"))
+						.or(Expr::col(("execution_task_layers", "inherited_version_id"))
+							.equals(("execution_space_base_versions", "id")))
+						.or(Expr::col(("execution_task_layers", "retained_version_id"))
+							.equals(("execution_space_base_versions", "id")))
+						.or(Expr::col(("execution_task_layers", "patch_version_id"))
+							.equals(("execution_space_base_versions", "id")))
+						.or(Expr::col(("execution_task_layers", "space_ancestor_id"))
+							.equals(("execution_space_base_versions", "id")))
+						.or(Expr::col(("execution_task_layers", "result_version_id"))
+							.equals(("execution_space_base_versions", "id"))),
+				)
+				.to_owned(),
+		));
+	stmt
+}
+
+pub(super) async fn collect_versions(tx: &mut dyn TransactionExecutor, space: Uuid) -> Result<()> {
 	crate::database::native::query(
-		&Query::delete()
-			.from_table("execution_space_base_versions")
-			.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
-			.and_where(Expr::col("is_current").eq(false))
-			.and_where(Expr::not_exists(
-				Query::select()
-					.expr(Expr::value(1))
-					.from("execution_task_layers")
-					.and_where(
-						Expr::col(("execution_task_layers", "base_version_id"))
-							.equals(("execution_space_base_versions", "id"))
-							.or(Expr::col(("execution_task_layers", "inherited_version_id"))
-								.equals(("execution_space_base_versions", "id")))
-							.or(Expr::col(("execution_task_layers", "retained_version_id"))
-								.equals(("execution_space_base_versions", "id")))
-							.or(Expr::col(("execution_task_layers", "patch_version_id"))
-								.equals(("execution_space_base_versions", "id")))
-							.or(Expr::col(("execution_task_layers", "space_ancestor_id"))
-								.equals(("execution_space_base_versions", "id")))
-							.or(Expr::col(("execution_task_layers", "result_version_id"))
-								.equals(("execution_space_base_versions", "id"))),
-					)
-					.to_owned(),
-			))
-			.to_string(PostgresQueryBuilder),
+		&unreferenced_version_filter(space).to_string(PostgresQueryBuilder),
 	)
 	.execute(tx)
 	.await?;
+	Ok(())
+}
+
+pub(super) async fn collect_version(
+	tx: &mut dyn TransactionExecutor,
+	space: Uuid,
+	id: Uuid,
+) -> Result<()> {
+	let mut stmt = unreferenced_version_filter(space);
+	stmt.and_where(Expr::col("id").eq(Expr::value(id)));
+	crate::database::native::query(&stmt.to_string(PostgresQueryBuilder))
+		.execute(tx)
+		.await?;
 	Ok(())
 }
 

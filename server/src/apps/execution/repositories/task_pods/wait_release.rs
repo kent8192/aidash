@@ -65,7 +65,7 @@ fn is_layer_gone(error: &Error) -> bool {
 		Error::Runner(refusal)
 			if matches!(
 				refusal.code,
-				ExecutionPodErrorCode::LayerGone | ExecutionPodErrorCode::PodNotFound
+				ExecutionPodErrorCode::LayerGone
 			)
 	)
 }
@@ -455,42 +455,46 @@ async fn release_waiting_holder(store: &Store, holder: &HolderCandidate) -> Resu
 		}
 	};
 
+	let captured_inherited_id = captured.as_ref().map(|(_, inherited)| inherited.id);
+
 	// Phase 5: Re-acquire lock_space, re-verify idle waiting state, persist Layer state, and delete Pod/PVC.
 	let mut tx = store
 		.control_pool
 		.begin(&TenancyScope::tenant(&holder.tenant)?)
 		.await?;
 	lock_space(&mut *tx, &holder.tenant, holder.space).await?;
-	let Some(pod) = TaskPod::objects()
+	let verified = if let Some(pod) = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(holder.pod_id))
 		.select_for_update()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
-		.pop()
-	else {
-		return Ok(ReleaseStep::Skipped);
-	};
-	let Some(mut layer) = TaskLayer::objects()
+		.pop() && let Some(layer) = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(holder.layer_id))
 		.select_for_update()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
-		.pop()
-	else {
+		.pop() && pod.task_id == Some(holder.task_id)
+		&& pod.layer_id == Some(holder.layer_id)
+		&& matches!(pod.state.as_str(), "stopped" | "lost")
+		&& pod.generation == expected_pod_gen
+		&& layer.task_generation == expected_task_gen
+		&& layer.released_at.is_none()
+		&& layer.discarded_at.is_none()
+		&& is_waiting_idle(&mut tx, holder.task_id).await?
+	{
+		Some((pod, layer))
+	} else {
+		None
+	};
+	let Some((pod, mut layer)) = verified else {
+		if let Some(id) = captured_inherited_id {
+			bases::collect_version(&mut *tx, holder.space, id).await?;
+			tx.commit().await?;
+		}
 		return Ok(ReleaseStep::Skipped);
 	};
-	if pod.task_id != Some(holder.task_id)
-		|| pod.layer_id != Some(holder.layer_id)
-		|| pod.generation != expected_pod_gen
-		|| layer.task_generation != expected_task_gen
-		|| layer.released_at.is_some()
-		|| layer.discarded_at.is_some()
-		|| !is_waiting_idle(&mut tx, holder.task_id).await?
-	{
-		return Ok(ReleaseStep::Skipped);
-	}
 	if let Some((work, inherited)) = captured {
 		let base_row = stint::version(&mut tx, layer.base_version_id).await?;
 		let lower = fold::load_base(
@@ -595,102 +599,153 @@ pub(crate) async fn release_for_capacity(
 	Ok(outcome)
 }
 
+async fn has_progressing_holder_in_tx(
+	tx: &mut Transaction,
+	space: Option<Uuid>,
+	waiting_task: Uuid,
+) -> Result<bool> {
+	let mut stmt = Query::select();
+	stmt.column(("task_executions", "id"))
+		.from("execution_task_pods")
+		.join(
+			JoinType::InnerJoin,
+			"task_executions",
+			Expr::col(("task_executions", "task_id")).equals(("execution_task_pods", "task_id")),
+		)
+		.and_where(Expr::col(("execution_task_pods", "task_id")).ne(Expr::value(waiting_task)))
+		.and_where(Expr::col(("execution_task_pods", "state")).ne("stopped"))
+		.and_where(Expr::col(("execution_task_pods", "state")).ne("lost"))
+		.and_where(Expr::col(("task_executions", "control")).eq("ACTIVE"))
+		.and_where(Expr::col(("task_executions", "phase")).is_in([
+			"READY",
+			"THINKING",
+			"TOOL_CALL",
+		]))
+		.limit(1);
+	if let Some(space) = space {
+		stmt.and_where(
+			Expr::col(("execution_task_pods", "scratch_space_id")).eq(Expr::value(space)),
+		);
+	}
+	let active = query_scalar::<Uuid>(&stmt.to_string(PostgresQueryBuilder))
+		.scalar_optional(&mut **tx)
+		.await?;
+	Ok(active.is_some())
+}
+
+async fn find_conductor_run(
+	tx: &mut Transaction,
+	waiting_task: Uuid,
+) -> Result<Option<(Uuid, Uuid)>> {
+	let Some(start_thread) = query_scalar::<Uuid>(
+		&Query::select()
+			.column("thread_id")
+			.from("tasks")
+			.and_where(Expr::col("id").eq(Expr::value(waiting_task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	else {
+		return Ok(None);
+	};
+	let mut current = Some(start_thread);
+	let mut seen = HashSet::new();
+	for _ in 0..16 {
+		let Some(thread_id) = current else {
+			break;
+		};
+		if !seen.insert(thread_id) {
+			break;
+		}
+		if let Some(run_id) = query_scalar::<Uuid>(
+			&Query::select()
+				.column("id")
+				.from("task_executions")
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread_id)))
+				.and_where(Expr::col("agent_id").eq(aidash_domain::tool::conductor::ID))
+				.and_where(Expr::col("control").ne("CANCELLED"))
+				.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+				.order_by("created_at", Order::Desc)
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?
+		{
+			return Ok(Some((thread_id, run_id)));
+		}
+		current = query_scalar::<Option<Uuid>>(
+			&Query::select()
+				.column("card_thread_id")
+				.from("threads")
+				.and_where(Expr::col("id").eq(Expr::value(thread_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?
+		.flatten();
+	}
+	Ok(None)
+}
+
 /// Inspect why `waiting_task` cannot be placed right now, and wake the Card's
 /// Conductor Run once per wait episode when the capacity wait cannot resolve on its own.
-pub(crate) async fn maybe_notify_unresolvable(
+pub(crate) async fn notify_unresolvable(
 	store: &Store,
 	tenant: &str,
 	space: Uuid,
 	waiting_task: Uuid,
 	live_blocked: &HashSet<Uuid>,
+	cluster_wide: bool,
 ) -> Result<()> {
+	let (since, reason) = {
+		let mut tx = store
+			.control_pool
+			.begin(&TenancyScope::tenant(tenant)?)
+			.await?;
+		let Some(wait_row) = query(
+			&Query::select()
+				.columns(["since", "reason"])
+				.from("execution_task_capacity_waits")
+				.and_where(Expr::col("task_id").eq(Expr::value(waiting_task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut *tx)
+		.await?
+		else {
+			return Ok(());
+		};
+		let since: DateTime<Utc> = wait_row.try_get("since")?;
+		let reason: String = wait_row.try_get("reason")?;
+		if live_blocked.is_empty()
+			&& !cluster_wide
+			&& has_progressing_holder_in_tx(&mut tx, Some(space), waiting_task).await?
+		{
+			return Ok(());
+		}
+		tx.commit().await?;
+		(since, reason)
+	};
+	if live_blocked.is_empty() && cluster_wide {
+		let mut cluster_tx = store
+			.control_pool
+			.begin(&TenancyScope::Deployment(
+				DeploymentScopeReason::CapabilityMaintenance,
+			))
+			.await?;
+		let progressing = has_progressing_holder_in_tx(&mut cluster_tx, None, waiting_task).await?;
+		cluster_tx.commit().await?;
+		if progressing {
+			return Ok(());
+		}
+	}
 	let mut tx = store
 		.control_pool
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
-	let Some(wait_row) = query(
-		&Query::select()
-			.columns(["since", "reason"])
-			.from("execution_task_capacity_waits")
-			.and_where(Expr::col("task_id").eq(Expr::value(waiting_task)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *tx)
-	.await?
+	let Some((conductor_thread_id, run_id)) = find_conductor_run(&mut tx, waiting_task).await?
 	else {
-		return Ok(());
-	};
-	let since: DateTime<Utc> = wait_row.try_get("since")?;
-	let reason: String = wait_row.try_get("reason")?;
-	let has_progressing_holder = if live_blocked.is_empty() {
-		let active = query_scalar::<Uuid>(
-			&Query::select()
-				.column(("task_executions", "id"))
-				.from("execution_task_pods")
-				.join(
-					JoinType::InnerJoin,
-					"task_executions",
-					Expr::col(("task_executions", "task_id"))
-						.equals(("execution_task_pods", "task_id")),
-				)
-				.and_where(
-					Expr::col(("execution_task_pods", "scratch_space_id")).eq(Expr::value(space)),
-				)
-				.and_where(
-					Expr::col(("execution_task_pods", "task_id")).ne(Expr::value(waiting_task)),
-				)
-				.and_where(Expr::col(("execution_task_pods", "state")).ne("stopped"))
-				.and_where(Expr::col(("execution_task_pods", "state")).ne("lost"))
-				.and_where(Expr::col(("task_executions", "control")).eq("ACTIVE"))
-				.and_where(Expr::col(("task_executions", "phase")).is_in([
-					"READY",
-					"THINKING",
-					"TOOL_CALL",
-				]))
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?;
-		active.is_some()
-	} else {
-		false
-	};
-	if live_blocked.is_empty() && has_progressing_holder {
-		return Ok(());
-	}
-	let Some(root_thread_id) = query_scalar::<Uuid>(
-		&Query::select()
-			.expr(Expr::cust("COALESCE(threads.card_thread_id, threads.id)"))
-			.from("tasks")
-			.join(
-				JoinType::InnerJoin,
-				"threads",
-				Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
-			)
-			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(waiting_task)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?
-	else {
-		return Ok(());
-	};
-	let conductor_run = query_scalar::<Uuid>(
-		&Query::select()
-			.column("id")
-			.from("task_executions")
-			.and_where(Expr::col("thread_id").eq(Expr::value(root_thread_id)))
-			.and_where(Expr::col("agent_id").eq(aidash_domain::tool::conductor::ID))
-			.and_where(Expr::col("control").ne("CANCELLED"))
-			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.order_by("created_at", Order::Desc)
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	let Some(run_id) = conductor_run else {
 		return Ok(());
 	};
 	let key = format!(
@@ -720,8 +775,15 @@ pub(crate) async fn maybe_notify_unresolvable(
 		"Task Pod capacity wait for Task {waiting_task} cannot resolve automatically: {reason}"
 	);
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
-	let (message, _) =
-		Message::append_keyed(&mut *tx, root_thread_id, "system", &content, &key, None).await?;
+	let (message, _) = Message::append_keyed(
+		&mut *tx,
+		conductor_thread_id,
+		"system",
+		&content,
+		&key,
+		None,
+	)
+	.await?;
 	match RunInput::team_message(
 		&mut *tx,
 		store.deployment.as_str(),
@@ -776,8 +838,15 @@ pub(crate) async fn release_for_task_outage(
 	tx.commit().await?;
 	let outcome = release_for_capacity(store, tenant, space, waiting_task, true, None).await?;
 	if !outcome.released_any {
-		maybe_notify_unresolvable(store, tenant, space, waiting_task, &outcome.live_blocked)
-			.await?;
+		notify_unresolvable(
+			store,
+			tenant,
+			space,
+			waiting_task,
+			&outcome.live_blocked,
+			true,
+		)
+		.await?;
 	}
 	Ok(outcome.released_any)
 }
@@ -882,8 +951,15 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 			}
 		}
 		if !outcome.released_any {
-			maybe_notify_unresolvable(store, &tenant, space, task_id, &outcome.live_blocked)
-				.await?;
+			notify_unresolvable(
+				store,
+				&tenant,
+				space,
+				task_id,
+				&outcome.live_blocked,
+				cluster_wide,
+			)
+			.await?;
 		}
 	}
 	Ok(())

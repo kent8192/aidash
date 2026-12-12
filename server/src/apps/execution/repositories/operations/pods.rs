@@ -179,6 +179,7 @@ async fn context(
 		}
 	}
 	let Some(binding) = binding else {
+		let cluster_wide = cluster.is_some();
 		let error = capacity_wait_with_live(
 			&mut placement_tx,
 			tenant,
@@ -191,12 +192,13 @@ async fn context(
 		)
 		.await?;
 		placement_tx.commit().await?;
-		crate::apps::execution::repositories::task_pods::wait_release::maybe_notify_unresolvable(
+		crate::apps::execution::repositories::task_pods::wait_release::notify_unresolvable(
 			store,
 			tenant,
 			space.id,
 			task,
 			&live_blocked,
+			cluster_wide,
 		)
 		.await?;
 		return Err(error);
