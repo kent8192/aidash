@@ -4167,9 +4167,6 @@ mod plugin_stdio;
 pub(crate) mod subnodes;
 
 impl WorkerAuthority {
-	/// A cold Task Pod can take time to start. Let the owner revoke Scratch
-	/// Space access during that wait and recheck it before the Goal judge sees
-	/// any file names or sizes.
 	pub(crate) async fn goal_attachments(
 		&self,
 		store: &Store,
@@ -4177,6 +4174,8 @@ impl WorkerAuthority {
 		paths: &[String],
 	) -> Result<Vec<aidash_domain::goal::evidence::Attachment>> {
 		use crate::apps::execution::repositories::{deliverables, operations::pods};
+		use aidash_domain::goal::evidence::Attachment;
+
 		let mut outer = self.access.write().await;
 		let metadata = run.metadata();
 		let pod = pods::tool_context(store, &mut outer, &metadata)
@@ -4187,7 +4186,7 @@ impl WorkerAuthority {
 				let mut attachments = Vec::with_capacity(paths.len());
 				for path in paths.iter().rev() {
 					let file = deliverables::attachment_file(&pod, path).await?;
-					attachments.push(aidash_domain::goal::evidence::Attachment {
+					attachments.push(Attachment {
 						name: path.rsplit('/').next().unwrap_or(path).to_owned(),
 						bytes: file.size,
 					});
@@ -4195,15 +4194,7 @@ impl WorkerAuthority {
 				Ok(attachments)
 			})
 			.await?;
-		let current = pods::settle_file_context(store, &mut outer, &metadata)
-			.await?
-			.ok_or(Error::Forbidden)?;
-		if pod.settings != current.settings
-			|| pod.credential != current.credential
-			|| pod.runtime.execution_fence() != current.runtime.execution_fence()
-		{
-			return Err(Error::Forbidden);
-		}
+		pods::recheck_attachment_space(store, &mut outer, &metadata, &pod).await?;
 		Ok(attachments)
 	}
 
@@ -4284,12 +4275,7 @@ impl WorkerAuthority {
 		let result = async {
 			let thread = access.thread(run.thread_id).await?;
 			access.require(&thread, "message.create").await?;
-			let current = pods::settle_file_context(store, &mut access, &run.metadata())
-				.await?
-				.ok_or(Error::Forbidden)?;
-			if pod.scratch_space_id() != current.scratch_space_id() {
-				return Err(Error::Conflict("Task Scratch Space changed".into()));
-			}
+			pods::recheck_attachment_space(store, &mut access, &run.metadata(), &pod).await?;
 			let mut ids = Vec::with_capacity(staged.len());
 			let sender = run.executor_subject(store.deployment.as_str());
 			for attachment in staged {

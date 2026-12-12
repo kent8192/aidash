@@ -3,7 +3,10 @@
 use crate::{
 	Error, Result,
 	apps::{drives, identity::models::AuthorizationRunRead},
-	authorization::{access::Access, execution::access_for_run},
+	authorization::{
+		access::Access,
+		execution::{WorkerAuthority, access_for_run},
+	},
 	store::Store,
 };
 use aidash_application::tenancy::TenancyScope;
@@ -23,8 +26,10 @@ use super::operations::Operation;
 pub(super) async fn collect(
 	store: &Store,
 	scope: &TenancyScope,
+	authority: Option<WorkerAuthority>,
 	run: &Run,
 	goal: Option<&str>,
+	attachments: &[String],
 ) -> aidash_application::Result<Evidence> {
 	let mut evidence = Evidence {
 		publishes: run.context.publish_failures.clone(),
@@ -62,10 +67,16 @@ pub(super) async fn collect(
 					shell_result(store, &mut access, run, &evidence_runs, &span, index < 8).await?;
 				evidence.commands.push((span, result));
 			}
-			Ok(evidence)
+			Ok(())
 		}
 		.await;
-		return access.finish(result).await.map_err(Into::into);
+		access.finish(result).await?;
+	}
+	if !attachments.is_empty() && evidence.veto().is_none() {
+		evidence.attachments = authority
+			.ok_or(Error::Forbidden)?
+			.goal_attachments(store, run, attachments)
+			.await?;
 	}
 	Ok(evidence)
 }
