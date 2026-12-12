@@ -584,8 +584,13 @@ async fn enqueue_source(
 		};
 		let (source, priority) = match candidate {
 			Candidate::ExternalSource(key) => {
-				let (source, _) =
-					super::super::external_memory::source(&mut lease, thread, &key).await?;
+				let (source, _) = super::super::external_memory::source(
+					&mut lease,
+					thread,
+					&key,
+					units::RunVisibility::Disclosure,
+				)
+				.await?;
 				if let Evidence::ExternalCall { scope, .. } = &source
 					&& !enrollment
 						.selection
@@ -597,8 +602,13 @@ async fn enqueue_source(
 				(source, false)
 			}
 			Candidate::HumanResponse(id) => {
-				let (record, text) =
-					super::super::learning::human_response(&mut lease, thread, id).await?;
+				let (record, text) = super::super::learning::human_response(
+					&mut lease,
+					thread,
+					id,
+					units::RunVisibility::Disclosure,
+				)
+				.await?;
 				(
 					Evidence::HumanResponse {
 						id,

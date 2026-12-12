@@ -111,7 +111,7 @@ impl Access {
 				.await?
 				.contains(definition)
 			}
-			ReadBlock::RemoteRead | ReadBlock::SemanticRead => false,
+			ReadBlock::RemoteRead | ReadBlock::SemanticRead | ReadBlock::Memory { .. } => false,
 		})
 	}
 	pub(crate) async fn task_thread(&mut self, task: Uuid) -> Result<Option<Uuid>> {

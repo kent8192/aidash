@@ -338,6 +338,12 @@ pub(crate) struct Access {
 	/// The first read that stopped a walk in this authority boundary.
 	pub(crate) read_block:
 		Option<aidash_application::authorization::visibility::provenance::ReadBlock>,
+	/// Why the Built-in Memory check that just refused did. The walk takes it right after
+	/// that check and turns it into a `ReadBlock::Memory` naming the Run (#1449).
+	pub(crate) memory_cause:
+		Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause>,
+	/// Remaining visits while checking recalled sources, including nested Run walks.
+	pub(crate) memory_source_budget: Option<usize>,
 	/// How this authority's reads reach other Nodes. A transaction lent to a
 	/// disclosure check holds none, so its remote proofs are unavailable.
 	pub(crate) wire: Option<crate::apps::federation::remote::services::wire::Wire>,
@@ -427,6 +433,9 @@ pub(crate) struct PublicationContext {
 	checking_reads: aidash_application::authorization::visits::ReadVisits,
 	read_verdicts: aidash_application::authorization::visits::ReadVerdicts,
 	read_block: Option<aidash_application::authorization::visibility::provenance::ReadBlock>,
+	memory_cause:
+		Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause>,
+	memory_source_budget: Option<usize>,
 	dependency_frontier: Option<Vec<super::peer::dependencies::Reference>>,
 	recheck_owner: Option<DecisionOwner>,
 	walk_root: Option<DecisionOwner>,
@@ -701,6 +710,8 @@ impl Access {
 			checking_reads: Default::default(),
 			read_verdicts: Default::default(),
 			read_block: None,
+			memory_cause: None,
+			memory_source_budget: None,
 			walking_run: None,
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
@@ -838,6 +849,8 @@ impl Access {
 			checking_reads: std::mem::take(&mut self.checking_reads),
 			read_verdicts: std::mem::take(&mut self.read_verdicts),
 			read_block: self.read_block.take(),
+			memory_cause: self.memory_cause.take(),
+			memory_source_budget: self.memory_source_budget.take(),
 			dependency_frontier: self.dependency_frontier.take(),
 			recheck_owner: self.recheck_owner.take(),
 			walk_root: self.walk_root.take(),
@@ -879,6 +892,8 @@ impl Access {
 		self.checking_reads = old.checking_reads;
 		self.read_verdicts = old.read_verdicts;
 		self.read_block = old.read_block;
+		self.memory_cause = old.memory_cause;
+		self.memory_source_budget = old.memory_source_budget;
 		self.dependency_frontier = old.dependency_frontier;
 		self.recheck_owner = old.recheck_owner;
 		self.walk_root = old.walk_root;
@@ -909,6 +924,8 @@ impl Access {
 			checking_reads: Default::default(),
 			read_verdicts: Default::default(),
 			read_block: None,
+			memory_cause: None,
+			memory_source_budget: None,
 			walking_run: None,
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
