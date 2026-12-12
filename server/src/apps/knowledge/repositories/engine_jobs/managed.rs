@@ -3,11 +3,16 @@ use super::*;
 use crate::authorization::{access::Access, identity::SubjectIdentity};
 use aidash_application::ports::semantic::visibility::SemanticDisclosureScope;
 use aidash_domain::{drive::FileEvidence, nodes::NodeName};
+use reinhardt::query::{IntoIden, SimpleExpr};
 
 const PAGE: u64 = 8;
 
 pub(super) async fn schedule(store: &Store) -> Result<()> {
 	let mut tx = store.pool.begin(&MAINTENANCE).await?;
+	// A worker has no Directory access. Reject fenced copies before claiming
+	// their scan interval, so they cannot displace work owned by this Cell.
+	let tenant = Expr::col(("memory_learning_enrollments", "tenant"));
+	let node = Expr::col(("memory_learning_enrollments", "node"));
 	let rows = native::query(
 		&Query::select()
 			.columns(
@@ -34,6 +39,16 @@ pub(super) async fn schedule(store: &Store) -> Result<()> {
 			.and_where(Expr::col("duty_id").is_not_null())
 			.and_where(Expr::col("payer").is_not_null())
 			.and_where(Expr::col("next_scan").lte(Expr::value(Utc::now())))
+			.and_where(
+				crate::apps::identity::repositories::nodes::live_node_condition(
+					tenant.clone().into(),
+					node.clone().into(),
+				),
+			)
+			.and_where(SimpleExpr::FunctionCall(
+				"public.aidash_node_writable".into_iden(),
+				vec![tenant.into(), node.into()],
+			))
 			.order_by(Alias::new("next_scan"), Order::Asc)
 			.order_by(Alias::new("id"), Order::Asc)
 			.limit(4)
@@ -84,15 +99,7 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 		stage: LearningStage::Extraction,
 	};
 	let scope = TenancyScope::tenant(&tenant)?;
-	let node_pool = store
-		.cells
-		.work(
-			&store.pool,
-			&tenant,
-			crate::database::cells::Data::Node(node.as_str()),
-		)
-		.await?;
-	let mut tx = node_pool.begin(&scope).await?;
+	let mut tx = store.pool.begin(&scope).await?;
 	let duty =
 		crate::apps::workspaces::repositories::duties::load(&mut *tx, &tenant, pin.duty, false)
 			.await?
@@ -158,7 +165,7 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 		}
 	}
 	// Cursor updates from an obsolete enrollment cannot hide new work.
-	let mut tx = node_pool.begin(&scope).await?;
+	let mut tx = store.pool.begin(&scope).await?;
 	native::query(
 		&Query::update()
 			.table(Alias::new("memory_learning_enrollments"))
