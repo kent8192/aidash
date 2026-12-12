@@ -160,6 +160,20 @@ async fn playbook_draft_saves_the_plan_as_an_unapproved_definition(
 	fixture: common::ApplicationFixture,
 ) {
 	let scenario = planned(&fixture).await;
+	let private_name = "私".repeat(80);
+	scenario.followup(&private_name).await;
+	let (status, refusal) = request(&scenario, &private_name).await;
+	assert_eq!(status, 400, "{refusal}");
+	assert_eq!(refusal["violations"][0]["path"], "/name");
+	assert_eq!(refusal["violations"][0]["code"], "copied_text");
+	let notices: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM messages WHERE thread_id = $1 AND idempotency_key LIKE 'team-notice:playbook-draft:%'",
+	)
+	.bind(scenario.thread)
+	.fetch_one(scenario.runtime.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(notices, 0);
 	let (status, pending) = request(&scenario, "First draft name").await;
 	assert_eq!((status, pending), (202, json!({"pending":true})));
 	let (status, refusal) = request(&scenario, "Reusable report review").await;
@@ -303,4 +317,37 @@ async fn playbook_draft_refuses_copied_thread_text_without_creating_a_definition
 			.await
 			.unwrap();
 	assert!(has_pending);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_name_copied_after_admission_releases_the_draft_for_a_corrected_save(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = planned(&fixture).await;
+	let name = "x".repeat(80);
+	let (status, pending) = request(&scenario, &name).await;
+	assert_eq!(status, 202, "{pending}");
+	scenario.followup(&name).await;
+	let result = run_tool(&scenario, draft_text("Check a report.")).await;
+	assert_eq!(result["violations"][0]["path"], "/name", "{result}");
+	assert!(result.get("id").is_none());
+	let (status, pending) = request(&scenario, "General report review").await;
+	assert_eq!(status, 202, "{pending}");
+	scenario
+		.responses
+		.lock()
+		.unwrap()
+		.push_back(call("playbook_draft", draft_text("Check a report.")));
+	let run = scenario
+		.advance_until(|run| {
+			root_tool_result(run, "playbook_draft").is_some_and(|out| out["id"].is_string())
+		})
+		.await;
+	assert_eq!(
+		root_tool_result(&run, "playbook_draft").unwrap()["name"],
+		"General report review"
+	);
 }
