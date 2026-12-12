@@ -5368,6 +5368,47 @@ class ReviewRegressionTest(unittest.TestCase):
             with self.assertRaisesRegex(ExecutionPodError, 'No node guard binding'):
                 controller._terminate_recorded_pod('space')
 
+    def test_stop_rechecks_a_failed_first_init_after_the_guard_deadline(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock, patch
+        from control import scratch_resource_name
+        from execution_pod import ExecutionPodController, ExecutionPodError, STOP_RETRY_SECONDS
+
+        with tempfile.TemporaryDirectory() as directory:
+            backend = Mock(root=Path(directory))
+            controller = ExecutionPodController(backend, {'namespace': 'fixture'}, admitted=True)
+            controller.touch_space('space', now=1)
+            name = scratch_resource_name('space')
+            path = backend.root / 'execution-v2-spaces' / (name + '.json')
+            status = {
+                'phase': 'Failed',
+                'initContainerStatuses': [
+                    {'name': 'helpers', 'state': {'terminated': {'exitCode': 1}}},
+                    {'name': 'image-root', 'state': {'waiting': {}}},
+                ],
+                'containerStatuses': [{'name': 'execution', 'state': {'waiting': {}}}],
+            }
+            controller._get = Mock(side_effect=TimeoutError('cluster unavailable'))
+            with patch('time.time', return_value=100):
+                with self.assertRaises(TimeoutError):
+                    controller.stop('space')
+            controller._get.side_effect = None
+            with patch('time.time', return_value=100 + STOP_RETRY_SECONDS):
+                controller._get.return_value = None
+                with self.assertRaises(ExecutionPodError):
+                    controller.stop('space')
+                controller._get.return_value = {'metadata': {'uid': 'first-pod'}, 'status': status}
+                status['containerStatuses'][0]['restartCount'] = 1
+                with self.assertRaises(ExecutionPodError):
+                    controller.stop('space')
+                backend.kube.assert_not_called()
+                status['containerStatuses'][0]['restartCount'] = 0
+                self.assertTrue(controller.stop('space')['stopped'])
+            backend.kube.assert_called_once_with(['delete', 'pod', name, '--ignore-not-found', '--wait=true'])
+            self.assertFalse(json.loads(path.read_text())['termination_unconfirmed'])
+
     def test_old_terminated_guard_does_not_quarantine_new_pod(self):
         import json
         import tempfile
