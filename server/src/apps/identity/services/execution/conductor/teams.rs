@@ -4353,13 +4353,17 @@ mod tests {
 		state.state.pending_nodes.clear();
 
 		state.runtime.draining_members.insert(
-			"expert".into(),
-			make_member(Uuid::new_v4(), Uuid::new_v4(), "expert", "1.0.0"),
+			"collector".into(),
+			make_member(Uuid::new_v4(), Uuid::new_v4(), "collector", "1.0.0"),
 		);
-		state.runtime.work.handoff_to(&doc, "expert", "work");
+		state.runtime.work.handoff_to(&doc, "collector", "work");
 		assert!(!is_settled(&state));
 
-		state.runtime.work.answer(&doc, "expert", "done").unwrap();
+		state
+			.runtime
+			.work
+			.answer(&doc, "collector", "done")
+			.unwrap();
 		assert!(is_settled(&state));
 	}
 

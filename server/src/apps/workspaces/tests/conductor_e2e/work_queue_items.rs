@@ -78,6 +78,7 @@ fn consult_topology() -> Value {
 #[derive(Default)]
 struct RouterPlan {
 	conductor: VecDeque<Value>,
+	requested_revision: Option<String>,
 	conductor_judge: VecDeque<Value>,
 	conductor_calls: u32,
 	conductor_prompts: Vec<String>,
@@ -222,7 +223,21 @@ fn install_router(scenario: &Scenario, plan: SharedPlan) {
 		}
 		if tools.iter().any(|name| name == "goal_propose") {
 			plan.conductor_calls += 1;
+			let request = messages_text.split("Topology Request ").find_map(|tail| {
+				tail.split_once(" from collector: Revise the queue rationale")?
+					.0
+					.parse::<Uuid>()
+					.ok()
+			});
 			plan.conductor_prompts.push(messages_text);
+			if let Some(id) = request
+				&& let Some(document) = plan.requested_revision.take()
+			{
+				return Some(call(
+					"topology_apply",
+					json!({"document":document,"revision":1,"request":id}),
+				));
+			}
 			return plan.conductor.pop_front();
 		}
 		let participant = participant_from_text(&messages_text, &plan.known_participants)?;
@@ -289,7 +304,7 @@ async fn tick_until_card(
 		{
 			return card;
 		}
-		tick(&worker).await;
+		Box::pin(tick(&worker)).await;
 	}
 	panic!("card never reached {what}: {}", s.card().await);
 }
@@ -304,7 +319,7 @@ where
 		if done().await {
 			return;
 		}
-		tick(&worker).await;
+		Box::pin(tick(&worker)).await;
 	}
 	panic!("never reached: {what}; card={}", s.card().await);
 }
@@ -802,6 +817,16 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	assert!(p2_reader_second.contains("Page-2 review approved (200)."));
 	assert!(!p2_reader_second.contains("Page-1 review approved (100)."));
 
+	// Page 2 has already reached the Collector by the time page 1 resumes.
+	// Its host-authored notice must stay out of shared Thread evidence too.
+	for role in ["reader", "reviewer"] {
+		for prompt in &guard.seen_prompts[&(role.into(), Some("page-1".into()))] {
+			assert!(!prompt.contains("Read page 2 total 200."), "{role}");
+			assert!(!prompt.contains("Page 2 reviewed output."), "{role}");
+			assert!(!prompt.contains("Page-2 review approved (200)."), "{role}");
+		}
+	}
+
 	let collector_prompts = &guard.seen_prompts[&("collector".into(), None)];
 	assert_eq!(
 		collector_prompts.len(),
@@ -969,6 +994,12 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	install_router(&scenario, shared.clone());
 
+	// Drive the two queues through both judgements and the Collector before
+	// using the short single-Run completion budget.
+	tick_until_card(&scenario, "the downstream queue completed", 180, |card| {
+		queue_summary(card, "q2")["completed"] == 1
+	})
+	.await;
 	let completed = scenario.until(RunPhase::Completed).await;
 	assert!(completed.error.is_none(), "{:?}", completed.error);
 
@@ -1212,12 +1243,12 @@ async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_
 
 #[rstest::rstest]
 #[tokio::test]
-async fn current_auth_checks_gate_card_replay_and_mid_item_revocations(
+async fn current_auth_checks_gate_card_and_replay_after_revision(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	// Part A: Bob reads Card and Replay across a revision change, then loses read access.
+	// Bob can read both revisions until access is revoked.
 	let (runtime, _, _) = fixture.runtime.parts();
 	let scenario = Scenario::open_on(
 		runtime,
@@ -1245,15 +1276,12 @@ async fn current_auth_checks_gate_card_replay_and_mid_item_revocations(
 		call("topology_apply", json!({"document": doc_v1.to_string()})),
 		call("work_handoff", json!({"instruction": "Submit auth-1."})),
 		call(
-			"topology_apply",
-			json!({"document": doc_v2.to_string(), "revision": 1}),
-		),
-		call(
 			"human_request",
 			json!({"kind": "QUESTION", "prompt": "Keep card open while checking auth."}),
 		),
 		say("Auth check complete."),
 	]);
+	plan.requested_revision = Some(doc_v2.to_string());
 	plan.members.insert(
 		"feeder".into(),
 		VecDeque::from([
@@ -1271,7 +1299,13 @@ async fn current_auth_checks_gate_card_replay_and_mid_item_revocations(
 	);
 	plan.members.insert(
 		"collector".into(),
-		VecDeque::from([call("work_return", json!({"content": "Collected auth-1."}))]),
+		VecDeque::from([
+			call(
+				"topology_request",
+				json!({"reason": "Revise the queue rationale after the first review."}),
+			),
+			call("work_return", json!({"content": "Collected auth-1."})),
+		]),
 	);
 	plan.item_seats.insert(
 		("auth-1".into(), "reader".into()),
@@ -1354,8 +1388,15 @@ async fn current_auth_checks_gate_card_replay_and_mid_item_revocations(
 	answer_human(&scenario, hold_id, "Finish").await;
 	let completed_a = scenario.until(RunPhase::Completed).await;
 	assert!(completed_a.error.is_none(), "{:?}", completed_a.error);
+}
 
-	// Part B: Mid-item catalog revocation takes effect immediately on a running item.
+#[rstest::rstest]
+#[tokio::test]
+async fn mid_item_revocation_prevents_review_and_delivery(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
 	let mut revoked_doc = ocr_topology();
 	revoked_doc["participants"][2]["agent"] = json!("revoked-reviewer@1.0.0");
 	let mut plan_b = RouterPlan::new(
@@ -1980,12 +2021,11 @@ async fn unrecoverable_participant_failure_isolates_item_cancels_siblings_inside
 
 #[rstest::rstest]
 #[tokio::test]
-async fn delayed_reply_with_concurrency_one_and_single_pod_allows_unaffected_progress(
+async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	// Part A: Concurrency limit = 1 still allows internal reader -> reviewer ask!
 	let doc = ocr_topology();
 	let mut plan_a = RouterPlan::new(
 		&["reader", "reviewer"],
@@ -2002,6 +2042,10 @@ async fn delayed_reply_with_concurrency_one_and_single_pod_allows_unaffected_pro
 			json!({"kind": "QUESTION", "prompt": "Ready to hand off with limit 1?"}),
 		),
 		call("work_handoff", json!({"instruction": "Process c1 and c2."})),
+		call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Keep the Card open for c2."}),
+		),
 		say("Both concurrency-1 items finished."),
 	]);
 	plan_a.members.insert(
@@ -2100,6 +2144,21 @@ async fn delayed_reply_with_concurrency_one_and_single_pod_allows_unaffected_pro
 	})
 	.await;
 	assert_eq!(queue_summary(&done_a, PAGES_QUEUE)["running"], 0);
+	tick_until_pred(
+		&scenario_a,
+		"both pages reached the Collector",
+		200,
+		|| async {
+			shared_a
+				.lock()
+				.unwrap()
+				.calls
+				.get(&("collector".into(), None))
+				.copied() == Some(2)
+		},
+	)
+	.await;
+	wait_and_answer_human(&scenario_a, "Keep the Card open for c2.", "Finish").await;
 	let completed_a = scenario_a.until(RunPhase::Completed).await;
 	assert!(completed_a.error.is_none(), "{:?}", completed_a.error);
 	{
@@ -2111,9 +2170,18 @@ async fn delayed_reply_with_concurrency_one_and_single_pod_allows_unaffected_pro
 		let collector_text = guard_a.seen_prompts[&("collector".into(), None)].join("\n");
 		assert!(collector_text.contains("Reviewed c1.") && collector_text.contains("Reviewed c2."));
 	}
+}
 
-	// Part B: Delayed reply + single available Pod capacity check blocks pending dispatch,
-	// lets running unaffected sibling progress, and resumes dispatch once capacity clears.
+#[rstest::rstest]
+#[tokio::test]
+async fn delayed_reply_with_single_pod_allows_unaffected_progress(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let doc = ocr_topology();
+	// A delayed reply and a single available Pod block pending dispatch,
+	// while the running sibling can still finish.
 	let mut plan_b = RouterPlan::new(
 		&["reader", "reviewer"],
 		&["feeder", "reader", "reviewer", "collector"],
@@ -2555,12 +2623,12 @@ async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_pre
 
 #[rstest::rstest]
 #[tokio::test]
-async fn same_name_waves_and_upstream_pass_entry_keep_distinct_wave_ids(
+async fn same_name_waves_keep_distinct_wave_ids(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	// Part A: Two waves with identical display name `daily-ocr` (`final: false` then `final: true`).
+	// Two waves with identical display name `daily-ocr` (`final: false` then `final: true`).
 	let doc = ocr_topology();
 	let mut plan_a = RouterPlan::new(
 		&["reader", "reviewer"],
@@ -2661,8 +2729,17 @@ async fn same_name_waves_and_upstream_pass_entry_keep_distinct_wave_ids(
 			"feeder must receive manifests for both unique wave IDs: {feeder_text}"
 		);
 	}
+}
 
-	// Part B: Direct upstream `pass` into queue runs the same internal ask/pass flow.
+#[rstest::rstest]
+#[tokio::test]
+async fn direct_upstream_pass_enters_queue_and_reaches_collector(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let doc = ocr_topology();
+	// Direct upstream `pass` into queue runs the same internal ask/pass flow.
 	let mut plan_b = RouterPlan::new(
 		&["reader", "reviewer"],
 		&["feeder", "reader", "reviewer", "collector"],
