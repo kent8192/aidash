@@ -1410,11 +1410,12 @@ async fn maintain_skips_returned_and_backoff_waits_and_processes_active_waits(
 		)
 		.await;
 	let holder = running(&rig.store, &rig.scope, rig.thread_id, None).await;
-	let _holder_run = rig.insert_run(holder.id, "reader", "WAITING", None).await;
+	let holder_run = rig.insert_run(holder.id, "reader", "WAITING", None).await;
 	let _holder_pod = rig.place_task(holder.id).await.unwrap();
 
 	let returned_waiter = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	let backoff_waiter = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let ended_waiter = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	let active_waiter = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
@@ -1437,6 +1438,26 @@ async fn maintain_skips_returned_and_backoff_waits_and_processes_active_waits(
 			waits::WaitKind::Backoff,
 			"backoff",
 		)
+		.await
+		.unwrap();
+		// Ending a Task leaves its wait as history. It must no longer cause eviction.
+		waits::record_reported(
+			&mut tx,
+			"acme",
+			ended_waiter.id,
+			waits::WaitKind::Budget,
+			"no free storage",
+		)
+		.await
+		.unwrap();
+		crate::database::native::query(
+			&Query::update()
+				.table("tasks")
+				.value("status", "CANCELLED")
+				.and_where(Expr::col("id").eq(Expr::value(ended_waiter.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
@@ -1487,6 +1508,82 @@ async fn maintain_skips_returned_and_backoff_waits_and_processes_active_waits(
 			None,
 			waits::WaitKind::Budget,
 		)
+		.await
+		.unwrap();
+		// A sleeping Run can still be waiting for its first command to start.
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("core_operations"))
+				.columns(
+					[
+						"id",
+						"area_id",
+						"run_id",
+						"credential_id",
+						"tenant",
+						"principal",
+						"request_key",
+						"digest",
+						"kind",
+						"state",
+						"epoch",
+						"generation",
+						"revision",
+						"policy_revision",
+						"subjects",
+						"input",
+						"result",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(Uuid::new_v4()),
+					Expr::value(Uuid::new_v4()),
+					Expr::value(holder_run),
+					Expr::value(Uuid::new_v4()),
+					Expr::value("acme"),
+					Expr::value("agent"),
+					Expr::value(Uuid::new_v4().to_string()),
+					Expr::value("fixture"),
+					Expr::value("shell"),
+					Expr::value("prepared"),
+					Expr::value(1_i64),
+					Expr::value(1_i64),
+					Expr::value(1_i64),
+					Expr::value(1_i64),
+					Expr::value(json!([])),
+					Expr::value(json!({"runtime":"pod"})),
+					Expr::value(json!({"status":"prepared"})),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	super::super::wait_release::maintain(&rig.store)
+		.await
+		.unwrap();
+	assert!(
+		!rig.runner
+			.lock()
+			.unwrap()
+			.calls
+			.iter()
+			.any(|route| route == "layer/quiesce"),
+		"no quiesce before first ensure"
+	);
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		crate::database::native::query(
+			&Query::update()
+				.table("core_operations")
+				.value("state", "cancelled")
+				.and_where(Expr::col("run_id").eq(Expr::value(holder_run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();

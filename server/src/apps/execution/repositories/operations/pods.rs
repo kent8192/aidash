@@ -55,6 +55,33 @@ fn policy(store: &Store) -> NativeResult<ScratchOperatorPolicy> {
 		})
 }
 
+/// A prepared command has a placement but may still need its first ensure.
+pub(crate) async fn has_prepared_command(
+	executor: impl crate::database::native::Executor,
+	task: Uuid,
+) -> NativeResult<bool> {
+	let sql = Query::select()
+		.column("id")
+		.from("core_operations")
+		.and_where(
+			Expr::col("run_id").in_subquery(
+				Query::select()
+					.column("id")
+					.from("task_executions")
+					.and_where(Expr::col("task_id").eq(Expr::value(task)))
+					.to_owned(),
+			),
+		)
+		.and_where(Expr::col("state").eq("prepared"))
+		.and_where(Expr::cust(POD_ROWS))
+		.limit(1)
+		.to_string(PostgresQueryBuilder);
+	Ok(crate::database::native::query_scalar::<Uuid>(&sql)
+		.scalar_optional(executor)
+		.await?
+		.is_some())
+}
+
 /// Whether the Read Recheck has marked this Run revoked (ADR 0136). A marked
 /// Run starts nothing new in the Pod, so a call after the stop cannot slip in.
 async fn run_revoked(
