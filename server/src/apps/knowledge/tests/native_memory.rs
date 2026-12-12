@@ -1070,7 +1070,7 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 			endpoint: "http://127.0.0.1:1".into(),
 			database_url: database.url.clone(),
 			nats_url: "nats://127.0.0.1:1".into(),
-			api_token: "fixture-deployment-administrator".into(),
+
 			web_dir: "web/dist".into(),
 			lease_seconds: 30,
 			demo_data: false,
@@ -2500,7 +2500,7 @@ async fn memory_mutate_after_the_subnode_ended_is_refused(
 			endpoint: "http://127.0.0.1:1".into(),
 			database_url: database.url.clone(),
 			nats_url: "nats://127.0.0.1:1".into(),
-			api_token: "fixture-deployment-administrator".into(),
+
 			web_dir: "web/dist".into(),
 			lease_seconds: 30,
 			demo_data: false,

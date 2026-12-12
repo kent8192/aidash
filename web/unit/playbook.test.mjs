@@ -70,6 +70,34 @@ test("the contract's example decodes and passes every check", () => {
   assert.deepEqual(openSeats(playbook), [["write", "checker"]]);
 });
 
+test("editing a Node seat keeps its Agent selection in the team", () => {
+  const value = base();
+  const seat = {
+    id: "checker",
+    kind: "node",
+    ref: "aidash://peer/brave-otter-k3m9q2xa",
+    agent: "reviewer@1.2.3",
+    why: "Checks the result.",
+  };
+  value.tasks[0].topology.participants[1] = seat;
+  const playbook = decodePlaybook(JSON.stringify(value));
+  assert.deepEqual(playbook.tasks[0].topology.participants[1], seat);
+  assert.deepEqual(playbookViolations(playbook), []);
+  assert.deepEqual(playbookTopology(playbook.tasks[0]).participants[1], {
+    id: seat.id,
+    node: seat.ref,
+    agent: seat.agent,
+    why: seat.why,
+  });
+  delete seat.ref;
+  seat.description = "Ask the partner Node.";
+  assert.ok(
+    playbookViolations(value).some(
+      (v) => v.path === "/tasks/write/topology/participants/checker/agent",
+    ),
+  );
+});
+
 test("lengths count characters at each limit and one past it", () => {
   const at = base();
   at.description = "a".repeat(DESCRIPTION_MAX);

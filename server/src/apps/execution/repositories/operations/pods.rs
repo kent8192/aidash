@@ -210,11 +210,12 @@ async fn context(
 	settings.use_task_placement(&binding);
 	placement_tx.commit().await?;
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());
-	let credential = authority.credential(tenant, space.id, run)?;
+	let credential = authority.credential(tenant, space.id, run).await?;
 	// Only the Agent Browser needs it; without one, browser tools refuse and every other Pod
 	// use goes on (ADR 0163).
 	let browser_credential = authority
 		.browser_credential(tenant, space.id, run)
+		.await
 		.unwrap_or_default();
 	let runner =
 		crate::apps::execution::repositories::task_pods::bound_runner(store, tenant, binding)

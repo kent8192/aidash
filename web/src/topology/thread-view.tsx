@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { useI18n } from "../ui";
 import { transportGeneration } from "../transport";
-import { readTopology } from "./api";
+import { liftSendHold, readTopology } from "./api";
 import { ThreadEditor } from "./editor";
 import { TopologyFrame } from "./picture";
 import { ThreadReplay } from "./replay";
@@ -38,12 +38,34 @@ function LiveTopology({ id, exchange, canSave }: Props) {
     gcTime: 0,
     refetchInterval: 2000,
   });
+  const lift = useMutation({
+    mutationFn: (hold: string) => liftSendHold(id, hold),
+    onSuccess: () => live.refetch(),
+  });
   if (live.isError) return <p role="alert">{live.error.message}</p>;
   if (!live.data) return <p role="status">{t("loading")}</p>;
   const plan = live.data.task_plan;
   const hasPlan = !!plan && Object.keys(plan.plan.entries).length > 0;
   return (
     <>
+      {live.data.send_holds?.map((hold) => (
+        <div key={hold.id} className="rounded border p-2">
+          <p>
+            <strong>{hold.participant}</strong> · {t("topSendHeld")}
+          </p>
+          <p>{hold.reason}</p>
+          {live.data.can_lift_send_hold && (
+            <button
+              className="rounded border px-2"
+              disabled={lift.isPending}
+              onClick={() => lift.mutate(hold.id)}
+            >
+              {t("topLiftSendHold")}
+            </button>
+          )}
+        </div>
+      ))}
+      {lift.isError && <p role="alert">{lift.error.message}</p>}
       {live.data.can_write && (
         <button
           className="rounded border px-2"

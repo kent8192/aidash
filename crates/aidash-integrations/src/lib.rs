@@ -73,6 +73,9 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<()> {
 pub mod nats;
 
 #[cfg(feature = "cloud-adapters")]
+pub mod workload_certificate;
+
+#[cfg(feature = "cloud-adapters")]
 pub mod tools;
 #[cfg(feature = "cloud-adapters")]
 pub mod web_request;

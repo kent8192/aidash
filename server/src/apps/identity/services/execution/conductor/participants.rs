@@ -1,6 +1,5 @@
 //! Resolve names under the authority of the person or policy the document names.
 use super::{Access, Error, Federation, Participant, Result, Rule, Violation};
-use crate::authorization::catalog;
 use aidash_domain::{nodes::NodeAddress, policy::SubjectKind};
 use uuid::Uuid;
 
@@ -62,7 +61,7 @@ async fn reader(access: &mut Access, thread: Uuid, person: &str) -> Result<bool>
 		Err(error) => return Err(error),
 	}
 	let owner = crate::apps::identity::repositories::visibility::threads::locked_thread_owner(
-		&mut **access.tx,
+		&mut access.tx,
 		&access.identity.tenant,
 		thread,
 		&subject,
@@ -93,7 +92,7 @@ pub(super) type Live<'a> = Option<(&'a Federation, &'a aidash_domain::Run)>;
 pub(super) async fn check(
 	access: &mut Access,
 	live: Live<'_>,
-	p: &Participant,
+	p: &mut Participant,
 	i: usize,
 	violations: &mut Vec<Violation>,
 ) -> Result<()> {
@@ -123,12 +122,23 @@ pub(super) async fn check(
 				}
 			}
 		}
-		Participant::Node { node, .. } => match (NodeAddress::parse(node), live) {
+		Participant::Node { node, agent, .. } => match (NodeAddress::parse(node), live) {
 			(Err(_), _) => issue(
 				"node",
 				"invalid_node",
 				"Name the receiving Node by its full Node address.",
 			),
+			(Ok(_), _)
+				if agent.as_deref().is_some_and(|name| {
+					aidash_domain::registry::EntityRef::parse_short(name).is_none()
+				}) =>
+			{
+				issue(
+					"agent",
+					"invalid_agent_reference",
+					"Name an Agent, optionally with @version.",
+				);
+			}
 			(Ok(_), None) => {}
 			(Ok(address), Some((f, run)))
 				if address == f.config.deployment.node(run.node.clone()) =>
@@ -148,8 +158,47 @@ pub(super) async fn check(
 						"Work cannot return to a Node it has passed through.",
 					);
 				} else {
-					match super::nodes::inspect(access, f, run, &target).await {
+					let selected = agent
+						.as_deref()
+						.and_then(aidash_domain::registry::EntityRef::parse_short);
+					let result =
+						super::nodes::inspect(access, f, run, &target, selected.as_ref()).await;
+					match result {
+						Ok(inspection) if selected.is_some() => {
+							let exact = inspection.binding_snapshot.agent.local();
+							if super::super::super::peer::discovery::visible_agent(
+								f,
+								access,
+								run.node.clone(),
+								&target,
+								&exact,
+							)
+							.await?
+							{
+								*agent = Some(super::format_reference(&exact));
+							} else {
+								issue(
+									"agent",
+									"node_agent_unavailable",
+									"Choose an Agent visible and usable on this Node.",
+								);
+							}
+						}
 						Ok(_) => (),
+						Err(
+							Error::Forbidden
+							| Error::TaskModel(_)
+							| Error::Refused(_)
+							| Error::AuthorityRefused(_)
+							| Error::RemoteExecutionRefused(_)
+							| Error::NodeUnreachable { .. }
+							| Error::FederationDisabled
+							| Error::NotFound(_),
+						) if selected.is_some() => issue(
+							"agent",
+							"node_agent_unavailable",
+							"Choose an Agent visible and usable on this Node.",
+						),
 						Err(
 							Error::Forbidden
 							| Error::Refused(_)
@@ -168,30 +217,7 @@ pub(super) async fn check(
 				}
 			}
 		},
-		Participant::ExternalAgent { external_agent, .. } => {
-			let available = if let Some(ext_ref) = super::reference(external_agent) {
-				match catalog::entry(access, &ext_ref, "agent.execute").await {
-					Ok(entry) => entry.kind == "external_agent",
-					Err(
-						Error::NotFound(_)
-						| Error::Forbidden
-						| Error::AuthorityRefused(_)
-						| Error::Refused(_),
-					) => false,
-					Err(e) => return Err(e),
-				}
-			} else {
-				false
-			};
-			if !available {
-				issue(
-					"external_agent",
-					"external_agent_unavailable",
-					"Choose an approved External Agent version on this Node.",
-				);
-			}
-		}
-		Participant::Agent { .. } => {}
+		Participant::Agent { .. } | Participant::ExternalAgent { .. } => {}
 	}
 	Ok(())
 }
@@ -252,23 +278,11 @@ async fn ask(
 	.scalar_optional(&mut **access.tx)
 	.await?
 	.ok_or(Error::Forbidden)?;
-	let value: Option<serde_json::Value> = crate::database::native::query_scalar(
-		&Query::select()
-			.column(Alias::new("topology"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(root)))
-			.and_where(Expr::col("conducted").eq(true))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **access.tx)
-	.await?;
-	let value = value.ok_or_else(|| {
+	let saved = super::saved(access, root).await?.ok_or_else(|| {
 		Error::Invalid(
 			"No Topology has been applied. Omit participant to ask the requester directly.".into(),
 		)
 	})?;
-	let saved: super::Saved = serde_json::from_value(value)?;
 	if bound != run.id {
 		let active: Option<Uuid> = crate::database::native::query_scalar(
 			&Query::select()

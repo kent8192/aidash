@@ -393,6 +393,12 @@ _Avoid_: Enterprise (the license, not the Offering), single-tenant, private clou
 One running Aidash installation with its own identity, Deployment Key and database. It holds many Tenants and runs exactly one Offering.
 _Avoid_: node (now a Tenant's agent hub), instance, server, cluster
 
+**Cell**:
+A PostgreSQL group together with NATS and the workers that serve the Nodes placed there. Each Node lives in one Cell. Each Tenant has a home Cell for its shared data.
+
+**Cell Directory**:
+The Deployment-wide record of the home Cell of each Tenant and the Cell of each Node.
+
 **Node**:
 An agent hub inside one Tenant, with its own identity. Its agent and service subjects, Workspaces and Runs live in it, and all execution happens inside a Node. People are not owned by a Node: a user subject belongs to the Tenant and may work in any of its Nodes. A Node talks to any other Node, in the same Tenant, another Tenant or another Deployment, the same way: the receiver's authority decides. Across Tenants the receiving Node accepts only Nodes its Tenant Administrators registered; within one Tenant the Tenant's policy decides without registration. Every Tenant gets a default Node when it is created, and its Tenant Administrators may add more. An agent cannot create Nodes; a Subnode it creates is not a Node.
 _Avoid_: cluster node (a machine), Deployment, server, instance
@@ -408,6 +414,12 @@ _Avoid_: Node name, display name
 **Node Deletion**:
 A recorded decision to delete a Node. From that moment nobody can use the Node, and its running and queued work is cancelled rather than paused; it stops counting toward the Tenant's Node limit at once. Until its grace period ends, fixed when the deletion is recorded, its Tenant Administrators can restore it if the Tenant has room for it, which brings back its data and configuration under the Tenant's current policy but not cancelled work. Afterwards, or earlier when a Deployment Administrator purges it, its data is purged while its Node name stays retired. A Tenant's default Node and its last Node cannot be deleted.
 _Avoid_: Node removal, decommission, soft delete
+
+**Workload**:
+A running part of a Deployment with its own service identity. A Registry Component describes a capability. GCP Workload Identity grants access to Google Cloud resources.
+
+**Workload Certificate**:
+The short-lived certificate a Deployment issues to a Workload to authenticate its connections. For a Cell-bound Workload it identifies the Cell as well.
 
 **Deployment Key**:
 The signing key with which a Deployment vouches for its own Nodes in Federation. Its public part belongs to the Deployment's published identity. A Node Registration trusts the key it was registered with and follows each Key Rollover that key signs.
@@ -1206,6 +1218,12 @@ _Avoid_: Workspace, goal, project
 The team that carries out a Task, with Participants linked by Threads as its Topology specifies. Under ADR 0177, each Task with its own deliverable and completion criteria can have its own team, including within a larger Root Task. The Conductor stands outside the team and creates or changes it. It has no leader. An Agent Participant uses the capabilities of its Agent version under the authority inherited from the requester. It is not a Node: it has no identity or address of its own.
 _Avoid_: team (unqualified), sub-Node, child Node, Crew
 
+**Subnode Journal** (ADR 0197):
+The ordered history of one Subnode. It records who joined or left, how work moved and ended, which Topology applied, and which requests the team refused. The Task Plan reads the team's progress from that history.
+
+**Send Hold** (ADR 0197):
+A pause on a Participant's sends in one Subnode after repeated identical sends or spending far more than the rest of the team. The Conductor can replace the Participant or stop the Task. A person can lift the hold.
+
 **Topology** (from stage 1 for one Agent; any structure from #1513, ADR 0207):
 The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, the Back Passes that close its intended cycles, its Entry Points and Exit Points, and any Work Queues bound to their members by `load_balancing` declarations. The Conductor writes it as one document, and the written Threads are the whole structure: it names no shape, and the host validates the whole document without checking it against any shape.
 _Avoid_: team structure, Graph View (the picture of it), Cluster Node topology
@@ -1219,7 +1237,7 @@ A pass pair declared as closing an intended cycle in a Topology. Every cycle con
 _Avoid_: back edge, loop (the whole cycle), ring
 
 **Work Queue** (ADRs 0193, 0207 and 0209, #1403):
-A named queue of independent Work Queue Items bound to a set of Participants in a Topology. Passes across the boundary identify its upstream Participants, entries and exits.
+A named queue of independent Work Queue Items bound to a set of Participants in a Topology. Passes across the boundary identify its upstream Participants, entries and exits. A stopped Subnode's queues close and dispatch nothing new.
 _Avoid_: Worker Pool, Batch, Job Queue
 
 **Work Queue Item** (ADR 0209):

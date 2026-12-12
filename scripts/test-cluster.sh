@@ -77,6 +77,8 @@ else
 fi
 postgres_image="${AIDASH_CLUSTER_POSTGRES_IMAGE:-aidash-postgres:17-pg-jsonschema-0.3.4}"
 docker build -f deploy/postgres/Dockerfile -t "$postgres_image" .
+docker build -f deploy/nats/Dockerfile -t aidash-nats:2.12.15 .
+images+=(aidash-nats:2.12.15)
 kind load docker-image "${images[@]}" --name "$cluster"
 kind load docker-image "$postgres_image" --name "$cluster"
 if [[ "$profile" == remote-memory || "$profile" == native-memory ]]; then

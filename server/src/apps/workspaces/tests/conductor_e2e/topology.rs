@@ -662,7 +662,7 @@ async fn a_model_less_agent_needs_a_named_model_and_a_pinned_agent_refuses_one(
 	.await;
 	register_agents(&scenario, &[("bare", json!({"model":null}))]).await;
 	scenario.until(RunPhase::Waiting).await;
-	let message = "Name an approved model as id@version.";
+	let message = "Name an approved model, optionally with @version.";
 	assert_violation(
 		&result_of(&scenario, 1),
 		"models",
@@ -1626,13 +1626,15 @@ async fn a_second_goal_does_not_hand_the_request_over_again(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let scenario = Scenario::start(
+	let mut scenario = Scenario::start(
 		&fixture,
 		false,
 		vec![call("goal_propose", json!({"goal":"Check the report."}))],
 		Start::Requester(document()),
 	)
 	.await;
+	// Coverage slows the first hand-over past the default worker lease.
+	scenario.runtime.config.lease_seconds = 300;
 	script_participants(&scenario, vec![], vec![ask_user("Which edition?")]);
 	scenario.advance_until(|run| run.recovery.team_wait).await;
 	tick_until(&scenario, |card| open_questions(card, "worker") == 1).await;
@@ -1687,6 +1689,673 @@ async fn a_second_goal_does_not_hand_the_request_over_again(
 		scenario.card().await["conductor"]["goal"]["goal"],
 		"Check the report and its dates."
 	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn latest_topology_pins_the_current_stable_carried_approval(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut topology = document();
+	topology["participants"][0]["agent"] = json!("research@latest");
+	let script = || {
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":topology.to_string()})),
+			ask_user("Which report?"),
+		]
+	};
+	let scenario = Scenario::open(&fixture, false, script()).await;
+	scenario.until(RunPhase::Waiting).await;
+	assert_eq!(
+		scenario.card().await["topology"]["document"]["participants"][0]["agent"],
+		"research@1.0.0"
+	);
+
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let applied:Value=sqlx::query_scalar("SELECT event->'change'->'topology_applied' FROM subnode_journal_events WHERE subnode = $1 AND event->'change' ? 'topology_applied' ORDER BY sequence DESC LIMIT 1")
+ .bind(scenario.thread).fetch_one(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(
+		applied["document"]["participants"][0]["agent"],
+		"research@1.0.0"
+	);
+	assert_eq!(applied["bindings"]["worker"]["agent"]["version"], "1.0.0");
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, approval) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog",
+		json!({"node":node,"entry":{"id":"research","version":"1.0.0"},"enabled":true,
+			"expected_revision":1,"carry_over":true,"scope":"node"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approval}");
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut agent = scenario
+		.runtime
+		.registry
+		.get(&tenant, "research", "1.0.0")
+		.await
+		.unwrap();
+	agent.binding_normalization = None;
+	for version in ["1.1.0", "1.2.0-rc.1"] {
+		agent.version = version.into();
+		let (status, response) = common::post(
+			&scenario.app,
+			&scenario.token,
+			"/api/registry",
+			json!(agent),
+		)
+		.await;
+		assert_eq!(status, 200, "{response}");
+		assert!(
+			response["carry_results"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|result| result["node"].as_str() == Some(node.as_str())
+					&& result["carried"] == true),
+			"{response}"
+		);
+	}
+	assert_eq!(
+		scenario.card().await["topology"]["document"]["participants"][0]["agent"],
+		"research@1.0.0"
+	);
+
+	let mut binding = agent.clone();
+	binding.id = "latest-tool-registration".into();
+	binding.version = "1.0.0".into();
+	binding.config["bindings"][0]["target"]["version"] = json!("latest");
+	let (status, registered) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/registry",
+		json!(binding),
+	)
+	.await;
+	assert_eq!(status, 200, "{registered}");
+	assert_eq!(
+		registered["config"]["bindings"][0]["target"]["version"],
+		"1.0.0"
+	);
+	let stored = scenario
+		.runtime
+		.registry
+		.get(&tenant, &binding.id, &binding.version)
+		.await
+		.unwrap();
+	assert_eq!(stored.config["bindings"][0]["target"]["version"], "1.0.0");
+
+	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
+	let (status, saved) = admin
+		.send(
+			"PUT",
+			"/api/tenants/acme/conductor-model",
+			json!({"task_model":{"model":{"id":"model"}}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{saved}");
+	assert_eq!(saved["task_model"]["model"]["version"], "latest");
+
+	let (status, opened) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/threads",
+		json!({"request":"Check a second report.","node":node}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	assert_eq!(opened["task"]["task_model"]["model"]["version"], "1.0.0");
+	let thread = serde_json::from_value(opened["id"].clone()).unwrap();
+	let run = scenario
+		.runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|candidate| candidate.thread_id == thread)
+		.unwrap()
+		.id;
+	scenario.responses.lock().unwrap().extend(script());
+	let next = Scenario {
+		thread,
+		run,
+		..scenario
+	};
+	next.until(RunPhase::Waiting).await;
+	assert_eq!(
+		next.card().await["topology"]["document"]["participants"][0]["agent"],
+		"research@1.1.0"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_named_node_seat_runs_the_receivers_visible_agent(
+	#[future(awt)]
+	#[from(common::native_peer)]
+	home: common::PeerFixture,
+	#[future(awt)]
+	#[from(common::native_peer)]
+	#[with("aidash://named-agent-receiver")]
+	receiver: common::PeerFixture,
+	#[future(awt)]
+	#[from(common::native_peer)]
+	#[with("aidash://discovery-only-peer")]
+	other: common::PeerFixture,
+) {
+	let (a, _, _) = home.runtime.parts();
+	let (c, _, _) = receiver.runtime.parts();
+	let (d, _, _) = other.runtime.parts();
+	let an = NodeAddress::derived(a.config.deployment.as_str(), "acme");
+	let cn = NodeAddress::derived(c.config.deployment.as_str(), "acme");
+	let dn = NodeAddress::derived(d.config.deployment.as_str(), "acme");
+	let selected = |agent| {
+		let mut team = document();
+		team["participants"][0] =
+			json!({"id":"worker","node":cn,"agent":agent,"why":"The receiver owns the work."});
+		team
+	};
+	let mut other_team = document();
+	other_team["participants"][0] =
+		json!({"id":"worker","node":dn,"why":"The other Node can run the work."});
+	let scenario = Scenario::open_on(
+		a.clone(),
+		home.application.clone(),
+		false,
+		false,
+		false,
+		Vec::new(),
+		Start::Design,
+	)
+	.await;
+	let admin = common::BrowserMapping::new(&a, "acme", "alice").await;
+	let (status, sibling) = admin
+		.send(
+			"POST",
+			"/api/tenants/acme/nodes",
+			json!({"label":"Sibling"}),
+		)
+		.await;
+	assert_eq!(status, 201, "{sibling}");
+	let bn = NodeAddress::parse(sibling["address"].as_str().unwrap()).unwrap();
+	aidash_server::authorization::Authorization {
+		pool: a.store.pool.clone(),
+	}
+	.set_catalog(
+		"acme",
+		&bn.node,
+		&aidash_domain::registry::EntityRef {
+			id: "research".into(),
+			version: "1.0.0".into(),
+		},
+		0,
+		true,
+		"fixture",
+	)
+	.await
+	.unwrap();
+	for (peer, app, node) in [
+		(&c, &receiver.application, &cn),
+		(&d, &other.application, &dn),
+	] {
+		peer.store
+			.keyless
+			.declare_hosted_origin_of(&scenario._provider.url)
+			.unwrap();
+		let (policy, _) = common::bootstrap_subject(peer, app, &scenario._provider.url).await;
+		let mut bundle = serde_json::from_value(policy).unwrap();
+		aidash_application::registry::system::install_subjects(&mut bundle, node);
+		let mut policy = json!(bundle);
+		if node == &cn {
+			policy["policies"].as_array_mut().unwrap().push(json!({
+				"id":"c-cannot-discover-d","effect":"deny","subjects":{"any":true},
+				"actions":["federation.discover"],"resources":{"kinds":["node"],"ids":[dn]}
+			}));
+		}
+		common::replace_policy(&peer.store, "acme", policy).await;
+		common::register_pair((&a, &home.application, "acme"), (peer, app, "acme")).await;
+		let credential = common::issued_credential(&peer.store, "acme", "alice").await;
+		let (status, body) = common::set_peer_mapping(peer, "acme", "alice", json!({
+			"node":node.node,"source_node":an,"source_subject":"alice","credential_id":credential["credential"]["id"],
+			"enabled":true,"expected_revision":0
+		})).await;
+		assert_eq!(status, 200, "{body}");
+	}
+	let admin = common::BrowserMapping::new(&d, "acme", "alice").await;
+	let (status, body) = admin
+		.send(
+			"PUT",
+			"/api/tenants/acme/conductor-model",
+			json!({"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	for (f, local, other) in [
+		(&a, &an, &cn),
+		(&c, &cn, &an),
+		(&a, &an, &dn),
+		(&d, &dn, &an),
+	] {
+		let admin = common::BrowserMapping::new(f, "acme", "alice").await;
+		let other = other.to_string().replace(':', "%3A").replace('/', "%2F");
+		let path = format!(
+			"/api/tenants/acme/nodes/{}/registrations/{other}/tool-lists",
+			local.node
+		);
+		let (status, body) = admin
+			.send(
+				"PUT",
+				&path,
+				json!({"revision":1,"request":{"tools":["*"],"hosts":[]},"allowance":["*"],"block":[]}),
+			)
+			.await;
+		assert_eq!(status, 200, "{body}");
+	}
+
+	load_agent_discovery(&scenario).await;
+	scenario.responses.lock().unwrap().extend([
+		call("agent_discover", json!({"query":"research"})),
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call(
+			"topology_check",
+			json!({"document": selected("unknown").to_string()}),
+		),
+		call("topology_check", json!({"document":other_team.to_string()})),
+		call(
+			"topology_apply",
+			json!({"document": selected("research").to_string()}),
+		),
+		call("work_handoff", json!({"instruction":"Check the report."})),
+	]);
+	let waiting = scenario
+		.advance_until(|run| common::awaited_tool_call(run).is_some())
+		.await;
+	let (approval, _) = common::awaited_tool_call(&waiting).unwrap();
+	let discovery = waiting
+		.context
+		.events()
+		.find_map(|event| match event {
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
+				if call.name == "agent_discover" =>
+			{
+				Some(result)
+			}
+			_ => None,
+		})
+		.expect("the Conductor searched its routes without a target");
+	for node in [&bn, &cn, &dn] {
+		assert!(
+			discovery["agents"].as_array().unwrap().iter().any(|card| {
+				card["node_id"].as_str() == Some(node.to_string().as_str())
+					&& card["entity"]["id"] == "research"
+			}),
+			"{node} is missing from {discovery}"
+		);
+	}
+	assert_violation(
+		&result_of(&scenario, 4),
+		"named_entities",
+		"node_agent_unavailable",
+		"visible",
+	);
+	let consented = result_of(&scenario, 5);
+	assert!(
+		violations(&consented).is_empty() && consented.contains("violations"),
+		"D consents before A's person loses discovery permission: {consented}"
+	);
+	let (status, decision) =
+		common::decide_tool_call(&scenario.app, &scenario.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decision}");
+	let worker = Harness {
+		federation: a.clone(),
+	};
+	let mut received = None;
+	for _ in 0..45 {
+		let runs = c.store.runs(&TEST_FIXTURE).await.unwrap();
+		if let Some(run) = runs.iter().find(|run| run.agent_id == "research") {
+			assert_eq!(run.agent_version, "1.0.0");
+			let mut receiver_tx = c.store.pool.fixture_driver().begin().await.unwrap();
+			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+				.execute(&mut *receiver_tx)
+				.await
+				.unwrap();
+			let handoff: Value = sqlx::query_scalar(
+				"SELECT description->'node_handoff' FROM authorization_remote_admissions WHERE id=$1",
+			)
+			.bind(run.id)
+			.fetch_one(&mut *receiver_tx)
+			.await
+			.unwrap();
+			receiver_tx.commit().await.unwrap();
+			assert_eq!(handoff["trace_id"], json!(scenario.thread));
+			let mut home_tx = scenario
+				.runtime
+				.store
+				.pool
+				.fixture_driver()
+				.begin()
+				.await
+				.unwrap();
+			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+				.execute(&mut *home_tx)
+				.await
+				.unwrap();
+			let cause: Value = sqlx::query_scalar(
+				"SELECT event FROM subnode_journal_events WHERE subnode=$1 AND sequence=$2 AND dedup_key=$3",
+			)
+			.bind(scenario.thread)
+			.bind(handoff["causing_event"].as_i64().unwrap())
+			.bind(handoff["dedup_key"].as_str().unwrap())
+			.fetch_one(&mut *home_tx)
+			.await
+			.unwrap();
+			home_tx.commit().await.unwrap();
+			assert!(cause["change"]["routed"].get("handed_off").is_some());
+			assert_eq!(cause["trace_id"], handoff["trace_id"]);
+
+			assert_eq!(
+				scenario.card().await["topology"]["document"]["participants"][0]["agent"],
+				"research@1.0.0"
+			);
+			assert!(
+				runs.iter()
+					.all(|run| run.agent_id != aidash_domain::tool::conductor::ID)
+			);
+			received = Some(run.id);
+			break;
+		}
+		tick(&worker).await;
+	}
+	let received = received.expect("C starts the named Agent after A discovered D");
+	let receiver_worker = Harness {
+		federation: c.clone(),
+	};
+	let before = scenario.requests.lock().unwrap().len();
+	scenario
+		.responses
+		.lock()
+		.unwrap()
+		.push_back(say("The report was checked."));
+	for _ in 0..45 {
+		if scenario.requests.lock().unwrap().len() > before {
+			break;
+		}
+		tick(&receiver_worker).await;
+	}
+	assert!(
+		scenario.requests.lock().unwrap().len() > before,
+		"C's worker must reach inference"
+	);
+	let repeated: i64 = sqlx::query_scalar("SELECT count(*) FROM authorization_decisions WHERE run_id=$1 AND action='federation.discover' AND resource_id=$2")
+		.bind(received)
+		.bind(dn.to_string())
+		.fetch_one(c.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(repeated, 0, "C never rechecks A's discovery of D");
+
+	// A's person cannot discover D; knowing D's address does not admit it.
+	let administrator = common::administrator_token(&a.store.pool).await;
+	let (status, current) =
+		common::get(&scenario.app, &administrator, "/api/authorization/acme").await;
+	assert_eq!(status, 200, "{current}");
+	let mut policy = current["bundle"].clone();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"person-cannot-discover-d","effect":"deny","subjects":{"ids":["alice"]},
+		"actions":["federation.discover"],"resources":{"kinds":["node"],"ids":[dn]}
+	}));
+	common::replace_policy(&a.store, "acme", policy).await;
+	let (status, visible) =
+		common::post(&scenario.app, &scenario.token, "/api/discover", json!({})).await;
+	assert_eq!(status, 200, "{visible}");
+	assert!(
+		visible["agents"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|card| card["node_id"] != dn.to_string())
+	);
+	let (status, opened) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/threads",
+		json!({
+			"request":"Send the next report to the other Node.","node":an.node,
+			"task_model":{"model":{"id":"model","version":"1.0.0"}}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	let thread = serde_json::from_value(opened["id"].clone()).unwrap();
+	let run = a
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.thread_id == thread)
+		.unwrap()
+		.id;
+	let mut replies = VecDeque::from([
+		call("goal_propose", json!({"goal":"Check the next report."})),
+		call("topology_apply", json!({"document":other_team.to_string()})),
+		ask_user("Which Node should check it?"),
+	]);
+	scenario.respond_with(move |request| {
+		if request["messages"]
+			.to_string()
+			.contains("Send the next report to the other Node.")
+		{
+			replies.pop_front()
+		} else {
+			Some(say("The report was checked."))
+		}
+	});
+	let refused = Scenario {
+		thread,
+		run,
+		..scenario
+	};
+	let pending = refused
+		.advance_until(|run| common::awaited_tool_call(run).is_some())
+		.await;
+	let (approval, call) = common::awaited_tool_call(&pending).unwrap();
+	assert_eq!(call.name, "topology_apply");
+	let (status, decision) =
+		common::decide_tool_call(&refused.app, &refused.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decision}");
+	let run = refused
+		.advance_until(|run| {
+			run.phase() == RunPhase::Waiting && root_tool_result(run, "topology_apply").is_some()
+		})
+		.await;
+	let result = root_tool_result(&run, "topology_apply").unwrap();
+	assert_violation(
+		&result.to_string(),
+		"named_entities",
+		"node_consent_required",
+		"consents",
+	);
+	assert!(refused.card().await["topology"].is_null());
+	assert!(d.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = board_team(&["a", "b", "c"], "Review the report.");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			ask_user("Standing by."),
+		],
+	)
+	.await;
+	let note = || {
+		call(
+			"write_note",
+			json!({"thread":"room","named":["b"],"content":"Same update."}),
+		)
+	};
+	scenario.advance_until(|run| run.recovery.team_wait).await;
+	script_participants_then(
+		&scenario,
+		vec![
+			("a", (0..4).map(|_| note()).collect()),
+			("b", vec![]),
+			("c", vec![]),
+		],
+		vec![],
+		ask_user("Standing by."),
+	);
+	let card = tick_until(&scenario, |card| {
+		card["send_holds"][0]["participant"] == "a"
+	})
+	.await;
+	let id = card["send_holds"][0]["id"].as_str().unwrap();
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let mut received_count = 0;
+	for _ in 0..80 {
+		received_count = member_inputs(&scenario, "b")
+			.await
+			.iter()
+			.filter(|body| body.as_str() == "Same update.")
+			.count();
+		if received_count == 3 && requests_mentioning(&scenario, "send_held") > 0 {
+			break;
+		}
+		tick(&worker).await;
+	}
+	assert!(requests_mentioning(&scenario, "send_held") > 0);
+	assert_eq!(received_count, 3);
+	let conductor = scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	assert!(
+		conductor
+			.iter()
+			.any(|input| input.content.contains("3 identical note sends to b"))
+	);
+	assert_eq!(card["can_lift_send_hold"], true);
+	let path = format!(
+		"/api/threads/{}/topology/send-holds/{id}/lift",
+		scenario.thread
+	);
+	let (status, child) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/credentials",
+		json!({"subject":"alice","child":true,"expires_in_seconds":300}),
+	)
+	.await;
+	assert_eq!(status, 200);
+	let (status, refusal) = common::post(
+		&scenario.app,
+		child["token"].as_str().unwrap(),
+		&path,
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 403, "{refusal}");
+	assert_eq!(scenario.card().await["send_holds"][0]["id"], id);
+	for _ in 0..2 {
+		let (status, body) = common::post(&scenario.app, &scenario.token, &path, json!({})).await;
+		assert_eq!(status, 200, "{body}");
+		assert_eq!(body["lifted"], true);
+	}
+	assert!(scenario.card().await["send_holds"].is_null());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn send_hold_refusal_does_not_publish_a_person_participants_message(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = star_team(&["b"], "Review the report.");
+	team["participants"][1] = json!({"id":"b","person":"requester","why":"Review progress"});
+	team["threads"][0]["ask"] = json!([]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			ask_user("Standing by."),
+		],
+	)
+	.await;
+	let card = tick_until(&scenario, |card| card["thread_ids"]["link-ab"].is_string()).await;
+	let room = card["thread_ids"]["link-ab"].as_str().unwrap();
+	let path = format!("/api/threads/{room}/channel-messages");
+	for turn in 1..=4 {
+		let (status, body) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&path,
+			json!({
+				"idempotency_key": Uuid::new_v4(), "content":"Checking progress.",
+			}),
+		)
+		.await;
+		if turn < 4 {
+			assert!((200..300).contains(&status), "{status}: {body}");
+		} else {
+			assert!((400..500).contains(&status), "{status}: {body}");
+			assert!(body.to_string().contains("send_held"), "{body}");
+		}
+	}
+	let (status, history) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{room}/message-history"),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	assert_eq!(
+		history["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|item| item["message"]["content"] == "Checking progress.")
+			.count(),
+		3
+	);
+
+	let card = scenario.card().await;
+	assert_eq!(card["send_holds"][0]["participant"], "b", "{card}");
 }
 
 #[rstest::rstest]
@@ -1855,7 +2524,7 @@ fn guide_finish_queue() -> Value {
 fn guide_teams() -> Vec<Value> {
 	include_str!(concat!(
 		env!("CARGO_MANIFEST_DIR"),
-		"/../crates/aidash-application/src/registry/system/conducting-guide-0.1.8.txt"
+		"/../crates/aidash-application/src/registry/system/conducting-guide-0.1.10.txt"
 	))
 	.split("```json\n")
 	.skip(1)

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
 	apps::{
-		execution::repositories::model_calls,
+		execution::{models::subnode_journal::batch, repositories::model_calls},
 		identity::repositories::{budgets, goal_judge},
 		workspaces::repositories::goals,
 	},
@@ -23,7 +23,6 @@ use aidash_domain::{
 	model_call::Purpose,
 	provider::{InputFormat, ModelContext, ModelRequest},
 	registry::AgentConfig,
-	subnodes::SubnodeId,
 	topology::Topology,
 };
 use chrono::Utc;
@@ -110,20 +109,9 @@ async fn active_subnode_creator(
 	root_thread_id: Uuid,
 ) -> Result<Option<Uuid>> {
 	let mut tx = f.store.pool.begin(scope).await?;
-	let subnode: Option<Value> = native::query_scalar(
-		&Query::select()
-			.expr(Expr::cust("topology -> 'subnode'"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?
-	.flatten();
-	let subnode = subnode
-		.map(serde_json::from_value::<Option<SubnodeId>>)
-		.transpose()?
-		.flatten();
+	let subnode = super::super::journal::read(&mut *tx, root_thread_id)
+		.await?
+		.and_then(|s| s.subnode);
 	let creator = match subnode {
 		Some(subnode) => {
 			native::query_scalar(
@@ -146,20 +134,10 @@ async fn active_subnode_creator(
 async fn lock_and_load_state(
 	access: &mut Access,
 	root_thread_id: Uuid,
-	nonblocking_lock: bool,
+	_nonblocking_lock: bool,
 ) -> Result<Option<Saved>> {
-	if nonblocking_lock {
-		native::query(&format!(
-			"SET LOCAL lock_timeout = '{}ms'",
-			super::EVALUATION_LOCK_TIMEOUT.as_millis()
-		))
-		.execute(&mut **access.tx)
-		.await?;
-		if !super::try_lock_open_root(access, root_thread_id).await? {
-			return Ok(None);
-		}
-	} else {
-		teams::lock_root(access, root_thread_id).await?;
+	if !teams::root_is_open(access, root_thread_id).await? {
+		return Ok(None);
 	}
 	super::super::saved(access, root_thread_id).await
 }
@@ -171,103 +149,118 @@ async fn advance_under_lock(
 	creator_run_id: Uuid,
 	nonblocking_lock: bool,
 ) -> Result<Option<JudgeCandidate>> {
-	let creator_run = match f.store.run(scope, creator_run_id).await {
-		Ok(run) => run,
-		Err(Error::NotFound(_)) => return Ok(None),
-		Err(err) => return Err(err),
-	};
-	let Some(mut access) =
-		crate::authorization::execution::access_for_run(&f.store, &creator_run.metadata(), true)
-			.await?
-	else {
-		return Ok(None);
-	};
-
-	let mut chosen: Option<JudgeCandidate> = None;
-	let result: Result<()> = async {
-		let Some(mut state) =
-			lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
-		else {
-			return Ok(());
+	batch::retry!(async {
+		let creator_run = match f.store.run(scope, creator_run_id).await {
+			Ok(run) => run,
+			Err(Error::NotFound(_)) => return Ok(None),
+			Err(err) => return Err(err),
 		};
-		if state.runtime.stopped.is_some() {
-			return Ok(());
-		}
+		let Some(mut access) = crate::authorization::execution::access_for_run(
+			&f.store,
+			&creator_run.metadata(),
+			true,
+		)
+		.await?
+		else {
+			return Ok(None);
+		};
 
-		// 1. Check runtime cross-boundary wait cycles and abort affected items cleanly.
-		let mut changed = false;
-		let cycles = super::deadlock::detect_runtime_cycles(&state);
-		for (path, items) in cycles {
-			let reason = format!("Runtime deadlock detected across Work Queue items: {path}");
-			for (queue_name, item_id) in items {
-				let active = state
-					.runtime
-					.queues
-					.get(&queue_name)
-					.and_then(|q| q.executions.get(&item_id))
-					.is_some_and(|e| !e.phase.is_terminal());
-				if !active {
-					continue;
-				}
-				fail_item_in_tx(
-					&f.store,
-					access.tx.native_mut(),
-					&mut state,
-					root_thread_id,
-					&queue_name,
-					&item_id,
-					&reason,
-					false,
-				)
-				.await?;
-				changed = true;
+		let mut chosen: Option<JudgeCandidate> = None;
+		let result: Result<()> = async {
+			batch::begin(&mut **access.tx).await?;
+			let Some(mut state) =
+				lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
+			else {
+				return Ok(());
+			};
+			if state.runtime.stopped.is_some() {
+				return Ok(());
 			}
-		}
 
-		// 2. Retry any transient Participant failures, deliver pending internal messages,
-		//    and promote settled items to ReadyForCrossQueue / ReadyToJudge.
-		if process_item_transitions(&mut access, f, &mut state, &creator_run, root_thread_id)
-			.await?
-		{
-			changed = true;
-		}
+			// 1. Check runtime cross-boundary wait cycles and abort affected items cleanly.
+			let mut changed = false;
+			let cycles = super::deadlock::detect_runtime_cycles(&state);
+			for (path, items) in cycles {
+				let reason = format!("Runtime deadlock detected across Work Queue items: {path}");
+				for (queue_name, item_id) in items {
+					let active = state
+						.runtime
+						.queues
+						.get(&queue_name)
+						.and_then(|q| q.executions.get(&item_id))
+						.is_some_and(|e| !e.phase.is_terminal());
+					if !active {
+						continue;
+					}
+					fail_item_in_tx(
+						&f.store,
+						access.tx.native_mut(),
+						&mut state,
+						root_thread_id,
+						&queue_name,
+						&item_id,
+						&reason,
+						false,
+					)
+					.await?;
+					changed = true;
+				}
+			}
 
-		// 3. Process corrective Back Pass / early cross-queue handoffs before dispatching
-		//    so newly enqueued cross-queue items and freed slots start immediately.
-		if process_cross_queue_handoffs(&mut access, f, &mut state, &creator_run).await? {
-			changed = true;
-		}
-
-		// 4. Dispatch any Pending queue items freed by completions or cross-queue enqueues.
-		let pending_queues: Vec<String> = state
-			.runtime
-			.queues
-			.iter()
-			.filter(|(_, q)| q.state.runnable_count() > 0)
-			.map(|(name, _)| name.clone())
-			.collect();
-		for queue_name in pending_queues {
-			let key = format!("wq-next:{}:{queue_name}", creator_run.id);
-			if !dispatch_queue_batch(&mut access, f, &mut state, &creator_run, &queue_name, &key)
+			// 2. Retry any transient Participant failures, deliver pending internal messages,
+			//    and promote settled items to ReadyForCrossQueue / ReadyToJudge.
+			if process_item_transitions(&mut access, f, &mut state, &creator_run, root_thread_id)
 				.await?
-				.is_empty()
 			{
 				changed = true;
 			}
+
+			// 3. Process corrective Back Pass / early cross-queue handoffs before dispatching
+			//    so newly enqueued cross-queue items and freed slots start immediately.
+			if process_cross_queue_handoffs(&mut access, f, &mut state, &creator_run).await? {
+				changed = true;
+			}
+
+			// 4. Dispatch any Pending queue items freed by completions or cross-queue enqueues.
+			let pending_queues: Vec<String> = state
+				.runtime
+				.queues
+				.iter()
+				.filter(|(_, q)| q.state.runnable_count() > 0)
+				.map(|(name, _)| name.clone())
+				.collect();
+			for queue_name in pending_queues {
+				let key = format!("wq-next:{}:{queue_name}", creator_run.id);
+				if !dispatch_queue_batch(
+					&mut access,
+					f,
+					&mut state,
+					&creator_run,
+					&queue_name,
+					&key,
+				)
+				.await?
+				.is_empty()
+				{
+					changed = true;
+				}
+			}
+
+			if changed {
+				persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
+			}
+
+			// 5. Find next `ReadyToJudge` item (no Goal -> settle immediately inside next iteration, or return for judge).
+			chosen = next_judge_candidate(access.tx.native_mut(), &state, creator_run.id).await?;
+			Ok(())
 		}
+		.await;
 
-		if changed {
-			persist_state_in_tx(access.tx.native_mut(), root_thread_id, &state).await?;
-		}
-
-		// 5. Find next `ReadyToJudge` item (no Goal -> settle immediately inside next iteration, or return for judge).
-		chosen = next_judge_candidate(access.tx.native_mut(), &state, creator_run.id).await?;
-		Ok(())
-	}
-	.await;
-
-	access.finish(result).await?;
-	Ok(chosen)
+		let result = batch::finish(&mut **access.tx, result).await;
+		access.finish(result).await?;
+		Ok(chosen)
+	})
+	.await
 }
 
 fn select_transition_targets(state: &Saved) -> Vec<(String, String)> {
@@ -673,7 +666,7 @@ async fn run_item_goal_judge(
 		f.store
 			.control_pool
 			.atomic(&prepared.scope, async |tx| {
-				if model_calls::finish_auxiliary(tx, prepared.receipt, &response).await? {
+				if model_calls::finish_auxiliary(tx, &prepared.receipt, &response).await? {
 					budgets::record_spend(
 						tx,
 						prepared.run_id,
@@ -938,258 +931,271 @@ async fn apply_judgment_and_dispatch(
 	judgment: Judgment,
 	nonblocking_lock: bool,
 ) -> Result<()> {
-	let creator_run = match f.store.run(scope, creator_run_id).await {
-		Ok(run) => run,
-		Err(Error::NotFound(_)) => return Ok(()),
-		Err(err) => return Err(err),
-	};
-	let Some(mut access) =
-		crate::authorization::execution::access_for_run(&f.store, &creator_run.metadata(), true)
-			.await?
-	else {
-		return Ok(());
-	};
-
-	let result: Result<()> = async {
-		let Some(mut state) =
-			lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
+	batch::retry!(async {
+		let creator_run = match f.store.run(scope, creator_run_id).await {
+			Ok(run) => run,
+			Err(Error::NotFound(_)) => return Ok(()),
+			Err(err) => return Err(err),
+		};
+		let Some(mut access) = crate::authorization::execution::access_for_run(
+			&f.store,
+			&creator_run.metadata(),
+			true,
+		)
+		.await?
 		else {
 			return Ok(());
 		};
-		if state.runtime.stopped.is_some() {
-			return Ok(());
-		}
 
-		let still_ready = state
-			.runtime
-			.queues
-			.get(&candidate.queue_name)
-			.and_then(|q| q.executions.get(&candidate.item_id))
-			.is_some_and(|e| e.phase == ItemPhase::ReadyToJudge);
-		if !still_ready {
-			return Ok(());
-		}
-
-		let item_task = goals::task(&mut **access.tx, candidate.item_task_id, false).await?;
-		if item_task.status.is_terminal() {
-			return Ok(());
-		}
-		let owner = item_task
-			.owner
-			.clone()
-			.unwrap_or_else(|| creator_run.executor_subject(f.config.deployment.as_str()));
-
-		let mut should_complete_item = false;
-		let mut abandon_children = Vec::new();
-
-		match judgment.verdict {
-			Verdict::Met => {
-				abandon_terminal_children_in_tx(
-					&f.store,
-					access.tx.native_mut(),
-					candidate.item_task_id,
-					&owner,
-					"Abandoning terminal child task before Work Queue item completion.",
-				)
-				.await?;
-				if let Some(exec) = state
-					.runtime
-					.queues
-					.get_mut(&candidate.queue_name)
-					.and_then(|q| q.executions.get_mut(&candidate.item_id))
-				{
-					exec.push_event(
-						"judge",
-						None,
-						None,
-						None,
-						None,
-						None,
-						Some(format!("met: {}", judgment.reason)),
-					);
-					abandon_children =
-						complete_item_participants_in_tx(&f.store, access.tx.native_mut(), exec)
-							.await?;
-					exec.phase = ItemPhase::AwaitingFold;
-				}
-				if let Some(goal) = &item_task.goal {
-					let verdict_record = VerdictRecord {
-						run_id: candidate.judge_run_id,
-						response_epoch: 1,
-						goal: goal.clone(),
-						judgment: judgment.clone(),
-						model: None,
-						cost_nanocredits: None,
-						judged_at: Utc::now(),
-					};
-					goals::record(&mut **access.tx, candidate.item_task_id, &verdict_record)
-						.await?;
-				}
-				should_complete_item = true;
+		let result: Result<()> = async {
+			batch::begin(&mut **access.tx).await?;
+			let Some(mut state) =
+				lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
+			else {
+				return Ok(());
+			};
+			if state.runtime.stopped.is_some() {
+				return Ok(());
 			}
-			Verdict::Impossible => {
-				if let Some(exec) = state
-					.runtime
-					.queues
-					.get_mut(&candidate.queue_name)
-					.and_then(|q| q.executions.get_mut(&candidate.item_id))
-				{
-					exec.push_event(
-						"judge",
-						None,
-						None,
-						None,
-						None,
-						None,
-						Some(format!("impossible: {}", judgment.reason)),
-					);
-					terminate_item_participants_in_tx(
+
+			let still_ready = state
+				.runtime
+				.queues
+				.get(&candidate.queue_name)
+				.and_then(|q| q.executions.get(&candidate.item_id))
+				.is_some_and(|e| e.phase == ItemPhase::ReadyToJudge);
+			if !still_ready {
+				return Ok(());
+			}
+
+			let item_task = goals::task(&mut **access.tx, candidate.item_task_id, false).await?;
+			if item_task.status.is_terminal() {
+				return Ok(());
+			}
+			let owner = item_task
+				.owner
+				.clone()
+				.unwrap_or_else(|| creator_run.executor_subject(f.config.deployment.as_str()));
+
+			let mut should_complete_item = false;
+			let mut abandon_children = Vec::new();
+
+			match judgment.verdict {
+				Verdict::Met => {
+					abandon_terminal_children_in_tx(
 						&f.store,
 						access.tx.native_mut(),
-						exec,
-						TaskStatus::Cancelled,
+						candidate.item_task_id,
+						&owner,
+						"Abandoning terminal child task before Work Queue item completion.",
 					)
 					.await?;
-					exec.phase = ItemPhase::AwaitingFold;
-				}
-				abandon_terminal_children_in_tx(
-					&f.store,
-					access.tx.native_mut(),
-					candidate.item_task_id,
-					&owner,
-					"Abandoning terminal child task after impossible Goal judgment.",
-				)
-				.await?;
-				if let Some(goal) = &item_task.goal {
-					let verdict_record = VerdictRecord {
-						run_id: candidate.judge_run_id,
-						response_epoch: 1,
-						goal: goal.clone(),
-						judgment: judgment.clone(),
-						model: None,
-						cost_nanocredits: None,
-						judged_at: Utc::now(),
-					};
-					goals::record(&mut **access.tx, candidate.item_task_id, &verdict_record)
-						.await?;
-				}
-				should_complete_item = true;
-			}
-			Verdict::NotYet => {
-				let fallback_doc = state.document.clone();
-				let outcome = if let Some(queue_rt) =
-					state.runtime.queues.get_mut(&candidate.queue_name)
-					&& let Some(exec) = queue_rt.executions.get_mut(&candidate.item_id)
-				{
-					reopen_on_not_yet(
-						exec,
-						&fallback_doc,
-						&candidate.queue_name,
-						&candidate.item_id,
-						&judgment.reason,
-					)
-				} else {
-					NotYetOutcome::None
-				};
-				match outcome {
-					NotYetOutcome::Exceed => {
-						fail_item_in_tx(
+					if let Some(exec) = state
+						.runtime
+						.queues
+						.get_mut(&candidate.queue_name)
+						.and_then(|q| q.executions.get_mut(&candidate.item_id))
+					{
+						exec.push_event(
+							"judge",
+							None,
+							None,
+							None,
+							None,
+							None,
+							Some(format!("met: {}", judgment.reason)),
+						);
+						abandon_children = complete_item_participants_in_tx(
 							&f.store,
 							access.tx.native_mut(),
-							&mut state,
-							root_thread_id,
-							&candidate.queue_name,
-							&candidate.item_id,
-							&format!(
-								"Goal check returned not_yet {} times: {}",
-								MAX_JUDGE_NOT_YET, judgment.reason
-							),
-							false,
+							exec,
 						)
 						.await?;
+						exec.phase = ItemPhase::AwaitingFold;
 					}
-					NotYetOutcome::Reopen => {
-						deliver_pending_item_work(
+					if let Some(goal) = &item_task.goal {
+						let verdict_record = VerdictRecord {
+							run_id: candidate.judge_run_id,
+							response_epoch: 1,
+							goal: goal.clone(),
+							judgment: judgment.clone(),
+							model: None,
+							cost_nanocredits: None,
+							judged_at: Utc::now(),
+						};
+						goals::record(&mut **access.tx, candidate.item_task_id, &verdict_record)
+							.await?;
+					}
+					should_complete_item = true;
+				}
+				Verdict::Impossible => {
+					if let Some(exec) = state
+						.runtime
+						.queues
+						.get_mut(&candidate.queue_name)
+						.and_then(|q| q.executions.get_mut(&candidate.item_id))
+					{
+						exec.push_event(
+							"judge",
+							None,
+							None,
+							None,
+							None,
+							None,
+							Some(format!("impossible: {}", judgment.reason)),
+						);
+						terminate_item_participants_in_tx(
+							&f.store,
+							access.tx.native_mut(),
+							exec,
+							TaskStatus::Cancelled,
+						)
+						.await?;
+						exec.phase = ItemPhase::AwaitingFold;
+					}
+					abandon_terminal_children_in_tx(
+						&f.store,
+						access.tx.native_mut(),
+						candidate.item_task_id,
+						&owner,
+						"Abandoning terminal child task after impossible Goal judgment.",
+					)
+					.await?;
+					if let Some(goal) = &item_task.goal {
+						let verdict_record = VerdictRecord {
+							run_id: candidate.judge_run_id,
+							response_epoch: 1,
+							goal: goal.clone(),
+							judgment: judgment.clone(),
+							model: None,
+							cost_nanocredits: None,
+							judged_at: Utc::now(),
+						};
+						goals::record(&mut **access.tx, candidate.item_task_id, &verdict_record)
+							.await?;
+					}
+					should_complete_item = true;
+				}
+				Verdict::NotYet => {
+					let fallback_doc = state.document.clone();
+					let outcome = if let Some(queue_rt) =
+						state.runtime.queues.get_mut(&candidate.queue_name)
+						&& let Some(exec) = queue_rt.executions.get_mut(&candidate.item_id)
+					{
+						reopen_on_not_yet(
+							exec,
+							&fallback_doc,
+							&candidate.queue_name,
+							&candidate.item_id,
+							&judgment.reason,
+						)
+					} else {
+						NotYetOutcome::None
+					};
+					match outcome {
+						NotYetOutcome::Exceed => {
+							fail_item_in_tx(
+								&f.store,
+								access.tx.native_mut(),
+								&mut state,
+								root_thread_id,
+								&candidate.queue_name,
+								&candidate.item_id,
+								&format!(
+									"Goal check returned not_yet {} times: {}",
+									MAX_JUDGE_NOT_YET, judgment.reason
+								),
+								false,
+							)
+							.await?;
+						}
+						NotYetOutcome::Reopen => {
+							deliver_pending_item_work(
+								&mut access,
+								f,
+								&mut state,
+								&creator_run,
+								&candidate.queue_name,
+								&candidate.item_id,
+							)
+							.await?;
+						}
+						NotYetOutcome::None => {}
+					}
+				}
+			}
+
+			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
+
+			if should_complete_item {
+				let complete_key = format!(
+					"wq-item-complete:{}:{}:{}",
+					candidate.queue_name, candidate.item_id, candidate.attempt
+				);
+				let mut completion = Completion::new(
+					candidate.item_task_id,
+					&complete_key,
+					candidate.summary.clone(),
+					item_task.goal.as_ref().map(|_| judgment.clone()),
+				);
+				if judgment.verdict == Verdict::Impossible {
+					completion.outcome = None;
+					completion.verdict = Some(judgment.clone());
+				}
+				f.store
+					.complete_in(
+						access.tx.native_mut(),
+						candidate.item_task_id,
+						&owner,
+						&complete_key,
+						&completion,
+						Publication::by(candidate.judge_run_id, false),
+						None,
+						&abandon_children,
+					)
+					.await?;
+				// Reload `state` after `settle_in_tx` updated it inside `complete_in`, then dispatch
+				// any downstream queue items or freed concurrency slots.
+				if let Some(mut reloaded) = super::super::saved(&mut access, root_thread_id).await?
+				{
+					let pending_queues: Vec<String> = reloaded
+						.runtime
+						.queues
+						.iter()
+						.filter(|(_, q)| q.state.runnable_count() > 0)
+						.map(|(name, _)| name.clone())
+						.collect();
+					let mut dispatched_more = false;
+					for queue_name in pending_queues {
+						let key = format!("wq-next:{}:{queue_name}", creator_run.id);
+						if !dispatch_queue_batch(
 							&mut access,
 							f,
-							&mut state,
+							&mut reloaded,
 							&creator_run,
-							&candidate.queue_name,
-							&candidate.item_id,
+							&queue_name,
+							&key,
 						)
-						.await?;
+						.await?
+						.is_empty()
+						{
+							dispatched_more = true;
+						}
 					}
-					NotYetOutcome::None => {}
-				}
-			}
-		}
-
-		persist_state_in_tx(access.tx.native_mut(), root_thread_id, &state).await?;
-
-		if should_complete_item {
-			let complete_key = format!(
-				"wq-item-complete:{}:{}:{}",
-				candidate.queue_name, candidate.item_id, candidate.attempt
-			);
-			let mut completion = Completion::new(
-				candidate.item_task_id,
-				&complete_key,
-				candidate.summary.clone(),
-				item_task.goal.as_ref().map(|_| judgment.clone()),
-			);
-			if judgment.verdict == Verdict::Impossible {
-				completion.outcome = None;
-				completion.verdict = Some(judgment.clone());
-			}
-			f.store
-				.complete_in(
-					access.tx.native_mut(),
-					candidate.item_task_id,
-					&owner,
-					&complete_key,
-					&completion,
-					Publication::by(candidate.judge_run_id, false),
-					None,
-					&abandon_children,
-				)
-				.await?;
-			// Reload `state` after `settle_in_tx` updated it inside `complete_in`, then dispatch
-			// any downstream queue items or freed concurrency slots.
-			if let Some(mut reloaded) = super::super::saved(&mut access, root_thread_id).await? {
-				let pending_queues: Vec<String> = reloaded
-					.runtime
-					.queues
-					.iter()
-					.filter(|(_, q)| q.state.runnable_count() > 0)
-					.map(|(name, _)| name.clone())
-					.collect();
-				let mut dispatched_more = false;
-				for queue_name in pending_queues {
-					let key = format!("wq-next:{}:{queue_name}", creator_run.id);
-					if !dispatch_queue_batch(
-						&mut access,
-						f,
-						&mut reloaded,
-						&creator_run,
-						&queue_name,
-						&key,
-					)
-					.await?
-					.is_empty()
-					{
-						dispatched_more = true;
+					if dispatched_more {
+						persist_state_in_tx(&mut **access.tx, root_thread_id, &mut reloaded)
+							.await?;
 					}
 				}
-				if dispatched_more {
-					persist_state_in_tx(access.tx.native_mut(), root_thread_id, &reloaded).await?;
-				}
 			}
+			Ok(())
 		}
-		Ok(())
-	}
-	.await;
+		.await;
 
-	access.finish(result).await
+		let result = batch::finish(&mut **access.tx, result).await;
+		access.finish(result).await
+	})
+	.await
 }
 
 #[cfg(test)]
@@ -1346,7 +1352,8 @@ mod tests {
 			document: doc.clone(),
 			revision: 1,
 			subnode: None,
-			key: "k".into(),
+			stream: None,
+			state: Default::default(),
 			runtime: teams::Runtime::default(),
 		};
 		super::super::sync_queues(&doc, &BTreeMap::new(), &mut state.runtime).unwrap();

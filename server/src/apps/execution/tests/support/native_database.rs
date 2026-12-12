@@ -8,18 +8,19 @@ use reinhardt::db::migrations::{FilesystemSource, MigrationSource};
 use reinhardt::db::orm::connection::DatabaseConnectionLease;
 use reinhardt::query::QueryStatementBuilder as _;
 #[path = "postgres.rs"]
-mod postgres;
+pub(super) mod postgres;
 use futures_util::{
 	FutureExt,
 	future::{BoxFuture, Shared},
 };
 use postgres::PostgresFuture;
-pub(super) use postgres::postgres_container;
 #[allow(unused_imports)] // Only fault-injection suites change the schema.
-pub use postgres::{ADMIN, OWNER, admin_pool, owner_pool, with_login};
+pub use postgres::{ADMIN, OWNER, SERVER, admin_pool, owner_pool, with_login};
+#[allow(unused_imports)]
+pub(super) use postgres::{PostgresInstance, postgres_container};
 pub type DatabaseFuture = Shared<BoxFuture<'static, DatabaseFixture>>;
 use reinhardt::test::fixtures::temp_dir;
-use reinhardt::test::testcontainers::{ContainerAsync, GenericImage};
+
 use sqlx::PgPool;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -111,11 +112,20 @@ pub struct DatabaseFixture {
 	/// The owner's URL, as a deployment's migration Job receives it.
 	pub owner_url: String,
 	pub recovery_directory: Arc<tempfile::TempDir>,
-	_container: Arc<ContainerAsync<GenericImage>>,
+	_container: Arc<postgres::CertifiedPostgres>,
 }
 
 #[allow(dead_code)] // Shared by integration binaries without a crash test.
 impl DatabaseFixture {
+	pub fn workload_directory(&self) -> PathBuf {
+		let url = reqwest::Url::parse(&self.url).unwrap();
+		let (_, certificate) = url.query_pairs().find(|(key, _)| key == "sslcert").unwrap();
+		PathBuf::from(certificate.into_owned())
+			.parent()
+			.unwrap()
+			.to_owned()
+	}
+
 	/// A pool on the server role, for code that opens scoped transactions.
 	pub async fn pool(&self) -> aidash_server::database::native::Pool {
 		aidash_server::database::native::Pool::from(
@@ -251,13 +261,14 @@ impl DatabaseFixture {
 		store: &aidash_server::store::Store,
 	) -> aidash_server::store::Store {
 		let status = tokio::process::Command::new("docker")
-			.args(["kill", "--signal=KILL", self._container.id()])
+			.args(["kill", "--signal=KILL", self._container.container.id()])
 			.stdout(std::process::Stdio::null())
 			.status()
 			.await
 			.expect("kill this fixture PostgreSQL");
 		assert!(status.success());
 		self._container
+			.container
 			.start()
 			.await
 			.expect("restart this fixture PostgreSQL");
@@ -265,7 +276,12 @@ impl DatabaseFixture {
 		// Reopen process-owned pools as an actual server restart would do.
 		store.pool.close().await;
 		store.control_pool.close().await;
-		let port = self._container.get_host_port_ipv4(5432).await.unwrap();
+		let port = self
+			._container
+			.container
+			.get_host_port_ipv4(5432)
+			.await
+			.unwrap();
 		let mut url = reqwest::Url::parse(&self.url).unwrap();
 		url.set_port(Some(port)).unwrap();
 		let url = url.to_string();

@@ -460,6 +460,7 @@ pub(crate) async fn delete(tx: &mut dyn TransactionExecutor, tenant: &str, id: U
 	// Ticks go with their Duty through the cascading key; its Budgets go
 	// too, while its spend stays in the ledger (#1012).
 	crate::apps::identity::repositories::budgets::delete_for_duty(tx, tenant, row.id).await?;
+	super::duty_events::delete_duty_secrets(tx, tenant, id).await?;
 	DutyRecord::objects()
 		.delete_with_executor(tx, row.id)
 		.await

@@ -83,6 +83,21 @@ fn a_person_or_node_seat_must_be_an_open_seat() {
 }
 
 #[test]
+fn an_open_node_seat_cannot_publish_a_private_agent() {
+	let mut value = one_task();
+	let mut seat = open_seat("worker", "node", "Check the result.");
+	seat["agent"] = json!("private-reviewer@1.0.0");
+	value["tasks"][0]["topology"]["participants"][0] = seat;
+	let violations = decode(&value).publication_violations(|_| true, &[]);
+	has(
+		&violations,
+		Rule::Form,
+		"node_agent_not_applicable",
+		"/tasks/main/topology/participants/worker/agent",
+	);
+}
+
+#[test]
 fn a_recommended_agent_must_be_built_in_or_a_declared_dependency() {
 	let mut value = one_task();
 	value["tasks"][0]["topology"]["participants"][0]["ref"] = json!("my-writer@1.0.0");

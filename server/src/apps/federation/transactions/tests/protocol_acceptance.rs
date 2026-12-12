@@ -53,7 +53,7 @@ fn atomic_runtime(
 			aidash_domain::nodes::DeploymentId::parse(&format!("aidash://atomic-{suffix}"))
 				.unwrap();
 		f.store.deployment = f.config.deployment.clone();
-		f.config.api_token = "atomic-deployment-administrator-fixture-token".into();
+
 		f.registry = Registry::new(f.store.pool.clone(), &f.config.deployment)
 			.unwrap()
 			.with_keyless_origins(f.store.keyless.clone());
@@ -321,7 +321,7 @@ impl Node {
 		// Participant listing administers the Deployment; every other route here is
 		// Tenant content, which only a Tenant Subject reaches.
 		let bearer = if path == "/api/transactions/participants" {
-			&self.f.config.api_token
+			&common::administrator_token(&self.f.store.pool).await
 		} else {
 			&self.subject_token
 		};

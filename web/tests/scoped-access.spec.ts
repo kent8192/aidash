@@ -5,6 +5,7 @@ import {
   issueSubjectCredential,
 } from "./tenant-fixture";
 import {
+  deploymentAdministratorToken,
   installBearerDashboard,
   selectDashboardLanguage,
 } from "./auth-fixture";
@@ -72,7 +73,7 @@ test("subject dashboard completes a conversation and clears expired access", asy
     const api = async (
       path: string,
       body?: unknown,
-      token = "acceptance-access-token",
+      token = deploymentAdministratorToken(),
     ) => {
       const options = { headers: { authorization: `Bearer ${token}` } };
       const response =
@@ -85,7 +86,7 @@ test("subject dashboard completes a conversation and clears expired access", asy
     const id = `scoped-${randomUUID()}`;
     const tenant = await createTenant(
       request,
-      "acceptance-access-token",
+      deploymentAdministratorToken(),
       `tenant-${id}`,
     );
     const initial = await api(`/api/authorization/${tenant}`);

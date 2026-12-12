@@ -13,6 +13,16 @@
     "sse"
   ],
   "properties": {
+    "workloadServiceAccountAnnotations": {
+      "type": "object",
+      "propertyNames": {
+        "enum": ["migration", "egress-gateway", "preview-gateway"]
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": { "type": "string" }
+      }
+    },
     "telemetry": {
       "type": "object",
       "additionalProperties": false,

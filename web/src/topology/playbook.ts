@@ -30,6 +30,7 @@ export type Seat = {
   id: string;
   kind: SeatKind;
   ref?: string;
+  agent?: string;
   harness?: Harness;
   description?: string;
   why: string;
@@ -106,6 +107,7 @@ function editableSeat(value: unknown): Seat | null {
     why: text(value.why),
   };
   if (typeof value.ref === "string" && value.ref) seat.ref = value.ref;
+  if (typeof value.agent === "string") seat.agent = value.agent;
   if (isHarness(value.harness)) seat.harness = value.harness;
   if (typeof value.description === "string")
     seat.description = value.description;
@@ -239,6 +241,15 @@ function seatViolations(
       `${where}/ref`,
       "An any seat is an Open Seat; leave the recommendation empty.",
     );
+  if (
+    seat.agent !== undefined &&
+    (seat.kind !== "node" || !ref || !seat.agent.trim())
+  )
+    add(
+      violations,
+      `${where}/agent`,
+      "Name a remote Agent only on a Node seat with a Node address.",
+    );
   if (seat.harness && !["external_agent", "any"].includes(seat.kind))
     add(
       violations,
@@ -287,6 +298,8 @@ export function placeholderMember(seat: Seat): Member {
   const ref = seat.ref ?? "";
   const why = seat.why;
   const kind = seat.kind === "any" ? "agent" : seat.kind;
+  if (kind === "node" && seat.agent)
+    return { id: seat.id, why, node: ref, agent: seat.agent };
   return { id: seat.id, why, [kind]: ref } as Member;
 }
 /** A Task's team as a Topology the Graph View can draw and check. */
@@ -648,7 +661,7 @@ function invalidUploadPath(
       if (!isSeatKind(seat.kind)) return where + "/kind";
       if (seat.harness != null && !isHarness(seat.harness))
         return where + "/harness";
-      for (const key of ["ref", "description", "instruction", "model"])
+      for (const key of ["ref", "agent", "description", "instruction", "model"])
         if (seat[key] != null && typeof seat[key] !== "string")
           return where + "/" + key;
       if (typeof seat.why !== "string") return where + "/why";

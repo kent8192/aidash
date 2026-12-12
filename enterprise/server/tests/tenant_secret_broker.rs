@@ -515,6 +515,7 @@ impl Harness {
 				secret_prefix: "aidash-test-tsec-".into(),
 				audience: AUDIENCE.into(),
 				issuers: BTreeMap::from([(KID.into(), "aidash-server".into())]),
+				webhook_issuers: BTreeMap::from([(KID.into(), "aidash-server".into())]),
 				requests_per_second: 100.0,
 				burst: 100,
 				timeout: Duration::from_secs(5),
@@ -550,7 +551,7 @@ impl Harness {
 			// The application host is write-only (ADR 0002): no reader exists.
 			reader: None,
 			calls: Some(adapter.clone()),
-			fingerprint_key: "w7-integration-fingerprint-key-at-least-32-bytes".into(),
+			fingerprint_key: Some("w7-integration-fingerprint-key-at-least-32-bytes".into()),
 			max_per_tenant: 64,
 		});
 		Self {

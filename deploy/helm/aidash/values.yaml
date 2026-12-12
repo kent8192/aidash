@@ -16,14 +16,8 @@ deployment:
 release:
   # Deployed commit; annotates the server/worker Deployments as aidash.run/source-sha.
   sourceSha: ""
-# Provision separately: DATABASE_URL, NATS_URL, AIDASH_API_TOKEN and provider/
-# pair-specific AIDASH_SECRET_* variables. DATABASE_URL names the aidash_server
-# login; servers and workers refuse a superuser, BYPASSRLS or owning login and
-# start only on a migrated database, so run `aidash migrate` as aidash_owner
-# before every install or upgrade (docs/orchestration.md). For a postgres Secret Store,
-# include AIDASH_PROVIDER_STORE_MASTER_KEY and AIDASH_PROVIDER_FINGERPRINT_KEY.
-# existingSecret reaches both server and worker through envFrom; role overrides
-# must each carry the keys. No secret values belong in Helm values.
+# Application Secret for the framework key, Secret Store keys and provider settings.
+# Database and broker URLs are generated from workloadCertificates.
 existingSecret: ""
 # Native memory requires an independently retained, pre-initialized Home ledger.
 # Server and workers share this claim; do not restore it from a PostgreSQL backup.
@@ -293,7 +287,6 @@ execution:
     # Build from the trusted ref, never the deployed PR source.
     image: aidash-runner:0.1.0
     existingSecret: ""
-    tokenKey: AIDASH_CORE_RUNNER_TOKEN
     # A NetworkPolicy admits Runner :8949 only from this release's server,
     # worker and migration Pods plus these same-namespace Pod label sets.
     ingress:
@@ -430,3 +423,20 @@ otelCollector:
 # templates/execution-alerts.yaml); job and instance name the Collector, not the Pod.
 executionAlerts:
   enabled: false
+
+workloadServiceAccountAnnotations: {}
+
+# Root material is provisioned for the Deployment. Only server and migration
+# mount the private key. With KMS the descriptor names an immutable key version.
+workloadCertificates:
+  postgresImage: aidash-postgres:17-pg-jsonschema-0.3.4
+  natsImage: aidash-nats:2.12.15
+  postgresSize: 10Gi
+  natsSize: 2Gi
+  cell: default
+  rootKeySecret: workload-root-key
+  kmsVersion: ""
+  environmentRelease: ""
+  databaseName: aidash_a
+  postgresService: ""
+  natsService: ""

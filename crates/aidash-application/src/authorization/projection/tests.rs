@@ -40,6 +40,10 @@ fn task(id: usize, visible: bool) -> Task {
 }
 fn message(id: usize, visible: bool) -> Message {
 	Message {
+		causing_event: None,
+		dedup_key: None,
+		trace_id: None,
+
 		id: Uuid::from_u128(id as u128),
 		thread_id: Uuid::from_u128(1),
 		sender: if visible { "visible" } else { "hidden" }.into(),

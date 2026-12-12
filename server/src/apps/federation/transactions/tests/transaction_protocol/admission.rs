@@ -101,7 +101,7 @@ async fn an_invalid_deadline_is_refused_before_any_cross_deployment_preflight(
 	// deadline is looked at (#484).
 	let (status, body) = common::post(
 		&app_a,
-		&a.f.config.api_token,
+		&common::administrator_token(&a.f.store.pool).await,
 		"/api/transactions",
 		json!(manifest),
 	)
@@ -112,7 +112,7 @@ async fn an_invalid_deadline_is_refused_before_any_cross_deployment_preflight(
 	manifest.deadline = Utc::now() + Duration::minutes(5);
 	let (status, body) = common::post(
 		&app_a,
-		&a.f.config.api_token,
+		&common::administrator_token(&a.f.store.pool).await,
 		"/api/transactions",
 		json!(manifest),
 	)

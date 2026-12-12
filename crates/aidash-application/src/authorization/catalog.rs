@@ -16,6 +16,53 @@ pub async fn entry(
 	admit(scope, reference, action, None, &[]).await
 }
 
+/// Resolve a selector under the current Node's Catalog authority. The caller
+/// persists the returned definition's reference at its admission boundary.
+pub async fn resolve(
+	scope: &mut dyn CatalogScope,
+	reference: &EntityRef,
+	kind: &str,
+	action: &str,
+) -> Result<Entry> {
+	use aidash_domain::registry::{bindings::reference_kind_matches, newest_stable};
+
+	if !reference.is_latest() {
+		let entry = entry(scope, reference, action).await?;
+		return if reference_kind_matches(kind, &entry.kind) {
+			Ok(entry)
+		} else {
+			Err(Error::Forbidden)
+		};
+	}
+	if !scope.inherited_lease() {
+		scope.distribution_lock().await?;
+	}
+	let mut candidates = std::collections::BTreeMap::new();
+	for document in scope.documents().await? {
+		let candidate: Entry = serde_json::from_value(document)?;
+		if candidate.id == reference.id && reference_kind_matches(kind, &candidate.kind) {
+			candidates.insert(candidate.version.clone(), candidate);
+		}
+	}
+	for version in newest_stable(candidates.keys().map(String::as_str)) {
+		let candidate = &candidates[version];
+		if !scope.active(candidate).await? {
+			continue;
+		}
+		let admitted = match entry(scope, &EntityRef::from(candidate), action).await {
+			Ok(admitted) => admitted,
+			Err(Error::Forbidden | Error::AuthorityRefused(_) | Error::Refused(_)) => continue,
+			Err(error) => return Err(error),
+		};
+		match scope.check_pinned(&admitted).await {
+			Ok(()) => return Ok(admitted),
+			Err(Error::Forbidden) => {}
+			Err(error) => return Err(error),
+		}
+	}
+	Err(catalog_refusal(action))
+}
+
 /// [`entry`] for a definition pinned in an executing agent's Binding closure.
 /// `users` are the closure agents that use it directly
 /// ([`BindingSnapshot::delegated_users`]); empty when the executing agent uses

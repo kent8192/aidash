@@ -137,6 +137,10 @@ pub struct Seat {
 	/// open, and an Open Seat must say what it does in `description`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub r#ref: Option<String>,
+	/// The Agent to ask at the recommended Node, as written in the Topology.
+	/// Omit this when asking the Node to choose, or when the seat is open.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub agent: Option<String>,
 	/// The ACP harness, only on an `external_agent` seat or an `any` Open Seat.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub harness: Option<Harness>,

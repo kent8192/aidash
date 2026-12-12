@@ -48,7 +48,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	assert_eq!(
 		common::post(
 			&aa,
-			&a.config.api_token,
+			&common::administrator_token(&a.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":ap})
 		)
@@ -183,7 +183,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	assert_eq!(
 		common::post(
 			&ba,
-			&b.config.api_token,
+			&common::administrator_token(&b.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":b_revision,"bundle":denied})
 		)
@@ -198,7 +198,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	assert_eq!(
 		common::post(
 			&ba,
-			&b.config.api_token,
+			&common::administrator_token(&b.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":b_revision + 1,"bundle":bp})
 		)
@@ -215,7 +215,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	assert_eq!(
 		common::post(
 			&ba,
-			&b.config.api_token,
+			&common::administrator_token(&b.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":b_revision + 2,"bundle":denied_model})
 		)
@@ -231,7 +231,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	assert_eq!(
 		common::post(
 			&ba,
-			&b.config.api_token,
+			&common::administrator_token(&b.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":b_revision + 3,"bundle":bp})
 		)
@@ -254,7 +254,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	assert_eq!(
 		common::post(
 			&aa,
-			&a.config.api_token,
+			&common::administrator_token(&a.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":a_revision,"bundle":denied})
 		)
@@ -268,7 +268,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	assert_eq!(
 		common::post(
 			&aa,
-			&a.config.api_token,
+			&common::administrator_token(&a.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":a_revision + 1,"bundle":ap})
 		)
@@ -481,7 +481,7 @@ async fn remote_home_child_summary_observes_terminal_transition(
 	assert_eq!(
 		common::post(
 			&aa,
-			&a.config.api_token,
+			&common::administrator_token(&a.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
 		)

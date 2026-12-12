@@ -1205,7 +1205,11 @@ async fn authorization_api_enforces_policy_revision_revocation_and_audit(
 	let history = service.revisions("acme", 1, 1).await.unwrap();
 	assert_eq!(history.len(), 1);
 	assert_eq!(history[0]["revision"], 2);
-	assert_eq!(history[0]["actor"], "deployment_administrator");
+	let administrator = crate::endpoint::administrator_identity(&app.runtime.store.pool).await;
+	assert_eq!(
+		history[0]["actor"],
+		format!("deployment_administrator:oidc:{administrator}")
+	);
 	let decisions = service.decisions("acme", 0, 1).await.unwrap();
 	assert_eq!(decisions.len(), 1);
 	assert_eq!(decisions[0]["decision"]["allowed"], true);

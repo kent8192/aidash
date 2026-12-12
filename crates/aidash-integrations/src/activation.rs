@@ -45,6 +45,14 @@ pub struct Broker {
 	pub stream_name: String,
 	pub consumer: Option<PullConsumer>,
 	disconnected: Arc<AtomicBool>,
+	retire_at: tokio::time::Instant,
+	_deadline: Arc<HardDeadline>,
+}
+struct HardDeadline(tokio::task::JoinHandle<()>);
+impl Drop for HardDeadline {
+	fn drop(&mut self) {
+		self.0.abort();
+	}
 }
 impl Broker {
 	pub fn names(node: &str, settings: &Configuration) -> (String, String) {
@@ -84,29 +92,27 @@ impl Broker {
 	async fn setup(url: &str, node: &str, settings: &Configuration, worker: bool) -> Result<Self> {
 		let disconnected = Arc::new(AtomicBool::new(false));
 		let lost = disconnected.clone();
-		let options = async_nats::ConnectOptions::new().event_callback(move |event| {
-			let lost = lost.clone();
-			async move {
-				if matches!(
-					event,
-					async_nats::Event::Disconnected | async_nats::Event::Closed
-				) {
-					lost.store(true, Ordering::Release);
-					metrics::counter!("aidash_activation_disconnects_total").increment(1);
+		let client = crate::nats::connection::connect_with(url, |options| {
+			options.event_callback(move |event| {
+				let lost = lost.clone();
+				async move {
+					if matches!(
+						event,
+						async_nats::Event::Disconnected | async_nats::Event::Closed
+					) {
+						lost.store(true, Ordering::Release);
+						metrics::counter!("aidash_activation_disconnects_total").increment(1);
+					}
 				}
-			}
-		});
-		let (address, mut options) = crate::nats::connection::options(url, options)?;
-		if let Some(path) = std::env::var_os("AIDASH_ACTIVATION_NATS_CREDENTIALS") {
-			options = options
-				.credentials_file(path)
-				.await
-				.map_err(|_| unavailable())?;
-		}
-		let client = options
-			.connect(address.as_str())
-			.await
-			.map_err(|_| unavailable())?;
+			})
+		})
+		.await?;
+		let old = client.clone();
+		let opened = tokio::time::Instant::now();
+		let deadline = Arc::new(HardDeadline(tokio::spawn(async move {
+			tokio::time::sleep_until(opened + Duration::from_secs(3600)).await;
+			let _ = old.drain().await;
+		})));
 		let context = jetstream::new(client);
 		let (stream_name, subject) = Self::names(node, settings);
 		let wanted = stream::Config {
@@ -227,6 +233,8 @@ impl Broker {
 			subject,
 			stream_name,
 			consumer,
+			retire_at: opened + crate::nats::connection::connection_lifetime(),
+			_deadline: deadline,
 			disconnected,
 		})
 	}
@@ -314,6 +322,9 @@ impl ActivationConnector for Connector {
 }
 #[async_trait]
 impl ActivationTransport for Broker {
+	fn rotation_due(&self) -> bool {
+		tokio::time::Instant::now() >= self.retire_at
+	}
 	fn disconnected(&self) -> bool {
 		self.disconnected.load(Ordering::Acquire)
 	}

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 pub mod bindings;
 pub mod office;
+mod selectors;
 pub mod system;
 pub mod validation;
 pub use validation::DefinitionValidation;
@@ -176,7 +177,14 @@ pub async fn validate_references(
 	};
 	for (reference, kind) in memory_references {
 		let referenced = scope.definition(&reference.id, &reference.version).await?;
-		if referenced.kind != kind || referenced.installation.is_some() {
+		// Memory role references need a Tenant Registry row. The built-in
+		// Memory and its internal roles are available only as declarations.
+		let declared_only = aidash_domain::registry::bindings::memory_defaults::definition(
+			&reference.id,
+			&reference.version,
+		)?
+		.is_some();
+		if referenced.kind != kind || referenced.installation.is_some() || declared_only {
 			return Err(Error::Invalid(format!(
 				"memory role {} requires an immutable local {kind} definition",
 				reference.id
@@ -247,6 +255,17 @@ pub async fn register(
 	if entry.binding_normalization.is_some() {
 		return Err(Error::Invalid("Binding normalization is read-only".into()));
 	}
+	let selectors = selectors::has_selectors(&mut entry);
+	if tracked && selectors {
+		if let Some(key) = key
+			&& let Some(saved) = scope.replay_selectors(&entry, key).await?
+		{
+			return Ok(saved);
+		}
+		scope.assign_id(&mut entry, key).await?;
+		scope.authorize(&entry).await?;
+	}
+	selectors::pin(scope, &mut entry, node).await?;
 	bindings::normalize_agent(
 		&mut bindings::catalog::LookupCatalog {
 			definitions: scope,
@@ -256,7 +275,7 @@ pub async fn register(
 		node,
 	)
 	.await?;
-	if tracked {
+	if tracked && !selectors {
 		scope.assign_id(&mut entry, key).await?;
 		scope.authorize(&entry).await?;
 	}
@@ -307,6 +326,7 @@ pub async fn register_definition(
 	validation::check_registration_pins(entry)?;
 	reject_external_service_bindings(entry)?;
 	let mut entry = entry.clone();
+	selectors::pin(scope, &mut entry, node).await?;
 	apply_definition_defaults(scope, &mut entry).await;
 	bindings::normalize_agent(
 		&mut bindings::catalog::LookupCatalog {

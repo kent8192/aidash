@@ -254,7 +254,9 @@ async fn receiver_preflight_intersects_executor_and_mapping_without_admitting_a_
 	assert_eq!(deployment_administrator(app,"/api/authorization/acme/peer-mappings",json!({"node":receiving,"source_node":remote.node(&sender()),"source_subject":"bob","credential_id":credential,"enabled":true,"expected_revision":0})).await.0,200);
 	for rejected in [
 		issued["token"].as_str().unwrap(),
-		f.config.api_token.as_str(),
+		crate::endpoint::administrator_token(&f.store.pool)
+			.await
+			.as_str(),
 	] {
 		assert_eq!(
 			inspect(app, Bearer::Raw(rejected), "bob", input.clone())

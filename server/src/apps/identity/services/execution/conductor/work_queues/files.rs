@@ -5,13 +5,7 @@ use crate::apps::workspaces::models::ChannelAttachment;
 use reinhardt::core::exception::Error as FrameworkError;
 use std::fmt::Write as _;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Exchange {
-	source: Uuid,
-	thread: Uuid,
-	publisher: Uuid,
-	sender: String,
-}
+use aidash_domain::topology::work_queue::execution::Exchange;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn archive(
@@ -23,6 +17,7 @@ pub(super) async fn archive(
 	text: &str,
 	exchange_id: Uuid,
 	input: &Value,
+	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<Exchange> {
 	access
 		.require_thread(run.thread_id, "message.create")
@@ -30,13 +25,14 @@ pub(super) async fn archive(
 	let sender = run
 		.metadata()
 		.executor_subject(f.config.deployment.as_str());
-	let (message, _) = Message::append_keyed(
+	let (message, _) = Message::append_caused(
 		&mut **access.tx,
 		run.thread_id,
 		&sender,
 		text,
 		&format!("wq-file-source:{key}"),
 		Some(run.id),
+		cause,
 	)
 	.await?;
 	crate::store::Store::insert_output_in(
@@ -82,6 +78,7 @@ pub(super) async fn deliver(
 	tx: &mut crate::database::native::Transaction,
 	receiver: Uuid,
 	exchange: &Exchange,
+	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
 	let run = RunInput::locked_run(&mut **tx, receiver).await?;
 	let key = format!(
@@ -111,13 +108,14 @@ pub(super) async fn deliver(
 			file.filename, file.sha256, file.size_bytes
 		);
 	}
-	let (message, inserted) = Message::append_keyed(
+	let (message, inserted) = Message::append_caused(
 		&mut **tx,
 		run.thread_id,
 		&exchange.sender,
 		&content,
 		&key,
 		Some(exchange.publisher),
+		cause,
 	)
 	.await?;
 	if inserted {
@@ -161,7 +159,7 @@ pub(super) async fn flush(
 		return Ok(());
 	};
 	for exchange in &exchanges {
-		deliver(store, tx, run_id, exchange).await?;
+		deliver(store, tx, run_id, exchange, state.cause()).await?;
 	}
 	Ok(())
 }

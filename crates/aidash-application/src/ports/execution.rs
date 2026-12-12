@@ -489,6 +489,14 @@ pub trait ExecutionCatalog: Send + Sync {
 	fn skill_instructions(&self, entry: &Entry) -> Result<String>;
 	fn content_digest(&self, content: &str) -> String;
 }
+/// The receiving Node's view of a handoff. The Goal comes from the admitted
+/// grant and remains authoritative even when the sending Tenant is different.
+#[derive(Clone)]
+pub enum NodeHandoffOrigin {
+	SameTenant,
+	OtherTenant { goal: String },
+}
+
 #[async_trait]
 pub trait ExecutionHome: Send + Sync {
 	async fn human_request(
@@ -520,6 +528,10 @@ pub trait ExecutionHome: Send + Sync {
 
 	fn local(&self) -> bool;
 	fn has_local_authority(&self) -> bool;
+	/// Homes without a verified Node handoff report no origin.
+	async fn node_handoff_origin(&self) -> Result<Option<NodeHandoffOrigin>> {
+		Ok(None)
+	}
 	async fn task(&self) -> Result<Task>;
 	/// Reasons still needed before the Conductor can finish an adapted Playbook.
 	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {

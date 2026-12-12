@@ -31,14 +31,8 @@ pub(super) async fn ensure(
 				{
 					return Ok(existing.tenant);
 				}
-				let created = tenants::create(
-					tx,
-					node,
-					&tenant.label,
-					false,
-					Creator::DeploymentAdministrator(None),
-				)
-				.await?;
+				let created =
+					tenants::create(tx, node, &tenant.label, false, Creator::HostAccess).await?;
 				let named = DemoTenant::build()
 					.key(tenant.key.clone())
 					.tenant(created.name.clone())

@@ -36,7 +36,7 @@ fn playbook_draft_structure_keeps_the_graph_and_drops_private_execution_data() {
 	first["topology"]["participants"]
 		.as_array_mut()
 		.unwrap()
-		.push(json!({"id":"partner","node":"deployment/private-node","why":"A private Node."}));
+		.push(json!({"id":"partner","node":"deployment/private-node","agent":"private-agent@1.0.0","why":"A private Node."}));
 	let mut second = task("b");
 	second["parent"] = json!("a");
 	second["dependencies"] = json!([{
@@ -64,6 +64,7 @@ fn playbook_draft_structure_keeps_the_graph_and_drops_private_execution_data() {
 	for private in [
 		"alice",
 		"private-node",
+		"private-agent",
 		"private-model",
 		"private-report.pdf",
 		"Private queue",

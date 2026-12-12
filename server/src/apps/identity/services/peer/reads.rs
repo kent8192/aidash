@@ -24,22 +24,34 @@ impl Access {
 		&mut self,
 		agents: &[DiscoveredAgent],
 		same_tenant: &std::collections::BTreeSet<String>,
+		run_only: bool,
 	) -> Result<()> {
 		let Some(run) = self.read_run else {
 			return Ok(());
 		};
 		let own = self.node_reference().to_owned();
-		let local: Vec<_> = agents
+		let (ids, versions) = agents
 			.iter()
-			.filter(|agent| agent.node_id == own)
-			.map(|agent| agent.entity.clone())
-			.collect();
-		self.track_registry(&local).await?;
+			.filter(|card| card.node_id == own)
+			.map(|card| (card.entity.id.clone(), card.entity.version.clone()))
+			.unzip();
+		crate::bootstrap::run_visibility_scope(self)
+			.record_registry_reads(run, ids, versions, run_only)
+			.await?;
 		// This independent commit precedes invocation/context persistence, so a
 		// killed worker cannot retain metadata without its visibility dependency.
 		let mut tx = self.pool.begin(&self.tenancy()?).await?;
 		for agent in agents.iter().filter(|agent| agent.node_id != own) {
 			let metadata = serde_json::to_value(&agent.entity)?;
+			let conflict =
+				OnConflict::columns(["run_id", "node_id", "entry_id", "entry_version", "digest"]);
+			let conflict = if run_only {
+				conflict.do_nothing()
+			} else {
+				conflict
+					.update_columns(["run_only"])
+					.action_and_where(Expr::col(("authorization_run_remote_reads", "run_only")))
+			};
 			{
 				let query_bind_1 = run;
 				let query_bind_2 = &agent.node_id;
@@ -60,6 +72,7 @@ impl Access {
 							Alias::new("metadata"),
 							Alias::new("tenant"),
 							Alias::new("same_tenant"),
+							Alias::new("run_only"),
 						])
 						.from_subquery(
 							Query::select()
@@ -92,19 +105,10 @@ impl Access {
 									"(?)".to_owned(),
 									vec![Expr::value(query_bind_7).into()],
 								))
+								.expr(Expr::value(run_only))
 								.to_owned(),
 						)
-						.on_conflict(
-							OnConflict::columns([
-								"run_id",
-								"node_id",
-								"entry_id",
-								"entry_version",
-								"digest",
-							])
-							.do_nothing()
-							.to_owned(),
-						)
+						.on_conflict(conflict)
 						.to_string(PostgresQueryBuilder),
 				)
 				.execute(&mut *tx)

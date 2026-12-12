@@ -573,7 +573,8 @@ impl DutyScope for Adapter<'_> {
 	}
 	async fn delete(&mut self, id: Uuid) -> aidash_application::Result<()> {
 		let tenant = tenant(self.access);
-		Ok(repository::delete(&mut *self.access.tx, &tenant, id).await?)
+		repository::delete(&mut *self.access.tx, &tenant, id).await?;
+		Ok(())
 	}
 	async fn hand_over(&mut self, duty: &Duty, successor: &str) -> aidash_application::Result<()> {
 		let tenant = tenant(self.access);
@@ -975,7 +976,7 @@ pub(crate) async fn start_with(
 	let access = lease.access_mut();
 	let (document, seat_instructions) = match &definition.playbook {
 		Some(reference) => {
-			let playbook = conductor::pin(access, f, thread, reference).await?;
+			let (playbook, _) = conductor::pin(access, f, thread, reference).await?;
 			let document = playbook.single_topology();
 			let instructions = document
 				.as_ref()
@@ -1005,7 +1006,7 @@ pub(crate) async fn start_with(
 	)
 	.await?
 	.or_else(|| definition.task_model.clone());
-	let model = if let Some(model) = model {
+	let mut model = if let Some(model) = model {
 		model
 	} else {
 		let agent = catalog::entry(
@@ -1024,6 +1025,7 @@ pub(crate) async fn start_with(
 			reasoning_effort: None,
 		}
 	};
+	catalog::pin_task_model(access, &mut model).await?;
 	let goal = definition.invocation_goal();
 	let task_request = format!("{}\n\nProcedure: {}", description, definition.procedure);
 	access.require_thread(thread, "task.create").await?;
@@ -1236,6 +1238,19 @@ const BATCH: usize = 32;
 /// runs it; `SKIP LOCKED` and the tick key keep a tick to one Task.
 pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 	let mut report = Pass::default();
+	if let Some(store) = &f.store.managed_webhook_secrets {
+		use crate::apps::workspaces::repositories::duty_events::{
+			claim_deletions, finish_deletion,
+		};
+		for job in claim_deletions(&f.store.pool, now).await? {
+			match store.delete(&job.tenant, job.id).await {
+				Ok(()) => finish_deletion(&f.store.pool, job).await?,
+				Err(error) => {
+					tracing::warn!(%error, trigger = %job.id, "retrying webhook key deletion later")
+				}
+			}
+		}
+	}
 	for ended in repository::ended(&f.store.pool, 256).await? {
 		match settle(f, &ended, now).await {
 			Ok(true) => report.settled += 1,
@@ -1332,8 +1347,11 @@ async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 			let tenant: String = row.try_get("tenant")?;
 			let route: NodeHandoff = serde_json::from_value(row.try_get("node_handoff")?)?;
 			let target = route.path.last().ok_or(Error::Forbidden)?.to_string();
-			let selection: aidash_domain::TaskModel =
-				serde_json::from_value(row.try_get("task_model")?)?;
+			let selection: Option<aidash_domain::TaskModel> = row
+				.try_get::<Option<Value>>("task_model")?
+				.map(serde_json::from_value)
+				.transpose()?;
+			let executor = route.agent.as_ref().unwrap_or(&executor);
 			let run = f
 				.store
 				.run(&TenancyScope::tenant(&tenant)?, route.asking_run)
@@ -1360,9 +1378,9 @@ async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 				&repository,
 				child,
 				&target,
-				&executor,
+				executor,
 				true,
-				Some(&selection),
+				selection.as_ref(),
 			)
 			.await?;
 			f.notify.notify_waiters();

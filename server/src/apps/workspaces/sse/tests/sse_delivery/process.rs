@@ -1,9 +1,6 @@
 use super::otlp::OtlpReceiver;
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
-use reinhardt::test::testcontainers::{
-	GenericImage, ImageExt, core::IntoContainerPort, runners::AsyncRunner,
-};
 use std::{
 	path::{Path, PathBuf},
 	process::{Child, Command},
@@ -83,16 +80,14 @@ impl Process {
 				&native,
 				database.as_str(),
 				dir,
+				"server",
 				0,
 			))
-			.env("DATABASE_URL", database.as_str())
 			.env("AIDASH_DEPLOYMENT_ID", fixture.f.config.deployment.as_str())
 			.env("AIDASH_ENDPOINT", &endpoint)
 			.env("AIDASH_LISTEN", format!("127.0.0.1:{port}"))
 			.envs(otlp.environment())
 			.envs(legacy_port.map(|port| ("AIDASH_METRICS_LISTEN", format!("127.0.0.1:{port}"))))
-			.env("AIDASH_API_TOKEN", &fixture.f.config.api_token)
-			.env("NATS_URL", &fixture.f.config.nats_url)
 			.env("AIDASH_ACTIVATION_NAMESPACE", &fixture.schema)
 			.env("AIDASH_ACTIVATION_BOOTSTRAP", "true")
 			.env("AIDASH_SSE_RECONCILE_INTERVAL_MS", interval_ms.to_string())
@@ -302,7 +297,11 @@ impl Proxy {
 		);
 		// A byte-level NATS outage proxy must control active TCP bridges; HTTP fixtures cannot replace this transport.
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let endpoint = format!("nats://{}", listener.local_addr().unwrap());
+		let mut endpoint = destination;
+		endpoint
+			.set_port(Some(listener.local_addr().unwrap().port()))
+			.unwrap();
+		let endpoint = endpoint.to_string();
 		let (online, changes) = watch::channel(available);
 		let task = tokio::spawn(async move {
 			let mut connections = tokio::task::JoinSet::new();
@@ -431,8 +430,8 @@ async fn replicas_recover_broker_outages_and_replay_after_shutdown(
 	proxy.online.send_replace(false);
 	tokio::time::sleep(Duration::from_millis(500)).await;
 	bus.context.delete_stream(&bus.stream_name).await.unwrap();
-	broker.stop().await.unwrap();
-	broker.start().await.unwrap();
+	broker.container.stop().await.unwrap();
+	broker.container.start().await.unwrap();
 	let missed = fixture.emit(ws, 3).await;
 	eprintln!("SSE outage stage: broker outage canonical fallback");
 	for receipt in receive(&mut received, 3, 7).await {
@@ -502,7 +501,7 @@ async fn oversized_reference_notification_replays_canonical_bytes(
 	let stream = observe(&process, &fixture, 0, Some(ws), -1, send).await;
 	let warmup = fixture.emit(ws, 1).await;
 	assert_eq!(receive(&mut received, 1, 3).await[0].id, warmup.sequence);
-	let nats = async_nats::connect(&fixture.f.config.nats_url)
+	let nats = aidash_integrations::nats::connection::connect(&fixture.f.config.nats_url)
 		.await
 		.unwrap();
 	let mut hints = nats
@@ -579,7 +578,7 @@ async fn writer_a_execution_b_and_sse_c_have_independent_delivery(
 	#[from(sse_fixture)]
 	#[with(Duration::from_secs(60), Duration::from_secs(30), 128)]
 	root: SseFuture,
-	#[future(awt)] restricted_broker: reinhardt::test::testcontainers::ContainerAsync<GenericImage>,
+	#[future(awt)] restricted_broker: CertifiedNats,
 
 	#[from(evidence_directory)]
 	#[with("independent-consumer".into(),root.clone())]
@@ -592,13 +591,11 @@ async fn writer_a_execution_b_and_sse_c_have_independent_delivery(
 	// A/C may publish and subscribe to UI hints, but only B may pull from the
 	// shared execution consumer. This makes process ownership deterministic.
 
-	let host = broker.get_host().await.unwrap();
-	let port = broker.get_host_port_ipv4(4222.tcp()).await.unwrap();
 	let mut processes = Vec::new();
 	// Act: launch each replica after applying its broker availability or role configuration.
 	for n in 0..3 {
-		let user = if n == 1 { "executor" } else { "observer" };
-		fixture.f.config.nats_url = format!("nats://{user}:fixture@{host}:{port}");
+		let role = if n == 1 { "worker" } else { "server" };
+		fixture.f.config.nats_url = broker.url(role);
 		let mut process = Process::start(&fixture, &dir, n, 60000, &candidate_binary());
 		process.ready(&fixture, true).await;
 		processes.push(process);
@@ -641,7 +638,7 @@ async fn writer_a_execution_b_and_sse_c_have_independent_delivery(
 	// This inspection connection performs no pull request; B is the only
 	// authorized process that can acknowledge this exact business event.
 	let bus = aidash_server::bus::EventBus::connect(
-		&format!("nats://executor:fixture@{host}:{port}"),
+		&broker.url("worker"),
 		fixture.f.config.deployment.as_str(),
 	)
 	.await
@@ -674,54 +671,41 @@ async fn writer_a_execution_b_and_sse_c_have_independent_delivery(
 }
 
 #[fixture]
-async fn outage_broker() -> reinhardt::test::testcontainers::ContainerAsync<GenericImage> {
-	// reinhardt-web#6656: these scenarios need JetStream and isolated broker lifecycle or permissions.
-	GenericImage::new("nats", "2.12-alpine")
-		.with_exposed_port(4222.tcp())
-		.with_cmd(["-js"])
-		.start()
-		.await
-		.unwrap()
-}
-
-#[fixture]
-async fn restricted_broker() -> reinhardt::test::testcontainers::ContainerAsync<GenericImage> {
-	// reinhardt-web#6656: these scenarios need JetStream and isolated broker lifecycle or permissions.
-	let config = br#"port: 4222
-jetstream: {}
-authorization {
-  users: [
-    {user: observer, password: fixture, permissions: {publish: {allow: [">"], deny: ["$JS.API.CONSUMER.MSG.NEXT.*.execution"]}, subscribe: [">"]}},
-    {user: executor, password: fixture}
-  ]
-}
-"#;
-	GenericImage::new("nats", "2.12-alpine")
-		.with_exposed_port(4222.tcp())
-		.with_copy_to("/etc/nats/sse-test.conf", config.to_vec())
-		.with_cmd(["--config", "/etc/nats/sse-test.conf"])
-		.start()
-		.await
-		.unwrap()
+async fn restricted_broker() -> CertifiedNats {
+	// Preserve this scenario's single authorized execution consumer while
+	// all three replicas can publish and subscribe to UI hints.
+	CertifiedNats::start(
+		json!({
+			"port": 4222, "jetstream": {"store_dir": "/tmp/jetstream"},
+			"authorization": {"users": [
+				{"user": "server.workload.aidash.internal", "permissions": {
+					"publish": {"allow": [">"], "deny": ["$JS.API.CONSUMER.MSG.NEXT.*.execution"]},
+					"subscribe": [">"]
+				}},
+				{"user": "worker.default.workload.aidash.internal"}
+			]}
+		}),
+		false,
+	)
+	.await
 }
 
 struct OutageTransport {
-	broker: reinhardt::test::testcontainers::ContainerAsync<GenericImage>,
+	broker: CertifiedNats,
 	proxy: Proxy,
 	broker_url: String,
 }
 #[fixture]
 async fn outage_transport(
-	#[future(awt)] outage_broker: reinhardt::test::testcontainers::ContainerAsync<GenericImage>,
+	#[from(certified_nats)]
+	#[with(true)]
+	#[future(awt)]
+	broker: CertifiedNats,
 ) -> OutageTransport {
-	let url = format!(
-		"nats://{}:{}",
-		outage_broker.get_host().await.unwrap(),
-		outage_broker.get_host_port_ipv4(4222.tcp()).await.unwrap()
-	);
+	let url = broker.url("server");
 	let proxy = Proxy::new(&url, false).await;
 	OutageTransport {
-		broker: outage_broker,
+		broker,
 		proxy,
 		broker_url: url,
 	}

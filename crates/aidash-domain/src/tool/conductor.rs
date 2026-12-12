@@ -1,9 +1,15 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
-pub const VERSION: &str = "0.1.8";
-/// The pinned Playbooks release, before per-item Work Queue execution.
-pub const PLAYBOOKS_VERSION: &str = "0.1.7";
-/// The last version with topology_search, using written Threads.
+pub const VERSION: &str = "0.1.10";
+/// Playbooks with Registry selection and cross-Node discovery, before per-item
+/// Work Queue execution.
+pub const DISCOVERY_VERSION: &str = "0.1.9";
+/// The earlier Registry selection release using saved Topologies.
+pub const REGISTRY_VERSION: &str = "0.1.8";
+/// The pinned Playbooks release, before Registry selection and per-item Work
+/// Queue execution.
+pub const PLAYBOOK_VERSION: &str = "0.1.7";
+/// The first Conductor using written Threads.
 pub const THREADS_VERSION: &str = "0.1.6";
 pub const QUEUE_SIZING_VERSION: &str = "0.1.5";
 /// The first release with deferred page reading for request intake. Kept with
@@ -21,9 +27,11 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 9] = [
+pub const SUPPORTED_VERSIONS: [&str; 11] = [
 	VERSION,
-	PLAYBOOKS_VERSION,
+	DISCOVERY_VERSION,
+	REGISTRY_VERSION,
+	PLAYBOOK_VERSION,
 	THREADS_VERSION,
 	QUEUE_SIZING_VERSION,
 	INTAKE_VERSION,
@@ -38,15 +46,23 @@ pub fn supports_version(version: &str) -> bool {
 }
 
 /// Versions with Playbook tools (`playbook_search`, `playbook_read`, `playbook_draft`).
+/// Registry selection (`0.1.8`) was developed alongside Playbooks; its earlier
+/// guide still uses the saved Topology tools.
 pub fn uses_playbooks(version: &str) -> bool {
-	matches!(version, VERSION | PLAYBOOKS_VERSION)
+	matches!(version, VERSION | DISCOVERY_VERSION | PLAYBOOK_VERSION)
 }
 
 /// Versions with deferred exposure, the Task Plan and request-intake tools.
 pub fn is_intake_version(version: &str) -> bool {
 	matches!(
 		version,
-		VERSION | PLAYBOOKS_VERSION | THREADS_VERSION | QUEUE_SIZING_VERSION | INTAKE_VERSION
+		VERSION
+			| DISCOVERY_VERSION
+			| REGISTRY_VERSION
+			| PLAYBOOK_VERSION
+			| THREADS_VERSION
+			| QUEUE_SIZING_VERSION
+			| INTAKE_VERSION
 	)
 }
 
@@ -395,30 +411,38 @@ mod tests {
 
 	#[test]
 	fn work_queue_items_version_keeps_pinned_playbooks_and_threads_versions_supported() {
-		assert_eq!(VERSION, "0.1.8");
-		assert_eq!(PLAYBOOKS_VERSION, "0.1.7");
+		assert_eq!(VERSION, "0.1.10");
+		assert_eq!(DISCOVERY_VERSION, "0.1.9");
+		assert_eq!(REGISTRY_VERSION, "0.1.8");
+		assert_eq!(PLAYBOOK_VERSION, "0.1.7");
 		assert_eq!(THREADS_VERSION, "0.1.6");
-		for version in [VERSION, PLAYBOOKS_VERSION, THREADS_VERSION] {
+		for version in [
+			VERSION,
+			DISCOVERY_VERSION,
+			REGISTRY_VERSION,
+			PLAYBOOK_VERSION,
+			THREADS_VERSION,
+		] {
 			assert!(supports_version(version), "{version}");
 			assert!(is_intake_version(version), "{version}");
 		}
-		assert!(uses_playbooks(VERSION));
-		assert!(uses_playbooks(PLAYBOOKS_VERSION));
-		assert!(!uses_playbooks(THREADS_VERSION));
-		assert_eq!(tools_for(VERSION), TOOLS);
-		assert_eq!(tools_for(PLAYBOOKS_VERSION), TOOLS);
-		assert_eq!(tools_for(THREADS_VERSION), LEGACY_TOOLS);
-		for op in TOOLS.iter().chain(TASK_PLAN_TOOLS) {
-			assert!(permits(ID, VERSION, op), "{op}");
-			assert!(permits(ID, PLAYBOOKS_VERSION, op), "{op}");
+		for version in [VERSION, DISCOVERY_VERSION, PLAYBOOK_VERSION] {
+			assert!(uses_playbooks(version), "{version}");
+			assert_eq!(tools_for(version), TOOLS, "{version}");
+			for op in TOOLS.iter().chain(TASK_PLAN_TOOLS) {
+				assert!(permits(ID, version, op), "{version}: {op}");
+			}
+			assert!(!permits(ID, version, "topology_search"), "{version}");
 		}
-		assert!(!permits(ID, VERSION, "topology_search"));
-		assert!(!permits(ID, PLAYBOOKS_VERSION, "topology_search"));
-		for op in LEGACY_TOOLS.iter().chain(TASK_PLAN_TOOLS) {
-			assert!(permits(ID, THREADS_VERSION, op), "{op}");
-		}
-		for op in ["playbook_search", "playbook_read", "playbook_draft"] {
-			assert!(!permits(ID, THREADS_VERSION, op), "{op}");
+		for version in [REGISTRY_VERSION, THREADS_VERSION] {
+			assert!(!uses_playbooks(version), "{version}");
+			assert_eq!(tools_for(version), LEGACY_TOOLS, "{version}");
+			for op in LEGACY_TOOLS.iter().chain(TASK_PLAN_TOOLS) {
+				assert!(permits(ID, version, op), "{version}: {op}");
+			}
+			for op in ["playbook_search", "playbook_read", "playbook_draft"] {
+				assert!(!permits(ID, version, op), "{version}: {op}");
+			}
 		}
 	}
 }

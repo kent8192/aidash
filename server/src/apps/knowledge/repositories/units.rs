@@ -14,31 +14,43 @@ fn run_memory_visible(reader: Option<Uuid>, run: Uuid, terminal: bool) -> bool {
 }
 
 pub(crate) async fn load(lease: &mut Lease<'_>, id: Uuid, exclusive: bool) -> Result<Option<Unit>> {
-	let row = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_units"))
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-			.lock(if exclusive {
-				LockType::Update
-			} else {
-				LockType::Share
-			})
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **lease.tx())
-	.await?;
+	let mut unit = Query::select();
+	unit.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_units"))
+		.and_where(Expr::col("id").eq(Expr::value(id)));
+	if exclusive {
+		unit.lock(LockType::Update);
+	} else {
+		unit = crate::database::gateway_locks::select(
+			lease.tx(),
+			unit,
+			LockType::Share,
+			"public.aidash_lock_unit(?)",
+			vec![Expr::value(id).into()],
+		)
+		.await?;
+	}
+	let row = native::query(&unit.to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut **lease.tx())
+		.await?;
 	let Some(row) = row else {
 		return Ok(None);
 	};
 	let bank_id: Uuid = row.try_get("bank_id")?;
 	let bank = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_banks"))
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(bank_id)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+		&crate::database::gateway_locks::select(
+			lease.tx(),
+			Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("memory_banks"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(bank_id)))
+				.to_owned(),
+			LockType::Share,
+			"public.aidash_lock_bank(?)",
+			vec![Expr::value(bank_id).into()],
+		)
+		.await?
+		.to_string(PostgresQueryBuilder),
 	)
 	.fetch_one(&mut **lease.tx())
 	.await?;
@@ -162,12 +174,19 @@ async fn authorize_inner(
 		attributes["shared"] = json!(bank.participant.is_none());
 		if let Some(id) = bank.participant {
 			let row = native::query(
-				&Query::select()
-					.column(ColumnRef::Asterisk)
-					.from(Alias::new("memory_participants"))
-					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
+				&crate::database::gateway_locks::select(
+					&mut access.tx,
+					Query::select()
+						.column(ColumnRef::Asterisk)
+						.from(Alias::new("memory_participants"))
+						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+						.to_owned(),
+					LockType::Share,
+					"public.aidash_lock_participant(?)",
+					vec![Expr::value(id).into()],
+				)
+				.await?
+				.to_string(PostgresQueryBuilder),
 			)
 			.fetch_optional(&mut **access.tx)
 			.await?
@@ -196,12 +215,19 @@ async fn authorize_inner(
 			.await?;
 		if let Some(id) = bank.participant {
 			let row = native::query(
-				&Query::select()
-					.column(ColumnRef::Asterisk)
-					.from(Alias::new("memory_participants"))
-					.and_where(Expr::col("id").eq(Expr::value(id)))
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
+				&crate::database::gateway_locks::select(
+					lease.tx(),
+					Query::select()
+						.column(ColumnRef::Asterisk)
+						.from(Alias::new("memory_participants"))
+						.and_where(Expr::col("id").eq(Expr::value(id)))
+						.to_owned(),
+					LockType::Share,
+					"public.aidash_lock_participant(?)",
+					vec![Expr::value(id).into()],
+				)
+				.await?
+				.to_string(PostgresQueryBuilder),
 			)
 			.fetch_optional(&mut **lease.tx())
 			.await?
@@ -502,8 +528,8 @@ pub(crate) fn sources_in_reader<'a>(
 						let retained =
 							super::journal_proofs::load(lease, run_id, from_seq, through_seq)
 								.await?;
-						let rows = native::query(
-							&Query::select()
+						let sql = if crate::database::gateway_locks::deployment(lease.tx()) {
+							Query::select()
 								.columns(["seq", "event", "digest"].map(Alias::new))
 								.from(Alias::new(
 									crate::apps::execution::repositories::context_journal::EVENTS,
@@ -513,10 +539,19 @@ pub(crate) fn sources_in_reader<'a>(
 								.and_where(Expr::col("seq").lte(Expr::value(through)))
 								.order_by(Alias::new("seq"), reinhardt::query::Order::Asc)
 								.lock(LockType::Share)
-								.to_string(PostgresQueryBuilder),
-						)
-						.fetch_all(&mut **lease.tx())
-						.await?;
+								.to_string(PostgresQueryBuilder)
+						} else {
+							crate::database::gateway_locks::locked_rows(
+								"public.aidash_lock_journal_range(?, ?, ?)",
+								vec![
+									Expr::value(run_id).into(),
+									Expr::value(from).into(),
+									Expr::value(through).into(),
+								],
+								None,
+							)
+						};
+						let rows = native::query(&sql).fetch_all(&mut **lease.tx()).await?;
 						if rows.len() as u64 != count {
 							retained.ok_or_else(|| {
 								Error::Conflict(
@@ -695,8 +730,8 @@ pub(crate) fn sources_in_reader<'a>(
 							// later memory. Preserve this exact dependency for Deployment Administrator
 							// maintenance as well as subject disclosure, within the same
 							// traversal budget and ancestry (no recursive budget reset).
-							let reads = native::query(
-								&Query::select()
+							let sql = if crate::database::gateway_locks::deployment(lease.tx()) {
+								Query::select()
 									.columns(
 										["unit_id", "revision", "source_references"]
 											.map(Alias::new),
@@ -705,10 +740,18 @@ pub(crate) fn sources_in_reader<'a>(
 									.and_where(Expr::col("run_id").eq(Expr::value(id)))
 									.limit(max_visits as u64 + 1)
 									.lock(LockType::Share)
-									.to_string(PostgresQueryBuilder),
-							)
-							.fetch_all(&mut **lease.tx())
-							.await?;
+									.to_string(PostgresQueryBuilder)
+							} else {
+								crate::database::gateway_locks::locked_rows(
+									"public.aidash_lock_run_reads(?, ?)",
+									vec![
+										Expr::value(id).into(),
+										Expr::value(max_visits as i64 + 1).into(),
+									],
+									None,
+								)
+							};
+							let reads = native::query(&sql).fetch_all(&mut **lease.tx()).await?;
 							if reads.len() > max_visits {
 								return Err(Error::Invalid(
 									"Run memory support exceeds its bound".into(),
@@ -752,17 +795,25 @@ pub(crate) fn sources_in_reader<'a>(
 								));
 							}
 						}
-						let effects = native::query(
-							&Query::select()
+						let sql = if crate::database::gateway_locks::deployment(lease.tx()) {
+							Query::select()
 								.column(Alias::new("status"))
 								.from(Alias::new("invocations"))
 								.and_where(Expr::col("run_id").eq(Expr::value(id)))
 								.limit(max_visits as u64 + 1)
 								.lock(LockType::Share)
-								.to_string(PostgresQueryBuilder),
-						)
-						.fetch_all(&mut **lease.tx())
-						.await?;
+								.to_string(PostgresQueryBuilder)
+						} else {
+							crate::database::gateway_locks::locked_rows(
+								"public.aidash_lock_invocation_statuses(?, ?)",
+								vec![
+									Expr::value(id).into(),
+									Expr::value(max_visits as i64 + 1).into(),
+								],
+								Some("status"),
+							)
+						};
+						let effects = native::query(&sql).fetch_all(&mut **lease.tx()).await?;
 						let over_limit = effects.len() > max_visits;
 						if over_limit && changes == UnitChanges::SourcesOnly {
 							return Err(Error::Invalid(TRAVERSAL_BOUND.into()));

@@ -15,7 +15,8 @@ import test_serve
 os.environ.setdefault("AIDASH_OUTPUT_BYTES", "1024")
 import collector
 import journal_access
-from control import Handler, Rejected, save
+from control import Rejected, save
+from handler_fixture import Handler
 
 
 class JournalManifestTest(unittest.TestCase):

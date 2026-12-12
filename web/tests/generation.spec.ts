@@ -12,6 +12,7 @@ import {
   setTenantEmbedding,
 } from "./tenant-fixture";
 import {
+  deploymentAdministratorToken,
   installBearerDashboard,
   selectDashboardLanguage,
 } from "./auth-fixture";
@@ -104,13 +105,13 @@ async function createGenerationScenario(
     const id = `generation-${randomUUID()}`;
     const tenant = await createTenant(
       request,
-      "acceptance-access-token",
+      deploymentAdministratorToken(),
       `tenant-${id}`,
     );
     const api = async (
       path: string,
       body?: unknown,
-      token = "acceptance-access-token",
+      token = deploymentAdministratorToken(),
     ) => {
       const options = { headers: { authorization: `Bearer ${token}` } };
       const response =

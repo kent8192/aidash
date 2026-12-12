@@ -594,7 +594,7 @@ type DutyTrigger = {
 };
 
 /** A Duty's triggers besides the clock and the events they brought (#1011).
- *  A webhook's signing secret is shown once, when it is added. */
+ *  A webhook's signing secret is shown once, on creation or replacement. */
 function DutyTriggers({
   duty,
   canEdit,
@@ -637,6 +637,7 @@ function DutyTriggers({
         webhook: "webhook",
         completed: "別の職務の仕事が終わったとき",
         addWebhook: "webhook を追加",
+        replaceSecret: "署名用シークレットを交換",
         addCompleted: "追加",
         source: "元の職務の ID",
         nodeEvent: "別のノードからのイベント",
@@ -654,6 +655,7 @@ function DutyTriggers({
         webhook: "webhook",
         completed: "When another Duty's Task ends",
         addWebhook: "Add a webhook",
+        replaceSecret: "Replace signing secret",
         addCompleted: "Add",
         source: "Source Duty ID",
         nodeEvent: "Event from another Node",
@@ -685,6 +687,24 @@ function DutyTriggers({
                 ? `${trigger.node_id ?? ""} · ${trigger.id}${trigger.from_node ? ` ← ${trigger.from_node}` : ""}`
                 : (trigger.url ?? trigger.source_duty_id)}
             </span>
+            {canEdit && trigger.kind === "webhook" && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() =>
+                  void change(async () => {
+                    setCreated(null);
+                    const replaced = await apiFetch<DutyTrigger>(
+                      `/api/duties/${duty}/triggers/${trigger.id}/replace-secret`,
+                      { method: "POST" },
+                    );
+                    setCreated(replaced);
+                  })
+                }
+              >
+                {words.replaceSecret}
+              </Button>
+            )}
             {canEdit && (
               <Button
                 size="sm"

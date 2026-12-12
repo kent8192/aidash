@@ -26,6 +26,8 @@ pub struct AuthorizationRunRemoteRead {
 	/// without asking that Node (#769).
 	#[field(default = false)]
 	pub same_tenant: bool,
+	#[field(default = false)]
+	pub run_only: bool,
 }
 
 impl AuthorizationRunRemoteRead {}

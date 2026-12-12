@@ -742,6 +742,40 @@ impl ExecutionHome for NativeHome {
 			.map_err(Into::into)
 	}
 
+	async fn node_handoff_origin(&self) -> Result<Option<NodeHandoffOrigin>> {
+		use aidash_application::ports::authorization::peer::PeerAdmissionRecords;
+		use aidash_domain::federation::execution::Description;
+
+		if self.0.local() {
+			return Ok(None);
+		}
+		let f = &self.0.federation;
+		let run = &self.0.run;
+		let Some(record) = crate::bootstrap::peer_admission_records(&f.store)
+			.record(run.id)
+			.await?
+		else {
+			return Ok(None);
+		};
+		let description: Description = serde_json::from_value(record.description.clone())?;
+		if !record.matches_run(run, &description) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let Some(handoff) = description.node_handoff else {
+			return Ok(None);
+		};
+		// Identical Tenant names on different Deployments confer no trust.
+		let sibling =
+			f.tenant_of_node_address(&record.source_node)
+				.await?
+				.as_deref() == Some(record.tenant.as_str());
+		Ok(Some(if sibling {
+			NodeHandoffOrigin::SameTenant
+		} else {
+			NodeHandoffOrigin::OtherTenant { goal: handoff.goal }
+		}))
+	}
+
 	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
 		let authority = self
 			.0

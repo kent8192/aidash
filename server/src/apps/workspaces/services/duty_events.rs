@@ -19,7 +19,6 @@ use aidash_domain::duties::{
 	events::{self, DutyEvent, DutyTrigger, EventOutcome, TriggerKind},
 };
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, Mac};
 use reinhardt::db::backends::TransactionExecutor;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -33,45 +32,68 @@ pub(crate) const WEBHOOK_PREFIX: &str = "/hooks/duties/";
 /// Events a Duty's page shows.
 const EVENT_HISTORY: u32 = 50;
 
-/// The signing secret of a webhook trigger, derived from the Deployment's API
-/// token, so no secret is stored; replacing the token replaces every webhook
-/// secret.
-pub(crate) fn webhook_secret(f: &Federation, trigger: Uuid) -> String {
-	let mut mac = Hmac::<Sha256>::new_from_slice(f.config.api_token.as_bytes())
-		.expect("HMAC accepts every key length");
-	mac.update(b"aidash-duty-webhook/v1\0");
-	mac.update(trigger.as_bytes());
-	hex(&mac.finalize().into_bytes())
+enum WebhookSecrets<'a> {
+	Postgres(&'a crate::apps::identity::repositories::secret_store::PostgresStore),
+	Managed(&'a dyn app::ManagedWebhookSecrets),
+}
+
+struct StagedSecret {
+	trigger: Uuid,
+	version: String,
+	previous: Option<String>,
+}
+
+fn webhook_store(f: &Federation) -> Result<WebhookSecrets<'_>> {
+	use aidash_domain::offering::Offering;
+	let secrets = match f.store.offering {
+		Offering::SelfHosted => f
+			.store
+			.duty_webhook_secrets
+			.as_deref()
+			.map(WebhookSecrets::Postgres),
+		Offering::Cloud | Offering::Dedicated => f
+			.store
+			.managed_webhook_secrets
+			.as_deref()
+			.map(WebhookSecrets::Managed),
+	};
+	secrets.ok_or_else(|| {
+		Error::Unavailable("Duty webhooks require a Secret Store that can verify signatures".into())
+	})
+}
+
+async fn replace_secret(
+	f: &Federation,
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	trigger: Uuid,
+	previous: Option<String>,
+	staged: &mut Option<StagedSecret>,
+) -> Result<String> {
+	let store = webhook_store(f)?;
+	let mut bytes = [0; 32];
+	getrandom::fill(&mut bytes).map_err(|error| Error::Unavailable(error.to_string()))?;
+	let secret = hex(&bytes);
+	let value = secret.clone().into();
+	match store {
+		WebhookSecrets::Postgres(store) => {
+			store.replace_webhook(tx, tenant, trigger, &value).await?
+		}
+		WebhookSecrets::Managed(store) => {
+			let version = store.add_version(tenant, trigger, &value).await?;
+			let staged = staged.insert(StagedSecret {
+				trigger,
+				version,
+				previous,
+			});
+			repository::publish_webhook_version(tx, tenant, trigger, &staged.version).await?;
+		}
+	}
+	Ok(secret)
 }
 
 fn hex(bytes: &[u8]) -> String {
 	bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn unhex(text: &str) -> Option<Vec<u8>> {
-	if !text.len().is_multiple_of(2) {
-		return None;
-	}
-	(0..text.len())
-		.step_by(2)
-		.map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
-		.collect()
-}
-
-/// Whether `signature` (`sha256=<hex>`, as GitHub's `X-Hub-Signature-256`
-/// sends it) is the HMAC-SHA256 of `body` under `secret`, compared in
-/// constant time.
-pub fn signature_valid(secret: &str, body: &[u8], signature: Option<&str>) -> bool {
-	let Some(tag) = signature
-		.and_then(|value| value.trim().strip_prefix("sha256="))
-		.and_then(unhex)
-	else {
-		return false;
-	};
-	let mut mac =
-		Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts every key length");
-	mac.update(body);
-	mac.verify_slice(&tag).is_ok()
 }
 
 /// A Duty Trigger as its Duty's page shows it.
@@ -81,7 +103,7 @@ pub struct TriggerView {
 	pub trigger: DutyTrigger,
 	/// Where a webhook trigger receives events.
 	pub url: Option<String>,
-	/// The webhook's signing secret, shown once when it is created.
+	/// The webhook's signing secret, shown once on creation or replacement.
 	pub secret: Option<String>,
 	/// Where another Node sends a `node_event` trigger's events: the Duty's
 	/// Node, which a sender names with the trigger's id (#1013).
@@ -93,15 +115,16 @@ pub(crate) enum Operation {
 	Create(Uuid, TriggerKind),
 	List(Uuid),
 	Delete(Uuid, Uuid),
+	ReplaceSecret(Uuid, Uuid),
 	Events(Uuid),
 }
 
-fn view(f: &Federation, trigger: DutyTrigger, secret: bool, node: &str) -> TriggerView {
+fn view(f: &Federation, trigger: DutyTrigger, secret: Option<String>, node: &str) -> TriggerView {
 	let webhook = matches!(trigger.kind, TriggerKind::Webhook);
 	let node_event = matches!(trigger.kind, TriggerKind::NodeEvent { .. });
 	TriggerView {
 		url: webhook.then(|| format!("{}{WEBHOOK_PREFIX}{}", f.config.endpoint, trigger.id)),
-		secret: (webhook && secret).then(|| webhook_secret(f, trigger.id)),
+		secret,
 		node_id: node_event.then(|| node.to_owned()),
 		trigger,
 	}
@@ -128,9 +151,10 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 		return Err(Error::Forbidden);
 	};
 	let mut access = Access::begin(&f.store, &identity).await?;
+	let tenant = access.identity.tenant.clone();
+	let mut staged = None;
 	let result: Result<Value> = async {
 		let now = Utc::now();
-		let tenant = access.identity.tenant.clone();
 		let subject = access.identity.subject.clone();
 		let mut scope = Adapter {
 			access: &mut access,
@@ -181,7 +205,22 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					setup.register(scope.access, duty.id, trigger.id).await?;
 				}
 				let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
-				Ok(serde_json::to_value(view(f, trigger, true, &node))?)
+				let secret = if matches!(trigger.kind, TriggerKind::Webhook) {
+					Some(
+						replace_secret(
+							f,
+							&mut *scope.access.tx,
+							&tenant,
+							trigger.id,
+							None,
+							&mut staged,
+						)
+						.await?,
+					)
+				} else {
+					None
+				};
+				Ok(serde_json::to_value(view(f, trigger, secret, &node))?)
 			}
 			Operation::List(id) => {
 				let detail = app::detail(&mut scope, id).await?;
@@ -191,17 +230,32 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				Ok(serde_json::to_value(
 					triggers
 						.into_iter()
-						.map(|trigger| view(f, trigger, false, &node))
+						.map(|trigger| view(f, trigger, None, &node))
 						.collect::<Vec<_>>(),
 				)?)
 			}
+			Operation::ReplaceSecret(id, trigger) => {
+				let duty = app::editable(&mut scope, id).await?;
+				let (trigger, previous) =
+					repository::lock_webhook(&mut *scope.access.tx, &tenant, duty.id, trigger)
+						.await?
+						.ok_or_else(|| Error::NotFound("webhook not found".into()))?;
+				let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
+				let secret = replace_secret(
+					f,
+					&mut *scope.access.tx,
+					&tenant,
+					trigger.id,
+					previous,
+					&mut staged,
+				)
+				.await?;
+				Ok(serde_json::to_value(view(f, trigger, Some(secret), &node))?)
+			}
 			Operation::Delete(id, trigger) => {
 				let duty = app::editable(&mut scope, id).await?;
-				if !repository::delete_trigger(&mut *scope.access.tx, &tenant, duty.id, trigger)
-					.await?
-				{
-					return Err(Error::NotFound("trigger not found".into()));
-				}
+				repository::delete_trigger(&mut *scope.access.tx, &tenant, duty.id, trigger)
+					.await?;
 				Ok(json!({"deleted": trigger}))
 			}
 			Operation::Events(id) => {
@@ -219,7 +273,28 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 		}
 	}
 	.await;
-	access.finish(result).await
+	let committed = access.finish(result).await;
+	if let (
+		Some(StagedSecret {
+			trigger,
+			version,
+			previous,
+		}),
+		Some(store),
+	) = (staged, &f.store.managed_webhook_secrets)
+	{
+		let cleanup = if committed.is_ok() {
+			store
+				.retire_older(&tenant, trigger, &version, previous.as_deref())
+				.await
+		} else {
+			store.disable(&tenant, trigger, &version).await
+		};
+		if cleanup.is_err() {
+			tracing::warn!(%tenant, %trigger, "Duty webhook signing version could not be disabled");
+		}
+	}
+	committed
 }
 
 /// The longest delivery id a sender may name; a longer one is not kept.
@@ -252,12 +327,36 @@ pub(crate) async fn receive(
 	(signature, delivery_id): (Option<&str>, Option<&str>),
 	body: &[u8],
 ) -> Result<Value> {
-	let Some((tenant, trigger)) = repository::locate(&f.store.pool, trigger).await? else {
+	let Some((tenant, trigger, version)) = repository::locate(&f.store.pool, trigger).await? else {
 		return Err(Error::NotFound("webhook not found".into()));
 	};
-	if !matches!(trigger.kind, TriggerKind::Webhook)
-		|| !signature_valid(&webhook_secret(f, trigger.id), body, signature)
-	{
+	if !matches!(trigger.kind, TriggerKind::Webhook) {
+		return Err(Error::NotFound("webhook not found".into()));
+	}
+	let valid = match webhook_store(f)? {
+		WebhookSecrets::Postgres(store) => {
+			store
+				.verify_webhook(&tenant, trigger.id, body, signature)
+				.await?
+		}
+		WebhookSecrets::Managed(store) => {
+			if body.len() > events::MAX_EVENT_BYTES {
+				return Err(Error::Invalid(format!(
+					"an event body may be at most {} bytes",
+					events::MAX_EVENT_BYTES
+				)));
+			}
+			match version {
+				Some(version) => {
+					store
+						.verify(&tenant, trigger.id, &version, body, signature)
+						.await?
+				}
+				None => false,
+			}
+		}
+	};
+	if !valid {
 		return Err(Error::NotFound("webhook not found".into()));
 	}
 	let payload = events::payload_of(body)?;
@@ -304,7 +403,7 @@ pub(crate) async fn receive_from_node(
 	}
 	let payload = events::node_event_payload(&admitted.sender, data)?;
 	let not_found = || Error::NotFound("trigger not found".into());
-	let Some((found, trigger)) = repository::locate(&f.store.pool, trigger).await? else {
+	let Some((found, trigger, _)) = repository::locate(&f.store.pool, trigger).await? else {
 		return Err(not_found());
 	};
 	if found != tenant || !trigger.kind.admits(&admitted.sender) {
@@ -768,7 +867,7 @@ pub async fn book(
 		.ok_or_else(|| {
 			Error::Invalid("this Run's delegation chain does not start at a person".into())
 		})?;
-	let Some((tenant, found)) = repository::locate(&store.pool, trigger).await? else {
+	let Some((tenant, found, _)) = repository::locate(&store.pool, trigger).await? else {
 		return Err(Error::NotFound("trigger not found".into()));
 	};
 	if tenant != grant.tenant {
@@ -803,6 +902,8 @@ pub async fn book(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aidash_capability::webhook::signature_valid;
+	use hmac::{Hmac, Mac};
 	use rstest::rstest;
 
 	fn sign(secret: &str, body: &[u8]) -> String {

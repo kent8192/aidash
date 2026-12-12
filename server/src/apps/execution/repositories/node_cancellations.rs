@@ -493,54 +493,64 @@ async fn stop_generation(f: &Federation, job: &NodeCancellationJob) -> Result<bo
 }
 async fn stop_run(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 	let scope = TenancyScope::tenant(&job.tenant)?;
-	let mut tx = f.store.pool.begin(&scope).await?;
-	crate::transactions::gate::read_in(&mut tx).await?;
-	let raw: Option<RawRun> = crate::database::query_as(
-		&Query::select()
-			.column(reinhardt::query::ColumnRef::Asterisk)
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
-			.and_where(Expr::col("tenant").eq(Expr::value(job.tenant.clone())))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *tx)
-	.await?;
-	let Some(mut raw) = raw else {
-		return Err(Error::Conflict("cancellation Run owner disappeared".into()));
-	};
-	if raw.metadata.phase.is_terminal() {
-		if let Some(token) = raw.metadata.lease_owner {
-			RunRecord::worker_context(tx.as_mut()).await?;
-			RunRecord::release_worker(tx.as_mut(), raw.metadata.id, token).await?;
-		}
-		tx.commit().await?;
-		return Ok(true);
-	}
-	if raw.metadata.control != RunControl::Cancelled {
-		f.store
-			.control_in(&mut tx, raw.metadata.id, RunControlAction::Cancel)
-			.await?;
-		if let Some(token) = raw.metadata.lease_owner {
-			RunRecord::worker_context(tx.as_mut()).await?;
-			RunRecord::release_worker(tx.as_mut(), raw.metadata.id, token).await?;
-		}
-		raw = crate::database::query_as(
-			&Query::select()
-				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(&mut *tx)
-		.await?;
-	}
 	let token = Uuid::new_v4();
-	let owned = crate::bootstrap::activation_scheduling_scope(tx.as_mut(), false)
-		.repair_lease(&raw.metadata, token, 30)
-		.await?;
-	tx.commit().await?;
-	let Some(owned) = owned else { return Ok(false) };
+	let prepared = crate::apps::execution::models::subnode_journal::batch::transaction!(
+		&f.store.pool,
+		&scope,
+		async |tx| {
+			crate::transactions::gate::read_in(tx).await?;
+			let raw: Option<RawRun> = crate::database::query_as(
+				&Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
+					.and_where(Expr::col("tenant").eq(Expr::value(job.tenant.clone())))
+					.lock(LockType::Update)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut **tx)
+			.await?;
+			let Some(mut raw) = raw else {
+				return Err(Error::Conflict("cancellation Run owner disappeared".into()));
+			};
+			if raw.metadata.phase.is_terminal() {
+				if let Some(token) = raw.metadata.lease_owner {
+					RunRecord::worker_context(tx.as_mut()).await?;
+					RunRecord::release_worker(tx.as_mut(), raw.metadata.id, token).await?;
+				}
+				return Ok(None);
+			}
+			if raw.metadata.control != RunControl::Cancelled {
+				f.store
+					.control_in(tx, raw.metadata.id, RunControlAction::Cancel)
+					.await?;
+				if let Some(token) = raw.metadata.lease_owner {
+					RunRecord::worker_context(tx.as_mut()).await?;
+					RunRecord::release_worker(tx.as_mut(), raw.metadata.id, token).await?;
+				}
+				raw = crate::database::query_as(
+					&Query::select()
+						.column(reinhardt::query::ColumnRef::Asterisk)
+						.from(Alias::new("task_executions"))
+						.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_one(&mut **tx)
+				.await?;
+			}
+			let owned = crate::bootstrap::activation_scheduling_scope(tx.as_mut(), false)
+				.repair_lease(&raw.metadata, token, 30)
+				.await?;
+			Ok(Some((raw, owned)))
+		},
+	)
+	.await?;
+	let Some((mut raw, owned)) = prepared else {
+		return Ok(true);
+	};
+	let Some(owned) = owned else {
+		return Ok(false);
+	};
 	raw.metadata = owned.clone();
 	if aidash_domain::federation::execution::settlement::has_saved_continuation(&raw) {
 		let result = settle_saved_run(f, &scope, raw, token).await;

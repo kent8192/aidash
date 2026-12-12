@@ -35,7 +35,7 @@ async fn prepare_database(database_url: &str) -> Result<(), Box<dyn Error>> {
 		"migrations-dir".into(),
 		directory.to_string_lossy().into_owned(),
 	);
-	aidash_server::bootstrap::migrations::run(&context).await?;
+	aidash_server::bootstrap::migrations::run_local(&context).await?;
 
 	let database = DatabaseConnection::connect_postgres(database_url).await?;
 	let (sql, values) = Query::select()

@@ -9,10 +9,7 @@ mod common;
 mod runner;
 
 use aidash_application::tenancy::TEST_FIXTURE;
-use aidash_server::{
-	capabilities::{Profile, Runtime},
-	federation::Federation,
-};
+use aidash_server::{capabilities::Profile, federation::Federation};
 use common::{bootstrap, cleanup, request};
 use futures_util::{
 	FutureExt,
@@ -43,7 +40,7 @@ fn runner_profile() {
 			json!({
 				"admission":true, "storage":root.join("storage"),
 				"outbound_origins":["https://example.com"],
-				"runner":{"endpoint":"http://127.0.0.1:19999","token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+				"runner":{"endpoint":"http://127.0.0.1:19999",
 					"image":"stub","runtime_class":"stub","namespace":"stub"},
 			})
 			.to_string(),
@@ -52,10 +49,6 @@ fn runner_profile() {
 		// SAFETY: see the function documentation.
 		unsafe {
 			std::env::set_var("AIDASH_CAPABILITY_PROFILE", &profile);
-			std::env::set_var(
-				"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
-				"aidash-command-cleanup-fixture",
-			);
 		}
 	});
 }
@@ -98,12 +91,14 @@ fn pod_runtime(
 		};
 		profile.runner = Some(
 			serde_json::from_value(json!({
-				"endpoint":runner_endpoint.await,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+				"endpoint":runner_endpoint.await,
 				"image":"stub","runtime_class":"stub","namespace":"stub",
 			}))
 			.unwrap(),
 		);
-		f.store.capabilities = Runtime::new(profile).unwrap();
+		let (runtime, runner_fixture) = common::runner_stub(profile).await;
+		f.store.capabilities = runtime;
+		owner.runner_fixture = Some(Arc::new(runner_fixture));
 		owner
 	}
 	.boxed()
@@ -114,6 +109,7 @@ fn pod_runtime(
 pub(crate) struct Pod {
 	runner: Arc<FakeRunner>,
 	_storage: Arc<tempfile::TempDir>,
+	runner_fixture: Arc<aidash_integrations::runner::fixture::Fixture>,
 	f: Federation,
 	app: common::TestApplication,
 	token: String,
@@ -155,7 +151,7 @@ fn pod(
 		policy["subjects"]["bob"] = json!({"kind":"user"});
 		let (status, response) = request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy.clone()}),
@@ -206,6 +202,7 @@ fn pod(
 		Pod {
 			runner: fake_runner,
 			_storage: pod_storage,
+			runner_fixture: application.runtime.runner_fixture.clone().unwrap(),
 			f,
 			app,
 			token,

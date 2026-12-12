@@ -359,7 +359,7 @@ pub(super) async fn run_visible(
 			endpoint: "http://127.0.0.1:9".into(),
 			database_url: String::new(),
 			nats_url: "nats://127.0.0.1:9".into(),
-			api_token: "fixture-deployment-administrator".into(),
+
 			web_dir: "web/dist".into(),
 			lease_seconds: 30,
 			demo_data: false,

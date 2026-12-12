@@ -11,7 +11,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 import control
-from control import ActivityAggregate, Handler, Rejected, Runner, save
+from control import ActivityAggregate, Rejected, Runner, save
+from handler_fixture import Handler
 
 
 class GuardTransportTest(unittest.TestCase):
@@ -211,9 +212,10 @@ class StartupTest(unittest.TestCase):
 
     @staticmethod
     def health(runner):
+        runner.token = "fixture"
         handler = object.__new__(Handler)
         handler.server, handler.command, handler.path = Mock(runner=runner), 'GET', '/v1/health'
-        handler.headers = {'Authorization': 'Bearer ' + runner.token}
+        handler.headers = {'Authorization': 'Bearer fixture'}
         report = handler.handle_request()
         return {key: report[key] for key in ('verified', 'python_verified', 'probe')}
 
@@ -301,7 +303,7 @@ class StartupTest(unittest.TestCase):
         profile = Path(directory.name) / 'profile.json'
         profile.write_text(json.dumps({'runner': {'listen_host': '127.0.0.1', 'listen_port': 1}}))
         with (patch.dict('os.environ', {'AIDASH_CAPABILITY_PROFILE': str(profile)}), patch('control.Runner'),
-              patch('control.ThreadingHTTPServer', side_effect=OSError('address already in use')),
+              patch('control.workload_tls.WorkloadServer', side_effect=OSError('address already in use')),
               patch('control.os._exit') as leave, contextlib.redirect_stderr(io.StringIO()) as log):
             control.main()
         leave.assert_called_once_with(1)

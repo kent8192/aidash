@@ -65,7 +65,7 @@ def test_preview_rejects_other_ports_before_launch(tmp_path):
 def test_preview_rejects_other_port_over_http_as_invalid_request(tmp_path):
     import http.client
     from http.server import ThreadingHTTPServer
-    from control import Handler
+    from handler_fixture import Handler
     controller = ExecutionPodController(SimpleNamespace(root=tmp_path), {'preview_port': 3000}, admitted=True)
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     server.runner = runner_for_controller(controller)

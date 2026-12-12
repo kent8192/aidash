@@ -213,8 +213,8 @@ class NativeMemory(RemoteMemory):
         if generated:
             record["killed_home"] = self.kill(0, "server")
             record["killed_receiver"] = self.kill(1, "server")
-            self.kube("delete", "pod", "postgres-0", "--wait=true")
-            self.rollout("postgres", "statefulset")
+            for node in (0, 1):
+                self.kube("delete", "pod", f"tx-{node}-postgres-0", "--wait=true")
             self.scale(0, "server", 1)
             self.scale(1, "server", 1)
             self.peers_ready()

@@ -246,7 +246,7 @@ impl Connections {
 		access.finish(Ok(())).await?;
 		// Desktop sessions and Subject Credentials cannot start this browser flow.
 		let session = oidc::browser_session_from_headers(f, &headers).await?;
-		if session.id != origin.session.id {
+		if session.id != origin.session()?.id {
 			return Err(Error::Forbidden);
 		}
 		let context = headers
@@ -380,7 +380,7 @@ impl Connections {
 		let current = owner(&actor, Some(&origin), &pending.tenant)?;
 		let (_, access) = self.personal_owner(&actor, &pending.tenant).await?;
 		access.finish(Ok(())).await?;
-		if origin.session.id != pending.session_id || current.subject != pending.subject {
+		if origin.session()?.id != pending.session_id || current.subject != pending.subject {
 			return Err(Error::Unauthorized);
 		}
 		let return_to = pending.return_to.clone();

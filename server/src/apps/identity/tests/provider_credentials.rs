@@ -4,6 +4,8 @@
 mod endpoint_fixtures;
 #[path = "../../execution/tests/support/native_database.rs"]
 mod native_database;
+#[path = "../../execution/tests/support/process_authority.rs"]
+mod process_authority;
 use aidash_application::tenancy::{TEST_FIXTURE, TenancyScope};
 use aidash_application::{
 	Result,
@@ -703,7 +705,7 @@ async fn lifecycle_api_uses_live_tenant_policy_and_never_persists_or_returns_key
 	] {
 		let response = reqwest::Client::new()
 			.request(method.parse().unwrap(), format!("{}{path}", f.server.url))
-			.bearer_auth(&f.runtime.config.api_token)
+			.bearer_auth(&endpoint_fixtures::administrator_token(&f.runtime.store.pool).await)
 			.json(&body)
 			.send()
 			.await
@@ -2680,6 +2682,11 @@ async fn manage_migrate_does_not_load_configured_store_keys(#[future] database: 
 		std::fs::write(
 			dir.path().join("base.toml"),
 			r#"
+[core]
+secret_key = "migration-fixture-secret-key-not-for-production"
+[deployment]
+id = "aidash://migration-fixture"
+endpoint = "http://127.0.0.1:1"
 [provider_credentials]
 fingerprint_key = { env = "AIDASH_PROVIDER_MISSING_FINGERPRINT_157" }
 [provider_credentials.store]
@@ -2694,6 +2701,7 @@ master_key = { file = "/definitely-missing/aidash157-master-key" }
 			.env("DATABASE_URL", &f.owner_url)
 			.env("REINHARDT_SETTINGS_DIR", dir.path())
 			.env("REINHARDT_ENV", "local")
+			.envs(process_authority::environment(&f.owner_url, dir.path()))
 			.env_remove("AIDASH_PROVIDER_MISSING_FINGERPRINT_157");
 		let output = case.output("manage migrate", &mut command).await;
 		assert!(
@@ -2721,7 +2729,6 @@ secret_key = "recovery-fixture-secret-key-not-for-production-at-least-50-bytes-1
 [deployment]
 id = "{}"
 endpoint = "http://127.0.0.1:8080"
-api_token = "recovery-fixture-token-at-least-16"
 [provider_credentials]
 fingerprint_key = {{ file = {:?} }}
 [provider_credentials.store]
@@ -3738,7 +3745,7 @@ async fn tenant_secrets_are_host_bound_write_only_and_purged_with_their_tenant(
 		store: encrypted.clone(),
 		reader: Some(encrypted.clone()),
 		calls: None,
-		fingerprint_key: "tenant-secret-fingerprint-at-least-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-fingerprint-at-least-32-bytes".into()),
 		max_per_tenant: 64,
 	};
 	let canary = "tenant-secret-canary-never-in-storage-or-output-296";
@@ -3849,7 +3856,7 @@ async fn tenant_secret_http_management_refuses_other_tenants_and_deployment_admi
 		store: encrypted.clone(),
 		reader: Some(encrypted),
 		calls: None,
-		fingerprint_key: "tenant-secret-fingerprint-at-least-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-fingerprint-at-least-32-bytes".into()),
 		max_per_tenant: 64,
 	}));
 	f.context.set_singleton(f.runtime.clone());
@@ -3902,7 +3909,10 @@ async fn tenant_secret_http_management_refuses_other_tenants_and_deployment_admi
 		tool.config["transport"]["endpoint"] = json!("https://other.example.test/rpc");
 		assert!(registry.register(&tenant, tool).await.is_err());
 	}
-	for token in [&beta, &f.runtime.config.api_token] {
+	for token in [
+		&beta,
+		&endpoint_fixtures::administrator_token(&f.runtime.store.pool).await,
+	] {
 		let response = client.get(&url).bearer_auth(token).send().await.unwrap();
 		assert_eq!(response.status().as_u16(), 403);
 		let response = client
@@ -4024,7 +4034,7 @@ async fn tenant_secret_management_enforces_quota_revisions_and_value_rules(
 		store: encrypted.clone(),
 		reader: Some(encrypted),
 		calls: None,
-		fingerprint_key: "tenant-secret-fingerprint-at-least-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-fingerprint-at-least-32-bytes".into()),
 		max_per_tenant: 1,
 	}));
 	f.context.set_singleton(f.runtime.clone());

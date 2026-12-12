@@ -176,6 +176,54 @@ fn apply(f: &mut Federation) {
 		.clone()
 		.with_dashboard_policy(f.config.dashboard_policy());
 }
+const FIXTURE_ADMIN_SUBJECT: &str = "host-administrator";
+
+async fn fixture_administrator(
+	f: &Federation,
+) -> aidash_server::apps::identity::services::deployment_administrator_token::Issued {
+	let issuer = if f.config.sign_in.is_some() {
+		aidash_gcp::gcip::issuer("fixture-project", "pool-b")
+	} else {
+		"https://accounts.google.com".into()
+	};
+	let db = f.store.pool.fixture_driver();
+	let identity = sqlx::query_scalar(
+		"INSERT INTO dashboard_identities (id, issuer, subject, last_valid_at)
+		 VALUES ($1, $2, $3, clock_timestamp())
+		 ON CONFLICT (issuer, subject) DO UPDATE SET last_valid_at = EXCLUDED.last_valid_at
+		 RETURNING id",
+	)
+	.bind(uuid::Uuid::new_v4())
+	.bind(issuer)
+	.bind(FIXTURE_ADMIN_SUBJECT)
+	.fetch_one(db)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO dashboard_deployment_administrator_grants (identity_id)
+		 VALUES ($1) ON CONFLICT (identity_id) DO NOTHING",
+	)
+	.bind(identity)
+	.execute(db)
+	.await
+	.unwrap();
+	aidash_server::apps::identity::services::deployment_administrator_token::issue(
+		&f.store.pool,
+		identity,
+		3600,
+	)
+	.await
+	.unwrap()
+}
+
+fn signed_in_identities(rows: &Value) -> Vec<&Value> {
+	rows.as_array()
+		.unwrap()
+		.iter()
+		.filter(|row| row["subject"] != FIXTURE_ADMIN_SUBJECT)
+		.collect()
+}
+
 fn browser() -> reqwest::Client {
 	reqwest::Client::builder()
 		.redirect(reqwest::redirect::Policy::none())
@@ -718,7 +766,7 @@ async fn tenant_identity_keys_approval_display_and_status_revocation_are_distinc
 	);
 	let rejected = browser()
 		.post(app.url(&path))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(&f).await.token)
 		.json(&json!({"tenant":"other","subject":"alice"}))
 		.send()
 		.await
@@ -727,28 +775,28 @@ async fn tenant_identity_keys_approval_display_and_status_revocation_are_distinc
 	let _ = sign_in(&app, "pool-b", "Other").await;
 	let identities: Value = browser()
 		.get(app.url("/api/dashboard/identities"))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(&f).await.token)
 		.send()
 		.await
 		.unwrap()
 		.json()
 		.await
 		.unwrap();
-	assert_eq!(identities.as_array().unwrap().len(), 2);
+	let identities = signed_in_identities(&identities);
+	assert_eq!(identities.len(), 2);
 	assert!(
 		identities
-			.as_array()
-			.unwrap()
 			.iter()
-			.all(|i| i["subject"] == "person")
+			.all(|identity| identity["subject"] == "person")
 	);
 	let _ = sign_in(&app, "pool-a", "Changed").await;
 	let identity_id = registration["identity_id"].as_str().unwrap();
 	let identity_path = format!("/api/dashboard/identities/{identity_id}");
+	let administrator = fixture_administrator(&f).await;
 	let get_identity = || {
 		browser()
 			.get(app.url(&identity_path))
-			.bearer_auth(&f.config.api_token)
+			.bearer_auth(&administrator.token)
 	};
 	let view: Value = get_identity().send().await.unwrap().json().await.unwrap();
 	assert_eq!(view["display_name"], "Changed");
@@ -760,7 +808,7 @@ async fn tenant_identity_keys_approval_display_and_status_revocation_are_distinc
 	assert_eq!(
 		browser()
 			.post(app.url(reject_path))
-			.bearer_auth(&f.config.api_token)
+			.bearer_auth(&fixture_administrator(&f).await.token)
 			.send()
 			.await
 			.unwrap()
@@ -788,6 +836,7 @@ async fn tenant_identity_keys_approval_display_and_status_revocation_are_distinc
 			Alias::new("last_valid_at"),
 			Expr::cust("clock_timestamp()-interval '6 minutes'"),
 		)
+		.and_where(Expr::col("subject").eq("person"))
 		.to_string(PostgresQueryBuilder);
 	sqlx::query(&force_stale)
 		.execute(f.store.pool.fixture_driver())
@@ -810,6 +859,7 @@ async fn tenant_identity_keys_approval_display_and_status_revocation_are_distinc
 			Alias::new("last_valid_at"),
 			Expr::cust("clock_timestamp()-interval '16 minutes'"),
 		)
+		.and_where(Expr::col("subject").eq("person"))
 		.to_string(PostgresQueryBuilder);
 	sqlx::query(&deadline)
 		.execute(f.store.pool.fixture_driver())
@@ -1032,7 +1082,7 @@ async fn a_pending_request_is_not_reused_once_its_pool_is_bound_to_another_tenan
 	.await;
 	let restored = browser()
 		.post(moved.url(format!("/api/dashboard/identities/{id}/restore")))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(&f).await.token)
 		.send()
 		.await
 		.unwrap();
@@ -1093,13 +1143,15 @@ async fn removing_binding_disables_a_fresh_identity_at_its_next_boundary(
 	);
 	let identities: Value = browser()
 		.get(changed.url("/api/dashboard/identities"))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(&f).await.token)
 		.send()
 		.await
 		.unwrap()
 		.json()
 		.await
 		.unwrap();
+	let identities = signed_in_identities(&identities);
+	assert_eq!(identities.len(), 1);
 	assert!(!identities[0]["disabled_at"].is_null());
 	common::cleanup(f, &url, &schema).await;
 }
@@ -1202,7 +1254,7 @@ async fn removed_binding_login_disables_an_inactive_identity_and_its_existing_au
 			"/api/dashboard/registrations/{}/approve",
 			registration["id"].as_str().unwrap()
 		)))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(&f).await.token)
 		.json(&json!({"tenant":"acme","subject":"alice"}))
 		.send()
 		.await
@@ -1212,7 +1264,7 @@ async fn removed_binding_login_disables_an_inactive_identity_and_its_existing_au
 		.post(app.url(format!(
 			"/api/dashboard/identities/{identity}/deployment-administrator-grant"
 		)))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(&f).await.token)
 		.json(&json!({"enabled":true,"expected_revision":0}))
 		.send()
 		.await
@@ -1282,7 +1334,7 @@ async fn removed_binding_login_disables_an_inactive_identity_and_its_existing_au
 		let mut settings = common::settings_for(&url);
 		settings.deployment.id = f.config.deployment.to_string();
 		settings.deployment.endpoint = f.config.endpoint.clone();
-		settings.deployment.api_token = f.config.api_token.clone();
+
 		// Only the Enterprise build's own settings source carries the GCIP
 		// settings, as the managed file of a Cloud Environment does.
 		let managed = tempfile::NamedTempFile::new().unwrap();
@@ -1417,7 +1469,7 @@ async fn approved_mapping_cannot_cross_the_bound_tenant_at_a_request_boundary(
 	);
 	let approved = browser()
 		.post(app.url(path))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(&f).await.token)
 		.json(&json!({"tenant":"acme","subject":"alice"}))
 		.send()
 		.await
@@ -1471,7 +1523,7 @@ async fn approved_mapping_cannot_cross_the_bound_tenant_at_a_request_boundary(
 			"/api/dashboard/registrations/{}/approve",
 			registration["id"].as_str().unwrap()
 		)))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(&f).await.token)
 		.json(&json!({"tenant":"acme","subject":"alice"}))
 		.send();
 	assert_eq!(
@@ -1584,7 +1636,7 @@ async fn replacement_registration_keeps_freshly_authenticated_display_attributes
 	);
 	let view: Value = browser()
 		.get(app.url(&path))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(&f).await.token)
 		.send()
 		.await
 		.unwrap()
@@ -1610,7 +1662,7 @@ async fn replacement_registration_keeps_freshly_authenticated_display_attributes
 	assert_eq!(expired["status"], "expired");
 	let view: Value = browser()
 		.get(app.url(path))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(&f).await.token)
 		.send()
 		.await
 		.unwrap()
@@ -1672,7 +1724,7 @@ async fn expired_registration_clears_unmapped_display_attributes(
 	);
 	let view: Value = browser()
 		.get(app.url(path))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(&f).await.token)
 		.send()
 		.await
 		.unwrap()
@@ -1692,14 +1744,15 @@ async fn sweep(f: &Federation) {
 		.unwrap();
 }
 async fn age(f: &Federation, table: &str, column: &str, interval: &str) {
-	let update = Query::update()
-		.table(Alias::new(table))
-		.value_expr(
-			Alias::new(column),
-			Expr::cust(format!("clock_timestamp()-interval '{interval}'")),
-		)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&update)
+	let mut update = Query::update();
+	update.table(Alias::new(table)).value_expr(
+		Alias::new(column),
+		Expr::cust(format!("clock_timestamp()-interval '{interval}'")),
+	);
+	if table == "dashboard_identities" {
+		update.and_where(Expr::col("subject").ne(FIXTURE_ADMIN_SUBJECT));
+	}
+	sqlx::query(&update.to_string(PostgresQueryBuilder))
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
@@ -1711,7 +1764,7 @@ async fn deployment_administrator_get(
 ) -> Value {
 	let response = browser()
 		.get(app.url(path))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(f).await.token)
 		.send()
 		.await
 		.unwrap();
@@ -1720,7 +1773,7 @@ async fn deployment_administrator_get(
 }
 async fn only_identity_path(app: &common::TestApplication, f: &Federation) -> String {
 	let identities = deployment_administrator_get(app, f, "/api/dashboard/identities").await;
-	let [identity] = identities.as_array().unwrap().as_slice() else {
+	let [identity] = signed_in_identities(&identities)[..] else {
 		panic!("expected one External Identity: {identities}");
 	};
 	format!(
@@ -1830,6 +1883,7 @@ async fn display_sweep_rechecks_retention_after_waiting_for_a_fresh_sign_in(
 	let lock = Query::select()
 		.column(Alias::new("id"))
 		.from(Alias::new("dashboard_identities"))
+		.and_where(Expr::col("subject").eq("person"))
 		.lock(reinhardt::query::LockType::Update)
 		.to_string(PostgresQueryBuilder);
 	sqlx::query(&lock).fetch_one(&mut *tx).await.unwrap();
@@ -1870,6 +1924,7 @@ async fn display_sweep_rechecks_retention_after_waiting_for_a_fresh_sign_in(
 			Alias::new("display_observed_at"),
 			Expr::cust("clock_timestamp()"),
 		)
+		.and_where(Expr::col("subject").eq("person"))
 		.to_string(PostgresQueryBuilder);
 	sqlx::query(&fresh).execute(&mut *tx).await.unwrap();
 	tx.commit().await.unwrap();
@@ -1925,7 +1980,7 @@ async fn display_erasure_is_permanent_and_keeps_the_identity_authority(
 			"/api/dashboard/registrations/{}/approve",
 			registration["id"].as_str().unwrap()
 		)))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(&f).await.token)
 		.json(&json!({"tenant":"acme","subject":"alice"}))
 		.send()
 		.await
@@ -1943,10 +1998,11 @@ async fn display_erasure_is_permanent_and_keeps_the_identity_authority(
 		deployment_administrator_get(&app, &f, &path).await["display_name"],
 		"Person"
 	);
+	let administrator = fixture_administrator(&f).await;
 	let erase = || {
 		browser()
 			.post(app.url(format!("{path}/display-erasure")))
-			.bearer_auth(&f.config.api_token)
+			.bearer_auth(&administrator.token)
 			.send()
 	};
 	let erased = erase().await.unwrap();
@@ -1955,7 +2011,7 @@ async fn display_erasure_is_permanent_and_keeps_the_identity_authority(
 	assert!(erased["display_name"].is_null() && erased["verified_email"].is_null());
 	assert_eq!(
 		erased["display_erased_by"],
-		"deployment-administrator-bearer"
+		format!("oidc:{}", administrator.identity_id)
 	);
 	assert!(erased["display_erased_at"].is_string());
 	let repeated: Value = erase().await.unwrap().json().await.unwrap();
@@ -2003,7 +2059,7 @@ async fn display_erasure_is_permanent_and_keeps_the_identity_authority(
 				"/api/dashboard/identities/{}/display-erasure",
 				uuid::Uuid::new_v4()
 			)))
-			.bearer_auth(&f.config.api_token)
+			.bearer_auth(&fixture_administrator(&f).await.token)
 			.send()
 			.await
 			.unwrap()
@@ -2112,7 +2168,7 @@ async fn bearer_deployment_administrator_rejects_a_request_after_dashboard_sign_
 			"/api/dashboard/registrations/{}/reject",
 			registration["id"].as_str().unwrap()
 		)))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(&unconfigured).await.token)
 		.send()
 		.await
 		.unwrap();
@@ -2237,7 +2293,7 @@ async fn mapped_browser(
 			"/api/dashboard/registrations/{}/approve",
 			registration["id"].as_str().unwrap()
 		)))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(f).await.token)
 		.json(&json!({"tenant":org,"subject":subject}))
 		.send()
 		.await
@@ -2450,7 +2506,7 @@ async fn tenant_administrator_cannot_read_or_approve_across_tenants(
 	assert_eq!(
 		browser()
 			.get(app.url("/api/tenants/acme/registrations"))
-			.bearer_auth(&f.config.api_token)
+			.bearer_auth(&fixture_administrator(&f).await.token)
 			.send()
 			.await
 			.unwrap()
@@ -2506,9 +2562,10 @@ async fn tenant_administrator_confers_only_assignable_groups_and_is_audited(
 		.unwrap();
 	assert_eq!(approved.status(), 200);
 	let carol_mapping: Value = approved.json().await.unwrap();
+	let deployment_administrator = fixture_administrator(&f).await;
 	let snapshot: Value = browser()
 		.get(app.url("/api/authorization/acme"))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&deployment_administrator.token)
 		.send()
 		.await
 		.unwrap()
@@ -2668,7 +2725,7 @@ async fn tenant_administrator_confers_only_assignable_groups_and_is_audited(
 			(
 				"registration.approve".into(),
 				"deployment_administrator".into(),
-				None,
+				Some(deployment_administrator.identity_id),
 				None
 			),
 			(
@@ -2751,7 +2808,7 @@ async fn tenant_administrator_approval_evaluates_requested_groups(
 	}
 	let snapshot: Value = browser()
 		.get(app.url("/api/authorization/acme"))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(&f).await.token)
 		.send()
 		.await
 		.unwrap()
@@ -3340,7 +3397,7 @@ async fn an_identity_whose_pool_changes_between_shared_and_bound_waits_for_a_res
 	.await;
 	let restored = browser()
 		.post(bound.url(format!("/api/dashboard/identities/{id}/restore")))
-		.bearer_auth(&f.config.api_token)
+		.bearer_auth(&fixture_administrator(&f).await.token)
 		.send()
 		.await
 		.unwrap();
@@ -3416,7 +3473,7 @@ async fn start(
 	let mut settings = common::settings_for(url);
 	settings.deployment.id = f.config.deployment.to_string();
 	settings.deployment.endpoint = f.config.endpoint.clone();
-	settings.deployment.api_token = f.config.api_token.clone();
+
 	let managed = tempfile::NamedTempFile::new().unwrap();
 	std::fs::write(
 		managed.path(),

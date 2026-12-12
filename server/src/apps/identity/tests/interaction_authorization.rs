@@ -79,7 +79,7 @@ async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
 		)
@@ -230,7 +230,7 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/other",
 			json!({"expected_revision":0,"bundle":other})
 		)
@@ -410,7 +410,7 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
 		)
@@ -480,7 +480,7 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":2,"bundle":policy})
 		)
@@ -567,7 +567,7 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":3,"bundle":policy})
 		)

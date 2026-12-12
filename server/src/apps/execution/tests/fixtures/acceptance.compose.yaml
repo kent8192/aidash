@@ -2,4 +2,4 @@
 # Match the cluster acceptance fixture's capacity for their independent pools.
 services:
   postgres:
-    command: [postgres, -c, max_connections=400]
+    command: [-c, max_connections=400]

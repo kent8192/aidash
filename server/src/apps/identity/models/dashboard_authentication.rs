@@ -290,7 +290,7 @@ impl DashboardIdentity {
 				.await
 				.map_err(FrameworkError::from)?
 				.pop();
-			let Some(mut row) = row else {
+			let Some(row) = row else {
 				return Ok(false);
 			};
 			if row.disabled_at.is_some()
@@ -300,8 +300,10 @@ impl DashboardIdentity {
 				return Ok(false);
 			}
 			let now = database_time(tx).await?;
-			row.disabled_at = Some(now);
-			Self::objects().update_with_conn(tx, &row).await?;
+			Self::objects()
+				.filter(Self::field_id().eq(id))
+				.update_fields_with_conn(tx, [(Self::field_disabled_at(), Some(now))])
+				.await?;
 			DashboardSession::objects()
 				.filter(DashboardSession::field_identity_id().eq(id))
 				.filter(DashboardSession::field_revoked_at().is_null())

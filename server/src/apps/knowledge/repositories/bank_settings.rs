@@ -44,26 +44,35 @@ pub(crate) async fn get(lease: &mut Lease<'_>, bank: &Bank) -> Result<Option<Set
 	let Some(id) = bank_id(lease, bank, false).await? else {
 		return Ok(None);
 	};
-	native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_bank_settings"))
-			.and_where(Expr::col("bank_id").eq(Expr::value(id)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+	let mut settings = Query::select();
+	settings
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_bank_settings"))
+		.and_where(Expr::col("bank_id").eq(Expr::value(id)));
+	if crate::database::gateway_locks::deployment(lease.tx()) {
+		settings.lock(LockType::Share);
+	} else if !crate::database::gateway_locks::found(
+		&mut **lease.tx(),
+		"public.aidash_lock_bank_settings(?)",
+		vec![Expr::value(id).into()],
 	)
-	.fetch_optional(&mut **lease.tx())
 	.await?
-	.map(|row| -> Result<Settings> {
-		Ok(Settings {
-			provider: EntityRef {
-				id: row.try_get("provider_id")?,
-				version: row.try_get("provider_version")?,
-			},
-			revision: row.try_get("revision")?,
+	{
+		return Ok(None);
+	}
+	native::query(&settings.to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut **lease.tx())
+		.await?
+		.map(|row| -> Result<Settings> {
+			Ok(Settings {
+				provider: EntityRef {
+					id: row.try_get("provider_id")?,
+					version: row.try_get("provider_version")?,
+				},
+				revision: row.try_get("revision")?,
+			})
 		})
-	})
-	.transpose()
+		.transpose()
 }
 
 /// Make the bank's next maintenance due at `at`, unless another transaction holds its

@@ -21,7 +21,7 @@ import controller
 import delivery
 import kube
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from kubefake import FakeCluster, PROJECT
+from kubefake import FakeCluster, PROJECT, WORKLOAD_ROOT
 from policy import IMAGE_KINDS, Refused, transition
 
 SOURCE, MAIN, TRUSTED, BASE = (letter * 40 for letter in "abcd")
@@ -348,9 +348,11 @@ class AutomaticStagingTests(unittest.TestCase):
     def test_production_writers_run_the_original_staged_source_in_owned_namespaces(self):
         cluster = FakeCluster([])
         output = {"hostname": "aidash.run", "runtime_secret": "production", "provider_credentials": None,
+                  "workload_root": WORKLOAD_ROOT,
                   "memory_recovery": {"required": True, "history_bucket": "production-history", "archive_bucket": "production-archives",
                                       "backup_service_account": f"backup@{PROJECT}.iam.gserviceaccount.com", "prune_service_account": f"prune@{PROJECT}.iam.gserviceaccount.com"},
                   "server_service_account": f"server@{PROJECT}.iam.gserviceaccount.com",
+                  "egress_service_account": f"egress@{PROJECT}.iam.gserviceaccount.com",
                   "worker_service_account": f"worker@{PROJECT}.iam.gserviceaccount.com"}
         kube.prepare(cluster, "production")
         runtime = {"AIDASH_OIDC_CLIENT_ID": "production-client", "AIDASH_OIDC_CLIENT_SECRET": "production-only-secret"}

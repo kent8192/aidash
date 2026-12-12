@@ -13,7 +13,10 @@
 mod endpoint_fixtures;
 #[path = "support/native_database.rs"]
 mod native_database;
+#[path = "support/secret_attachment.rs"]
+mod secret_attachment;
 
+use aidash_application::egress::{EgressScopes, ExternalAdmission};
 use aidash_application::tenant_secrets::{
 	Put, SecretCallGrant, SecretCalls, SecretRoute, Service as SecretService,
 };
@@ -29,6 +32,10 @@ use aidash_server::authorization::Authorization;
 use aidash_server::registry::EntityRef;
 use aidash_server::store::Store;
 use endpoint_fixtures::{EndpointFixture, endpoint, subject_credential, tenant_root};
+use native_database::{DatabaseFixture, database};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -61,9 +68,6 @@ const HEADER: &str = "header-canary-0b77d1";
 const POD_AUTHORIZATION: &str = "pod-authorization-canary-c5e1";
 const BODY: &str = "body-canary-55d1ab";
 const BROKER_TOKEN: &str = "broker-route-token-canary-3e8f";
-/// The Runner key the credential is signed with comes from this variable, as
-/// `scripts/test-rust.sh` sets it.
-const RUNNER_TOKEN_ENV: &str = "AIDASH_COMMAND_CLEANUP_TEST_TOKEN";
 const MIB: usize = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -239,8 +243,7 @@ impl SecretCalls for Broker {
 struct Rig {
 	/// Keep the endpoint and its database alive for the gateway's lifetime.
 	_fixture: EndpointFixture,
-	/// The gateway's Store: the API's, with a Runner whose key signs proxy
-	/// credentials.
+	/// Every gateway database handle uses its own certificate and role.
 	store: Store,
 	policy: aidash_server::config::ScratchOperatorPolicy,
 	secrets: Arc<SecretService>,
@@ -261,6 +264,24 @@ fn space_settings(daily_received_bytes: Option<u64>) -> ScratchSettings {
 		daily_received_bytes,
 		..Default::default()
 	}
+}
+
+async fn secret_service(store: &Store) -> Arc<SecretService> {
+	let encrypted = Arc::new(
+		PostgresStore::new(store.control_pool.clone(), "44".repeat(32).into(), vec![])
+			.await
+			.unwrap(),
+	);
+	Arc::new(SecretService {
+		repository: Arc::new(NativeRepository {
+			pool: store.control_pool.clone(),
+		}),
+		store: encrypted.clone(),
+		reader: Some(encrypted),
+		calls: None,
+		fingerprint_key: Some("egress-gateway-fixture-fingerprint-32-bytes".into()),
+		max_per_tenant: 64,
+	})
 }
 
 /// A Tenant whose Scratch Space allows the test hosts and the `maps` External
@@ -290,25 +311,7 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 			"localhost".to_owned(),
 		],
 	);
-	let encrypted = Arc::new(
-		PostgresStore::new(
-			f.runtime.store.control_pool.clone(),
-			"44".repeat(32).into(),
-			vec![],
-		)
-		.await
-		.unwrap(),
-	);
-	let secrets = Arc::new(SecretService {
-		repository: Arc::new(NativeRepository {
-			pool: f.runtime.store.control_pool.clone(),
-		}),
-		store: encrypted.clone(),
-		reader: Some(encrypted),
-		calls: None,
-		fingerprint_key: "egress-gateway-fixture-fingerprint-32-bytes".into(),
-		max_per_tenant: 64,
-	});
+	let secrets = secret_service(&f.runtime.store).await;
 	secrets
 		.put(
 			TENANT,
@@ -326,38 +329,32 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 	f.runtime.registry = f.runtime.registry.clone().with_tenant_secrets(true);
 	f.context.set_singleton(f.runtime.clone());
 	let tenant = aidash_domain::tenancy::TenantName::new(TENANT).unwrap();
-	f.runtime
-		.registry
-		.register(
-			&tenant,
-			serde_json::from_value(json!({
-				"id":SERVICE,"version":"1.0.0","kind":"external_service",
-				"name":{"en":"Maps"},"description":{"en":"Egress fixture service"},
-				"config":{"base_url":format!("https://{SERVICE_HOST}/v1/"),"methods":["GET","POST"],
-					"secret":SECRET_NAME,"authentication":{"type":"bearer"},
-					"limits":aidash_domain::egress::Limits::default()}
-			}))
-			.unwrap(),
+	let node = aidash_domain::nodes::NodeName::derived(TENANT);
+	for service in &settings.external_services {
+		let secret = (service == SERVICE).then_some(SECRET_NAME);
+		f.runtime.registry.register(&tenant, serde_json::from_value(json!({
+            "id":service, "version":"1.0.0","kind":"external_service",
+            "name":{"en":"Maps"},"description":{"en":"Egress fixture service"},
+            "config":{"base_url":format!("https://{SERVICE_HOST}/v1/"),"methods":["GET","POST"],
+                "secret":secret,"authentication":{"type":"bearer"},"limits":aidash_domain::egress::Limits::default()}
+        })).unwrap()).await.unwrap();
+		Authorization {
+			pool: f.runtime.store.pool.clone(),
+		}
+		.set_catalog(
+			TENANT,
+			&node,
+			&EntityRef {
+				id: service.clone(),
+				version: "1.0.0".into(),
+			},
+			0,
+			true,
+			"deployment_administrator",
 		)
 		.await
 		.unwrap();
-	let node = aidash_domain::nodes::NodeName::derived(TENANT);
-	Authorization {
-		pool: f.runtime.store.pool.clone(),
 	}
-	.set_catalog(
-		TENANT,
-		&node,
-		&EntityRef {
-			id: SERVICE.into(),
-			version: "1.0.0".into(),
-		},
-		0,
-		true,
-		"deployment_administrator",
-	)
-	.await
-	.unwrap();
 	let token = subject_credential(&f.runtime.store, TENANT, "alice").await;
 	let response = reqwest::Client::new()
 		.post(format!("{}/api/scratch-spaces", f.server.url))
@@ -371,25 +368,20 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 	assert_eq!(status, 200, "{created}");
 	let space = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
 
-	let mut store = f.runtime.store.clone();
-	let mut profile = (*store.capabilities.0).clone();
-	profile.runner = Some(
-		serde_json::from_value(json!({
-			"endpoint":"http://127.0.0.1:1","token_env":RUNNER_TOKEN_ENV,
-			"image":format!("sandbox@sha256:{}", "a".repeat(64)),
-			"runtime_class":"fixture","namespace":"fixture"
-		}))
-		.unwrap(),
-	);
-	store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
 	let policy = f.runtime.config.scratch_policy.clone();
-	let run = Uuid::new_v4();
-	assert!(
-		std::env::var_os(RUNNER_TOKEN_ENV).is_some(),
-		"{RUNNER_TOKEN_ENV} must be set, as scripts/test-rust.sh sets it"
-	);
-	let credential = ScratchAuthority::new(store.clone(), policy.clone())
+	let run = endpoint_fixtures::egress_run(&f.runtime.store, TENANT).await;
+	let credential = ScratchAuthority::new(f.runtime.store.clone(), policy.clone())
 		.credential(TENANT, space, run)
+		.await
+		.unwrap();
+	let pool = sqlx::PgPool::connect(&native_database::with_login(
+		&f.database.url,
+		"aidash_egress",
+	))
+	.await
+	.unwrap();
+	let store = Store::from_gateway_pool(pool.into(), f.runtime.store.deployment.clone())
+		.await
 		.unwrap();
 	Rig {
 		_fixture: f,
@@ -403,6 +395,7 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 }
 
 struct Gateway {
+	attacher: Option<tokio::task::JoinHandle<()>>,
 	address: SocketAddr,
 	stop: tokio::sync::watch::Sender<bool>,
 	task: tokio::task::JoinHandle<aidash_integrations::Result<()>>,
@@ -417,6 +410,9 @@ impl Gateway {
 	async fn stop(self) {
 		self.stop.send(true).unwrap();
 		self.task.await.unwrap().unwrap();
+		if let Some(task) = self.attacher {
+			task.abort();
+		}
 	}
 }
 
@@ -443,6 +439,7 @@ impl Rig {
 			stopping,
 		));
 		Gateway {
+			attacher: None,
 			address,
 			stop,
 			task,
@@ -450,6 +447,24 @@ impl Rig {
 	}
 
 	async fn gateway(&self, hosts: &[(&str, SocketAddr)], ca: &[u8]) -> Gateway {
+		self.gateway_as(hosts, ca, "egress-gateway").await
+	}
+	async fn gateway_as(
+		&self,
+		hosts: &[(&str, SocketAddr)],
+		ca: &[u8],
+		presenter: &str,
+	) -> Gateway {
+		self.gateway_via(hosts, ca, presenter, None).await
+	}
+
+	async fn gateway_via(
+		&self,
+		hosts: &[(&str, SocketAddr)],
+		ca: &[u8],
+		presenter: &str,
+		barrier: Option<(u16, tokio::sync::oneshot::Sender<u16>)>,
+	) -> Gateway {
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let address = listener.local_addr().unwrap();
 		let (stop, stopping) = tokio::sync::watch::channel(false);
@@ -460,14 +475,26 @@ impl Rig {
 				.collect::<HashMap<_, _>>(),
 			roots: vec![ca.to_vec()],
 		};
+		let (mut settings, attacher) = secret_attachment::listen(
+			&self._fixture.database.url,
+			self._fixture.runtime.clone(),
+			&upstreams,
+		)
+		.await;
+		settings.attacher.directory = settings.attacher.directory.with_file_name(presenter);
+		if let Some((port, original)) = barrier {
+			original.send(settings.attacher.port).unwrap();
+			settings.attacher.port = port;
+		}
 		let task = tokio::spawn(serve_with_test_upstreams(
 			listener,
 			self.scopes(),
-			GatewaySettings::default(),
+			settings,
 			stopping,
 			upstreams,
 		));
 		Gateway {
+			attacher: Some(attacher),
 			address,
 			stop,
 			task,
@@ -490,7 +517,7 @@ impl Rig {
 	}
 
 	fn pool(&self) -> &sqlx::PgPool {
-		self.store.pool.fixture_driver()
+		self._fixture.runtime.store.pool.fixture_driver()
 	}
 
 	async fn revoke(&self) {
@@ -1146,6 +1173,391 @@ async fn an_external_service_request_carries_its_secret_only_upstream(
 	.await;
 }
 
+#[rstest]
+#[case::newer_approval(false)]
+#[case::withdrawn_pin(true)]
+#[timeout(TEST_BOUND)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachment_keeps_the_admitted_service_or_refuses(
+	#[case] withdraw: bool,
+	#[future] endpoint: EndpointFixture,
+) {
+	let rig = rig(endpoint.await, space_settings(None)).await;
+	let pki = pki();
+	let upstream = TlsUpstream::start(pki.server.clone()).await;
+	let barrier = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let (send, port) = tokio::sync::oneshot::channel();
+	let gateway = rig
+		.gateway_via(
+			&[(SERVICE_HOST, upstream.address)],
+			&pki.ca,
+			"egress-gateway",
+			Some((barrier.local_addr().unwrap().port(), send)),
+		)
+		.await;
+	let request = rig
+		.client(&gateway, &pki.ca)
+		.post(format!(
+			"http://{}/{SERVICE}/tiles",
+			aidash_domain::egress::SERVICES_HOST
+		))
+		.body(BODY);
+	let response = tokio::spawn(async move { request.send().await.unwrap() });
+	// The gateway can connect to the attachment listener only after admission commits.
+	let (mut incoming, _) = tokio::time::timeout(Duration::from_secs(60), barrier.accept())
+		.await
+		.expect("admission did not reach the attachment hop")
+		.unwrap();
+	let runtime = &rig._fixture.runtime;
+	let tenant = aidash_domain::tenancy::TenantName::new(TENANT).unwrap();
+	runtime
+		.registry
+		.register(
+			&tenant,
+			serde_json::from_value(json!({
+				"id":SERVICE, "version":"2.0.0", "kind":"external_service",
+				"name":{"en":"Maps"}, "description":{"en":"Different target and allowance"},
+				"config":{"base_url":format!("https://{SERVICE_HOST}/v2/"),"methods":["GET","POST"],
+					"secret":SECRET_NAME,"authentication":{"type":"bearer"},"limits":{"sent_bytes":1}}
+			}))
+			.unwrap(),
+		)
+		.await
+		.unwrap();
+	let auth = Authorization {
+		pool: runtime.store.pool.clone(),
+	};
+	let node = aidash_domain::nodes::NodeName::derived(TENANT);
+	for (version, revision, enabled) in [("2.0.0", 0, true), ("1.0.0", 1, false)] {
+		if enabled || withdraw {
+			auth.set_catalog(
+				TENANT,
+				&node,
+				&EntityRef {
+					id: SERVICE.into(),
+					version: version.into(),
+				},
+				revision,
+				enabled,
+				"deployment_administrator",
+			)
+			.await
+			.unwrap();
+		}
+	}
+	let mut server = tokio::net::TcpStream::connect(("127.0.0.1", port.await.unwrap()))
+		.await
+		.unwrap();
+	let forwarding =
+		tokio::spawn(
+			async move { tokio::io::copy_bidirectional(&mut incoming, &mut server).await },
+		);
+	let response = response.await.unwrap();
+	if withdraw {
+		assert!(!response.status().is_success());
+		assert!(upstream.requests().is_empty());
+	} else {
+		assert_eq!(response.status(), 200);
+		assert_eq!(response.text().await.unwrap(), "hello");
+		let requests = upstream.requests();
+		assert_eq!(requests.len(), 1);
+		assert!(requests[0].starts_with("POST /v1/tiles HTTP/1.1"));
+		let settled = rig.settled_requests(1).await;
+		assert_eq!(settled[0]["service_version"], "1.0.0");
+		assert!(
+			rig.daily()
+				.await
+				.iter()
+				.any(|(service, sent, received)| service == SERVICE
+					&& *sent == BODY.len() as i64
+					&& *received == 5)
+		);
+	}
+	forwarding.abort();
+	gateway.stop().await;
+}
+
+/// Deliver an admitted hop with the same mTLS identity as the gateway. Keeping the
+/// admission open lets the test replay the exact request before meter settlement.
+async fn attachment_post(rig: &Rig, port: u16, path: &str) -> (Uuid, reqwest::RequestBuilder) {
+	use aidash_integrations::egress::attachment::{PREFIX, SERVER_NAME};
+	let ExternalAdmission::Admitted(call) = rig
+		.scopes()
+		.admit_external(&rig.credential, SERVICE, "POST", path, &digest(""))
+		.await
+		.unwrap()
+	else {
+		panic!("expected service admission")
+	};
+	let directory = rig
+		._fixture
+		.database
+		.workload_directory()
+		.with_file_name("egress-gateway");
+	let mut identity = std::fs::read(directory.join("tls.crt")).unwrap();
+	identity.extend(std::fs::read(directory.join("tls.key")).unwrap());
+	let trust = std::fs::read(directory.join("ca.pem")).unwrap();
+	let client = reqwest::Client::builder()
+		.no_proxy()
+		.resolve(SERVER_NAME, ([127, 0, 0, 1], port).into())
+		.identity(reqwest::Identity::from_pem(&identity).unwrap())
+		.tls_certs_only(reqwest::Certificate::from_pem_bundle(&trust).unwrap())
+		.timeout(Duration::from_secs(60))
+		.build()
+		.unwrap();
+	let request = client
+		.post(format!(
+			"https://{SERVER_NAME}:{port}{PREFIX}services/{}/{SERVICE}/{path}",
+			call.request
+		))
+		.header("x-aidash-secret-call", rig.credential.as_str())
+		.body(BODY);
+	(call.request, request)
+}
+
+#[rstest]
+#[timeout(TEST_BOUND)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachment_consumes_an_admission_before_forwarding_and_rejects_expiry(
+	#[future] endpoint: EndpointFixture,
+) {
+	let rig = rig(endpoint.await, space_settings(None)).await;
+	let pki = pki();
+	let upstream = TlsUpstream::start(pki.server.clone()).await;
+	let (settings, listener) = secret_attachment::listen(
+		&rig._fixture.database.url,
+		rig._fixture.runtime.clone(),
+		&TestUpstreams {
+			hosts: HashMap::from([(SERVICE_HOST.to_owned(), upstream.address)]),
+			roots: vec![pki.ca],
+		},
+	)
+	.await;
+	let port = settings.attacher.port;
+	let (_, first) = attachment_post(&rig, port, "slow").await;
+	let replay = first.try_clone().unwrap();
+	let response = first.send().await.unwrap();
+	assert_eq!(response.status(), 200);
+	assert_eq!(replay.send().await.unwrap().status(), 403);
+	drop(response);
+	let (id, expired) = attachment_post(&rig, port, "tiles").await;
+	let lapse = Query::update()
+		.table(Alias::new("egress_requests"))
+		.value(
+			"attachment_deadline",
+			chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+		)
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder);
+	assert_eq!(
+		sqlx::query(&lapse)
+			.execute(rig.pool())
+			.await
+			.unwrap()
+			.rows_affected(),
+		1
+	);
+	assert_eq!(expired.send().await.unwrap().status(), 403);
+	let requests = upstream.requests();
+	assert_eq!(requests.len(), 1);
+	assert!(requests[0].starts_with("POST /v1/slow HTTP/1.1"));
+	listener.abort();
+}
+
+#[rstest]
+#[timeout(TEST_BOUND)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn destination_attachment_observes_home_revocation_even_with_a_fresh_lease(
+	#[future] endpoint: EndpointFixture,
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_integrations::egress::attachment::Forwarder;
+	use aidash_server::bootstrap;
+	use endpoint_fixtures::settings_for;
+	let rig = rig(endpoint.await, space_settings(None)).await;
+	let destination = &rig._fixture.database;
+	let home = database.await;
+	let store = Store::from_pool(
+		home.connection.clone().into_postgres().unwrap(),
+		rig.store.deployment.clone(),
+	)
+	.await
+	.unwrap();
+	endpoint_fixtures::tenant_scope(&store, TENANT).await;
+	let secrets = secret_service(&store).await;
+	let metadata = secrets
+		.put(
+			TENANT,
+			SECRET_NAME,
+			Put {
+				expected_revision: 0,
+				value: Some("home-only-secret".into()),
+				hosts: Some(vec![SERVICE_HOST.into()]),
+			},
+			"alice",
+		)
+		.await
+		.unwrap();
+
+	let tenant = aidash_domain::tenancy::TenantName::new(TENANT).unwrap();
+	let node = aidash_domain::nodes::NodeName::derived(TENANT);
+	let entry = rig
+		._fixture
+		.runtime
+		.registry
+		.get(&tenant, SERVICE, "1.0.0")
+		.await
+		.unwrap();
+	let pin = EntityRef::from(&entry);
+	aidash_server::registry::Registry::new(store.pool.clone(), &store.deployment)
+		.unwrap()
+		.with_tenant_secrets(true)
+		.register(&tenant, entry)
+		.await
+		.unwrap();
+	let home_auth = Authorization {
+		pool: store.pool.clone(),
+	};
+	let set_approval = async |expected, enabled| {
+		home_auth
+			.set_catalog(
+				TENANT,
+				&node,
+				&pin,
+				expected,
+				enabled,
+				"deployment_administrator",
+			)
+			.await
+			.unwrap()
+	};
+	let approved = set_approval(0, true).await;
+
+	// The certified gateway's Cell is default. Its independently provisioned
+	// copy of maps-key remains valid locally, even after revocation at home.
+	let mut settings = settings_for(&destination.url);
+	settings.core.databases.insert(
+		"cell_home".into(),
+		settings_for(&home.url).core.databases["default"].clone(),
+	);
+	let mut server = bootstrap::initialize(
+		&rig._fixture.context,
+		&settings,
+		destination.connection.clone(),
+	)
+	.await
+	.unwrap();
+	server.store.tenant_secrets = Some(rig.secrets.clone());
+	server.config.scratch_policy = rig.policy.clone();
+	let keys = tempfile::tempdir().unwrap();
+	let master = keys.path().join("master");
+	let fingerprint = keys.path().join("fingerprint");
+	std::fs::write(&master, "44".repeat(32)).unwrap();
+	std::fs::write(&fingerprint, "egress-gateway-fixture-fingerprint-32-bytes").unwrap();
+	let credentials = serde_json::from_value(json!({
+		"store":{"kind":"postgres", "master_key":{"file":master}},
+		"fingerprint_key":{"file":fingerprint}
+	}))
+	.unwrap();
+	let pki = pki();
+	let upstream = TlsUpstream::start(pki.server.clone()).await;
+	let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let port = socket.local_addr().unwrap().port();
+	let listener = tokio::spawn(bootstrap::serve_secret_attachment(
+		socket,
+		destination.workload_directory(),
+		server,
+		credentials,
+		vec!["home".into()],
+		Forwarder::with_test_upstreams(&TestUpstreams {
+			hosts: HashMap::from([(SERVICE_HOST.to_owned(), upstream.address)]),
+			roots: vec![pki.ca],
+		})
+		.unwrap(),
+	));
+
+	let register = Query::insert()
+		.into_table(Alias::new("cell_directory_cells"))
+		.columns([Alias::new("name")])
+		.values_panic(["home".to_owned()])
+		.to_string(PostgresQueryBuilder);
+	let place = Query::update()
+		.table(Alias::new("tenants"))
+		.value("home_cell", "home")
+		.and_where(Expr::col("name").eq(TENANT))
+		.to_string(PostgresQueryBuilder);
+	let receipt = Query::insert()
+		.into_table(Alias::new("cell_node_copies"))
+		.columns(["node", "tenant", "move_key", "phase", "home_seen_at"].map(Alias::new))
+		.values_expr(
+			[
+				Expr::value(node.as_str()),
+				Expr::value(TENANT),
+				Expr::value("moved"),
+				Expr::value("active"),
+				Expr::cust("clock_timestamp()"),
+			]
+			.map(Into::into)
+			.to_vec(),
+		)
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	for sql in [register, place, receipt] {
+		assert_eq!(
+			sqlx::query(&sql)
+				.execute(rig.pool())
+				.await
+				.unwrap()
+				.rows_affected(),
+			1
+		);
+	}
+	let (_, first) = attachment_post(&rig, port, "tiles").await;
+	assert_eq!(first.send().await.unwrap().status(), 200);
+	let requests = upstream.requests();
+	assert_eq!(requests.len(), 1);
+	assert!(
+		requests[0]
+			.to_ascii_lowercase()
+			.contains("authorization: bearer home-only-secret")
+	);
+	let renew = async || {
+		let renew = Query::update()
+			.table(Alias::new("cell_node_copies"))
+			.value_expr("home_seen_at", Expr::cust("clock_timestamp()"))
+			.and_where(Expr::col("node").eq(node.as_str()))
+			.to_string(PostgresQueryBuilder);
+		assert_eq!(
+			sqlx::query(&renew)
+				.execute(rig.pool())
+				.await
+				.unwrap()
+				.rows_affected(),
+			1
+		);
+	};
+	// Leave the secret valid and the destination catalog unchanged. A fresh
+	// lease cannot stand in for the current approval on the home Cell.
+	renew().await;
+	let (_, withdrawn) = attachment_post(&rig, port, "tiles").await;
+	let denied = set_approval(approved.revision, false).await;
+	renew().await;
+	assert_eq!(withdrawn.send().await.unwrap().status(), 403);
+	assert_eq!(upstream.requests().len(), 1);
+
+	set_approval(denied.revision, true).await;
+	renew().await;
+	let (_, second) = attachment_post(&rig, port, "tiles").await;
+	secrets
+		.delete(TENANT, SECRET_NAME, metadata.revision, "alice")
+		.await
+		.unwrap();
+	renew().await;
+	assert_eq!(second.send().await.unwrap().status(), 424);
+	assert_eq!(upstream.requests().len(), 1);
+	listener.abort();
+}
+
 fn client_without_credential(gateway: &Gateway) -> reqwest::Client {
 	reqwest::Client::builder()
 		.proxy(reqwest::Proxy::all(gateway.origin()).unwrap())
@@ -1211,6 +1623,9 @@ async fn a_revoked_run_cuts_its_external_service_response(#[future] endpoint: En
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sealed_secret_is_attached_by_the_broker_route(#[future] endpoint: EndpointFixture) {
 	let mut rig = rig(endpoint.await, space_settings(None)).await;
+	rig.store = rig
+		.store
+		.with_offering(aidash_domain::offering::Offering::Cloud);
 	let pki = pki();
 	let worker = MockServiceWorker::new();
 	worker.handle(
@@ -1225,8 +1640,16 @@ async fn a_sealed_secret_is_attached_by_the_broker_route(#[future] endpoint: End
 		base: format!("{}/v1/forward", worker.url().trim_end_matches('/')),
 		grants: Mutex::new(Vec::new()),
 	});
-	rig.secrets = rig.secrets.clone_with_calls(broker.clone());
-	rig.store.tenant_secrets = Some(rig.secrets.clone());
+	rig.store.tenant_secrets = Some(Arc::new(SecretService {
+		repository: Arc::new(NativeRepository {
+			pool: rig.store.control_pool.clone(),
+		}),
+		store: rig.secrets.store.clone(),
+		reader: None,
+		calls: Some(broker.clone()),
+		fingerprint_key: None,
+		max_per_tenant: 64,
+	}));
 	let gateway = rig.gateway(&[], &pki.ca).await;
 	let client = rig.client(&gateway, &pki.ca);
 	let services = aidash_domain::egress::SERVICES_HOST;
@@ -1268,20 +1691,122 @@ async fn a_sealed_secret_is_attached_by_the_broker_route(#[future] endpoint: End
 	worker.verify();
 }
 
-/// The secret service again, answering grants through `calls`.
-trait WithCalls {
-	fn clone_with_calls(&self, calls: Arc<dyn SecretCalls>) -> Arc<SecretService>;
+#[rstest]
+#[timeout(TEST_BOUND)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn egress_has_no_store_access_and_requires_the_server_for_secret_calls(
+	#[future] endpoint: EndpointFixture,
+) {
+	let mut settings = space_settings(None);
+	settings.external_services.insert("public-maps".to_owned());
+	let rig = rig(endpoint.await, settings).await;
+	assert!(rig.store.tenant_secrets.is_none() && rig.store.oauth_connections.is_none());
+	for table in [
+		"credential_store_resources",
+		"credential_store_versions",
+		"credential_store_keys",
+	] {
+		for privilege in [
+			"SELECT",
+			"INSERT",
+			"UPDATE",
+			"DELETE",
+			"TRUNCATE",
+			"REFERENCES",
+			"TRIGGER",
+		] {
+			let granted: bool =
+				sqlx::query_scalar("SELECT has_table_privilege(current_user, $1, $2)")
+					.bind(table)
+					.bind(privilege)
+					.fetch_one(rig.store.pool.driver())
+					.await
+					.unwrap();
+			assert!(!granted, "Egress has {privilege} on {table}");
+		}
+	}
+	let pki = pki();
+	let upstream = TlsUpstream::start(pki.server.clone()).await;
+	let mut gateway = rig
+		.gateway(&[(SERVICE_HOST, upstream.address)], &pki.ca)
+		.await;
+	let client = rig.client(&gateway, &pki.ca);
+	let url = format!(
+		"http://{}/{SERVICE}/tiles/1",
+		aidash_domain::egress::SERVICES_HOST
+	);
+	let metadata = rig.secrets.get(TENANT, SECRET_NAME).await.unwrap();
+	rig.secrets
+		.put(
+			TENANT,
+			SECRET_NAME,
+			Put {
+				expected_revision: metadata.revision,
+				value: None,
+				hosts: Some(vec![FORBIDDEN_HOST.into()]),
+			},
+			"alice",
+		)
+		.await
+		.unwrap();
+	let refused = client.get(&url).send().await.unwrap();
+	assert_eq!(refused.status(), 424);
+	assert_eq!(
+		refused.json::<Value>().await.unwrap()["error"],
+		"secret_unavailable"
+	);
+	let server = gateway.attacher.take().unwrap();
+	server.abort();
+	assert!(server.await.unwrap_err().is_cancelled());
+	let unavailable = client.get(&url).send().await.unwrap();
+	assert_eq!(unavailable.status(), 503);
+	assert_eq!(
+		unavailable.json::<Value>().await.unwrap()["error"],
+		"broker_unavailable"
+	);
+	assert!(upstream.requests().is_empty());
+	let plain = client
+		.get(format!(
+			"http://{}/public-maps/tiles/1",
+			aidash_domain::egress::SERVICES_HOST
+		))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(plain.status(), 200);
+	assert_eq!(plain.text().await.unwrap(), "hello");
+	let sent = upstream.requests();
+	assert_eq!(sent.len(), 1);
+	assert!(!sent[0].to_lowercase().contains("authorization:"));
+	gateway.stop().await;
 }
 
-impl WithCalls for SecretService {
-	fn clone_with_calls(&self, calls: Arc<dyn SecretCalls>) -> Arc<SecretService> {
-		Arc::new(SecretService {
-			repository: self.repository.clone(),
-			store: self.store.clone(),
-			reader: self.reader.clone(),
-			calls: Some(calls),
-			fingerprint_key: self.fingerprint_key.clone(),
-			max_per_tenant: self.max_per_tenant,
-		})
+#[rstest]
+#[timeout(TEST_BOUND)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn egress_attachment_requires_a_certified_egress_caller(#[future] endpoint: EndpointFixture) {
+	let rig = rig(endpoint.await, space_settings(None)).await;
+	let pki = pki();
+	let upstream = TlsUpstream::start(pki.server.clone()).await;
+	for presenter in ["memory-recovery", "activity", "worker"] {
+		let gateway = rig
+			.gateway_as(&[(SERVICE_HOST, upstream.address)], &pki.ca, presenter)
+			.await;
+		let response = rig
+			.client(&gateway, &pki.ca)
+			.get(format!(
+				"http://{}/{SERVICE}/tiles/1",
+				aidash_domain::egress::SERVICES_HOST
+			))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(response.status(), 403, "{presenter}");
+		assert_eq!(
+			response.json::<Value>().await.unwrap()["error"],
+			"secret_destination_refused"
+		);
+		gateway.stop().await;
 	}
+	assert!(upstream.requests().is_empty());
 }

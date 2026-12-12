@@ -335,7 +335,7 @@ async fn reopen_call(tx: &mut dyn TransactionExecutor, call: Uuid) -> Result<()>
 
 pub(crate) async fn finish_auxiliary(
 	tx: &mut dyn TransactionExecutor,
-	attempt: Attempt,
+	attempt: &Attempt,
 	result: &aidash_application::Result<aidash_domain::provider::ModelResponse>,
 ) -> Result<bool> {
 	let usage = aidash_application::model_calls::usage(result);
@@ -500,7 +500,7 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 		self.store
 			.control_pool
 			.atomic(&scope, async |tx| {
-				if finish_auxiliary(tx, attempt, &result).await?
+				if finish_auxiliary(tx, &attempt, &result).await?
 					&& !matches!(usage, UsageOutcome::Rejected { .. })
 				{
 					budgets::record_charge(

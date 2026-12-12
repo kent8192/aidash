@@ -8,6 +8,7 @@ use aidash_application::{
 	provider_credentials::{ClientBinding, Store},
 };
 use aidash_capability::tenant_secret::sealed;
+use aidash_capability::webhook;
 use async_trait::async_trait;
 use base64::Engine;
 use secrecy::{ExposeSecret, SecretString};
@@ -75,7 +76,13 @@ impl SecretManager {
 		let oauth = format!("projects/{}/secrets/{}", self.project, self.oauth_prefix);
 		let id = resource
 			.strip_prefix(&credential)
-			.or_else(|| resource.strip_prefix(&tenant))
+			.or_else(|| {
+				resource.strip_prefix(&tenant).map(|suffix| {
+					suffix
+						.strip_prefix(webhook::SECRET_PREFIX)
+						.unwrap_or(suffix)
+				})
+			})
 			.or_else(|| resource.strip_prefix(&oauth))
 			.ok_or_else(|| {
 				Error::Invalid("Secret Store resource is outside its environment".into())
@@ -246,6 +253,43 @@ impl SecretManager {
 		self.validate_version(&version)?;
 		Ok(version)
 	}
+
+	pub(crate) fn webhook_resource(&self, trigger: Uuid) -> String {
+		format!(
+			"projects/{}/secrets/{}{}{trigger}",
+			self.project,
+			self.tenant_prefix,
+			webhook::SECRET_PREFIX
+		)
+	}
+
+	pub(crate) async fn add_webhook_version(
+		&self,
+		tenant: &str,
+		trigger: Uuid,
+		secret: &SecretString,
+	) -> Result<String> {
+		let resource = self.webhook_resource(trigger);
+		if self
+			.call(reqwest::Method::GET, &resource, None, true)
+			.await?
+			.is_none()
+		{
+			self.create_resource(
+				&resource,
+				json!({"environment": self.environment, "webhook-trigger-id": trigger.to_string()}),
+			)
+			.await?;
+		}
+		let payload = webhook::seal(tenant, trigger, secret)
+			.map_err(|_| Error::Invalid("invalid webhook signing secret".into()))?;
+		let version = self.add_version_bytes(&resource, &payload).await?;
+		Ok(version
+			.rsplit('/')
+			.next()
+			.expect("a version name has a numeric suffix")
+			.to_owned())
+	}
 }
 #[async_trait]
 impl Store for SecretManager {
@@ -364,7 +408,13 @@ impl Store for SecretManager {
 		hosts: &[String],
 		value: &SecretString,
 	) -> Result<String> {
-		if !self.is_tenant_resource(resource) {
+		if !self.is_tenant_resource(resource)
+			|| resource.starts_with(&format!(
+				"projects/{}/secrets/{}{}",
+				self.project,
+				self.tenant_prefix,
+				webhook::SECRET_PREFIX
+			)) {
 			return Err(Error::Invalid("invalid Tenant Secret resource".into()));
 		}
 		self.validate_resource(resource)?;

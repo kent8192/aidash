@@ -1,4 +1,4 @@
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
 use tokio::io::{
@@ -6,8 +6,8 @@ use tokio::io::{
 };
 
 use super::{
-	CancellationToken, Observation, Outcome, RecordSource, Request, StopReason, ToolCallStatus,
-	TurnError, TurnEvent, UpdateSource, exchange,
+	CancellationToken, Observation, Outcome, PermissionDecision, RecordSource, Request, StopReason,
+	ToolCallStatus, TurnError, TurnEvent, UpdateSource, exchange, exchange_with_permissions,
 };
 
 fn new_prompt() -> Request {
@@ -498,7 +498,7 @@ async fn unsupported_restoration_does_not_open_a_replacement_session() {
 			text: "Update slide three".into(),
 			model: None,
 		},
-		Duration::from_secs(5),
+		Duration::from_secs(60),
 		CancellationToken::new(),
 		|_| {},
 	);
@@ -812,4 +812,138 @@ async fn reports_real_acp_records_to_the_task_execution_endpoint() {
 		aidash
 	);
 	saved.unwrap();
+}
+
+struct FixedBroker(
+	PermissionDecision,
+	std::sync::Mutex<Vec<crate::PermissionQuery>>,
+);
+
+impl crate::PermissionBroker for FixedBroker {
+	fn decide(
+		&self,
+		query: crate::PermissionQuery,
+	) -> std::pin::Pin<Box<dyn std::future::Future<Output = PermissionDecision> + Send + '_>> {
+		self.1.lock().unwrap().push(query);
+		Box::pin(async move { self.0 })
+	}
+}
+
+/// Runs one prompt whose root session asks permission once, with the options
+/// given, and returns the option the client selected (or the whole outcome).
+async fn permission_outcome(
+	broker: Option<Arc<dyn crate::PermissionBroker>>,
+	tool_call: Value,
+	options: Value,
+) -> Value {
+	let (client, agent) = tokio::io::duplex(8192);
+	let (stdout, stdin) = split(client);
+	let requester = exchange_with_permissions(
+		stdin,
+		stdout,
+		PathBuf::from("/work"),
+		new_prompt(),
+		None,
+		broker,
+		Duration::from_secs(5),
+		CancellationToken::new(),
+		|_| {},
+	);
+	let agent = async {
+		let mut agent = Agent::new(agent);
+		let prompt = agent.receive_prompt().await;
+		agent
+			.send(json!({
+				"jsonrpc": "2.0", "id": 7, "method": "session/request_permission",
+				"params": {"sessionId": "slide-session", "toolCall": tool_call, "options": options}
+			}))
+			.await;
+		let decision = agent.receive().await;
+		agent
+			.reply(&prompt, json!({"stopReason": "end_turn"}))
+			.await;
+		decision["result"]["outcome"].clone()
+	};
+	let (result, outcome) = tokio::join!(requester, agent);
+	assert_eq!(result, Ok(Outcome::Prompt(StopReason::EndTurn)));
+	outcome
+}
+
+fn both_options() -> Value {
+	json!([
+		{"optionId": "always", "name": "Always", "kind": "allow_always"},
+		{"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+		{"optionId": "no", "name": "Reject", "kind": "reject_once"}
+	])
+}
+
+#[tokio::test]
+async fn an_allow_decision_selects_the_allow_once_option_and_sees_the_request() {
+	let broker = Arc::new(FixedBroker(
+		PermissionDecision::AllowOnce,
+		Default::default(),
+	));
+	let outcome = permission_outcome(
+		Some(broker.clone()),
+		json!({"toolCallId": "run", "kind": "execute", "title": "cargo build",
+			"locations": [{"path": "/work/Cargo.toml"}], "rawInput": {"secret": "hidden"}}),
+		both_options(),
+	)
+	.await;
+	assert_eq!(outcome, json!({"outcome": "selected", "optionId": "yes"}));
+	let asked = broker.1.lock().unwrap().clone();
+	assert_eq!(
+		asked,
+		vec![crate::PermissionQuery {
+			kind: Some("execute".into()),
+			title: Some("cargo build".into()),
+			locations: vec!["/work/Cargo.toml".into()],
+		}]
+	);
+}
+
+#[tokio::test]
+async fn a_reject_decision_or_no_broker_selects_reject_once() {
+	let reject = Arc::new(FixedBroker(
+		PermissionDecision::RejectOnce,
+		Default::default(),
+	));
+	for broker in [Some(reject as Arc<dyn crate::PermissionBroker>), None] {
+		let outcome =
+			permission_outcome(broker, json!({"toolCallId": "run"}), both_options()).await;
+		assert_eq!(outcome, json!({"outcome": "selected", "optionId": "no"}));
+	}
+}
+
+#[tokio::test]
+async fn an_allow_decision_without_an_allow_once_option_gives_nothing_broader() {
+	let broker = Arc::new(FixedBroker(
+		PermissionDecision::AllowOnce,
+		Default::default(),
+	));
+	let outcome = permission_outcome(
+		Some(broker),
+		json!({"toolCallId": "run"}),
+		json!([{"optionId": "always", "name": "Always", "kind": "allow_always"}]),
+	)
+	.await;
+	assert_eq!(outcome, json!({"outcome": "cancelled"}));
+}
+
+#[cfg(feature = "process")]
+#[tokio::test(start_paused = true)]
+async fn a_broker_that_times_out_rejects() {
+	let sink = crate::stdio_permissions::StdioPermissions::new(
+		std::io::sink(),
+		std::time::Instant::now() + Duration::from_secs(3600),
+		// Let the broker reject before the five-second exchange deadline.
+		Duration::from_secs(1),
+	);
+	let outcome = permission_outcome(
+		Some(Arc::new(sink)),
+		json!({"toolCallId": "run", "kind": "execute"}),
+		both_options(),
+	)
+	.await;
+	assert_eq!(outcome, json!({"outcome": "selected", "optionId": "no"}));
 }

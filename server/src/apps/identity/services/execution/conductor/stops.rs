@@ -13,7 +13,7 @@ pub(crate) async fn stop_team(
 	thread: Uuid,
 	reason: &str,
 ) -> Result<Vec<Uuid>> {
-	teams::lock_root(access, thread).await?;
+	teams::require_open_root(access, thread).await?;
 	let Some(mut team) = saved(access, thread).await? else {
 		return Ok(Vec::new());
 	};
@@ -25,9 +25,23 @@ pub(crate) async fn stop_team(
 		team.runtime.node_tasks.keys().copied(),
 	)
 	.await?;
-	team.runtime.stopped = Some(reason.into());
-	teams::persist(access, thread, &team).await?;
-	let items = work_queues::close_queues(&mut **access.tx, thread, reason).await?;
+	let items: Vec<_> = team
+		.runtime
+		.queues
+		.values_mut()
+		.flat_map(|q| q.state.close(reason))
+		.collect();
+	if team.state.stopped.is_none() {
+		team.change(
+			&mut **access.tx,
+			topology::journal::Change::Stopped {
+				scope: topology::journal::Stop::Subnode,
+				reason: reason.into(),
+			},
+			format!("stop:{}", team.revision),
+		)
+		.await?;
+	}
 	let mut runs = Vec::new();
 	for member in team
 		.runtime
@@ -152,20 +166,14 @@ pub(crate) async fn team_running(access: &mut Access, thread: Uuid) -> Result<bo
 	if !team.is_team() || team.runtime.stopped.is_some() {
 		return Ok(false);
 	}
-	let open_items = team
-		.runtime
-		.queues
-		.values()
-		.flat_map(|queue| queue.state.items.values())
-		.any(|item| !item.status.is_terminal());
-	Ok(open_items
+	Ok(team.state.has_unfinished_items()
 		|| !unended_runs(&mut **access.tx, &team.runtime)
 			.await?
 			.is_empty())
 }
 
 /// Close the Work Queues of the teams a Conductor Run conducts when that Run
-/// is cancelled: its own Thread's team and every Task Plan Card. Returns the
+/// is cancelled: its own Thread's team and every planned Subnode. Returns the
 /// child Tasks of the items that were under way, whose Runs the caller
 /// cancels (#1396).
 pub(crate) async fn close_for_cancelled_run(
@@ -191,30 +199,37 @@ pub(crate) async fn close_for_cancelled_run(
 	};
 	let reason = "The Conductor Run was cancelled.";
 	let mut tasks = Vec::new();
-	let threads = std::iter::once(thread).chain(plan::card_threads(&mut *tx, thread).await?);
+	let threads = std::iter::once(thread).chain(plan::subnode_threads(&mut *tx, thread).await?);
 	for thread in threads.collect::<Vec<_>>() {
-		// Most cancelled Runs conduct no queue; only those that do take a
-		// Thread lock here.
-		if has_queues(&mut *tx, thread).await? {
-			tasks.extend(work_queues::close_queues(&mut *tx, thread, reason).await?);
+		if let Some(mut subnode) = super::journal::read(tx, thread).await?
+			&& subnode.state.stopped.is_none()
+		{
+			plan::node_stops::enqueue(
+				tx,
+				&subnode.stream.as_ref().ok_or(Error::Forbidden)?.tenant,
+				thread,
+				run,
+				subnode.runtime.node_tasks.keys().copied(),
+			)
+			.await?;
+			tasks.extend(
+				subnode
+					.runtime
+					.queues
+					.values_mut()
+					.flat_map(|q| q.state.close(reason)),
+			);
+			subnode
+				.change(
+					tx,
+					topology::journal::Change::Stopped {
+						scope: topology::journal::Stop::Parent,
+						reason: reason.into(),
+					},
+					format!("parent-stop:{run}"),
+				)
+				.await?;
 		}
 	}
 	Ok(tasks)
-}
-
-async fn has_queues(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<bool> {
-	let topology: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("topology"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(tx)
-	.await?
-	.flatten();
-	Ok(topology
-		.as_ref()
-		.and_then(|topology| topology["runtime"]["queues"].as_object())
-		.is_some_and(|queues| !queues.is_empty()))
 }

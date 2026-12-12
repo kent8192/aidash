@@ -141,10 +141,8 @@ async fn a_command_ensures_the_pod_and_records_what_the_runner_ran(#[future] pod
 		.calls_to(format!("/v3/tasks/{}/commands/submit", run.task_id))
 		.first()
 		.unwrap();
-	assert_eq!(
-		call.headers.get("authorization").map(String::as_str),
-		Some("Bearer aidash-command-cleanup-fixture")
-	);
+	assert!(!call.headers.contains_key("authorization"));
+	assert!(!p.runner_fixture.peers().is_empty());
 	// The persisted row holds the Runner's acknowledgement, not the credential.
 	let (state, result) = p.operation(&operation).await;
 	assert_eq!(state, "completed");

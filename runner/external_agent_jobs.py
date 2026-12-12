@@ -22,6 +22,9 @@ MAX_REPLY = 8 * 1024 * 1024
 MAX_HISTORY = 4 * 1024 * 1024
 MAX_RECORDS = 4096
 HISTORY_JOBS = {'prompt', 'recover_history'}
+MAX_PERMISSIONS = 256
+PERMISSION_ANSWERS = {'allow_once', 'reject_once'}
+PERMISSION_FRAME = b'{"permission_request":'
 HISTORY_METHODS = {'session/prompt', 'session/update', 'session/request_permission',
                    'terminal/create', 'terminal/output', 'terminal/wait_for_exit',
                    'terminal/kill', 'terminal/release'}
@@ -68,6 +71,9 @@ def read_history_stream(stream):
         line = stream.readline(MAX_REPLY + 1)
         if not line or len(line) > MAX_REPLY:
             break
+        if line.startswith(PERMISSION_FRAME):
+            # A permission request belongs to the relay, not to the history.
+            continue
         try:
             frame = json.loads(line)
             if isinstance(frame, dict) and isinstance(frame.get('status'), str):
@@ -154,7 +160,9 @@ def validate_request(request, gateway_origin=None):
     job = request['job']
     if not isinstance(profile, str) or not re.fullmatch('[0-9a-f]{64}', profile):
         raise Rejected(400, 'invalid External Agent profile')
-    if not isinstance(job, dict) or job.keys() not in ({'harness', 'timeout_seconds', 'request'}, {'harness', 'timeout_seconds', 'request', 'gateway'}):
+    base_keys = {'harness', 'timeout_seconds', 'request'}
+    optional_keys = {'gateway', 'permission_wait_seconds'}
+    if not isinstance(job, dict) or not base_keys <= job.keys() <= base_keys | optional_keys:
         raise Rejected(400, 'invalid ACP job')
     harness, seconds, call = job['harness'], job['timeout_seconds'], job['request']
     if not isinstance(harness, str) or harness not in HARNESS or type(seconds) is not int or not 1 <= seconds <= 3600:
@@ -173,6 +181,10 @@ def validate_request(request, gateway_origin=None):
             or call['operation'] == 'recover_history' and not isinstance(call.get('session'), str)
             or any(call.get(field) is not None and not isinstance(call[field], str) for field in ('model', 'session'))):
         raise Rejected(400, 'invalid ACP operation parameters')
+    if 'permission_wait_seconds' in job:
+        wait = job['permission_wait_seconds']
+        if call['operation'] != 'prompt' or type(wait) is not int or not 1 <= wait <= 3600:
+            raise Rejected(400, 'invalid External Agent permission wait')
     if 'gateway' in job:
         if harness != 'claude_code' or call['operation'] not in ('prompt', 'recover_history'):
             raise Rejected(400, 'gateway is only supported for Claude Code prompt and history jobs')
@@ -192,6 +204,63 @@ def validate_request(request, gateway_origin=None):
     # the claim name or which provider profile a job can mount.
     profile_key = hashlib.sha256(canonical([profile, harness])).hexdigest()
     return operation, profile_key
+
+
+class PermissionRelay:
+    """Carry one job's permission requests from the helper to its record."""
+
+    def __init__(self, jobs, operation):
+        self.jobs = jobs
+        self.operation = operation
+
+    @staticmethod
+    def frame(line):
+        """The permission request a stdout line carries, or None for any other line."""
+        if not line.startswith(PERMISSION_FRAME):
+            return None
+        try:
+            frame = json.loads(line)['permission_request']
+        except (ValueError, KeyError, RecursionError):
+            return None
+        if (not isinstance(frame, dict) or not isinstance(frame.get('id'), str)
+                or not re.fullmatch(r'[0-9A-Za-z_-]{1,64}', frame['id'])):
+            return None
+        kind, title, locations = frame.get('kind'), frame.get('title'), frame.get('locations', [])
+        wait = frame.get('wait_seconds')
+        if (kind is not None and not (isinstance(kind, str) and len(kind) <= 64)
+                or title is not None and not (isinstance(title, str) and len(title) <= 1024)
+                or not isinstance(locations, list) or len(locations) > 16
+                or not all(isinstance(path, str) and len(path) <= 4096 for path in locations)
+                or type(wait) is not int or not 0 <= wait <= 3600):
+            return None
+        return {'id': frame['id'], 'kind': kind, 'title': title, 'locations': locations, 'wait_seconds': wait}
+
+    def opened(self, send):
+        with self.jobs.lock:
+            self.jobs.permission_senders[self.operation] = send
+
+    def request(self, frame):
+        with self.jobs.lock:
+            record = self.jobs.read(self.operation)
+            entries = record.setdefault('permissions', [])
+            if len(entries) >= MAX_PERMISSIONS or any(entry['id'] == frame['id'] for entry in entries):
+                return
+            entries.append({**frame, 'state': 'pending', 'raised_at': time.time()})
+            self.jobs.write(record)
+
+    def closed(self):
+        with self.jobs.lock:
+            self.jobs.permission_senders.pop(self.operation, None)
+            try:
+                record = self.jobs.read(self.operation)
+            except Rejected:
+                return
+            waiting = [entry for entry in record.get('permissions', []) if entry['state'] == 'pending']
+            for entry in waiting:
+                # The helper has ended: it rejected whatever was still unanswered.
+                entry['state'] = 'closed'
+            if waiting:
+                self.jobs.write(record)
 
 
 class ExternalAgentJobs:
@@ -231,6 +300,7 @@ class ExternalAgentJobs:
         self.profile_queue = {}
         self.pending = set()
         self.transient_gateways = {}
+        self.permission_senders = {}
         self.last_completed = 0
         egress_rules = [{'to': [{'ipBlock': {'cidr': str(ip_network(address))}}],
                          'ports': [{'protocol': 'TCP', 'port': port}]}]
@@ -272,7 +342,12 @@ class ExternalAgentJobs:
 
     @staticmethod
     def public(record):
-        return {key: record[key] for key in ('operation_id', 'status', 'reply', 'error', 'artifacts', 'artifacts_error') if key in record}
+        view = {key: record[key] for key in ('operation_id', 'status', 'reply', 'error', 'artifacts', 'artifacts_error') if key in record}
+        # Only the requests still waiting for the server's answer.
+        pending = [entry for entry in record.get('permissions', []) if entry['state'] == 'pending']
+        if pending and record['status'] not in TERMINAL:
+            view['permissions'] = pending
+        return view
 
     def accept(self, request):
         operation, profile = validate_request(request, gateway_origin=self.gateway_origins)
@@ -492,6 +567,34 @@ class ExternalAgentJobs:
                     threading.Thread(target=self.stop_dispatched, args=(record,), daemon=True).start()
             return self.public(record)
 
+    def answer_permission(self, operation, request, answer):
+        """Write the server's answer to a request the harness is waiting on."""
+        operation = identity(operation)
+        if answer not in PERMISSION_ANSWERS:
+            raise Rejected(400, 'invalid External Agent permission answer')
+        with self.lock:
+            record = self.read(operation)
+            entry = next((item for item in record.get('permissions', []) if item['id'] == request), None)
+            if entry is None or entry['state'] != 'pending':
+                raise Rejected(409, 'External Agent permission request is not waiting')
+            send = self.permission_senders.get(operation)
+            if send is None:
+                entry['state'] = 'closed'
+                self.write(record)
+                raise Rejected(409, 'External Agent permission request is not waiting')
+            try:
+                send(canonical({'permission_answer': {'id': request, 'answer': answer}}))
+            except OSError:
+                entry['state'] = 'closed'
+                self.write(record)
+                raise Rejected(409, 'External Agent permission request is not waiting') from None
+            entry.update(state='answered', answer=answer)
+            self.write(record)
+            return self.public(record)
+
+    def permission_relay(self, operation):
+        return PermissionRelay(self, operation)
+
     def stop_dispatched(self, record):
         try:
             self.retire(record)
@@ -682,12 +785,19 @@ class ExternalAgentJobs:
         if job['request']['operation'] in HISTORY_JOBS:
             path = self.history_path(operation)
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, 'wb') as output, tempfile.TemporaryFile() as source:
+            with os.fdopen(fd, 'wb') as output:
                 sync_directory(self.root)
-                source.write(worker_input(request))
-                source.seek(0)
                 try:
-                    self.runner.kube_file(command, source=source, destination=output, timeout=timeout)
+                    if job['request']['operation'] == 'prompt':
+                        # Stdin stays open: the harness may ask permission, and
+                        # the server's answer is written to it.
+                        self.runner.kube_stream(command, worker_input(request), output,
+                                                self.permission_relay(operation), timeout=timeout)
+                    else:
+                        with tempfile.TemporaryFile() as source:
+                            source.write(worker_input(request))
+                            source.seek(0)
+                            self.runner.kube_file(command, source=source, destination=output, timeout=timeout)
                 finally:
                     os.fsync(output.fileno())
             with path.open('rb') as stream:
@@ -770,6 +880,7 @@ class ExternalAgentJobs:
                 record.update(outcome, finished_at=time.time())
                 record.pop('job', None)
                 record.pop('outcome', None)
+                record.pop('permissions', None)
                 self.write(record)
                 self.clear_history(operation)
                 self.pending.discard(operation)

@@ -827,12 +827,24 @@ fn task_assignment_obeys_delegation_independently_of_creation(
 }
 #[rstest::rstest]
 fn conjunctive_search_and_localization() {
-	let e = entry();
+	let mut e = entry();
 	validate(&e).unwrap();
+	e.config["bindings"] = json!([
+		{"kind":"skill","target":{"id":"receipt-check","version":"1.0.0"}},
+		{"kind":"tool","target":{"id":"spreadsheet","version":"1.0.0"}}
+	]);
 	assert!(
 		Search {
 			capability: Some("web.search".into()),
 			language: Some("JA".into()),
+			skill: Some("receipt-check".into()),
+			..Default::default()
+		}
+		.matches(&e)
+	);
+	assert!(
+		!Search {
+			skill: Some("spreadsheet".into()),
 			..Default::default()
 		}
 		.matches(&e)

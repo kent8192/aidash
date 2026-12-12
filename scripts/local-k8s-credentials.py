@@ -3,6 +3,7 @@
 import argparse
 import base64
 import json
+from pathlib import Path
 import re
 import secrets
 import subprocess
@@ -60,11 +61,29 @@ def initialize(kubectl):
         raise RuntimeError("Cannot initialize the local Secret Store keys; retry k8s-up")
 
 
+def initialize_root(kubectl):
+    public = subprocess.check_output([*kubectl, "get", "secret", "workload-root-key", "--ignore-not-found=true",
+                                      "-o", r"jsonpath={.data.root\.crt}"])
+    if not public:
+        with tempfile.TemporaryDirectory() as private:
+            key, cert = (Path(private) / name for name in ("root.key", "root.crt"))
+            subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                            "-subj", "/CN=Aidash local root", "-days", "3650", "-addext", "basicConstraints=critical,CA:TRUE,pathlen:1",
+                            "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-keyout", key, "-out", cert], check=True, capture_output=True)
+            subprocess.run([*kubectl, "create", "secret", "generic", "workload-root-key", f"--from-file={key}", f"--from-file={cert}"], check=True)
+            public = base64.b64encode(cert.read_bytes())
+    trust = {"apiVersion":"v1", "kind":"ConfigMap", "metadata":{"name":"aidash-workload-trust"},
+             "data":{"ca.pem":base64.b64decode(public).decode()}}
+    subprocess.run([*kubectl, "apply", "-f", "-"], check=True, input=json.dumps(trust).encode())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kubeconfig", required=True)
     args = parser.parse_args()
-    initialize(["kubectl", "--kubeconfig", args.kubeconfig, "--namespace", "aidash-local"])
+    kubectl = ["kubectl", "--kubeconfig", args.kubeconfig, "--namespace", "aidash-local"]
+    initialize(kubectl)
+    initialize_root(kubectl)
 
 
 if __name__ == "__main__":

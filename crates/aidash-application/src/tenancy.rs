@@ -159,6 +159,8 @@ pub enum DeploymentScopeReason {
 	RemoteGrantRenewal,
 	/// Read-only discovery of Node purges; erasure uses the owning Tenant.
 	NodePurge,
+	/// Discover Nodes outside their Tenant's home for shared policy refresh.
+	CellRefresh,
 	/// The `demo-data` command and the sign-in step that fulfils Demo
 	/// Reservations. Each Tenant it fills is entered in that Tenant's own scope.
 	DemoData,
@@ -208,6 +210,7 @@ impl DeploymentScopeReason {
 			Self::TenantPurge => "tenant-purge",
 			Self::RemoteGrantRenewal => "remote-grant-renewal",
 			Self::NodePurge => "node-purge",
+			Self::CellRefresh => "cell-refresh",
 			Self::DemoData => "demo-data",
 			#[cfg(feature = "test-support")]
 			Self::TestFixture => "test-fixture",
@@ -255,7 +258,8 @@ impl DeploymentScopeReason {
 			| Self::PreviewGateway
 			| Self::UsageSampling
 			| Self::RemoteGrantRenewal
-			| Self::NodePurge => false,
+			| Self::NodePurge
+			| Self::CellRefresh => false,
 			#[cfg(feature = "test-support")]
 			Self::TestFixture => true,
 		}
@@ -273,6 +277,8 @@ mod tests {
 				.read_only()
 		);
 		assert!(TenancyScope::Deployment(DeploymentScopeReason::ScratchSpaceTenant).read_only());
+		assert!(TenancyScope::Deployment(DeploymentScopeReason::DutyTicks).read_only());
+		assert!(!TenancyScope::Deployment(DeploymentScopeReason::SecretStoreRecovery).read_only());
 		assert!(!TenancyScope::Deployment(DeploymentScopeReason::Retention).read_only());
 		assert!(!TenancyScope::tenant("acme").unwrap().read_only());
 		assert!(!TenancyScope::NoTenant.read_only());
@@ -316,6 +322,7 @@ mod tests {
 			DeploymentScopeReason::TenantPurge,
 			DeploymentScopeReason::RemoteGrantRenewal,
 			DeploymentScopeReason::NodePurge,
+			DeploymentScopeReason::CellRefresh,
 			DeploymentScopeReason::DemoData,
 		];
 		let labels = reasons

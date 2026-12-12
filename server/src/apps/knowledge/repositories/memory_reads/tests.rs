@@ -376,7 +376,7 @@ async fn a_rejected_record_moves_the_lock_epoch_of_its_transaction() {
 	let probe = crate::database::native::probe::SavepointProbe::default();
 	let mut tx = probe.transaction(
 		sqlx::postgres::PgPoolOptions::new()
-			.connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+			.connect_lazy("postgres://unused@127.0.0.1:1/unused")
 			.unwrap()
 			.into(),
 	);

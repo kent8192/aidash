@@ -341,14 +341,15 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 				reason: "The Conductor could not read a continuation judgment.".to_owned(),
 			})
 		});
-		f.store
-			.control_pool
-			.atomic(&scope, async |tx| {
-				if model_calls::finish_auxiliary(tx, receipt, &response).await? {
+		crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&f.store.control_pool,
+			&scope,
+			async |tx| {
+				if model_calls::finish_auxiliary(&mut **tx, &receipt, &response).await? {
 					if let Some(verdict) = &judgment {
 						f.store
 							.event_in_executor(
-								tx,
+								&mut **tx,
 								Some(thread),
 								"thread.reopen_judged",
 								json!({"message_id": id, "judgment": verdict}),
@@ -356,16 +357,24 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 							.await?;
 					}
 					budgets::record_spend(
-						tx,
+						&mut **tx,
 						run.id,
 						observed.and_then(|r| r.reported.cost.map(|c| c.nanocredits)),
 						Utc::now(),
 					)
 					.await?;
 				}
-				Ok(())
-			})
-			.await?;
+				crate::apps::execution::models::InferenceUsage::record_subnode_spend(
+					&f.store,
+					&mut **tx,
+					run.id,
+					receipt.id,
+					&aidash_application::model_calls::usage(&response),
+				)
+				.await
+			}
+		)
+		.await?;
 		if let (Some(attribution), Some(observed)) = (attribution, observed) {
 			attribution.settle(observed).await?;
 		}

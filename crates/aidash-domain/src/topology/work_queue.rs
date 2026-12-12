@@ -1,6 +1,8 @@
 //! Pure domain state machine for Work Queues, congestion-driven dynamic scaling,
 //! circuit breaking, per-item output isolation, and ACP External Agent
 //! concurrency and Shared Outage contracts (ADR 0193).
+pub mod execution;
+
 use super::{QueueItemInput, QueueItemSpec};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -288,7 +290,10 @@ impl AimdScaler {
 			let hold = congestion
 				.retry_after_until
 				.map_or(floor, |until| (until - now).max(floor));
-			self.decrease_holdoff_until = Some(now + hold);
+			self.decrease_holdoff_until = Some(
+				now.checked_add_signed(hold)
+					.unwrap_or(DateTime::<Utc>::MAX_UTC),
+			);
 			self.reset_round(now);
 			return ScalingChange::Decreased {
 				from,
@@ -650,6 +655,17 @@ impl WorkQueueState {
 		wave_name: Option<String>,
 		specs: Vec<QueueItemSpec>,
 	) -> Result<(String, Vec<String>), String> {
+		self.enqueue_identified(entries, wave_name, specs, uuid::Uuid::new_v4())
+	}
+
+	/// A Journal replay must use the same wave identity as the admitted operation.
+	pub(super) fn enqueue_identified(
+		&mut self,
+		entries: BTreeSet<String>,
+		wave_name: Option<String>,
+		specs: Vec<QueueItemSpec>,
+		wave_id: uuid::Uuid,
+	) -> Result<(String, Vec<String>), String> {
 		if self.stopped {
 			return Err("This Work Queue has been stopped.".into());
 		}
@@ -657,7 +673,7 @@ impl WorkQueueState {
 			return Err("Provide at least one item to enqueue.".into());
 		}
 		let entry = entries.first().ok_or("Provide at least one queue entry.")?;
-		let wave = uuid::Uuid::new_v4().to_string();
+		let wave = wave_id.to_string();
 		let wave_name = wave_name.filter(|w| !w.trim().is_empty());
 		let mut added = Vec::with_capacity(specs.len());
 		let mut batch = BTreeMap::new();

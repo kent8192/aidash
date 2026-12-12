@@ -87,6 +87,8 @@ fn initial(conducted: bool) -> CardTopology {
 		participants: vec![],
 		thread_ids: Default::default(),
 		can_write: false,
+		send_holds: vec![],
+		can_lift_send_hold: false,
 		work_queues: vec![],
 		// A historical frame cannot recover a limit that has since changed.
 		queue_limits: vec![],

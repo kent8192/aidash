@@ -98,6 +98,25 @@ pub(super) fn seats(playbook: &Playbook, out: &mut Vec<Violation>) {
 					"Name a harness only on an external_agent seat or an either-kind Open Seat.",
 				));
 			}
+			if let Some(agent) = &seat.agent {
+				if seat.kind != SeatKind::Node || seat.is_open() {
+					out.push(Violation::new(
+						Rule::Form,
+						"node_agent_not_applicable",
+						format!("{path}/agent"),
+						"Name a remote Agent only on a Node seat with a Node address.",
+					));
+				} else if agent.trim().is_empty()
+					|| crate::registry::EntityRef::parse_short(agent).is_none()
+				{
+					out.push(Violation::new(
+						Rule::Form,
+						"invalid_agent_reference",
+						format!("{path}/agent"),
+						"Name an Agent, optionally with @version.",
+					));
+				}
+			}
 			description(seat, &path, out);
 			if seat
 				.instruction

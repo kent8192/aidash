@@ -12,7 +12,7 @@ Registry versions are immutable: changed bytes for an existing `id@version` are 
 
 - **The running build owns its system declarations.** At startup a stored system declaration whose bytes differ from the build's is overwritten with the build's bytes, and a `tracing::warn!` names `id@version`. A rollback overwrites the row back the same way.
 - **Reads stop comparing.** Each server returns its own build's declaration. During a rolling deploy, old and new Pods each serve their own text. The stored row must still exist. New Runs pin the local declaration and its digest, even when another Pod has updated the row. A Catalog Approval does not change which bytes the server returns.
-- **Historical declarations.** Startup repairs an existing `aidash.agent_discover@1.1.0` for pinned Bindings. It leaves that version absent in a fresh Registry.
+- **Historical declarations.** Startup installs and repairs `aidash.agent_discover` versions 1.1.0, 1.2.0 and 1.3.0 so that exact Bindings remain available on fresh and upgraded Registries (#1471).
 - **Only system declarations.** Seeding is the only writer that may replace bytes. A writer that serves Tenant registration keeps refusing, so Tenant Registry entries stay immutable per version.
 - **The hand-written `aidash.file_read@1.2.0` exception is removed.** The build declares one `1.2.0` variant, and it replaces any other.
 

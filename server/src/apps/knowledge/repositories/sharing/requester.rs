@@ -59,19 +59,26 @@ pub(crate) async fn may_read(
 		Err(error) => return Err(error),
 	};
 	let requester: Option<String> = native::query_scalar(
-		&Query::select()
-			.column(("authorization_threads", "owner_subject"))
-			.from(Alias::new("authorization_threads"))
-			.inner_join(
-				Alias::new("threads"),
-				Expr::col(("threads", "id")).equals(("authorization_threads", "thread_id")),
-			)
-			.and_where(Expr::col(("threads", "id")).eq(Expr::value(reader)))
-			.and_where(Expr::col(("authorization_threads", "tenant")).eq(tenant.as_str()))
-			.and_where(Expr::col(("threads", "tenant")).eq(tenant.as_str()))
-			.and_where(Expr::col(("threads", "deleted_at")).is_null())
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+		&crate::database::gateway_locks::select(
+			tx,
+			Query::select()
+				.column(("authorization_threads", "owner_subject"))
+				.from(Alias::new("authorization_threads"))
+				.inner_join(
+					Alias::new("threads"),
+					Expr::col(("threads", "id")).equals(("authorization_threads", "thread_id")),
+				)
+				.and_where(Expr::col(("threads", "id")).eq(Expr::value(reader)))
+				.and_where(Expr::col(("authorization_threads", "tenant")).eq(tenant.as_str()))
+				.and_where(Expr::col(("threads", "tenant")).eq(tenant.as_str()))
+				.and_where(Expr::col(("threads", "deleted_at")).is_null())
+				.to_owned(),
+			LockType::Share,
+			"public.aidash_lock_requester(?)",
+			vec![Expr::value(reader).into()],
+		)
+		.await?
+		.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut **tx)
 	.await?;
@@ -83,18 +90,25 @@ pub(crate) async fn may_read(
 		Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
 		Err(error) => return Err(error),
 	}
-	let Some(owner) = locked_thread_owner(&mut **tx, tenant, source.thread, &subject).await? else {
+	let Some(owner) = locked_thread_owner(tx, tenant, source.thread, &subject).await? else {
 		return Ok(false);
 	};
 	let node: Option<String> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("node"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(source.thread)))
-			.and_where(Expr::col("tenant").eq(tenant.as_str()))
-			.and_where(Expr::col("deleted_at").is_null())
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+		&crate::database::gateway_locks::select(
+			tx,
+			Query::select()
+				.column(Alias::new("node"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").eq(Expr::value(source.thread)))
+				.and_where(Expr::col("tenant").eq(tenant.as_str()))
+				.and_where(Expr::col("deleted_at").is_null())
+				.to_owned(),
+			LockType::Share,
+			"public.aidash_lock_source_thread(?)",
+			vec![Expr::value(source.thread).into()],
+		)
+		.await?
+		.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut **tx)
 	.await?;

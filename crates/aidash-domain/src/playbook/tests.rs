@@ -542,6 +542,51 @@ fn a_person_or_node_recommendation_is_its_subject_or_address() {
 }
 
 #[test]
+fn a_saved_node_selection_round_trips_through_a_playbook() {
+	for agent in [None, Some("reviewer"), Some("reviewer@1.2.3")] {
+		let mut member = json!({
+			"id": "worker",
+			"node": "aidash://peer/brave-otter-k3m9q2xa",
+			"why": "The peer Node checks the work."
+		});
+		if let Some(agent) = agent {
+			member["agent"] = json!(agent);
+		}
+		let topology = serde_json::from_value(solo(member.clone())).unwrap();
+		let saved = serde_json::to_value(Playbook::from_topology(&topology, "Review.")).unwrap();
+		let seat = &saved["tasks"][0]["topology"]["participants"][0];
+		assert_eq!(seat["ref"], member["node"]);
+		assert_eq!(seat.get("agent"), member.get("agent"));
+		let restored = decode(&saved);
+		assert!(
+			restored.violations().is_empty(),
+			"{:?}",
+			restored.violations()
+		);
+		let applied = serde_json::to_value(restored.single_topology().unwrap()).unwrap();
+		assert_eq!(applied["participants"][0], member);
+	}
+}
+
+#[test]
+fn a_named_remote_agent_requires_a_filled_node_seat_and_a_valid_reference() {
+	let mut value = one_task();
+	value["tasks"][0]["topology"]["participants"][0]["agent"] = json!("reviewer");
+	let path = "/tasks/main/topology/participants/worker/agent";
+	has(
+		&errors(&value),
+		Rule::Form,
+		"node_agent_not_applicable",
+		path,
+	);
+	let seat = &mut value["tasks"][0]["topology"]["participants"][0];
+	seat["kind"] = json!("node");
+	seat["ref"] = json!("aidash://peer/brave-otter-k3m9q2xa");
+	seat["agent"] = json!("reviewer@");
+	has(&errors(&value), Rule::Form, "invalid_agent_reference", path);
+}
+
+#[test]
 fn a_duplicate_seat_id_is_reported_at_the_seat() {
 	let mut value = one_task();
 	value["tasks"][0]["topology"] = json!({

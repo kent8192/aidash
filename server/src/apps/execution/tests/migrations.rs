@@ -2,6 +2,12 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "support/deployment.rs"]
 mod deployment;
+#[path = "gateway_row_locks.rs"]
+mod gateway_row_locks;
+#[path = "support/moved_channel.rs"]
+mod moved_channel;
+#[path = "support/settings.rs"]
+mod settings;
 use aidash_server::apps::workspaces::models::Thread;
 use deployment::{deployment_command, deployment_command_excluding};
 use reinhardt::db::backends::DatabaseConnection as BackendConnection;
@@ -18,7 +24,7 @@ use reinhardt::test::fixtures::temp_dir;
 #[path = "support/postgres.rs"]
 mod postgres;
 use postgres::postgres_container;
-use reinhardt::test::testcontainers::{ContainerAsync, GenericImage};
+
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -27,7 +33,6 @@ use std::{
 	fs::File,
 	path::PathBuf,
 	process::Stdio,
-	sync::Arc,
 	time::Duration,
 };
 use tempfile::TempDir;
@@ -208,6 +213,9 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0096_external_agent_findings_requirements"),
 	("workspaces", "0097_playbooks"),
 	("workspaces", "0098_duty_playbook_halt"),
+	("workspaces", "0136_webhook_secret_version"),
+	("workspaces", "0137_merge_webhook_secrets_and_findings"),
+	("workspaces", "0138_webhook_secret_deletions"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -278,6 +286,19 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0253_inference_attempt_throttle"),
 	("execution", "0254_task_pod_reservation"),
 	("execution", "0255_task_capacity_wait_kind"),
+	("execution", "0256_subnode_journal"),
+	("execution", "0274_execution_cell_keys"),
+	("execution", "0275_merge_subnode_journal_and_cells"),
+	("execution", "0284_workload_egress_credentials"),
+	("execution", "0285_gateway_row_locks"),
+	("execution", "0286_merge_collaboration_execution_heads"),
+	("execution", "0287_subnode_journal_index_state"),
+	("execution", "0288_subnode_journal_primary_key_state"),
+	("execution", "0289_journal_and_egress_constraint_state"),
+	("execution", "0290_remote_preview_read_locks"),
+	("execution", "0291_journal_tenant_roots"),
+	("execution", "0292_egress_service_version"),
+	("execution", "0293_egress_attachment_deadline"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -414,6 +435,9 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0096_external_agent_findings_requirements"),
 	("workspaces", "0097_playbooks"),
 	("workspaces", "0098_duty_playbook_halt"),
+	("workspaces", "0136_webhook_secret_version"),
+	("workspaces", "0137_merge_webhook_secrets_and_findings"),
+	("workspaces", "0138_webhook_secret_deletions"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -484,6 +508,19 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0253_inference_attempt_throttle"),
 	("execution", "0254_task_pod_reservation"),
 	("execution", "0255_task_capacity_wait_kind"),
+	("execution", "0256_subnode_journal"),
+	("execution", "0274_execution_cell_keys"),
+	("execution", "0275_merge_subnode_journal_and_cells"),
+	("execution", "0284_workload_egress_credentials"),
+	("execution", "0285_gateway_row_locks"),
+	("execution", "0286_merge_collaboration_execution_heads"),
+	("execution", "0287_subnode_journal_index_state"),
+	("execution", "0288_subnode_journal_primary_key_state"),
+	("execution", "0289_journal_and_egress_constraint_state"),
+	("execution", "0290_remote_preview_read_locks"),
+	("execution", "0291_journal_tenant_roots"),
+	("execution", "0292_egress_service_version"),
+	("execution", "0293_egress_attachment_deadline"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -548,6 +585,14 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0133_disabled_preinstalled_tools"),
 	("identity", "0134_task_pod_capacity"),
 	("identity", "0135_topology_max_rounds"),
+	("identity", "0156_cell_directory"),
+	("identity", "0157_cell_names"),
+	("identity", "0176_deployment_administrator_tokens"),
+	("identity", "0177_merge_cells_and_administrator_tokens"),
+	("identity", "0146_run_only_discovery_reads"),
+	("identity", "0178_merge_discovery_reads"),
+	("identity", "0179_cell_node_copies"),
+	("identity", "0180_cell_generation"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -573,6 +618,9 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0096_external_agent_findings_requirements"),
 	("workspaces", "0097_playbooks"),
 	("workspaces", "0098_duty_playbook_halt"),
+	("workspaces", "0136_webhook_secret_version"),
+	("workspaces", "0137_merge_webhook_secrets_and_findings"),
+	("workspaces", "0138_webhook_secret_deletions"),
 	("workspaces", "0074_task_outcome"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
@@ -637,6 +685,9 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0096_external_agent_findings_requirements"),
 	("workspaces", "0097_playbooks"),
 	("workspaces", "0098_duty_playbook_halt"),
+	("workspaces", "0136_webhook_secret_version"),
+	("workspaces", "0137_merge_webhook_secrets_and_findings"),
+	("workspaces", "0138_webhook_secret_deletions"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
@@ -676,6 +727,19 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0253_inference_attempt_throttle"),
 	("execution", "0254_task_pod_reservation"),
 	("execution", "0255_task_capacity_wait_kind"),
+	("execution", "0256_subnode_journal"),
+	("execution", "0274_execution_cell_keys"),
+	("execution", "0275_merge_subnode_journal_and_cells"),
+	("execution", "0284_workload_egress_credentials"),
+	("execution", "0285_gateway_row_locks"),
+	("execution", "0286_merge_collaboration_execution_heads"),
+	("execution", "0287_subnode_journal_index_state"),
+	("execution", "0288_subnode_journal_primary_key_state"),
+	("execution", "0289_journal_and_egress_constraint_state"),
+	("execution", "0290_remote_preview_read_locks"),
+	("execution", "0291_journal_tenant_roots"),
+	("execution", "0292_egress_service_version"),
+	("execution", "0293_egress_attachment_deadline"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -845,13 +909,13 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0123_playbook_draft_tool"]);
-	assert_eq!(head("identity"), ["0135_topology_max_rounds"]);
-	assert_eq!(head("execution"), ["0255_task_capacity_wait_kind"]);
+	assert_eq!(head("identity"), ["0180_cell_generation"]);
+	assert_eq!(head("execution"), ["0293_egress_attachment_deadline"]);
 	assert_eq!(
 		head("knowledge"),
 		["0073_merge_topology_and_memory_learning"]
 	);
-	assert_eq!(head("workspaces"), ["0098_duty_playbook_halt"]);
+	assert_eq!(head("workspaces"), ["0138_webhook_secret_deletions"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
@@ -863,7 +927,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		168
+		171
 	);
 	let tables = migrations
 		.iter()
@@ -1024,16 +1088,61 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	}
 }
 
+#[rstest]
+#[case::fresh(false)]
+#[case::upgrade(true)]
+#[tokio::test]
+async fn journal_references_both_tenant_and_thread(
+	#[case] upgrade: bool,
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	if upgrade {
+		fixture
+			.migrate_excluding(&[("execution", "0291_journal_tenant_roots")])
+			.await;
+	}
+	fixture.migrate().await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	for table in [
+		"subnode_journal_events",
+		"subnode_journal_items",
+		"subnode_journal_participants",
+	] {
+		let query = Query::select()
+			.expr(Expr::cust("pg_get_constraintdef(oid)"))
+			.from("pg_constraint")
+			.and_where(Expr::col("conrelid").eq(Expr::cust("to_regclass($1)")))
+			.and_where(Expr::col("contype").eq("f"))
+			.and_where(Expr::col("convalidated"))
+			.to_string(PostgresQueryBuilder);
+		let keys: Vec<String> = sqlx::query_scalar(&query)
+			.bind(table)
+			.fetch_all(&pool)
+			.await
+			.unwrap();
+		for expected in [
+			"FOREIGN KEY (tenant) REFERENCES tenants(name)",
+			"FOREIGN KEY (tenant, subnode) REFERENCES threads(tenant, id)",
+		] {
+			assert!(
+				keys.iter().any(|key| key.starts_with(expected)),
+				"{table} {keys:?}"
+			);
+		}
+	}
+}
+
 struct MigrationFixture {
 	connection: BackendConnection,
 	url: String,
 	directory: TempDir,
-	_container: ContainerAsync<GenericImage>,
+	_container: postgres::CertifiedPostgres,
 }
 
 #[fixture]
 async fn fresh_database(
-	#[future] postgres_container: (ContainerAsync<GenericImage>, Arc<PgPool>, u16, String),
+	#[future] postgres_container: postgres::PostgresInstance,
 	temp_dir: TempDir,
 ) -> MigrationFixture {
 	let (container, pool, _, url) = postgres_container.await;
@@ -1046,6 +1155,928 @@ async fn fresh_database(
 		directory: temp_dir,
 		_container: container,
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell(
+	#[future] fresh_database: MigrationFixture,
+	#[future]
+	#[from(fresh_database)]
+	second: MigrationFixture,
+) {
+	let first = fresh_database.await;
+	let second = second.await;
+	let directory = first.directory.path();
+	let first_db =
+		postgres::prepare_database(&first.url, "cell_test", postgres::PgroongaRecovery::Off).await;
+	let second_db =
+		postgres::prepare_database(&second.url, "cell_test", postgres::PgroongaRecovery::Off).await;
+	let mut migrate = deployment_command(&first_db.owner_url, directory);
+	let cell_settings = moved_channel::second_cell_settings(&second_db.owner_url);
+	std::fs::write(directory.join("settings/container.toml"), cell_settings).unwrap();
+	let migrated = migrate.arg("migrate").output().await.unwrap();
+	assert!(
+		migrated.status.success(),
+		"{}",
+		String::from_utf8_lossy(&migrated.stderr)
+	);
+	for db in [&first_db, &second_db] {
+		let pool = PgPool::connect(&db.owner_url).await.unwrap();
+		let count: i64 = sqlx::query_scalar("SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='node_names' AND column_name='cell'")
+			.fetch_one(&pool).await.unwrap();
+		assert_eq!(count, 1);
+	}
+
+	let pool = PgPool::connect(&second_db.owner_url).await.unwrap();
+	let source_pool = PgPool::connect(&first_db.owner_url).await.unwrap();
+	let node = aidash_domain::nodes::NodeName::derived("cell-probe").to_string();
+	for db in [&pool, &source_pool] {
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(db)
+			.await
+			.unwrap();
+		sqlx::query("INSERT INTO tenants (name,label,created_at,created_by_kind) VALUES ('acme', 'Acme',now(),'deployment_administrator') ON CONFLICT DO NOTHING")
+			.execute(&mut *tx).await.unwrap();
+		sqlx::query("INSERT INTO node_names (name,tenant,created_at) VALUES ($1,'acme',now())")
+			.bind(&node)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&source_pool)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO authorization_bundles (tenant,revision,document) VALUES ('acme',1,$1) ON CONFLICT DO NOTHING")
+		.bind(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"},"local-reader":{"kind":"agent","node":node}},
+            "policies":[{"id":"read-and-post","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO nodes(name,tenant,label,is_default,created_at,created_by_kind) VALUES ($1,'acme','Source',false,now(),'deployment_administrator')")
+		.bind(&node).execute(&mut *tx).await.unwrap();
+	let register = Query::insert()
+		.into_table(Alias::new("cell_directory_cells"))
+		.columns([Alias::new("name")])
+		.values_panic(["second".to_owned()])
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&register).execute(&mut *tx).await.unwrap();
+	let space = Uuid::new_v4();
+	sqlx::query("INSERT INTO scratch_spaces(id,tenant,node,name,creator,state,is_default,created_at,last_used_at) VALUES ($1,'acme',$2,'Node Scratch Space','','active',true,now(),now())")
+		.bind(space).bind(&node).execute(&mut *tx).await.unwrap();
+	let thread = Uuid::new_v4();
+	sqlx::query("INSERT INTO threads(id,tenant,node,scratch_space_id,title,created_by,created_at,revision) VALUES ($1,'acme',$2,$3,'Cell copy','alice',now(),0)")
+		.bind(thread).bind(&node).bind(space).execute(&mut *tx).await.unwrap();
+	// A separate Thread has no terminal Run for the composer to resume.
+	let chat = Uuid::new_v4();
+	let create = Query::insert()
+		.into_table(Alias::new("threads"))
+		.columns([
+			"id",
+			"tenant",
+			"node",
+			"scratch_space_id",
+			"title",
+			"created_by",
+			"created_at",
+			"revision",
+		])
+		.values_expr(
+			[
+				Expr::value(chat),
+				Expr::value("acme"),
+				Expr::value(node.as_str()),
+				Expr::value(space),
+				Expr::value("Moved chat"),
+				Expr::value("alice"),
+				Expr::cust("now()"),
+				Expr::value(0_i64),
+			]
+			.map(Into::into)
+			.to_vec(),
+		)
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&create).execute(&mut *tx).await.unwrap();
+	let task = Uuid::new_v4();
+	let run = Uuid::new_v4();
+	let bank = Uuid::new_v4();
+	let unit = Uuid::new_v4();
+	let pending = aidash_domain::run_state::encode(
+		&aidash_domain::run_state::RunState::Completed(aidash_domain::run_state::TerminalState {}),
+		&aidash_domain::run_state::RecoveryState::default(),
+	)
+	.unwrap();
+	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Finished','Cell probe','COMPLETED',1,'alice')")
+		.bind(task).bind(thread).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'fixture','1.0.0','COMPLETED',$6,1)")
+		.bind(run).bind(task).bind(thread).bind(&node).bind(format!("aidash://manage-fixture/{node}")).bind(pending).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO thread_queue_limits (tenant,thread_id,queue,max_concurrency,why_limit,revision,updated_by,updated_at) VALUES ('acme',$1,'big',2,'Renderer quota',1,'alice',now())")
+		.bind(thread).execute(&mut *tx).await.unwrap();
+	// Cross the page boundary with identical first and second PK components.
+	let mut queues = Query::insert();
+	queues
+		.into_table(Alias::new("thread_queue_limits"))
+		.columns(
+			[
+				"tenant",
+				"thread_id",
+				"queue",
+				"max_concurrency",
+				"why_limit",
+				"revision",
+				"updated_by",
+				"updated_at",
+			]
+			.map(Alias::new),
+		);
+	for index in 0..64 {
+		queues
+			.values_expr(
+				[
+					Expr::value("acme"),
+					Expr::value(thread),
+					Expr::value(format!("queue-{index:02}")),
+					Expr::value(1_i64),
+					Expr::value("Pagination"),
+					Expr::value(1_i64),
+					Expr::value("alice"),
+					Expr::cust("now()"),
+				]
+				.map(Into::into)
+				.to_vec(),
+			)
+			.unwrap();
+	}
+	sqlx::query(&queues.to_string(PostgresQueryBuilder))
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO memory_banks (id,home,tenant,thread_id,revision) VALUES ($1,'aidash://manage-fixture','acme',$2,1)")
+		.bind(bank).bind(thread).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO memory_units (id,tenant,bank_id,revision,text,kind,learning,verification,entities,evidence,links,learned_at,updated_at,deleted,stale) VALUES ($1,'acme',$2,1,'cellverification','world','fact','supported','[]','[]','[]',now(),now(),false,false)")
+		.bind(unit).bind(bank).execute(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+
+	let mut settings = settings::settings_for(&first_db.server_url);
+	settings.deployment.id = "aidash://manage-fixture".into();
+	settings.core.databases.insert(
+		"cell_second".into(),
+		settings::settings_for(&second_db.server_url).core.databases["default"].clone(),
+	);
+	let context = std::sync::Arc::new(reinhardt::test::fixtures::injection_context::default());
+	let mut runtime = aidash_server::bootstrap::initialize(
+		&context,
+		&settings,
+		BackendConnection::connect_postgres_with_pool_size(&first_db.server_url, Some(8))
+			.await
+			.unwrap(),
+	)
+	.await
+	.unwrap();
+	// The Cells share the API's blob store, isolated from other deployments.
+	let mut profile = (*runtime.store.capabilities.0).clone();
+	profile.storage = directory.join("blobs");
+	profile.blob_storage = Default::default();
+	runtime.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	context.set_singleton(runtime.clone());
+	let auth = aidash_server::authorization::Authorization {
+		pool: runtime.store.pool.clone(),
+	};
+	let alice = auth
+		.issue_credential("acme", "alice", 3600, "operator")
+		.await
+		.unwrap();
+	let bob = auth
+		.issue_credential("acme", "bob", 3600, "operator")
+		.await
+		.unwrap();
+	let reader = auth
+		.issue_credential("acme", "local-reader", 2 * 86400, "operator")
+		.await
+		.unwrap();
+	let api = reinhardt::test::fixtures::server::test_server_guard(
+		aidash_server::routes()
+			.with_di_context(context.clone())
+			.into_server(),
+	)
+	.await;
+	let admin = moved_channel::administrator(&runtime, &context, &api.url).await;
+	let base = format!("{}/api/threads/{chat}", api.url.trim_end_matches('/'));
+	let client = reqwest::Client::new();
+	let post = |content: &str| {
+		client
+			.post(format!("{base}/channel-messages"))
+			.bearer_auth(&alice.token)
+			.json(&json!({"content":content, "idempotency_key":Uuid::new_v4()}))
+	};
+	let history = |token: &str| {
+		client
+			.get(format!("{base}/message-history"))
+			.bearer_auth(token)
+	};
+	let before = post("before cutover")
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap()
+		.json::<serde_json::Value>()
+		.await
+		.unwrap()["message"]["id"]
+		.clone();
+	assert!(before.is_string());
+
+	let command = |action: &str| {
+		let mut cmd = deployment_command(&first_db.owner_url, directory);
+		cmd.args([
+			action, "--tenant", "acme", "--node", &node, "--source", "default", "--target",
+			"second",
+		]);
+		if matches!(action, "stage-node-copy" | "move-node") {
+			cmd.arg("--writers-fenced");
+		}
+		cmd
+	};
+	for action in ["stage-node-copy", "stage-node-copy", "check-node-copy"] {
+		let output = command(action).output().await.unwrap();
+		assert!(
+			output.status.success(),
+			"{}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+		let report: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+			.unwrap()
+			.lines()
+			.filter_map(|line| serde_json::from_str(line).ok())
+			.collect();
+		for table in [
+			"threads",
+			"tasks",
+			"task_executions",
+			"thread_queue_limits",
+			"memory_units",
+		] {
+			let entry = report.iter().find(|entry| entry["table"] == table).unwrap();
+			assert_eq!(
+				entry["source"]["rows"],
+				match table {
+					"thread_queue_limits" => 65,
+					"threads" => 2,
+					_ => 1,
+				},
+				"{table}"
+			);
+			assert_eq!(entry["source"], entry["target"], "{table}");
+		}
+	}
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL enable_seqscan = off")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let search = "SELECT id FROM memory_units WHERE text &@ 'cellverification'";
+	let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {search}"))
+		.fetch_all(&mut *tx)
+		.await
+		.unwrap();
+	assert!(
+		plan.iter()
+			.any(|line| line.contains("memory_units_full_text")),
+		"{plan:?}"
+	);
+	let found: Vec<Uuid> = sqlx::query_scalar(search)
+		.fetch_all(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(found, [unit]);
+	let placement: (String, Uuid) =
+		sqlx::query_as("SELECT node, card_id FROM task_executions WHERE id=$1")
+			.bind(run)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+	assert_eq!(placement, (node.clone(), thread));
+	let update = Query::update()
+		.table(Alias::new("threads"))
+		.value("title", "changed")
+		.and_where(Expr::col("id").eq(Expr::value(thread)))
+		.to_string(PostgresQueryBuilder);
+	// A staged destination cannot accept a local writer.
+	let error = sqlx::query(&update).execute(&mut *tx).await.unwrap_err();
+	assert_eq!(
+		error.as_database_error().unwrap().code().as_deref(),
+		Some("55000")
+	);
+	tx.rollback().await.unwrap();
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&source_pool)
+		.await
+		.unwrap();
+	let changed = sqlx::query("UPDATE threads SET title='changed' WHERE id=$1")
+		.bind(thread)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(changed.rows_affected(), 1);
+	// The final snapshot must also remove a whole table of staged rows.
+	let drop_queues = Query::delete()
+		.from_table(Alias::new("thread_queue_limits"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+		.to_string(PostgresQueryBuilder);
+	assert_eq!(
+		sqlx::query(&drop_queues)
+			.execute(&mut *tx)
+			.await
+			.unwrap()
+			.rows_affected(),
+		65
+	);
+	tx.commit().await.unwrap();
+	let check = command("check-node-copy").output().await.unwrap();
+	assert!(!check.status.success());
+	assert!(String::from_utf8_lossy(&check.stderr).contains("Node copy differs"));
+	// Stop exactly at the Directory commit, after both durable fences.
+	// PostgreSQL trigger DDL has no Reinhardt schema operation.
+	for ddl in [
+		"CREATE FUNCTION interrupt_switch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'interrupt switch'; END $$",
+		"CREATE TRIGGER interrupt_switch BEFORE UPDATE OF cell ON node_names FOR EACH ROW EXECUTE FUNCTION interrupt_switch()",
+	] {
+		sqlx::query(ddl).execute(&source_pool).await.unwrap();
+	}
+	let interrupted = command("move-node").output().await.unwrap();
+	assert!(!interrupted.status.success());
+	let stderr = String::from_utf8_lossy(&interrupted.stderr);
+	assert!(stderr.contains("interrupt switch"), "{stderr}");
+	let locate = Query::select()
+		.column(Alias::new("cell"))
+		.from(Alias::new("node_names"))
+		.and_where(Expr::col("name").eq(node.clone()))
+		.to_string(PostgresQueryBuilder);
+	assert_eq!(
+		sqlx::query_scalar::<_, String>(&locate)
+			.fetch_one(&source_pool)
+			.await
+			.unwrap(),
+		"default"
+	);
+	for db in [&source_pool, &pool] {
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(db)
+			.await
+			.unwrap();
+		let error = sqlx::query(&update).execute(&mut *tx).await.unwrap_err();
+		assert_eq!(
+			error.as_database_error().unwrap().code().as_deref(),
+			Some("55000")
+		);
+		tx.rollback().await.unwrap();
+	}
+	sqlx::query("DROP TRIGGER interrupt_switch ON node_names")
+		.execute(&source_pool)
+		.await
+		.unwrap();
+	// Crash after the Directory commit, before the destination can serve.
+	// Reinhardt cannot express a PostgreSQL row trigger that injects a fault.
+	let interrupt_activation = async |db: &PgPool| {
+		for ddl in [
+			"CREATE FUNCTION interrupt_activation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'interrupt activation'; END $$",
+			"CREATE TRIGGER interrupt_activation BEFORE UPDATE OF phase ON cell_node_copies FOR EACH ROW WHEN (NEW.phase = 'active') EXECUTE FUNCTION interrupt_activation()",
+		] {
+			sqlx::query(ddl).execute(db).await.unwrap();
+		}
+	};
+	interrupt_activation(&pool).await;
+	let crashed = command("move-node").output().await.unwrap();
+	assert!(!crashed.status.success());
+	let stderr = String::from_utf8_lossy(&crashed.stderr);
+	assert!(stderr.contains("interrupt activation"), "{stderr}");
+	assert_eq!(
+		sqlx::query_scalar::<_, String>(&locate)
+			.fetch_one(&source_pool)
+			.await
+			.unwrap(),
+		"second"
+	);
+	for db in [&source_pool, &pool] {
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(db)
+			.await
+			.unwrap();
+		let error = sqlx::query(&update).execute(&mut *tx).await.unwrap_err();
+		assert_eq!(
+			error.as_database_error().unwrap().code().as_deref(),
+			Some("55000")
+		);
+		tx.rollback().await.unwrap();
+	}
+	sqlx::query("DROP TRIGGER interrupt_activation ON cell_node_copies")
+		.execute(&pool)
+		.await
+		.unwrap();
+	for action in ["move-node", "check-node-copy", "move-node"] {
+		let result = command(action).output().await.unwrap();
+		assert!(
+			result.status.success(),
+			"{}",
+			String::from_utf8_lossy(&result.stderr)
+		);
+	}
+	assert_eq!(
+		sqlx::query_scalar::<_, String>(&locate)
+			.fetch_one(&source_pool)
+			.await
+			.unwrap(),
+		"second"
+	);
+	let read = Query::select()
+		.column(Alias::new("title"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(thread)))
+		.to_string(PostgresQueryBuilder);
+	let allowed = Query::select()
+		.expr(Expr::cust_with_values(
+			"public.aidash_node_writable(?, ?)",
+			[Expr::value("acme"), Expr::value(node.clone())],
+		))
+		.to_string(PostgresQueryBuilder);
+	// A live copy of the first credential remains on the fenced source.
+	// The second credential must only exist on the destination.
+	let (issued, token) = moved_channel::issue(&admin, &source_pool).await;
+	for bearer in [&reader.token, &token] {
+		history(bearer)
+			.send()
+			.await
+			.unwrap()
+			.error_for_status()
+			.unwrap();
+	}
+	// Shortening must include destination-only credentials and skip the
+	// original, long-lived copy protected by the source write fence.
+	let expired = moved_channel::shorten_at_destination(&admin, &source_pool, &pool).await;
+	let rejection = history(&expired).send().await.unwrap();
+	assert_eq!(rejection.status(), 401);
+	assert_eq!(
+		rejection.json::<serde_json::Value>().await.unwrap()["reason"],
+		"expired"
+	);
+	history(&reader.token)
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap();
+	moved_channel::revoke(&admin, reader.credential.id).await;
+	assert_eq!(
+		history(&reader.token)
+			.send()
+			.await
+			.unwrap()
+			.status()
+			.as_u16(),
+		401
+	);
+	moved_channel::assert_active(&admin, issued, reader.credential.id).await;
+	let renewal = command("move-node").output().await.unwrap();
+	assert!(
+		renewal.status.success(),
+		"{}",
+		String::from_utf8_lossy(&renewal.stderr)
+	);
+	let host_token =
+		moved_channel::host_issue(&first_db.server_url, &second_db.server_url, &source_pool).await;
+	history(&host_token)
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap();
+	// TUS lives at home. Its authorized consumer is now on the second Cell.
+	let file = moved_channel::Attachment {
+		client: &client,
+		url: api.url.trim_end_matches('/'),
+		chat,
+		upload: moved_channel::upload(&api.url, &alice.token).await,
+		token: &alice.token,
+	};
+	let renewed = command("move-node").output().await.unwrap();
+	assert!(
+		renewed.status.success(),
+		"{}",
+		String::from_utf8_lossy(&renewed.stderr)
+	);
+	let attachment = file.publish(&bob.token, thread).await;
+	file.verify(&pool, attachment).await;
+	// A destination-only credential must authorize the entire TUS exchange
+	// on the original database, including replay of the attachment claim.
+	let node_file = moved_channel::Attachment {
+		client: &client,
+		url: api.url.trim_end_matches('/'),
+		chat,
+		upload: moved_channel::upload(&api.url, &token).await,
+		token: &token,
+	};
+	let renewal = command("move-node").output().await.unwrap();
+	assert!(
+		renewal.status.success(),
+		"{}",
+		String::from_utf8_lossy(&renewal.stderr)
+	);
+	let node_attachment = node_file.publish(&alice.token, thread).await;
+	assert_ne!(attachment, node_attachment);
+	node_file.verify(&pool, node_attachment).await;
+	let fresh = command("move-node").output().await.unwrap();
+	assert!(
+		fresh.status.success(),
+		"{}",
+		String::from_utf8_lossy(&fresh.stderr)
+	);
+	let after = post("after cutover")
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap()
+		.json::<serde_json::Value>()
+		.await
+		.unwrap()["message"]["id"]
+		.clone();
+	assert!(after.is_string());
+	assert_ne!(after, before);
+	let page = history(&alice.token)
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap()
+		.json::<serde_json::Value>()
+		.await
+		.unwrap();
+	for expected in [&before, &after] {
+		assert!(
+			page["messages"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|entry| &entry["message"]["id"] == expected),
+			"{page}"
+		);
+	}
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let copied_queue = Query::select()
+		.column(Alias::new("queue"))
+		.from(Alias::new("thread_queue_limits"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+		.limit(1)
+		.to_string(PostgresQueryBuilder);
+	assert!(
+		sqlx::query(&copied_queue)
+			.fetch_optional(&mut *tx)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert!(
+		sqlx::query_scalar::<_, bool>(&allowed)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap()
+	);
+	tokio::time::sleep(std::time::Duration::from_millis(5100)).await;
+	assert_eq!(
+		sqlx::query_scalar::<_, String>(&read)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap(),
+		"changed"
+	);
+	assert!(
+		!sqlx::query_scalar::<_, bool>(&allowed)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap()
+	);
+	let error = sqlx::query(&update).execute(&mut *tx).await.unwrap_err();
+	assert_eq!(
+		error.as_database_error().unwrap().code().as_deref(),
+		Some("55000")
+	);
+	tx.rollback().await.unwrap();
+	// Keep the Directory live while home is unavailable. A Node credential
+	// can be checked against the active copy. A home-only user cannot.
+	let offline = Query::insert()
+		.into_table(Alias::new("cell_directory_cells"))
+		.columns([Alias::new("name")])
+		.values_panic(["offline"])
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&offline).execute(&source_pool).await.unwrap();
+	let set_home = async |cell: &str| {
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&source_pool)
+			.await
+			.unwrap();
+		let query = Query::update()
+			.table(Alias::new("tenants"))
+			.value("home_cell", cell.to_owned())
+			.and_where(Expr::col("name").eq("acme"))
+			.to_string(PostgresQueryBuilder);
+		assert_eq!(
+			sqlx::query(&query)
+				.execute(&mut *tx)
+				.await
+				.unwrap()
+				.rows_affected(),
+			1
+		);
+		tx.commit().await.unwrap();
+	};
+	set_home("offline").await;
+	assert_eq!(
+		history(&reader.token)
+			.send()
+			.await
+			.unwrap()
+			.status()
+			.as_u16(),
+		401
+	);
+	let page = history(&token)
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap()
+		.json::<serde_json::Value>()
+		.await
+		.unwrap();
+	assert!(
+		page["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|entry| entry["message"]["id"] == after),
+		"{page}"
+	);
+	assert_eq!(
+		history(&alice.token)
+			.send()
+			.await
+			.unwrap()
+			.status()
+			.as_u16(),
+		503
+	);
+	assert_eq!(
+		post("blocked during outage")
+			.send()
+			.await
+			.unwrap()
+			.status()
+			.as_u16(),
+		503
+	);
+	set_home("default").await;
+	let instructions = Query::insert()
+		.into_table(Alias::new("tenant_instructions"))
+		.columns(["tenant", "text", "revision", "updated_at", "updated_by"].map(Alias::new))
+		.values_expr(
+			[
+				Expr::value("acme"),
+				Expr::value("Changed at home"),
+				Expr::value(1_i64),
+				Expr::cust("now()"),
+				Expr::value("alice"),
+			]
+			.map(Into::into)
+			.to_vec(),
+		)
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&source_pool)
+		.await
+		.unwrap();
+	sqlx::query(&instructions).execute(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	let resumed = command("move-node").output().await.unwrap();
+	assert!(
+		resumed.status.success(),
+		"{}",
+		String::from_utf8_lossy(&resumed.stderr)
+	);
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let mirror = Query::select()
+		.column(Alias::new("text"))
+		.from(Alias::new("tenant_instructions"))
+		.and_where(Expr::col("tenant").eq("acme"))
+		.to_string(PostgresQueryBuilder);
+	assert_eq!(
+		sqlx::query_scalar::<_, String>(&mirror)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap(),
+		"Changed at home"
+	);
+	assert_eq!(
+		sqlx::query(&update)
+			.execute(&mut *tx)
+			.await
+			.unwrap()
+			.rows_affected(),
+		1
+	);
+	tx.commit().await.unwrap();
+	// This unrelated Cell has no configured endpoint and sorts before
+	// "second". The owner of the destination-only credential is still live.
+	let unrelated = Query::insert()
+		.into_table("node_names")
+		.columns(["name", "tenant", "created_at", "cell"])
+		.values_panic([
+			Expr::value(aidash_domain::nodes::NodeName::derived("unavailable").to_string()),
+			Expr::value("acme"),
+			Expr::value(chrono::Utc::now()),
+			Expr::value("offline"),
+		])
+		.to_string(PostgresQueryBuilder);
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&source_pool)
+		.await
+		.unwrap();
+	sqlx::query(&unrelated).execute(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	moved_channel::unavailable_owner_blocks_reduction(&admin).await;
+	moved_channel::revoke(&admin, issued).await;
+	node_file.revoked().await;
+	assert_eq!(history(&token).send().await.unwrap().status().as_u16(), 401);
+	// Return to the retired home, then replay both the current and stale requests.
+	let back = |action: &str| {
+		let mut cmd = deployment_command(&first_db.owner_url, directory);
+		cmd.args([
+			action,
+			"--tenant",
+			"acme",
+			"--node",
+			&node,
+			"--source",
+			"second",
+			"--target",
+			"default",
+			"--generation",
+			"1",
+			"--writers-fenced",
+		]);
+		cmd
+	};
+	interrupt_activation(&source_pool).await;
+	let staged = back("stage-node-copy").output().await.unwrap();
+	assert!(
+		staged.status.success(),
+		"{}",
+		String::from_utf8_lossy(&staged.stderr)
+	);
+	let interrupted = back("move-node").output().await.unwrap();
+	assert!(!interrupted.status.success());
+	let stderr = String::from_utf8_lossy(&interrupted.stderr);
+	assert!(stderr.contains("interrupt activation"), "{stderr}");
+	assert_eq!(
+		history(&alice.token)
+			.send()
+			.await
+			.unwrap()
+			.status()
+			.as_u16(),
+		503
+	);
+	sqlx::query("DROP TRIGGER interrupt_activation ON cell_node_copies")
+		.execute(&source_pool)
+		.await
+		.unwrap();
+	for _ in 0..2 {
+		let result = back("move-node").output().await.unwrap();
+		assert!(
+			result.status.success(),
+			"{}",
+			String::from_utf8_lossy(&result.stderr)
+		);
+	}
+	for stale in ["move-node", "stage-node-copy"] {
+		let result = command(stale).output().await.unwrap();
+		assert!(!result.status.success());
+		assert!(String::from_utf8_lossy(&result.stderr).contains("generation"));
+	}
+	assert_eq!(
+		sqlx::query_scalar::<_, String>(&locate)
+			.fetch_one(&source_pool)
+			.await
+			.unwrap(),
+		"default"
+	);
+	tokio::time::sleep(std::time::Duration::from_millis(5100)).await;
+	let page = history(&alice.token)
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap()
+		.json::<serde_json::Value>()
+		.await
+		.unwrap();
+	assert!(
+		page["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|entry| entry["message"]["id"] == after)
+	);
+	for bearer in [&reader.token, &token] {
+		assert_eq!(history(bearer).send().await.unwrap().status().as_u16(), 401);
+	}
+	file.verify(&source_pool, attachment).await;
+	history(&host_token)
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap();
+	post("back at home")
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap();
+	for (db, owned) in [(&source_pool, true), (&pool, false)] {
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(db)
+			.await
+			.unwrap();
+		assert_eq!(
+			sqlx::query_scalar::<_, bool>(&allowed)
+				.fetch_one(&mut *tx)
+				.await
+				.unwrap(),
+			owned
+		);
+		if owned {
+			assert_eq!(
+				sqlx::query(&update)
+					.execute(&mut *tx)
+					.await
+					.unwrap()
+					.rows_affected(),
+				1
+			);
+		}
+		tx.rollback().await.unwrap();
+	}
+	sqlx::query("INSERT INTO cell_directory_cells VALUES ('east-1')")
+		.execute(&pool)
+		.await
+		.unwrap();
+	for invalid in ["", "Upper", "a.b", "-east", "east-", &"a".repeat(64)] {
+		let error = sqlx::query("INSERT INTO cell_directory_cells VALUES ($1)")
+			.bind(invalid)
+			.execute(&pool)
+			.await
+			.unwrap_err();
+		assert_eq!(
+			error.as_database_error().unwrap().code().as_deref(),
+			Some("23514")
+		);
+	}
+	let rename = sqlx::query("UPDATE cell_directory_cells SET name='west-1' WHERE name='east-1'")
+		.execute(&pool)
+		.await
+		.unwrap_err();
+	assert_eq!(
+		rename.as_database_error().unwrap().code().as_deref(),
+		Some("23514")
+	);
+	let removed = sqlx::query(
+		"DELETE FROM reinhardt_migrations WHERE app='identity' AND name='0157_cell_names'",
+	)
+	.execute(&pool)
+	.await
+	.unwrap();
+	assert_eq!(removed.rows_affected(), 1);
+	let mut server = deployment_command(&first_db.owner_url, directory);
+	let log_path = directory.join("issuer-before-ready.log");
+	let diagnostics = std::fs::File::create(&log_path).unwrap();
+	let mut child = server
+		.arg("server")
+		.env("RUST_LOG", "warn")
+		.stdout(diagnostics.try_clone().unwrap())
+		.stderr(diagnostics)
+		.spawn()
+		.unwrap();
+	tokio::time::timeout(Duration::from_secs(60), async {
+		loop {
+			let log = std::fs::read_to_string(&log_path).unwrap();
+			assert!(child.try_wait().unwrap().is_none(), "issuer exited: {log}");
+			if log.contains("cell_second") && log.contains("1 migrations are not applied") {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.expect("issuer stays available while reporting the lagging Cell");
+	child.kill().await.unwrap();
 }
 
 #[rstest]
@@ -1144,14 +2175,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0256_policy_probe")
+		.get_migration("execution", "0294_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0255_task_capacity_wait_kind".to_owned()
+			"0293_egress_attachment_deadline".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -1267,6 +2298,9 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0096_external_agent_findings_requirements"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
+			("workspaces", "0136_webhook_secret_version"),
+			("workspaces", "0137_merge_webhook_secrets_and_findings"),
+			("workspaces", "0138_webhook_secret_deletions"),
 			("workspaces", "0074_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
@@ -1337,6 +2371,19 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0253_inference_attempt_throttle"),
 			("execution", "0254_task_pod_reservation"),
 			("execution", "0255_task_capacity_wait_kind"),
+			("execution", "0256_subnode_journal"),
+			("execution", "0274_execution_cell_keys"),
+			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
+			("execution", "0287_subnode_journal_index_state"),
+			("execution", "0288_subnode_journal_primary_key_state"),
+			("execution", "0289_journal_and_egress_constraint_state"),
+			("execution", "0290_remote_preview_read_locks"),
+			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
+			("execution", "0293_egress_attachment_deadline"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -1522,7 +2569,9 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		.stdin(Stdio::null());
 
 	// Act: save through the native repository against existing include_str! DDL.
-	let output = tokio::time::timeout(Duration::from_secs(35), command.output())
+	// The first CLI process can start cold and must parse the full migration history.
+	let generation_deadline = Duration::from_secs(90);
+	let output = tokio::time::timeout(generation_deadline, command.output())
 		.await
 		.expect("nonempty migration generation must complete")
 		.unwrap();
@@ -1561,7 +2610,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		generated.dependencies,
 		vec![(
 			"workspaces".to_owned(),
-			"0098_duty_playbook_halt".to_owned()
+			"0138_webhook_secret_deletions".to_owned()
 		)]
 	);
 	assert_eq!(generated.operations.len(), 1);
@@ -1602,7 +2651,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		])
 		.stdin(Stdio::null())
 		.kill_on_drop(true);
-	let output = tokio::time::timeout(Duration::from_secs(35), check.output())
+	let output = tokio::time::timeout(generation_deadline, check.output())
 		.await
 		.expect("the saved logical repair must replay")
 		.unwrap();
@@ -1893,6 +2942,28 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 		assert!(index.contains("(published_seq, generation)"), "{index}");
 		assert!(index.contains("state = 'pending'::text"), "{index}");
 		assert!(index.contains("published_at IS NOT NULL"), "{index}");
+		for (table, name, column) in [
+			(
+				"subnode_journal_items",
+				"subnode_journal_items_child_task",
+				"child_task",
+			),
+			(
+				"subnode_journal_participants",
+				"subnode_journal_participants_member_task",
+				"member_task",
+			),
+		] {
+			let query = Query::select()
+				.column(Alias::new("indexdef"))
+				.from((Alias::new("pg_catalog"), Alias::new("pg_indexes")))
+				.and_where(Expr::col("schemaname").eq("public"))
+				.and_where(Expr::col("tablename").eq(table))
+				.and_where(Expr::col("indexname").eq(name))
+				.to_string(PostgresQueryBuilder);
+			let index: String = sqlx::query_scalar(&query).fetch_one(&pool).await.unwrap();
+			assert!(index.contains(&format!("{column} IS NOT NULL")), "{index}");
+		}
 	}
 	let applied = DatabaseMigrationRecorder::new(fixture.connection)
 		.get_applied_migrations_if_present()
@@ -1911,7 +2982,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		168
+		171
 	);
 }
 
@@ -2527,26 +3598,22 @@ async fn preprovisioned_extension_allows_database_scoped_migrations(
 	// create objects only in its database and has no superuser privileges.
 	let fixture = fresh_database.await;
 	let admin = PgPool::connect(&fixture.url).await.unwrap();
-	let role = format!("scoped_{}", Uuid::new_v4().simple());
+	let role = "scoped_fixture";
 	sqlx::raw_sql("CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector; CREATE EXTENSION pgroonga;")
 		.execute(&admin)
 		.await
 		.unwrap();
 	// Role administration has no application-schema builder; fixture ownership
 	// and its database are bounded by the Testcontainers guard, including panic.
-	sqlx::query(&format!(
-		"CREATE ROLE {role} LOGIN PASSWORD 'fixture-scoped-password'"
-	))
-	.execute(&admin)
-	.await
-	.unwrap();
+	sqlx::query(&format!("CREATE ROLE {role} LOGIN"))
+		.execute(&admin)
+		.await
+		.unwrap();
 	sqlx::query(&format!("GRANT CREATE ON SCHEMA public TO {role}"))
 		.execute(&admin)
 		.await
 		.unwrap();
-	let mut url = reqwest::Url::parse(&fixture.url).unwrap();
-	url.set_username(&role).unwrap();
-	url.set_password(Some("fixture-scoped-password")).unwrap();
+	let url = postgres::with_login(&fixture.url, role);
 	let context = migration_context(url.as_str());
 	// Act: run the exact native bootstrap twice under the scoped role.
 	aidash_server::bootstrap::migrations::run(&context)
@@ -2569,7 +3636,7 @@ async fn preprovisioned_extension_allows_database_scoped_migrations(
 	.unwrap();
 	assert_eq!(owner, role);
 	let superuser: bool = sqlx::query_scalar("SELECT rolsuper FROM pg_roles WHERE rolname=$1")
-		.bind(&role)
+		.bind(role)
 		.fetch_one(&admin)
 		.await
 		.unwrap();
@@ -2747,12 +3814,16 @@ async fn local_database_preparation_uses_and_replays_the_native_history(
 ) {
 	// Arrange: use the copied deployment layout, as the packaged binary does.
 	let fixture = fresh_database.await;
-	let _layout = deployment_command(&fixture.url, fixture.directory.path());
+	let layout = deployment_command(&fixture.url, fixture.directory.path());
 	let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_local-dev-db"));
 	command
 		.env_clear()
-		.env("PATH", std::env::var_os("PATH").unwrap_or_default())
-		.env("AIDASH_BASE_DIR", fixture.directory.path())
+		.envs(
+			layout
+				.as_std()
+				.get_envs()
+				.filter_map(|(key, value)| value.map(|value| (key, value))),
+		)
 		.args([&fixture.url, &fixture.url])
 		.kill_on_drop(true);
 
@@ -3287,6 +4358,9 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0096_external_agent_findings_requirements"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
+			("workspaces", "0136_webhook_secret_version"),
+			("workspaces", "0137_merge_webhook_secrets_and_findings"),
+			("workspaces", "0138_webhook_secret_deletions"),
 			("workspaces", "0074_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
@@ -3357,6 +4431,19 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0253_inference_attempt_throttle"),
 			("execution", "0254_task_pod_reservation"),
 			("execution", "0255_task_capacity_wait_kind"),
+			("execution", "0256_subnode_journal"),
+			("execution", "0274_execution_cell_keys"),
+			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
+			("execution", "0287_subnode_journal_index_state"),
+			("execution", "0288_subnode_journal_primary_key_state"),
+			("execution", "0289_journal_and_egress_constraint_state"),
+			("execution", "0290_remote_preview_read_locks"),
+			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
+			("execution", "0293_egress_attachment_deadline"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6114,6 +7201,9 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0096_external_agent_findings_requirements"),
 	("workspaces", "0097_playbooks"),
 	("workspaces", "0098_duty_playbook_halt"),
+	("workspaces", "0136_webhook_secret_version"),
+	("workspaces", "0137_merge_webhook_secrets_and_findings"),
+	("workspaces", "0138_webhook_secret_deletions"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -6239,6 +7329,19 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0253_inference_attempt_throttle"),
 	("execution", "0254_task_pod_reservation"),
 	("execution", "0255_task_capacity_wait_kind"),
+	("execution", "0256_subnode_journal"),
+	("execution", "0274_execution_cell_keys"),
+	("execution", "0275_merge_subnode_journal_and_cells"),
+	("execution", "0284_workload_egress_credentials"),
+	("execution", "0285_gateway_row_locks"),
+	("execution", "0286_merge_collaboration_execution_heads"),
+	("execution", "0287_subnode_journal_index_state"),
+	("execution", "0288_subnode_journal_primary_key_state"),
+	("execution", "0289_journal_and_egress_constraint_state"),
+	("execution", "0290_remote_preview_read_locks"),
+	("execution", "0291_journal_tenant_roots"),
+	("execution", "0292_egress_service_version"),
+	("execution", "0293_egress_attachment_deadline"),
 ];
 
 struct SourceLifetimeMigration {
@@ -6874,6 +7977,19 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0253_inference_attempt_throttle"),
 			("execution", "0254_task_pod_reservation"),
 			("execution", "0255_task_capacity_wait_kind"),
+			("execution", "0256_subnode_journal"),
+			("execution", "0274_execution_cell_keys"),
+			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
+			("execution", "0287_subnode_journal_index_state"),
+			("execution", "0288_subnode_journal_primary_key_state"),
+			("execution", "0289_journal_and_egress_constraint_state"),
+			("execution", "0290_remote_preview_read_locks"),
+			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
+			("execution", "0293_egress_attachment_deadline"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6933,6 +8049,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0096_external_agent_findings_requirements"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
+			("workspaces", "0136_webhook_secret_version"),
+			("workspaces", "0137_merge_webhook_secrets_and_findings"),
+			("workspaces", "0138_webhook_secret_deletions"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -7079,6 +8198,19 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0253_inference_attempt_throttle"),
 			("execution", "0254_task_pod_reservation"),
 			("execution", "0255_task_capacity_wait_kind"),
+			("execution", "0256_subnode_journal"),
+			("execution", "0274_execution_cell_keys"),
+			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
+			("execution", "0287_subnode_journal_index_state"),
+			("execution", "0288_subnode_journal_primary_key_state"),
+			("execution", "0289_journal_and_egress_constraint_state"),
+			("execution", "0290_remote_preview_read_locks"),
+			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
+			("execution", "0293_egress_attachment_deadline"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7138,6 +8270,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0096_external_agent_findings_requirements"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
+			("workspaces", "0136_webhook_secret_version"),
+			("workspaces", "0137_merge_webhook_secrets_and_findings"),
+			("workspaces", "0138_webhook_secret_deletions"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -7292,6 +8427,19 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0253_inference_attempt_throttle"),
 			("execution", "0254_task_pod_reservation"),
 			("execution", "0255_task_capacity_wait_kind"),
+			("execution", "0256_subnode_journal"),
+			("execution", "0274_execution_cell_keys"),
+			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
+			("execution", "0287_subnode_journal_index_state"),
+			("execution", "0288_subnode_journal_primary_key_state"),
+			("execution", "0289_journal_and_egress_constraint_state"),
+			("execution", "0290_remote_preview_read_locks"),
+			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
+			("execution", "0293_egress_attachment_deadline"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7351,6 +8499,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0096_external_agent_findings_requirements"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
+			("workspaces", "0136_webhook_secret_version"),
+			("workspaces", "0137_merge_webhook_secrets_and_findings"),
+			("workspaces", "0138_webhook_secret_deletions"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -7523,6 +8674,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0096_external_agent_findings_requirements"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
+			("workspaces", "0136_webhook_secret_version"),
+			("workspaces", "0137_merge_webhook_secrets_and_findings"),
+			("workspaces", "0138_webhook_secret_deletions"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -7952,6 +9106,19 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0253_inference_attempt_throttle"),
 			("execution", "0254_task_pod_reservation"),
 			("execution", "0255_task_capacity_wait_kind"),
+			("execution", "0256_subnode_journal"),
+			("execution", "0274_execution_cell_keys"),
+			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
+			("execution", "0287_subnode_journal_index_state"),
+			("execution", "0288_subnode_journal_primary_key_state"),
+			("execution", "0289_journal_and_egress_constraint_state"),
+			("execution", "0290_remote_preview_read_locks"),
+			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
+			("execution", "0293_egress_attachment_deadline"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -8083,6 +9250,19 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0253_inference_attempt_throttle"),
 			("execution", "0254_task_pod_reservation"),
 			("execution", "0255_task_capacity_wait_kind"),
+			("execution", "0256_subnode_journal"),
+			("execution", "0274_execution_cell_keys"),
+			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
+			("execution", "0287_subnode_journal_index_state"),
+			("execution", "0288_subnode_journal_primary_key_state"),
+			("execution", "0289_journal_and_egress_constraint_state"),
+			("execution", "0290_remote_preview_read_locks"),
+			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
+			("execution", "0293_egress_attachment_deadline"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -8196,6 +9376,19 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0253_inference_attempt_throttle"),
 			("execution", "0254_task_pod_reservation"),
 			("execution", "0255_task_capacity_wait_kind"),
+			("execution", "0256_subnode_journal"),
+			("execution", "0274_execution_cell_keys"),
+			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
+			("execution", "0287_subnode_journal_index_state"),
+			("execution", "0288_subnode_journal_primary_key_state"),
+			("execution", "0289_journal_and_egress_constraint_state"),
+			("execution", "0290_remote_preview_read_locks"),
+			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
+			("execution", "0293_egress_attachment_deadline"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -8309,6 +9502,19 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0253_inference_attempt_throttle"),
 			("execution", "0254_task_pod_reservation"),
 			("execution", "0255_task_capacity_wait_kind"),
+			("execution", "0256_subnode_journal"),
+			("execution", "0274_execution_cell_keys"),
+			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
+			("execution", "0287_subnode_journal_index_state"),
+			("execution", "0288_subnode_journal_primary_key_state"),
+			("execution", "0289_journal_and_egress_constraint_state"),
+			("execution", "0290_remote_preview_read_locks"),
+			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
+			("execution", "0293_egress_attachment_deadline"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -8534,6 +9740,19 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0253_inference_attempt_throttle"),
 			("execution", "0254_task_pod_reservation"),
 			("execution", "0255_task_capacity_wait_kind"),
+			("execution", "0256_subnode_journal"),
+			("execution", "0274_execution_cell_keys"),
+			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
+			("execution", "0287_subnode_journal_index_state"),
+			("execution", "0288_subnode_journal_primary_key_state"),
+			("execution", "0289_journal_and_egress_constraint_state"),
+			("execution", "0290_remote_preview_read_locks"),
+			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
+			("execution", "0293_egress_attachment_deadline"),
 		])
 		.await;
 
@@ -8674,6 +9893,19 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0253_inference_attempt_throttle"),
 			("execution", "0254_task_pod_reservation"),
 			("execution", "0255_task_capacity_wait_kind"),
+			("execution", "0256_subnode_journal"),
+			("execution", "0274_execution_cell_keys"),
+			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
+			("execution", "0287_subnode_journal_index_state"),
+			("execution", "0288_subnode_journal_primary_key_state"),
+			("execution", "0289_journal_and_egress_constraint_state"),
+			("execution", "0290_remote_preview_read_locks"),
+			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
+			("execution", "0293_egress_attachment_deadline"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -8869,18 +10101,24 @@ async fn default_member_policy_upgrade_preserves_authorization_history(
 	let authorization = aidash_server::apps::identity::services::Authorization {
 		pool: pool.clone().into(),
 	};
-	let evaluate = async |tenant: &str| {
-		let input = serde_json::from_value(json!({
+	let evaluation = |tenant: &str| {
+		serde_json::from_value(json!({
 			"subject": "alice",
 			"action": "registry.create",
 			"resource": {"tenant": tenant, "kind": "registry", "id": "fixture"}
 		}))
-		.unwrap();
-		authorization.evaluate(tenant, &input).await.unwrap()
+		.unwrap()
 	};
-	let decision = evaluate(tenant).await;
-	assert!(decision.allowed);
-	assert_eq!(decision.revision, 6);
+	// Load the historical policy before the runtime's row-lock function exists.
+	let (revision, installed): (i64, serde_json::Value) =
+		sqlx::query_as("SELECT revision, document FROM authorization_bundles WHERE tenant = $1")
+			.bind(tenant)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	let installed: aidash_domain::policy::PolicyBundle = serde_json::from_value(installed).unwrap();
+	assert!(installed.evaluate(&evaluation(tenant)).allowed);
+	assert_eq!(revision, 6);
 	let revisions: Vec<(i64, serde_json::Value)> = sqlx::query_as(
 		"SELECT revision, document FROM authorization_revisions WHERE tenant = $1 ORDER BY revision",
 	)
@@ -8999,7 +10237,10 @@ async fn default_member_policy_upgrade_preserves_authorization_history(
 
 	fixture.migrate().await;
 
-	let decision = evaluate(legacy_tenant).await;
+	let decision = authorization
+		.evaluate(legacy_tenant, &evaluation(legacy_tenant))
+		.await
+		.unwrap();
 	assert!(decision.allowed);
 	assert_eq!(decision.revision, 6);
 	let repaired: Vec<(i64, serde_json::Value)> = sqlx::query_as(
@@ -9343,6 +10584,19 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0253_inference_attempt_throttle"),
 			("execution", "0254_task_pod_reservation"),
 			("execution", "0255_task_capacity_wait_kind"),
+			("execution", "0256_subnode_journal"),
+			("execution", "0274_execution_cell_keys"),
+			("execution", "0275_merge_subnode_journal_and_cells"),
+			("execution", "0284_workload_egress_credentials"),
+			("execution", "0285_gateway_row_locks"),
+			("execution", "0286_merge_collaboration_execution_heads"),
+			("execution", "0287_subnode_journal_index_state"),
+			("execution", "0288_subnode_journal_primary_key_state"),
+			("execution", "0289_journal_and_egress_constraint_state"),
+			("execution", "0290_remote_preview_read_locks"),
+			("execution", "0291_journal_tenant_roots"),
+			("execution", "0292_egress_service_version"),
+			("execution", "0293_egress_attachment_deadline"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -9822,6 +11076,10 @@ async fn unrecorded_calls_backfill_only_ended_runs_and_reverse(
 	executor
 		.rollback_migrations(&[
 			source
+				.get_migration("execution", "0256_subnode_journal")
+				.await
+				.unwrap(),
+			source
 				.get_migration("execution", "0255_task_capacity_wait_kind")
 				.await
 				.unwrap(),
@@ -9861,7 +11119,15 @@ async fn unreadable_topologies_are_dropped(#[future] fresh_database: MigrationFi
 	// Arrange
 	let fixture = fresh_database.await;
 	fixture
-		.migrate_excluding(&[("workspaces", "0095_drop_unreadable_topologies")])
+		.migrate_excluding(&[
+			("workspaces", "0095_drop_unreadable_topologies"),
+			("workspaces", "0096_external_agent_findings_requirements"),
+			("workspaces", "0097_playbooks"),
+			("workspaces", "0098_duty_playbook_halt"),
+			("workspaces", "0136_webhook_secret_version"),
+			("workspaces", "0137_merge_webhook_secrets_and_findings"),
+			("workspaces", "0138_webhook_secret_deletions"),
+		])
 		.await;
 	let tenant = "old-topology";
 	fixture.tenant_root(tenant).await;
@@ -9938,6 +11204,8 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0123_playbook_draft_tool"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
+			("workspaces", "0137_merge_webhook_secrets_and_findings"),
+			("workspaces", "0138_webhook_secret_deletions"),
 		])
 		.await;
 	let tenant = "playbook-migration";

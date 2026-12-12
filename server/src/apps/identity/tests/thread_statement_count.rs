@@ -169,7 +169,7 @@ async fn thread_read_denied_task_and_message_stay_hidden(
 	}));
 	let (status, body) = common::request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":bundle}),

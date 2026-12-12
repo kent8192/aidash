@@ -266,6 +266,44 @@ pub async fn remote_run_in(
 	agent_id: &str,
 	agent_version: &str,
 ) -> aidash_server::domain::Run {
+	run_with_ids(
+		store,
+		tenant,
+		task.id,
+		task.thread_id,
+		home,
+		agent_id,
+		agent_version,
+	)
+	.await
+}
+
+#[allow(dead_code)]
+pub async fn egress_run(store: &aidash_server::store::Store, tenant: &str) -> uuid::Uuid {
+	// Local Egress fixtures have no peer admission or peer host restrictions.
+	let home = fixture_node(store.deployment.as_str(), tenant).to_string();
+	run_with_ids(
+		store,
+		tenant,
+		uuid::Uuid::new_v4(),
+		uuid::Uuid::new_v4(),
+		&home,
+		"egress-fixture",
+		"1.0.0",
+	)
+	.await
+	.id
+}
+
+async fn run_with_ids(
+	store: &aidash_server::store::Store,
+	tenant: &str,
+	task: uuid::Uuid,
+	thread: uuid::Uuid,
+	home: &str,
+	agent_id: &str,
+	agent_version: &str,
+) -> aidash_server::domain::Run {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	tenant_root_in(store.pool.fixture_driver(), tenant).await;
 	let id = uuid::Uuid::new_v4();
@@ -303,8 +341,8 @@ pub async fn remote_run_in(
 		.to_string(PostgresQueryBuilder);
 	sqlx::query(&sql)
 		.bind(id)
-		.bind(task.id)
-		.bind(task.thread_id)
+		.bind(task)
+		.bind(thread)
 		.bind(home)
 		.bind(agent_id)
 		.bind(agent_version)
@@ -312,11 +350,11 @@ pub async fn remote_run_in(
 		.bind(tenant)
 		.execute(store.pool.fixture_driver())
 		.await
-		.expect("the admitted remote Run is written");
+		.expect("the fixture Run is written");
 	store
 		.run(&aidash_application::tenancy::TEST_FIXTURE, id)
 		.await
-		.expect("the remote Run is readable")
+		.expect("the fixture Run is readable")
 }
 
 #[allow(dead_code)]

@@ -1,5 +1,8 @@
 //! Shared row locks and source-authority restoration stay in the native adapter.
-use crate::authorization::{access::Access, catalog, identity::SubjectIdentity};
+use crate::{
+	authorization::{access::Access, catalog, identity::SubjectIdentity},
+	database::{gateway_locks, native, text_array},
+};
 use aidash_application::{
 	Result,
 	authorization::Snapshot,
@@ -15,12 +18,36 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, JoinType, LockType, PostgresQueryBuilder, Query, SimpleExpr,
+	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, SelectStatement,
 };
 use serde_json::Value;
 use uuid::Uuid;
 
 pub(crate) struct NativeForeignReads<'a>(pub(crate) &'a mut Access);
+
+impl NativeForeignReads<'_> {
+	async fn locked_admission(&mut self, run: &RunMetadata) -> crate::Result<SelectStatement> {
+		let query = Query::select()
+			.from(Alias::new("authorization_remote_admissions"))
+			.and_where(Expr::col("id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("tenant").eq(self.0.identity.tenant.as_str()))
+			.and_where(Expr::col("source_node").eq(run.home_node.as_str()))
+			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.to_owned();
+		gateway_locks::select(
+			&mut self.0.tx,
+			query,
+			LockType::Share,
+			"public.aidash_lock_remote_admission(?, ?, ?)",
+			vec![
+				Expr::value(run.id).into(),
+				Expr::value(run.home_node.as_str()).into(),
+				Expr::value(run.task_id).into(),
+			],
+		)
+		.await
+	}
+}
 
 #[async_trait]
 impl ForeignRunReadScope for NativeForeignReads<'_> {
@@ -34,31 +61,13 @@ impl ForeignRunReadScope for NativeForeignReads<'_> {
 		self.0.decide(resource, action).await.map_err(Into::into)
 	}
 	async fn admission(&mut self, run: &RunMetadata) -> Result<Option<AdmissionEvidence>> {
-		let record: Option<(Uuid, Vec<String>, serde_json::Value)> = {
-			let query_bind_1 = run.id;
-			let query_bind_2 = &self.0.identity.tenant;
-			let query_bind_3 = &run.home_node;
-			let query_bind_4 = run.task_id;
-			crate::database::native::query_as(
-				&Query::select()
-					.columns(["credential_id", "subject_chain", "description"].map(Alias::new))
-					.from(Alias::new("authorization_remote_admissions"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id=? AND tenant=? AND source_node=? AND task_id=?)".to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-							Expr::value(query_bind_3.to_owned()).into(),
-							Expr::value(query_bind_4.to_owned()).into(),
-						],
-					))
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
-			)
-			.columns(&["credential_id", "subject_chain", "description"])
-			.fetch_optional(&mut **self.0.tx)
-			.await?
-		};
+		let mut query = self.locked_admission(run).await?;
+		query.columns(["credential_id", "subject_chain", "description"].map(Alias::new));
+		let record: Option<(Uuid, Vec<String>, Value)> =
+			native::query_as(&query.to_string(PostgresQueryBuilder))
+				.columns(&["credential_id", "subject_chain", "description"])
+				.fetch_optional(&mut **self.0.tx)
+				.await?;
 
 		record
 			.map(|(credential_id, subjects, value)| {
@@ -93,51 +102,45 @@ impl ForeignRunReadScope for NativeForeignReads<'_> {
 			.scalar_one(&mut **self.0.tx)
 			.await?;
 			if same_tenant {
-				let admission: Option<(Uuid, Vec<String>)> = crate::database::native::query_as(
-					&Query::select()
-						.columns(["credential_id", "subject_chain"].map(Alias::new))
-						.from(Alias::new("authorization_remote_admissions"))
-						.and_where(Expr::col("id").eq(Expr::value(run.id)))
-						.and_where(Expr::col("tenant").eq(self.0.identity.tenant.clone()))
-						.and_where(Expr::col("source_node").eq(run.home_node.clone()))
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
-				)
-				.columns(&["credential_id", "subject_chain"])
-				.fetch_optional(&mut **self.0.tx)
-				.await?;
+				let mut query = self.locked_admission(run).await?;
+				query.columns(["credential_id", "subject_chain"].map(Alias::new));
+				let admission: Option<(Uuid, Vec<String>)> =
+					native::query_as(&query.to_string(PostgresQueryBuilder))
+						.columns(&["credential_id", "subject_chain"])
+						.fetch_optional(&mut **self.0.tx)
+						.await?;
 				return Ok(admission.and_then(|(credential, subjects)| {
 					(subjects.first() == Some(&d.source_subject)).then_some(credential)
 				}));
 			}
 		}
-		let mapped: Option<Uuid> = {
-			let query_bind_1 = &run.home_node;
-			let query_bind_2 = run.node.as_str();
-			let query_bind_3 = &d.source_subject;
-			let query_bind_4 = &self.0.identity.tenant;
-			crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("credential_id"))
-					.from(Alias::new("authorization_peer_mappings"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(source_node=? AND node=? AND source_subject=? AND tenant=? AND enabled)"
-							.to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-							Expr::value(query_bind_3.to_owned()).into(),
-							Expr::value(query_bind_4.to_owned()).into(),
-						],
-					))
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
-			)
+		let node = run.node.as_str();
+		let source = run.home_node.as_str();
+		let subject = d.source_subject.as_str();
+		let query = Query::select()
+			.column(Alias::new("credential_id"))
+			.from(Alias::new("authorization_peer_mappings"))
+			.and_where(Expr::col("tenant").eq(self.0.identity.tenant.clone()))
+			.and_where(Expr::col("node").eq(node))
+			.and_where(Expr::col("source_node").eq(source))
+			.and_where(Expr::col("source_subject").eq(subject))
+			.and_where(Expr::col("enabled").eq(true))
+			.to_owned();
+		let query = gateway_locks::select(
+			&mut self.0.tx,
+			query,
+			LockType::Share,
+			"public.aidash_lock_peer_mapping(?, ?, ?)",
+			vec![
+				Expr::value(node).into(),
+				Expr::value(source).into(),
+				Expr::value(subject).into(),
+			],
+		)
+		.await?;
+		Ok(native::query_scalar(&query.to_string(PostgresQueryBuilder))
 			.scalar_optional(&mut **self.0.tx)
-			.await?
-		};
-
-		Ok(mapped)
+			.await?)
 	}
 	async fn source_snapshot(&mut self, credential_id: Uuid, root: &str) -> Result<Snapshot> {
 		if credential_id.is_nil() {
@@ -166,30 +169,24 @@ impl ForeignRunReadScope for NativeForeignReads<'_> {
 		credential_id: Uuid,
 		terminal_statuses: &[&str],
 	) -> Result<Option<Entry>> {
-		let value: Option<serde_json::Value> = {
-			let query_bind_1 = &self.0.identity.tenant;
-			let query_bind_2 = &run.home_node;
-			let query_bind_3 = run.task_id;
-			let query_bind_4 = d.grant_id;
-			let query_bind_5 = run.id;
-			let query_bind_6 = &run.agent_id;
-			let query_bind_7 = &run.agent_version;
-			let query_bind_8 = &d.inspection.generation;
-			let query_bind_9 = credential_id;
-			let query_bind_10 = terminal_statuses;
-			crate::database::native::query_scalar(&Query::select()
-					// Registration adds Node-owned normalization. Read the exact
-					// immutable row whose digest was admitted, rather than the draft
-					// retained by the generation request before publication.
-					.column((Alias::new("r"), Alias::new("metadata")))
-					.from_as(Alias::new("generation_requests"), Alias::new("g")).join(JoinType::InnerJoin, reinhardt::query::TableRef::table_alias(Alias::new("authorization_catalog"), Alias::new("c")), Expr::cust("c.tenant=g.tenant AND c.node=g.node AND c.entry_id=g.agent_id AND c.entry_version=g.agent_version"))
-					.join(JoinType::InnerJoin, reinhardt::query::TableRef::table_alias(Alias::new("registry"), Alias::new("r")), Expr::cust("r.tenant=g.tenant AND r.id=g.agent_id AND r.version=g.agent_version"))
-					.and_where(SimpleExpr::CustomWithExpr("(g.tenant=? AND g.home_node=? AND g.task_id=? AND g.grant_id=? AND g.admission_id=? AND g.agent_id=? AND g.agent_version=? AND g.foreign_intent=? AND g.credential_id=? AND g.prepared AND g.status=ANY(?) AND g.quota_released AND NOT c.enabled AND g.retired_catalog_revision=c.revision)".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_3.to_owned()).into(), Expr::value(query_bind_4.to_owned()).into(), Expr::value(query_bind_5.to_owned()).into(), Expr::value(query_bind_6.to_owned()).into(), Expr::value(query_bind_7.to_owned()).into(), Expr::value(query_bind_8.to_owned()).into(), Expr::value(query_bind_9.to_owned()).into(), crate::database::text_array(query_bind_10.to_owned())]))
-					.lock(LockType::Share).lock_tables([Alias::new("g"), Alias::new("c"), Alias::new("r")])
-					.to_string(PostgresQueryBuilder))
+		let sql = gateway_locks::locked_rows(
+			"public.aidash_lock_retired_foreign_definition(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			vec![
+				Expr::value(run.home_node.as_str()).into(),
+				Expr::value(run.task_id).into(),
+				Expr::value(d.grant_id).into(),
+				Expr::value(run.id).into(),
+				Expr::value(run.agent_id.as_str()).into(),
+				Expr::value(run.agent_version.as_str()).into(),
+				Expr::value(d.inspection.generation.clone()).into(),
+				Expr::value(credential_id).into(),
+				text_array(terminal_statuses.iter().copied()),
+			],
+			Some("metadata"),
+		);
+		let value: Option<Value> = native::query_scalar(&sql)
 			.scalar_optional(&mut **self.0.tx)
-			.await?
-		};
+			.await?;
 		Ok(value.map(serde_json::from_value).transpose()?)
 	}
 	fn source_authority(

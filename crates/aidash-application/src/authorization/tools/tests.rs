@@ -2975,3 +2975,39 @@ async fn conducted_participant_skill_support_requires_bound_skills(
 			.unwrap_or_else(|err| panic!("{name} should be permitted via skill_support: {err:?}"));
 	}
 }
+
+#[rstest]
+#[tokio::test]
+async fn a_named_topology_participant_cannot_discover_or_delegate(
+	mut repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	repository.remote = true;
+	repository.context["named_topology_participant"] = json!(true);
+	let blocked = ["agent_discover", "task_delegate"];
+	let mut tools = blocked
+		.into_iter()
+		.chain(["thread_read"])
+		.map(|name| {
+			(
+				name.to_owned(),
+				aidash_domain::tool::builtin_contract(name).unwrap(),
+			)
+		})
+		.collect();
+	super::filter_remote(&repository, &mut tools, Clone::clone)
+		.await
+		.unwrap();
+	assert_eq!(
+		tools.keys().map(String::as_str).collect::<Vec<_>>(),
+		["thread_read"]
+	);
+	for name in blocked {
+		let result = authorize(&repository, &run, &agent, &call(name, json!({}))).await;
+		assert!(matches!(
+			result,
+			Err(Error::AuthorityRefused(refusal)) if refusal.check == RefusalCheck::Policy
+		));
+	}
+}

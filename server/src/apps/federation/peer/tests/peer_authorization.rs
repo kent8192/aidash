@@ -145,7 +145,7 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 	assert_eq!(
 		request(
 			app,
-			&f.config.api_token,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -167,9 +167,15 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 	let mut mapping = json!({"node":receiving_node(f).await,"source_node":remote.node(&sender()),"source_subject":"bob","credential_id":credential,"enabled":true,"expected_revision":0});
 	let path = "/api/authorization/acme/peer-mappings";
 	assert_eq!(
-		request(app, &f.config.api_token, "POST", path, mapping.clone())
-			.await
-			.0,
+		request(
+			app,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
+			"POST",
+			path,
+			mapping.clone()
+		)
+		.await
+		.0,
 		403
 	);
 	let (status, binding) = acme_admin.send("POST", path, mapping.clone()).await;
@@ -206,9 +212,15 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 		403
 	);
 	assert_eq!(
-		request(app, &f.config.api_token, "GET", path, json!({}))
-			.await
-			.0,
+		request(
+			app,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
+			"GET",
+			path,
+			json!({})
+		)
+		.await
+		.0,
 		403
 	);
 	for path in [
@@ -263,7 +275,15 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 		(Bearer::Signed(&remote, unregistered), "bob", 401),
 		(Bearer::Signed(&stranger, sender()), "bob", 401),
 		(Bearer::Raw(subject_token), "bob", 401),
-		(Bearer::Raw(f.config.api_token.as_str()), "bob", 401),
+		(
+			Bearer::Raw(
+				crate::endpoint::administrator_token(&f.store.pool)
+					.await
+					.as_str(),
+			),
+			"bob",
+			401,
+		),
 	] {
 		let (status, body) = discover(app, bearer, subject).await;
 		assert_eq!(status, expected, "{subject}: {body}");
@@ -342,7 +362,7 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 	assert_eq!(
 		request(
 			app,
-			&f.config.api_token,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":2,"bundle":policy})
@@ -415,7 +435,7 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 	assert_eq!(
 		request(
 			app,
-			&f.config.api_token,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
 			"GET",
 			"/api/authorization/acme/peer-mapping-history",
 			json!({})
@@ -451,7 +471,7 @@ async fn mappings_cannot_cross_tenants_and_expiry_or_disabled_subject_denies_dis
 	assert_eq!(
 		request(
 			app,
-			&f.config.api_token,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -481,7 +501,7 @@ async fn mappings_cannot_cross_tenants_and_expiry_or_disabled_subject_denies_dis
 	assert_eq!(
 		request(
 			app,
-			&f.config.api_token,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/other",
 			json!({"expected_revision":0,"bundle":other_policy})
@@ -564,7 +584,7 @@ async fn mappings_cannot_cross_tenants_and_expiry_or_disabled_subject_denies_dis
 	assert_eq!(
 		request(
 			app,
-			&f.config.api_token,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":2,"bundle":policy})
@@ -584,7 +604,7 @@ async fn mappings_cannot_cross_tenants_and_expiry_or_disabled_subject_denies_dis
 	assert_eq!(
 		request(
 			app,
-			&f.config.api_token,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":3,"bundle":policy})
@@ -648,7 +668,7 @@ async fn node_closure_mapping_creation_requires_the_non_user_subjects_owning_nod
 	// Adding the sibling installed its Tenant Configurator subject, a new policy revision.
 	let (status, current) = request(
 		app,
-		&f.config.api_token,
+		&crate::endpoint::administrator_token(&f.store.pool).await,
 		"GET",
 		"/api/authorization/acme",
 		Value::Null,
@@ -658,7 +678,7 @@ async fn node_closure_mapping_creation_requires_the_non_user_subjects_owning_nod
 	assert_eq!(
 		request(
 			app,
-			&f.config.api_token,
+			&crate::endpoint::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":current["revision"],"bundle":policy})

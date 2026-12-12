@@ -9,6 +9,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY server ./server
+COPY deploy/postgres/gateway-grants.sql deploy/postgres/workload-roles.sql ./deploy/postgres/
 COPY enterprise ./enterprise
 ARG CARGO_PROFILE=release
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -34,8 +35,9 @@ RUN npm run build
 
 FROM debian:bookworm-slim AS runtime
 LABEL org.opencontainers.image.licenses="BUSL-1.1"
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3 openssl && \
     rm -rf /var/lib/apt/lists/*
+COPY runner/workload_enrol.py /opt/aidash/workload_enrol.py
 COPY --from=rust /out/aidash /usr/local/bin/aidash
 COPY --from=rust /out/manage /usr/local/bin/manage
 COPY server/migrations /app/server/migrations
