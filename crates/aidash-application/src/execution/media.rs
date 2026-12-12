@@ -37,6 +37,34 @@ pub fn thread_attachment_wav(model: &ModelConfig, media_type: &str) -> Result<bo
 	)))
 }
 
+/// A later selection can change the rendition after the earlier read was journaled.
+pub fn replay_wav(
+	model: &ModelConfig,
+	selection: &ModelMedia,
+	parts: &[ContentPart],
+	admitted: &[&str],
+) -> Option<ModelMedia> {
+	let ModelMedia::ThreadAttachment(attachment) = selection else {
+		return None;
+	};
+	let Some(ContentPart::Audio { format, .. }) = parts.last() else {
+		return None;
+	};
+	let accepts =
+		|format: &str| model.has_current_media_route(admitted.iter().copied().chain([format]));
+	if attachment.wav || format == "wav" || accepts(format) || !accepts("wav") {
+		return None;
+	}
+	Some(ModelMedia::ThreadAttachment(ThreadAttachmentSelection {
+		wav: true,
+		..attachment.clone()
+	}))
+}
+
+pub fn run_message_label(sequence: i64, filename: &str) -> ContentPart {
+	ContentPart::Text(format!("Run message {sequence} attachment: {filename}"))
+}
+
 /// Find a shared current route for explicitly selected media, converting only
 /// Thread audio when needed. A deleted selection contributes a text notice.
 pub fn route_selected_renditions(
@@ -268,10 +296,7 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 			} else {
 				attachment.content.clone()
 			};
-			proposed.push(ContentPart::Text(format!(
-				"Run message {sequence} attachment: {}",
-				attachment.filename
-			)));
+			proposed.push(run_message_label(*sequence, &attachment.filename));
 			proposed.push(ContentPart::from_media(
 				if wav {
 					"audio/wav"

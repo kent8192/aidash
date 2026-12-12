@@ -33,6 +33,12 @@ impl HistoryEntry {
 		Self { seq, event }
 	}
 	pub fn media(&self) -> impl Iterator<Item = crate::media::AnchoredMedia> + '_ {
+		self.media_with_message_seq().map(|(anchor, _)| anchor)
+	}
+
+	pub fn media_with_message_seq(
+		&self,
+	) -> impl Iterator<Item = (crate::media::AnchoredMedia, Option<i64>)> + '_ {
 		let tool = match &self.event {
 			ContextEvent::Tool { media, result, .. }
 				if !ContextEvent::is_withheld_result(result)
@@ -48,15 +54,23 @@ impl HistoryEntry {
 			_ => &[],
 		};
 		tool.into_iter()
-			.chain(items.iter().flat_map(|item| &item.media))
-			.cloned()
+			.map(|reference| (reference, None))
+			.chain(items.iter().flat_map(|item| {
+				let seq = item.run_message_seq();
+				item.media.iter().map(move |reference| (reference, seq))
+			}))
 			.enumerate()
-			.map(|(index, reference)| crate::media::AnchoredMedia {
-				key: crate::media::MediaKey {
-					seq: self.seq,
-					index,
-				},
-				reference,
+			.map(|(index, (reference, seq))| {
+				(
+					crate::media::AnchoredMedia {
+						key: crate::media::MediaKey {
+							seq: self.seq,
+							index,
+						},
+						reference: reference.clone(),
+					},
+					seq,
+				)
 			})
 	}
 
@@ -1004,6 +1018,15 @@ pub struct EvidenceItem {
 }
 
 impl EvidenceItem {
+	pub(crate) fn run_message_seq(&self) -> Option<i64> {
+		if self.key != "run_messages" {
+			return None;
+		}
+		self.content["seq"]
+			.as_i64()
+			.or_else(|| self.content["content"]["seq"].as_i64())
+	}
+
 	pub fn new(key: &str, field: Option<&str>, listed: bool, content: Value) -> Self {
 		Self {
 			media: Vec::new(),

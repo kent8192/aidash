@@ -22,12 +22,32 @@ pub struct WireRequest {
 }
 
 impl WireRequest {
+	/// Both message content and Responses tool output can carry encoded media.
+	pub fn text_only(body: &serde_json::Value) -> bool {
+		["messages", "input"]
+			.into_iter()
+			.filter_map(|field| body[field].as_array())
+			.flatten()
+			.flat_map(|item| [&item["content"], &item["output"]])
+			.filter_map(serde_json::Value::as_array)
+			.flatten()
+			.all(|part| {
+				matches!(
+					part["type"].as_str(),
+					Some("text" | "input_text" | "output_text")
+				)
+			})
+	}
+
 	/// A replay can learn only from source results actually present in the
 	/// prefix. An offload marker or missing tool output requires reconstruction.
 	pub fn has_tool_results(&self, ids: &[&str]) -> bool {
 		let Ok(body) = serde_json::from_str::<serde_json::Value>(&self.body) else {
 			return false;
 		};
+		if !Self::text_only(&body) {
+			return false;
+		}
 		let (field, id_field, output_field) = match self.wire {
 			crate::model::WireApi::Chat => ("messages", "tool_call_id", "content"),
 			crate::model::WireApi::Responses => ("input", "call_id", "output"),
@@ -70,7 +90,7 @@ impl WireRequest {
 			return Ok(None);
 		}
 		let mut body: serde_json::Value = serde_json::from_str(&self.body)?;
-		if body["model"].as_str() != Some(model) {
+		if body["model"].as_str() != Some(model) || !Self::text_only(&body) {
 			return Ok(None);
 		}
 		let (field, appended) = match wire {

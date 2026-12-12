@@ -945,20 +945,7 @@ fn mark_previous_step(messages: &mut [Value]) {
 		return;
 	};
 	// `system` at index 0 already has its own marker.
-	let Some(previous) = messages[1..assistant]
-		.iter_mut()
-		.rev()
-		.find(|message| !message["content"].is_null())
-	else {
-		return;
-	};
-	let content = &mut previous["content"];
-	if content.is_string() {
-		*content = json!([{"type": "text", "text": content.take()}]);
-	}
-	if let Some(part) = content.as_array_mut().and_then(|parts| parts.last_mut()) {
-		part["cache_control"] = aidash_domain::provider::cache_control();
-	}
+	aidash_domain::projection::native::mark_last_text(&mut messages[1..assistant]);
 }
 
 async fn model_rejection(response: reqwest::Response, config: &ModelConfig) -> Error {

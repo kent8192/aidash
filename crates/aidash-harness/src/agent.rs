@@ -2649,7 +2649,7 @@ impl<'a> Executor<'a> {
 						let pending = ToolCallState {
 							media_inferred_seq_before_response,
 							observed_input_seq_before_response,
-							inferred_selected_media: selected_media,
+							deferred_selected_media: selected_media,
 							media_intake_through_seq: intake_seq,
 							required_run_message_reads,
 							..Default::default()

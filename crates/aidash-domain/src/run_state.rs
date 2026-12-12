@@ -137,7 +137,7 @@ pub struct ToolCallState {
 	pub abandoning: Vec<crate::unassigned::UnassignedTask>,
 	pub media_inferred_seq_before_response: i64,
 	pub observed_input_seq_before_response: i64,
-	/// First delivery in this response. A superseded response requeues these selections.
+	/// First delivery in this response. Anchored selections replay from history after a correction.
 	pub inferred_selected_media: Vec<ModelMedia>,
 	pub deferred_selected_media: Vec<ModelMedia>,
 	pub selected_media: Vec<ModelMedia>,
@@ -196,6 +196,13 @@ impl ToolCallState {
 		for value in self
 			.inferred_selected_media
 			.iter()
+			.filter(|selection| {
+				// Older Runs may have no history anchor for the first delivery.
+				!context.history.iter().any(|entry| {
+					matches!(&entry.event, crate::context::ContextEvent::Tool { media: Some(reference), .. }
+						if reference.selection.same_source(selection))
+				})
+			})
 			.chain(&self.deferred_selected_media)
 			.chain(&self.selected_media)
 		{

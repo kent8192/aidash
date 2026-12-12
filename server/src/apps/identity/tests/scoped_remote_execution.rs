@@ -1175,12 +1175,20 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 		}
 		AttachmentAccess::MappingRevoked => {
 			assert!(requests.len() >= 3, "{requests:?}");
+			let messages = requests[2]["messages"].as_array().unwrap();
+			let read = messages
+				.iter()
+				.position(|message| message["tool_call_id"] == "media-2")
+				.expect("the selected attachment's read result");
+			let hint = &messages[read + 1];
+			assert_eq!(hint["role"], "user");
+			assert_eq!(hint["content"].as_array().unwrap().len(), 1);
+			assert_eq!(hint["content"][0]["type"], "text");
 			assert!(
-				requests[2]
-					.to_string()
-					.contains("Thread Attachment unavailable"),
-				"{}",
-				requests[2]
+				hint["content"][0]["text"].as_str().unwrap().contains(
+					"[sample.png: image no longer available; its source was removed or your access to it ended]"
+				),
+				"{hint}"
 			);
 		}
 		AttachmentAccess::DigestChanged => {

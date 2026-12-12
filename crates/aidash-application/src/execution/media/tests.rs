@@ -128,6 +128,17 @@ fn selected_audio_uses_wav_when_only_a_shared_route_accepts_it(mut model: ModelC
 		let selected = route_selected_renditions(&model, &selections, &parts).unwrap();
 		assert!(selected.iter().any(|item| matches!(item, ModelMedia::ThreadAttachment(value) if value.attachment_id == id(4) && value.wav)));
 		assert!(selected.iter().any(|item| matches!(item, ModelMedia::ThreadAttachment(value) if value.attachment_id == id(6) && !value.wav)));
+
+		let audio_index = usize::from(reversed);
+		let recorded = if reversed {
+			&selected[audio_index]
+		} else {
+			&audio
+		};
+		let replayed = replay_wav(&model, recorded, &audio_parts, &["image/png"])
+			.unwrap_or_else(|| recorded.clone());
+		assert_eq!(replayed, selected[audio_index]);
+		assert!(replay_wav(&model, &audio, &audio_parts, &[]).is_none());
 	}
 }
 #[derive(Default)]

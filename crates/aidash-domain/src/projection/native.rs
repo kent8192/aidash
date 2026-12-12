@@ -311,11 +311,7 @@ pub fn record_evidence_with_media(
 	let mut refused = BTreeSet::new();
 	let mut used = 0_usize;
 	for mut item in pending_evidence(context, &projected) {
-		if item.key == "run_messages"
-			&& let Some(seq) = item.content["seq"]
-				.as_i64()
-				.or_else(|| item.content["content"]["seq"].as_i64())
-		{
+		if let Some(seq) = item.run_message_seq() {
 			item.media.extend(
 				media
 					.iter()
@@ -1070,27 +1066,8 @@ impl NativeContext {
 				frames.fill(None);
 			}
 		}
-		if breakpoint
-			&& let Some(last) =
-				messages
-					.iter_mut()
-					.rev()
-					.find(|message| match &message["content"] {
-						Value::String(_) => true,
-						Value::Array(parts) => parts.iter().any(|part| part["type"] == "text"),
-						_ => false,
-					}) {
-			let part = match &mut last["content"] {
-				Value::Array(parts) => parts.iter_mut().rev().find(|part| part["type"] == "text"),
-				content @ Value::String(_) => {
-					*content = json!([{"type": "text", "text": content.take()}]);
-					content.as_array_mut().and_then(|parts| parts.last_mut())
-				}
-				_ => None,
-			};
-			if let Some(part) = part {
-				part["cache_control"] = crate::provider::cache_control();
-			}
+		if breakpoint {
+			mark_last_text(&mut messages);
 		}
 		let mut media = frames.into_iter().flatten().map(media_part).peekable();
 		if self.volatile == "{}" && self.harness.is_none() && media.peek().is_none() {
@@ -1115,6 +1092,27 @@ impl NativeContext {
 		};
 		messages.push(json!({"role": "user", "content": content}));
 		messages
+	}
+}
+
+/// Mark the same text block when writing a history prefix and reading it back.
+pub fn mark_last_text(messages: &mut [Value]) {
+	for message in messages.iter_mut().rev() {
+		let Some(content) = message.get_mut("content") else {
+			continue;
+		};
+		let part = match content {
+			Value::Array(parts) => parts.iter_mut().rev().find(|part| part["type"] == "text"),
+			content @ Value::String(_) => {
+				*content = json!([{"type": "text", "text": content.take()}]);
+				Some(&mut content[0])
+			}
+			_ => None,
+		};
+		if let Some(part) = part {
+			part["cache_control"] = crate::provider::cache_control();
+			return;
+		}
 	}
 }
 

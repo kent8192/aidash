@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use aidash_application::{Result, execution::media, ports::execution::ExecutionAuthority};
+use aidash_application::{Error, Result, execution::media, ports::execution::ExecutionAuthority};
 use aidash_domain::{
 	context::{Context, ContextEvent},
 	media::{MediaKey, MediaOmission, MediaReference, MediaReplay, ModelMedia, eviction_start},
@@ -133,16 +133,16 @@ pub(super) async fn replay(
 	let mut residents = context
 		.history
 		.iter()
-		.flat_map(|entry| entry.media())
-		.filter(|anchor| !pending.contains(&anchor.key) && replay.retains(anchor.key))
+		.flat_map(|entry| entry.media_with_message_seq())
+		.filter(|(anchor, _)| !pending.contains(&anchor.key) && replay.retains(anchor.key))
 		.collect::<Vec<_>>();
-	residents.sort_unstable_by_key(|anchor| std::cmp::Reverse(anchor.key));
+	residents.sort_unstable_by_key(|(anchor, _)| std::cmp::Reverse(anchor.key));
 	let mut limits = media::limits(model, headroom);
 	let new = media::cost(request.input_format, &request.content_parts)?;
 	limits.images = limits.images.saturating_sub(new.images);
 	limits.bytes = limits.bytes.saturating_sub(new.bytes);
 	let mut resolved: Vec<(MediaKey, Vec<ContentPart>)> = Vec::new();
-	for (index, anchor) in residents.iter().enumerate() {
+	for (index, (anchor, sequence)) in residents.iter().enumerate() {
 		let reference = &anchor.reference;
 		let unsupported = reference.audio && !request.input_format.is_chat()
 			|| !model
@@ -152,47 +152,66 @@ pub(super) async fn replay(
 		let parts = if unsupported {
 			vec![reference.omission(MediaOmission::Unsupported)]
 		} else {
-			let resolution = match guard {
-				Some(guard) => {
-					guard
-						.model_media(std::slice::from_ref(&reference.selection))
-						.await
+			let admitted = request
+				.content_parts
+				.iter()
+				.chain(resolved.iter().flat_map(|(_, parts)| parts))
+				.filter_map(ContentPart::route_format)
+				.collect::<Vec<_>>();
+			let resolution = async {
+				let guard = guard.ok_or(Error::Forbidden)?;
+				let parts = guard
+					.model_media(std::slice::from_ref(&reference.selection))
+					.await?;
+				if let Some(wav) = media::replay_wav(model, &reference.selection, &parts, &admitted)
+				{
+					drop(parts);
+					return guard.model_media(&[wav]).await;
 				}
-				None => Err(aidash_application::Error::Forbidden),
-			};
+				Ok(parts)
+			}
+			.await;
 			match resolution {
-				Ok(parts) if parts.iter().any(|part| part.route_format().is_some()) => {
-					let formats = request
-						.content_parts
-						.iter()
-						.chain(resolved.iter().flat_map(|(_, parts)| parts))
-						.chain(&parts)
-						.filter_map(ContentPart::route_format);
-					if model.has_current_media_route(formats) {
+				Ok(mut parts) if parts.iter().any(|part| part.route_format().is_some()) => {
+					if model.has_current_media_route(
+						admitted
+							.into_iter()
+							.chain(parts.iter().filter_map(ContentPart::route_format)),
+					) {
+						if let Some(seq) = sequence {
+							parts[0] = media::run_message_label(*seq, &reference.name);
+						}
 						parts
 					} else {
 						vec![reference.omission(MediaOmission::Unsupported)]
 					}
 				}
-				Err(error) if error.to_string().starts_with("MEDIA_MEMORY:") => {
+				Err(Error::Invalid(reason)) if reason.starts_with("MEDIA_MEMORY:") => {
 					replay.omit_through(
-						residents[eviction_start(residents.len(), index)].key,
+						residents[eviction_start(residents.len(), index)].0.key,
 						pending,
 					);
 					break;
 				}
-				Err(aidash_application::Error::Invalid(reason))
-					if reason.starts_with("this model cannot read") =>
-				{
+				Err(Error::Invalid(reason)) if reason.starts_with("this model cannot read") => {
 					vec![reference.omission(MediaOmission::Unsupported)]
 				}
-				_ => vec![reference.omission(MediaOmission::Unavailable)],
+				Ok(_)
+				| Err(
+					Error::NotFound(_)
+					| Error::Forbidden
+					| Error::Unauthorized
+					| Error::AuthorityRefused(_),
+				) => {
+					vec![reference.omission(MediaOmission::Unavailable)]
+				}
+				Err(error) => return Err(error),
 			}
 		};
 		let cost = media::cost(request.input_format, &parts)?;
 		if cost.bytes > 0 && !limits.admit(cost) {
 			replay.omit_through(
-				residents[eviction_start(residents.len(), index)].key,
+				residents[eviction_start(residents.len(), index)].0.key,
 				pending,
 			);
 			break;
