@@ -2912,6 +2912,21 @@ connection: None,
 					// fresh response_epoch for idempotency keys. A call a person declined is
 					// answered first: the response is discarded, but the decision is not.
 					let mut context = run.context.clone();
+					// A Host Return is new input, but the completed plan wait already
+					// advanced the event cursor. Keep its changes without running any
+					// remaining calls from the superseded turn.
+					let pending = run.state.tool()?;
+					if run.agent_id == aidash_domain::tool::conductor::ID
+						&& let Some(call) = pending.response.tool_calls.get(pending.cursor)
+						&& matches!(call.name.as_str(), "task_plan_apply" | "task_plan_observe")
+						&& let Some(wake) = &pending.wait_result
+						&& wake["changes"].as_array().is_some_and(|changes| !changes.is_empty())
+					{
+						context.push(ContextEvent::tool(call.clone(), json!({
+							"reason":wake["reason"], "changes":wake["changes"],
+							"dropped_changes":wake["dropped_changes"]
+						})));
+					}
 					deliver_declined_calls(run, &mut context)?;
 					let next_pending = stale_media_pending(
 						&mut context,

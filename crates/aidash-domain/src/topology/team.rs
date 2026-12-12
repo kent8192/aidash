@@ -646,6 +646,9 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 	} else {
 		vec!["work_return", "topology_request"]
 	};
+	// Routing replaces the Subnode coordination list. Every participant
+	// still declares the outcome of its own Task, including a queue item.
+	names.push("task_outcome");
 	let may_enqueue = slots
 		.iter()
 		.any(|slot| slot.upstream.contains(id) && !slot.members.contains(id));
