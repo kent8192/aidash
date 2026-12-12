@@ -1136,10 +1136,8 @@ async fn apply_judgment_and_dispatch(
 			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
 
 			if should_complete_item {
-				let complete_key = format!(
-					"wq-item-complete:{}:{}:{}",
-					candidate.queue_name, candidate.item_id, candidate.attempt
-				);
+				let complete_key =
+					super::item_completion_key(candidate.item_task_id, candidate.attempt);
 				let mut completion = Completion::new(
 					candidate.item_task_id,
 					&complete_key,
