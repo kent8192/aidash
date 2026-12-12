@@ -20,8 +20,6 @@ mod previews;
 mod receiver_material;
 #[path = "../../execution/tests/support/sender_schedule.rs"]
 mod sender_schedule;
-#[path = "../../execution/tests/support/statements.rs"]
-mod statements;
 #[path = "../../execution/tests/support/tenant_openrouter.rs"]
 mod tenant_openrouter;
 #[path = "scoped_remote_execution/tool_discovery.rs"]
@@ -600,12 +598,19 @@ mod scoped_pair_composition {
 		let admission = if approval {
 			Uuid::nil()
 		} else {
+			// Required-Home and retrieval Runs can outlast five minutes under
+			// coverage. Keep the grant live through the final read after Task closure.
+			let ttl_seconds = if semantic.is_some() || large_native_journal || retrieval {
+				3600
+			} else {
+				300
+			};
 			let (status, prepared) = request(
 				&aa,
 				&token,
 				"POST",
 				&format!("/api/tasks/{task}/remote-grants"),
-				json!({"id":grant,"node_id":node_of(&b),"agent":agent,"ttl_seconds":if large_native_journal || retrieval {3600} else {300},"semantic":mode}),
+				json!({"id":grant,"node_id":node_of(&b),"agent":agent,"ttl_seconds":ttl_seconds,"semantic":mode}),
 			)
 			.await;
 			assert_eq!(status, 200, "{prepared}");
@@ -7252,7 +7257,8 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 			break;
 		}
 	}
-	assert_eq!(p.run().await.phase().as_str(), "COMPLETED");
+	let run = p.run().await;
+	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.state);
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
 	let (status, viewer) = request(
 		&p.ba,
@@ -7595,24 +7601,17 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 	assert_eq!(view["run"]["phase"], phase);
 	assert_eq!(view["memory"], Value::Null);
 	let home_path = format!("/api/threads/{}", run.thread_id);
-	// #1294: measure the Thread read; the ceiling is set once the count is known.
-	let ((status, output), recorded) =
-		statements::recorded(request(&p.aa, &p.token, "GET", &home_path, Value::Null)).await;
-	eprintln!(
-		"THREAD_GET_STATEMENTS case={phase}/{expected} count={}",
-		recorded.len()
-	);
-	let mut by_type = std::collections::BTreeMap::new();
-	for statement in &recorded {
-		let summary = statement.split("\" \"").next().unwrap_or(statement);
-		*by_type.entry(summary).or_insert(0_usize) += 1;
-	}
-	for (summary, count) in by_type {
-		eprintln!("THREAD_GET_STATEMENT_TYPE {count} {summary}");
-	}
+	let (status, output) = request(&p.aa, &p.token, "GET", &home_path, Value::Null).await;
 	assert_eq!(status, 200, "{output}");
+	assert_eq!(output["unconfirmed"], json!([]), "{output}");
 	assert!(
-		output.to_string().contains("Scoped remote result"),
+		output["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|message| {
+				message["content"] == "Scoped remote result" && message["completion"].is_object()
+			}),
 		"{output}"
 	);
 	let (status, revoked) = request(
