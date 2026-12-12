@@ -3,6 +3,7 @@
 import json
 import unittest
 from collections import Counter
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -343,30 +344,85 @@ class TaskPodServiceTest(unittest.TestCase):
         self.assertFalse(live['items'])
         self.assert_retired_after_restart(b, live, deletions, uid=None, after=60)
 
+    def timeout_delete(self, manager, live, pod):
+        kube = manager.runner.kube
+        attempts = []
+
+        def timeout(args, data=None, **kwargs):
+            if args[0] == 'delete':
+                attempts.append(json.loads(data)['preconditions']['uid'])
+                raise TimeoutError('delete outcome unknown')
+            return kube(args, data, **kwargs)
+
+        with patch.object(manager.runner, 'kube', timeout):
+            manager.service(live, now=NOW)
+        self.assertEqual(attempts, [pod['metadata']['uid']])
+        self.assertEqual(live['items'], [pod])
+
+    def test_pre_init_eviction_recovers_after_delete_timeout_without_conflict(self):
+        b, pod, live, deletions, manager = self.pre_init_eviction()
+        manager.renewals(live)
+        self.timeout_delete(manager, live, pod)
+        live['items'].clear()
+        self.assert_retired_after_restart(b, live, deletions, uid=None, after=60)
+
+    def test_pending_delete_conflict_survives_later_pre_init_eviction(self):
+        from execution_pod import ExecutionPodError
+
+        b, pod, live, deletions, manager = self.pending_retirement()
+        manager.retire(b['pod_id'], b['pod_generation'])
+        self.timeout_delete(manager, live, pod)
+        manager.renewals({'items': [self.conflicting_pod(pod, 'uid')]})
+        pod['status'].update(phase='Failed', reason='Evicted', conditions=[])
+        manager.renewals(live)
+        live['items'].clear()
+        restarted, _ = self.retirement_fixture(b, live, deletions)
+        with self.assertRaises(ExecutionPodError) as denied:
+            self.ensure_successor(restarted, b, NOW + 60)
+        self.assertEqual(denied.exception.code, 'termination_unconfirmed')
+
     def test_contradictory_eviction_observation_stays_fenced_after_disappearance(self):
         from execution_pod import ExecutionPodError
 
-        for source in ('lookup', 'monitor', 'during lookup'):
-            for change in ('uid', 'execution'):
-                with self.subTest(source=source, change=change):
+        sources = ('lookup', 'monitor', 'during lookup', 'service')
+        changes = ('uid', 'execution', 'terminated')
+        retirements = ('evicted', 'evicted timeout', 'pending timeout')
+        for source, change, retirement in product(sources, changes, retirements):
+            with self.subTest(source=source, change=change, retirement=retirement):
+                if retirement == 'pending timeout':
+                    b, pod, live, deletions, manager = self.pending_retirement()
+                    manager.retire(b['pod_id'], b['pod_generation'])
+                else:
                     b, pod, live, deletions, manager = self.pre_init_eviction()
                     manager.renewals(live)
-                    if change == 'uid':
-                        other = dict(pod, metadata=dict(pod['metadata'], uid=str(uuid4())))
-                    else:
-                        started = [{'name': 'execution', 'containerID': 'containerd://' + 'a' * 64}]
-                        other = dict(pod, status=dict(phase='Running', containerStatuses=started))
-                    self.observe_conflict(manager, source, live, other)
-                    self.assertFalse(deletions)
-                    live['items'].clear()
-                    restarted, _ = self.retirement_fixture(b, live, deletions)
-                    with self.assertRaises(ExecutionPodError) as denied:
-                        self.ensure_successor(restarted, b, NOW + 3600)
-                    self.assertEqual(denied.exception.code, 'termination_unconfirmed')
+                if retirement != 'evicted':
+                    self.timeout_delete(manager, live, pod)
+                self.observe_conflict(manager, source, live, self.conflicting_pod(pod, change))
+                self.assertFalse(deletions)
+                live['items'].clear()
+                restarted, _ = self.retirement_fixture(b, live, deletions)
+                with self.assertRaises(ExecutionPodError) as denied:
+                    self.ensure_successor(restarted, b, NOW + 3600)
+                self.assertEqual(denied.exception.code, 'termination_unconfirmed')
+
+    @staticmethod
+    def conflicting_pod(pod, change):
+        if change == 'uid':
+            return dict(pod, metadata=dict(pod['metadata'], uid=str(uuid4())))
+        container = {'name': 'execution', 'containerID': 'containerd://' + 'a' * 64}
+        if change == 'terminated':
+            container['state'] = {'terminated': {'exitCode': 1}}
+            status = dict(phase='Failed', reason='Evicted', containerStatuses=[container])
+        else:
+            status = dict(phase='Running', containerStatuses=[container])
+        return dict(pod, status=status)
 
     def observe_conflict(self, manager, source, live, other):
         if source == 'monitor':
             manager.renewals({'items': [other]})
+            return
+        if source == 'service':
+            manager.service({'items': [other]}, now=NOW)
             return
         kube = manager.runner.kube
 
