@@ -30,11 +30,15 @@ pub(super) async fn administrator(
 }
 
 pub(super) async fn issue(admin: &BrowserMapping, source: &PgPool) -> (Uuid, String) {
+	issue_for(admin, source, 3600).await
+}
+
+async fn issue_for(admin: &BrowserMapping, source: &PgPool, lifetime: i64) -> (Uuid, String) {
 	let (status, body) = admin
 		.send(
 			"POST",
 			CREDENTIALS,
-			json!({"subject":"local-reader", "expires_in_seconds":3600}),
+			json!({"subject":"local-reader", "expires_in_seconds":lifetime}),
 		)
 		.await;
 	assert_eq!(status, 200, "{body}");
@@ -56,6 +60,71 @@ pub(super) async fn issue(admin: &BrowserMapping, source: &PgPool) -> (Uuid, Str
 	);
 	tx.commit().await.unwrap();
 	(id, body["token"].as_str().unwrap().to_owned())
+}
+
+const MAXIMUM: &str = "/api/tenants/acme/credential-maximum";
+const DAY: i64 = 86400;
+
+/// Simulate a two-day-old credential without changing either Cell's clock.
+/// Only its live owner has a row. The new deadline has already passed.
+pub(super) async fn shorten_at_destination(
+	admin: &BrowserMapping,
+	source: &PgPool,
+	destination: &PgPool,
+) -> String {
+	let (id, token) = issue_for(admin, source, 60 * DAY).await;
+	let created = chrono::Utc::now() - chrono::Duration::days(2);
+	let backdate = Query::update()
+		.table("authorization_credentials")
+		.value("created_at", created)
+		.value("expires_at", created + chrono::Duration::days(60))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder);
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(destination)
+		.await
+		.unwrap();
+	assert_eq!(
+		sqlx::query(&backdate)
+			.execute(&mut *tx)
+			.await
+			.unwrap()
+			.rows_affected(),
+		1
+	);
+	tx.commit().await.unwrap();
+	let (status, body) = admin.send("PUT", MAXIMUM, json!({"seconds":DAY})).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, listed) = admin.send("GET", CREDENTIALS, json!(null)).await;
+	assert_eq!(status, 200, "{listed}");
+	let row = listed
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|row| row["id"] == json!(id))
+		.unwrap();
+	assert_eq!(row["end_reason"], "lowered_maximum");
+	let created =
+		chrono::DateTime::parse_from_rfc3339(row["created_at"].as_str().unwrap()).unwrap();
+	let expires =
+		chrono::DateTime::parse_from_rfc3339(row["expires_at"].as_str().unwrap()).unwrap();
+	assert_eq!((expires - created).num_seconds(), DAY);
+	let (status, _) = admin
+		.send(
+			"POST",
+			CREDENTIALS,
+			json!({"subject":"local-reader","expires_in_seconds":DAY+1}),
+		)
+		.await;
+	assert_eq!(status, 400);
+	token
+}
+
+pub(super) async fn unavailable_owner_blocks_reduction(admin: &BrowserMapping) {
+	let (status, body) = admin.send("PUT", MAXIMUM, json!({"seconds":DAY/2})).await;
+	assert_eq!(status, 503, "{body}");
+	let (status, body) = admin.send("GET", MAXIMUM, json!(null)).await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["seconds"], DAY);
 }
 
 pub(super) async fn revoke(admin: &BrowserMapping, id: Uuid) {

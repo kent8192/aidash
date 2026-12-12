@@ -186,6 +186,134 @@ impl<'a> Routes<'a> {
 		})
 	}
 
+	pub(crate) fn home_is_default(&self) -> bool {
+		self.layout.home == "default"
+	}
+
+	/// A move takes the Directory claim before the source policy. We already
+	/// hold the home policy, so refuse a concurrent move instead of waiting
+	/// for its claim. Include original placements with no local receipt.
+	pub async fn lock_maximum_placement(
+		&self,
+		home: &mut dyn TransactionExecutor,
+		tenant: &str,
+	) -> Result<Option<Transaction>> {
+		use crate::database::native;
+		use reinhardt::query::{LockBehavior, LockType};
+		let mut guard = if self.home_is_default() {
+			None
+		} else {
+			Some(
+				self.directory
+					.store
+					.control_pool
+					.begin(&TenancyScope::tenant(tenant)?)
+					.await?,
+			)
+		};
+		let directory: &mut dyn TransactionExecutor = match &mut guard {
+			Some(tx) => &mut **tx,
+			None => home,
+		};
+		let owners = Query::select()
+			.columns(["name", "cell", "cell_generation"].map(Alias::new))
+			.from(Alias::new("node_names"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.lock(LockType::Share)
+			.lock_behavior(LockBehavior::Nowait)
+			.to_string(PostgresQueryBuilder);
+		let changed = || Error::Conflict("Credential placement changed".into());
+		let busy = |error: Error| {
+			if error.has_database_code("55P03") {
+				changed()
+			} else {
+				error
+			}
+		};
+		for row in native::query(&owners)
+			.fetch_all(&mut *directory)
+			.await
+			.map_err(busy)?
+		{
+			let name: String = row.try_get("name")?;
+			let owner = self.layout.nodes.get(&name);
+			if owner.map_or(&self.layout.home, |p| &p.cell) != &row.try_get::<String>("cell")?
+				|| owner.is_some_and(|p| p.moved) != (row.try_get::<i64>("cell_generation")? != 0)
+			{
+				return Err(changed());
+			}
+		}
+		let placement = Query::select()
+			.column(Alias::new("home_cell"))
+			.from(Alias::new("tenants"))
+			.and_where(Expr::col("name").eq(tenant))
+			.lock(LockType::Share)
+			.lock_behavior(LockBehavior::Nowait)
+			.to_string(PostgresQueryBuilder);
+		let row = native::query(&placement)
+			.fetch_one(directory)
+			.await
+			.map_err(busy)?;
+		if row.try_get::<String>("home_cell")? != self.layout.home {
+			return Err(changed());
+		}
+		Ok(guard)
+	}
+
+	/// Prepare all reductions before committing any Cell. Each subject belongs
+	/// to exactly one owner, so neither selection nor locking touches retired
+	/// credentials. Check receipts even when a Cell has no live credentials.
+	pub async fn prepare_maximum(
+		&self,
+		home: &mut dyn TransactionExecutor,
+		snapshot: &Snapshot,
+		seconds: i64,
+	) -> Result<Vec<Transaction>> {
+		let tenant = snapshot.bundle.tenant.as_str();
+		if self.layout.nodes.is_empty() {
+			AuthorizationCredential::shorten_lifetime(home, tenant, seconds, |_| Ok(true)).await?;
+			return Ok(Vec::new());
+		}
+		let mut pending = Vec::new();
+		for cell in candidates(&self.layout) {
+			let prepare = async |tx: &mut dyn TransactionExecutor| -> Result<()> {
+				for (node, owner) in &self.layout.nodes {
+					if owner.cell == cell {
+						owner.lock_serving(tx, tenant, node).await?;
+					}
+				}
+				AuthorizationCredential::shorten_lifetime(tx, tenant, seconds, |subject| {
+					// Removing a subject from policy does not revoke its bearer.
+					// Do not claim success if its owner cannot be established.
+					if !snapshot.bundle.subjects.contains_key(subject) {
+						return Err(Error::Conflict(
+							"Credential subject has no current placement".into(),
+						));
+					}
+					let owner = placement(&self.layout, snapshot, subject)?
+						.map_or(self.layout.home.as_str(), |(_, owner)| owner.cell.as_str());
+					Ok(owner == cell)
+				})
+				.await
+			};
+			if cell == self.layout.home {
+				prepare(home).await?;
+			} else {
+				let runtime = self.directory.in_cell(cell).await?;
+				let mut tx = runtime
+					.store
+					.control_pool
+					.begin(&TenancyScope::tenant(tenant)?)
+					.await?;
+				let waiting = crate::database::authority_change::raise(&mut *tx, tenant).await?;
+				let held = prepare(&mut *tx).await;
+				waiting.settle(&mut *tx, held).await?;
+				pending.push(tx);
+			}
+		}
+		Ok(pending)
+	}
+
 	/// Retain the issuing service's credential lease on its Node through
 	/// issuance. All policy, Mapping and maximum checks run at home.
 	pub async fn issuer(

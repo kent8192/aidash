@@ -1357,7 +1357,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.await
 		.unwrap();
 	let reader = auth
-		.issue_credential("acme", "local-reader", 3600, "operator")
+		.issue_credential("acme", "local-reader", 2 * 86400, "operator")
 		.await
 		.unwrap();
 	let api = reinhardt::test::fixtures::server::test_server_guard(
@@ -1615,6 +1615,21 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			.error_for_status()
 			.unwrap();
 	}
+	// Shortening must include destination-only credentials and skip the
+	// original, long-lived copy protected by the source write fence.
+	let expired = moved_channel::shorten_at_destination(&admin, &source_pool, &pool).await;
+	let rejection = history(&expired).send().await.unwrap();
+	assert_eq!(rejection.status(), 401);
+	assert_eq!(
+		rejection.json::<serde_json::Value>().await.unwrap()["reason"],
+		"expired"
+	);
+	history(&reader.token)
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap();
 	moved_channel::revoke(&admin, reader.credential.id).await;
 	assert_eq!(
 		history(&reader.token)
@@ -1862,6 +1877,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.unwrap();
 	sqlx::query(&unrelated).execute(&mut *tx).await.unwrap();
 	tx.commit().await.unwrap();
+	moved_channel::unavailable_owner_blocks_reduction(&admin).await;
 	moved_channel::revoke(&admin, issued).await;
 	assert_eq!(history(&token).send().await.unwrap().status().as_u16(), 401);
 	// Return to the retired home, then replay both the current and stale requests.
