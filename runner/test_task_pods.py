@@ -239,6 +239,45 @@ class TaskPodTests(TestCase):
         with self.assertRaises(ValueError):
             placement(changed, str(uuid4()))
 
+    def test_expand_layer_preserves_claim_and_generation(self):
+        from execution_pod import ExecutionPodError
+        from unittest.mock import Mock
+
+        original = dict(binding(), capacity=dict(cpu_millis=1000, memory_bytes=2 << 30, storage_bytes=1 << 30))
+        grown = dict(original, capacity=dict(original['capacity'], storage_bytes=2 << 30))
+        controller = Mock(backend=SimpleNamespace(root=self.root / 'controller'))
+        dispatch = Mock(return_value={})
+        runner = SimpleNamespace(root=self.root)
+
+        def send(value, path='/v2/pods/ensure', lease=25):
+            # Reopen the journal to exercise recovery between calls.
+            manager = TaskPods(runner)
+            manager.controller = Mock(return_value=controller)
+            body = dict(placement=value, lease_expires_at=int(time.time()) + lease)
+            if path == '/v2/pods/ensure':
+                body['capacity_bytes'] = value['capacity']['storage_bytes']
+            manager.request(value['task_id'], path, body, dispatch)
+            manager.controller.assert_called_once_with(original)
+
+        send(original)
+        (self.root / 'task-pods' / original['pod_id'] / allocation_key(original)).mkdir()
+        with self.assertRaises(ExecutionPodError):
+            send(grown, '/v2/commands/submit')
+        with self.assertRaises(ExecutionPodError):
+            send(grown, lease=-5)
+        send(original)
+        send(grown)
+        request = dispatch.call_args.args[2]
+        self.assertEqual(request['capacity_bytes'], 2 << 30)
+        self.assertEqual(request['placement'], original)
+        send(grown, '/v2/commands/submit')
+        for changed in (original, dict(grown, capacity=dict(grown['capacity'], cpu_millis=2000)),
+                        dict(grown, task_id=str(uuid4())), dict(grown, layer_id=str(uuid4()))):
+            with self.assertRaises(ExecutionPodError):
+                send(changed)
+        controller.stop.assert_not_called()
+        self.assertEqual(dispatch.call_count, 4)
+
     def test_placement_accepts_legacy_bindings_and_validates_capacity(self):
         task = binding()
         capacity = {'cpu_millis': 1000, 'memory_bytes': 2 << 30, 'storage_bytes': 10 << 30}
