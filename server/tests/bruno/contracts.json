@@ -43508,20 +43508,34 @@
         "definitions": {
           "PlanAuthorizationStarted": {
             "properties": {
+              "attempt_id": {
+                "description": "Opaque identifier of this pending authorization. It conveys no authority.",
+                "type": "string"
+              },
               "authorization_url": {
                 "description": "OpenAI's consent page; the system or dashboard browser opens it.",
                 "type": "string"
               },
+              "expires_at": {
+                "format": "date-time",
+                "type": "string"
+              },
               "listening": {
-                "description": "Whether the server itself listens on `redirect_uri`. The dashboard\nthen polls `authorizations/received` and offers the paste only as a\nfallback, for a browser on another machine.",
+                "description": "Whether to poll for a receipt from the callback browser.",
                 "type": "boolean"
               },
               "redirect_uri": {
-                "description": "Where the browser lands after consent. For a paste, nothing listens\nthere and the owner copies the address from the browser.",
+                "description": "The exact loopback address the provider must use after consent.",
                 "type": "string"
               }
             },
-            "required": ["authorization_url", "redirect_uri", "listening"],
+            "required": [
+              "attempt_id",
+              "expires_at",
+              "authorization_url",
+              "redirect_uri",
+              "listening"
+            ],
             "type": "object"
           }
         },
@@ -43669,7 +43683,7 @@
     "uuid_parameters": []
   },
   {
-    "json": false,
+    "json": true,
     "method": "POST",
     "name": "plan-authorization-received",
     "offerings": ["self-hosted"],
@@ -43723,7 +43737,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The completed attempt, or `null` while the callback has not arrived."
+                "description": "The completed attempt, or `null` while waiting for a valid receipt."
               }
             },
             "required": ["completed"],

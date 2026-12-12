@@ -6,11 +6,17 @@ status: accepted
 
 Decided on 2026-12-10 (#1475). This ADR supersedes the paste-only browser path of ADR 0031. Everything else in ADR 0031 still holds: the desktop relay, the server-held `state`, `nonce` and PKCE verifier, and the rule that only the session that started an authorization may complete it.
 
-When a dashboard starts an authorization without a desktop port, the server binds a one-shot HTTP listener on `127.0.0.1`. The OS picks the port, and the server puts it in the redirect URI. OpenAI allows any port there, so this cannot collide with Codex CLI's 1455 or with another pending authorization. The listener lives only while its authorization is pending, at most 15 minutes. It accepts only `GET /auth/callback` whose single `state` hashes to its own authorization. Then it answers with a static "return to Aidash" page and closes. A newer start of the same session, Tenant, subject and provider replaces it, as the newer pending row replaces the older one.
+Updated on 2026-12-12 after review of #1485. The initiating session must now redeem a one-time receipt from the browser that returned from consent.
 
-The listener only captures the callback URL. The dashboard tab that started the authorization polls `POST .../authorizations/received` with its own session. When a URL has arrived, the server completes the connection through the same path a paste uses. The poll answers `completed: null` until then. The 127.0.0.1 request carries no Aidash session, so completing on it would lose the same-session check. Someone with an account on the same server could then send their authorization link to the person at the server's machine and receive that person's ChatGPT grant.
+When a dashboard starts an authorization without a desktop port, the server binds a one-shot HTTP listener on `127.0.0.1`. The OS picks the port. The server keeps the socket open while it reserves the authorization. The pending row, listener, and any captured URL share one 15-minute deadline. The listener accepts only a `GET /auth/callback` with a single matching `state`. It closes after the first match. A new start replaces the previous attempt for that session, Tenant, subject, and provider. A committed disconnect retires that owner's attempts across sessions, even when the owner had no connection yet.
 
-Paste remains the fallback. When the browser runs on another machine, the callback cannot reach the server's loopback, so the dashboard keeps the paste form behind a "not completing automatically?" disclosure. The paste is checked against the stored redirect URI, so it works with the random port. Paste and listener consume the same one-shot pending row, so only one of them completes. The server also falls back to the fixed paste port when it cannot bind a port or already holds 64 listeners.
+The starting session and the consenting browser can be different. Someone can send their authorization link to the person at the server's machine and keep polling. The state, nonce, and PKCE verifier would all match that request. Polling alone would give the sender the other person's grant.
+
+The callback page sends a random, single-use receipt to its opener with `postMessage`. The server sets the target to the configured dashboard origin. The page never redirects or includes the callback URL in the message. Its policy permits only the receipt script with a fresh nonce. The dashboard checks the popup window, the loopback origin including the port, and the attempt ID. The ID is the digest of the fresh state and conveys no authority.
+
+The starting tab polls `POST .../authorizations/received` every two seconds. Without a valid receipt, a poll can only check whether that session's attempt is pending. Redemption requires both the receipt and the authenticated initiating session, Tenant, subject, and provider. Redemption and paste consume the same pending row before exchange. A missing or consumed attempt returns HTTP 409 so the dashboard can refresh connection status without signing out. After a lost response, the tab checks the attempt without a receipt before it retries.
+
+The owner can still paste the callback address if the browser runs elsewhere or loses contact with the opener. The server checks the address against the stored redirect URI. If binding fails or all 64 socket permits are in use, the server uses the fixed paste port. Captured addresses have a separate limit of 256. At that limit the callback page asks the owner to paste.
 
 ## Considered Options
 
@@ -21,5 +27,5 @@ Paste remains the fallback. When the browser runs on another machine, the callba
 ## Consequences
 
 - The listener runs outside the HTTP router, so no access log or trace records the callback URL or its single-use code.
-- The capture lives in the server process that started the authorization. When several server processes share one origin, a poll can reach a process without the capture; the paste fallback still completes the connection. Plan Connections are Self-hosted only, and those usually run one server process.
+- The capture lives in the server process that started the authorization. When several server processes share one origin, a poll can reach a process without the capture. The owner can still paste the callback address. Plan Connections are Self-hosted only, and those usually run one server process.
 - A reconnection reuses the connection's issued client with a new loopback port. OpenAI allows any port on `127.0.0.1` for these clients (ADR 0031), and only a live reconnection confirms it.

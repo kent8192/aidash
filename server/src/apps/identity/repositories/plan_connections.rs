@@ -4,6 +4,7 @@
 use super::super::models::{
 	DashboardIdentity, DashboardMapping, plan_connections::PlanConnection as Record,
 };
+use super::super::services::plan_connections::loopback;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Error, Result,
@@ -34,6 +35,7 @@ pub struct NativeRepository {
 struct NativeScope {
 	tx: Box<dyn TransactionExecutor>,
 	owner: Owner,
+	cancelling: Option<(Provider, tokio::sync::OwnedMutexGuard<()>)>,
 }
 fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 	crate::Error::from(error.into()).into()
@@ -165,6 +167,7 @@ impl Repository for NativeRepository {
 		Ok(Box::new(NativeScope {
 			tx,
 			owner: owner.clone(),
+			cancelling: None,
 		}))
 	}
 	async fn owner_of(&self, id: Uuid) -> Result<Option<Owner>> {
@@ -276,6 +279,7 @@ impl Scope for NativeScope {
 		self.event(value, event, actor).await
 	}
 	async fn cancel_attempts(&mut self, provider: Provider) -> Result<()> {
+		let reservation = loopback::lock_owner(&self.owner).await;
 		let (sql, values) = Query::delete()
 			.from_table(Alias::new(
 				super::super::models::plan_connections::PlanAuthorization::table_name(),
@@ -288,10 +292,15 @@ impl Scope for NativeScope {
 			.execute(&sql, convert_values(values))
 			.await
 			.map_err(crate::Error::from)?;
+		self.cancelling = Some((provider, reservation));
 		Ok(())
 	}
 	async fn commit(self: Box<Self>) -> Result<()> {
-		Ok(self.tx.commit().await.map_err(crate::Error::from)?)
+		self.tx.commit().await.map_err(crate::Error::from)?;
+		if let Some((provider, _reservation)) = self.cancelling {
+			loopback::disconnect(&self.owner, provider.id());
+		}
+		Ok(())
 	}
 }
 

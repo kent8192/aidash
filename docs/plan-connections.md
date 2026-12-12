@@ -29,15 +29,21 @@ returns the browser to an HTTP callback on `127.0.0.1`:
 
 - **Desktop:** the native client opens the browser, receives the callback on a
   temporary loopback port and relays its URL over the same Aidash session.
-- **Browser on the server's machine:** the server listens on a free loopback
-  port for the pending authorization (at most 15 minutes) and shows "return to
-  Aidash" in the browser. The settings screen that started the connection
-  completes it on its own; keep it open (ADR 0201).
-- **Browser on another machine:** the callback cannot reach the server, so
-  the browser shows a connection error. Open "Not completing automatically?"
-  in the pending connection screen, copy the failed loopback URL from the
-  address bar and paste it there. This URL contains a single-use
-  authorization code. Do not paste it into chat, tickets or logs.
+- **Browser on the server's machine.** Keep the settings tab open. Choose
+  **Continue in browser** and approve in the tab it opens. The callback
+  page sends a one-time receipt to the settings tab, which completes the
+  connection. Return to settings to confirm the result.
+- **If the connection does not complete automatically**, open **Not
+  completing automatically?** in the original settings tab. Copy the
+  `127.0.0.1` address from the callback tab and paste it there. This works
+  even if the browser shows a connection error. A remote browser cannot
+  reach the server's loopback, and some browsers block communication
+  between tabs. If the server cannot open a listener, the form is already
+  visible.
+
+Only approve a connection you started. Never share the callback address.
+It contains a single-use authorization code. The attempt expires after
+15 minutes.
 
 The callback must match the initiating session and pending authorization.
 Changing Tenant, Mapping, connection or session cancels the local flow. The

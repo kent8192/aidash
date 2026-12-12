@@ -1,10 +1,31 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type BrowserContext } from "@playwright/test";
 import { setup as collaborationSetup } from "./collaboration-fixture";
 import { installBearerDashboard } from "./auth-fixture";
 import { emptyOrgChart } from "./registry-fixture";
 
 const callback =
   "http://127.0.0.1:1457/auth/callback?code=private-code&state=private-state";
+const attempt_id = "a".repeat(64);
+const receipt = "b".repeat(64);
+const redirect = "http://127.0.0.1:52011/auth/callback";
+const consent =
+  "https://auth.openai.com/api/accounts/authorize?state=private-state";
+
+async function provider(context: BrowserContext, target: string) {
+  await context.route(consent, (route) =>
+    route.fulfill({
+      contentType: "text/html",
+      body: `<script>location.replace("${redirect}")</script>`,
+    }),
+  );
+  await context.route(redirect, (route) =>
+    route.fulfill({
+      contentType: "text/html",
+      body: `<script>window.opener?.postMessage(${JSON.stringify({ type: "aidash.plan", attempt_id, receipt })}, ${JSON.stringify(target)})</script>Returned`,
+    }),
+  );
+}
+
 const metadata = {
   id: "connection",
   tenant: "alpha",
@@ -30,6 +51,7 @@ async function setup(
     sameSubject?: boolean;
     listening?: boolean;
     transient?: boolean;
+    conflict?: boolean;
   } = {},
 ) {
   await installBearerDashboard(
@@ -159,11 +181,18 @@ async function setup(
         return route.fulfill({ json: { outcome: "connected", connection } });
       }
       if (path.endsWith("/authorizations/received")) {
-        // The server's listener receives the callback on the second poll.
+        if (options.conflict)
+          return route.fulfill({
+            status: 409,
+            json: { error: "attempt ended" },
+          });
         polls += 1;
         if (options.transient && polls === 1)
           return route.fulfill({ status: 503, json: { error: "busy" } });
-        if (polls < 2) return route.fulfill({ json: { completed: null } });
+        const input = req.postDataJSON();
+        if (input.attempt_id !== attempt_id || input.receipt !== receipt)
+          return route.fulfill({ json: { completed: null } });
+        await options.holdComplete;
         connection = metadata;
         return route.fulfill({
           json: { completed: { outcome: "connected", connection } },
@@ -172,10 +201,11 @@ async function setup(
       if (path.endsWith("/authorizations"))
         return route.fulfill({
           json: {
-            authorization_url:
-              "https://auth.openai.com/api/accounts/authorize?state=private-state",
+            attempt_id,
+            expires_at: new Date(Date.now() + 900_000).toISOString(),
+            authorization_url: consent,
             redirect_uri: options.listening
-              ? "http://127.0.0.1:52011/auth/callback"
+              ? redirect
               : "http://127.0.0.1:1457/auth/callback",
             listening: options.listening ?? false,
           },
@@ -221,13 +251,16 @@ test("the server's loopback listener completes the connection without a paste", 
   ).toBeVisible();
   // The paste stays available only as a collapsed fallback.
   await expect(page.getByLabel("Callback URL", { exact: true })).toBeHidden();
+  await provider(page.context(), new URL(page.url()).origin);
+  await page.getByRole("link", { name: "Continue in browser" }).click();
   await expect(page.getByText("ChatGPT plan connected.")).toBeVisible({
     timeout: 15_000,
   });
   await expect(page.getByText("Connected", { exact: true })).toBeVisible();
   expect(
-    requests.filter((r) => r.path.endsWith("/authorizations/received")),
-  ).toHaveLength(2);
+    requests.filter((r) => r.path.endsWith("/authorizations/received")).at(-1)
+      ?.body,
+  ).toEqual({ attempt_id, receipt });
   expect(
     requests.some((r) => r.path.endsWith("/authorizations/complete")),
   ).toBe(false);
@@ -236,10 +269,117 @@ test("the server's loopback listener completes the connection without a paste", 
   ).toEqual({});
 });
 
+test("consent in another browser context cannot give the polling tab a grant", async ({
+  page,
+  browser,
+}) => {
+  const requests = await setup(page, { listening: true });
+  await page
+    .getByRole("button", { name: "Connect ChatGPT", exact: true })
+    .click();
+  const approvingBrowser = await browser.browserType().launch();
+  try {
+    const other = await approvingBrowser.newContext();
+    await provider(other, new URL(page.url()).origin);
+    const approving = await other.newPage();
+    await approving.goto(consent);
+    await expect(approving.getByText("Returned")).toBeVisible();
+    await page.waitForResponse((r) => r.url().endsWith("/received"));
+    const polls = requests.filter((r) => r.path.endsWith("/received"));
+    expect(polls.length).toBeGreaterThan(0);
+    for (const poll of polls) expect(poll.body).toEqual({ attempt_id });
+    expect(requests.some((r) => r.path.endsWith("/complete"))).toBe(false);
+    await expect(
+      page.getByText("Not connected", { exact: true }),
+    ).toBeVisible();
+  } finally {
+    await approvingBrowser.close();
+  }
+});
+
+test("an attempt conflict leaves the dashboard session intact", async ({
+  page,
+}) => {
+  await setup(page, { listening: true, conflict: true });
+  await page.evaluate(() =>
+    window.addEventListener("aidash:unauthorized", () =>
+      sessionStorage.setItem("reset", "yes"),
+    ),
+  );
+  await page
+    .getByRole("button", { name: "Connect ChatGPT", exact: true })
+    .click();
+  await expect(page.getByRole("alert")).toContainText(
+    "This authorization has ended",
+    { timeout: 10000 },
+  );
+  await expect(
+    page.getByRole("button", { name: "Connect ChatGPT", exact: true }),
+  ).toBeEnabled();
+  expect(await page.evaluate(() => sessionStorage.getItem("reset"))).toBeNull();
+});
+
+for (const first of ["paste", "receipt"]) {
+  test(`a slow ${first} completes once without signing the owner out`, async ({
+    page,
+  }) => {
+    let release = () => {};
+    const holdComplete = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    if (first === "paste") await page.clock.install();
+    const requests = await setup(page, { listening: true, holdComplete });
+    await provider(page.context(), new URL(page.url()).origin);
+    await page.evaluate(() =>
+      window.addEventListener("aidash:unauthorized", () =>
+        sessionStorage.setItem("reset", "yes"),
+      ),
+    );
+    await page
+      .getByRole("button", { name: "Connect ChatGPT", exact: true })
+      .click();
+    await page
+      .getByText("Not completing automatically?", { exact: false })
+      .click();
+    const submit = page.getByRole("button", {
+      name: "Complete connection",
+      exact: true,
+    });
+    await page
+      .getByLabel("Callback URL", { exact: true })
+      .fill(callback.replace(":1457", ":52011"));
+    if (first === "paste") await submit.click();
+    const popup = page.waitForEvent("popup");
+    await page.getByRole("link", { name: "Continue in browser" }).click();
+    await expect((await popup).getByText("Returned")).toBeVisible();
+    await expect(submit).toBeDisabled({ timeout: 10000 });
+    if (first === "paste") await page.clock.fastForward(2500);
+    release();
+    await expect(page.getByText("ChatGPT plan connected.")).toBeVisible();
+    const submissions = requests.filter(
+      (r) =>
+        r.path.endsWith("/complete") ||
+        (r.body as { receipt?: string } | null)?.receipt,
+    );
+    expect(submissions).toHaveLength(1);
+    expect(
+      submissions[0].path.endsWith(
+        first === "paste" ? "/complete" : "/received",
+      ),
+    ).toBe(true);
+    expect(
+      await page.evaluate(() => sessionStorage.getItem("reset")),
+    ).toBeNull();
+  });
+}
+
 test("a temporary poll failure keeps the form usable for paste", async ({
   page,
 }) => {
   const requests = await setup(page, { listening: true, transient: true });
+  const failure = page.waitForResponse(
+    (r) => r.url().endsWith("/received") && r.status() === 503,
+  );
   await page
     .getByRole("button", { name: "Connect ChatGPT", exact: true })
     .click();
@@ -248,9 +388,7 @@ test("a temporary poll failure keeps the form usable for paste", async ({
     .click();
   const input = page.getByLabel("Callback URL", { exact: true });
   await input.fill(callback.replace(":1457", ":52011"));
-  await page.waitForResponse(
-    (r) => r.url().endsWith("/received") && r.status() === 503,
-  );
+  await failure;
   await expect(input).toBeEnabled();
   await page
     .getByRole("button", { name: "Complete connection", exact: true })
@@ -278,7 +416,7 @@ test("a listening authorization still accepts a pasted callback from another mac
   await expect(page.getByText("Connected", { exact: true })).toBeVisible();
   expect(
     requests.find((r) => r.path.endsWith("/authorizations/complete"))?.body,
-  ).toEqual({ callback_url: callback.replace(":1457", ":52011") });
+  ).toEqual({ attempt_id, callback_url: callback.replace(":1457", ":52011") });
 });
 
 test("personal connect pastes a single-use callback, clears it and disconnects by revision", async ({
@@ -303,7 +441,7 @@ test("personal connect pastes a single-use callback, clears it and disconnects b
   await expect(page.getByText("Connected", { exact: true })).toBeVisible();
   expect(
     requests.find((r) => r.path.endsWith("/authorizations/complete"))?.body,
-  ).toEqual({ callback_url: callback });
+  ).toEqual({ attempt_id, callback_url: callback });
   expect(
     await page.evaluate(() =>
       JSON.stringify({

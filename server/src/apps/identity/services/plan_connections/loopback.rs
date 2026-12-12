@@ -1,35 +1,27 @@
-//! The server's own loopback callback listener (ADR 0201, #1475). A dashboard
-//! authorization without a desktop port gets a one-shot listener on
-//! `127.0.0.1` at a port the OS picks. The listener only captures the callback
-//! URL whose `state` belongs to its authorization; the dashboard session that
-//! started it takes the URL and completes the connection, so the same-session
-//! rule of ADR 0031 holds. The listener runs outside the HTTP router, so no
-//! access log or trace ever sees the URL's single-use code.
-use super::{callback_state, hex_digest};
-use aidash_domain::plan_connections::{CALLBACK_PATH, LOOPBACK_HOST};
+//! One-shot loopback listeners for Plan Connections (ADR 0201). The captured
+//! URL stays here. Only the callback browser receives the redemption secret.
+use super::{Owner, callback_state, hex_digest, oidc};
+use aidash_domain::plan_connections::{CALLBACK_PATH, LOOPBACK_HOST, PASTE_PORT};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{
+	Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, SemaphorePermit,
+};
 use tokio::task::AbortHandle;
+use tokio::time::Instant;
 use uuid::Uuid;
 
-/// Open listeners across the process. Past it, an authorization falls back
-/// to a paste instead of opening another socket.
-const MAX_LISTENERS: usize = 64;
-/// The request line and headers of one callback; the URL itself is at most
-/// 8 KiB.
+static SOCKETS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(64)));
+// A capture retains at most 8 KiB. At capacity the browser can still paste.
+static CAPTURES: Semaphore = Semaphore::const_new(256);
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
-/// How long one connection may take to send its request.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
-/// The pause after a failed accept, so a persistent error does not spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
 
-/// One owner's pending authorization in one dashboard session: the same key
-/// under which `PlanAuthorization::reserve` keeps only the latest attempt.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Key {
 	pub session: Uuid,
 	pub tenant: String,
@@ -37,20 +29,20 @@ pub(crate) struct Key {
 	pub provider: String,
 }
 
+struct Capture {
+	url: String,
+	receipt_hash: String,
+	_permit: SemaphorePermit<'static>,
+}
+
 struct Entry {
-	id: u64,
-	captured: Arc<Mutex<Option<String>>>,
+	id: String,
+	deadline: Instant,
+	captured: Option<Capture>,
 	task: AbortHandle,
 }
 
 static LISTENERS: LazyLock<Mutex<HashMap<Key, Entry>>> = LazyLock::new(Default::default);
-static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-
-fn listeners() -> MutexGuard<'static, HashMap<Key, Entry>> {
-	LISTENERS
-		.lock()
-		.unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 	value
@@ -58,123 +50,177 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 		.unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// A listener bound before the authorization starts, so its redirect URI
-/// names the real port.
-pub(crate) struct Bound {
-	listener: TcpListener,
-	pub port: u16,
+/// Serialize reservation through installation with the owner's disconnect
+/// transaction. Different sessions of the owner share that cancellation.
+pub(crate) async fn lock_owner(owner: &Owner) -> OwnedMutexGuard<()> {
+	type Locks = HashMap<(String, String), Weak<AsyncMutex<()>>>;
+	static LOCKS: LazyLock<Mutex<Locks>> = LazyLock::new(Default::default);
+	let mutex = {
+		let mut locks = lock(&LOCKS);
+		locks.retain(|_, value| value.strong_count() > 0);
+		let entry = locks
+			.entry((owner.tenant.clone(), owner.subject.clone()))
+			.or_default();
+		entry.upgrade().unwrap_or_else(|| {
+			let mutex = Arc::new(AsyncMutex::new(()));
+			*entry = Arc::downgrade(&mutex);
+			mutex
+		})
+	};
+	mutex.lock_owned().await
 }
 
-/// Binds a free loopback port, or `None` when the process already holds
-/// [`MAX_LISTENERS`] or the bind fails; the caller then falls back to a paste.
-pub(crate) async fn bind() -> Option<Bound> {
-	if listeners().len() >= MAX_LISTENERS {
+pub(crate) fn disconnect(owner: &Owner, provider: &str) {
+	lock(&LISTENERS).retain(|key, entry| {
+		if key.tenant == owner.tenant && key.subject == owner.subject && key.provider == provider {
+			entry.task.abort();
+			return false;
+		}
+		true
+	});
+}
+
+/// The socket and its permit stay together even while the database is busy.
+pub(super) struct Bound {
+	listener: TcpListener,
+	port: u16,
+	_permit: OwnedSemaphorePermit,
+}
+
+async fn bind_on(sockets: Arc<Semaphore>, port: u16) -> Option<Bound> {
+	let permit = sockets.try_acquire_owned().ok()?;
+	let listener = TcpListener::bind((LOOPBACK_HOST, port)).await.ok()?;
+	let port = listener.local_addr().ok()?.port();
+	Some(Bound {
+		listener,
+		port,
+		_permit: permit,
+	})
+}
+
+pub(super) async fn bind(desktop: Option<u16>) -> (u16, Option<Bound>) {
+	if let Some(port) = desktop {
+		return (port, None);
+	}
+	redirect(bind_on(SOCKETS.clone(), 0).await)
+}
+
+fn redirect(bound: Option<Bound>) -> (u16, Option<Bound>) {
+	(bound.as_ref().map_or(PASTE_PORT, |b| b.port), bound)
+}
+
+/// Called under the reservation lock only after the replacement commits.
+pub(super) fn install(
+	key: Key,
+	id: String,
+	bound: Option<Bound>,
+	deadline: Instant,
+	origin: String,
+) -> bool {
+	let mut map = lock(&LISTENERS);
+	if let Some(earlier) = map.remove(&key) {
+		earlier.task.abort();
+	}
+	let Some(bound) = bound else {
+		return false;
+	};
+	if Instant::now() >= deadline {
+		return false;
+	}
+	let task = tokio::spawn(run(bound, key.clone(), id.clone(), deadline, origin));
+	map.insert(
+		key,
+		Entry {
+			id,
+			deadline,
+			captured: None,
+			task: task.abort_handle(),
+		},
+	);
+	true
+}
+
+/// Only row consumption retires the capture. A failed transaction leaves the
+/// receipt usable, and concurrent requests must win the same database lock.
+pub(super) fn captured(key: &Key, id: &str, receipt: &str) -> Option<String> {
+	let map = lock(&LISTENERS);
+	let entry = map.get(key)?;
+	if entry.id != id || Instant::now() >= entry.deadline || receipt.len() != 64 {
 		return None;
 	}
-	let listener = TcpListener::bind((LOOPBACK_HOST, 0)).await.ok()?;
-	let port = listener.local_addr().ok()?.port();
-	Some(Bound { listener, port })
+	let capture = entry.captured.as_ref()?;
+	(hex_digest(receipt) == capture.receipt_hash).then(|| capture.url.clone())
 }
 
-impl Bound {
-	/// Serves until the callback whose `state` hashes to `state_hash`
-	/// arrives or `lifetime` ends. It replaces `key`'s earlier listener, as
-	/// the new pending row replaces the earlier one.
-	pub(crate) fn serve(self, key: Key, state_hash: String, lifetime: Duration) {
-		let captured = Arc::new(Mutex::new(None));
-		let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-		let mut map = listeners();
-		let task = tokio::spawn(run(
-			self,
-			key.clone(),
-			id,
-			state_hash,
-			captured.clone(),
-			lifetime,
-		));
-		if let Some(earlier) = map.insert(
-			key,
-			Entry {
-				id,
-				captured,
-				task: task.abort_handle(),
-			},
-		) {
-			earlier.task.abort();
-		}
-	}
-}
-
-/// Takes the callback URL `key`'s listener received, closing the listener.
-/// `None` while nothing has arrived.
-pub(crate) fn take(key: &Key) -> Option<String> {
-	let mut map = listeners();
-	let url = lock(&map.get(key)?.captured).take()?;
-	if let Some(entry) = map.remove(key) {
-		entry.task.abort();
-	}
-	Some(url)
-}
-
-/// Closes `key`'s listener: a paste completed it, or a desktop relay
-/// replaced it.
-pub(crate) fn close(key: &Key) {
-	if let Some(entry) = listeners().remove(key) {
+pub(super) fn close(key: &Key, id: &str) {
+	let mut map = lock(&LISTENERS);
+	if map.get(key).is_some_and(|entry| entry.id == id)
+		&& let Some(entry) = map.remove(key)
+	{
 		entry.task.abort();
 	}
 }
 
-async fn run(
-	bound: Bound,
-	key: Key,
-	id: u64,
-	state_hash: String,
-	captured: Arc<Mutex<Option<String>>>,
-	lifetime: Duration,
-) {
-	let deadline = tokio::time::Instant::now() + lifetime;
-	let Bound { listener, port } = bound;
+async fn run(bound: Bound, key: Key, id: String, deadline: Instant, origin: String) {
 	let _ = tokio::time::timeout_at(deadline, async {
 		loop {
-			match listener.accept().await {
-				Ok((stream, _)) => {
-					if let Some(url) = answer(stream, port, &state_hash).await {
-						*lock(&captured) = Some(url);
+			match bound.listener.accept().await {
+				Ok((mut stream, _)) => {
+					let target =
+						tokio::time::timeout(READ_TIMEOUT, request_target(&mut stream, bound.port))
+							.await
+							.ok()
+							.flatten();
+					let url = target
+						.map(|target| format!("http://{LOOPBACK_HOST}:{}{target}", bound.port));
+					if let Some(url) = url.filter(|url| ours(url, &id)) {
+						let receipt = oidc::random_secret();
+						let page = capture_page(&key, &id, url, &receipt, &origin);
+						if let Some((body, nonce)) = page {
+							let _ = respond(&mut stream, "200 OK", &body, &nonce).await;
+						}
 						return;
 					}
+					let _ = respond(&mut stream, "404 Not Found", NOT_OURS_PAGE, "").await;
 				}
 				Err(_) => tokio::time::sleep(ACCEPT_BACKOFF).await,
 			}
 		}
 	})
 	.await;
-	drop(listener);
-	// A captured URL waits for the dashboard until the authorization expires.
+	drop(bound);
 	tokio::time::sleep_until(deadline).await;
-	let mut map = listeners();
-	if map.get(&key).is_some_and(|entry| entry.id == id) {
-		map.remove(&key);
-	}
+	close(&key, &id);
 }
 
-/// Answers one connection. Returns the callback URL when it names this
-/// listener's authorization; anything else gets an error page and the
-/// listener keeps waiting.
-async fn answer(mut stream: TcpStream, port: u16, state_hash: &str) -> Option<String> {
-	let target = tokio::time::timeout(READ_TIMEOUT, request_target(&mut stream))
-		.await
-		.ok()
-		.flatten();
-	let url = target
-		.map(|target| format!("http://{LOOPBACK_HOST}:{port}{target}"))
-		.filter(|url| ours(url, state_hash));
-	let (status, body) = if url.is_some() {
-		("200 OK", RECEIVED_PAGE)
-	} else {
-		("404 Not Found", NOT_OURS_PAGE)
+fn capture_page(
+	key: &Key,
+	id: &str,
+	url: String,
+	receipt: &str,
+	origin: &str,
+) -> Option<(String, String)> {
+	let mut map = lock(&LISTENERS);
+	let entry = map.get_mut(key)?;
+	if entry.id != id || Instant::now() >= entry.deadline {
+		return None;
+	}
+	let Ok(permit) = CAPTURES.try_acquire() else {
+		return Some((PASTE_PAGE.into(), String::new()));
 	};
-	let _ = respond(&mut stream, status, body).await;
-	url
+	entry.captured = Some(Capture {
+		url,
+		receipt_hash: hex_digest(receipt),
+		_permit: permit,
+	});
+	drop(map);
+	let nonce = oidc::random_secret();
+	let origin = serde_json::to_string(origin).ok()?.replace('<', "\\u003c");
+	let message = serde_json::json!({"type":"aidash.plan","attempt_id":id,"receipt":receipt});
+	let page = format!(
+		r#"{RECEIVED_PAGE}<script nonce="{nonce}">window.opener?.postMessage({message},{origin});</script>"#
+	);
+	Some((page, nonce))
 }
 
 /// Whether `url` is this listener's callback: the callback path and a single
@@ -186,7 +232,7 @@ fn ours(url: &str, state_hash: &str) -> bool {
 }
 
 /// The target of a `GET` request line, read up to the end of the headers.
-async fn request_target(stream: &mut TcpStream) -> Option<String> {
+async fn request_target(stream: &mut TcpStream, port: u16) -> Option<String> {
 	let mut buffer = Vec::with_capacity(1024);
 	let mut chunk = [0u8; 1024];
 	while !buffer.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -198,6 +244,17 @@ async fn request_target(stream: &mut TcpStream) -> Option<String> {
 			return None;
 		}
 		buffer.extend_from_slice(&chunk[..read]);
+	}
+	let expected = format!("{LOOPBACK_HOST}:{port}");
+	let mut hosts = std::str::from_utf8(&buffer)
+		.ok()?
+		.lines()
+		.skip(1)
+		.take_while(|line| !line.is_empty())
+		.filter_map(|line| line.split_once(':'))
+		.filter(|(key, _)| key.eq_ignore_ascii_case("host"));
+	if hosts.next()?.1.trim() != expected || hosts.next().is_some() {
+		return None;
 	}
 	parse_request_line(&buffer)
 }
@@ -216,7 +273,17 @@ fn parse_request_line(request: &[u8]) -> Option<String> {
 	}
 }
 
-async fn respond(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
+async fn respond(
+	stream: &mut TcpStream,
+	status: &str,
+	body: &str,
+	nonce: &str,
+) -> std::io::Result<()> {
+	let script = if nonce.is_empty() {
+		String::new()
+	} else {
+		format!("script-src 'nonce-{nonce}'; ")
+	};
 	let response = format!(
 		"HTTP/1.1 {status}\r\n\
 		 Content-Type: text/html; charset=utf-8\r\n\
@@ -224,7 +291,7 @@ async fn respond(stream: &mut TcpStream, status: &str, body: &str) -> std::io::R
 		 Cache-Control: no-store\r\n\
 		 Referrer-Policy: no-referrer\r\n\
 		 X-Content-Type-Options: nosniff\r\n\
-		 Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n\
+		 Content-Security-Policy: default-src 'none'; {script}base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n\
 		 Connection: close\r\n\r\n{body}",
 		body.len()
 	);
@@ -232,17 +299,17 @@ async fn respond(stream: &mut TcpStream, status: &str, body: &str) -> std::io::R
 	stream.shutdown().await
 }
 
-const RECEIVED_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\">\
-<title>Aidash</title><style>body{font-family:system-ui,sans-serif;margin:4rem auto;max-width:32rem;line-height:1.6}</style>\
-</head><body><h1>Aidash</h1>\
-<p>ChatGPT の認可を受け取りました。このタブを閉じて Aidash に戻ってください。</p>\
-<p>Authorization received. Close this tab and return to Aidash.</p></body></html>";
+const RECEIVED_PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>Aidash</title><h1>Aidash</h1>
+<p>Aidash に戻ってください。自動で完了しない場合は、このページのアドレスを接続を開始した画面に貼り付けてください。共有しないでください。</p>
+<p>Return to Aidash. If the connection does not complete, paste this address into the tab where you started. Do not share it.</p>"#;
 
-const NOT_OURS_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\">\
-<title>Aidash</title><style>body{font-family:system-ui,sans-serif;margin:4rem auto;max-width:32rem;line-height:1.6}</style>\
-</head><body><h1>Aidash</h1>\
-<p>この接続待ちの認可ではありません。Aidash から接続をやり直してください。</p>\
-<p>This is not the pending authorization. Start the connection again from Aidash.</p></body></html>";
+const PASTE_PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>Aidash</title>
+<p>接続を開始した Aidash の画面にこのアドレスを貼り付けてください。共有しないでください。</p>
+<p>Paste this address into the Aidash tab where you started. Do not share it.</p>"#;
+
+const NOT_OURS_PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>Aidash</title>
+<p>この接続待ちの認可ではありません。Aidash から接続をやり直してください。</p>
+<p>This is not the pending authorization. Start the connection again from Aidash.</p>"#;
 
 #[cfg(test)]
 mod tests;

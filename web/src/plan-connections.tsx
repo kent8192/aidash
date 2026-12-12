@@ -13,6 +13,7 @@ import { Input } from "./components/ui/input";
 import { Alert, Hint, Notice } from "./components/patterns";
 import { Field, useI18n } from "./ui";
 import { desktop, desktopAvailable } from "./desktop";
+import { watchAuthorization } from "./plan-authorization";
 import {
   dashboardContext,
   transportGeneration,
@@ -48,23 +49,6 @@ export function usePlanConnection(tenant: string, subject: string) {
   });
 }
 const usageUrl = "https://chatgpt.com/settings/usage";
-/** How often the dashboard asks whether the server's loopback listener received the callback. */
-const RECEIVED_POLL_MS = 2_000;
-/** A pending authorization's lifetime on the server (`LIFETIME_MINUTES`). */
-const AUTHORIZATION_LIFETIME_MS = 15 * 60_000;
-function pause(ms: number, signal: AbortSignal) {
-  return new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        resolve();
-      },
-      { once: true },
-    );
-  });
-}
 export function ManagePlanUsage() {
   const { locale } = useI18n();
   return (
@@ -206,8 +190,8 @@ export function PlanConnectionsPage({
       owner: JSON.stringify(ownerKey(tenant, subject)),
       generation: transportGeneration(),
       signal: lifetime.current.signal,
-      // Set once an outcome arrived by any route, so polling stops.
-      settled: false,
+      popup: null as Window | null,
+      authorization: null as ReturnType<typeof watchAuthorization> | null,
     };
   };
   type Attempt = ReturnType<typeof begin>;
@@ -217,7 +201,7 @@ export function PlanConnectionsPage({
     flow.owner === JSON.stringify(ownerKey(tenant, subject)) &&
     !flow.signal.aborted;
   const settle = async (result: PlanAuthorizationCompleted, flow: Attempt) => {
-    flow.settled = true;
+    setError("");
     setPending(null);
     setMessage(
       result.outcome === "connected" || result.outcome === "reconnected"
@@ -237,6 +221,7 @@ export function PlanConnectionsPage({
               : "Could not complete the connection. Try again.",
     );
     await status.refetch();
+    if (flow.id !== attempt.current) return;
     if (result.outcome === "connected" || result.outcome === "reconnected")
       await onDecision?.("done");
     else if (result.outcome === "denied") await onDecision?.("decline");
@@ -247,58 +232,6 @@ export function PlanConnectionsPage({
         ? "接続を完了できませんでした。再接続してお試しください。"
         : "Could not complete the connection. Reconnect and try again.",
     );
-  const complete = async (callbackUrl: string, flow: Attempt) => {
-    if (!holds(flow)) return;
-    setBusy(true);
-    try {
-      const result = await planConnectionApi.complete(
-        tenant,
-        { callback_url: callbackUrl },
-        { signal: flow.signal },
-      );
-      if (!holds(flow)) return;
-      await settle(result, flow);
-    } catch {
-      if (holds(flow)) failed();
-    } finally {
-      if (holds(flow)) setBusy(false);
-    }
-  };
-  // The server's own loopback listener receives the callback (ADR 0201); this
-  // session takes it and completes the connection.
-  const poll = async (flow: Attempt) => {
-    const deadline = Date.now() + AUTHORIZATION_LIFETIME_MS;
-    while (holds(flow) && !flow.settled && Date.now() < deadline) {
-      await pause(RECEIVED_POLL_MS, flow.signal);
-      if (!holds(flow) || flow.settled) return;
-      try {
-        const received = await planConnectionApi.received(tenant, {
-          signal: flow.signal,
-        });
-        if (!holds(flow) || flow.settled) return;
-        if (received.completed) {
-          setBusy(true);
-          await settle(received.completed, flow);
-          if (holds(flow)) setBusy(false);
-          return;
-        }
-      } catch {
-        if (holds(flow) && !flow.settled) {
-          cancel();
-          failed();
-        }
-        return;
-      }
-    }
-    if (holds(flow) && !flow.settled) {
-      cancel();
-      setError(
-        ja
-          ? "認可が期限切れになりました。もう一度接続してください。"
-          : "The authorization expired. Connect again.",
-      );
-    }
-  };
   const connect = async () => {
     const flow = begin();
     activeFlow.current = flow;
@@ -329,14 +262,78 @@ export function PlanConnectionsPage({
         );
         if (!holds(flow)) return;
         listener.current = null;
-        await complete(callbackUrl, flow);
+        const result = await planConnectionApi.complete(
+          tenant,
+          { callback_url: callbackUrl },
+          { signal: flow.signal },
+        );
+        if (holds(flow)) await settle(result, flow);
+        if (holds(flow)) setBusy(false);
       } else {
         setPending({
           authorizationUrl: started.authorization_url,
           listening: started.listening,
         });
         setBusy(false);
-        if (started.listening) void poll(flow);
+        flow.authorization = watchAuthorization(
+          planConnectionApi,
+          tenant,
+          started,
+          flow.signal,
+          {
+            current: () => holds(flow),
+            busy: setBusy,
+            failed,
+            completed(result) {
+              lifetime.current.abort();
+              activeFlow.current = null;
+              void settle(result, flow)
+                .catch(() => {
+                  if (flow.id === attempt.current) failed();
+                })
+                .finally(() => {
+                  if (flow.id === attempt.current) setBusy(false);
+                });
+            },
+            conflict() {
+              cancel();
+              void status.refetch();
+              setError(
+                ja
+                  ? "この認可は終了しました。接続状態を確認してください。"
+                  : "This authorization has ended. Check your connection status.",
+              );
+            },
+            expired() {
+              cancel();
+              setError(
+                ja
+                  ? "認可が期限切れになりました。もう一度接続してください。"
+                  : "The authorization expired. Connect again.",
+              );
+            },
+          },
+        );
+        if (started.listening) {
+          const origin = new URL(started.redirect_uri).origin;
+          window.addEventListener(
+            "message",
+            (event) => {
+              if (
+                holds(flow) &&
+                flow.popup &&
+                event.source === flow.popup &&
+                event.origin === origin &&
+                event.data?.type === "aidash.plan" &&
+                event.data.attempt_id === started.attempt_id &&
+                typeof event.data.receipt === "string" &&
+                /^[a-f0-9]{64}$/.test(event.data.receipt)
+              )
+                flow.authorization?.receive(event.data.receipt);
+            },
+            { signal: flow.signal },
+          );
+        }
       }
     } catch {
       if (holds(flow)) {
@@ -353,8 +350,8 @@ export function PlanConnectionsPage({
     <>
       <Hint>
         {ja
-          ? "同意後に開く 127.0.0.1 のページは接続エラーになります。そのアドレスを下に貼り付けてください。URL は一度だけ使え、保存されません。"
-          : "After consent, the 127.0.0.1 page will show a connection error. Paste that page's address below. The URL is single-use and is never saved."}
+          ? "同意後に開く 127.0.0.1 のページのアドレスを下に貼り付けてください。接続エラーが表示されても使えます。URL は一度だけ使え、保存されません。"
+          : "After consent, paste the address of the 127.0.0.1 page below, even if it shows a connection error. The URL is single-use and is never saved."}
       </Hint>
       <form
         className="grid gap-3"
@@ -367,7 +364,7 @@ export function PlanConnectionsPage({
           form.reset();
           setError("");
           const flow = activeFlow.current;
-          if (flow) void complete(callbackUrl, flow);
+          flow?.authorization?.paste(callbackUrl);
         }}
       >
         <Field label={ja ? "コールバック URL" : "Callback URL"}>
@@ -507,6 +504,12 @@ export function PlanConnectionsPage({
               <a
                 className="text-brand underline"
                 href={pending.authorizationUrl}
+                onClick={(event) => {
+                  const flow = activeFlow.current;
+                  if (!pending.listening || !flow || !holds(flow)) return;
+                  flow.popup = window.open(pending.authorizationUrl, "_blank");
+                  if (flow.popup) event.preventDefault();
+                }}
                 target="_blank"
                 rel="noopener noreferrer"
               >

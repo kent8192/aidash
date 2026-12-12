@@ -49,13 +49,20 @@ struct Consent {
 }
 #[derive(Default)]
 struct Calls {
+	exchange_requests: usize,
 	exchanges: usize,
 	refreshes: usize,
 	spent: Vec<String>,
 	revoked: Vec<String>,
 }
+#[derive(Default)]
+struct ExchangeGate {
+	entered: tokio::sync::Notify,
+	resume: tokio::sync::Notify,
+}
 #[derive(Clone, Default)]
 struct FakeOpenAi {
+	delay: Arc<Mutex<Option<Arc<ExchangeGate>>>>,
 	codes: Arc<Mutex<BTreeMap<String, Consent>>>,
 	/// The nonce each issued ID token carries.
 	id_tokens: Arc<Mutex<BTreeMap<String, String>>>,
@@ -97,6 +104,12 @@ fn tokens(n: usize, id_token: Option<String>) -> Issued {
 #[async_trait]
 impl Authorization for FakeOpenAi {
 	async fn exchange(&self, request: ExchangeRequest<'_>) -> Result<Issued> {
+		self.calls.lock().unwrap().exchange_requests += 1;
+		let gate = self.delay.lock().unwrap().take();
+		if let Some(gate) = gate {
+			gate.entered.notify_one();
+			gate.resume.notified().await;
+		}
 		let rejected = || Error::Invalid("Sign in with ChatGPT rejected the authorization".into());
 		// Codes are single-use whether or not the exchange succeeds.
 		let consent = self
@@ -543,9 +556,12 @@ async fn map(fixture: &Fixture, session: &str, subject: &str) -> (u16, String) {
 		.unwrap_or_default();
 	(status, context)
 }
-/// Starts a pasted-URL authorization and consents at the fake OpenAI; returns
-/// the address the browser fails to load.
-async fn consent(fixture: &Fixture, session: &str, context: &str) -> String {
+struct Attempt {
+	id: String,
+	callback: String,
+}
+
+async fn start(fixture: &Fixture, session: &str, context: &str) -> Attempt {
 	let response = send(
 		fixture,
 		session,
@@ -558,10 +574,15 @@ async fn consent(fixture: &Fixture, session: &str, context: &str) -> String {
 	let started = json_body(&response);
 	assert_eq!(response.status(), 200, "{started}");
 	assert_eq!(response.headers()["cache-control"], "no-store");
-	assert_eq!(
-		started["redirect_uri"],
-		"http://127.0.0.1:1457/auth/callback"
-	);
+	let redirect = started["redirect_uri"].as_str().unwrap();
+	let parsed = reqwest::Url::parse(redirect).unwrap();
+	assert_eq!(parsed.scheme(), "http");
+	assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+	assert_eq!(parsed.path(), "/auth/callback");
+	assert!(parsed.port().is_some());
+	if started["listening"] == false {
+		assert_eq!(parsed.port(), Some(1457));
+	}
 	let url = started["authorization_url"].as_str().unwrap();
 	let query: BTreeMap<_, _> = reqwest::Url::parse(url)
 		.unwrap()
@@ -571,7 +592,69 @@ async fn consent(fixture: &Fixture, session: &str, context: &str) -> String {
 	assert!(query["ext_agent_host_id"].starts_with("urn:uuid:"));
 	assert_eq!(query["redirect_uri"], started["redirect_uri"]);
 	let (code, state, client) = fixture.openai.consent(url);
-	format!("http://127.0.0.1:1457/auth/callback?code={code}&state={state}&client_id={client}")
+	Attempt {
+		id: started["attempt_id"].as_str().unwrap().to_owned(),
+		callback: format!("{redirect}?code={code}&state={state}&client_id={client}"),
+	}
+}
+async fn consent(fixture: &Fixture, session: &str, context: &str) -> String {
+	start(fixture, session, context).await.callback
+}
+async fn receive(
+	fixture: &Fixture,
+	session: &str,
+	context: &str,
+	attempt: &Attempt,
+	receipt: Option<&str>,
+) -> TestResponse {
+	send(
+		fixture,
+		session,
+		context,
+		"POST",
+		&format!("{PLAN}/authorizations/received"),
+		json!({"attempt_id":attempt.id, "receipt":receipt}),
+	)
+	.await
+}
+async fn visit_callback(attempt: &Attempt) -> String {
+	let response = reqwest::Client::builder()
+		.no_proxy()
+		.build()
+		.unwrap()
+		.get(&attempt.callback)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status(), 200);
+	assert_eq!(response.headers()["cache-control"], "no-store");
+	let page = response.text().await.unwrap();
+	assert!(!page.contains("code-"));
+	assert!(page.contains(&format!(r#","{ORIGIN}");"#)));
+	let message = page
+		.split_once("postMessage(")
+		.unwrap()
+		.1
+		.split_once("},")
+		.unwrap()
+		.0;
+	let message: Value = serde_json::from_str(&format!("{message}}}")).unwrap();
+	assert_eq!(message["attempt_id"], attempt.id);
+	assert_eq!(message["type"], "aidash.plan");
+	message["receipt"].as_str().unwrap().to_owned()
+}
+async fn assert_closed(callback: &str) {
+	let uri = reqwest::Url::parse(callback).unwrap();
+	tokio::time::timeout(std::time::Duration::from_secs(3), async {
+		while tokio::net::TcpStream::connect(("127.0.0.1", uri.port().unwrap()))
+			.await
+			.is_ok()
+		{
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("the retired listener was still accepting callbacks");
 }
 async fn complete(fixture: &Fixture, session: &str, context: &str, callback: &str) -> TestResponse {
 	send(
@@ -605,6 +688,164 @@ async fn table_text(f: &Federation, table: &str) -> String {
 		.unwrap()
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn loopback_requires_both_the_callback_receipt_and_the_starting_session(
+	#[from(parts)] parts: Parts,
+	#[future(awt)]
+	#[from(plan_application)]
+	#[with(parts.clone())]
+	application: common::ApplicationFixture,
+) {
+	let fixture = Fixture::new(application, parts);
+	let (_, context) = map(&fixture, "browser-a", "alice").await;
+	let attempt = start(&fixture, "browser-a", &context).await;
+	// Browser B follows the shared consent link. Only B sees this response.
+	let proof = visit_callback(&attempt).await;
+	assert_closed(&attempt.callback).await;
+	for candidate in [None, Some(attempt.id.as_str()), Some("invalid")] {
+		let poll = receive(&fixture, "browser-a", &context, &attempt, candidate).await;
+		assert_eq!(poll.status(), 200);
+		assert_eq!(json_body(&poll), json!({"completed": null}));
+	}
+	assert_eq!(
+		receive(&fixture, "browser-b", &context, &attempt, Some(&proof))
+			.await
+			.status(),
+		409
+	);
+	assert_eq!(fixture.openai.calls.lock().unwrap().exchange_requests, 0);
+	assert!(fixture.store.plaintexts().is_empty());
+	assert_eq!(table_text(&fixture.f, "plan_connections").await, "");
+
+	// A new attempt in the original browser can redeem its own receipt once.
+	let own = start(&fixture, "browser-a", &context).await;
+	assert_ne!(attempt.id, own.id);
+	let receipt = visit_callback(&own).await;
+	assert_ne!(receipt, proof);
+	let stale = receive(&fixture, "browser-a", &context, &attempt, Some(&proof)).await;
+	assert_eq!(stale.status(), 409);
+	let wrong = receive(&fixture, "browser-a", &context, &own, Some(&proof)).await;
+	assert_eq!(json_body(&wrong), json!({"completed": null}));
+	let malformed = complete(&fixture, "browser-a", &context, "invalid").await;
+	assert_eq!(malformed.status(), 400);
+	let result = receive(&fixture, "browser-a", &context, &own, Some(&receipt)).await;
+	assert_eq!(result.status(), 200);
+	assert_eq!(json_body(&result)["completed"]["outcome"], "connected");
+	assert_eq!(fixture.store.plaintexts().len(), 1);
+	assert_eq!(
+		receive(&fixture, "browser-a", &context, &own, Some(&receipt))
+			.await
+			.status(),
+		409
+	);
+	assert_eq!(
+		complete(&fixture, "browser-a", &context, &own.callback)
+			.await
+			.status(),
+		409
+	);
+	assert_eq!(fixture.openai.calls.lock().unwrap().exchange_requests, 1);
+	fixture.cleanup().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn loopback_survives_an_earlier_exchange_completing_after_replacement(
+	#[from(parts)] parts: Parts,
+	#[future(awt)]
+	#[from(plan_application)]
+	#[with(parts.clone())]
+	application: common::ApplicationFixture,
+) {
+	let fixture = Fixture::new(application, parts);
+	let (_, context) = map(&fixture, "browser-a", "alice").await;
+	// Both reconnects must use the same issued client.
+	connect(&fixture, "browser-a", &context).await;
+	let first = start(&fixture, "browser-a", &context).await;
+	let gate = Arc::new(ExchangeGate::default());
+	*fixture.openai.delay.lock().unwrap() = Some(gate.clone());
+	let (earlier, next) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		tokio::join!(
+			complete(&fixture, "browser-a", &context, &first.callback),
+			async {
+				gate.entered.notified().await;
+				let next = start(&fixture, "browser-a", &context).await;
+				gate.resume.notify_one();
+				next
+			}
+		)
+	})
+	.await
+	.unwrap();
+	assert_eq!(earlier.status(), 200);
+	let wrong = send(
+		&fixture,
+		"browser-a",
+		&context,
+		"POST",
+		&format!("{PLAN}/authorizations/complete"),
+		json!({"callback_url": next.callback, "attempt_id":first.id}),
+	)
+	.await;
+	assert_eq!(wrong.status(), 400);
+	let proof = visit_callback(&next).await;
+	assert_eq!(
+		receive(&fixture, "browser-a", &context, &first, Some(&proof))
+			.await
+			.status(),
+		409
+	);
+	let response = receive(&fixture, "browser-a", &context, &next, Some(&proof)).await;
+	assert_eq!(response.status(), 200, "{}", json_body(&response));
+	assert_eq!(fixture.openai.calls.lock().unwrap().exchange_requests, 3);
+	fixture.cleanup().await;
+}
+
+#[rstest::rstest]
+#[case::paste_first(false)]
+#[case::receipt_first(true)]
+#[tokio::test]
+async fn loopback_competing_completion_returns_conflict_without_a_second_exchange(
+	#[case] redeem_first: bool,
+	#[from(parts)] parts: Parts,
+	#[future(awt)]
+	#[from(plan_application)]
+	#[with(parts.clone())]
+	application: common::ApplicationFixture,
+) {
+	let fixture = Fixture::new(application, parts);
+	let (_, context) = map(&fixture, "browser-a", "alice").await;
+	let attempt = start(&fixture, "browser-a", &context).await;
+	let proof = visit_callback(&attempt).await;
+	let gate = Arc::new(ExchangeGate::default());
+	*fixture.openai.delay.lock().unwrap() = Some(gate.clone());
+	let submit = async |redeem: bool| {
+		if redeem {
+			receive(&fixture, "browser-a", &context, &attempt, Some(&proof)).await
+		} else {
+			complete(&fixture, "browser-a", &context, &attempt.callback).await
+		}
+	};
+	let (winner, loser) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		tokio::join!(submit(redeem_first), async {
+			gate.entered.notified().await;
+			let loser = submit(!redeem_first).await;
+			gate.resume.notify_one();
+			loser
+		})
+	})
+	.await
+	.unwrap();
+	assert_eq!(winner.status(), 200);
+	assert_eq!(loser.status(), 409);
+	assert_eq!(fixture.openai.calls.lock().unwrap().exchange_requests, 1);
+	assert_eq!(fixture.store.plaintexts().len(), 1);
+	let status = send(&fixture, "browser-a", &context, "GET", PLAN, Value::Null).await;
+	assert_eq!(json_body(&status)["connection"]["state"], "active");
+	fixture.cleanup().await;
+}
+
 /// A disconnect ends every pending attempt, whether it would reconnect or
 /// connect for the first time, so a callback that arrives afterwards
 /// connects nothing.
@@ -623,6 +864,7 @@ async fn a_disconnect_ends_the_pending_attempts_of_its_owner(
 	// A first-time attempt is pending when the owner disconnects; there is
 	// nothing to disconnect yet, but the attempt still ends.
 	let first = consent(&fixture, "browser-a", &context).await;
+	let other = consent(&fixture, "browser-b", &context).await;
 	let none = send(
 		&fixture,
 		"browser-a",
@@ -633,15 +875,29 @@ async fn a_disconnect_ends_the_pending_attempts_of_its_owner(
 	)
 	.await;
 	assert_eq!(none.status(), 404);
+	assert_closed(&first).await;
+	assert_closed(&other).await;
 	assert_eq!(
 		complete(&fixture, "browser-a", &context, &first)
 			.await
 			.status(),
-		401
+		409
 	);
 	// A reconnect attempt is pending when the owner disconnects.
 	let connected = connect(&fixture, "browser-a", &context).await;
 	let late = consent(&fixture, "browser-a", &context).await;
+	let second = start(&fixture, "browser-b", &context).await;
+	let stale = send(
+		&fixture,
+		"browser-a",
+		&context,
+		"DELETE",
+		PLAN,
+		json!({"expected_revision": -1}),
+	)
+	.await;
+	assert_eq!(stale.status(), 409);
+	let proof = visit_callback(&second).await;
 	let disconnected = send(
 		&fixture,
 		"browser-a",
@@ -652,14 +908,22 @@ async fn a_disconnect_ends_the_pending_attempts_of_its_owner(
 	)
 	.await;
 	assert_eq!(disconnected.status(), 200);
+	assert_closed(&late).await;
+	assert_eq!(
+		receive(&fixture, "browser-b", &context, &second, Some(&proof))
+			.await
+			.status(),
+		409
+	);
 	assert_eq!(
 		complete(&fixture, "browser-a", &context, &late)
 			.await
 			.status(),
-		401
+		409
 	);
 	let status = send(&fixture, "browser-a", &context, "GET", PLAN, Value::Null).await;
 	assert_eq!(json_body(&status)["connection"], Value::Null);
+	fixture.cleanup().await;
 }
 
 #[rstest::rstest]
@@ -765,34 +1029,37 @@ async fn callbacks_complete_only_in_the_starting_session_and_only_once(
 	// Another session of the same person cannot complete it, and the
 	// attempt is consumed.
 	let other = complete(&fixture, "browser-b", &context, &callback).await;
-	assert_eq!(other.status(), 401);
+	assert_eq!(other.status(), 409);
 	let replay = complete(&fixture, "browser-a", &context, &callback).await;
-	assert_eq!(replay.status(), 401);
+	assert_eq!(replay.status(), 409);
 	assert_eq!(fixture.openai.calls.lock().unwrap().exchanges, 0);
 
 	// A URL for another redirect target is refused before any exchange.
 	let callback = consent(&fixture, "browser-a", &context).await;
-	let moved = callback.replace("127.0.0.1:1457", "127.0.0.1:1458");
-	let refused = complete(&fixture, "browser-a", &context, &moved).await;
+	let mut moved = reqwest::Url::parse(&callback).unwrap();
+	let port = moved.port().unwrap();
+	moved
+		.set_port(Some(if port == 1458 { 1457 } else { 1458 }))
+		.unwrap();
+	let refused = complete(&fixture, "browser-a", &context, moved.as_str()).await;
 	assert_eq!(refused.status(), 400);
 	assert_eq!(fixture.openai.calls.lock().unwrap().exchanges, 0);
 
 	// A declined consent stores nothing.
 	let callback = consent(&fixture, "browser-a", &context).await;
-	let state = reqwest::Url::parse(&callback)
-		.unwrap()
+	let mut denial = reqwest::Url::parse(&callback).unwrap();
+	let state = denial
 		.query_pairs()
 		.find(|(name, _)| name == "state")
 		.unwrap()
 		.1
 		.into_owned();
-	let declined = complete(
-		&fixture,
-		"browser-a",
-		&context,
-		&format!("http://127.0.0.1:1457/auth/callback?error=access_denied&state={state}"),
-	)
-	.await;
+	denial
+		.query_pairs_mut()
+		.clear()
+		.append_pair("error", "access_denied")
+		.append_pair("state", &state);
+	let declined = complete(&fixture, "browser-a", &context, denial.as_str()).await;
 	assert_eq!(declined.status(), 200);
 	assert_eq!(json_body(&declined)["outcome"], "denied");
 	assert!(fixture.store.plaintexts().is_empty());

@@ -146,6 +146,38 @@ const PENDING_LOCK: i64 = 159_002;
 const HOST_ROW: &str = "deployment";
 
 impl PlanAuthorization {
+	pub(crate) fn ended() -> Error {
+		Error::Conflict("this Sign in with ChatGPT attempt has ended".into())
+	}
+
+	/// Check the same pending row after a transport failure, without consuming it.
+	pub(crate) async fn check_pending(
+		db: &Pool,
+		state_hash: String,
+		session: Uuid,
+		tenant: String,
+		subject: String,
+		provider: String,
+	) -> Result<()> {
+		db.atomic(&TenancyScope::NoTenant, async |tx| {
+			let now = database_time(tx).await?;
+			let count = Self::objects()
+				.filter(Self::field_state_hash().eq(state_hash))
+				.filter(Self::field_session_id().eq(session))
+				.filter(Self::field_tenant().eq(tenant))
+				.filter(Self::field_subject().eq(subject))
+				.filter(Self::field_provider().eq(provider))
+				.filter(Self::field_expires_at().gt(now))
+				.count_with_db(tx)
+				.await?;
+			if count == 0 {
+				return Err(Self::ended());
+			}
+			Ok(())
+		})
+		.await
+	}
+
 	/// Stores this pending authorization. It supersedes any earlier pending
 	/// authorization of the same session, Tenant, subject and provider, so
 	/// only the latest attempt's callback URL completes.
@@ -159,6 +191,9 @@ impl PlanAuthorization {
 				.build(PostgresQueryBuilder);
 			TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
 			let now = database_time(tx).await?;
+			if self.expires_at <= now {
+				return Err(Self::ended());
+			}
 			Self::objects()
 				.filter(Self::field_expires_at().lte(now))
 				.delete_with_conn(tx)
@@ -193,7 +228,7 @@ impl PlanAuthorization {
 				.await
 				.map_err(FrameworkError::from)?
 				.pop()
-				.ok_or(Error::Unauthorized)?;
+				.ok_or_else(Self::ended)?;
 			Self::objects()
 				.filter(Self::field_state_hash().eq(row.state_hash.clone()))
 				.delete_with_conn(tx)
@@ -204,7 +239,7 @@ impl PlanAuthorization {
 		.await
 		.and_then(|(row, now): (Self, DateTime<Utc>)| {
 			if row.expires_at <= now {
-				return Err(Error::Unauthorized);
+				return Err(Self::ended());
 			}
 			Ok(row)
 		})

@@ -2,7 +2,7 @@
 //! one Tenant (#159). Every endpoint needs the owner's dashboard or desktop
 //! session.
 use super::super::{
-	serializers::plan_connections::{Complete, Disconnect, Start},
+	serializers::plan_connections::{Complete, Disconnect, Poll, Start},
 	services::{oidc::BrowserOrigin, plan_connections::PlanConnections},
 };
 use crate::{authorization::identity::Actor, http::json::Json};
@@ -78,8 +78,13 @@ pub async fn received(
 	#[inject] actor: Actor,
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, provider)): Path<(String, String)>,
+	Json(input): Json<Poll>,
 ) -> ViewResult<Response> {
-	crate::http::response(service.received(actor, origin, tenant, provider).await)
+	crate::http::response(
+		service
+			.received(actor, origin, tenant, provider, input)
+			.await,
+	)
 }
 
 #[delete(

@@ -795,6 +795,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		contracts.request::<_, plan::Complete>(document, v::complete)?;
 		contracts.response::<_, plan::Completed>(document, v::complete, 200, "application/json")?;
 		contracts.path(document, v::complete, &["String", "String"])?;
+		contracts.request::<_, plan::Poll>(document, v::received)?;
 		contracts.response::<_, plan::Received>(document, v::received, 200, "application/json")?;
 		contracts.path(document, v::received, &["String", "String"])?;
 		contracts.request::<_, plan::Disconnect>(document, v::disconnect)?;

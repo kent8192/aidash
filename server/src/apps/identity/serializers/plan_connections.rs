@@ -17,14 +17,14 @@ pub struct Start {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "PlanAuthorizationStarted")]
 pub struct Started {
+	/// Opaque identifier of this pending authorization. It conveys no authority.
+	pub attempt_id: String,
+	pub expires_at: chrono::DateTime<chrono::Utc>,
 	/// OpenAI's consent page; the system or dashboard browser opens it.
 	pub authorization_url: String,
-	/// Where the browser lands after consent. For a paste, nothing listens
-	/// there and the owner copies the address from the browser.
+	/// The exact loopback address the provider must use after consent.
 	pub redirect_uri: String,
-	/// Whether the server itself listens on `redirect_uri`. The dashboard
-	/// then polls `authorizations/received` and offers the paste only as a
-	/// fallback, for a browser on another machine.
+	/// Whether to poll for a receipt from the callback browser.
 	pub listening: bool,
 }
 
@@ -33,6 +33,9 @@ pub struct Started {
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "PlanAuthorizationComplete")]
 pub struct Complete {
+	/// The dashboard also checks that the pasted URL belongs to its tab.
+	#[serde(default)]
+	pub attempt_id: Option<String>,
 	pub callback_url: String,
 }
 
@@ -44,11 +47,21 @@ pub struct Completed {
 	pub connection: Option<Metadata>,
 }
 
+/// Omit the receipt to check whether this attempt is still pending.
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "PlanAuthorizationPoll")]
+pub struct Poll {
+	pub attempt_id: String,
+	#[serde(default)]
+	pub receipt: Option<String>,
+}
+
 /// What the server's loopback listener received for this session.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "PlanAuthorizationReceived")]
 pub struct Received {
-	/// The completed attempt, or `null` while the callback has not arrived.
+	/// The completed attempt, or `null` while waiting for a valid receipt.
 	pub completed: Option<Completed>,
 }
 

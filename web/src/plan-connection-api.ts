@@ -6,6 +6,7 @@ import type {
   PlanDisconnection,
   PlanModels,
   RequestPlanAuthorizationComplete,
+  RequestPlanAuthorizationPoll,
   RequestPlanAuthorizationStart,
   RequestPlanDisconnect,
 } from "./generated/models";
@@ -23,9 +24,10 @@ export interface PlanConnectionApi {
     input: RequestPlanAuthorizationComplete,
     options?: RequestInit,
   ): Promise<PlanAuthorizationCompleted>;
-  /** Completes with the callback the server's loopback listener received, if any. */
+  /** Without a receipt this checks only whether the attempt is pending. */
   received(
     tenant: string,
+    input: RequestPlanAuthorizationPoll,
     options?: RequestInit,
   ): Promise<PlanAuthorizationReceived>;
   disconnect(

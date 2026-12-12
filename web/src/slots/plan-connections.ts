@@ -27,8 +27,13 @@ export const planConnectionApi: PlanConnectionApi = {
       input,
       options,
     ),
-  received: (tenant, options) =>
-    planAuthorizationReceived(encodeURIComponent(tenant), "chatgpt", options),
+  received: (tenant, input, options) =>
+    planAuthorizationReceived(
+      encodeURIComponent(tenant),
+      "chatgpt",
+      input,
+      options,
+    ),
   disconnect: (tenant, input, options) =>
     planConnectionDisconnect(
       encodeURIComponent(tenant),
