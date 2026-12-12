@@ -533,6 +533,10 @@ pub trait ExecutionHome: Send + Sync {
 		Ok(None)
 	}
 	async fn task(&self) -> Result<Task>;
+	/// Reasons still needed before the Conductor can finish an adapted Playbook.
+	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
+		Ok(Vec::new())
+	}
 	async fn claim(&self, task: &Task, agent: &Entry) -> Result<Task>;
 	async fn transition(&self, next: TaskStatus) -> Result<Task>;
 	async fn read_record(&self, kind: &str, id: &str) -> Result<Value>;

@@ -27,10 +27,13 @@ REGISTRATION_KEYS = NODE_PATH + "/registration-keys"
 # These entries cannot include a route absent from the saved native inventory.
 ADDITIONS = {
     ("POST", "/api/threads/{id}/topology/send-holds/{hold}/lift"): ("thread-send-hold-lift", "workspaces/management"),
+    ("POST", "/api/marketplace/packages/{key}/recall"): ("marketplace-playbook-recall", "marketplace/management"),
     ("PUT", "/api/threads/{id}/queues/{queue}/limit"): ("thread-queue-limit", "workspaces/management"),
     ("GET", "/api/threads/{id}/topology/history"): ("thread-topology-history", "workspaces/management"),
     ("POST", "/api/threads/{id}/topology/requests"): ("thread-topology-request", "workspaces/management"),
     ("POST", "/api/threads/{id}/topology/drafts"): ("thread-topology-save", "workspaces/management"),
+    ("POST", "/api/threads/{id}/drafts"): ("thread-playbook-draft", "workspaces/management"),
+    ("POST", "/api/registry/playbooks/import"): ("registry-playbook-import", "registry/management"),
     ("GET", "/api/threads/{id}/topology"): ("thread-topology", "workspaces/management"),
     ("POST", "/api/tenants/{tenant}/configurator/threads"): ("tenant-configurator-thread", "execution_settings"),
     ("GET", "/api/tenants/{tenant}/conductor-model"): ("tenant-conductor-model", "execution_settings"),

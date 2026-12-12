@@ -470,6 +470,11 @@ pub const TABLES: &[Table] = &[
 	table("registry", "agent_knowledge_texts", TenantOwned),
 	table("registry", "agent_plugin_copies", TenantOwned),
 	table("registry", "marketplace_plugin_recalls", DeploymentWide),
+	table(
+		"marketplace",
+		"marketplace_playbook_recalls",
+		DeploymentWide,
+	),
 	table("registry", "agent_test_limits", TenantOwned),
 	table("registry", "agent_test_profiles", TenantOwned),
 	table("registry", "agent_test_sessions", TenantOwned),

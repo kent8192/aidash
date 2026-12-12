@@ -181,6 +181,51 @@ fn value(state: &State) -> Value {
 }
 
 #[test]
+fn playbook_replay_keeps_only_the_instructions_still_due() {
+	let (mut state, mut events) = setup(0);
+	events.push(accept(
+		&mut state,
+		Change::PlaybookInstructions {
+			instructions: [
+				("a".into(), "Review".into()),
+				("d".into(), "Check each item".into()),
+			]
+			.into(),
+		},
+	));
+	events.push(accept(
+		&mut state,
+		Change::PlaybookInstructionDelivered {
+			participant: "a".into(),
+		},
+	));
+	let serialized = serde_json::to_vec(&events).unwrap();
+	let rows: Vec<Event> = serde_json::from_slice(&serialized).unwrap();
+	let mut replay = fold(&rows).unwrap();
+	assert_eq!(
+		replay.playbook_instructions,
+		[("d".into(), "Check each item".into())].into()
+	);
+	assert_eq!(
+		step(
+			&mut replay,
+			Change::PlaybookInstructionDelivered {
+				participant: "a".into()
+			}
+		)
+		.1,
+		Some(Refusal::StaleHolder)
+	);
+	accept(
+		&mut replay,
+		Change::PlaybookInstructions {
+			instructions: BTreeMap::new(),
+		},
+	);
+	assert!(replay.playbook_instructions.is_empty());
+}
+
+#[test]
 fn a_capacity_return_replays_without_spending_an_attempt_or_reusing_the_task() {
 	let (mut state, mut events) = setup(1);
 	let batch = take(&state);

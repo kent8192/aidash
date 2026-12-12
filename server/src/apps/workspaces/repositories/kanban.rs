@@ -438,6 +438,12 @@ async fn card(
 		return Ok(None);
 	}
 	let ending = Ending::from_root(root.status);
+	let playbooks = crate::apps::identity::services::execution::conductor::plan::playbooks(
+		access,
+		row.id,
+		ending.is_none(),
+	)
+	.await?;
 	let at = if !row.conducted && ending.is_some() {
 		let sql = Query::select()
 			.column(Alias::new("created_at"))
@@ -649,6 +655,7 @@ async fn card(
 		closed_at: at,
 		closes_at,
 		capacity_wait,
+		playbooks,
 	}))
 }
 

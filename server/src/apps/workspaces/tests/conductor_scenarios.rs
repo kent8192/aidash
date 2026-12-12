@@ -20,6 +20,10 @@ use uuid::Uuid;
 // module so it reuses this harness (`super::Scenario`, `super::call`, ...).
 #[path = "conductor_e2e/duty_handoff.rs"]
 mod duty_handoff;
+#[path = "conductor_e2e/playbook_authoring.rs"]
+mod playbook_authoring;
+#[path = "conductor_e2e/playbooks.rs"]
+mod playbooks;
 #[path = "conductor_e2e/scaling.rs"]
 mod scaling;
 #[path = "conductor_e2e/stop_recovery.rs"]
@@ -32,6 +36,10 @@ enum Start {
 	Configurator,
 	Requester(Value),
 	Conductor(Value),
+	/// A Playbook chosen at start with `playbook_use: adapted`.
+	Adapted(Value),
+	/// A registered Playbook document used as written (`true`) or adapted.
+	Playbook(Value, bool),
 }
 
 struct Scenario {
@@ -332,26 +340,49 @@ impl Scenario {
 		} else {
 			start["task_model"] = model;
 		}
-		if let Start::Requester(doc) | Start::Conductor(doc) = &topology {
-			let picked = matches!(topology, Start::Requester(_));
+		if let Start::Requester(doc)
+		| Start::Conductor(doc)
+		| Start::Adapted(doc)
+		| Start::Playbook(doc, _) = &topology
+		{
+			let picked = matches!(topology, Start::Requester(_) | Start::Playbook(_, true));
+			let adapted = matches!(topology, Start::Adapted(_) | Start::Playbook(_, false));
 			let reference = json!({"id":"report-team","version":"1.0.0"});
-			let entry = json!({"id":"report-team","version":"1.0.0","kind":"topology","name":{"en":"Review"},
-				"description":{"en":"Check a report"},"config":doc});
+			let playbook = if matches!(topology, Start::Playbook(..)) {
+				doc.clone()
+			} else {
+				let team: aidash_domain::topology::Topology =
+					serde_json::from_value(doc.clone()).unwrap();
+				serde_json::to_value(aidash_domain::playbook::Playbook::from_topology(
+					&team,
+					"Check a report",
+				))
+				.unwrap()
+			};
+			let entry = json!({"id":"report-team","version":"1.0.0","kind":"playbook","name":{"en":"Review"},
+				"description":{"en":"Check a report"},"config":playbook});
 			let (status, registered) = common::post(&app, &token, "/api/registry", entry).await;
 			assert_eq!(status, 200, "{registered}");
-			start["saved_topology"] = reference.clone();
-			let (status, denied) = common::post(&app, &token, "/api/threads", start.clone()).await;
-			assert_eq!(status, 403, "{denied}");
+			if picked || adapted {
+				start["playbooks"] = json!([reference.clone()]);
+				start["playbook_use"] = json!(if picked { "as_written" } else { "adapted" });
+			}
+			if picked {
+				let (status, denied) =
+					common::post(&app, &token, "/api/threads", start.clone()).await;
+				assert_eq!(status, 400, "{denied}");
+				assert!(
+					denied.to_string().contains("is not approved"),
+					"the refusal names the reason: {denied}"
+				);
+			}
 			let (status, approved) = common::post(&app,&token,"/api/authorization/acme/catalog/approvals",
 				json!({"node":node.node,"approvals":[{"entry":reference,"expected_revision":0,"enabled":true}]})).await;
 			assert_eq!(status, 200, "{approved}");
 			let (status, found) =
-				common::get(&app, &token, "/api/registry?kind=topology&query=standard").await;
+				common::get(&app, &token, "/api/registry?kind=playbook&query=report").await;
 			assert_eq!(status, 200, "{found}");
 			assert_eq!(found[0]["id"], "report-team");
-			if !picked {
-				start.as_object_mut().unwrap().remove("saved_topology");
-			}
 		}
 		let (status, opened) = if matches!(topology, Start::Configurator) {
 			let admin = common::BrowserMapping::new(&runtime, "acme", "alice").await;
@@ -955,10 +986,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		&fixture,
 		false,
 		vec![
-			call(
-				"goal_propose",
-				json!({"goal":"Check the report.","saved_topology":null}),
-			),
+			call("goal_propose", json!({"goal":"Check the report."})),
 			call(
 				"topology_check",
 				json!({"document":missing_ext.to_string()}),
@@ -2582,7 +2610,7 @@ async fn a_requester_message_reaches_and_wakes_a_conductor_waiting_on_its_team(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(
+async fn saved_team_runs_without_a_design_turn_and_saves_a_one_task_playbook_draft(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -2613,16 +2641,34 @@ async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(
 	);
 
 	assert_eq!(card["topology"]["document"], doc);
+	let draft_input = json!({"revision":1,"name":"Review copy","description":"Inspect reports."});
+	let (status, missing) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/drafts", Uuid::new_v4()),
+		draft_input.clone(),
+	)
+	.await;
+	assert_eq!(status, 404, "{missing}");
 	let (status, draft) = common::post(
 		&scenario.app,
 		&scenario.token,
-		&format!("/api/threads/{}/topology/drafts", scenario.thread),
-		json!({"revision":1,"name":"Review copy","description":"Inspect reports."}),
+		&format!("/api/threads/{}/drafts", scenario.thread),
+		draft_input,
 	)
 	.await;
 	assert_eq!(status, 200, "{draft}");
-	assert_eq!(draft["kind"], "topology");
-	assert_eq!(draft["config"], card["topology"]["document"]);
+	assert_eq!(draft["kind"], "playbook");
+	let saved = &draft["config"]["tasks"][0];
+	assert_eq!(saved["deliverable"], "Inspect reports.");
+	assert_ne!(saved["completion_criteria"], doc["why_entry_exit"]);
+	let seats = saved["topology"]["participants"].as_array().unwrap();
+	for (seat, original) in seats.iter().zip(doc["participants"].as_array().unwrap()) {
+		assert_ne!(seat["why"], original["why"]);
+		if let Some(agent) = original["agent"].as_str() {
+			assert_eq!(seat["ref"], agent.split('@').next().unwrap());
+		}
+	}
 	let (status, hidden) = common::get(
 		&scenario.app,
 		&scenario.token,
@@ -2727,21 +2773,31 @@ async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
 		&fixture,
 		false,
 		vec![
-			call("topology_search", json!({"query":"standard"})),
+			call("playbook_search", json!({"query":"report"})),
 			call(
 				"goal_propose",
-				json!({"goal":"Explain the report.","saved_topology":chosen}),
+				json!({"goal":"Explain the report.","playbooks":[chosen]}),
 			),
+			call("topology_apply", json!({"document":document().to_string()})),
+			call("work_handoff", json!({"instruction":"Explain the report."})),
 		],
 		Start::Conductor(document()),
 	)
 	.await;
 	let run = scenario.advance_until(|r| r.recovery.team_wait).await;
-	assert_eq!(scenario.attempts().await, 2);
+	assert_eq!(scenario.attempts().await, 4);
 	assert_eq!(
 		scenario.card().await["participants"][0]["current_work"]["id"],
 		json!(run.recovery.team_tasks[0])
 	);
+	let playbooks: Value = sqlx::query_scalar("SELECT playbooks FROM threads WHERE id = $1")
+		.bind(scenario.thread)
+		.fetch_one(scenario.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(playbooks["use"], "adapted", "a Conductor pick is adapted");
+	assert_eq!(playbooks["items"][0]["id"], "report-team");
+	assert_eq!(playbooks["items"][0]["version"], "1.0.0");
 	let requests = scenario.requests.lock().unwrap();
 	assert!(requests[1]["messages"].to_string().contains("report-team"));
 }
@@ -4055,10 +4111,7 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 		&fixture,
 		false,
 		vec![
-			call(
-				"goal_propose",
-				json!({"goal":"Check the report.","saved_topology":null}),
-			),
+			call("goal_propose", json!({"goal":"Check the report."})),
 			call("topology_apply", json!({"document":team.to_string()})),
 			call(
 				"work_handoff",
@@ -4447,8 +4500,11 @@ async fn saved_team(fixture: &common::ApplicationFixture) -> SavedTeam {
 	duty_document["exit_points"] = duty_document["entry_points"].clone();
 	let reference = json!({"id":"duty-team","version":"1.0.0"});
 	let node = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
-	let entry = json!({"id":"duty-team","version":"1.0.0","kind":"topology",
-		"name":{"en":"Duty team"},"description":{"en":"Two checks"},"config":duty_document});
+	let team: aidash_domain::topology::Topology =
+		serde_json::from_value(duty_document.clone()).unwrap();
+	let playbook = aidash_domain::playbook::Playbook::from_topology(&team, "Two checks");
+	let entry = json!({"id":"duty-team","version":"1.0.0","kind":"playbook",
+		"name":{"en":"Duty team"},"description":{"en":"Two checks"},"config":playbook});
 	let (status, registered) = common::post(&app, &token, "/api/registry", entry).await;
 	assert_eq!(status, 200, "{registered}");
 	let (status, approved) = common::post(
@@ -4498,7 +4554,7 @@ impl SavedTeam {
 			&self.token,
 			"PATCH",
 			&format!("/api/duties/{id}"),
-			json!({"saved_topology":self.reference,
+			json!({"playbook":self.reference,
 				"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
 		)
 		.await;
@@ -4564,7 +4620,7 @@ impl SavedTeam {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_duty_trigger_opens_its_saved_topology_without_a_start_conductor_call(
+async fn a_duty_trigger_opens_its_playbook_without_a_start_conductor_call(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -5119,34 +5175,50 @@ async fn a_settled_team_completes_the_members_that_returned_their_work(
 /// stopped worker by applying the same document again: the old Task ends
 /// CANCELLED and a new Task takes the Participant's place (#1384 decision 11).
 #[rstest::rstest]
+#[case::designed_team(None)]
+#[case::migrated_as_written(Some("0.1.5"))]
 #[tokio::test]
 async fn a_one_participant_topology_restarts_its_stopped_worker(
+	#[case] pinned: Option<&str>,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
 	let team = document();
-	let scenario = Scenario::open(
-		&fixture,
-		false,
-		vec![
-			call("goal_propose", json!({"goal":"Check the report."})),
+	let mut script = vec![call("goal_propose", json!({"goal":"Check the report."}))];
+	let start = if pinned.is_some() {
+		// The migrated saved Topology is a single as-written Task. Proposing
+		// the Goal already hands it to the worker.
+		Start::Requester(team.clone())
+	} else {
+		script.extend([
 			call("topology_apply", json!({"document":team.to_string()})),
 			call("work_handoff", json!({"instruction":"Check the report."})),
-			call(
-				"topology_apply",
-				json!({"document":team.to_string(),"revision":1}),
-			),
-			call(
-				"work_handoff",
-				json!({"instruction":"Check the report again."}),
-			),
-			call("work_return", json!({"content":"Report checked."})),
-			say("The worker checked the report."),
-			say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
-		],
-	)
-	.await;
+		]);
+		Start::Design
+	};
+	script.extend([
+		call(
+			"topology_apply",
+			json!({"document":team.to_string(),"revision":1}),
+		),
+		call(
+			"work_handoff",
+			json!({"instruction":"Check the report again."}),
+		),
+		call("work_return", json!({"content":"Report checked."})),
+		say("The worker checked the report."),
+		say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
+	]);
+	let scenario = Scenario::start(&fixture, false, script, start).await;
+	if let Some(version) = pinned {
+		sqlx::query("UPDATE task_executions SET agent_version = $1 WHERE id = $2")
+			.bind(version)
+			.bind(scenario.run)
+			.execute(scenario.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
 	let first = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let old_task = first.recovery.team_tasks[0];
 	let store = &scenario.runtime.store;
@@ -5173,6 +5245,14 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 		.await;
 	let new_task = second.recovery.team_tasks[0];
 	assert_ne!(new_task, old_task);
+	if let Some(version) = pinned {
+		assert_eq!(second.agent_version, version);
+		let card = scenario.card().await;
+		assert_eq!(card["topology"]["revision"], 2, "{card}");
+		let playbooks = &card["task_plan"]["playbooks"];
+		assert_eq!(playbooks["use"], "as_written", "{card}");
+		assert_eq!(playbooks["departures"], json!([]), "{card}");
+	}
 	let old = store.task(&TEST_FIXTURE, old_task).await.unwrap();
 	assert_eq!(old.status, aidash_domain::TaskStatus::Cancelled);
 	scenario.until(RunPhase::Completed).await;

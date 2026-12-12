@@ -147,9 +147,15 @@ impl Access {
 	}
 }
 
-pub(crate) enum StartTopology<'a> {
+pub(crate) enum StartPlaybooks<'a> {
+	/// The Conductor designs the Task Plan; no Playbook was chosen.
 	Design,
-	Saved(&'a aidash_domain::registry::EntityRef),
+	/// The requester chose Playbooks, adapted or as written.
+	Chosen {
+		items: &'a [aidash_domain::registry::EntityRef],
+		use_: aidash_domain::threads::playbooks::PlaybookUse,
+	},
+	/// The Tenant Configurator's fixed team.
 	Configurator,
 }
 
@@ -159,7 +165,7 @@ pub(crate) struct ConductedStart<'a> {
 	pub request: &'a str,
 	pub node: Option<&'a aidash_domain::nodes::NodeName>,
 	pub task_model: Option<aidash_domain::TaskModel>,
-	pub topology: StartTopology<'a>,
+	pub playbooks: StartPlaybooks<'a>,
 	pub scratch_space_id: Option<Uuid>,
 }
 
@@ -175,13 +181,34 @@ pub(crate) async fn conducted(
 		request,
 		node,
 		task_model: explicit,
-		topology,
+		playbooks,
 		scratch_space_id,
 	} = start;
 	use aidash_application::registry::system::conductor;
+	use aidash_domain::threads::playbooks::{PlaybookUse, ThreadPlaybooks};
+	// The choice's shape is checked before anything is written: a Thread runs
+	// one Playbook as written or one to three adapted.
+	if let StartPlaybooks::Chosen { items, use_ } = &playbooks {
+		match use_ {
+			PlaybookUse::AsWritten if items.len() != 1 => {
+				return Err(Error::Invalid(
+					"Choose exactly one Playbook to use as written.".into(),
+				));
+			}
+			PlaybookUse::Adapted
+				if items.is_empty()
+					|| items.len() > aidash_domain::threads::playbooks::MAX_ITEMS =>
+			{
+				return Err(Error::Invalid(
+					"A Thread uses one to three Playbooks.".into(),
+				));
+			}
+			_ => {}
+		}
+	}
 	let mut access = Access::begin(&f.store, identity).await?;
 	let result = async {
-		if matches!(topology, StartTopology::Configurator)
+		if matches!(playbooks, StartPlaybooks::Configurator)
 			&& !aidash_domain::identity::tenant_administration::configurator_administrator(
 				&access.snapshot.bundle,
 				&identity.subject,
@@ -219,8 +246,25 @@ pub(crate) async fn conducted(
 		.await?;
 		access.set_node(thread.node.clone());
 		super::catalog::pin_task_model(&mut access, &mut selection).await?;
-		if let StartTopology::Saved(reference) = topology {
-			super::execution::conductor::pin(&mut access, f, thread.id, reference).await?;
+		match &playbooks {
+			StartPlaybooks::Design | StartPlaybooks::Configurator => {}
+			StartPlaybooks::Chosen {
+				items,
+				use_: PlaybookUse::AsWritten,
+			} => {
+				super::execution::conductor::pin(&mut access, f, thread.id, &items[0]).await?;
+			}
+			StartPlaybooks::Chosen {
+				items,
+				use_: PlaybookUse::Adapted,
+			} => {
+				super::execution::conductor::choose_playbooks(
+					&mut access,
+					thread.id,
+					&ThreadPlaybooks::adapted(items.to_vec()),
+				)
+				.await?;
+			}
 		}
 		super::execution::set_task_model(&mut access, task.id, Some(&selection)).await?;
 		let agent = aidash_domain::registry::EntityRef {
@@ -229,7 +273,7 @@ pub(crate) async fn conducted(
 		};
 		let delegation = super::execution::delegate_in(f, &mut access, task.id, &agent).await?;
 		let task = access.task_read(task.id).await?;
-		if matches!(topology, StartTopology::Configurator) {
+		if matches!(playbooks, StartPlaybooks::Configurator) {
 			super::execution::conductor::install_configurator(&mut access, f, &task).await?;
 		}
 		Ok(aidash_domain::threads::ThreadOpened {

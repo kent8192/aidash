@@ -28,6 +28,7 @@ pub mod nodes;
 pub mod oauth_connections;
 pub mod offering;
 pub mod plan_connections;
+pub mod playbook;
 pub mod policy;
 pub mod preview;
 pub mod projection;

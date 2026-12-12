@@ -492,8 +492,14 @@ pub(super) async fn conduct(
 	// fresh start (#1384 decision 5).
 	let mut replaced: BTreeMap<String, Uuid> = BTreeMap::new();
 	let fresh = input["from"].as_str() == Some("fresh");
+	let mut pending_instructions = BTreeMap::new();
 	if let Some(state) = previous {
 		runtime = state.runtime;
+		let same_document = serde_json::to_value(&state.document)? == serde_json::to_value(&doc)?;
+		if same_document {
+			// Delivery removes each seat's instruction. Keep the rest across a team restart.
+			pending_instructions = state.state.playbook_instructions;
+		}
 		replaced = runtime
 			.members
 			.iter()
@@ -518,8 +524,7 @@ pub(super) async fn conduct(
 			let mut old = management.lock(old_id).await?.ok_or(Error::Forbidden)?;
 			if old.state == aidash_domain::subnodes::State::Active
 				&& old.leader.is_none()
-				&& ((serde_json::to_value(&state.document)? == serde_json::to_value(&doc)?
-					&& ended_member(management.access, &runtime).await?.is_some())
+				&& ((same_document && ended_member(management.access, &runtime).await?.is_some())
 					|| old.creator_run_id != run.id)
 			{
 				management
@@ -797,6 +802,8 @@ pub(super) async fn conduct(
 	}
 	runtime.links = links;
 	runtime.conductor = Some(run.id);
+	let instructions = serde_json::from_value::<Option<_>>(input["playbook_instructions"].clone())?
+		.unwrap_or(pending_instructions);
 	runtime.started_at.get_or_insert_with(chrono::Utc::now);
 	let result = json!({"revision":revision+1,"violations":[]});
 	let mut state = Saved {
@@ -865,6 +872,15 @@ pub(super) async fn conduct(
 		.map(|(id, m)| (id.clone(), m.task, m.run))
 		.collect();
 	let topology_sequence = state.state.sequence;
+	if instructions != state.state.playbook_instructions {
+		state
+			.change(
+				&mut **management.access.tx,
+				JournalChange::PlaybookInstructions { instructions },
+				format!("{}:{key}:playbook-instructions", run.id),
+			)
+			.await?;
+	}
 	for (id, task, receiver) in joined {
 		state
 			.change(
@@ -1083,6 +1099,33 @@ pub(super) fn file_exchange_id(run: Uuid, key: &str, input: &Value) -> Uuid {
 	)
 }
 
+/// A standing seat receives the instruction on its first work. Queue
+/// attempts have independent Tasks and read the same instruction at dispatch.
+async fn instruct_seat(
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	notice: &mut Notice,
+) -> Result<()> {
+	if let Some(who) = &notice.recipient
+		&& state.runtime.work.unfinished(who)
+		&& let Some(instruction) = state.state.playbook_instructions.get(who)
+	{
+		notice.messages.push(format!(
+			"Playbook instruction for seat {who}\n\n{instruction}"
+		));
+		state
+			.change(
+				&mut **tx,
+				JournalChange::PlaybookInstructionDelivered {
+					participant: who.clone(),
+				},
+				format!("playbook-delivery:{}:{who}", state.revision),
+			)
+			.await?;
+	}
+	Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn deliver(
 	access: &mut Access,
@@ -1097,13 +1140,14 @@ async fn deliver(
 ) -> Result<Vec<Value>> {
 	let route_sequence = state.state.sequence;
 	let mut dispatch = vec![];
-	for (i, notice) in notices.into_iter().enumerate() {
+	for (i, mut notice) in notices.into_iter().enumerate() {
 		if let Some(queue) =
 			work_queues::enqueue_pass(&mut access.tx, state, &notice, sender.task_id).await?
 		{
 			work_queues::dispatch_queue_batch(access, f, state, sender, &queue, key).await?;
 			continue;
 		}
+		instruct_seat(&mut access.tx, state, &mut notice).await?;
 		if let Some(who) = &notice.recipient
 			&& let Some(Participant::Node { node, agent, .. }) =
 				state.document.participants.iter().find(|p| p.id() == who)
@@ -1305,9 +1349,10 @@ pub(super) async fn deliver_queue_notice(
 	tx: &mut crate::database::native::Transaction,
 	state: &mut Saved,
 	root: Uuid,
-	notice: Notice,
+	mut notice: Notice,
 	key: String,
 ) -> Result<()> {
+	instruct_seat(tx, state, &mut notice).await?;
 	let content = notice.messages.join("\n\n");
 	let Some(who) = notice.recipient else {
 		let conductor = state.runtime.conductor.ok_or(Error::Forbidden)?;
@@ -2060,6 +2105,7 @@ pub(super) async fn participate(
 	let mut exchange = None;
 	let mut archive = None;
 	let mut confirmed = None;
+	let mut dispatch = Vec::new();
 	let named_result = input
 		.get("result")
 		.map(|result| {
@@ -2191,7 +2237,8 @@ pub(super) async fn participate(
 			});
 		}
 		if let (Some(name), Some(plan_root)) = (named_result, plan_root) {
-			super::plan::confirm_exit(access, plan_root, root, &who, name, &message).await?;
+			dispatch =
+				super::plan::confirm_exit(access, f, plan_root, root, &who, name, &message).await?;
 			let text = format!(
 				"Exit Point {who} confirmed result {name}. Thread {} Message {}.",
 				run.thread_id, message.id
@@ -2302,18 +2349,20 @@ pub(super) async fn participate(
 			)],
 		});
 	}
-	let dispatch = deliver(
-		access,
-		f,
-		&mut state,
-		run,
-		&task,
-		&key,
-		notices,
-		exchange.as_ref(),
-		&[],
-	)
-	.await?;
+	dispatch.extend(
+		deliver(
+			access,
+			f,
+			&mut state,
+			run,
+			&task,
+			&key,
+			notices,
+			exchange.as_ref(),
+			&[],
+		)
+		.await?,
+	);
 	notify_send_hold(access, f, &mut state, &event).await?;
 	// A settled planned team has no work left to ask of its members: complete
 	// those parked after returning work, so the Conductor's wait sees the end
@@ -2344,7 +2393,7 @@ pub(super) async fn participate(
 	} else if !continue_work && matches!(op, "ask" | "pass" | "work_return" | "topology_request") {
 		json!({"team_wait":true,"wait_seconds":3600,"dispatch":dispatch})
 	} else {
-		json!({"sent":true})
+		json!({"sent":true,"dispatch":dispatch})
 	};
 	if let Some(version) = confirmed {
 		result["confirmed_version"] = json!(version);

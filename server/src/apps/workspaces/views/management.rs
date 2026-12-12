@@ -166,6 +166,25 @@ pub async fn save_topology(
 }
 
 #[post(
+	"/api/threads/{id}/drafts",
+	name = "thread-playbook-draft",
+	auth = "protected"
+)]
+pub async fn save_playbook_draft(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	request: Request,
+	Json(input): Json<super::super::serializers::management::SaveTopology>,
+) -> ViewResult<Response> {
+	crate::http::response(
+		service
+			.save_playbook_draft(actor, id, request.headers.clone(), input)
+			.await,
+	)
+}
+
+#[post(
 	"/api/threads/{id}/topology/requests",
 	name = "thread-topology-request",
 	auth = "protected"

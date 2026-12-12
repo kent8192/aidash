@@ -698,6 +698,13 @@ async fn dispatch_queue_batch_at(
 			&criteria,
 			&doc_json,
 		);
+		if let Some(written) = state.state.playbook_instructions.get(entry_id) {
+			use std::fmt::Write as _;
+			let _ = write!(
+				instruction,
+				"\n\nPlaybook instruction for seat {entry_id}\n\n{written}"
+			);
+		}
 		if state.runtime.work.holds_item(entry_id, &item_id)
 			&& state
 				.document

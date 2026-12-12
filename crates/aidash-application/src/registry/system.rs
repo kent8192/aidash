@@ -33,7 +33,8 @@ pub fn install_subjects(
 	for (agent, version) in [
 		(conductor::ID, conductor::VERSION),
 		(conductor::ID, conductor::REGISTRY_VERSION),
-		(conductor::ID, conductor::WRITTEN_THREADS_VERSION),
+		(conductor::ID, conductor::PLAYBOOK_VERSION),
+		(conductor::ID, conductor::THREADS_VERSION),
 		(conductor::ID, conductor::QUEUE_SIZING_VERSION),
 		(conductor::ID, conductor::INTAKE_VERSION),
 		(conductor::ID, conductor::TOPOLOGY_VERSION),
@@ -81,6 +82,13 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.chain(NOTIFY_TOOLS.iter().copied())
 		.chain(aidash_domain::tool::configurator::TOOLS.iter().copied())
 		.chain(aidash_domain::tool::conductor::TOOLS.iter().copied())
+		// The pinned 0.1.3/0.1.4 Conductors still bind `topology_search`.
+		.chain(
+			aidash_domain::tool::conductor::LEGACY_TOOLS
+				.iter()
+				.copied()
+				.filter(|name| !aidash_domain::tool::conductor::TOOLS.contains(name)),
+		)
 		.chain(aidash_domain::tool::conductor::TASK_PLAN_TOOLS.iter().copied())
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
 		// versions pin them, so they stay declared with their original bytes.
@@ -440,8 +448,16 @@ pub fn legacy_task_model_entries(
 			entry.id.as_str(),
 			"aidash.duty_create" | "aidash.duty_update"
 		) {
+			let mut saved_topology = entry.clone();
+			saved_topology.version = "1.2.0".into();
+			let definition = saved_topology.schema["properties"]
+				.as_object_mut()
+				.expect("Duty tool properties");
+			let property = definition.remove("playbook").expect("Playbook input");
+			definition.insert("saved_topology".into(), property);
+			legacy.push(saved_topology);
 			if let Some(properties) = entry.schema["properties"].as_object_mut() {
-				properties.remove("saved_topology");
+				properties.remove("playbook");
 			}
 			let mut before_topologies = entry.clone();
 			before_topologies.version = "1.1.0".into();
@@ -526,42 +542,80 @@ fn legacy_conducted_tool_entries(
 ) -> Result<Vec<Entry>> {
 	let specs: std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> =
 		serde_json::from_str(include_str!("system/legacy/conducted_tool_specs.json"))?;
-	let mut entries = entries(validation, node)?;
-	entries.retain_mut(|entry| {
-		let Some(spec) = specs.get(entry.id.trim_start_matches("aidash.")) else {
-			return false;
-		};
-		entry.version = "1.0.0".into();
-		entry
-			.description
-			.insert("en".into(), spec.description.clone());
-		entry.schema = spec.parameters.clone();
-		true
-	});
-	Ok(entries)
-}
-
-/// Preserve the declaration used by Conductors that required an exact saved Topology.
-fn legacy_exact_topology_goal_entries(
-	validation: &DefinitionValidation,
-	node: &str,
-) -> Result<Vec<Entry>> {
-	let mut previous = entries(validation, node)?;
-	previous.retain_mut(|entry| {
-		if entry.id != "aidash.goal_propose" {
-			return false;
+	let descriptions: std::collections::BTreeMap<String, String> = serde_json::from_str(
+		include_str!("system/legacy/topology_descriptions_1_0_0.json"),
+	)?;
+	let playbook_specs: std::collections::BTreeMap<
+		String,
+		(String, aidash_domain::provider::ToolSpec),
+	> = serde_json::from_str(include_str!("system/legacy/playbook_tool_specs.json"))?;
+	let prior_goal: aidash_domain::provider::ToolSpec =
+		serde_json::from_str(include_str!("system/legacy/goal_propose_1_1_0.json"))?;
+	// Version 1.1 embedded the written Threads schema in all three tool
+	// descriptions before a Node seat could also name a remote Agent.
+	let participant = &aidash_domain::topology::schema()["$defs"]["TopologyParticipant"];
+	let mut prior_participant = participant.clone();
+	let node_fields = prior_participant["anyOf"]
+		.as_array_mut()
+		.and_then(|seats| {
+			seats
+				.iter_mut()
+				.find(|seat| seat["properties"].get("node").is_some())
+		})
+		.and_then(|seat| seat["properties"].as_object_mut())
+		.expect("a Topology has a Node seat");
+	node_fields.retain(|name, _| name != "agent");
+	let participant = serde_json::to_string(participant)?;
+	let prior_participant = serde_json::to_string(&prior_participant)?;
+	let mut legacy = Vec::new();
+	for mut entry in entries(validation, node)? {
+		let operation = entry.id.trim_start_matches("aidash.");
+		for (version, spec) in [
+			specs.get(operation).map(|spec| ("1.0.0", spec)),
+			playbook_specs
+				.get(operation)
+				.map(|(version, spec)| (version.as_str(), spec)),
+		]
+		.into_iter()
+		.flatten()
+		{
+			let mut old = entry.clone();
+			old.version = version.into();
+			old.description
+				.insert("en".into(), spec.description.clone());
+			old.schema = spec.parameters.clone();
+			legacy.push(old);
 		}
-		entry.version = "1.1.0".into();
-		entry.description.insert(
-			"en".into(),
-			"Propose the completion conditions for this Root Task. Use null or omit saved_topology unless selecting an exact result from topology_search.".into(),
-		);
-		let selector = &mut entry.schema["properties"]["saved_topology"]["anyOf"][0];
-		selector["properties"]["version"] = json!({"type":"string","minLength":1,"pattern":"^[0-9]+[.][0-9]+[.][0-9]+"});
-		selector["required"] = json!(["id","version"]);
-		true
-	});
-	Ok(previous)
+		match entry.id.as_str() {
+			"aidash.goal_propose" => {
+				entry.version = "1.1.0".into();
+				entry
+					.description
+					.insert("en".into(), prior_goal.description.clone());
+				entry.schema = prior_goal.parameters.clone();
+			}
+			id if descriptions.contains_key(id) => {
+				let mut playbook = entry.clone();
+				playbook.version = "1.1.0".into();
+				playbook.description.insert(
+					"en".into(),
+					entry.description["en"].replace(&participant, &prior_participant),
+				);
+				legacy.push(playbook);
+				entry.version = "1.0.0".into();
+				entry
+					.description
+					.insert("en".into(), descriptions[id].clone());
+				entry.schema["properties"]
+					.as_object_mut()
+					.expect("tool properties")
+					.remove("departure_reasons");
+			}
+			_ => continue,
+		}
+		legacy.push(entry);
+	}
+	Ok(legacy)
 }
 
 fn legacy_agent_discovery_entries(
@@ -624,7 +678,11 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 	)?);
 	declared.extend(conductor::definitions_for_version(
 		node,
-		conductor::WRITTEN_THREADS_VERSION,
+		conductor::PLAYBOOK_VERSION,
+	)?);
+	declared.extend(conductor::definitions_for_version(
+		node,
+		conductor::THREADS_VERSION,
 	)?);
 	declared.extend(conductor::definitions_for_version(
 		node,
@@ -657,7 +715,6 @@ fn legacy_tool_entries(
 		.chain(legacy_task_model_entries(validation, node)?)
 		.chain(legacy_memory_and_skill_entries(validation, node)?)
 		.chain(legacy_conducted_tool_entries(validation, node)?)
-		.chain(legacy_exact_topology_goal_entries(validation, node)?)
 		.chain(legacy_agent_discovery_entries(validation, node)?)
 		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?))
@@ -822,7 +879,11 @@ pub async fn seed(
 		)?)
 		.chain(conductor::definitions_for_version(
 			node,
-			conductor::WRITTEN_THREADS_VERSION,
+			conductor::PLAYBOOK_VERSION,
+		)?)
+		.chain(conductor::definitions_for_version(
+			node,
+			conductor::THREADS_VERSION,
 		)?)
 		.chain(conductor::definitions_for_version(
 			node,
@@ -982,6 +1043,9 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 					| "aidash.memory_mutate"
 					| "aidash.file_read"
 					| "aidash.agent_discover"
+					| "aidash.goal_propose"
+					| "aidash.duty_create"
+					| "aidash.duty_update"
 			)) || (reference.version == "1.3.0" && reference.id == "aidash.subnode_task")
 		|| (matches!(
 			reference.id.as_str(),
@@ -994,10 +1058,13 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 				| "aidash.task_delegate"
 				| "aidash.duty_create"
 				| "aidash.duty_update"
+				| "aidash.goal_propose"
+				| "aidash.topology_check"
+				| "aidash.topology_apply"
+				| "aidash.task_plan_apply"
 				| "aidash.task_assign"
 				| "aidash.workspace_wait"
 				| "aidash.agent_discover"
-				| "aidash.goal_propose"
 		) && reference.version == "1.1.0")
 		|| (reference.version == "1.0.1"
 			&& matches!(

@@ -184,6 +184,12 @@ pub enum Change {
 		reason: String,
 	},
 	TopologyApplied(Box<AppliedTopology>),
+	PlaybookInstructions {
+		instructions: BTreeMap<String, String>,
+	},
+	PlaybookInstructionDelivered {
+		participant: String,
+	},
 	ParticipantJoined {
 		participant: String,
 		task: Uuid,
@@ -314,6 +320,8 @@ pub struct State {
 	pub sequence: u64,
 	pub revision: u64,
 	pub topology: Option<Box<AppliedTopology>>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub playbook_instructions: BTreeMap<String, String>,
 	pub members: BTreeMap<String, Member>,
 	pub queues: BTreeMap<String, Queue>,
 	pub work: Work,
@@ -579,6 +587,21 @@ impl State {
 			}
 			_ if self.stopped.is_some() => return Err(Refusal::Stopped),
 			TopologyApplied(applied) => self.replace(applied, now)?,
+			PlaybookInstructions { instructions } => {
+				let document = self.document()?;
+				if instructions
+					.keys()
+					.any(|id| !document.participants.iter().any(|p| p.id() == id))
+				{
+					return Err(Refusal::UnknownParticipant);
+				}
+				self.playbook_instructions.clone_from(instructions);
+			}
+			PlaybookInstructionDelivered { participant } => {
+				if self.playbook_instructions.remove(participant).is_none() {
+					return Err(Refusal::StaleHolder);
+				}
+			}
 			ParticipantJoined { participant, task } => {
 				if !self
 					.document()?

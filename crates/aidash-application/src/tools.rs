@@ -623,8 +623,9 @@ impl Builtin {
 		) {
 			return Err(Error::Forbidden);
 		}
-		arguments::omit_optional_placeholders(&self.schema, &mut input);
-		validate_arguments(&self.schema, &input)?;
+		let schema = conductor::invocation_schema(self, ctx.run);
+		arguments::omit_optional_placeholders(schema, &mut input);
+		validate_arguments(schema, &input)?;
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
 		// replaced it (#1008, ADR 0140).
 		match aidash_domain::tool::thread_tools::current(self.name) {
@@ -1160,7 +1161,8 @@ impl Builtin {
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
 				ctx.operations.duty(key, self.name, input).await
 			}
-			op if aidash_domain::tool::conductor::TOOLS.contains(&op)
+			op if aidash_domain::tool::conductor::tools_for(&ctx.run.agent_version)
+				.contains(&op)
 				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)
 				|| aidash_domain::topology::team::TOOLS.contains(&op) =>
 			{

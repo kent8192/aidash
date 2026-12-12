@@ -133,6 +133,9 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	// the Marketplace fence is disabled, as 0054 and 0083 do.
 	"registry.0106_reply_room backward",
 	"registry.0106_reply_room forward",
+	// Saved Topologies become one-Task Playbooks in every Tenant (#1497).
+	"registry.0119_playbooks backward",
+	"registry.0119_playbooks forward",
 	"workspaces.0021_conversation_scratch_space forward",
 	"workspaces.0024_workspace_scratch_space forward",
 	"workspaces.0033_duty_checks backward",
@@ -147,6 +150,9 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	// The Root-failure timestamp backfill runs in Deployment Scope for the same reason.
 	"workspaces.0083_thread_root_failed_at forward",
 	"workspaces.0095_drop_unreadable_topologies forward",
+	// A Thread's saved Topology reference becomes its Playbook record (#1497).
+	"workspaces.0097_playbooks backward",
+	"workspaces.0097_playbooks forward",
 ];
 
 #[rstest::rstest]

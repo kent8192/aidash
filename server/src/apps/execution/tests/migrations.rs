@@ -26,7 +26,7 @@ mod postgres;
 use postgres::postgres_container;
 
 use rstest::{fixture, rstest};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::{
 	collections::{BTreeMap, BTreeSet},
@@ -173,6 +173,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("marketplace", "0009_remove_compatibility_gate_state"),
 	("marketplace", "0010_row_level_security"),
 	("marketplace", "0011_tenant_owned_row_level_security"),
+	("marketplace", "0012_playbook_recalls"),
 	("workspaces", "0049_threads"),
 	("workspaces", "0050_threads_state"),
 	("workspaces", "0060_duty_template"),
@@ -210,6 +211,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0094_task_work_queue_item"),
 	("workspaces", "0095_drop_unreadable_topologies"),
 	("workspaces", "0096_external_agent_findings_requirements"),
+	("workspaces", "0097_playbooks"),
+	("workspaces", "0098_duty_playbook_halt"),
 	("workspaces", "0136_webhook_secret_version"),
 	("workspaces", "0137_merge_webhook_secrets_and_findings"),
 	("workspaces", "0138_webhook_secret_deletions"),
@@ -430,6 +433,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0094_task_work_queue_item"),
 	("workspaces", "0095_drop_unreadable_topologies"),
 	("workspaces", "0096_external_agent_findings_requirements"),
+	("workspaces", "0097_playbooks"),
+	("workspaces", "0098_duty_playbook_halt"),
 	("workspaces", "0136_webhook_secret_version"),
 	("workspaces", "0137_merge_webhook_secrets_and_findings"),
 	("workspaces", "0138_webhook_secret_deletions"),
@@ -611,6 +616,8 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0094_task_work_queue_item"),
 	("workspaces", "0095_drop_unreadable_topologies"),
 	("workspaces", "0096_external_agent_findings_requirements"),
+	("workspaces", "0097_playbooks"),
+	("workspaces", "0098_duty_playbook_halt"),
 	("workspaces", "0136_webhook_secret_version"),
 	("workspaces", "0137_merge_webhook_secrets_and_findings"),
 	("workspaces", "0138_webhook_secret_deletions"),
@@ -676,6 +683,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0094_task_work_queue_item"),
 	("workspaces", "0095_drop_unreadable_topologies"),
 	("workspaces", "0096_external_agent_findings_requirements"),
+	("workspaces", "0097_playbooks"),
+	("workspaces", "0098_duty_playbook_halt"),
 	("workspaces", "0136_webhook_secret_version"),
 	("workspaces", "0137_merge_webhook_secrets_and_findings"),
 	("workspaces", "0138_webhook_secret_deletions"),
@@ -899,7 +908,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0122_model_image_cap"]);
+	assert_eq!(head("registry"), ["0123_playbook_draft_tool"]);
 	assert_eq!(head("identity"), ["0180_cell_generation"]);
 	assert_eq!(head("execution"), ["0293_egress_attachment_deadline"]);
 	assert_eq!(
@@ -918,7 +927,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		170
+		171
 	);
 	let tables = migrations
 		.iter()
@@ -2240,6 +2249,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0094_task_work_queue_item"),
 			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0096_external_agent_findings_requirements"),
+			("workspaces", "0097_playbooks"),
+			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
@@ -2924,7 +2935,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		170
+		171
 	);
 }
 
@@ -3109,7 +3120,7 @@ fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
 		.incoming_admission(None)
 		.topology(None)
 		.task_plan(None)
-		.saved_topology(None)
+		.playbooks(None)
 		.reference_snapshots(None)
 		.finish()
 }
@@ -4008,14 +4019,14 @@ async fn subsequent_native_migrations_can_rollback_to_the_complete_baseline(
 		fixture
 			.directory
 			.path()
-			.join("migrations/marketplace/0012_reversible_probe.rs"),
+			.join("migrations/marketplace/0013_reversible_probe.rs"),
 		r#"
 // reinhardt-migration-source: 1
 use reinhardt::db::migrations::prelude::*;
 use reinhardt::db::migrations::FieldType;
 pub(super) fn migration() -> Migration {
-    Migration::new("0012_reversible_probe", "marketplace")
-        .add_dependency("marketplace", "0011_tenant_owned_row_level_security")
+    Migration::new("0013_reversible_probe", "marketplace")
+        .add_dependency("marketplace", "0012_playbook_recalls")
         .add_operation(Operation::CreateTable {
             name: "rollback_probe".to_string(),
             columns: vec![ColumnDefinition::new("id", FieldType::Integer).with_primary_key(true)],
@@ -4028,13 +4039,9 @@ pub(super) fn migration() -> Migration {
 	fixture.migrate().await;
 	let extended = recorded_keys(&fixture.connection).await;
 	assert_eq!(extended.len(), before.len() + 1);
-	assert!(extended.contains(&("marketplace".into(), "0012_reversible_probe".into())));
+	assert!(extended.contains(&("marketplace".into(), "0013_reversible_probe".into())));
 	let mut command = deployment_command(&fixture.url, fixture.directory.path());
-	command.args([
-		"migrate",
-		"marketplace",
-		"0011_tenant_owned_row_level_security",
-	]);
+	command.args(["migrate", "marketplace", "0012_playbook_recalls"]);
 	// Act
 	let output = tokio::time::timeout(Duration::from_secs(35), command.output())
 		.await
@@ -4302,6 +4309,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0094_task_work_queue_item"),
 			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0096_external_agent_findings_requirements"),
+			("workspaces", "0097_playbooks"),
+			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
@@ -7143,6 +7152,8 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0094_task_work_queue_item"),
 	("workspaces", "0095_drop_unreadable_topologies"),
 	("workspaces", "0096_external_agent_findings_requirements"),
+	("workspaces", "0097_playbooks"),
+	("workspaces", "0098_duty_playbook_halt"),
 	("workspaces", "0136_webhook_secret_version"),
 	("workspaces", "0137_merge_webhook_secrets_and_findings"),
 	("workspaces", "0138_webhook_secret_deletions"),
@@ -7228,7 +7239,11 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0108_memory_query_descriptors"),
 	("registry", "0117_merge_topology_and_memory_queries"),
 	("registry", "0118_external_agent_descriptor"),
+	("registry", "0119_playbooks"),
+	("registry", "0120_playbooks_state"),
+	("registry", "0121_playbook_tools"),
 	("registry", "0122_model_image_cap"),
+	("registry", "0123_playbook_draft_tool"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -7985,6 +8000,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0094_task_work_queue_item"),
 			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0096_external_agent_findings_requirements"),
+			("workspaces", "0097_playbooks"),
+			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
@@ -8204,6 +8221,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0094_task_work_queue_item"),
 			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0096_external_agent_findings_requirements"),
+			("workspaces", "0097_playbooks"),
+			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
@@ -8431,6 +8450,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0094_task_work_queue_item"),
 			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0096_external_agent_findings_requirements"),
+			("workspaces", "0097_playbooks"),
+			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
@@ -8604,6 +8625,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0094_task_work_queue_item"),
 			("workspaces", "0095_drop_unreadable_topologies"),
 			("workspaces", "0096_external_agent_findings_requirements"),
+			("workspaces", "0097_playbooks"),
+			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
@@ -11051,7 +11074,12 @@ async fn unreadable_topologies_are_dropped(#[future] fresh_database: MigrationFi
 	fixture
 		.migrate_excluding(&[
 			("workspaces", "0095_drop_unreadable_topologies"),
+			("workspaces", "0096_external_agent_findings_requirements"),
+			("workspaces", "0097_playbooks"),
+			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0136_webhook_secret_version"),
+			("workspaces", "0137_merge_webhook_secrets_and_findings"),
+			("workspaces", "0138_webhook_secret_deletions"),
 		])
 		.await;
 	let tenant = "old-topology";
@@ -11110,4 +11138,290 @@ async fn unreadable_topologies_are_dropped(#[future] fresh_database: MigrationFi
 	let kept: BTreeMap<_, _> = kept.into_iter().collect();
 	assert!(!kept[&old], "the old document is dropped");
 	assert!(kept[&current], "a current document is kept");
+}
+
+/// A saved Topology row becomes a one-Task Playbook exactly as
+/// `Playbook::from_topology` builds it, and a Thread that named it records the
+/// choice (#1497, ADR 0205). A person seat and a missing `description.en` take
+/// the SQL's other branches; the Tenant Configurator keeps its fixed value.
+#[rstest]
+#[tokio::test]
+async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: MigrationFixture) {
+	// Arrange: migrate before the Playbook history and seed the old shape.
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[
+			("registry", "0119_playbooks"),
+			("registry", "0120_playbooks_state"),
+			("registry", "0121_playbook_tools"),
+			("registry", "0123_playbook_draft_tool"),
+			("workspaces", "0097_playbooks"),
+			("workspaces", "0098_duty_playbook_halt"),
+			("workspaces", "0137_merge_webhook_secrets_and_findings"),
+			("workspaces", "0138_webhook_secret_deletions"),
+		])
+		.await;
+	let tenant = "playbook-migration";
+	fixture.tenant_root(tenant).await;
+	let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+	let scratch = fixture.scratch_space(tenant).await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let books = json!({
+		"participants": [
+			{"id": "writer", "agent": "research@1.0.0", "why": "Write one Skill per book."}
+		],
+		"threads": [],
+		"entry_points": ["writer"], "exit_points": ["writer"],
+		"why_entry_exit": "The writer takes a book and returns its Skill.",
+		"load_balancing": [{
+			"queue": "books", "members": ["writer"], "source": {"items": ["one.pdf"]},
+			"scaling": {"max_concurrency": 2, "why_limit": "Two at once"},
+			"completion_criteria": "Every book has a Skill", "why": "One item per book"
+		}]
+	});
+	let person = json!({
+		"participants": [
+			{"id": "worker", "agent": "research@1.0.0", "why": "The Agent writes the result."},
+			{"id": "reviewer", "person": "alice", "why": "A person checks the result."}
+		],
+		"threads": [{"id":"review","participants":["reviewer","worker"],"writers":["reviewer","worker"],"ask":[],"pass":[],"why":"The Agent shares the result for review."}],
+		"entry_points": ["worker"], "exit_points": ["worker"],
+		"why_entry_exit": "The Agent writes and returns the result."
+	});
+	let undocumented = json!({
+		"participants": [{"id": "worker", "agent": "research@1.0.0", "why": "Writes the report."}],
+		"threads": [], "entry_points": ["worker"], "exit_points": ["worker"],
+		"why_entry_exit": "The Agent writes and returns the report."
+	});
+	// (id, entry description, old document, the description the SQL must use)
+	let fixtures = [
+		(
+			"books-to-skills",
+			json!({"en": "Turn books into Skills"}),
+			books.clone(),
+			"Turn books into Skills",
+		),
+		(
+			"person-team",
+			json!({"en": "A person checks"}),
+			person.clone(),
+			"A person checks",
+		),
+		(
+			"undocumented-team",
+			json!({"ja": "説明なし"}),
+			undocumented.clone(),
+			"The Agent writes and returns the report.",
+		),
+	];
+	{
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
+		for (id, description, config, _) in &fixtures {
+			let entry = json!({
+				"id": id,
+				"version": "1.0.0",
+				"kind": "topology",
+				"name": {"en": id},
+				"description": description,
+				"config": config
+			});
+			sqlx::query(
+				"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ($1,$2,'1.0.0','topology',$3)",
+			)
+			.bind(tenant)
+			.bind(*id)
+			.bind(&entry)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		}
+		tx.commit().await.unwrap();
+	}
+	let reference = json!({"id": "books-to-skills", "version": "1.0.0"});
+	let chosen = Uuid::new_v4();
+	let configurator = Uuid::new_v4();
+	for (id, choice) in [
+		(chosen, reference.clone()),
+		(configurator, json!("tenant_configurator")),
+	] {
+		let insert = Query::insert()
+			.into_table(Alias::new("threads"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"node",
+					"title",
+					"revision",
+					"scratch_space_id",
+					"created_by",
+					"saved_topology",
+				]
+				.map(Alias::new),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				id.into(),
+				tenant.into(),
+				node.clone().into(),
+				"Card".into(),
+				0_i64.into(),
+				scratch.into(),
+				"alice".into(),
+				choice.into(),
+			])
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&insert).execute(&pool).await.unwrap();
+	}
+
+	// Act
+	fixture.migrate_excluding(&[]).await;
+
+	// Assert: every migrated document decodes, passes its own rules, and is
+	// byte-for-byte what `Playbook::from_topology` builds from the old team, so
+	// the SQL and the function cannot drift.
+	for (id, _, config, description) in &fixtures {
+		let (kind, metadata): (String, Value) =
+			sqlx::query_as("SELECT kind, metadata FROM registry WHERE tenant = $1 AND id = $2")
+				.bind(tenant)
+				.bind(*id)
+				.fetch_one(&pool)
+				.await
+				.unwrap();
+		assert_eq!(kind, "playbook", "{id}");
+		assert_eq!(metadata["kind"], "playbook", "{id}");
+		let playbook = aidash_domain::playbook::Playbook::decode(&metadata["config"].to_string())
+			.unwrap_or_else(|violations| panic!("{id} does not decode: {violations:?}"));
+		assert!(
+			playbook.violations().is_empty(),
+			"{id}: {:?}",
+			playbook.violations()
+		);
+		// The old document carries the person-owned ceiling the Topology type
+		// no longer reads; dropping it is what the migration does too.
+		let mut old = config.clone();
+		aidash_domain::topology::drop_person_limits(&mut old);
+		let old: aidash_domain::topology::Topology = serde_json::from_value(old).unwrap();
+		let expected = aidash_domain::playbook::Playbook::from_topology(&old, description);
+		assert_eq!(
+			metadata["config"],
+			serde_json::to_value(&expected).unwrap(),
+			"{id}"
+		);
+	}
+
+	// Assert: the queue declaration keeps its shape but loses the source and the
+	// person-owned ceiling.
+	let (_, books_metadata): (String, Value) = sqlx::query_as(
+		"SELECT kind, metadata FROM registry WHERE tenant = $1 AND id = 'books-to-skills'",
+	)
+	.bind(tenant)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	let queue = &books_metadata["config"]["tasks"][0]["topology"]["load_balancing"][0];
+	assert_eq!(queue["queue"], "books");
+	assert!(queue.get("source").is_none(), "the queue source is dropped");
+	assert_eq!(
+		queue["scaling"],
+		json!({"mode": "dynamic"}),
+		"the person-owned ceiling is dropped"
+	);
+
+	// Assert: the Thread records the choice, and the Configurator keeps its
+	// fixed bare string.
+	let playbooks: Vec<(Uuid, Value)> =
+		sqlx::query_as("SELECT id, playbooks FROM threads WHERE tenant = $1 AND id = ANY($2)")
+			.bind(tenant)
+			.bind(vec![chosen, configurator])
+			.fetch_all(&pool)
+			.await
+			.unwrap();
+	let playbooks: BTreeMap<_, _> = playbooks.into_iter().collect();
+	assert_eq!(
+		playbooks[&chosen],
+		json!({"use": "as_written", "items": [reference]})
+	);
+	assert_eq!(playbooks[&configurator], json!("tenant_configurator"));
+
+	// Assert: the old columns are gone and the Duty's new name is in place.
+	let columns: Vec<String> = sqlx::query_scalar(
+		"SELECT column_name::text FROM information_schema.columns \
+		 WHERE table_name IN ('threads','duties') \
+		 AND column_name IN ('saved_topology','playbooks','playbook') \
+		 ORDER BY column_name",
+	)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(columns, ["playbook", "playbooks"]);
+}
+
+/// The guards must see all registered tools through forced tenant policies.
+#[rstest]
+#[tokio::test]
+async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let tenant = "rollback-playbooks";
+	fixture.tenant_root(tenant).await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let role = format!("reader_{}", Uuid::new_v4().simple());
+	// Only the Testcontainers administrator creates a role. It has no
+	// BYPASSRLS privilege and may read just the Registry.
+	sqlx::raw_sql(&format!(
+		"CREATE ROLE {role} NOSUPERUSER NOBYPASSRLS; GRANT SELECT ON public.registry TO {role};"
+	))
+	.execute(&pool)
+	.await
+	.unwrap();
+	let entries = aidash_application::registry::system::entries(
+		&aidash_server::bootstrap::registry_validation(),
+		"aidash://local",
+	)
+	.unwrap();
+	for (operation, name) in [
+		("playbook_search", "0121_playbook_tools"),
+		("playbook_draft", "0123_playbook_draft_tool"),
+	] {
+		let entry = entries
+			.iter()
+			.find(|entry| entry.kind == "tool" && entry.config["operation"] == operation)
+			.unwrap();
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
+		sqlx::query(
+			"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ($1,$2,$3,'tool',$4)",
+		)
+		.bind(tenant)
+		.bind(&entry.id)
+		.bind(&entry.version)
+		.bind(serde_json::to_value(entry).unwrap())
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		let mut tx = pool.begin().await.unwrap();
+		sqlx::query(&format!("SET LOCAL ROLE {role}"))
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		let sql = std::fs::read_to_string(
+			PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+				.join(format!("migrations/registry/sql/backward/{name}.sql")),
+		)
+		.unwrap();
+		let error = sqlx::raw_sql(&sql).execute(&mut *tx).await.unwrap_err();
+		assert_eq!(
+			error.as_database_error().unwrap().code().as_deref(),
+			Some("55000"),
+			"{error}"
+		);
+		assert!(error.to_string().contains(name), "{error}");
+		tx.rollback().await.unwrap();
+	}
 }

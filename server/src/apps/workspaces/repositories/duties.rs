@@ -41,7 +41,7 @@ pub(crate) fn domain(row: DutyRecord) -> Result<Duty> {
 		requester: row.requester,
 		credential_id: row.credential_id,
 		definition: Definition {
-			saved_topology: row.saved_topology.map(|value| value.0),
+			playbook: row.playbook.map(|value| value.0),
 			scratch_space_id: row.scratch_space_id,
 			task_model: row.task_model.map(|value| value.0),
 			title: row.title,
@@ -102,10 +102,7 @@ fn write(row: &mut DutyRecord, duty: &Duty) -> Result<()> {
 	row.mission = definition.mission.clone();
 	row.procedure = definition.procedure.clone();
 	row.goal = definition.goal.clone();
-	row.saved_topology = definition
-		.saved_topology
-		.clone()
-		.map(reinhardt::db::orm::Json);
+	row.playbook = definition.playbook.clone().map(reinhardt::db::orm::Json);
 	row.task_model = definition.task_model.clone().map(reinhardt::db::orm::Json);
 	row.scratch_space_id = definition.scratch_space_id;
 	row.agent_id = definition.agent.as_ref().map(|agent| agent.id.clone());
@@ -168,7 +165,7 @@ pub(crate) async fn insert(
 		.agent_id(None)
 		.agent_version(None)
 		.task_model(None)
-		.saved_topology(None)
+		.playbook(None)
 		.scratch_space_id(None)
 		.trigger(None)
 		.approval_mode(None)

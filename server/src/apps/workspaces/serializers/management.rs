@@ -27,9 +27,14 @@ pub(crate) struct ThreadInput {
 	pub(crate) goal: Option<String>,
 	#[serde(default)]
 	pub(crate) target: Option<EntityRef>,
-	/// Approved Registry Topology to apply when the Conductor settles the Goal.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub(crate) saved_topology: Option<EntityRef>,
+	/// Approved Playbooks the Thread uses, adapted or as written (contract
+	/// section 3). At most three; as written takes exactly one.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	#[schemars(length(max = 3))]
+	pub(crate) playbooks: Vec<EntityRef>,
+	/// `adapted` by default; `as_written` keeps the Playbook's structure.
+	#[serde(default)]
+	pub(crate) playbook_use: aidash_domain::threads::playbooks::PlaybookUse,
 	#[serde(default)]
 	pub(crate) target_kind: Option<aidash_domain::threads::ThreadTargetKind>,
 	/// The Node the Thread belongs to. The Tenant's default Node when absent.
@@ -95,4 +100,14 @@ pub(crate) struct SaveTopology {
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct SendHoldLifted {
 	pub(crate) lifted: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct DraftPending {
+	pub pending: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct DraftConflict {
+	pub error: String,
 }

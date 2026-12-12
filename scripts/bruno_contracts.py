@@ -35,6 +35,7 @@ ADMIN_ADMITTED = {
     "tenants-label", "tenants-delete", "tenants-list", "tenants-purge",
     "openrouter-models",
     "deployment-status", "deployment-allocations", "deployment-outages", "marketplace-administration",
+    "marketplace-playbook-recall",
     "capacity-limits", "capacity-limits-deployment", "capacity-limits-tenant",
     "capacity-limits-tenant-remove",
     "sessions-admin-approve", "sessions-admin-disable-mapping",
@@ -1030,6 +1031,14 @@ def render():
             add(endpoint, "A Topology Request requires a base revision and reason", 422,
                 path=uri, headers=SUBJECT, body="{}")
             continue
+        if route["name"] == "thread-playbook-draft":
+            body = json.dumps({"revision": 0, "name": "Review", "description": "Review evidence."})
+            add(endpoint, "Anonymous draft requests are rejected", 401, body=body, immutable=True)
+            add(endpoint, "An unknown Thread cannot produce a draft", 404,
+                headers=SUBJECT, body=body, immutable=True)
+            add(endpoint, "Draft requests require a valid Thread UUID", 400,
+                path=path.replace("{id}", "not-a-uuid"), headers=SUBJECT, body=body, immutable=True)
+            continue
         if route["name"] == "thread-queue-limit":
             uri = path.replace("{id}", "{{thread_id}}").replace("{queue}", "missing")
             body = '{"expected_revision":0}'
@@ -1208,6 +1217,39 @@ def render():
             add(endpoint, "Subject Credential cannot inspect Deployment-wide recovery", 403, headers=SUBJECT)
             add(endpoint, "Deployment Administrator reads recovery observations", 200,
                 headers=DEPLOYMENT_ADMINISTRATOR, checks='expect(res.getBody()).to.be.an("array");')
+            continue
+        if route["name"] == "marketplace-playbook-recall":
+            body = json.dumps({"reason": "The published Playbook was withdrawn."})
+            add(endpoint, "Subject Credential cannot recall a Playbook version", 403,
+                headers=SUBJECT, body=body)
+            add(endpoint, "An unknown Playbook version cannot be recalled", 404,
+                headers=DEPLOYMENT_ADMINISTRATOR, body=body)
+            add(endpoint, "Malformed Recall JSON is rejected", 400,
+                headers=DEPLOYMENT_ADMINISTRATOR, body="{")
+            continue
+        if route["name"] == "registry-playbook-import":
+            body = json.dumps({
+                "id": "bruno.contract-playbook", "version": "1.0.0",
+                "name": {"en": "Review"}, "description": {"en": "Review evidence."},
+                "config": {"description": "Review evidence.", "tasks": [{
+                    "id": "review", "deliverable": "Reviewed evidence.",
+                    "completion_criteria": "Each claim is supported.",
+                    "topology": {
+                        "participants": [{"id": "reviewer", "kind": "agent",
+                                          "ref": "bruno.missing-reviewer", "why": "Check each claim."}],
+                        "shape": {"one": "reviewer", "why": "One reviewer owns the check."},
+                        "threads": [], "entry_points": ["reviewer"], "exit_points": ["reviewer"],
+                        "why_entry_exit": "The reviewer receives the evidence and returns the result.",
+                    },
+                }]},
+            })
+            add(endpoint, "Deployment Administrator cannot import into a Tenant Registry", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR, body=body, immutable=True)
+            add(endpoint, "An unavailable recommended Agent is reported at its seat", 400,
+                headers=SUBJECT, body=body, immutable=True,
+                checks='const [violation] = res.getBody().violations; expect(violation.code).to.equal("agent_missing"); expect(violation.path).to.equal("/tasks/review/topology/participants/reviewer/ref");')
+            add(endpoint, "Malformed Playbook JSON is rejected", 400,
+                headers=SUBJECT, body="{", immutable=True)
             continue
         if route["source"] == "server/src/apps/execution/capabilities/views/capacity.rs":
             # Only a Deployment Administrator reads or sets capacity limits (#1168 decision 1).

@@ -511,8 +511,11 @@ async fn a_member_that_does_not_write_to_the_person_cannot_ask_them(
 async fn register_topology(team: &SavedTeam, id: &str, document: &Value) -> Value {
 	let reference = json!({"id":id,"version":"1.0.0"});
 	let node = NodeAddress::derived(team.runtime.config.deployment.as_str(), "acme");
-	let entry = json!({"id":id,"version":"1.0.0","kind":"topology",
-		"name":{"en":id},"description":{"en":"A saved team"},"config":document});
+	let topology: aidash_domain::topology::Topology =
+		serde_json::from_value(document.clone()).unwrap();
+	let playbook = aidash_domain::playbook::Playbook::from_topology(&topology, "A saved team");
+	let entry = json!({"id":id,"version":"1.0.0","kind":"playbook",
+		"name":{"en":id},"description":{"en":"A saved team"},"config":playbook});
 	let (status, registered) = common::post(&team.app, &team.token, "/api/registry", entry).await;
 	assert_eq!(status, 200, "{registered}");
 	let (status, approved) = common::post(
@@ -545,7 +548,7 @@ async fn duty_naming(team: &SavedTeam, title: &str, reference: &Value) -> (u16, 
 		&team.token,
 		"PATCH",
 		&format!("/api/duties/{id}"),
-		json!({"saved_topology":reference,
+		json!({"playbook":reference,
 			"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
 	)
 	.await;
@@ -689,7 +692,7 @@ async fn a_revoked_saved_topology_stops_the_duty_at_its_next_tick(
 	assert_eq!(status, 200, "{read}");
 	assert_eq!(read["duty"]["halt"], "agent_version_unusable", "{read}");
 	assert_eq!(
-		read["duty"]["halt_reason"], "Topology duty-team@1.0.0 can no longer be started",
+		read["duty"]["halt_reason"], "Playbook duty-team@1.0.0 can no longer be started",
 		"{read}"
 	);
 }

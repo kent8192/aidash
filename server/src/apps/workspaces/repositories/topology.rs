@@ -130,7 +130,7 @@ pub(crate) struct CardTopology {
 	#[serde(default)]
 	pub rounds_cap: u32,
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub task_plan: Option<serde_json::Value>,
+	pub task_plan: Option<crate::authorization::execution::conductor::plan::TaskPlanSnapshot>,
 }
 
 #[derive(Serialize, JsonSchema)]
