@@ -490,3 +490,19 @@ fn explicit_invalid_unbounded_control_has_a_specific_diagnostic() {
 		assert!(!validator.is_valid(&raw), "{control}");
 	}
 }
+
+#[test]
+fn schema_accepts_omitted_control_and_limits_fixed_to_counted_rounds() {
+	let schema = schemars::schema_for!(Topology);
+	let validator = jsonschema::validator_for(schema.as_value()).unwrap();
+	let mut raw = loop_document();
+	for back in [
+		json!({"pair":["b","a"]}),
+		json!({"pair":["b","a"],"control":"break_continue"}),
+		json!({"pair":["b","a"],"rounds":2}),
+		json!({"pair":["b","a"],"rounds":2,"control":"fixed"}),
+	] {
+		raw["threads"][1]["back"] = json!([back]);
+		assert!(validator.is_valid(&raw), "{back}");
+	}
+}

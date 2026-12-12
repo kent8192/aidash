@@ -68160,35 +68160,54 @@
             "type": "object"
           },
           "BackPass": {
-            "additionalProperties": false,
-            "properties": {
-              "control": {
-                "anyOf": [
-                  {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "control": {
                     "$ref": "#/components/schemas/LoopControl"
                   },
-                  {
+                  "pair": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "rounds": {
+                    "format": "uint64",
+                    "maximum": 18446744073709551615,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": ["pair", "rounds"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "control": {
+                    "enum": ["break_continue"],
+                    "type": "string"
+                  },
+                  "pair": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "rounds": {
                     "type": "null"
                   }
-                ]
-              },
-              "pair": {
-                "items": {
-                  "type": "string"
                 },
-                "maxItems": 2,
-                "minItems": 2,
-                "type": "array"
-              },
-              "rounds": {
-                "format": "uint64",
-                "maximum": 18446744073709551615,
-                "minimum": 1,
-                "type": ["integer", "null"]
+                "required": ["pair"],
+                "type": "object"
               }
-            },
-            "required": ["pair"],
-            "type": "object"
+            ]
           },
           "CardParticipantActivity": {
             "anyOf": [
@@ -69176,35 +69195,54 @@
             "type": "object"
           },
           "BackPass": {
-            "additionalProperties": false,
-            "properties": {
-              "control": {
-                "anyOf": [
-                  {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "control": {
                     "$ref": "#/components/schemas/LoopControl"
                   },
-                  {
+                  "pair": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "rounds": {
+                    "format": "uint64",
+                    "maximum": 18446744073709551615,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": ["pair", "rounds"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "control": {
+                    "enum": ["break_continue"],
+                    "type": "string"
+                  },
+                  "pair": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "rounds": {
                     "type": "null"
                   }
-                ]
-              },
-              "pair": {
-                "items": {
-                  "type": "string"
                 },
-                "maxItems": 2,
-                "minItems": 2,
-                "type": "array"
-              },
-              "rounds": {
-                "format": "uint64",
-                "maximum": 18446744073709551615,
-                "minimum": 1,
-                "type": ["integer", "null"]
+                "required": ["pair"],
+                "type": "object"
               }
-            },
-            "required": ["pair"],
-            "type": "object"
+            ]
           },
           "CardParticipantActivity": {
             "anyOf": [

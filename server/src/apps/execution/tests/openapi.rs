@@ -560,7 +560,20 @@ fn openapi_exposes_thread_back_passes_and_work_queue_members(document: Value) {
 		schemas["TopologyThread"]["properties"]["back"]["items"]["$ref"],
 		"#/components/schemas/BackPass"
 	);
-	assert_eq!(schemas["BackPass"]["required"], json!(["pair"]));
+	let back = schemas["BackPass"]["anyOf"].as_array().unwrap();
+	assert_eq!(back.len(), 2);
+	assert_eq!(back[0]["required"], json!(["pair", "rounds"]));
+	assert_eq!(back[0]["properties"]["rounds"]["type"], "integer");
+	assert_eq!(
+		back[0]["properties"]["control"]["$ref"],
+		"#/components/schemas/LoopControl"
+	);
+	assert_eq!(back[1]["required"], json!(["pair"]));
+	assert_eq!(
+		back[1]["properties"]["control"]["enum"],
+		json!(["break_continue"])
+	);
+	assert_eq!(back[1]["properties"]["rounds"]["type"], "null");
 	assert_eq!(
 		schemas["LoopControl"]["enum"],
 		json!(["fixed", "break_continue"])

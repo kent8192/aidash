@@ -95,10 +95,7 @@ pub enum Wake {
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("anyOf" = [
-	{"required":["rounds"],"properties":{"rounds":{"type":"integer"}}},
-	{"properties":{"control":{"enum":["break_continue"]}}}
-]))]
+#[schemars(transform = back_pass_schema)]
 pub struct BackPass {
 	pub pair: Pair,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,6 +115,19 @@ pub struct BackPass {
 pub enum LoopControl {
 	Fixed,
 	BreakContinue,
+}
+
+// The OpenAPI exporter reads a schema as either an object or a union.
+// Keep each complete object in its own branch so both constraints survive.
+fn back_pass_schema(schema: &mut schemars::Schema) {
+	use serde_json::json;
+	let mut bounded = schema.as_value().clone();
+	let mut unbounded = bounded.clone();
+	bounded["required"] = json!(["pair", "rounds"]);
+	bounded["properties"]["rounds"]["type"] = json!("integer");
+	unbounded["properties"]["rounds"] = json!({"type":"null"});
+	unbounded["properties"]["control"] = json!({"type":"string","enum":["break_continue"]});
+	*schema = schemars::json_schema!({"anyOf": [bounded, unbounded]});
 }
 
 fn explicit_control<'de, D: serde::Deserializer<'de>>(
