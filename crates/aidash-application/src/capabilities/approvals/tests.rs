@@ -2976,3 +2976,41 @@ async fn only_the_requester_can_approve_the_exact_playbook_person_assignment(
 		}
 	);
 }
+
+#[test]
+fn only_an_observed_question_answer_from_a_person_counts_as_input() {
+	use aidash_domain::context::{Context, ContextEvent};
+	let fixture = scope(Value::Null);
+	let mut question = aidash_domain::HumanRequest {
+		id: Uuid::new_v4(),
+		thread_id: fixture.run.thread_id,
+		run_id: fixture.run.id,
+		kind: "QUESTION".into(),
+		prompt: "Should I add a check?".into(),
+		response: Some(json!({"answer":"Add a check."})),
+		answered_by: Some("alice".into()),
+		created_at: Utc::now(),
+		answer_by: None,
+	};
+	let observed = |request: &aidash_domain::HumanRequest| {
+		let mut context = Context::default();
+		context.push(ContextEvent::Human {
+			request: request.prompt.clone(),
+			request_kind: request.kind.clone(),
+			response: answer_for_model(request.response.clone().unwrap()),
+		});
+		context
+	};
+	let counts = |request, context| observed_question_answer(&fixture.bundle, request, context);
+	let context = observed(&question);
+	assert!(!counts(&question, &Context::default()));
+	assert!(counts(&question, &context));
+	question.answered_by = Some("system".into());
+	assert!(!counts(&question, &context));
+	question.answered_by = Some("alice".into());
+	question.response = Some(answer_deadline_response());
+	assert!(!counts(&question, &observed(&question)));
+	question.kind = "APPROVAL_REQUIRED".into();
+	question.response = Some(json!({"approved":true}));
+	assert!(!counts(&question, &observed(&question)));
+}

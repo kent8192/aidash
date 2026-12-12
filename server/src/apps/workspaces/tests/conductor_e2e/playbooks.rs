@@ -850,8 +850,11 @@ async fn a_three_task_playbook_runs_in_order_without_a_task_plan_apply(
 
 /// A reason is necessary but cannot stand in for a real instruction.
 #[rstest::rstest]
+#[case::channel_message(false)]
+#[case::question_answer(true)]
 #[tokio::test]
 async fn taking_over_a_thread_running_as_written_needs_left_as_written(
+	#[case] by_answer: bool,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -906,9 +909,34 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 	assert_eq!(card["task_plan"]["plan"]["revision"], 1, "{card}");
 	assert!(card["task_plan"]["plan"]["entries"]["extra"].is_null());
 
-	scenario
-		.followup("Please add one more independent check.")
+	let instruction = "Please add one more independent check.";
+	if by_answer {
+		scenario.responses.lock().unwrap().push_back(call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Should I add a check?"}),
+		));
+		let waiting = scenario
+			.advance_until(|run| {
+				matches!(&run.state,
+					aidash_domain::RunState::Waiting(wait) if wait.request_id().is_some()
+				)
+			})
+			.await;
+		let aidash_domain::RunState::Waiting(wait) = waiting.state else {
+			unreachable!()
+		};
+		let (status, answer) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/human-requests/{}/answer", wait.request_id().unwrap()),
+			json!({"answer":instruction}),
+		)
 		.await;
+		assert_eq!(status, 200, "{answer}");
+		assert_eq!(answer["answered_by"], "alice");
+	} else {
+		scenario.followup(instruction).await;
+	}
 	scenario
 		.responses
 		.lock()
@@ -940,6 +968,12 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 		.run(&TEST_FIXTURE, scenario.run)
 		.await
 		.unwrap();
+	if by_answer {
+		assert!(run.context.events().any(|event| matches!(event,
+			aidash_domain::context::ContextEvent::Human {request_kind,response,..}
+				if request_kind=="QUESTION" && response["answer"]==instruction
+		)));
+	}
 	let first = run.context.events().any(|event| {
 		matches!(event, aidash_domain::context::ContextEvent::Tool { call, result }
 			if call.name == "task_plan_apply"
