@@ -160,6 +160,25 @@ fn line_search(limit: Option<usize>, cursor: Option<String>) -> ScratchSearch {
 	}
 }
 
+#[rstest::rstest]
+#[case::literal(SearchMode::Literal)]
+#[case::regex(SearchMode::Regex)]
+#[tokio::test]
+async fn a_line_search_refused_again_after_ensure_ends_the_call(#[case] mode: SearchMode) {
+	let runtime = Arc::new(Runtime::default());
+	*runtime.unavailable.lock().unwrap() = 2;
+	let pod = context(runtime.clone());
+	let mut input = line_search(None, None);
+	input.mode = mode;
+
+	let result = search(&pod, input, limits(32_768)).await;
+	assert!(
+		matches!(&result, Err(Error::Invalid(message)) if message.starts_with("TASK_POD_UNAVAILABLE")),
+		"{result:?}"
+	);
+	assert_eq!(runtime.calls(), ["file_search", "ensure", "file_search"]);
+}
+
 #[tokio::test]
 async fn a_line_search_runs_one_slice_and_keeps_the_runners_matches() {
 	let runtime = Arc::new(Runtime::default());
