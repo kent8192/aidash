@@ -26,6 +26,7 @@ pub struct Command {
 pub struct State {
 	/// The Scratch Space as the Pod sees it.
 	pub files: BTreeMap<String, Vec<u8>>,
+	pub applied_patches: usize,
 	/// Commands the Runner accepted, by operation id.
 	pub commands: BTreeMap<String, Command>,
 	/// When true, `documents.py` submissions start in `running` until completed via `complete_command`.
@@ -216,7 +217,21 @@ impl FakeRunner {
 					{
 						fields.remove("lease_expires_at");
 					}
-					answer(&mut state.lock().unwrap(), &body)
+					let mut state = state.lock().unwrap();
+					// Like TaskPods.request, refuse file access before ensure has
+					// adopted this generation. Only adopted Pods can renew a lease.
+					if path.starts_with("/v2/files/") {
+						let placement = &body["placement"];
+						let pod = placement["pod_id"]
+							.as_str()
+							.and_then(|id| state.pods.get(id));
+						if pod.is_none_or(|row| {
+							row["generation"] != placement["pod_generation"] || row["ready"] != true
+						}) {
+							return error(refusal(409, "stale_generation"));
+						}
+					}
+					answer(&mut state, &body)
 				},
 			));
 	}
@@ -324,7 +339,16 @@ impl FakeRunner {
 			let pods: Vec<_> = state.pods.values().cloned().collect();
 			reply(json!({"observed_at":chrono::Utc::now().timestamp(),"pods":pods}))
 		});
-		self.route("/v3/task-pods/leases/confirm", |_, _| {
+		self.route("/v3/task-pods/leases/confirm", |state, body| {
+			for fence in body["retire"].as_array().into_iter().flatten() {
+				let id = fence["pod_id"].as_str().unwrap();
+				if let Some(row) = state.pods.get_mut(id)
+					&& row["generation"] == fence["generation"]
+				{
+					*row = json!({"pod_id": id, "generation": fence["generation"],
+						"ready": false, "ended": "lost", "gone": true});
+				}
+			}
 			reply(json!({"confirmed":true}))
 		});
 		self.route("/v2/pods/ensure", |state, body| {
@@ -549,6 +573,9 @@ impl FakeRunner {
 			reply(json!({"size": size}))
 		});
 		self.route("/v2/files/patch", |state, body| {
+			if body["apply"] == true {
+				state.applied_patches += 1;
+			}
 			let patch = body["patch"].as_str().unwrap_or_default();
 			let mut changed = vec![];
 			let mut current: Option<String> = None;

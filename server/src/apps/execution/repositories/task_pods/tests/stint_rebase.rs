@@ -235,7 +235,7 @@ impl Rig {
 	}
 
 	/// The first `place` observes the lapsed lease and refuses while the
-	/// placement backoff runs (#1503 D12). Rewind that wait and place again.
+	/// placement backoff runs. A lost Pod also needs retirement (#1503 D12, D15).
 	async fn place_after_backoff(&self) -> TaskPlacement {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let refused = place(
@@ -264,6 +264,29 @@ impl Rig {
 			.save_with_executor(&mut *tx, &pod)
 			.await
 			.unwrap();
+		assert_eq!(pod.state, "lost");
+		assert!(
+			place(
+				&self.store,
+				&mut tx,
+				"acme",
+				self.space,
+				self.task,
+				&self.settings
+			)
+			.await
+			.unwrap()
+			.is_none(),
+			"ending backoff alone cannot release the old reservation"
+		);
+		let gone = Renewal {
+			pod_id: pod.id,
+			generation: pod.generation - 1,
+			ended: Some(PodEnd::Lost),
+			gone: true,
+			..Default::default()
+		};
+		assert!(!renew(&mut tx, &gone, Utc::now()).await.unwrap());
 		tx.commit().await.unwrap();
 		self.place().await
 	}
