@@ -396,6 +396,30 @@ class TaskPods:
                     retired_pod_generation=retired,
                 )
             key = (pod, binding['pod_generation'])
+            # claim-task and fenced-exec must keep using the exact placement
+            # linked inside this Pod. Journal storage separately per generation.
+            expansion = None
+            if previous and 'capacity' in previous and 'capacity' in binding:
+                requested = binding['capacity']['storage_bytes']
+                capacity = dict(previous['capacity'], storage_bytes=requested)
+                if binding == dict(previous, capacity=capacity):
+                    record = marker.parent / allocation_key(binding) / 'storage.json'
+                    current = (json.loads(record.read_bytes()) if record.exists()
+                               else previous['capacity']['storage_bytes'])
+                    if requested < current or (requested > current and path != '/v2/pods/ensure'):
+                        raise stale_generation(
+                            'placement_storage_changed', 'Task Pod storage reservation has changed',
+                            **fence_detail(binding, previous),
+                        )
+                    if (path == '/v2/pods/ensure' and 'capacity_bytes' in body
+                            and body['capacity_bytes'] != requested):
+                        raise ValueError('Task Layer expansion differs from reservation')
+                    if requested > current:
+                        if 'capacity_bytes' not in body:
+                            raise ValueError('Task Layer expansion requires a size')
+                        expansion = (record, requested)
+                    binding = previous
+                    body = dict(body, placement=previous)
             if previous and previous != binding:
                 same_layer = (
                     previous['layer_id'] == binding['layer_id']
@@ -502,6 +526,10 @@ class TaskPods:
                     'stopped_pod_needs_new_generation', 'Stopped Task Pod requires a new generation',
                     **fence_detail(binding, previous),
                 )
+            if expansion:
+                # The server has committed the reservation. A failed resize
+                # can retry ensure at that size, including after a restart.
+                save(*expansion)
             local = dict(body, scratch_space_id=allocation_key(binding))
             local.pop('lease_expires_at')
             if path != '/v2/pods/ensure':
