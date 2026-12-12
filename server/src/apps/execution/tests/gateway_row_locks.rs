@@ -1,5 +1,8 @@
 //! PostgreSQL's lock manager and privilege checks with the two gateway logins.
 use super::{MigrationFixture, deployment_command, fresh_database, postgres};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
 use rstest::rstest;
 use sqlx::{Executor, PgPool};
 use std::time::Duration;
@@ -219,9 +222,33 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 	)
 	.await;
 	let server = PgPool::connect(&db.server_url).await.unwrap();
+	let read_column = |table: &str, field: &str| {
+		Query::select()
+			.column(Alias::new(field))
+			.from(Alias::new(table))
+			.and_where(Expr::value(false))
+			.to_string(PostgresQueryBuilder)
+	};
+	let write_column = |table: &str, field: &str| {
+		Query::update()
+			.table(Alias::new(table))
+			.value(Alias::new(field), "default")
+			.and_where(Expr::value(false))
+			.to_string(PostgresQueryBuilder)
+	};
+	let allowed = Query::select()
+		.column(("tenants", "name"))
+		.column(("node_names", "tenant"))
+		.from(Alias::new("tenants"))
+		.inner_join(
+			Alias::new("node_names"),
+			Expr::col(("node_names", "tenant")).eq(Expr::col(("tenants", "name"))),
+		)
+		.and_where(Expr::value(false))
+		.to_string(PostgresQueryBuilder);
 	for upgrade in [false, true] {
 		if upgrade {
-			owner.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON tenants, node_names, cell_directory_cells, deployment_administrator_tokens TO aidash_dml; GRANT SELECT ON tenants TO aidash_preview").await.unwrap();
+			owner.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON tenants, node_names, cell_directory_cells, cell_node_copies, cell_home_revisions, deployment_administrator_tokens TO aidash_dml; GRANT SELECT ON tenants TO aidash_preview").await.unwrap();
 			let admin = postgres::admin_pool(&owner).await;
 			admin
 				.execute(include_str!(
@@ -238,36 +265,43 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 				.unwrap();
 		}
 		for role in [&own_worker, &preview] {
-			let mut tx = role.begin().await.unwrap();
-			tx.execute("SET LOCAL aidash.scope = 'deployment'")
+			let mut tx = aidash_server::database::scope::begin_fixture_deployment(role)
 				.await
 				.unwrap();
-			tx.execute(
-				"SELECT t.name, n.tenant FROM tenants t JOIN node_names n ON n.tenant=t.name WHERE false",
-			)
-			.await
-			.unwrap();
+			tx.execute(allowed.as_str()).await.unwrap();
 			tx.rollback().await.unwrap();
 			for denied in [
-				"SELECT home_cell FROM tenants WHERE false",
-				"SELECT cell FROM node_names WHERE false",
-				"UPDATE tenants SET home_cell='default' WHERE false",
-				"UPDATE node_names SET cell='default' WHERE false",
-				"SELECT name FROM cell_directory_cells",
-				"INSERT INTO cell_directory_cells VALUES ('unauthorized')",
-				"SELECT token_hash FROM deployment_administrator_tokens",
-				"DELETE FROM deployment_administrator_tokens WHERE false",
+				read_column("tenants", "home_cell"),
+				read_column("node_names", "cell"),
+				write_column("tenants", "home_cell"),
+				write_column("node_names", "cell"),
+				read_column("cell_directory_cells", "name"),
+				read_column("cell_node_copies", "phase"),
+				write_column("cell_node_copies", "phase"),
+				read_column("cell_home_revisions", "revision"),
+				Query::insert()
+					.into_table(Alias::new("cell_directory_cells"))
+					.columns(["name"])
+					.values_panic(["unauthorized"])
+					.to_string(PostgresQueryBuilder),
+				read_column("deployment_administrator_tokens", "token_hash"),
+				Query::delete()
+					.from_table(Alias::new("deployment_administrator_tokens"))
+					.and_where(Expr::value(false))
+					.to_string(PostgresQueryBuilder),
 			] {
-				refused(role, "deployment", denied, "42501").await;
+				refused(role, "deployment", &denied, "42501").await;
 			}
 		}
-		let mut tx = server.begin().await.unwrap();
-		tx.execute("SET LOCAL aidash.scope = 'deployment'")
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&server)
 			.await
 			.unwrap();
-		tx.execute("SELECT home_cell, cell FROM tenants CROSS JOIN node_names WHERE false")
-			.await
-			.unwrap();
+		for allowed in [
+			read_column("tenants", "home_cell"),
+			read_column("node_names", "cell"),
+		] {
+			tx.execute(allowed.as_str()).await.unwrap();
+		}
 		tx.rollback().await.unwrap();
 	}
 	own_worker.close().await;
