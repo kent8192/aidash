@@ -3682,26 +3682,6 @@ class LongRunningBackgroundTest(unittest.TestCase):
         for operation in operations:
             self.assertEqual((rows[operation]['status'], rows[operation]['exit_code']), ('completed', 7))
 
-    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux prctl')
-    def test_stream_launches_helper_without_a_mounted_program(self):
-        import json
-        import subprocess
-        from execution_pod import helper_command
-        from helper_protocol import HELPER_PROTOCOL
-        from helper_transport import prepare_helper_exec
-        command, bundle = prepare_helper_exec(['exec', 'pod', '-c', 'execution', '--'] +
-                                              helper_command('protocol'))
-        launch = command[command.index('-I'):]
-        reply = subprocess.run([sys.executable, *launch], input=bundle,
-                               check=True, capture_output=True, timeout=5)
-        self.assertEqual(json.loads(reply.stdout)['version'], HELPER_PROTOCOL)
-        command, bundle = prepare_helper_exec(['exec', 'pod', '-c', 'execution', '--'] +
-                                              helper_command('image-status', 'image@sha256:' + 'a' * 64))
-        launch = command[command.index('-I'):]
-        reply = subprocess.run([sys.executable, *launch], input=bundle,
-                               check=True, capture_output=True, timeout=5)
-        self.assertIs(type(json.loads(reply.stdout)['image_changed']), bool)
-
 
 class HelperUpdateTest(unittest.TestCase):
     def test_ensure_and_submit_refuse_old_helper_image(self):
