@@ -487,6 +487,9 @@ fn resolve_conducted_authority(
 		);
 		let mut tools = aidash_domain::topology::team::tools(doc, &id);
 		tools.retain(|&tool| tool != "queue_enqueue");
+		// Routed tools replace the default Subnode coordination set. The
+		// Participant still declares its own outcome, including could_not.
+		tools.push("task_outcome");
 		return (allowance, Some(tools));
 	}
 	(fallback, None)
@@ -759,6 +762,7 @@ mod tests {
 		assert_eq!(resolved_allowance, revoked_allowance);
 		let tools = routed.expect("queued participant gets pinned routed tools");
 		// In v1, reader has ask to reviewer; in v2, ask was removed.
+		assert!(tools.contains(&"task_outcome"));
 		assert!(tools.contains(&"ask"));
 		assert!(tools.contains(&"pass"));
 		assert!(!tools.contains(&"queue_enqueue"));
