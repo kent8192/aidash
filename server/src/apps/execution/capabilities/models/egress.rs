@@ -21,6 +21,12 @@ pub struct RequestRecord {
 	#[serde(default)]
 	#[schemars(skip)]
 	pub service_version: Option<String>,
+	/// Only a pending server attachment has a deadline. Claiming it clears
+	/// this field even if the gateway never manages to settle the response.
+	#[field(null = true)]
+	#[serde(default)]
+	#[schemars(skip)]
+	pub attachment_deadline: Option<DateTime<Utc>>,
 	#[field(field_type = "text")]
 	pub method: String,
 	#[field(field_type = "text")]

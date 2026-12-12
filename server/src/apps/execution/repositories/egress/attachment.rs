@@ -4,13 +4,14 @@ use aidash_application::egress::ScopeAuthority;
 use aidash_integrations::egress::attachment::AuthorizedCall;
 use sha2::{Digest, Sha256};
 
-pub(crate) async fn authorize(
+pub(crate) async fn authorize<'a>(
 	store: &Store,
 	policy: &crate::config::ScratchOperatorPolicy,
 	token: &str,
 	method: &str,
 	path: &str,
 	query: Option<&str>,
+	home: impl AsyncFnOnce(&str, &str) -> Result<&'a Store>,
 ) -> Result<AuthorizedCall> {
 	let (kind, tail) = path.split_once('/').ok_or(Error::Forbidden)?;
 	let (id, tail) = tail.split_once('/').ok_or(Error::Forbidden)?;
@@ -18,9 +19,12 @@ pub(crate) async fn authorize(
 	if kind == "agents" {
 		let target = aidash_integrations::egress::external_agent_target(tail, query)
 			.map_err(|_| Error::Forbidden)?;
-		let admitted = admit_external_agent_gateway(store, id, token, method, tail).await?;
+		let admitted = admit_agent_call(store, id, token, method, home).await?;
+		// A slow home lookup can outlive the Cell's permission to send.
+		external_agent_gateway_active(store, id, &admitted.tenant).await?;
 		return Ok(AuthorizedCall {
 			target,
+			expires_at: admitted.expires_at,
 			destination: admitted.destination,
 			attach: admitted.attach,
 			value: admitted.credential.ok_or(Error::Forbidden)?,
@@ -34,6 +38,7 @@ pub(crate) async fn authorize(
 		.authenticate(token)
 		.await?;
 	let run = scope.run_id.ok_or(Error::Forbidden)?;
+	let authority = home(&scope.id.tenant, &scope.id.node).await?;
 	let mut tx = store
 		.pool
 		.begin(&TenancyScope::tenant(&scope.id.tenant)?)
@@ -46,6 +51,11 @@ pub(crate) async fn authorize(
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?
 		.pop()
+		.ok_or(Error::Forbidden)?;
+	let expires_at = record
+		.attachment_deadline
+		.take()
+		.filter(|deadline| *deadline > Utc::now())
 		.ok_or(Error::Forbidden)?;
 	let digest = format!("{:x}", Sha256::digest(query.unwrap_or_default().as_bytes()));
 	if record.run_id != run
@@ -81,7 +91,9 @@ pub(crate) async fn authorize(
 	if destination == aidash_domain::keyless::Destination::Forbidden {
 		return Err(Error::Forbidden);
 	}
-	let secrets = ServiceSecrets::new(store.clone());
+	// The operation and Run grants stay in the Node transaction. Secret
+	// metadata, material and OAuth grants must come from the Tenant's home.
+	let secrets = ServiceSecrets::new(authority.clone());
 	let value = if let Some(resource) = &definition.oauth_connection {
 		let (value, _) = secrets
 			.connection_material(&mut tx, &scope.id, run, resource, &definition)
@@ -104,10 +116,6 @@ pub(crate) async fn authorize(
 		record.secret_host = secret_host(secret.as_ref(), &definition);
 		record.secret_id = secret.as_ref().map(|s| s.id);
 		record.secret_version = secret.map(|s| s.version);
-		RequestRecord::objects()
-			.save_with_executor(&mut *tx, &record)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)?;
 		value
 	}
 	.ok_or(Error::Forbidden)?;
@@ -115,9 +123,17 @@ pub(crate) async fn authorize(
 		aidash_domain::egress::Authentication::Bearer => Attach::Bearer,
 		aidash_domain::egress::Authentication::Header { name } => Attach::Header { name },
 	};
+	// The row lock serializes delivery with both replays and settlement.
+	// Commit the consumed deadline before any request can leave this process.
+	require_writable(&mut tx, &scope.id.tenant, &scope.id.node).await?;
+	RequestRecord::objects()
+		.save_with_executor(&mut *tx, &record)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?;
 	tx.commit().await?;
 	Ok(AuthorizedCall {
 		target,
+		expires_at,
 		destination,
 		attach,
 		value,

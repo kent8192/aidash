@@ -16,6 +16,7 @@ mod native_database;
 #[path = "support/secret_attachment.rs"]
 mod secret_attachment;
 
+use aidash_application::egress::{EgressScopes, ExternalAdmission};
 use aidash_application::tenant_secrets::{
 	Put, SecretCallGrant, SecretCalls, SecretRoute, Service as SecretService,
 };
@@ -31,6 +32,10 @@ use aidash_server::authorization::Authorization;
 use aidash_server::registry::EntityRef;
 use aidash_server::store::Store;
 use endpoint_fixtures::{EndpointFixture, endpoint, subject_credential, tenant_root};
+use native_database::{DatabaseFixture, database};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -1270,6 +1275,240 @@ async fn attachment_keeps_the_admitted_service_or_refuses(
 	}
 	forwarding.abort();
 	gateway.stop().await;
+}
+
+/// Deliver an admitted hop with the same mTLS identity as the gateway. Keeping the
+/// admission open lets the test replay the exact request before meter settlement.
+async fn attachment_post(rig: &Rig, port: u16, path: &str) -> (Uuid, reqwest::RequestBuilder) {
+	use aidash_integrations::egress::attachment::{PREFIX, SERVER_NAME};
+	let ExternalAdmission::Admitted(call) = rig
+		.scopes()
+		.admit_external(&rig.credential, SERVICE, "POST", path, &digest(""))
+		.await
+		.unwrap()
+	else {
+		panic!("expected service admission")
+	};
+	let directory = rig
+		._fixture
+		.database
+		.workload_directory()
+		.with_file_name("egress-gateway");
+	let mut identity = std::fs::read(directory.join("tls.crt")).unwrap();
+	identity.extend(std::fs::read(directory.join("tls.key")).unwrap());
+	let trust = std::fs::read(directory.join("ca.pem")).unwrap();
+	let client = reqwest::Client::builder()
+		.no_proxy()
+		.resolve(SERVER_NAME, ([127, 0, 0, 1], port).into())
+		.identity(reqwest::Identity::from_pem(&identity).unwrap())
+		.tls_certs_only(reqwest::Certificate::from_pem_bundle(&trust).unwrap())
+		.timeout(Duration::from_secs(60))
+		.build()
+		.unwrap();
+	let request = client
+		.post(format!(
+			"https://{SERVER_NAME}:{port}{PREFIX}services/{}/{SERVICE}/{path}",
+			call.request
+		))
+		.header("x-aidash-secret-call", rig.credential.as_str())
+		.body(BODY);
+	(call.request, request)
+}
+
+#[rstest]
+#[timeout(TEST_BOUND)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachment_consumes_an_admission_before_forwarding_and_rejects_expiry(
+	#[future] endpoint: EndpointFixture,
+) {
+	let rig = rig(endpoint.await, space_settings(None)).await;
+	let pki = pki();
+	let upstream = TlsUpstream::start(pki.server.clone()).await;
+	let (settings, listener) = secret_attachment::listen(
+		&rig._fixture.database.url,
+		rig._fixture.runtime.clone(),
+		&TestUpstreams {
+			hosts: HashMap::from([(SERVICE_HOST.to_owned(), upstream.address)]),
+			roots: vec![pki.ca],
+		},
+	)
+	.await;
+	let port = settings.attacher.port;
+	let (_, first) = attachment_post(&rig, port, "slow").await;
+	let replay = first.try_clone().unwrap();
+	let response = first.send().await.unwrap();
+	assert_eq!(response.status(), 200);
+	assert_eq!(replay.send().await.unwrap().status(), 403);
+	drop(response);
+	let (id, expired) = attachment_post(&rig, port, "tiles").await;
+	let lapse = Query::update()
+		.table(Alias::new("egress_requests"))
+		.value(
+			"attachment_deadline",
+			chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+		)
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder);
+	assert_eq!(
+		sqlx::query(&lapse)
+			.execute(rig.pool())
+			.await
+			.unwrap()
+			.rows_affected(),
+		1
+	);
+	assert_eq!(expired.send().await.unwrap().status(), 403);
+	let requests = upstream.requests();
+	assert_eq!(requests.len(), 1);
+	assert!(requests[0].starts_with("POST /v1/slow HTTP/1.1"));
+	listener.abort();
+}
+
+#[rstest]
+#[timeout(TEST_BOUND)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn destination_attachment_observes_home_revocation_even_with_a_fresh_lease(
+	#[future] endpoint: EndpointFixture,
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_integrations::egress::attachment::Forwarder;
+	use aidash_server::bootstrap;
+	use endpoint_fixtures::settings_for;
+	let rig = rig(endpoint.await, space_settings(None)).await;
+	let destination = &rig._fixture.database;
+	let home = database.await;
+	home.tenant(TENANT).await;
+	let store = Store::from_pool(
+		home.connection.clone().into_postgres().unwrap(),
+		rig.store.deployment.clone(),
+	)
+	.await
+	.unwrap();
+	let secrets = secret_service(&store).await;
+	let metadata = secrets
+		.put(
+			TENANT,
+			SECRET_NAME,
+			Put {
+				expected_revision: 0,
+				value: Some("home-only-secret".into()),
+				hosts: Some(vec![SERVICE_HOST.into()]),
+			},
+			"alice",
+		)
+		.await
+		.unwrap();
+
+	// The certified gateway's Cell is default. Its independently provisioned
+	// copy of maps-key remains valid locally, even after revocation at home.
+	let mut settings = settings_for(&destination.url);
+	settings.core.databases.insert(
+		"cell_home".into(),
+		settings_for(&home.url).core.databases["default"].clone(),
+	);
+	let mut server = bootstrap::initialize(
+		&rig._fixture.context,
+		&settings,
+		destination.connection.clone(),
+	)
+	.await
+	.unwrap();
+	server.store.tenant_secrets = Some(rig.secrets.clone());
+	server.config.scratch_policy = rig.policy.clone();
+	let keys = tempfile::tempdir().unwrap();
+	let master = keys.path().join("master");
+	let fingerprint = keys.path().join("fingerprint");
+	std::fs::write(&master, "44".repeat(32)).unwrap();
+	std::fs::write(&fingerprint, "egress-gateway-fixture-fingerprint-32-bytes").unwrap();
+	let credentials = serde_json::from_value(json!({
+		"store":{"kind":"postgres", "master_key":{"file":master}},
+		"fingerprint_key":{"file":fingerprint}
+	}))
+	.unwrap();
+	let pki = pki();
+	let upstream = TlsUpstream::start(pki.server.clone()).await;
+	let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let port = socket.local_addr().unwrap().port();
+	let listener = tokio::spawn(bootstrap::serve_secret_attachment(
+		socket,
+		destination.workload_directory(),
+		server,
+		credentials,
+		vec!["home".into()],
+		Forwarder::with_test_upstreams(&TestUpstreams {
+			hosts: HashMap::from([(SERVICE_HOST.to_owned(), upstream.address)]),
+			roots: vec![pki.ca],
+		})
+		.unwrap(),
+	));
+
+	let node = aidash_domain::nodes::NodeName::derived(TENANT);
+	let register = Query::insert()
+		.into_table(Alias::new("cell_directory_cells"))
+		.columns([Alias::new("name")])
+		.values_panic(["home".to_owned()])
+		.to_string(PostgresQueryBuilder);
+	let place = Query::update()
+		.table(Alias::new("tenants"))
+		.value("home_cell", "home")
+		.and_where(Expr::col("name").eq(TENANT))
+		.to_string(PostgresQueryBuilder);
+	let receipt = Query::insert()
+		.into_table(Alias::new("cell_node_copies"))
+		.columns(["node", "tenant", "move_key", "phase", "home_seen_at"].map(Alias::new))
+		.values_expr(
+			[
+				Expr::value(node.as_str()),
+				Expr::value(TENANT),
+				Expr::value("moved"),
+				Expr::value("active"),
+				Expr::cust("clock_timestamp()"),
+			]
+			.map(Into::into)
+			.to_vec(),
+		)
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	for sql in [register, place, receipt] {
+		assert_eq!(
+			sqlx::query(&sql)
+				.execute(rig.pool())
+				.await
+				.unwrap()
+				.rows_affected(),
+			1
+		);
+	}
+	let (_, first) = attachment_post(&rig, port, "tiles").await;
+	assert_eq!(first.send().await.unwrap().status(), 200);
+	let requests = upstream.requests();
+	assert_eq!(requests.len(), 1);
+	assert!(
+		requests[0]
+			.to_ascii_lowercase()
+			.contains("authorization: bearer home-only-secret")
+	);
+	let (_, second) = attachment_post(&rig, port, "tiles").await;
+	secrets
+		.delete(TENANT, SECRET_NAME, metadata.revision, "alice")
+		.await
+		.unwrap();
+	let renew = Query::update()
+		.table(Alias::new("cell_node_copies"))
+		.value_expr("home_seen_at", Expr::cust("clock_timestamp()"))
+		.and_where(Expr::col("node").eq(node.as_str()))
+		.to_string(PostgresQueryBuilder);
+	assert_eq!(
+		sqlx::query(&renew)
+			.execute(rig.pool())
+			.await
+			.unwrap()
+			.rows_affected(),
+		1
+	);
+	assert_eq!(second.send().await.unwrap().status(), 424);
+	assert_eq!(upstream.requests().len(), 1);
+	listener.abort();
 }
 
 fn client_without_credential(gateway: &Gateway) -> reqwest::Client {

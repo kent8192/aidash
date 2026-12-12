@@ -57,6 +57,19 @@ impl Attacher {
 		})
 		.await
 	}
+
+	async fn home(&self, certified: &str, tenant: &str, node: &str) -> Result<&Store> {
+		use crate::database::cells::{Data, resolve, verify_active};
+		let (owner, home) = resolve(&self.federation.store.pool, tenant, Data::Node(node)).await?;
+		if owner != certified {
+			return Err(Error::Forbidden);
+		}
+		let local = self.store(certified).await?;
+		let Some(home) = home else { return Ok(local) };
+		verify_active(&local.pool, tenant, node).await?;
+		self.store(&home).await
+	}
+
 	async fn handle(
 		&self,
 		peer: &str,
@@ -92,6 +105,7 @@ impl Attacher {
 				request.method().as_str(),
 				path,
 				request.uri().query(),
+				async move |tenant, node| self.home(cell, tenant, node).await,
 			)
 			.await
 		}

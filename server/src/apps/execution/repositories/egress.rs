@@ -138,9 +138,9 @@ async fn require_active_external_agent_operation(
 	operation_id: Uuid,
 	tenant: &str,
 	subject: Option<&str>,
-) -> aidash_application::Result<()> {
+) -> aidash_application::Result<String> {
 	use crate::apps::execution::capabilities::models::CoreOperations;
-	let result: Result<()> = async {
+	let result: Result<String> = async {
 		let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
 		if tenant_deletions::is_deleted(&mut *tx, tenant).await? {
 			return Err(Error::Forbidden);
@@ -177,7 +177,8 @@ async fn require_active_external_agent_operation(
 		if revoked(&mut tx, tenant, row.run_id).await? {
 			return Err(Error::Forbidden);
 		}
-		tx.commit().await
+		tx.commit().await?;
+		Ok(node)
 	}
 	.await;
 	result.map_err(Into::into)
@@ -192,6 +193,19 @@ pub(crate) async fn admit_external_agent_gateway(
 	token: &str,
 	method: &str,
 	_path: &str,
+) -> aidash_application::Result<ExternalAgentGatewayAdmission> {
+	admit_agent_call(store, operation_id, token, method, async move |_, _| {
+		Ok(store)
+	})
+	.await
+}
+
+async fn admit_agent_call<'a>(
+	store: &Store,
+	operation_id: Uuid,
+	token: &str,
+	method: &str,
+	home: impl AsyncFnOnce(&str, &str) -> Result<&'a Store>,
 ) -> aidash_application::Result<ExternalAgentGatewayAdmission> {
 	let credential = super::egress_credentials::lookup(store, token).await?;
 	if credential.kind != super::egress_credentials::EXTERNAL || credential.owner_id != operation_id
@@ -208,7 +222,9 @@ pub(crate) async fn admit_external_agent_gateway(
 	if !matches!(method, "GET" | "POST" | "PUT" | "DELETE") {
 		return Err(aidash_application::Error::Forbidden);
 	}
-	require_active_external_agent_operation(store, operation_id, &tenant, Some(&subject)).await?;
+	let node =
+		require_active_external_agent_operation(store, operation_id, &tenant, Some(&subject))
+			.await?;
 	if store.server_attaches_secrets() {
 		return Ok(ExternalAgentGatewayAdmission {
 			operation_id,
@@ -222,7 +238,8 @@ pub(crate) async fn admit_external_agent_gateway(
 			route: None,
 		});
 	}
-	let tenant_secrets = store
+	let tenant_secrets = home(&tenant, &node)
+		.await?
 		.tenant_secrets
 		.as_ref()
 		.ok_or_else(|| aidash_application::Error::Invalid("secret_unavailable".into()))?;
@@ -269,7 +286,9 @@ pub(crate) async fn external_agent_gateway_active(
 	operation_id: Uuid,
 	tenant: &str,
 ) -> aidash_application::Result<()> {
-	require_active_external_agent_operation(store, operation_id, tenant, None).await
+	require_active_external_agent_operation(store, operation_id, tenant, None)
+		.await
+		.map(|_| ())
 }
 
 /// Whether one External service may be used from a Scratch Space now.
@@ -713,6 +732,12 @@ impl ServiceSecrets {
 			self.material(&scope.id, &key, &definition).await?
 		};
 		let id = Uuid::now_v7();
+		let created_at = Utc::now();
+		let expires_at = created_at
+			+ chrono::Duration::from_std(scope.tunnel_limits.max_lifetime)
+				.unwrap_or_else(|_| chrono::Duration::days(1));
+		let attach = store.server_attaches_secrets()
+			&& (definition.secret.is_some() || definition.oauth_connection.is_some());
 		let record = RequestRecord::build()
 			.id(id)
 			.tenant(scope.id.tenant.clone())
@@ -720,6 +745,7 @@ impl ServiceSecrets {
 			.via("pod".to_owned())
 			.service(service.to_owned())
 			.service_version(Some(entry.version.clone()))
+			.attachment_deadline(attach.then_some(expires_at))
 			.method(method.to_owned())
 			.path(path.to_owned())
 			.query_digest(query_digest.to_owned())
@@ -735,16 +761,13 @@ impl ServiceSecrets {
 			.secret_id(secret.as_ref().map(|secret| secret.id))
 			.secret_version(secret.as_ref().map(|secret| secret.version.clone()))
 			.secret_host(secret_host(secret.as_ref(), &definition))
-			.created_at(Utc::now())
+			.created_at(created_at)
 			.finish();
 		RequestRecord::objects()
 			.insert_with_executor(&mut *tx, &record)
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?;
 		tx.commit().await?;
-		let expires_at = Utc::now()
-			+ chrono::Duration::from_std(scope.tunnel_limits.max_lifetime)
-				.unwrap_or_else(|_| chrono::Duration::days(1));
 		Ok(ExternalAdmission::Admitted(Box::new(Admission {
 			destination,
 			request: id,
@@ -955,6 +978,7 @@ impl Meter for ServiceMeter {
 			else {
 				return Ok(());
 			};
+			record.attachment_deadline = None;
 			record.status = i32::from(status);
 			record.duration_ms = column(times.duration_ms);
 			record.admission_ms = Some(column(times.admission_ms));

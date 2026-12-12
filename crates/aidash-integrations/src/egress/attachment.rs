@@ -106,6 +106,7 @@ pub(super) fn sensitive(
 /// Only the server creates this value, after checking the service owner and destination.
 pub struct AuthorizedCall {
 	pub target: Url,
+	pub expires_at: chrono::DateTime<chrono::Utc>,
 	pub destination: aidash_domain::keyless::Destination,
 	pub attach: Attach,
 	pub value: secrecy::SecretString,
@@ -151,8 +152,16 @@ impl Forwarder {
 				return refused(StatusCode::FORBIDDEN, "secret_destination_refused");
 			}
 		};
+		// Include uploads and streamed responses in the original admission's
+		// lifetime even when the gateway loses its connection to the server.
+		let remaining = (call.expires_at - chrono::Utc::now())
+			.to_std()
+			.unwrap_or_default();
+		if remaining.is_zero() {
+			return refused(StatusCode::FORBIDDEN, "secret_destination_refused");
+		}
 		let (head, body) = request.into_parts();
-		let mut upstream = client.request(head.method, call.target);
+		let mut upstream = client.request(head.method, call.target).timeout(remaining);
 		let headers = filtered(&head.headers, call.attach.header());
 		upstream = upstream.headers(headers);
 		upstream = match &call.attach {
