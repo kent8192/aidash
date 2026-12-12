@@ -173,7 +173,7 @@ fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 	let mut doc = flow(
 		&["lead", "r1", "r2", "expert"],
 		&["lead"],
-		&["lead"],
+		&["r1", "r2"],
 		&[("r1", "expert"), ("r2", "expert")],
 		&[("lead", "r1"), ("lead", "r2")],
 	);
