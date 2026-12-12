@@ -45,8 +45,14 @@ fn accept(state: &mut State, change: Change) -> Event {
 	e
 }
 fn setup(count: usize) -> (State, Vec<Event>) {
-	let members = ["a", "b", "c", "d"];
-	let agents = members.map(|id| json!({"id":id,"agent":"worker@1.0.0","why":"review"}));
+	setup_members(count, &["a", "b", "c", "d"])
+}
+
+fn setup_members(count: usize, members: &[&str]) -> (State, Vec<Event>) {
+	let agents = members
+		.iter()
+		.map(|id| json!({"id":id,"agent":"worker@1.0.0","why":"review"}))
+		.collect::<Vec<_>>();
 	let links = members[1..]
 		.iter()
 		.map(|id| {
@@ -56,12 +62,18 @@ fn setup(count: usize) -> (State, Vec<Event>) {
 			})
 		})
 		.collect::<Vec<_>>();
-	let topology = json!({
+	let mut topology = json!({
 		"participants":agents,
 		"shape":{"star":{"hub":"a","spokes":["b","c",{"queue":"q","body":{"one":"d","why":"review"}}]},"why":"review"},
 		"threads":links, "entry_points":["a"], "exit_points":["a"], "why_entry_exit":"review",
 		"load_balancing":[{"queue":"q","completion_criteria":"reviewed","why":"review"}]
 	});
+	for id in &members[4..] {
+		topology["shape"]["star"]["spokes"]
+			.as_array_mut()
+			.unwrap()
+			.push(json!(id));
+	}
 	let doc = topology::parse(&topology.to_string(), &topology::STAGE_THREE).unwrap();
 	let mut state = State::default();
 	let mut events = vec![accept(
@@ -426,6 +438,43 @@ fn send_hold_finds_earlier_spenders_when_the_median_changes() {
 		accept(&mut state, cost("a"));
 		assert!(state.send_holds.contains_key("a"));
 	}
+}
+
+#[test]
+fn send_hold_records_each_new_outlier_when_one_charge_lowers_the_median() {
+	let (mut state, mut events) = setup_members(0, &["a", "b", "c", "d", "e"]);
+	let cost = |participant: &str, nanocredits| Change::CostRecorded {
+		participant: participant.into(),
+		nanocredits,
+	};
+	for (id, amount) in [("a", 100), ("b", 100), ("c", 1), ("d", 1)] {
+		events.push(accept(&mut state, cost(id, amount)));
+	}
+	assert!(state.send_holds.is_empty());
+	let Decision::Accepted { event, notices } =
+		decide(&state, command(&state, cost("e", 1))).unwrap()
+	else {
+		panic!()
+	};
+	assert_eq!(notices.len(), 2);
+	assert_eq!(event.additional_send_holds.len(), 1);
+	state.apply(&event).unwrap();
+	events.push(event);
+	let first = state.send_holds["a"].id;
+	let second = state.send_holds["b"].id;
+	assert_ne!(first, second);
+	events.push(accept(
+		&mut state,
+		Change::SendHoldLifted {
+			hold: first,
+			by: LiftBy::Person {
+				subject: "person".into(),
+			},
+		},
+	));
+	assert!(!state.send_holds.contains_key("a"));
+	assert_eq!(state.send_holds["b"].id, second);
+	assert_eq!(fold(&events).unwrap().send_holds, state.send_holds);
 }
 
 #[test]
