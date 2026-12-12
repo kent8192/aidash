@@ -308,3 +308,54 @@ async fn adaptive_layer_storage_fields_roundtrip_through_the_orm(
 	assert_eq!(reloaded[0].pending_bytes, None);
 	tx.rollback().await.unwrap();
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn startup_pins_legacy_layers_once_without_shrinking_them(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (store, _root) = setup(&db).await;
+	let runner = Runner::default();
+	let policy = crate::config::ScratchOperatorPolicy::default();
+	storage::pin_existing(&store, &policy.task_pods)
+		.await
+		.unwrap();
+	let (_, _, placed) = start(&db, &store, "acme", &runner).await;
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let fetch = async || {
+		let mut tx = store.control_pool.begin(&scope).await.unwrap();
+		let layer = TaskLayer::objects()
+			.filter(TaskLayer::field_id().eq(placed.layer_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		tx.commit().await.unwrap();
+		layer
+	};
+	let mut old = fetch().await;
+	old.storage_ceiling_bytes = None;
+	old.storage_bytes = 24_i64 << 30;
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	TaskLayer::objects()
+		.save_with_executor(&mut *tx, &old)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	storage::pin_existing(&store, &policy.task_pods)
+		.await
+		.unwrap();
+	let pinned = fetch().await;
+	assert_eq!(pinned.storage_bytes, old.storage_bytes);
+	assert_eq!(pinned.storage_ceiling_bytes, Some(old.storage_bytes));
+	let mut changed = policy.task_pods;
+	changed.defaults.storage_bytes = Some(32 << 30);
+	storage::pin_existing(&store, &changed).await.unwrap();
+	assert_eq!(
+		fetch().await.storage_ceiling_bytes,
+		pinned.storage_ceiling_bytes
+	);
+}
