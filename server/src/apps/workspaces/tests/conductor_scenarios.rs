@@ -538,37 +538,13 @@ async fn rolling_update_pins_the_local_conducting_guide_for_a_new_run(
 ) {
 	use aidash_application::registry::system::conductor;
 	use aidash_domain::registry::rules::digest;
-	use aidash_server::apps::registry::models::Definition;
-	use reinhardt::db::orm::{Model, OrmExecutor, execution::convert_values};
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
 
 	let scenario = Scenario::open(&fixture, false, vec![]).await;
 	let store = &scenario.runtime.store;
 	let [guide, _] = conductor::definitions(store.deployment.as_str()).unwrap();
 	let mut other = guide.clone();
 	other.config["instructions"] = json!("Guide from another Pod");
-	let (sql, values) = Query::update()
-		.table(Alias::new(Definition::table_name()))
-		.value(Alias::new("metadata"), Expr::value(json!(other)))
-		.and_where(Expr::col("tenant").eq("acme"))
-		.and_where(Expr::col("id").eq(conductor::GUIDE))
-		.and_where(Expr::col("version").eq(conductor::VERSION))
-		.build(PostgresQueryBuilder);
-	store
-		.pool
-		.atomic(&TEST_FIXTURE, async |tx| {
-			assert_eq!(
-				tx.execute(&sql, convert_values(values))
-					.await?
-					.rows_affected,
-				1
-			);
-			Ok(())
-		})
-		.await
-		.unwrap();
+	common::store_other_build_declaration(store, &other).await;
 
 	let (status, opened) = common::post(
 		&scenario.app,

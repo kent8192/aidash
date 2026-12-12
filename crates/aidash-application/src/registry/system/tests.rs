@@ -852,13 +852,13 @@ async fn seeding_keeps_the_original_workspace_read_and_adds_a_new_version() {
 	assert!(current.schema["properties"].get("area_id").is_none());
 }
 
-struct ResearchContracts;
-impl CoreToolCatalog for ResearchContracts {
+struct PackageContracts(&'static str);
+impl CoreToolCatalog for PackageContracts {
 	fn specifications(&self, capabilities: &CoreCapabilities) -> BTreeMap<String, ToolSpec> {
 		Contracts.specifications(capabilities)
 	}
 	fn provider_available(&self, descriptor: &ToolDescriptor) -> Result<()> {
-		if descriptor.provider.starts_with("research.") {
+		if descriptor.provider.starts_with(self.0) {
 			Ok(())
 		} else {
 			Err(crate::Error::Forbidden)
@@ -867,8 +867,50 @@ impl CoreToolCatalog for ResearchContracts {
 }
 
 #[tokio::test]
+async fn offered_packages_pin_current_and_legacy_versions_without_granting_approval() {
+	let runner = DefinitionValidation::new(Arc::new(PackageContracts("core.")));
+	let mut writer = Writer::default();
+	seed(&mut writer, &runner, NODE).await.unwrap();
+	let pinned = pinned_declarations(&runner, NODE)
+		.unwrap()
+		.collect::<Vec<_>>();
+	for (id, version) in [
+		("aidash.shell", "1.1.0"),
+		("aidash.shell", "1.0.0"),
+		("aidash.shell_poll", "1.0.0"),
+		("aidash.bundle.shell", "1.1.0"),
+		("aidash.bundle.shell", "1.0.0"),
+	] {
+		let seeded = writer.definition(id, version).await.unwrap();
+		let mut matches = pinned
+			.iter()
+			.filter(|entry| entry.id == id && entry.version == version);
+		assert_eq!(matches.next(), Some(&seeded), "{id}@{version}");
+		assert!(matches.next().is_none());
+		assert!(!can_admit_without_catalog_approval(&seeded));
+	}
+	assert!(
+		!pinned
+			.iter()
+			.any(|entry| entry.id == "aidash.bundle.live_preview")
+	);
+	let preview = runner.with_preview_available(true);
+	assert!(
+		pinned_declarations(&preview, NODE)
+			.unwrap()
+			.any(|entry| entry.id == "aidash.bundle.live_preview")
+	);
+	let without_runner = DefinitionValidation::new(Arc::new(Contracts));
+	assert!(
+		!pinned_declarations(&without_runner, NODE)
+			.unwrap()
+			.any(|entry| matches!(entry.id.as_str(), "aidash.shell" | "aidash.bundle.shell"))
+	);
+}
+
+#[tokio::test]
 async fn page_reading_2_0_0_leaves_the_earlier_bundle_bytes_alone() {
-	let validation = DefinitionValidation::new(Arc::new(ResearchContracts));
+	let validation = DefinitionValidation::new(Arc::new(PackageContracts("research.")));
 	let groups = packages::declarations(&validation, NODE).unwrap();
 	let mut writer = Writer::default();
 	let group = groups
