@@ -118,23 +118,49 @@ pub(crate) async fn queue_item_root(tx: &mut Transaction, task: Uuid) -> Result<
 
 /// Whether the Run's Task belongs to a Work Queue item's Task tree.
 pub(crate) async fn run_is_queue_item(executor: impl Executor, run: Uuid) -> Result<bool> {
+	let found: Vec<Present> = rows(executor, &item_run(run)).await?;
+	Ok(!found.is_empty())
+}
+
+/// A Participant may share a Thread with another Item, including when both
+/// use the same Agent. Keep the other Item's instructions out of its reads.
+pub(crate) async fn is_sibling_item_task(
+	executor: impl Executor,
+	run: Uuid,
+	task: Uuid,
+) -> Result<bool> {
 	let found: Vec<Present> = rows(
 		executor,
-		Query::select()
-			.expr_as(Expr::value(1_i64), Alias::new("present"))
-			.from_as(Alias::new("task_executions"), Alias::new("r"))
+		item_run(run)
 			.join(
 				JoinType::InnerJoin,
-				TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
-				Condition::all()
-					.add(Expr::col(("t", "id")).equals(("r", "task_id")))
-					.add(Expr::col(("t", "tenant")).equals(("r", "tenant"))),
+				TableRef::table_alias(Alias::new("tasks"), Alias::new("candidate")),
+				Expr::col(("candidate", "tenant")).equals(("t", "tenant")),
 			)
-			.and_where(Expr::col(("r", "id")).eq(Expr::value(run)))
-			.and_where(Expr::col(("t", "work_queue_item_task_id")).is_not_null()),
+			.and_where(Expr::col(("candidate", "id")).eq(Expr::value(task)))
+			.and_where(
+				Expr::col(("candidate", "work_queue_item_task_id"))
+					.ne(Expr::col(("t", "work_queue_item_task_id"))),
+			),
 	)
 	.await?;
 	Ok(!found.is_empty())
+}
+
+fn item_run(run: Uuid) -> reinhardt::query::SelectStatement {
+	Query::select()
+		.expr_as(Expr::value(1_i64), Alias::new("present"))
+		.from_as(Alias::new("task_executions"), Alias::new("r"))
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
+			Condition::all()
+				.add(Expr::col(("t", "id")).equals(("r", "task_id")))
+				.add(Expr::col(("t", "tenant")).equals(("r", "tenant"))),
+		)
+		.and_where(Expr::col(("r", "id")).eq(Expr::value(run)))
+		.and_where(Expr::col(("t", "work_queue_item_task_id")).is_not_null())
+		.to_owned()
 }
 
 /// Record a Throttle on the Run's pending Inference Attempt. A Run has at most

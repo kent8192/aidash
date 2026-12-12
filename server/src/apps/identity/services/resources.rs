@@ -146,6 +146,16 @@ impl Access {
 		.await
 	}
 	pub(crate) async fn task_visible(&mut self, task: &Task) -> Result<bool> {
+		if let Some(run) = self.walking_run.or(self.read_run)
+			&& crate::apps::execution::repositories::work_queue_signals::is_sibling_item_task(
+				&mut **self.tx,
+				run,
+				task.id,
+			)
+			.await?
+		{
+			return Ok(false);
+		}
 		aidash_application::authorization::visibility::resources::task_visible(
 			&mut crate::bootstrap::run_visibility_scope(self),
 			task,
@@ -241,8 +251,8 @@ impl Access {
 	pub(crate) async fn message_delivery_visible(&mut self, message: &Message) -> Result<bool> {
 		// Inside a walk the question is whether the publication reached the Run whose reads are
 		// being checked, not the reader's own Run (#1430).
-		match (self.walking_run.or(self.read_run), message.run_id) {
-			(Some(run), Some(writer)) if run != writer => {
+		match self.walking_run.or(self.read_run) {
+			Some(run) if message.run_id != Some(run) => {
 				crate::apps::execution::models::RunInput::exchange_visible(
 					&mut **self.tx,
 					run,
