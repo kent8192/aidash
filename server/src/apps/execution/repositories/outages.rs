@@ -783,10 +783,8 @@ impl RunProvider {
 				.map_err(FrameworkError::from)
 				.map_err(crate::Error::from)?
 				.pop()
-				.ok_or_else(|| {
-					aidash_application::Error::Invalid(
-						"Run has no admitted Provider Credential pin".into(),
-					)
+				.ok_or_else(|| aidash_application::Error::ProviderUnbound {
+					provider: name.to_string(),
 				})?;
 			tx.commit().await?;
 			pin.provider_credential_id.to_string()

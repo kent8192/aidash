@@ -47,6 +47,32 @@ fn credential_refusals_keep_status_and_report_the_reason() {
 }
 
 #[test]
+fn an_unbound_provider_is_provider_unavailable_and_not_an_access_error() {
+	let error = Error::from(aidash_application::Error::ProviderUnbound {
+		provider: "openrouter".into(),
+	});
+	assert!(matches!(&error, Error::ProviderUnbound { provider } if provider == "openrouter"));
+	let response = error.http_response();
+	let body: Value = serde_json::from_slice(&response.body).unwrap();
+	let message = body["error"].as_str().unwrap();
+	let tool = aidash_domain::capabilities::errors::CapabilityError::message(
+		response.status.as_u16(),
+		message,
+	);
+	assert_eq!(tool.code, "PROVIDER_UNAVAILABLE");
+	assert!(!tool.retryable);
+	assert!(message.contains("openrouter"));
+	assert_ne!(response.status.as_u16(), 403);
+	// Retrying across the application boundary keeps the typed outcome.
+	assert!(matches!(
+		aidash_application::Error::from(Error::ProviderUnbound {
+			provider: "openrouter".into()
+		}),
+		aidash_application::Error::ProviderUnbound { .. }
+	));
+}
+
+#[test]
 fn mcp_session_share_refusal_reports_503_and_the_share() {
 	use aidash_application::ports::tools::McpSessionMemoryShort;
 	let error = aidash_application::Error::Port(Box::new(McpSessionMemoryShort { share: 4 }));

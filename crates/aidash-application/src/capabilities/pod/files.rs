@@ -312,6 +312,7 @@ pub async fn search(
 	let after = input
 		.cursor
 		.as_deref()
+		.filter(|cursor| !cursor.trim().is_empty())
 		.map(|cursor| decode_cursor(cursor, &query))
 		.transpose()?;
 	if matches!(input.mode, SearchMode::Path) {

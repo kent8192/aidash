@@ -203,6 +203,8 @@ fn access() -> Access {
 		checking_reads: Default::default(),
 		read_verdicts: Default::default(),
 		read_block: None,
+		memory_cause: None,
+		memory_source_budget: None,
 		walking_run: None,
 		wire: None,
 		node_id: "aidash://home".into(),
