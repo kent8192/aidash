@@ -6,6 +6,8 @@ import stat
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 import fold_scope
 from execution_pod import ExecutionPodController
 
@@ -155,6 +157,29 @@ def test_pod_listing_reads_names_only_and_skips_whiteouts(tmp_path):
     assert found['root'] == [['a.txt', False], ['dir', True], ['duties', True], ['threads', True]]
     assert found['threads'] == [[OTHER, True]] and found['duties'] == []
     assert fold_scope.listing(str(tmp_path / 'missing')) == {'root': [], 'threads': [], 'duties': []}
+
+
+@pytest.mark.parametrize('name', ['threads', 'duties'])
+def test_pod_listing_skips_symlinked_directory_but_keeps_siblings(tmp_path, name):
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'private').touch()
+    work = tmp_path / 'upper' / 'work'
+    work.mkdir(parents=True)
+    (work / name).symlink_to(outside)
+    (work / 'visible').touch()
+    found = fold_scope.listing(tmp_path / 'upper')
+    assert found[name] == []
+    assert ['visible', False] in found['root']
+
+
+def test_pod_listing_never_descends_through_symlinked_work(tmp_path):
+    outside = tmp_path / 'outside'
+    (outside / 'duties' / 'private').mkdir(parents=True)
+    upper = tmp_path / 'upper'
+    upper.mkdir()
+    (upper / 'work').symlink_to(outside)
+    assert fold_scope.listing(upper) == listing()
 
 
 def test_helper_is_streamed_and_dispatched():
