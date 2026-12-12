@@ -51838,6 +51838,7 @@
                 "type": "integer"
               },
               "cpu_millis": {
+                "description": "Budget in millicores for Task Pods' starting CPU requests.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -51867,6 +51868,7 @@
                 "uniqueItems": true
               },
               "memory_bytes": {
+                "description": "Budget in bytes for Task Pods' starting memory requests.",
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
@@ -52244,6 +52246,7 @@
                 "type": "integer"
               },
               "cpu_millis": {
+                "description": "Budget in millicores for Task Pods' starting CPU requests.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -52273,6 +52276,7 @@
                 "uniqueItems": true
               },
               "memory_bytes": {
+                "description": "Budget in bytes for Task Pods' starting memory requests.",
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
@@ -52600,6 +52604,7 @@
                 "type": "integer"
               },
               "cpu_millis": {
+                "description": "Budget in millicores for Task Pods' starting CPU requests.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -52629,6 +52634,7 @@
                 "uniqueItems": true
               },
               "memory_bytes": {
+                "description": "Budget in bytes for Task Pods' starting memory requests.",
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
@@ -61342,15 +61348,25 @@
               "memory_source": {
                 "$ref": "#/components/schemas/PodCapacitySource"
               },
+              "reservation": {
+                "$ref": "#/components/schemas/TaskPodReservation",
+                "description": "What the Pod's requests start at and may shrink to, inside `capacity`."
+              },
+              "reservation_source": {
+                "$ref": "#/components/schemas/PodCapacitySource",
+                "description": "The highest scope that set any part of the reservation: built-in,\nDeployment or Tenant."
+              },
               "storage_source": {
                 "$ref": "#/components/schemas/PodCapacitySource"
               }
             },
             "required": [
               "capacity",
+              "reservation",
               "cpu_source",
               "memory_source",
-              "storage_source"
+              "storage_source",
+              "reservation_source"
             ],
             "type": "object"
           },
@@ -61383,7 +61399,27 @@
                 "minimum": 0,
                 "type": ["integer", "null"]
               },
+              "floor_cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "floor_memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "start_cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "start_memory_bytes": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
@@ -61394,7 +61430,15 @@
                 "type": ["integer", "null"]
               }
             },
-            "required": ["cpu_millis", "memory_bytes", "storage_bytes"],
+            "required": [
+              "cpu_millis",
+              "memory_bytes",
+              "storage_bytes",
+              "start_cpu_millis",
+              "floor_cpu_millis",
+              "start_memory_bytes",
+              "floor_memory_bytes"
+            ],
             "type": "object"
           },
           "PodCapacitySource": {
@@ -61416,6 +61460,38 @@
               }
             },
             "required": ["id", "name", "description"],
+            "type": "object"
+          },
+          "TaskPodReservation": {
+            "description": "The CPU and memory a Task Pod's requests start at, and the floor it may\nshrink to while its Runner follows what the Pod actually uses (#1503).\n\nThe Task Pod capacity stays the ceiling: the reservation never exceeds it.",
+            "properties": {
+              "floor_cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "floor_memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start_cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start_memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "start_cpu_millis",
+              "floor_cpu_millis",
+              "start_memory_bytes",
+              "floor_memory_bytes"
+            ],
             "type": "object"
           },
           "TenantExecutionSettings": {
@@ -61530,15 +61606,25 @@
               "memory_source": {
                 "$ref": "#/components/schemas/PodCapacitySource"
               },
+              "reservation": {
+                "$ref": "#/components/schemas/TaskPodReservation",
+                "description": "What the Pod's requests start at and may shrink to, inside `capacity`."
+              },
+              "reservation_source": {
+                "$ref": "#/components/schemas/PodCapacitySource",
+                "description": "The highest scope that set any part of the reservation: built-in,\nDeployment or Tenant."
+              },
               "storage_source": {
                 "$ref": "#/components/schemas/PodCapacitySource"
               }
             },
             "required": [
               "capacity",
+              "reservation",
               "cpu_source",
               "memory_source",
-              "storage_source"
+              "storage_source",
+              "reservation_source"
             ],
             "type": "object"
           },
@@ -61571,7 +61657,27 @@
                 "minimum": 0,
                 "type": ["integer", "null"]
               },
+              "floor_cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "floor_memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "start_cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "start_memory_bytes": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
@@ -61582,7 +61688,15 @@
                 "type": ["integer", "null"]
               }
             },
-            "required": ["cpu_millis", "memory_bytes", "storage_bytes"],
+            "required": [
+              "cpu_millis",
+              "memory_bytes",
+              "storage_bytes",
+              "start_cpu_millis",
+              "floor_cpu_millis",
+              "start_memory_bytes",
+              "floor_memory_bytes"
+            ],
             "type": "object"
           },
           "PodCapacitySource": {
@@ -61604,6 +61718,38 @@
               }
             },
             "required": ["id", "name", "description"],
+            "type": "object"
+          },
+          "TaskPodReservation": {
+            "description": "The CPU and memory a Task Pod's requests start at, and the floor it may\nshrink to while its Runner follows what the Pod actually uses (#1503).\n\nThe Task Pod capacity stays the ceiling: the reservation never exceeds it.",
+            "properties": {
+              "floor_cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "floor_memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start_cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start_memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "start_cpu_millis",
+              "floor_cpu_millis",
+              "start_memory_bytes",
+              "floor_memory_bytes"
+            ],
             "type": "object"
           },
           "TenantExecutionSettings": {

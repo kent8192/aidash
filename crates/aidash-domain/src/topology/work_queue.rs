@@ -447,6 +447,10 @@ impl QueueItemStatus {
 	}
 }
 
+fn is_zero(value: &u32) -> bool {
+	*value == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct QueueItemRecord {
 	pub item_id: String,
@@ -455,6 +459,12 @@ pub struct QueueItemRecord {
 	pub output_dir: String,
 	pub status: QueueItemStatus,
 	pub attempts: u32,
+	/// How many times the item went back to Pending because its Task waited out
+	/// Pod capacity (#1503 decision 11). Kept apart from `attempts` so a
+	/// capacity return is neither a retry nor a circuit-breaker failure, and so
+	/// the next dispatch still gets a fresh Task.
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub capacity_returns: u32,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub child_task_id: Option<uuid::Uuid>,
 	/// The Task of the Participant that enqueued this item. The item's Task
@@ -604,6 +614,7 @@ impl WorkQueueState {
 					output_dir,
 					status: QueueItemStatus::Pending,
 					attempts: 0,
+					capacity_returns: 0,
 					child_task_id: None,
 					source_task_id: None,
 					summary: None,
@@ -735,6 +746,25 @@ impl WorkQueueState {
 		{
 			item.status = QueueItemStatus::Pending;
 			item.error = Some(error);
+		}
+	}
+
+	/// An item whose Task waited out Pod capacity returns to Pending as
+	/// "capacity" (#1503 decision 11). The capacity return is not a retry and
+	/// never reaches the circuit breaker: the item unbinds the child Task that
+	/// waited and the next dispatch works on a fresh one.
+	pub fn record_capacity_return(&mut self, item_id: &str) {
+		if self.stopped {
+			return;
+		}
+		if let Some(item) = self.items.get_mut(item_id)
+			&& !item.status.is_terminal()
+		{
+			item.status = QueueItemStatus::Pending;
+			item.error = Some("capacity".into());
+			item.child_task_id = None;
+			item.attempts = item.attempts.saturating_sub(1);
+			item.capacity_returns = item.capacity_returns.saturating_add(1);
 		}
 	}
 
@@ -1231,6 +1261,29 @@ mod tests {
 		admission.budget_refused = true;
 		assert!(q.next_dispatch_batch(admission).is_empty());
 		assert_eq!(q.next_dispatch_batch(admit(t(0))), vec!["a"]);
+	}
+
+	#[test]
+	fn a_capacity_return_requeues_without_a_retry_or_a_circuit_break() {
+		let mut q = WorkQueueState::new("q", None);
+		q.enqueue_wave(None, vec![spec("a"), spec("b")]).unwrap();
+		let batch = q.next_dispatch_batch(admit(t(0)));
+		assert_eq!(batch, vec!["a", "b"]);
+		let child = uuid::Uuid::new_v4();
+		q.bind_child_task("a", child);
+		for returns in 1..=6 {
+			q.record_capacity_return("a");
+			assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
+			assert_eq!(q.items["a"].error.as_deref(), Some("capacity"));
+			assert_eq!(q.items["a"].child_task_id, None);
+			assert_eq!(q.items["a"].attempts, 0);
+			assert_eq!(q.items["a"].capacity_returns, returns);
+			assert!(!q.circuit_breaker.tripped);
+			// The next dispatch is a real attempt, and it gets a fresh Task.
+			assert_eq!(q.next_dispatch_batch(admit(t(0))), vec!["a"]);
+			assert_eq!(q.items["a"].attempts, 1);
+		}
+		assert_eq!(q.items["b"].status, QueueItemStatus::Running);
 	}
 
 	#[test]

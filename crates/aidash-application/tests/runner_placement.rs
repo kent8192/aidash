@@ -24,6 +24,7 @@ fn runner_accepts_task_placement(
 		scratch_space_id: Uuid::new_v4(),
 		layer_id: Uuid::new_v4(),
 		capacity: PodCapacity::default(),
+		reservation: None,
 		base_manifest: "b".repeat(64),
 		manifest_bytes: 2,
 		patch: patch.then(layer_patch),

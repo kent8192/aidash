@@ -700,6 +700,7 @@ async fn dispatch_queue_batch(
 					spec: rec.spec.clone(),
 					output_dir: rec.output_dir.clone(),
 					attempts: rec.attempts,
+					capacity_returns: rec.capacity_returns,
 					source_task: rec.source_task_id,
 				})
 			})
@@ -716,6 +717,7 @@ async fn dispatch_queue_batch(
 		spec,
 		output_dir,
 		attempts,
+		capacity_returns,
 		source_task,
 		criteria,
 	} in items_to_spawn
@@ -736,7 +738,13 @@ async fn dispatch_queue_batch(
 				"\n\nPlaybook instruction for seat {entry_id}\n\n{written}"
 			);
 		}
-		let item_key = format!("{key}:wq:{queue_name}:{item_id}:a{attempts}");
+		// A capacity return leaves `attempts` where it was, so the key also
+		// carries the return count to ask for a fresh Task (#1503 D11).
+		let mut item_key = format!("{key}:wq:{queue_name}:{item_id}:a{attempts}");
+		if capacity_returns > 0 {
+			use std::fmt::Write as _;
+			write!(item_key, ":c{capacity_returns}").expect("writing to a String");
+		}
 		let title = format!("{queue_name}/{item_id}");
 		let (child_task_id, _) = management
 			.task_for(
@@ -785,6 +793,7 @@ struct SpawnItem {
 	spec: QueueItemSpec,
 	output_dir: String,
 	attempts: u32,
+	capacity_returns: u32,
 	source_task: Option<Uuid>,
 	criteria: String,
 }
@@ -1160,8 +1169,12 @@ pub(crate) async fn settle_in_tx(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	task: &Task,
-	completion: &Completion,
+	completion: Option<&Completion>,
 ) -> Result<()> {
+	use crate::apps::execution::repositories::task_pods::waits;
+	if completion.is_none() && waits::returned_reason(tx, task.id).await?.is_none() {
+		return Ok(());
+	}
 	let card_thread: Option<Uuid> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("card_thread_id"))
@@ -1173,6 +1186,7 @@ pub(crate) async fn settle_in_tx(
 	.await?
 	.flatten();
 	let Some(root_thread_id) = card_thread else {
+		waits::clear(tx, task.id).await?;
 		return Ok(());
 	};
 	// Lock the Card row in the same order as Conductor operations.
@@ -1189,6 +1203,7 @@ pub(crate) async fn settle_in_tx(
 	.await?
 	.flatten();
 	let Some(topology_val) = topology_val else {
+		waits::clear(tx, task.id).await?;
 		return Ok(());
 	};
 	let mut state: Saved = serde_json::from_value(topology_val)?;
@@ -1202,9 +1217,46 @@ pub(crate) async fn settle_in_tx(
 			.map(|(item_id, _)| (q_name.clone(), item_id.clone()))
 	});
 	let Some((queue_name, item_id)) = target else {
+		waits::clear(tx, task.id).await?;
 		return Ok(());
 	};
 
+	// The Task waited out the Pod capacity deadline: its item goes back to the
+	// queue as "capacity" without counting an attempt or tripping the circuit
+	// breaker, and its next dispatch works on a fresh Task (#1503 decision 11).
+	if waits::take_returned(tx, task.id).await? {
+		if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
+			queue_rt.state.record_capacity_return(&item_id);
+			emit_queue_gauges(&queue_rt.state);
+		}
+		state.runtime.last_change_at = Some(chrono::Utc::now());
+		store
+			.event(
+				tx,
+				Some(root_thread_id),
+				"work_queue.item_capacity_returned",
+				json!({
+					"queue": queue_name,
+					"item_id": item_id,
+					"task_id": task.id,
+				}),
+			)
+			.await?;
+		native::query(
+			&Query::update()
+				.table(Alias::new("threads"))
+				.value(Alias::new("topology"), serde_json::to_value(&state)?)
+				.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?;
+		return Ok(());
+	}
+
+	let Some(completion) = completion else {
+		return Ok(());
+	};
 	let outcome = classify_outcome(completion);
 	state.runtime.last_change_at = Some(chrono::Utc::now());
 	let (decision, waiter) = {
@@ -1287,6 +1339,8 @@ pub(crate) async fn settle_in_tx(
 	)
 	.execute(&mut **tx)
 	.await?;
+	// The Task ended, so any capacity wait left for it is stale.
+	waits::clear(tx, task.id).await?;
 	Ok(())
 }
 
