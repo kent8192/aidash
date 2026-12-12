@@ -1759,21 +1759,69 @@ print(json.dumps(r))'''
 
     def _stop(self, scratch_space_id, *, reason='stopped'):
         import json
-        import time
-        from control import save
         from control import scratch_resource_name
         name = scratch_resource_name(scratch_space_id)
         target = self._stop_target()
         expected_uid = target['uid'] if target else None
         path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
         prior = json.loads(path.read_bytes()) if path.exists() else {}
+        guard = prior.get('guard')
         if target:
             reason = target.get('reason', 'pod_evicted')
-            guard = prior.get('guard')
+            if not guard and prior.get('admitted_pod_uid'):
+                raise ExecutionPodError('termination_unconfirmed', 'Admitted Pod has no recorded guard')
             if guard and guard['pod_uid'] != expected_uid:
                 raise ExecutionPodError('termination_unconfirmed', 'Recorded guard belongs to another Pod')
         self._clear_admitted_uid(scratch_space_id, expected_uid=expected_uid)
         self._interrupt_space_commands(scratch_space_id, reason, confirmed=False)
+        if expected_uid and not guard:
+            try:
+                self._retire_before_admission(scratch_space_id, name, path, expected_uid)
+            except Exception:
+                self._mark_space_unconfirmed(scratch_space_id)
+                raise
+        else:
+            self._stop_pod(scratch_space_id, name, path, prior, expected_uid)
+        self._clear_space_unconfirmed(scratch_space_id)
+        self._interrupt_space_commands(scratch_space_id, reason, confirmed=True)
+        with self.lock:
+            self.room_samples.pop(scratch_space_id, None)
+            queue = self.queues.pop(scratch_space_id, None)
+            self.viewers.pop(scratch_space_id, None)
+        if queue:
+            queue.close(wait=False)
+        if hasattr(self.backend, 'mark_stopped'):
+            self.backend.mark_stopped(reason)
+        return {'stopped': True}
+
+    def _retire_before_admission(self, scratch_space_id, name, path, uid):
+        import json
+        from control import save
+
+        current = self._get('pod', name)
+        if not path.exists():
+            self.touch_space(scratch_space_id)
+        state = json.loads(path.read_bytes())
+        # Keep this proof in the generation's journal even after clearing
+        # termination_unconfirmed. The final stopped receipt can also be lost.
+        key = 'unstarted_delete_pod_uid'
+        if current is None:
+            if state.get(key) == uid:
+                return
+            raise ExecutionPodError('termination_unconfirmed', 'No deletion recorded for the unguarded Pod')
+        if (current['metadata']['uid'] != uid
+                or not self._before_admission(current.get('status', {}), allow_evicted=True)):
+            # A later observation of a writer invalidates an ambiguous earlier attempt.
+            if state.pop(key, None) is not None:
+                save(path, state)
+            raise ExecutionPodError('termination_unconfirmed', 'Cannot prove the target Pod never started')
+        self._delete_with_intent(name, path, state, key, uid)
+
+    def _stop_pod(self, scratch_space_id, name, path, prior, expected_uid):
+        import json
+        import time
+        from control import save
+
         try:
             since = prior.get('stop_requested_at')
             if since is not None and time.time() >= since + STOP_RETRY_SECONDS:
@@ -1803,27 +1851,7 @@ print(json.dumps(r))'''
                 if (not uid or guard.get('pod_uid') != uid
                         or pod.get('spec', {}).get('nodeName') != node):
                     raise ExecutionPodError('termination_unconfirmed', 'The original Pod cannot be bound to a normal deletion') from None
-                # Persist which Pod the delete is issued for before issuing it: a reply lost after
-                # the delete applied must not leave the Space fenced for good. The record is only
-                # intent, so a delete the API server refused takes it back again, unless an earlier
-                # attempt for the same Pod left its outcome open.
-                unresolved = issued == uid
-                state['normal_delete_pod_uid'] = uid
-                save(path, state)
-                endpoint = '/api/v1/namespaces/' + self.config['namespace'] + '/pods/' + name
-                try:
-                    self.backend.kube(['delete', '--raw', endpoint, '-f', '-'],
-                                      json.dumps({'preconditions':{'uid':uid}}).encode(), timeout=70)
-                except Exception as error:
-                    if not unresolved and self._delete_refused(error):
-                        state.pop('normal_delete_pod_uid', None)
-                        save(path, state)
-                    raise
-                try:
-                    self.backend.kube(['wait', '--for=delete', 'pod/' + name, '--timeout=60s'], timeout=70)
-                except Exception:
-                    if self._get('pod', name) is not None:
-                        raise
+                self._delete_with_intent(name, path, state, 'normal_delete_pod_uid', uid)
             # A completed normal delete proves kubelet stopped the Pod only while its node remains registered.
             registered = self._get('node', node)
             if (registered or {}).get('metadata', {}).get('uid') != node_uid or self._get('pod', name):
@@ -1850,17 +1878,32 @@ print(json.dumps(r))'''
             except Exception:
                 self._mark_space_unconfirmed(scratch_space_id)
                 raise
-        self._clear_space_unconfirmed(scratch_space_id)
-        self._interrupt_space_commands(scratch_space_id, reason, confirmed=True)
-        with self.lock:
-            self.room_samples.pop(scratch_space_id, None)
-            queue = self.queues.pop(scratch_space_id, None)
-            self.viewers.pop(scratch_space_id, None)
-        if queue:
-            queue.close(wait=False)
-        if hasattr(self.backend, 'mark_stopped'):
-            self.backend.mark_stopped(reason)
-        return {'stopped': True}
+
+    def _delete_with_intent(self, name, path, state, key, uid):
+        import json
+        from control import save
+
+        # Persist which Pod the delete is issued for before issuing it: a reply lost after
+        # the delete applied must not leave the Space fenced for good. The record is only
+        # intent, so a delete the API server refused takes it back again, unless an earlier
+        # attempt for the same Pod left its outcome open.
+        unresolved = state.get(key) == uid
+        state[key] = uid
+        save(path, state)
+        endpoint = '/api/v1/namespaces/' + self.config['namespace'] + '/pods/' + name
+        try:
+            self.backend.kube(['delete', '--raw', endpoint, '-f', '-'],
+                              json.dumps({'preconditions':{'uid':uid}}).encode(), timeout=70)
+        except Exception as error:
+            if not unresolved and self._delete_refused(error):
+                state.pop(key, None)
+                save(path, state)
+            raise
+        try:
+            self.backend.kube(['wait', '--for=delete', 'pod/' + name, '--timeout=60s'], timeout=70)
+        except Exception:
+            if self._get('pod', name) is not None:
+                raise
 
     # Statuses with which the API server rejects a request without acting on it. Any other failure,
     # such as a timeout, a dropped connection or a status like ServerTimeout or ServiceUnavailable,
@@ -1951,6 +1994,27 @@ print(json.dumps(r))'''
                 state['guard']['user_evidence'] = user_evidence
             save(path, state)
 
+    @staticmethod
+    def _before_admission(status, *, allow_evicted=False):
+        # The helpers init container waits for the Runner to record the guard
+        # before it can complete. Later containers must never have run.
+        def started(item):
+            return (item.get('containerID') or item.get('restartCount') or item.get('started') or item.get('ready')
+                    or 'terminated' in item.get('lastState', {})
+                    or 'running' in item.get('state', {}) or 'terminated' in item.get('state', {}))
+
+        init = status.get('initContainerStatuses') or []
+        if (any(started(item) for item in status.get('containerStatuses') or [])
+                or any(started(item) for item in init if item.get('name') != 'helpers')
+                or any(c.get('type') == 'Initialized' and c.get('status') == 'True'
+                       for c in status.get('conditions') or [])):
+            return False
+        helpers = next((item for item in init if item.get('name') == 'helpers'), {})
+        failed = helpers.get('state', {}).get('terminated', {}).get('exitCode', 0) != 0
+        if status.get('phase') == 'Failed':
+            return failed or (allow_evicted and status.get('reason') == 'Evicted' and not started(helpers))
+        return status.get('phase') == 'Pending' and 'terminated' not in helpers.get('state', {})
+
     def _terminate_recorded_pod(self, scratch_space_id, *, expected_uid=None):
         import json
         from control import save, scratch_resource_name
@@ -1992,20 +2056,7 @@ print(json.dumps(r))'''
         if expected_uid and current and current.get('metadata', {}).get('uid') != expected_uid:
             return
         if current and (not guard or current.get('metadata', {}).get('uid') != guard['pod_uid']):
-            statuses = current.get('status', {})
-            image_started = any(item.get('state', {}).get('running') is not None or
-                                item.get('state', {}).get('terminated') is not None
-                                for item in statuses.get('initContainerStatuses', []) if item.get('name') == 'image-root')
-            execution_started = any('running' in item.get('state', {}) or 'terminated' in item.get('state', {})
-                                    for item in statuses.get('containerStatuses', []))
-            execution_started = execution_started or any(
-                item.get('restartCount', 0) or 'terminated' in item.get('lastState', {})
-                for item in statuses.get('containerStatuses', []))
-            first_init_failed = statuses.get('phase') == 'Failed' and any(
-                item.get('name') == 'helpers'
-                and item.get('state', {}).get('terminated', {}).get('exitCode', 0) != 0
-                for item in statuses.get('initContainerStatuses', []))
-            if (statuses.get('phase') != 'Pending' and not first_init_failed) or image_started or execution_started:
+            if not self._before_admission(current.get('status', {})):
                 raise ExecutionPodError('termination_unconfirmed', 'No node guard binding exists for the running Pod')
         if state.get('termination_unconfirmed') and not guard and not current:
             raise ExecutionPodError('termination_unconfirmed', 'The previous Pod termination cannot be proven')
