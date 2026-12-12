@@ -262,7 +262,13 @@ async fn tick_until_card(
 	let worker = harness(s);
 	for _ in 0..max_ticks {
 		let card = s.card().await;
-		if reached(&card) {
+		// The first ticks propose the Goal and install the Topology. There
+		// is no queue to inspect until the Feeder submits the first item.
+		if card["work_queues"].as_array().is_some_and(|qs| {
+			qs.iter()
+				.any(|q| q["items"].as_array().is_some_and(|items| !items.is_empty()))
+		}) && reached(&card)
+		{
 			return card;
 		}
 		tick(&worker).await;
@@ -784,15 +790,12 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 			.iter()
 			.filter_map(|e| e["operation"].as_str())
 			.collect();
-		for required in [
-			"enqueue",
-			"start",
-			"ask",
-			"work_return",
-			"pass",
-			"complete",
-			"deliver",
-		] {
+		assert_eq!(
+			ops.iter().filter(|op| **op == "deliver").count(),
+			1,
+			"duplicate or missing delivery: {item}"
+		);
+		for required in ["enqueue", "start", "ask", "work_return", "pass", "complete"] {
 			assert!(
 				ops.contains(&required),
 				"missing {required} in {ops:?} ({item})"
@@ -817,6 +820,7 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 		"each page delivered once to collector"
 	);
 	assert!(collector_prompts[0].contains("Page 2 reviewed output."));
+	assert!(!collector_prompts[0].contains("Page 1 reviewed output."));
 	assert!(collector_prompts[1].contains("Page 1 reviewed output."));
 
 	let feeder_manifest = &guard.seen_prompts[&("feeder".into(), None)][1];

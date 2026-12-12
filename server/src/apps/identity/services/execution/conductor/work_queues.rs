@@ -3172,52 +3172,29 @@ async fn participate_in_item_inner(
 	}
 }
 
-/// Route an outside persistent Member's `work_return` reply back to an originating Work Queue Item
-/// when `request_id` (or the unique held request) belongs to that item.
-pub(crate) async fn answer_external_item_request(
+/// Use the exact request resolved by the caller for the Thread and file checks.
+pub(super) async fn answer_external_item_request(
 	access: &mut Access,
 	f: &Federation,
 	state: &mut Saved,
 	run: &Run,
 	who: &str,
-	request_id: Option<&str>,
+	target: &teams::ExternalItemTarget,
 	text: &str,
-) -> Result<Option<Value>> {
-	let outer = state.runtime.work.held_requests(who);
-	let mut requests = state.runtime.queues.iter().flat_map(|(queue, rt)| {
-		rt.executions
-			.iter()
-			.filter(|(_, exec)| !exec.phase.is_terminal())
-			.flat_map(move |(item, exec)| {
-				exec.open_requests
-					.iter()
-					.filter(move |r| r.target == who && r.kind == OpenRequestKind::ExternalMember)
-					.map(move |r| (queue.clone(), item.clone(), r.request_id.clone()))
-			})
-	});
-	let Some((queue, item, id)) =
-		requests.find(|(_, _, id)| request_id.is_none_or(|key| id == key))
-	else {
-		return Ok(None);
-	};
-	if request_id.is_none() && (requests.next().is_some() || !outer.is_empty()) {
-		return Err(Error::Refused(
-			"Multiple requests are waiting for a reply. Specify request_id.".into(),
-		));
-	}
-	drop(requests);
+) -> Result<Value> {
+	let id = &target.request_id;
 	let exec = state
 		.runtime
 		.queues
-		.get_mut(&queue)
-		.and_then(|q| q.executions.get_mut(&item))
+		.get_mut(&target.queue)
+		.and_then(|q| q.executions.get_mut(&target.item))
 		.ok_or(Error::Forbidden)?;
 	let doc = exec.document.as_ref().unwrap_or(&state.document);
 	let notices = exec
 		.work
-		.answer_request(doc, who, &id, text)
+		.answer_request(doc, who, id, text)
 		.map_err(|e| Error::Refused(e.into()))?;
-	exec.open_requests.retain(|r| r.request_id != id);
+	exec.open_requests.retain(|r| &r.request_id != id);
 	exec.push_event(
 		"work_return",
 		Some(who.to_owned()),
@@ -3235,9 +3212,10 @@ pub(crate) async fn answer_external_item_request(
 			});
 		}
 	}
-	deliver_pending_item_work(access, f, state, run, &queue, &item).await?;
-	let more = !outer.is_empty() || holds_external_item_request(&state.runtime, who);
-	Ok(Some(reply_result(&id, more)))
+	deliver_pending_item_work(access, f, state, run, &target.queue, &target.item).await?;
+	let more = !state.runtime.work.held_requests(who).is_empty()
+		|| holds_external_item_request(&state.runtime, who);
+	Ok(reply_result(id, more))
 }
 
 fn reply_result(request_id: &str, more: bool) -> Value {

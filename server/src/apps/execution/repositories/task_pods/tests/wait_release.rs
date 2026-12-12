@@ -7,9 +7,7 @@ use crate::apps::execution::models::task_pods::LayerCheckpoint;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::deliverable::Completion;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-};
+use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

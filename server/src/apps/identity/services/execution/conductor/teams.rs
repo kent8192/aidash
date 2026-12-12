@@ -1563,10 +1563,10 @@ async fn deliver_local(
 	Ok(())
 }
 
-struct ExternalItemTarget {
-	queue: String,
-	item: String,
-	request_id: String,
+pub(super) struct ExternalItemTarget {
+	pub(super) queue: String,
+	pub(super) item: String,
+	pub(super) request_id: String,
 	asker: String,
 	thread: String,
 	link_thread: Option<Uuid>,
@@ -1777,7 +1777,6 @@ async fn participate_external_item_reply(
 	plan_root: Option<Uuid>,
 	key: &str,
 	who: &str,
-	request_id: Option<&str>,
 	text: &str,
 	input: &Value,
 	file_exchange: Option<Uuid>,
@@ -1905,9 +1904,7 @@ async fn participate_external_item_reply(
 			)
 			.await?;
 		}
-		work_queues::answer_external_item_request(access, f, state, run, who, request_id, text)
-			.await?
-			.ok_or(Error::Forbidden)?
+		work_queues::answer_external_item_request(access, f, state, run, who, &target, text).await?
 	} else {
 		let link_thread = target.link_thread.ok_or(Error::Forbidden)?;
 		let receiver_run = target.asker_run.ok_or(Error::Forbidden)?;
@@ -2451,7 +2448,6 @@ async fn participate_inner(
 				plan_root,
 				&key,
 				&who,
-				request_id,
 				text,
 				&input,
 				file_exchange,
