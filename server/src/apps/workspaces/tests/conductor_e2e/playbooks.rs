@@ -1044,6 +1044,14 @@ async fn playbook_search_returns_at_most_five_approved_playbooks(
 	let found = result["playbooks"].as_array().unwrap();
 	assert_eq!(found.len(), 5, "{result}");
 	assert!(
+		found
+			.iter()
+			.all(|entry| entry["note"].as_str().is_some_and(|note| note
+				.contains("Reference material")
+				&& note.contains("grants nothing"))),
+		"{result}"
+	);
+	assert!(
 		found.iter().all(|entry| entry["id"] != "report-0"),
 		"{result}"
 	);
@@ -1160,6 +1168,12 @@ async fn a_pinned_conductor_resumes_with_a_migrated_playbook(
 	let run = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let result = super::root_tool_result(&run, "topology_search").unwrap();
 	assert_eq!(result["topologies"][0]["id"], "report-team", "{result}");
+	assert!(
+		result["topologies"][0]["note"]
+			.as_str()
+			.unwrap()
+			.contains("Reference material")
+	);
 	let card = scenario.card().await;
 	assert_eq!(card["task_plan"]["playbooks"]["use"], "adapted", "{card}");
 	assert_eq!(card["topology"]["document"]["shape"], document()["shape"]);

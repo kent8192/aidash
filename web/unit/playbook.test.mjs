@@ -337,6 +337,12 @@ test("a Playbook file is read, refused, or listed as missing Agents", () => {
   assert.ok(refused.violations.length > 0);
 });
 
+test("the initial Open Seat accepts either kind of Agent", () => {
+  const seat = emptyPlaybook().tasks[0].topology.participants[0];
+  assert.equal(seat.kind, "any");
+  assert.equal(seat.ref, undefined);
+});
+
 test("an empty Playbook reports the fields a person must fill", () => {
   const found = playbookViolations(emptyPlaybook());
   assert.ok(found.some((v) => v.path === "/description"));
