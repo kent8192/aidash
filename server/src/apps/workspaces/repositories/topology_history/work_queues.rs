@@ -1,0 +1,1940 @@
+//! Durable per-item delta ledger and live-access Replay reconstruction for Work Queues (ADR 0209).
+use super::readable;
+use crate::{Result, authorization::access::Access, database::native};
+use aidash_domain::{
+	Event, Message, RunMetadata, Task,
+	topology::work_queue::{
+		AcpItemMetadata, ManifestEntry, QueueEvent, QueueItemStatus, QueueParticipant,
+		SharedOutageHold, SignInHold, WorkQueueSummary,
+	},
+};
+use chrono::{DateTime, Utc};
+use reinhardt::query::{
+	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+pub(super) const QUEUE_EVENT_KIND: &str = "topology.work_queues";
+const MAX_STORED_ERROR_CHARS: usize = 512;
+
+fn is_false(value: &bool) -> bool {
+	!*value
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+	let mut chars = value.chars();
+	let prefix: String = chars.by_ref().take(max_chars).collect();
+	if chars.next().is_some() {
+		format!("{prefix}...")
+	} else {
+		prefix
+	}
+}
+
+fn write_canonical_json(value: &Value, out: &mut Vec<u8>) {
+	match value {
+		Value::Null => out.extend_from_slice(b"null"),
+		Value::Bool(true) => out.extend_from_slice(b"true"),
+		Value::Bool(false) => out.extend_from_slice(b"false"),
+		Value::Number(num) => out.extend_from_slice(num.to_string().as_bytes()),
+		Value::String(s) => {
+			let serialized = serde_json::to_vec(s).unwrap_or_default();
+			out.extend_from_slice(&serialized);
+		}
+		Value::Array(items) => {
+			out.push(b'[');
+			for (idx, item) in items.iter().enumerate() {
+				if idx > 0 {
+					out.push(b',');
+				}
+				write_canonical_json(item, out);
+			}
+			out.push(b']');
+		}
+		Value::Object(map) => {
+			out.push(b'{');
+			let mut entries: Vec<(&str, &Value)> =
+				map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+			entries.sort_by(|a, b| a.0.cmp(b.0));
+			for (idx, (k, v)) in entries.into_iter().enumerate() {
+				if idx > 0 {
+					out.push(b',');
+				}
+				let serialized_key = serde_json::to_vec(k).unwrap_or_default();
+				out.extend_from_slice(&serialized_key);
+				out.push(b':');
+				write_canonical_json(v, out);
+			}
+			out.push(b'}');
+		}
+	}
+}
+
+fn canonical_sha256(value: &Value) -> String {
+	let mut buf = Vec::new();
+	write_canonical_json(value, &mut buf);
+	let digest = Sha256::digest(&buf);
+	let mut hex = String::with_capacity(digest.len() * 2);
+	for byte in digest {
+		use std::fmt::Write as _;
+		let _ = write!(hex, "{byte:02x}");
+	}
+	hex
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", content = "value", rename_all = "snake_case")]
+enum FieldChange<T> {
+	Set(T),
+	Clear,
+}
+
+impl<T: Clone + PartialEq> FieldChange<T> {
+	fn diff(prev: Option<&T>, next: Option<&T>) -> Option<Self> {
+		match (prev, next) {
+			(None, None) => None,
+			(Some(a), Some(b)) if a == b => None,
+			(_, Some(b)) => Some(Self::Set(b.clone())),
+			(Some(_), None) => Some(Self::Clear),
+		}
+	}
+
+	fn apply(&self, slot: &mut Option<T>) {
+		match self {
+			Self::Set(value) => *slot = Some(value.clone()),
+			Self::Clear => *slot = None,
+		}
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MessageTextField {
+	Content,
+	OutcomeReason,
+	VerdictReason,
+	HarnessFailure,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct MessageTextRef {
+	message_id: Uuid,
+	field: MessageTextField,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	prefix: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	suffix: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	truncated_chars: Option<usize>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	slice_start_char: Option<usize>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	slice_len_char: Option<usize>,
+}
+
+impl MessageTextRef {
+	fn apply_to_source(&self, source: &str) -> String {
+		let body = if let (Some(start), Some(len)) = (self.slice_start_char, self.slice_len_char) {
+			source.chars().skip(start).take(len).collect::<String>()
+		} else if let Some(max_chars) = self.truncated_chars {
+			truncate_chars(source, max_chars)
+		} else {
+			source.to_owned()
+		};
+		let prefix = self.prefix.as_deref().unwrap_or("");
+		let suffix = self.suffix.as_deref().unwrap_or("");
+		if prefix.is_empty() && suffix.is_empty() {
+			body
+		} else {
+			format!("{prefix}{body}{suffix}")
+		}
+	}
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RecordedQueueEvent {
+	#[serde(flatten)]
+	event: QueueEvent,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	reason_ref: Option<MessageTextRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct QueueCounts {
+	total: usize,
+	pending: usize,
+	running: usize,
+	waiting_outage: usize,
+	completed: usize,
+	failed: usize,
+	fold_conflicts: usize,
+	cancelled: usize,
+}
+
+impl QueueCounts {
+	fn from_items(items: &[ManifestEntry]) -> Self {
+		let mut counts = Self {
+			total: items.len(),
+			pending: 0,
+			running: 0,
+			waiting_outage: 0,
+			completed: 0,
+			failed: 0,
+			fold_conflicts: 0,
+			cancelled: 0,
+		};
+		for item in items {
+			match item.status {
+				QueueItemStatus::Pending => counts.pending += 1,
+				QueueItemStatus::Running => counts.running += 1,
+				QueueItemStatus::WaitingOutage | QueueItemStatus::NeedsReconciliation => {
+					counts.waiting_outage += 1;
+				}
+				QueueItemStatus::Completed => counts.completed += 1,
+				QueueItemStatus::Failed => counts.failed += 1,
+				QueueItemStatus::FoldConflict => counts.fold_conflicts += 1,
+				QueueItemStatus::Cancelled => counts.cancelled += 1,
+			}
+		}
+		counts
+	}
+
+	fn from_summary(summary: &WorkQueueSummary) -> Self {
+		Self {
+			total: summary.total,
+			pending: summary.pending,
+			running: summary.running,
+			waiting_outage: summary.waiting_outage,
+			completed: summary.completed,
+			failed: summary.failed,
+			fold_conflicts: summary.fold_conflicts,
+			cancelled: summary.cancelled,
+		}
+	}
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ItemDelta {
+	item_id: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	wave: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	wave_name: Option<FieldChange<String>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	status: Option<QueueItemStatus>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	attempts: Option<u32>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	wait_reason: Option<FieldChange<String>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	revision: Option<FieldChange<i64>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	output_dir: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	child_task_id: Option<FieldChange<Uuid>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	error: Option<FieldChange<String>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	error_from_message: Option<bool>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	error_ref: Option<FieldChange<MessageTextRef>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	acp: Option<FieldChange<AcpItemMetadata>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	participants: Option<Vec<QueueParticipant>>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	history_added: Vec<RecordedQueueEvent>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	history_reset: Option<Vec<RecordedQueueEvent>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	topology_hash: Option<FieldChange<String>>,
+}
+
+impl ItemDelta {
+	fn is_empty(&self) -> bool {
+		self.wave.is_none()
+			&& self.wave_name.is_none()
+			&& self.status.is_none()
+			&& self.attempts.is_none()
+			&& self.wait_reason.is_none()
+			&& self.revision.is_none()
+			&& self.output_dir.is_none()
+			&& self.child_task_id.is_none()
+			&& self.error.is_none()
+			&& self.error_from_message.is_none()
+			&& self.error_ref.is_none()
+			&& self.acp.is_none()
+			&& self.participants.is_none()
+			&& self.history_added.is_empty()
+			&& self.history_reset.is_none()
+			&& self.topology_hash.is_none()
+	}
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct QueueDelta {
+	queue: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	current_wave: Option<FieldChange<String>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	current_concurrency: Option<u32>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	max_concurrency: Option<FieldChange<u32>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	capacity_waiting: Option<bool>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	circuit_broken: Option<bool>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	sign_in_hold: Option<FieldChange<SignInHold>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	outage_hold: Option<FieldChange<SharedOutageHold>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	counts_override: Option<FieldChange<QueueCounts>>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	items: Vec<ItemDelta>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	removed_items: Vec<String>,
+}
+
+impl QueueDelta {
+	fn is_empty(&self) -> bool {
+		self.current_wave.is_none()
+			&& self.current_concurrency.is_none()
+			&& self.max_concurrency.is_none()
+			&& self.capacity_waiting.is_none()
+			&& self.circuit_broken.is_none()
+			&& self.sign_in_hold.is_none()
+			&& self.outage_hold.is_none()
+			&& self.counts_override.is_none()
+			&& self.items.is_empty()
+			&& self.removed_items.is_empty()
+	}
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct QueueLedgerEvent {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	conductor_run_id: Option<Uuid>,
+	summary: String,
+	#[serde(default, skip_serializing_if = "is_false")]
+	has_failure: bool,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	reasons: Vec<String>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	topologies: BTreeMap<String, Value>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	queues: Vec<QueueDelta>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	removed_queues: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct RecordedItem {
+	item_id: String,
+	wave: String,
+	wave_name: Option<String>,
+	status: QueueItemStatus,
+	attempts: u32,
+	wait_reason: Option<String>,
+	revision: Option<i64>,
+	output_dir: String,
+	child_task_id: Option<Uuid>,
+	error: Option<String>,
+	error_from_message: bool,
+	error_ref: Option<MessageTextRef>,
+	acp: Option<AcpItemMetadata>,
+	participants: Vec<QueueParticipant>,
+	history: Vec<RecordedQueueEvent>,
+	topology_hash: Option<String>,
+}
+
+impl RecordedItem {
+	fn blank(item_id: String) -> Self {
+		Self {
+			item_id,
+			wave: String::new(),
+			wave_name: None,
+			status: QueueItemStatus::Pending,
+			attempts: 0,
+			wait_reason: None,
+			revision: None,
+			output_dir: String::new(),
+			child_task_id: None,
+			error: None,
+			error_from_message: false,
+			error_ref: None,
+			acp: None,
+			participants: Vec::new(),
+			history: Vec::new(),
+			topology_hash: None,
+		}
+	}
+
+	fn apply(&mut self, delta: &ItemDelta) {
+		if let Some(wave) = &delta.wave {
+			self.wave = wave.clone();
+		}
+		if let Some(change) = &delta.wave_name {
+			change.apply(&mut self.wave_name);
+		}
+		if let Some(status) = delta.status {
+			self.status = status;
+		}
+		if let Some(attempts) = delta.attempts {
+			self.attempts = attempts;
+		}
+		if let Some(change) = &delta.wait_reason {
+			change.apply(&mut self.wait_reason);
+		}
+		if let Some(change) = &delta.revision {
+			change.apply(&mut self.revision);
+		}
+		if let Some(output_dir) = &delta.output_dir {
+			self.output_dir = output_dir.clone();
+		}
+		if let Some(change) = &delta.child_task_id {
+			change.apply(&mut self.child_task_id);
+		}
+		if let Some(change) = &delta.error {
+			change.apply(&mut self.error);
+		}
+		if let Some(from_msg) = delta.error_from_message {
+			self.error_from_message = from_msg;
+		}
+		if let Some(change) = &delta.error_ref {
+			change.apply(&mut self.error_ref);
+		}
+		if let Some(change) = &delta.acp {
+			change.apply(&mut self.acp);
+		}
+		if let Some(participants) = &delta.participants {
+			self.participants = participants.clone();
+		}
+		if let Some(reset) = &delta.history_reset {
+			self.history = reset.clone();
+		} else if !delta.history_added.is_empty() {
+			self.history.extend(delta.history_added.iter().cloned());
+		}
+		if let Some(change) = &delta.topology_hash {
+			change.apply(&mut self.topology_hash);
+		}
+	}
+}
+
+#[derive(Clone, Debug, Default)]
+struct RecordedQueue {
+	queue: String,
+	current_wave: Option<String>,
+	current_concurrency: u32,
+	max_concurrency: Option<u32>,
+	capacity_waiting: bool,
+	circuit_broken: bool,
+	sign_in_hold: Option<SignInHold>,
+	outage_hold: Option<SharedOutageHold>,
+	counts_override: Option<QueueCounts>,
+	items: BTreeMap<String, RecordedItem>,
+}
+
+impl RecordedQueue {
+	fn apply(&mut self, delta: &QueueDelta) {
+		if self.queue.is_empty() {
+			self.queue = delta.queue.clone();
+		}
+		if let Some(change) = &delta.current_wave {
+			change.apply(&mut self.current_wave);
+		}
+		if let Some(concurrency) = delta.current_concurrency {
+			self.current_concurrency = concurrency;
+		}
+		if let Some(change) = &delta.max_concurrency {
+			change.apply(&mut self.max_concurrency);
+		}
+		if let Some(capacity_waiting) = delta.capacity_waiting {
+			self.capacity_waiting = capacity_waiting;
+		}
+		if let Some(circuit_broken) = delta.circuit_broken {
+			self.circuit_broken = circuit_broken;
+		}
+		if let Some(change) = &delta.sign_in_hold {
+			change.apply(&mut self.sign_in_hold);
+		}
+		if let Some(change) = &delta.outage_hold {
+			change.apply(&mut self.outage_hold);
+		}
+		if let Some(change) = &delta.counts_override {
+			change.apply(&mut self.counts_override);
+		}
+		for removed in &delta.removed_items {
+			self.items.remove(removed);
+		}
+		for item_delta in &delta.items {
+			let entry = self
+				.items
+				.entry(item_delta.item_id.clone())
+				.or_insert_with(|| RecordedItem::blank(item_delta.item_id.clone()));
+			entry.apply(item_delta);
+		}
+	}
+}
+
+#[derive(Default)]
+struct LedgerState {
+	known_topologies: BTreeSet<String>,
+	topologies: BTreeMap<String, Value>,
+	queues: BTreeMap<String, RecordedQueue>,
+}
+
+impl LedgerState {
+	fn apply(&mut self, event: &QueueLedgerEvent, keep_topologies: bool) {
+		for (hash, doc) in &event.topologies {
+			self.known_topologies.insert(hash.clone());
+			if keep_topologies {
+				self.topologies.insert(hash.clone(), doc.clone());
+			}
+		}
+		for removed in &event.removed_queues {
+			self.queues.remove(removed);
+		}
+		for q_delta in &event.queues {
+			let queue = self
+				.queues
+				.entry(q_delta.queue.clone())
+				.or_insert_with(|| RecordedQueue {
+					queue: q_delta.queue.clone(),
+					..RecordedQueue::default()
+				});
+			queue.apply(q_delta);
+		}
+	}
+}
+
+enum SafeError {
+	None,
+	FromMessage(MessageTextRef),
+	Inline(String),
+}
+
+struct CandidateMessage {
+	id: Uuid,
+	content: String,
+	outcome_reason: Option<String>,
+	verdict_reason: Option<String>,
+	harness_failure: Option<String>,
+}
+
+impl CandidateMessage {
+	fn fields(&self) -> [(MessageTextField, Option<&str>); 4] {
+		[
+			(MessageTextField::Content, Some(self.content.as_str())),
+			(
+				MessageTextField::OutcomeReason,
+				self.outcome_reason.as_deref(),
+			),
+			(
+				MessageTextField::VerdictReason,
+				self.verdict_reason.as_deref(),
+			),
+			(
+				MessageTextField::HarnessFailure,
+				self.harness_failure.as_deref(),
+			),
+		]
+	}
+}
+
+fn match_message_text(
+	message_id: Uuid,
+	field: MessageTextField,
+	source: &str,
+	target: &str,
+) -> Option<MessageTextRef> {
+	if source.trim().is_empty() || target.trim().is_empty() {
+		return None;
+	}
+	if target == source {
+		return Some(MessageTextRef {
+			message_id,
+			field,
+			prefix: None,
+			suffix: None,
+			truncated_chars: None,
+			slice_start_char: None,
+			slice_len_char: None,
+		});
+	}
+	let source_chars = source.chars().count();
+	if ((target.ends_with(source) && source_chars >= 3) || source_chars >= 8)
+		&& let Some(idx) = target.find(source)
+	{
+		let prefix = &target[..idx];
+		let suffix = &target[idx + source.len()..];
+		return Some(MessageTextRef {
+			message_id,
+			field,
+			prefix: (!prefix.is_empty()).then(|| prefix.to_owned()),
+			suffix: (!suffix.is_empty()).then(|| suffix.to_owned()),
+			truncated_chars: None,
+			slice_start_char: None,
+			slice_len_char: None,
+		});
+	}
+	if let Some(stem) = target.strip_suffix("...") {
+		let stem_chars = stem.chars().count();
+		if stem_chars >= 8 && source.starts_with(stem) && source_chars > stem_chars {
+			return Some(MessageTextRef {
+				message_id,
+				field,
+				prefix: None,
+				suffix: None,
+				truncated_chars: Some(stem_chars),
+				slice_start_char: None,
+				slice_len_char: None,
+			});
+		}
+		if source_chars >= 16 {
+			let probe: String = source.chars().take(16).collect();
+			if let Some(idx) = stem.find(&probe) {
+				let tail = &stem[idx..];
+				let tail_chars = tail.chars().count();
+				if source.starts_with(tail) && source_chars > tail_chars {
+					let prefix = &stem[..idx];
+					return Some(MessageTextRef {
+						message_id,
+						field,
+						prefix: (!prefix.is_empty()).then(|| prefix.to_owned()),
+						suffix: None,
+						truncated_chars: Some(tail_chars),
+						slice_start_char: None,
+						slice_len_char: None,
+					});
+				}
+			}
+		}
+	}
+	let target_chars = target.chars().count();
+	if target_chars >= 16
+		&& let Some(byte_idx) = source.find(target)
+	{
+		let start_char = source[..byte_idx].chars().count();
+		return Some(MessageTextRef {
+			message_id,
+			field,
+			prefix: None,
+			suffix: None,
+			truncated_chars: None,
+			slice_start_char: Some(start_char),
+			slice_len_char: Some(target_chars),
+		});
+	}
+	None
+}
+
+fn classify_message_text(candidates: &[CandidateMessage], target: &str) -> Option<MessageTextRef> {
+	for candidate in candidates {
+		for (field, value) in candidate.fields() {
+			if let Some(source) = value
+				&& let Some(matched) = match_message_text(candidate.id, field, source, target)
+			{
+				return Some(matched);
+			}
+		}
+	}
+	None
+}
+
+async fn load_item_messages(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	item: &ManifestEntry,
+) -> Result<Vec<CandidateMessage>> {
+	if item.error.is_none() && !item.history.iter().any(|ev| ev.reason.is_some()) {
+		return Ok(Vec::new());
+	}
+	let mut task_ids: BTreeSet<Uuid> = item.participants.iter().filter_map(|p| p.task_id).collect();
+	if let Some(child_id) = item.child_task_id {
+		task_ids.insert(child_id);
+		let child_subtasks: Vec<Uuid> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("parent_id").eq(Expr::value(child_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut *tx)
+		.await?;
+		task_ids.extend(child_subtasks);
+	}
+	if task_ids.is_empty() {
+		return Ok(Vec::new());
+	}
+	let id_exprs: Vec<_> = task_ids.iter().copied().map(Expr::value).collect();
+	let id_strings: Vec<String> = task_ids.iter().map(Uuid::to_string).collect();
+	let rows = native::query(
+		&Query::select()
+			.columns(["id", "content", "completion"].map(Alias::new))
+			.from(Alias::new("messages"))
+			.and_where(
+				Expr::col("thread_id").in_subquery(
+					Query::select()
+						.column(Alias::new("thread_id"))
+						.from(Alias::new("tasks"))
+						.and_where(Expr::col("id").is_in(id_exprs))
+						.to_owned(),
+				),
+			)
+			.and_where(Expr::cust("completion ->> 'task_id'").is_in(id_strings))
+			.order_by(Alias::new("created_at"), Order::Desc)
+			.order_by(Alias::new("id"), Order::Desc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut *tx)
+	.await?;
+
+	let mut candidates = Vec::with_capacity(rows.len());
+	for row in rows {
+		let id: Uuid = row.try_get("id")?;
+		let content: String = row.try_get("content")?;
+		let completion: Option<Value> = row.try_get("completion")?;
+		let outcome_reason = completion
+			.as_ref()
+			.and_then(|c| c.get("outcome_reason"))
+			.and_then(Value::as_str)
+			.map(str::to_owned);
+		let verdict_reason = completion
+			.as_ref()
+			.and_then(|c| c.get("verdict"))
+			.and_then(|v| v.get("reason"))
+			.and_then(Value::as_str)
+			.map(str::to_owned);
+		let harness_failure = completion
+			.as_ref()
+			.and_then(|c| c.get("harness_failure"))
+			.and_then(Value::as_str)
+			.map(str::to_owned);
+		candidates.push(CandidateMessage {
+			id,
+			content,
+			outcome_reason,
+			verdict_reason,
+			harness_failure,
+		});
+	}
+	Ok(candidates)
+}
+
+fn classify_safe_error(item: &ManifestEntry, candidates: &[CandidateMessage]) -> SafeError {
+	let Some(err) = item.error.as_deref() else {
+		return SafeError::None;
+	};
+	if let Some(matched) = classify_message_text(candidates, err) {
+		return SafeError::FromMessage(matched);
+	}
+	SafeError::Inline(truncate_chars(err, MAX_STORED_ERROR_CHARS))
+}
+
+fn classify_history(
+	history: &[QueueEvent],
+	candidates: &[CandidateMessage],
+) -> Vec<RecordedQueueEvent> {
+	history
+		.iter()
+		.map(|ev| {
+			if let Some(reason) = ev.reason.as_deref()
+				&& let Some(matched) = classify_message_text(candidates, reason)
+			{
+				let mut stripped = ev.clone();
+				stripped.reason = None;
+				return RecordedQueueEvent {
+					event: stripped,
+					reason_ref: Some(matched),
+				};
+			}
+			RecordedQueueEvent {
+				event: ev.clone(),
+				reason_ref: None,
+			}
+		})
+		.collect()
+}
+
+fn diff_history(
+	prev: &[RecordedQueueEvent],
+	next: &[RecordedQueueEvent],
+) -> (Vec<RecordedQueueEvent>, Option<Vec<RecordedQueueEvent>>) {
+	if next.len() >= prev.len() && &next[..prev.len()] == prev {
+		(next[prev.len()..].to_vec(), None)
+	} else {
+		(Vec::new(), Some(next.to_vec()))
+	}
+}
+
+fn diff_item(
+	prev: Option<&RecordedItem>,
+	next: &ManifestEntry,
+	safe_error: SafeError,
+	next_history: &[RecordedQueueEvent],
+	known_topologies: &mut BTreeSet<String>,
+	new_topologies: &mut BTreeMap<String, Value>,
+) -> ItemDelta {
+	let next_topo_hash = next.topology.as_ref().map(|doc| {
+		let hash = canonical_sha256(doc);
+		if known_topologies.insert(hash.clone()) {
+			new_topologies.insert(hash.clone(), doc.clone());
+		}
+		hash
+	});
+	let (error_val, next_error_from_msg, next_error_ref) = match safe_error {
+		SafeError::None => (None, false, None),
+		SafeError::FromMessage(r) => (None, true, Some(r)),
+		SafeError::Inline(text) => (Some(text), false, None),
+	};
+	match prev {
+		None => ItemDelta {
+			item_id: next.item_id.clone(),
+			wave: Some(next.wave.clone()),
+			wave_name: FieldChange::diff(None, next.wave_name.as_ref()),
+			status: Some(next.status),
+			attempts: (next.attempts != 0).then_some(next.attempts),
+			wait_reason: FieldChange::diff(None, next.wait_reason.as_ref()),
+			revision: FieldChange::diff(None, next.revision.as_ref()),
+			output_dir: Some(next.output_dir.clone()),
+			child_task_id: FieldChange::diff(None, next.child_task_id.as_ref()),
+			error: FieldChange::diff(None, error_val.as_ref()),
+			error_from_message: next_error_from_msg.then_some(true),
+			error_ref: FieldChange::diff(None, next_error_ref.as_ref()),
+			acp: FieldChange::diff(None, next.acp.as_ref()),
+			participants: (!next.participants.is_empty()).then(|| next.participants.clone()),
+			history_added: next_history.to_vec(),
+			history_reset: None,
+			topology_hash: FieldChange::diff(None, next_topo_hash.as_ref()),
+		},
+		Some(prev) => {
+			let (history_added, history_reset) = diff_history(&prev.history, next_history);
+			ItemDelta {
+				item_id: next.item_id.clone(),
+				wave: (prev.wave != next.wave).then(|| next.wave.clone()),
+				wave_name: FieldChange::diff(prev.wave_name.as_ref(), next.wave_name.as_ref()),
+				status: (prev.status != next.status).then_some(next.status),
+				attempts: (prev.attempts != next.attempts).then_some(next.attempts),
+				wait_reason: FieldChange::diff(
+					prev.wait_reason.as_ref(),
+					next.wait_reason.as_ref(),
+				),
+				revision: FieldChange::diff(prev.revision.as_ref(), next.revision.as_ref()),
+				output_dir: (prev.output_dir != next.output_dir).then(|| next.output_dir.clone()),
+				child_task_id: FieldChange::diff(
+					prev.child_task_id.as_ref(),
+					next.child_task_id.as_ref(),
+				),
+				error: FieldChange::diff(prev.error.as_ref(), error_val.as_ref()),
+				error_from_message: (prev.error_from_message != next_error_from_msg)
+					.then_some(next_error_from_msg),
+				error_ref: FieldChange::diff(prev.error_ref.as_ref(), next_error_ref.as_ref()),
+				acp: FieldChange::diff(prev.acp.as_ref(), next.acp.as_ref()),
+				participants: (prev.participants != next.participants)
+					.then(|| next.participants.clone()),
+				history_added,
+				history_reset,
+				topology_hash: FieldChange::diff(
+					prev.topology_hash.as_ref(),
+					next_topo_hash.as_ref(),
+				),
+			}
+		}
+	}
+}
+
+fn summarize_ledger_event(event: &mut QueueLedgerEvent) {
+	let mut parts = Vec::new();
+	let mut has_failure = false;
+	let mut reasons = BTreeSet::new();
+
+	for removed in &event.removed_queues {
+		parts.push(format!("Queue {removed}: removed"));
+	}
+	for q in &event.queues {
+		let mut details = Vec::new();
+		if q.circuit_broken == Some(true) {
+			has_failure = true;
+			details.push("circuit breaker tripped".to_owned());
+			reasons.insert("Circuit breaker tripped".to_owned());
+		}
+		if let Some(capacity_waiting) = q.capacity_waiting {
+			if capacity_waiting {
+				details.push("waiting for Pod capacity".to_owned());
+				reasons.insert("Waiting for Pod capacity".to_owned());
+			} else {
+				details.push("Pod capacity available".to_owned());
+			}
+		}
+		if let Some(FieldChange::Set(hold)) = &q.outage_hold {
+			details.push(format!("outage hold ({})", hold.dependency_scope));
+			if !hold.reason.trim().is_empty() {
+				reasons.insert(truncate_chars(&hold.reason, 200));
+			}
+		} else if matches!(q.outage_hold, Some(FieldChange::Clear)) {
+			details.push("outage hold cleared".to_owned());
+		}
+		if let Some(FieldChange::Set(hold)) = &q.sign_in_hold {
+			details.push(format!("sign-in required ({})", hold.profile.harness));
+			reasons.insert(format!("Sign-in required for {}", hold.profile.harness));
+		} else if matches!(q.sign_in_hold, Some(FieldChange::Clear)) {
+			details.push("sign-in resumed".to_owned());
+		}
+		if q.current_concurrency.is_some() || q.max_concurrency.is_some() {
+			let cur = q
+				.current_concurrency
+				.map(|c| c.to_string())
+				.unwrap_or_else(|| "-".into());
+			let max = match &q.max_concurrency {
+				Some(FieldChange::Set(m)) => format!("/{m}"),
+				Some(FieldChange::Clear) => "/unbounded".into(),
+				None => String::new(),
+			};
+			details.push(format!("concurrency {cur}{max}"));
+		}
+		if !q.items.is_empty() {
+			let mut pending = 0usize;
+			let mut running = 0usize;
+			let mut waiting = 0usize;
+			let mut completed = 0usize;
+			let mut failed = 0usize;
+			let mut cancelled = 0usize;
+			let mut other = 0usize;
+			for item in &q.items {
+				match item.status {
+					Some(QueueItemStatus::Pending) => pending += 1,
+					Some(QueueItemStatus::Running) => running += 1,
+					Some(QueueItemStatus::WaitingOutage | QueueItemStatus::NeedsReconciliation) => {
+						waiting += 1;
+					}
+					Some(QueueItemStatus::Completed) => completed += 1,
+					Some(QueueItemStatus::Failed | QueueItemStatus::FoldConflict) => {
+						has_failure = true;
+						failed += 1;
+					}
+					Some(QueueItemStatus::Cancelled) => cancelled += 1,
+					None => other += 1,
+				}
+			}
+			let mut item_parts = Vec::new();
+			if running > 0 {
+				item_parts.push(format!("{running} running"));
+			}
+			if pending > 0 {
+				item_parts.push(format!("{pending} pending"));
+			}
+			if waiting > 0 {
+				item_parts.push(format!("{waiting} waiting"));
+			}
+			if completed > 0 {
+				item_parts.push(format!("{completed} completed"));
+			}
+			if failed > 0 {
+				item_parts.push(format!("{failed} failed"));
+			}
+			if cancelled > 0 {
+				item_parts.push(format!("{cancelled} cancelled"));
+			}
+			if other > 0 {
+				item_parts.push(format!("{other} updated"));
+			}
+			if !item_parts.is_empty() {
+				details.push(item_parts.join(", "));
+			}
+		}
+		if !q.removed_items.is_empty() {
+			details.push(format!("{} removed", q.removed_items.len()));
+		}
+		if details.is_empty() {
+			details.push("updated".to_owned());
+		}
+		parts.push(format!("Queue {}: {}", q.queue, details.join("; ")));
+	}
+	event.has_failure = has_failure;
+	event.reasons = reasons.into_iter().collect();
+	event.summary = if parts.is_empty() {
+		"Work queues updated".to_owned()
+	} else {
+		parts.join(" | ")
+	};
+}
+
+async fn latest_conductor_run_id(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	card: Uuid,
+) -> Result<Option<Uuid>> {
+	let root_task: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(card)))
+			.and_where(Expr::col("parent_id").is_null())
+			.order_by(Alias::new("created_at"), Order::Desc)
+			.order_by(Alias::new("id"), Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	let Some(root_task) = root_task else {
+		return Ok(None);
+	};
+	native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(super::super::topology::root_execution(root_task))
+			.order_by(Alias::new("created_at"), Order::Desc)
+			.order_by(Alias::new("id"), Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await
+}
+
+/// Record small safe per-item Work Queue deltas into the Card's event ledger.
+pub(crate) async fn record_queues(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	card: Uuid,
+	queues: Vec<WorkQueueSummary>,
+) -> Result<()> {
+	let prior: Vec<Event> = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("events"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(card)))
+			.and_where(Expr::col("kind").eq(QUEUE_EVENT_KIND))
+			.order_by(Alias::new("sequence"), Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut *tx)
+	.await?;
+
+	let mut state = LedgerState::default();
+	for event in prior {
+		let parsed: QueueLedgerEvent = serde_json::from_value(event.data)?;
+		state.apply(&parsed, false);
+	}
+
+	let next_names: BTreeSet<&str> = queues.iter().map(|q| q.queue.as_str()).collect();
+	let removed_queues: Vec<String> = state
+		.queues
+		.keys()
+		.filter(|name| !next_names.contains(name.as_str()))
+		.cloned()
+		.collect();
+
+	let mut new_topologies = BTreeMap::new();
+	let mut queue_deltas = Vec::new();
+	for next_q in &queues {
+		let prev_q = state.queues.get(&next_q.queue);
+		let next_counts = QueueCounts::from_summary(next_q);
+		let item_counts = QueueCounts::from_items(&next_q.items);
+		let next_override = (next_counts != item_counts).then_some(next_counts);
+
+		let next_item_ids: BTreeSet<&str> =
+			next_q.items.iter().map(|i| i.item_id.as_str()).collect();
+		let removed_items: Vec<String> = prev_q
+			.map(|pq| {
+				pq.items
+					.keys()
+					.filter(|id| !next_item_ids.contains(id.as_str()))
+					.cloned()
+					.collect()
+			})
+			.unwrap_or_default();
+
+		let mut item_deltas = Vec::new();
+		for next_item in &next_q.items {
+			let prev_item = prev_q.and_then(|pq| pq.items.get(&next_item.item_id));
+			let candidates = load_item_messages(tx, next_item).await?;
+			let safe_error = classify_safe_error(next_item, &candidates);
+			let next_history = classify_history(&next_item.history, &candidates);
+			let delta = diff_item(
+				prev_item,
+				next_item,
+				safe_error,
+				&next_history,
+				&mut state.known_topologies,
+				&mut new_topologies,
+			);
+			if !delta.is_empty() {
+				item_deltas.push(delta);
+			}
+		}
+
+		let q_delta = match prev_q {
+			None => QueueDelta {
+				queue: next_q.queue.clone(),
+				current_wave: FieldChange::diff(None, next_q.current_wave.as_ref()),
+				current_concurrency: (next_q.current_concurrency != 0)
+					.then_some(next_q.current_concurrency),
+				max_concurrency: FieldChange::diff(None, next_q.max_concurrency.as_ref()),
+				capacity_waiting: next_q.capacity_waiting.then_some(true),
+				circuit_broken: next_q.circuit_broken.then_some(true),
+				sign_in_hold: FieldChange::diff(None, next_q.sign_in_hold.as_ref()),
+				outage_hold: FieldChange::diff(None, next_q.outage_hold.as_ref()),
+				counts_override: FieldChange::diff(None, next_override.as_ref()),
+				items: item_deltas,
+				removed_items,
+			},
+			Some(prev) => QueueDelta {
+				queue: next_q.queue.clone(),
+				current_wave: FieldChange::diff(
+					prev.current_wave.as_ref(),
+					next_q.current_wave.as_ref(),
+				),
+				current_concurrency: (prev.current_concurrency != next_q.current_concurrency)
+					.then_some(next_q.current_concurrency),
+				max_concurrency: FieldChange::diff(
+					prev.max_concurrency.as_ref(),
+					next_q.max_concurrency.as_ref(),
+				),
+				capacity_waiting: (prev.capacity_waiting != next_q.capacity_waiting)
+					.then_some(next_q.capacity_waiting),
+				circuit_broken: (prev.circuit_broken != next_q.circuit_broken)
+					.then_some(next_q.circuit_broken),
+				sign_in_hold: FieldChange::diff(
+					prev.sign_in_hold.as_ref(),
+					next_q.sign_in_hold.as_ref(),
+				),
+				outage_hold: FieldChange::diff(
+					prev.outage_hold.as_ref(),
+					next_q.outage_hold.as_ref(),
+				),
+				counts_override: FieldChange::diff(
+					prev.counts_override.as_ref(),
+					next_override.as_ref(),
+				),
+				items: item_deltas,
+				removed_items,
+			},
+		};
+		if prev_q.is_none() || !q_delta.is_empty() {
+			queue_deltas.push(q_delta);
+		}
+	}
+
+	if queue_deltas.is_empty() && removed_queues.is_empty() {
+		return Ok(());
+	}
+
+	let conductor_run_id = latest_conductor_run_id(tx, card).await?;
+	let mut ledger_event = QueueLedgerEvent {
+		conductor_run_id,
+		summary: String::new(),
+		has_failure: false,
+		reasons: Vec::new(),
+		topologies: new_topologies,
+		queues: queue_deltas,
+		removed_queues,
+	};
+	summarize_ledger_event(&mut ledger_event);
+	let data = serde_json::to_value(&ledger_event)?;
+	crate::apps::execution::models::event_records::append(tx, Some(card), QUEUE_EVENT_KIND, data)
+		.await?;
+	Ok(())
+}
+
+/// A Card read may still see a legacy queue without ledger events. Check
+/// the saved execution under the same live policy used for historical frames.
+pub(crate) async fn filter_current_queues(
+	access: &mut Access,
+	queues: &mut [WorkQueueSummary],
+) -> Result<()> {
+	let mut cache = ReplayCache::default();
+	let now = Utc::now();
+	for item in queues.iter_mut().flat_map(|q| &mut q.items) {
+		let mut hidden = false;
+		let mut tasks = BTreeMap::new();
+		if let Some(id) = item.child_task_id {
+			if let Some((task, true)) = cache.task_visible(access, id).await? {
+				tasks.insert(id, task);
+				for (child, visible) in cache.subtasks_at(access, id, now).await? {
+					if visible {
+						tasks.insert(child.id, child);
+					} else {
+						hidden = true;
+					}
+				}
+			} else {
+				item.child_task_id = None;
+				item.participants.clear();
+				hidden = true;
+			}
+		}
+		for participant in &mut item.participants {
+			if let Some(id) = participant.task_id
+				&& !tasks.contains_key(&id)
+			{
+				if let Some((task, true)) = cache.task_visible(access, id).await? {
+					tasks.insert(id, task);
+				} else {
+					participant.task_id = None;
+					hidden = true;
+				}
+			}
+		}
+		for task in tasks.values() {
+			let messages = cache.task_completion_messages(access, task, now).await?;
+			if messages.iter().any(|(_, visible)| !visible) {
+				hidden = true;
+				break;
+			}
+		}
+		if hidden {
+			item.summary = None;
+			item.error = None;
+			item.acp = None;
+			item.wait_reason = None;
+			item.history.clear();
+			item.topology = None;
+			for participant in &mut item.participants {
+				participant.wait_reason = None;
+			}
+		}
+	}
+	Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct ReplayCache {
+	threads: BTreeMap<Uuid, bool>,
+	runs: BTreeMap<Uuid, bool>,
+	tasks: BTreeMap<Uuid, Option<(Task, bool)>>,
+	subtasks: BTreeMap<Uuid, Vec<Uuid>>,
+	task_messages: BTreeMap<Uuid, Vec<Message>>,
+	message_rows: BTreeMap<Uuid, Message>,
+	messages: BTreeMap<Uuid, bool>,
+}
+
+impl ReplayCache {
+	async fn thread_readable(&mut self, access: &mut Access, thread: Uuid) -> Result<bool> {
+		if let Some(&allowed) = self.threads.get(&thread) {
+			return Ok(allowed);
+		}
+		let allowed = readable(access, thread).await?;
+		self.threads.insert(thread, allowed);
+		Ok(allowed)
+	}
+
+	async fn run_visible(&mut self, access: &mut Access, card: Uuid, run_id: Uuid) -> Result<bool> {
+		if let Some(&visible) = self.runs.get(&run_id) {
+			return Ok(visible);
+		}
+		let root_tasks = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(card)))
+			.and_where(Expr::col("parent_id").is_null())
+			.to_owned();
+		let run: Option<RunMetadata> = crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(run_id)))
+				.and_where(
+					Expr::col("thread_id")
+						.eq(Expr::value(card))
+						.or(Expr::col("task_id").in_subquery(root_tasks)),
+				)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **access.tx)
+		.await?;
+		let visible = match run {
+			Some(run) => access.run_visible(&run).await?,
+			None => false,
+		};
+		self.runs.insert(run_id, visible);
+		Ok(visible)
+	}
+
+	async fn task_visible(
+		&mut self,
+		access: &mut Access,
+		task_id: Uuid,
+	) -> Result<Option<(Task, bool)>> {
+		if let Some(cached) = self.tasks.get(&task_id) {
+			return Ok(cached.clone());
+		}
+		let task: Option<Task> = crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(task_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **access.tx)
+		.await?;
+		let entry = match task {
+			Some(task) => {
+				let visible = self.thread_readable(access, task.thread_id).await?
+					&& access.task_visible(&task).await?;
+				Some((task, visible))
+			}
+			None => None,
+		};
+		self.tasks.insert(task_id, entry.clone());
+		Ok(entry)
+	}
+
+	async fn subtasks_at(
+		&mut self,
+		access: &mut Access,
+		parent_task_id: Uuid,
+		at: DateTime<Utc>,
+	) -> Result<Vec<(Task, bool)>> {
+		let child_ids = if let Some(cached) = self.subtasks.get(&parent_task_id) {
+			cached.clone()
+		} else {
+			let rows: Vec<Task> = crate::database::query_as(
+				&Query::select()
+					.column(ColumnRef::Asterisk)
+					.from(Alias::new("tasks"))
+					.and_where(Expr::col("parent_id").eq(Expr::value(parent_task_id)))
+					.order_by(Alias::new("created_at"), Order::Asc)
+					.order_by(Alias::new("id"), Order::Asc)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_all(&mut **access.tx)
+			.await?;
+			let mut ids = Vec::with_capacity(rows.len());
+			for task in rows {
+				ids.push(task.id);
+				if !self.tasks.contains_key(&task.id) {
+					let visible = self.thread_readable(access, task.thread_id).await?
+						&& access.task_visible(&task).await?;
+					self.tasks.insert(task.id, Some((task, visible)));
+				}
+			}
+			self.subtasks.insert(parent_task_id, ids.clone());
+			ids
+		};
+		let mut out = Vec::new();
+		for cid in child_ids {
+			if let Some((task, visible)) = self.task_visible(access, cid).await?
+				&& task.created_at <= at
+			{
+				out.push((task, visible));
+			}
+		}
+		Ok(out)
+	}
+
+	async fn message_visible(&mut self, access: &mut Access, msg: &Message) -> Result<bool> {
+		if let Some(&cached) = self.messages.get(&msg.id) {
+			return Ok(cached);
+		}
+		let visible = self.thread_readable(access, msg.thread_id).await?
+			&& access.message_visible(msg).await?;
+		self.messages.insert(msg.id, visible);
+		Ok(visible)
+	}
+
+	async fn task_completion_messages(
+		&mut self,
+		access: &mut Access,
+		task: &Task,
+		at: DateTime<Utc>,
+	) -> Result<Vec<(Message, bool)>> {
+		if !self.task_messages.contains_key(&task.id) {
+			let rows: Vec<Message> = crate::database::query_as(
+				&Query::select()
+					.column(ColumnRef::Asterisk)
+					.from(Alias::new("messages"))
+					.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)))
+					.and_where(
+						Expr::cust("completion ->> 'task_id'").eq(Expr::value(task.id.to_string())),
+					)
+					.order_by(Alias::new("created_at"), Order::Desc)
+					.order_by(Alias::new("id"), Order::Desc)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_all(&mut **access.tx)
+			.await?;
+			for row in &rows {
+				self.message_rows.insert(row.id, row.clone());
+			}
+			self.task_messages.insert(task.id, rows);
+		}
+		let matching: Vec<Message> = self
+			.task_messages
+			.get(&task.id)
+			.map(|rows| {
+				rows.iter()
+					.filter(|msg| msg.created_at <= at)
+					.cloned()
+					.collect()
+			})
+			.unwrap_or_default();
+		let mut result = Vec::with_capacity(matching.len());
+		for msg in matching {
+			let visible = self.message_visible(access, &msg).await?;
+			result.push((msg, visible));
+		}
+		Ok(result)
+	}
+
+	async fn message_by_id(
+		&mut self,
+		access: &mut Access,
+		message_id: Uuid,
+	) -> Result<Option<(Message, bool)>> {
+		let msg = if let Some(cached) = self.message_rows.get(&message_id) {
+			cached.clone()
+		} else {
+			let loaded: Option<Message> = crate::database::query_as(
+				&Query::select()
+					.column(ColumnRef::Asterisk)
+					.from(Alias::new("messages"))
+					.and_where(Expr::col("id").eq(Expr::value(message_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut **access.tx)
+			.await?;
+			let Some(msg) = loaded else {
+				return Ok(None);
+			};
+			self.message_rows.insert(message_id, msg.clone());
+			msg
+		};
+		let mut visible = self.message_visible(access, &msg).await?;
+		if visible && let Some(completion) = &msg.completion {
+			visible = matches!(
+				self.task_visible(access, completion.task_id).await?,
+				Some((_, true))
+			);
+		}
+		Ok(Some((msg, visible)))
+	}
+}
+
+async fn resolve_message_text_ref(
+	access: &mut Access,
+	text_ref: &MessageTextRef,
+	msg: &Message,
+) -> Result<Option<String>> {
+	let raw: Option<String> = match text_ref.field {
+		MessageTextField::Content => Some(msg.content.clone()),
+		MessageTextField::OutcomeReason => msg
+			.completion
+			.as_ref()
+			.and_then(|c| c.outcome_reason.clone()),
+		MessageTextField::VerdictReason => msg
+			.completion
+			.as_ref()
+			.and_then(|c| c.verdict.as_ref().map(|v| v.reason.clone())),
+		MessageTextField::HarnessFailure => {
+			native::query_scalar(
+				&Query::select()
+					.expr(Expr::cust("completion ->> 'harness_failure'"))
+					.from(Alias::new("messages"))
+					.and_where(Expr::col("id").eq(Expr::value(msg.id)))
+					.and_where(Expr::cust("completion ->> 'harness_failure'").is_not_null())
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **access.tx)
+			.await?
+		}
+	};
+	Ok(raw.map(|source| text_ref.apply_to_source(&source)))
+}
+
+pub(super) async fn event_visible(
+	access: &mut Access,
+	card: Uuid,
+	event: &Event,
+	cache: &mut ReplayCache,
+) -> Result<bool> {
+	if event.thread_id != Some(card) {
+		return Ok(false);
+	}
+	if !cache.thread_readable(access, card).await? {
+		return Ok(false);
+	}
+	if let Some(run_id) = event.data["conductor_run_id"]
+		.as_str()
+		.and_then(|s| s.parse::<Uuid>().ok())
+	{
+		return cache.run_visible(access, card, run_id).await;
+	}
+	Ok(true)
+}
+
+pub(super) async fn reconstruct_at(
+	access: &mut Access,
+	card: Uuid,
+	sequence: i64,
+	at: DateTime<Utc>,
+	cache: &mut ReplayCache,
+) -> Result<Vec<WorkQueueSummary>> {
+	if sequence <= 0 || !cache.thread_readable(access, card).await? {
+		return Ok(Vec::new());
+	}
+	let events: Vec<Event> = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("events"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(card)))
+			.and_where(Expr::col("kind").eq(QUEUE_EVENT_KIND))
+			.and_where(Expr::col("sequence").lte(sequence))
+			.order_by(Alias::new("sequence"), Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await?;
+
+	let Some(latest) = events.last() else {
+		return Ok(Vec::new());
+	};
+	if !event_visible(access, card, latest, cache).await? {
+		return Ok(Vec::new());
+	}
+
+	let mut state = LedgerState::default();
+	for event in events {
+		let parsed: QueueLedgerEvent = serde_json::from_value(event.data)?;
+		state.apply(&parsed, true);
+	}
+	if state.queues.is_empty() {
+		return Ok(Vec::new());
+	}
+
+	let mut summaries = Vec::with_capacity(state.queues.len());
+	for recorded_q in state.queues.into_values() {
+		let mut items = Vec::with_capacity(recorded_q.items.len());
+		for recorded_item in recorded_q.items.into_values() {
+			let mut child_task_id = recorded_item.child_task_id;
+			let mut summary = None;
+			let mut error = recorded_item.error.clone();
+			let mut acp = recorded_item.acp.clone();
+			let mut wait_reason = recorded_item.wait_reason.clone();
+			let mut participants = recorded_item.participants.clone();
+			let mut recorded_history = recorded_item.history.clone();
+
+			let mut child_task: Option<Task> = None;
+			let mut child_task_denied = false;
+			if let Some(tid) = child_task_id {
+				match cache.task_visible(access, tid).await? {
+					Some((task, true)) => {
+						child_task = Some(task);
+					}
+					_ => {
+						child_task_denied = true;
+					}
+				}
+			}
+
+			let mut history = Vec::new();
+			if child_task_denied {
+				child_task_id = None;
+				summary = None;
+				error = None;
+				acp = None;
+				wait_reason = None;
+				participants.clear();
+			} else {
+				let mut any_participant_task_denied = false;
+				let mut any_message_denied = false;
+				let mut checked_tasks = BTreeSet::new();
+				let mut child_latest_msg: Option<(Message, bool)> = None;
+
+				if let Some(task) = &child_task {
+					checked_tasks.insert(task.id);
+					let msgs = cache.task_completion_messages(access, task, at).await?;
+					if let Some(first) = msgs.first() {
+						child_latest_msg = Some(first.clone());
+					}
+					if msgs.iter().any(|(_, visible)| !visible) {
+						any_message_denied = true;
+					}
+					for (subtask, visible) in cache.subtasks_at(access, task.id, at).await? {
+						checked_tasks.insert(subtask.id);
+						if !visible {
+							any_participant_task_denied = true;
+						} else {
+							let sub_msgs =
+								cache.task_completion_messages(access, &subtask, at).await?;
+							if sub_msgs.iter().any(|(_, vis)| !vis) {
+								any_message_denied = true;
+							}
+						}
+					}
+				}
+
+				for participant in &mut participants {
+					if let Some(pt) = participant.task_id {
+						match cache.task_visible(access, pt).await? {
+							Some((pt_task, true)) => {
+								if checked_tasks.insert(pt_task.id) {
+									let msgs = cache
+										.task_completion_messages(access, &pt_task, at)
+										.await?;
+									if msgs.iter().any(|(_, vis)| !vis) {
+										any_message_denied = true;
+									}
+								}
+							}
+							_ => {
+								any_participant_task_denied = true;
+								participant.task_id = None;
+								participant.wait_reason = None;
+							}
+						}
+					}
+				}
+
+				if let Some(err_ref) = &recorded_item.error_ref {
+					match cache.message_by_id(access, err_ref.message_id).await? {
+						Some((msg, true)) => {
+							error = resolve_message_text_ref(access, err_ref, &msg).await?;
+						}
+						_ => {
+							any_message_denied = true;
+							error = None;
+						}
+					}
+				} else if let Some((msg, msg_visible)) = &child_latest_msg {
+					if *msg_visible {
+						if recorded_item.error_from_message {
+							error = Some(msg.content.clone());
+						}
+					} else {
+						any_message_denied = true;
+					}
+				} else if recorded_item.error_from_message {
+					error = None;
+				}
+
+				if !any_participant_task_denied && !any_message_denied {
+					if let Some((msg, true)) = &child_latest_msg
+						&& recorded_item.status == QueueItemStatus::Completed
+					{
+						summary = Some(msg.content.clone());
+					}
+					history.reserve(recorded_history.len());
+					for mut rec_ev in recorded_history {
+						if let Some(reason_ref) = &rec_ev.reason_ref {
+							match cache.message_by_id(access, reason_ref.message_id).await? {
+								Some((msg, true)) => {
+									rec_ev.event.reason =
+										resolve_message_text_ref(access, reason_ref, &msg).await?;
+								}
+								_ => {
+									summary = None;
+									error = None;
+									acp = None;
+									wait_reason = None;
+									for participant in &mut participants {
+										participant.wait_reason = None;
+									}
+									history.clear();
+									break;
+								}
+							}
+						}
+						history.push(rec_ev.event);
+					}
+				} else {
+					summary = None;
+					error = None;
+					acp = None;
+					wait_reason = None;
+					for participant in &mut participants {
+						participant.wait_reason = None;
+					}
+					recorded_history.clear();
+				}
+			}
+
+			let topology = recorded_item
+				.topology_hash
+				.as_ref()
+				.and_then(|hash| state.topologies.get(hash).cloned());
+
+			items.push(ManifestEntry {
+				wave_name: recorded_item.wave_name,
+				attempts: recorded_item.attempts,
+				wait_reason,
+				revision: recorded_item.revision,
+				participants,
+				history,
+				topology,
+				item_id: recorded_item.item_id,
+				wave: recorded_item.wave,
+				status: recorded_item.status,
+				output_dir: recorded_item.output_dir,
+				child_task_id,
+				summary,
+				error,
+				acp,
+			});
+		}
+
+		let counts = if items.is_empty() {
+			recorded_q
+				.counts_override
+				.unwrap_or_else(|| QueueCounts::from_items(&items))
+		} else {
+			QueueCounts::from_items(&items)
+		};
+
+		summaries.push(WorkQueueSummary {
+			capacity_waiting: recorded_q.capacity_waiting,
+			queue: recorded_q.queue,
+			current_wave: recorded_q.current_wave,
+			total: counts.total,
+			pending: counts.pending,
+			running: counts.running,
+			waiting_outage: counts.waiting_outage,
+			completed: counts.completed,
+			failed: counts.failed,
+			fold_conflicts: counts.fold_conflicts,
+			cancelled: counts.cancelled,
+			current_concurrency: recorded_q.current_concurrency,
+			max_concurrency: recorded_q.max_concurrency,
+			circuit_broken: recorded_q.circuit_broken,
+			sign_in_hold: recorded_q.sign_in_hold,
+			outage_hold: recorded_q.outage_hold,
+			items,
+		});
+	}
+
+	Ok(summaries)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use serde_json::json;
+
+	fn sample_entry(item_id: &str, status: QueueItemStatus) -> ManifestEntry {
+		ManifestEntry {
+			wave_name: Some("Pages".into()),
+			attempts: 1,
+			wait_reason: None,
+			revision: Some(2),
+			participants: vec![QueueParticipant {
+				id: "reader".into(),
+				task_id: None,
+				status: "running".into(),
+				wait_reason: None,
+			}],
+			history: vec![QueueEvent {
+				seq: 1,
+				operation: "enqueue".into(),
+				from: Some("feeder".into()),
+				to: Some("reader".into()),
+				thread: Some("intake".into()),
+				round: None,
+				request_id: None,
+				reason: None,
+			}],
+			topology: Some(
+				json!({"participants": [{"id": "reader"}, {"id": "reviewer"}], "threads": []}),
+			),
+			item_id: item_id.into(),
+			wave: "wave-1".into(),
+			status,
+			output_dir: format!("/work/queues/ocr/{item_id}/"),
+			child_task_id: None,
+			summary: Some("PRIVATE_LARGE_OUTPUT".into()),
+			error: None,
+			acp: None,
+		}
+	}
+
+	#[test]
+	fn canonical_sha256_ignores_object_key_order() {
+		let a = json!({"b": 2, "a": {"y": 1, "x": [1, 2]}});
+		let b = json!({"a": {"x": [1, 2], "y": 1}, "b": 2});
+		assert_eq!(canonical_sha256(&a), canonical_sha256(&b));
+	}
+
+	#[test]
+	fn deltas_deduplicate_topology_omit_summary_and_append_history_only() {
+		let mut known = BTreeSet::new();
+		let mut topologies = BTreeMap::new();
+		let entry1 = sample_entry("p1", QueueItemStatus::Running);
+		let entry2 = sample_entry("p2", QueueItemStatus::Pending);
+
+		let h1 = classify_history(&entry1.history, &[]);
+		let h2 = classify_history(&entry2.history, &[]);
+		let d1 = diff_item(
+			None,
+			&entry1,
+			SafeError::None,
+			&h1,
+			&mut known,
+			&mut topologies,
+		);
+		let d2 = diff_item(
+			None,
+			&entry2,
+			SafeError::None,
+			&h2,
+			&mut known,
+			&mut topologies,
+		);
+		assert_eq!(topologies.len(), 1, "identical topology stored once");
+		assert!(d1.topology_hash.is_some());
+		assert_eq!(d1.topology_hash, d2.topology_hash);
+
+		let serialized = serde_json::to_value(&d1).unwrap();
+		assert!(
+			!serialized.to_string().contains("PRIVATE_LARGE_OUTPUT"),
+			"summary output must never be serialized into ledger deltas"
+		);
+
+		let mut state = LedgerState::default();
+		let mut first_event = QueueLedgerEvent {
+			conductor_run_id: None,
+			summary: String::new(),
+			has_failure: false,
+			reasons: Vec::new(),
+			topologies,
+			queues: vec![QueueDelta {
+				queue: "ocr".into(),
+				current_wave: FieldChange::diff(None, Some(&"wave-1".to_owned())),
+				current_concurrency: Some(2),
+				capacity_waiting: Some(true),
+				items: vec![d1, d2],
+				..QueueDelta::default()
+			}],
+			removed_queues: Vec::new(),
+		};
+		summarize_ledger_event(&mut first_event);
+		assert!(first_event.summary.contains("waiting for Pod capacity"));
+		assert!(!first_event.has_failure);
+		state.apply(&first_event, true);
+
+		// Second step: only p1 advances and adds one QueueEvent.
+		let mut next_entry1 = entry1.clone();
+		next_entry1.status = QueueItemStatus::Completed;
+		next_entry1.history.push(QueueEvent {
+			seq: 2,
+			operation: "ask".into(),
+			from: Some("reader".into()),
+			to: Some("reviewer".into()),
+			thread: Some("review".into()),
+			round: Some(1),
+			request_id: Some("req-1".into()),
+			reason: None,
+		});
+		let mut new_topologies = BTreeMap::new();
+		let h1_next = classify_history(&next_entry1.history, &[]);
+		let d1_next = diff_item(
+			Some(&state.queues["ocr"].items["p1"]),
+			&next_entry1,
+			SafeError::None,
+			&h1_next,
+			&mut state.known_topologies,
+			&mut new_topologies,
+		);
+		assert!(
+			new_topologies.is_empty(),
+			"unchanged topology is not copied"
+		);
+		assert!(d1_next.topology_hash.is_none());
+		assert!(d1_next.wave.is_none());
+		assert!(d1_next.output_dir.is_none());
+		assert_eq!(d1_next.status, Some(QueueItemStatus::Completed));
+		assert_eq!(d1_next.history_added.len(), 1);
+		assert_eq!(d1_next.history_added[0].event.seq, 2);
+		assert!(d1_next.history_reset.is_none());
+
+		let d2_unchanged = diff_item(
+			Some(&state.queues["ocr"].items["p2"]),
+			&entry2,
+			SafeError::None,
+			&h2,
+			&mut state.known_topologies,
+			&mut new_topologies,
+		);
+		assert!(d2_unchanged.is_empty());
+	}
+
+	#[test]
+	fn field_change_roundtrips_set_and_clear_unambiguously() {
+		let set = FieldChange::Set("waiting".to_owned());
+		let clear: FieldChange<String> = FieldChange::Clear;
+		let set_json = serde_json::to_value(&set).unwrap();
+		let clear_json = serde_json::to_value(&clear).unwrap();
+		assert_eq!(
+			serde_json::from_value::<FieldChange<String>>(set_json).unwrap(),
+			set
+		);
+		assert_eq!(
+			serde_json::from_value::<FieldChange<String>>(clear_json).unwrap(),
+			clear
+		);
+	}
+
+	#[test]
+	fn message_derived_errors_and_history_reasons_redact_without_inline_leaks() {
+		let msg_id = Uuid::new_v4();
+		let long_secret = format!("SECRET_PARTICIPANT_PAYLOAD_{}", "x".repeat(600));
+		let candidates = vec![CandidateMessage {
+			id: msg_id,
+			content: long_secret.clone(),
+			outcome_reason: Some("SECRET_OUTCOME_REASON".into()),
+			verdict_reason: Some("SECRET_VERDICT_REASON".into()),
+			harness_failure: None,
+		}];
+
+		let wrapped = format!("Failed 2 times for infrastructure reasons: {long_secret}");
+		let mut entry = sample_entry("p1", QueueItemStatus::Failed);
+		entry.error = Some(wrapped.clone());
+		entry.history.push(QueueEvent {
+			seq: 2,
+			operation: "host_return".into(),
+			from: Some("reviewer".into()),
+			to: Some("reader".into()),
+			thread: None,
+			round: None,
+			request_id: Some("req-1".into()),
+			reason: Some("The Goal is impossible: SECRET_VERDICT_REASON".into()),
+		});
+
+		let safe_error = classify_safe_error(&entry, &candidates);
+		let history = classify_history(&entry.history, &candidates);
+		let mut known = BTreeSet::new();
+		let mut topologies = BTreeMap::new();
+		let delta = diff_item(
+			None,
+			&entry,
+			safe_error,
+			&history,
+			&mut known,
+			&mut topologies,
+		);
+		let serialized = serde_json::to_string(&delta).unwrap();
+		assert!(!serialized.contains("SECRET_PARTICIPANT_PAYLOAD"));
+		assert!(!serialized.contains("SECRET_VERDICT_REASON"));
+		assert!(matches!(delta.error_ref, Some(FieldChange::Set(_))));
+
+		if let Some(FieldChange::Set(err_ref)) = &delta.error_ref {
+			assert_eq!(err_ref.apply_to_source(&long_secret), wrapped);
+		}
+		assert_eq!(
+			delta.history_added[1]
+				.reason_ref
+				.as_ref()
+				.unwrap()
+				.apply_to_source("SECRET_VERDICT_REASON"),
+			"The Goal is impossible: SECRET_VERDICT_REASON"
+		);
+
+		let truncated = truncate_chars(&long_secret, MAX_STORED_ERROR_CHARS);
+		let matched_trunc =
+			classify_message_text(&candidates, &truncated).expect("truncated secret matches");
+		assert_eq!(matched_trunc.apply_to_source(&long_secret), truncated);
+	}
+}
