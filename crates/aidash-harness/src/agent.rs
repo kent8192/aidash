@@ -975,7 +975,7 @@ impl<'a> Executor<'a> {
 		// Thread records other than messages are filtered one by one, and a
 		// summary rechecks only message sources: they stay verbatim instead.
 		aidash_application::context::retain_summarizable_turns(&mut plan.absorbed, |event| {
-			summarizable(event, tools)
+			summarizable(event, tools, run.thread_id)
 		});
 		// Use the Agent's model pinned in the Run's admission closure.
 		let entry = match self
@@ -1008,9 +1008,12 @@ impl<'a> Executor<'a> {
 						.fit_output(summary_window, max_tokens as usize)
 						.ok()?;
 					Some(request)
-				}) && let Some(rendered) =
-				continuation_dependencies(&plan, &store.run_inputs(run.id).await?, tools)
-			{
+				}) && let Some(rendered) = continuation_dependencies(
+				&plan,
+				&store.run_inputs(run.id).await?,
+				tools,
+				run.thread_id,
+			) {
 				Some((request, rendered))
 			} else {
 				None
@@ -4712,11 +4715,7 @@ async fn prepare_tool_result(
 			) else {
 				return Ok(PreparedResult::Skip);
 			};
-			// `workspace_read`, which saved Agents pin, names it `workspace_id`.
-			let output = if let Some(thread) = call.arguments["thread_id"]
-				.as_str()
-				.or_else(|| call.arguments["workspace_id"].as_str())
-			{
+			let output = if let Some(thread) = record_thread(call) {
 				let thread = thread
 					.parse()
 					.map_err(|_| Error::Invalid("invalid thread id".into()))?;
@@ -5312,11 +5311,18 @@ fn settled_usage(result: &Result<provider::ModelResponse>) -> Option<&provider::
 		Err(error) => error.terminal_usage(),
 	}
 }
+// Pinned workspace_read tools name the same argument workspace_id.
+fn record_thread(call: &aidash_domain::provider::ToolCall) -> Option<&str> {
+	call.arguments["thread_id"]
+		.as_str()
+		.or_else(|| call.arguments["workspace_id"].as_str())
+}
+
 /// Whether the Summary Stage may absorb `event`. A message read is tracked
 /// and rechecked by its target. Other thread records, and observation
 /// pages that preview tasks, events and messages together, are
 /// visible record by record, which a summary cannot recheck.
-fn summarizable(event: &ContextEvent, tools: &Tools) -> bool {
+fn summarizable(event: &ContextEvent, tools: &Tools, thread_id: Uuid) -> bool {
 	let ContextEvent::Tool { call, .. } = event else {
 		return false;
 	};
@@ -5325,19 +5331,25 @@ fn summarizable(event: &ContextEvent, tools: &Tools) -> bool {
 	};
 	match contract.behavior.fitting {
 		Some(ResultFitting::Observation) => false,
-		Some(ResultFitting::ThreadRecord) => message_read_target(&contract, call).is_some(),
+		Some(ResultFitting::ThreadRecord) => {
+			// A summary rechecks message IDs in the Run's own Thread. Keep
+			// Subnode reads verbatim and out of continued summary requests.
+			message_read_target(&contract, call).is_some()
+				&& record_thread(call).is_none_or(|target| target.parse::<Uuid>() == Ok(thread_id))
+		}
 		_ => true,
 	}
 }
 /// The sources a continued summary request renders through the last folded
 /// entry, as dependencies the Summary Stage rechecks (#942, ADR 0125), or
 /// `None` when it renders one a summary cannot recheck: an observation page
-/// or a thread record other than a message, thread entries other than
+/// or a thread record other than a local message, thread entries other than
 /// messages, recalled memory or a declared Run source.
 fn continuation_dependencies(
 	plan: &aidash_application::context::SummaryPlan,
 	inputs: &[aidash_domain::run_input::RunInput],
 	tools: &Tools,
+	thread_id: Uuid,
 ) -> Option<context::summary::SummaryDependencies> {
 	let through = plan.absorbed.last()?.seq;
 	let context = &plan.pruned;
@@ -5371,7 +5383,9 @@ fn continuation_dependencies(
 	}
 	for entry in &rendered {
 		match &entry.event {
-			ContextEvent::Tool { .. } if !summarizable(&entry.event, tools) => return None,
+			ContextEvent::Tool { .. } if !summarizable(&entry.event, tools, thread_id) => {
+				return None;
+			}
 			ContextEvent::MemoryRecall { .. } | ContextEvent::MemoryDeletionNotice { .. } => {
 				return None;
 			}
