@@ -425,6 +425,7 @@ class Fixture:
         self.requests = collections.Counter()
         self.lock = threading.Lock()
         self.remote_effect_started = threading.Event()
+        self.release_interrupted_effect = threading.Event()
         self.provider_calls = collections.Counter()
 
     def infer(self, body):
@@ -448,19 +449,27 @@ class Fixture:
             else:
                 text = "Plugin completed: " + json.dumps(next(result for name, result in tools if name == "research_lookup"))
         elif current["identity"]["agent_id"] == "coordinator":
+            children = {child["id"]: child for child in thread["tasks"] if child["parent_id"] == task["id"]}
+            completed = {child["title"] for child in children.values() if child["status"] == "COMPLETED"}
+            delegated = {event["call"]["arguments"]["task_id"] for event in history if event["call"]["name"] == "task_delegate"}
+            # Finish both sibling Runs before starting the tool call that the
+            # Worker crash will interrupt.
+            pending = [
+                result for name, result in tools
+                if name == "task_create" and result["id"] not in delegated
+                and (result["title"] != "Actix" or {"Axum", "Rocket"} <= completed)
+            ]
             if not any(name == "agent_discover" for name, _ in tools):
                 call("agent_discover", {"capability": "web.search", "language": "ja"})
             elif not any(name == "task_create" for name, _ in tools):
                 for framework in ["Axum", "Actix", "Rocket"]:
                     call("task_create", {"title": framework, "description": f"Research {framework} and cite findings", "requirements": {"capability": "web.search", "language": "ja"}})
-            elif not any(name == "task_delegate" for name, _ in tools):
-                for name, result in tools:
-                    if name == "task_create":
-                        call("task_delegate", {"task_id": result["id"], "node_id": self.node_b if result["title"] == "Actix" else self.node_a, "agent": {"id": "researcher", "version": "1.0.0"}})
-            elif any(child["status"] != "COMPLETED" for child in thread["tasks"] if child["parent_id"] == task["id"]):
+            elif pending:
+                for result in pending:
+                    call("task_delegate", {"task_id": result["id"], "node_id": self.node_b if result["title"] == "Actix" else self.node_a, "agent": {"id": "researcher", "version": "1.0.0"}})
+            elif any(child["status"] != "COMPLETED" for child in children.values()):
                 call("task_wait", {"seconds": 2})
             else:
-                children = {child["id"] for child in thread["tasks"] if child["parent_id"] == task["id"]}
                 results = {}
                 for reference in thread["messages"]:
                     message, offset = message_read_state(history, reference["id"])
@@ -471,7 +480,7 @@ class Fixture:
                     if completion and completion["task_id"] in children:
                         results[completion["task_id"]] = message["content"]
                 if not calls:
-                    assert results.keys() == children, "Every child Task must have a readable Completion Message"
+                    assert results.keys() == children.keys(), "Every child Task must have a readable Completion Message"
                     text = "Axum・Actix・Rocketの調査が完了しました。各エージェントの成果物を統合しました。\n\n" + "\n".join(results.values())
         elif current["identity"]["agent_id"] == "aidash.conductor":
             text = "The default Node received the request."
@@ -524,17 +533,6 @@ class Fixture:
                 elif self.path == "/research":
                     key = self.headers.get("Idempotency-Key")
                     assert key, "Tool adapter must propagate an idempotency key"
-                    if body["topic"] == "Actix" and key not in fixture.effects:
-                        # Let the other two results return and persist first, so
-                        # a Worker kill on a shared Node leaves exactly this
-                        # invocation uncertain. The adapter times out after 10 s.
-                        deadline = time.monotonic() + 3
-                        while time.monotonic() < deadline:
-                            with fixture.lock:
-                                if {"Axum", "Rocket"} <= {effect["topic"] for effect in fixture.effects.values()}:
-                                    break
-                            time.sleep(0.1)
-                        time.sleep(1)
                     with fixture.lock:
                         fixture.requests[key] += 1
                         first = key not in fixture.effects
@@ -542,7 +540,7 @@ class Fixture:
                         result = fixture.effects[key]
                     if body["topic"] == "Actix" and first:
                         fixture.remote_effect_started.set()
-                        time.sleep(4)
+                        fixture.release_interrupted_effect.wait()
                 else:
                     result = fixture.infer(body)
                 payload = json.dumps(result).encode()
@@ -1101,11 +1099,8 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
         else:
             created = start_agent(base_a, "Rustフレームワークの競合調査", "Rust製Webフレームワークについて競合調査して", "coordinator")
         thread = created["id"]
-        # Reaching Actix takes the coordinator's delegation and the Axum
-        # researcher's whole Run first, each step authorized for a Tenant
-        # subject, and the two researchers share a Working Area, so they run
-        # one after the other. Like scoped recovery (#321), this waits for
-        # progress, not a latency bound.
+        # The coordinator waits for both sibling Runs before delegating Actix.
+        # Like scoped recovery (#321), this waits for progress, not a latency bound.
         if not fixture.remote_effect_started.wait(300):
             diagnose(base_a, tokens[base_a], tenant_a, thread, db_a, psql)
             raise AssertionError("The Actix research tool was never invoked")
@@ -1116,7 +1111,10 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
 
         worker_a.kill()
         worker_a.wait(timeout=10)
+        fixture.release_interrupted_effect.set()
         print("Killed Node A worker after the Actix tool effect, before result persistence", flush=True)
+        tasks = api_request(base_a, f"/api/threads/{thread}", token=tokens[base_a])["tasks"]
+        assert {"Axum", "Rocket"} <= {task["title"] for task in tasks if task["status"] == "COMPLETED"}
         worker_a = launch(node_a, db_a, port_a, "worker")
         before = wait_for(actix_run, label="Actix research run")
         reconciled_key = reconcile_uncertain_http(base_a, before["id"], lambda: dict(fixture.effects), tokens[base_a])
@@ -1129,10 +1127,11 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
                 return False
             return snapshot if len(snapshot["tasks"]) == 4 and all(t["status"] == "COMPLETED" for t in snapshot["tasks"]) else False
 
-        # The rest of the research, Actix's recovery, Rocket's whole Run and the
-        # coordinator's synthesis, is twenty-odd authorized steps; on a CI runner
-        # each takes 10-20 s (#404).
-        snapshot = wait_for(complete, timeout=600, label="all four tasks and Completion Messages")
+        try:
+            snapshot = wait_for(complete, timeout=600, label="all four tasks and Completion Messages")
+        except AssertionError:
+            diagnose(base_a, tokens[base_a], tenant_a, thread, db_a, psql)
+            raise
         recovered = wait_for(lambda: completed_run(base_a, before["id"], tokens[base_a]), label="same durable research run")
         assert recovered["id"] == before["id"]
         assert any(e["kind"] == "execution.recovered" and e["data"].get("run_id") == recovered["id"] for e in api_request(base_a, "/api/events", token=tokens[base_a])["events"])
@@ -1197,6 +1196,7 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
                 time.sleep(1)
     finally:
         approval_stop.set()
+        fixture.release_interrupted_effect.set()
         for child in children:
             if child.poll() is None:
                 child.send_signal(signal.SIGTERM)
