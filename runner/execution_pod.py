@@ -2068,7 +2068,8 @@ print(json.dumps(r))'''
         name = scratch_resource_name(scratch_space_id)
         path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
         state = json.loads(path.read_bytes()) if path.exists() else {}
-        claim = self._get('pvc', self.config.get('claim_name', name))
+        claim_name = self.config.get('claim_name', name)
+        claim = self._get('pvc', claim_name)
         volume = self._volume_for_purge(claim) if claim and claim.get('spec', {}).get('volumeName') else None
         if volume:
             self._record_volume(scratch_space_id, volume)
@@ -2080,7 +2081,14 @@ print(json.dumps(r))'''
         self._terminate_recorded_pod(scratch_space_id)
         self.backend.kube(['delete', 'pod', name, '--ignore-not-found', '--wait=true'])
         self._clear_space_unconfirmed(scratch_space_id)
-        self.backend.kube(['delete', 'pvc', self.config.get('claim_name', name), '--ignore-not-found', '--wait=true'])
+        # Task Layer cleanup holds the Space lock that other Pods need to
+        # renew their leases. Recheck on the next pass while a reader holds
+        # the claim or the provisioner is still deleting its volume.
+        task_layer = 'claim_name' in self.config
+        wait = '--wait=false' if task_layer else '--wait=true'
+        self.backend.kube(['delete', 'pvc', claim_name, '--ignore-not-found', wait])
+        if task_layer and self._get('pvc', claim_name):
+            raise ExecutionPodError('purge_unconfirmed', 'Task Layer claim deletion is pending')
         if volume:
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline:
@@ -2088,6 +2096,8 @@ print(json.dumps(r))'''
                 if not current or current.get('metadata', {}).get('uid') != volume['uid']:
                     self._mark_purged(scratch_space_id)
                     return {'deleted': True}
+                if task_layer:
+                    break
                 time.sleep(.5)
             raise ExecutionPodError('purge_unconfirmed', 'Persistent volume deletion was not confirmed')
         if state.get('guard') and not state.get('purged'):
