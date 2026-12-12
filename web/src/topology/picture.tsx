@@ -278,14 +278,17 @@ function WorkQueueItemDetails({
           />
           {(item.topology.threads.length > 0 || joins.length > 0) && (
             <div className="space-y-0.5 text-muted-foreground">
-              {item.topology.threads.map((thread) => (
-                <p key={thread.id}>
-                  <span className="font-medium text-foreground">
-                    {thread.id}
-                  </span>{" "}
-                  · {formatThreadTraffic(thread, t)}
-                </p>
-              ))}
+              {item.topology.threads.map((thread) => {
+                const traffic = formatThreadTraffic(thread, t);
+                return (
+                  <p key={thread.id}>
+                    <span className="font-medium text-foreground">
+                      {thread.id}
+                    </span>{" "}
+                    {traffic && `· ${traffic}`}
+                  </p>
+                );
+              })}
               {joins.length > 0 && (
                 <p>
                   {t("wqJoins")}: {joins.join(", ")}

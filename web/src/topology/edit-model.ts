@@ -532,6 +532,19 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
             errors.push(
               path + ": A Work Queue needs incoming and outgoing passes.",
             );
+          for (const entry of d.entry_points) {
+            if (members.has(entry) && !entries.has(entry))
+              errors.push(
+                `${path}: Entry Point ${entry} must be an entry of Work Queue ${lb.queue}.`,
+              );
+          }
+          if (
+            lb.source != null &&
+            !d.entry_points.some((entry) => entries.has(entry))
+          )
+            errors.push(
+              `${path}/source: Choose a queue entry as a Topology Entry Point for ${lb.queue}.`,
+            );
           for (const [a, b] of asks) {
             if (!members.has(a) && members.has(b)) {
               errors.push(

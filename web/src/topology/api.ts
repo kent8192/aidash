@@ -60,7 +60,7 @@ export type ManifestEntry = {
   status: QueueItemStatus;
   attempts?: number;
   wait_reason?: string | null;
-  revision?: number;
+  revision?: number | null;
   output_dir: string;
   child_task_id?: string | null;
   summary?: string | null;

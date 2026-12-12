@@ -529,6 +529,23 @@ test("outside ask into a Work Queue entry is refused with pair and suggestion wh
   };
   assert.deepEqual(validate(internalAsk), []);
 
+  const wrongEntry = structuredClone(internalAsk);
+  wrongEntry.entry_points.push("reviewer");
+  assert.match(
+    validate(wrongEntry).join(" "),
+    /Entry Point reviewer must be an entry/,
+  );
+  const sourced = structuredClone(internalAsk);
+  sourced.load_balancing[0].source = {
+    items: [{ item_id: "page", instruction: "Read" }],
+  };
+  assert.match(
+    validate(sourced).join(" "),
+    /queue entry as a Topology Entry Point/,
+  );
+  sourced.entry_points.push("reader");
+  assert.deepEqual(validate(sourced), []);
+
   const exitAsk = structuredClone(internalAsk);
   exitAsk.participants.push(participant("expert"));
   exitAsk.threads.push({
