@@ -19,6 +19,8 @@ pub struct Event {
 	pub change: Change,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub send_hold: Option<SendHold>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub additional_send_holds: Vec<SendHold>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -279,6 +281,10 @@ pub struct State {
 	send_counts: BTreeMap<String, Vec<SendCount>>,
 	#[serde(default)]
 	spend: BTreeMap<String, u64>,
+	#[serde(default)]
+	lifted: BTreeSet<String>,
+	#[serde(default)]
+	last_hold: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -334,16 +340,17 @@ pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
 		at: command.at,
 		change: command.change,
 		send_hold: None,
+		additional_send_holds: vec![],
 	};
 	let result = if state.sequence != command.expected_sequence {
 		Err(Refusal::StaleHolder)
 	} else {
 		let mut next = state.clone();
-		next.apply_transition(&event).map(|(mut notices, hold)| {
-			if let Some(hold) = &hold {
-				notices.push(hold.notice());
-			}
-			event.send_hold = hold;
+		next.apply_transition(&event).map(|(mut notices, holds)| {
+			notices.extend(holds.iter().map(SendHold::notice));
+			let mut holds = holds.into_iter();
+			event.send_hold = holds.next();
+			event.additional_send_holds = holds.collect();
 			notices
 		})
 	};
@@ -396,10 +403,17 @@ impl State {
 			));
 		}
 		let (_, calculated) = self.apply_transition(event)?;
-		if let Some(hold) = &event.send_hold {
-			if calculated.as_ref() != Some(hold) {
+		// A historical cost event can lack holds for earlier spenders.
+		for hold in event.send_hold.iter().chain(&event.additional_send_holds) {
+			if hold.id <= self.last_hold
+				|| !calculated.iter().any(|candidate| {
+					candidate.participant == hold.participant
+						&& candidate.reason == hold.reason
+						&& (candidate.id == hold.id || hold.id == event.sequence)
+				}) {
 				return Err(Refusal::Invalid("Inconsistent Send Hold".into()));
 			}
+			self.last_hold = hold.id;
 			self.send_holds
 				.insert(hold.participant.clone(), hold.clone());
 		}
@@ -465,6 +479,7 @@ impl State {
 					.clone();
 				self.send_holds.remove(&participant);
 				self.send_counts.remove(&participant);
+				self.lifted.insert(participant);
 			}
 			MemberTaskEnded { participant, task } => {
 				let m = self

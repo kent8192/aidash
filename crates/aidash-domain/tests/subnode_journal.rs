@@ -384,6 +384,51 @@ fn send_hold_counts_matching_content_and_releases_only_for_a_person() {
 }
 
 #[test]
+fn send_hold_finds_earlier_spenders_when_the_median_changes() {
+	for order in [
+		["a", "b", "c"],
+		["a", "c", "b"],
+		["b", "a", "c"],
+		["b", "c", "a"],
+		["c", "a", "b"],
+		["c", "b", "a"],
+	] {
+		let (mut state, mut events) = setup(0);
+		let cost = |participant: &str| Change::CostRecorded {
+			participant: participant.into(),
+			nanocredits: if participant == "a" { 100 } else { 1 },
+		};
+		for (index, id) in order.into_iter().enumerate() {
+			let Decision::Accepted { event, notices } =
+				decide(&state, command(&state, cost(id))).unwrap()
+			else {
+				panic!()
+			};
+			assert_eq!(notices.len(), usize::from(index == 2));
+			state.apply(&event).unwrap();
+			events.push(event);
+		}
+		assert_eq!(state.send_holds.len(), 1);
+		let hold = state.send_holds["a"].id;
+		assert_eq!(fold(&events).unwrap().send_holds, state.send_holds);
+		assert_eq!(step(&mut state, proposal("new")).1, Some(Refusal::SendHeld));
+		accept(
+			&mut state,
+			Change::SendHoldLifted {
+				hold,
+				by: LiftBy::Person {
+					subject: "person".into(),
+				},
+			},
+		);
+		accept(&mut state, cost("d"));
+		assert!(state.send_holds.is_empty());
+		accept(&mut state, cost("a"));
+		assert!(state.send_holds.contains_key("a"));
+	}
+}
+
+#[test]
 fn send_hold_uses_three_spending_participants_and_a_strict_threshold() {
 	let (mut state, _) = setup(0);
 	let cost = |participant: &str, nanocredits| Change::CostRecorded {

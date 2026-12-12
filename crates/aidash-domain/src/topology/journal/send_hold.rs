@@ -124,12 +124,13 @@ impl State {
 		self.send_holds.remove(participant);
 		self.send_counts.remove(participant);
 		self.spend.remove(participant);
+		self.lifted.remove(participant);
 	}
 
 	pub(super) fn apply_transition(
 		&mut self,
 		event: &Event,
-	) -> Result<(Vec<Notice>, Option<SendHold>), Refusal> {
+	) -> Result<(Vec<Notice>, Vec<SendHold>), Refusal> {
 		self.authorize_sender(event)?;
 		if matches!(event.change, Change::SendHoldLifted { .. }) && event.sender_task.is_some() {
 			return Err(Refusal::PersonRequired);
@@ -146,7 +147,7 @@ impl State {
 			return Err(Refusal::SendHeld);
 		}
 		let notices = self.transition(&event.change, event.at)?;
-		let reason = if let Some((participant, kind, text, target)) = send {
+		let reasons = if let Some((participant, kind, text, target)) = send {
 			let recipients = if notices.is_empty() {
 				target.into_iter().collect()
 			} else {
@@ -161,25 +162,32 @@ impl State {
 					.collect()
 			};
 			self.count_send(participant, kind, text.trim(), recipients)
-				.map(|reason| (participant, reason))
+				.map(|reason| (participant.to_owned(), reason))
+				.into_iter()
+				.collect()
 		} else if let Change::CostRecorded {
 			participant,
 			nanocredits,
 		} = &event.change
 		{
 			self.record_spend(participant, *nanocredits)?
-				.map(|reason| (participant.as_str(), reason))
 		} else {
-			None
+			Vec::new()
 		};
-		Ok((
-			notices,
-			reason.map(|(participant, reason)| SendHold {
-				id: event.sequence,
-				participant: participant.into(),
+		let mut holds = Vec::with_capacity(reasons.len());
+		let mut id = self.last_hold;
+		for (participant, reason) in reasons {
+			id = id
+				.checked_add(1)
+				.ok_or_else(|| Refusal::Invalid("Send Hold identifiers exhausted".into()))?
+				.max(event.sequence);
+			holds.push(SendHold {
+				id,
+				participant,
 				reason,
-			}),
-		))
+			});
+		}
+		Ok((notices, holds))
 	}
 
 	fn count_send(
@@ -219,7 +227,7 @@ impl State {
 		&mut self,
 		participant: &str,
 		nanocredits: u64,
-	) -> Result<Option<HoldReason>, Refusal> {
+	) -> Result<Vec<(String, HoldReason)>, Refusal> {
 		if !self
 			.document()?
 			.participants
@@ -232,21 +240,35 @@ impl State {
 		*total = total.checked_add(nanocredits).ok_or_else(|| {
 			Refusal::Invalid("Participant spend exceeds the Journal range".into())
 		})?;
-		let spend = *total;
+		if nanocredits > 0 {
+			self.lifted.remove(participant);
+		}
 		let n = self.spend.len();
-		if n < 3 || self.send_holds.contains_key(participant) {
-			return Ok(None);
+		if n < 3 {
+			return Ok(Vec::new());
 		}
 		let mut ordered = self.spend.values().copied().collect::<Vec<_>>();
 		ordered.sort_unstable();
 		let median_low = ordered[(n - 1) / 2];
 		let median_high = ordered[n / 2];
-		let above = 2 * u128::from(spend) > 5 * (u128::from(median_low) + u128::from(median_high));
-		Ok(above.then_some(HoldReason::BudgetBurn {
-			spend,
-			median_low,
-			median_high,
-			spending_participants: n,
-		}))
+		let threshold = 5 * (u128::from(median_low) + u128::from(median_high));
+		let mut reasons = Vec::new();
+		for (id, &spend) in &self.spend {
+			if 2 * u128::from(spend) > threshold
+				&& !self.send_holds.contains_key(id)
+				&& !self.lifted.contains(id)
+			{
+				reasons.push((
+					id.clone(),
+					HoldReason::BudgetBurn {
+						spend,
+						median_low,
+						median_high,
+						spending_participants: n,
+					},
+				));
+			}
+		}
+		Ok(reasons)
 	}
 }

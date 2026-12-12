@@ -258,7 +258,7 @@ pub(crate) async fn record_spend(
 			chrono::Utc::now(),
 		)
 		.await?;
-	for notice in notices {
+	for (index, notice) in notices.into_iter().enumerate() {
 		use crate::apps::execution::models::RunInput;
 		let id = state.runtime.conductor.ok_or(Error::Forbidden)?;
 		let conductor = RunInput::locked_run(tx, id).await?;
@@ -276,7 +276,7 @@ pub(crate) async fn record_spend(
 			.scalar_one(&mut *tx)
 			.await?
 		};
-		let key = format!("team-notice:send-hold:{thread}:{}", event.sequence);
+		let key = format!("team-notice:send-hold:{thread}:{}:{index}", event.sequence);
 		let cause = state.cause_at(event.sequence);
 		let content = notice.messages.join("\n\n");
 		if crate::apps::execution::services::input_ledger::closing(&conductor) {

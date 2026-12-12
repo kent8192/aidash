@@ -338,14 +338,14 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 			(
 				Some("lead"),
 				Change::SendHoldLifted {
-					hold: 9,
+					hold: 8,
 					by: LiftBy::Agent,
 				},
 			),
 			(
 				None,
 				Change::SendHoldLifted {
-					hold: 9,
+					hold: 8,
 					by: LiftBy::Person {
 						subject: "alice".into(),
 					},
@@ -492,7 +492,8 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 					panic!("unexpected replay")
 				};
 				if let Change::CostRecorded { nanocredits, .. } = &event.change {
-					if *nanocredits == 2 {
+					if sequence == 8 {
+						assert_eq!(*nanocredits, 10);
 						let hold = event
 							.send_hold
 							.as_ref()
@@ -500,7 +501,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 						assert_eq!(
 							hold.reason,
 							HoldReason::BudgetBurn {
-								spend: 103,
+								spend: 101,
 								median_low: 10,
 								median_high: 10,
 								spending_participants: 3,
