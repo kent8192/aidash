@@ -1835,3 +1835,25 @@ fn an_incomplete_attachment_upload_says_what_it_had() {
 		Err(Error::Invalid(m)) if m.ends_with("the call had only thread and filename")
 	));
 }
+
+#[test]
+fn a_blank_or_null_participant_asks_the_requester() {
+	use serde_json::json;
+	for omitted in [
+		json!({}),
+		json!({"participant": null}),
+		json!({"participant": ""}),
+		json!({"participant": "  "}),
+	] {
+		assert_eq!(
+			super::named_participant(&omitted).unwrap(),
+			None,
+			"{omitted}"
+		);
+	}
+	assert_eq!(
+		super::named_participant(&json!({"participant": "reviewer"})).unwrap(),
+		Some("reviewer")
+	);
+	assert!(super::named_participant(&json!({"participant": 7})).is_err());
+}
