@@ -23,6 +23,8 @@ pub(crate) struct Runtime {
 	pub models: BTreeMap<String, TaskModel>,
 	#[serde(default)]
 	pub node_tasks: BTreeMap<Uuid, String>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub(super) host_dispatches: BTreeMap<Uuid, node_returns::Pending>,
 	pub links: BTreeMap<String, Uuid>,
 	pub(crate) work: Work,
 	pub(super) conductor: Option<Uuid>,

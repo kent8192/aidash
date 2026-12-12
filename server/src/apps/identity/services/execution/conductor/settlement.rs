@@ -4,7 +4,10 @@ use crate::{
 	apps::execution::{models::RunInput, services::input_ledger::closing},
 	store::Store,
 };
-use aidash_domain::{Task, TaskStatus, deliverable::Completion, run_input::TEAM_NOTICE_PREFIX};
+use aidash_domain::{
+	Task, TaskStatus, deliverable::Completion, federation::execution::node_handoff::ConfirmedInput,
+	run_input::TEAM_NOTICE_PREFIX,
+};
 use reinhardt::{db::backends::TransactionExecutor, query::LockType};
 
 pub(crate) async fn held_work_revision(
@@ -51,9 +54,9 @@ pub(crate) enum End {
 }
 
 pub(crate) struct LockedCard {
-	card: Uuid,
+	pub(super) card: Uuid,
 	tenant: String,
-	team: Saved,
+	pub(super) team: Saved,
 }
 
 /// Team tools and stops lock the Card before member Tasks and Runs. A
@@ -154,7 +157,11 @@ pub(crate) async fn ended(
 			card,
 			conductor,
 			&holder,
-			completion.message_id,
+			ConfirmedInput {
+				thread: task.thread_id,
+				message: completion.message_id,
+				attachments: Vec::new(),
+			},
 		)
 		.await?
 	{
@@ -212,6 +219,33 @@ pub(crate) async fn ended(
 	team.runtime.orphaned_by = Some(task.id);
 	let stop = format!("{holder} ended while holding work. See Task {}.", task.id);
 	stops::stop_locked(tx, store, &tenant, card, conductor, &mut team, &stop).await?;
+	// A Node may have been dispatched after the Conductor began waiting.
+	// Its Task is then absent from the wait's original list of Tasks.
+	if team.runtime.node_tasks.contains_key(&task.id) {
+		let receiver = RunInput::locked_run(&mut **tx, conductor).await?;
+		if !closing(&receiver)
+			&& (!receiver.is_local(store.deployment.as_str())
+				|| !goals::task(&mut **tx, receiver.task_id, false)
+					.await?
+					.status
+					.is_terminal())
+		{
+			let thread = if receiver.is_local(store.deployment.as_str()) {
+				receiver.thread_id
+			} else {
+				card
+			};
+			work_queues::deliver_notice_in(
+				store,
+				tx,
+				thread,
+				conductor,
+				&stop,
+				format!("{TEAM_NOTICE_PREFIX}orphaned:{}", task.id),
+			)
+			.await?;
+		}
+	}
 	Ok(End::Orphaned(reason))
 }
 
@@ -222,8 +256,9 @@ async fn host_return(
 	card: Uuid,
 	conductor: Uuid,
 	holder: &str,
-	message: Uuid,
+	input: ConfirmedInput,
 ) -> Result<bool> {
+	let message = input.message;
 	let reference = json!({"returned_by":"host","completion_message_id":message,
 		"notice":"Ended without work_return; the host returned its last message."})
 	.to_string();
@@ -302,7 +337,10 @@ async fn host_return(
 		};
 		let savepoint = "host_return";
 		tx.savepoint(savepoint).await?;
-		let dispatch = Box::pin(dispatch(store, tx, team, card, sender, notice, &key)).await;
+		let dispatch = Box::pin(dispatch(
+			store, tx, team, card, sender, notice, &key, &input,
+		))
+		.await;
 		if dispatch.is_err() {
 			tx.rollback_to_savepoint(savepoint).await?;
 		}
@@ -324,6 +362,7 @@ async fn host_return(
 
 /// Use normal team delivery for pending generation, buffered answers and
 /// Node handoffs. Borrow the transaction so delivery commits with its source.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch(
 	store: &Store,
 	tx: &mut native::Transaction,
@@ -332,6 +371,7 @@ async fn dispatch(
 	sender: Uuid,
 	notice: topology::team::Notice,
 	key: &str,
+	input: &ConfirmedInput,
 ) -> Result<bool> {
 	let Some(bound) = store.in_process.get() else {
 		return Ok(false);
@@ -362,7 +402,7 @@ async fn dispatch(
 		let root = crate::apps::workspaces::repositories::conducted::latest_root(&mut access, card)
 			.await?
 			.ok_or(Error::Forbidden)?;
-		teams::deliver(
+		let handoffs = teams::deliver(
 			&mut access,
 			&bound.federation(store.clone()),
 			team,
@@ -371,9 +411,15 @@ async fn dispatch(
 			key,
 			vec![notice],
 			None,
-			&[],
+			std::slice::from_ref(input),
 		)
 		.await?;
+		for handoff in handoffs {
+			let dispatch: node_returns::Dispatch = serde_json::from_value(handoff)?;
+			team.runtime
+				.host_dispatches
+				.insert(dispatch.task_id, node_returns::Pending::new(dispatch));
+		}
 		Ok(())
 	}
 	.await;

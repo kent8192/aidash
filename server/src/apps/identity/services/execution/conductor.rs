@@ -1,5 +1,7 @@
 //! Conductor tools execute under the requester's live lease. The Root Task row
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
+#[path = "conductor/node_returns.rs"]
+pub(crate) mod node_returns;
 #[path = "conductor/nodes.rs"]
 mod nodes;
 #[path = "conductor/participants.rs"]
@@ -732,7 +734,8 @@ impl WorkerAuthority {
 			invoke(&mut access, f, local, op, input, key).await
 		};
 		let mut output = access.finish(result).await?;
-		let dispatches: Vec<Value> = serde_json::from_value(
+		drop(lease);
+		let dispatches: Vec<node_returns::Dispatch> = serde_json::from_value(
 			output
 				.as_object_mut()
 				.and_then(|o| o.remove("dispatch"))
@@ -740,60 +743,22 @@ impl WorkerAuthority {
 		)?;
 		let mut failed_dispatches = Vec::new();
 		for dispatch in dispatches {
-			let node = dispatch["node"].as_str().ok_or(Error::Forbidden)?;
-			let model = serde_json::from_value(dispatch["model"].clone())?;
-			let child = serde_json::from_value(dispatch["task_id"].clone())?;
-			if run.is_local(f.config.deployment.as_str()) {
-				drop(lease);
-				let delegated = self
-					.delegate_selected(f, run, child, node, &nodes::executor(), Some(&model))
-					.await;
-				match delegated {
-					Err(
-						error @ (Error::NodeUnreachable { .. } | Error::RemoteExecutionRefused(_)),
-					) if op == "task_plan_apply" => {
-						let unknown = matches!(
-							&error,
-							Error::NodeUnreachable {
-								after_effect: true,
-								..
-							}
-						);
-						failed_dispatches.push(json!({
-							"task_id":child,"node":node,"message":error.to_string(),"effects_unknown":unknown
-						}));
-					}
-					other => {
-						other?;
-					}
+			match self.delegate_node(f, run, &dispatch).await {
+				Err(error @ (Error::NodeUnreachable { .. } | Error::RemoteExecutionRefused(_)))
+					if op == "task_plan_apply" =>
+				{
+					let unknown = matches!(
+						&error,
+						Error::NodeUnreachable {
+							after_effect: true,
+							..
+						}
+					);
+					failed_dispatches.push(json!({
+						"task_id":dispatch.task_id,"node":dispatch.node,"message":error.to_string(),"effects_unknown":unknown
+					}));
 				}
-				lease = self.access.write().await;
-			} else {
-				let repository = crate::apps::identity::repositories::home_execution::Repository {
-					runtime: f.clone(),
-					actor: Some(crate::authorization::identity::Actor::Subject(
-						lease.identity.clone(),
-					)),
-					worker: None,
-					chain: Some(lease.subjects.clone()),
-				};
-				lease.suspend().await?;
-				let result = aidash_application::authorization::home::delegate_with_model(
-					&repository,
-					child,
-					node,
-					&nodes::executor(),
-					true,
-					Some(&model),
-				)
-				.await;
-				let (fresh, _) =
-					crate::authorization::peer::admission::worker_lease(f, &run.metadata())
-						.await
-						.map_err(super::authority_gone_after_effect)?
-						.ok_or(Error::Forbidden)?;
-				*lease = fresh;
-				result?;
+				other => other?,
 			}
 		}
 		if !failed_dispatches.is_empty() {
@@ -804,6 +769,48 @@ impl WorkerAuthority {
 			}
 		}
 		Ok(output)
+	}
+	async fn delegate_node(
+		&self,
+		f: &Federation,
+		run: &Run,
+		dispatch: &node_returns::Dispatch,
+	) -> Result<()> {
+		let child = dispatch.task_id;
+		let node = dispatch.node.as_str();
+		let model = &dispatch.model;
+		if run.is_local(f.config.deployment.as_str()) {
+			self.delegate_selected(f, run, child, node, &nodes::executor(), Some(model))
+				.await?;
+		} else {
+			let mut lease = self.access.write().await;
+			let repository = crate::apps::identity::repositories::home_execution::Repository {
+				runtime: f.clone(),
+				actor: Some(crate::authorization::identity::Actor::Subject(
+					lease.identity.clone(),
+				)),
+				worker: None,
+				chain: Some(lease.subjects.clone()),
+			};
+			lease.suspend().await?;
+			let result = aidash_application::authorization::home::delegate_with_model(
+				&repository,
+				child,
+				node,
+				&nodes::executor(),
+				true,
+				Some(model),
+			)
+			.await;
+			let (fresh, _) =
+				crate::authorization::peer::admission::worker_lease(f, &run.metadata())
+					.await
+					.map_err(super::authority_gone_after_effect)?
+					.ok_or(Error::Forbidden)?;
+			*lease = fresh;
+			result?;
+		}
+		Ok(())
 	}
 }
 

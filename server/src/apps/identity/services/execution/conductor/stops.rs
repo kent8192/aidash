@@ -57,6 +57,7 @@ pub(super) async fn stop_locked(
 			.filter(|id| Some(*id) != team.runtime.orphaned_by),
 	)
 	.await?;
+	team.runtime.host_dispatches.clear();
 	team.runtime.stopped = Some(reason.into());
 	teams::persist_in(&mut **tx, thread, team).await?;
 	let items = work_queues::close_queues(&mut **tx, thread, reason).await?;

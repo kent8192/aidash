@@ -59,6 +59,7 @@ impl GenerationProvisioning for NativeProvisioning {
 		crate::apps::execution::repositories::node_cancellations::reconcile(&self.runtime).await?;
 		crate::authorization::execution::conductor::plan::node_stops::reconcile(&self.runtime)
 			.await?;
+		crate::authorization::execution::conductor::node_returns::reconcile(&self.runtime).await?;
 		crate::generation::remote::dispatch::reconcile(&self.runtime)
 			.await
 			.map(|_| ())

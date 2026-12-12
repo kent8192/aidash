@@ -1352,6 +1352,9 @@ pub(crate) async fn dispatch_pending_for_thread(
 	let (Some(root_thread_id), Some(creator_run_id)) = (card_thread, subnode_creator) else {
 		return Ok(());
 	};
+	if let Err(error) = super::node_returns::dispatch_due(f, scope, root_thread_id).await {
+		tracing::warn!(%root_thread_id, %error, "Host Return awaits Node dispatch recovery");
+	}
 	card_pass(f, scope, root_thread_id, creator_run_id, false).await
 }
 

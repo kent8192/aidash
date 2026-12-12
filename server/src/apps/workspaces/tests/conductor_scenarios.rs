@@ -1434,10 +1434,11 @@ async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
 }
 
 #[rstest::rstest]
-#[case::conductor(false, false, false)]
-#[case::team_member(true, false, false)]
-#[case::planned_node(false, true, false)]
-#[case::planned_node_with_input(false, true, true)]
+#[case::conductor(false, false, false, false)]
+#[case::team_member(true, false, false, false)]
+#[case::planned_node(false, true, false, false)]
+#[case::planned_node_with_input(false, true, true, false)]
+#[case::host_return_to_node(false, true, false, true)]
 #[tokio::test]
 async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	#[future(awt)]
@@ -1450,6 +1451,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	#[case] by_member: bool,
 	#[case] planned: bool,
 	#[case] with_input: bool,
+	#[case] host_return: bool,
 ) {
 	use aidash_domain::tool::conductor;
 	let (a, _, _) = home.runtime.parts();
@@ -1471,6 +1473,15 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		team["entry_points"] = json!(["worker"]);
 		team["exit_points"] = json!(["worker"]);
 	}
+	if host_return {
+		team["participants"]
+			.as_array_mut()
+			.unwrap()
+			.push(document()["participants"][0].clone());
+		team["shape"] = json!({"chain":["worker","auditor"],"why":"Pass the selected evidence to the auditor."});
+		team["threads"] = json!([{"id":"audit","participants":["worker","auditor"],"writers":["worker","auditor"],"ask":[],"pass":[["worker","auditor"]],"why":"Pass evidence."}]);
+		team["entry_points"] = json!(["worker"]);
+	}
 	let mut script = vec![call("goal_propose", json!({"goal":goal}))];
 	if with_input {
 		let local = json!({"revision":0,"operations":[{"operation":"append","task":{
@@ -1482,9 +1493,14 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			json!({"document":local.to_string()}),
 		));
 	} else if planned {
+		let deliverable = if host_return {
+			"The unshared receipt version records 900 yen."
+		} else {
+			"Check the twelve receipts."
+		};
 		let change = json!({
 			"revision":0,"operations":[{"operation":"append","task":{
-				"id":"audit","deliverable":"Check the twelve receipts.","completion_criteria":"Report discrepancies with evidence.",
+				"id":"audit","deliverable":deliverable,"completion_criteria":"Report discrepancies with evidence.",
 				"topology":team
 			}}]
 		});
@@ -1523,6 +1539,19 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			"The signed receipt version records 120 yen.",
 			Some("signed receipt"),
 		);
+	}
+
+	if host_return {
+		scenario.respond_with(|request| {
+			request["tools"]
+				.as_array()
+				.is_some_and(|tools| {
+					tools
+						.iter()
+						.any(|tool| tool["function"]["name"] == "work_return")
+				})
+				.then(|| say("The signed receipt version records 120 yen."))
+		});
 	}
 
 	// The receiving Conductor needs its own scripted queue: the two Nodes'
@@ -1629,7 +1658,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	)
 	.await;
 	assert_eq!(status, 200, "{accepted}");
-	let pinned = if with_input {
+	if with_input || host_return {
 		let credentials = common::issued_credential(&a.store, "acme", "alice").await;
 		let (status, mapping) = common::set_peer_mapping(
 			&a,
@@ -1642,6 +1671,8 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		)
 		.await;
 		assert_eq!(status, 200, "{mapping}");
+	}
+	let pinned = if with_input {
 		let worker = Harness {
 			federation: a.clone(),
 		};
@@ -1791,6 +1822,37 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	)
 	.await;
 	assert!(matches!(status, 401 | 403 | 404), "{denied}");
+	let pinned = if host_return {
+		let handed = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+		let reference: Value = serde_json::from_str(&handed.description).unwrap();
+		assert_eq!(reference["returned_by"], "host");
+		let selected = &reference["completion_message_id"];
+		let worker = a
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|r| r.agent_id == "research")
+			.unwrap();
+		let unshared: Uuid = aidash_server::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from("messages")
+				.and_where(Expr::col("thread_id").eq(Expr::value(worker.thread_id)))
+				.and_where(
+					Expr::col("content").like("%The unshared receipt version records 900 yen.%"),
+				)
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(a.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+		Some((selected.clone(), unshared))
+	} else {
+		pinned
+	};
 	if let Some((selected, unshared)) = pinned {
 		receiver_responses.lock().unwrap().extend([
 			call("thread_read", json!({"kind":"message","id":selected})),
