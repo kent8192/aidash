@@ -1331,7 +1331,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 		.unwrap();
 
 	let child_msg = MessageRecord::append_completion(
-		&mut **tx,
+		&mut *tx,
 		&child_1,
 		"reader",
 		"p1-done",
@@ -1351,7 +1351,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 	.await
 	.unwrap();
 	let rev_msg_1 = MessageRecord::append_completion(
-		&mut **tx,
+		&mut *tx,
 		&reviewer_1,
 		"reviewer",
 		"rev-1-fail",
@@ -1371,7 +1371,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 	.await
 	.unwrap();
 	let rev_msg_2 = MessageRecord::append_completion(
-		&mut **tx,
+		&mut *tx,
 		&reviewer_2,
 		"reviewer",
 		"rev-2-fail",
@@ -1519,7 +1519,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 			.order_by(Alias::new("sequence"), Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_all(&mut **tx)
+	.fetch_all(&mut *tx)
 	.await
 	.unwrap();
 	assert_eq!(stored_events.len(), 1);

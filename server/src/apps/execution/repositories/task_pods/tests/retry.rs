@@ -397,11 +397,12 @@ async fn released_item_participant_retry_recovers_predecessor_tree_and_inherited
 		.unwrap();
 	assert!(!hand_over(&mut tx, first.id, second.id).await.unwrap());
 
+	let ancestor_id = lower.id;
 	let (ancestor, version, restored_inherited, notice) =
 		fold::child_base(&f.store, &mut tx, "acme", space, second.id, lower)
 			.await
 			.unwrap();
-	assert_eq!(ancestor, lower.id);
+	assert_eq!(ancestor, ancestor_id);
 	assert_eq!(
 		restored_inherited.as_ref().map(|v| v.id),
 		Some(inherited.id)

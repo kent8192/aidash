@@ -6020,12 +6020,12 @@ mod tests {
 	#[test]
 	fn fold_conflict_detection_covers_child_task_conflicts_and_revision_pinning() {
 		let conflict_completion = Completion {
-			task_id: Uuid::new_v4(),
-			idempotency_key: "k".into(),
+			attachments: vec![],
+			deliverable: Default::default(),
 			text: "Child Task 123 Fold conflicts:\n- src/lib.rs".into(),
 			message_id: Uuid::new_v4(),
 			verdict: Some(judgment(Verdict::Met, "ok")),
-			outcome: Some(TaskOutcome::Did),
+			outcome: Some(TaskOutcome::Done),
 			outcome_reason: None,
 			harness_failure: None,
 		};
