@@ -1998,8 +1998,20 @@ impl Store {
 		let task = self
 			.transition_item_task_in(tx, id, revision, owner, next)
 			.await?;
-		if next == TaskStatus::Cancelled
-			&& super::work_queue_signals::queue_item_root(tx, id)
+		self.propagate_item_cancellation(tx, &task).await?;
+		Ok(task)
+	}
+
+	// Worker cleanup and remote message reconciliation write Task status
+	// directly under their own fences. All three paths must close the same
+	// Item before committing the cancellation.
+	async fn propagate_item_cancellation(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		task: &Task,
+	) -> Result<()> {
+		if task.status == TaskStatus::Cancelled
+			&& super::work_queue_signals::queue_item_root(tx, task.id)
 				.await?
 				.is_some()
 		{
@@ -2012,7 +2024,7 @@ impl Store {
 			)
 			.await?;
 		}
-		Ok(task)
+		Ok(())
 	}
 
 	/// The queue controller already owns the Card state when it transitions
@@ -4084,6 +4096,7 @@ impl Store {
 				};
 				self.event(&mut tx, Some(run.thread_id), "task.updated", json!(task))
 					.await?;
+				self.propagate_item_cancellation(&mut tx, &task).await?;
 			}
 			phase
 		} else {
@@ -5456,6 +5469,7 @@ impl Store {
 		super::task_pods::stint::park_pending(tx, &updated).await?;
 		self.event(tx, Some(updated.thread_id), "task.updated", json!(updated))
 			.await?;
+		self.propagate_item_cancellation(tx, &updated).await?;
 		Ok(updated)
 	}
 	pub(crate) async fn run_message_delivery_in(
