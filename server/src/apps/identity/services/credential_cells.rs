@@ -275,8 +275,7 @@ impl<'a> Routes<'a> {
 			return Ok(None);
 		}
 		let tenant = snapshot.bundle.tenant.as_str();
-		let key = || Expr::col("id").eq(Expr::value(id));
-		if let Some(name) = subject(home, tenant, key()).await? {
+		if let Some(name) = subject(home, tenant, Expr::col("id").eq(Expr::value(id))).await? {
 			let Some((node, owner)) = placement(&self.layout, snapshot, &name)? else {
 				return Ok(None);
 			};
@@ -286,25 +285,43 @@ impl<'a> Routes<'a> {
 			}
 			return Ok(Some((node, owner)));
 		}
-		// Credentials created after cutover have no row at home.
+		// Credentials created after cutover have no row at home. A failure
+		// elsewhere in the Tenant must not delay revocation on a live owner.
+		let mut searches = futures_util::stream::FuturesUnordered::new();
 		for cell in candidates(&self.layout) {
 			if cell == self.layout.home {
 				continue;
 			}
-			let runtime = self.directory.in_cell(cell).await?;
-			let name = runtime
-				.store
-				.control_pool
-				.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
-					subject(tx, tenant, key()).await
-				})
-				.await?;
-			if let Some(name) = name
-				&& let Some((node, owner)) = placement(&self.layout, snapshot, &name)?
-				&& owner.cell == cell
-			{
-				return Ok(Some((node, owner)));
+			searches.push(async move {
+				let runtime = self.directory.in_cell(cell).await?;
+				let name = runtime
+					.store
+					.control_pool
+					.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+						subject(tx, tenant, Expr::col("id").eq(Expr::value(id))).await
+					})
+					.await?;
+				Ok::<_, Error>((cell, name))
+			});
+		}
+		let mut unavailable = false;
+		while let Some(result) = searches.next().await {
+			match result {
+				Ok((cell, Some(name))) => {
+					if let Some((node, owner)) = placement(&self.layout, snapshot, &name)?
+						&& owner.cell == cell
+					{
+						return Ok(Some((node, owner)));
+					}
+				}
+				Ok((_, None)) => {}
+				Err(_) => unavailable = true,
 			}
+		}
+		if unavailable {
+			return Err(Error::Unavailable(
+				"Credential placement could not be confirmed".into(),
+			));
 		}
 		Ok(None)
 	}

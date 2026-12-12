@@ -1836,6 +1836,23 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		1
 	);
 	tx.commit().await.unwrap();
+	// This unrelated Cell has no configured endpoint and sorts before
+	// "second". The owner of the destination-only credential is still live.
+	let unrelated = Query::insert()
+		.into_table("node_names")
+		.columns(["name", "tenant", "created_at", "cell"])
+		.values_panic([
+			Expr::value(aidash_domain::nodes::NodeName::derived("unavailable").to_string()),
+			Expr::value("acme"),
+			Expr::value(chrono::Utc::now()),
+			Expr::value("offline"),
+		])
+		.to_string(PostgresQueryBuilder);
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&source_pool)
+		.await
+		.unwrap();
+	sqlx::query(&unrelated).execute(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
 	moved_channel::revoke(&admin, issued).await;
 	assert_eq!(history(&token).send().await.unwrap().status().as_u16(), 401);
 	// Return to the retired home, then replay both the current and stale requests.
