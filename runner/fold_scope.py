@@ -8,6 +8,7 @@ overlay layer: the `/work` root, `/work/threads` and `/work/duties`. Names there
 are checked without scanning any tree. Ignore rules live in the Thread folder
 only, so they never apply at these places.
 """
+from contextlib import contextmanager, suppress
 import json
 import os
 import re
@@ -19,6 +20,15 @@ IN_SCOPE_ROOT = frozenset({'threads', 'duties', 'shared', '.aidash'})
 MAX_LINES = 10
 MAX_NAMES = 4096
 _CONTROL = re.compile(r'[\x00-\x1f\x7f]')
+
+
+@contextmanager
+def _directory(name, parent=None):
+    fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def _names(directory):
@@ -44,10 +54,13 @@ def _names(directory):
 
 def listing(upper):
     """Pod side: the three places of the Task's own layer, names only."""
-    work = os.path.join(upper, 'work')
-    return {'root': _names(work),
-            'threads': _names(os.path.join(work, 'threads')),
-            'duties': _names(os.path.join(work, 'duties'))}
+    found = {'root': [], 'threads': [], 'duties': []}
+    with suppress(OSError), _directory(upper) as root, _directory('work', root) as work:
+        found['root'] = _names(work)
+        for name in ('threads', 'duties'):
+            with suppress(OSError), _directory(name, work) as child:
+                found[name] = _names(child)
+    return found
 
 
 def own_directory(cwd):
