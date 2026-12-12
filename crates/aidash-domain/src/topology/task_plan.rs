@@ -424,6 +424,15 @@ pub fn decode(input: &str) -> Result<TaskPlan, Violation> {
 /// Check containment and dependencies independently. Containment determines
 /// when a parent finishes. An output can be confirmed while its producer runs.
 pub fn validate(plan: &TaskPlan) -> Vec<Violation> {
+	validate_graph(plan, false)
+}
+
+/// The Playbook host must also start a parent before appending its children.
+pub(crate) fn validate_playbook(plan: &TaskPlan) -> Vec<Violation> {
+	validate_graph(plan, true)
+}
+
+fn validate_graph(plan: &TaskPlan, parent_before_child: bool) -> Vec<Violation> {
 	let mut violations = Vec::new();
 	let mut by_id = BTreeMap::new();
 	for (index, task) in plan.tasks.iter().enumerate() {
@@ -558,6 +567,19 @@ pub fn validate(plan: &TaskPlan) -> Vec<Violation> {
 				code,
 				format!("/tasks/{}", cycle[0]),
 				format!("{relation} form a cycle: {path}."),
+			));
+		}
+	}
+	if parent_before_child && violations.is_empty() {
+		for (edges, deps) in parents.iter_mut().zip(waits) {
+			edges.extend(deps);
+		}
+		if let Some(cycle) = find_cycle(&parents) {
+			violations.push(Violation::new(
+				Rule::Cycles,
+				"task_start_cycle",
+				format!("/tasks/{}", cycle[0]),
+				"A Task cannot start because its parents and required results form a cycle.",
 			));
 		}
 	}

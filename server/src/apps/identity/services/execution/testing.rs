@@ -94,20 +94,25 @@ pub async fn start_conducted_handoff(
 		)
 		.await
 		.map_err(|error| Error::Invalid(format!("goal: {error:?}")))?;
-		let document = conductor::approved_document(&mut access, reference).await?;
-		let handoff = conductor::handoff_document(
-			&mut access,
-			f,
-			&run,
-			&task,
-			&document,
-			conductor::Handoff::Work {
-				goal,
-				seat_instructions: Default::default(),
-			},
-			&format!("test-handoff:{}", thread.id),
-		)
-		.await
+		let book = conductor::validated_playbook(&mut access, &f.store, reference).await?;
+		let key = format!("test-handoff:{}", thread.id);
+		let handoff = if let Some(document) = book.single_topology() {
+			conductor::handoff_document(
+				&mut access,
+				f,
+				&run,
+				&task,
+				&document,
+				conductor::Handoff::Work {
+					goal,
+					seat_instructions: book.seat_instructions(&book.tasks[0].id),
+				},
+				&key,
+			)
+			.await
+		} else {
+			conductor::plan::commit_playbook_tasks(&mut access, f, &run, &key).await
+		}
 		.map_err(|error| Error::Invalid(format!("handoff: {error:?}")))?;
 		// Every Topology runs as a team (#1384), so the hand-over names the
 		// member Tasks the Conductor waits on.

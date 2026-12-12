@@ -184,7 +184,7 @@ pub(super) fn teams(playbook: &Playbook, out: &mut Vec<Violation>) {
 	}
 }
 
-/// Task IDs, parents, producers and the two cycles, checked by the existing
+/// Task IDs, parents, producers and start order, checked by the existing
 /// Task Plan validation. It reads the placeholder team, which is the same team
 /// the apply path will see; only the exact dependency version differs, and a
 /// Playbook never states one.
@@ -192,7 +192,7 @@ pub(super) fn graph(playbook: &Playbook, out: &mut Vec<Violation>) {
 	let plan = task_plan::TaskPlan {
 		tasks: playbook.tasks.iter().map(planned).collect(),
 	};
-	for violation in task_plan::validate(&plan) {
+	for violation in task_plan::validate_playbook(&plan) {
 		out.push(under_index(violation, &playbook.tasks));
 	}
 }

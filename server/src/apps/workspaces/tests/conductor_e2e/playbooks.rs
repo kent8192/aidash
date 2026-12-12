@@ -1160,10 +1160,7 @@ async fn a_pinned_conductor_resumes_with_a_migrated_playbook(
 	let result = super::root_tool_result(&run, "topology_search").unwrap();
 	assert_eq!(result["topologies"][0]["id"], "report-team", "{result}");
 	let card = scenario.card().await;
-	assert_eq!(
-		card["task_plan"]["playbooks"]["use"], "as_written",
-		"{card}"
-	);
+	assert_eq!(card["task_plan"]["playbooks"]["use"], "adapted", "{card}");
 	assert_eq!(card["topology"]["document"]["shape"], document()["shape"]);
 }
 

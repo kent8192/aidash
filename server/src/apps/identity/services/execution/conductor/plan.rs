@@ -1273,7 +1273,9 @@ async fn apply_next_group(
 	let document = input["document"]
 		.as_str()
 		.ok_or_else(|| Error::Invalid("A Task Plan change is required.".into()))?;
-	if document.len() > topology::MAX_DOCUMENT_BYTES {
+	// The host builds the change from a validated Playbook, which has
+	// its own size limit. The smaller tool budget applies to model input.
+	if origin == ApplyOrigin::Conductor && document.len() > topology::MAX_DOCUMENT_BYTES {
 		return Err(Error::Invalid(
 			"The Task Plan change exceeds 256 KiB.".into(),
 		));
@@ -1704,6 +1706,9 @@ pub(crate) async fn commit_playbook_tasks(
 			}
 		}
 		if operations.is_empty() {
+			if state.plan.entries.is_empty() {
+				return Err(Error::Refused("No Task in this Playbook can start.".into()));
+			}
 			break;
 		}
 		let change = Change {

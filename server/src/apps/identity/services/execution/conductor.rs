@@ -567,26 +567,6 @@ pub(crate) async fn agent_document(
 	}))?)
 }
 
-pub(crate) async fn approved_document(
-	access: &mut Access,
-	reference: &EntityRef,
-) -> Result<Topology> {
-	let (_, playbook) = approved_playbook(access, reference).await?;
-	// A Playbook with several Tasks runs as written through the host that
-	// commits each Task; part 2 adds it. Until then only the one-Task form,
-	// which is exactly today's saved-Topology path, is handed over.
-	if let Some(topology) = playbook.single_topology() {
-		return Ok(topology);
-	}
-	match playbook.task_plan() {
-		Err(violations) => Err(Error::InvalidDocument(violations)),
-		Ok(_) => Err(Error::Invalid(
-			"Use as written needs a Playbook with exactly one Task, without a parent or dependencies. A Playbook with several Tasks cannot be used as written yet."
-				.into(),
-		)),
-	}
-}
-
 pub(crate) const FIXED_CONFIGURATOR: &str = "tenant_configurator";
 
 pub(crate) async fn install_configurator(
@@ -1047,7 +1027,12 @@ async fn invoke(
 	if op == "topology_check" && input["task_plan"] == true {
 		return check_task_plan(access, f, run, input["document"].as_str().unwrap_or("")).await;
 	}
-	if op == "playbook_search" {
+	use aidash_domain::tool::conductor::{TASK_PLAN_VERSION, TOPOLOGY_VERSION};
+	let legacy = matches!(
+		run.agent_version.as_str(),
+		TOPOLOGY_VERSION | TASK_PLAN_VERSION
+	);
+	if op == "playbook_search" || (legacy && op == "topology_search") {
 		let query = input["query"]
 			.as_str()
 			.ok_or_else(|| Error::Invalid("A search query is required.".into()))?;
@@ -1070,21 +1055,34 @@ async fn invoke(
 				Err(Error::Invalid(_) | Error::InvalidDocument(_)) => continue,
 				Err(error) => return Err(error),
 			};
-			results.push(json!({
+			if op == "topology_search" {
+				let Some(team) = playbook.single_topology() else {
+					continue;
+				};
+				results.push(
+					json!({"id":entry.id,"version":entry.version,"name":entry.name,
+ "description":entry.description,"why_entry_exit":team.why_entry_exit}),
+				);
+			} else {
+				results.push(json!({
 				"id": entry.id,
-				"version": entry.version,
-				"name": entry.name,
-				"description": entry.config["description"],
-				"inputs": playbook.inputs,
-				"tasks": playbook.tasks.iter().map(|task| json!({
-					"id": task.id,
-					"deliverable": task.deliverable
-				})).collect::<Vec<_>>(),
-				"open_seats": playbook.open_seats().len(),
-			}));
+							"version": entry.version,
+							"name": entry.name,
+							"description": entry.config["description"],
+							"inputs": playbook.inputs,
+							"tasks": playbook.tasks.iter().map(|task| json!({
+								"id": task.id,
+								"deliverable": task.deliverable
+							})).collect::<Vec<_>>(),
+							"open_seats": playbook.open_seats().len(),
+						}));
+			}
 			if results.len() == 5 {
 				break;
 			}
+		}
+		if op == "topology_search" {
+			return Ok(json!({"topologies":results,"total":results.len()}));
 		}
 		return Ok(json!({"playbooks":results}));
 	}
@@ -1105,7 +1103,7 @@ async fn invoke(
 		}));
 	}
 	let picked = choice(access, run.thread_id).await?;
-	let selected = picked.as_written().cloned();
+	let mut selected = picked.as_written().cloned();
 	if matches!(picked, PlaybookChoice::Configurator) && op == "topology_apply" {
 		return Err(Error::Refused(
 			"The Tenant Configurator has a fixed Topology.".into(),
@@ -1115,10 +1113,38 @@ async fn invoke(
 		let goal = input["goal"]
 			.as_str()
 			.ok_or_else(|| Error::Invalid("A Goal is required".into()))?;
-		let chosen: Vec<EntityRef> = match input.get("playbooks") {
-			None | Some(Value::Null) => Vec::new(),
-			Some(value) => serde_json::from_value(value.clone())
-				.map_err(|_| Error::Invalid("playbooks must be a list of references".into()))?,
+		// Pinned Conductors chose and handed off one team in a single call.
+		// A Conductor choice still counts as adapted, so it may later revise that team.
+		let chosen: Vec<EntityRef> = if legacy {
+			if let Some(value) = input.get("saved_topology").filter(|v| !v.is_null()) {
+				let reference: EntityRef = serde_json::from_value(value.clone())?;
+				if selected.as_ref() != Some(&reference) {
+					if !matches!(picked, PlaybookChoice::None) {
+						return Err(Error::Refused(
+							"The requester already chose this Thread's Playbooks.".into(),
+						));
+					}
+					if validated_playbook(access, &f.store, &reference)
+						.await?
+						.single_topology()
+						.is_none()
+					{
+						return Err(Error::Refused(
+							"A saved team must describe a single Topology.".into(),
+						));
+					}
+					selected = Some(reference.clone());
+				}
+				vec![reference]
+			} else {
+				Vec::new()
+			}
+		} else {
+			match input.get("playbooks") {
+				None | Some(Value::Null) => Vec::new(),
+				Some(value) => serde_json::from_value(value.clone())
+					.map_err(|_| Error::Invalid("playbooks must be a list of references".into()))?,
+			}
 		};
 		if chosen.len() > aidash_domain::threads::playbooks::MAX_ITEMS {
 			return Err(Error::Invalid(
