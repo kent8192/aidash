@@ -86,7 +86,7 @@ impl SendHold {
 fn send(change: &Change) -> Option<(&str, &'static str, &str, Option<String>)> {
 	Some(match change {
 		Change::Routed(Route::Asked { from, text, .. }) => (from, "ask", text, None),
-		Change::Routed(Route::Passed { from, text }) => (from, "pass", text, None),
+		Change::Routed(Route::Passed { from, text, .. }) => (from, "pass", text, None),
 		Change::Routed(Route::Answered { from, text, .. }) => (from, "answer", text, None),
 		Change::Routed(Route::NoteRead {
 			participant,
@@ -136,17 +136,32 @@ impl State {
 			return Err(Refusal::PersonRequired);
 		}
 		let send = send(&event.change);
-		let from = send
-			.as_ref()
-			.map(|(participant, ..)| *participant)
-			.or(match &event.change {
-				Change::Enqueued { waiter, .. } => waiter.as_deref(),
-				_ => None,
-			});
+		let from = match &event.change {
+			Change::Enqueued { waiter, .. } => waiter.as_deref(),
+			Change::QueuePassRecorded { queue, item, .. } => {
+				Some(self.queue_item(queue, item)?.entry.as_str())
+			}
+			_ => send.as_ref().map(|(participant, ..)| *participant),
+		};
 		if from.is_some_and(|id| self.send_holds.contains_key(id)) {
 			return Err(Refusal::SendHeld);
 		}
 		let notices = self.transition(&event.change, event.at)?;
+		// A queued pass reaches its recipients only after a successful verdict.
+		// Compare the submitted text, excluding the generated manifest.
+		let delivered = if let Change::QueueDelivered { queue, item, .. } = &event.change {
+			let row = self.queue_item(queue, item)?;
+			row.pass
+				.as_ref()
+				.filter(|_| row.status == QueueItemStatus::Completed)
+				.map(|pass| (row.entry.clone(), pass.content.clone()))
+		} else {
+			None
+		};
+		let send = delivered
+			.as_ref()
+			.map(|(entry, text)| (entry.as_str(), "pass", text.as_str(), None))
+			.or(send);
 		let reasons = if let Some((participant, kind, text, target)) = send {
 			let recipients = if notices.is_empty() {
 				target.into_iter().collect()

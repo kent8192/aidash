@@ -7,23 +7,26 @@ import { TopologyFrame } from "./picture";
 import { TaskPlanGraph } from "./task-plan";
 import type { Topology } from "./document";
 function changedElements(before?: Topology, after?: Topology) {
-  const old = new Map(
-    [...(before?.participants ?? []), ...(before?.threads ?? [])].map((el) => [
-      el.id,
-      el,
-    ]),
-  );
-  const elements = [...(after?.participants ?? []), ...(after?.threads ?? [])];
-  const ids = elements
-    .filter((el) => JSON.stringify(old.get(el.id)) !== JSON.stringify(el))
-    .map((el) => el.id);
-  if (JSON.stringify(before?.shape) !== JSON.stringify(after?.shape))
-    ids.push("shape");
-  if (
-    JSON.stringify(before?.load_balancing ?? []) !==
-    JSON.stringify(after?.load_balancing ?? [])
-  )
-    ids.push("load_balancing");
+  function elements(doc?: Topology) {
+    return new Map<string, unknown>([
+      ...(doc?.participants ?? []).map(
+        (member) => [`participant/${member.id}`, member] as const,
+      ),
+      ...(doc?.threads ?? []).map(
+        (thread) => [`thread/${thread.id}`, thread] as const,
+      ),
+      ...(doc?.load_balancing ?? []).map(
+        (queue) => [`queue/${queue.queue}`, queue] as const,
+      ),
+    ]);
+  }
+  const old = elements(before);
+  const next = elements(after);
+  const ids = [...next]
+    .filter(
+      ([key, value]) => JSON.stringify(old.get(key)) !== JSON.stringify(value),
+    )
+    .map(([key]) => key);
   if (
     JSON.stringify([
       before?.entry_points,
@@ -37,8 +40,7 @@ function changedElements(before?: Topology, after?: Topology) {
     ])
   )
     ids.push("entry_exit");
-  const remaining = new Set(elements.map((el) => el.id));
-  return { ids, removed: [...old.keys()].filter((id) => !remaining.has(id)) };
+  return { ids, removed: [...old.keys()].filter((key) => !next.has(key)) };
 }
 export function ThreadReplay({
   id,
@@ -209,7 +211,7 @@ export function ThreadReplay({
           </strong>
           {changes?.removed.map((id) => (
             <p className="text-destructive" key={id}>
-              {t("topRemoved")} · {id}
+              {t("topRemoved")} · {id.slice(id.indexOf("/") + 1)}
             </p>
           ))}
           {mark.request && <p>{mark.request}</p>}

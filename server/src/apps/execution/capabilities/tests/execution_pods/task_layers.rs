@@ -378,7 +378,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 	common::replace_policy(&p.f.store, "acme", json!(policy)).await;
 	let doc = json!({
 		"participants":[{"id":"worker","agent":"research@1.1.0","why":"standard"}],
-		"shape":{"one":"worker","why":"standard"},"threads":[],
+		"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"
 	});
 	let (status, opened) = p

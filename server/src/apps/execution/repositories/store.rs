@@ -3243,6 +3243,20 @@ impl Store {
 		if stale {
 			return Ok(false);
 		}
+		if run
+			.context
+			.final_completion
+			.as_deref()
+			.is_some_and(|answer| !answer.failed())
+			&& run.is_local(self.deployment.as_str())
+			&& crate::authorization::execution::conductor::work_queues::request_missing_pass(
+				self, &mut tx, run,
+			)
+			.await?
+		{
+			tx.commit().await?;
+			return Ok(false);
+		}
 		current.state.tool_mut()?.finalizing = true;
 		current.state.tool_mut()?.abandoning = run.state.tool()?.abandoning.clone();
 		current.context.final_completion = run.context.final_completion.clone();

@@ -251,19 +251,6 @@ impl Stream {
 			.chain(after.queues.keys())
 			.collect::<std::collections::BTreeSet<_>>()
 		{
-			let entry = |state: &State| {
-				state
-					.topology
-					.as_ref()
-					.and_then(|t| {
-						aidash_domain::topology::team::queued_slots(&t.document)
-							.into_iter()
-							.find(|s| &s.queue == name)
-					})
-					.and_then(|s| s.entries.into_iter().next())
-			};
-			let old_entry = entry(before);
-			let new_entry = entry(after);
 			let old = before.queues.get(name).map(|q| &q.state.items);
 			let new = after.queues.get(name).map(|q| &q.state.items);
 			let keys = old
@@ -274,17 +261,11 @@ impl Stream {
 			for id in keys {
 				let previous = old.and_then(|rows| rows.get(id));
 				let current = new.and_then(|rows| rows.get(id));
-				if previous == current && old_entry == new_entry {
+				if previous == current {
 					continue;
 				}
 				if previous.is_some() {
-					let (sql, values) = Query::delete()
-						.from_table(Alias::new("subnode_journal_items"))
-						.and_where(Expr::col("subnode").eq(Expr::value(self.subnode)))
-						.and_where(Expr::col("queue").eq(name.clone()))
-						.and_where(Expr::col("item").eq(id.clone()))
-						.build(PostgresQueryBuilder);
-					tx.execute(&sql, convert_values(values)).await?;
+					self.remove_item(tx, name, id).await?;
 				}
 				if let Some(item) = current {
 					let record = serde_json::to_value(item)?;
@@ -297,7 +278,7 @@ impl Stream {
 							tx,
 							&JournalItem {
 								child_task: item.child_task_id,
-								participant: new_entry.clone(),
+								participant: Some(item.entry.clone()),
 								subnode: self.subnode,
 								tenant: self.tenant.clone(),
 								node: self.node.clone(),
@@ -313,6 +294,67 @@ impl Stream {
 				}
 			}
 		}
+		// Empty queue names are reserved for pending Node deliveries. Include
+		// them in the dispatcher scan even when the last wave has settled.
+		for key in before
+			.pending_nodes
+			.keys()
+			.chain(after.pending_nodes.keys())
+			.collect::<std::collections::BTreeSet<_>>()
+		{
+			let previous = before
+				.pending_nodes
+				.get(key)
+				.map(serde_json::to_value)
+				.transpose()?;
+			let current = after
+				.pending_nodes
+				.get(key)
+				.map(serde_json::to_value)
+				.transpose()?;
+			if previous == current {
+				continue;
+			}
+			if previous.is_some() {
+				self.remove_item(tx, "", key).await?;
+			}
+			if let Some(record) = current {
+				JournalItem::objects()
+					.insert_with_executor(
+						tx,
+						&JournalItem {
+							child_task: None,
+							participant: None,
+							subnode: self.subnode,
+							tenant: self.tenant.clone(),
+							node: self.node.clone(),
+							card: self.card,
+							queue: String::new(),
+							item: key.clone(),
+							status: "pending".into(),
+							record: Json(record),
+						},
+					)
+					.await
+					.map_err(framework)?;
+			}
+		}
+		Ok(())
+	}
+
+	async fn remove_item(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		name: &str,
+		id: &str,
+	) -> Result<()> {
+		let (sql, values) = Query::delete()
+			.from_table(Alias::new("subnode_journal_items"))
+			.and_where(Expr::col("subnode").eq(Expr::value(self.subnode)))
+			.and_where(Expr::col("queue").eq(name.to_owned()))
+			.and_where(Expr::col("item").eq(id.to_owned()))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
 		Ok(())
 	}
 }

@@ -33,7 +33,8 @@ pub fn install_subjects(
 	for (agent, version) in [
 		(conductor::ID, conductor::VERSION),
 		(conductor::ID, conductor::REGISTRY_VERSION),
-		(conductor::ID, conductor::SIZING_VERSION),
+		(conductor::ID, conductor::WRITTEN_THREADS_VERSION),
+		(conductor::ID, conductor::QUEUE_SIZING_VERSION),
 		(conductor::ID, conductor::INTAKE_VERSION),
 		(conductor::ID, conductor::TOPOLOGY_VERSION),
 	]
@@ -623,7 +624,11 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 	)?);
 	declared.extend(conductor::definitions_for_version(
 		node,
-		conductor::SIZING_VERSION,
+		conductor::WRITTEN_THREADS_VERSION,
+	)?);
+	declared.extend(conductor::definitions_for_version(
+		node,
+		conductor::QUEUE_SIZING_VERSION,
 	)?);
 	declared.extend(conductor::definitions_for_version(
 		node,
@@ -817,7 +822,11 @@ pub async fn seed(
 		)?)
 		.chain(conductor::definitions_for_version(
 			node,
-			conductor::SIZING_VERSION,
+			conductor::WRITTEN_THREADS_VERSION,
+		)?)
+		.chain(conductor::definitions_for_version(
+			node,
+			conductor::QUEUE_SIZING_VERSION,
 		)?)
 		.chain(conductor::definitions_for_version(
 			node,
@@ -972,6 +981,7 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 					| "aidash.task_delegate"
 					| "aidash.memory_mutate"
 					| "aidash.file_read"
+					| "aidash.agent_discover"
 			)) || (reference.version == "1.3.0" && reference.id == "aidash.subnode_task")
 		|| (matches!(
 			reference.id.as_str(),
@@ -986,6 +996,8 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 				| "aidash.duty_update"
 				| "aidash.task_assign"
 				| "aidash.workspace_wait"
+				| "aidash.agent_discover"
+				| "aidash.goal_propose"
 		) && reference.version == "1.1.0")
 		|| (reference.version == "1.0.1"
 			&& matches!(

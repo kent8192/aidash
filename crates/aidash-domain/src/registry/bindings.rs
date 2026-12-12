@@ -449,7 +449,7 @@ impl AgentBindings {
 				"workspace_search" if matches!(mode, 0 | 5) => &["1.0.0", "1.1.0"],
 				"file_read" => &["1.0.0", "1.0.1", "1.1.0", "1.2.0"],
 				"file_search" | "attachment_copy" => &["1.0.0", "1.0.1"],
-				"memory_mutate" => &["1.0.0", "1.1.0", "1.2.0"],
+				"memory_mutate" | "agent_discover" => &["1.0.0", "1.1.0", "1.2.0"],
 				"skill_read" => &["1.0.0"],
 				"thread_read" | "thread_search" | "thread_message" => &["1.0.0"],
 				_ => &[],
@@ -518,6 +518,40 @@ pub struct AgentNormalization {
 	pub bindings: Vec<NormalizedBinding>,
 }
 impl Entry {
+	// Earlier Conductors bound discovery 1.2 through their defaults.
+	// Preserve that pin without changing their published config.
+	fn pin_discovery(
+		&self,
+		bindings: &mut [NormalizedBinding],
+		saved: Option<&AgentNormalization>,
+	) {
+		use crate::tool::conductor;
+		let discovery = |item: &NormalizedBinding| {
+			item.origin == BindingOrigin::Default
+				&& item.binding.target.id == "aidash.agent_discover"
+		};
+		let version = if self.id == conductor::ID {
+			(conductor::supports_version(&self.version)
+				&& !matches!(
+					self.version.as_str(),
+					conductor::VERSION | conductor::REGISTRY_VERSION
+				))
+			.then_some("1.2.0")
+		} else {
+			// Existing Agents retain the published default in their saved
+			// normalization. Every other field is compared below.
+			saved
+				.and_then(|saved| saved.bindings.iter().find(|item| discovery(item)))
+				.map(|item| item.binding.target.version.as_str())
+				.filter(|version| matches!(*version, "1.0.0" | "1.1.0" | "1.2.0"))
+		};
+		if let Some(version) = version
+			&& let Some(item) = bindings.iter_mut().find(|item| discovery(item))
+		{
+			item.binding.target.version = version.into();
+		}
+	}
+
 	pub fn normalize_agent(&mut self, node: &str) -> Result<()> {
 		if self.kind != "agent" {
 			if self.binding_normalization.is_some() {
@@ -528,10 +562,12 @@ impl Entry {
 			return Ok(());
 		}
 		let config: AgentBindings = serde_json::from_value(self.config.clone())?;
+		let mut bindings = config.normalize(node)?;
+		self.pin_discovery(&mut bindings, None);
 		self.binding_normalization = Some(AgentNormalization {
 			schema_version: BINDING_SCHEMA,
 			registry_deployment: node.into(),
-			bindings: config.normalize(node)?,
+			bindings,
 		});
 		Ok(())
 	}
@@ -550,7 +586,10 @@ impl Entry {
 				[false, true].into_iter().any(|previous_scratch_tools| {
 					config
 						.normalize_mode(node, mode, previous_scratch_tools)
-						.is_ok_and(|expected| upgraded(node, expected) == saved_bindings)
+						.is_ok_and(|mut expected| {
+							self.pin_discovery(&mut expected, Some(saved));
+							upgraded(node, expected) == saved_bindings
+						})
 				})
 			};
 			if !(0..4 * HISTORICAL_DEFAULT_SETS).any(matches) {
@@ -560,7 +599,9 @@ impl Entry {
 			}
 			return Ok(saved_bindings);
 		}
-		config.normalize(node)
+		let mut bindings = config.normalize(node)?;
+		self.pin_discovery(&mut bindings, None);
+		Ok(bindings)
 	}
 
 	/// Whether this Agent version pins the builtin Tool that can select Thread Attachments.
@@ -707,7 +748,7 @@ impl QualifiedRef {
 				| "duty_create" | "duty_update" | "goal_propose" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "skill_read" | "work_handoff" => "1.1.0",
+				| "skill_read" | "work_handoff" | "pass" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),

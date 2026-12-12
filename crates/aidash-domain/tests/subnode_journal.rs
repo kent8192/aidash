@@ -14,6 +14,7 @@ fn command(state: &State, change: Change) -> Command {
 	let actor = match &change {
 		Change::Routed(
 			Route::Asked { from, .. }
+			| Route::Passed { from, .. }
 			| Route::Answered { from, .. }
 			| Route::PlanProposed { from, .. },
 		) => Some(from),
@@ -21,7 +22,10 @@ fn command(state: &State, change: Change) -> Command {
 		_ => None,
 	};
 	Command {
-		sender_task: actor.and_then(|id| state.members.get(id)).map(|m| m.task),
+		sender_task: match &change {
+			Change::QueuePassRecorded { task, .. } => Some(*task),
+			_ => actor.and_then(|id| state.members.get(id)).map(|m| m.task),
+		},
 		expected_sequence: state.sequence,
 		cause: state.sequence.checked_sub(1).map(|_| state.sequence),
 		dedup_key: format!("event-{}", state.sequence + 1),
@@ -53,8 +57,9 @@ fn setup_members(count: usize, members: &[&str]) -> (State, Vec<Event>) {
 		.iter()
 		.map(|id| json!({"id":id,"agent":"worker@1.0.0","why":"review"}))
 		.collect::<Vec<_>>();
-	let links = members[1..]
+	let mut links = members[1..]
 		.iter()
+		.filter(|id| **id != "d")
 		.map(|id| {
 			json!({
 				"id":format!("a-{id}"), "participants":["a",id], "writers":["a",id],
@@ -62,19 +67,26 @@ fn setup_members(count: usize, members: &[&str]) -> (State, Vec<Event>) {
 			})
 		})
 		.collect::<Vec<_>>();
-	let mut topology = json!({
-		"participants":agents,
-		"shape":{"star":{"hub":"a","spokes":["b","c",{"queue":"q","body":{"one":"d","why":"review"}}]},"why":"review"},
-		"threads":links, "entry_points":["a"], "exit_points":["a"], "why_entry_exit":"review",
-		"load_balancing":[{"queue":"q","completion_criteria":"reviewed","why":"review"}]
-	});
-	for id in &members[4..] {
-		topology["shape"]["star"]["spokes"]
-			.as_array_mut()
-			.unwrap()
-			.push(json!(id));
+	for (from, to) in [("a", "d"), ("d", "c")] {
+		links.push(json!({
+			"id":format!("{from}-{to}"), "participants":[from, to], "writers":[from,to],
+			"ask":[], "pass":[[from,to]], "why":"review"
+		}));
 	}
-	let doc = topology::parse(&topology.to_string(), &topology::STAGE_THREE).unwrap();
+	let topology = json!({
+		"participants":agents,
+		"threads":links, "entry_points":["a"], "exit_points":["a","c"], "why_entry_exit":"review",
+		"load_balancing":[{"queue":"q","members":["d"],"completion_criteria":"reviewed","why":"review"}]
+	});
+	let (mut state, mut events) = start_team(topology, members);
+	if count != 0 {
+		events.push(accept(&mut state, enqueue(0, count)));
+	}
+	(state, events)
+}
+
+fn start_team(topology: Value, members: &[&str]) -> (State, Vec<Event>) {
+	let doc = topology::parse(&topology.to_string(), &topology::ALL_PARTICIPANTS).unwrap();
 	let mut state = State::default();
 	let mut events = vec![accept(
 		&mut state,
@@ -94,9 +106,6 @@ fn setup_members(count: usize, members: &[&str]) -> (State, Vec<Event>) {
 				task: Uuid::from_u128(10 + idx as u128),
 			},
 		));
-	}
-	if count != 0 {
-		events.push(accept(&mut state, enqueue(0, count)));
 	}
 	(state, events)
 }
@@ -308,6 +317,271 @@ fn admission_and_serialized_replay_use_the_applied_topology() {
 		step(&mut s, Change::TopologyApplied(unresolved)).1,
 		Some(Refusal::UnresolvedVersion)
 	);
+}
+
+#[test]
+fn breaking_a_loop_at_an_exit_point_replays_the_return() {
+	let topology = json!({
+		"participants":[
+			{"id":"a","agent":"worker@1.0.0","why":"draft"},
+			{"id":"b","agent":"worker@1.0.0","why":"review"},
+		],
+		"threads":[{
+			"id":"draft", "participants":["a","b"], "writers":["a","b"],
+			"ask":[], "pass":[["a","b"],["b","a"]],
+			"back":[{"pair":["b","a"],"rounds":1,"control":"break_continue"}],
+			"why":"revise on request",
+		}],
+		"entry_points":["a"], "exit_points":["b"], "why_entry_exit":"review",
+	});
+	let (mut s, mut events) = start_team(topology, &["a", "b"]);
+	events.push(accept(
+		&mut s,
+		Change::Routed(Route::HandedOff {
+			text: "review".into(),
+		}),
+	));
+	let pass = |from: &str, choice| {
+		Change::Routed(Route::Passed {
+			from: from.into(),
+			text: "draft".into(),
+			choice,
+			max_rounds: 1,
+		})
+	};
+	events.push(accept(&mut s, pass("a", None)));
+	let mut end = command(&s, pass("b", Some(topology::team::LoopChoice::Break)));
+	end.at = DateTime::from_timestamp(60, 0).unwrap();
+	let Decision::Accepted { event, notices } = decide(&s, end).unwrap() else {
+		panic!("exit point could not return")
+	};
+	assert_eq!(notices[0].recipient, None);
+	let returned_at = event.at;
+	events.push(event);
+	let stored: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
+	let replayed = fold(&stored).unwrap();
+	assert!(replayed.members["b"].returned);
+	assert_eq!(replayed.last_change_at, Some(returned_at));
+	assert!(replayed.finished());
+}
+
+fn queue_attempt(s: &mut State, events: &mut Vec<Event>, i: usize) -> Change {
+	events.push(accept(
+		s,
+		Change::Routed(Route::HandedOff {
+			text: "review".into(),
+		}),
+	));
+	let source = s.members["a"].task;
+	events.push(accept(
+		s,
+		Change::Routed(Route::Passed {
+			from: "a".into(),
+			text: format!("draft {i}"),
+			choice: None,
+			max_rounds: 1,
+		}),
+	));
+	events.push(accept(
+		s,
+		Change::QueuePassEnqueued {
+			queue: "q".into(),
+			holder: "d".into(),
+			item: QueueItemSpec {
+				item_id: i.to_string(),
+				instruction: format!("draft {i}"),
+				inputs: vec![],
+				completion_criteria: None,
+			},
+			source,
+		},
+	));
+	let batch = take(s);
+	events.push(accept(s, batch));
+	Change::QueuePassRecorded {
+		queue: "q".into(),
+		item: i.to_string(),
+		task: task(i, 1),
+		pass: topology::work_queue::QueuePass {
+			choice: None,
+			content: "done".into(),
+		},
+		max_rounds: 1,
+	}
+}
+
+#[test]
+fn queued_pass_routes_only_after_its_own_attempt_settles() {
+	let (mut s, mut events) = setup(0);
+	let pass = queue_attempt(&mut s, &mut events, 0);
+	let mut forged = command(&s, pass.clone());
+	forged.sender_task = Some(s.members["a"].task);
+	assert!(matches!(
+		decide(&s, forged),
+		Ok(Decision::Refused {
+			reason: Refusal::StaleHolder,
+			..
+		})
+	));
+	events.push(accept(&mut s, pass));
+	let delivery = Change::QueueDelivered {
+		queue: "q".into(),
+		item: "0".into(),
+		content: "manifest".into(),
+		max_rounds: 1,
+	};
+	assert!(matches!(
+		decide(&s, command(&s, delivery.clone())),
+		Ok(Decision::Refused {
+			reason: Refusal::StaleHolder,
+			..
+		})
+	));
+	events.push(accept(&mut s, settle(0, task(0, 1), done())));
+	let Decision::Accepted { event, notices } = decide(&s, command(&s, delivery)).unwrap() else {
+		panic!("completed item was refused")
+	};
+	assert_eq!(notices[0].recipient.as_deref(), Some("c"));
+	assert_eq!(notices[0].messages, ["manifest"]);
+	s.apply(&event).unwrap();
+	events.push(event);
+	assert!(!s.work.holds_item("d", "0"));
+	events.push(accept(
+		&mut s,
+		Change::Routed(Route::Answered {
+			from: "c".into(),
+			text: "done".into(),
+			node_task: None,
+		}),
+	));
+	assert!(s.finished());
+	let stored: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
+	assert_eq!(value(&fold(&stored).unwrap()), value(&s));
+}
+
+#[test]
+fn queued_pass_hold_counts_delivered_text_across_distinct_manifests() {
+	let (mut s, mut events) = setup(0);
+	for i in 0..3 {
+		let pass = queue_attempt(&mut s, &mut events, i);
+		events.push(accept(&mut s, pass));
+		assert!(s.send_holds.is_empty());
+		events.push(accept(&mut s, settle(i, task(i, 1), done())));
+		events.push(accept(
+			&mut s,
+			Change::QueueDelivered {
+				queue: "q".into(),
+				item: i.to_string(),
+				content: format!("manifest {i}"),
+				max_rounds: 1,
+			},
+		));
+		events.push(accept(
+			&mut s,
+			Change::Routed(Route::Answered {
+				from: "c".into(),
+				text: format!("reviewed {i}"),
+				node_task: None,
+			}),
+		));
+	}
+	let replayed = fold(&events).unwrap();
+	assert_eq!(
+		replayed.send_holds["d"].reason,
+		HoldReason::IdenticalSends {
+			recipient: "c".into(),
+			kind: "pass".into(),
+			count: 3,
+		}
+	);
+	let pass = queue_attempt(&mut s, &mut events, 3);
+	assert_eq!(step(&mut s, pass).1, Some(Refusal::SendHeld));
+}
+
+#[test]
+fn queued_node_reply_before_dispatch_ack_is_final_on_replay() {
+	let target =
+		aidash_domain::nodes::NodeAddress::parse("aidash://peer/brave-otter-k3m9q2xa").unwrap();
+	let topology = json!({
+		"participants":[{"id":"remote","node":target,"why":"review"}],
+		"threads":[], "entry_points":["remote"], "exit_points":["remote"], "why_entry_exit":"review",
+	});
+	let (mut s, mut events) = start_team(topology, &[]);
+	events.push(accept(
+		&mut s,
+		Change::Routed(Route::HandedOff {
+			text: "review".into(),
+		}),
+	));
+	events.push(accept(
+		&mut s,
+		Change::NodeDelivery {
+			key: "delivery".into(),
+			delivery: Some(Box::new(PendingNode::Notice {
+				seat: "remote".into(),
+				target: target.clone(),
+				content: "review".into(),
+			})),
+		},
+	));
+	assert!(s.work.holds_item("remote", "delivery"));
+	let mut closed = s.clone();
+	accept(
+		&mut closed,
+		Change::QueuesClosed {
+			reason: "closed".into(),
+		},
+	);
+	assert!(closed.pending_nodes.is_empty());
+	let task = task(0, 1);
+	let bind = |key: &str| {
+		Change::Routed(Route::NodeBound {
+			participant: "remote".into(),
+			task,
+			queue_key: Some(key.into()),
+		})
+	};
+	assert!(matches!(
+		decide(&s, command(&s, bind("wrong"))),
+		Ok(Decision::Refused { .. })
+	));
+	events.push(accept(&mut s, bind("delivery")));
+	let dispatch = |version: &str| Change::NodeDelivery {
+		key: "delivery".into(),
+		delivery: Some(Box::new(PendingNode::Dispatch {
+			task,
+			target: target.clone(),
+			model: None,
+			agent: aidash_domain::registry::EntityRef {
+				id: "worker".into(),
+				version: version.into(),
+			},
+		})),
+	};
+	assert!(matches!(
+		decide(&s, command(&s, dispatch("latest"))),
+		Ok(Decision::Refused {
+			reason: Refusal::UnresolvedVersion,
+			..
+		})
+	));
+	events.push(accept(&mut s, dispatch("1.0.0")));
+	assert!(matches!(
+		s.pending_nodes["delivery"],
+		PendingNode::Dispatch { .. }
+	));
+	events.push(accept(
+		&mut s,
+		Change::Routed(Route::Answered {
+			from: "remote".into(),
+			text: "done".into(),
+			node_task: Some(task),
+		}),
+	));
+	assert!(s.pending_nodes.is_empty());
+	assert!(s.finished());
+	let stored: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
+	assert_eq!(value(&fold(&stored).unwrap()), value(&s));
 }
 
 #[test]

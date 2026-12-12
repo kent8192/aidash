@@ -30,6 +30,14 @@ impl State {
 	/// (or a running item Task at this queue entry) may write under that name.
 	pub(super) fn authorize_sender(&self, event: &Event) -> Result<(), Refusal> {
 		let id = match &event.change {
+			Change::QueuePassRecorded {
+				queue, item, task, ..
+			} => {
+				if event.sender_task != Some(*task) {
+					return Err(Refusal::StaleHolder);
+				}
+				&self.queue_item(queue, item)?.entry
+			}
 			Change::Routed(Route::PersonNote { from: Some(id), .. }) => {
 				return if event.sender_task.is_none()
 					&& self.document()?.participants.iter().any(
@@ -80,13 +88,12 @@ impl State {
 		{
 			return Ok(());
 		}
-		let current = team::queued_slots(doc).iter().any(|slot| {
-			slot.entries.contains(id)
-				&& self.queues.get(&slot.queue).is_some_and(|q| {
-					q.state.items.values().any(|i| {
-						i.status == QueueItemStatus::Running && i.child_task_id == Some(task)
-					})
-				})
+		let current = self.queues.values().any(|queue| {
+			queue.state.items.values().any(|item| {
+				item.entry == *id
+					&& item.status == QueueItemStatus::Running
+					&& item.child_task_id == Some(task)
+			})
 		});
 		current.then_some(()).ok_or(Refusal::StaleHolder)
 	}
@@ -97,7 +104,13 @@ impl State {
 		now: DateTime<Utc>,
 	) -> Result<(), Refusal> {
 		let doc = &applied.document;
-		if let Some(v) = crate::topology::validate(doc, &crate::topology::STAGE_THREE).first() {
+		// The Tenant ceiling is checked at admission and pinned on each pass.
+		// A valid historical Topology may exceed today's default.
+		let support = crate::topology::Support {
+			max_rounds: crate::topology::MAX_ROUNDS_LIMIT,
+			..crate::topology::ALL_PARTICIPANTS
+		};
+		if let Some(v) = crate::topology::validate(doc, &support).first() {
 			return Err(Refusal::Invalid(v.message.clone()));
 		}
 		for p in &doc.participants {
@@ -117,12 +130,7 @@ impl State {
 			}
 		}
 		for b in applied.bindings.values() {
-			if std::iter::once(&b.agent)
-				.chain(b.model.as_ref().map(|m| &m.model))
-				.any(|r| r.id.is_empty() || semver::Version::parse(&r.version).is_err())
-			{
-				return Err(Refusal::UnresolvedVersion);
-			}
+			check_pinned_binding(&b.agent, b.model.as_ref())?;
 		}
 		if let Some(old) = &self.topology {
 			for p in &old.document.participants {
@@ -305,16 +313,26 @@ impl State {
 				}
 				self.work.ask(doc, from, thread, to, text)
 			}
-			Route::Passed { from, text } => {
-				if !self
+			Route::Passed {
+				from,
+				text,
+				choice,
+				max_rounds,
+			} => {
+				let pass = self
 					.work
-					.pass_targets(doc, from)
-					.iter()
-					.all(|id| active(id))
-				{
+					.pass(doc, from, text, *choice, *max_rounds)
+					.map_err(route_refusal)?;
+				if !pass.destinations.values().flatten().all(|id| active(id)) {
 					return Err(Refusal::Stopped);
 				}
-				self.work.pass(doc, from, text)
+				if pass.returned_links.is_some() {
+					if let Some(member) = self.members.get_mut(from) {
+						member.returned = true;
+					}
+					self.last_change_at = Some(now);
+				}
+				Ok(pass.notices)
 			}
 			Route::Answered {
 				from,
@@ -334,6 +352,10 @@ impl State {
 				if result.is_ok() {
 					if let Some(task) = node_task {
 						self.node_tasks.remove(task);
+						// A reply may arrive before the dispatch acknowledgement.
+						self.pending_nodes.retain(
+							|_, pending| !matches!(pending, PendingNode::Dispatch { task: sent, .. } if sent == task),
+						);
 					}
 					if let Some(m) = self.members.get_mut(from) {
 						m.returned = true;
@@ -366,19 +388,20 @@ impl State {
 					})
 					.collect())
 			}
-			Route::NodeBound { participant, task } => {
+			Route::NodeBound {
+				participant,
+				task,
+				queue_key,
+			} => {
 				self.reserve(*task)?;
-				self.work.bind_node(participant, *task).map_err(invalid)?;
+				self.work
+					.bind_node(participant, *task, queue_key.as_deref())
+					.map_err(invalid)?;
 				self.node_tasks.insert(*task, participant.clone());
 				Ok(vec![])
 			}
 		}
-		.map_err(|reason| match reason {
-			"The Thread does not declare this ask pair." => Refusal::Unlinked,
-			"No delivered work is ready for this Participant."
-			| "No matching handoff is ready for this return." => Refusal::StaleHolder,
-			_ => invalid(reason),
-		})?;
+		.map_err(route_refusal)?;
 		if notices
 			.iter()
 			.filter_map(|n| n.recipient.as_ref())
@@ -391,4 +414,12 @@ impl State {
 }
 fn invalid(reason: &str) -> Refusal {
 	Refusal::Invalid(reason.into())
+}
+fn route_refusal(reason: &str) -> Refusal {
+	match reason {
+		"The Thread does not declare this ask pair." => Refusal::Unlinked,
+		"No delivered work is ready for this Participant."
+		| "No matching handoff is ready for this return." => Refusal::StaleHolder,
+		_ => invalid(reason),
+	}
 }

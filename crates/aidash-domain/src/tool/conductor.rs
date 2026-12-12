@@ -1,8 +1,11 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
-pub const VERSION: &str = "0.1.7";
-pub const REGISTRY_VERSION: &str = "0.1.6";
-pub const SIZING_VERSION: &str = "0.1.5";
+pub const VERSION: &str = "0.1.8";
+pub const REGISTRY_VERSION: &str = "0.1.7";
+pub const WRITTEN_THREADS_VERSION: &str = "0.1.6";
+pub const QUEUE_SIZING_VERSION: &str = "0.1.5";
+/// The first release with deferred page reading for request intake. Kept with
+/// its own guide text so Runs and Registry rows pinned to it stay valid.
 pub const INTAKE_VERSION: &str = "0.1.4";
 pub const TOPOLOGY_VERSION: &str = "0.1.3";
 pub const TASK_PLAN_TOOLS: &[&str] = &[
@@ -16,10 +19,11 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 8] = [
+pub const SUPPORTED_VERSIONS: [&str; 9] = [
 	VERSION,
 	REGISTRY_VERSION,
-	SIZING_VERSION,
+	WRITTEN_THREADS_VERSION,
+	QUEUE_SIZING_VERSION,
 	INTAKE_VERSION,
 	TOPOLOGY_VERSION,
 	HANDOFF_VERSION,
@@ -32,11 +36,14 @@ pub fn supports_version(version: &str) -> bool {
 }
 
 /// Versions with deferred exposure, the Task Plan and request-intake tools.
-/// They differ only in the Conducting guide text.
 pub fn is_intake_version(version: &str) -> bool {
 	matches!(
 		version,
-		VERSION | REGISTRY_VERSION | SIZING_VERSION | INTAKE_VERSION
+		VERSION
+			| REGISTRY_VERSION
+			| WRITTEN_THREADS_VERSION
+			| QUEUE_SIZING_VERSION
+			| INTAKE_VERSION
 	)
 }
 pub const TOOLS: &[&str] = &[
@@ -218,7 +225,7 @@ mod tests {
 	#[test]
 	fn a_receiving_approval_names_the_onward_node_without_copying_private_instructions() {
 		let node = "aidash://receiver/peer";
-		let document = serde_json::json!({"participants":[{"id":"exit","node":node,"why":"supplier"}],"shape":{"one":"exit","why":"supplier"},"threads":[],"entry_points":["exit"],"exit_points":["exit"],"why_entry_exit":"supplier"});
+		let document = serde_json::json!({"participants":[{"id":"exit","node":node,"why":"supplier"}],"threads":[],"entry_points":["exit"],"exit_points":["exit"],"why_entry_exit":"supplier"});
 		let args = serde_json::json!({"document":document.to_string()});
 		let summary = approval_summary(&args);
 		assert!(summary.contains(node));
@@ -230,7 +237,7 @@ mod tests {
 		// A Node seat needs an approval; the same seat in a document the
 		// validation refuses does not, because the refusal grants nothing.
 		let node = "aidash://receiver/peer";
-		let valid = serde_json::json!({"participants":[{"id":"exit","node":node,"why":"supplier"}],"shape":{"one":"exit","why":"supplier"},"threads":[],"entry_points":["exit"],"exit_points":["exit"],"why_entry_exit":"supplier"});
+		let valid = serde_json::json!({"participants":[{"id":"exit","node":node,"why":"supplier"}],"threads":[],"entry_points":["exit"],"exit_points":["exit"],"why_entry_exit":"supplier"});
 		assert!(!grants_nothing(&valid.to_string()));
 		let mut refused = valid.clone();
 		refused["unknown_field"] = serde_json::json!(true);
@@ -245,7 +252,7 @@ mod tests {
 			"id":"audit", "deliverable":"The audit", "completion_criteria":"Signed result",
 			"topology":{
 				"participants":[{"id":"seat","node":"aidash://receiver/audit","why":"Local evidence"}],
-				"shape":{"one":"seat","why":"One owner"},"threads":[],"entry_points":["seat"],"exit_points":["seat"],"why_entry_exit":"Own the audit"
+				"threads":[],"entry_points":["seat"],"exit_points":["seat"],"why_entry_exit":"Own the audit"
 			}
 		});
 		let change = |task| {

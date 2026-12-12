@@ -96,6 +96,10 @@ pub enum Route {
 	Passed {
 		from: String,
 		text: String,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		choice: Option<super::team::LoopChoice>,
+		#[serde(default = "default_max_rounds")]
+		max_rounds: u64,
 	},
 	Answered {
 		from: String,
@@ -111,6 +115,29 @@ pub enum Route {
 	NodeBound {
 		participant: String,
 		task: Uuid,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		queue_key: Option<String>,
+	},
+}
+
+fn default_max_rounds() -> u64 {
+	super::DEFAULT_MAX_ROUNDS
+}
+
+/// The remote task and executor are pinned before a dispatch can be retried.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum PendingNode {
+	Notice {
+		#[serde(rename = "participant")]
+		seat: String,
+		target: crate::nodes::NodeAddress,
+		content: String,
+	},
+	Dispatch {
+		task: Uuid,
+		target: crate::nodes::NodeAddress,
+		model: Option<crate::TaskModel>,
+		agent: crate::registry::EntityRef,
 	},
 }
 
@@ -194,6 +221,29 @@ pub enum Change {
 		wave: Option<String>,
 		items: Vec<QueueItemSpec>,
 	},
+	QueuePassEnqueued {
+		queue: String,
+		holder: String,
+		item: QueueItemSpec,
+		source: Uuid,
+	},
+	QueuePassRecorded {
+		queue: String,
+		item: String,
+		task: Uuid,
+		pass: QueuePass,
+		max_rounds: u64,
+	},
+	QueueDelivered {
+		queue: String,
+		item: String,
+		content: String,
+		max_rounds: u64,
+	},
+	NodeDelivery {
+		key: String,
+		delivery: Option<Box<PendingNode>>,
+	},
 	/// The batch selected by the queue policy, paired with fresh child Tasks.
 	Taken {
 		queue: String,
@@ -270,6 +320,8 @@ pub struct State {
 	pub stopped: Option<String>,
 	pub inactive_participants: BTreeSet<String>,
 	pub pending_node_stops: BTreeSet<Uuid>,
+	#[serde(default)]
+	pub pending_nodes: BTreeMap<String, PendingNode>,
 	pub node_tasks: BTreeMap<Uuid, String>,
 	pub used_tasks: BTreeSet<Uuid>,
 	pub started_at: Option<DateTime<Utc>>,
@@ -374,6 +426,19 @@ pub fn fold<'a>(events: impl IntoIterator<Item = &'a Event>) -> Result<State, Re
 	Ok(state)
 }
 
+fn check_pinned_binding(
+	agent: &crate::registry::EntityRef,
+	model: Option<&crate::TaskModel>,
+) -> Result<(), Refusal> {
+	if std::iter::once(agent)
+		.chain(model.map(|m| &m.model))
+		.any(|r| r.id.is_empty() || semver::Version::parse(&r.version).is_err())
+	{
+		return Err(Refusal::UnresolvedVersion);
+	}
+	Ok(())
+}
+
 impl State {
 	pub fn apply(&mut self, event: &Event) -> Result<(), Refusal> {
 		let mut next = self.clone();
@@ -425,7 +490,7 @@ impl State {
 	}
 
 	pub fn finished(&self) -> bool {
-		self.work.is_empty() && !self.has_unfinished_items()
+		self.work.is_empty() && self.pending_nodes.is_empty() && !self.has_unfinished_items()
 	}
 
 	pub fn has_unfinished_items(&self) -> bool {
@@ -496,6 +561,7 @@ impl State {
 				self.work.withdraw(participant);
 			}
 			QueuesClosed { reason } => {
+				self.pending_nodes.clear();
 				for q in self.queues.values_mut() {
 					q.state.close(reason);
 				}
@@ -570,9 +636,50 @@ impl State {
 					m.pending.push(message.clone());
 				}
 			}
+			NodeDelivery { key, delivery } => {
+				if let Some(delivery) = delivery {
+					match delivery.as_ref() {
+						PendingNode::Notice { seat, target, .. } => {
+							let linked = self.document()?.participants.iter().any(|p| {
+								matches!(p, super::Participant::Node { id, node, .. }
+									if id == seat && *node == target.to_string())
+							});
+							if !linked || self.inactive_participants.contains(seat) {
+								return Err(Refusal::Unlinked);
+							}
+							self.work
+								.bind_queue(seat, key)
+								.map_err(|e| Refusal::Invalid(e.into()))?;
+						}
+						PendingNode::Dispatch {
+							task,
+							target,
+							model,
+							agent,
+						} => {
+							check_pinned_binding(agent, model.as_ref())?;
+							let Some(PendingNode::Notice {
+								seat,
+								target: original,
+								..
+							}) = self.pending_nodes.get(key)
+							else {
+								return Err(Refusal::StaleHolder);
+							};
+							if self.node_tasks.get(task) != Some(seat) || original != target {
+								return Err(Refusal::StaleHolder);
+							}
+						}
+					}
+					self.pending_nodes
+						.insert(key.clone(), delivery.as_ref().clone());
+				} else {
+					self.pending_nodes.remove(key);
+				}
+			}
 			Routed(route) => return self.route(route, now),
 			Stopped { scope, reason } => self.stop(scope, reason)?,
-			_ => self.queue_change(change, now)?,
+			_ => return self.queue_change(change, now),
 		}
 		Ok(vec![])
 	}
@@ -582,6 +689,7 @@ impl State {
 			Stop::Parent | Stop::Subnode => {
 				self.stopped = Some(reason.into());
 				self.work = Work::default();
+				self.pending_nodes.clear();
 				for m in self.members.values_mut() {
 					m.stopped = true;
 					m.pending.clear();
@@ -611,6 +719,10 @@ impl State {
 					m.pending.clear();
 				}
 				self.work.withdraw(id);
+				self.pending_nodes.retain(|_, delivery| match delivery {
+					PendingNode::Notice { seat, .. } => seat != id,
+					PendingNode::Dispatch { task, .. } => self.node_tasks.get(task) != Some(id),
+				});
 				self.pending_node_stops.extend(
 					self.node_tasks
 						.iter()

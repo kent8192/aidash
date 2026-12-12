@@ -330,8 +330,10 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let conductor = conductor::definitions(NODE).unwrap();
 	let registry_conductor =
 		conductor::definitions_for_version(NODE, conductor::REGISTRY_VERSION).unwrap();
+	let threads_conductor =
+		conductor::definitions_for_version(NODE, conductor::WRITTEN_THREADS_VERSION).unwrap();
 	let sizing_conductor =
-		conductor::definitions_for_version(NODE, conductor::SIZING_VERSION).unwrap();
+		conductor::definitions_for_version(NODE, conductor::QUEUE_SIZING_VERSION).unwrap();
 	let intake_conductor =
 		conductor::definitions_for_version(NODE, conductor::INTAKE_VERSION).unwrap();
 	let topology_conductor =
@@ -351,6 +353,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		agents.as_slice(),
 		conductor.as_slice(),
 		registry_conductor.as_slice(),
+		threads_conductor.as_slice(),
 		sizing_conductor.as_slice(),
 		intake_conductor.as_slice(),
 		topology_conductor.as_slice(),
@@ -418,6 +421,56 @@ fn the_builtin_approval_judge_is_refused_as_a_registry_definition() {
 #[derive(Default)]
 struct Writer {
 	entries: BTreeMap<(String, String), Entry>,
+}
+
+#[test]
+fn registry_selection_keeps_each_published_tool_pin_unique_and_builtin() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let declarations: Vec<_> = pinned_declarations(&validation, NODE).unwrap().collect();
+	for (id, versions) in [
+		(
+			"aidash.agent_discover",
+			&["1.0.0", "1.1.0", "1.2.0", "1.3.0"][..],
+		),
+		("aidash.goal_propose", &["1.0.0", "1.1.0", "1.2.0"][..]),
+	] {
+		for version in versions {
+			assert!(builtin_reference(&EntityRef {
+				id: id.into(),
+				version: (*version).into(),
+			}));
+			assert_eq!(
+				declarations
+					.iter()
+					.filter(|entry| entry.id == id && entry.version == *version)
+					.count(),
+				1,
+				"{id}@{version}"
+			);
+		}
+	}
+}
+
+#[test]
+fn existing_agent_discovery_defaults_keep_their_published_scope() {
+	let mut agent =
+		crate::test_support::entry("agent", "agent", json!({"instructions":"Research"}));
+	agent.normalize_agent(NODE).unwrap();
+	let mut stored = agent.binding_normalization.take().unwrap();
+	let discovery = stored
+		.bindings
+		.iter()
+		.position(|item| item.binding.target.id == "aidash.agent_discover")
+		.unwrap();
+	assert_eq!(stored.bindings[discovery].binding.target.version, "1.3.0");
+	for version in ["1.0.0", "1.1.0", "1.2.0"] {
+		stored.bindings[discovery].binding.target.version = version.into();
+		agent.binding_normalization = Some(stored.clone());
+		assert_eq!(agent.normalized_bindings(NODE).unwrap(), stored.bindings);
+	}
+	stored.bindings[discovery].binding.target.version = "9.9.9".into();
+	agent.binding_normalization = Some(stored);
+	assert!(agent.normalized_bindings(NODE).is_err());
 }
 
 #[tokio::test]

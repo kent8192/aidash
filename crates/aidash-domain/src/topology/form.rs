@@ -28,12 +28,19 @@ impl Explainer {
 	}
 
 	/// Name each field of `value` that does not fit the schema.
-	pub(super) fn explain(&self, value: &Value) -> Vec<Violation> {
-		let mut errors = Vec::new();
+	pub(super) fn explain(&self, value: &Value, errors: &mut Vec<Violation>) {
+		let mut fields = Vec::new();
 		for e in self.validator.iter_errors(value) {
-			describe(&self.schema, &e, &mut errors);
+			describe(&self.schema, &e, &mut fields);
 		}
-		errors
+		// Preserve independent schema errors alongside specific Topology repairs.
+		let repaired: std::collections::BTreeSet<_> = errors
+			.iter()
+			.flat_map(|v| [Some(v.path.as_str()), v.path.strip_suffix("/control")])
+			.flatten()
+			.collect();
+		fields.retain(|v| !repaired.contains(v.path.as_str()));
+		errors.extend(fields);
 	}
 }
 
@@ -101,6 +108,15 @@ fn property_path(path: &str, name: &str) -> String {
 	format!("{path}/{}", name.replace('~', "~0").replace('/', "~1"))
 }
 
+fn shape_removed(path: &str) -> Violation {
+	Violation::new(
+		Rule::Form,
+		"shape_removed",
+		format!("{path}/shape"),
+		"Topologies no longer name a shape. Remove `shape` and write the structure as `threads`; declare each intended cycle with a Back Pass in `back`, and bind Work Queues with `load_balancing[].members`.",
+	)
+}
+
 /// Whether `e` concerns the same value as the alternatives `of` chooses between.
 fn at(e: &ValidationError<'_>, of: &ValidationError<'_>) -> bool {
 	e.instance_path == of.instance_path
@@ -142,12 +158,17 @@ fn describe(root: &Value, error: &ValidationError<'_>, out: &mut Vec<Violation>)
 			// An alternative of another JSON type (the `null` of an optional
 			// field, the string shorthand of an object) is not what the author
 			// wrote, so it never explains the error.
+			// Append and Edit have the same fields. Their operation tag
+			// tells us which branch can explain the nested Task.
+			let operation = error.instance_path.join("operation");
 			let typed: Vec<_> = context
 				.iter()
 				.filter(|branch| {
-					!branch
-						.iter()
-						.any(|e| at(e, error) && matches!(e.kind, ValidationErrorKind::Type { .. }))
+					!branch.iter().any(|e| {
+						(at(e, error) && matches!(e.kind, ValidationErrorKind::Type { .. }))
+							|| (e.instance_path == operation
+								&& matches!(e.kind, ValidationErrorKind::Constant { .. }))
+					})
 				})
 				.collect();
 			// Among objects, an alternative whose discriminating key is absent
@@ -185,12 +206,43 @@ fn describe(root: &Value, error: &ValidationError<'_>, out: &mut Vec<Violation>)
 	}
 }
 
+/// Prefer the actionable repair over an unknown property or an invalid enum.
+pub(super) fn topology_repairs(document: &Value, prefix: &str, errors: &mut Vec<Violation>) {
+	if document.get("shape").is_some() {
+		errors.push(shape_removed(prefix));
+	}
+	for (i, thread) in document["threads"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.enumerate()
+	{
+		for (j, back) in thread["back"].as_array().into_iter().flatten().enumerate() {
+			if back["rounds"].is_null()
+				&& back.get("control").is_some_and(|c| c != "break_continue")
+			{
+				errors.push(unbounded_without_break(format!(
+					"{prefix}/threads/{i}/back/{j}/control"
+				)));
+			}
+		}
+	}
+}
+
+pub(super) fn unbounded_without_break(path: String) -> Violation {
+	Violation::new(
+		Rule::Cycles,
+		"unbounded_without_break",
+		path,
+		"Use break_continue for a Back Pass without a round count.",
+	)
+}
+
 pub(super) fn errors(input: &str, error: serde_json::Error) -> Vec<Violation> {
 	let mut errors = Vec::new();
-	if error.is_data()
-		&& let Ok(value) = serde_json::from_str::<Value>(input)
-	{
-		errors = TOPOLOGY.explain(&value);
+	if let Ok(value) = serde_json::from_str::<Value>(input) {
+		topology_repairs(&value, "", &mut errors);
+		TOPOLOGY.explain(&value, &mut errors);
 	}
 	if errors.is_empty() {
 		errors.push(Violation::new(

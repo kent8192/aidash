@@ -13,7 +13,7 @@ use super::*;
 /// A one-seat team whose only Participant is a Node.
 fn node_team(node: Value) -> Value {
 	json!({"participants":[{"id":"auditor","node":node,"why":"The supplier keeps the receipts."}],
-		"shape":{"one":"auditor","why":"One supplier owns the records."},"threads":[],
+		"threads":[],
 		"entry_points":["auditor"],"exit_points":["auditor"],"why_entry_exit":"Return the audit."})
 }
 
@@ -222,7 +222,6 @@ fn person_team(person: &str, why: &str) -> Value {
 			{"id":"a","agent":"research@1.0.0","why":"standard"},
 			{"id":"p","person":person,"why":why}
 		],
-		"shape":{"star":{"hub":"a","spokes":["p"]},"why":"The hub asks the person."},
 		"threads":[{"id":"link-ap","participants":["a","p"],"writers":["a","p"],"ask":[],"pass":[],"why":"standard"}],
 		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard"
 	})
@@ -274,7 +273,7 @@ async fn a_participants_request_for_another_kind_of_seat_needs_the_requester(
 			.as_array_mut()
 			.unwrap()
 			.push(json!({"id":"p","person":"requester","why":"standard"}));
-		changed["shape"]["star"]["spokes"] = json!(["b", "p"]);
+
 		changed["threads"].as_array_mut().unwrap().push(
 			json!({"id":"link-ap","participants":["a","p"],"writers":["a"],"ask":[],"pass":[],"why":"standard"}),
 		);
@@ -312,7 +311,7 @@ async fn an_edit_by_someone_other_than_the_requester_is_not_a_confirmation(
 	register_external_agent(&scenario.app, &scenario.token, json!(node)).await;
 	let doc = json!({
 		"participants":[{"id":"worker","external_agent":"claude-ext@1.0.0","why":"standard"}],
-		"shape":{"one":"worker","why":"standard"},"threads":[],
+		"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"
 	});
 	let bob = common::issued_credential(&scenario.runtime.store, "acme", "bob").await;
@@ -450,7 +449,6 @@ async fn a_member_that_does_not_write_to_the_person_cannot_ask_them(
 			{"id":"b","agent":"research@1.0.0","why":"standard"},
 			{"id":"p","person":"bob","why":"Bob can confirm the total."}
 		],
-		"shape":{"star":{"hub":"a","spokes":["b","p"]},"why":"The hub needs both."},
 		"threads":[
 			{"id":"link-ab","participants":["a","b"],"writers":["a","b"],"ask":[["a","b"]],"pass":[],"why":"standard"},
 			{"id":"link-ap","participants":["a","p"],"writers":["a","p"],"ask":[],"pass":[],"why":"standard"}
@@ -738,8 +736,7 @@ async fn a_duty_team_with_a_person_seat_starts_only_when_that_person_can_read_th
 		document["participants"][0].clone(),
 		{"id":"checker","person":person,"why":"A person confirms the result."}
 	]);
-	document["shape"] =
-		json!({"star":{"hub":"worker","spokes":["checker"]},"why":"The worker asks the person."});
+
 	document["threads"] = json!([{"id":"check","participants":["worker","checker"],"writers":["worker","checker"],"ask":[],"pass":[],"why":"Confirm the result."}]);
 	document["entry_points"] = json!(["worker"]);
 	document["exit_points"] = json!(["worker"]);

@@ -4185,13 +4185,6 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 		],
 		// The moderator receives hand-overs; as an Exit Point it can return
 		// them, which the Carriers rule requires.
-		"shape":{
-			"board":{
-				"members":["lead","member","final"],
-				"wake":{"moderator":"lead"}
-			},
-			"why":"Three-member board"
-		},
 		"threads":[{
 			"id":"board",
 			"participants":["final","lead","member"],

@@ -20,18 +20,21 @@ fn queue_document(items: usize) -> Value {
 		.map(|n| json!({"item_id": format!("i{n:02}"), "instruction": format!("Process item {n}")}))
 		.collect();
 	json!({
-		"participants": [{"id": "worker", "agent": "research@1.0.0", "why": "Processes one item"}],
-		"shape": {
-			"parallel": {"queue": QUEUE, "body": {"one": "worker", "why": "One worker per item"}},
-			"why": "Fan items out through a Work Queue"
-		},
+		"participants": [
+			{"id": "worker", "agent": "research@1.0.0", "why": "Processes one item"},
+			{"id":"boundary","agent":"research@1.0.0","why":"The independent queue can also be fed by the surrounding team."}
+		],
+		"threads": [
+			{"id":"queue-exit","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["worker","boundary"]],"why":"Queue exit to the surrounding team."},
+			{"id":"queue-entry","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["boundary","worker"]],"back":[{"pair":["boundary","worker"],"rounds":1}],"why":"Queue input from the surrounding team."}
+		],
 		"load_balancing": [{
 			"queue": QUEUE,
+			"members":["worker"],
 			"source": {"items": list},
 			"completion_criteria": "The item is processed",
 			"why": "Scale items by provider responses"
 		}],
-		"threads": [],
 		"entry_points": ["worker"],
 		"exit_points": ["worker"],
 		"why_entry_exit": "Each item runs through worker and returns to the Conductor"

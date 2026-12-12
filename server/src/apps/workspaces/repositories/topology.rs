@@ -126,8 +126,7 @@ pub(crate) struct CardTopology {
 	/// names when it changes one (ADR 0193).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub queue_limits: Vec<super::queue_limits::Limit>,
-	/// The person-owned maximum rounds a Topology ring or loop may choose
-	/// (ADR 0193). The Graph View shows it and never raises it itself.
+	/// The Tenant rounds ceiling for bounded and unbounded Back Passes.
 	#[serde(default)]
 	pub rounds_cap: u32,
 	#[serde(skip_serializing_if = "Option::is_none")]

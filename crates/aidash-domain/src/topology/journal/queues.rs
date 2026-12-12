@@ -1,15 +1,28 @@
 use super::*;
-use crate::topology::team::can_enqueue;
+use crate::topology::team::queued_slots;
 
 impl State {
+	pub(super) fn queue_item(&self, queue: &str, item: &str) -> Result<&QueueItemRecord, Refusal> {
+		self.queues
+			.get(queue)
+			.ok_or(Refusal::UnknownQueue)?
+			.state
+			.items
+			.get(item)
+			.ok_or(Refusal::UnknownItem)
+	}
+
 	pub(super) fn queue_change(
 		&mut self,
 		change: &Change,
 		now: DateTime<Utc>,
-	) -> Result<(), Refusal> {
+	) -> Result<Vec<Notice>, Refusal> {
 		use Change::*;
 		let name = match change {
 			Enqueued { queue, .. }
+			| QueuePassEnqueued { queue, .. }
+			| QueuePassRecorded { queue, .. }
+			| QueueDelivered { queue, .. }
 			| Taken { queue, .. }
 			| Settled { queue, .. }
 			| Evaluated { queue, .. }
@@ -29,15 +42,25 @@ impl State {
 				items,
 				..
 			} => {
-				let source = if let Some(id) = waiter {
-					if !can_enqueue(doc, id, name) {
-						return Err(Refusal::Unlinked);
-					}
+				let slot = queued_slots(doc)
+					.into_iter()
+					.find(|slot| slot.queue == *name)
+					.ok_or(Refusal::UnknownQueue)?;
+				let (entry, source) = if let Some(id) = waiter {
+					let entry = doc
+						.threads
+						.iter()
+						.flat_map(|thread| &thread.pass)
+						.find(|[from, to]| {
+							from == id && !slot.members.contains(from) && slot.entries.contains(to)
+						})
+						.map(|[_, to]| to)
+						.ok_or(Refusal::Unlinked)?;
 					let m = self.members.get(id).ok_or(Refusal::UnknownParticipant)?;
 					if m.stopped {
 						return Err(Refusal::Stopped);
 					}
-					Some(m.task)
+					(entry, Some(m.task))
 				} else {
 					if !doc
 						.load_balancing
@@ -46,16 +69,98 @@ impl State {
 					{
 						return Err(Refusal::Unlinked);
 					}
-					None
+					let entry = slot
+						.entries
+						.iter()
+						.find(|id| doc.entry_points.contains(id))
+						.ok_or(Refusal::Unlinked)?;
+					(entry, None)
 				};
+				if self.inactive_participants.contains(entry) {
+					return Err(Refusal::Stopped);
+				}
 				let (_, ids) = q
 					.state
-					.enqueue_wave(wave.clone(), items.clone())
+					.enqueue_wave(entry, wave.clone(), items.clone())
 					.map_err(Refusal::Invalid)?;
 				if let Some(task) = source {
 					q.state.set_source_task(&ids, task);
 				}
 				q.waiter = waiter.clone();
+			}
+			QueuePassEnqueued {
+				holder,
+				item,
+				source,
+				..
+			} => {
+				if self.inactive_participants.contains(holder) {
+					return Err(Refusal::Stopped);
+				}
+				if !doc
+					.load_balancing
+					.iter()
+					.any(|q| q.queue == *name && q.members.contains(holder))
+				{
+					return Err(Refusal::Unlinked);
+				}
+				self.work
+					.bind_queue(holder, &item.item_id)
+					.map_err(|_| Refusal::StaleHolder)?;
+				let (_, ids) = q
+					.state
+					.enqueue_wave(holder, Some(item.item_id.clone()), vec![item.clone()])
+					.map_err(Refusal::Invalid)?;
+				q.state.set_source_task(&ids, *source);
+			}
+			QueuePassRecorded {
+				item,
+				task,
+				pass,
+				max_rounds,
+				..
+			} => {
+				let row = q.state.items.get_mut(item).ok_or(Refusal::UnknownItem)?;
+				if row.status != QueueItemStatus::Running
+					|| row.child_task_id != Some(*task)
+					|| row.pass.is_some()
+				{
+					return Err(Refusal::StaleHolder);
+				}
+				self.work
+					.check_queue_pass(doc, &row.entry, item, pass.choice, *max_rounds)
+					.map_err(|e| Refusal::Invalid(e.into()))?;
+				row.pass = Some(pass.clone());
+			}
+			QueueDelivered {
+				item,
+				content,
+				max_rounds,
+				..
+			} => {
+				let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+				if !row.status.is_terminal() || !self.work.holds_item(&row.entry, item) {
+					return Err(Refusal::StaleHolder);
+				}
+				let pass = self
+					.work
+					.settle_queue(doc, row, content, *max_rounds)
+					.map_err(|e| Refusal::Invalid(e.into()))?;
+				if pass
+					.destinations
+					.values()
+					.flatten()
+					.any(|id| self.inactive_participants.contains(id))
+					|| pass
+						.notices
+						.iter()
+						.filter_map(|notice| notice.recipient.as_ref())
+						.any(|id| self.inactive_participants.contains(id))
+				{
+					return Err(Refusal::Stopped);
+				}
+				self.last_change_at = Some(now);
+				return Ok(pass.notices);
 			}
 			Taken {
 				tasks,
@@ -125,7 +230,7 @@ impl State {
 			}
 			_ => return Err(Refusal::UnknownQueue),
 		}
-		Ok(())
+		Ok(vec![])
 	}
 }
 

@@ -24,6 +24,8 @@ pub(crate) struct Runtime {
 	pub models: BTreeMap<String, TaskModel>,
 	#[serde(default)]
 	pub node_tasks: BTreeMap<Uuid, String>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub(super) pending_nodes: BTreeMap<String, work_queues::PendingNode>,
 	pub links: BTreeMap<String, Uuid>,
 	pub(crate) work: Work,
 	pub(super) conductor: Option<Uuid>,
@@ -1096,6 +1098,12 @@ async fn deliver(
 	let route_sequence = state.state.sequence;
 	let mut dispatch = vec![];
 	for (i, notice) in notices.into_iter().enumerate() {
+		if let Some(queue) =
+			work_queues::enqueue_pass(&mut access.tx, state, &notice, sender.task_id).await?
+		{
+			work_queues::dispatch_queue_batch(access, f, state, sender, &queue, key).await?;
+			continue;
+		}
 		if let Some(who) = &notice.recipient
 			&& let Some(Participant::Node { node, agent, .. }) =
 				state.document.participants.iter().find(|p| p.id() == who)
@@ -1131,11 +1139,11 @@ async fn deliver(
 					JournalChange::Routed(Route::NodeBound {
 						participant: who.clone(),
 						task: task.id,
+						queue_key: None,
 					}),
 					format!("node-bound:{}", task.id),
 				)
 				.await?;
-			state.runtime.node_tasks.insert(task.id, who.clone());
 			dispatch.push(json!({"task_id":task.id,"node":target,"model":model,"agent":agent.unwrap_or_else(nodes::executor)}));
 			continue;
 		}
@@ -1290,6 +1298,101 @@ enum NoticeOrigin<'a> {
 	Exchange(Uuid, &'a [ChannelAttachment], Option<Uuid>),
 	Requester(&'a aidash_domain::Message),
 	System,
+}
+
+pub(super) async fn deliver_queue_notice(
+	store: &crate::store::Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	root: Uuid,
+	notice: Notice,
+	key: String,
+) -> Result<()> {
+	let content = notice.messages.join("\n\n");
+	let Some(who) = notice.recipient else {
+		let conductor = state.runtime.conductor.ok_or(Error::Forbidden)?;
+		return work_queues::deliver_notice_in(
+			store,
+			tx,
+			root,
+			conductor,
+			&content,
+			key,
+			state.cause(),
+		)
+		.await;
+	};
+	if let Some(Participant::Node { node, .. }) =
+		state.document.participants.iter().find(|p| p.id() == who)
+	{
+		// Settlement has only the store transaction. Reserve these pieces
+		// until the post-commit dispatcher has the creator's live authority.
+		let delivery = work_queues::PendingNode::Notice {
+			seat: who,
+			target: aidash_domain::nodes::NodeAddress::parse(node)?,
+			content,
+		};
+		state
+			.change(
+				&mut **tx,
+				JournalChange::NodeDelivery {
+					key: key.clone(),
+					delivery: Some(Box::new(delivery)),
+				},
+				format!("node-notice:{key}"),
+			)
+			.await?;
+		return Ok(());
+	}
+	let member = state.runtime.members.get(&who).ok_or(Error::Forbidden)?;
+	let receives_node_inputs = member.receives_node_inputs;
+	let thread = goals::task(&mut **tx, member.task, false).await?.thread_id;
+	let pending = if let Some(run) = member.run {
+		work_queues::deliver_notice_in(
+			store,
+			tx,
+			thread,
+			run,
+			&content,
+			key.clone(),
+			state.cause(),
+		)
+		.await?;
+		None
+	} else {
+		let (message, _) = Message::append_caused(
+			&mut **tx,
+			thread,
+			"system",
+			&content,
+			&key,
+			None,
+			state.cause(),
+		)
+		.await?;
+		Some((message.id, key.clone()))
+	};
+	state
+		.change(
+			&mut **tx,
+			JournalChange::Woken {
+				participant: who.clone(),
+				pending,
+				receives_node_inputs,
+			},
+			format!("wake:{key}"),
+		)
+		.await?;
+	let member = state
+		.runtime
+		.members
+		.get_mut(&who)
+		.ok_or(Error::Forbidden)?;
+	member.returned = false;
+	member
+		.pending
+		.clone_from(&state.state.members[&who].pending);
+	Ok(())
 }
 
 #[expect(
@@ -1612,6 +1715,9 @@ pub(super) async fn participate(
 			)
 			.await?
 		};
+		if review["status"] == "refused" {
+			return Ok(review);
+		}
 		if held || review["status"] == "reviewing" {
 			let (event, mut notices) = state
 				.append(
@@ -1672,28 +1778,17 @@ pub(super) async fn participate(
 		_ => None,
 	};
 	let mut posts = BTreeMap::<Uuid, Vec<String>>::new();
-	if op == "work_return" && !continue_work {
+	let mut return_threads = std::collections::BTreeSet::new();
+	let mut returned_work = op == "work_return" && !continue_work;
+	if returned_work {
 		for (written, askers) in state.runtime.work.return_links(&who) {
 			let id = *state.runtime.links.get(&written).ok_or(Error::Forbidden)?;
+			return_threads.insert(id);
 			posts.insert(id, askers.into_iter().collect());
 		}
 	}
-	if op == "pass" {
-		for to in state.runtime.work.pass_targets(&state.document, &who) {
-			let written = state
-				.document
-				.threads
-				.iter()
-				.find(|l| l.pass.iter().any(|[a, b]| a == &who && b == &to))
-				.ok_or(Error::Forbidden)?;
-			let id = *state
-				.runtime
-				.links
-				.get(&written.id)
-				.ok_or(Error::Forbidden)?;
-			posts.entry(id).or_default().push(to);
-		}
-	}
+	let mut pass_work = None;
+	let mut ceiling_notices = Vec::new();
 	let request_key = format!("team-request:{key}");
 	let request =
 		(op == "topology_request").then(|| Message::keyed_id(run.thread_id, &request_key));
@@ -1704,10 +1799,78 @@ pub(super) async fn participate(
 			to: content(&input, "to")?.into(),
 			text: text.into(),
 		},
-		"pass" => Route::Passed {
-			from: who.clone(),
-			text: text.into(),
-		},
+		"pass" => {
+			let choice = input
+				.get("loop")
+				.map(|choice| {
+					serde_json::from_value(choice.clone()).map_err(|_| {
+						Error::Invalid("Choose loop: \"continue\" or \"break\".".into())
+					})
+				})
+				.transpose()?;
+			let max_rounds = u64::from(
+				crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+					&mut **access.tx,
+					&access.identity.tenant,
+				)
+				.await?,
+			);
+			if let Some((queue, item)) = state.runtime.queues.iter().find_map(|(name, q)| {
+				q.state
+					.items
+					.values()
+					.find(|item| item.child_task_id == Some(run.task_id))
+					.map(|item| (name.clone(), item.item_id.clone()))
+			}) {
+				if file_exchange.is_some() {
+					return Err(Error::Refused(
+						"Write Work Queue outputs in the item's assigned directory.".into(),
+					));
+				}
+				// Record the intent now. Only settlement of this item's Goal can
+				// forward the work, including when the Run has been retried.
+				let (event, _) = state
+					.append(
+						&mut **access.tx,
+						JournalChange::QueuePassRecorded {
+							queue,
+							item,
+							task: run.task_id,
+							max_rounds,
+							pass: topology::work_queue::QueuePass {
+								choice,
+								content: text.into(),
+							},
+						},
+						key.clone(),
+						Some(run.task_id),
+						chrono::Utc::now(),
+					)
+					.await?;
+				let output = if let JournalChange::Refused(reason) = &event.change {
+					send_refusal(reason)
+				} else {
+					json!({"status":"recorded","message":"Finish the item. The host will pass the result when its wave settles."})
+				};
+				SubnodeOperationReceipt::save(
+					&mut **access.tx,
+					&access.identity.tenant,
+					run.id,
+					&key,
+					&signature,
+					output.clone(),
+				)
+				.await?;
+				return Ok(output);
+			}
+			pass_work = Some((state.runtime.work.clone(), choice, max_rounds));
+			Route::Passed {
+				from: who.clone(),
+				text: text.into(),
+				choice,
+				max_rounds,
+			}
+		}
 		"work_return" if continue_work => Route::Progress {
 			from: who.clone(),
 			result: content(&input, "result")?.into(),
@@ -1791,6 +1954,58 @@ pub(super) async fn participate(
 	if event.send_hold.is_some() {
 		notices.pop();
 	}
+	// Recover the exact Thread destinations from the same pre-event work
+	// and round ceiling. Only an accepted Journal decision may post them.
+	if let Some((mut prior, choice, max_rounds)) = pass_work {
+		let pass = prior
+			.pass(&state.document, &who, text, choice, max_rounds)
+			.map_err(|reason| Error::Refused(reason.into()))?;
+		for (thread, recipients) in pass.destinations {
+			let id = *state.runtime.links.get(&thread).ok_or(Error::Forbidden)?;
+			posts.insert(id, recipients.into_iter().collect());
+		}
+		if let Some(links) = pass.returned_links {
+			returned_work = true;
+			for (thread, askers) in links {
+				let id = *state.runtime.links.get(&thread).ok_or(Error::Forbidden)?;
+				return_threads.insert(id);
+				let readers = posts.entry(id).or_default();
+				readers.extend(askers);
+				readers.sort_unstable();
+				readers.dedup();
+			}
+		}
+		for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
+			let thread = *state
+				.runtime
+				.links
+				.get(&stop.thread)
+				.ok_or(Error::Forbidden)?;
+			let notice = stop.message();
+			let (message, _) = Message::append_caused(
+				&mut **access.tx,
+				thread,
+				&run.executor_subject(f.config.deployment.as_str()),
+				&notice,
+				&format!("team-round-ceiling:{key}:{i}"),
+				Some(run.id),
+				state.cause(),
+			)
+			.await?;
+			crate::store::Store::insert_output_in(
+				&mut access.tx,
+				run.id,
+				thread,
+				"message",
+				message.id,
+			)
+			.await?;
+			ceiling_notices.push(Notice {
+				recipient: None,
+				messages: vec![notice],
+			});
+		}
+	}
 	if let Some(expected) = request {
 		let (message, _) = Message::append_caused(
 			&mut **access.tx,
@@ -1822,6 +2037,23 @@ pub(super) async fn participate(
 		};
 		posts.insert(link, recipients);
 	}
+	// An ask can travel beyond its original Thread. Only the host may
+	// relay an answer there when the current holder cannot write to it.
+	let mut relay_threads = std::collections::BTreeSet::new();
+	for id in posts.keys() {
+		let thread = state
+			.document
+			.threads
+			.iter()
+			.find(|thread| state.runtime.links.get(&thread.id) == Some(id))
+			.ok_or(Error::Forbidden)?;
+		if !thread.writers.contains(&who) {
+			if !return_threads.contains(id) {
+				return Err(Error::Forbidden);
+			}
+			relay_threads.insert(*id);
+		}
+	}
 	let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 		.await?
 		.ok_or(Error::Forbidden)?;
@@ -1848,7 +2080,8 @@ pub(super) async fn participate(
 			.iter()
 			.flat_map(|(thread, members)| members.iter().map(move |id| (id.clone(), *thread)))
 			.collect::<BTreeMap<_, _>>();
-		let to_conductor = exit_return && notices.iter().any(|notice| notice.recipient.is_none());
+		let to_conductor = (exit_return || (op == "pass" && returned_work))
+			&& notices.iter().any(|notice| notice.recipient.is_none());
 		if file_exchange.is_some()
 			&& recipients.is_empty()
 			&& !to_conductor
@@ -1859,6 +2092,12 @@ pub(super) async fn participate(
 			));
 		}
 		for (recipient, thread) in &recipients {
+			// An exchange publishes attachments under the sending Run.
+			if file_exchange.is_some() && relay_threads.contains(thread) {
+				return Err(Error::Refused(
+                    "Only a Thread writer can attach files to this reply. Return the answer without files.".into(),
+                ));
+			}
 			let member = state
 				.runtime
 				.members
@@ -1971,10 +2210,14 @@ pub(super) async fn participate(
 			confirmed = Some(message.id);
 		}
 	}
+	notices.extend(ceiling_notices);
 	// Work has its own destination. Other board readers receive the post as
 	// a note, without acquiring another copy or changing the return address.
-	if matches!(op, "ask" | "work_return") {
+	if op == "ask" || returned_work {
 		for (id, members) in &mut posts {
+			if op == "pass" && !return_threads.contains(id) {
+				continue;
+			}
 			let Some(board) = state
 				.document
 				.threads
@@ -2008,13 +2251,28 @@ pub(super) async fn participate(
 		}
 	}
 	for thread in posts.into_keys() {
+		let post_key = format!("team-post:{key}:{thread}");
+		if relay_threads.contains(&thread) {
+			let answer = format!("Answer relayed from {who} (Run {}):\n\n{text}", run.id);
+			Message::append_caused(
+				&mut **access.tx,
+				thread,
+				"system",
+				&answer,
+				&post_key,
+				None,
+				state.cause(),
+			)
+			.await?;
+			continue;
+		}
 		let (message, _) = Message::append_caused(
 			&mut **access.tx,
 			thread,
 			&run.metadata()
 				.executor_subject(f.config.deployment.as_str()),
 			text,
-			&format!("team-post:{key}:{thread}"),
+			&post_key,
 			Some(run.id),
 			state.cause(),
 		)
@@ -2058,15 +2316,15 @@ pub(super) async fn participate(
 	.await?;
 	notify_send_hold(access, f, &mut state, &event).await?;
 	// A settled planned team has no work left to ask of its members: complete
-	// those parked after `work_return`, so the Conductor's wait sees the end
+	// those parked after returning work, so the Conductor's wait sees the end
 	// (ADR 0195). Until then a member may be asked again and keeps waiting.
 	let mut team_settled = false;
-	if op == "work_return" {
+	if op == "work_return" || returned_work {
 		state.runtime.last_change_at = Some(chrono::Utc::now());
-		if !continue_work && let Some(member) = state.runtime.members.get_mut(&who) {
+		if returned_work && let Some(member) = state.runtime.members.get_mut(&who) {
 			member.returned = true;
 		}
-		if !continue_work && plan_root.is_some() && is_settled(&state) {
+		if returned_work && plan_root.is_some() && is_settled(&state) {
 			complete_returned_members(
 				&f.store,
 				access.tx.native_mut(),

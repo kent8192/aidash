@@ -1,12 +1,8 @@
 //! Work held by Participants. The host serializes transitions on the Card row
 //! and writes each resulting notice in the same transaction.
-use super::{
-	Topology, Wake,
-	validation::{
-		Check,
-		expansion::{Class, Traffic, expand},
-	},
-};
+use super::work_queue::{QueueItemRecord, QueueItemStatus};
+use super::{BackPass, LoopControl, Pair, Topology, Wake};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,6 +17,8 @@ pub struct Work {
 struct Piece {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	node_task: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	queue_item: Option<String>,
 	holder: String,
 	// None is the Conductor. A Participant may ask once per waiting turn.
 	asker: Option<String>,
@@ -34,6 +32,40 @@ struct Piece {
 pub struct Notice {
 	pub recipient: Option<String>,
 	pub messages: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopChoice {
+	Continue,
+	Break,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RoundCeilingReached {
+	pub thread: String,
+	pub pair: Pair,
+	pub ceiling: u64,
+}
+
+impl RoundCeilingReached {
+	pub fn message(&self) -> String {
+		let [from, to] = &self.pair;
+		format!(
+			"The loop on Thread {:?} ({from} → {to}) stopped at the Tenant round limit ({}). Continue the work on the break path.",
+			self.thread, self.ceiling
+		)
+	}
+}
+
+#[derive(Debug)]
+pub struct PassResult {
+	pub notices: Vec<Notice>,
+	pub destinations: BTreeMap<String, BTreeSet<String>>,
+	/// Return Threads and askers for pieces that broke at an Exit Point.
+	/// Some(empty) means there was a return without an ask Thread.
+	pub returned_links: Option<BTreeMap<String, BTreeSet<String>>>,
+	pub ceilings_reached: BTreeSet<RoundCeilingReached>,
 }
 
 pub const CIRCULAR_WAIT: &str = "This ask would create a circular wait.";
@@ -119,6 +151,7 @@ impl Work {
 	) {
 		self.pieces.push(Piece {
 			node_task: None,
+			queue_item: None,
 			holder: holder.into(),
 			asker,
 			ask_thread,
@@ -133,7 +166,7 @@ impl Work {
 			|| self
 				.pieces
 				.iter()
-				.all(|p| p.holder != who || !p.message.is_empty())
+				.all(|p| p.holder != who || !p.message.is_empty() || p.queue_item.is_some())
 		{
 			return Err("No delivered work is ready for this Participant.");
 		}
@@ -174,78 +207,119 @@ impl Work {
 		Ok(self.wake(doc))
 	}
 
-	/// Destinations of an actual pass after applying each held piece's round budget.
-	pub fn pass_targets(&self, doc: &Topology, from: &str) -> BTreeSet<String> {
-		routes(doc)
-			.into_iter()
-			.filter(|e| {
-				e.from == from
-					&& self
-						.pieces
-						.iter()
-						.any(|p| p.holder == from && p.message.is_empty() && e.enabled(p))
-			})
-			.map(|e| e.to)
-			.collect()
-	}
-
 	pub fn pass(
 		&mut self,
 		doc: &Topology,
 		from: &str,
 		text: &str,
-	) -> Result<Vec<Notice>, &'static str> {
+		choice: Option<LoopChoice>,
+		max_rounds: u64,
+	) -> Result<PassResult, &'static str> {
 		self.can_act(from)?;
-		let edges = routes(doc);
+		self.pass_held(doc, from, text, choice, max_rounds, None)
+	}
+
+	fn pass_held(
+		&mut self,
+		doc: &Topology,
+		from: &str,
+		text: &str,
+		choice: Option<LoopChoice>,
+		max_rounds: u64,
+		item: Option<&str>,
+	) -> Result<PassResult, &'static str> {
+		let held =
+			|p: &Piece| p.holder == from && p.message.is_empty() && p.queue_item.as_deref() == item;
+		let pieces: Vec<_> = self.pieces.iter().filter(|p| held(p)).collect();
+		if pieces.is_empty() {
+			return Err("No delivered work belongs to this queue item.");
+		}
+		let routes = routes(doc);
+		let edges: Vec<_> = routes.iter().filter(|e| e.from == from).collect();
+		let controlled = check_choice(&edges, &pieces, choice, max_rounds)?;
 		let mut next = Vec::new();
-		for piece in self
-			.pieces
-			.iter()
-			.filter(|p| p.holder == from && p.message.is_empty())
-		{
-			let mut targets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-			for edge in edges.iter().filter(|e| e.from == from && e.enabled(piece)) {
-				let paths = targets.entry(&edge.to).or_default();
-				if matches!(edge.class, Class::Back(_)) {
-					paths.insert(&edge.source);
+		let mut returned = Vec::new();
+		let can_return_on_break =
+			(controlled || item.is_some()) && doc.exit_points.iter().any(|id| id == from);
+		let mut destinations = BTreeMap::<String, BTreeSet<String>>::new();
+		let mut ceilings_reached = BTreeSet::new();
+		for piece in pieces {
+			let continuing =
+				choice == Some(LoopChoice::Continue) && can_continue(&edges, piece, max_rounds);
+			let can_return = remaining_carriers(doc, &routes, piece, max_rounds);
+			let mut targets = BTreeMap::<&str, Vec<&Route<'_>>>::new();
+			for &edge in &edges {
+				let selected = if controlled {
+					if continuing {
+						edge.controlled()
+					} else {
+						edge.back.is_none()
+					}
+				} else {
+					true
+				};
+				if selected
+					&& edge.enabled(piece, max_rounds)
+					&& can_return.as_ref().is_none_or(|ids| ids.contains(edge.to))
+				{
+					if !edge.writable {
+						return Err("Only a writer can pass work on this Thread.");
+					}
+					destinations
+						.entry(edge.thread.into())
+						.or_default()
+						.insert(edge.to.into());
+					targets.entry(edge.to).or_default().push(edge);
 				}
 			}
 			if targets.is_empty() {
+				if can_return_on_break && !continuing {
+					returned.push(piece);
+					continue;
+				}
 				return Err(
 					"No pass pair is available for this work. Return it at its destination.",
 				);
 			}
-			for (target, backs) in targets {
+			for (target, routes) in targets {
 				let mut copy = piece.clone();
 				copy.holder = target.into();
+				copy.queue_item = None;
 				copy.message = text.into();
-				for path in backs {
-					*copy.rounds.entry(path.into()).or_default() += 1;
+				for route in routes {
+					if let Some((back, key)) = &route.back {
+						let count = copy.rounds.entry(key.clone()).or_default();
+						*count += 1;
+						if back.rounds.is_none() && *count == max_rounds {
+							ceilings_reached.insert(RoundCeilingReached {
+								thread: route.thread.into(),
+								pair: back.pair.clone(),
+								ceiling: max_rounds,
+							});
+						}
+					}
 				}
 				next.push(copy);
 			}
 		}
-		self.pieces
-			.retain(|p| p.holder != from || !p.message.is_empty());
+		let returned_links = (!returned.is_empty()).then(|| return_links(returned.iter().copied()));
+		let addresses = returned.into_iter().map(|p| p.asker.clone()).collect();
+		self.pieces.retain(|p| !held(p));
 		self.pieces.extend(next);
-		Ok(self.wake(doc))
+		Ok(PassResult {
+			notices: self.complete_answers(doc, text, addresses),
+			destinations,
+			returned_links,
+			ceilings_reached,
+		})
 	}
 
 	pub fn return_links(&self, holder: &str) -> BTreeMap<String, BTreeSet<String>> {
-		let mut links = BTreeMap::<String, BTreeSet<String>>::new();
-		for p in self
-			.pieces
-			.iter()
-			.filter(|p| p.holder == holder && p.message.is_empty())
-		{
-			if let (Some(thread), Some(asker)) = (&p.ask_thread, &p.asker) {
-				links
-					.entry(thread.clone())
-					.or_default()
-					.insert(asker.clone());
-			}
-		}
-		links
+		return_links(
+			self.pieces
+				.iter()
+				.filter(|p| p.holder == holder && p.message.is_empty() && p.queue_item.is_none()),
+		)
 	}
 
 	pub fn answer(
@@ -262,14 +336,123 @@ impl Work {
 		self.answer_held(doc, from, text, None)
 	}
 
-	/// Bind just the pieces delivered in this Node notice to the source Task.
-	pub fn bind_node(&mut self, from: &str, task: uuid::Uuid) -> Result<(), &'static str> {
-		let mut found = false;
-		for piece in self
+	/// Keep the original return addresses and lap counts while an item runs.
+	pub fn bind_queue(&mut self, holder: &str, item: &str) -> Result<(), &'static str> {
+		self.can_act(holder)?;
+		for piece in &mut self.pieces {
+			if piece.holder == holder
+				&& piece.message.is_empty()
+				&& piece.queue_item.is_none()
+				&& piece.node_task.is_none()
+			{
+				piece.queue_item = Some(item.into());
+			}
+		}
+		Ok(())
+	}
+
+	pub fn holds_item(&self, holder: &str, item: &str) -> bool {
+		self.pieces
+			.iter()
+			.any(|p| p.holder == holder && p.queue_item.as_deref() == Some(item))
+	}
+
+	/// Check an item Run's pass without releasing work before the Goal verdict.
+	pub fn check_queue_pass(
+		&self,
+		doc: &Topology,
+		holder: &str,
+		item: &str,
+		choice: Option<LoopChoice>,
+		max_rounds: u64,
+	) -> Result<(), &'static str> {
+		let pieces: Vec<_> = self
 			.pieces
-			.iter_mut()
-			.filter(|p| p.holder == from && p.message.is_empty() && p.node_task.is_none())
-		{
+			.iter()
+			.filter(|p| p.holder == holder && p.queue_item.as_deref() == Some(item))
+			.collect();
+		if pieces.is_empty() {
+			return Err("No delivered work belongs to this queue item.");
+		}
+		let routes = routes(doc);
+		let edges: Vec<_> = routes.iter().filter(|e| e.from == holder).collect();
+		check_choice(&edges, &pieces, choice, max_rounds)?;
+		Ok(())
+	}
+
+	/// Only successful items follow pass pairs. A failed item has no
+	/// routing decision, even if its worker recorded one before failing.
+	pub fn settle_queue(
+		&mut self,
+		doc: &Topology,
+		item: &QueueItemRecord,
+		manifest: &str,
+		max_rounds: u64,
+	) -> Result<PassResult, &'static str> {
+		if item.status == QueueItemStatus::Completed {
+			return self.pass_held(
+				doc,
+				&item.entry,
+				manifest,
+				item.pass.as_ref().and_then(|pass| pass.choice),
+				max_rounds,
+				Some(&item.item_id),
+			);
+		}
+		if !item.status.is_terminal() {
+			return Err("The queue item is still active.");
+		}
+		if !self.holds_item(&item.entry, &item.item_id) {
+			return Err("No delivered work belongs to this queue item.");
+		}
+		let mut askers = BTreeSet::new();
+		self.pieces.retain(|piece| {
+			if piece.holder != item.entry
+				|| piece.queue_item.as_deref() != Some(item.item_id.as_str())
+			{
+				return true;
+			}
+			if piece.asker.is_some() {
+				askers.insert(piece.asker.clone());
+			}
+			false
+		});
+		// Release any waiting asker and joins, but report the failure to
+		// the Conductor immediately, even while other items still run.
+		let siblings = self.pieces.iter().any(|p| p.asker.is_none());
+		if !siblings {
+			askers.insert(None);
+		}
+		let mut notices = self.complete_answers(doc, manifest, askers);
+		if siblings {
+			notices.push(Notice {
+				recipient: None,
+				messages: vec![manifest.into()],
+			});
+		}
+		Ok(PassResult {
+			notices,
+			destinations: BTreeMap::new(),
+			returned_links: None,
+			ceilings_reached: BTreeSet::new(),
+		})
+	}
+
+	/// Bind just the pieces delivered in this Node notice to the source Task.
+	pub fn bind_node(
+		&mut self,
+		from: &str,
+		task: uuid::Uuid,
+		queued_notice: Option<&str>,
+	) -> Result<(), &'static str> {
+		let mut found = false;
+		for piece in self.pieces.iter_mut().filter(|p| {
+			p.holder == from
+				&& p.message.is_empty()
+				&& p.queue_item.as_deref() == queued_notice
+				&& p.node_task.is_none()
+		}) {
+			piece.queue_item = None;
 			piece.node_task = Some(task);
 			found = true;
 		}
@@ -297,7 +480,12 @@ impl Work {
 		task: Option<uuid::Uuid>,
 	) -> Result<Vec<Notice>, &'static str> {
 		self.can_act(from)?;
-		let held = |p: &Piece| p.holder == from && p.message.is_empty() && p.node_task == task;
+		let held = |p: &Piece| {
+			p.holder == from
+				&& p.message.is_empty()
+				&& p.queue_item.is_none()
+				&& p.node_task == task
+		};
 		if !self.pieces.iter().any(held) {
 			return Err("No matching handoff is ready for this return.");
 		}
@@ -310,13 +498,22 @@ impl Work {
 		{
 			return Err("Only an Exit Point may return to the Conductor.");
 		}
-		let addresses: BTreeSet<_> = self
+		let addresses = self
 			.pieces
 			.iter()
 			.filter(|p| held(p))
 			.map(|p| p.asker.clone())
 			.collect();
 		self.pieces.retain(|p| !held(p));
+		Ok(self.complete_answers(doc, text, addresses))
+	}
+
+	fn complete_answers(
+		&mut self,
+		doc: &Topology,
+		text: &str,
+		addresses: BTreeSet<Option<String>>,
+	) -> Vec<Notice> {
 		let mut notices = Vec::new();
 		for address in addresses {
 			let key = address.clone().unwrap_or_default();
@@ -333,7 +530,7 @@ impl Work {
 			}
 		}
 		notices.extend(self.wake(doc));
-		Ok(notices)
+		notices
 	}
 
 	fn wake(&mut self, doc: &Topology) -> Vec<Notice> {
@@ -351,7 +548,7 @@ impl Work {
 			}
 			let parents: BTreeSet<_> = edges
 				.iter()
-				.filter(|e| e.to == id && !matches!(e.class, Class::Back(_)))
+				.filter(|e| e.to == id && e.back.is_none())
 				.map(|e| &e.from)
 				.collect();
 			if parents.len() > 1
@@ -377,57 +574,132 @@ impl Work {
 	}
 }
 
-struct Route {
-	from: String,
-	to: String,
-	source: String,
-	class: Class,
+struct Route<'a> {
+	from: &'a str,
+	to: &'a str,
+	thread: &'a str,
+	writable: bool,
+	back: Option<(&'a BackPass, String)>,
 }
 
-impl Route {
-	fn enabled(&self, piece: &Piece) -> bool {
-		match self.class {
-			Class::Ordinary => true,
-			Class::Peer => false,
-			Class::Back(limit) | Class::RingStart(limit) => {
-				piece.rounds.get(&self.source).copied().unwrap_or_default() < limit
-			}
+fn return_links<'a>(pieces: impl Iterator<Item = &'a Piece>) -> BTreeMap<String, BTreeSet<String>> {
+	let mut links = BTreeMap::<String, BTreeSet<String>>::new();
+	for p in pieces {
+		if let (Some(thread), Some(asker)) = (&p.ask_thread, &p.asker) {
+			links
+				.entry(thread.clone())
+				.or_default()
+				.insert(asker.clone());
 		}
+	}
+	links
+}
+
+impl Route<'_> {
+	fn controlled(&self) -> bool {
+		self.back
+			.as_ref()
+			.is_some_and(|(back, _)| back.control() == LoopControl::BreakContinue)
+	}
+
+	fn enabled(&self, piece: &Piece, max_rounds: u64) -> bool {
+		self.back.as_ref().is_none_or(|(back, key)| {
+			piece.rounds.get(key).copied().unwrap_or_default() < back.rounds.unwrap_or(max_rounds)
+		})
 	}
 }
 
-fn routes(doc: &Topology) -> Vec<Route> {
-	let mut check = Check::default();
-	check
-		.kinds
-		.extend(doc.participants.iter().map(|p| (p.id(), p.kind())));
-	expand(doc, &mut check)
-		.edges()
-		.filter(|e| e.traffic == Traffic::Pass)
-		.map(|e| Route {
-			from: e.pair[0].into(),
-			to: e.pair[1].into(),
-			class: e.class,
-			source: e.source.to_string(),
-		})
-		.collect()
+fn can_continue(edges: &[&Route<'_>], piece: &Piece, max_rounds: u64) -> bool {
+	edges
+		.iter()
+		.any(|e| e.controlled() && e.enabled(piece, max_rounds))
 }
 
-fn can_reach(edges: &[Route], piece: &Piece, join: &str) -> bool {
+fn check_choice(
+	edges: &[&Route<'_>],
+	pieces: &[&Piece],
+	choice: Option<LoopChoice>,
+	max_rounds: u64,
+) -> Result<bool, &'static str> {
+	let controlled = edges.iter().any(|e| e.controlled());
+
+	if controlled && pieces.iter().any(|p| can_continue(edges, p, max_rounds)) {
+		if choice.is_none() {
+			return Err(
+				"This participant closes a loop. Call pass with loop: \"continue\" to go round again or loop: \"break\" to leave it.",
+			);
+		}
+	} else if controlled && choice == Some(LoopChoice::Continue) {
+		return Err("This loop's rounds are used up. Call pass with loop: \"break\" to leave it.");
+	} else if !controlled && choice.is_some() {
+		return Err("loop applies only to a participant that closes a break/continue loop");
+	}
+
+	Ok(controlled)
+}
+
+fn routes(doc: &Topology) -> Vec<Route<'_>> {
+	let mut routes = Vec::new();
+	for thread in &doc.threads {
+		let backs: BTreeMap<_, _> = thread.back.iter().map(|back| (&back.pair, back)).collect();
+		let pairs: BTreeSet<_> = thread.pass.iter().collect();
+		for pair @ [from, to] in pairs {
+			routes.push(Route {
+				from,
+				to,
+				thread: &thread.id,
+				writable: thread.writers.contains(from),
+				back: backs
+					.get(pair)
+					.map(|&back| (back, serde_json::json!([thread.id, from, to]).to_string())),
+			});
+		}
+	}
+	routes
+}
+
+// An ordinary first leg can lose its only way back when a later Back Pass
+// runs out. Asked work can return to its asker from any holder.
+fn remaining_carriers<'a>(
+	doc: &'a Topology,
+	edges: &[Route<'a>],
+	piece: &Piece,
+	max_rounds: u64,
+) -> Option<BTreeSet<&'a str>> {
+	if piece.asker.is_some()
+		|| piece.rounds.is_empty()
+		|| edges.iter().all(|e| e.enabled(piece, max_rounds))
+	{
+		return None;
+	}
+	let mut incoming = BTreeMap::<_, Vec<_>>::new();
+	for edge in edges.iter().filter(|e| e.enabled(piece, max_rounds)) {
+		incoming.entry(edge.to).or_default().push(edge.from);
+	}
+	let mut todo: Vec<_> = doc.exit_points.iter().map(String::as_str).collect();
+	let mut seen = BTreeSet::new();
+	while let Some(id) = todo.pop() {
+		if seen.insert(id)
+			&& let Some(parents) = incoming.get(id)
+		{
+			todo.extend(parents);
+		}
+	}
+	Some(seen)
+}
+
+fn can_reach(edges: &[Route<'_>], piece: &Piece, join: &str) -> bool {
 	let mut todo = vec![piece.holder.as_str()];
 	let mut seen = BTreeSet::new();
 	while let Some(from) = todo.pop() {
 		if !seen.insert(from) {
 			continue;
 		}
-		for e in edges
-			.iter()
-			.filter(|e| e.from == from && !matches!(e.class, Class::Back(_)) && e.enabled(piece))
-		{
+		for e in edges.iter().filter(|e| e.from == from && e.back.is_none()) {
 			if e.to == join {
 				return true;
 			}
-			todo.push(&e.to);
+			todo.push(e.to);
 		}
 	}
 	false
@@ -491,29 +763,36 @@ pub struct QueuedSlot {
 	pub upstream: BTreeSet<String>,
 }
 
-/// Extract every declared Work Queue slot and its derived subgraph boundaries
-/// directly from `doc.shape` (ADR 0193).
+/// Derive the queue's interfaces from pass pairs crossing its member boundary.
 pub fn queued_slots(doc: &Topology) -> Vec<QueuedSlot> {
-	let mut check = Check::default();
-	for p in &doc.participants {
-		check.kinds.insert(p.id(), p.kind());
-	}
-	expand(doc, &mut check)
-		.queues
-		.into_iter()
-		.map(|q| QueuedSlot {
-			queue: q.queue.into(),
-			members: q.members.into_iter().map(Into::into).collect(),
-			entries: q.entries.into_iter().map(Into::into).collect(),
-			exits: q.exits.into_iter().map(Into::into).collect(),
-			upstream: q.upstream.into_iter().map(Into::into).collect(),
+	doc.load_balancing
+		.iter()
+		.map(|queue| {
+			let mut slot = QueuedSlot {
+				queue: queue.queue.clone(),
+				members: queue.members.iter().cloned().collect(),
+				entries: BTreeSet::new(),
+				exits: BTreeSet::new(),
+				upstream: BTreeSet::new(),
+			};
+			for [from, to] in doc.threads.iter().flat_map(|thread| &thread.pass) {
+				match (slot.members.contains(from), slot.members.contains(to)) {
+					(false, true) => {
+						slot.entries.insert(to.clone());
+						slot.upstream.insert(from.clone());
+					}
+					(true, false) => {
+						slot.exits.insert(from.clone());
+					}
+					_ => {}
+				}
+			}
+			slot
 		})
 		.collect()
 }
 
-/// Check whether `caller` is permitted to enqueue waves into `queue`.
-/// Upstream feeders (such as a `star` hub) may enqueue; Participants inside
-/// the queued body itself may not self-enqueue directly (ADR 0193).
+/// Upstream feeders may enqueue waves into the Work Queue.
 pub fn can_enqueue(doc: &Topology, caller: &str, queue: &str) -> bool {
 	queued_slots(doc).iter().any(|slot| {
 		slot.queue == queue && slot.upstream.contains(caller) && !slot.members.contains(caller)
@@ -539,13 +818,13 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 			"ask",
 			doc.threads
 				.iter()
-				.any(|l| l.ask.iter().any(|[a, _]| a == id)),
+				.any(|l| l.writers.iter().any(|w| w == id) && l.ask.iter().any(|[a, _]| a == id)),
 		),
 		(
 			"pass",
 			doc.threads
 				.iter()
-				.any(|l| l.pass.iter().any(|[a, _]| a == id)),
+				.any(|l| l.writers.iter().any(|w| w == id) && l.pass.iter().any(|[a, _]| a == id)),
 		),
 		(
 			"write_note",
@@ -562,41 +841,9 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 	names
 }
 
-fn shape_units(
-	value: &serde_json::Value,
-	path: &str,
-	out: &mut BTreeMap<String, (serde_json::Value, String)>,
-) -> serde_json::Value {
-	use serde_json::Value;
-	match value {
-		Value::Array(items) => Value::Array(
-			items
-				.iter()
-				.enumerate()
-				.map(|(i, item)| shape_units(item, &format!("{path}/{i}"), out))
-				.collect(),
-		),
-		Value::Object(fields) => {
-			let local: serde_json::Map<_, _> = fields
-				.iter()
-				.filter(|(k, _)| *k != "why")
-				.map(|(k, v)| (k.clone(), shape_units(v, &format!("{path}/{k}"), out)))
-				.collect();
-			if let Some(why) = fields.get("why").and_then(Value::as_str) {
-				let operator = local.keys().next().cloned();
-				out.insert(path.into(), (Value::Object(local), why.into()));
-				serde_json::json!(operator)
-			} else {
-				Value::Object(local)
-			}
-		}
-		other => other.clone(),
-	}
-}
 fn units(doc: &Topology) -> BTreeMap<String, (serde_json::Value, String)> {
 	use serde_json::json;
 	let mut units = BTreeMap::new();
-	shape_units(&json!(doc.shape), "shape", &mut units);
 	for (group, items) in [
 		("participants", json!(doc.participants)),
 		("threads", json!(doc.threads)),
@@ -631,15 +878,14 @@ fn units(doc: &Topology) -> BTreeMap<String, (serde_json::Value, String)> {
 		units.insert(
 			format!("load_balancing/{}", lb.queue),
 			(
-				json!({"queue": lb.queue, "source": lb.source, "scaling": lb.scaling, "completion_criteria": lb.completion_criteria}),
+				json!({"queue": lb.queue, "members": lb.members, "source": lb.source, "scaling": lb.scaling, "completion_criteria": lb.completion_criteria}),
 				lb.why.clone(),
 			),
 		);
 	}
 	units
 }
-/// Identify an edited unit whose rationale was carried over verbatim. Shape
-/// children have their own rationale and are compared independently.
+/// Identify an edited unit whose rationale was carried over verbatim.
 pub fn stale_reason(old: &Topology, new: &Topology) -> Option<String> {
 	let before = units(old);
 	units(new).into_iter().find_map(|(path, (value, reason))| {

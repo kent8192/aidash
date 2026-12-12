@@ -94,8 +94,7 @@ async fn concurrent_subnode_appends_rebuild_search_rows(#[future] database: Data
 	};
 	let doc=serde_json::from_value(json!({
 		"participants":[{"id":"worker","agent":"worker@1.0.0","why":"Process items"}],
-		"shape":{"parallel":{"queue":"items","body":{"one":"worker","why":"Process item"}},"why":"Parallel processing"},
-		"load_balancing":[{"queue":"items","source":{"items":[{"item_id":"first","instruction":"Process"}]},"completion_criteria":"Processed","why":"Process items concurrently"}],
+		"load_balancing":[{"queue":"items","members":["worker"],"source":{"items":[{"item_id":"first","instruction":"Process"}]},"completion_criteria":"Processed","why":"Process items concurrently"}],
 		"threads":[],"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"Worker returns the result"
 	})).unwrap();
 	let topology = Change::TopologyApplied(Box::new(AppliedTopology {
@@ -240,22 +239,22 @@ async fn compare_projections(tx: &mut dyn TransactionExecutor, stream: &Stream) 
 			.values()
 			.map(|q| q.state.items.len())
 			.sum::<usize>()
+			+ state.pending_nodes.len()
 	);
-	let slots = aidash_domain::topology::team::queued_slots(&applied.document);
 	for row in rows {
+		if row.queue.is_empty() {
+			assert_eq!(row.status, "pending");
+			assert_eq!(row.record.0, json!(state.pending_nodes[&row.item]));
+			assert_eq!((row.participant, row.child_task), (None, None));
+			continue;
+		}
 		let item = &state.queues[&row.queue].state.items[&row.item];
 		assert_eq!(
 			(&row.tenant, &row.node, row.card),
 			(&stream.tenant, &stream.node, stream.card)
 		);
 		assert_eq!(row.child_task, item.child_task_id);
-		assert_eq!(
-			row.participant.as_ref(),
-			slots
-				.iter()
-				.find(|s| s.queue == row.queue)
-				.and_then(|s| s.entries.first())
-		);
+		assert_eq!(row.participant.as_ref(), Some(&item.entry));
 		assert_eq!(row.record.0, json!(item));
 		assert_eq!(json!(row.status), json!(item.status));
 	}
@@ -296,12 +295,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 				let mut link=json!({"id":format!("to-{b}"),"participants":[a,b],"writers":[a,b],"ask":[],"pass":[],"why":"Review"});
 				link[if star {"ask"} else {"pass"}]=json!([[a,b]]); link
 			}).collect();
-			let shape = if star {
-				json!({"star":{"hub":"lead","spokes":["worker","reviewer"]},"why":"Review"})
-			} else {
-				json!({"chain":names,"why":"Review"})
-			};
-			let document=serde_json::from_value(json!({"participants":names.map(|id|json!({"id":id,"agent":"worker@1.0.0","why":"Review"})), "shape":shape,"threads":links,"entry_points":["lead"],"exit_points":[if star {"lead"} else {"reviewer"}],"why_entry_exit":"Review"})).unwrap();
+			let document=serde_json::from_value(json!({"participants":names.map(|id|json!({"id":id,"agent":"worker@1.0.0","why":"Review"})), "threads":links,"entry_points":["lead"],"exit_points":[if star {"lead"} else {"reviewer"}],"why_entry_exit":"Review"})).unwrap();
 			Change::TopologyApplied(Box::new(AppliedTopology {
 				document,
 				conductor: card,
@@ -393,6 +387,8 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 		};
 		let pass = |id: &str| {
 			Change::Routed(Route::Passed {
+				choice: None,
+				max_rounds: 5,
 				from: id.into(),
 				text: "Review".into(),
 			})
@@ -543,5 +539,61 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 			compare_projections(&mut *tx, &stream).await;
 			tx.commit().await.unwrap();
 		}
+	}
+
+	// A Node notice must remain discoverable after its wave has left
+	// the pending/running scan. Closing the queues must retire the row.
+	let stream = Stream {
+		tenant: "acme".into(),
+		node: aidash_domain::nodes::NodeName::derived("acme").to_string(),
+		subnode: store
+			.create_thread(&scope, "alice", "Dispatch journal")
+			.await
+			.unwrap()
+			.id,
+		card,
+	};
+	let target =
+		aidash_domain::nodes::NodeAddress::parse("aidash://peer/brave-otter-k3m9q2xa").unwrap();
+	let document = serde_json::from_value(json!({
+		"participants":[{"id":"remote","node":target,"why":"Review"}],
+		"threads":[],"entry_points":["remote"],"exit_points":["remote"],"why_entry_exit":"Review"
+	}))
+	.unwrap();
+	for (i, change) in [
+		Change::TopologyApplied(Box::new(AppliedTopology {
+			document,
+			conductor: card,
+			links: Default::default(),
+			limits: Default::default(),
+			bindings: Default::default(),
+		})),
+		Change::Routed(Route::HandedOff {
+			text: "Review".into(),
+		}),
+		Change::NodeDelivery {
+			key: "review".into(),
+			delivery: Some(Box::new(journal::PendingNode::Notice {
+				seat: "remote".into(),
+				target,
+				content: "Review".into(),
+			})),
+		},
+		Change::QueuesClosed {
+			reason: "Closed".into(),
+		},
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let (append, _) = submit(&pool, &scope, &stream, &format!("delivery-{i}"), &change)
+			.await
+			.unwrap();
+		assert!(
+			matches!(append, Append::Written(event, _) if !matches!(event.change, Change::Refused(_)))
+		);
+		let mut tx = pool.begin(&scope).await.unwrap();
+		compare_projections(&mut *tx, &stream).await;
+		tx.commit().await.unwrap();
 	}
 }

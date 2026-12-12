@@ -51,6 +51,7 @@ pub(crate) async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Resu
 	let mut runtime = teams::Runtime {
 		work: state.work.clone(),
 		node_tasks: state.node_tasks.clone(),
+		pending_nodes: state.pending_nodes.clone(),
 		links: applied.links.clone(),
 		conductor: Some(applied.conductor),
 		stopped: state.stopped.clone(),
@@ -161,6 +162,31 @@ impl Saved {
 					.apply(&event)
 					.map_err(|why| Error::Internal(format!("Invalid committed change: {why:?}")))?;
 				self.runtime.work = self.state.work.clone();
+				if matches!(
+					event.change,
+					Change::NodeDelivery { .. }
+						| Change::Routed(journal::Route::Answered {
+							node_task: Some(_),
+							..
+						}) | Change::QueuesClosed { .. }
+						| Change::Stopped { .. }
+				) {
+					self.runtime
+						.pending_nodes
+						.clone_from(&self.state.pending_nodes);
+				}
+				if matches!(
+					event.change,
+					Change::Routed(
+						journal::Route::NodeBound { .. }
+							| journal::Route::Answered {
+								node_task: Some(_),
+								..
+							}
+					)
+				) {
+					self.runtime.node_tasks.clone_from(&self.state.node_tasks);
+				}
 				Ok((event, notices))
 			}
 			Append::Replay(event) => Ok((event, vec![])),
