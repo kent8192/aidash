@@ -134,7 +134,28 @@ class DecideTest(unittest.TestCase):
                                      samples=samples, now=t, **self.capacity))
         self.assertAlmostEqual(samples.cpu_peak_millicores(60), 8000 / 60)
         samples.add(70.2, 1, 20_000_000)
-        self.assertAlmostEqual(samples.cpu_millicores(70.2), 12000 / 60.2)
+        self.assertAlmostEqual(samples.cpu_millicores(70.2), 12000 / 60)
+
+    def test_delayed_samples_interpolate_the_full_busy_minute(self):
+        samples = rows(ReservationSamples(), 300 * MiB, 0, 480)
+        for step in range(1, 10):
+            t = 480 + 13.5 * step
+            samples.add(t, 300 * MiB, int(max(0, t - 534) * 900_000))
+        target = decide(current_cpu_millis=250, current_memory_bytes=512 * MiB,
+                        samples=samples, now=601.5, **self.capacity)
+        self.assertEqual(target['cpu_millis'], 1000)
+        self.assertAlmostEqual(samples.cpu_millicores(601.5), 900)
+
+    def test_missing_samples_or_a_counter_reset_cannot_shrink_a_busy_pod(self):
+        for gap in (30, 95):
+            samples = rows(ReservationSamples(), 300 * MiB, 0, 600 - gap)
+            samples.add(600, 300 * MiB, 1_000_000)
+            self.assertIsNone(decide(current_cpu_millis=250, current_memory_bytes=512 * MiB,
+                                     samples=samples, now=600, **self.capacity))
+        samples = rows(ReservationSamples(), 300 * MiB, 10, 590)
+        samples.add(600, 300 * MiB, 0)
+        self.assertIsNone(decide(current_cpu_millis=250, current_memory_bytes=512 * MiB,
+                                 samples=samples, now=600, **self.capacity))
 
     def test_cpu_grows_on_the_minute_average_in_fifty_millicore_steps(self):
         samples = rows(ReservationSamples(), 100 * MiB, 220, 60, step=10)

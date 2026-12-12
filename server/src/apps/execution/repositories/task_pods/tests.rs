@@ -231,6 +231,62 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
+	// A Pending queue item must give its slot to the next child after the
+	// deadline, even if the Runner keeps sending its original renewal.
+	{
+		let mut tx = store.control_pool.begin(&scope).await.unwrap();
+		let mut pending = Renewal {
+			pod_id: a.fence.pod_id,
+			generation: 2,
+			capacity: Some(PodCapacityReport::Unschedulable),
+			..Default::default()
+		};
+		assert!(renew(&mut tx, &pending, Utc::now()).await.unwrap());
+		crate::apps::execution::repositories::work_queue_signals::mark_work_queue_item(
+			&mut tx, "acme", first_task,
+		)
+		.await
+		.unwrap();
+		crate::database::native::query(
+			&Query::update()
+				.table("execution_task_capacity_waits")
+				.value("since", Utc::now() - chrono::Duration::minutes(11))
+				.and_where(Expr::col("task_id").eq(Expr::value(first_task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		let policy = crate::config::ScratchOperatorPolicy::default();
+		let refusal = crate::apps::execution::repositories::operations::pods::capacity_wait(
+			&mut tx, "acme", space, first_task, &settings, &policy, None,
+		)
+		.await
+		.unwrap();
+		assert!(
+			matches!(refusal, Error::Conflict(message) if message.contains("TASK_CAPACITY_EXHAUSTED"))
+		);
+		assert!(!renew(&mut tx, &pending, Utc::now()).await.unwrap());
+		let fresh = Uuid::new_v4();
+		assert!(
+			place(&store, &mut tx, "acme", space, fresh, &settings)
+				.await
+				.unwrap()
+				.is_none()
+		);
+		pending.ended = Some(PodEnd::Lost);
+		pending.gone = true;
+		pending.capacity = None;
+		assert!(!renew(&mut tx, &pending, Utc::now()).await.unwrap());
+		assert!(waits::take_returned(&mut tx, first_task).await.unwrap());
+		assert!(
+			place(&store, &mut tx, "acme", space, fresh, &settings)
+				.await
+				.unwrap()
+				.is_some()
+		);
+		tx.rollback().await.unwrap();
+	}
 	// Apply reports in the exact wire shape sent by the Runner.
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let pod_id = resumed.fence.pod_id;

@@ -182,21 +182,131 @@ class TaskPodServiceTest(unittest.TestCase):
                     self.assertEqual(gone, [dict(pod_id=b['pod_id'], generation=1,
                                                  ready=False, ended='lost', gone=True)])
 
+    def retirement_fixture(self, b, live, deletions, *, guard_available=True):
+        def kube(args, data=None, **kwargs):
+            if args[0] == 'get':
+                obj = ({'metadata': {'uid': 'node-uid'}} if args[1] == 'node'
+                       else next(iter(live['items']), None))
+                return SimpleNamespace(stdout=json.dumps(obj).encode() if obj else b'')
+            if args[0] == 'delete':
+                uid = json.loads(data)['preconditions']['uid']
+                deletions.append(uid)
+                live['items'][:] = [p for p in live['items'] if p['metadata']['uid'] != uid]
+            return SimpleNamespace(returncode=0)
+
+        manager = self.manager(kube=kube)
+        runner = manager.runner
+        runner.command, runner.environment = ['kubectl'], {}
+        runner.token, runner.task_pods = 'local-test', manager
+        runner.prepare_helper_exec = lambda args: (args, b'')
+        runner.execution_pods.admitted = False
+        runner.terminate_execution_pod = lambda guard: {'termination_confirmed': guard_available}
+        folder = self.place(manager, b)
+        controller = manager.controller(b)
+        key = allocation_key(b)
+        path = folder / key / 'execution-v2-spaces' / (scratch_resource_name(key) + '.json')
+        if not path.exists() and live['items'] and live['items'][0]['status']['phase'] != 'Pending':
+            controller.touch_space(key, now=NOW)
+            state = json.loads(path.read_bytes())
+            state['guard'] = dict(cluster_node='node', node_uid='node-uid',
+                                  pod_uid=live['items'][0]['metadata']['uid'], terminated=False)
+            save(path, state)
+        return manager, controller
+
     def test_terminal_incarnation_is_retired_by_uid_only(self):
-        calls = []
-        manager = self.manager(kube=lambda args, **kw: calls.append(json.loads(kw['data']))
-                               or SimpleNamespace(returncode=0))
+        deletions = []
         b = binding()
-        self.place(manager, b)
         pod = live_pod(b, phase='Failed', container_state={'terminated': {'reason': 'OOMKilled'}})
         live = {'items': [pod]}
+        manager, _ = self.retirement_fixture(b, live, deletions)
         manager.renewals(live)
         manager.service(live, now=NOW)
-        self.assertEqual(calls, [{'preconditions': {'uid': pod['metadata']['uid']}}])
+        self.assertEqual(deletions, [pod['metadata']['uid']])
         pod['metadata']['uid'] = str(uuid4())
+        live['items'].append(pod)
         manager.service(live, now=NOW + 10)
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(deletions), 1)
         self.assertTrue(manager.renewals(live)['pods'][0]['gone'])
+
+    def test_service_before_command_preserves_only_the_matching_execution_oom(self):
+        b = binding()
+        pod = live_pod(b, phase='Failed', container_state={'terminated': {'reason': 'OOMKilled'}})
+        live = {'items': [pod]}
+        manager, controller = self.retirement_fixture(b, live, [])
+        op = str(uuid4())
+        record = dict(operation_id=op, scratch_space_id=allocation_key(b), run_id=str(uuid4()),
+                      pod=pod['metadata']['name'], pod_uid=pod['metadata']['uid'], status='running')
+        save(controller._command_path(op), record)
+        manager.renewals(live)
+        manager.service(live, now=NOW)
+        self.assertFalse(live['items'])
+        _, restarted = self.retirement_fixture(b, live, [])
+        self.assertTrue(restarted._fail_for_pod_memory(record))
+        self.assertFalse(restarted._pod_oom_killed(dict(record, pod_uid='replacement')))
+        result = restarted.command_result(op)
+        self.assertEqual((result['error_code'], result['exit_code']), ('memory_limit_exceeded', 137))
+
+    def test_guard_outage_during_eviction_allows_a_successor_after_restart(self):
+        from execution_pod import STOP_RETRY_SECONDS
+
+        b = binding()
+        pod = live_pod(b, phase='Failed', container_state={'terminated': {'reason': 'Evicted'}})
+        live = {'items': [pod]}
+        deletions = []
+        manager, _ = self.retirement_fixture(b, live, deletions, guard_available=False)
+        manager.renewals(live)
+        with patch('time.time', return_value=NOW):
+            manager.service(live, now=NOW)
+        self.assertFalse(deletions, 'guard failure must not bypass the normal deletion journal')
+        restarted, controller = self.retirement_fixture(b, live, deletions, guard_available=False)
+        later = NOW + STOP_RETRY_SECONDS + 10
+        with patch('time.time', return_value=later):
+            restarted.service(live, now=later)
+            self.assertEqual(deletions, [pod['metadata']['uid']])
+            self.assertFalse(controller._pod_oom_killed({'pod': pod['metadata']['name'],
+                                                         'pod_uid': pod['metadata']['uid']}))
+            for _ in range(2):
+                self.assertTrue(restarted.renewals(live)['pods'][0]['gone'])
+            new = dict(b, pod_generation=2, task_generation=2)
+            answer = restarted.request(b['task_id'], '/v2/pods/ensure',
+                                       dict(placement=new, lease_expires_at=int(later) + 30),
+                                       lambda controller, route, body: {'accepted': True})
+            self.assertTrue(answer['accepted'])
+        self.assertEqual(len(deletions), 1)
+
+    def test_returned_pending_pod_stops_by_generation_after_restart(self):
+        from control import Handler
+        from io import BytesIO
+
+        b = binding()
+        pod = live_pod(b, phase='Pending', conditions=[
+            {'type': 'PodScheduled', 'status': 'False', 'reason': 'Unschedulable'}])
+        pod['status']['containerStatuses'] = []
+        live, deletions = {'items': [pod]}, []
+        manager, _ = self.retirement_fixture(b, live, deletions)
+        self.assertEqual(manager.renewals(live)['pods'][0]['capacity'], 'unschedulable')
+
+        def retire(generation):
+            body = json.dumps({'pods': [], 'expires_at': int(NOW) + 30,
+                               'retire': [{'pod_id': b['pod_id'], 'generation': generation}]}).encode()
+            request = SimpleNamespace(server=SimpleNamespace(runner=manager.runner),
+                                      path='/v3/task-pods/leases/confirm', command='POST',
+                                      headers={'Authorization': 'Bearer local-test', 'Content-Length': str(len(body))},
+                                      rfile=BytesIO(body))
+            self.assertTrue(Handler.handle_request(request)['confirmed'])
+
+        retire(2)
+        manager.service(live, now=NOW + 600)
+        self.assertFalse(deletions)
+        retire(1)
+        restarted, _ = self.retirement_fixture(b, live, deletions)
+        restarted.service(live, now=NOW + 610)
+        self.assertEqual(deletions, [pod['metadata']['uid']])
+        self.assertEqual(restarted.renewals(live)['pods'], [
+            dict(pod_id=b['pod_id'], generation=1, ready=False, ended='lost', gone=True)])
+        retire(1)
+        restarted.service(live, now=NOW + 620)
+        self.assertEqual(len(deletions), 1)
 
     def test_a_plain_lost_pod_reports_gone_once_deleted(self):
         b = binding()
