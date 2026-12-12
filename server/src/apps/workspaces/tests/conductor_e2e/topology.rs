@@ -357,11 +357,14 @@ fn requests_mentioning(scenario: &Scenario, needle: &str) -> usize {
 /// (#1271 rules 1-10, decision 32). Rules 11 and 12 and the Node seats have
 /// their own tests, because they need extra Registry entries.
 #[rstest::rstest]
+#[case::form_and_graph(false)]
+#[case::legacy_and_seats(true)]
 #[tokio::test]
 async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
+	#[case] check_legacy_and_seats: bool,
 ) {
 	let mut unknown_field = document();
 	unknown_field["extra"] = json!([]);
@@ -420,7 +423,7 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 		json!([{"pair":["b","a"],"rounds":1,"control":"break_continue"}]);
 
 	// (rule, code, a snippet of the repair text, the refused document)
-	let cases: Vec<(&str, &str, &str, Value)> = vec![
+	let form_and_graph = [
 		(
 			"form",
 			"duplicate_id",
@@ -436,7 +439,7 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 		(
 			"form",
 			"unknown_field",
-			"Remove the unrecognised field",
+			"Remove the unrecognised field \"extra\". This object accepts:",
 			unknown_field,
 		),
 		(
@@ -484,6 +487,9 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 				&["a"],
 			),
 		),
+	];
+	let refused_apply = legacy.to_string();
+	let legacy_and_seats = [
 		(
 			"form",
 			"shape_removed",
@@ -527,25 +533,31 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			no_break_route,
 		),
 	];
+	// Each script fits the model window with the eager schemas and needs no
+	// summary turn, so every scripted response answers an ordinary model turn.
+	let checks: &[_] = if check_legacy_and_seats {
+		&legacy_and_seats
+	} else {
+		&form_and_graph
+	};
 	let mut script = vec![call("goal_propose", json!({"goal":"Check the report."}))];
 	script.extend(
-		cases.iter().map(|(_, _, _, refused)| {
+		checks.iter().map(|(_, _, _, refused)| {
 			call("topology_check", json!({"document":refused.to_string()}))
 		}),
 	);
-	script.push(call(
-		"topology_check",
-		json!({"document":together.to_string()}),
-	));
-	// The same refusal through `topology_apply` creates nothing.
-	script.push(call(
-		"topology_apply",
-		json!({"document":cases[8].3.to_string()}),
-	));
+	if check_legacy_and_seats {
+		script.push(call(
+			"topology_check",
+			json!({"document":together.to_string()}),
+		));
+		// The same refusal through `topology_apply` creates nothing.
+		script.push(call("topology_apply", json!({"document":refused_apply})));
+	}
 	script.push(ask_user("Which repair should I make?"));
 	let scenario = Scenario::open(&fixture, false, script).await;
 	until_phase(&scenario, RunPhase::Waiting).await;
-	for (index, (rule, code, message, _)) in cases.iter().enumerate() {
+	for (index, (rule, code, message, _)) in checks.iter().enumerate() {
 		let result = result_of(&scenario, index + 1);
 		assert_violation(&result, rule, code, message);
 		assert!(
@@ -553,16 +565,18 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			"{result}"
 		);
 	}
-	let together = result_of(&scenario, cases.len() + 1);
-	for (rule, code) in [
-		("entry_exit", "empty_points"),
-		("reachability", "unreachable"),
-		("named_entities", "agent_unavailable"),
-	] {
-		assert_violation(&together, rule, code, "");
+	if check_legacy_and_seats {
+		let together = result_of(&scenario, checks.len() + 1);
+		for (rule, code) in [
+			("entry_exit", "empty_points"),
+			("reachability", "unreachable"),
+			("named_entities", "agent_unavailable"),
+		] {
+			assert_violation(&together, rule, code, "");
+		}
+		let applied = result_of(&scenario, checks.len() + 2);
+		assert_violation(&applied, "form", "shape_removed", "");
 	}
-	let applied = result_of(&scenario, cases.len() + 2);
-	assert_violation(&applied, "form", "shape_removed", "");
 	assert!(
 		scenario.card().await["topology"].is_null(),
 		"a refused document applies nothing"
