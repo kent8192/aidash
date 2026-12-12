@@ -512,6 +512,9 @@ async fn release_waiting_holder(store: &Store, holder: &HolderCandidate) -> Resu
 		}
 		return Ok(ReleaseStep::Skipped);
 	};
+	// Pin the incarnation we locked. Runner checks its fence on a separate
+	// connection, which cannot see the next Layer generation before commit.
+	let delete_binding = pinned_placement(&mut *tx, &pod).await?;
 	if let Some((work, inherited)) = captured {
 		let base_row = stint::version(&mut tx, layer.base_version_id).await?;
 		let lower = fold::load_base(
@@ -558,7 +561,6 @@ async fn release_waiting_holder(store: &Store, holder: &HolderCandidate) -> Resu
 	)
 	.execute(&mut *tx)
 	.await?;
-	let delete_binding = pinned_placement(&mut *tx, &pod).await?;
 	match bound_runner(store, &holder.tenant, delete_binding)
 		.await?
 		.delete(&holder.space.to_string())
