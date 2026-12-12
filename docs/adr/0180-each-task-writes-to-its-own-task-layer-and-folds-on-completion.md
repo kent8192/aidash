@@ -106,7 +106,7 @@ Under the existing access rules, show the reason for the missing volume and whet
 
 ### Why file reconstruction is separate
 
-On the OCR rig, 100 Tasks with a Task Layer ended between 21:02 JST on December 12 and 03:00 JST on December 13. Missing claims still blocked release for 10 of them. Two had saved checkpoints. The one archive recovered had no entries under `/work`. The contents of the other are unknown. The capacity impact was clear, but this sample could not establish how many files readers could recover. [#1584](https://github.com/kent8192/aidash/issues/1584) covers reconstructing files for inspection and search.
+On the OCR rig, 100 Tasks with a Task Layer ended between 21:02 JST on December 12 and 03:00 JST on December 13. Missing claims blocked release for 10 of them. Across the entire observation period, 2 of the 11 blocked layers had saved checkpoint records. The one archive recovered had no entries under `/work`. The contents of the other are unknown. The capacity impact was clear, but this sample could not establish how many files readers could recover. [#1584](https://github.com/kent8192/aidash/issues/1584) covers reconstructing files for inspection and search.
 
 ### Verification
 
