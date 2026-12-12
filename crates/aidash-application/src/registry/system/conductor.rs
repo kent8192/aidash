@@ -3,13 +3,31 @@ use aidash_domain::registry::{
 	Entry,
 	bindings::{QualifiedRef, builtin_agents},
 };
-pub use aidash_domain::tool::conductor::{ID, INTAKE_VERSION, TOPOLOGY_VERSION, VERSION};
+pub use aidash_domain::tool::conductor::{
+	ID, INTAKE_VERSION, ITEM_SIZING_VERSION, TOPOLOGY_VERSION, VERSION,
+};
 use aidash_domain::{
 	exposure::ExposurePolicy,
 	tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, TOOLS},
 };
 use serde_json::json;
 pub const GUIDE: &str = "aidash.conducting-guide";
+
+// Use the same versions for Registry reads, startup seeding and Run-only subjects.
+pub(super) const INSTALLED: [&str; 4] = [
+	VERSION,
+	TOPOLOGY_VERSION,
+	INTAKE_VERSION,
+	ITEM_SIZING_VERSION,
+];
+
+pub(super) fn installed_definitions(node: &str) -> crate::Result<Vec<Entry>> {
+	let mut entries = Vec::with_capacity(2 * INSTALLED.len());
+	for version in INSTALLED {
+		entries.extend(definitions_for_version(node, version)?);
+	}
+	Ok(entries)
+}
 
 pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 	definitions_for_version(node, VERSION)
@@ -19,6 +37,8 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	let guide_text = include_str!("conducting-guide.md");
 	let intake = aidash_domain::tool::conductor::is_intake_version(version);
 	let mut instructions = if version == VERSION {
+		include_str!("conducting-guide-0.1.6.txt").to_owned()
+	} else if version == ITEM_SIZING_VERSION {
 		include_str!("conducting-guide-0.1.5.txt").to_owned()
 	} else if version == INTAKE_VERSION {
 		include_str!("conducting-guide-0.1.4.txt").to_owned()
@@ -119,30 +139,28 @@ mod tests {
 	use aidash_domain::tool::conductor::PREVIOUS_VERSION;
 
 	#[test]
-	fn the_intake_version_keeps_its_own_guide_and_the_same_tools() {
-		let [current_guide, current] = definitions("aidash://test").unwrap();
-		let [intake_guide, intake] =
-			definitions_for_version("aidash://test", INTAKE_VERSION).unwrap();
-		assert_eq!(
-			intake_guide.config["instructions"],
-			format!(
-				"{}{}",
-				include_str!("conducting-guide-0.1.4.txt"),
-				include_str!("conducting-request-research.md")
-			)
-		);
-		assert_ne!(
-			intake_guide.config["instructions"],
-			current_guide.config["instructions"]
-		);
-		let strip = |agent: &Entry| {
-			let mut config = agent.config.clone();
-			for binding in config["bindings"].as_array_mut().unwrap() {
-				binding["target"]["version"] = json!(null);
-			}
-			config
-		};
-		assert_eq!(strip(&intake), strip(&current));
+	fn prior_intake_guides_keep_their_exact_text_and_tool_bindings() {
+		let node = "aidash://test";
+		let [current_guide, current] = definitions(node).unwrap();
+		assert_eq!(current_guide.version, "0.1.6");
+		for (version, text) in [
+			("0.1.4", include_str!("conducting-guide-0.1.4.txt")),
+			("0.1.5", include_str!("conducting-guide-0.1.5.txt")),
+		] {
+			let [guide, agent] = definitions_for_version(node, version).unwrap();
+			assert_eq!(
+				guide.config["instructions"],
+				format!("{}{}", text, include_str!("conducting-request-research.md"))
+			);
+			assert_ne!(
+				guide.config["instructions"],
+				current_guide.config["instructions"]
+			);
+			let mut expected = current.config.clone();
+			expected["bindings"][0]["target"]["version"] = json!(version);
+			assert_eq!(agent.config, expected);
+			assert!(aidash_domain::tool::conductor::supports_version(version));
+		}
 	}
 
 	#[test]
@@ -153,7 +171,7 @@ mod tests {
 				.as_str()
 				.unwrap()
 				.strip_suffix(include_str!("conducting-request-research.md")),
-			Some(include_str!("conducting-guide-0.1.5.txt"))
+			Some(include_str!("conducting-guide-0.1.6.txt"))
 		);
 		assert_eq!(agent.config["exposure"]["version"], "deferred@1");
 		assert_eq!(agent.config["bindings"][0]["exposure"], "eager");
@@ -275,7 +293,7 @@ mod tests {
 			current.config["instructions"].as_str().unwrap(),
 			format!(
 				"{}{}",
-				include_str!("conducting-guide-0.1.5.txt"),
+				include_str!("conducting-guide-0.1.6.txt"),
 				include_str!("conducting-request-research.md")
 			)
 		);

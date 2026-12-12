@@ -1,5 +1,7 @@
 # Each Task can have its own Topology and declare what it waits for
 
+[ADR 0208](0208-return-held-work-before-failing-a-team.md) amends how the host handles a Participant that ends while holding work.
+
 A large Root Task can include work that benefits from different teams. This amends the one-Subnode-per-Root-Task decision in ADR 0175. The Conductor can split out a Task at any depth when it has its own deliverable and completion criteria, and choose a Topology for that Task. Participants can divide work within the existing Topology.
 
 One Conductor serves the Root Task and chooses a separate Topology for each Task that needs a team. Each team can propose a change to its own Topology.

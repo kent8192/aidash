@@ -1,6 +1,7 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
-pub const VERSION: &str = "0.1.5";
+pub const VERSION: &str = "0.1.6";
+pub const ITEM_SIZING_VERSION: &str = "0.1.5";
 /// The first release with deferred page reading for request intake. Kept with
 /// its own guide text so Runs and Registry rows pinned to it stay valid.
 pub const INTAKE_VERSION: &str = "0.1.4";
@@ -16,8 +17,9 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 6] = [
+pub const SUPPORTED_VERSIONS: [&str; 7] = [
 	VERSION,
+	ITEM_SIZING_VERSION,
 	INTAKE_VERSION,
 	TOPOLOGY_VERSION,
 	HANDOFF_VERSION,
@@ -32,7 +34,7 @@ pub fn supports_version(version: &str) -> bool {
 /// Versions with deferred exposure, the Task Plan and request-intake tools.
 /// They differ only in the Conducting guide text.
 pub fn is_intake_version(version: &str) -> bool {
-	matches!(version, VERSION | INTAKE_VERSION)
+	matches!(version, VERSION | ITEM_SIZING_VERSION | INTAKE_VERSION)
 }
 pub const TOOLS: &[&str] = &[
 	"goal_propose",

@@ -30,13 +30,10 @@ pub fn install_subjects(
 	let mut changed = configurator::install_subject(bundle, node);
 	let worker_groups =
 		aidash_domain::identity::tenant_administration::default_agent_groups(bundle);
-	for (agent, version) in [
-		(conductor::ID, conductor::VERSION),
-		(conductor::ID, conductor::INTAKE_VERSION),
-		(conductor::ID, conductor::TOPOLOGY_VERSION),
-	]
-	.into_iter()
-	.chain(agents::IDS.map(|id| (id, agents::VERSION)))
+	for (agent, version) in conductor::INSTALLED
+		.into_iter()
+		.map(|version| (conductor::ID, version))
+		.chain(agents::IDS.map(|id| (id, agents::VERSION)))
 	{
 		let id = aidash_domain::qualified_agent(node, agent, version);
 		if let std::collections::btree_map::Entry::Vacant(slot) = bundle.subjects.entry(id) {
@@ -594,15 +591,7 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 	declared.extend(preinstalled::entries(node)?);
 	declared.extend(configurator::definitions(node)?);
 	declared.extend(agents::definitions(node)?);
-	declared.extend(conductor::definitions(node)?);
-	declared.extend(conductor::definitions_for_version(
-		node,
-		conductor::TOPOLOGY_VERSION,
-	)?);
-	declared.extend(conductor::definitions_for_version(
-		node,
-		conductor::INTAKE_VERSION,
-	)?);
+	declared.extend(conductor::installed_definitions(node)?);
 	declared.extend(skills::definitions()?);
 	declared.push(tenant_default_embedding()?);
 	declared.push(aidash_domain::registry::bindings::source_defaults::workspace_observation()?);
@@ -773,15 +762,7 @@ pub async fn seed(
 		.chain([tenant_default_embedding()?])
 		.chain(configurator::definitions(node)?)
 		.chain(agents::definitions(node)?)
-		.chain(conductor::definitions(node)?)
-		.chain(conductor::definitions_for_version(
-			node,
-			conductor::TOPOLOGY_VERSION,
-		)?)
-		.chain(conductor::definitions_for_version(
-			node,
-			conductor::INTAKE_VERSION,
-		)?)
+		.chain(conductor::installed_definitions(node)?)
 		.chain(skills::definitions()?)
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
 		.chain(preinstalled_entries(validation, node)?)

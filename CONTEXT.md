@@ -1230,6 +1230,12 @@ _Avoid_: delegate (a Remote Grant, or a policy subject's delegation), call
 To hand work on to a neighbouring Participant and be done with it; the receiver carries it towards an Exit Point.
 _Avoid_: forward, relay
 
+**Host Return** (ADR 0208):
+The host hands on a Participant's Completion Message when the Participant finishes successfully after two reminders and still holds work. An Ask goes back to its asker. Other work goes to the Conductor from an Exit Point or along the only available Pass route. The Conductor still decides whether to confirm a result.
+
+**Orphaned Work** (ADR 0208):
+Work left with a holder whose Run failed or was cancelled, or whose successful end left no unambiguous Host Return. The team fails and the host stops the rest of its work. A Run still under Lease Recovery has not ended.
+
 **Topology Request** (from stage 2):
 A request to the Conductor to change a Subnode's Topology, with its reason. A Participant sends one from inside the Subnode; a person sends one by editing the Graph View.
 _Avoid_: request (unqualified), change request
