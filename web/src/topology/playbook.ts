@@ -587,13 +587,66 @@ export type PlaybookUpload =
 
 // The editor supplies defaults for incomplete input. Reject malformed fields
 // before building that projection and send the original config to the host.
-function invalidUploadPath(tasks: unknown[]): string | undefined {
+function invalidList(
+  value: unknown,
+  path: string,
+  valid: (entry: unknown) => boolean,
+): string | undefined {
+  if (!Array.isArray(value)) return path;
+  const index = value.findIndex((item) => !valid(item));
+  return index === -1 ? undefined : path + "/" + index;
+}
+
+function invalidUploadPath(
+  config: Record<string, unknown>,
+): string | undefined {
+  const tasks = config.tasks;
+  if (!Array.isArray(tasks)) return "/tasks";
+  if (config.goal_example != null && typeof config.goal_example !== "string")
+    return "/goal_example";
+  if (config.inputs !== undefined) {
+    const invalid = invalidList(
+      config.inputs,
+      "/inputs",
+      (input) =>
+        record(input) &&
+        typeof input.name === "string" &&
+        typeof input.description === "string",
+    );
+    if (invalid) return invalid;
+  }
+  const isString = (value: unknown) => typeof value === "string";
   for (const [index, task] of tasks.entries()) {
     if (!record(task) || typeof task.id !== "string")
       return `/tasks/${index}/id`;
     const path = `/tasks/${task.id}`;
+    if (task.parent != null && !isString(task.parent)) return path + "/parent";
+    if (task.required_byproducts !== undefined) {
+      const invalid = invalidList(
+        task.required_byproducts,
+        path + "/required_byproducts",
+        isString,
+      );
+      if (invalid) return invalid;
+    }
     const team = task.topology;
     if (!record(team)) return path + "/topology";
+    const invalid =
+      invalidList(
+        team.entry_points,
+        path + "/topology/entry_points",
+        isString,
+      ) ??
+      invalidList(team.exit_points, path + "/topology/exit_points", isString) ??
+      invalidList(team.threads, path + "/topology/threads", record) ??
+      (team.load_balancing === undefined
+        ? undefined
+        : invalidList(
+            team.load_balancing,
+            path + "/topology/load_balancing",
+            record,
+          ));
+    if (invalid) return invalid;
     if (!Array.isArray(team.participants))
       return path + "/topology/participants";
     for (const [i, seat] of team.participants.entries()) {
@@ -659,7 +712,7 @@ export function readPlaybookUpload(source: string): PlaybookUpload {
   const size = bytes(JSON.stringify(config));
   if (size > MAX_DOCUMENT_BYTES)
     return { ok: false, message: "The Playbook is larger than 1 MiB." };
-  const invalid = invalidUploadPath(config.tasks);
+  const invalid = invalidUploadPath(config);
   if (invalid)
     return { ok: false, message: "Invalid Playbook field at " + invalid };
   const playbook = editablePlaybook(config);
@@ -677,11 +730,7 @@ export function readPlaybookUpload(source: string): PlaybookUpload {
 
 /** A review can authorize only the complete document the host supplied. */
 export function reviewDocument(value: unknown): Playbook | null {
-  if (
-    !record(value) ||
-    !Array.isArray(value.tasks) ||
-    invalidUploadPath(value.tasks)
-  )
+  if (!record(value) || !Array.isArray(value.tasks) || invalidUploadPath(value))
     return null;
   const doc = editablePlaybook(value);
   if (!doc || playbookViolations(doc, bytes(JSON.stringify(value))).length)
