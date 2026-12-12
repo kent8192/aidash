@@ -8,11 +8,12 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "runner"))
-from workload_enrol import start_key
 
 
 class ComposeWorkloads(unittest.TestCase):
     def test_worker_enrols_separately_without_the_issuer_key(self):
+        from workload_enrol import start_key
+
         rendered = json.loads(subprocess.check_output(
             ["docker", "compose", "config", "--format", "json"], cwd=ROOT,
         ))
