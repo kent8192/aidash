@@ -264,6 +264,16 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 				.await
 				.unwrap();
 		}
+		// Run the real worker startup projection on both role histories.
+		// SELECT * would fail before the activation consumer starts.
+		aidash_server::registry::Registry::new(
+			own_worker.clone(),
+			&aidash_domain::nodes::DeploymentId::parse("aidash://worker-test").unwrap(),
+		)
+		.unwrap()
+		.seed_system()
+		.await
+		.unwrap();
 		for role in [&own_worker, &preview] {
 			let mut tx = aidash_server::database::scope::begin_fixture_deployment(role)
 				.await

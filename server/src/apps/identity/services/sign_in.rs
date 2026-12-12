@@ -321,20 +321,17 @@ pub(crate) async fn check_restrictions(f: &Federation) -> Result<()> {
 		.store
 		.pool
 		.atomic(&TenancyScope::NoTenant, async |tx| {
-			Ok(Tenant::objects()
-				.filter(Tenant::field_name().is_in(restricted.iter().cloned().collect::<Vec<_>>()))
-				.all_with_db(tx)
-				.await?)
+			Tenant::personal_flags(tx, &restricted).await
 		})
 		.await?;
 	for name in &restricted {
-		match tenants.iter().find(|tenant| &tenant.name == name) {
+		match tenants.get(name).copied() {
 			None => {
 				return Err(Error::Invalid(format!(
 					"a sign-in restricts identities to Tenant {name}, which has no root record"
 				)));
 			}
-			Some(tenant) if tenant.personal => {
+			Some(true) => {
 				return Err(Error::Invalid(format!(
 					"a sign-in restricts identities to Tenant {name}, which is a Personal Tenant"
 				)));
