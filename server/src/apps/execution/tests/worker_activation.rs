@@ -1246,6 +1246,82 @@ async fn killed_after_ack_recovers_only_after_real_lease_expiry(
 	cleanup(f, &url, &schema).await;
 }
 
+#[rstest::fixture]
+async fn remapped_broker() -> CertifiedNats {
+	// When no DNS SAN matches, NATS can still authenticate by subject DN.
+	CertifiedNats::start(
+		json!({
+			"port":4222, "jetstream":{"store_dir":"/tmp/jetstream"},
+			"authorization":{"users":[{"user":"CN=server"}]}
+		}),
+		false,
+	)
+	.await
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn event_bus_rejects_an_authenticated_non_dns_mapping(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[future(awt)] remapped_broker: CertifiedNats,
+) {
+	let runtime = runtime.await;
+	let (mut f, url, schema) = runtime.parts();
+	f.config.nats_url = remapped_broker.url("server");
+	assert_eq!(remapped_broker.reported_server_user().await, "CN=server");
+	let result = tokio::time::timeout(
+		Duration::from_secs(10),
+		aidash_server::bus::EventBus::run(f.clone()),
+	)
+	.await
+	.expect("the event bus must stop on the wrong authenticated user");
+	assert!(matches!(result, Err(aidash_server::Error::Invalid(_))));
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn event_bus_retries_a_dropped_connection_and_starts_consuming(
+	#[from(activation_runtime)] runtime: common::RuntimeFuture,
+	#[from(nats_outage_proxy)]
+	#[with(runtime.clone())]
+	proxy: NatsOutageFuture,
+) {
+	let runtime = runtime.await;
+	let (mut f, url, schema) = runtime.parts();
+	let proxy = proxy.await;
+	let client = aidash_integrations::nats::connection::connect(&f.config.nats_url)
+		.await
+		.unwrap();
+	let context = async_nats::jetstream::new(client);
+	// Each runtime shares the fixture broker. Observe only this deployment's consumer.
+	let node = Uuid::new_v4().simple();
+	f.config.deployment =
+		aidash_domain::nodes::DeploymentId::parse(&format!("aidash://{node}")).unwrap();
+	f.config.nats_url.clone_from(&proxy.endpoint);
+	let stream_name = format!("AIDASH_{node}");
+	let recovered = async {
+		proxy.dropped.notified().await;
+		proxy.online.send_replace(true);
+		loop {
+			if let Ok(stream) = context.get_stream(&stream_name).await
+				&& let Ok(info) = stream.consumer_info("execution").await
+				&& info.num_waiting > 0
+			{
+				return info;
+			}
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	};
+	let info = tokio::select! {
+		result = aidash_server::bus::EventBus::run(f.clone()) => panic!("outage stopped event bus: {result:?}"),
+		outcome = tokio::time::timeout(Duration::from_secs(20), recovered) => outcome.expect("consumer after broker recovery"),
+	};
+	assert_eq!(info.config.filter_subject, format!("aidash.{node}.events"));
+	context.delete_stream(&stream_name).await.unwrap();
+	cleanup(f, &url, &schema).await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn scoped_credentials_deny_server_pull_and_validate_without_resetting_consumer(
@@ -1720,6 +1796,7 @@ struct NatsOutageProxy {
 	_environment: Arc<TestEnvironment>,
 	endpoint: String,
 	online: tokio::sync::watch::Sender<bool>,
+	dropped: Arc<tokio::sync::Notify>,
 	task: tokio::task::JoinHandle<()>,
 }
 impl Drop for NatsOutageProxy {
@@ -1761,12 +1838,15 @@ fn nats_outage_proxy(
 		let endpoint = endpoint.to_string();
 		let online = broker_online;
 		let mut status = online.subscribe();
+		let dropped = Arc::new(tokio::sync::Notify::new());
+		let report_drop = dropped.clone();
 		let proxy = tokio::spawn(async move {
 			// Aborting the fixture task drops this JoinSet and cancels every live bridge.
 			let mut connections = tokio::task::JoinSet::new();
 			loop {
 				let (mut client, _) = listener.accept().await.unwrap();
 				if !*status.borrow_and_update() {
+					report_drop.notify_one();
 					continue;
 				}
 				let upstream = upstream.clone();
@@ -1784,6 +1864,7 @@ fn nats_outage_proxy(
 			_environment: environment,
 			endpoint,
 			online,
+			dropped,
 			task: proxy,
 		})
 	}

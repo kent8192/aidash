@@ -52,6 +52,25 @@ impl CertifiedNats {
 		url.to_string()
 	}
 
+	#[allow(dead_code)] // Only the identity mismatch test bypasses the product's DNS check.
+	pub async fn reported_server_user(&self) -> String {
+		let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+		let dir = self.pki.path().join("server");
+		let client = async_nats::ConnectOptions::new()
+			.require_tls(true)
+			.add_root_certificates(dir.join("ca.pem"))
+			.add_client_certificate(dir.join("tls.crt"), dir.join("tls.key"))
+			.connect(format!("tls://127.0.0.1:{}", self.port))
+			.await
+			.unwrap();
+		let info = client
+			.request("$SYS.REQ.USER.INFO", Default::default())
+			.await
+			.unwrap();
+		let value: Value = serde_json::from_slice(&info.payload).unwrap();
+		value["data"]["user"].as_str().unwrap().to_owned()
+	}
+
 	#[allow(dead_code)] // The activation permissions suite runs the actual product configuration.
 	pub async fn for_cell(deployment: &str, namespace: &str) -> Self {
 		let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
