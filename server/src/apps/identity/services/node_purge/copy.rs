@@ -372,7 +372,10 @@ async fn verify_search(
 			tx.execute(&sql, convert_values(values)).await?;
 			let predicate = owners
 				.predicate("memory_units")?
-				.and(Expr::cust_with_values("text &@ ?", [Expr::value(term.clone())]).into());
+				.and(Expr::cust_with_values(
+					"text &@ ?",
+					[Expr::value(term.clone())],
+				));
 			digest(tx, "memory_units", predicate).await
 		};
 	let expected = matches(source, owner).await?;
