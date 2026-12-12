@@ -793,3 +793,48 @@ test("the Task plan reveals exact dependencies and submits a structural draft", 
   await plan.getByRole("button", { name: "Send proposal" }).click();
   await expect(plan.getByRole("status")).toContainText("prior-review");
 });
+
+for (const [id, source] of [
+  ["ad", "b"],
+  ["bc", "a"],
+]) {
+  test(`dragging to crossing Thread ${id} extends only that Thread`, async ({
+    page,
+  }) => {
+    const draft: Topology = {
+      ...doc,
+      participants: ["a", "b", "c", "d"].map(member),
+      entry_points: ["a", "b"],
+      exit_points: ["c", "d"],
+      threads: ["ad", "bc"].map((name) => ({
+        ...doc.threads[0],
+        id: name,
+        participants: [...name],
+        writers: [...name],
+        pass: [[name[0], name[1]]],
+      })),
+    };
+    await open(page, {
+      ...snapshot,
+      topology: { revision: 1, document: draft },
+    });
+    await page.getByRole("button", { name: "Edit topology" }).click();
+    const editor = page.locator("details").filter({
+      has: page.getByText("Participants and Threads", { exact: true }),
+    });
+    await editor.getByText("Participants and Threads", { exact: true }).click();
+    const graph = editor.getByLabel("Topology drawing");
+    await graph
+      .locator(
+        `[data-topology-target="participant"][data-topology-id="${source}"]`,
+      )
+      .dragTo(graph.getByRole("button", { name: id, exact: true }), {
+        timeout: 5000,
+      });
+    await expect(editor.getByLabel("Edit item")).toHaveValue("t/" + id);
+    await expect(
+      graph.locator(`[data-topology-thread="${id}"] circle`),
+    ).toHaveCount(1);
+    await expect(graph.locator("[data-topology-thread] circle")).toHaveCount(1);
+  });
+}

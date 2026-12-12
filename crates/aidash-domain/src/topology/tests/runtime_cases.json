@@ -83,10 +83,10 @@
         }
       ],
       "entry_points": ["a"],
-      "exit_points": ["a", "b"],
+      "exit_points": ["a"],
       "why_entry_exit": "standard"
     },
-    "steps": ["pass", "pass", "pass", "pass", "pass", "return"]
+    "steps": ["pass", "pass", "pass", "pass", "return"]
   },
   {
     "name": "reciprocal asks",

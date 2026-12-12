@@ -1841,3 +1841,226 @@ async fn breaking_at_an_exit_point_returns_work_to_the_conductor(
 	})
 	.await;
 }
+
+fn guide_teams() -> Vec<Value> {
+	include_str!(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/../crates/aidash-application/src/registry/system/conducting-guide-0.1.5.txt"
+	))
+	.split("```json\n")
+	.skip(1)
+	.map(|block| {
+		serde_json::from_str(
+			&block
+				.split_once("\n```")
+				.unwrap()
+				.0
+				.replace("approved-model@1.0.0", "model@1.0.0"),
+		)
+		.unwrap()
+	})
+	.collect()
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn guide_examples_pass_live_model_checks(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let teams = guide_teams();
+	assert_eq!(teams.len(), 4);
+	let mut script = vec![call("goal_propose", json!({"goal":"Check example teams."}))];
+	for team in teams {
+		script.push(call("topology_check", json!({"document":team.to_string()})));
+	}
+	script.push(ask_user("Which team should run?"));
+	let scenario = Scenario::open(&fixture, false, script).await;
+	scenario.until(RunPhase::Waiting).await;
+	for index in 1..=4 {
+		let result = result_of(&scenario, index);
+		assert!(
+			result.contains("violations") && violations(&result).is_empty(),
+			"{result}"
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn nested_legacy_teams_report_the_rewrite_in_both_plan_tools(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = document();
+	team["shape"] = json!({"one":"worker"});
+	let task = json!({"id":"review","deliverable":"Review","completion_criteria":"Checked","topology":team});
+	let scenario=Scenario::open(&fixture,false,vec![
+		call("goal_propose",json!({"goal":"Review the draft."})),
+		call("topology_check",json!({"task_plan":true,"document":json!({"tasks":[task]}).to_string()})),
+		call("task_plan_apply",json!({"document":json!({"revision":0,"operations":[{"operation":"append","task":task}]}).to_string()})),
+		ask_user("Rewrite this plan?")
+	]).await;
+	scenario.until(RunPhase::Waiting).await;
+	for (index, path) in [
+		(1, "/tasks/0/topology/shape"),
+		(2, "/operations/0/task/topology/shape"),
+	] {
+		let result = result_of(&scenario, index);
+		assert!(
+			violations(&result).iter().any(|v| v["path"] == path
+				&& v["code"] == "shape_removed"
+				&& v["message"]
+					.as_str()
+					.unwrap()
+					.contains("load_balancing[].members")),
+			"{result}"
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn guide_break_dispatches_a_queue_item_then_collect_returns_to_the_conductor(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = guide_teams().pop().unwrap();
+	for seat in team["participants"].as_array_mut().unwrap() {
+		seat["model"] = json!("model@1.0.0");
+	}
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the draft."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Draft the report."})),
+			say(r#"{"verdict":"met","reason":"The draft was checked."}"#),
+			ask_user("Publish this report?"),
+		],
+	)
+	.await;
+	script_participants(
+		&scenario,
+		vec![
+			(
+				"draft",
+				vec![call("pass", json!({"content":"First draft."}))],
+			),
+			(
+				"review",
+				vec![call(
+					"pass",
+					json!({"loop":"break","content":"Check the final draft."}),
+				)],
+			),
+			(
+				"collect",
+				vec![call(
+					"work_return",
+					json!({"content":"Collected the checks."}),
+				)],
+			),
+		],
+		vec![say("The draft was checked.")],
+	);
+	let card = tick_until(&scenario, |_| {
+		scenario.requests.lock().unwrap().iter().any(|request| {
+			request["tools"].to_string().contains("goal_propose")
+				&& request["messages"]
+					.to_string()
+					.contains("Collected the checks.")
+		})
+	})
+	.await;
+	assert_eq!(card["work_queues"][0]["completed"], 1, "{card}");
+	let requests = scenario.requests.lock().unwrap();
+	for (seat, text) in [
+		("Participant ID: finish", "Check the final draft."),
+		("Your Participant id is collect.", "wave"),
+	] {
+		assert!(
+			requests.iter().any(|request| {
+				let messages = request["messages"].to_string();
+				messages.contains(seat) && messages.contains(text)
+			}),
+			"{seat} did not receive {text}"
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn adding_a_pass_without_writer_rights_cannot_publish_to_the_read_only_link(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = doc(
+		&["a", "b"],
+		json!([
+			thread("allowed", &["a", "b"], json!([]), json!([["a", "b"]])),
+			thread("restricted", &["a", "b"], json!([]), json!([]))
+		]),
+		&["a"],
+		&["b"],
+	);
+	team["threads"][1]["writers"] = json!(["b"]);
+	let mut revised = team.clone();
+	revised["threads"][1]["why"] = json!("Also publish the draft here.");
+	revised["threads"][1]["pass"] = json!([["a", "b"]]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call(
+				"topology_apply",
+				json!({"document":revised.to_string(),"revision":1}),
+			),
+			call("work_handoff", json!({"instruction":"Review the report."})),
+			ask_user("Publish the report?"),
+		],
+	)
+	.await;
+	script_participants(
+		&scenario,
+		vec![
+			(
+				"a",
+				vec![call("pass", json!({"content":"Confidential draft."}))],
+			),
+			(
+				"b",
+				vec![call("work_return", json!({"content":"Draft checked."}))],
+			),
+		],
+		vec![],
+	);
+	let card = tick_until(&scenario, |_| {
+		requests_mentioning(&scenario, "Draft checked.") > 0
+	})
+	.await;
+	assert_eq!(card["topology"]["revision"], 1);
+	assert!(requests_mentioning(&scenario, "writer_required") > 0);
+	for (name, published) in [("allowed", true), ("restricted", false)] {
+		let link = card["thread_ids"][name].as_str().unwrap();
+		let (status, history) = common::get(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/threads/{link}/message-history"),
+		)
+		.await;
+		assert_eq!(status, 200, "{history}");
+		assert_eq!(
+			history.to_string().contains("Confidential draft."),
+			published,
+			"{history}"
+		);
+	}
+}

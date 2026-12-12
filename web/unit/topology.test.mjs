@@ -422,3 +422,44 @@ test("Task Plan dependencies reserve label space and reuse a clear gutter lane",
   }
   assert.equal(nested.line, `M330,100 H${nested.x} V170 H300`);
 });
+
+test("an explicit control must select break/continue without rounds", () => {
+  for (const control of [null, false, "unknown", "fixed", {}, []]) {
+    const doc = cyclic({ pair: ["b", "a"], control });
+    assert.equal(editableDocument(JSON.stringify(doc)), null);
+    assert.match(
+      validate(doc).join(),
+      /\/threads\/1\/back\/0\/control.*requires break\/continue/,
+    );
+  }
+});
+
+test("crossing and repeated edges reserve separate targets clear of Participants", () => {
+  const { edges, positions } = layout({
+    ...one,
+    participants: ["a", "b", "c", "d"].map(participant),
+    threads: [
+      thread("ad", "a", "d"),
+      thread("bc", "b", "c"),
+      thread("again", "a", "d"),
+      thread("ab", "a", "b"),
+      thread("ac", "a", "c"),
+    ],
+  });
+  for (const [index, edge] of edges.entries()) {
+    for (const other of edges.slice(0, index)) {
+      assert.ok(
+        Math.abs(edge.label.x - other.label.x) >= 88 ||
+          Math.abs(edge.label.y - other.label.y) >= 38,
+        edge.thread.id,
+      );
+    }
+    for (const pos of positions.values()) {
+      assert.ok(
+        Math.abs(edge.label.x - pos.x) >= 108 ||
+          Math.abs(edge.label.y - 9 - pos.y) >= 48,
+        edge.thread.id,
+      );
+    }
+  }
+});

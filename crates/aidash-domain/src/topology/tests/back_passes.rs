@@ -340,3 +340,153 @@ fn a_back_pass_preserves_ask_return_guards() {
 	);
 	assert!(!super::simulator::simulate(&doc).recursive_asks.is_empty());
 }
+
+#[test]
+fn non_writer_cannot_add_an_outgoing_pair_or_publish_by_passing() {
+	let mut old = flow(&["a", "b"], &["a", "b"], &["a", "b"], &[], &[("b", "a")]);
+	old.threads[0].writers = vec!["b".into()];
+	assert!(validate(&old, &ALL_PARTICIPANTS).is_empty());
+	let mut doc = old.clone();
+	doc.threads[0].pass = vec![["a".into(), "b".into()]];
+	doc.threads[0].why = "Relay to b".into();
+	assert!(team::widened_writers(&old, &doc).is_empty());
+	let mut work = Work::default();
+	work.handoff(&doc, "start").unwrap();
+	let before = serde_json::to_value(&work).unwrap();
+	assert!(work.pass(&doc, "a", "unauthorized", None, 32).is_err());
+	assert_eq!(serde_json::to_value(work).unwrap(), before);
+	assert!(!team::tools(&doc, "a").contains(&"pass"));
+	doc.threads[0].ask = doc.threads[0].pass.clone();
+	assert!(!team::tools(&doc, "a").contains(&"ask"));
+	for key in ["ask", "pass"] {
+		has(
+			&validate(&doc, &ALL_PARTICIPANTS),
+			Rule::Authority,
+			"writer_required",
+			&format!("/threads/0/{key}/0/0"),
+		);
+	}
+}
+
+#[test]
+fn fixed_ring_keeps_only_the_exit_fork_after_the_last_lap() {
+	let mut doc = flow(
+		&["a", "b", "c"],
+		&["a"],
+		&["c"],
+		&[],
+		&[("a", "b"), ("b", "a"), ("a", "c")],
+	);
+	doc.threads[1].back.push(BackPass {
+		pair: ["b".into(), "a".into()],
+		rounds: Some(1),
+		control: None,
+	});
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+	let mut work = Work::default();
+	work.handoff(&doc, "start").unwrap();
+	assert_eq!(
+		work.pass(&doc, "a", "first", None, 32)
+			.unwrap()
+			.destinations
+			.len(),
+		2
+	);
+	assert!(work.answer(&doc, "c", "first result").unwrap().is_empty());
+	work.pass(&doc, "b", "lap", None, 32).unwrap();
+	assert_eq!(
+		work.pass(&doc, "a", "last", None, 32)
+			.unwrap()
+			.destinations
+			.into_keys()
+			.collect::<Vec<_>>(),
+		["link-2"]
+	);
+	assert_eq!(
+		work.answer(&doc, "c", "final result").unwrap(),
+		[team::Notice {
+			recipient: None,
+			messages: vec!["first result".into(), "final result".into()]
+		}]
+	);
+}
+
+#[test]
+fn one_holder_cannot_mix_fixed_and_controlled_back_passes() {
+	let mut doc = serde_json::to_value(flow(
+		&["a", "b", "c", "d"],
+		&["a"],
+		&["d"],
+		&[],
+		&[("a", "b"), ("b", "a"), ("b", "c"), ("c", "b"), ("b", "d")],
+	))
+	.unwrap();
+	doc["threads"][1]["back"] = json!([{"pair":["b","a"],"control":"break_continue","rounds":1}]);
+	doc["threads"][2]["back"] = json!([{"pair":["b","c"],"rounds":1}]);
+	has(
+		&errors(&doc),
+		Rule::SimplePassing,
+		"mixed_back_controls",
+		"/threads/2/back/0",
+	);
+}
+
+#[test]
+fn slashes_in_identifiers_do_not_share_lap_counts() {
+	let mut doc = flow(
+		&["A", "B/C", "B", "C", "end"],
+		&["A"],
+		&["end"],
+		&[],
+		&[
+			("A", "B/C"),
+			("B", "C"),
+			("B/C", "A"),
+			("B/C", "B"),
+			("C", "B"),
+			("A", "end"),
+			("B", "end"),
+		],
+	);
+	for (thread, name) in doc.threads.iter_mut().zip(["t", "t/A"]) {
+		thread.id = name.into();
+		thread.back.push(BackPass {
+			pair: thread.pass[0].clone(),
+			rounds: Some(1),
+			control: None,
+		});
+	}
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+	let mut work = Work::default();
+	work.handoff(&doc, "start").unwrap();
+	work.pass(&doc, "A", "first", None, 32).unwrap();
+	work.pass(&doc, "B/C", "forward", None, 32).unwrap();
+	let mut work: Work = serde_json::from_value(serde_json::to_value(work).unwrap()).unwrap();
+	let pass = work.pass(&doc, "B", "second", None, 32).unwrap();
+	assert!(pass.destinations.contains_key("t/A"), "{pass:?}");
+}
+
+#[test]
+fn explicit_invalid_unbounded_control_has_a_specific_diagnostic() {
+	let mut raw = loop_document();
+	let schema = schemars::schema_for!(Topology);
+	let validator = jsonschema::validator_for(schema.as_value()).unwrap();
+	for control in [
+		Value::Null,
+		json!("unknown"),
+		json!(false),
+		json!(1),
+		json!({}),
+		json!([]),
+		json!("fixed"),
+	] {
+		raw["threads"][1]["back"] = json!([{"pair":["b","a"], "control":control}]);
+		has(
+			&errors(&raw),
+			Rule::Cycles,
+			"unbounded_without_break",
+			"/threads/1/back/0/control",
+		);
+		assert!(!validator.is_valid(&raw), "{control}");
+	}
+}

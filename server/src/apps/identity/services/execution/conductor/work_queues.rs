@@ -1816,6 +1816,57 @@ mod tests {
 	}
 
 	#[test]
+	fn queued_child_uses_its_selected_entry_across_batches_and_retries() {
+		let mut runtime = teams::Runtime::default();
+		let mut slot = queued_slots(&queued_doc()).remove(0);
+		slot.members.insert("another".into());
+		slot.entries.insert("another".into());
+		for name in ["another", "worker"] {
+			runtime.allowances.insert(
+				name.into(),
+				Allowance {
+					tools: [format!("{name}_tool")].into(),
+					..Default::default()
+				},
+			);
+		}
+		let mut queue = WorkQueueRuntime::new("sections", Some(1), slot);
+		queue
+			.state
+			.enqueue_wave(None, vec![spec("first"), spec("second")])
+			.unwrap();
+		runtime.queues.insert("sections".into(), queue);
+		for (index, expected) in ["first", "first", "second"].into_iter().enumerate() {
+			let queue = runtime.queues.get_mut("sections").unwrap();
+			assert_eq!(queue.state.next_dispatch_batch(admit()), [expected]);
+			let task = Uuid::new_v4();
+			queue.state.bind_child_task(expected, task);
+			runtime = serde_json::from_value(serde_json::to_value(runtime).unwrap()).unwrap();
+			let id = participant_for_task(&runtime, task).unwrap();
+			assert_eq!(
+				runtime.allowances[&id].tools,
+				["worker_tool".to_owned()].into()
+			);
+			let outcome = if index == 0 {
+				ItemOutcome::TransientFailure {
+					error: "retry".into(),
+				}
+			} else {
+				ItemOutcome::Completed {
+					summary: None,
+					fold_conflict: None,
+					acp: None,
+				}
+			};
+			runtime
+				.queues
+				.get_mut("sections")
+				.unwrap()
+				.on_item_settled(expected, outcome, t0());
+		}
+	}
+
+	#[test]
 	fn multi_wave_enqueue_and_manifest_generation() {
 		let doc = queued_doc();
 		let caps = limits(Some(4));
