@@ -177,6 +177,18 @@ test("a Card names the Playbook, its use and the number of departures", async ({
   await expect(
     page.getByText("Playbook: Books to Skills · adapted · 2 departures"),
   ).toBeVisible();
+  await page
+    .getByText("Playbook: Books to Skills · adapted · 2 departures")
+    .click();
+  const details = page.getByRole("region", { name: "Playbook changes" });
+  for (const text of [
+    "1.0.0",
+    "The writer seat changed.",
+    "Not approved here.",
+    "The deliverable changed.",
+    "Two books became one.",
+  ])
+    await expect(details).toContainText(text);
 });
 
 test("the Graph View lists each departure by Task, filled seats apart", async ({

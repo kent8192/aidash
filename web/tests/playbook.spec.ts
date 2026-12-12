@@ -360,6 +360,36 @@ test("Registry authoring reads a Playbook and registers the document for approva
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("Entity type").selectOption("playbook");
   const playbook = playbookDoc();
+  const invalid = structuredClone(playbook);
+  Object.assign(invalid.tasks[0], { required_byproducts: ["../private"] });
+  await dialog.getByLabel("Playbook document").fill(JSON.stringify(invalid));
+  await dialog
+    .getByLabel("Description", { exact: true })
+    .fill("Turn books into Skills");
+  await page.route(
+    "**/api/registry",
+    (route) =>
+      route.fulfill({
+        status: 400,
+        json: {
+          error: "Invalid document",
+          violations: [
+            {
+              code: "invalid_required_byproduct",
+              path: "/tasks/write/required_byproducts",
+              message: "Use a relative Node Drive path.",
+            },
+          ],
+        },
+      }),
+    { times: 1 },
+  );
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  await expect(
+    dialog.getByRole("group", { name: /Task · write/ }),
+  ).toContainText("Use a relative Node Drive path.");
   await dialog.getByLabel("Playbook document").fill(JSON.stringify(playbook));
   await expect(
     dialog.getByRole("group", { name: /Task · write/ }),

@@ -386,3 +386,72 @@ test("the browser pre-check reads a file and leaves missing Agents to the server
   assert.equal(refused.ok, true);
   assert.ok(refused.violations.length > 0);
 });
+
+function exported(config) {
+  return JSON.stringify(
+    {
+      id: "books",
+      version: "1",
+      name: { en: "Books" },
+      description: { en: "Read" },
+      config,
+    },
+    null,
+    2,
+  );
+}
+
+test("import rejects malformed seats and dependencies at their original paths", () => {
+  for (const [edit, path] of [
+    [
+      (task) => {
+        task.topology.participants[0].kind = "agent_typo";
+      },
+      "/topology/participants/writer/kind",
+    ],
+    [
+      (task) => {
+        task.dependencies = [{ result: "work", confirmed_by: "conductor" }];
+      },
+      "/dependencies/0/producer",
+    ],
+    [
+      (task) => {
+        task.topology.participants[0].harness = "unknown";
+      },
+      "/topology/participants/writer/harness",
+    ],
+    [
+      (task) => {
+        task.dependencies = [
+          { producer: "other", result: "work", confirmed_by: {} },
+        ];
+      },
+      "/dependencies/0/confirmed_by",
+    ],
+  ]) {
+    const config = base();
+    edit(config.tasks[0]);
+    const result = readPlaybookUpload(exported(config));
+    assert.equal(result.ok, false, path);
+    assert.ok(result.message.includes("/tasks/write" + path), result.message);
+  }
+});
+
+test("a pretty export round trips at the compact config byte limit", () => {
+  const config = base();
+  config.tasks = Array.from({ length: 32 }, (_, i) => ({
+    ...base().tasks[0],
+    id: "t" + i,
+    deliverable: "a".repeat(31500),
+  }));
+  const size = () => Buffer.byteLength(JSON.stringify(config));
+  config.tasks[0].deliverable += "b".repeat(1024 * 1024 - size());
+  assert.ok(Buffer.byteLength(exported(config)) > 1024 * 1024);
+  const result = readPlaybookUpload(exported(config));
+  assert.equal(result.ok, true, result.message);
+  assert.deepEqual(result.violations, []);
+  assert.deepEqual(result.file.config, config);
+  config.tasks[0].deliverable += "z";
+  assert.equal(readPlaybookUpload(exported(config)).ok, false);
+});
