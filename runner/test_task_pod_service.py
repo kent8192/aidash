@@ -529,7 +529,7 @@ class TaskPodServiceTest(unittest.TestCase):
         from http.server import ThreadingHTTPServer
         from threading import Thread
 
-        from control import Handler
+        from handler_fixture import Handler
 
         b, pod, live, deletions, manager = self.pending_retirement()
         server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)

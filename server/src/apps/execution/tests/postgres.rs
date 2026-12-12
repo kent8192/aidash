@@ -945,7 +945,8 @@ async fn registry_versions_and_authenticated_api(
 		.await
 		.unwrap();
 	assert_eq!(matches.len(), 1);
-	let _f = _api_runtime.await.federation;
+	let f = _api_runtime.await.federation;
+	let token = common::tenant_token(&f.store, "acme").await;
 
 	let router = _application.application.clone();
 	let unauth = http_client
@@ -956,7 +957,7 @@ async fn registry_versions_and_authenticated_api(
 	assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 	let auth = http_client
 		.request(Method::GET, router.url("/api/state"))
-		.header("Authorization", "Bearer test-access-token")
+		.bearer_auth(token)
 		.send()
 		.await
 		.unwrap();
@@ -1156,7 +1157,7 @@ fn federation(
 				endpoint: "http://127.0.0.1:18080".into(),
 				database_url: store.pool.connect_options().to_url_lossy().to_string(),
 				nats_url: "nats://127.0.0.1:1".into(),
-				api_token: "test-access-token".into(),
+
 				web_dir: "web/dist".into(),
 				lease_seconds: 30,
 				tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
@@ -2703,7 +2704,7 @@ fn authenticated_runtime(
 			endpoint: "http://127.0.0.1:18080".into(),
 			database_url: runtime.url.clone(),
 			nats_url: "nats://127.0.0.1:42270".into(),
-			api_token: "test-access-token".into(),
+
 			web_dir: "web/dist".into(),
 			lease_seconds: 30,
 			tenancy: aidash_domain::identity::tenancy::TenancyRules::of(

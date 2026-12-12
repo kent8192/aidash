@@ -27,6 +27,33 @@ const SEAL_LEDGER: &str = "DO $$ DECLARE grantee text; BEGIN \
 	EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER \
 	ON reinhardt_migrations FROM %s', grantee); END LOOP; END $$";
 
+/// Additional PostgreSQL groups use Reinhardt database aliases beginning with
+/// `cell_`. Other aliases can be unrelated databases used by management tools.
+pub(super) fn cell_aliases<'a>(names: impl Iterator<Item = &'a String>) -> Result<Vec<&'a str>> {
+	let mut cells: Vec<_> = names
+		.filter(|name| name.starts_with("cell_"))
+		.map(String::as_str)
+		.collect();
+	for alias in &cells {
+		let name = &alias["cell_".len()..];
+		if name == "default"
+			|| name.is_empty()
+			|| name.len() > 63
+			|| name.starts_with('-')
+			|| name.ends_with('-')
+			|| !name
+				.bytes()
+				.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+		{
+			return Err(Error::Invalid(
+				"invalid additional Cell name in core.databases".into(),
+			));
+		}
+	}
+	cells.sort_unstable();
+	Ok(cells)
+}
+
 /// All entry points hold the same transaction-scoped lock for the complete run,
 /// including creation of the native ledger. Dropping the transaction on errors
 /// or cancellation releases it; no session lock can leak into the pool.
@@ -35,6 +62,11 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 	let url = context
 		.option("database")
 		.ok_or_else(|| Error::Invalid("migration database is required".into()))?;
+	let verified = crate::database::workload::verified_url(url)?;
+	let url = verified.as_str();
+	while !crate::database::workload::reachable(url).await? {
+		tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+	}
 	let connection = DatabaseConnection::connect_postgres_or_create(url)
 		.await
 		.map_err(|_| {
@@ -103,6 +135,7 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 		refuse_fake_baseline_rollback(context, &applied, &migrations)?;
 	}
 	let mut native = context.clone();
+	native.set_option("database".into(), verified);
 	native.set_option(
 		"migrations-dir".into(),
 		directory.to_string_lossy().into_owned(),
@@ -115,6 +148,17 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 	// ledger, and the records of the migrations it applied, behind: seal it
 	// either way. A run killed outright is sealed by the next `migrate`. The
 	// migration's own error takes precedence over the seal's and the commit's.
+	let grants = if migrated.is_ok() && !context.has_option("plan") {
+		schema_lock
+			.execute(
+				include_str!("../../../deploy/postgres/gateway-grants.sql"),
+				Vec::new(),
+			)
+			.await
+			.map(|_| ())
+	} else {
+		Ok(())
+	};
 	let sealed = if context.has_option("plan") {
 		Ok(())
 	} else {
@@ -125,9 +169,35 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 	};
 	let committed = schema_lock.commit().await;
 	migrated?;
+	grants?;
 	sealed?;
 	committed?;
 	Ok(())
+}
+
+#[derive(Debug)]
+pub(super) enum LedgerStatus {
+	Current,
+	DatabaseUnavailable,
+	UnknownHistory,
+	Pending(usize),
+}
+
+impl LedgerStatus {
+	pub fn require_current(self) -> Result<()> {
+		match self {
+			Self::Current => Ok(()),
+			Self::DatabaseUnavailable => {
+				Err(Error::Unavailable("Failed to connect to PostgreSQL".into()))
+			}
+			Self::UnknownHistory => Err(Error::Invalid(
+				"unknown migration history; restore a supported database before continuing".into(),
+			)),
+			Self::Pending(count) => Err(Error::Invalid(format!(
+				"{count} migrations are not applied; run `aidash migrate` as the database owner first"
+			))),
+		}
+	}
 }
 
 /// Confirm that every native migration is applied, without changing the schema.
@@ -136,10 +206,16 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 /// change the schema (#262), so only `aidash migrate`, run as the owner of
 /// every table, applies migrations.
 #[allow(clippy::disallowed_methods)] // Reads only the migration ledger.
-pub async fn require_current(url: &str, roots: &[PathBuf]) -> Result<()> {
-	let connection = DatabaseConnection::connect_postgres(url)
-		.await
-		.map_err(|_| Error::Unavailable("Failed to connect to PostgreSQL".into()))?;
+pub(super) async fn ledger_status(url: &str, roots: &[PathBuf]) -> Result<LedgerStatus> {
+	let verified = crate::database::workload::verified_url(url)?;
+	let url = verified.as_str();
+	if !crate::database::workload::reachable(url).await? {
+		return Ok(LedgerStatus::DatabaseUnavailable);
+	}
+	let connection = match DatabaseConnection::connect_postgres(url).await {
+		Ok(connection) => connection,
+		Err(_) => return Ok(LedgerStatus::DatabaseUnavailable),
+	};
 	let mut migrations = Vec::new();
 	for root in roots {
 		migrations.extend(
@@ -151,13 +227,22 @@ pub async fn require_current(url: &str, roots: &[PathBuf]) -> Result<()> {
 	}
 	let applied = DatabaseMigrationRecorder::new(connection.clone())
 		.get_applied_migrations_if_present()
-		.await
-		.map_err(|error| Error::Unavailable(error.to_string()))?;
+		.await;
 	connection
 		.into_postgres()
 		.expect("a PostgreSQL connection")
 		.close()
 		.await;
+	let applied = match applied {
+		Ok(records) => records,
+		Err(error) => {
+			let error = ledger_read_error(error);
+			if error.is_transient_database() {
+				return Ok(LedgerStatus::DatabaseUnavailable);
+			}
+			return Err(error);
+		}
+	};
 	let known: HashSet<_> = migrations
 		.iter()
 		.map(|migration| (migration.app_label.as_str(), migration.name.as_str()))
@@ -166,18 +251,32 @@ pub async fn require_current(url: &str, roots: &[PathBuf]) -> Result<()> {
 		.iter()
 		.map(|migration| (migration.app.as_str(), migration.name.as_str()))
 		.collect();
-	if migrations.is_empty() || !recorded.is_subset(&known) {
+	if migrations.is_empty() {
 		return Err(Error::Invalid(
-			"unknown migration history; restore a supported database before continuing".into(),
+			"Aidash migration sources are missing".into(),
 		));
 	}
-	let pending = known.difference(&recorded).count();
-	if pending > 0 {
-		return Err(Error::Invalid(format!(
-			"{pending} migrations are not applied; run `aidash migrate` as the database owner first"
-		)));
+	if !recorded.is_subset(&known) {
+		return Ok(LedgerStatus::UnknownHistory);
 	}
-	Ok(())
+	let pending = known.difference(&recorded).count();
+	Ok(if pending == 0 {
+		LedgerStatus::Current
+	} else {
+		LedgerStatus::Pending(pending)
+	})
+}
+
+fn ledger_read_error(error: reinhardt::db::migrations::MigrationError) -> Error {
+	use reinhardt::db::migrations::MigrationError;
+	match error {
+		MigrationError::SqlError(error) => Error::from(error),
+		MigrationError::DatabaseError(error) => {
+			Error::from(reinhardt::core::exception::Error::from(error))
+		}
+		MigrationError::FrameworkError(error) => Error::from(error),
+		error => Error::Unavailable(error.to_string()),
+	}
 }
 
 /// One directory holding the apps of every migration root.
@@ -293,6 +392,13 @@ fn refuse_fake_baseline_rollback(
 	Ok(())
 }
 
+/// The standalone local migration binary holds its issuing key for the full command.
+pub async fn run_local(context: &CommandContext) -> Result<()> {
+	let settings = crate::config::startup::load_settings()?;
+	let _issuer = super::workload::prepare_migration(&settings).await?;
+	run(context).await
+}
+
 /// Reuse Reinhardt's argument grammar and selected settings. Other management
 /// commands, including their help and static discovery paths, use the generated driver.
 pub async fn manage<P: reinhardt::commands::CapabilityProvider>(
@@ -319,6 +425,8 @@ pub async fn manage<P: reinhardt::commands::CapabilityProvider>(
 	};
 	Some(
 		async {
+			// An explicit --database selects exactly that target, also for rollback.
+			let explicit_target = database.is_some();
 			let override_url = database.or_else(|| std::env::var("DATABASE_URL").ok());
 			let mut requirements = vec![CapabilityRequirement::settings::<CoreMigrationMetadata>(
 				None,
@@ -326,6 +434,22 @@ pub async fn manage<P: reinhardt::commands::CapabilityProvider>(
 			if override_url.is_none() {
 				requirements.push(CapabilityRequirement::settings::<SelectedDatabase>(Some(
 					"default",
+				)));
+			}
+			let names = if explicit_target {
+				Vec::new()
+			} else {
+				provider
+					.scoped_settings()
+					.and_then(|settings| settings.object_keys(&["core", "databases"]))
+					.map_err(|error| CommandError::ExecutionError(error.to_string()))?
+					.unwrap_or_default()
+			};
+			let cells = cell_aliases(names.iter())
+				.map_err(|error| CommandError::ExecutionError(error.to_string()))?;
+			for alias in &cells {
+				requirements.push(CapabilityRequirement::settings::<SelectedDatabase>(Some(
+					alias,
 				)));
 			}
 			let prepared = CapabilityContext::prepare("migrate", &requirements, provider).await?;
@@ -355,7 +479,7 @@ pub async fn manage<P: reinhardt::commands::CapabilityProvider>(
 			if let Some(name) = migration_name {
 				context.add_arg(name);
 			}
-			context.set_option("database".into(), url);
+
 			context.set_option(
 				"migrations-dir".into(),
 				directory.to_string_lossy().into_owned(),
@@ -369,9 +493,25 @@ pub async fn manage<P: reinhardt::commands::CapabilityProvider>(
 					context.set_option(name.into(), "true".into());
 				}
 			}
-			run(&context)
+			let mut targets = vec![("default", url)];
+			for alias in cells {
+				targets.push((
+					alias,
+					prepared.settings::<SelectedDatabase>(Some(alias))?.url(),
+				));
+			}
+			let settings = crate::config::startup::load_settings()
+				.map_err(|err| CommandError::ExecutionError(err.to_string()))?;
+			let _issuer = super::workload::prepare_migration(&settings)
 				.await
-				.map_err(|error| CommandError::ExecutionError(error.to_string()))
+				.map_err(|err| CommandError::ExecutionError(err.to_string()))?;
+			for (alias, url) in targets {
+				context.set_option("database".into(), url);
+				run(&context).await.map_err(|error| {
+					CommandError::ExecutionError(format!("migration on {alias}: {error}"))
+				})?;
+			}
+			Ok(())
 		}
 		.await,
 	)

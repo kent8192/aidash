@@ -120,11 +120,35 @@ impl ReadJournalScope for Reads<'_> {
 		ids: Vec<String>,
 		versions: Vec<String>,
 	) -> Result<()> {
+		self.record_registry_reads(run, ids, versions, false).await
+	}
+}
+
+impl Reads<'_> {
+	pub(crate) async fn record_registry_reads(
+		&mut self,
+		run: Uuid,
+		ids: Vec<String>,
+		versions: Vec<String>,
+		run_only: bool,
+	) -> Result<()> {
 		let result: NativeResult<()> = async {
 			{
 				let query_bind_1 = run;
 				let query_bind_2 = ids;
 				let query_bind_3 = versions;
+				let conflict = OnConflict::columns(["run_id", "entry_id", "entry_version"]);
+				let conflict = if run_only {
+					conflict.do_nothing()
+				} else {
+					// An ordinary Registry read of the same revision remains inheritable.
+					conflict
+						.update_columns(["run_only"])
+						.action_and_where(Expr::col((
+							"authorization_run_registry_reads",
+							"run_only",
+						)))
+				};
 				crate::database::native::query(
 					&Query::insert()
 						.into_table(Alias::new("authorization_run_registry_reads"))
@@ -133,11 +157,14 @@ impl ReadJournalScope for Reads<'_> {
 							Alias::new("entry_id"),
 							Alias::new("entry_version"),
 							Alias::new("tenant"),
+							Alias::new("run_only"),
 						])
 						.from_subquery(
 							Query::select()
+								.distinct()
+								// DISTINCT resolves an untyped literal to text, so the Run id is cast.
 								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
+									"(?::uuid)".to_owned(),
 									vec![Expr::value(query_bind_1.to_owned()).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
@@ -149,13 +176,10 @@ impl ReadJournalScope for Reads<'_> {
 									vec![crate::database::text_array(query_bind_3.to_owned())],
 								))
 								.expr(crate::database::scope::tenant())
+								.expr(Expr::value(run_only))
 								.to_owned(),
 						)
-						.on_conflict(
-							OnConflict::columns(["run_id", "entry_id", "entry_version"])
-								.do_nothing()
-								.to_owned(),
-						)
+						.on_conflict(conflict)
 						.to_string(PostgresQueryBuilder),
 				)
 				.execute(self.access.journal_pool().in_scope(&self.access.tenancy()?))

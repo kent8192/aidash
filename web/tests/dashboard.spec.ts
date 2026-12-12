@@ -1,12 +1,13 @@
 import { test, expect, type Route } from "@playwright/test";
 import {
+  deploymentAdministratorToken,
   installBearerDashboard,
   selectDashboardLanguage,
 } from "./auth-fixture";
 import { acceptanceSubject, defaultNode } from "./tenant-fixture";
 
 test.beforeEach(async ({ page }) => {
-  await installBearerDashboard(page, "acceptance-access-token");
+  await installBearerDashboard(page, deploymentAdministratorToken());
   await page.goto("/");
   await expect(page.locator("#main")).toBeVisible();
 });

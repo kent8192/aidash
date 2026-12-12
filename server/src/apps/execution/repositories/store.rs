@@ -57,6 +57,7 @@ pub(crate) enum DutyTaskStart {
 
 #[derive(Clone)]
 pub struct Store {
+	pub(crate) cells: std::sync::Arc<crate::database::cells::Cells>,
 	pub provider_key_material_reader:
 		Option<std::sync::Arc<dyn aidash_application::provider_access::KeyMaterialReader>>,
 	pub capability_issuer:
@@ -70,6 +71,11 @@ pub struct Store {
 	pub site_signins: Option<std::sync::Arc<aidash_application::site_signins::Service>>,
 	/// Self-hosted service backed by the PostgreSQL Secret Store.
 	pub plan_connections: Option<std::sync::Arc<aidash_application::plan_connections::Service>>,
+	/// Transactional encrypted storage for Duty webhook signing keys.
+	pub duty_webhook_secrets:
+		Option<std::sync::Arc<crate::apps::identity::repositories::secret_store::PostgresStore>>,
+	pub managed_webhook_secrets:
+		Option<std::sync::Arc<dyn aidash_application::duties::ManagedWebhookSecrets>>,
 	/// Present wherever the Secret Store holds Tenant Secrets: a self-hosted
 	/// PostgreSQL Store reads them locally, and a Secret Manager Store routes
 	/// through its Tenant Secret broker (ADR 0051, ADR 0095).
@@ -88,6 +94,7 @@ pub struct Store {
 	pub(crate) scratch_upload_slots: std::sync::Arc<tokio::sync::Semaphore>,
 	pub deployment: aidash_domain::nodes::DeploymentId,
 	pub offering: aidash_domain::offering::Offering,
+	pub(crate) standalone_gateway: bool,
 	pub semantic_client: reqwest::Client,
 	/// Model and embedding clients: `semantic_client` for Provider Catalog
 	/// endpoints and permitted private origins, a public-only one for every
@@ -553,7 +560,7 @@ impl Store {
 		.await
 	}
 
-	pub(crate) async fn from_gateway_pool(
+	pub async fn from_gateway_pool(
 		pool: Pool,
 		deployment: aidash_domain::nodes::DeploymentId,
 	) -> Result<Self> {
@@ -569,6 +576,7 @@ impl Store {
 		// Standalone gateways share one pool across all handles, including
 		// derived runtimes. They do not run the execution worker.
 		store.process_recovery_pool = Some(store.pool.clone());
+		store.standalone_gateway = true;
 		Ok(store)
 	}
 
@@ -610,6 +618,7 @@ impl Store {
 		// an origin permitted later reaches both.
 		let keyless = aidash_application::provider_access::KeylessAccess::default();
 		Ok(Self {
+			cells: Default::default(),
 			pool,
 			control_pool,
 			process_recovery_pool,
@@ -618,6 +627,7 @@ impl Store {
 			scratch_upload_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(SCRATCH_UPLOADS)),
 			deployment,
 			offering: aidash_domain::offering::Offering::SelfHosted,
+			standalone_gateway: false,
 			semantic_client: provider_clients.direct.clone(),
 			provider_clients,
 			plugin_sessions: plugin_sessions(&keyless, &tool_clients),
@@ -647,6 +657,8 @@ impl Store {
 			site_signins: None,
 			plan_connections: None,
 			tenant_secrets: None,
+			duty_webhook_secrets: None,
+			managed_webhook_secrets: None,
 			provider_key_material_reader: None,
 			capability_issuer: None,
 			capabilities: crate::capabilities::Runtime::from_env()?,
@@ -704,6 +716,9 @@ impl Store {
 	) -> Self {
 		self.data_protection_floor = floor;
 		self
+	}
+	pub(crate) fn server_attaches_secrets(&self) -> bool {
+		self.standalone_gateway && self.offering == aidash_domain::offering::Offering::SelfHosted
 	}
 	pub fn with_offering(mut self, offering: aidash_domain::offering::Offering) -> Self {
 		self.offering = offering;
@@ -813,6 +828,7 @@ impl Store {
 			.connect_with(self.pool.connect_options().as_ref().clone())
 			.await?;
 		Ok(Self {
+			cells: self.cells.clone(),
 			pool: Pool::from(pool)
 				.with_memory_recovery(self.pool.memory_recovery())
 				.with_dashboard_policy(self.pool.dashboard_policy()),
@@ -823,6 +839,7 @@ impl Store {
 			scratch_upload_slots: self.scratch_upload_slots.clone(),
 			deployment: self.deployment.clone(),
 			offering: self.offering,
+			standalone_gateway: self.standalone_gateway,
 			semantic_client: self.semantic_client.clone(),
 			provider_clients: self.provider_clients.clone(),
 			tool_clients: self.tool_clients.clone(),
@@ -855,6 +872,8 @@ impl Store {
 			site_signins: self.site_signins.clone(),
 			plan_connections: self.plan_connections.clone(),
 			tenant_secrets: self.tenant_secrets.clone(),
+			duty_webhook_secrets: self.duty_webhook_secrets.clone(),
+			managed_webhook_secrets: self.managed_webhook_secrets.clone(),
 			provider_key_material_reader: self.provider_key_material_reader.clone(),
 			capability_issuer: self.capability_issuer.clone(),
 			capabilities: self.capabilities.clone(),
@@ -893,6 +912,7 @@ impl Store {
 			.await?
 			.into();
 		Ok(Self {
+			cells: self.cells.clone(),
 			pool: Pool::from(pool)
 				.with_memory_recovery(self.pool.memory_recovery())
 				.with_dashboard_policy(self.pool.dashboard_policy()),
@@ -905,6 +925,7 @@ impl Store {
 				.with_dashboard_policy(self.control_pool.dashboard_policy()),
 			deployment: self.deployment.clone(),
 			offering: self.offering,
+			standalone_gateway: self.standalone_gateway,
 			semantic_client: self.semantic_client.clone(),
 			provider_clients: self.provider_clients.clone(),
 			tool_clients: self.tool_clients.clone(),
@@ -934,6 +955,8 @@ impl Store {
 			site_signins: self.site_signins.clone(),
 			plan_connections: self.plan_connections.clone(),
 			tenant_secrets: self.tenant_secrets.clone(),
+			duty_webhook_secrets: self.duty_webhook_secrets.clone(),
+			managed_webhook_secrets: self.managed_webhook_secrets.clone(),
 			provider_key_material_reader: self.provider_key_material_reader.clone(),
 			capability_issuer: self.capability_issuer.clone(),
 			capabilities: self.capabilities.clone(),
@@ -2367,21 +2390,24 @@ impl Store {
 		remote_run_fence: Option<(Uuid, i64)>,
 		abandon: &[Uuid],
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
-		let mut tx = self.pool.begin(scope).await?;
-		let result = self
-			.complete_in(
-				&mut tx,
-				id,
-				owner,
-				key,
-				completion,
-				publication,
-				remote_run_fence,
-				abandon,
-			)
-			.await?;
-		tx.commit().await?;
-		Ok(result)
+		crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&self.pool,
+			scope,
+			async |tx| {
+				self.complete_in(
+					tx,
+					id,
+					owner,
+					key,
+					completion,
+					publication,
+					remote_run_fence,
+					abandon,
+				)
+				.await
+			},
+		)
+		.await
 	}
 	// Preserve the existing fenced store contract while sharing the caller authority transaction.
 	#[allow(clippy::too_many_arguments)]
@@ -4161,9 +4187,12 @@ impl Store {
 		id: Uuid,
 		action: RunControlAction,
 	) -> Result<RunInspection> {
-		let mut tx = self.pool.begin(scope).await?;
-		let run = self.control_in(&mut tx, id, action).await?;
-		tx.commit().await?;
+		let run = crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&self.pool,
+			scope,
+			async |tx| self.control_in(tx, id, action).await,
+		)
+		.await?;
 		self.run_control_committed(run.id, run.control);
 		Ok(run)
 	}
@@ -5208,11 +5237,20 @@ impl Store {
 		attempt: Uuid,
 		outcome: &aidash_domain::provider::usage::UsageOutcome,
 	) -> Result<bool> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let completed = InferenceUsage::complete(tx.as_mut(), run.id, attempt, outcome).await?;
-		tx.commit().await?;
-		Ok(completed)
+		crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&self.pool,
+			scope,
+			async |tx| {
+				let completed =
+					InferenceUsage::complete(&mut **tx, run.id, attempt, outcome).await?;
+				InferenceUsage::record_subnode_spend(self, &mut **tx, run.id, attempt, outcome)
+					.await?;
+				Ok(completed)
+			}
+		)
+		.await
 	}
+
 	pub(crate) async fn complete_model_call(
 		&self,
 		scope: &TenancyScope,
@@ -5221,21 +5259,28 @@ impl Store {
 		usage: &aidash_domain::provider::usage::UsageOutcome,
 		outcome: aidash_domain::model_call::Outcome,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if InferenceUsage::complete(tx.as_mut(), run.id, attempt, usage).await?
-			&& let Some(call) = InferenceUsage::model_call(tx.as_mut(), run.id, attempt).await?
-		{
-			super::model_calls::settle(
-				tx.as_mut(),
-				call,
-				Some(outcome),
-				super::model_calls::reported(usage),
-			)
-			.await?;
-		}
-		tx.commit().await?;
-		Ok(())
+		crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&self.pool,
+			scope,
+			async |tx| {
+				if InferenceUsage::complete(&mut **tx, run.id, attempt, usage).await?
+					&& let Some(call) =
+						InferenceUsage::model_call(&mut **tx, run.id, attempt).await?
+				{
+					super::model_calls::settle(
+						&mut **tx,
+						call,
+						Some(outcome),
+						super::model_calls::reported(usage),
+					)
+					.await?;
+				}
+				InferenceUsage::record_subnode_spend(self, &mut **tx, run.id, attempt, usage).await
+			}
+		)
+		.await
 	}
+
 	/// The newest Deployment-wide calibration samples of one key (ADR 0017).
 	pub async fn calibration_samples(
 		&self,

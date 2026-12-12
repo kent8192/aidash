@@ -150,7 +150,11 @@ function validWake(w: unknown) {
 function validMember(p: unknown): p is Member {
   if (!record(p) || typeof p.id !== "string" || typeof p.why !== "string")
     return false;
-  const present = PARTICIPANT_KINDS.filter((k) => k in p);
+  // On a Node, agent selects the remote Agent rather than a second seat.
+  if ("node" in p && "agent" in p && typeof p.agent !== "string") return false;
+  const present = PARTICIPANT_KINDS.filter(
+    (k) => k in p && !(k === "agent" && "node" in p),
+  );
   if (present.length !== 1 || typeof p[present[0]] !== "string") return false;
   // Only an Agent seat whose Agent names no model may choose one (ADR 0192).
   if ("model" in p && (present[0] !== "agent" || typeof p.model !== "string"))

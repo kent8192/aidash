@@ -339,7 +339,7 @@ fn team_departures(
 			),
 			Some(_) => {}
 			None => {
-				let (_, definition) = definition(participant);
+				let (_, definition, _) = definition(participant);
 				report.seat_filled.push(SeatFilled {
 					key: format!("seat_filled:{plan_id}/{}", seat.id),
 					playbook: reference.clone(),
@@ -453,7 +453,7 @@ fn unqualified<'a>(id: &'a str, reference: &EntityRef) -> &'a str {
 /// definition or another kind. Another version of the same definition is not a
 /// change, because a seat's version is fixed when the Playbook is used.
 fn replaced(seat: &Seat, recommended: &str, participant: &Participant) -> bool {
-	let (kind, definition) = definition(participant);
+	let (kind, definition, agent) = definition(participant);
 	if kind != seat.kind.name() {
 		return true;
 	}
@@ -461,18 +461,24 @@ fn replaced(seat: &Seat, recommended: &str, participant: &Participant) -> bool {
 		SeatKind::Agent | SeatKind::ExternalAgent => {
 			reference_id(definition) != reference_id(recommended)
 		}
-		SeatKind::Person | SeatKind::Node => definition != recommended,
+		SeatKind::Person => definition != recommended,
+		SeatKind::Node => {
+			definition != recommended
+				|| agent.map(reference_id) != seat.agent.as_deref().map(reference_id)
+		}
 		SeatKind::Any => false,
 	}
 }
 
-/// The kind and definition string of a real Participant, as a seat spells them.
-fn definition(participant: &Participant) -> (&'static str, &str) {
+/// The kind, definition and optional remote Agent, as a seat spells them.
+fn definition(participant: &Participant) -> (&'static str, &str, Option<&str>) {
 	match participant {
-		Participant::Agent { agent, .. } => ("agent", agent),
-		Participant::ExternalAgent { external_agent, .. } => ("external_agent", external_agent),
-		Participant::Person { person, .. } => ("person", person),
-		Participant::Node { node, .. } => ("node", node),
+		Participant::Agent { agent, .. } => ("agent", agent, None),
+		Participant::ExternalAgent { external_agent, .. } => {
+			("external_agent", external_agent, None)
+		}
+		Participant::Person { person, .. } => ("person", person, None),
+		Participant::Node { node, agent, .. } => ("node", node, agent.as_deref()),
 	}
 }
 

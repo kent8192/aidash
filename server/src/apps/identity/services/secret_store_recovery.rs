@@ -23,7 +23,7 @@ struct Counts {
 	key_registry_rows: usize,
 }
 
-async fn recover(execute: bool) -> Result<Counts> {
+async fn recover(execute: bool, cell: &str) -> Result<Counts> {
 	let settings = crate::config::startup::load_settings()?;
 	let keys = settings
 		.provider_credentials
@@ -41,7 +41,8 @@ async fn recover(execute: bool) -> Result<Counts> {
 	let (current, retired) = keys.load_postgres_keys().await?;
 	let config = crate::config::Config::from_settings(&settings)?;
 	// Do not migrate or initialize the node: even a dry run must leave the database unchanged.
-	let database = crate::database::runtime::connect_command(&config.database_url, 8).await?;
+	let url = crate::database::cells::endpoint(&settings, &config.database_url, cell)?;
+	let database = crate::database::runtime::connect_command(&url, 8).await?;
 	let pool =
 		crate::database::native::Pool::from(database.into_postgres().ok_or(Error::Forbidden)?);
 	let store = Arc::new(PostgresStore::for_recovery(pool.clone(), current, retired).await?);
@@ -225,6 +226,12 @@ impl reinhardt::commands::CapabilityCommand for Command {
 		clap::Command::new("secret-store-recovery")
 			.about("Report lost-key recovery counts; stop server and worker before using --execute")
 			.arg(
+				clap::Arg::new("cell")
+					.long("cell")
+					.default_value("default")
+					.help("Inspect or recover only this Cell"),
+			)
+			.arg(
 				clap::Arg::new("execute")
 					.long("execute")
 					.action(clap::ArgAction::SetTrue),
@@ -244,7 +251,13 @@ impl reinhardt::commands::CapabilityCommand for Command {
 		let result: Result<()> = async {
 			println!(
 				"{}",
-				serde_json::to_string(&recover(matches.get_flag("execute")).await?)?
+				serde_json::to_string(
+					&recover(
+						matches.get_flag("execute"),
+						matches.get_one::<String>("cell").expect("default Cell")
+					)
+					.await?
+				)?
 			);
 			Ok(())
 		}

@@ -21,6 +21,41 @@ use serde_json::json;
 use std::collections::HashMap;
 use uuid::Uuid;
 
+/// Check for a replay under the same lock for every upload path. A
+/// cross-Cell claim may already be visible while the Node is committing.
+pub(crate) async fn lock_attachment_key(
+	lease: &mut Lease,
+	thread: Uuid,
+	uploader: &str,
+	key: Uuid,
+) -> Result<bool> {
+	// Serialize replays before reserving quota for an object that may already exist.
+	let lock_key = format!("thread-attachment:{thread}:{uploader}:{key}");
+	let lock = Query::select()
+		.expr(SimpleExpr::FunctionCall(
+			"pg_advisory_xact_lock".into_iden(),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![Expr::value(lock_key).into(), Expr::value(0_i64).into()],
+			)],
+		))
+		.to_string(PostgresQueryBuilder);
+	crate::database::native::query(&lock)
+		.execute(&mut **lease.tx())
+		.await?;
+	let query = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("channel_attachments"))
+		.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
+		.and_where(Expr::col(Alias::new("uploaded_by")).eq(Expr::value(uploader)))
+		.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
+		.to_string(PostgresQueryBuilder);
+	let existing: Option<Uuid> = crate::database::native::query_scalar(&query)
+		.scalar_optional(&mut **lease.tx())
+		.await?;
+	Ok(existing.is_some())
+}
+
 pub(crate) struct NativeChannels<'a> {
 	pub(crate) store: &'a Store,
 	pub(crate) lease: &'a mut Lease,
@@ -395,36 +430,7 @@ impl ChannelScope for NativeChannels<'_> {
 		content: aidash_application::threads::channels::AttachmentContent<'_>,
 	) -> Result<Option<AttachmentState>> {
 		let uploader = principal;
-		// Serialize replays before reserving quota for an object that may already exist.
-		let lock_key = format!(
-			"thread-attachment:{thread}:{uploader}:{}",
-			input.idempotency_key
-		);
-		let lock = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![Expr::value(lock_key).into(), Expr::value(0_i64).into()],
-				)],
-			))
-			.to_string(PostgresQueryBuilder);
-		crate::database::native::query(&lock)
-			.execute(&mut **self.lease.tx())
-			.await?;
-		let query = Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("channel_attachments"))
-			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
-			.and_where(Expr::col(Alias::new("uploaded_by")).eq(Expr::value(uploader)))
-			.and_where(
-				Expr::col(Alias::new("idempotency_key")).eq(Expr::value(input.idempotency_key)),
-			)
-			.to_string(PostgresQueryBuilder);
-		let existing: Option<Uuid> = crate::database::native::query_scalar(&query)
-			.scalar_optional(&mut **self.lease.tx())
-			.await?;
-		if existing.is_some() {
+		if lock_attachment_key(self.lease, thread, uploader, input.idempotency_key).await? {
 			return Ok(None);
 		}
 		use aidash_application::threads::channels::AttachmentContent;

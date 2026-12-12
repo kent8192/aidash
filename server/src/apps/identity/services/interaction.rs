@@ -218,7 +218,7 @@ pub(crate) async fn conducted(
 				"tenant_configurator_administrator_required".into(),
 			));
 		}
-		let selection = match explicit {
+		let mut selection = match explicit {
 			Some(model) => model,
 			None => crate::apps::identity::repositories::conductor_model::read(
 				&mut **access.tx,
@@ -245,6 +245,7 @@ pub(crate) async fn conducted(
 		)
 		.await?;
 		access.set_node(thread.node.clone());
+		super::catalog::pin_task_model(&mut access, &mut selection).await?;
 		match &playbooks {
 			StartPlaybooks::Design | StartPlaybooks::Configurator => {}
 			StartPlaybooks::Chosen {

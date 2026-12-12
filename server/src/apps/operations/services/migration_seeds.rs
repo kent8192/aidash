@@ -9,12 +9,52 @@ mod playbooks;
 
 pub struct MigrationSeeds;
 
-fn assets() -> [(&'static str, String); 57] {
+fn assets() -> [(&'static str, String); 59] {
 	use crate::apps::{
 		federation::services::migration_seed as federation,
 		marketplace::services::migration_seed as marketplace,
 	};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
 	[
+		(
+			"identity/sql/forward/0179_cell_notices.sql",
+			format!(
+				r#"CREATE FUNCTION public.aidash_cell_notice() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    {};
+    RETURN NULL;
+END
+$$;
+CREATE TRIGGER cell_notice AFTER INSERT OR UPDATE OR DELETE ON public.authorization_bundles FOR EACH ROW EXECUTE FUNCTION public.aidash_cell_notice();
+CREATE TRIGGER cell_notice AFTER INSERT OR UPDATE OR DELETE ON public.registry FOR EACH ROW EXECUTE FUNCTION public.aidash_cell_notice();
+CREATE TRIGGER cell_notice AFTER INSERT OR UPDATE OR DELETE ON public.authorization_catalog FOR EACH ROW EXECUTE FUNCTION public.aidash_cell_notice();
+CREATE TRIGGER cell_notice AFTER INSERT OR UPDATE OR DELETE ON public.tenant_instructions FOR EACH ROW EXECUTE FUNCTION public.aidash_cell_notice();
+CREATE TRIGGER cell_notice AFTER INSERT OR UPDATE OR DELETE ON public.identity_tenant_approval_settings FOR EACH ROW EXECUTE FUNCTION public.aidash_cell_notice();
+CREATE TRIGGER cell_notice AFTER INSERT OR UPDATE OR DELETE ON public.tenant_execution_settings FOR EACH ROW EXECUTE FUNCTION public.aidash_cell_notice();
+"#,
+				Query::update()
+					.table((Alias::new("public"), Alias::new("cell_home_revisions")))
+					.value_expr("revision", Expr::cust("gen_random_uuid()"))
+					.and_where(
+						Expr::col("tenant").eq(Expr::cust("COALESCE(NEW.tenant, OLD.tenant)"))
+					)
+					.to_string(PostgresQueryBuilder)
+			),
+		),
+		(
+			"identity/sql/forward/0157_cell_seed.sql",
+			format!(
+				"{};\n",
+				Query::insert()
+					.into_table((Alias::new("public"), Alias::new("cell_directory_cells")))
+					.columns([Alias::new("name")])
+					.values_panic(["default".to_owned()])
+					.to_string(PostgresQueryBuilder)
+			),
+		),
 		(
 			"registry/sql/forward/0119_playbooks_backfill.sql",
 			playbooks::registry("topology", "playbook"),
@@ -334,6 +374,14 @@ mod tests {
 		materialize(&root, false).unwrap();
 		let expected: BTreeMap<_, _> = assets().into_iter().collect();
 		// Act and Assert: filesystem parsing retains the exact generated forward/inverse SQL.
+		let cells = FilesystemSource::new(&root)
+			.get_migration("identity", "0157_cell_names")
+			.await
+			.unwrap();
+		let Operation::RunSQL { sql, .. } = &cells.operations[1] else {
+			panic!("missing default Cell seed");
+		};
+		assert_eq!(sql, &expected["identity/sql/forward/0157_cell_seed.sql"]);
 		for app in ["federation", "marketplace"] {
 			let migration = FilesystemSource::new(&root)
 				.get_migration(app, "0005_seed")

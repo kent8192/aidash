@@ -4,7 +4,7 @@ use serde::Deserialize;
 use reinhardt::Validate;
 use schemars::JsonSchema;
 
-#[derive(Debug, Deserialize, Validate, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Validate, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelMessageInput {
 	#[validate(length(max = 64000))]

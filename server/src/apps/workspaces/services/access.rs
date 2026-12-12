@@ -37,7 +37,16 @@ impl Lease {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		let mut access = Access::begin(store, &identity).await?;
+		let access = Access::begin(store, &identity).await?;
+		Self::authorize(access, thread, action, require_thread_read).await
+	}
+
+	pub(crate) async fn authorize(
+		mut access: Access,
+		thread: Uuid,
+		action: &str,
+		require_thread_read: bool,
+	) -> Result<Self> {
 		let result = async {
 			let resource = access.thread(thread).await?;
 			if require_thread_read || action == "thread.read" {

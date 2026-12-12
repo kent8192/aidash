@@ -104,6 +104,9 @@ record!(
 );
 record!(
 	Message {
+		causing_event,
+		dedup_key,
+		trace_id,
 		id,
 		thread_id,
 		sender,

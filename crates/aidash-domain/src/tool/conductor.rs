@@ -1,7 +1,9 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
-pub const VERSION: &str = "0.1.7";
-/// The last version with topology_search, using written Threads.
+pub const VERSION: &str = "0.1.9";
+pub const REGISTRY_VERSION: &str = "0.1.8";
+pub const PLAYBOOK_VERSION: &str = "0.1.7";
+/// The first Conductor using written Threads.
 pub const THREADS_VERSION: &str = "0.1.6";
 pub const QUEUE_SIZING_VERSION: &str = "0.1.5";
 /// The first release with deferred page reading for request intake. Kept with
@@ -19,8 +21,10 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 8] = [
+pub const SUPPORTED_VERSIONS: [&str; 10] = [
 	VERSION,
+	REGISTRY_VERSION,
+	PLAYBOOK_VERSION,
 	THREADS_VERSION,
 	QUEUE_SIZING_VERSION,
 	INTAKE_VERSION,
@@ -38,7 +42,12 @@ pub fn supports_version(version: &str) -> bool {
 pub fn is_intake_version(version: &str) -> bool {
 	matches!(
 		version,
-		VERSION | THREADS_VERSION | QUEUE_SIZING_VERSION | INTAKE_VERSION
+		VERSION
+			| REGISTRY_VERSION
+			| PLAYBOOK_VERSION
+			| THREADS_VERSION
+			| QUEUE_SIZING_VERSION
+			| INTAKE_VERSION
 	)
 }
 
@@ -64,9 +73,15 @@ pub const LEGACY_TOOLS: &[&str] = &[
 	"work_handoff",
 ];
 
+/// Registry selection was developed alongside Playbooks. Its earlier
+/// guide still uses the saved Topology tools.
+pub fn uses_playbooks(version: &str) -> bool {
+	matches!(version, PLAYBOOK_VERSION | VERSION)
+}
+
 /// The tools one Conductor version binds.
 pub fn tools_for(version: &str) -> &'static [&'static str] {
-	if version == VERSION {
+	if uses_playbooks(version) {
 		TOOLS
 	} else {
 		LEGACY_TOOLS
@@ -246,7 +261,7 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 		supports_version(version)
 			&& ((allows(operation)
 				// Each version keeps the tool set it was declared with.
-				&& if version == VERSION {
+				&& if uses_playbooks(version) {
 					operation != "topology_search"
 				} else {
 					!matches!(operation, "playbook_search" | "playbook_read" | "playbook_draft")

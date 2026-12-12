@@ -172,7 +172,6 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 	] {
 		let response = http_client
 			.request(method.parse().unwrap(), app.url(path))
-			.bearer_auth("deployment-administrator-execution-fixture")
 			.header(http::header::CONTENT_LENGTH, (limit + 1).to_string())
 			.body(vec![b' '; limit + 1])
 			.send()
@@ -186,7 +185,6 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 	// refuses the body before the Gateway sees it.
 	let part = http_client
 		.patch(app.url("/api/uploads/00000000-0000-0000-0000-000000000001"))
-		.bearer_auth("deployment-administrator-execution-fixture")
 		.header(http::header::CONTENT_LENGTH, ((16 << 20) + 1).to_string())
 		.body(vec![b' '; (16 << 20) + 1])
 		.send()
@@ -200,7 +198,6 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 		]));
 		let response = http_client
 			.post(app.url(path))
-			.bearer_auth("deployment-administrator-execution-fixture")
 			.header("content-type", "application/json")
 			.body(body)
 			.send()

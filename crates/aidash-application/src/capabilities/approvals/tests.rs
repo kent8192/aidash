@@ -334,6 +334,7 @@ fn tool_request(key: &str, arguments: Value) -> ToolCallRequest {
 		read_only: false,
 		host: None,
 		context_revision: None,
+		ask_person: false,
 	}
 }
 
@@ -2912,6 +2913,111 @@ mod home {
 		};
 		assert_eq!(view["status"], "blocked");
 	}
+}
+
+/// An External Agent harness's permission request, as the Run's person decides it:
+/// the External Agent is the tool and the mapped Aidash action its operation.
+fn permission_request(key: &str, action: &str, ask_person: bool) -> ToolCallRequest {
+	ToolCallRequest {
+		tool: ToolCallTarget::Registry(aidash_domain::registry::EntityRef {
+			id: "external_agent.codex".into(),
+			version: "acp".into(),
+		}),
+		operation: action.into(),
+		ask_person,
+		..tool_request(key, json!({"harness": "codex", "kind": "execute"}))
+	}
+}
+
+fn permission_rule(action: &str, effect: RuleEffect) -> ApprovalRule {
+	ApprovalRule {
+		id: Uuid::from_u128(77),
+		kind: ApprovalKind::ToolCall,
+		target: RuleTarget::Exact(format!("tool:external_agent.codex#{action}")),
+		effect,
+	}
+}
+
+#[tokio::test]
+async fn an_external_agent_request_is_allowed_by_the_persons_rule_for_its_mapped_action() {
+	let mut scope = advising(
+		empowered(),
+		ApprovalMode::Manual,
+		vec![permission_rule("command", RuleEffect::Allow)],
+	);
+
+	let result = ask(&mut scope, permission_request("job:p1", "command", false)).await;
+
+	let ToolCallApproval::Approved {
+		approval_id: Some(id),
+	} = result
+	else {
+		panic!("the allow rule approves");
+	};
+	assert_eq!(given_by(&scope, id), json!({"rule": Uuid::from_u128(77)}));
+	// The record names the External Agent.
+	assert_eq!(scope.records[&id].data["tool"], "external_agent.codex");
+	assert_eq!(scope.records[&id].data["operation"], "command");
+}
+
+#[tokio::test]
+async fn an_external_agent_request_is_refused_by_a_deny_rule_or_dont_ask() {
+	for (mode, rules) in [
+		(
+			ApprovalMode::Manual,
+			vec![permission_rule("file_write", RuleEffect::Deny)],
+		),
+		(ApprovalMode::DontAsk, vec![]),
+	] {
+		let mut scope = advising(empowered(), mode, rules);
+		let result = ask(
+			&mut scope,
+			permission_request("job:p1", "file_write", false),
+		)
+		.await;
+		assert!(matches!(result, ToolCallApproval::Refused(_)), "{mode:?}");
+	}
+}
+
+#[tokio::test]
+async fn an_external_agent_request_without_a_rule_waits_for_the_person() {
+	let mut scope = advising(empowered(), ApprovalMode::Manual, vec![]);
+
+	let result = ask(&mut scope, permission_request("job:p1", "file_read", false)).await;
+
+	assert!(matches!(result, ToolCallApproval::Pending { .. }));
+}
+
+#[rstest::rstest]
+#[case::bypass(ApprovalMode::Bypass, vec![])]
+#[case::auto(ApprovalMode::Auto, vec![])]
+#[case::allow_rule(ApprovalMode::Manual, vec![permission_rule("ask_person", RuleEffect::Allow)])]
+#[tokio::test]
+async fn a_request_with_no_aidash_equivalent_is_asked_whatever_would_allow_it(
+	#[case] mode: ApprovalMode,
+	#[case] rules: Vec<ApprovalRule>,
+) {
+	let mut scope = advising(empowered(), mode, rules);
+
+	let result = ask(&mut scope, permission_request("job:p1", "ask_person", true)).await;
+
+	assert!(
+		matches!(result, ToolCallApproval::Pending { .. }),
+		"{mode:?}"
+	);
+}
+
+#[tokio::test]
+async fn a_request_with_no_aidash_equivalent_is_still_refused_by_a_deny_rule() {
+	let mut scope = advising(
+		empowered(),
+		ApprovalMode::Bypass,
+		vec![permission_rule("ask_person", RuleEffect::Deny)],
+	);
+
+	let result = ask(&mut scope, permission_request("job:p1", "ask_person", true)).await;
+
+	assert!(matches!(result, ToolCallApproval::Refused(_)));
 }
 
 #[rstest::rstest]

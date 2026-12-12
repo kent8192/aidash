@@ -30,6 +30,7 @@ tolerations:
 # policy when both are installed in one namespace.
 metadataServerEgress:
   enabled: true
+deploymentId: aidash://default
 storage:
   # Cluster-wide Retain/WaitForFirstConsumer class ensured by the lifecycle controller.
   className: aidash-retain
@@ -82,9 +83,9 @@ activity:
   # Must end in @sha256:<digest>; the chart refuses mutable tags for trusted images.
   observerImage: aidash-infra-observer:0.1.0
   collectorImage: aidash-runner:0.1.0
-  # Secret contains the read-only observer DATABASE_URL and Runner token.
-  existingSecret: ""
-  runnerEndpoint: http://aidash-execution-runner:8949
+  appRelease: app
+  cell: default
+  runnerService: app-execution-runner
   resources:
     requests: { cpu: 50m, memory: 64Mi }
     limits: { cpu: "1", memory: 256Mi }

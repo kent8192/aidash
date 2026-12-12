@@ -257,6 +257,11 @@ impl Error {
 				(StatusCode::FORBIDDEN, s.clone())
 			}
 			Self::Invalid(s) => (StatusCode::BAD_REQUEST, s.clone()),
+			Self::ToolRetry { message, .. }
+				if message == aidash_application::subnode_journal::SEQUENCE_CONFLICT =>
+			{
+				(StatusCode::SERVICE_UNAVAILABLE, message.clone())
+			}
 			Self::InvalidDocument(_) => (StatusCode::BAD_REQUEST, self.to_string()),
 			Self::McpListing(failure) => {
 				let status = match failure {

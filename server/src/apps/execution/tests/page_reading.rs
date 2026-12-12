@@ -163,7 +163,7 @@ async fn world(fixture: ApplicationFixture, approval: bool) -> World {
 	tenant_root(&f, "acme").await;
 	let (status, snapshot) = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":0,"bundle":policy}),

@@ -202,6 +202,11 @@ impl ReadProvenanceScope for Reads<'_> {
 										vec![Expr::value(query_bind_1.to_owned()).into()],
 									)),
 							)
+							.and_where(
+								Expr::col("run_only")
+									.eq(false)
+									.or(Expr::value(this.checks_own_discovery(run))),
+							)
 							.order_by(Alias::new("entry_id"), Order::Asc)
 							.order_by(Alias::new("entry_version"), Order::Asc)
 							.to_string(PostgresQueryBuilder),
@@ -550,9 +555,11 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		Ok(Some(self.producers(thread, kind, id).await?))
 	}
 	async fn registry_entries(&mut self, run: Uuid) -> Result<Vec<EntityRef>> {
+		let include_run_only = self.access.checks_own_discovery(run);
 		crate::apps::identity::models::AuthorizationRunRegistryRead::for_run(
 			self.access.tx.as_mut(),
 			run,
+			include_run_only,
 		)
 		.await
 		.map_err(Into::into)

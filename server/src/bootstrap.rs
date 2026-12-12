@@ -22,9 +22,20 @@ use tokio::{
 pub mod build;
 /// Assemble management adapters before any runtime settings are resolved.
 pub mod management;
+pub(crate) mod workload;
+pub use workload::attachment::serve as serve_secret_attachment;
 
 pub fn management_commands() -> reinhardt::commands::CommandRegistry {
 	let mut registry = reinhardt::commands::CommandRegistry::new();
+	registry.register_capability(Box::new(
+		crate::apps::identity::services::node_purge::copy::Command::Check,
+	));
+	registry.register_capability(Box::new(
+		crate::apps::identity::services::node_purge::copy::Command::Stage,
+	));
+	registry.register_capability(Box::new(
+		crate::apps::identity::services::node_purge::copy::Command::Move,
+	));
 	registry.register_capability(Box::new(crate::database::setup_roles::Command));
 	registry.register_capability(Box::new(
 		crate::apps::execution::services::worker::RunWorker,
@@ -63,6 +74,9 @@ pub fn management_commands() -> reinhardt::commands::CommandRegistry {
 		crate::apps::identity::services::subject_credential_command::Command,
 	));
 	registry.register_capability(Box::new(
+		crate::apps::identity::services::deployment_administrator_token::Command,
+	));
+	registry.register_capability(Box::new(
 		crate::apps::identity::services::provider_credential_command::Command,
 	));
 	registry.register_capability(Box::new(
@@ -85,7 +99,6 @@ pub enum ProcessRole {
 
 enum DatabaseSource {
 	Process,
-	Preview,
 	Provided(BackendConnection),
 }
 
@@ -138,7 +151,7 @@ async fn initialize_as(
 		),
 		None => tracing::warn!("no Cache Salt Key configured; Native Runs will be rejected"),
 	}
-	let store = match database {
+	let mut store = match database {
 		DatabaseSource::Process => {
 			let pools = ProcessPools::connect(&config.database_url).await?;
 			let store = Store::from_process_pools(pools, config.deployment.clone()).await?;
@@ -154,10 +167,6 @@ async fn initialize_as(
 			tx.commit().await?;
 			store
 		}
-		DatabaseSource::Preview => {
-			let pool = crate::database::runtime::connect_preview(&config.database_url).await?;
-			Store::from_gateway_pool(pool, config.deployment.clone()).await?
-		}
 		DatabaseSource::Provided(connection) => {
 			let pool = connection
 				.into_postgres()
@@ -165,6 +174,17 @@ async fn initialize_as(
 			Store::from_pool(pool, config.deployment.clone()).await?
 		}
 	};
+	if role != ProcessRole::Worker {
+		let databases = &settings.core.databases;
+		store.cells = Arc::new(crate::database::cells::Cells::new(
+			migrations::cell_aliases(databases.keys())?
+				.into_iter()
+				.map(|alias| (alias["cell_".len()..].to_owned(), databases[alias].to_url())),
+		));
+		store
+			.capabilities
+			.require_egress_isolation(settings.provider_credentials.store.is_some())?;
+	}
 	let keys = configure_deployment_keys(
 		settings.deployment.key.as_ref(),
 		&settings.core.base_dir,
@@ -333,6 +353,7 @@ impl EgressGateway {
 				.with_prices(config.egress_prices),
 			),
 			settings: aidash_integrations::egress::GatewaySettings {
+				attacher: Default::default(),
 				memory_limit_bytes: egress.memory_limit_bytes,
 				group,
 				tenant_groups: egress.tenant_groups.clone(),
@@ -383,6 +404,10 @@ impl RuntimeTasks {
 			&& let Some(egress) = &federation.store.capabilities.0.egress
 			&& egress.in_process
 		{
+			federation
+				.store
+				.capabilities
+				.require_egress_isolation(federation.store.provider_credentials.is_some())?;
 			let gateway = EgressGateway::bind(&federation.store, &federation.config, None).await?;
 			tasks.spawn_service(
 				"egress gateway",
@@ -473,14 +498,24 @@ impl RuntimeTasks {
 			)),
 		);
 		if event_streams.is_some() {
+			if federation.store.cells.multiple() {
+				tasks.spawn_service(
+					"Cell policy refresh",
+					runtime_task(crate::database::cells::follow(federation.store.clone())),
+				);
+			}
 			tasks.spawn_service("event bus", runtime_task(EventBus::run(federation.clone())));
 		}
 		if let Some(provider_credentials) = federation.store.provider_credentials.clone() {
 			let mut stopping = receiver.clone();
+			let connections = event_streams
+				.as_ref()
+				.and(federation.store.oauth_connections.clone());
 			tasks.spawn_service(
 				"provider credential reconciliation",
 				runtime_task(async move {
 					let mut cursor = None;
+					let mut connection_cursor = None;
 					loop {
 						if *stopping.borrow() {
 							return Ok(());
@@ -498,6 +533,22 @@ impl RuntimeTasks {
 							Err(_) => tracing::warn!(
 								"Provider Credential reconciliation inventory unavailable"
 							),
+						}
+						if let Some(connections) = &connections {
+							match connections.prune_page(connection_cursor).await {
+								Ok(page) => {
+									connection_cursor = page.next;
+									if page.failed != 0 {
+										tracing::warn!(
+											failed = page.failed,
+											"OAuth Connection cleanup is pending"
+										);
+									}
+								}
+								Err(_) => {
+									tracing::warn!("OAuth Connection cleanup inventory unavailable")
+								}
+							}
 						}
 						tokio::select! { _=stopping.changed()=>{}, _=tokio::time::sleep(Duration::from_secs(60))=>{} }
 					}
@@ -1239,8 +1290,17 @@ pub(crate) fn pinned_system_declarations(
 	node: &str,
 	reference: &aidash_domain::registry::EntityRef,
 ) -> Result<Vec<aidash_domain::registry::Entry>> {
-	use aidash_domain::registry::Entry;
-	type Declarations = (String, Vec<Entry>);
+	Ok(pinned_system_catalog(node)?
+		.iter()
+		.filter(|entry| entry.id == reference.id && entry.version == reference.version)
+		.cloned()
+		.collect())
+}
+
+/// Keep one Deployment's declarations for a whole Catalog read, even if another
+/// Deployment uses the shared cache between its database queries.
+pub(crate) fn pinned_system_catalog(node: &str) -> Result<Arc<[aidash_domain::registry::Entry]>> {
+	type Declarations = (String, Arc<[aidash_domain::registry::Entry]>);
 	static DECLARATIONS: std::sync::Mutex<Option<Declarations>> = std::sync::Mutex::new(None);
 
 	let mut cache = DECLARATIONS.lock().expect("system declaration cache lock");
@@ -1256,11 +1316,7 @@ pub(crate) fn pinned_system_declarations(
 	let (_, entries) = cache
 		.as_ref()
 		.expect("system declarations for this Deployment");
-	Ok(entries
-		.iter()
-		.filter(|entry| entry.id == reference.id && entry.version == reference.version)
-		.cloned()
-		.collect())
+	Ok(Arc::clone(entries))
 }
 
 struct NativeCoreToolCatalog;
@@ -2269,19 +2325,8 @@ pub(crate) fn operation_runner(store: &Store) -> Result<aidash_integrations::run
 		directory: Some(Arc::new(store.clone())),
 		placement: None,
 		endpoint: runner.endpoint.clone(),
-		credential_env: runner.token_env.clone(),
-		credentials: Arc::new(RunnerCredentials),
+		tls: store.capabilities.runner_tls(),
 	})
-}
-struct RunnerCredentials;
-impl aidash_application::ports::Credentials for RunnerCredentials {
-	fn resolve(&self, reference: &str) -> aidash_application::Result<String> {
-		std::env::var(reference).map_err(|_| {
-			aidash_application::Error::Conflict(
-				"RUNTIME_UNAVAILABLE: runner credential unavailable".into(),
-			)
-		})
-	}
 }
 pub(crate) fn runner_health_profile(
 	store: &Store,
@@ -3039,6 +3084,7 @@ pub async fn configure_provider_credentials(
 				)
 				.await?,
 			);
+			store.duty_webhook_secrets = Some(adapter.clone());
 			(adapter.clone(), Some(adapter as Reader))
 		}
 	};
@@ -3127,7 +3173,7 @@ pub fn configure_tenant_secrets(
 			};
 			(Some(reader), None)
 		}
-		Some(StoreConfig::Enterprise(_)) => {
+		Some(StoreConfig::Enterprise(fields)) => {
 			if !settings.offers_tenant_secrets() {
 				return Ok(());
 			}
@@ -3139,23 +3185,40 @@ pub fn configure_tenant_secrets(
 			else {
 				return Ok(());
 			};
+			if role != ProcessRole::Worker {
+				store.managed_webhook_secrets = build::current()
+					.extension
+					.managed_webhook_secrets(fields, settings.tenant_secret_broker.as_ref())?;
+			}
 			(None, Some(calls))
 		}
 		None => return Ok(()),
 	};
+	let adapter = credentials.store.clone();
+	let key = credentials.fingerprint_key.clone();
+	install_tenant_secrets(store, adapter, reader, calls, Some(key));
+	Ok(())
+}
+
+fn install_tenant_secrets(
+	store: &mut Store,
+	adapter: Arc<dyn aidash_application::provider_credentials::Store>,
+	reader: Option<Arc<dyn aidash_application::provider_access::KeyMaterialReader>>,
+	calls: Option<Arc<dyn aidash_application::tenant_secrets::SecretCalls>>,
+	fingerprint_key: Option<secrecy::SecretString>,
+) {
 	store.tenant_secrets = Some(Arc::new(aidash_application::tenant_secrets::Service {
 		repository: Arc::new(
 			crate::apps::identity::repositories::tenant_secrets::NativeRepository {
 				pool: store.control_pool.clone(),
 			},
 		),
-		store: credentials.store.clone(),
+		store: adapter,
 		reader,
 		calls,
-		fingerprint_key: credentials.fingerprint_key.clone(),
+		fingerprint_key,
 		max_per_tenant: TENANT_SECRETS_PER_TENANT,
 	}));
-	Ok(())
 }
 
 /// Worker inference is bound to local admission evidence, never a mutable binding.
@@ -3258,6 +3321,19 @@ pub fn configure_oauth_connections(
 		return Ok(());
 	}
 
+	let adapter = credentials.store.clone();
+	install_oauth_connections(store, adapter, reader, calls, discovery, tokens);
+	Ok(())
+}
+
+fn install_oauth_connections(
+	store: &mut Store,
+	adapter: Arc<dyn aidash_application::provider_credentials::Store>,
+	reader: Option<Arc<dyn aidash_application::provider_access::KeyMaterialReader>>,
+	calls: Option<Arc<dyn aidash_application::connection_calls::ConnectionCalls>>,
+	discovery: Arc<dyn aidash_application::ports::oauth::OAuthDiscovery>,
+	tokens: Arc<dyn aidash_application::ports::oauth::OAuthTokens>,
+) {
 	store.oauth_connections = Some(Arc::new(aidash_application::oauth_connections::Service {
 		repository: Arc::new(
 			crate::apps::identity::repositories::oauth_connections::NativeRepository {
@@ -3265,7 +3341,7 @@ pub fn configure_oauth_connections(
 				execution: store.pool.clone(),
 			},
 		),
-		store: credentials.store.clone(),
+		store: adapter,
 		reader,
 		calls,
 		discovery,
@@ -3276,5 +3352,4 @@ pub fn configure_oauth_connections(
 			},
 		),
 	}));
-	Ok(())
 }

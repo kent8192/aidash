@@ -289,6 +289,12 @@ pub async fn authorize(
 	let delegated = delegated_output(repository, run, call, contract).await?;
 	// Taking the lease only waits for the Access guard; it refuses nothing.
 	let mut scope = repository.lease().await?;
+	if repository.is_remote()
+		&& scope.context()["named_topology_participant"] == true
+		&& outside_topology(repository, contract)
+	{
+		return Err(refused(call, RefusalCheck::Policy, None));
+	}
 	let allowance = scope.subnode_allowance().await?;
 	if let Some(allowance) = &allowance
 		&& !allowed_in_subnode(repository, contract, allowance)?
@@ -763,6 +769,12 @@ fn pinned_operation(
 	}
 }
 
+fn outside_topology(repository: &dyn AgentToolRepository, contract: &ToolContract) -> bool {
+	pinned_operation(repository, contract).is_some_and(|operation| {
+		aidash_domain::topology::team::prohibited_tool(&list_key(contract, &operation))
+	})
+}
+
 /// Take from a remote Run's tool map what it may never call: tools of Reach never, and tools the
 /// receiving Node blocks for the Home. Every other candidate stays, even one a side has yet to
 /// list, since calling it asks that side. A Block names only listable tools: a tool of Reach Run
@@ -775,7 +787,9 @@ pub async fn filter_remote<T: Send>(
 	if !repository.is_remote() {
 		return Ok(());
 	}
-	let block = repository.lease().await?.remote_tool_block().await?;
+	let mut scope = repository.lease().await?;
+	let named_participant = scope.context()["named_topology_participant"] == true;
+	let block = scope.remote_tool_block().await?;
 	for name in tools.keys().cloned().collect::<Vec<_>>() {
 		let declaration = contract(&tools[&name]);
 		let blocked = declaration.reach.listable()
@@ -783,7 +797,10 @@ pub async fn filter_remote<T: Send>(
 				pinned_operation(repository, &declaration)
 					.is_some_and(|operation| block.matches(&list_key(&declaration, &operation)))
 			});
-		if declaration.reach == ToolReach::Never || blocked {
+		if declaration.reach == ToolReach::Never
+			|| blocked
+			|| (named_participant && outside_topology(repository, &declaration))
+		{
 			tools.remove(&name);
 		}
 	}

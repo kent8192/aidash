@@ -81,6 +81,22 @@ test("slim Participants allow external_agent and reject draft, role, tools, secr
   assert.ok(checkDocument(JSON.stringify(draft)).length > 0);
 });
 
+test("a Node may name a remote Agent but cannot set its model", () => {
+  const doc = structuredClone(one);
+  const participant = doc.participants[0];
+  participant.node = "aidash://peer/brave-otter-k3m9q2xa";
+  participant.agent = "reviewer@1.2.3";
+  assert.equal(memberKind(participant), "node");
+  assert.deepEqual(editableDocument(JSON.stringify(doc)).participants, [
+    participant,
+  ]);
+  assert.deepEqual(checkDocument(JSON.stringify(doc)), []);
+  for (const extra of [{ model: "model" }, { agent: 4 }, { person: "alex" }]) {
+    const invalid = { ...doc, participants: [{ ...participant, ...extra }] };
+    assert.equal(editableDocument(JSON.stringify(invalid)), null);
+  }
+});
+
 test("reapplying retains concurrent Participants, load_balancing, and edits to untouched fields", () => {
   const base = {
     ...one,

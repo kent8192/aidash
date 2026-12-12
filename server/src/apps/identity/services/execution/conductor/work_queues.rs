@@ -13,16 +13,21 @@ use crate::{
 	store::Store,
 };
 use aidash_application::ports::subnodes::ManageScope;
+pub(super) use aidash_domain::topology::journal::PendingNode;
+use aidash_domain::topology::journal::{
+	Change as JournalChange, Outcome as JournalOutcome, Refusal as JournalRefusal, Route,
+};
 use aidash_domain::{
-	Run, Task, TaskModel,
+	Run, Task,
 	budgets::Gate,
 	deliverable::Completion,
 	goal::{TaskOutcome, Verdict},
 	nodes::NodeAddress,
-	subnodes::{Allowance, SubnodeId},
+	registry::EntityRef,
+	subnodes::Allowance,
 	topology::{
 		Participant, QueueItemInput, QueueItemSpec, QueueSource, Topology,
-		team::{Notice, QueuedSlot, can_enqueue, queued_slots},
+		team::{Notice, QueuedSlot, queued_slots},
 		work_queue::{
 			AcpItemMetadata, AcpProfileKey, AcpProfileMode, AggregatedManifest, Congestion,
 			CongestionKind, DispatchAdmission, QueueItemStatus, ScalingChange, ScalingSignals,
@@ -44,6 +49,7 @@ use uuid::Uuid;
 const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 /// Dispatches of one item after which an infrastructure failure counts as a
 /// logical one, so an item that keeps failing for the same reason ends (#1403).
+#[cfg(test)]
 const MAX_ITEM_ATTEMPTS: u32 = 3;
 /// How long a settled item's Task tree stays in the response count, so the
 /// responses it gave just before settling still reach the next pass.
@@ -141,11 +147,43 @@ pub(crate) enum ItemOutcome {
 	},
 }
 
+impl From<ItemOutcome> for JournalOutcome {
+	fn from(outcome: ItemOutcome) -> Self {
+		match outcome {
+			ItemOutcome::Completed {
+				fold_conflict: Some(detail),
+				..
+			} => JournalOutcome::Conflict(detail),
+			ItemOutcome::Completed { summary, acp, .. } => {
+				JournalOutcome::Completed { summary, acp }
+			}
+			ItemOutcome::TransientFailure { error } => JournalOutcome::Retry(error),
+			ItemOutcome::LogicalFailure { error } => JournalOutcome::Failed(error),
+			ItemOutcome::AcpSignInRequired {
+				profile,
+				request_id,
+			} => JournalOutcome::SignIn {
+				profile,
+				request_id,
+			},
+			ItemOutcome::AcpAllowanceExhausted {
+				profile,
+				reset_at,
+				reason,
+			} => JournalOutcome::Outage {
+				profile,
+				reset_at,
+				reason,
+			},
+			ItemOutcome::AcpUnknownDisconnect { detail } => JournalOutcome::Reconcile(detail),
+		}
+	}
+}
+
 /// Result of settling one Work Queue item.
 #[derive(Clone, Debug)]
 pub(crate) struct SettleDecision {
 	pub wave_completed: Option<AggregatedManifest>,
-	pub cancelled_items: Vec<String>,
 	pub emit_sign_in_prompt: bool,
 	pub circuit_broken: bool,
 	pub should_dispatch_more: bool,
@@ -178,140 +216,63 @@ impl WorkQueueRuntime {
 		self.state.summary()
 	}
 
-	/// Apply item settlement to the Work Queue state machine and emit Prometheus metrics.
-	pub(crate) fn on_item_settled(
+	#[cfg(test)]
+	fn on_item_settled(
 		&mut self,
-		item_id: &str,
+		item: &str,
 		outcome: ItemOutcome,
 		now: DateTime<Utc>,
 	) -> SettleDecision {
-		let queue = self.state.queue.clone();
-		let (child_task, attempts) = self
-			.state
-			.items
-			.get(item_id)
-			.map_or((None, 0), |item| (item.child_task_id, item.attempts));
-		// An item that keeps failing for infrastructure reasons ends instead of
-		// looping (#1403 decision 15).
-		let outcome = match outcome {
-			ItemOutcome::TransientFailure { error } if attempts >= MAX_ITEM_ATTEMPTS => {
-				ItemOutcome::LogicalFailure {
-					error: format!("Failed {attempts} times for infrastructure reasons: {error}"),
-				}
-			}
-			other => other,
-		};
-		let wave = self
-			.state
-			.items
-			.get(item_id)
-			.map(|item| item.wave.clone())
-			.or_else(|| self.state.current_wave.clone())
-			.unwrap_or_default();
-		let mut emit_sign_in_prompt = false;
-		let mut circuit_broken = false;
-		let mut cancelled_items = Vec::new();
-
-		match outcome {
-			ItemOutcome::Completed {
-				summary: _,
-				fold_conflict: Some(conflict),
-				..
-			} => {
-				self.state.record_fold_conflict(item_id, conflict);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "fold_conflict"
-				)
-				.increment(1);
-			}
-			ItemOutcome::Completed {
-				summary,
-				fold_conflict: None,
-				acp,
-			} => {
-				self.state.record_success(item_id, summary, acp);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "completed"
-				)
-				.increment(1);
-			}
-			ItemOutcome::TransientFailure { error } => {
-				self.state.record_transient_failure(item_id, error);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "retried"
-				)
-				.increment(1);
-			}
-			ItemOutcome::LogicalFailure { error } => {
-				cancelled_items = self.state.record_logical_failure(item_id, error);
-				circuit_broken = self.state.circuit_breaker.tripped;
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "failed"
-				)
-				.increment(1);
-			}
-			ItemOutcome::AcpSignInRequired {
-				profile,
-				request_id,
-			} => {
-				emit_sign_in_prompt = self
-					.state
-					.record_acp_sign_in_required(item_id, profile, request_id);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "waiting_sign_in"
-				)
-				.increment(1);
-			}
-			ItemOutcome::AcpAllowanceExhausted {
-				profile,
-				reset_at,
-				reason,
-			} => {
-				self.state
-					.record_acp_allowance_exhausted(item_id, &profile, reset_at, reason);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "waiting_outage"
-				)
-				.increment(1);
-			}
-			ItemOutcome::AcpUnknownDisconnect { detail } => {
-				self.state.record_acp_unknown_disconnect(item_id, detail);
-				metrics::counter!(
-					"aidash_work_queue_items_total",
-					"queue" => queue.clone(),
-					"status" => "needs_reconciliation"
-				)
-				.increment(1);
-			}
+		let outcome = JournalOutcome::from(outcome);
+		let prior = self.state.sign_in_hold.clone();
+		let child = self.state.items[item].child_task_id;
+		outcome.settle_item(&mut self.state, item).unwrap();
+		if let Some(child) = child {
+			self.settled_trees.push((child, now));
 		}
-
-		if let Some(task) = child_task {
-			self.settled_trees.push((task, now));
-		}
-		emit_queue_gauges(&self.state);
-		let wave_completed = (!wave.is_empty() && self.state.wave_complete(&wave))
-			.then(|| self.state.manifest(&wave));
-		let should_dispatch_more = self.state.runnable_count() > 0;
-		SettleDecision {
-			wave_completed,
-			cancelled_items,
-			emit_sign_in_prompt,
-			circuit_broken,
-			should_dispatch_more,
-		}
+		settlement_effects(&self.state, item, &outcome, prior.as_ref())
 	}
+}
+
+fn settlement_effects(
+	queue: &WorkQueueState,
+	item: &str,
+	outcome: &JournalOutcome,
+	prior: Option<&aidash_domain::topology::work_queue::SignInHold>,
+) -> SettleDecision {
+	let record = &queue.items[item];
+	let status = match outcome {
+		JournalOutcome::CapacityReturned => "capacity",
+		JournalOutcome::Completed { .. } => "completed",
+		JournalOutcome::Conflict(_) => "fold_conflict",
+		JournalOutcome::Retry(_) if record.status != QueueItemStatus::Failed => "retried",
+		JournalOutcome::Retry(_) | JournalOutcome::Failed(_) => "failed",
+		JournalOutcome::SignIn { .. } => "waiting_sign_in",
+		JournalOutcome::Outage { .. } => "waiting_outage",
+		JournalOutcome::Reconcile(_) => "needs_reconciliation",
+	};
+	metrics::counter!("aidash_work_queue_items_total","queue"=>queue.queue.clone(),"status"=>status).increment(1);
+	emit_queue_gauges(queue);
+	SettleDecision {
+		emit_sign_in_prompt: matches!(outcome, JournalOutcome::SignIn { .. })
+			&& prior != queue.sign_in_hold.as_ref(),
+		circuit_broken: status == "failed" && queue.circuit_breaker.tripped,
+		wave_completed: queue
+			.wave_complete(&record.wave)
+			.then(|| queue.manifest(&record.wave)),
+		should_dispatch_more: queue.runnable_count() > 0,
+	}
+}
+
+fn sync_queue<'a>(saved: &'a mut Saved, name: &str) -> Result<&'a WorkQueueRuntime> {
+	let current = saved.state.queues.get(name).ok_or(Error::Forbidden)?;
+	let cached = saved.runtime.queues.get_mut(name).ok_or(Error::Forbidden)?;
+	cached.state.clone_from(&current.state);
+	cached.waiter.clone_from(&current.waiter);
+	cached.last_evaluated_at = current.last_evaluated_at;
+	cached.capacity_waiting = current.capacity_waiting;
+	cached.settled_trees.clone_from(&current.settled_trees);
+	Ok(cached)
 }
 
 pub(crate) fn emit_queue_gauges(state: &WorkQueueState) {
@@ -398,11 +359,8 @@ pub(crate) fn sync_queues(
 /// Apply a person's queue limit to the live runtime, from the next dispatch
 /// slot. `None` clears the ceiling and returns the queue to unbounded-but-
 /// scaled slow-start/AIMD. Reports whether a live queue took the edit.
-pub(crate) fn apply_person_limit(
-	runtime: &mut teams::Runtime,
-	queue: &str,
-	limit: Option<u32>,
-) -> bool {
+#[cfg(test)]
+fn apply_person_limit(runtime: &mut teams::Runtime, queue: &str, limit: Option<u32>) -> bool {
 	let Some(existing) = runtime.queues.get_mut(queue) else {
 		return false;
 	};
@@ -418,27 +376,6 @@ pub(crate) fn apply_person_limit(
 	}
 	emit_queue_gauges(&existing.state);
 	true
-}
-
-/// Whether every Work Queue in the team has settled: each declared queue has
-/// received its items and none is still pending, running or waiting out an
-/// outage. A queue that declares a source but holds no items has not started.
-pub(crate) fn settled(document: &Topology, runtime: &teams::Runtime) -> bool {
-	let started = document.load_balancing.iter().all(|lb| {
-		lb.source.is_none()
-			|| runtime
-				.queues
-				.get(&lb.queue)
-				.is_some_and(|queue| !queue.state.items.is_empty())
-	});
-	started
-		&& runtime.queues.values().all(|queue| {
-			queue
-				.state
-				.items
-				.values()
-				.all(|item| item.status.is_terminal())
-		})
 }
 
 /// Set of Participant IDs owned by any declared Work Queue body.
@@ -463,7 +400,8 @@ pub(crate) fn participant_for_task(runtime: &teams::Runtime, task_id: Uuid) -> O
 
 /// A pass owns a separate wave. Explicit queue_enqueue waves keep their caller
 /// as the recipient, even if an unrelated pass settles between them.
-pub(super) fn enqueue_pass(
+pub(super) async fn enqueue_pass(
+	tx: &mut native::Transaction,
 	state: &mut Saved,
 	notice: &Notice,
 	source: Uuid,
@@ -474,30 +412,32 @@ pub(super) fn enqueue_pass(
 	let Some(queue) = state
 		.runtime
 		.queues
-		.values_mut()
+		.values()
 		.find(|q| q.slot.members.contains(holder))
+		.map(|q| q.slot.queue.clone())
 	else {
 		return Ok(None);
 	};
 	let item_id = format!("pass-{}", Uuid::new_v4());
 	state
-		.runtime
-		.work
-		.bind_queue(holder, &item_id)
-		.map_err(|e| Error::Refused(e.into()))?;
-	let spec = QueueItemSpec {
-		item_id: item_id.clone(),
-		instruction: notice.messages.join("\n\n"),
-		inputs: vec![],
-		completion_criteria: None,
-	};
-	let (_, added) = queue
-		.state
-		.enqueue_wave(holder, Some(item_id), vec![spec])
-		.map_err(Error::Invalid)?;
-	queue.state.set_source_task(&added, source);
-	emit_queue_gauges(&queue.state);
-	Ok(Some(queue.slot.queue.clone()))
+		.change(
+			&mut **tx,
+			JournalChange::QueuePassEnqueued {
+				queue: queue.clone(),
+				holder: holder.into(),
+				item: QueueItemSpec {
+					item_id: item_id.clone(),
+					instruction: notice.messages.join("\n\n"),
+					inputs: vec![],
+					completion_criteria: None,
+				},
+				source,
+			},
+			format!("queue-pass-enqueued:{item_id}"),
+		)
+		.await?;
+	emit_queue_gauges(&sync_queue(state, &queue)?.state);
+	Ok(Some(queue))
 }
 
 /// Enqueue a wave into `queue` from an authorized upstream Participant (`queue_enqueue` tool).
@@ -516,42 +456,35 @@ pub(crate) async fn enqueue(
 		.as_str()
 		.filter(|s| !s.trim().is_empty())
 		.ok_or_else(|| Error::Invalid("A Work Queue name is required.".into()))?;
-	if !can_enqueue(&state.document, caller, queue_name) {
-		return Err(Error::Forbidden);
-	}
+
 	let wave = input.get("wave").and_then(Value::as_str).map(str::to_owned);
 	let specs = parse_enqueue_specs(access, f, card_thread_id, input).await?;
 
-	let (wave_id, added) = {
-		let queue_rt = state
-			.runtime
-			.queues
-			.get_mut(queue_name)
-			.ok_or_else(|| Error::Invalid(format!("Unknown Work Queue {queue_name:?}.")))?;
-		let entry_id = state
-			.document
-			.threads
-			.iter()
-			.flat_map(|thread| &thread.pass)
-			.find(|[from, to]| from == caller && queue_rt.slot.entries.contains(to))
-			.map(|[_, to]| to)
-			.ok_or(Error::Forbidden)?;
-		queue_rt.waiter = Some(caller.to_owned());
-		let (wave_id, added) = queue_rt
-			.state
-			.enqueue_wave(entry_id, wave, specs)
-			.map_err(Error::Invalid)?;
-		// Items start from the enqueuing Participant's Task Layer (#1386).
-		queue_rt.state.set_source_task(&added, run.task_id);
-		metrics::counter!(
-			"aidash_work_queue_items_total",
-			"queue" => queue_name.to_owned(),
-			"status" => "enqueued"
+	let (event, _) = state
+		.append(
+			&mut **access.tx,
+			JournalChange::Enqueued {
+				queue: queue_name.into(),
+				waiter: Some(caller.into()),
+				wave,
+				items: specs.clone(),
+			},
+			format!("{key}:enqueue"),
+			Some(run.task_id),
+			Utc::now(),
 		)
-		.increment(added.len() as u64);
-		emit_queue_gauges(&queue_rt.state);
-		(wave_id, added)
-	};
+		.await?;
+	if let JournalChange::Refused(reason) = event.change {
+		if reason == JournalRefusal::SendHeld {
+			return Ok(teams::send_refusal(&reason));
+		}
+		return Ok(json!({"status":"refused","reason":format!("{reason:?}")}));
+	}
+	let queue = sync_queue(state, queue_name)?;
+	let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
+	let wave_id = queue.state.current_wave.clone().ok_or(Error::Forbidden)?;
+	metrics::counter!("aidash_work_queue_items_total","queue"=>queue_name.to_owned(),"status"=>"enqueued").increment(added.len() as u64);
+	emit_queue_gauges(&queue.state);
 	let dispatched = dispatch_queue_batch(access, f, state, run, queue_name, key).await?;
 
 	f.store
@@ -598,48 +531,44 @@ pub(crate) async fn handoff_sources(
 		.map(String::as_str)
 		.collect();
 	let mut dispatched_tasks = Vec::new();
-	let targets: Vec<(String, QueueSource, String)> = state
+	let targets: Vec<(String, QueueSource)> = state
 		.document
 		.load_balancing
 		.iter()
 		.filter_map(|lb| {
 			let source = lb.source.clone()?;
 			let queue_rt = state.runtime.queues.get(&lb.queue)?;
-			let entry_id = queue_rt
+			queue_rt
 				.slot
 				.entries
 				.iter()
-				.find(|e| entry_set.contains(e.as_str()))?
-				.clone();
-			Some((lb.queue.clone(), source, entry_id))
+				.any(|entry| entry_set.contains(entry.as_str()))
+				.then(|| (lb.queue.clone(), source))
 		})
 		.collect();
 
-	for (queue_name, source, entry_id) in targets {
+	for (queue_name, source) in targets {
 		let mut specs = resolve_source(access, f, task.thread_id, &source).await?;
 		for spec in &mut specs {
 			spec.instruction = format!("{}\n\nContext: {}", spec.instruction, handoff_instruction);
 		}
-		let (wave_id, added) = {
-			let queue_rt = state
-				.runtime
-				.queues
-				.get_mut(&queue_name)
-				.ok_or(Error::Forbidden)?;
-			queue_rt.waiter = None;
-			let (wave_id, added) = queue_rt
-				.state
-				.enqueue_wave(&entry_id, None, specs)
-				.map_err(Error::Invalid)?;
-			metrics::counter!(
-				"aidash_work_queue_items_total",
-				"queue" => queue_name.clone(),
-				"status" => "enqueued"
+		state
+			.change(
+				&mut **access.tx,
+				JournalChange::Enqueued {
+					queue: queue_name.clone(),
+					waiter: None,
+					wave: None,
+					items: specs.clone(),
+				},
+				format!("{key}:source:{queue_name}"),
 			)
-			.increment(added.len() as u64);
-			emit_queue_gauges(&queue_rt.state);
-			(wave_id, added)
-		};
+			.await?;
+		let queue = sync_queue(state, &queue_name)?;
+		let wave_id = queue.state.current_wave.clone().ok_or(Error::Forbidden)?;
+		let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
+		metrics::counter!("aidash_work_queue_items_total","queue"=>queue_name.clone(),"status"=>"enqueued").increment(added.len() as u64);
+		emit_queue_gauges(&queue.state);
 		let batch = dispatch_queue_batch(access, f, state, run, &queue_name, key).await?;
 		f.store
 			.event(
@@ -668,8 +597,19 @@ pub(super) async fn dispatch_queue_batch(
 	queue_name: &str,
 	key: &str,
 ) -> Result<Vec<Uuid>> {
+	dispatch_queue_batch_at(access, f, state, creator_run, queue_name, key, Utc::now()).await
+}
+
+async fn dispatch_queue_batch_at(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	creator_run: &Run,
+	queue_name: &str,
+	key: &str,
+	now: DateTime<Utc>,
+) -> Result<Vec<Uuid>> {
 	let subnode_id = state.subnode.ok_or(Error::Forbidden)?;
-	let now = Utc::now();
 	// Ask the Budgets only when an item could start: the gate reads every
 	// covering Budget.
 	let wants_items = state
@@ -706,21 +646,17 @@ pub(super) async fn dispatch_queue_batch(
 		let queue_rt = state
 			.runtime
 			.queues
-			.get_mut(queue_name)
+			.get(queue_name)
 			.ok_or(Error::Forbidden)?;
-		let ids = queue_rt.state.next_dispatch_batch(DispatchAdmission {
+		let mut proposed = queue_rt.state.clone();
+		let ids = proposed.next_dispatch_batch(DispatchAdmission {
 			budget_refused,
 			capacity_waiting: queue_rt.capacity_waiting,
 			now,
 		});
-		// The first pass reads from the first dispatch, not from a fixed 5 s
-		// back, so the responses given before it still count.
-		if !ids.is_empty() {
-			queue_rt.last_evaluated_at.get_or_insert(now);
-		}
 		ids.into_iter()
 			.filter_map(|id| {
-				queue_rt.state.items.get(&id).map(|rec| SpawnItem {
+				proposed.items.get(&id).map(|rec| SpawnItem {
 					entry: rec.entry.clone(),
 					criteria: balancing.effective_criteria(&rec.spec).to_owned(),
 					id,
@@ -738,6 +674,7 @@ pub(super) async fn dispatch_queue_batch(
 	}
 
 	let doc_json = serde_json::to_string(&state.document)?;
+	let mut taken = BTreeMap::new();
 	let mut spawned = Vec::with_capacity(items_to_spawn.len());
 	for SpawnItem {
 		entry,
@@ -761,7 +698,7 @@ pub(super) async fn dispatch_queue_batch(
 			&criteria,
 			&doc_json,
 		);
-		if let Some(written) = state.runtime.playbook_instructions.get(entry_id) {
+		if let Some(written) = state.state.playbook_instructions.get(entry_id) {
 			use std::fmt::Write as _;
 			let _ = write!(
 				instruction,
@@ -819,12 +756,31 @@ pub(super) async fn dispatch_queue_batch(
 			)
 			.await?;
 		}
-		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
-			queue_rt.state.bind_child_task(&item_id, child_task_id);
-			emit_queue_gauges(&queue_rt.state);
-		}
+		taken.insert(item_id, child_task_id);
 		spawned.push(child_task_id);
 	}
+	let (taken_event, _) = state
+		.append(
+			&mut **management.access.tx,
+			JournalChange::Taken {
+				queue: queue_name.into(),
+				tasks: taken,
+				budget_refused,
+			},
+			format!(
+				"taken:{}:{}",
+				state.stream.as_ref().ok_or(Error::Forbidden)?.subnode,
+				spawned[0]
+			),
+			None,
+			now,
+		)
+		.await?;
+	if let JournalChange::Refused(reason) = taken_event.change {
+		return Err(Error::Conflict(format!("Dispatch refused: {reason:?}")));
+	}
+
+	emit_queue_gauges(&sync_queue(state, queue_name)?.state);
 	Ok(spawned)
 }
 
@@ -854,7 +810,9 @@ fn resolve_participant_ref(
 		Participant::ExternalAgent { external_agent, .. } => external_agent.as_str(),
 		_ => return Err(Error::Forbidden),
 	};
-	super::reference(raw).ok_or(Error::Forbidden)
+	aidash_domain::registry::EntityRef::parse_short(raw)
+		.filter(|reference| !reference.is_latest())
+		.ok_or(Error::Forbidden)
 }
 
 fn item_task_instruction(
@@ -1206,7 +1164,7 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 }
 
 /// Before the worker fences its final answer, return an omitted loop decision
-/// as a new input. Settlement rechecks the choice under the Card lock.
+/// as a new input. Settlement rechecks the choice against the Journal.
 pub(crate) async fn request_missing_pass(
 	store: &Store,
 	tx: &mut native::Transaction,
@@ -1215,30 +1173,22 @@ pub(crate) async fn request_missing_pass(
 	if work_queue_signals::queue_item_root(tx, run.task_id).await? != Some(run.task_id) {
 		return Ok(false);
 	}
-	// The caller already holds the Run. Read the Card without taking its
-	// lock here: Participant operations lock the Card before the Run.
-	let Some(card) = native::query(
+	let card: Option<Uuid> = native::query_scalar(
 		&Query::select()
-			.columns(["topology", "tenant"].map(Alias::new))
+			.column(Alias::new("card_thread_id"))
 			.from(Alias::new("threads"))
-			.and_where(
-				Expr::col("id").in_subquery(
-					Query::select()
-						.column(Alias::new("card_thread_id"))
-						.from(Alias::new("threads"))
-						.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
-						.to_owned(),
-				),
-			)
-			.and_where(Expr::col("topology").is_not_null())
+			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(&mut **tx)
+	.scalar_optional(&mut **tx)
 	.await?
-	else {
+	.flatten();
+	let Some(card) = card else {
 		return Ok(false);
 	};
-	let state: Saved = serde_json::from_value(card.try_get("topology")?)?;
+	let Some(state) = super::journal::read(&mut **tx, card).await? else {
+		return Ok(false);
+	};
 	let Some(item) = state
 		.runtime
 		.queues
@@ -1255,9 +1205,9 @@ pub(crate) async fn request_missing_pass(
 	if !state.runtime.work.holds_item(&item.entry, &item.item_id) {
 		return Ok(false);
 	}
-	let tenant: String = card.try_get("tenant")?;
+	let tenant = &state.stream.as_ref().ok_or(Error::Forbidden)?.tenant;
 	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
-		&mut **tx, &tenant,
+		&mut **tx, tenant,
 	)
 	.await?;
 	let Err(reason) = state.runtime.work.check_queue_pass(
@@ -1271,7 +1221,7 @@ pub(crate) async fn request_missing_pass(
 	};
 	deliver_notice_in(
 		store,
-		tx,
+		&mut **tx,
 		run.thread_id,
 		run.id,
 		&format!("Before completing this queue item, choose a route. {reason}"),
@@ -1281,6 +1231,7 @@ pub(crate) async fn request_missing_pass(
 			run.id,
 			run.observed_input_seq
 		),
+		state.cause(),
 	)
 	.await?;
 	Ok(true)
@@ -1312,27 +1263,10 @@ pub(crate) async fn settle_in_tx(
 		waits::clear(tx, task.id).await?;
 		return Ok(());
 	};
-	// Lock the Card row in the same order as Conductor operations.
-	let Some(card) = native::query(
-		&Query::select()
-			.columns(["topology", "tenant"].map(Alias::new))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-			.and_where(Expr::col("deleted_at").is_null())
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **tx)
-	.await?
-	else {
+	let Some(mut state) = super::journal::read(&mut **tx, root_thread_id).await? else {
 		waits::clear(tx, task.id).await?;
 		return Ok(());
 	};
-	let Some(topology_val) = card.try_get::<Option<Value>>("topology")? else {
-		waits::clear(tx, task.id).await?;
-		return Ok(());
-	};
-	let mut state: Saved = serde_json::from_value(topology_val)?;
 	let target = state.runtime.queues.iter().find_map(|(q_name, q)| {
 		q.state
 			.items
@@ -1350,50 +1284,42 @@ pub(crate) async fn settle_in_tx(
 	// The Task waited out the Pod capacity deadline: its item goes back to the
 	// queue as "capacity" without counting an attempt or tripping the circuit
 	// breaker, and its next dispatch works on a fresh Task (#1503 decision 11).
-	if waits::take_returned(tx, task.id).await? {
-		if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
-			queue_rt.state.record_capacity_return(&item_id);
-			emit_queue_gauges(&queue_rt.state);
-		}
-		state.runtime.last_change_at = Some(chrono::Utc::now());
+	let settled = if waits::take_returned(tx, task.id).await? {
+		JournalOutcome::CapacityReturned
+	} else if let Some(completion) = completion {
+		JournalOutcome::from(classify_outcome(completion))
+	} else {
+		return Ok(());
+	};
+	let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
+	state
+		.change(
+			&mut **tx,
+			JournalChange::Settled {
+				queue: queue_name.clone(),
+				item: item_id.clone(),
+				task: task.id,
+				outcome: settled.clone(),
+			},
+			format!("settled:{}", task.id),
+		)
+		.await?;
+	state.runtime.last_change_at = state.state.last_change_at;
+	let queue = sync_queue(&mut state, &queue_name)?;
+	if matches!(settled, JournalOutcome::CapacityReturned) {
+		emit_queue_gauges(&queue.state);
 		store
 			.event(
 				tx,
 				Some(root_thread_id),
 				"work_queue.item_capacity_returned",
-				json!({
-					"queue": queue_name,
-					"item_id": item_id,
-					"task_id": task.id,
-				}),
+				json!({"queue":queue_name, "item_id":item_id, "task_id":task.id}),
 			)
 			.await?;
-		native::query(
-			&Query::update()
-				.table(Alias::new("threads"))
-				.value(Alias::new("topology"), serde_json::to_value(&state)?)
-				.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **tx)
-		.await?;
 		return Ok(());
 	}
-
-	let Some(completion) = completion else {
-		return Ok(());
-	};
-	let outcome = classify_outcome(completion);
-	state.runtime.last_change_at = Some(chrono::Utc::now());
-	let (decision, waiter) = {
-		let queue_rt = state
-			.runtime
-			.queues
-			.get_mut(&queue_name)
-			.ok_or(Error::Forbidden)?;
-		let decision = queue_rt.on_item_settled(&item_id, outcome, Utc::now());
-		(decision, queue_rt.waiter.clone())
-	};
+	let decision = settlement_effects(&queue.state, &item_id, &settled, prior_hold.as_ref());
+	let waiter = queue.waiter.clone();
 
 	store
 		.event(
@@ -1417,20 +1343,23 @@ pub(crate) async fn settle_in_tx(
 	}
 	// Each pass owns a separate wave. A cancelled pass has no child Task
 	// to release its work, so settle it before checking the team below.
-	let queue = &state.runtime.queues[&queue_name].state;
-	for id in decision.cancelled_items {
-		let item = &queue.items[&id];
-		if state.runtime.work.holds_item(&item.entry, &id) {
-			waves.push((id, queue.manifest(&item.wave)));
+	if decision.circuit_broken {
+		let queue = &state.runtime.queues[&queue_name].state;
+		for (id, item) in &queue.items {
+			if item.status == QueueItemStatus::Cancelled
+				&& state.runtime.work.holds_item(&item.entry, id)
+			{
+				waves.push((id.clone(), queue.manifest(&item.wave)));
+			}
 		}
 	}
 	for (item_id, manifest) in &waves {
 		let item = &state.runtime.queues[&queue_name].state.items[item_id];
 		if state.runtime.work.holds_item(&item.entry, item_id) {
-			let tenant: String = card.try_get("tenant")?;
+			let tenant = &state.stream.as_ref().ok_or(Error::Forbidden)?.tenant;
 			let max_rounds =
 				crate::apps::identity::repositories::execution_settings::topology_max_rounds(
-					&mut **tx, &tenant,
+					&mut **tx, tenant,
 				)
 				.await?;
 			let mut content = manifest_content(manifest)?;
@@ -1445,15 +1374,28 @@ pub(crate) async fn settle_in_tx(
 				.work
 				.settle_queue(&state.document, item, &content, u64::from(max_rounds))
 				.map_err(|e| Error::Refused(e.into()))?;
+			let notices = state
+				.change(
+					&mut **tx,
+					JournalChange::QueueDelivered {
+						queue: queue_name.clone(),
+						item: item_id.clone(),
+						content: content.clone(),
+						max_rounds: u64::from(max_rounds),
+					},
+					format!("queue-delivered:{queue_name}:{item_id}"),
+				)
+				.await?;
 			for link in pass.destinations.keys() {
 				let thread = *state.runtime.links.get(link).ok_or(Error::Forbidden)?;
-				Message::append_keyed(
+				Message::append_caused(
 					&mut **tx,
 					thread,
 					"system",
 					&content,
 					&format!("queue-pass:{item_id}:{thread}"),
 					None,
+					state.cause(),
 				)
 				.await?;
 			}
@@ -1465,19 +1407,32 @@ pub(crate) async fn settle_in_tx(
 					.ok_or(Error::Forbidden)?;
 				let notice = stop.message();
 				let key = format!("queue-ceiling:{item_id}:{i}");
-				Message::append_keyed(&mut **tx, thread, "system", &notice, &key, None).await?;
+				Message::append_caused(
+					&mut **tx,
+					thread,
+					"system",
+					&notice,
+					&key,
+					None,
+					state.cause(),
+				)
+				.await?;
 				deliver_notice_in(
 					store,
-					tx,
+					&mut **tx,
 					root_thread_id,
 					state.runtime.conductor.ok_or(Error::Forbidden)?,
 					&notice,
 					format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
+					state.cause(),
 				)
 				.await?;
 			}
-			for (index, notice) in pass.notices.into_iter().enumerate() {
-				if enqueue_pass(&mut state, &notice, task.id)?.is_none() {
+			for (index, notice) in notices.into_iter().enumerate() {
+				if enqueue_pass(tx, &mut state, &notice, task.id)
+					.await?
+					.is_none()
+				{
 					teams::deliver_queue_notice(
 						store,
 						tx,
@@ -1519,13 +1474,13 @@ pub(crate) async fn settle_in_tx(
 	if state.runtime.stopped.is_none()
 		&& teams::is_settled(&state)
 		&& let Some(conductor) = state.runtime.conductor
-		&& let Some(name) = plan::card_name(&mut **tx, conductor, root_thread_id).await?
+		&& let Some(name) = plan::subnode_name(&mut **tx, conductor, root_thread_id).await?
 	{
 		teams::complete_returned_members(store, tx, &mut state, None).await?;
 		if state.runtime.members.is_empty() {
 			deliver_notice_in(
 				store,
-				tx,
+				&mut **tx,
 				root_thread_id,
 				conductor,
 				&format!("Task {name} finished."),
@@ -1533,21 +1488,12 @@ pub(crate) async fn settle_in_tx(
 					"{}plan-task:{name}:finished",
 					aidash_domain::run_input::TEAM_NOTICE_PREFIX
 				),
+				state.cause(),
 			)
 			.await?;
 		}
 	}
 
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("topology"), serde_json::to_value(&state)?)
-			.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **tx)
-	.await?;
-	// The Task ended, so any capacity wait left for it is stale.
 	waits::clear(tx, task.id).await?;
 	Ok(())
 }
@@ -1584,25 +1530,43 @@ async fn deliver_manifest_in(
 		manifest.queue,
 		manifest.wave
 	);
-	deliver_notice_in(store, tx, root_thread_id, run_id, &content, key).await
+	deliver_notice_in(
+		store,
+		&mut **tx,
+		root_thread_id,
+		run_id,
+		&content,
+		key,
+		state.cause(),
+	)
+	.await
 }
 
 /// Put a system notice into `root_thread_id` and admit it to the input ledger
 /// of `run_id`, which a team wait treats as a reason to wake.
 pub(super) async fn deliver_notice_in(
 	store: &Store,
-	tx: &mut crate::database::native::Transaction,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	root_thread_id: Uuid,
 	run_id: Uuid,
 	content: &str,
 	key: String,
+	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let _receiver = RunInput::locked_run(&mut **tx, run_id).await?;
+	let _receiver = RunInput::locked_run(&mut *tx, run_id).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
-	let (message, _) =
-		Message::append_keyed(&mut **tx, root_thread_id, "system", content, &key, None).await?;
+	let (message, _) = Message::append_caused(
+		&mut *tx,
+		root_thread_id,
+		"system",
+		content,
+		&key,
+		None,
+		cause,
+	)
+	.await?;
 	RunInput::team_message(
-		&mut **tx,
+		&mut *tx,
 		store.deployment.as_str(),
 		run_id,
 		&message,
@@ -1611,7 +1575,7 @@ pub(super) async fn deliver_notice_in(
 	)
 	.await?;
 	crate::apps::identity::models::AuthorizationRunRead::record_sources(
-		&mut **tx,
+		&mut *tx,
 		run_id,
 		message.thread_id,
 		&[("message".into(), message.id)],
@@ -1620,86 +1584,107 @@ pub(super) async fn deliver_notice_in(
 	Ok(())
 }
 
-/// Save the source Task before contacting the peer. Retries reuse its grant.
-#[derive(Serialize, Deserialize)]
-pub(super) enum PendingNode {
-	Notice {
-		seat: String,
-		target: NodeAddress,
-		content: String,
-	},
-	Dispatch {
-		task: Uuid,
-		target: NodeAddress,
-		model: TaskModel,
-	},
-}
-
+/// Reserve the source Task and its exact executor before contacting the peer.
+/// A retry reuses both, even if the peer already accepted the grant.
 async fn prepare_node_deliveries(
 	access: &mut Access,
 	f: &Federation,
 	creator: &Run,
 	card: Uuid,
 	state: &mut Saved,
-) -> Result<Vec<(String, Uuid, NodeAddress, TaskModel)>> {
-	let mut dispatches = Vec::new();
+) -> Result<BTreeMap<String, PendingNode>> {
 	if state.runtime.pending_nodes.is_empty() || state.runtime.stopped.is_some() {
-		return Ok(dispatches);
+		return Ok(BTreeMap::new());
 	}
 	let root = crate::apps::workspaces::repositories::conducted::latest_root(access, card)
 		.await?
 		.ok_or(Error::Forbidden)?;
-	for (key, delivery) in std::mem::take(&mut state.runtime.pending_nodes) {
-		let (task, target, model) = match delivery {
-			PendingNode::Notice {
-				seat,
-				target,
-				content,
-			} => {
-				let (task, model) = nodes::handoff(
-					access,
-					f,
-					creator,
-					&root,
-					&target,
-					&key,
-					&content,
-					&seat,
-					state.revision,
-					&[],
-				)
-				.await?;
-				state.runtime.bind_node(&seat, task.id, Some(&key))?;
-				(task.id, target, model)
-			}
-			PendingNode::Dispatch {
-				task,
-				target,
-				model,
-			} => (task, target, model),
+	for (key, delivery) in state.runtime.pending_nodes.clone() {
+		let PendingNode::Notice {
+			seat,
+			target,
+			content,
+		} = delivery
+		else {
+			continue;
 		};
-		state.runtime.pending_nodes.insert(
-			key.clone(),
-			PendingNode::Dispatch {
-				task,
-				target: target.clone(),
-				model: model.clone(),
-			},
-		);
-		dispatches.push((key, task, target, model));
+		let Some(Participant::Node { node, agent, .. }) =
+			state.document.participants.iter().find(|p| p.id() == seat)
+		else {
+			return Err(Error::Forbidden);
+		};
+		if NodeAddress::parse(node)? != target {
+			return Err(Error::Forbidden);
+		}
+		let agent = agent
+			.as_deref()
+			.map(|raw| {
+				EntityRef::parse_short(raw)
+					.filter(|reference| !reference.is_latest())
+					.ok_or(Error::Forbidden)
+			})
+			.transpose()?;
+		let (task, model) = nodes::handoff(
+			access,
+			f,
+			creator,
+			&root,
+			&target,
+			&key,
+			&content,
+			&seat,
+			state.revision,
+			&[],
+			state.cause(),
+			agent.as_ref(),
+		)
+		.await?;
+		state
+			.change(
+				&mut **access.tx,
+				JournalChange::Routed(Route::NodeBound {
+					participant: seat,
+					task: task.id,
+					queue_key: Some(key.clone()),
+				}),
+				format!("node-bound:{}", task.id),
+			)
+			.await?;
+		state
+			.change(
+				&mut **access.tx,
+				JournalChange::NodeDelivery {
+					key,
+					delivery: Some(Box::new(PendingNode::Dispatch {
+						task: task.id,
+						target,
+						model,
+						agent: agent.unwrap_or_else(nodes::executor),
+					})),
+				},
+				format!("queue-node-dispatch:{}", task.id),
+			)
+			.await?;
 	}
-	Ok(dispatches)
+	Ok(std::mem::take(&mut state.runtime.pending_nodes))
 }
 
 async fn dispatch_node(
 	f: &Federation,
 	creator: &Run,
 	card: Uuid,
-	key: &str,
-	task: Uuid,
-	target: &NodeAddress,
-	model: &TaskModel,
+	key: String,
+	delivery: PendingNode,
 ) -> Result<()> {
+	let PendingNode::Dispatch {
+		task,
+		target,
+		model,
+		agent,
+	} = delivery
+	else {
+		return Err(Error::Forbidden);
+	};
 	let guard = super::super::DeliveryGuard::begin(f, &creator.metadata()).await?;
 	let result = async {
 		let authority = guard.local_authority().ok_or(Error::Forbidden)?;
@@ -1709,18 +1694,29 @@ async fn dispatch_node(
 				creator,
 				task,
 				&target.to_string(),
-				&nodes::executor(),
-				Some(model),
+				&agent,
+				model.as_ref(),
 			)
 			.await?;
-		// The peer call released the lease. Acknowledge against a fresh Card
-		// so a concurrent settlement or Node return cannot be overwritten.
+		// The peer call released the lease. Only acknowledge the same grant
+		// in a fresh Journal view, leaving concurrent deliveries intact.
 		let mut access = authority.access.write().await;
-		if teams::lock_open_root(&mut access, card).await?
+		if teams::root_is_open(&mut access, card).await?
 			&& let Some(mut state) = super::saved(&mut access, card).await?
-			&& state.runtime.pending_nodes.remove(key).is_some()
+			&& let Some(PendingNode::Dispatch { task: id, .. }) =
+				state.runtime.pending_nodes.get(&key)
+			&& *id == task
 		{
-			teams::persist(&mut access, card, &state).await?;
+			state
+				.change(
+					&mut **access.tx,
+					JournalChange::NodeDelivery {
+						key,
+						delivery: None,
+					},
+					format!("queue-node-ack:{task}"),
+				)
+				.await?;
 		}
 		Ok(())
 	}
@@ -1767,10 +1763,10 @@ pub(crate) async fn dispatch_pending_for_thread(
 	let (Some(root_thread_id), Some(creator_run_id)) = (card_thread, subnode_creator) else {
 		return Ok(());
 	};
-	card_pass(f, scope, root_thread_id, creator_run_id, false).await
+	card_pass(f, scope, root_thread_id, creator_run_id, None).await
 }
 
-/// One pass over a Card's Work Queues under the Card lock: with `evaluate`,
+/// One pass over a Subnode's Work Queues. During evaluation,
 /// first read each queue's signals and scale it (#1403), then start the items
 /// the queue now admits.
 async fn card_pass(
@@ -1778,8 +1774,22 @@ async fn card_pass(
 	scope: &aidash_application::tenancy::TenancyScope,
 	root_thread_id: Uuid,
 	creator_run_id: Uuid,
-	evaluate: bool,
+	evaluate_at: Option<DateTime<Utc>>,
 ) -> Result<()> {
+	use crate::apps::execution::models::subnode_journal::batch;
+	batch::retry!(async {
+		subnode_pass_once(f, scope, root_thread_id, creator_run_id, evaluate_at).await
+	})
+	.await
+}
+async fn subnode_pass_once(
+	f: &Federation,
+	scope: &aidash_application::tenancy::TenancyScope,
+	root_thread_id: Uuid,
+	creator_run_id: Uuid,
+	evaluate_at: Option<DateTime<Utc>>,
+) -> Result<()> {
+	use crate::apps::execution::models::subnode_journal::batch;
 	let creator_run = match f.store.run(scope, creator_run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(()),
@@ -1791,35 +1801,38 @@ async fn card_pass(
 		return Ok(());
 	};
 	// Scaling changes are counted only once the pass commits (#1455).
-	let mut dispatches = Vec::new();
 	let mut changes: Vec<(String, ScalingChange)> = Vec::new();
-	let result: Result<()> = async {
-		if evaluate {
-			// The evaluation pass never waits on a lock: a busy Card is
-			// skipped until the next tick instead of holding up every other
-			// Card behind the statement timeout (#1455).
-			native::query(&format!(
-				"SET LOCAL lock_timeout = '{}ms'",
-				EVALUATION_LOCK_TIMEOUT.as_millis()
-			))
-			.execute(&mut **access.tx)
-			.await?;
-			// Another replica or a settlement holds the Card: leave it to them.
-			if !try_lock_open_root(&mut access, root_thread_id).await? {
-				return Ok(());
-			}
-		} else {
-			teams::lock_root(&mut access, root_thread_id).await?;
+	let result: Result<BTreeMap<String, PendingNode>> = async {
+		batch::begin(&mut **access.tx).await?;
+		if !teams::root_is_open(&mut access, root_thread_id).await? {
+			return Ok(BTreeMap::new());
 		}
 		let Some(mut state) = super::saved(&mut access, root_thread_id).await? else {
-			return Ok(());
+			return Ok(BTreeMap::new());
 		};
-		if evaluate {
+		if let Some(now) = evaluate_at {
 			let tenant = access.identity.tenant.clone();
-			let now = Utc::now();
+			let mut observations = Vec::new();
 			for queue_rt in state.runtime.queues.values_mut() {
-				let change = evaluate_queue(access.tx.native_mut(), &tenant, queue_rt, now).await?;
+				let (change, signals) =
+					evaluate_queue(access.tx.native_mut(), &tenant, queue_rt, now).await?;
+				if let Some(signals) = signals {
+					observations.push(JournalChange::Evaluated {
+						queue: queue_rt.state.queue.clone(),
+						signals,
+						capacity_waiting: queue_rt.capacity_waiting,
+					});
+				}
 				changes.push((queue_rt.state.queue.clone(), change));
+			}
+			for observation in observations {
+				let key = format!("evaluate:{}:{}", now, state.state.sequence);
+				let (event, _) = state
+					.append(&mut **access.tx, observation, key, None, now)
+					.await?;
+				if matches!(event.change, JournalChange::Refused(_)) {
+					return Err(Error::Conflict("Work Queue evaluation raced".into()));
+				}
 			}
 		}
 		let pending_queues: Vec<_> = state
@@ -1829,54 +1842,36 @@ async fn card_pass(
 			.filter(|(_, q)| q.state.runnable_count() > 0)
 			.map(|(name, _)| name.clone())
 			.collect();
-		if pending_queues.is_empty() && state.runtime.pending_nodes.is_empty() && !evaluate {
-			return Ok(());
-		}
 		for queue_name in pending_queues {
 			let key = format!("wq-next:{}:{queue_name}", creator_run.id);
-			dispatch_queue_batch(&mut access, f, &mut state, &creator_run, &queue_name, &key)
-				.await?;
+			dispatch_queue_batch_at(
+				&mut access,
+				f,
+				&mut state,
+				&creator_run,
+				&queue_name,
+				&key,
+				evaluate_at.unwrap_or_else(Utc::now),
+			)
+			.await?;
 		}
-		dispatches =
-			prepare_node_deliveries(&mut access, f, &creator_run, root_thread_id, &mut state)
-				.await?;
-		teams::persist(&mut access, root_thread_id, &state).await
+		prepare_node_deliveries(&mut access, f, &creator_run, root_thread_id, &mut state).await
 	}
 	.await;
-	access.finish(result).await?;
+	let result = batch::finish(&mut **access.tx, result).await;
+	let dispatches = access.finish(result).await?;
 	for (queue, change) in changes {
 		emit_scale_change(&queue, change);
 	}
-	for (key, task, target, model) in dispatches {
-		dispatch_node(f, &creator_run, root_thread_id, &key, task, &target, &model).await?;
+	for (key, delivery) in dispatches {
+		dispatch_node(f, &creator_run, root_thread_id, key, delivery).await?;
 	}
 	Ok(())
-}
-
-/// Lock an open Card for update, or report that another transaction holds it.
-async fn try_lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
-	Ok(native::query(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(root)))
-			.and_where(Expr::col("deleted_at").is_null())
-			.and_where(Expr::col("closed_at").is_null())
-			.and_where(Expr::col("archived_at").is_null())
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **access.tx)
-	.await?
-	.is_some())
 }
 
 /// How often the server evaluates the Work Queues that have items to scale or
 /// start (#1403 decision 18).
 pub(crate) const EVALUATION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-/// How long an evaluation pass may wait for one lock before it skips the Card.
-const EVALUATION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The longest a pass reads back, however long a queue went unevaluated.
 const MAX_EVALUATION_LOOKBACK: chrono::Duration = chrono::Duration::seconds(60);
 
@@ -1887,7 +1882,7 @@ async fn evaluate_queue(
 	tenant: &str,
 	queue_rt: &mut WorkQueueRuntime,
 	now: DateTime<Utc>,
-) -> Result<ScalingChange> {
+) -> Result<(ScalingChange, Option<ScalingSignals>)> {
 	let active = queue_rt.state.items.values().any(|item| {
 		matches!(
 			item.status,
@@ -1895,7 +1890,7 @@ async fn evaluate_queue(
 		)
 	});
 	if queue_rt.state.stopped || !active {
-		return Ok(ScalingChange::Unchanged);
+		return Ok((ScalingChange::Unchanged, None));
 	}
 	let since = queue_rt.last_evaluated_at.map_or(
 		now - chrono::Duration::from_std(EVALUATION_INTERVAL).unwrap_or_default(),
@@ -1937,14 +1932,12 @@ async fn evaluate_queue(
 		chrono::Duration::from_std(EVALUATION_INTERVAL * 3).unwrap_or_default(),
 		now,
 	);
-	let change = queue_rt.state.evaluate(
-		ScalingSignals {
-			responses: read.responses,
-			congestion,
-			window_full: queue_rt.state.window_full(),
-		},
-		now,
-	);
+	let signals = ScalingSignals {
+		responses: read.responses,
+		congestion,
+		window_full: queue_rt.state.window_full(),
+	};
+	let change = queue_rt.state.evaluate(signals, now);
 	queue_rt.capacity_waiting = read.capacity_waiting;
 	queue_rt.last_evaluated_at = Some(now);
 	// A tree that settled before `since` has given all its responses.
@@ -1952,7 +1945,7 @@ async fn evaluate_queue(
 		.settled_trees
 		.retain(|(_, at)| now - *at < SETTLED_TREE_KEEP);
 	emit_queue_gauges(&queue_rt.state);
-	Ok(change)
+	Ok((change, Some(signals)))
 }
 
 fn emit_scale_change(queue: &str, change: ScalingChange) {
@@ -1977,12 +1970,12 @@ fn emit_scale_change(queue: &str, change: ScalingChange) {
 }
 
 /// The server loop of #1403 decision 18: evaluate every open Card whose Work
-/// Queues have pending or running items.
-///
-/// Discovery is a JSONB predicate over `threads.topology` limited to open
-/// Cards that have a saved Topology; no marker column exists for it. Every
-/// replica runs it; the SKIP LOCKED Card lock keeps one Card to one evaluator.
+/// Queues have pending or running items or a Node delivery awaiting acknowledgement.
 pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
+	evaluation_pass_at(f, Utc::now()).await
+}
+
+pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Result<()> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	const PAGE: u64 = 64;
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::WorkQueueEvaluation);
@@ -1995,9 +1988,13 @@ pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
 			.and_where(Expr::col("deleted_at").is_null())
 			.and_where(Expr::col("closed_at").is_null())
 			.and_where(Expr::col("archived_at").is_null())
-			.and_where(Expr::col("topology").is_not_null())
-			.and_where(Expr::cust(
-				r#"topology @@ '($.runtime.queues.*.state.items.*.status == "pending") || ($.runtime.queues.*.state.items.*.status == "running") || exists($.runtime.pending_nodes.*)'::jsonpath"#,
+			.and_where(Expr::exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from(Alias::new("subnode_journal_items"))
+					.and_where(Expr::col("subnode").eq(Expr::col(("threads", "id"))))
+					.and_where(Expr::col("status").is_in(["pending", "running"]))
+					.to_owned(),
 			))
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 			.limit(PAGE);
@@ -2012,7 +2009,7 @@ pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
 			let id: Uuid = row.try_get("id")?;
 			let tenant: String = row.try_get("tenant")?;
 			after = Some(id);
-			match evaluate_card(f, &tenant, id).await {
+			match evaluate_card(f, &tenant, id, now).await {
 				Ok(()) => {}
 				// A lock timeout or another transient failure: the next tick
 				// evaluates this Card again (#1455).
@@ -2031,26 +2028,18 @@ pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
 }
 
 /// Evaluate one Card's queues in the Card's Tenant scope.
-async fn evaluate_card(f: &Federation, tenant: &str, root_thread_id: Uuid) -> Result<()> {
+async fn evaluate_card(
+	f: &Federation,
+	tenant: &str,
+	root_thread_id: Uuid,
+	now: DateTime<Utc>,
+) -> Result<()> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	let creator: Option<Uuid> = {
 		let mut tx = f.store.pool.begin(&scope).await?;
-		// Only the Subnode is needed here, so only it is read: evaluation must
-		// not depend on the rest of the document's shape.
-		let subnode: Option<Value> = native::query_scalar(
-			&Query::select()
-				.expr(Expr::cust("topology -> 'subnode'"))
-				.from(Alias::new("threads"))
-				.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?
-		.flatten();
-		let subnode = subnode
-			.map(serde_json::from_value::<Option<SubnodeId>>)
-			.transpose()?
-			.flatten();
+		let subnode = super::journal::read(&mut *tx, root_thread_id)
+			.await?
+			.and_then(|s| s.subnode);
 		let creator = match subnode {
 			Some(subnode) => {
 				native::query_scalar(
@@ -2072,7 +2061,7 @@ async fn evaluate_card(f: &Federation, tenant: &str, root_thread_id: Uuid) -> Re
 	let Some(creator_run_id) = creator else {
 		return Ok(());
 	};
-	card_pass(f, &scope, root_thread_id, creator_run_id, true).await
+	card_pass(f, &scope, root_thread_id, creator_run_id, Some(now)).await
 }
 
 /// Close every Work Queue of the team on `root_thread_id` and return the child
@@ -2084,39 +2073,29 @@ pub(crate) async fn close_queues(
 	root_thread_id: Uuid,
 	reason: &str,
 ) -> Result<Vec<Uuid>> {
-	let topology_val: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("topology"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?
-	.flatten();
-	let Some(topology_val) = topology_val else {
-		return Ok(Vec::new());
+	let Some(mut state) = super::journal::read(tx, root_thread_id).await? else {
+		return Ok(vec![]);
 	};
-	let mut state: Saved = serde_json::from_value(topology_val)?;
-	if state.runtime.queues.is_empty() {
-		return Ok(Vec::new());
+	if state.runtime.pending_nodes.is_empty()
+		&& state.runtime.queues.values().all(|q| q.state.stopped)
+	{
+		return Ok(vec![]);
 	}
-	state.runtime.pending_nodes.clear();
-	let mut running_tasks = Vec::new();
-	for queue_rt in state.runtime.queues.values_mut() {
-		running_tasks.extend(queue_rt.state.close(reason));
-		emit_queue_gauges(&queue_rt.state);
-	}
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("topology"), serde_json::to_value(&state)?)
-			.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(tx)
-	.await?;
+	let running_tasks = state
+		.runtime
+		.queues
+		.values_mut()
+		.flat_map(|q| q.state.close(reason))
+		.collect();
+	state
+		.change(
+			tx,
+			JournalChange::QueuesClosed {
+				reason: reason.into(),
+			},
+			format!("queues-closed:{}", state.revision),
+		)
+		.await?;
 	Ok(running_tasks)
 }
 
@@ -2146,11 +2125,10 @@ pub(crate) async fn live_runs(
 #[cfg(test)]
 mod tests {
 	use super::*;
-
 	use aidash_domain::{
 		deliverable::Completion,
 		goal::Judgment,
-		topology::{self, work_queue::QueueItemStatus},
+		topology::{self, team::can_enqueue, work_queue::QueueItemStatus},
 	};
 	use metrics_exporter_prometheus::PrometheusBuilder;
 

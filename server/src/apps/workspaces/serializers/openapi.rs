@@ -95,6 +95,8 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		contracts.path(document, view::create, &["Uuid"])?;
 		contracts.request::<_, TriggerKind>(document, view::create)?;
 		contracts.response::<_, TriggerView>(document, view::create, 200, json)?;
+		contracts.path(document, view::replace_secret, &["Uuid", "Uuid"])?;
+		contracts.response::<_, TriggerView>(document, view::replace_secret, 200, json)?;
 		contracts.path(document, view::remove, &["Uuid", "Uuid"])?;
 		contracts.response::<_, DeletedView>(document, view::remove, 200, json)?;
 		contracts.path(document, view::events, &["Uuid"])?;
@@ -338,6 +340,20 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		topology_history::{HistoryPage, HistoryQuery},
 		topology_requests::{EditRequest, PostedRequest},
 	};
+	contracts.path(
+		document,
+		views::management::lift_send_hold,
+		&["Uuid", "i64"],
+	)?;
+	contracts.response::<_, super::management::SendHoldLifted>(
+		document,
+		views::management::lift_send_hold,
+		200,
+		"application/json",
+	)?;
+	for status in [400, 403, 404, 409] {
+		contracts.empty(document, views::management::lift_send_hold, status)?;
+	}
 	contracts.path(document, views::management::topology_history, &["Uuid"])?;
 	contracts.query::<_, HistoryQuery>(document, views::management::topology_history)?;
 	contracts.response::<_, HistoryPage>(

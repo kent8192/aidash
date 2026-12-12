@@ -227,6 +227,7 @@ pub async fn invoke(
 				access: PodFileAccess {
 					area,
 					pod: pod.clone(),
+					run_id: run.id,
 					policy_revision: scope.policy_revision(),
 				},
 				input,
@@ -301,6 +302,7 @@ enum PodFile {
 struct PodFileAccess {
 	pod: PodContext,
 	area: Area,
+	run_id: Uuid,
 	policy_revision: i64,
 }
 
@@ -342,6 +344,9 @@ impl PodFileAccess {
 		name: &str,
 		input: Value,
 	) -> Result<Area> {
+		if run.id != self.run_id {
+			return Err(Error::Forbidden);
+		}
 		if scope.policy_revision() != self.policy_revision {
 			return Err(scratch_policy_changed(run.id, name));
 		}
@@ -361,7 +366,8 @@ impl PodFileAccess {
 			Some(pod) if !pod.settings.same_pod(&self.pod.settings) => {
 				Some("the Execution Pod settings")
 			}
-			Some(pod) if pod.credential != self.pod.credential => {
+			// Runner credentials are reissued for the same Run and Scratch Space.
+			Some(pod) if pod.credential.is_some() != self.pod.credential.is_some() => {
 				Some("the Execution Pod credential")
 			}
 			Some(_)

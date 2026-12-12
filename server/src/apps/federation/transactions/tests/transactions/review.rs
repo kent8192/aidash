@@ -40,7 +40,7 @@ async fn abort_honors_manifest_attribute_denies(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
 		)
@@ -205,7 +205,7 @@ async fn transaction_visibility_scans_past_hidden_rows_without_poll_audits(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
 		)
@@ -288,7 +288,7 @@ async fn subject_transaction_errors_do_not_reveal_other_owners(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/transactions",
 			deployment_administrator.clone()
 		)

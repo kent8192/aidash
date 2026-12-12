@@ -85,6 +85,7 @@ impl BaseCommand for RunWorker {
 
 pub async fn run(address: Option<SocketAddr>) -> crate::Result<()> {
 	let settings = load_settings()?;
+	crate::database::workload::require_single_database(&settings)?;
 	// The worker's login cannot change the schema; `migrate` runs first as its owner.
 	bootstrap::require_migrated(&settings).await?;
 	let address = address.or(settings.deployment.probe_listen);

@@ -585,6 +585,34 @@ fn a_thread_team_reports_replacements_and_open_seats_without_a_plan() {
 }
 
 #[test]
+fn changing_the_agent_on_the_same_node_replaces_the_recommendation() {
+	let mut value = one_task();
+	value["tasks"][0]["topology"]["participants"][0] = json!({
+		"id": "worker", "kind": "node", "ref": "aidash://peer/brave-otter-k3m9q2xa",
+		"agent": "reviewer", "why": "The peer reviews."
+	});
+	let book = decode(&value);
+	let mut team = book.single_topology().unwrap();
+	let key = "seat_replaced:main/worker";
+	for (selection, replaced) in [
+		(Some("reviewer@1.0.0"), false),
+		(Some("writer"), true),
+		(None, true),
+	] {
+		let previous = team.clone();
+		let Participant::Node { agent, .. } = &mut team.participants[0] else {
+			panic!("Node seat")
+		};
+		*agent = selection.map(str::to_owned);
+		let mut carried = reasons(key);
+		retain_team_reasons(&mut carried, "main", Some(&previous), Some(&team));
+		assert!(!carried.contains_key(key));
+		let report = thread_team_departures(&reference(), &book.tasks[0], &team, &carried);
+		assert_eq!(report.keys().any(|k| k == key), replaced);
+	}
+}
+
+#[test]
 fn a_replacement_reason_belongs_to_the_selected_definition_not_the_seat_id() {
 	let book = decode(&one_task());
 	let task = &book.tasks[0];

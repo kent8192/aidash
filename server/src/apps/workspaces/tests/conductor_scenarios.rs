@@ -704,21 +704,40 @@ async fn words_only_closes_without_team_and_reopening_uses_the_same_run(
 	assert!(scenario.card().await["conductor"]["goal"]["goal"].is_null());
 }
 
+async fn load_agent_discovery(scenario: &Scenario) {
+	scenario
+		.responses
+		.lock()
+		.unwrap()
+		.push_back(call("capability_search", json!({"query":"agent_discover"})));
+	let run = scenario
+		.advance_until(|run| root_tool_result(run, "capability_search").is_some())
+		.await;
+	let search = root_tool_result(&run, "capability_search").unwrap();
+	let discovery_tool = search["results"]
+		.as_array()
+		.and_then(|results| {
+			results
+				.iter()
+				.find(|item| item["alias"] == "agent_discover")
+		})
+		.unwrap_or_else(|| panic!("Agent discovery missing from {search}"));
+	scenario.responses.lock().unwrap().push_back(call(
+		"capability_load",
+		json!({"alias":discovery_tool["alias"],"digest":discovery_tool["digest"]}),
+	));
+}
+
 #[rstest::rstest]
 #[tokio::test]
-async fn conductor_discovery_stays_local_until_it_names_a_node(
+async fn conductor_discovery_searches_siblings_without_blocking_work(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
 	use aidash_domain::run_input::TEAM_NOTICE_PREFIX;
 
-	let scenario = Scenario::open(
-		&fixture,
-		false,
-		vec![call("capability_search", json!({"query":"agent_discover"}))],
-	)
-	.await;
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
 	let (status, sibling) = admin
 		.send(
@@ -746,6 +765,24 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 	)
 	.await
 	.unwrap();
+	let (status, registered) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/registry",
+		json!({
+			"id":"sibling-specialist","version":"1.0.0","kind":"agent",
+			"name":{"en":"Sibling specialist"},"description":{"en":"Sibling discovery fixture"},
+			"capabilities":["sibling-specialty"],"config":{"instructions":"Inspect the report."}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{registered}");
+	let (status, approved) = common::post(
+		&scenario.app, &scenario.token, "/api/authorization/acme/catalog/approvals",
+		json!({"node":sibling_name,"approvals":[{"entry":{"id":"sibling-specialist","version":"1.0.0"},"expected_revision":0,"enabled":true}]}),
+	).await;
+	assert_eq!(status, 200, "{approved}");
+
 	let (status, visible) =
 		common::post(&scenario.app, &scenario.token, "/api/discover", json!({})).await;
 	assert_eq!(status, 200, "{visible}");
@@ -757,7 +794,7 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 	);
 	let (status, current) = common::get(
 		&scenario.app,
-		&scenario.runtime.config.api_token,
+		&common::administrator_token(&scenario.runtime.store.pool).await,
 		"/api/authorization/acme",
 	)
 	.await;
@@ -773,35 +810,20 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 		"resources":{"kinds":["node"],"ids":[sibling["address"]]}
 	}));
 	common::replace_policy(&scenario.runtime.store, "acme", policy).await;
-
-	let searched = scenario
-		.advance_until(|run| root_tool_result(run, "capability_search").is_some())
-		.await;
-	let search = root_tool_result(&searched, "capability_search").unwrap();
-	let entries = search["results"].as_array().unwrap();
-	let discover = entries
-		.iter()
-		.find(|result| result["alias"] == "agent_discover")
-		.unwrap_or_else(|| panic!("Agent discovery missing from {search}"));
+	load_agent_discovery(&scenario).await;
 	scenario.responses.lock().unwrap().extend([
-		call(
-			"capability_load",
-			json!({"alias": discover["alias"], "digest": discover["digest"]}),
-		),
 		call("agent_discover", json!({})),
+		call("agent_discover", json!({"node":sibling["address"]})),
+		call(
+			"agent_discover",
+			json!({"node":sibling["address"],"capability":"sibling-specialty"}),
+		),
 		call("goal_propose", json!({"goal":"Check the report."})),
 		call("topology_apply", json!({"document":document().to_string()})),
-		// Acquire the incompatible read after the team is formed so the test
-		// reaches the handoff check with a saved Topology.
-		call("agent_discover", json!({"node":sibling["address"]})),
 		call("work_handoff", json!({"instruction":"Check the report."})),
-		call(
-			"human_request",
-			json!({"kind":"QUESTION","prompt":"Which report?"}),
-		),
 	]);
 
-	let run = scenario.until(RunPhase::Waiting).await;
+	let run = scenario.advance_until(|run| run.recovery.team_wait).await;
 	let discoveries = run
 		.context
 		.events()
@@ -816,33 +838,44 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 		.collect::<Vec<_>>();
 	let home =
 		NodeAddress::derived(scenario.runtime.config.deployment.as_str(), "acme").to_string();
-	let [local, targeted] = discoveries.as_slice() else {
-		panic!("Expected two discovery results, got {discoveries:?}");
+	let [default, targeted, specialty] = discoveries.as_slice() else {
+		panic!("Expected three discovery results, got {discoveries:?}");
 	};
-	for (discovery, expected_node) in [(local, json!(home)), (targeted, sibling["address"].clone())]
-	{
-		let agents = discovery["agents"]
-			.as_array()
-			.unwrap_or_else(|| panic!("Agent cards: {discovery}"));
-		assert!(
-			agents
-				.iter()
-				.any(|agent| agent["entity"]["id"] == "research"),
-			"{discovery}"
-		);
-		assert!(
-			agents.iter().all(|agent| agent["node_id"] == expected_node),
-			"{discovery}"
-		);
-	}
+	let cards = default["agents"]
+		.as_array()
+		.expect("default discovery cards");
 	assert!(
-		run.context.events().any(|event| matches!(event,
-			aidash_domain::context::ContextEvent::Tool { call, result, .. }
-				if call.name == "work_handoff"
-					&& result.to_string().contains("Cannot hand work to research@1.0.0")
-		)),
-		"The Conductor must explain the incompatible read before handoff."
+		cards
+			.iter()
+			.any(|card| card["node_id"] == home && card["entity"]["id"] == "research"),
+		"{default}"
 	);
+	assert!(
+		cards
+			.iter()
+			.any(|card| card["node_id"] == sibling["address"]
+				&& card["entity"]["id"] == "sibling-specialist"),
+		"{default}"
+	);
+	let targeted = targeted["agents"]
+		.as_array()
+		.expect("explicit discovery cards");
+	assert!(
+		targeted
+			.iter()
+			.any(|card| card["entity"]["id"] == "research"),
+		"{targeted:?}"
+	);
+	assert!(
+		targeted
+			.iter()
+			.all(|card| card["node_id"] == sibling["address"]),
+		"{targeted:?}"
+	);
+	let cards = specialty["agents"].as_array().unwrap();
+	assert_eq!(cards.len(), 1, "{specialty}");
+	assert_eq!(cards[0]["entity"]["id"], "sibling-specialist");
+	assert_eq!(cards[0]["node_id"], sibling["address"]);
 	assert_eq!(scenario.card().await["topology"]["revision"], 1);
 	let store = &scenario.runtime.store;
 	let runs = store.runs(&TEST_FIXTURE).await.unwrap();
@@ -850,15 +883,19 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 		.iter()
 		.find(|run| run.agent_id == "research")
 		.expect("the applied Topology parks its Participant");
-	assert_eq!(member.phase(), RunPhase::Waiting);
+	// MERGE NOTE: the base harness parks a Participant as soon as the Topology
+	// is applied, so a Run with this Agent no longer proves the handoff went
+	// through. The handoff itself is the Conductor's Team Notice, which the
+	// sibling search must not prevent (#1468 Q87, ADR 0201).
+	let handoff_notice = format!("{TEAM_NOTICE_PREFIX}{}:", scenario.run);
 	assert!(
 		store
 			.run_inputs(&TEST_FIXTURE, member.id)
 			.await
 			.unwrap()
 			.iter()
-			.all(|input| !input.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)),
-		"The incompatible handoff delivered work to the parked Participant."
+			.any(|input| input.idempotency_key.starts_with(&handoff_notice)),
+		"The sibling search must not prevent the local handoff."
 	);
 }
 
@@ -1102,43 +1139,65 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		.execute(&mut *tx)
 		.await
 		.unwrap();
-	let (mut stored, nested): (Value, Uuid) = sqlx::query_as(
-		"SELECT t.topology, s.thread_id
-         FROM threads t JOIN subnodes s ON s.id = (t.topology->>'subnode')::uuid
-         WHERE t.id = $1",
+	let (sent, matched): (i64,i64) = sqlx::query_as("SELECT count(*),count(j.sequence) FROM messages m LEFT JOIN subnode_journal_events j ON j.subnode=$1 AND j.sequence=m.causing_event AND j.dedup_key=m.dedup_key AND j.card=m.trace_id WHERE m.thread_id IN ($1,$2) AND m.idempotency_key LIKE 'team-notice:%'")
+		.bind(scenario.thread).bind(nested).fetch_one(&mut *tx).await.unwrap();
+	assert!(sent > 0);
+	assert_eq!(
+		sent, matched,
+		"every delivered notice names its event on the Card trace"
+	);
+	let (dispatches, attributed):(i64,i64) = sqlx::query_as("SELECT count(*),count(*) FILTER (WHERE u.subnode_cost->>'card'=$2::uuid::text AND u.subnode_cost->>'requester'=a.root_subject AND u.subnode_cost->>'participant'='worker' AND u.subnode_cost->'model'->>'id'=u.model_id AND u.subnode_cost->'model'->>'version'=u.model_version) FROM inference_usage u JOIN task_executions r ON r.id=u.run_id JOIN authorization_execution a ON a.run_id=r.id WHERE r.task_id=$1")
+		.bind(child).bind(scenario.thread).fetch_one(&mut *tx).await.unwrap();
+	assert!(dispatches > 0);
+	assert_eq!(
+		dispatches, attributed,
+		"each Participant dispatch retains the requester's budget attribution"
+	);
+	tx.commit().await.unwrap();
+	let document = json!({
+		"participants":[
+			{"id":"worker","agent":"research@1.0.0","why":"Checks the report"},
+			{"id":"peer","node":"aidash://peer/brave-otter-k3m9q2xa","why":"External service"},
+			{"id":"reviewer","person":"requester","why":"Owns the request"}
+		],
+		"threads":[
+			{"id":"worker-peer","participants":["worker","peer"],"writers":["worker","peer"],
+			 "ask":[["worker","peer"]],"pass":[],"why":"Ask the external service"},
+			{"id":"worker-reviewer","participants":["worker","reviewer"],"writers":["worker","reviewer"],
+			 "ask":[],"pass":[],"why":"Share progress with the requester"}
+		],
+		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"The worker owns the review"
+	});
+	let links = std::collections::BTreeMap::from([
+		("worker-reviewer".into(), nested),
+		("removed".into(), Uuid::new_v4()),
+	]);
+	aidash_server::authorization::services::execution::testing::replace_projected_topology(
+		&scenario.runtime,
+		scenario.thread,
+		serde_json::from_value(document.clone()).unwrap(),
+		links,
 	)
-	.bind(scenario.thread)
-	.fetch_one(&mut *tx)
 	.await
 	.unwrap();
-	stored["document"]["participants"]
-		.as_array_mut()
-		.unwrap()
-		.extend([
-			json!({"id":"peer","node":"remote","why":"External service"}),
-			json!({"id":"reviewer","person":"requester","why":"Owns the request"}),
-		]);
-	let thread = |name: &str| json!({"id":name,"participants":["worker","peer"],"writers":["worker"],"ask":[],"pass":[],"why":"Updates"});
-	stored["document"]["threads"] = json!([thread("exchange"), thread("missing")]);
-	stored["runtime"] = json!({});
-	stored["runtime"]["links"] =
-		json!({"exchange":nested,"missing":Uuid::new_v4(),"removed":Uuid::new_v4()});
-
-	sqlx::query("UPDATE threads SET topology = $1 WHERE id = $2")
-		.bind(stored)
-		.bind(scenario.thread)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	tx.commit().await.unwrap();
 	let projection = scenario.card().await;
 	assert_eq!(projection["participants"][2]["id"], "reviewer");
 	assert_eq!(projection["participants"][2]["open_questions"], 0);
-	assert_eq!(projection["thread_ids"], json!({"exchange":nested}));
+	assert_eq!(projection["thread_ids"], json!({"worker-reviewer":nested}));
 	assert_eq!(
 		projection["participants"][1],
 		json!({"id":"peer","state":"asleep","result":null})
 	);
+	let missing = std::collections::BTreeMap::from([("worker-reviewer".into(), Uuid::new_v4())]);
+	aidash_server::authorization::services::execution::testing::replace_projected_topology(
+		&scenario.runtime,
+		scenario.thread,
+		serde_json::from_value(document).unwrap(),
+		missing,
+	)
+	.await
+	.unwrap();
+	assert_eq!(scenario.card().await["thread_ids"], json!({}));
 	assert_eq!(
 		card["conductor"]["goal"]["verdicts"]
 			.as_array()
@@ -2071,6 +2130,33 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		saw_cycle,
 		"the receiving Conductor did not see the node_cycle refusal; requests: {requests}"
 	);
+	// Both Deployments call their Tenant "acme". They are separate authorities.
+	let notice = if by_member {
+		"Audit the twelve receipts."
+	} else if via_queue {
+		"Verified all receipt amounts."
+	} else {
+		"Check the twelve receipts."
+	};
+	{
+		let requests = receiver_requests.lock().unwrap();
+		let first = &requests[0];
+		let context = common::captured_context(first);
+		let snapshot = &context["snapshot"];
+		assert_eq!(snapshot["task"]["goal"], goal);
+		assert!(!snapshot["task"].to_string().contains(notice));
+		assert!(
+			snapshot["node_notice"]["description"]
+				.as_str()
+				.unwrap()
+				.contains(notice)
+		);
+		assert!(
+			first["messages"][0]["content"]
+				.to_string()
+				.contains("task.goal")
+		);
+	}
 	let inputs = a.store.run_inputs(&TEST_FIXTURE, asker_id).await.unwrap();
 	let question = inputs
 		.iter()
@@ -2130,6 +2216,43 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		"the asking Participant answered the receiving Conductor"
 	);
 	if by_member || via_queue {
+		let expected = if by_member {
+			let mut tx = aidash_server::database::scope::begin_fixture_deployment(
+				a.store.pool.fixture_driver(),
+			)
+			.await
+			.unwrap();
+			let committed = Query::select()
+				.column("event")
+				.from("subnode_journal_events")
+				.and_where(Expr::col("card").eq(Expr::value(scenario.thread)))
+				.to_string(PostgresQueryBuilder);
+			let events: Vec<Value> = sqlx::query_scalar(&committed)
+				.fetch_all(&mut *tx)
+				.await
+				.unwrap();
+			tx.rollback().await.unwrap();
+			let event = events
+				.iter()
+				.find(|event| event["change"]["node_question_answered"]["question"] == json!(child))
+				.expect("the member's answer was committed on the sending Card");
+			json!({"answer":"Use yen.", "causing_event":event["sequence"],
+				"dedup_key":event["dedup_key"], "trace_id":event["trace_id"]})
+		} else {
+			// The Conductor answers the queue's Node question via work_handoff.
+			json!({"answer":"Use yen."})
+		};
+		// Repeat the authenticated remote human_read at the receiving Node.
+		// A fresh Home handle must return exactly the same committed metadata.
+		for _ in 0..2 {
+			let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+			let delivered = aidash_server::federation::Home::new(b.clone(), run)
+				.human_request_by_id(request)
+				.await
+				.unwrap();
+			assert_eq!(delivered.id, request);
+			assert_eq!(delivered.response.as_ref(), Some(&expected));
+		}
 		receiver_responses.lock().unwrap().extend([
 			say("All twelve receipts use yen."),
 			say(r#"{"verdict":"met","reason":"All twelve receipts were checked."}"#),
@@ -2162,6 +2285,15 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		assert!(
 			returned,
 			"the asking member receives the Node's final result"
+		);
+		assert!(
+			receiver_requests.lock().unwrap().iter().any(|request| {
+				let context = common::captured_context(request);
+				let snapshot = &context["snapshot"];
+				snapshot["task"]["goal"] == goal
+					&& snapshot["node_replies"][0]["response"] == expected
+			}),
+			"the sender's reply must reach the receiver as evidence"
 		);
 		if via_queue {
 			let received = b.store.runs(&TEST_FIXTURE).await.unwrap();
@@ -2624,12 +2756,19 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 }
 
 #[rstest::rstest]
+#[case::exact(Some("1.0.0"))]
+#[case::omitted(None)]
 #[tokio::test]
 async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
+	#[case] version: Option<&str>,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	let mut chosen = json!({"id":"report-team"});
+	if let Some(version) = version {
+		chosen["version"] = json!(version);
+	}
 	let scenario = Scenario::start(
 		&fixture,
 		false,
@@ -2637,7 +2776,7 @@ async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
 			call("playbook_search", json!({"query":"report"})),
 			call(
 				"goal_propose",
-				json!({"goal":"Explain the report.","playbooks":[{"id":"report-team","version":"1.0.0"}]}),
+				json!({"goal":"Explain the report.","playbooks":[chosen]}),
 			),
 			call("topology_apply", json!({"document":document().to_string()})),
 			call("work_handoff", json!({"instruction":"Explain the report."})),
@@ -2658,6 +2797,7 @@ async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
 		.unwrap();
 	assert_eq!(playbooks["use"], "adapted", "a Conductor pick is adapted");
 	assert_eq!(playbooks["items"][0]["id"], "report-team");
+	assert_eq!(playbooks["items"][0]["version"], "1.0.0");
 	let requests = scenario.requests.lock().unwrap();
 	assert!(requests[1]["messages"].to_string().contains("report-team"));
 }
@@ -3637,6 +3777,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 ) {
 	use aidash_server::authorization::services::execution::StepAuthority;
 
+	enable_duty_webhooks(&fixture.application).await;
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -4564,6 +4705,12 @@ async fn a_duty_sets_its_approval_mode_on_every_member_thread_of_a_saved_team(
 	}
 }
 
+async fn enable_duty_webhooks(app: &common::TestApplication) {
+	let mut runtime = Federation::inject(&app.context).await.unwrap();
+	common::configure_webhook_store(&mut runtime).await;
+	app.context.set_singleton(runtime);
+}
+
 /// Sends a signed webhook body to the trigger's URL.
 async fn send_event(
 	app: &common::TestApplication,
@@ -4609,6 +4756,9 @@ async fn a_watcher_or_router_on_a_saved_team_dispatches_exactly_once(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	if role == "router" {
+		enable_duty_webhooks(&fixture.application).await;
+	}
 	let team = saved_team(&fixture).await;
 	let driver = team.runtime.store.pool.fixture_driver();
 	let script = json!({"language":"python","source":"print('[]')"});

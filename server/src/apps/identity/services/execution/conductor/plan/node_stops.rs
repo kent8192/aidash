@@ -14,7 +14,7 @@ const JOBS: &str = "task_plan_node_stops";
 pub(crate) async fn enqueue(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	card: Uuid,
+	subnode: Uuid,
 	conductor: Uuid,
 	tasks: impl Iterator<Item = Uuid>,
 ) -> Result<()> {
@@ -37,7 +37,7 @@ pub(crate) async fn enqueue(
 		query.values_panic([
 			Expr::value(task),
 			Expr::value(tenant),
-			Expr::value(card),
+			Expr::value(subnode),
 			Expr::value(conductor),
 			Expr::value(chrono::Utc::now()),
 		]);
@@ -123,7 +123,7 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 	.columns(&["task_id", "tenant", "card_id", "conductor_run_id"])
 	.fetch_all(f.store.pool.in_scope(&scope))
 	.await?;
-	for (task, tenant, card, conductor) in jobs {
+	for (task, tenant, subnode, conductor) in jobs {
 		let scope = TenancyScope::tenant(&tenant)?;
 		let reserved = native::query(
 			&Query::update()
@@ -142,7 +142,7 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 		if reserved.rows_affected() == 0 {
 			continue;
 		}
-		if let Err(error) = settle(f, &scope, &tenant, task, card, conductor).await {
+		if let Err(error) = settle(f, &scope, &tenant, task, subnode, conductor).await {
 			tracing::warn!(%task, %error, "Task Plan Node stop remains queued");
 		}
 	}
@@ -154,7 +154,7 @@ async fn settle(
 	scope: &TenancyScope,
 	tenant: &str,
 	task_id: Uuid,
-	card: Uuid,
+	subnode: Uuid,
 	conductor: Uuid,
 ) -> Result<()> {
 	let mut tx = f.store.pool.begin(scope).await?;
@@ -182,7 +182,7 @@ async fn settle(
 		tx.commit().await?;
 		return Ok(());
 	};
-	let recorded_card: Option<Uuid> = native::query_scalar(
+	let recorded_subnode: Option<Uuid> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("node_handoff_card_id"))
 			.from(Alias::new("tasks"))
@@ -191,7 +191,7 @@ async fn settle(
 	)
 	.scalar_one(&mut *tx)
 	.await?;
-	if recorded_card != Some(card) {
+	if recorded_subnode != Some(subnode) {
 		return Err(Error::Forbidden);
 	}
 
@@ -233,38 +233,63 @@ async fn settle(
 	if !settled {
 		return Ok(());
 	}
-	let mut tx = f.store.pool.begin(scope).await?;
-	let complete: Option<String> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("status"))
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(Expr::value(task_id)))
-			.and_where(Expr::col("status").is_in(["COMPLETED", "FAILED", "CANCELLED", "ABANDONED"]))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	if let Some(status) = complete {
-		let confirmed = native::query(
-			&Query::update()
-				.table(Alias::new(JOBS))
-				.value_expr(Alias::new("confirmed_at"), Expr::current_timestamp())
-				.and_where(Expr::col("confirmed_at").is_null())
-				.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-		if confirmed.rows_affected() == 1 {
-			crate::apps::execution::models::RunInput::request_wake(
-				&mut *tx,
-				conductor,
-				&format!("thread_task:{task_id}:{status}"),
+	crate::apps::execution::models::subnode_journal::batch::transaction!(
+		&f.store.pool,
+		scope,
+		async |tx| {
+			let complete: Option<String> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("status"))
+					.from(Alias::new("tasks"))
+					.and_where(Expr::col("id").eq(Expr::value(task_id)))
+					.and_where(Expr::col("status").is_in([
+						"COMPLETED",
+						"FAILED",
+						"CANCELLED",
+						"ABANDONED",
+					]))
+					.to_string(PostgresQueryBuilder),
 			)
+			.scalar_optional(&mut **tx)
 			.await?;
-		}
-	}
-	tx.commit().await?;
+			if let Some(status) = complete {
+				let confirmed = native::query(
+					&Query::update()
+						.table(Alias::new(JOBS))
+						.value_expr(Alias::new("confirmed_at"), Expr::current_timestamp())
+						.and_where(Expr::col("confirmed_at").is_null())
+						.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **tx)
+				.await?;
+				if confirmed.rows_affected() == 1 {
+					if let Some(mut subnode) =
+						super::super::journal::read(&mut **tx, subnode).await?
+						&& subnode.state.pending_node_stops.contains(&task_id)
+					{
+						subnode
+							.change(
+								&mut **tx,
+								aidash_domain::topology::journal::Change::NodeStopConfirmed {
+									task: task_id,
+								},
+								format!("node-stop-confirmed:{task_id}"),
+							)
+							.await?;
+					}
+					crate::apps::execution::models::RunInput::request_wake(
+						&mut **tx,
+						conductor,
+						&format!("thread_task:{task_id}:{status}"),
+					)
+					.await?;
+				}
+			}
+			Ok(())
+		},
+	)
+	.await?;
 	f.notify.notify_waiters();
 	Ok(())
 }

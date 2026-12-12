@@ -18,11 +18,9 @@ fn runner_health(profile: &Profile) -> Value {
 
 fn set_runner(profile: &mut Profile, endpoint: &str) {
 	profile.runner = Some(
-		serde_json::from_value(
-			json!({"endpoint":endpoint,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+		serde_json::from_value(json!({"endpoint":endpoint,
 		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-		"runtime_class":"fixture","namespace":"fixture"}),
-		)
+		"runtime_class":"fixture","namespace":"fixture"}))
 		.unwrap(),
 	);
 }
@@ -60,7 +58,6 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	let profile = (*c.f.store.capabilities.0).clone();
 	let health = runner_health(&profile);
 	let router = reinhardt::ServerRouter::new().handler("/{*rest}", upstream_fixtures::any_handler(move |request: reinhardt::Request| {
-		assert_eq!(request.headers.get("authorization").unwrap(), "Bearer aidash-command-cleanup-fixture");
 		let path = request.uri.path().to_owned();
 		let body = request.json::<Value>().unwrap_or(Value::Null);
 		let mut calls = records.lock().unwrap();
@@ -117,8 +114,9 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	profile.operation_seconds = 1;
 	profile.maximum_seconds = 1;
 	profile.admission = true;
-	set_runner(&mut profile, &runner.url);
-	c.f.store.capabilities = Runtime::new(profile).unwrap();
+	let secure = aidash_integrations::runner::fixture::Fixture::new(&runner.url).await;
+	set_runner(&mut profile, &secure.endpoint);
+	c.f.store.capabilities = Runtime::new(profile).unwrap().with_runner_tls(secure.tls());
 	let tool = aidash_server::tool::builtins()
 		.remove("journal_query")
 		.unwrap();
@@ -570,6 +568,10 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 				.is_some_and(|path| path.ends_with("/stop")))
 			.count() >= 2
 	);
+	assert!(
+		!secure.peers().is_empty(),
+		"the Runner accepted a Workload certificate"
+	);
 	c.close().await;
 	drop(runner);
 }
@@ -633,8 +635,9 @@ async fn journal_pages_and_cells_export_only_the_selected_public_event(
 		"status":"completed","writer_frozen":true,"stdout":STANDARD.encode("東京の調査"),"truncated":false
 	}))));
 	runner.start().await;
-	set_runner(&mut profile, &runner.url());
-	c.f.store.capabilities = Runtime::new(profile).unwrap();
+	let secure = aidash_integrations::runner::fixture::Fixture::new(&runner.url()).await;
+	set_runner(&mut profile, &secure.endpoint);
+	c.f.store.capabilities = Runtime::new(profile).unwrap().with_runner_tls(secure.tls());
 	let context = aidash_server::tool::ToolContext {
 		home: aidash_server::federation::Home::new(c.f.clone(), run.clone()),
 		store: c.f.store.clone(),
@@ -701,5 +704,9 @@ async fn journal_pages_and_cells_export_only_the_selected_public_event(
 		assert!(offset <= bytes.len());
 	}
 	assert_eq!(text.as_bytes(), bytes);
+	assert!(
+		!secure.peers().is_empty(),
+		"the Runner accepted a Workload certificate"
+	);
 	c.close().await;
 }

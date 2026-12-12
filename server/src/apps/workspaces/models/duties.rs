@@ -153,6 +153,9 @@ pub struct DutyTriggerRecord {
 	pub created_at: DateTime<Utc>,
 	#[field(field_type = "text")]
 	pub created_by: String,
+	/// Numeric Secret Manager version published for a managed webhook.
+	#[field(field_type = "text", null = true)]
+	pub webhook_secret_version: Option<String>,
 }
 
 /// One event a Duty received (#1011). Its payload is data of the Duty's

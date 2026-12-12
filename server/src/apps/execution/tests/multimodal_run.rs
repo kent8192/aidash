@@ -641,7 +641,7 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	}
 	let (status, body) = common::post(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),
 	)
@@ -1304,7 +1304,7 @@ async fn register_image_agents(
 	)] = json!({"kind":"agent", "node":aidash_domain::nodes::NodeName::derived("acme")});
 	let (status, body) = common::post(
 		app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),
 	)
@@ -1501,7 +1501,12 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 	let router = Router::new().handler("/{*rest}", handler);
 	let peer = upstream(Arc::new(router)).await;
 	let mut profile = (*f.store.capabilities.0).clone();
-	profile.runner = Some(serde_json::from_value(json!({"endpoint":peer.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN","image":"fixture","runtime_class":"fixture","namespace":"fixture"})).unwrap());
+	profile.runner = Some(
+		serde_json::from_value(
+			json!({"endpoint":peer.url,"image":"fixture","runtime_class":"fixture","namespace":"fixture"}),
+		)
+		.unwrap(),
+	);
 	f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
 	peer
 }
@@ -1971,7 +1976,7 @@ async fn hide_from_alice(
 	policies.push(json!({"id":"hide-by-sender","effect":"deny","subjects":{"ids":["alice"]},"actions":["message.read"],"resources":{"kinds":["message"]},"condition":{"op":"eq","left":{"source":"resource","path":path},"right":{"source":"literal","value":value}}}));
 	let (status, body) = common::post(
 		app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":revision,"bundle":policy}),
 	)
@@ -2004,7 +2009,7 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	policy["subjects"]["bob"] = json!({"kind":"user"});
 	let (status, body) = common::post(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),
 	)
@@ -2329,7 +2334,7 @@ async fn live_openrouter_thread_attachment(
 	)] = json!({"kind":"agent"});
 	let (status, body) = common::post(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),
 	)
@@ -2495,7 +2500,7 @@ async fn a_posted_image_is_found_by_its_description_and_queried_only_after_selec
 	)] = json!({"kind":"agent", "node":aidash_domain::nodes::NodeName::derived("acme")});
 	let (status, body) = common::post(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),
 	)

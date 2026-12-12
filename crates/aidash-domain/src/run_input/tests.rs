@@ -12,6 +12,9 @@ fn only_the_bound_delivery_can_replay_a_message_from_another_thread() {
 		idempotency_key: None,
 		created_at: chrono::Utc::now(),
 		run_id: None,
+		causing_event: None,
+		dedup_key: None,
+		trace_id: None,
 	};
 	let mut input = RunInput {
 		seq: 1,

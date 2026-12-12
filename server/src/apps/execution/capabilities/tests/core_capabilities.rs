@@ -131,7 +131,7 @@ async fn fixture_blob(pool: &sqlx::PgPool, root: &std::path::Path, digest: &str,
 #[derive(Clone)]
 struct CoreFixture {
 	_storage: Arc<tempfile::TempDir>,
-	http_client: reqwest::Client,
+	_runner_fixture: Option<Arc<aidash_integrations::runner::fixture::Fixture>>,
 	f: Federation,
 	app: common::TestApplication,
 	token: String,
@@ -148,13 +148,6 @@ struct CoreFixture {
 impl CoreFixture {
 	#[cfg(feature = "capability-runtime-tests")]
 	fn task_pod_runner(&self) -> aidash_integrations::runner::RunnerHttp {
-		struct EnvironmentCredentials;
-		impl aidash_application::ports::Credentials for EnvironmentCredentials {
-			fn resolve(&self, reference: &str) -> aidash_application::Result<String> {
-				std::env::var(reference)
-					.map_err(|error| aidash_application::Error::Invalid(error.to_string()))
-			}
-		}
 		let store = &self.f.store;
 		let profile = store
 			.capabilities
@@ -166,8 +159,7 @@ impl CoreFixture {
 			directory: Some(Arc::new(store.clone())),
 			placement: None,
 			endpoint: profile.endpoint.clone(),
-			credential_env: profile.token_env.clone(),
-			credentials: Arc::new(EnvironmentCredentials),
+			tls: store.capabilities.runner_tls(),
 		}
 	}
 
@@ -201,12 +193,17 @@ impl CoreFixture {
 			for session in sessions {
 				let sid: Uuid = serde_json::from_value(session["session_id"].clone()).unwrap();
 				let reply: Value = self
-					.http_client
+					.f
+					.store
+					.capabilities
+					.runner_tls()
+					.client(&runner.endpoint)
+					.await
+					.unwrap()
 					.post(format!(
 						"{}/v1/sessions/{sid}/stop",
 						runner.endpoint.trim_end_matches('/')
 					))
-					.bearer_auth(std::env::var(&runner.token_env).unwrap())
 					.timeout(std::time::Duration::from_secs(60))
 					.send()
 					.await
@@ -305,6 +302,7 @@ fn core_runtime(
 	async move {
 		let mut owner = runtime.await;
 		let f = &mut owner.federation;
+		common::configure_webhook_store(f).await;
 		f.config.deployment = node.clone();
 		f.store.deployment = node.clone();
 		f.registry = aidash_server::registry::Registry::new(f.store.pool.clone(), &node)
@@ -325,16 +323,20 @@ fn core_runtime(
 				..Profile::default()
 			},
 		};
+		profile.storage = core_storage.path().to_owned();
 		if let FixtureRunner::Stub(endpoint) = runner {
+			let stub = aidash_integrations::runner::fixture::Fixture::new(&endpoint.await).await;
 			profile.runner = Some(
 				serde_json::from_value(json!({
-					"endpoint":endpoint.await,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+					"endpoint":stub.endpoint,
 					"image":"stub","runtime_class":"stub","namespace":"stub",
 				}))
 				.unwrap(),
 			);
+			f.store.capabilities = Runtime::new(profile).unwrap().with_runner_tls(stub.tls());
+			owner.runner_fixture = Some(Arc::new(stub));
+			return owner;
 		}
-		profile.storage = core_storage.path().to_owned();
 		f.store.capabilities = Runtime::new(profile).unwrap();
 		owner
 	}
@@ -353,7 +355,6 @@ fn capability_fixture(
 	#[from(common::native_application)]
 	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|router|router),_runtime.clone())]
 	application: common::ApplicationFuture,
-	#[from(reinhardt::test::fixtures::http_client)] http_client: reqwest::Client,
 ) -> CoreFuture {
 	async move {let application=application.await;let (f,url,schema)=application.runtime.parts();let owner_url=application.runtime.owner_url().to_owned();let app=application.application;let root=storage.path().to_owned();let endpoint=endpoint.await;
 let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint, false, false).await;
@@ -366,7 +367,7 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 	let policy = json!(bundle);
 	let (status, response) = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy.clone()}),
@@ -453,7 +454,7 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 
 	CoreFixture {
 		_storage: storage,
-http_client,
+		_runner_fixture: application.runtime.runner_fixture.clone(),
 		f,
 		app,
 		token,

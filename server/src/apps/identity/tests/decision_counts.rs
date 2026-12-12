@@ -501,8 +501,14 @@ async fn state_node_scope_empty_cursors_and_administrator_collections(
 		);
 		assert!(absent["next_cursors"][field].is_null());
 	}
-	let (status, admin) =
-		common::request(&app, &f.config.api_token, "GET", "/api/state", Value::Null).await;
+	let (status, admin) = common::request(
+		&app,
+		&common::administrator_token(&f.store.pool).await,
+		"GET",
+		"/api/state",
+		Value::Null,
+	)
+	.await;
 	assert_eq!(status, 200, "{admin}");
 	for field in [
 		"threads",

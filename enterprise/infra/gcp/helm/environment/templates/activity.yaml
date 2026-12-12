@@ -4,9 +4,9 @@
 
 {{- if .Values.activity.enabled -}}
 {{- $name := include "environment.name" . -}}
-{{- $secret := required "activity.existingSecret is required" .Values.activity.existingSecret -}}
+{{- $app := .Values.activity.appRelease -}}
 {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString .Values.activity.observerImage)) -}}{{ fail "activity.observerImage must be pinned by digest: it holds the database credential" }}{{- end -}}
-{{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString .Values.activity.collectorImage)) -}}{{ fail "activity.collectorImage must be pinned by digest: it receives the Runner token and may patch the activity ConfigMap" }}{{- end -}}
+{{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString .Values.activity.collectorImage)) -}}{{ fail "activity.collectorImage must be pinned by digest: it uses the activity certificate and may patch the activity ConfigMap" }}{{- end -}}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -79,21 +79,43 @@ spec:
             fsGroup: 10001
             seccompProfile: { type: RuntimeDefault }
           initContainers:
-            - name: observer
-              image: {{ .Values.activity.observerImage | quote }}
-              # Never fail the Pod: a failed observation leaves no database.json,
-              # so the collector still runs and publishes its busy, fail-closed
-              # snapshot instead of leaving the last idle one in place.
-              command: [sh, -c, 'if aidash-infra-observer > /snapshot/observer.json; then mv /snapshot/observer.json /snapshot/database.json; fi']
+            - name: enrol
+              image: {{ .Values.activity.collectorImage | quote }}
+              command: [python3, -I, /opt/activity/activity.py, prepare]
               env:
-                - name: DATABASE_URL
-                  valueFrom: { secretKeyRef: { name: {{ $secret | quote }}, key: DATABASE_URL } }
+                - { name: ACTIVITY_CONFIGMAP, value: {{ $name }}-activity }
+                - { name: ISSUER_SERVICE, value: {{ $app }}-workload-issuer }
+                - { name: WORKLOAD_CELL, value: {{ .Values.activity.cell | quote }} }
+                - name: OBSERVATION_JOB
+                  valueFrom: { fieldRef: { fieldPath: "metadata.labels['batch.kubernetes.io/job-name']" } }
               resources: {{ toYaml .Values.activity.resources | nindent 16 }}
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
                 capabilities: { drop: [ALL] }
-              volumeMounts: [{ name: snapshot, mountPath: /snapshot }]
+              volumeMounts:
+                - { name: code, mountPath: /opt/activity, readOnly: true }
+                - { name: api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+                - { name: enrolment, mountPath: /run/aidash/enrolment, readOnly: true }
+                - { name: trust, mountPath: /run/aidash/trust, readOnly: true }
+                - { name: material, mountPath: /run/aidash/workload }
+            - name: observer
+              image: {{ .Values.activity.observerImage | quote }}
+              # Never fail the Pod: a failed observation leaves no database.json,
+              # so the collector still runs and publishes its busy, fail-closed
+              # snapshot instead of leaving the last idle one in place.
+              command: [sh, -c, 'if test -f /run/aidash/workload/observe && aidash-infra-observer > /snapshot/observer.json; then mv /snapshot/observer.json /snapshot/database.json; fi']
+              env:
+                - name: DATABASE_URL
+                  value: {{ printf "postgres://aidash_observer@%s-postgres.%s.svc:5432/aidash_a?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key" $name .Release.Namespace | quote }}
+              resources: {{ toYaml .Values.activity.resources | nindent 16 }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: [ALL] }
+              volumeMounts:
+                - { name: snapshot, mountPath: /snapshot }
+                - { name: material, mountPath: /run/aidash/workload, readOnly: true }
           containers:
             - name: collector
               image: {{ .Values.activity.collectorImage | quote }}
@@ -103,9 +125,8 @@ spec:
                 - name: OBSERVATION_JOB
                   valueFrom: { fieldRef: { fieldPath: "metadata.labels['batch.kubernetes.io/job-name']" } }
                 - { name: EDGE_ACTIVITY_ENDPOINT, value: "http://{{ $name }}-activity:8089" }
-                - { name: RUNNER_ENDPOINT, value: {{ .Values.activity.runnerEndpoint | quote }} }
-                - name: AIDASH_CORE_RUNNER_TOKEN
-                  valueFrom: { secretKeyRef: { name: {{ $secret | quote }}, key: AIDASH_CORE_RUNNER_TOKEN } }
+                - { name: RUNNER_SERVICE, value: {{ .Values.activity.runnerService | quote }} }
+                - { name: WORKLOAD_CELL, value: {{ .Values.activity.cell | quote }} }
               resources: {{ toYaml .Values.activity.resources | nindent 16 }}
               securityContext:
                 allowPrivilegeEscalation: false
@@ -113,11 +134,18 @@ spec:
                 capabilities: { drop: [ALL] }
               volumeMounts:
                 - { name: snapshot, mountPath: /snapshot, readOnly: true }
+                - { name: material, mountPath: /run/aidash/workload, readOnly: true }
                 - { name: code, mountPath: /opt/activity, readOnly: true }
                 - { name: api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
           volumes:
             - { name: snapshot, emptyDir: { sizeLimit: 1Mi } }
             - { name: code, configMap: { name: {{ $name }}-activity-code } }
+            - { name: material, emptyDir: { medium: Memory, sizeLimit: 1Mi } }
+            - { name: trust, configMap: { name: {{ $app }}-workload-trust } }
+            - name: enrolment
+              projected:
+                sources:
+                  - serviceAccountToken: { path: token, audience: {{ printf "aidash-workload-issuer:%s:%s" .Release.Namespace $app | quote }}, expirationSeconds: 600 }
             - name: api
               projected:
                 sources:

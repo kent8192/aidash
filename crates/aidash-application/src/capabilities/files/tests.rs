@@ -851,7 +851,7 @@ async fn message_files_are_bounded_snapshots_of_scratch_paths() {
 
 	assert!(matches!(
 		snapshot_message_files(&mut scope, &run, &["missing.png".into()]).await,
-		Err(Error::NotFound(_))
+		Err(Error::Invalid(message)) if message == "missing.png is not a regular Scratch Space file"
 	));
 	// Neither a ninth file nor one over 8 MiB is refused (#1168 decision 12).
 	assert_eq!(

@@ -101,6 +101,30 @@ impl Repository for NativeRepository {
 			owner: owner.clone(),
 		}))
 	}
+	async fn prune_candidates(
+		&self,
+		after: Option<Uuid>,
+		limit: usize,
+	) -> Result<Vec<OAuthConnection>> {
+		let scope = TenancyScope::Deployment(DeploymentScopeReason::CredentialReconcile);
+		let mut tx = self.pool.begin(&scope).await?.into_executor().await?;
+		let mut query = Record::objects()
+			.filter(Record::field_state().eq("active"))
+			.order_by(&["id"])
+			.limit(limit.clamp(
+				1,
+				aidash_application::provider_credentials::RECONCILIATION_BATCH_SIZE,
+			));
+		if let Some(id) = after {
+			query = query.filter(Record::field_id().gt(id));
+		}
+		let rows = query
+			.all_with_executor(tx.as_mut())
+			.await
+			.map_err(framework)?;
+		tx.commit().await.map_err(crate::Error::from)?;
+		rows.into_iter().map(contract).collect()
+	}
 	async fn owners(&self, tenant: &str) -> Result<Vec<Owner>> {
 		let mut tx = self
 			.pool
@@ -281,6 +305,33 @@ impl Scope for NativeScope {
 				.insert_with_executor(self.tx.as_mut(), &r)
 				.await
 				.map_err(framework)?;
+		}
+		Ok(())
+	}
+	async fn save_refresh(&mut self, row: &OAuthConnection) -> Result<()> {
+		use reinhardt::db::orm::FieldAssignment;
+		let record: Record = serde_json::from_value(serde_json::to_value(row)?)?;
+		let fields: [FieldAssignment; 6] = [
+			(Record::field_pinned_version(), record.pinned_version).into(),
+			(Record::field_scopes(), record.scopes).into(),
+			(Record::field_access_expires_at(), record.access_expires_at).into(),
+			(Record::field_state(), record.state).into(),
+			(Record::field_updated_at(), record.updated_at).into(),
+			(Record::field_revision(), record.revision).into(),
+		];
+		let update = Record::objects()
+			.filter(Record::field_id().eq(row.id))
+			.filter(Record::field_tenant().eq(self.owner.tenant.clone()))
+			.filter(Record::field_subject().eq(self.owner.subject.clone()))
+			.update_fields_query(fields)
+			.map_err(framework)?;
+		let result = self
+			.tx
+			.execute_generated(update.build(PostgresQueryBuilder), None)
+			.await
+			.map_err(crate::Error::from)?;
+		if result.rows_affected != 1 {
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}

@@ -75,29 +75,24 @@ impl Authorization {
 		exclusive: bool,
 	) -> Result<Snapshot> {
 		identifier(tenant)?;
-		let query = if exclusive {
-			Query::select()
-				.column(Alias::new("revision"))
-				.column(Alias::new("document"))
-				.from(Alias::new("authorization_bundles"))
-				.and_where(
-					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("tenant")))
-						.eq(Expr::cust("$1")),
-				)
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder)
+		let mut select = Query::select();
+		select
+			.columns(["revision", "document"].map(Alias::new))
+			.from(Alias::new("authorization_bundles"))
+			.and_where(Expr::col("tenant").eq(Expr::cust("$1")));
+		if exclusive {
+			select.lock(LockType::Update);
 		} else {
-			Query::select()
-				.column(Alias::new("revision"))
-				.column(Alias::new("document"))
-				.from(Alias::new("authorization_bundles"))
-				.and_where(
-					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("tenant")))
-						.eq(Expr::cust("$1")),
-				)
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder)
-		};
+			select = crate::database::gateway_locks::select(
+				tx,
+				select,
+				LockType::Share,
+				"public.aidash_lock_policy()",
+				vec![],
+			)
+			.await?;
+		}
+		let query = select.to_string(PostgresQueryBuilder);
 		let waiting = if exclusive {
 			Some(crate::database::authority_change::raise(&mut **tx, tenant).await?)
 		} else {

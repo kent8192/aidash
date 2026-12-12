@@ -202,8 +202,18 @@ pub(crate) async fn get_locked(
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 		.and_where(Expr::col("node").eq(Expr::value(node)))
 		.and_where(Expr::col("source_node").eq(Expr::value(source.to_string())));
-	if lock {
-		query.lock(reinhardt::query::LockType::Share);
+	if lock
+		&& !crate::database::gateway_locks::found(
+			tx,
+			"public.aidash_lock_registration(?, ?)",
+			vec![
+				Expr::value(node).into(),
+				Expr::value(source.to_string()).into(),
+			],
+		)
+		.await?
+	{
+		return Ok(None);
 	}
 	let (sql, values) = query.build(PostgresQueryBuilder);
 	tx.fetch_optional(&sql, convert_values(values))

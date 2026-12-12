@@ -311,6 +311,7 @@ export function SeatFields({
                 ? {}
                 : { harness: undefined }),
               ...(kind === "agent" ? {} : { model: undefined }),
+              ...(kind === "node" ? {} : { agent: undefined }),
             });
           }}
         >
@@ -330,11 +331,24 @@ export function SeatFields({
               : t("playbookSeatRef")
         }
         value={seat.ref ?? ""}
-        save={(value) => patch({ ref: value.trim() ? value : undefined })}
+        save={(value) =>
+          patch(
+            value.trim()
+              ? { ref: value }
+              : { ref: undefined, agent: undefined },
+          )
+        }
       />
       <p className="text-xs text-muted-foreground">
         {t("playbookSeatRefHelp")}
       </p>
+      {seat.kind === "node" && seat.ref?.trim() && (
+        <TextField
+          label={t("topNodeAgent")}
+          value={seat.agent ?? ""}
+          save={(value) => patch({ agent: value.trim() || undefined })}
+        />
+      )}
       {(seat.kind === "external_agent" || seat.kind === "any") && (
         <label>
           {t("playbookHarness")}
@@ -600,13 +614,13 @@ export function StructureFields({
     } as Member);
   };
   const memberValue = (member: Member) =>
-    "agent" in member
-      ? member.agent
-      : "external_agent" in member
-        ? member.external_agent
-        : "person" in member
-          ? member.person
-          : member.node;
+    "node" in member
+      ? member.node
+      : "agent" in member
+        ? member.agent
+        : "external_agent" in member
+          ? member.external_agent
+          : member.person;
   return (
     <details className="rounded border p-2">
       <summary>{t("topStructure")}</summary>
@@ -693,7 +707,14 @@ export function StructureFields({
                 value={memberValue(p)}
                 save={(v) => saveMember({ ...p, [memberKind(p)]: v })}
               />
-              {"agent" in p && (
+              {"node" in p && (
+                <TextField
+                  label={t("topNodeAgent")}
+                  value={p.agent ?? ""}
+                  save={(v) => saveMember({ ...p, agent: v || undefined })}
+                />
+              )}
+              {"agent" in p && !("node" in p) && (
                 <TextField
                   label={t("topFallbackModel")}
                   value={p.model ?? ""}

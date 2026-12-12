@@ -19,6 +19,7 @@ use tokio::task::JoinHandle;
 static APPLICATION: Mutex<Option<RunningApplication>> = Mutex::const_new(None);
 
 struct RunningApplication {
+	_issuer: Option<bootstrap::workload::Server>,
 	tasks: Option<RuntimeTasks>,
 	probes: Option<ProbeServer>,
 	signal: JoinHandle<()>,
@@ -59,7 +60,8 @@ impl RunserverHook for AidashRuntime {
 	) -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
 		let settings = load_settings()?;
 		// The server's login cannot change the schema; `migrate` runs first as its owner.
-		bootstrap::require_migrated(&settings).await?;
+		let issuer = bootstrap::workload::start(&settings).await?;
+		bootstrap::workload::wait_for_database(&settings, &issuer).await?;
 		let federation = bootstrap::initialize_process(
 			&context.di_context,
 			&settings,
@@ -106,6 +108,7 @@ impl RunserverHook for AidashRuntime {
 			coordinator.shutdown();
 		});
 		*APPLICATION.lock().await = Some(RunningApplication {
+			_issuer: issuer,
 			tasks,
 			probes,
 			signal,

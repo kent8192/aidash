@@ -90,6 +90,7 @@ impl Team {
 				}
 				_ => None,
 			};
+			seat.agent = None;
 			seat.why.clear();
 			seat.model = None;
 		}
@@ -296,6 +297,7 @@ fn placeholder(seat: &Seat) -> Participant {
 		},
 		super::SeatKind::Node => Participant::Node {
 			node: reference,
+			agent: seat.agent.clone(),
 			id,
 			why,
 			model,
@@ -333,6 +335,7 @@ impl Seat {
 			},
 			super::SeatKind::Node => Participant::Node {
 				node: reference,
+				agent: self.agent.clone(),
 				id,
 				why,
 				model,
@@ -355,6 +358,10 @@ fn seat(participant: &Participant) -> Seat {
 		id: participant.id().into(),
 		kind,
 		r#ref: Some(reference.clone()),
+		agent: match participant {
+			Participant::Node { agent, .. } => agent.clone(),
+			_ => None,
+		},
 		harness: None,
 		description: None,
 		why: participant.why().into(),

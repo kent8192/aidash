@@ -1,5 +1,5 @@
-//! The Root Task's committed plan. Its Thread lock serializes structural
-//! decisions; each participating team has its own private Card and Run state.
+//! The Root Task's committed plan. Structural edits compare the stored plan,
+//! and each participating Subnode gets its execution state from its Journal.
 #[path = "plan/authoring.rs"]
 pub(crate) mod authoring;
 #[path = "plan/node_stops.rs"]
@@ -24,8 +24,11 @@ use std::collections::BTreeSet;
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
+	#[serde(skip)]
+	stored: Option<Value>,
 	plan: ActivePlan,
-	cards: BTreeMap<String, Uuid>,
+	#[serde(rename = "cards")]
+	subnodes: BTreeMap<String, Uuid>,
 	results: Vec<Confirmed>,
 	#[serde(default)]
 	proposals: Vec<Proposal>,
@@ -152,13 +155,17 @@ async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<State> {
 			.and_where(Expr::col("id").eq(Expr::value(thread)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(tx)
+	.scalar_optional(&mut *tx)
 	.await?
 	.ok_or_else(|| Error::NotFound("thread".into()))?;
-	Ok(raw
+	let mut state: State = raw
+		.clone()
 		.map(serde_json::from_value)
 		.transpose()?
-		.unwrap_or_default())
+		.unwrap_or_default();
+	state.stored = raw;
+	refresh(tx, &mut state).await?;
+	Ok(state)
 }
 
 async fn write(access: &mut Access, thread: Uuid, state: &State) -> Result<()> {
@@ -166,29 +173,37 @@ async fn write(access: &mut Access, thread: Uuid, state: &State) -> Result<()> {
 }
 
 async fn write_tx(tx: &mut dyn TransactionExecutor, thread: Uuid, state: &State) -> Result<()> {
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("task_plan"), serde_json::to_value(state)?)
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(tx)
-	.await?;
+	let mut structural = serde_json::to_value(state)?;
+	for id in state.subnodes.keys() {
+		if let Some(entry) = structural["plan"]["entries"][id].as_object_mut() {
+			entry.remove("execution");
+			entry.remove("last_change_at");
+		}
+	}
+	let mut update = Query::update();
+	update
+		.table(Alias::new("threads"))
+		.value(Alias::new("task_plan"), structural)
+		.and_where(Expr::col("id").eq(Expr::value(thread)));
+	match &state.stored {
+		Some(raw) => update.and_where(Expr::col("task_plan").eq(Expr::value(raw.clone()))),
+		None => update.and_where(Expr::col("task_plan").is_null()),
+	};
+	if native::query(&update.to_string(PostgresQueryBuilder))
+		.execute(tx)
+		.await?
+		.rows_affected()
+		!= 1
+	{
+		return Err(crate::apps::execution::models::subnode_journal::batch::conflict());
+	}
 	Ok(())
 }
 
-async fn read_team(tx: &mut dyn TransactionExecutor, card: Uuid) -> Result<Saved> {
-	let value: Value = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("topology"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(card)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(tx)
-	.await?;
-	Ok(serde_json::from_value(value)?)
+async fn read_team(tx: &mut dyn TransactionExecutor, subnode: Uuid) -> Result<Saved> {
+	super::journal::read(tx, subnode)
+		.await?
+		.ok_or_else(|| Error::NotFound("Subnode Journal".into()))
 }
 
 async fn terminal(tx: &mut dyn TransactionExecutor, members: &teams::Runtime) -> Result<bool> {
@@ -219,104 +234,36 @@ async fn terminal(tx: &mut dyn TransactionExecutor, members: &teams::Runtime) ->
 	Ok(open.is_none() && !node_stops::pending(tx, members.node_tasks.keys().copied()).await?)
 }
 
-/// What a Running team reads as: Finished when no participant holds unfinished
-/// work and its Work Queues are settled, Failed when it is settled but no member
-/// Task is open any more.
-pub(super) async fn running_outcome(
-	tx: &mut dyn TransactionExecutor,
-	team: &Saved,
-) -> Result<Option<Execution>> {
-	// A queued seat has no `work` of its own: its items live in the team's
-	// Work Queues, so those must settle as well.
-	let settled = work_queues::settled(&team.document, &team.runtime);
-	if settled
-		&& team
-			.document
-			.participants
-			.iter()
-			.all(|p| !team.runtime.work.unfinished(p.id()))
-	{
-		Ok(Some(Execution::Finished))
-	} else if settled && terminal(tx, &team.runtime).await? {
-		// A queued seat has no member Task, so an empty member list is not an
-		// ended team while its items are open (#1395).
-		Ok(Some(Execution::Failed))
-	} else {
-		Ok(None)
-	}
-}
-
-/// Derive each entry's execution from its team. Returns whether an entry
-/// changed; a change stamps `last_change_at`.
-async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<bool> {
-	let now = chrono::Utc::now();
-	let mut changed = false;
+/// Read execution from the Subnode. Stopping also waits for physical acknowledgements.
+async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<()> {
 	for (id, entry) in &mut state.plan.entries {
-		let Some(card) = state.cards.get(id) else {
+		let Some(stream) = state.subnodes.get(id) else {
 			continue;
 		};
-		let next = match entry.execution {
-			Execution::Running => {
-				let team = read_team(tx, *card).await?;
-				running_outcome(tx, &team).await?
+		let team = read_team(tx, *stream).await?;
+		entry.execution = if team.state.stopped.is_some() {
+			if terminal(tx, &team.runtime).await?
+				&& stops::unended_runs(tx, &team.runtime).await?.is_empty()
+			{
+				Execution::Stopped
+			} else {
+				Execution::Stopping
 			}
-			Execution::Stopping => {
-				// Stopped only once every Run the Card started has ended, its
-				// queue items' included, so a successor finds the capacity
-				// they held released (#1408).
-				let team = read_team(tx, *card).await?;
-				if terminal(tx, &team.runtime).await?
-					&& Box::pin(stops::unended_runs(tx, &team.runtime))
-						.await?
-						.is_empty()
-				{
-					Some(Execution::Stopped)
-				} else {
-					None
-				}
-			}
-			_ => None,
+		} else if team.state.finished() {
+			Execution::Finished
+		} else {
+			Execution::Running
 		};
-		if let Some(next) = next {
-			entry.execution = next;
-			entry.last_change_at = Some(now);
-			changed = true;
-		}
+		entry.last_change_at = team.state.last_change_at.or(entry.started_at);
 	}
-	Ok(changed)
+	Ok(())
 }
-
-/// Read the plan, derive the executions and keep a derived change, so
-/// `last_change_at` stays the time it happened instead of the time of each read.
-/// The plan row is locked and re-read before the write, because structural
-/// decisions rewrite it under the same lock.
-async fn refreshed(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<State> {
-	let mut state = read(tx, thread).await?;
-	if refresh(tx, &mut state).await? {
-		native::query(
-			&Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new("threads"))
-				.and_where(Expr::col("id").eq(Expr::value(thread)))
-				.lock(reinhardt::query::LockType::Update)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(&mut *tx)
-		.await?;
-		state = read(tx, thread).await?;
-		if refresh(tx, &mut state).await? {
-			write_tx(tx, thread, &state).await?;
-		}
-	}
-	Ok(state)
-}
-
-/// The plan Task whose team runs on `card`, when `conductor` is the Run of a
+/// The plan Task whose team runs on `subnode`, when `conductor` is the Run of a
 /// Task Plan that started it.
-pub(crate) async fn card_name(
+pub(crate) async fn subnode_name(
 	tx: &mut dyn TransactionExecutor,
 	conductor: Uuid,
-	card: Uuid,
+	subnode: Uuid,
 ) -> Result<Option<String>> {
 	let thread: Option<Uuid> = native::query_scalar(
 		&Query::select()
@@ -332,17 +279,17 @@ pub(crate) async fn card_name(
 	};
 	let state = read(tx, thread).await?;
 	Ok(state
-		.cards
+		.subnodes
 		.into_iter()
-		.find_map(|(name, id)| (id == card).then_some(name)))
+		.find_map(|(name, id)| (id == subnode).then_some(name)))
 }
 
-/// The Card Threads of the Task Plan on `thread`.
-pub(crate) async fn card_threads(
+/// The Subnode Threads of the Task Plan on `thread`.
+pub(crate) async fn subnode_threads(
 	tx: &mut dyn TransactionExecutor,
 	thread: Uuid,
 ) -> Result<Vec<Uuid>> {
-	Ok(read(tx, thread).await?.cards.into_values().collect())
+	Ok(read(tx, thread).await?.subnodes.into_values().collect())
 }
 
 /// Whether the Task Plan on `thread` has an entry that has not ended. The
@@ -351,8 +298,7 @@ pub(crate) async fn has_active_entries(
 	tx: &mut dyn TransactionExecutor,
 	thread: Uuid,
 ) -> Result<bool> {
-	let mut state = read(tx, thread).await?;
-	refresh(tx, &mut state).await?;
+	let state = read(tx, thread).await?;
 	Ok(state.plan.entries.values().any(|entry| {
 		entry.retired.is_none()
 			&& matches!(
@@ -372,9 +318,9 @@ async fn active_team_tasks(
 	for (id, entry) in &state.plan.entries {
 		if entry.retired.is_none()
 			&& matches!(entry.execution, Execution::Running | Execution::Stopping)
-			&& let Some(card) = state.cards.get(id)
+			&& let Some(subnode) = state.subnodes.get(id)
 		{
-			let team = read_team(tx, *card).await?;
+			let team = read_team(tx, *subnode).await?;
 			tasks.extend(team.runtime.members.values().map(|member| member.task));
 			tasks.extend(team.runtime.node_tasks.keys().copied());
 		}
@@ -387,10 +333,10 @@ async fn unsettled_queues(tx: &mut dyn TransactionExecutor, state: &State) -> Re
 	for (id, entry) in &state.plan.entries {
 		if entry.retired.is_none()
 			&& matches!(entry.execution, Execution::Running)
-			&& let Some(card) = state.cards.get(id)
+			&& let Some(subnode) = state.subnodes.get(id)
 		{
-			let team = read_team(tx, *card).await?;
-			if !work_queues::settled(&team.document, &team.runtime) {
+			let team = read_team(tx, *subnode).await?;
+			if team.state.has_unfinished_items() {
 				return Ok(true);
 			}
 		}
@@ -418,8 +364,8 @@ async fn task_activities(
 		}
 		let mut last_change_at = entry.last_change_at;
 		let mut queue = None;
-		if let Some(card) = state.cards.get(id) {
-			let team = read_team(tx, *card).await?;
+		if let Some(subnode) = state.subnodes.get(id) {
+			let team = read_team(tx, *subnode).await?;
 			// Work returned and items settled change the team, not the entry.
 			last_change_at = last_change_at.max(team.runtime.last_change_at);
 			if !team.runtime.queues.is_empty() {
@@ -487,7 +433,7 @@ pub(crate) async fn activity(
 	tx: &mut dyn TransactionExecutor,
 	thread: Uuid,
 ) -> Result<Option<PlanActivity>> {
-	let state = refreshed(tx, thread).await?;
+	let state = read(tx, thread).await?;
 	if state.plan.entries.is_empty() {
 		return Ok(None);
 	}
@@ -517,8 +463,7 @@ async fn has_pending_observation(tx: &mut dyn TransactionExecutor, run: Uuid) ->
 }
 
 pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
-	let mut state = read(tx, thread).await?;
-	refresh(tx, &mut state).await?;
+	let state = read(tx, thread).await?;
 	if let Some((id, _)) = state.plan.entries.iter().find(|(_, entry)| {
 		entry.retired.is_none()
 			&& !matches!(entry.execution, Execution::Finished | Execution::Stopped)
@@ -561,8 +506,8 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 		.fetch_one(&mut *tx)
 		.await?;
 		for (id, entry) in required {
-			let card = state.cards.get(id).copied().ok_or(Error::Forbidden)?;
-			let team = read_team(tx, card).await?;
+			let subnode = state.subnodes.get(id).copied().ok_or(Error::Forbidden)?;
+			let team = read_team(tx, subnode).await?;
 			let producers = team
 				.runtime
 				.members
@@ -590,15 +535,15 @@ pub(crate) struct TaskPlanSnapshot {
 }
 
 pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<TaskPlanSnapshot> {
-	let state = refreshed(&mut **access.tx, thread).await?;
+	let state = read(&mut **access.tx, thread).await?;
 	let now = chrono::Utc::now();
 	let activity = task_activities(&mut **access.tx, &state, now).await?;
 	let mut unended = BTreeMap::new();
 	for (id, entry) in &state.plan.entries {
 		if entry.execution == Execution::Stopping
-			&& let Some(card) = state.cards.get(id)
+			&& let Some(subnode) = state.subnodes.get(id)
 		{
-			let team = read_team(&mut **access.tx, *card).await?;
+			let team = read_team(&mut **access.tx, *subnode).await?;
 			unended.insert(
 				id.clone(),
 				Box::pin(stops::unended_runs(&mut **access.tx, &team.runtime)).await?,
@@ -629,8 +574,8 @@ pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<TaskPlanSn
 async fn project(access: &mut Access, thread: Uuid, mut state: State) -> Result<TaskPlanSnapshot> {
 	let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
 	if !owner {
-		let visible = visible_cards(access, &state.cards).await?;
-		state.cards.retain(|id, _| visible.contains(id));
+		let visible = visible_cards(access, &state.subnodes).await?;
+		state.subnodes.retain(|id, _| visible.contains(id));
 		filter_plan(&mut state.plan, &visible);
 		let mut visible_results = Vec::new();
 		for result in state.results {
@@ -767,7 +712,7 @@ pub(crate) async fn propose(
 	change: Value,
 	reason: &str,
 ) -> Result<Value> {
-	teams::lock_root(access, thread).await?;
+	teams::require_open_root(access, thread).await?;
 	let mut state = read(&mut **access.tx, thread).await?;
 	recover_review(&mut state, reviewer);
 	if let Some(prior) = state.proposals.iter().find(|proposal| proposal.id == id) {
@@ -824,7 +769,7 @@ pub(super) async fn reject(access: &mut Access, run: &Run, input: Value) -> Resu
 }
 
 pub(crate) async fn withdraw(access: &mut Access, thread: Uuid, id: Uuid) -> Result<()> {
-	teams::lock_root(access, thread).await?;
+	teams::require_open_root(access, thread).await?;
 	let mut state = read(&mut **access.tx, thread).await?;
 	let proposal = state
 		.proposals
@@ -885,12 +830,12 @@ pub(super) async fn confirm(
 		));
 	}
 	let message = source(access, input.message).await?;
-	let card = state
-		.cards
+	let subnode = state
+		.subnodes
 		.get(&input.task)
 		.copied()
 		.ok_or(Error::Forbidden)?;
-	let team = read_team(&mut **access.tx, card).await?;
+	let team = read_team(&mut **access.tx, subnode).await?;
 	let local_result = message.run_id.is_some_and(|producer| {
 		team.runtime
 			.members
@@ -945,7 +890,7 @@ pub(super) async fn confirm_exit(
 	access: &mut Access,
 	f: &Federation,
 	root: Uuid,
-	card: Uuid,
+	subnode: Uuid,
 	seat: &str,
 	result: &str,
 	message: &Message,
@@ -953,9 +898,9 @@ pub(super) async fn confirm_exit(
 	aidash_domain::nonempty(result, "Task result name")?;
 	let mut state = read(&mut **access.tx, root).await?;
 	let (task, _) = state
-		.cards
+		.subnodes
 		.iter()
-		.find(|(_, id)| **id == card)
+		.find(|(_, id)| **id == subnode)
 		.ok_or(Error::Forbidden)?;
 	let entry = &state.plan.entries[task];
 	if entry.retired.is_some() || entry.stop_reason.is_some() {
@@ -1116,7 +1061,7 @@ async fn evidence(
 	Ok(messages)
 }
 
-async fn create_card(
+async fn create_subnode_thread(
 	access: &mut Access,
 	f: &Federation,
 	run: &Run,
@@ -1180,7 +1125,7 @@ async fn create_card(
 			None,
 		)
 		.await?;
-	// Seal the Card after inserting its Root Task, as for a top-level Card.
+	// Seal the Subnode Thread after inserting its Root Task.
 	native::query(
 		&Query::update()
 			.table(Alias::new("threads"))
@@ -1194,10 +1139,10 @@ async fn create_card(
 	Ok(root)
 }
 
-/// A Task Card works under the Approval Mode of the Card that planned it
+/// A planned Subnode inherits the Approval Mode of its Card
 /// (#1439): its own Thread and every member Thread of its team take the parent
 /// Card's mode, when the owner set one.
-async fn inherit_approval_mode(access: &mut Access, parent: Uuid, card: &Task) -> Result<()> {
+async fn inherit_approval_mode(access: &mut Access, parent: Uuid, subnode: &Task) -> Result<()> {
 	use crate::apps::identity::repositories::approval_preferences;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
@@ -1211,35 +1156,35 @@ async fn inherit_approval_mode(access: &mut Access, parent: Uuid, card: &Task) -
 		&mut *access.tx,
 		&tenant,
 		&subject,
-		card.thread_id,
+		subnode.thread_id,
 		Some(mode),
 	)
 	.await?;
-	super::set_participant_mode(access, card.thread_id, mode).await
+	super::set_participant_mode(access, subnode.thread_id, mode).await
 }
 
 async fn stop_task(
 	access: &mut Access,
 	f: &Federation,
 	source: &Run,
-	card: Uuid,
+	subnode: Uuid,
 	id: &str,
 	reason: &str,
 ) -> Result<()> {
-	teams::lock_root(access, card).await?;
+	teams::require_open_root(access, subnode).await?;
 	let sender = source.executor_subject(f.config.deployment.as_str());
-	release_setup_wait(access, card).await?;
+	release_setup_wait(access, subnode).await?;
 	let key = format!("task-stop:{}:{id}", source.id);
 	crate::apps::workspaces::models::Message::append_in(
 		&mut **access.tx,
-		card,
+		subnode,
 		&sender,
 		&format!("Stop requested for {id}\n\n{reason}"),
 		&key,
 		Some(source.id),
 	)
 	.await?;
-	Box::pin(stops::stop_team(access, f, source, card, reason)).await?;
+	Box::pin(stops::stop_team(access, f, source, subnode, reason)).await?;
 	Ok(())
 }
 
@@ -1262,7 +1207,7 @@ async fn takeover_block(
 	// Include Topology Requests from a participant's own Thread, which
 	// belongs to the Task Card, as well as requests on the Card itself.
 	let cards: Vec<_> = state
-		.cards
+		.subnodes
 		.values()
 		.copied()
 		.chain([run.thread_id])
@@ -1344,8 +1289,7 @@ pub(super) async fn thread_takeover_block(
 	access: &mut Access,
 	run: &Run,
 ) -> Result<Option<Violation>> {
-	let mut state = read(&mut **access.tx, run.thread_id).await?;
-	refresh(&mut **access.tx, &mut state).await?;
+	let state = read(&mut **access.tx, run.thread_id).await?;
 	takeover_block(access, run, &state).await
 }
 
@@ -1402,7 +1346,6 @@ async fn apply_next_group(
 		return Ok(result);
 	}
 	let mut state = read(&mut **access.tx, run.thread_id).await?;
-	refresh(&mut **access.tx, &mut state).await?;
 	let change = match origin {
 		ApplyOrigin::Host => serde_json::from_str(document)?,
 		ApplyOrigin::Conductor => match topology::task_plan::decode_change(document) {
@@ -1569,13 +1512,13 @@ async fn apply_next_group(
 	let mut violations = Vec::new();
 	for id in transition.admit.iter().chain(&transition.reconfigure) {
 		let task = &transition.plan.entries[id].task;
-		let topology = task.topology.as_ref().ok_or(Error::Forbidden)?;
-		let previous = if let Some(card) = state.cards.get(id) {
-			Some(read_team(&mut **access.tx, *card).await?)
+		let mut topology = task.topology.clone().ok_or(Error::Forbidden)?;
+		let previous = if let Some(subnode) = state.subnodes.get(id) {
+			Some(read_team(&mut **access.tx, *subnode).await?)
 		} else {
 			None
 		};
-		let (errors, team) = check(access, &f.store, topology, Some((f, run))).await?;
+		let (errors, team) = check(access, &f.store, &mut topology, Some((f, run))).await?;
 		violations.extend(errors.into_iter().map(|mut error| {
 			error.path = format!("/tasks/{id}/topology{}", error.path);
 			error
@@ -1590,10 +1533,7 @@ async fn apply_next_group(
 		} else {
 			Vec::new()
 		};
-		checked.insert(
-			id,
-			(topology.clone(), team, messages, node_inputs, previous),
-		);
+		checked.insert(id, (topology, team, messages, node_inputs, previous));
 	}
 	if !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
@@ -1606,9 +1546,9 @@ async fn apply_next_group(
 		if entry.retired.is_some()
 			&& state.plan.entries.get(id).is_some_and(|prior| {
 				prior.retired.is_none() && prior.task.duty_observation.is_some()
-			}) && let Some(card) = state.cards.get(id)
+			}) && let Some(subnode) = state.subnodes.get(id)
 		{
-			release_setup_wait(access, *card).await?;
+			release_setup_wait(access, *subnode).await?;
 		}
 	}
 	state.plan = transition.plan;
@@ -1620,12 +1560,12 @@ async fn apply_next_group(
 	}
 	for id in transition.stop {
 		let entry = &state.plan.entries[&id];
-		let card = state.cards[&id];
+		let subnode = state.subnodes[&id];
 		stop_task(
 			access,
 			f,
 			run,
-			card,
+			subnode,
 			&id,
 			entry.stop_reason.as_deref().ok_or(Error::Forbidden)?,
 		)
@@ -1634,17 +1574,18 @@ async fn apply_next_group(
 	let root_context = access.context.clone();
 	let root_subjects = access.subjects.clone();
 	let mut dispatch = Vec::new();
-	for (id, (document, team, messages, node_inputs, previous)) in checked {
+	for (id, (mut document, team, messages, node_inputs, previous)) in checked {
 		access.context.clone_from(&root_context);
 		access.subjects.clone_from(&root_subjects);
 		let entry = state.plan.entries.get_mut(id).ok_or(Error::Forbidden)?;
-		let card = if let Some(card) = state.cards.get(id) {
-			teams::lock_root(access, *card).await?;
-			crate::apps::workspaces::repositories::conducted::latest_root(access, *card)
+		entry.task.topology = Some(document.clone());
+		let subnode = if let Some(subnode) = state.subnodes.get(id) {
+			teams::require_open_root(access, *subnode).await?;
+			crate::apps::workspaces::repositories::conducted::latest_root(access, *subnode)
 				.await?
 				.ok_or(Error::Forbidden)?
 		} else {
-			create_card(access, f, run, &entry.task).await?
+			create_subnode_thread(access, f, run, &entry.task).await?
 		};
 		let revision = previous.as_ref().map_or(0, |team| team.revision);
 		let operation = format!("{key}:{id}");
@@ -1660,7 +1601,7 @@ async fn apply_next_group(
 			access,
 			f,
 			run,
-			&card,
+			&subnode,
 			document.clone(),
 			team,
 			"topology_apply",
@@ -1669,13 +1610,13 @@ async fn apply_next_group(
 			&[],
 		)
 		.await?;
-		inherit_approval_mode(access, run.thread_id, &card).await?;
+		inherit_approval_mode(access, run.thread_id, &subnode).await?;
 		if previous.is_some() {
-			let current = read_team(&mut **access.tx, card.thread_id).await?;
+			let current = read_team(&mut **access.tx, subnode.thread_id).await?;
 			teams::require_entry_inputs(access, f, &current, &messages).await?;
 			continue;
 		}
-		let mut text = format!("Task {id}\n\n{}", card.description);
+		let mut text = format!("Task {id}\n\n{}", subnode.description);
 		for message in &messages {
 			use std::fmt::Write as _;
 			let _ = write!(
@@ -1684,8 +1625,8 @@ async fn apply_next_group(
 				message.thread_id, message.id
 			);
 		}
-		let team_document = read_team(&mut **access.tx, card.thread_id).await?;
-		let (errors, workers) = check(access, &f.store, &document, Some((f, run))).await?;
+		let team_document = read_team(&mut **access.tx, subnode.thread_id).await?;
+		let (errors, workers) = check(access, &f.store, &mut document, Some((f, run))).await?;
 		if !errors.is_empty() {
 			return Err(Error::Refused(json!(errors).to_string()));
 		}
@@ -1694,7 +1635,7 @@ async fn apply_next_group(
 			access,
 			f,
 			run,
-			&card,
+			&subnode,
 			document,
 			workers,
 			"work_handoff",
@@ -1706,8 +1647,8 @@ async fn apply_next_group(
 		if let Some(requests) = handoff["dispatch"].as_array() {
 			dispatch.extend(requests.iter().cloned());
 		}
-		inherit_approval_mode(access, run.thread_id, &card).await?;
-		state.cards.insert(id.clone(), card.thread_id);
+		inherit_approval_mode(access, run.thread_id, &subnode).await?;
+		state.subnodes.insert(id.clone(), subnode.thread_id);
 		entry.execution = Execution::Running;
 		let started = chrono::Utc::now();
 		entry.started_at = Some(started);
@@ -1987,14 +1928,14 @@ pub(crate) async fn playbooks(
 	}
 	let mut state = read(&mut **access.tx, thread).await?;
 	if access.thread(thread).await?.attributes["owner"] != access.identity.subject {
-		let visible = visible_cards(access, &state.cards).await?;
+		let visible = visible_cards(access, &state.subnodes).await?;
 		filter_plan(&mut state.plan, &visible);
 	}
 	playbooks_view(access, thread, &state.plan, root_open).await
 }
 
-fn setup_wait_id(card: Uuid) -> Uuid {
-	Uuid::new_v5(&card, b"task-plan-duty-setup")
+fn setup_wait_id(subnode: Uuid) -> Uuid {
+	Uuid::new_v5(&subnode, b"task-plan-duty-setup")
 }
 
 fn setup_observation(task: &topology::task_plan::PlanEntry) -> Option<&DutyObservation> {
@@ -2007,10 +1948,11 @@ fn setup_observation(task: &topology::task_plan::PlanEntry) -> Option<&DutyObser
 
 fn setup_waits(state: &State) -> BTreeMap<&str, Uuid> {
 	state
-		.cards
+		.subnodes
 		.iter()
-		.filter_map(|(id, card)| {
-			setup_observation(&state.plan.entries[id]).map(|_| (id.as_str(), setup_wait_id(*card)))
+		.filter_map(|(id, subnode)| {
+			setup_observation(&state.plan.entries[id])
+				.map(|_| (id.as_str(), setup_wait_id(*subnode)))
 		})
 		.collect()
 }
@@ -2035,12 +1977,12 @@ async fn setup_events(
 	Ok(rows.into_iter().collect())
 }
 
-async fn release_setup_wait(access: &mut Access, card: Uuid) -> Result<()> {
+async fn release_setup_wait(access: &mut Access, subnode: Uuid) -> Result<()> {
 	native::query(
 		&Query::update()
 			.table(Alias::new("duty_plan_waits"))
 			.value(Alias::new("released_at"), chrono::Utc::now())
-			.and_where(Expr::col("id").eq(Expr::value(setup_wait_id(card))))
+			.and_where(Expr::col("id").eq(Expr::value(setup_wait_id(subnode))))
 			.and_where(Expr::col("released_at").is_null())
 			.and_where(Expr::col("event_id").is_null())
 			.to_string(PostgresQueryBuilder),
@@ -2052,7 +1994,7 @@ async fn release_setup_wait(access: &mut Access, card: Uuid) -> Result<()> {
 
 pub(crate) struct DutySetup {
 	root: Uuid,
-	card: Uuid,
+	subnode: Uuid,
 	creator: Uuid,
 }
 
@@ -2076,22 +2018,22 @@ impl DutySetup {
 		let Some(origin) = duty.origin_thread_id else {
 			return Ok(None);
 		};
-		let Some(card) = teams::parent_card(access, origin).await? else {
+		let Some(subnode) = teams::parent_thread(access, origin).await? else {
 			return Ok(None);
 		};
-		let Some(root) = teams::parent_card(access, card).await? else {
+		let Some(root) = teams::parent_thread(access, subnode).await? else {
 			return Ok(None);
 		};
 		let state = read(&mut **access.tx, root).await?;
-		let scheduled = state.cards.iter().any(|(id, candidate)| {
-			*candidate == card && setup_observation(&state.plan.entries[id]).is_some()
+		let scheduled = state.subnodes.iter().any(|(id, candidate)| {
+			*candidate == subnode && setup_observation(&state.plan.entries[id]).is_some()
 		});
-		if !scheduled || !teams::lock_open_root(access, root).await? {
+		if !scheduled || !teams::root_is_open(access, root).await? {
 			return Ok(None);
 		}
 		Ok(Some(Self {
 			root,
-			card,
+			subnode,
 			creator,
 		}))
 	}
@@ -2103,13 +2045,17 @@ impl DutySetup {
 		trigger: Uuid,
 	) -> Result<()> {
 		let state = read(&mut **access.tx, self.root).await?;
-		let Some((id, _)) = state.cards.iter().find(|(_, card)| **card == self.card) else {
+		let Some((id, _)) = state
+			.subnodes
+			.iter()
+			.find(|(_, subnode)| **subnode == self.subnode)
+		else {
 			return Ok(());
 		};
 		let Some(setup) = setup_observation(&state.plan.entries[id]) else {
 			return Ok(());
 		};
-		let team = read_team(&mut **access.tx, self.card).await?;
+		let team = read_team(&mut **access.tx, self.subnode).await?;
 		if !team
 			.runtime
 			.members
@@ -2155,7 +2101,7 @@ impl DutySetup {
 		};
 		register_observation(
 			access,
-			setup_wait_id(self.card),
+			setup_wait_id(self.subnode),
 			self.root,
 			task.id,
 			run,
@@ -2201,8 +2147,8 @@ pub(super) async fn observe(
 		let state = read(&mut **access.tx, run.thread_id).await?;
 		let creator = duty.created_by_run_id.ok_or(Error::Forbidden)?;
 		let mut owned = false;
-		for card in state.cards.values() {
-			let team = read_team(&mut **access.tx, *card).await?;
+		for subnode in state.subnodes.values() {
+			let team = read_team(&mut **access.tx, *subnode).await?;
 			if team
 				.runtime
 				.members
@@ -2230,7 +2176,7 @@ pub(super) async fn observe(
 	}
 	let id = Uuid::new_v5(&run.id, format!("task-plan-observe:{key}").as_bytes());
 	register_observation(access, id, run.thread_id, run.task_id, run.id, input).await?;
-	let state = refreshed(&mut **access.tx, run.thread_id).await?;
+	let state = read(&mut **access.tx, run.thread_id).await?;
 	let team_tasks = active_team_tasks(&mut **access.tx, &state).await?;
 	let now = chrono::Utc::now();
 	let activity = task_activities(&mut **access.tx, &state, now).await?;

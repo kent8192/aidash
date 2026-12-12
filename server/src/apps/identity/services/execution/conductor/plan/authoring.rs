@@ -68,7 +68,7 @@ pub(crate) async fn request(
 		return Ok(false);
 	}
 	let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
-	if !owner && visible_cards(access, &state.cards).await?.len() != state.cards.len() {
+	if !owner && visible_cards(access, &state.subnodes).await?.len() != state.subnodes.len() {
 		return Err(Error::Forbidden);
 	}
 	let (run, task) = channels::root_execution_in(access, thread)
@@ -76,7 +76,7 @@ pub(crate) async fn request(
 		.ok_or_else(|| Error::Conflict(ENDED.into()))?;
 	use aidash_domain::tool::conductor;
 	if run.agent_id == conductor::ID
-		&& run.agent_version != conductor::VERSION
+		&& !conductor::uses_playbooks(&run.agent_version)
 		&& conductor::supports_version(&run.agent_version)
 	{
 		return Err(Error::Conflict(format!(
@@ -88,7 +88,7 @@ pub(crate) async fn request(
 		return Err(Error::Conflict(ENDED.into()));
 	}
 	if run.agent_id != conductor::ID
-		|| run.agent_version != conductor::VERSION
+		|| !conductor::uses_playbooks(&run.agent_version)
 		|| !run.is_local(f.config.deployment.as_str())
 	{
 		return Err(Error::Conflict(
@@ -146,11 +146,12 @@ pub(crate) async fn request(
 	);
 	work_queues::deliver_notice_in(
 		&f.store,
-		&mut access.tx,
+		&mut **access.tx,
 		thread,
 		run.id,
 		&notice,
 		notice_key.clone(),
+		None,
 	)
 	.await?;
 	let notice_seq = native::query_scalar(
@@ -182,7 +183,7 @@ pub(crate) async fn complete(
 	run: &Run,
 	input: Value,
 ) -> Result<Value> {
-	if run.agent_version != aidash_domain::tool::conductor::VERSION
+	if !aidash_domain::tool::conductor::uses_playbooks(&run.agent_version)
 		|| !run.is_local(f.config.deployment.as_str())
 	{
 		return Err(Error::Forbidden);
@@ -237,7 +238,9 @@ pub(crate) async fn complete(
 			.await?;
 		let owner = requester.thread(run.thread_id).await?.attributes["owner"]
 			== requester.identity.subject;
-		if !owner && visible_cards(&mut requester, &state.cards).await?.len() != state.cards.len() {
+		if !owner
+			&& visible_cards(&mut requester, &state.subnodes).await?.len() != state.subnodes.len()
+		{
 			return Err(Error::Forbidden);
 		}
 		let mut scope = TenantRegistration {

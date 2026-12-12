@@ -426,7 +426,7 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 	)
 	.fetch_one(&mut **lease.tx())
 	.await?;
-	let binding = bindings::load(&mut **lease.tx(), &metadata)
+	let binding = bindings::load(lease.tx(), &metadata)
 		.await?
 		.ok_or(Error::Forbidden)?;
 	let policy =
@@ -761,9 +761,8 @@ async fn check_retained_bank(
 	let shared = source.thread == bound.thread
 		|| super::sharing::can_read_published_node(lease, source, &bound.home, &bound.tenant)
 			.await?
-		|| super::sharing::get(&mut **lease.tx(), &source.tenant)
-			.await?
-			.0 == aidash_domain::memory::SharingScope::TenantAgent;
+		|| super::sharing::for_lease(lease, &source.tenant).await?.0
+			== aidash_domain::memory::SharingScope::TenantAgent;
 	if !shared {
 		return Err(Error::Forbidden);
 	}
@@ -892,7 +891,7 @@ async fn own_invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Fa
 	{
 		Ok(None)
 	} else {
-		bindings::load(&mut **lease.tx(), &run).await
+		bindings::load(lease.tx(), &run).await
 	} {
 		Ok(binding) => binding,
 		Err(error) => return binding_change(error),

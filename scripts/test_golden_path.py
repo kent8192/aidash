@@ -9,6 +9,40 @@ from unittest.mock import call, patch
 import golden_path
 
 
+class ResearchCrashFixtureTests(unittest.TestCase):
+    def test_delegates_actix_only_after_both_sibling_tasks_complete(self):
+        fixture = golden_path.Fixture("home", "peer")
+        tasks = [
+            {"id": topic.lower(), "title": topic, "status": "OPEN", "parent_id": "root"}
+            for topic in ("Axum", "Actix", "Rocket")
+        ]
+        context = {
+            "identity": {"agent_id": "coordinator"},
+            "task": {"id": "root", "title": "Research"},
+            "thread": {"tasks": tasks, "messages": []},
+        }
+        history = [{"call": {"name": "agent_discover"}, "result": {}}]
+        history.extend({"call": {"name": "task_create"}, "result": task} for task in tasks)
+
+        def calls():
+            with patch.object(golden_path, "native_run_context", return_value=(context, history)):
+                return [
+                    (item["name"], item["input"])
+                    for item in fixture.infer({"model": "fixture", "system": ""})["content"]
+                    if item["type"] == "tool_use"
+                ]
+
+        initial = calls()
+        self.assertEqual([(name, args["task_id"]) for name, args in initial],
+                         [("task_delegate", "axum"), ("task_delegate", "rocket")])
+        history.extend({"call": {"name": name, "arguments": args}, "result": {}} for name, args in initial)
+        tasks[0]["status"] = "COMPLETED"
+        self.assertEqual(calls(), [("task_wait", {"seconds": 2})])
+        tasks[2]["status"] = "COMPLETED"
+        [(name, args)] = calls()
+        self.assertEqual((name, args["task_id"], args["node_id"]), ("task_delegate", "actix", "peer"))
+
+
 class ReconciliationTests(unittest.TestCase):
     def test_waits_for_the_exact_run_and_answers_with_its_external_receipt(self):
         base = "http://receiver.invalid"

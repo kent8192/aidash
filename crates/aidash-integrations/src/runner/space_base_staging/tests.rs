@@ -11,14 +11,6 @@ use axum::{
 use sha2::{Digest as _, Sha256};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-struct Key;
-impl Credentials for Key {
-	fn resolve(&self, reference: &str) -> Result<String> {
-		assert_eq!(reference, "RUNNER_KEY");
-		Ok("token".into())
-	}
-}
-
 #[derive(Default)]
 struct Blob {
 	data: Vec<u8>,
@@ -48,7 +40,7 @@ async fn head_blob(
 	Path((_, digest)): Path<(String, String)>,
 	headers: HeaderMap,
 ) -> Response {
-	assert_eq!(headers["authorization"], "Bearer token");
+	assert!(!headers.contains_key("authorization"));
 	assert_eq!(headers["tus-resumable"], "1.0.0");
 	let blobs = runner.blobs.lock().unwrap();
 	let mut response = StatusCode::OK.into_response();
@@ -81,7 +73,7 @@ async fn patch_blob(
 	headers: HeaderMap,
 	body: Bytes,
 ) -> Response {
-	assert_eq!(headers["authorization"], "Bearer token");
+	assert!(!headers.contains_key("authorization"));
 	assert_eq!(headers["tus-resumable"], "1.0.0");
 	assert_eq!(headers["content-type"], "application/offset+octet-stream");
 	if runner.failing.load(Ordering::SeqCst) {
@@ -162,6 +154,7 @@ impl TaskPodDirectory for Leases {
 }
 
 struct Rig {
+	_tls: crate::runner::fixture::Fixture,
 	runner: Arc<Runner>,
 	leases: Arc<Leases>,
 	target: Target,
@@ -220,13 +213,13 @@ async fn rig() -> Rig {
 			.await
 			.unwrap();
 	let leases = Arc::new(Leases::default());
+	let tls = crate::runner::fixture::Fixture::new(&endpoint).await;
 	Rig {
 		runner,
 		leases: leases.clone(),
 		target: Target {
-			endpoint,
-			credential_env: "RUNNER_KEY".into(),
-			credentials: Arc::new(Key),
+			endpoint: tls.endpoint.clone(),
+			tls: tls.tls(),
 			tenant: "acme".into(),
 			space: Uuid::from_u128(1),
 			blobs,
@@ -238,6 +231,7 @@ async fn rig() -> Rig {
 		}],
 		files,
 		_server: server,
+		_tls: tls,
 	}
 }
 

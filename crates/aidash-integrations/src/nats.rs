@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct NatsBus {
+	_lifetime: connection::Lifetime,
 	pub context: jetstream::Context,
 	pub stream_name: String,
 	pub subject: String,
@@ -24,11 +25,8 @@ pub struct NatsBus {
 }
 impl NatsBus {
 	pub async fn connect(url: &str, node_id: &str) -> Result<Self> {
-		let (address, options) = connection::options(url, async_nats::ConnectOptions::new())?;
-		let client = options
-			.connect(address)
-			.await
-			.map_err(|e| Error::upstream(Service::Nats, "use NATS", e.to_string()))?;
+		let client = connection::connect(url).await?;
+		let lifetime = connection::Lifetime::retire(client.clone());
 		let context = jetstream::new(client);
 		let suffix = node_id
 			.strip_prefix("aidash://")
@@ -46,6 +44,7 @@ impl NatsBus {
 			.await
 			.map_err(|e| Error::upstream(Service::Nats, "use NATS", e.to_string()))?;
 		Ok(Self {
+			_lifetime: lifetime,
 			context,
 			stream_name,
 			subject,

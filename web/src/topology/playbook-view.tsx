@@ -81,6 +81,9 @@ function SeatReading({
           }
           value={seat.ref}
         />
+        {seat.kind === "node" && seat.agent && (
+          <Field label={t("topNodeAgent")} value={seat.agent} />
+        )}
         <Field label={t("playbookSeatDescription")} value={seat.description} />
         <Field label={t("topWhy")} value={seat.why} />
         <Field label={t("playbookInstruction")} value={seat.instruction} />

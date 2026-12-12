@@ -148,7 +148,7 @@ async fn admit_streaming_agent(
 	token: &str,
 	mut policy: Value,
 ) {
-	let deployment_administrator = &f.config.api_token;
+	let deployment_administrator = &common::administrator_token(&f.store.pool).await;
 	let subject = qualified_agent(
 		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
 		"research",

@@ -80,24 +80,38 @@ const MEASURED_MEDIA_BYTES: u64 = aidash_application::capabilities::multipart::P
 pub(crate) async fn from_upload(
 	store: &Store,
 	lease: &mut Lease,
+	mut source: Option<&mut crate::authorization::access::Access>,
 	thread: Uuid,
 	input: super::ChannelAttachmentFromUpload,
 ) -> Result<ChannelAttachment> {
+	use crate::apps::uploads::service as uploads;
+	use crate::apps::workspaces::repositories::channels::lock_attachment_key;
 	use aidash_application::threads::channels::{
 		AttachmentUpload, MediaMeasurements, replayed, upload_stored,
 	};
 	crate::apps::workspaces::repositories::conducted::require_open(lease.tx(), thread).await?;
-	let file =
-		crate::apps::uploads::service::uploaded(store, lease.access_mut(), input.upload_id).await?;
+	let owner = source.as_deref_mut().unwrap_or_else(|| lease.access_mut());
+	let mut file = uploads::uploaded(store, owner, input.upload_id).await?;
 	let claim = serde_json::json!({"thread_id": thread});
+	let principal = lease.principal();
 	if let Some(previous) = &file.claim {
-		if *previous != claim {
+		if previous["thread_id"] != claim["thread_id"] {
 			return Err(crate::Error::Conflict("UPLOAD_CLAIMED".into()));
 		}
-		let mut scope = crate::bootstrap::channel_scope(store, lease);
-		return replayed(&mut scope, thread, file.id)
-			.await
-			.map_err(Into::into);
+		if *previous == claim || lock_attachment_key(lease, thread, &principal, file.id).await? {
+			let mut scope = crate::bootstrap::channel_scope(store, lease);
+			return replayed(&mut scope, thread, file.id)
+				.await
+				.map_err(Into::into);
+		}
+		// The home commit survived but the Node commit did not. Only the
+		// original owner and Thread may resume from this verified digest.
+		file.digest = previous["cell_blob"]
+			.as_str()
+			.ok_or_else(|| crate::Error::Conflict("UPLOAD_CLAIMED".into()))?
+			.to_owned();
+	} else if source.is_some() && lock_attachment_key(lease, thread, &principal, file.id).await? {
+		return Err(crate::Error::Conflict("attachment key already used".into()));
 	}
 	let decodable = file.media_type.starts_with("image/") || file.media_type.starts_with("audio/");
 	let measured = if decodable && file.size <= MEASURED_MEDIA_BYTES {
@@ -107,14 +121,24 @@ pub(crate) async fn from_upload(
 	} else {
 		aidash_integrations::media::Measurements::default()
 	};
-	let (object_id, digest) = crate::apps::uploads::service::adopt(
-		store,
-		lease.access_mut(),
-		file.id,
-		"thread_attachment",
-		&claim,
-	)
-	.await?;
+	let (object_id, digest) = if source.is_some() || file.claim.is_some() {
+		if let Some(home) = source
+			&& file.claim.is_none()
+		{
+			uploads::claim_attachment(home, &file, thread).await?;
+		}
+		let id = uploads::receive_attachment(store, lease.access_mut(), &file).await?;
+		(id, file.digest.clone())
+	} else {
+		uploads::adopt(
+			store,
+			lease.access_mut(),
+			file.id,
+			"thread_attachment",
+			&claim,
+		)
+		.await?
+	};
 	let mut scope = crate::bootstrap::channel_scope(store, lease);
 	upload_stored(
 		&mut scope,

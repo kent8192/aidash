@@ -854,18 +854,40 @@ pub(crate) async fn memory_file(
 		select("drive_versions", &grant.tenant)
 			.and_where(col("drive_id").eq(Expr::value(drive.id)))
 			.and_where(col("version").eq(Expr::value(number)))
-			.lock(LockType::KeyShare)
 			.to_owned()
 	};
-	let selected = rows::<MemoryFileOrigin>(access.tx.as_mut(), &version(proof.version))
+	let selected_query = crate::database::gateway_locks::select(
+		&mut access.tx,
+		version(proof.version),
+		LockType::KeyShare,
+		"public.aidash_lock_drive_version(?, ?)",
+		vec![
+			Expr::value(drive.id).into(),
+			Expr::value(proof.version).into(),
+		],
+	)
+	.await?;
+	let selected = rows::<MemoryFileOrigin>(access.tx.as_mut(), &selected_query)
 		.await?
 		.pop()
 		.ok_or_else(gone)?;
 	let mut query = snapshot(&drive, &grant.tenant, proof.version)?;
 	query
 		.and_where(col("id").eq(Expr::value(proof.entry_id)))
-		.and_where(col("digest").eq(Expr::value(proof.digest.as_str())))
-		.lock(LockType::Share);
+		.and_where(col("digest").eq(Expr::value(proof.digest.as_str())));
+	let query = crate::database::gateway_locks::select(
+		&mut access.tx,
+		query,
+		LockType::Share,
+		"public.aidash_lock_drive_entry(?, ?, ?, ?)",
+		vec![
+			Expr::value(drive.id).into(),
+			Expr::value(proof.version).into(),
+			Expr::value(proof.entry_id).into(),
+			Expr::value(proof.digest.as_str()).into(),
+		],
+	)
+	.await?;
 	let entry = rows::<Entry>(access.tx.as_mut(), &query)
 		.await?
 		.pop()
@@ -891,10 +913,20 @@ pub(crate) async fn memory_file(
 	let origin = if entry.file.added_in_version == proof.version {
 		selected
 	} else {
-		rows::<MemoryFileOrigin>(access.tx.as_mut(), &version(entry.file.added_in_version))
-			.await?
-			.pop()
-			.ok_or_else(gone)?
+		{
+			let added = entry.file.added_in_version;
+			let selected = crate::database::gateway_locks::select(
+				&mut access.tx,
+				version(added),
+				LockType::KeyShare,
+				"public.aidash_lock_drive_version(?, ?)",
+				vec![Expr::value(drive.id).into(), Expr::value(added).into()],
+			)
+			.await?;
+			rows::<MemoryFileOrigin>(access.tx.as_mut(), &selected).await
+		}?
+		.pop()
+		.ok_or_else(gone)?
 	};
 	if let Some(run) = origin.run_id
 		&& !Box::pin(access.run_reads_visible(run)).await?

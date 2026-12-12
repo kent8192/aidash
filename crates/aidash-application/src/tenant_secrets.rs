@@ -332,7 +332,8 @@ pub struct Service {
 	/// Routes calls through the Tenant Secret broker on Cloud and Dedicated.
 	/// `None` on self-hosted, where [`Service::reader`] reads instead.
 	pub calls: Option<Arc<dyn SecretCalls>>,
-	pub fingerprint_key: SecretString,
+	/// Provisioning a value computes its fingerprint. A broker-only gateway resolves existing pins.
+	pub fingerprint_key: Option<SecretString>,
 	pub max_per_tenant: usize,
 }
 
@@ -476,12 +477,12 @@ pub fn admit(name: &str, endpoint: &str, hosts: Option<&[String]>) -> Result<()>
 }
 
 impl Service {
-	fn fingerprint(&self, tenant: &str, value: &SecretString) -> (String, String) {
+	fn fingerprint(&self, tenant: &str, value: &SecretString) -> Result<(String, String)> {
+		let key = self.fingerprint_key.as_ref().ok_or(Error::Forbidden)?;
 		// Independent Tenant keys, and a domain separator of their own, so a
 		// Tenant Secret never shares a Fingerprint with Key Material.
-		let mut tenant_key =
-			Hmac::<Sha256>::new_from_slice(self.fingerprint_key.expose_secret().as_bytes())
-				.expect("HMAC accepts arbitrary keys");
+		let mut tenant_key = Hmac::<Sha256>::new_from_slice(key.expose_secret().as_bytes())
+			.expect("HMAC accepts arbitrary keys");
 		tenant_key.update(b"aidash-tenant-secret-fingerprint-v1\0");
 		tenant_key.update(tenant.as_bytes());
 		let tenant_key = tenant_key.finalize().into_bytes();
@@ -499,7 +500,7 @@ impl Service {
 			.into_iter()
 			.rev()
 			.collect();
-		(fingerprint, last4)
+		Ok((fingerprint, last4))
 	}
 
 	pub async fn list(&self, tenant: &str) -> Result<Vec<Metadata>> {
@@ -710,12 +711,12 @@ impl Service {
 				if let Some(value) = &input.value {
 					// A sealed Store also records the hosts, so a new value sent
 					// without hosts keeps the current ones.
+					let (fingerprint, last4) = self.fingerprint(tenant, value)?;
 					let sealed_hosts = hosts.as_deref().unwrap_or(&row.hosts);
 					let version = self
 						.store
 						.add_secret_version(tenant, &row.secret_resource, sealed_hosts, value)
 						.await?;
-					let (fingerprint, last4) = self.fingerprint(tenant, value);
 					row.pinned_version = Some(version.clone());
 					row.fingerprint = fingerprint;
 					row.last4 = last4;
@@ -768,7 +769,7 @@ impl Service {
 			hosts,
 		} = input;
 		let id = Uuid::now_v7();
-		let (fingerprint, last4) = self.fingerprint(tenant, &value);
+		let (fingerprint, last4) = self.fingerprint(tenant, &value)?;
 		let now = Utc::now();
 		let mut row = TenantSecret {
 			id,

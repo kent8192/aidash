@@ -101,3 +101,5 @@ pub mod transactions;
 pub mod activation;
 
 pub mod egress;
+
+pub mod workload;

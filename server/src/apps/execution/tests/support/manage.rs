@@ -2,8 +2,10 @@
 // rstest injects each fixture as its own argument, and the attribute does not
 // reach the function the #[fixture] macro generates.
 #![allow(clippy::too_many_arguments)]
-use crate::deployment::deployment_command;
-use crate::native_database::{DatabaseFixture, database};
+#[path = "administrator.rs"]
+mod administrator;
+use crate::deployment::{authority::certificate_directory, deployment_command};
+use crate::native_database::{DatabaseFixture, database, with_login};
 use crate::otlp::OtlpReceiver;
 use reinhardt::test::APIClient;
 use reinhardt::test::fixtures::{api_client_from_url, http_client, temp_dir};
@@ -92,7 +94,12 @@ async fn native_process(
 	let probe_address = management_addresses.listeners[if worker { 0 } else { 1 }]
 		.local_addr()
 		.unwrap();
-	let mut command = deployment_command(&database.url, temp_dir.path());
+	let database_url = if worker {
+		with_login(&database.url, "aidash_worker")
+	} else {
+		database.url.clone()
+	};
+	let mut command = deployment_command(&database_url, temp_dir.path());
 	command.env("REINHARDT_ENV", profile);
 	if profile == "oidc" {
 		command.envs([
@@ -105,7 +112,10 @@ async fn native_process(
 	let log = File::create(temp_dir.path().join("manage.log")).unwrap();
 	drop(management_addresses);
 	if worker {
-		command.args(["runworker", &address.to_string()]);
+		command.args(["runworker", &address.to_string()]).env(
+			"AIDASH_WORKLOAD_DIR",
+			certificate_directory(&database_url).unwrap(),
+		);
 	} else if standalone {
 		command
 			.arg("server")
@@ -166,14 +176,22 @@ async fn native_process(
 		"native manage process did not become ready: {}",
 		fixture.log()
 	);
-	fixture
-		.client
-		.set_header(
-			"Authorization",
-			"Bearer native-command-test-deployment-administrator",
-		)
-		.await
-		.unwrap();
+	if !worker {
+		let issuer = if profile == "oidc" {
+			"https://identity.example"
+		} else {
+			"https://accounts.google.com"
+		};
+		let pool = fixture.database.pool().await;
+		let token = administrator::administrator_token_for_issuer(&pool, issuer).await;
+		pool.close().await;
+		fixture
+			.client
+			.set_header("Authorization", &format!("Bearer {token}"))
+			.await
+			.unwrap();
+	}
+
 	fixture
 }
 

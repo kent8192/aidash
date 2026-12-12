@@ -291,9 +291,10 @@ async fn system_seed_is_discoverable_idempotent_and_rejects_owner_mutation(
 		"provider.openrouter.experimental__search_models".into(),
 		"1.0.0".into(),
 	));
-	// The old discovery schema is available to pinned Bindings on upgraded
-	// installations. Startup does not install it into a new Registry.
-	expected.remove(&("aidash.agent_discover".into(), "1.1.0".into()));
+	// Historical Conductors can pin these versions even on fresh installations.
+	for version in ["1.1.0", "1.2.0", "1.3.0"] {
+		assert!(expected.contains(&("aidash.agent_discover".into(), version.into())));
+	}
 	let listed = listed
 		.into_iter()
 		.map(|entry| (entry.id, entry.version))

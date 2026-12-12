@@ -4,8 +4,7 @@
 //! API. Item requests are answered by content (`respond_with`), because
 //! concurrent items reach the provider in no fixed order. The server's 5 s
 //! evaluation loop is run on demand through the `testing` seam, and the 30 s /
-//! 60 s windows are moved by backdating the rows that hold them, never by
-//! sleeping.
+//! 60 s windows use an explicit evaluation time.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use super::*;
 use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
@@ -186,32 +185,19 @@ async fn text(s: &Scenario, sql: &str) -> Option<String> {
 	found
 }
 
-/// Set a field of the queue's runtime under `threads.topology`, from a SQL
-/// expression: `queue_set(s, "state,scaler,round_started_at", "to_jsonb(now() - interval '61 s')")`.
-async fn queue_set(s: &Scenario, path: &str, value: &str) {
-	exec(
-		s,
-		&format!(
-			"UPDATE threads SET topology = jsonb_set(topology, '{{runtime,queues,{QUEUE},{path}}}', {value}) WHERE id = '{}'",
-			s.thread
-		),
-	)
-	.await;
+async fn folded_queue(s: &Scenario) -> aidash_domain::topology::journal::Queue {
+	let raw = text(s, &format!("SELECT jsonb_agg(event ORDER BY sequence)::text FROM subnode_journal_events WHERE subnode = '{}'", s.thread)).await.unwrap();
+	let events: Vec<aidash_domain::topology::journal::Event> = serde_json::from_str(&raw).unwrap();
+	aidash_domain::topology::journal::fold(&events)
+		.unwrap()
+		.queues
+		.remove(QUEUE)
+		.unwrap()
 }
 
 async fn scaler(s: &Scenario) -> Value {
-	let raw = text(
-		s,
-		&format!(
-			"SELECT (topology->'runtime'->'queues'->'{QUEUE}'->'state'->'scaler')::text FROM threads WHERE id = '{}'",
-			s.thread
-		),
-	)
-	.await
-	.expect("the queue's scaler is stored");
-	serde_json::from_str(&raw).unwrap()
+	json!(folded_queue(s).await.state.scaler)
 }
-
 /// Accepted model responses of every Work Queue item Task tree, throttles excluded.
 async fn responses(s: &Scenario) -> i64 {
 	count(
@@ -246,19 +232,33 @@ fn worker(s: &Scenario) -> Harness {
 /// would look due for over 10 s without a worker (#1403 decision 8). Their
 /// `updated_at` is refreshed first; `evaluate_without_refresh` leaves it alone.
 async fn evaluate(s: &Scenario) {
+	evaluate_at(s, Utc::now()).await;
+}
+
+async fn evaluate_at(s: &Scenario, now: chrono::DateTime<Utc>) {
 	exec(
 		s,
-		"UPDATE task_executions r SET updated_at = now() FROM tasks t
-		 WHERE t.id = r.task_id AND t.tenant = r.tenant
-		   AND t.work_queue_item_task_id IS NOT NULL
-		   AND r.phase IN ('READY', 'THINKING', 'TOOL_CALL')",
+		&format!(
+			"UPDATE task_executions r SET updated_at = '{now}' FROM tasks t
+		 WHERE t.id = r.task_id AND t.tenant = r.tenant AND t.work_queue_item_task_id IS NOT NULL
+		   AND r.phase IN ('READY', 'THINKING', 'TOOL_CALL')"
+		),
 	)
 	.await;
-	evaluate_without_refresh(s).await;
+	work_queue_evaluation_pass(&s.runtime, now).await.unwrap();
 }
 
 async fn evaluate_without_refresh(s: &Scenario) {
-	work_queue_evaluation_pass(&s.runtime).await.unwrap();
+	work_queue_evaluation_pass(&s.runtime, Utc::now())
+		.await
+		.unwrap();
+}
+
+async fn quiet_minute(s: &Scenario) {
+	let start = Utc::now();
+	for tick in 1..=13 {
+		evaluate_at(s, start + Span::seconds(tick * 5)).await;
+	}
 }
 
 async fn queue(s: &Scenario) -> Value {
@@ -493,12 +493,6 @@ async fn a_person_limit_lowers_the_start_and_an_edit_applies_from_the_next_slot(
 	let q = queue(&s).await;
 	assert!(q["max_concurrency"].is_null(), "{q}");
 	assert_eq!(n(&q, "current_concurrency"), 1, "{q}");
-	queue_set(
-		&s,
-		"last_evaluated_at",
-		"to_jsonb(now() - interval '50 seconds')",
-	)
-	.await;
 	evaluate(&s).await;
 	let q = queue(&s).await;
 	assert_eq!(
@@ -519,6 +513,7 @@ async fn slow_start_doubles_once_per_evaluation_after_a_full_round_of_responses(
 	fixture: common::ApplicationFixture,
 ) {
 	let (s, _) = open_queue(&fixture, 16, None).await;
+	let mut now = folded_queue(&s).await.last_evaluated_at.unwrap();
 	let mut completed = 0;
 	let grown = loop {
 		completed += 1;
@@ -528,6 +523,8 @@ async fn slow_start_doubles_once_per_evaluation_after_a_full_round_of_responses(
 		// Replay the normal evaluation cadence around each real response.
 		// Between passes, a loaded CI host can spend more than the permitted
 		// gap driving one item even though the production loop runs separately.
+		now += Span::seconds(5);
+		let finished_at = now - Span::seconds(1);
 		exec(
 			&s,
 			&format!(
@@ -537,22 +534,14 @@ async fn slow_start_doubles_once_per_evaluation_after_a_full_round_of_responses(
 				   JOIN tasks t ON t.id = r.task_id AND t.tenant = r.tenant
 				   WHERE t.work_queue_item_task_id IS NOT NULL
 				     AND a.outcome = 'accepted' AND a.throttle_status IS NULL
-				   ORDER BY a.finished_at DESC LIMIT 1
-				 ), refreshed AS (
-				   UPDATE inference_attempts SET finished_at = now()
-				   WHERE id IN (SELECT id FROM latest)
+				   ORDER BY a.started_at DESC LIMIT 1
 				 )
-				 UPDATE threads SET topology = jsonb_set(
-				   jsonb_set(topology, '{{runtime,queues,{QUEUE},last_evaluated_at}}',
-				     to_jsonb(now() - interval '1 microsecond'), true),
-				   '{{runtime,queues,{QUEUE},state,scaler,round_started_at}}',
-				   to_jsonb(now() - interval '5 seconds'), true)
-				 WHERE id = '{}'",
-				s.thread,
+				 UPDATE inference_attempts SET finished_at = '{finished_at}'
+				 WHERE id IN (SELECT id FROM latest)",
 			),
 		)
 		.await;
-		evaluate(&s).await;
+		evaluate_at(&s, now).await;
 		let q = queue(&s).await;
 		let limit = n(&q, "current_concurrency");
 		// A round is `current_limit` responses; not before.
@@ -570,7 +559,7 @@ async fn slow_start_doubles_once_per_evaluation_after_a_full_round_of_responses(
 	assert_eq!(n(&grown, "total"), 16);
 	// Once per evaluation, however many responses: an immediate second pass
 	// has no new round and does not double again.
-	evaluate(&s).await;
+	evaluate_at(&s, now).await;
 	let q = queue(&s).await;
 	assert_eq!(n(&q, "current_concurrency"), 8, "{q}");
 	let scaler = scaler(&s).await;
@@ -585,12 +574,6 @@ async fn a_person_limit_is_a_ceiling_for_growth_and_dispatch(
 	fixture: common::ApplicationFixture,
 ) {
 	let (s, _) = open_queue(&fixture, 10, Some(3)).await;
-	queue_set(
-		&s,
-		"last_evaluated_at",
-		"to_jsonb(now() - interval '50 seconds')",
-	)
-	.await;
 	for done in 1..=5 {
 		let q = settled(&s, done).await;
 		assert!(n(&q, "running") <= 3, "{q}");
@@ -612,12 +595,6 @@ async fn an_unfilled_window_does_not_count_a_round(
 ) {
 	// Five items: after four settle, one runs in a window of four.
 	let (s, _) = open_queue(&fixture, 5, None).await;
-	queue_set(
-		&s,
-		"last_evaluated_at",
-		"to_jsonb(now() - interval '50 seconds')",
-	)
-	.await;
 	let q = settled(&s, 4).await;
 	assert_eq!(n(&q, "running"), 1, "{q}");
 	assert!(responses(&s).await >= 4, "enough responses for a round");
@@ -646,13 +623,7 @@ async fn a_full_window_with_no_responses_grows_after_a_quiet_minute(
 		(4, 4),
 		"{q}"
 	);
-	queue_set(
-		&s,
-		"state,scaler,round_started_at",
-		"to_jsonb(now() - interval '61 seconds')",
-	)
-	.await;
-	evaluate(&s).await;
+	quiet_minute(&s).await;
 	let q = queue(&s).await;
 	assert_eq!(
 		n(&q, "current_concurrency"),
@@ -780,12 +751,6 @@ async fn a_throttle_halves_the_queue_holds_dispatch_and_makes_the_item_wait_with
 		"UPDATE inference_attempts SET throttled_at = throttled_at - interval '400 seconds' WHERE throttle_status IS NOT NULL",
 	)
 	.await;
-	queue_set(
-		&s,
-		"state,scaler,dispatch_hold_until",
-		"to_jsonb(now() - interval '1 second')",
-	)
-	.await;
 	exec(
 		&s,
 		&format!(
@@ -794,7 +759,7 @@ async fn a_throttle_halves_the_queue_holds_dispatch_and_makes_the_item_wait_with
 		),
 	)
 	.await;
-	evaluate(&s).await;
+	evaluate_at(&s, Utc::now() + Span::seconds(301)).await;
 	let q = queue(&s).await;
 	assert_eq!(n(&q, "current_concurrency"), 2, "no second halving: {q}");
 	assert_eq!(
@@ -842,12 +807,6 @@ async fn a_503_without_retry_after_is_not_congestion(
 		"the 503 was served"
 	);
 	assert_eq!(throttle_rows(&s).await, 0, "a bare 503 is no Throttle");
-	queue_set(
-		&s,
-		"last_evaluated_at",
-		"to_jsonb(now() - interval '20 seconds')",
-	)
-	.await;
 	evaluate(&s).await;
 	let q = queue(&s).await;
 	assert_eq!(n(&q, "current_concurrency"), 4, "{q}");
@@ -925,32 +884,19 @@ async fn an_item_waiting_for_pod_capacity_halves_the_queue_and_stops_new_starts(
 	let q = queue(&s).await;
 	assert_eq!(n(&q, "current_concurrency"), 2, "capacity wait halves: {q}");
 	assert_eq!(n(&q, "running"), 4, "{q}");
-	let rt = text(
-		&s,
-		&format!(
-			"SELECT (topology->'runtime'->'queues'->'{QUEUE}'->>'capacity_waiting') FROM threads WHERE id = '{}'",
-			s.thread
-		),
-	)
-	.await;
-	assert_eq!(rt.as_deref(), Some("true"));
-	// A slow host must not let the 30 s holdoff end before the test is done.
-	queue_set(
-		&s,
-		"state,scaler,decrease_holdoff_until",
-		"to_jsonb(now() + interval '1 hour')",
-	)
-	.await;
+	let observation = folded_queue(&s).await;
+	assert!(observation.capacity_waiting);
+	let observed_at = observation.last_evaluated_at.unwrap();
 	// Siblings finish: with the limit at 2 a slot is free, but nothing new
 	// starts while an item waits for capacity (decision 12).
 	let q = settled(&s, 3).await;
 	assert_eq!((n(&q, "running"), n(&q, "pending")), (1, 8), "{q}");
-	evaluate(&s).await;
+	evaluate_at(&s, observed_at).await;
 	let q = queue(&s).await;
 	assert_eq!((n(&q, "running"), n(&q, "pending")), (1, 8), "{q}");
 	// Capacity comes back: the next pass dispatches again.
 	exec(&s, "DELETE FROM execution_task_capacity_waits").await;
-	evaluate(&s).await;
+	evaluate_at(&s, observed_at).await;
 	let q = queue(&s).await;
 	assert_eq!(
 		(n(&q, "running"), n(&q, "pending")),
@@ -1030,15 +976,11 @@ async fn an_item_run_due_for_ten_seconds_without_a_worker_halves_the_queue_once_
 	assert_eq!(n(&queue(&s).await, "current_concurrency"), 2);
 	// While the delay persists it halves again once the holdoff has passed,
 	// down to 1 and no further (B9, as decision 8 intends).
-	for expected in [1, 1] {
-		queue_set(
-			&s,
-			"state,scaler,decrease_holdoff_until",
-			"to_jsonb(now() - interval '1 second')",
-		)
-		.await;
-		evaluate_without_refresh(&s).await;
-		assert_eq!(n(&queue(&s).await, "current_concurrency"), expected);
+	for seconds in [31, 62] {
+		work_queue_evaluation_pass(&s.runtime, Utc::now() + Span::seconds(seconds))
+			.await
+			.unwrap();
+		assert_eq!(n(&queue(&s).await, "current_concurrency"), 1);
 	}
 }
 
@@ -1049,13 +991,7 @@ async fn an_item_run_due_for_ten_seconds_without_a_worker_halves_the_queue_once_
 /// at once, so no outcome depends on a later dispatch.
 async fn grow_to_eight(s: &Scenario) {
 	evaluate(s).await;
-	queue_set(
-		s,
-		"state,scaler,round_started_at",
-		"to_jsonb(now() - interval '61 seconds')",
-	)
-	.await;
-	evaluate(s).await;
+	quiet_minute(s).await;
 	let q = queue(s).await;
 	assert_eq!(n(&q, "current_concurrency"), 8, "{q}");
 }

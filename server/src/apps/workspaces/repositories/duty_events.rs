@@ -83,6 +83,7 @@ pub(crate) async fn insert_trigger(
 		.from_node(from_node)
 		.created_at(trigger.created_at)
 		.created_by(trigger.created_by.clone())
+		.webhook_secret_version(None)
 		.finish();
 	DutyTriggerRecord::objects()
 		.insert_with_executor(tx, &row)
@@ -107,23 +108,87 @@ pub(crate) async fn triggers(
 		.collect()
 }
 
-/// Deletes one trigger of `duty`; its bookings go with it. Whether it existed.
+pub(crate) async fn lock_webhook(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+	trigger: Uuid,
+) -> Result<Option<(DutyTrigger, Option<String>)>> {
+	DutyTriggerRecord::objects()
+		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyTriggerRecord::field_duty_id().eq(duty))
+		.filter(DutyTriggerRecord::field_id().eq(trigger))
+		.filter(DutyTriggerRecord::field_kind().eq("webhook"))
+		.select_for_update()
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map(|row| {
+			let version = row.webhook_secret_version.clone();
+			trigger_of(row).map(|trigger| (trigger, version))
+		})
+		.transpose()
+}
+
+pub(crate) async fn publish_webhook_version(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	trigger: Uuid,
+	version: &str,
+) -> Result<()> {
+	let (sql, values) = Query::update()
+		.table(Alias::new("duty_triggers"))
+		.value(Alias::new("webhook_secret_version"), version.to_owned())
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("id").eq(Expr::value(trigger)))
+		.build(PostgresQueryBuilder);
+	TransactionExecutor::execute(tx, &sql, convert_values(values))
+		.await
+		.map_err(framework)?;
+	Ok(())
+}
+
+/// All the Duty's triggers will cascade away with it. Account for the keys
+/// while the transaction still owns their published versions.
+pub(super) async fn delete_duty_secrets(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+) -> Result<()> {
+	let webhooks = DutyTriggerRecord::objects()
+		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyTriggerRecord::field_duty_id().eq(duty))
+		.filter(DutyTriggerRecord::field_kind().eq("webhook"))
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?;
+	for webhook in webhooks {
+		delete_webhook_secret(tx, &webhook).await?;
+	}
+	Ok(())
+}
+
+/// Deletes one trigger of `duty` and its bookings.
 pub(crate) async fn delete_trigger(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	duty: Uuid,
 	trigger: Uuid,
-) -> Result<bool> {
-	let rows = DutyTriggerRecord::objects()
+) -> Result<()> {
+	let row = DutyTriggerRecord::objects()
 		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
 		.filter(DutyTriggerRecord::field_duty_id().eq(duty))
 		.filter(DutyTriggerRecord::field_id().eq(trigger))
 		.select_for_update()
 		.all_with_executor(&mut *tx)
 		.await
-		.map_err(framework)?;
-	if rows.is_empty() {
-		return Ok(false);
+		.map_err(framework)?
+		.pop()
+		.ok_or_else(|| Error::NotFound("trigger not found".into()))?;
+	if row.kind == "webhook" {
+		delete_webhook_secret(tx, &row).await?;
 	}
 	native::query(
 		&Query::delete()
@@ -142,12 +207,15 @@ pub(crate) async fn delete_trigger(
 	)
 	.execute(&mut *tx)
 	.await?;
-	Ok(true)
+	Ok(())
 }
 
 /// The Tenant and Thread of a trigger named only by its id, as a webhook
 /// names it, read across Tenants.
-pub(crate) async fn locate(pool: &Pool, trigger: Uuid) -> Result<Option<(String, DutyTrigger)>> {
+pub(crate) async fn locate(
+	pool: &Pool,
+	trigger: Uuid,
+) -> Result<Option<(String, DutyTrigger, Option<String>)>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
 	let rows = DutyTriggerRecord::objects()
 		.filter(DutyTriggerRecord::field_id().eq(trigger))
@@ -158,7 +226,8 @@ pub(crate) async fn locate(pool: &Pool, trigger: Uuid) -> Result<Option<(String,
 		.next()
 		.map(|row| {
 			let tenant = row.tenant.clone();
-			trigger_of(row).map(|trigger| (tenant, trigger))
+			let version = row.webhook_secret_version.clone();
+			trigger_of(row).map(|trigger| (tenant, trigger, version))
 		})
 		.transpose()
 }
@@ -996,5 +1065,96 @@ pub(crate) async fn finish_plan_observations(pool: &Pool) -> Result<()> {
 		})
 		.await?;
 	}
+	Ok(())
+}
+
+const DELETIONS: &str = "duty_webhook_secret_deletions";
+
+/// Only managed webhooks publish a version. The worker deleting a Duty
+/// has no broker, so the server must recover that key after commit.
+async fn delete_webhook_secret(
+	tx: &mut dyn TransactionExecutor,
+	webhook: &DutyTriggerRecord,
+) -> Result<()> {
+	if webhook.webhook_secret_version.is_none() {
+		crate::apps::identity::repositories::secret_store::PostgresStore::delete_webhook(
+			tx, webhook.id,
+		)
+		.await?;
+		return Ok(());
+	}
+	let (sql, values) = Query::insert()
+		.into_table(Alias::new(DELETIONS))
+		.columns(["tenant", "id", "due_at"].map(Alias::new))
+		.values_panic([
+			IntoValue::into_value(webhook.tenant.clone()),
+			IntoValue::into_value(webhook.id),
+			IntoValue::into_value(Utc::now()),
+		])
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	Ok(())
+}
+
+pub(crate) struct WebhookDeletion {
+	pub tenant: String,
+	pub id: Uuid,
+}
+crate::native_record!(WebhookDeletion { tenant, id });
+
+/// A crash after the broker removes the resource is safe: deleting a missing
+/// resource succeeds. Lease a bounded batch without holding locks across I/O.
+pub(crate) async fn claim_deletions(
+	pool: &Pool,
+	now: DateTime<Utc>,
+) -> Result<Vec<WebhookDeletion>> {
+	// DutyTicks is a read-only discovery scope. Leasing a cleanup job
+	// requires a writable transaction across Tenants.
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::SecretStoreRecovery);
+	pool.atomic(&scope, async |tx| {
+		let jobs: Vec<WebhookDeletion> = native::query_as(
+			&Query::select()
+				.columns(["tenant", "id"].map(Alias::new))
+				.from(Alias::new(DELETIONS))
+				.and_where(Expr::col("due_at").lte(Expr::value(now)))
+				.order_by("due_at", Order::Asc)
+				.order_by("id", Order::Asc)
+				.limit(16)
+				.lock(LockType::Update)
+				.lock_behavior(LockBehavior::SkipLocked)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut *tx)
+		.await?;
+		for job in &jobs {
+			native::query(
+				&Query::update()
+					.table(Alias::new(DELETIONS))
+					.value_expr(
+						Alias::new("due_at"),
+						Expr::value(now + chrono::Duration::seconds(60)),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(job.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *tx)
+			.await?;
+		}
+		Ok(jobs)
+	})
+	.await
+}
+
+pub(crate) async fn finish_deletion(pool: &Pool, job: WebhookDeletion) -> Result<()> {
+	let scope = TenancyScope::tenant(&job.tenant)?;
+	native::query(
+		&Query::delete()
+			.from_table(Alias::new(DELETIONS))
+			.and_where(Expr::col("tenant").eq(job.tenant))
+			.and_where(Expr::col("id").eq(Expr::value(job.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(pool.in_scope(&scope))
+	.await?;
 	Ok(())
 }

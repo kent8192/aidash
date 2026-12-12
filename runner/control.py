@@ -9,8 +9,7 @@ import base64
 from datetime import datetime
 import fcntl
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import hmac
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -29,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from allocation_usage import AllocationJournal, FINALIZER
 from runner_journal import Rejected, identity, save, sync_directory
 import runner_log
+import workload_tls
 from runner_log import get_logger
 from execution_pod import (ExecutionPodController, ExecutionPodError, PodStartupWait, preview_ingress_from_legacy,
                            v2_network_policy, v2_preview_ingress, quantity_bytes)
@@ -194,9 +194,6 @@ class Runner(AllocationJournal):
             save(identity_path, str(uuid.uuid4()))
         self.instance = json.loads(identity_path.read_bytes())
         self.initialize_allocations(fresh_instance=fresh_instance)
-        self.token = os.environ[config["token_env"]]
-        if len(self.token) < 32:
-            raise ValueError("runner token must have at least 32 characters")
         # A Kubernetes namespace is an RFC 1123 label, which may be one character.
         if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", config["namespace"]):
             raise ValueError("invalid dedicated namespace")
@@ -453,6 +450,50 @@ class Runner(AllocationJournal):
         """Attach a bounded file stream to the fixed ACP helper."""
         return subprocess.run(self.command + arguments, stdin=source or subprocess.DEVNULL, stdout=destination or subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, env=self.environment, timeout=timeout, check=True)
+
+    def kube_stream(self, arguments, request, destination, relay, timeout=45):
+        """Run the fixed ACP helper with stdin kept open after the job line.
+
+        Every stdout line goes to `destination` except permission requests,
+        which go to `relay.request(frame)`. `relay.opened(send)` hands over the
+        function that writes one answer line to the helper's stdin, and
+        `relay.closed()` is called when the helper ends.
+        """
+        proc = subprocess.Popen(self.command + arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, env=self.environment)
+        stdin_lock = threading.Lock()
+
+        def send(line):
+            with stdin_lock:
+                proc.stdin.write(line + b'\n')
+                proc.stdin.flush()
+
+        watchdog = threading.Timer(timeout, proc.kill)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            relay.opened(send)
+            send(request)
+            for line in iter(lambda: proc.stdout.readline(8 * 1048576 + 1), b''):
+                frame = relay.frame(line)
+                if frame is None:
+                    destination.write(line)
+                else:
+                    relay.request(frame)
+            proc.wait()
+        finally:
+            watchdog.cancel()
+            relay.closed()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for stream in (proc.stdin, proc.stdout):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if proc.returncode:
+            raise subprocess.CalledProcessError(proc.returncode, arguments)
 
     def kube_json(self, arguments, data=None):
         return json.loads(self.kube(arguments, data).stdout)
@@ -1873,10 +1914,12 @@ class Runner(AllocationJournal):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def authorize(self):
+        workload_tls.authorize(self.connection, self.command, self.path)
+
     def handle_request(self):
         runner = self.server.runner
-        if not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + runner.token):
-            raise Rejected(401, "runner authentication required")
+        self.authorize()
         path = urlsplit(self.path).path
         if path == '/v3/external-agent-jobs' or path.startswith('/v3/external-agent-jobs/'):
             return self.external_agent_job(runner, path)
@@ -2035,7 +2078,7 @@ class Handler(BaseHTTPRequestHandler):
                 return jobs.input_chunk(operation, file_id, offset, data)
             if self.command == 'GET' and transfer_kind == 'artifacts':
                 return jobs.output_chunk(operation, file_id, offset)
-        match = re.fullmatch(r'/v3/external-agent-jobs/([0-9a-f-]{36})(/cancel|/ack|/auth|/auth/callback|/start)?', path)
+        match = re.fullmatch(r'/v3/external-agent-jobs/([0-9a-f-]{36})(/cancel|/ack|/auth|/auth/callback|/start|/permissions/[0-9A-Za-z_-]{1,64})?', path)
         if match:
             if self.command == 'GET' and match[2] is None:
                 return jobs.status(match[1])
@@ -2047,6 +2090,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise Rejected(413, 'External Agent callback request limit')
                 payload = json.loads(self.rfile.read(size))
                 return jobs.deliver_auth_callback(match[1], payload.get('callback_url'))
+            if self.command == 'POST' and match[2] and match[2].startswith('/permissions/'):
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= 4096:
+                    raise Rejected(413, 'External Agent permission answer limit')
+                payload = json.loads(self.rfile.read(size))
+                return jobs.answer_permission(match[1], match[2][len('/permissions/'):], payload.get('answer'))
             if self.command == 'POST' and match[2] == '/start':
                 return jobs.commit_inputs(match[1])
             if self.command == 'POST' and match[2] == '/cancel':
@@ -2180,8 +2229,7 @@ class Handler(BaseHTTPRequestHandler):
         # unread bytes are parsed as the next request (or reset the peer).
         unread = self.command == 'PATCH'
         try:
-            if not hmac.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + self.server.runner.token):
-                raise Rejected(401, 'runner authentication required')
+            self.authorize()
             match = re.fullmatch(r'/v3/spaces/([0-9A-Fa-f-]{36})/base/blobs/([0-9a-f]{64})', urlsplit(self.path).path)
             if match is None:
                 raise Rejected(404, 'runner route unavailable')
@@ -2278,7 +2326,8 @@ def main():
         profile = json.loads(Path(os.environ["AIDASH_CAPABILITY_PROFILE"]).read_bytes())
         config = dict(profile, **profile["runner"])
         runner = Runner(config)
-        server = ThreadingHTTPServer((config["listen_host"], config["listen_port"]), Handler)
+        server = workload_tls.WorkloadServer((config["listen_host"], config["listen_port"]), Handler,
+                                            os.environ.get("AIDASH_WORKLOAD_DIR", "/run/aidash/workload"))
         server.runner = runner
         server.serve_forever()
     except BaseException:

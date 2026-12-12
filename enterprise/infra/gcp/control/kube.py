@@ -64,6 +64,9 @@ RUNNER = "deployment/app-execution-runner"
 EDGE = "deployment/env-environment-edge"
 STATEFULSETS = ("statefulset/env-environment-postgres", "statefulset/env-environment-nats")
 ACTIVITY = "env-environment-activity"
+BOOTSTRAP_ISSUER = "app-bootstrap-issuer"
+DRAIN_SECONDS = 300
+OBSERVATION_SECONDS = 180
 MEMORY_SCHEDULES = ("app-aidash-memory-backup", "app-aidash-memory-prune")
 # Controller-owned desired admission state, read by every edge at start. Never
 # rendered by a chart, so a Helm upgrade cannot reset it.
@@ -100,7 +103,7 @@ GCIP_KEYS = {
     "providers", "password_sign_up", "auth_helper", "sign_in_domains", "mfa_mandatory",
     "session_absolute_seconds", "session_idle_seconds",
 }
-IDENTITY_TOKENS = ("database", "api", "runner", "observer", "owner", "server", "memory-recovery")
+IDENTITY_TOKENS = ("framework",)
 # Migrations log in as the owner of every table. Servers and workers log in as a
 # role that holds only DML, so row-level security binds it (#262). The bootstrap
 # superuser (the "database" token) only provisions these roles and extensions.
@@ -212,7 +215,12 @@ class Cluster:
         )
 
     def job_from_cron(self, namespace, cronjob, name):
-        self.kubectl("create", "job", name, f"--from=cronjob/{cronjob}", "--namespace", namespace)
+        spec = self.get("cronjob", cronjob, namespace)["spec"]["jobTemplate"]["spec"]
+        # The scheduled minute Job has a 55-second deadline. An on-demand Job
+        # also waits for scheduling, enrolment, drain and controller release.
+        spec["activeDeadlineSeconds"] = DRAIN_SECONDS + 3 * OBSERVATION_SECONDS
+        self.create({"apiVersion": "batch/v1", "kind": "Job",
+                     "metadata": {"name": name, "namespace": namespace}, "spec": spec})
 
     def upgrade(self, namespace, release, chart, values):
         path = self.directory / f"{namespace}-{release}.values.json"
@@ -297,7 +305,8 @@ def wait_until(predicate, message, seconds=300, interval=5):
 def live_pods(cluster, namespace, selector=None):
     return [
         pod for pod in cluster.items("pods", namespace, selector)
-        if pod.get("status", {}).get("phase") not in {"Succeeded", "Failed"}
+        if pod.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/component") != "bootstrap-issuer"
+        and pod.get("status", {}).get("phase") not in {"Succeeded", "Failed"}
     ]
 
 
@@ -358,13 +367,16 @@ def identity_tokens(cluster, namespace):
             name: secrets.token_hex(32) for name in IDENTITY_TOKENS
         }, environment=False))
         value = cluster.get("secret", "aidash-identity", namespace)
-    tokens = {key: base64.b64decode(data).decode() for key, data in value["data"].items()}
-    missing = [name for name in IDENTITY_TOKENS if name not in tokens]
-    if missing:
-        # An Environment created before a token existed gains it once; existing
-        # tokens are kept. The resourceVersion precondition makes a concurrent
-        # addition fail instead of being replaced.
-        tokens.update({name: secrets.token_hex(32) for name in missing})
+    data = value["data"]
+    if "framework" in data:
+        framework = base64.b64decode(data["framework"]).decode()
+    elif "api" in data:
+        legacy = base64.b64decode(data["api"]).decode()
+        framework = hashlib.sha256(f"aidash-framework:{legacy}".encode()).hexdigest()
+    else:
+        framework = secrets.token_hex(32)
+    tokens = {"framework": framework}
+    if set(data) != set(tokens):
         manifest = secret(namespace, "aidash-identity", tokens, environment=False)
         manifest["metadata"]["resourceVersion"] = value["metadata"]["resourceVersion"]
         cluster.apply(manifest)
@@ -723,19 +735,14 @@ def materialize(cluster, identity, project, output, runtime):
     if gcip is None and (not external.get("AIDASH_OIDC_CLIENT_ID") or not external.get("AIDASH_OIDC_CLIENT_SECRET")):
         raise Refused("Google OAuth client configuration is required")
     provider = provider_settings(output.get("provider_credentials"), external)
+    root = output.get("workload_root") or {}
+    if not root.get("kms_version") or not root.get("certificate_pem"):
+        raise Refused("Provision the Environment's Workload root certificate and immutable KMS key version before deploy")
+    cluster.apply({"apiVersion": "v1", "kind": "ConfigMap",
+                   "metadata": {"name": "app-workload-trust", "namespace": namespace},
+                   "data": {"ca.pem": root["certificate_pem"]}})
     tokens = identity_tokens(cluster, namespace)
-    server = f"postgres://{SERVER_ROLE}:{tokens['server']}@env-environment-postgres:5432/{DATABASE}"
-    # Only the migration Job receives the owner's login; servers never do.
-    owner = f"postgres://{OWNER_ROLE}:{tokens['owner']}@env-environment-postgres:5432/{DATABASE}"
-    # The observer never receives the application's administrative login.
-    observer = f"postgres://{OBSERVER_ROLE}:{tokens['observer']}@env-environment-postgres:5432/{DATABASE}"
-    values = dict(
-        external,
-        DATABASE_URL=server,
-        NATS_URL="nats://env-environment-nats:4222",
-        AIDASH_API_TOKEN=tokens["api"],
-        AIDASH_CORE_RUNNER_TOKEN=tokens["runner"],
-    )
+    values = dict(external, REINHARDT_SECRET_KEY=tokens["framework"])
     if identity != PRODUCTION:
         # Every non-production pod reads this Secret through `envFrom`, and the
         # migration Job copies the server template. Enabling it here reaches
@@ -748,16 +755,6 @@ def materialize(cluster, identity, project, output, runtime):
         values.update(AIDASH_OIDC_ISSUER="https://accounts.google.com", AIDASH_OIDC_PUBLIC_ORIGIN="https://" + output["hostname"])
     for manifest in (
         secret(namespace, "app-runtime", values),
-        secret(namespace, "app-migration", {"DATABASE_URL": owner}),
-        secret(namespace, "app-memory-recovery", {
-            "DATABASE_URL": f"postgres://{MEMORY_ROLE}:{tokens['memory-recovery']}@env-environment-postgres:5432/{DATABASE}",
-            # Native settings require a Node token and derive a framework key
-            # from it. This isolated value is never admitted by any server.
-            "AIDASH_API_TOKEN": hashlib.sha256(("aidash-memory-maintenance:" + tokens["memory-recovery"]).encode()).hexdigest(),
-        }),
-        secret(namespace, "app-runner", {"AIDASH_CORE_RUNNER_TOKEN": tokens["runner"]}),
-        secret(namespace, "env-postgres", {"POSTGRES_USER": "aidash", "POSTGRES_PASSWORD": tokens["database"], "POSTGRES_DB": DATABASE}),
-        secret(namespace, "env-activity", {"DATABASE_URL": observer, "AIDASH_CORE_RUNNER_TOKEN": tokens["runner"]}),
     ):
         cluster.apply(manifest)
     if common:
@@ -828,13 +825,13 @@ def app_values(cluster, identity, output, release, sha, settings):
         if not all(protection.get(key) for key in ("history_bucket", "archive_bucket", "backup_service_account", "prune_service_account")):
             raise Refused("Home ledger protection infrastructure is incomplete")
         recovery.update(historyBucket=protection["history_bucket"], archiveBucket=protection["archive_bucket"],
-                        existingSecret="app-memory-recovery",
                         backupServiceAccount={"annotations": {"iam.gke.io/gcp-service-account": protection["backup_service_account"]}},
                         pruneServiceAccount={"annotations": {"iam.gke.io/gcp-service-account": protection["prune_service_account"]}})
     return {
         "image": {"repository": repository, "digest": digest},
         "deployment": {"id": "aidash://" + output["runtime_secret"], "endpoint": "https://" + output["hostname"],
                        "settings": deployment_settings(cluster, identity, settings.get("deployment", {"offering": "cloud"}))},
+        "workloadCertificates": {"environmentRelease": "env", "kmsVersion": output["workload_root"]["kms_version"]},
         "existingSecret": "app-runtime",
         "memoryRecovery": {
             "existingClaim": "memory-recovery",
@@ -850,6 +847,10 @@ def app_values(cluster, identity, output, release, sha, settings):
         "providerCredentials": {"settings": settings["provider"]},
         "gcip": {"settings": settings["gcip"]},
         "commonAuth": {"existingSecret": settings.get("common_auth", "")},
+        "workloadServiceAccountAnnotations": {
+            "migration": role(output["server_service_account"])["serviceAccount"]["annotations"],
+            "egress-gateway": role(output["egress_service_account"])["serviceAccount"]["annotations"],
+        },
         "server": role(output["server_service_account"]),
         "worker": role(output["worker_service_account"]),
         "environment": {"nodeSelector": selector, "tolerations": tolerations},
@@ -868,7 +869,7 @@ def app_values(cluster, identity, output, release, sha, settings):
             # retained like every other Environment disk and deleted only by destroy.
             # The activity collector reads /v1/activity; nothing else outside the
             # application may connect to the Runner.
-            "runner": {"enabled": True, "image": control, "existingSecret": "app-runner",
+            "runner": {"enabled": True, "image": control,
                        "ingress": {"podSelectors": [{"aidash.run/activity": "env"}]},
                        "journal": {"storageClassName": journal_class}},
             "egress": egress(identity, settings["provider"], output),
@@ -884,7 +885,8 @@ def env_values(identity, output, release, settings):
     return {
         "nodeSelector": selector,
         "tolerations": tolerations,
-        "postgres": {"image": image(release, "postgres"), "existingSecret": "env-postgres"},
+        "postgres": {"image": image(release, "postgres")},
+        "deploymentId": "aidash://" + output["runtime_secret"],
         "nats": {"image": image(release, "nats")},
         "edge": {
             "hostname": output["hostname"],
@@ -901,8 +903,8 @@ def env_values(identity, output, release, settings):
         "activity": {
             "observerImage": image(release, "observer"),
             "collectorImage": image(release, "control"),
-            "existingSecret": "env-activity",
-            "runnerEndpoint": "http://app-execution-runner:8949",
+            "appRelease": "app",
+            "runnerService": "app-execution-runner",
         },
         **failover(identity),
     }
@@ -966,20 +968,30 @@ def idle_now(snapshot):
     )
 
 
-def observe(cluster, identity, since):
-    """Run the activity collector now; only a snapshot taken after `since` counts."""
+def drain_and_observe(cluster, identity):
+    """Enrol the named Job while the issuer is up, then release it after drain."""
     namespace = namespace_of(identity)
-    name = "seal-" + secrets.token_hex(4)
+    name = "seal-" + secrets.token_hex(16)
+    prepared, released = "prepared." + name, "released." + name
     cluster.job_from_cron(namespace, ACTIVITY, name)
     try:
-        if not wait_job(cluster, namespace, name, 180):
+        deadline = time.monotonic() + OBSERVATION_SECONDS
+        while (cluster.get("configmap", ACTIVITY, namespace) or {}).get("data", {}).get(prepared) != "true":
+            status = (cluster.get("job", name, namespace) or {}).get("status", {})
+            if status.get("failed") or status.get("succeeded") or time.monotonic() >= deadline:
+                return None
+            time.sleep(bounded_timeout(2))
+        drain(cluster, identity)
+        since = time.time()
+        cluster.patch("configmap", ACTIVITY, {"data": {released: "true"}}, namespace)
+        if not wait_job(cluster, namespace, name, OBSERVATION_SECONDS):
             return None
+        snapshot = activity(cluster, identity)
     finally:
         try:
             cluster.delete("job", name, namespace, timeout=60)
-        except Exception:
-            pass
-    snapshot = activity(cluster, identity)
+        finally:
+            cluster.patch("configmap", ACTIVITY, {"data": {prepared: None, released: None}}, namespace)
     if not isinstance(snapshot, dict) or not isinstance(snapshot.get("observed_at"), (int, float)):
         return None
     # A minute CronJob run can publish after this Job with evidence gathered
@@ -996,7 +1008,7 @@ def drain(cluster, identity, workloads=(SERVER, WORKER), selector=WRITER_PODS):
     for workload in workloads:
         if exists(cluster, namespace, target(identity, workload)):
             cluster.scale(namespace, target(identity, workload), 0)
-    wait_until(lambda: not live_pods(cluster, namespace, selector), "Application Pods did not drain", 300)
+    wait_until(lambda: not live_pods(cluster, namespace, selector), "Application Pods did not drain", DRAIN_SECONDS)
 
 
 def egress_workloads(cluster, namespace):
@@ -1019,6 +1031,8 @@ def start_writers(cluster, identity):
         cluster.scale(namespace, target(identity, workload), WRITER_REPLICAS)
     for workload in (SERVER, WORKER):
         cluster.rollout(namespace, target(identity, workload))
+        if workload == SERVER:
+            delete_bootstrap_issuer(cluster, identity)
     for workload in egress_workloads(cluster, namespace):
         cluster.scale(namespace, workload, 1)
         cluster.rollout(namespace, workload)
@@ -1060,11 +1074,10 @@ def seal(cluster, identity, force=False, idle_only=False, keepalive_at=0):
         return True
     try:
         admission(cluster, identity, "close")
-        drain(cluster, identity)
         if force:
+            drain(cluster, identity)
             return True
-        since = time.time()
-        snapshot = observe(cluster, identity, since)
+        snapshot = drain_and_observe(cluster, identity)
         # A restarted edge may restore a stale `open` desired state; only an
         # observation proving the live gate closed may authorize the stop.
         idle = snapshot is not None and snapshot.get("edge_closed") is True and idle_now(snapshot)
@@ -1110,6 +1123,40 @@ def memory_schedules(cluster, identity, suspended):
             cluster.patch("cronjob", name, {"spec": {"suspend": suspended}}, namespace)
 
 
+def delete_bootstrap_issuer(cluster, identity):
+    namespace = namespace_of(identity)
+    if cluster.get("job", BOOTSTRAP_ISSUER, namespace) is not None:
+        cluster.delete("job", BOOTSTRAP_ISSUER, namespace)
+
+
+def start_bootstrap_issuer(cluster, identity):
+    namespace = namespace_of(identity)
+    delete_bootstrap_issuer(cluster, identity)
+    server = cluster.get(*target(identity, SERVER).split("/", 1), namespace)
+    template = deepcopy(server["spec"]["template"])
+    labels = {"app.kubernetes.io/instance": "app", "app.kubernetes.io/component": "bootstrap-issuer",
+              "aidash.run/workload-issuer": "app", "aidash.run/metadata-server": "allowed"}
+    spec = template["spec"]
+    spec["serviceAccountName"] = "app-aidash-server"
+    spec["restartPolicy"] = "Never"
+    spec.pop("affinity", None)
+    spec.pop("initContainers", None)
+    container = next(item for item in spec["containers"] if item["name"] == "aidash")
+    container["args"] = ["serve", "--issuer-only"]
+    for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
+        container.pop(probe, None)
+    container["readinessProbe"] = {"httpGet": {"path": "/ready", "port": 8081}, "periodSeconds": 5}
+    spec["containers"] = [container]
+    # No application PVC, recovery subPath or Pod co-location is needed for issuing.
+    spec["volumes"] = [v for v in spec.get("volumes", []) if "persistentVolumeClaim" not in v]
+    volumes = {v["name"] for v in spec["volumes"]}
+    container["volumeMounts"] = [v for v in container.get("volumeMounts", []) if v["name"] in volumes]
+    cluster.create({"apiVersion": "batch/v1", "kind": "Job",
+                    "metadata": {"name": BOOTSTRAP_ISSUER, "namespace": namespace, "labels": labels},
+                    "spec": {"activeDeadlineSeconds": 3600, "backoffLimit": 0,
+                             "template": {"metadata": {"labels": labels}, "spec": spec}}})
+
+
 def deploy(cluster, identity, output, release, sha, settings, demo_people=None, fork=False):
     """Install both releases with writers stopped, start dependencies, then migrate."""
     namespace = namespace_of(identity)
@@ -1120,6 +1167,7 @@ def deploy(cluster, identity, output, release, sha, settings, demo_people=None, 
     # backend Service name at start and crash-loops until that Service exists.
     cluster.upgrade(namespace, "app", APP_CHART, app_values(cluster, identity, output, release, sha, settings))
     cluster.upgrade(namespace, "env", ENV_CHART, env_values(identity, output, release, settings))
+    start_bootstrap_issuer(cluster, identity)
     for workload in (*STATEFULSETS, target(identity, EDGE)):
         cluster.scale(namespace, workload, 1)
     cluster.patch("cronjob", ACTIVITY, {"spec": {"suspend": False}}, namespace)
@@ -1137,7 +1185,7 @@ def deploy(cluster, identity, output, release, sha, settings, demo_people=None, 
 
 
 def migrate(cluster, identity, sha, demo_people=None, fork=False):
-    """One-shot Job with the server's exact image, env, mounts and identity.
+    """One-shot Job with the server image and mounts, using the migration identity.
 
     Every Environment but production also loads Demo data in the Job (ADR 0080).
     `demo_people` is the people file's JSON; an Environment built from a fork
@@ -1148,6 +1196,8 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False):
     people = demo_people if demo and not fork else None
     template = deepcopy(cluster.get(*target(identity, SERVER).split("/", 1), namespace)["spec"]["template"])
     spec = template["spec"]
+    spec["serviceAccountName"] = "app-aidash-migration"
+    spec["automountServiceAccountToken"] = False
     container = next(item for item in spec["containers"] if item["name"] == "aidash")
     for key in ("startupProbe", "readinessProbe", "livenessProbe", "ports"):
         container.pop(key, None)
@@ -1160,7 +1210,8 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False):
             mount["mountPath"] = RECOVERY_ROOT
     # The Job, unlike the server, logs in as the owner of every table.
     container["env"] = [item for item in container.get("env", []) if item["name"] != "DATABASE_URL"] + [
-        {"name": "DATABASE_URL", "valueFrom": {"secretKeyRef": {"name": "app-migration", "key": "DATABASE_URL"}}},
+        {"name": "DATABASE_URL", "value": f"postgres://aidash_owner@env-environment-postgres.{namespace}.svc:5432/{DATABASE}"
+         "?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key"},
     ]
     container["command"] = ["/bin/sh", "-ec"]
     container["args"] = [
@@ -1184,8 +1235,7 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False):
     # template keeps the required co-location term for the shared RWO claims;
     # with the writers at zero the Job Pod can only satisfy it by matching it.
     labels = {"app.kubernetes.io/instance": "app", "app.kubernetes.io/component": "migration"}
-    if any(item.get("name") == "AIDASH_MEMORY_RECOVERY_REQUIRED" and item.get("value") == "true" for item in container.get("env", [])):
-        labels["aidash.run/metadata-server"] = "allowed"
+    labels["aidash.run/metadata-server"] = "allowed"
     if template.get("metadata", {}).get("labels", {}).get("aidash.run/co-located") == "true":
         labels["aidash.run/co-located"] = "true"
     # An interrupted reconciliation can leave its Job running. A second one would
@@ -1249,39 +1299,12 @@ LEGACY_OWNERSHIP_SQL = (
 PGROONGA_SQL = "CREATE EXTENSION IF NOT EXISTS pgroonga;\nSELECT pgroonga_command('io_flush');\n"
 
 
-def database_roles_sql(owner_password, server_password, database=DATABASE):
-    """Idempotent SQL for the owner and server logins, the database's ownership,
-    the superuser-only extensions and the server's default privileges."""
-    if not all(re.fullmatch(r"[0-9a-f]{64}", value) for value in (owner_password, server_password)):
-        raise Refused("Database role tokens are invalid")
-    lines = []
-    for role, password in ((OWNER_ROLE, owner_password), (SERVER_ROLE, server_password)):
-        lines += [
-            f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}')"
-            f" THEN CREATE ROLE {role}; END IF; END $$;",
-            f"ALTER ROLE {role} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION"
-            f" NOBYPASSRLS INHERIT PASSWORD '{password}';",
-        ]
-    return "\n".join((
-        *lines,
-        f"ALTER DATABASE {database} OWNER TO {OWNER_ROLE};",
-        "CREATE EXTENSION IF NOT EXISTS pg_jsonschema WITH SCHEMA public;",
-        "CREATE EXTENSION IF NOT EXISTS vector;",
-        # Default privileges apply only to objects the owner creates afterwards.
-        f"ALTER DEFAULT PRIVILEGES FOR ROLE {OWNER_ROLE} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {SERVER_ROLE};",
-        f"ALTER DEFAULT PRIVILEGES FOR ROLE {OWNER_ROLE} GRANT USAGE, SELECT ON SEQUENCES TO {SERVER_ROLE};",
-        "",
-    ))
-
-
 def database_roles(cluster, identity):
     """Provision the owner and server logins before the migration Job runs.
 
-    Passwords travel on stdin through the PostgreSQL container's local socket,
-    as the observer's do.
+    PostgreSQL's local administration socket is private to its container.
     """
     namespace = namespace_of(identity)
-    tokens = identity_tokens(cluster, namespace)
 
     def psql(sql, *options):
         return cluster.exec(
@@ -1295,7 +1318,7 @@ def database_roles(cluster, identity):
             "This Environment's database predates the owner and server roles (#262);"
             " destroy and recreate the Environment"
         )
-    psql(database_roles_sql(tokens["owner"], tokens["server"]), "--single-transaction")
+    psql("\\i /usr/local/share/aidash/workload-roles.sql\nCREATE EXTENSION IF NOT EXISTS pg_jsonschema WITH SCHEMA public;\nCREATE EXTENSION IF NOT EXISTS vector;", "--single-transaction")
     # A failed PGroonga start is remembered by its backend, so each attempt is a
     # new psql session; command output stays private, so every failure retries.
     for attempt in range(30):
@@ -1308,16 +1331,14 @@ def database_roles(cluster, identity):
             time.sleep(1)
 
 
-def observer_sql(password, database=DATABASE):
+def observer_sql(database=DATABASE):
     """Idempotent SQL for the observer's login: SELECT on the tables it reads and
     pg_read_all_stats, nothing else. The tables must exist (after migration)."""
-    if not re.fullmatch(r"[0-9a-f]{64}", password):
-        raise Refused("Observer database token is invalid")
     return "\n".join((
         f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{OBSERVER_ROLE}')"
         f" THEN CREATE ROLE {OBSERVER_ROLE}; END IF; END $$;",
         f"ALTER ROLE {OBSERVER_ROLE} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION"
-        f" NOBYPASSRLS INHERIT PASSWORD '{password}';",
+        " NOBYPASSRLS INHERIT PASSWORD NULL;",
         f"GRANT CONNECT ON DATABASE {database} TO {OBSERVER_ROLE};",
         f"GRANT USAGE ON SCHEMA public TO {OBSERVER_ROLE};",
         f"GRANT SELECT ON TABLE {', '.join(OBSERVER_TABLES)} TO {OBSERVER_ROLE};",
@@ -1330,11 +1351,10 @@ def observer_role(cluster, identity):
     """Create or update the activity observer's login after migration.
 
     A compromised observer must not be able to change retained data, so it never
-    holds the application's administrative login. The SQL, including the
-    password, travels on stdin through the PostgreSQL container's local socket.
+    holds the application's administrative login. The role definition travels on stdin through the PostgreSQL container's local socket.
     """
     namespace = namespace_of(identity)
-    sql = observer_sql(identity_tokens(cluster, namespace)["observer"])
+    sql = observer_sql()
     cluster.exec(
         namespace, POSTGRES, "postgres", "sh", "-ec",
         'exec psql --no-psqlrc --quiet --single-transaction -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
@@ -1361,6 +1381,7 @@ def reload(cluster, identity, output, settings):
     for role in ("server", "worker"):
         values.setdefault(role, {})["replicas"] = 0
     cluster.upgrade(namespace, "app", APP_CHART, values)
+    start_bootstrap_issuer(cluster, identity)
     stop_egress(cluster, namespace)
     cluster.scale(namespace, target(identity, RUNNER), 1)
     cluster.rollout(namespace, target(identity, RUNNER))
@@ -1407,6 +1428,7 @@ def stop(cluster, identity):
     namespace = namespace_of(identity)
     if cluster.get("namespace", namespace) is None:
         return
+    delete_bootstrap_issuer(cluster, identity)
     desired_admission(cluster, namespace, "closed")
     memory_schedules(cluster, identity, True)
     if cluster.get("cronjob", ACTIVITY, namespace) is not None:
@@ -1458,19 +1480,17 @@ def destroy(cluster, identity):
         cluster.delete("persistentvolume", name)
 
 
-def memory_role_sql(password, database=DATABASE):
+def memory_role_sql(database=DATABASE):
     """Read-only maintenance login, with column grants solely for FOR SHARE.
 
     PostgreSQL requires UPDATE privilege for row locks. A before-row trigger
     refuses every actual mutation by this login, including a no-op UPDATE.
     It owns no object, inherits no role, and cannot disable these owner guards.
     """
-    if not re.fullmatch(r"[0-9a-f]{64}", password):
-        raise Refused("Memory recovery database token is invalid")
     return f"""
 DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{MEMORY_ROLE}')
  THEN CREATE ROLE {MEMORY_ROLE}; END IF; END $$;
-ALTER ROLE {MEMORY_ROLE} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD '{password}';
+ALTER ROLE {MEMORY_ROLE} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD NULL;
 GRANT CONNECT ON DATABASE {database} TO {MEMORY_ROLE};
 GRANT USAGE ON SCHEMA public TO {MEMORY_ROLE};
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO {MEMORY_ROLE};
@@ -1502,4 +1522,4 @@ def memory_role(cluster, identity):
     namespace = namespace_of(identity)
     cluster.exec(namespace, POSTGRES, "postgres", "sh", "-ec",
                  'exec psql --no-psqlrc --quiet --single-transaction -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
-                 data=memory_role_sql(identity_tokens(cluster, namespace)["memory-recovery"]).encode())
+                 data=memory_role_sql().encode())

@@ -288,7 +288,10 @@ impl AimdScaler {
 			let hold = congestion
 				.retry_after_until
 				.map_or(floor, |until| (until - now).max(floor));
-			self.decrease_holdoff_until = Some(now + hold);
+			self.decrease_holdoff_until = Some(
+				now.checked_add_signed(hold)
+					.unwrap_or(DateTime::<Utc>::MAX_UTC),
+			);
 			self.reset_round(now);
 			return ScalingChange::Decreased {
 				from,

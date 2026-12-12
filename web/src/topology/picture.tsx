@@ -18,13 +18,15 @@ import {
 } from "./document";
 import { TopologyGraph } from "./graph";
 const memberRef = (p: Member) =>
-  "agent" in p
+  "node" in p
     ? p.agent
-    : "external_agent" in p
-      ? p.external_agent
-      : "person" in p
-        ? p.person
-        : p.node;
+      ? `${p.node} · ${p.agent}`
+      : p.node
+    : "agent" in p
+      ? p.agent
+      : "external_agent" in p
+        ? p.external_agent
+        : p.person;
 const threadUrl = (id: string) =>
   "/collaboration?" + new URLSearchParams({ channel: id });
 function cost(value: number | null | undefined) {

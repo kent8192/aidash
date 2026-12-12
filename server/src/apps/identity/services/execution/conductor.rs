@@ -1,5 +1,7 @@
 //! Conductor tools execute under the requester's live lease. The Root Task row
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
+#[path = "conductor/journal.rs"]
+pub(crate) mod journal;
 #[path = "conductor/nodes.rs"]
 mod nodes;
 #[path = "conductor/participants.rs"]
@@ -49,22 +51,18 @@ pub(crate) struct Saved {
 	pub document: Topology,
 	pub revision: i64,
 	pub subnode: Option<SubnodeId>,
-	key: String,
+	#[serde(skip)]
+	stream: Option<crate::apps::execution::models::subnode_journal::Stream>,
+	#[serde(skip)]
+	pub(super) state: topology::journal::State,
 	#[serde(default)]
 	pub runtime: teams::Runtime,
 }
 
-pub(crate) async fn saved(access: &mut Access, thread: Uuid) -> Result<Option<Saved>> {
-	let value: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("topology"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **access.tx)
-	.await?;
-	Ok(value.map(serde_json::from_value).transpose()?)
+impl Saved {
+	pub(crate) fn send_holds(&self) -> impl Iterator<Item = &topology::journal::SendHold> {
+		self.state.send_holds.values()
+	}
 }
 
 /// How a Thread uses the Playbooks recorded in `threads.playbooks` (contract
@@ -133,11 +131,14 @@ pub(crate) async fn choose_playbooks(
 	access: &mut Access,
 	thread: Uuid,
 	record: &ThreadPlaybooks,
-) -> Result<()> {
-	for reference in &record.items {
-		approved_playbook(access, reference).await?;
+) -> Result<ThreadPlaybooks> {
+	let mut pinned = record.clone();
+	for reference in &mut pinned.items {
+		let (entry, _) = approved_playbook(access, reference).await?;
+		*reference = EntityRef::from(&entry);
 	}
-	write_playbooks(access, thread, record).await
+	write_playbooks(access, thread, &pinned).await?;
+	Ok(pinned)
 }
 
 /// The Playbook at `reference` as the catalog admits it, decoded and valid,
@@ -148,15 +149,20 @@ pub(crate) async fn playbook_document(
 	access: &mut Access,
 	reference: &EntityRef,
 ) -> Result<(crate::registry::Entry, Playbook)> {
-	let entry = catalog::entry(access, reference, "registry.read")
-		.await
-		.map_err(|error| match error {
-			Error::Forbidden | Error::NotFound(_) => Error::Invalid(format!(
-				"The Playbook {}@{} is not approved on this Node.",
-				reference.id, reference.version
-			)),
-			error => error,
-		})?;
+	let entry = catalog::resolve(
+		access,
+		reference,
+		aidash_domain::playbook::KIND,
+		"registry.read",
+	)
+	.await
+	.map_err(|error| match error {
+		Error::Forbidden | Error::NotFound(_) => Error::Invalid(format!(
+			"The Playbook {}@{} is not approved on this Node.",
+			reference.id, reference.version
+		)),
+		error => error,
+	})?;
 	if entry.kind != aidash_domain::playbook::KIND {
 		return Err(Error::Invalid(format!(
 			"{}@{} is not a Playbook.",
@@ -184,8 +190,11 @@ pub(crate) async fn approved_playbook(
 			tx: &mut access.tx,
 			tenant: Some(access.identity.tenant.as_str()),
 		};
-		aidash_application::marketplace::playbooks::playbook_usable(&mut recalls, reference)
-			.await?;
+		aidash_application::marketplace::playbooks::playbook_usable(
+			&mut recalls,
+			&EntityRef::from(&found.0),
+		)
+		.await?;
 	}
 	Ok(found)
 }
@@ -248,12 +257,12 @@ fn takeover_reason(input: &Value) -> Result<&str> {
 		})
 }
 
-fn reference(text: &str) -> Option<EntityRef> {
-	let (id, version) = text.rsplit_once('@')?;
-	(!id.is_empty() && !version.is_empty()).then(|| EntityRef {
-		id: id.into(),
-		version: version.into(),
-	})
+pub(crate) async fn saved(access: &mut Access, thread: Uuid) -> Result<Option<Saved>> {
+	journal::read(&mut **access.tx, thread).await
+}
+
+fn format_reference(reference: &EntityRef) -> String {
+	format!("{}@{}", reference.id, reference.version)
 }
 
 pub(crate) struct Team {
@@ -405,7 +414,7 @@ pub(crate) const SUPPORTED: topology::Support<'static> = topology::ALL_PARTICIPA
 async fn check(
 	access: &mut Access,
 	store: &crate::store::Store,
-	doc: &Topology,
+	doc: &mut Topology,
 	live: participants::Live<'_>,
 ) -> Result<(Vec<Violation>, BTreeMap<String, Team>)> {
 	// The maximum rounds belong to a person, who sets the Tenant's execution
@@ -422,23 +431,20 @@ async fn check(
 	};
 	let mut violations = topology::validate(doc, &supported);
 	let mut team = BTreeMap::new();
-	for (i, p) in doc.participants.iter().enumerate() {
+	for (i, p) in doc.participants.iter_mut().enumerate() {
 		participants::check(access, live, p, i, &mut violations).await?;
 		match p {
-			Participant::Agent { agent, model, .. } => {
+			Participant::Agent {
+				id, agent, model, ..
+			} => {
 				let base = format!("/participants/{i}");
 				let mut issue = |rule, code, field: &str, msg: &str| {
 					violations.push(Violation::new(rule, code, format!("{base}/{field}"), msg))
 				};
-				let agent_ref = reference(agent);
+				let agent_ref = EntityRef::parse_short(agent);
 				let entry = if let Some(agent_ref) = &agent_ref {
-					match catalog::entry(access, agent_ref, "agent.execute").await {
-						Ok(entry)
-							if entry.kind == "agent"
-								&& entry.id != aidash_domain::tool::conductor::ID =>
-						{
-							Some(entry)
-						}
+					match catalog::resolve(access, agent_ref, "agent", "agent.execute").await {
+						Ok(entry) if entry.id != aidash_domain::tool::conductor::ID => Some(entry),
 						Ok(_)
 						| Err(
 							Error::NotFound(_)
@@ -473,27 +479,32 @@ async fn check(
 						"Omit the model because the Agent version already specifies it.",
 					);
 				}
-				let selection = model.as_deref().and_then(reference).map(|model| TaskModel {
-					model,
-					reasoning_effort: None,
-				});
-				if selection.is_none() && (model.is_some() || pinned.is_none()) {
+				let requested_model = model.as_deref().and_then(EntityRef::parse_short);
+				if requested_model.is_none() && (model.is_some() || pinned.is_none()) {
 					issue(
 						Rule::Models,
 						"model_required",
 						"model",
-						"Name an approved model as id@version.",
+						"Name an approved model, optionally with @version.",
 					);
 				}
 				let actual_model: Option<EntityRef> = match pinned {
 					Some(pinned) => Some(serde_json::from_value(pinned.clone())?),
-					None => selection.as_ref().map(|selection| selection.model.clone()),
+					None => requested_model,
 				};
+				let mut selection = None;
 				if let Some(model_ref) = actual_model {
-					match catalog::entry(access, &model_ref, "registry.read").await {
-						Ok(model) if model.kind == "model" => {}
-						Ok(_)
-						| Err(
+					match catalog::resolve(access, &model_ref, "model", "registry.read").await {
+						Ok(entry) if pinned.is_none() => {
+							let reference = EntityRef::from(&entry);
+							*model = Some(format_reference(&reference));
+							selection = Some(TaskModel {
+								model: reference,
+								reasoning_effort: None,
+							});
+						}
+						Ok(_) => {}
+						Err(
 							Error::NotFound(_)
 							| Error::Forbidden
 							| Error::AuthorityRefused(_)
@@ -536,8 +547,9 @@ async fn check(
 						}
 					}
 				}
-				let mut granted = Allowance::default();
 				if let Some(entry) = entry {
+					let agent_ref = EntityRef::from(&entry);
+					*agent = format_reference(&agent_ref);
 					let deployment = access.node_id.clone();
 					let configured = store.provider_credentials.is_some();
 					let snapshot = bindings::snapshot_mode(
@@ -560,7 +572,7 @@ async fn check(
 						);
 					}
 					let usable = usable_tool_bindings(access, &snapshot, &config).await?;
-					granted = binding_authority(&usable, &config)?;
+					let mut granted = binding_authority(&usable, &config)?;
 					granted
 						.tools
 						.retain(|tool| !aidash_domain::topology::team::prohibited_tool(tool));
@@ -572,10 +584,8 @@ async fn check(
 						}
 					}
 					granted.secrets = usable_secrets;
-				}
-				if let Some(agent_ref) = agent_ref {
 					team.insert(
-						p.id().to_owned(),
+						id.clone(),
 						Team {
 							agent: agent_ref,
 							model: selection,
@@ -585,20 +595,43 @@ async fn check(
 					);
 				}
 			}
-			Participant::ExternalAgent { external_agent, .. } => {
-				if let Some(ext_ref) = reference(external_agent)
-					&& let Ok(entry) = catalog::entry(access, &ext_ref, "agent.execute").await
-					&& entry.kind == "external_agent"
-				{
+			Participant::ExternalAgent {
+				id, external_agent, ..
+			} => {
+				let resolved = if let Some(reference) = EntityRef::parse_short(external_agent) {
+					match catalog::resolve(access, &reference, "external_agent", "agent.execute")
+						.await
+					{
+						Ok(entry) => Some(EntityRef::from(&entry)),
+						Err(
+							Error::NotFound(_)
+							| Error::Forbidden
+							| Error::AuthorityRefused(_)
+							| Error::Refused(_),
+						) => None,
+						Err(error) => return Err(error),
+					}
+				} else {
+					None
+				};
+				if let Some(agent) = resolved {
+					*external_agent = format_reference(&agent);
 					team.insert(
-						p.id().to_owned(),
+						id.clone(),
 						Team {
-							agent: ext_ref,
+							agent,
 							model: None,
 							allowance: Allowance::default(),
 							external: true,
 						},
 					);
+				} else {
+					violations.push(Violation::new(
+						Rule::NamedEntities,
+						"external_agent_unavailable",
+						format!("/participants/{i}/external_agent"),
+						"Choose an approved External Agent version on this Node.",
+					));
 				}
 			}
 			_ => {}
@@ -614,17 +647,14 @@ pub(crate) async fn agent_document(
 	selection: Option<&TaskModel>,
 	reason: &str,
 ) -> Result<Topology> {
-	let entry = catalog::entry(access, agent, "agent.execute").await?;
-	if entry.kind != "agent" {
-		return Err(Error::Invalid("Expected an Agent.".into()));
-	}
+	let entry = catalog::resolve(access, agent, "agent", "agent.execute").await?;
 	// The Agent's definition owns its model; a caller's selection applies only
 	// when that definition leaves the model unset (ADR 0192).
 	let model = selection
 		.filter(|_| entry.config.get("model").is_none_or(Value::is_null))
 		.map(|s| format!("{}@{}", s.model.id, s.model.version));
 	Ok(serde_json::from_value(json!({
-		"participants":[{"id":"worker","agent":format!("{}@{}",agent.id,agent.version),"model":model,"why":reason}],
+		"participants":[{"id":"worker","agent":format_reference(&EntityRef::from(&entry)),"model":model,"why":reason}],
 		"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":reason
 	}))?)
@@ -737,18 +767,28 @@ pub(crate) async fn validated_playbook(
 	store: &crate::store::Store,
 	reference: &EntityRef,
 ) -> Result<Playbook> {
-	let (_, playbook) = approved_playbook(access, reference).await?;
-	if let Some(document) = playbook.single_topology() {
-		let (errors, _) = check(access, store, &document, None).await?;
+	let (_, playbook) = checked_playbook(access, store, reference).await?;
+	Ok(playbook)
+}
+
+async fn checked_playbook(
+	access: &mut Access,
+	store: &crate::store::Store,
+	reference: &EntityRef,
+) -> Result<(EntityRef, Playbook)> {
+	let (entry, playbook) = approved_playbook(access, reference).await?;
+	let pinned = EntityRef::from(&entry);
+	if let Some(mut document) = playbook.single_topology() {
+		let (errors, _) = check(access, store, &mut document, None).await?;
 		if !errors.is_empty() {
 			return Err(Error::InvalidDocument(errors));
 		}
-		return Ok(playbook);
+		return Ok((pinned, playbook));
 	}
-	let tasks = playbook.task_plan().map_err(Error::InvalidDocument)?;
+	let mut tasks = playbook.task_plan().map_err(Error::InvalidDocument)?;
 	let mut errors = Vec::new();
-	for task in &tasks.tasks {
-		let Some(document) = &task.topology else {
+	for task in &mut tasks.tasks {
+		let Some(document) = &mut task.topology else {
 			continue;
 		};
 		let (found, _) = check(access, store, document, None).await?;
@@ -758,7 +798,7 @@ pub(crate) async fn validated_playbook(
 		}));
 	}
 	if errors.is_empty() {
-		Ok(playbook)
+		Ok((pinned, playbook))
 	} else {
 		Err(Error::InvalidDocument(errors))
 	}
@@ -770,15 +810,15 @@ pub(crate) async fn pin(
 	f: &Federation,
 	thread: Uuid,
 	reference: &EntityRef,
-) -> Result<Playbook> {
-	let playbook = validated_playbook(access, &f.store, reference).await?;
+) -> Result<(Playbook, EntityRef)> {
+	let (reference, playbook) = checked_playbook(access, &f.store, reference).await?;
 	write_playbooks(
 		access,
 		thread,
 		&ThreadPlaybooks::as_written(reference.clone()),
 	)
 	.await?;
-	Ok(playbook)
+	Ok((playbook, reference))
 }
 
 impl WorkerAuthority {
@@ -816,35 +856,49 @@ impl WorkerAuthority {
 		abandon: &[Uuid],
 	) -> Result<()> {
 		let mut access = self.access.write().await;
-		let root = Self::visible_receiving_root(&mut access, run.id).await?;
-		// Same-Deployment peers share Message IDs, but each Thread owns its
-		// own Completion Message.
-		let mut private = completion.clone();
-		private.message_id = Uuid::new_v5(&root.id, completion.message_id.as_bytes());
-		let owner = run.executor_subject(f.config.deployment.as_str());
-		let tx = access.tx.try_native_mut()?;
-		// Closing the Card upgrades its Thread lock. Use the connection that
-		// already holds the authorization lock and roll back on a conflict.
-		let savepoint = "receiving_card_completion";
-		tx.savepoint(savepoint).await?;
-		let result = f
-			.store
-			.complete_in(
-				tx,
-				root.id,
-				&owner,
-				key,
-				&private,
-				crate::store::Publication::by(run.id, false),
-				None,
-				abandon,
-			)
-			.await;
-		if result.is_err() {
-			tx.rollback_to_savepoint(savepoint).await?;
-		}
-		tx.release_savepoint(savepoint).await?;
-		result?;
+		use crate::apps::execution::models::subnode_journal::batch;
+		batch::retry!(async {
+			let root = Self::visible_receiving_root(&mut access, run.id).await?;
+			// Same-Deployment peers share Message IDs, but each Thread owns its
+			// own Completion Message.
+			let mut private = completion.clone();
+			private.message_id = Uuid::new_v5(&root.id, completion.message_id.as_bytes());
+			let owner = run.executor_subject(f.config.deployment.as_str());
+			let tx = access.tx.try_native_mut()?;
+			// Closing the Card upgrades its Thread lock. Use the connection that
+			// already holds the authorization lock and roll back on a conflict.
+			let savepoint = "receiving_card_completion";
+			tx.savepoint(savepoint).await?;
+			batch::begin(&mut **tx).await?;
+			let result = f
+				.store
+				.complete_in(
+					tx,
+					root.id,
+					&owner,
+					key,
+					&private,
+					crate::store::Publication::by(run.id, false),
+					None,
+					abandon,
+				)
+				.await;
+			let result = batch::finish(&mut **tx, result).await;
+			if result.as_ref().is_err_and(batch::conflicted) {
+				access.rollback_attempt().await?;
+				let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				*access = fresh;
+				return result.map(|_| ());
+			}
+			if result.is_err() {
+				tx.rollback_to_savepoint(savepoint).await?;
+			}
+			tx.release_savepoint(savepoint).await?;
+			result.map(|_| ())
+		})
+		.await?;
 		// Make the receiver's result durable before the Home callback. A
 		// retry uses the same completion key and returns the existing row.
 		access.suspend().await?;
@@ -932,34 +986,68 @@ impl WorkerAuthority {
 		// As for task_assign, pin the requester-visible Catalog before the
 		// nested tool transaction inherits its lock and admission set.
 		catalog::list_in(&mut lease, &Default::default()).await?;
-		let mut access = Access::under_lease(&lease).await?;
-		let received;
-		let local = if run.is_local(f.config.deployment.as_str()) {
-			run
-		} else {
-			if !aidash_domain::tool::conductor::TEAM_TOOLS.contains(&op) {
-				return Err(Error::Forbidden);
-			}
-			let root = crate::apps::workspaces::repositories::conducted::received_root(
-				&mut access,
-				run.id,
-			)
-			.await?
-			.ok_or(Error::Forbidden)?;
-			received = {
-				let mut copy = run.clone();
-				copy.task_id = root.id;
-				copy.thread_id = root.thread_id;
-				copy
+		use crate::apps::execution::models::subnode_journal::batch;
+		let result = batch::retry!(async {
+			let mut access = Access::under_lease(&lease).await?;
+			batch::begin(&mut **access.tx).await?;
+			let received;
+			let local = if run.is_local(f.config.deployment.as_str()) {
+				run
+			} else {
+				if !aidash_domain::tool::conductor::TEAM_TOOLS.contains(&op) {
+					return Err(Error::Forbidden);
+				}
+				let root = crate::apps::workspaces::repositories::conducted::received_root(
+					&mut access,
+					run.id,
+				)
+				.await?
+				.ok_or(Error::Forbidden)?;
+				received = {
+					let mut copy = run.clone();
+					copy.task_id = root.id;
+					copy.thread_id = root.thread_id;
+					copy
+				};
+				&received
 			};
-			&received
+			let result = if participant {
+				teams::participate(&mut access, f, local, op, input.clone(), key).await
+			} else {
+				invoke(&mut access, f, local, op, input.clone(), key).await
+			};
+			let result = batch::finish(&mut **access.tx, result).await;
+			access.finish(result).await
+		})
+		.await;
+		let mut output = match result {
+			Err(error) if batch::conflicted(&error) => {
+				// A simultaneous redelivery can commit its receipt on our last attempt.
+				// Resolve it under the original lease without another write attempt.
+				let (receipt_key, signature) = if participant {
+					(
+						format!("{}:{key}", run.id),
+						crate::registry::digest(&json!([op, input])),
+					)
+				} else {
+					(
+						key.to_owned(),
+						crate::registry::digest(&json!([run.id, op, input])),
+					)
+				};
+				let tenant = lease.identity.tenant.clone();
+				crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
+					&mut **lease.tx,
+					&tenant,
+					run.id,
+					&receipt_key,
+					&signature,
+				)
+				.await?
+				.ok_or(error)?
+			}
+			other => other?,
 		};
-		let result = if participant {
-			teams::participate(&mut access, f, local, op, input, key).await
-		} else {
-			invoke(&mut access, f, local, op, input, key).await
-		};
-		let mut output = access.finish(result).await?;
 		let dispatches: Vec<Value> = serde_json::from_value(
 			output
 				.as_object_mut()
@@ -969,7 +1057,13 @@ impl WorkerAuthority {
 		let mut failed_dispatches = Vec::new();
 		for dispatch in dispatches {
 			let node = dispatch["node"].as_str().ok_or(Error::Forbidden)?;
-			let model = serde_json::from_value(dispatch["model"].clone())?;
+			let model: Option<TaskModel> = serde_json::from_value(dispatch["model"].clone())?;
+			let agent = dispatch
+				.get("agent")
+				.cloned()
+				.map(serde_json::from_value)
+				.transpose()?
+				.unwrap_or_else(nodes::executor);
 			let child = serde_json::from_value(dispatch["task_id"].clone())?;
 			if run.is_local(f.config.deployment.as_str()) {
 				let tenant = lease.identity.tenancy()?;
@@ -989,17 +1083,10 @@ impl WorkerAuthority {
 						remote: None,
 					};
 					authority
-						.delegate_selected(
-							f,
-							&conductor,
-							child,
-							node,
-							&nodes::executor(),
-							Some(&model),
-						)
+						.delegate_selected(f, &conductor, child, node, &agent, model.as_ref())
 						.await
 				} else {
-					self.delegate_selected(f, run, child, node, &nodes::executor(), Some(&model))
+					self.delegate_selected(f, run, child, node, &agent, model.as_ref())
 						.await
 				};
 				match delegated {
@@ -1036,9 +1123,9 @@ impl WorkerAuthority {
 					&repository,
 					child,
 					node,
-					&nodes::executor(),
+					&agent,
 					true,
-					Some(&model),
+					model.as_ref(),
 				)
 				.await;
 				let (fresh, _) =
@@ -1083,7 +1170,7 @@ async fn invoke(
 	access.require(&thread, "thread.read").await?;
 	let read_only = matches!(op, "topology_check" | "task_plan_read");
 	if !read_only {
-		teams::lock_root(access, run.thread_id).await?;
+		teams::require_open_root(access, run.thread_id).await?;
 	}
 	let task = goals::task(&mut **access.tx, run.task_id, !read_only).await?;
 	if task.thread_id != run.thread_id
@@ -1098,13 +1185,7 @@ async fn invoke(
 	if op == "topology_check" && input["task_plan"] == true {
 		return check_task_plan(access, f, run, input["document"].as_str().unwrap_or("")).await;
 	}
-	use aidash_domain::tool::conductor::{
-		INTAKE_VERSION, QUEUE_SIZING_VERSION, THREADS_VERSION, TOPOLOGY_VERSION,
-	};
-	let legacy = matches!(
-		run.agent_version.as_str(),
-		TOPOLOGY_VERSION | INTAKE_VERSION | QUEUE_SIZING_VERSION | THREADS_VERSION
-	);
+	let legacy = !aidash_domain::tool::conductor::uses_playbooks(&run.agent_version);
 	if op == "playbook_search" || (legacy && op == "topology_search") {
 		let query = input["query"]
 			.as_str()
@@ -1165,14 +1246,19 @@ async fn invoke(
 				.as_str()
 				.ok_or_else(|| Error::Invalid("A Playbook id is required.".into()))?
 				.into(),
-			version: input["version"]
-				.as_str()
-				.ok_or_else(|| Error::Invalid("A Playbook version is required.".into()))?
-				.into(),
+			version: match input.get("version") {
+				None => aidash_domain::registry::LATEST.into(),
+				Some(Value::String(version)) => version.clone(),
+				_ => {
+					return Err(Error::Invalid(
+						"A Playbook version must be a string.".into(),
+					));
+				}
+			},
 		};
 		let (entry, playbook) = approved_playbook(access, &reference).await?;
 		return Ok(json!({
-			"playbook": playbook_envelope(&reference, &entry, &playbook)
+			"playbook": playbook_envelope(&EntityRef::from(&entry), &entry, &playbook)
 		}));
 	}
 	let picked = choice(access, run.thread_id).await?;
@@ -1190,24 +1276,27 @@ async fn invoke(
 		// A Conductor choice still counts as adapted, so it may later revise that team.
 		let chosen: Vec<EntityRef> = if legacy {
 			if let Some(value) = input.get("saved_topology").filter(|v| !v.is_null()) {
-				let reference: EntityRef = serde_json::from_value(value.clone())?;
-				if selected.as_ref() != Some(&reference) {
+				let requested: EntityRef = serde_json::from_value(value.clone())?;
+				let reference = if let Some(pinned) = selected.as_ref().filter(|pin| {
+					pin.id == requested.id
+						&& (requested.is_latest() || pin.version == requested.version)
+				}) {
+					pinned.clone()
+				} else {
 					if !matches!(picked, PlaybookChoice::None) {
 						return Err(Error::Refused(
 							"The requester already chose this Thread's Playbooks.".into(),
 						));
 					}
-					if validated_playbook(access, &f.store, &reference)
-						.await?
-						.single_topology()
-						.is_none()
-					{
+					let (reference, book) = checked_playbook(access, &f.store, &requested).await?;
+					if book.single_topology().is_none() {
 						return Err(Error::Refused(
 							"A saved team must describe a single Topology.".into(),
 						));
 					}
 					selected = Some(reference.clone());
-				}
+					reference
+				};
 				vec![reference]
 			} else {
 				Vec::new()
@@ -1236,9 +1325,12 @@ async fn invoke(
 				}
 				// The requester chose these Playbooks; keeping them changes nothing.
 				PlaybookChoice::Chosen(record)
-					if chosen
-						.iter()
-						.all(|reference| record.items.contains(reference)) => {}
+					if chosen.iter().all(|reference| {
+						record.items.iter().any(|pinned| {
+							reference.id == pinned.id
+								&& (reference.is_latest() || reference.version == pinned.version)
+						})
+					}) => {}
 				// A choice the requester made at start cannot be replaced.
 				PlaybookChoice::Chosen(_) | PlaybookChoice::Configurator => {
 					return Err(Error::Refused(
@@ -1371,7 +1463,8 @@ async fn check_task_plan(
 	let mut violations = topology::task_plan::validate(&plan);
 	for (index, task) in plan.tasks.iter().enumerate() {
 		if let Some(topology) = &task.topology {
-			let (errors, _) = check(access, &f.store, topology, Some((f, run))).await?;
+			let (errors, _) =
+				check(access, &f.store, &mut topology.clone(), Some((f, run))).await?;
 			violations.extend(errors.into_iter().map(|mut violation| {
 				violation.path = format!("/tasks/{index}/topology{}", violation.path);
 				violation
@@ -1522,6 +1615,7 @@ async fn team_operation(
 			run,
 			question,
 			input["instruction"].as_str().ok_or(Error::Forbidden)?,
+			None,
 		)
 		.await?;
 		if let Some(state) = saved(access, run.thread_id).await?
@@ -1540,7 +1634,7 @@ async fn team_operation(
 		return record_receipt(access, run, op, &input, key, output).await;
 	}
 	let saved = saved(access, run.thread_id).await?;
-	let doc = if op == "work_handoff" {
+	let mut doc = if op == "work_handoff" {
 		let state = saved
 			.as_ref()
 			.ok_or_else(|| Error::Refused("Create the team before handing work over.".into()))?;
@@ -1552,25 +1646,13 @@ async fn team_operation(
 		}
 	};
 
+	let (violations, team) = check(access, &f.store, &mut doc, Some((f, run))).await?;
 	let same_document = match (op, &saved) {
 		("topology_apply", Some(old)) => {
 			serde_json::to_value(&doc)? == serde_json::to_value(&old.document)?
 		}
 		_ => false,
 	};
-	// Stage-one receipts issued before team operation receipts existed kept the last key on the Card.
-	if op == "topology_apply"
-		&& let Some(old) = &saved
-		&& old.key == key
-	{
-		if !same_document {
-			return Err(Error::Conflict(
-				"The Topology call key was reused with another document.".into(),
-			));
-		}
-		return Ok(json!({"revision":old.revision,"violations":[]}));
-	}
-	let (violations, team) = check(access, &f.store, &doc, Some((f, run))).await?;
 	if op == "topology_check" || !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}

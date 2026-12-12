@@ -1875,9 +1875,55 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 		"role":"assistant",
 		"content":extraction.to_string()
 	}));
-	aidash_server::semantic::worker::sweep(&b.f.store)
+	// Use the Cell's worker certificate for the entire discovery and dispatch,
+	// including the requester check and persistence of the discovery cursors.
+	let worker_pool = sqlx::PgPool::connect(&common::with_login(&b.url, "aidash_worker"))
 		.await
 		.unwrap();
+	let mut worker = Store::from_pool(worker_pool, b.f.store.deployment.clone())
+		.await
+		.unwrap()
+		.with_cache_salt(b.f.store.cache_salt.clone());
+	worker.capabilities = b.f.store.capabilities.clone();
+	worker.keyless = b.f.store.keyless.clone();
+	{
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+		let pool = b.f.store.pool.fixture_driver();
+		let retire = Query::insert()
+			.into_table(Alias::new("cell_node_copies"))
+			.columns(["tenant", "node", "move_key", "phase"])
+			.values_panic(["acme", node.as_str(), "moved", "retired"])
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&retire).execute(pool).await.unwrap();
+		let next_scan = Query::select()
+			.column(Alias::new("next_scan"))
+			.from(Alias::new("memory_learning_enrollments"))
+			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+			.to_string(PostgresQueryBuilder);
+		let scheduled =
+			|| sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(&next_scan).fetch_one(pool);
+		let due = scheduled().await.unwrap();
+		aidash_server::semantic::worker::sweep(&worker)
+			.await
+			.unwrap();
+		assert_eq!(
+			scheduled().await.unwrap(),
+			due,
+			"a retired copy must not claim the Duty"
+		);
+		let restore = Query::delete()
+			.from_table(Alias::new("cell_node_copies"))
+			.and_where(Expr::col("node").eq(node.as_str()))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&restore).execute(pool).await.unwrap();
+	}
+	aidash_server::semantic::worker::sweep(&worker)
+		.await
+		.unwrap();
+	worker.control_pool.close().await;
+	worker.pool.close().await;
 	let list_path = format!("/api/threads/{thread}/memory/units/query");
 	let bank = json!({
 		"provider":{"id":"aidash.memory","version":"1.0.0"},

@@ -27,12 +27,11 @@ impl Service {
 			}
 			let (fault, mut failed) = watch::channel(false);
 			let connect = async {
-				let options = async_nats::ConnectOptions::new()
+				let client = aidash_integrations::nats::connection::connect_with(url, |options| options
 					.connection_timeout(Duration::from_secs(5))
 					.subscription_capacity(256)
 					// Recreate and flush the subscription after every disconnect;
 					// a client Connected callback alone cannot prove readiness.
-					.max_reconnects(0)
 					.event_callback(move |event| {
 						let fault = fault.clone();
 						async move {
@@ -40,10 +39,9 @@ impl Service {
 								fault.send_replace(true);
 							}
 						}
-					});
-				let (address, options) =
-					crate::bus::connection_options(url, options).map_err(|_| ())?;
-				let client = options.connect(address).await.map_err(|_| ())?;
+					}))
+					.await
+					.map_err(|_| ())?;
 				let messages = client.subscribe(subject.clone()).await.map_err(|_| ())?;
 				client.flush().await.map_err(|_| ())?;
 				Ok::<_, ()>((client, messages))
@@ -65,20 +63,25 @@ impl Service {
 					"SSE notification subscription ready; reconciling connected streams"
 				);
 				delay = Duration::from_millis(250);
+				let retire = tokio::time::sleep(
+					aidash_integrations::nats::connection::connection_lifetime(),
+				);
+				tokio::pin!(retire);
 				loop {
 					if *failed.borrow() || *stopping.borrow() || *local_stopping.borrow() {
 						break;
 					}
 					tokio::select! {
-						biased;
-						_ = crate::lifecycle::stopped(&mut stopping) => break,
-						_ = crate::lifecycle::stopped(&mut local_stopping) => break,
-						_ = failed.changed() => break,
-						message = messages.next() => {
-							let Some(message) = message else { break; };
-							self.hint(&message.payload, node);
-						}
-					}
+										   biased;
+										   _ = crate::lifecycle::stopped(&mut stopping) => break,
+										   _ = crate::lifecycle::stopped(&mut local_stopping) => break,
+										   _ = failed.changed() => break,
+					_ = &mut retire => break,
+										   message = messages.next() => {
+											   let Some(message) = message else { break; };
+											   self.hint(&message.payload, node);
+										   }
+									   }
 				}
 			}
 			if self.inner.counts.ready.swap(false, Ordering::Relaxed) {

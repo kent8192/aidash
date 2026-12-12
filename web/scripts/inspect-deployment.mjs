@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 
 const baseURL = process.env.AIDASH_E2E_URL;
 assert(baseURL, "AIDASH_E2E_URL is required");
+const administrator = process.env.AIDASH_E2E_DEPLOYMENT_ADMINISTRATOR_TOKEN;
+assert(administrator, "AIDASH_E2E_DEPLOYMENT_ADMINISTRATOR_TOKEN is required");
 const browser = await chromium.launch({ headless: true });
 try {
   const context = await browser.newContext({
@@ -41,12 +43,12 @@ try {
     route.continue({
       headers: {
         ...route.request().headers(),
-        authorization: "Bearer acceptance-access-token",
+        authorization: `Bearer ${administrator}`,
       },
     }),
   );
   const response = await context.request.get("/api/deployment", {
-    headers: { authorization: "Bearer acceptance-access-token" },
+    headers: { authorization: `Bearer ${administrator}` },
   });
   assert.equal(response.status(), 200);
   const observed = await response.json();
