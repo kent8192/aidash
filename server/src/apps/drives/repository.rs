@@ -1064,3 +1064,56 @@ pub(crate) async fn published_files(
 		})
 		.collect())
 }
+
+#[cfg(test)]
+pub(crate) async fn publish_test_file(access: &mut Access) -> drive::FileEvidence {
+	let node = NodeName::derived(&access.identity.tenant);
+	let (drive, grant) = drive(access, &node, true).await.unwrap();
+	let digest = "a".repeat(64);
+	insert(
+		access.tx.as_mut(),
+		"core_blobs",
+		["tenant", "digest", "size"],
+		[
+			grant.tenant.clone().into(),
+			digest.clone().into(),
+			1_i64.into(),
+		],
+	)
+	.await
+	.unwrap();
+	let path = "rotation.txt";
+	let publication = publish(
+		access.tx.as_mut(),
+		&drive,
+		&grant,
+		&PublishBase::New(drive::NewFile::New),
+		vec![Change::Put {
+			path: path.into(),
+			digest: digest.clone(),
+			size: 1,
+			media_type: "text/plain".into(),
+			index: false,
+		}],
+		Provenance {
+			author: &grant.person,
+			requester: &grant.person,
+			task_id: None,
+			run_id: None,
+			operation_id: None,
+		},
+	)
+	.await
+	.unwrap();
+	let Publication::Published { version } = publication else {
+		panic!("unexpected publication conflict: {publication:?}");
+	};
+	let (drive, grant) = self::drive(access, &node, false).await.unwrap();
+	let entry = file(access, &drive, &grant, path, None).await.unwrap();
+	drive::FileEvidence {
+		drive_id: drive.id,
+		version: version.version,
+		entry_id: entry.id,
+		digest,
+	}
+}
