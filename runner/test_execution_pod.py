@@ -5125,6 +5125,11 @@ class PurgeSafetyTest(unittest.TestCase):
         from unittest.mock import patch
         from execution_pod import ExecutionPodController, ExecutionPodError
 
+        from control import Handler
+
+        def release(controller):
+            return Handler.dispatch_pod(controller, '/v2/pods/delete', {'scratch_space_id': 'scratch'})
+
         claim = 'task-layer-test'
         resources = {
             ('pvc', claim): {'metadata': {'uid': 'claim-uid'}, 'spec': {'volumeName': 'volume-1'}},
@@ -5151,7 +5156,7 @@ class PurgeSafetyTest(unittest.TestCase):
             controller = ExecutionPodController(backend, config, admitted=True)
             controller.touch_space('scratch')
             with self.assertRaises(ExecutionPodError) as pending:
-                controller.delete('scratch')
+                release(controller)
             self.assertEqual(pending.exception.code, 'purge_unconfirmed')
             self.assertIn('deletionTimestamp', resources['pvc', claim]['metadata'])
 
@@ -5160,10 +5165,10 @@ class PurgeSafetyTest(unittest.TestCase):
             controller = ExecutionPodController(backend, config, admitted=True)
             with patch('time.sleep', side_effect=AssertionError('blocked waiting for volume deletion')):
                 with self.assertRaises(ExecutionPodError) as pending:
-                    controller.delete('scratch')
+                    release(controller)
             self.assertEqual(pending.exception.code, 'purge_unconfirmed')
             del resources['pv', 'volume-1']
-            self.assertEqual(controller.delete('scratch'), {'deleted': True})
+            self.assertEqual(release(controller), {'deleted': True})
 
     def test_purge_waits_for_delete_policy_volume_to_disappear(self):
         import json
@@ -5190,14 +5195,17 @@ class PurgeSafetyTest(unittest.TestCase):
                 if args[:2] == ['delete', 'pvc']:
                     self.deleted = True
                 return SimpleNamespace(stdout=b'')
-        with tempfile.TemporaryDirectory() as directory:
-            backend = Backend(directory)
-            controller = ExecutionPodController(backend, {}, admitted=True)
-            controller.touch_space('scratch')
-            from unittest.mock import patch
-            with patch('time.sleep'):
-                self.assertEqual(controller.delete('scratch'), {'deleted': True})
-            self.assertEqual(backend.pv_after_delete, 2)
+        # Admission deletes its own temporary Task Layer directly. It must
+        # finish cleanup before it can admit any work.
+        for config in ({}, {'claim_name': 'task-layer-probe'}):
+            with tempfile.TemporaryDirectory() as directory:
+                backend = Backend(directory)
+                controller = ExecutionPodController(backend, config, admitted=True)
+                controller.touch_space('scratch')
+                from unittest.mock import patch
+                with patch('time.sleep'):
+                    self.assertEqual(controller.delete('scratch'), {'deleted': True})
+                self.assertEqual(backend.pv_after_delete, 2)
 
 
 class DockerAdmissionTest(unittest.TestCase):
