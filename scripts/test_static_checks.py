@@ -98,6 +98,33 @@ class MigrationTests(unittest.TestCase):
     def test_a_consistent_history_passes(self):
         self.assertEqual(static_checks.check_migrations(self.tree().root), [])
 
+    def test_tenant_owned_table_needs_a_direct_physical_reference(self):
+        tree = self.tree()
+        tree.write(
+            "server/src/database/classification.rs",
+            'table("execution", "waits", TenantOwned), table("execution", "locks", DeploymentWide),',
+        )
+        table = 'Operation::CreateTable { name: "waits".into(), constraints: vec![] }'
+        key = """Operation::AddConstraintDefinition {
+            table: "waits".into(),
+            constraint: Constraint::ForeignKey {
+                columns: vec!["tenant".into()],
+                referenced_table: "tenants".into(),
+                referenced_columns: vec!["name".into()],
+            },
+        }"""
+        tree.write("server/migrations/execution/0002_b.rs", migration(
+            "execution", "0002_b", ("execution", "0001_a"), state_only=True
+        ) + key)
+        source = migration("execution", "0001_a") + table
+        path = "server/migrations/execution/0001_a.rs"
+        tree.write(path, source + key.replace('"tenants"', '"tasks"'))
+        self.assertEqual(static_checks.check_migrations(tree.root), [
+            "waits: missing tenant foreign key to tenants(name)"
+        ])
+        tree.write(path, source + key)
+        self.assertEqual(static_checks.check_migrations(tree.root), [])
+
     def test_two_migrations_on_one_parent_are_two_heads(self):
         tree = self.tree()
         tree.write("server/migrations/execution/0002_c.rs", migration("execution", "0002_c", ("execution", "0001_a")))

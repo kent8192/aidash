@@ -95,7 +95,45 @@ def check_migrations(root):
                 "on the same parent. Renumber the later one onto the other's head."
             )
     errors += check_migrations_test(root, graph, by_app)
+    errors += check_tenant_references(root)
     return errors
+
+
+def check_tenant_references(root):
+    """Catch missing declarations before the startup suite checks the live catalog."""
+    classification = root / "server/src/database/classification.rs"
+    if not classification.exists():
+        return []
+    text = classification.read_text()
+    owned = set(re.findall(r'table\(\s*"\w+",\s*"(\w+)",\s*TenantOwned\b', text))
+    owned.update(re.findall(r'(?:audit|tombstone)\(\s*"\w+",\s*"(\w+)"', text))
+    rooted = set()
+    migrations = root / "server/migrations"
+    for path in sorted(migrations.glob("*/*.rs")):
+        source = path.read_text()
+        if STATE_ONLY.search(source):
+            continue
+        for operation in source.split("Operation::")[1:]:
+            rename = re.match(r'RenameTable\s*\{\s*old_name:\s*"(\w+)"[^,]*,\s*new_name:\s*"(\w+)"', operation)
+            if rename and rename[1] in rooted:
+                rooted.add(rename[2])
+            table = re.match(r'(?:CreateTable\s*\{\s*name|AddConstraintDefinition\s*\{\s*table):\s*"(\w+)"', operation)
+            if not table:
+                continue
+            for key in re.findall(r"Constraint::ForeignKey\s*\{([^}]+)\}", operation):
+                if (
+                    re.search(r'\bcolumns:\s*vec!\[\s*"tenant"\.(?:into|to_owned)\(\),?\s*\]', key)
+                    and re.search(r'referenced_table:\s*"tenants"', key)
+                    and re.search(r'referenced_columns:\s*vec!\[\s*"name"\.(?:into|to_owned)\(\),?\s*\]', key)
+                ):
+                    rooted.add(table[1])
+    # Historical migrations also supplied foreign keys as forward SQL assets.
+    for path in migrations.glob("*/sql/forward/*.sql"):
+        rooted.update(re.findall(
+            r"ALTER TABLE (?:public\.)?(\w+)\s+ADD CONSTRAINT \w+ FOREIGN KEY \(tenant\) REFERENCES (?:public\.)?tenants\(name\)",
+            path.read_text(),
+        ))
+    return [f"{name}: missing tenant foreign key to tenants(name)" for name in sorted(owned - rooted)]
 
 
 def check_migrations_test(root, graph, by_app):
