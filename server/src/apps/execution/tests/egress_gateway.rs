@@ -1377,13 +1377,13 @@ async fn destination_attachment_observes_home_revocation_even_with_a_fresh_lease
 	let rig = rig(endpoint.await, space_settings(None)).await;
 	let destination = &rig._fixture.database;
 	let home = database.await;
-	home.tenant(TENANT).await;
 	let store = Store::from_pool(
 		home.connection.clone().into_postgres().unwrap(),
 		rig.store.deployment.clone(),
 	)
 	.await
 	.unwrap();
+	endpoint_fixtures::tenant_scope(&store, TENANT).await;
 	let secrets = secret_service(&store).await;
 	let metadata = secrets
 		.put(
@@ -1398,6 +1398,40 @@ async fn destination_attachment_observes_home_revocation_even_with_a_fresh_lease
 		)
 		.await
 		.unwrap();
+
+	let tenant = aidash_domain::tenancy::TenantName::new(TENANT).unwrap();
+	let node = aidash_domain::nodes::NodeName::derived(TENANT);
+	let entry = rig
+		._fixture
+		.runtime
+		.registry
+		.get(&tenant, SERVICE, "1.0.0")
+		.await
+		.unwrap();
+	let pin = EntityRef::from(&entry);
+	aidash_server::registry::Registry::new(store.pool.clone(), &store.deployment)
+		.unwrap()
+		.with_tenant_secrets(true)
+		.register(&tenant, entry)
+		.await
+		.unwrap();
+	let home_auth = Authorization {
+		pool: store.pool.clone(),
+	};
+	let set_approval = async |expected, enabled| {
+		home_auth
+			.set_catalog(
+				TENANT,
+				&node,
+				&pin,
+				expected,
+				enabled,
+				"deployment_administrator",
+			)
+			.await
+			.unwrap()
+	};
+	let approved = set_approval(0, true).await;
 
 	// The certified gateway's Cell is default. Its independently provisioned
 	// copy of maps-key remains valid locally, even after revocation at home.
@@ -1442,7 +1476,6 @@ async fn destination_attachment_observes_home_revocation_even_with_a_fresh_lease
 		.unwrap(),
 	));
 
-	let node = aidash_domain::nodes::NodeName::derived(TENANT);
 	let register = Query::insert()
 		.into_table(Alias::new("cell_directory_cells"))
 		.columns([Alias::new("name")])
@@ -1503,6 +1536,16 @@ async fn destination_attachment_observes_home_revocation_even_with_a_fresh_lease
 			1
 		);
 	};
+	// Leave the secret valid and the destination catalog unchanged. A fresh
+	// lease cannot stand in for the current approval on the home Cell.
+	renew().await;
+	let (_, withdrawn) = attachment_post(&rig, port, "tiles").await;
+	let denied = set_approval(approved.revision, false).await;
+	renew().await;
+	assert_eq!(withdrawn.send().await.unwrap().status(), 403);
+	assert_eq!(upstream.requests().len(), 1);
+
+	set_approval(denied.revision, true).await;
 	renew().await;
 	let (_, second) = attachment_post(&rig, port, "tiles").await;
 	secrets

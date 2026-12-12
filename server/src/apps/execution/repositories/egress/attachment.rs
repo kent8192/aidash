@@ -4,14 +4,34 @@ use aidash_application::egress::ScopeAuthority;
 use aidash_integrations::egress::attachment::AuthorizedCall;
 use sha2::{Digest, Sha256};
 
+/// Hold the exact approval while checking its restrictions and reading the
+/// immutable Registry definition. The definition read takes its own share lock.
+async fn approved_service(
+	tx: &mut Transaction,
+	scope: &ScopeId,
+	pin: &EntityRef,
+) -> Result<Box<Entry>> {
+	crate::apps::identity::repositories::catalog_approvals::require_current(
+		tx,
+		&scope.tenant,
+		&aidash_domain::nodes::NodeName::parse(&scope.node)?,
+		pin,
+	)
+	.await?;
+	match usable_version(tx, &scope.tenant, &scope.node, &pin.id, Some(&pin.version)).await? {
+		Usability::Usable(entry) => Ok(entry),
+		Usability::Refused(_) => Err(Error::Forbidden),
+	}
+}
+
 pub(crate) async fn authorize<'a>(
-	store: &Store,
+	store: &'a Store,
 	policy: &crate::config::ScratchOperatorPolicy,
 	token: &str,
 	method: &str,
 	path: &str,
 	query: Option<&str>,
-	home: impl AsyncFnOnce(&str, &str) -> Result<&'a Store>,
+	separate_home: impl AsyncFnOnce(&str, &str) -> Result<Option<&'a Store>>,
 ) -> Result<AuthorizedCall> {
 	let (kind, tail) = path.split_once('/').ok_or(Error::Forbidden)?;
 	let (id, tail) = tail.split_once('/').ok_or(Error::Forbidden)?;
@@ -19,7 +39,7 @@ pub(crate) async fn authorize<'a>(
 	if kind == "agents" {
 		let target = aidash_integrations::egress::external_agent_target(tail, query)
 			.map_err(|_| Error::Forbidden)?;
-		let admitted = admit_agent_call(store, id, token, method, home).await?;
+		let admitted = admit_agent_call(store, id, token, method, separate_home).await?;
 		// A slow home lookup can outlive the Cell's permission to send.
 		external_agent_gateway_active(store, id, &admitted.tenant).await?;
 		return Ok(AuthorizedCall {
@@ -38,11 +58,14 @@ pub(crate) async fn authorize<'a>(
 		.authenticate(token)
 		.await?;
 	let run = scope.run_id.ok_or(Error::Forbidden)?;
-	let authority = home(&scope.id.tenant, &scope.id.node).await?;
-	let mut tx = store
-		.pool
-		.begin(&TenancyScope::tenant(&scope.id.tenant)?)
-		.await?;
+	let home = separate_home(&scope.id.tenant, &scope.id.node).await?;
+	let tenant = TenancyScope::tenant(&scope.id.tenant)?;
+	// At home the request and Catalog share a single transaction and pool slot.
+	let mut home_tx = match home {
+		Some(authority) => Some(authority.pool.begin(&tenant).await?),
+		None => None,
+	};
+	let mut tx = store.pool.begin(&tenant).await?;
 	let mut record = RequestRecord::objects()
 		.filter(RequestRecord::field_id().eq(id))
 		.filter(RequestRecord::field_tenant().eq(scope.id.tenant.clone()))
@@ -69,17 +92,18 @@ pub(crate) async fn authorize<'a>(
 	{
 		return Err(Error::Forbidden);
 	}
-	let Usability::Usable(entry) = usable_version(
-		&mut tx,
-		&scope.id.tenant,
-		&scope.id.node,
-		service,
-		Some(record.service_version.as_deref().ok_or(Error::Forbidden)?),
-	)
-	.await?
-	else {
-		return Err(Error::Forbidden);
+	let pin = EntityRef {
+		id: service.to_owned(),
+		version: record.service_version.clone().ok_or(Error::Forbidden)?,
 	};
+	let entry = approved_service(&mut tx, &scope.id, &pin).await?;
+	// A live lease can still predate a withdrawal. A different definition
+	// under the same pin must never redirect the already admitted request.
+	if let Some(authority) = home_tx.as_mut()
+		&& approved_service(authority, &scope.id, &pin).await? != entry
+	{
+		return Err(Error::Forbidden);
+	}
 	let definition = aidash_domain::egress::definition(&entry)?;
 	check_service_limits(store, &definition)?;
 	if !definition.methods.iter().any(|allowed| allowed == method) {
@@ -93,7 +117,7 @@ pub(crate) async fn authorize<'a>(
 	}
 	// The operation and Run grants stay in the Node transaction. Secret
 	// metadata, material and OAuth grants must come from the Tenant's home.
-	let secrets = ServiceSecrets::new(authority.clone());
+	let secrets = ServiceSecrets::new(home.unwrap_or(store).clone());
 	let value = if let Some(resource) = &definition.oauth_connection {
 		let (value, _) = secrets
 			.connection_material(&mut tx, &scope.id, run, resource, &definition)
@@ -131,6 +155,9 @@ pub(crate) async fn authorize<'a>(
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?;
 	tx.commit().await?;
+	if let Some(authority) = home_tx {
+		authority.commit().await?;
+	}
 	Ok(AuthorizedCall {
 		target,
 		expires_at,

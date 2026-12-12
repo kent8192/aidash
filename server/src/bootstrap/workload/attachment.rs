@@ -58,18 +58,22 @@ impl Attacher {
 		.await
 	}
 
-	async fn home(&self, certified: &str, tenant: &str, node: &str) -> Result<&Store> {
+	async fn separate_home(
+		&self,
+		certified: &str,
+		tenant: &str,
+		node: &str,
+	) -> Result<Option<&Store>> {
 		use crate::database::cells::{Data, resolve, verify_active};
 		let placement = resolve(&self.federation.store.pool, tenant, Data::Node(node)).await?;
 		if placement.cell != certified {
 			return Err(Error::Forbidden);
 		}
-		let local = self.store(certified).await?;
 		let Some(home) = placement.home else {
-			return Ok(local);
+			return Ok(None);
 		};
-		verify_active(&local.pool, tenant, node).await?;
-		self.store(&home).await
+		verify_active(&self.store(certified).await?.pool, tenant, node).await?;
+		self.store(&home).await.map(Some)
 	}
 
 	async fn handle(
@@ -107,7 +111,7 @@ impl Attacher {
 				request.method().as_str(),
 				path,
 				request.uri().query(),
-				async move |tenant, node| self.home(cell, tenant, node).await,
+				async move |tenant, node| self.separate_home(cell, tenant, node).await,
 			)
 			.await
 		}

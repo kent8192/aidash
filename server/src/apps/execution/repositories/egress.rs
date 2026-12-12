@@ -194,18 +194,15 @@ pub(crate) async fn admit_external_agent_gateway(
 	method: &str,
 	_path: &str,
 ) -> aidash_application::Result<ExternalAgentGatewayAdmission> {
-	admit_agent_call(store, operation_id, token, method, async move |_, _| {
-		Ok(store)
-	})
-	.await
+	admit_agent_call(store, operation_id, token, method, async |_, _| Ok(None)).await
 }
 
 async fn admit_agent_call<'a>(
-	store: &Store,
+	store: &'a Store,
 	operation_id: Uuid,
 	token: &str,
 	method: &str,
-	home: impl AsyncFnOnce(&str, &str) -> Result<&'a Store>,
+	separate_home: impl AsyncFnOnce(&str, &str) -> Result<Option<&'a Store>>,
 ) -> aidash_application::Result<ExternalAgentGatewayAdmission> {
 	let credential = super::egress_credentials::lookup(store, token).await?;
 	if credential.kind != super::egress_credentials::EXTERNAL || credential.owner_id != operation_id
@@ -238,8 +235,9 @@ async fn admit_agent_call<'a>(
 			route: None,
 		});
 	}
-	let tenant_secrets = home(&tenant, &node)
+	let tenant_secrets = separate_home(&tenant, &node)
 		.await?
+		.unwrap_or(store)
 		.tenant_secrets
 		.as_ref()
 		.ok_or_else(|| aidash_application::Error::Invalid("secret_unavailable".into()))?;
