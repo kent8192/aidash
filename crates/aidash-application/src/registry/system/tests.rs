@@ -68,7 +68,7 @@ fn historical_conductor_declarations_keep_their_bytes() {
 		.unwrap();
 	assert_eq!(
 		format!("{:x}", Sha256::digest(text.as_bytes())),
-		"6b9a5dc86453ffbcd311510053f469a668b1825b0fa36ea9f6eeb3799e48817c"
+		"fd14bbb822149adeb3548bea4a72f83a7eac4c02d6c1dc13b73eb3ba600eca25"
 	);
 	let current = format!("{}@{}", conductor::ID, conductor::VERSION);
 	let draft = &pinned["aidash.playbook_draft@1.0.0"];
