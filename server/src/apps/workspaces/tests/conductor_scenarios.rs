@@ -2029,6 +2029,31 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		saw_cycle,
 		"the receiving Conductor did not see the node_cycle refusal; requests: {requests}"
 	);
+	// Both Deployments call their Tenant "acme". They are separate authorities.
+	let notice = if by_member {
+		"Audit the twelve receipts."
+	} else {
+		"Check the twelve receipts."
+	};
+	{
+		let requests = receiver_requests.lock().unwrap();
+		let first = &requests[0];
+		let context = common::captured_context(first);
+		let snapshot = &context["snapshot"];
+		assert_eq!(snapshot["task"]["goal"], goal);
+		assert!(!snapshot["task"].to_string().contains(notice));
+		assert!(
+			snapshot["node_notice"]["description"]
+				.as_str()
+				.unwrap()
+				.contains(notice)
+		);
+		assert!(
+			first["messages"][0]["content"]
+				.to_string()
+				.contains("task.goal")
+		);
+	}
 	let inputs = a.store.run_inputs(&TEST_FIXTURE, asker_id).await.unwrap();
 	let question = inputs
 		.iter()
@@ -2157,6 +2182,15 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		assert!(
 			returned,
 			"the asking member receives the Node's final result"
+		);
+		assert!(
+			receiver_requests.lock().unwrap().iter().any(|request| {
+				let context = common::captured_context(request);
+				let snapshot = &context["snapshot"];
+				snapshot["task"]["goal"] == goal
+					&& snapshot["node_replies"][0]["response"] == expected
+			}),
+			"the asking member's reply must reach the receiver as evidence"
 		);
 		let (status, history) = common::get(&aa, &scenario.token, &history_path).await;
 		assert_eq!(status, 200, "{history}");
