@@ -151,16 +151,10 @@ async fn initialize_as(
 		),
 		None => tracing::warn!("no Cache Salt Key configured; Native Runs will be rejected"),
 	}
-	let store = match database {
+	let mut store = match database {
 		DatabaseSource::Process => {
 			let pools = ProcessPools::connect(&config.database_url).await?;
-			let mut store = Store::from_process_pools(pools, config.deployment.clone()).await?;
-			let databases = &settings.core.databases;
-			store.cells = Arc::new(crate::database::cells::Cells::new(
-				migrations::cell_aliases(databases.keys())?
-					.into_iter()
-					.map(|alias| (alias["cell_".len()..].to_owned(), databases[alias].to_url())),
-			));
+			let store = Store::from_process_pools(pools, config.deployment.clone()).await?;
 			let scope = aidash_application::tenancy::TenancyScope::Deployment(
 				aidash_application::tenancy::DeploymentScopeReason::DeploymentAdministratorList,
 			);
@@ -181,6 +175,12 @@ async fn initialize_as(
 		}
 	};
 	if role != ProcessRole::Worker {
+		let databases = &settings.core.databases;
+		store.cells = Arc::new(crate::database::cells::Cells::new(
+			migrations::cell_aliases(databases.keys())?
+				.into_iter()
+				.map(|alias| (alias["cell_".len()..].to_owned(), databases[alias].to_url())),
+		));
 		store
 			.capabilities
 			.require_egress_isolation(settings.provider_credentials.store.is_some())?;

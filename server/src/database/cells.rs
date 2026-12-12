@@ -52,23 +52,7 @@ impl Cells {
 		let (cell, home) = resolve(directory, tenant, data).await?;
 		let pool = self.pool(directory, &cell).await?;
 		if let (Some(home), Data::TenantAndNode(node)) = (home, data) {
-			let scope = TenancyScope::tenant(tenant)?;
-			let sql = Query::select()
-				.column(Alias::new("phase"))
-				.from(Alias::new("cell_node_copies"))
-				.and_where(Expr::col("tenant").eq(tenant))
-				.and_where(Expr::col("node").eq(node))
-				.and_where(Expr::col("phase").eq("active"))
-				.to_string(PostgresQueryBuilder);
-			if native::query(&sql)
-				.fetch_optional(pool.in_scope(&scope))
-				.await?
-				.is_none()
-			{
-				return Err(Error::Conflict(
-					"Node has no verified local Tenant copy".into(),
-				));
-			}
+			verify_active(&pool, tenant, node).await?;
 			return Ok((pool, Some(self.pool(directory, &home).await?)));
 		}
 		Ok((pool, None))
@@ -107,23 +91,32 @@ impl Cells {
 		let rows = native::query(&sql)
 			.fetch_all(directory.in_scope(&scope))
 			.await?;
+		// One unavailable Cell must not consume every other Node's five-second
+		// lease. Poll the independent renewals together and bound each attempt.
+		let mut renewals = futures_util::stream::FuturesUnordered::new();
 		for row in rows {
 			let tenant: String = row.try_get("tenant")?;
 			let node: String = row.try_get("name")?;
 			let home: String = row.try_get("home_cell")?;
 			let cell: String = row.try_get("cell")?;
-			let update = async {
-				let from = self.pool(directory, &home).await?;
-				let to = self.pool(directory, &cell).await?;
-				crate::apps::identity::services::node_purge::copy::shared::refresh(
-					&from, &to, &tenant, &node,
-				)
-				.await
-			};
-			if let Err(error) = update.await {
-				tracing::warn!(%error,%node,"Tenant copy waiting for home");
-			}
+			renewals.push(async move {
+				let update = async {
+					let from = self.pool(directory, &home).await?;
+					let to = self.pool(directory, &cell).await?;
+					crate::apps::identity::services::node_purge::copy::shared::refresh(
+						&from, &to, &tenant, &node,
+					)
+					.await
+				};
+				match tokio::time::timeout(std::time::Duration::from_secs(2), update).await {
+					Ok(Ok(())) => {}
+					Ok(Err(error)) => tracing::warn!(%error, %node, "Tenant copy waiting for home"),
+					Err(_) => tracing::warn!(%node, "Tenant copy refresh timed out"),
+				}
+			});
 		}
+		use futures_util::StreamExt;
+		while renewals.next().await.is_some() {}
 		Ok(())
 	}
 	pub(crate) async fn named(&self, cell: &str) -> Result<&ProcessPools> {
@@ -143,7 +136,28 @@ pub(crate) async fn follow(store: crate::store::Store) -> Result<()> {
 	}
 }
 
-async fn resolve(
+pub(crate) async fn verify_active(pool: &Pool, tenant: &str, node: &str) -> Result<()> {
+	let scope = TenancyScope::tenant(tenant)?;
+	let sql = Query::select()
+		.column(Alias::new("phase"))
+		.from(Alias::new("cell_node_copies"))
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("node").eq(node))
+		.and_where(Expr::col("phase").eq("active"))
+		.to_string(PostgresQueryBuilder);
+	if native::query(&sql)
+		.fetch_optional(pool.in_scope(&scope))
+		.await?
+		.is_none()
+	{
+		return Err(Error::Conflict(
+			"Node has no verified local Tenant copy".into(),
+		));
+	}
+	Ok(())
+}
+
+pub(crate) async fn resolve(
 	directory: &Pool,
 	tenant: &str,
 	data: Data<'_>,

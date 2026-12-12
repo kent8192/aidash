@@ -577,6 +577,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0146_run_only_discovery_reads"),
 	("identity", "0178_merge_discovery_reads"),
 	("identity", "0179_cell_node_copies"),
+	("identity", "0180_cell_generation"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -886,7 +887,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0118_external_agent_descriptor"]);
-	assert_eq!(head("identity"), ["0179_cell_node_copies"]);
+	assert_eq!(head("identity"), ["0180_cell_generation"]);
 	assert_eq!(head("execution"), ["0292_egress_service_version"]);
 	assert_eq!(
 		head("knowledge"),
@@ -1196,6 +1197,12 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.bind(json!({"tenant":"acme","subjects":{},"policies":[]})).execute(&mut *tx).await.unwrap();
 	sqlx::query("INSERT INTO nodes(name,tenant,label,is_default,created_at,created_by_kind) VALUES ($1,'acme','Source',false,now(),'deployment_administrator')")
 		.bind(&node).execute(&mut *tx).await.unwrap();
+	let register = Query::insert()
+		.into_table(Alias::new("cell_directory_cells"))
+		.columns([Alias::new("name")])
+		.values_panic(["second".to_owned()])
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&register).execute(&mut *tx).await.unwrap();
 	let space = Uuid::new_v4();
 	sqlx::query("INSERT INTO scratch_spaces(id,tenant,node,name,creator,state,is_default,created_at,last_used_at) VALUES ($1,'acme',$2,'Node Scratch Space','','active',true,now(),now())")
 		.bind(space).bind(&node).execute(&mut *tx).await.unwrap();
@@ -1349,12 +1356,6 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&source_pool)
 		.await
 		.unwrap();
-	let register = Query::insert()
-		.into_table(Alias::new("cell_directory_cells"))
-		.columns([Alias::new("name")])
-		.values_panic(["second".to_owned()])
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&register).execute(&mut *tx).await.unwrap();
 	let changed = sqlx::query("UPDATE threads SET title='changed' WHERE id=$1")
 		.bind(thread)
 		.execute(&mut *tx)
@@ -1415,6 +1416,40 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	}
 	sqlx::query("DROP TRIGGER interrupt_switch ON node_names")
 		.execute(&source_pool)
+		.await
+		.unwrap();
+	// Crash after the Directory commit, before the destination can serve.
+	// Reinhardt cannot express a PostgreSQL row trigger that injects a fault.
+	for ddl in [
+		"CREATE FUNCTION interrupt_activation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'interrupt activation'; END $$",
+		"CREATE TRIGGER interrupt_activation BEFORE UPDATE OF phase ON cell_node_copies FOR EACH ROW WHEN (NEW.phase = 'active') EXECUTE FUNCTION interrupt_activation()",
+	] {
+		sqlx::query(ddl).execute(&pool).await.unwrap();
+	}
+	let crashed = command("move-node").output().await.unwrap();
+	assert!(!crashed.status.success());
+	let stderr = String::from_utf8_lossy(&crashed.stderr);
+	assert!(stderr.contains("interrupt activation"), "{stderr}");
+	assert_eq!(
+		sqlx::query_scalar::<_, String>(&locate)
+			.fetch_one(&source_pool)
+			.await
+			.unwrap(),
+		"second"
+	);
+	for db in [&source_pool, &pool] {
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(db)
+			.await
+			.unwrap();
+		let error = sqlx::query(&update).execute(&mut *tx).await.unwrap_err();
+		assert_eq!(
+			error.as_database_error().unwrap().code().as_deref(),
+			Some("55000")
+		);
+		tx.rollback().await.unwrap();
+	}
+	sqlx::query("DROP TRIGGER interrupt_activation ON cell_node_copies")
+		.execute(&pool)
 		.await
 		.unwrap();
 	for action in ["move-node", "move-node", "check-node-copy"] {
@@ -1542,6 +1577,69 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		1
 	);
 	tx.commit().await.unwrap();
+	// Return to the retired home, then replay both the current and stale requests.
+	let back = |action: &str| {
+		let mut cmd = deployment_command(&first_db.owner_url, directory);
+		cmd.args([
+			action,
+			"--tenant",
+			"acme",
+			"--node",
+			&node,
+			"--source",
+			"second",
+			"--target",
+			"default",
+			"--generation",
+			"1",
+			"--writers-fenced",
+		]);
+		cmd
+	};
+	for action in ["stage-node-copy", "move-node", "move-node"] {
+		let result = back(action).output().await.unwrap();
+		assert!(
+			result.status.success(),
+			"{}",
+			String::from_utf8_lossy(&result.stderr)
+		);
+	}
+	for stale in ["move-node", "stage-node-copy"] {
+		let result = command(stale).output().await.unwrap();
+		assert!(!result.status.success());
+		assert!(String::from_utf8_lossy(&result.stderr).contains("generation"));
+	}
+	assert_eq!(
+		sqlx::query_scalar::<_, String>(&locate)
+			.fetch_one(&source_pool)
+			.await
+			.unwrap(),
+		"default"
+	);
+	tokio::time::sleep(std::time::Duration::from_millis(5100)).await;
+	for (db, owned) in [(&source_pool, true), (&pool, false)] {
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(db)
+			.await
+			.unwrap();
+		assert_eq!(
+			sqlx::query_scalar::<_, bool>(&allowed)
+				.fetch_one(&mut *tx)
+				.await
+				.unwrap(),
+			owned
+		);
+		if owned {
+			assert_eq!(
+				sqlx::query(&update)
+					.execute(&mut *tx)
+					.await
+					.unwrap()
+					.rows_affected(),
+				1
+			);
+		}
+		tx.rollback().await.unwrap();
+	}
 	sqlx::query("INSERT INTO cell_directory_cells VALUES ('east-1')")
 		.execute(&pool)
 		.await

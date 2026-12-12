@@ -101,7 +101,14 @@ impl CapabilityCommand for Command {
 						.help("All source and destination writers have been stopped"),
 				),
 		};
-		cmd.args(
+		cmd.arg(
+			clap::Arg::new("generation")
+				.long("generation")
+				.help("Expected source generation in the Cell Directory, starting at zero")
+				.default_value("0")
+				.value_parser(clap::value_parser!(i64).range(0..i64::MAX)),
+		)
+		.args(
 			["tenant", "node", "source", "target"]
 				.map(|name| clap::Arg::new(name).long(name).required(true)),
 		)
@@ -180,10 +187,14 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 		node: node.as_str(),
 		source: arg("source"),
 		target: arg("target"),
+		generation: *args
+			.get_one::<i64>("generation")
+			.expect("generation has a default"),
 	};
 	let mut directory = None;
+	let mut at_home = false;
 	let mut switched = false;
-	if moving {
+	if stage {
 		let db = open(&config.database_url).await?;
 		let mut claim = db.begin(&scope).await?;
 		switched = movement.placement(&mut *claim).await?;
@@ -197,12 +208,25 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 			.fetch_one(&mut *claim)
 			.await?
 			.try_get("home_cell")?;
-		let home = open(&endpoint(&name)?).await?;
-		shared::subscribe(&home, tenant).await?;
+		if switched && !moving {
+			return Err(Error::Conflict("destination already in use".into()));
+		}
+		at_home = name == movement.target;
+		let home = if moving && !at_home {
+			let home = open(&endpoint(&name)?).await?;
+			shared::subscribe(&home, tenant).await?;
+			Some(home)
+		} else {
+			None
+		};
 		directory = Some((claim, home));
 	}
 	let phase = if stage {
-		movement.phase(&mut *right).await?
+		// A previous source may be replaced only under this generation's
+		// Directory claim. Once switched, require this move's exact receipt.
+		movement
+			.phase(&mut *right, (!switched).then_some("retired"))
+			.await?
 	} else {
 		None
 	};
@@ -212,12 +236,19 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 		right.commit().await?;
 		let (claim, home) = directory.expect("a switched move owns its claim");
 		claim.commit().await?;
-		return shared::refresh(&home, &target, tenant, node.as_str()).await;
+		if let Some(home) = home {
+			shared::refresh(&home, &target, tenant, node.as_str()).await?;
+		}
+		return Ok(());
 	}
 	if switched && phase.as_deref() != Some("ready") {
 		return Err(Error::Conflict("no verified destination receipt".into()));
 	}
-	if stage && !matches!(phase.as_deref(), None | Some("staged" | "ready")) {
+	if stage
+		&& !matches!(
+			phase.as_deref(),
+			None | Some("staged" | "ready" | "retired")
+		) {
 		return Err(Error::Conflict("destination already in use".into()));
 	}
 	if stage {
@@ -234,7 +265,11 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 		}
 	}
 	if moving {
-		match movement.phase(&mut *left).await?.as_deref() {
+		match movement
+			.phase(&mut *left, (!switched).then_some("active"))
+			.await?
+			.as_deref()
+		{
 			Some("retired") => {}
 			None | Some("active") if !switched => {
 				let snapshot =
@@ -255,7 +290,10 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 	let snapshot = AuthorizationBundle::lock_snapshot(&mut *left, tenant, false).await?;
 	let mut owner = owners(tenant, node.as_str(), &snapshot);
 	roles::resolve(&mut *left, &config.deployment, &mut owner).await?;
-	if stage && (phase.is_none() || (moving && phase.as_deref() == Some("staged"))) {
+	if stage
+		&& (matches!(phase.as_deref(), None | Some("retired"))
+			|| (moving && phase.as_deref() == Some("staged")))
+	{
 		let mut prior = owners(tenant, node.as_str(), &snapshot);
 		roles::resolve(&mut *right, &config.deployment, &mut prior).await?;
 		stage::transfer(
@@ -298,7 +336,12 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 	left.commit().await?;
 	right.commit().await?;
 	if let Some((mut claim, home)) = directory {
-		shared::refresh(&home, &target, tenant, node.as_str()).await?;
+		if !moving {
+			return claim.commit().await;
+		}
+		if let Some(home) = home {
+			shared::refresh(&home, &target, tenant, node.as_str()).await?;
+		}
 		if !switched {
 			movement.switch(&mut *claim).await?;
 		}
@@ -306,15 +349,21 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 		// Recovery after the Directory commit repeats verification, then
 		// releases only this move's destination. No two Cells accept writes.
 		let mut activate = target.begin(&scope).await?;
-		if movement.phase(&mut *activate).await?.as_deref() != Some("ready") {
+		if movement.phase(&mut *activate, None).await?.as_deref() != Some("ready") {
 			return Err(Error::Conflict("destination fence changed".into()));
 		}
-		let (sql, values) = Query::update()
+		let mut release = Query::update();
+		release
 			.table(Alias::new("cell_node_copies"))
 			.value("phase", "active")
 			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("node").eq(node.as_str()))
-			.build(PostgresQueryBuilder);
+			.and_where(Expr::col("node").eq(node.as_str()));
+		if at_home {
+			// The authoritative copy never waits for a heartbeat from itself.
+			// Retiring or reusing the receipt clears this non-expiring lease.
+			release.value_expr("home_seen_at", Expr::cust("'infinity'::timestamptz"));
+		}
+		let (sql, values) = release.build(PostgresQueryBuilder);
 		activate.execute(&sql, convert_values(values)).await?;
 		activate.commit().await?;
 	}

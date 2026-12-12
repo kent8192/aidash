@@ -11,6 +11,7 @@ pub(super) struct Move<'a> {
 	pub node: &'a str,
 	pub source: &'a str,
 	pub target: &'a str,
+	pub generation: i64,
 }
 
 impl Move<'_> {
@@ -18,8 +19,8 @@ impl Move<'_> {
 		format!(
 			"{:x}",
 			Sha256::digest(format!(
-				"{}\0{}\0{}\0{}",
-				self.tenant, self.node, self.source, self.target
+				"{}\0{}\0{}\0{}\0{}",
+				self.tenant, self.node, self.source, self.target, self.generation
 			))
 		)
 	}
@@ -36,7 +37,7 @@ impl Move<'_> {
 			.and_where(Expr::col("name").eq(self.target))
 			.to_owned();
 		let claim = Query::select()
-			.column(Alias::new("cell"))
+			.columns(["cell", "cell_generation"].map(Alias::new))
 			.from(Alias::new("node_names"))
 			.and_where(self.claim())
 			.and_where(Expr::exists(registered))
@@ -50,13 +51,19 @@ impl Move<'_> {
 		if cell != self.source && cell != self.target {
 			return Err(Error::Conflict("Node placement changed".into()));
 		}
-		Ok(cell == self.target)
+		let switched = cell == self.target;
+		if row.try_get::<i64>("cell_generation")? != self.generation + i64::from(switched) {
+			return Err(Error::Conflict("Node placement generation changed".into()));
+		}
+		Ok(switched)
 	}
 
 	pub(super) async fn switch(&self, tx: &mut dyn TransactionExecutor) -> Result<()> {
 		let sql = Query::update()
 			.table(Alias::new("node_names"))
 			.value(Alias::new("cell"), self.target.to_owned())
+			.value("cell_generation", self.generation + 1)
+			.and_where(Expr::col("cell_generation").eq(self.generation))
 			.and_where(self.claim())
 			.and_where(Expr::col("cell").eq(self.source))
 			.to_string(PostgresQueryBuilder);
@@ -66,7 +73,11 @@ impl Move<'_> {
 		Ok(())
 	}
 
-	pub(super) async fn phase(&self, tx: &mut dyn TransactionExecutor) -> Result<Option<String>> {
+	pub(super) async fn phase(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		replaceable: Option<&str>,
+	) -> Result<Option<String>> {
 		let sql = Query::select()
 			.columns(["move_key", "phase"].map(Alias::new))
 			.from(Alias::new(COPIES))
@@ -78,7 +89,7 @@ impl Move<'_> {
 			return Ok(None);
 		};
 		let phase = row.try_get::<String>("phase")?;
-		if row.try_get::<String>("move_key")? != self.key() && phase != "active" {
+		if row.try_get::<String>("move_key")? != self.key() && Some(phase.as_str()) != replaceable {
 			return Err(Error::Conflict(
 				"a different Node move owns this fence".into(),
 			));
@@ -96,10 +107,9 @@ impl Move<'_> {
 				self.key(),
 				phase.to_owned(),
 			])
-			.on_conflict(
-				OnConflict::column(Alias::new("node"))
-					.update_columns(["move_key", "phase", "home_seen_at"].map(Alias::new)),
-			)
+			.on_conflict(OnConflict::column(Alias::new("node")).update_columns(
+				["move_key", "phase", "home_seen_at", "shared_revision"].map(Alias::new),
+			))
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
 		Ok(())

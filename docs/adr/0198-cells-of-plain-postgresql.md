@@ -80,6 +80,20 @@ and repeat the same move command. It resumes from the receipts, including
 a failure between committing the Directory and activating the destination.
 An unrelated or unverified destination is refused.
 
+Use the source generation from the Directory for both staging and moving.
+It starts at zero (the default) and advances at each Directory switch.
+Keep the same value on retries. For example, to return after the first move,
+run the following command.
+
+```sh
+manage move-node --tenant acme --node example --source second --target default --generation 1 --writers-fenced
+```
+
+The current claim allows reuse of a retired destination. A stale command
+cannot move the Node again, even when the Node returns to the original Cell.
+At Tenant home the active receipt has a non-expiring lease. No policy copy
+or heartbeat is needed there. Retirement clears that lease.
+
 Home transactions publish a durable revision for changes to the authorization
 bundle, Registry, Catalog Approvals, Tenant Instructions, approval settings
 and execution settings. The API server polls the revision, copies changes
