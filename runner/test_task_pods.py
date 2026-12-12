@@ -388,6 +388,34 @@ class TaskPodTests(TestCase):
         self.assertFalse(observe_uid(self.root, str(uuid4())))
         self.assertTrue(observe_uid(self.root, uid))
 
+    def test_confirmed_pool_retirement_does_not_delete_twice(self):
+        from execution_pod import ExecutionPodError
+        from runner_journal import save
+        from unittest.mock import Mock
+
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        spare = dict(binding(), task_id=None, task_generation=None)
+        folder = manager.root / spare['pod_id']
+        folder.mkdir()
+        save(folder / 'placement.json', spare)
+        row = dict(pod_id=spare['pod_id'], scratch_space_id=spare['scratch_space_id'],
+                   action='retire', generation=2)
+        controller = Mock()
+        manager.controller = lambda _: controller
+        controller.delete.side_effect = [RuntimeError('unconfirmed'), None, RuntimeError('repeated')]
+        with self.assertRaisesRegex(RuntimeError, 'unconfirmed'):
+            manager.pool(row)
+        self.assertEqual(manager.pool(row), {'retired': True})
+
+        retry = TaskPods(SimpleNamespace(root=self.root))
+        retry.controller = lambda _: controller
+        self.assertEqual(retry.pool(row), {'retired': True})
+        with self.assertRaises(ExecutionPodError):
+            retry.pool(dict(row, scratch_space_id=str(uuid4())))
+        with self.assertRaises(ExecutionPodError):
+            retry.pool(dict(row, action='warm'))
+        self.assertEqual(controller.delete.call_count, 2)
+
     def test_pool_retirement_fences_a_delayed_first_warm(self):
         from execution_pod import ExecutionPodError
 

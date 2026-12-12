@@ -571,21 +571,24 @@ class TaskPods:
                     current_task_id=previous['task_id'],
                     scratch_space_matches=previous['scratch_space_id'] == space,
                 )
+            tombstone = marker.parent / 'retired.json'
+            last = json.loads(tombstone.read_bytes()) if tombstone.exists() else 0
             if body['action'] == 'retire':
+                # Only a completed delete records this generation. Its original
+                # termination evidence may already have been collected.
+                if last == generation:
+                    return {'retired': True}
                 if previous:
                     self.controller(previous).delete(allocation_key(previous))
                     self.forget(previous)
                 marker.parent.mkdir(mode=0o700, exist_ok=True)
-                tombstone = marker.parent / 'retired.json'
-                last = json.loads(tombstone.read_bytes()) if tombstone.exists() else 0
                 save(tombstone, max(last, generation))
                 return {'retired': True}
-            tombstone = marker.parent / 'retired.json'
-            if tombstone.exists() and json.loads(tombstone.read_bytes()) >= generation:
+            if last >= generation:
                 raise stale_generation(
                     'pool_allocation_retired', 'pool allocation retired',
                     pod_id=pod, requested_pod_generation=generation,
-                    retired_pod_generation=json.loads(tombstone.read_bytes()),
+                    retired_pod_generation=last,
                 )
             if job in self.pool_workers:
                 return {'accepted': True}
