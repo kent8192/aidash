@@ -1517,10 +1517,12 @@ pub(super) async fn participate(
 		_ => None,
 	};
 	let mut posts = BTreeMap::<Uuid, Vec<String>>::new();
+	let mut return_threads = std::collections::BTreeSet::new();
 	let mut returned_work = op == "work_return" && !continue_work;
 	if returned_work {
 		for (written, askers) in state.runtime.work.return_links(&who) {
 			let id = *state.runtime.links.get(&written).ok_or(Error::Forbidden)?;
+			return_threads.insert(id);
 			posts.insert(id, askers.into_iter().collect());
 		}
 	}
@@ -1548,7 +1550,6 @@ pub(super) async fn participate(
 	} else {
 		None
 	};
-	let mut pass_return_threads = std::collections::BTreeSet::new();
 	let mut ceiling_notices = Vec::new();
 	let mut notices = match op {
 		"ask" => {
@@ -1622,7 +1623,7 @@ pub(super) async fn participate(
 				returned_work = true;
 				for (thread, askers) in links {
 					let id = *state.runtime.links.get(&thread).ok_or(Error::Forbidden)?;
-					pass_return_threads.insert(id);
+					return_threads.insert(id);
 					let readers = posts.entry(id).or_default();
 					readers.extend(askers);
 					readers.sort_unstable();
@@ -1705,6 +1706,23 @@ pub(super) async fn participate(
 		};
 		posts.insert(link, recipients);
 	}
+	// An ask can travel beyond its original Thread. Only the host may
+	// relay an answer there when the current holder cannot write to it.
+	let mut relay_threads = std::collections::BTreeSet::new();
+	for id in posts.keys() {
+		let thread = state
+			.document
+			.threads
+			.iter()
+			.find(|thread| state.runtime.links.get(&thread.id) == Some(id))
+			.ok_or(Error::Forbidden)?;
+		if !thread.writers.contains(&who) {
+			if !return_threads.contains(id) {
+				return Err(Error::Forbidden);
+			}
+			relay_threads.insert(*id);
+		}
+	}
 	let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 		.await?
 		.ok_or(Error::Forbidden)?;
@@ -1743,6 +1761,12 @@ pub(super) async fn participate(
 			));
 		}
 		for (recipient, thread) in &recipients {
+			// An exchange publishes attachments under the sending Run.
+			if file_exchange.is_some() && relay_threads.contains(thread) {
+				return Err(Error::Refused(
+                    "Only a Thread writer can attach files to this reply. Return the answer without files.".into(),
+                ));
+			}
 			let member = state
 				.runtime
 				.members
@@ -1859,7 +1883,7 @@ pub(super) async fn participate(
 	// a note, without acquiring another copy or changing the return address.
 	if op == "ask" || returned_work {
 		for (id, members) in &mut posts {
-			if op == "pass" && !pass_return_threads.contains(id) {
+			if op == "pass" && !return_threads.contains(id) {
 				continue;
 			}
 			let Some(board) = state
@@ -1895,13 +1919,20 @@ pub(super) async fn participate(
 		}
 	}
 	for thread in posts.into_keys() {
+		let post_key = format!("team-post:{key}:{thread}");
+		if relay_threads.contains(&thread) {
+			let answer = format!("Answer relayed from {who} (Run {}):\n\n{text}", run.id);
+			Message::append_keyed(&mut **access.tx, thread, "system", &answer, &post_key, None)
+				.await?;
+			continue;
+		}
 		let (message, _) = Message::append_keyed(
 			&mut **access.tx,
 			thread,
 			&run.metadata()
 				.executor_subject(f.config.deployment.as_str()),
 			text,
-			&format!("team-post:{key}:{thread}"),
+			&post_key,
 			Some(run.id),
 		)
 		.await?;
