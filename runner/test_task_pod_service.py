@@ -302,10 +302,14 @@ class TaskPodServiceTest(unittest.TestCase):
         self.assertTrue(self.ensure_successor(restarted, b, NOW + after)['accepted'])
         self.assertEqual(deletions, [uid] if uid else [])
 
-    def test_eviction_before_guard_registration_releases_the_capacity_wait(self):
+    def pre_init_eviction(self):
         b, pod, live, deletions, manager = self.pending_retirement()
         pod['spec']['nodeName'] = 'node'
         pod['status'].update(phase='Failed', reason='Evicted', conditions=[])
+        return b, pod, live, deletions, manager
+
+    def test_eviction_before_guard_registration_releases_the_capacity_wait(self):
+        b, pod, live, deletions, manager = self.pre_init_eviction()
         self.assertEqual(manager.renewals(live)['pods'][0]['capacity'], 'evicted')
         manager.service(live, now=NOW)
         self.assertEqual(deletions, [pod['metadata']['uid']])
@@ -318,9 +322,7 @@ class TaskPodServiceTest(unittest.TestCase):
         self.assert_external_eviction_recovers('delete', monitor_first=False)
 
     def assert_external_eviction_recovers(self, when, *, monitor_first):
-        b, pod, live, deletions, manager = self.pending_retirement()
-        pod['spec']['nodeName'] = 'node'
-        pod['status'].update(phase='Failed', reason='Evicted', conditions=[])
+        b, pod, live, deletions, manager = self.pre_init_eviction()
         if monitor_first:
             rows = manager.renewals(live)['pods']
             report = next(row for row in rows if row['pod_id'] == b['pod_id'])
@@ -341,29 +343,60 @@ class TaskPodServiceTest(unittest.TestCase):
         self.assertFalse(live['items'])
         self.assert_retired_after_restart(b, live, deletions, uid=None, after=60)
 
-    def test_contradictory_eviction_lookup_stays_fenced_after_disappearance(self):
+    def test_contradictory_eviction_observation_stays_fenced_after_disappearance(self):
         from execution_pod import ExecutionPodError
 
-        for change in ('uid', 'execution'):
-            with self.subTest(change=change):
-                b, pod, live, deletions, manager = self.pending_retirement()
-                pod['spec']['nodeName'] = 'node'
-                pod['status'].update(phase='Failed', reason='Evicted', conditions=[])
-                manager.renewals(live)
-                # The list still shows the original eviction. The stop's fresh GET disagrees.
-                if change == 'uid':
-                    other = dict(pod, metadata=dict(pod['metadata'], uid=str(uuid4())))
+        for source in ('lookup', 'monitor', 'during lookup'):
+            for change in ('uid', 'execution'):
+                with self.subTest(source=source, change=change):
+                    b, pod, live, deletions, manager = self.pre_init_eviction()
+                    manager.renewals(live)
+                    if change == 'uid':
+                        other = dict(pod, metadata=dict(pod['metadata'], uid=str(uuid4())))
+                    else:
+                        started = [{'name': 'execution', 'containerID': 'containerd://' + 'a' * 64}]
+                        other = dict(pod, status=dict(phase='Running', containerStatuses=started))
+                    self.observe_conflict(manager, source, live, other)
+                    self.assertFalse(deletions)
+                    live['items'].clear()
+                    restarted, _ = self.retirement_fixture(b, live, deletions)
+                    with self.assertRaises(ExecutionPodError) as denied:
+                        self.ensure_successor(restarted, b, NOW + 3600)
+                    self.assertEqual(denied.exception.code, 'termination_unconfirmed')
+
+    def observe_conflict(self, manager, source, live, other):
+        if source == 'monitor':
+            manager.renewals({'items': [other]})
+            return
+        kube = manager.runner.kube
+
+        def lookup(args, *rest, **kwargs):
+            if args[0] == 'get':
+                if source == 'during lookup':
+                    manager.renewals({'items': [other]})
+                    live['items'].clear()
                 else:
-                    started = [{'name': 'execution', 'containerID': 'containerd://' + 'a' * 64}]
-                    other = dict(pod, status=dict(pod['status'], containerStatuses=started))
-                live['items'] = [other]
-                manager.service({'items': [pod]}, now=NOW)
-                self.assertFalse(deletions)
+                    live['items'] = [other]
+            return kube(args, *rest, **kwargs)
+
+        with patch.object(manager.runner, 'kube', lookup):
+            manager.service(live, now=NOW)
+
+    def test_external_pre_init_eviction_proof_must_match_the_incarnation(self):
+        from execution_pod import ExecutionPodError
+
+        for field, wrong in (('uid', str(uuid4())), ('generation', 2)):
+            with self.subTest(field=field):
+                b, pod, live, deletions, manager = self.pre_init_eviction()
+                manager.renewals(live)
+                path = manager.controller(b).backend.root / 'evicted.json'
+                save(path, {**json.loads(path.read_bytes()), field: wrong})
                 live['items'].clear()
                 restarted, _ = self.retirement_fixture(b, live, deletions)
                 with self.assertRaises(ExecutionPodError) as denied:
-                    self.ensure_successor(restarted, b, NOW + 3600)
+                    self.ensure_successor(restarted, b, NOW + 60)
                 self.assertEqual(denied.exception.code, 'termination_unconfirmed')
+                self.assertFalse(deletions)
 
     def test_unguarded_eviction_with_execution_evidence_stays_fenced(self):
         from execution_pod import ExecutionPodError
@@ -373,9 +406,7 @@ class TaskPodServiceTest(unittest.TestCase):
                 ('initContainerStatuses', {'name': 'image-root', 'state': {'running': {}}}),
                 ('initContainerStatuses', {'name': 'helpers', 'state': {'terminated': {'exitCode': 0}}})):
             with self.subTest(container=container):
-                b, pod, live, deletions, manager = self.pending_retirement()
-                pod['spec']['nodeName'] = 'node'
-                pod['status'].update(phase='Failed', reason='Evicted', conditions=[])
+                b, pod, live, deletions, manager = self.pre_init_eviction()
                 pod['status'][field] = [container]
                 with patch('time.time', return_value=NOW):
                     manager.service(live, now=NOW)
