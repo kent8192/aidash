@@ -1,6 +1,10 @@
 //! Channel use cases resolved through the request DI context.
 use crate::apps::workspaces::{access::Lease, attachments, history, posting, serializers::*};
-use crate::{Error, Result, authorization::identity::Actor, federation::Federation};
+use crate::{
+	Error, Result,
+	authorization::{access::Access, identity::Actor},
+	federation::Federation,
+};
 use reinhardt::injectable;
 use uuid::Uuid;
 
@@ -30,7 +34,6 @@ impl Channels {
 		require_thread_read: bool,
 	) -> Result<(Federation, Lease, ChannelGuard<'_>)> {
 		use crate::apps::federation::remote::services::wire::Wire;
-		use crate::authorization::access::Access;
 
 		let Actor::Subject(identity) = &self.actor else {
 			return Err(Error::Forbidden);
@@ -219,8 +222,9 @@ impl Channels {
 		.await?;
 		let (runtime, mut lease, guard) = self.open(thread, "message.create", true).await?;
 		let mut source = if let Some(store) = guard.upload_source {
-			let identity = lease.access_mut().identity.clone();
-			match crate::authorization::access::Access::begin(store, &identity).await {
+			// The channel lease already holds the credential on its owner.
+			// The upload source may have no credential row for this subject.
+			match Access::under_lease_on(lease.access_mut(), &store.pool).await {
 				Ok(access) => Some(access),
 				Err(error) => return lease.finish(Err(error)).await,
 			}

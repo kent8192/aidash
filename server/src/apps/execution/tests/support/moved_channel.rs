@@ -224,6 +224,27 @@ impl Attachment<'_> {
 		id
 	}
 
+	pub async fn revoked(&self) {
+		let path = format!("{}/api/uploads/{}", self.url, self.upload);
+		let retry = self
+			.client
+			.patch(&path)
+			.bearer_auth(self.token)
+			.header("Tus-Resumable", "1.0.0")
+			.header("Upload-Offset", EVIDENCE.len().to_string())
+			.header("Content-Type", "application/offset+octet-stream")
+			.body(Vec::<u8>::new());
+		assert_eq!(retry.send().await.unwrap().status(), 401);
+		assert_eq!(
+			self.request(self.chat, self.token)
+				.send()
+				.await
+				.unwrap()
+				.status(),
+			401
+		);
+	}
+
 	pub async fn verify(&self, pool: &PgPool, id: Uuid) {
 		assert_eq!(self.attach().await, id);
 		let bytes = self

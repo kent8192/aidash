@@ -1657,6 +1657,24 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	);
 	let attachment = file.publish(&bob.token, thread).await;
 	file.verify(&pool, attachment).await;
+	// A destination-only credential must authorize the entire TUS exchange
+	// on the original database, including replay of the attachment claim.
+	let node_file = moved_channel::Attachment {
+		client: &client,
+		url: api.url.trim_end_matches('/'),
+		chat,
+		upload: moved_channel::upload(&api.url, &token).await,
+		token: &token,
+	};
+	let renewal = command("move-node").output().await.unwrap();
+	assert!(
+		renewal.status.success(),
+		"{}",
+		String::from_utf8_lossy(&renewal.stderr)
+	);
+	let node_attachment = node_file.publish(&alice.token, thread).await;
+	assert_ne!(attachment, node_attachment);
+	node_file.verify(&pool, node_attachment).await;
 	let fresh = command("move-node").output().await.unwrap();
 	assert!(
 		fresh.status.success(),
@@ -1879,6 +1897,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	tx.commit().await.unwrap();
 	moved_channel::unavailable_owner_blocks_reduction(&admin).await;
 	moved_channel::revoke(&admin, issued).await;
+	node_file.revoked().await;
 	assert_eq!(history(&token).send().await.unwrap().status().as_u16(), 401);
 	// Return to the retired home, then replay both the current and stale requests.
 	let back = |action: &str| {
