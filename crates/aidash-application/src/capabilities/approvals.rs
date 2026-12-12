@@ -1229,7 +1229,22 @@ pub async fn tool_call(
 		&& request.call.arguments["document"]
 			.as_str()
 			.is_some_and(aidash_domain::tool::conductor::plan_names_grants);
-	let requester_only = topology_apply || planned_node;
+	let plan_apply = conducted && request.tool.id() == "aidash.task_plan_apply";
+	if (topology_apply || plan_apply)
+		&& !planned_node
+		&& let Some(document) = request.call.arguments["document"].as_str()
+	{
+		let assignments = aidash_domain::tool::conductor::person_assignments(document, plan_apply);
+		if !assignments.is_empty()
+			&& !scope.fills_person_seat(run.thread_id, &assignments).await?
+			&& (plan_apply
+				|| (request.call.arguments["request"].is_null()
+					&& aidash_domain::tool::conductor::grants_nothing(document)))
+		{
+			return Ok(ToolCallApproval::Approved { approval_id: None });
+		}
+	}
+	let requester_only = topology_apply || plan_apply;
 	let destination = tool_target(&request.tool, &request.operation, request.host.as_deref());
 	let target = tool_resource(scope, &request.tool, &request.operation, run.id);
 	let direct = match ordinary(scope, &target, CALL_UNAPPROVED) {

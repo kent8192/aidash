@@ -260,6 +260,23 @@ fn push(
 	});
 }
 
+/// Match a plan assignment by the same Task and seat keys as the departure
+/// report. A Thread-level team has no Task ID.
+pub fn fills_open_seat(
+	books: &[(EntityRef, Playbook)],
+	assignment: &crate::tool::conductor::PersonAssignment,
+) -> bool {
+	let open = |task: &Task| {
+		task.seats()
+			.iter()
+			.any(|seat| seat.id == assignment.seat && seat.is_open())
+	};
+	match &assignment.task {
+		Some(id) => locate(books, id).is_some_and(|(book, task)| open(&books[book].1.tasks[task])),
+		None => books.iter().any(|(_, book)| book.tasks.iter().any(open)),
+	}
+}
+
 /// The plan Task's own text and waits, compared with the Playbook's, once the
 /// plan's prefixed names are read back as Playbook Task IDs. An exact
 /// dependency version is the host's record and is not a change.

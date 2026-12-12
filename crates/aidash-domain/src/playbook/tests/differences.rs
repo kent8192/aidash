@@ -492,3 +492,26 @@ fn several_playbooks_are_matched_by_their_qualified_task_ids() {
 		vec!["task_removed:books.themes"]
 	);
 }
+
+#[test]
+fn only_a_matching_open_seat_needs_person_confirmation() {
+	use crate::tool::conductor::{approval_summary, person_assignments};
+	let mut book = full_playbook();
+	book["tasks"][0]["topology"]["participants"][0] =
+		json!({"id":"writer","kind":"any","description":"Writes.","why":"Writes."});
+	let books = [(reference(), decode(&book))];
+	let mut task =
+		serde_json::to_value(&decode(&full_playbook()).task_plan().unwrap().tasks[0]).unwrap();
+	task["id"] = json!("books.write");
+	task["topology"]["participants"][0] =
+		json!({"id":"writer","person":"alice","why":"Private context."});
+	let document =
+		json!({"revision":0,"operations":[{"operation":"append","task":task}]}).to_string();
+	let mut people = person_assignments(&document, true);
+	assert_eq!(people.len(), 1);
+	assert!(crate::playbook::fills_open_seat(&books, &people[0]));
+	people[0].task = Some("themes".into());
+	assert!(!crate::playbook::fills_open_seat(&books, &people[0]));
+	let summary = approval_summary(&json!({"document":document}));
+	assert!(summary.contains("alice") && !summary.contains("Private context."));
+}

@@ -1009,3 +1009,76 @@ struct SavedTeamAccess<'a> {
 	app: &'a common::TestApplication,
 	token: &'a str,
 }
+
+#[rstest::rstest]
+#[case("topology_apply", "allow_once")]
+#[case("topology_apply", "deny")]
+#[case("task_plan_apply", "allow_once")]
+#[case("task_plan_apply", "deny")]
+#[tokio::test]
+async fn playbook_open_person_seat_needs_requester_confirmation(
+	#[case] tool: &str,
+	#[case] decision: &str,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut book = one_task_playbook(agent_seat());
+	let task = &mut book["tasks"][0];
+	let team = &mut task["topology"];
+	team["participants"].as_array_mut().unwrap().push(
+		json!({"id":"reviewer","kind":"person","description":"Review the report.","why":"Reviews."}),
+	);
+	team["shape"] = json!({"star":{"hub":"worker","spokes":["reviewer"]},"why":"The worker asks the reviewer."});
+	team["threads"] = json!([{"id":"review","participants":["worker","reviewer"],"writers":["worker","reviewer"],"ask":[],"pass":[],"why":"Review."}]);
+	let mut planned = task.clone();
+	planned["topology"]["participants"] = json!([{"id":"worker","agent":"research@1.0.0","why":"Checks the report."},{"id":"reviewer","person":"requester","why":"Reviews."}]);
+	planned["approvals"] = json!([]);
+	let document = if tool == "task_plan_apply" {
+		json!({"revision":0,"operations":[{"operation":"append","task":planned}]})
+	} else {
+		planned["topology"].clone()
+	};
+	let scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call(tool, json!({"document":document.to_string()})),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Continue?"}),
+			),
+		],
+		Start::Playbook(book, false),
+	)
+	.await;
+	let waiting = scenario
+		.advance_until(|run| common::awaited_tool_call(run).is_some())
+		.await;
+	let (approval, pending) = common::awaited_tool_call(&waiting).unwrap();
+	assert_eq!(pending.name, tool);
+	assert_eq!(pending.arguments["document"], document.to_string());
+	let applied = |card: &Value| {
+		if tool == "task_plan_apply" {
+			card["task_plan"]["plan"]["entries"]["main"].is_object()
+		} else {
+			card["topology"]["document"].is_object()
+		}
+	};
+	assert!(!applied(&scenario.card().await));
+	let (status, response) =
+		common::decide_tool_call(&scenario.app, &scenario.token, approval, decision).await;
+	assert_eq!(status, 200, "{response}");
+	if decision == "deny" {
+		scenario
+			.advance_until(|run| used_tool(run, "human_request"))
+			.await;
+	} else {
+		scenario
+			.advance_until(|run| run.recovery.team_wait || used_tool(run, tool))
+			.await;
+	}
+	let card = scenario.card().await;
+	assert_eq!(applied(&card), decision == "allow_once", "{card}");
+}

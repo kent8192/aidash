@@ -161,6 +161,19 @@ impl ApprovalScope for Scope<'_> {
 			grant_seconds: profile.grant_seconds,
 		})
 	}
+	async fn fills_person_seat(
+		&mut self,
+		thread: Uuid,
+		assignments: &[aidash_domain::tool::conductor::PersonAssignment],
+	) -> Result<bool> {
+		crate::authorization::execution::conductor::plan::fills_person_seat(
+			self.access,
+			thread,
+			assignments,
+		)
+		.await
+		.map_err(Into::into)
+	}
 	async fn confirmed_team_edit(&mut self, run: &RunMetadata, input: &Value) -> Result<bool> {
 		crate::apps::workspaces::repositories::topology_requests::confirmed(self.access, run, input)
 			.await

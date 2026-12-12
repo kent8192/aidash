@@ -126,6 +126,39 @@ fn planned_tasks(document: &str) -> impl Iterator<Item = crate::topology::task_p
 		})
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct PersonAssignment {
+	pub task: Option<String>,
+	pub seat: String,
+	pub person: String,
+}
+
+/// Extract the actual people named by an apply call, including replacements.
+pub fn person_assignments(document: &str, planned: bool) -> Vec<PersonAssignment> {
+	let mut people = Vec::new();
+	let mut collect = |task: Option<String>, team: crate::topology::Topology| {
+		for participant in team.participants {
+			if let crate::topology::Participant::Person { id, person, .. } = participant {
+				people.push(PersonAssignment {
+					task: task.clone(),
+					seat: id,
+					person,
+				});
+			}
+		}
+	};
+	if planned {
+		for task in planned_tasks(document) {
+			if let Some(team) = task.topology {
+				collect(Some(task.id), team);
+			}
+		}
+	} else if let Ok(team) = crate::topology::decode(document) {
+		collect(None, team);
+	}
+	people
+}
+
 /// A planned Node or External Agent seat uses the same exact-call approval as
 /// a Topology seat (ADR 0193).
 pub fn plan_names_grants(document: &str) -> bool {
@@ -146,6 +179,7 @@ pub fn plan_names_grants(document: &str) -> bool {
 /// of the receiving Card are never copied into that approval.
 pub fn approval_summary(arguments: &serde_json::Value) -> String {
 	use crate::topology::Participant;
+	let mut people = std::collections::BTreeSet::new();
 	let mut nodes = std::collections::BTreeSet::new();
 	let mut external_agents = std::collections::BTreeSet::new();
 	let mut writers = std::collections::BTreeMap::new();
@@ -176,7 +210,10 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 					Participant::ExternalAgent { external_agent, .. } => {
 						external_agents.insert(external_agent);
 					}
-					Participant::Agent { .. } | Participant::Person { .. } => {}
+					Participant::Person { person, .. } => {
+						people.insert(person);
+					}
+					Participant::Agent { .. } => {}
 				}
 			}
 		}
@@ -184,7 +221,7 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 	inputs.retain(|_, versions| !versions.is_empty());
 	format!(
 		"Approve this receiving team's grants and writing rights once? {}",
-		serde_json::json!({"nodes":nodes,"external_agents":external_agents,"writers":writers,"confirmed_messages":inputs,"call_digest":crate::registry::rules::digest(arguments)})
+		serde_json::json!({"people":people,"nodes":nodes,"external_agents":external_agents,"writers":writers,"confirmed_messages":inputs,"call_digest":crate::registry::rules::digest(arguments)})
 	)
 }
 

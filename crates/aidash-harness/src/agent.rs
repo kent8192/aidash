@@ -3611,12 +3611,14 @@ connection: None,
                 // passes the same confirmation gate: a change that widens a
                 // Thread's writers is an authority change the Conductor cannot
                 // make alone (ADR 0193).
-                let empty_team_grants = run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply" &&
+                let person_candidate = home.local() && run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(),"topology_apply"|"task_plan_apply") &&
+                    call.arguments["document"].as_str().is_some_and(|doc| !aidash_domain::tool::conductor::person_assignments(doc, call.name == "task_plan_apply").is_empty());
+                let empty_team_grants = !person_candidate && run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply" &&
 					call.arguments["request"].is_null() &&
 					call.arguments["document"].as_str().is_some_and(aidash_domain::tool::conductor::grants_nothing);
                 let planned_node_grants = run.agent_id == aidash_domain::tool::conductor::ID && call.name == "task_plan_apply" &&
 					call.arguments["document"].as_str().is_some_and(aidash_domain::tool::conductor::plan_names_grants);
-                if !returning_refusal && !empty_team_grants && (contract.behavior.tool_call_approval || planned_node_grants
+                if !returning_refusal && !empty_team_grants && (contract.behavior.tool_call_approval || planned_node_grants || person_candidate
                     || (contract.behavior.read_only_operation && home.local() && guard.is_some()))
                 {
 					let page_reading = page_reading(run, &contract.identity);

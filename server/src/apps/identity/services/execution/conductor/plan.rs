@@ -1007,6 +1007,40 @@ pub(super) async fn confirm_exit(
 	Ok(dispatches)
 }
 
+pub(crate) async fn fills_person_seat(
+	access: &mut Access,
+	thread: Uuid,
+	assignments: &[aidash_domain::tool::conductor::PersonAssignment],
+) -> Result<bool> {
+	let super::PlaybookChoice::Chosen(record) = super::choice(access, thread).await? else {
+		return Ok(false);
+	};
+	let mut books = Vec::new();
+	for reference in record.items {
+		let (_, book) = super::playbook_document(access, &reference).await?;
+		books.push((reference, book));
+	}
+	let plan = read(&mut **access.tx, thread).await?.plan;
+	let saved = super::saved(access, thread).await?;
+	for assignment in assignments {
+		if !aidash_domain::playbook::fills_open_seat(&books, assignment) {
+			continue;
+		}
+		let previous = match &assignment.task {
+			Some(id) => plan
+				.entries
+				.get(id)
+				.and_then(|entry| entry.task.topology.as_ref()),
+			None => saved.as_ref().map(|team| &team.document),
+		};
+		let unchanged=previous.is_some_and(|team|team.participants.iter().any(|p| matches!(p,Participant::Person{id,person,..} if id==&assignment.seat && person==&assignment.person)));
+		if !unchanged {
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
 async fn require_approvals(access: &mut Access, root: Uuid, task: &PlannedTask) -> Result<()> {
 	use reinhardt::query::LockType;
 	for approval in &task.approvals {
