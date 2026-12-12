@@ -151,7 +151,15 @@ impl PlanConnections {
 		tokio::time::timeout_at(deadline, pending.reserve(pool))
 			.await
 			.map_err(|_| PlanAuthorization::ended())??;
-		let listening = loopback::install(key, state_hash.clone(), listener, deadline, dashboard);
+		let pool = pool.clone();
+		let listening = loopback::install(
+			key,
+			state_hash.clone(),
+			listener,
+			deadline,
+			dashboard,
+			move |key, id| key.check_pending(pool.clone(), id),
+		);
 		let mut response = Response::ok().with_json(&Started {
 			attempt_id: state_hash,
 			expires_at,
@@ -214,15 +222,12 @@ impl PlanConnections {
 					.await?,
 			)
 		} else {
-			PlanAuthorization::check_pending(
-				&self.runtime.store.pool,
-				input.attempt_id,
-				key.session,
-				key.tenant,
-				key.subject,
-				key.provider,
-			)
-			.await?;
+			if !key
+				.check_pending(self.runtime.store.pool.clone(), input.attempt_id)
+				.await?
+			{
+				return Err(PlanAuthorization::ended());
+			}
 			None
 		};
 		let mut response = Response::ok().with_json(&Received { completed })?;

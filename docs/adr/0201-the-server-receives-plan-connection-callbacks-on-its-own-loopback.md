@@ -27,5 +27,5 @@ The owner can still paste the callback address if the browser runs elsewhere or 
 ## Consequences
 
 - The listener runs outside the HTTP router, so no access log or trace records the callback URL or its single-use code.
-- The capture lives in the server process that started the authorization. When several server processes share one origin, a poll can reach a process without the capture. The owner can still paste the callback address. Plan Connections are Self-hosted only, and those usually run one server process.
+- Only the process that started the authorization holds the socket and any captured URL. It checks the pending row in the shared database every two seconds and again before issuing a receipt. A replacement, completion, or disconnect on any replica removes that row. On observing the deletion, the listening process closes the socket and discards any capture. A database error at callback time leaves paste available. A dashboard poll can also reach a replica without the capture, in which case the owner can paste the callback address.
 - A reconnection reuses the connection's issued client with a new loopback port. OpenAI allows any port on `127.0.0.1` for these clients (ADR 0031), and only a live reconnection confirms it.

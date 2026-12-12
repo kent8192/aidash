@@ -36,6 +36,10 @@ fn request_lines_are_strict(#[case] request: &[u8], #[case] expected: Option<&st
 
 const ORIGIN: &str = "https://dashboard.example";
 
+async fn pending(_: Key, _: String) -> crate::Result<bool> {
+	Ok(true)
+}
+
 async fn listen(key: &Key, state: &str) -> u16 {
 	let (port, bound) = bind(None).await;
 	assert!(install(
@@ -44,6 +48,7 @@ async fn listen(key: &Key, state: &str) -> u16 {
 		bound,
 		Instant::now() + Duration::from_secs(900),
 		ORIGIN.into(),
+		pending,
 	));
 	port
 }
@@ -143,7 +148,8 @@ async fn concurrent_starts_compete_for_the_last_socket_and_a_capture_releases_it
 		id.clone(),
 		Some(bound),
 		Instant::now() + Duration::from_secs(900),
-		ORIGIN.into()
+		ORIGIN.into(),
+		pending,
 	));
 	let response = get(port, "/auth/callback?code=c&state=s").await;
 	assert!(bind_on(sockets.clone(), 0).await.is_some());
@@ -162,7 +168,8 @@ async fn a_delayed_reservation_only_gets_the_time_left_on_the_row() {
 		hex_digest("s"),
 		bound,
 		deadline,
-		ORIGIN.into()
+		ORIGIN.into(),
+		pending,
 	));
 	tokio::time::advance(Duration::from_secs(3)).await;
 	tokio::task::yield_now().await;
@@ -173,7 +180,8 @@ async fn a_delayed_reservation_only_gets_the_time_left_on_the_row() {
 		hex_digest("late"),
 		bound,
 		deadline,
-		ORIGIN.into()
+		ORIGIN.into(),
+		pending,
 	));
 	assert!(TcpStream::connect((LOOPBACK_HOST, port)).await.is_err());
 }
@@ -188,6 +196,29 @@ async fn a_capture_expires_at_the_listener_deadline() {
 	tokio::time::pause();
 	tokio::time::advance(Duration::from_secs(901)).await;
 	assert_eq!(captured(&key, &hex_digest("s"), proof), None);
+}
+
+#[tokio::test]
+async fn replacement_on_another_replica_retires_a_retained_receipt() {
+	let key = key(Uuid::new_v4());
+	let (port, bound) = bind(None).await;
+	let (current, observed) = tokio::sync::watch::channel(hex_digest("first"));
+	assert!(install(
+		key.clone(),
+		hex_digest("first"),
+		bound,
+		Instant::now() + Duration::from_secs(900),
+		ORIGIN.into(),
+		move |_, id| std::future::ready(Ok(id == *observed.borrow())),
+	));
+	let response = get(port, "/auth/callback?code=c&state=first").await;
+	let proof = receipt(&response);
+	assert!(captured(&key, &hex_digest("first"), proof).is_some());
+	tokio::time::pause();
+	current.send(hex_digest("second")).unwrap();
+	tokio::time::advance(Duration::from_secs(3)).await;
+	tokio::task::yield_now().await;
+	assert!(captured(&key, &hex_digest("first"), proof).is_none());
 }
 
 #[tokio::test]

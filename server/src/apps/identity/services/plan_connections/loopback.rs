@@ -1,6 +1,7 @@
 //! One-shot loopback listeners for Plan Connections (ADR 0201). The captured
 //! URL stays here. Only the callback browser receives the redemption secret.
-use super::{Owner, callback_state, hex_digest, oidc};
+use super::{Owner, PlanAuthorization, callback_state, hex_digest, oidc};
+use crate::database::native::Pool;
 use aidash_domain::plan_connections::{CALLBACK_PATH, LOOPBACK_HOST, PASTE_PORT};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
@@ -20,6 +21,7 @@ static CAPTURES: Semaphore = Semaphore::const_new(256);
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
+const RECHECK: Duration = Duration::from_secs(2);
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Key {
@@ -27,6 +29,20 @@ pub(crate) struct Key {
 	pub tenant: String,
 	pub subject: String,
 	pub provider: String,
+}
+
+impl Key {
+	pub(super) async fn check_pending(self, pool: Pool, id: String) -> crate::Result<bool> {
+		PlanAuthorization::is_pending(
+			&pool,
+			id,
+			self.session,
+			self.tenant,
+			self.subject,
+			self.provider,
+		)
+		.await
+	}
 }
 
 struct Capture {
@@ -111,13 +127,17 @@ fn redirect(bound: Option<Bound>) -> (u16, Option<Bound>) {
 }
 
 /// Called under the reservation lock only after the replacement commits.
-pub(super) fn install(
+pub(super) fn install<F>(
 	key: Key,
 	id: String,
 	bound: Option<Bound>,
 	deadline: Instant,
 	origin: String,
-) -> bool {
+	check: impl Fn(Key, String) -> F + Send + Sync + 'static,
+) -> bool
+where
+	F: Future<Output = crate::Result<bool>> + Send + 'static,
+{
 	let mut map = lock(&LISTENERS);
 	if let Some(earlier) = map.remove(&key) {
 		earlier.task.abort();
@@ -128,7 +148,7 @@ pub(super) fn install(
 	if Instant::now() >= deadline {
 		return false;
 	}
-	let task = tokio::spawn(run(bound, key.clone(), id.clone(), deadline, origin));
+	let task = tokio::spawn(run(bound, key.clone(), id.clone(), deadline, origin, check));
 	map.insert(
 		key,
 		Entry {
@@ -162,8 +182,27 @@ pub(super) fn close(key: &Key, id: &str) {
 	}
 }
 
-async fn run(bound: Bound, key: Key, id: String, deadline: Instant, origin: String) {
-	let _ = tokio::time::timeout_at(deadline, async {
+async fn run<F>(
+	bound: Bound,
+	key: Key,
+	id: String,
+	deadline: Instant,
+	origin: String,
+	check: impl Fn(Key, String) -> F + Send + Sync,
+) where
+	F: Future<Output = crate::Result<bool>> + Send,
+{
+	// Another replica can replace, consume or cancel this attempt. Watch the
+	// committed row even during a slow request and after releasing the socket.
+	let retired = async {
+		loop {
+			tokio::time::sleep(RECHECK).await;
+			if let Ok(false) = check(key.clone(), id.clone()).await {
+				return;
+			}
+		}
+	};
+	let receive = async {
 		loop {
 			match bound.listener.accept().await {
 				Ok((mut stream, _)) => {
@@ -175,22 +214,45 @@ async fn run(bound: Bound, key: Key, id: String, deadline: Instant, origin: Stri
 					let url = target
 						.map(|target| format!("http://{LOOPBACK_HOST}:{}{target}", bound.port));
 					if let Some(url) = url.filter(|url| ours(url, &id)) {
+						// Never acknowledge a callback on the strength of a previous check.
+						match check(key.clone(), id.clone()).await {
+							Ok(true) => (),
+							Ok(false) => {
+								let _ = respond(&mut stream, "410 Gone", NOT_OURS_PAGE, "").await;
+								return;
+							}
+							Err(_) => {
+								let _ =
+									respond(&mut stream, "503 Service Unavailable", PASTE_PAGE, "")
+										.await;
+								return;
+							}
+						}
+						let Ok(permit) = CAPTURES.try_acquire() else {
+							let _ = respond(&mut stream, "200 OK", PASTE_PAGE, "").await;
+							return;
+						};
 						let receipt = oidc::random_secret();
-						let page = capture_page(&key, &id, url, &receipt, &origin);
+						let page = capture_page(&key, &id, url, &receipt, &origin, permit);
 						if let Some((body, nonce)) = page {
 							let _ = respond(&mut stream, "200 OK", &body, &nonce).await;
 						}
-						return;
+						break;
 					}
 					let _ = respond(&mut stream, "404 Not Found", NOT_OURS_PAGE, "").await;
 				}
 				Err(_) => tokio::time::sleep(ACCEPT_BACKOFF).await,
 			}
 		}
-	})
-	.await;
-	drop(bound);
-	tokio::time::sleep_until(deadline).await;
+		// Keep watching a retained URL without holding its socket permit.
+		drop(bound);
+		std::future::pending::<()>().await;
+	};
+	tokio::select! {
+		_ = tokio::time::sleep_until(deadline) => {},
+		_ = retired => {},
+		_ = receive => {},
+	}
 	close(&key, &id);
 }
 
@@ -200,15 +262,13 @@ fn capture_page(
 	url: String,
 	receipt: &str,
 	origin: &str,
+	permit: SemaphorePermit<'static>,
 ) -> Option<(String, String)> {
 	let mut map = lock(&LISTENERS);
 	let entry = map.get_mut(key)?;
 	if entry.id != id || Instant::now() >= entry.deadline {
 		return None;
 	}
-	let Ok(permit) = CAPTURES.try_acquire() else {
-		return Some((PASTE_PAGE.into(), String::new()));
-	};
 	entry.captured = Some(Capture {
 		url,
 		receipt_hash: hex_digest(receipt),

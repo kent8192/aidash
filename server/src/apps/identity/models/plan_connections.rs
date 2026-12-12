@@ -150,15 +150,15 @@ impl PlanAuthorization {
 		Error::Conflict("this Sign in with ChatGPT attempt has ended".into())
 	}
 
-	/// Check the same pending row after a transport failure, without consuming it.
-	pub(crate) async fn check_pending(
+	/// Polls and loopback listeners read the same committed attempt, without consuming it.
+	pub(crate) async fn is_pending(
 		db: &Pool,
 		state_hash: String,
 		session: Uuid,
 		tenant: String,
 		subject: String,
 		provider: String,
-	) -> Result<()> {
+	) -> Result<bool> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			let now = database_time(tx).await?;
 			let count = Self::objects()
@@ -170,10 +170,7 @@ impl PlanAuthorization {
 				.filter(Self::field_expires_at().gt(now))
 				.count_with_db(tx)
 				.await?;
-			if count == 0 {
-				return Err(Self::ended());
-			}
-			Ok(())
+			Ok(count != 0)
 		})
 		.await
 	}

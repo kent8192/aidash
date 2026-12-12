@@ -645,12 +645,12 @@ async fn visit_callback(attempt: &Attempt) -> String {
 }
 async fn assert_closed(callback: &str) {
 	let uri = reqwest::Url::parse(callback).unwrap();
-	tokio::time::timeout(std::time::Duration::from_secs(3), async {
+	tokio::time::timeout(std::time::Duration::from_secs(10), async {
 		while tokio::net::TcpStream::connect(("127.0.0.1", uri.port().unwrap()))
 			.await
 			.is_ok()
 		{
-			tokio::task::yield_now().await;
+			tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 		}
 	})
 	.await
@@ -923,6 +923,94 @@ async fn a_disconnect_ends_the_pending_attempts_of_its_owner(
 	);
 	let status = send(&fixture, "browser-a", &context, "GET", PLAN, Value::Null).await;
 	assert_eq!(json_body(&status)["connection"], Value::Null);
+	fixture.cleanup().await;
+}
+
+/// A different HTTP replica shares PostgreSQL but cannot see this process's sockets.
+#[tokio::test]
+async fn loopback_disconnect_in_another_process_retires_the_listeners() {
+	const CHILD_DB: &str = "AIDASH_TEST_PLAN_DISCONNECT_DB";
+	if let Ok(url) = std::env::var(CHILD_DB) {
+		let pool = sqlx::PgPool::connect(&url).await.unwrap();
+		let store = Arc::new(MemoryStore::default());
+		let service = Service {
+			repository: Arc::new(NativeRepository {
+				pool: pool.clone().into(),
+				node: "aidash://execution-test".into(),
+			}),
+			store: store.clone(),
+			reader: store,
+			authorization: Arc::new(FakeOpenAi::default()),
+		};
+		let owner = aidash_application::plan_connections::Owner {
+			tenant: "alpha".into(),
+			subject: "alice".into(),
+		};
+		assert!(matches!(
+			service.disconnect(&owner, 1, "fixture").await,
+			Err(Error::NotFound(_))
+		));
+		pool.close().await;
+		return;
+	}
+
+	let parts = Parts::default();
+	let application = plan_application::partial_1(parts.clone()).await;
+	let fixture = Fixture::new(application.clone(), parts);
+	let (_, context) = map(&fixture, "browser-a", "alice").await;
+	let idle = start(&fixture, "browser-a", &context).await;
+	let late = start(&fixture, "browser-b", &context).await;
+	let rows = table_text(&fixture.f, "plan_authorizations").await;
+	for attempt in [&idle, &late] {
+		assert!(rows.contains(&attempt.id));
+		let port = reqwest::Url::parse(&attempt.callback)
+			.unwrap()
+			.port()
+			.unwrap();
+		drop(
+			tokio::net::TcpStream::connect(("127.0.0.1", port))
+				.await
+				.unwrap(),
+		);
+	}
+	let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+	child
+		.args([
+			"--exact",
+			"loopback_disconnect_in_another_process_retires_the_listeners",
+		])
+		.env(CHILD_DB, &fixture.url)
+		.kill_on_drop(true);
+	let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.output())
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(
+		output.status.success(),
+		"{}",
+		String::from_utf8_lossy(&output.stdout)
+	);
+	assert_eq!(table_text(&fixture.f, "plan_authorizations").await, "");
+
+	// Race a callback against propagation, without polling either attempt.
+	let response = reqwest::Client::builder()
+		.no_proxy()
+		.timeout(std::time::Duration::from_secs(10))
+		.build()
+		.unwrap()
+		.get(&late.callback)
+		.send()
+		.await;
+	match response {
+		Ok(response) => {
+			assert_eq!(response.status(), 410);
+			assert!(!response.text().await.unwrap().contains("postMessage"));
+		}
+		Err(error) => assert!(!error.is_timeout(), "listener hung after disconnect"),
+	}
+	assert_closed(&idle.callback).await;
+	assert_closed(&late.callback).await;
+	assert_eq!(fixture.openai.calls.lock().unwrap().exchange_requests, 0);
 	fixture.cleanup().await;
 }
 
