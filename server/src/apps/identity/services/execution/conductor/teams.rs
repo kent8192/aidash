@@ -4328,7 +4328,10 @@ mod tests {
 			"k".into(),
 			work_queues::PendingNode::Notice {
 				seat: "expert".into(),
-				target: aidash_domain::nodes::NodeAddress::parse("node-a/area-1").unwrap(),
+				target: aidash_domain::nodes::NodeAddress::parse(
+					"aidash://calm-heron/able-oak-abcd1234",
+				)
+				.unwrap(),
 				content: "hi".into(),
 			},
 		);
@@ -4339,7 +4342,10 @@ mod tests {
 			"k".into(),
 			aidash_domain::topology::journal::PendingNode::Notice {
 				seat: "expert".into(),
-				target: aidash_domain::nodes::NodeAddress::parse("node-a/area-1").unwrap(),
+				target: aidash_domain::nodes::NodeAddress::parse(
+					"aidash://calm-heron/able-oak-abcd1234",
+				)
+				.unwrap(),
 				content: "hi".into(),
 			},
 		);
