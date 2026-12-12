@@ -565,17 +565,7 @@ impl DutyScope for Adapter<'_> {
 	}
 	async fn delete(&mut self, id: Uuid) -> aidash_application::Result<()> {
 		let tenant = tenant(self.access);
-		let webhooks = repository::delete(&mut *self.access.tx, &tenant, id).await?;
-		if self.store.managed_webhook_secrets.is_some() {
-			for trigger in webhooks {
-				crate::apps::workspaces::repositories::duty_events::queue_webhook_deletion(
-					&mut *self.access.tx,
-					&tenant,
-					trigger,
-				)
-				.await?;
-			}
-		}
+		repository::delete(&mut *self.access.tx, &tenant, id).await?;
 		Ok(())
 	}
 	async fn hand_over(&mut self, duty: &Duty, successor: &str) -> aidash_application::Result<()> {

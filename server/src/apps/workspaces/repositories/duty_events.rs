@@ -149,13 +149,34 @@ pub(crate) async fn publish_webhook_version(
 	Ok(())
 }
 
-/// Deletes one trigger of `duty`; its bookings go with it. Whether it existed.
+/// All the Duty's triggers will cascade away with it. Account for the keys
+/// while the transaction still owns their published versions.
+pub(super) async fn delete_duty_secrets(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+) -> Result<()> {
+	let webhooks = DutyTriggerRecord::objects()
+		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyTriggerRecord::field_duty_id().eq(duty))
+		.filter(DutyTriggerRecord::field_kind().eq("webhook"))
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?;
+	for webhook in webhooks {
+		delete_webhook_secret(tx, &webhook).await?;
+	}
+	Ok(())
+}
+
+/// Deletes one trigger of `duty` and its bookings.
 pub(crate) async fn delete_trigger(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	duty: Uuid,
 	trigger: Uuid,
-) -> Result<Option<TriggerKind>> {
+) -> Result<()> {
 	let row = DutyTriggerRecord::objects()
 		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
 		.filter(DutyTriggerRecord::field_duty_id().eq(duty))
@@ -164,11 +185,11 @@ pub(crate) async fn delete_trigger(
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(framework)?
-		.pop();
-	let Some(row) = row else {
-		return Ok(None);
-	};
-	let kind = trigger_of(row)?.kind;
+		.pop()
+		.ok_or_else(|| Error::NotFound("trigger not found".into()))?;
+	if row.kind == "webhook" {
+		delete_webhook_secret(tx, &row).await?;
+	}
 	native::query(
 		&Query::delete()
 			.from_table(Alias::new("duty_bookings"))
@@ -186,9 +207,7 @@ pub(crate) async fn delete_trigger(
 	)
 	.execute(&mut *tx)
 	.await?;
-	crate::apps::identity::repositories::secret_store::PostgresStore::delete_webhook(tx, trigger)
-		.await?;
-	Ok(Some(kind))
+	Ok(())
 }
 
 /// The Tenant and Thread of a trigger named only by its id, as a webhook
@@ -1051,17 +1070,25 @@ pub(crate) async fn finish_plan_observations(pool: &Pool) -> Result<()> {
 
 const DELETIONS: &str = "duty_webhook_secret_deletions";
 
-pub(crate) async fn queue_webhook_deletion(
+/// Only managed webhooks publish a version. The worker deleting a Duty
+/// has no broker, so the server must recover that key after commit.
+async fn delete_webhook_secret(
 	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	id: Uuid,
+	webhook: &DutyTriggerRecord,
 ) -> Result<()> {
+	if webhook.webhook_secret_version.is_none() {
+		crate::apps::identity::repositories::secret_store::PostgresStore::delete_webhook(
+			tx, webhook.id,
+		)
+		.await?;
+		return Ok(());
+	}
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new(DELETIONS))
 		.columns(["tenant", "id", "due_at"].map(Alias::new))
 		.values_panic([
-			IntoValue::into_value(tenant.to_owned()),
-			IntoValue::into_value(id),
+			IntoValue::into_value(webhook.tenant.clone()),
+			IntoValue::into_value(webhook.id),
 			IntoValue::into_value(Utc::now()),
 		])
 		.build(PostgresQueryBuilder);

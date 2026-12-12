@@ -4513,3 +4513,77 @@ async fn webhook_deletion_survives_audit_rollback_and_retries_after_commit(
 	assert!(broker.key.lock().unwrap().is_none());
 	c.close().await;
 }
+
+#[rstest::rstest]
+#[case::managed(aidash_domain::offering::Offering::Cloud)]
+#[case::postgres(aidash_domain::offering::Offering::SelfHosted)]
+#[tokio::test]
+async fn agent_duty_delete_leaves_only_managed_webhooks_for_server_recovery(
+	#[future] capability_fixture: CoreFixture,
+	#[case] offering: aidash_domain::offering::Offering,
+) {
+	use reinhardt::query::{Alias, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	use std::sync::atomic::Ordering;
+
+	let c = capability_fixture.await;
+	let run = admit(&c).await;
+	let managed = offering == aidash_domain::offering::Offering::Cloud;
+	let broker = Arc::new(WebhookBroker::default());
+	let mut server = c.f.clone();
+	server.store.offering = offering;
+	if managed {
+		server.store.managed_webhook_secrets = Some(broker.clone());
+	}
+	c.app.context.set_singleton(server.clone());
+	let duty = register(&c, run.thread_id, definition("Agent cleanup", 3600)).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let webhook = add_trigger(&c, id, json!({"kind":"webhook"})).await;
+	let trigger: Uuid = serde_json::from_value(webhook["id"].clone()).unwrap();
+
+	let pool = sqlx::PgPool::connect(&common::with_login(&c.url, "aidash_worker"))
+		.await
+		.unwrap();
+	let mut worker = c.f.clone();
+	worker.store = aidash_server::store::Store::from_pool(pool, c.f.config.deployment.clone())
+		.await
+		.unwrap();
+	worker.store.offering = offering;
+	assert!(worker.store.managed_webhook_secrets.is_none());
+	let deleted = agent_tool(
+		&worker,
+		&run,
+		"call-delete",
+		"duty_delete",
+		json!({"duty_id": id, "action": "delete"}),
+	)
+	.await
+	.unwrap();
+	assert_eq!(deleted["deleted"], json!(id));
+	worker.store.control_pool.close().await;
+	worker.store.pool.close().await;
+
+	let jobs: Vec<(String, Uuid)> = sqlx::query_as(
+		&Query::select()
+			.columns(["tenant", "id"].map(Alias::new))
+			.from(Alias::new("duty_webhook_secret_deletions"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(server.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(broker.attempts.load(Ordering::SeqCst), 0);
+	if managed {
+		assert_eq!(jobs, vec![("acme".to_owned(), trigger)]);
+		assert!(broker.key.lock().unwrap().is_some());
+		let now = Utc::now();
+		// The fixture broker fails its first deletion. The next lease retries it.
+		for seconds in [0, 61, 122] {
+			pass(&server, now + Span::seconds(seconds)).await.unwrap();
+		}
+		assert_eq!(broker.attempts.load(Ordering::SeqCst), 2);
+		assert!(broker.key.lock().unwrap().is_none());
+	} else {
+		assert!(jobs.is_empty());
+	}
+	c.close().await;
+}

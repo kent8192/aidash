@@ -254,15 +254,8 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 			}
 			Operation::Delete(id, trigger) => {
 				let duty = app::editable(&mut scope, id).await?;
-				let kind =
-					repository::delete_trigger(&mut *scope.access.tx, &tenant, duty.id, trigger)
-						.await?
-						.ok_or_else(|| Error::NotFound("trigger not found".into()))?;
-				if matches!(kind, TriggerKind::Webhook) && f.store.managed_webhook_secrets.is_some()
-				{
-					repository::queue_webhook_deletion(&mut *scope.access.tx, &tenant, trigger)
-						.await?;
-				}
+				repository::delete_trigger(&mut *scope.access.tx, &tenant, duty.id, trigger)
+					.await?;
 				Ok(json!({"deleted": trigger}))
 			}
 			Operation::Events(id) => {
