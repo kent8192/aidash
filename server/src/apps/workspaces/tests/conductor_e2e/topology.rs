@@ -2350,19 +2350,12 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	let mut team = guide_teams().pop().unwrap();
 	team["load_balancing"][0]["members"] = json!(["review", "finish"]);
 	let verdict = say(r#"{"verdict":"met","reason":"The draft was checked."}"#);
-	let mut script = vec![
+	let script = vec![
 		call("goal_propose", json!({"goal":"Review the draft."})),
 		call("topology_apply", json!({"document":team.to_string()})),
 		call("work_handoff", json!({"instruction":"Draft the report."})),
-		verdict.clone(),
+		ask_user("Publish this report?"),
 	];
-	if again {
-		script.extend([
-			ask_user("The loop stopped. Continue reviewing?"),
-			verdict.clone(),
-		]);
-	}
-	script.extend([verdict, ask_user("Publish this report?")]);
 	let scenario = Scenario::open(&fixture, false, script).await;
 	set_round_ceiling(&scenario).await;
 	let mut children = vec![call("pass", json!({"content":"Missing decision."}))];
@@ -2387,23 +2380,29 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 		say("Ready for checks."),
 		say("Final checks done."),
 	]);
-	script_participants(
-		&scenario,
-		vec![
-			(
-				"draft",
-				vec![
-					call("pass", json!({"content":"First draft."})),
-					call("pass", json!({"content":"Final draft."})),
-				],
-			),
-			(
-				"collect",
-				vec![call("work_return", json!({"content":"Collected."}))],
-			),
-		],
-		children,
-	);
+	// The ceiling notification can wake the Conductor before or after the
+	// next verdict. Match the judge separately from the Conductor script.
+	let mut children = VecDeque::from(children);
+	let mut drafts = VecDeque::from([
+		call("pass", json!({"content":"First draft."})),
+		call("pass", json!({"content":"Final draft."})),
+	]);
+	scenario.respond_with(move |request| {
+		let messages = request["messages"].to_string();
+		if messages.contains("You judge whether a task") {
+			return Some(verdict.clone());
+		}
+		if request["tools"].to_string().contains("goal_propose") {
+			return None;
+		}
+		if messages.contains("Your Participant id is draft.") {
+			return drafts.pop_front();
+		}
+		if messages.contains("Your Participant id is collect.") {
+			return Some(call("work_return", json!({"content":"Collected."})));
+		}
+		children.pop_front()
+	});
 	let card = tick_until(&scenario, |_| {
 		scenario.requests.lock().unwrap().iter().any(|request| {
 			let messages = request["messages"].to_string();
@@ -2443,12 +2442,18 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	assert_eq!(status, 200, "{history}");
 	let ceiling = "stopped at the Tenant round limit (1)";
 	assert_eq!(history.to_string().contains(ceiling), again, "{history}");
+	let inputs = scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
 	assert_eq!(
-		scenario.requests.lock().unwrap().iter().any(|request| {
-			request["tools"].to_string().contains("goal_propose")
-				&& request["messages"].to_string().contains(ceiling)
-		}),
-		again
+		inputs
+			.iter()
+			.filter(|input| input.content.contains(ceiling))
+			.count(),
+		usize::from(again)
 	);
 }
 
