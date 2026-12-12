@@ -875,7 +875,7 @@ export function emptyTask(id: string): PlaybookTask {
     completion_criteria: "",
     dependencies: [],
     topology: {
-      participants: [{ id: "worker", kind: "agent", why: "" }],
+      participants: [{ id: "worker", kind: "any", why: "" }],
       threads: [],
       shape: { one: "worker", why: "" },
       entry_points: ["worker"],
