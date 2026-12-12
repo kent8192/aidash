@@ -934,6 +934,7 @@ async fn tenant_embedding_provider_is_pinned_optionally_for_environment_model_ad
 ) {
 	use aidash_server::apps::identity::models::provider_credentials::RunProviderCredential as Pin;
 	use reinhardt::db::orm::Model;
+	use reinhardt::query::OnConflict;
 	let mut f = endpoint.await;
 	authorize_tenant(&f, "beta").await;
 	let service = Arc::new(Service {
@@ -960,7 +961,7 @@ async fn tenant_embedding_provider_is_pinned_optionally_for_environment_model_ad
 		(
 			"agent",
 			"environment-agent",
-			json!({"model":{"id":"environment-agent-fixture-model","version":"1.0.0"},"instructions":"Embedding admission fixture","bindings":[],"remove_default":["file_search","file_read"]}),
+			json!({"model":{"id":"environment-agent-fixture-model","version":"1.0.0"},"instructions":"Embedding admission fixture","bindings":[],"remove_default":["file_search","file_read","drive_search"]}),
 		),
 		(
 			"embedding",
@@ -1001,22 +1002,29 @@ async fn tenant_embedding_provider_is_pinned_optionally_for_environment_model_ad
 	let local = json!({"id":"local-embedding","version":"1.0.0"});
 	let remote = json!({"id":"openrouter-embedding","version":"1.0.0"});
 	let select = async |active: &Value, pending: Option<&Value>| {
-		let pending = pending.map_or("NULL".to_owned(), |value| format!("'{value}'::jsonb"));
+		let (sql, values) = Query::insert()
+			.into_table(Alias::new("tenant_embedding_settings"))
+			.columns(["tenant", "active", "pending", "revision", "next_attempt"].map(Alias::new))
+			.values_panic([
+				Expr::value("beta"),
+				Expr::value(active.clone()),
+				Expr::value(pending.cloned()),
+				Expr::value(1_i64),
+				Expr::value(chrono::Utc::now()),
+			])
+			.on_conflict(
+				OnConflict::column(Alias::new("tenant"))
+					.update_columns(
+						["active", "pending", "revision", "next_attempt"].map(Alias::new),
+					)
+					.to_owned(),
+			)
+			.build(PostgresQueryBuilder);
 		let mut tx = f.database.begin_fixture().await;
-		aidash_server::database::native::query(
-			"DELETE FROM tenant_embedding_settings WHERE tenant = 'beta'",
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-		aidash_server::database::native::query(&format!("INSERT INTO tenant_embedding_settings (tenant, active, pending, revision, next_attempt) VALUES ('beta', '{active}'::jsonb, {pending}, 1, now())"))
-			.execute(&mut *tx)
-			.await
-			.unwrap();
+		tx.execute(&sql, convert_values(values)).await.unwrap();
 		tx.commit().await.unwrap();
 	};
-	// Admits one Run and returns the providers it pinned.
-	let admit = async || {
+	let claim = async || {
 		let task = f
 			.runtime
 			.store
@@ -1039,13 +1047,15 @@ async fn tenant_embedding_provider_is_pinned_optionally_for_environment_model_ad
 			.unwrap();
 		let claim =
 			json!({"revision":task.revision,"agent":{"id":"environment-agent","version":"1.0.0"}});
-		assert_json(
-			actor
-				.post(&format!("/api/tasks/{}/claim", task.id), &claim, "json")
-				.await
-				.unwrap(),
-			200,
-		);
+		let response = actor
+			.post(&format!("/api/tasks/{}/claim", task.id), &claim, "json")
+			.await
+			.unwrap();
+		(task.id, response)
+	};
+	let admit = async || {
+		let (task_id, response) = claim().await;
+		assert_json(response, 200);
 		let run = f
 			.runtime
 			.store
@@ -1053,7 +1063,7 @@ async fn tenant_embedding_provider_is_pinned_optionally_for_environment_model_ad
 			.await
 			.unwrap()
 			.into_iter()
-			.find(|run| run.task_id == task.id)
+			.find(|run| run.task_id == task_id)
 			.unwrap();
 		let mut tx = f.database.begin_fixture().await;
 		let pins = Pin::objects()
@@ -1091,6 +1101,40 @@ async fn tenant_embedding_provider_is_pinned_optionally_for_environment_model_ad
 	// The active Provider Credential model is pinned.
 	select(&remote, None).await;
 	assert_eq!(admit().await, ["openrouter"]);
+
+	// Revocation leaves the binding in place. Neither Drive pin is mandatory.
+	service
+		.revoke("beta", credential.id, credential.revision, "actor")
+		.await
+		.unwrap();
+	assert!(admit().await.is_empty());
+	select(&local, Some(&remote)).await;
+	assert!(admit().await.is_empty());
+
+	// The same provider is mandatory for an explicit Thread index.
+	require_thread_embedding(&f, thread.id).await;
+	let (_, response) = claim().await;
+	let rejected = assert_json(response, 400);
+	assert!(rejected.to_string().contains("not active"), "{rejected}");
+}
+
+async fn require_thread_embedding(f: &EndpointFixture, thread_id: Uuid) {
+	use aidash_server::apps::knowledge::models::SemanticIndexe;
+	use reinhardt::db::orm::{Json, Model};
+	let mut tx = f.database.begin_fixture().await;
+	let index = SemanticIndexe::build()
+		.thread_id(thread_id).tenant("beta").revision(1)
+		.spec(Json(json!({
+			"embedding":{"provider":"openrouter","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","model":"fixture","model_version":"1","dimensions":3},
+			"vector":{"provider":"postgres","endpoint":"local","credential_env":null},
+			"enabled":true,"auto_context":true,"max_sources":64,"max_results":10,"max_result_tokens":4096,"max_input_bytes":8192
+		})))
+		.collection("thread-embedding-fixture").finish();
+	SemanticIndexe::objects()
+		.insert_with_executor(tx.as_mut(), &index)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
 }
 
 #[rstest]
@@ -1100,8 +1144,7 @@ async fn thread_embedding_credential_is_pinned_with_environment_model_admission(
 ) {
 	use aidash_application::provider_access::{Context, ProviderAccess, Source};
 	use aidash_server::apps::identity::models::provider_credentials::RunProviderCredential as Pin;
-	use aidash_server::apps::knowledge::models::SemanticIndexe;
-	use reinhardt::db::orm::{Json, Model};
+	use reinhardt::db::orm::Model;
 	let mut f = endpoint.await;
 	authorize_tenant(&f, "beta").await;
 	let service = Arc::new(Service {
@@ -1156,20 +1199,7 @@ async fn thread_embedding_credential_is_pinned_with_environment_model_admission(
 		)
 		.await
 		.unwrap();
-	let mut tx = f.database.begin_fixture().await;
-	let index = SemanticIndexe::build()
-		.thread_id(thread.id).tenant("beta").revision(1)
-		.spec(Json(json!({
-			"embedding":{"provider":"openrouter","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","model":"fixture","model_version":"1","dimensions":3},
-			"vector":{"provider":"postgres","endpoint":"local","credential_env":null},
-			"enabled":true,"auto_context":true,"max_sources":64,"max_results":10,"max_result_tokens":4096,"max_input_bytes":8192
-		})))
-		.collection("thread-embedding-fixture").finish();
-	SemanticIndexe::objects()
-		.insert_with_executor(tx.as_mut(), &index)
-		.await
-		.unwrap();
-	tx.commit().await.unwrap();
+	require_thread_embedding(&f, thread.id).await;
 	let task = f
 		.runtime
 		.store
@@ -1580,16 +1610,22 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 			.to_string()
 			.contains("credential broker not configured")
 	);
+	let mut unconfigured = AdmittedAccess {
+		store: f.runtime.store.clone(),
+	};
+	unconfigured.store.provider_credentials = None;
+	assert!(matches!(
+		unconfigured.check(&context, Provider::Openrouter.base_url(), &source).await,
+		Err(aidash_application::Error::Invalid(message)) if message == "Secret Store is not configured"
+	));
 	context.tenant = "alpha".into();
-	// Row-level policies hide `beta`'s pin from `alpha`, which finds none.
-	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("PROVIDER_UNAVAILABLE")
-	);
+	// Row-level policies hide beta's pin from alpha, even without a Secret Store.
+	for resolver in [&access, &unconfigured] {
+		assert!(matches!(
+			resolver.resolve(&context, Provider::Openrouter.base_url(), &source).await,
+			Err(aidash_application::Error::ProviderUnbound { provider }) if provider == "openrouter"
+		));
+	}
 	context.tenant = "beta".into();
 	let rotated = service
 		.rotate(
