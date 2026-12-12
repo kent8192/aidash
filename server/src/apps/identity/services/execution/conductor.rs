@@ -7,6 +7,8 @@ pub(crate) mod participants;
 #[path = "conductor/plan.rs"]
 pub(crate) mod plan;
 
+#[path = "conductor/settlement.rs"]
+pub(crate) mod settlement;
 #[path = "conductor/stops.rs"]
 pub(crate) mod stops;
 #[path = "conductor/teams.rs"]

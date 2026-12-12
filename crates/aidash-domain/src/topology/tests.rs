@@ -618,3 +618,51 @@ fn concurrent_handoffs_to_one_node_keep_their_own_returns() {
 		}]
 	);
 }
+
+#[test]
+fn host_return_routes_each_piece_and_only_passes_to_a_unique_target() {
+	let mut doc = one();
+	doc["participants"] = json!([agent("a"), agent("b"), agent("c")]);
+	doc["entry_points"] = json!(["a", "b"]);
+	doc["exit_points"] = json!(["c"]);
+	doc["threads"] = json!([{"id":"ab","participants":["a","b"],"writers":["a","b"],"ask":[["a","b"]],"pass":[],"why":"Review"}]);
+	doc["shape"] = json!({"chain":["b","c"],"why":"Check before publication"});
+	let mut doc = decode(&doc.to_string()).unwrap();
+	let mut work = team::Work::default();
+	work.handoff(&doc, "request").unwrap();
+	work.ask(&doc, "a", "ab", "b", "review").unwrap();
+	let (after, notices) = work.host_return(&doc, "b", "report").unwrap();
+	assert_eq!(notices.len(), 2);
+	for target in ["a", "c"] {
+		assert!(
+			notices
+				.iter()
+				.any(|n| n.recipient.as_deref() == Some(target) && n.messages == ["report"])
+		);
+	}
+	assert!(!after.unfinished("b"));
+	assert!(after.unfinished("a") && after.unfinished("c"));
+
+	doc.exit_points = vec!["a".into(), "b".into()];
+	let (after, notices) = work.host_return(&doc, "b", "report").unwrap();
+	assert_eq!(notices[0].recipient.as_deref(), Some("a"));
+	let (_, notices) = after.host_return(&doc, "a", "checked").unwrap();
+	assert_eq!(notices[0].recipient, None);
+	assert_eq!(notices[0].messages, ["report", "checked"]);
+}
+
+#[test]
+fn host_return_refuses_ambiguous_routes_and_keeps_the_work() {
+	let mut doc = one();
+	doc["participants"] = json!([agent("a"), agent("b"), agent("c")]);
+	doc["exit_points"] = json!(["b", "c"]);
+	doc["shape"] = json!({"series":[{"one":"a","why":"Distribute"},{"parallel":[
+		{"one":"b","why":"Check"},{"one":"c","why":"Read"}
+	],"why":"Run together"}],"why":"Read and check"});
+	let doc = decode(&doc.to_string()).unwrap();
+	let mut work = team::Work::default();
+	work.handoff(&doc, "request").unwrap();
+	assert_eq!(work.pass_targets(&doc, "a").len(), 2);
+	assert!(work.host_return(&doc, "a", "report").is_none());
+	assert!(work.unfinished("a"));
+}

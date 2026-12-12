@@ -84,6 +84,17 @@ impl ExecutionStore for RunStore {
 		tx.commit().await?;
 		Ok(u64::try_from(pending).unwrap_or_default())
 	}
+	async fn holds_team_work(&self, run: &Run) -> Result<bool> {
+		if run.agent_id == aidash_domain::tool::conductor::ID {
+			return Ok(false);
+		}
+		let mut tx = self.store.pool.begin(&self.scope).await?;
+		let held =
+			crate::authorization::execution::conductor::settlement::holds_work(&mut *tx, run)
+				.await?;
+		tx.commit().await?;
+		Ok(held)
+	}
 	async fn task_plan_activity(&self, run: &Run) -> Result<Option<PlanActivity>> {
 		if run.agent_id != aidash_domain::tool::conductor::ID {
 			return Ok(None);
@@ -170,6 +181,8 @@ impl ExecutionStore for RunStore {
 					events.push(ThreadEvent {
 						generation,
 						task_id: Uuid::nil(),
+						thread_id: None,
+						completion_message_id: None,
 						status: "duty_event".into(),
 						outcome: None,
 						outcome_reason: None,
@@ -188,17 +201,27 @@ impl ExecutionStore for RunStore {
 				.map_err(|_| aidash_application::Error::Invalid("invalid thread task".into()))?;
 			let task =
 				crate::apps::workspaces::repositories::goals::task(&mut *tx, task_id, false).await;
-			let (outcome, outcome_reason) = match task {
-				Ok(task)
-					if task.status.as_str() == status
-						&& matches!(status, "FAILED" | "COMPLETED") =>
-				{
-					(task.outcome, task.outcome_reason)
+			let (thread_id, completion_message_id, outcome, outcome_reason) = match task {
+				Ok(task) if task.status.as_str() == status && task.status.is_terminal() => {
+					let message =
+						crate::apps::workspaces::repositories::goals::completion_message_id(
+							&mut *tx, &task,
+						)
+						.await?;
+					(
+						Some(task.thread_id),
+						message,
+						task.outcome,
+						task.outcome_reason,
+					)
 				}
-				Ok(_) | Err(crate::Error::Forbidden) => (None, None),
+				Ok(task) => (Some(task.thread_id), None, None, None),
+				Err(crate::Error::Forbidden) => (None, None, None, None),
 				Err(error) => return Err(error.into()),
 			};
 			events.push(ThreadEvent {
+				thread_id,
+				completion_message_id,
 				generation,
 				task_id,
 				status: status.to_owned(),

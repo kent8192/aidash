@@ -384,3 +384,22 @@ async fn unresolved_publish_fails_a_could_not_task_and_keeps_the_declaration() {
 	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
 	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn held_work_gets_two_notices_then_finishes_without_a_goal_judgment() {
+	let mut fixture = goal_fixture();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.holds_team_work = true;
+	for _ in 0..2 {
+		respond(&mut fixture.run, vec![]);
+		advance_sources(&mut fixture).await.unwrap();
+		assert_eq!(last_write(&fixture).0, "execution.held_work_notice");
+		assert_eq!(fixture.backend.task_value().status, TaskStatus::Running);
+	}
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}

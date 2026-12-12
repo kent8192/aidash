@@ -117,6 +117,7 @@ struct State {
 	requests: Mutex<Vec<ModelRequest>>,
 	workspace_events: Mutex<Vec<ThreadEvent>>,
 	/// The Task Plan activity the store reports for a Conductor Run.
+	holds_team_work: bool,
 	plan_activity: Mutex<Option<aidash_application::ports::execution::PlanActivity>>,
 	/// How many older events the store left out of `workspace_events`.
 	events_dropped: AtomicU64,
@@ -433,6 +434,9 @@ fn unexpected(operation: &str) -> ! {
 
 #[async_trait]
 impl ExecutionStore for Backend {
+	async fn holds_team_work(&self, _: &Run) -> Result<bool> {
+		Ok(self.0.holds_team_work)
+	}
 	async fn task_plan_activity(
 		&self,
 		_: &Run,
@@ -1859,6 +1863,7 @@ fn fixture() -> Fixture {
 		semantic_failure: Mutex::new(None),
 		requests: Mutex::new(vec![]),
 		workspace_events: Mutex::new(vec![]),
+		holds_team_work: false,
 		plan_activity: Mutex::new(None),
 		events_dropped: AtomicU64::new(0),
 		owned_tasks_pending: AtomicBool::new(false),
@@ -5974,6 +5979,8 @@ async fn thread_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut fixt
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.custom.insert("workspace_wait".into(), wait);
 	state.workspace_events.lock().unwrap().push(ThreadEvent {
+		thread_id: None,
+		completion_message_id: None,
 		generation: 42,
 		task_id: task,
 		status: "COMPLETED".into(),
@@ -6013,6 +6020,8 @@ async fn thread_wait_returns_a_booked_duty_event_as_data(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.custom.insert("workspace_wait".into(), wait);
 	state.workspace_events.lock().unwrap().push(ThreadEvent {
+		thread_id: None,
+		completion_message_id: None,
 		generation: 7,
 		task_id: Uuid::nil(),
 		status: "duty_event".into(),
@@ -6206,6 +6215,8 @@ async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
 	state.custom.insert("workspace_wait".into(), wait);
 	state.events_dropped.store(8, Ordering::Release);
 	state.workspace_events.lock().unwrap().push(ThreadEvent {
+		thread_id: None,
+		completion_message_id: None,
 		generation: 42,
 		task_id: task,
 		status: "COMPLETED".into(),
@@ -6267,6 +6278,8 @@ async fn remote_wait_result_reports_fingerprint_change_without_task_details(mut 
 	state.remote_home = true;
 	state.custom.insert("workspace_wait".into(), wait);
 	state.workspace_events.lock().unwrap().push(ThreadEvent {
+		thread_id: None,
+		completion_message_id: None,
 		generation: 2,
 		task_id: Uuid::new_v4(),
 		status: "COMPLETED".into(),
@@ -8251,6 +8264,8 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 		.lock()
 		.unwrap()
 		.push(ThreadEvent {
+			thread_id: None,
+			completion_message_id: None,
 			generation: 1,
 			task_id: Uuid::new_v4(),
 			status: "COMPLETED".into(),
@@ -8273,6 +8288,8 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 		.lock()
 		.unwrap()
 		.push(ThreadEvent {
+			thread_id: None,
+			completion_message_id: None,
 			generation: 2,
 			task_id: child,
 			status: "COMPLETED".into(),
@@ -8496,6 +8513,8 @@ async fn a_team_wait_without_news_keeps_its_first_ceiling(mut fixture: Fixture) 
 		.lock()
 		.unwrap()
 		.push(ThreadEvent {
+			thread_id: None,
+			completion_message_id: None,
 			generation: 3,
 			task_id: member,
 			status: "RUNNING".into(),

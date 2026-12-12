@@ -654,7 +654,7 @@ async fn run_the_creator_delegated_to_passes_the_check_but_cannot_read_the_subno
 	assert_eq!(
 		result,
 		json!({"error": format!(
-			"task {root} is not in the Thread this call reads. To read a Subnode this Run created, pass its thread_id. Do not repeat this call unchanged."
+			"task {root} is not in the Thread this call reads. Pass the thread_id of a Subnode this Run created or a member of your Task Plan. Do not repeat this call unchanged."
 		)})
 	);
 

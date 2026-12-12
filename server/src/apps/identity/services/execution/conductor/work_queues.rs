@@ -1279,7 +1279,7 @@ async fn deliver_manifest_in(
 
 /// Put a system notice into `root_thread_id` and admit it to the input ledger
 /// of `run_id`, which a team wait treats as a reason to wake.
-async fn deliver_notice_in(
+pub(super) async fn deliver_notice_in(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	root_thread_id: Uuid,

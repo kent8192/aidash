@@ -30,6 +30,32 @@ struct Piece {
 	message: String,
 }
 
+impl Piece {
+	fn targets<'a>(&self, edges: &'a [Route]) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+		let mut targets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+		for edge in edges
+			.iter()
+			.filter(|e| e.from == self.holder && e.enabled(self))
+		{
+			let paths = targets.entry(&edge.to).or_default();
+			if matches!(edge.class, Class::Back(_)) {
+				paths.insert(&edge.source);
+			}
+		}
+		targets
+	}
+
+	fn passed(&self, target: &str, backs: BTreeSet<&str>, text: &str) -> Self {
+		let mut copy = self.clone();
+		copy.holder = target.into();
+		copy.message = text.into();
+		for path in backs {
+			*copy.rounds.entry(path.into()).or_default() += 1;
+		}
+		copy
+	}
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Notice {
 	pub recipient: Option<String>,
@@ -185,32 +211,69 @@ impl Work {
 			.iter()
 			.filter(|p| p.holder == from && p.message.is_empty())
 		{
-			let mut targets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-			for edge in edges.iter().filter(|e| e.from == from && e.enabled(piece)) {
-				let paths = targets.entry(&edge.to).or_default();
-				if matches!(edge.class, Class::Back(_)) {
-					paths.insert(&edge.source);
-				}
-			}
+			let targets = piece.targets(&edges);
 			if targets.is_empty() {
 				return Err(
 					"No pass pair is available for this work. Return it at its destination.",
 				);
 			}
 			for (target, backs) in targets {
-				let mut copy = piece.clone();
-				copy.holder = target.into();
-				copy.message = text.into();
-				for path in backs {
-					*copy.rounds.entry(path.into()).or_default() += 1;
-				}
-				next.push(copy);
+				next.push(piece.passed(target, backs, text));
 			}
 		}
 		self.pieces
 			.retain(|p| p.holder != from || !p.message.is_empty());
 		self.pieces.extend(next);
 		Ok(self.wake(doc))
+	}
+
+	/// Return a final message to its asker or the Conductor, or pass it to
+	/// the only next seat. A queue requires explicit items and has no receiver.
+	pub fn host_return(
+		&self,
+		doc: &Topology,
+		from: &str,
+		message: &str,
+	) -> Option<(Self, Vec<Notice>)> {
+		self.can_act(from).ok()?;
+		let mut next = self.clone();
+		let exit = doc.exit_points.iter().any(|id| id == from);
+		let edges = routes(doc);
+		let mut addresses = BTreeSet::new();
+		let mut pieces = Vec::new();
+		for mut piece in next.pieces {
+			if piece.holder != from {
+				pieces.push(piece);
+			} else if piece.node_task.is_some() || !piece.message.is_empty() {
+				return None;
+			} else if exit || piece.asker.is_some() {
+				let key = piece.asker.clone().unwrap_or_default();
+				next.answers.entry(key).or_default().push(message.into());
+				addresses.insert(piece.asker);
+			} else {
+				let targets = piece.targets(&edges);
+				if targets.len() != 1 {
+					return None;
+				}
+				let (to, backs) = targets.into_iter().next()?;
+				if queued_slots(doc)
+					.iter()
+					.any(|slot| slot.members.contains(to))
+				{
+					return None;
+				}
+				pieces.push(piece.passed(to, backs, message));
+			}
+		}
+		next.pieces = pieces;
+		let notices = next.release(doc, addresses);
+		Some((next, notices))
+	}
+
+	pub fn holds_node_work(&self, task: uuid::Uuid) -> bool {
+		self.pieces
+			.iter()
+			.any(|piece| piece.node_task == Some(task))
 	}
 
 	pub fn return_links(&self, holder: &str) -> BTreeMap<String, BTreeSet<String>> {
@@ -299,13 +362,19 @@ impl Work {
 			.map(|p| p.asker.clone())
 			.collect();
 		self.pieces.retain(|p| !held(p));
+		for address in &addresses {
+			self.answers
+				.entry(address.clone().unwrap_or_default())
+				.or_default()
+				.push(text.into());
+		}
+		Ok(self.release(doc, addresses))
+	}
+
+	fn release(&mut self, doc: &Topology, addresses: BTreeSet<Option<String>>) -> Vec<Notice> {
 		let mut notices = Vec::new();
 		for address in addresses {
 			let key = address.clone().unwrap_or_default();
-			self.answers
-				.entry(key.clone())
-				.or_default()
-				.push(text.into());
 			if !self.pieces.iter().any(|p| p.asker == address) {
 				self.waiting.remove(&key);
 				notices.push(Notice {
@@ -315,7 +384,7 @@ impl Work {
 			}
 		}
 		notices.extend(self.wake(doc));
-		Ok(notices)
+		notices
 	}
 
 	fn wake(&mut self, doc: &Topology) -> Vec<Notice> {

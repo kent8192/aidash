@@ -17,42 +17,71 @@ pub(crate) async fn stop_team(
 	let Some(mut team) = saved(access, thread).await? else {
 		return Ok(Vec::new());
 	};
-	plan::node_stops::enqueue(
-		&mut **access.tx,
+	stop_locked(
+		access.tx.native_mut(),
+		&f.store,
 		&access.identity.tenant,
 		thread,
 		source.id,
-		team.runtime.node_tasks.keys().copied(),
+		&mut team,
+		reason,
+	)
+	.await?;
+	let team = saved(access, thread).await?.ok_or(Error::Forbidden)?;
+	unended_runs(&mut **access.tx, &team.runtime).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn stop_locked(
+	tx: &mut native::Transaction,
+	store: &crate::store::Store,
+	tenant: &str,
+	thread: Uuid,
+	conductor: Uuid,
+	team: &mut Saved,
+	reason: &str,
+) -> Result<()> {
+	plan::node_stops::enqueue(
+		&mut **tx,
+		tenant,
+		thread,
+		conductor,
+		team.runtime
+			.node_tasks
+			.keys()
+			.copied()
+			.filter(|id| Some(*id) != team.runtime.orphaned_by),
 	)
 	.await?;
 	team.runtime.stopped = Some(reason.into());
-	teams::persist(access, thread, &team).await?;
-	let items = work_queues::close_queues(&mut **access.tx, thread, reason).await?;
+	teams::persist_in(&mut **tx, thread, team).await?;
+	let items = work_queues::close_queues(&mut **tx, thread, reason).await?;
 	let mut runs = Vec::new();
 	for member in team.runtime.members.values() {
+		if Some(member.task) == team.runtime.orphaned_by {
+			continue;
+		}
 		match member.run {
 			Some(run) => runs.push(run),
 			// A seat still awaiting generation has no Run to cancel; ending its
 			// Task withdraws the pending request (#1408).
-			None => teams::end_replaced_task(access, f, member.task).await?,
+			None => teams::end_replaced_task(tx, store, member.task).await?,
 		}
 	}
-	runs.extend(work_queues::live_runs(&mut **access.tx, &items).await?);
+	runs.extend(work_queues::live_runs(&mut **tx, &items).await?);
 	runs.sort_unstable();
 	runs.dedup();
 	for run in runs {
-		let current =
-			crate::apps::execution::models::RunInput::locked_run(&mut **access.tx, run).await?;
+		let current = crate::apps::execution::models::RunInput::locked_run(&mut **tx, run).await?;
 		if !current.metadata().phase.is_terminal()
 			&& current.control != aidash_domain::RunControl::Cancelled
 		{
-			f.store
-				.control_in(&mut access.tx, run, aidash_domain::RunControlAction::Cancel)
+			store
+				.control_in(tx, run, aidash_domain::RunControlAction::Cancel)
 				.await?;
 		}
 	}
-	let team = saved(access, thread).await?.ok_or(Error::Forbidden)?;
-	unended_runs(&mut **access.tx, &team.runtime).await
+	Ok(())
 }
 
 /// The running work a stop of the team on `thread` discards: its open Work

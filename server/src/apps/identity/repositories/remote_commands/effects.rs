@@ -299,7 +299,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						let grant = self.access.read_grant.ok_or(crate::Error::Forbidden)?;
 						self.close_run_questions(task.id, grant, admission).await?;
 					}
-					let value = if let Some(seq) = through {
+					let mut value = if let Some(seq) = through {
 						store
 							.transition_remote_terminal_in(
 								&mut self.access.tx,
@@ -317,14 +317,12 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 							.await?
 					};
 					if next.is_terminal() {
-						let reason = format!("Node work ended with status {next:?}.");
-						crate::authorization::execution::conductor::teams::returned(
-							self.access,
-							self.runtime,
-							task,
-							owner,
-							&reason,
+						crate::authorization::execution::conductor::settlement::failed(
+							store,
+							self.access.tx.native_mut(),
+							&mut value,
 							None,
+							reason.as_deref(),
 						)
 						.await?;
 					}
@@ -394,15 +392,17 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						self.record_output(grant, task.thread_id, "attachment", *attachment)
 							.await?;
 					}
-					crate::authorization::execution::conductor::teams::returned(
-						self.access,
-						self.runtime,
-						task,
-						owner,
-						&message.text,
-						Some(message.message_id),
-					)
-					.await?;
+					if !message.failed() {
+						crate::authorization::execution::conductor::teams::returned(
+							self.access,
+							self.runtime,
+							task,
+							owner,
+							&message.text,
+							Some(message.message_id),
+						)
+						.await?;
+					}
 					(json!(message), Some(message.message_id))
 				}
 				Effect::CreateTask { task: new } => {

@@ -18,6 +18,8 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct ThreadEvent {
+	pub thread_id: Option<Uuid>,
+	pub completion_message_id: Option<Uuid>,
 	pub generation: i64,
 	pub task_id: Uuid,
 	pub status: String,
@@ -164,6 +166,10 @@ pub struct PlanActivity {
 
 #[async_trait]
 pub trait ExecutionStore: Send + Sync {
+	async fn holds_team_work(&self, _run: &Run) -> Result<bool> {
+		Ok(false)
+	}
+
 	/// The Task Plan activity of a Conductor Run; `None` when the Run is no
 	/// Conductor with a Task Plan.
 	async fn task_plan_activity(&self, _run: &Run) -> Result<Option<PlanActivity>> {

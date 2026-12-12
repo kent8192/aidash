@@ -32,6 +32,8 @@ pub(crate) struct Runtime {
 	/// queues stay closed and a seat generated later gets no Run (#1408).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub stopped: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(super) orphaned_by: Option<Uuid>,
 	/// When the Conductor first applied this team (#1418).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub started_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -94,6 +96,14 @@ async fn record_work(
 }
 
 pub(crate) async fn persist(access: &mut Access, root: Uuid, state: &Saved) -> Result<()> {
+	persist_in(&mut **access.tx, root, state).await
+}
+
+pub(super) async fn persist_in(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	root: Uuid,
+	state: &Saved,
+) -> Result<()> {
 	native::query(
 		&Query::update()
 			.table(Alias::new("threads"))
@@ -101,7 +111,7 @@ pub(crate) async fn persist(access: &mut Access, root: Uuid, state: &Saved) -> R
 			.and_where(Expr::col("id").eq(Expr::value(root)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(&mut **access.tx)
+	.execute(tx)
 	.await?;
 	Ok(())
 }
@@ -123,7 +133,7 @@ pub(super) async fn lock_open_root(access: &mut Access, root: Uuid) -> Result<bo
 	.is_some())
 }
 
-pub(super) async fn parent_card(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
+pub(crate) async fn parent_card(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
 	native::query_scalar::<Option<Uuid>>(
 		&Query::select()
 			.column(Alias::new("card_thread_id"))
@@ -224,7 +234,11 @@ async fn link(
 /// End a Participant's Task that a Topology change replaced or removed (#1384
 /// decision 5). Cancelling the Run alone left the Task RUNNING, so it never
 /// Folded, never pruned and kept its volume. A completed Task keeps its status.
-pub(super) async fn end_replaced_task(access: &mut Access, f: &Federation, id: Uuid) -> Result<()> {
+pub(super) async fn end_replaced_task(
+	tx: &mut native::Transaction,
+	store: &crate::store::Store,
+	id: Uuid,
+) -> Result<()> {
 	let task: aidash_domain::Task = crate::database::query_as(
 		&Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
@@ -232,7 +246,7 @@ pub(super) async fn end_replaced_task(access: &mut Access, f: &Federation, id: U
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut **access.tx)
+	.fetch_one(&mut **tx)
 	.await?;
 	if task.status.is_terminal() {
 		return Ok(());
@@ -241,9 +255,9 @@ pub(super) async fn end_replaced_task(access: &mut Access, f: &Federation, id: U
 		.owner
 		.clone()
 		.unwrap_or_else(|| task.created_by.clone());
-	f.store
+	store
 		.transition_in(
-			access.tx.native_mut(),
+			tx,
 			task.id,
 			task.revision,
 			&owner,
@@ -757,7 +771,7 @@ pub(super) async fn conduct(
 	// to the replacement above or is released after its prune (#1384).
 	for (_, old) in replaced {
 		if !members.values().any(|m: &Member| m.task == old) {
-			end_replaced_task(management.access, f, old).await?;
+			end_replaced_task(management.access.tx.native_mut(), &f.store, old).await?;
 		}
 	}
 	runtime.members = members;

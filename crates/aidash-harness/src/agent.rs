@@ -2096,6 +2096,11 @@ impl<'a> Executor<'a> {
 					.map(|(_, tool)| tool)
 					.map(|t| t.specification())
 					.collect::<Vec<_>>();
+				if run.agent_id == aidash_domain::tool::conductor::ID
+					&& let Some(reader) = specifications.iter_mut().find(|t| t.name == "thread_read")
+				{
+					reader.description.push_str(" To read a Task Plan member's completion, use kind=message with its thread_id and completion_message_id from task_plan_read.");
+				}
 				let selected_media = thinking.selected_media.clone();
 				let media_headroom = self.environment.run_request_headroom(run).await?;
 				let mut new_messages = Vec::new();
@@ -3229,6 +3234,18 @@ connection: None,
 								return Ok(());
 							}
 						};
+						let holding = home.local() && store.holds_team_work(run).await?;
+						if holding && run.recovery.held_work_notices < 2 {
+							record_model_turn(run, &result.text, &[])?;
+							run.recovery.held_work_notices += 1;
+							run.context.push(ContextEvent::GoalFeedback {
+								instruction: "You still hold work. Hand it on with `pass`, the Work Queue, or (Exit Point only) `work_return`. If there is nowhere to hand it, or you cannot, end with the reason.".into(),
+							});
+							run.step += 1;
+							run.state = RunState::Thinking(ThinkingState::default());
+							store.save_run(run, token, "execution.held_work_notice").await?;
+							return Ok(());
+						}
 						let judged_goal = home.task().await?.goal;
 						let declaration = run.context.task_outcome.clone();
 						let could_not = declaration.as_ref().is_some_and(|value| value.outcome == aidash_domain::goal::TaskOutcome::CouldNot);
@@ -3276,12 +3293,12 @@ connection: None,
 						// as failed, whether the Agent declared nothing or `could_not`.
 						// The declaration stays as the Agent left it; the reason below
 						// is Aidash's.
-						let harness_failure = if could_not || judged_goal.is_none() {
+						let harness_failure = if holding || could_not || judged_goal.is_none() {
 							evidence.unresolved_publish()
 						} else {
 							None
 						};
-						let verdict = if could_not {
+						let verdict = if could_not || holding {
 							None
 						} else {
 							let Some(verdict) = Box::pin(self.judge_goal(run, token, &agent, home.as_ref(), visibility, &result.text, &evidence, judged_goal.clone())).await? else {
@@ -3883,6 +3900,13 @@ connection: None,
 				{
 					run.recovery.home_poll.observe(true);
 				}
+				if (call.name == "pass" && output["team_wait"] == true)
+					|| (call.name == "work_return" && call.arguments.get("question").is_none_or(Value::is_null)
+						&& call.arguments["continue_work"] != true && (output["sent"] == true || output["team_wait"] == true))
+					|| (call.name == "queue_enqueue" && output["enqueued"].as_u64().is_some_and(|n| n > 0))
+				{
+					run.recovery.held_work_notices = 0;
+				}
 				// The operation's end wakes the Run, so the wait is not cut at the
 				// command's deadline: saving its files comes after the stop, and a
 				// poll between the two would otherwise return at once every time.
@@ -4262,7 +4286,7 @@ connection: None,
 						}
 						if let Some(last) = events.last() { run.recovery.thread_event_cursor = Some(last.generation); }
 						// A booked Duty event comes as data, like every tool result (#1011).
-						let mut changes = if home.local() { events.iter().map(|event| event.duty_event.clone().unwrap_or_else(|| json!({"task_id":event.task_id,"status":event.status,"outcome":event.outcome,"outcome_reason":event.outcome_reason}))).collect::<Vec<_>>() } else { Vec::new() };
+						let mut changes = if home.local() { events.iter().map(|event| event.duty_event.clone().unwrap_or_else(|| json!({"task_id":event.task_id,"thread_id":event.thread_id,"completion_message_id":event.completion_message_id,"status":event.status,"outcome":event.outcome,"outcome_reason":event.outcome_reason}))).collect::<Vec<_>>() } else { Vec::new() };
 						// A Conductor that answered a person mid-hand-over resumes thinking, not
 						// inside `work_handoff`, so what woke it (its work return or a Duty
 						// event) comes as evidence instead.
