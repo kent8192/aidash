@@ -17,6 +17,7 @@ import {
   agentMissingRows,
   readPlaybookFile,
   readPlaybookUpload,
+  reviewDocument,
   seatInstructions,
   violationText,
   violationsFromError,
@@ -454,4 +455,47 @@ test("a pretty export round trips at the compact config byte limit", () => {
   assert.deepEqual(result.file.config, config);
   config.tasks[0].deliverable += "z";
   assert.equal(readPlaybookUpload(exported(config)).ok, false);
+});
+
+test("review and import reject fields that an editable draft would drop", () => {
+  for (const [edit, path] of [
+    [(config) => config.inputs.push(null), "/inputs/1"],
+    [
+      (config) => {
+        config.goal_example = 7;
+      },
+      "/goal_example",
+    ],
+    [
+      (config) => {
+        config.tasks[0].parent = 1;
+      },
+      "/tasks/write/parent",
+    ],
+    [
+      (config) => {
+        config.tasks[0].required_byproducts = ["a.txt", 42];
+      },
+      "/tasks/write/required_byproducts/1",
+    ],
+    [
+      (config) => {
+        config.tasks[0].topology.load_balancing = [null];
+      },
+      "/tasks/write/topology/load_balancing/0",
+    ],
+    [
+      (config) => {
+        config.tasks[0].topology.entry_points.push(null);
+      },
+      "/tasks/write/topology/entry_points/1",
+    ],
+  ]) {
+    const config = base();
+    edit(config);
+    assert.equal(reviewDocument(config), null, path);
+    const result = readPlaybookUpload(exported(config));
+    assert.equal(result.ok, false, path);
+    assert.ok(result.message.includes(path), result.message);
+  }
 });
