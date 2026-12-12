@@ -6490,6 +6490,7 @@ mod tests {
 					"participants": ["feeder", "reader", "planner"],
 					"writers": ["feeder"],
 					"pass": [["feeder", "reader"], ["feeder", "planner"]],
+					"ask": [],
 				},
 				{
 					"id": "internal_review",
@@ -6505,6 +6506,7 @@ mod tests {
 					"participants": ["reviewer", "expert"],
 					"writers": ["reviewer"],
 					"ask": [["reviewer", "expert"]],
+					"pass": [],
 				},
 				{
 					"id": "out",
@@ -6512,17 +6514,20 @@ mod tests {
 					"participants": ["reviewer", "collector"],
 					"writers": ["reviewer"],
 					"pass": [["reviewer", "collector"]],
+					"ask": [],
 				},
 			],
 			"load_balancing": [
 				{
 					"queue": "pages",
+					"why": "Keep each page and its review together.",
 					"members": ["reader", "planner", "reviewer"],
 					"completion_criteria": "Extract and review page.",
 				}
 			],
 			"entry_points": ["feeder"],
 			"exit_points": ["collector"],
+			"why_entry_exit": "The feeder submits pages and the collector returns results.",
 		});
 		serde_json::from_value(raw).unwrap()
 	}
@@ -6905,6 +6910,7 @@ mod tests {
 	fn missing_loop_choice_for_participant_detects_break_continue_only_when_needed() {
 		let mut doc = queued_doc();
 		doc.threads[0].back[0].control = Some(topology::LoopControl::BreakContinue);
+		doc.exit_points.push("worker".into());
 		let mut exec = ItemExecution::new("item-1", 1, BTreeSet::from(["worker".to_owned()]));
 		exec.phase = ItemPhase::Running;
 		exec.work

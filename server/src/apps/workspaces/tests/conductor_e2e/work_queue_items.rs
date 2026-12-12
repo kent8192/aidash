@@ -140,13 +140,18 @@ fn extract_messages(body: &Value) -> (String, String) {
 	(all.join("\n---\n"), last_user)
 }
 
+// Task descriptions may appear inside a JSON string in the provider prompt.
+// The identity can start after a field delimiter and end before an escaped newline.
+fn prompt_id<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
+	let (_, rest) = text.split_once(marker)?;
+	let id = rest
+		.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))
+		.next()?;
+	(!id.is_empty()).then_some(id)
+}
+
 fn item_id_from_text(text: &str) -> Option<String> {
-	text.lines().find_map(|line| {
-		line.trim()
-			.strip_prefix("Item ID: ")
-			.map(|id| id.trim().to_owned())
-			.filter(|id| !id.is_empty())
-	})
+	prompt_id(text, "Item ID: ").map(str::to_owned)
 }
 
 fn judge_item_id(last_user_text: &str) -> Option<String> {
@@ -157,22 +162,35 @@ fn judge_item_id(last_user_text: &str) -> Option<String> {
 }
 
 fn participant_from_text(text: &str, participants: &[String]) -> Option<String> {
-	let mut offset = 0usize;
-	let mut best: Option<(usize, String)> = None;
-	for line in text.lines() {
-		let trimmed = line.trim();
-		for id in participants {
-			let matches_line = trimmed == format!("Participant ID: {id}")
-				|| trimmed.starts_with(&format!("Your Participant id is {id}."));
-			if matches_line {
-				if best.as_ref().is_none_or(|(pos, _)| offset < *pos) {
-					best = Some((offset, id.clone()));
-				}
-			}
-		}
-		offset = offset.saturating_add(line.len() + 1);
-	}
-	best.map(|(_, id)| id)
+	let own = prompt_id(text, "Participant ID: ");
+	participants
+		.iter()
+		.filter_map(|id| {
+			let marker = format!("Your Participant id is {id}.");
+			let ordinary = text.find(&marker);
+			let queued = own
+				.filter(|name| *name == id)
+				.and_then(|_| text.find("Participant ID: "));
+			ordinary.into_iter().chain(queued).min().map(|at| (at, id))
+		})
+		.min_by_key(|(at, _)| *at)
+		.map(|(_, id)| id.clone())
+}
+
+#[test]
+fn router_recognizes_embedded_task_descriptions_without_matching_prefixes() {
+	let names = ["feed", "feeder", "read", "reader"].map(String::from);
+	let incoming = json!({"description": "Your Participant id is feeder.\nUse ask."}).to_string();
+	assert_eq!(
+		participant_from_text(&incoming, &names).as_deref(),
+		Some("feeder")
+	);
+	let item = json!({"description": "Work Queue: pages\nItem ID: page-2\nParticipant ID: reader\nYour Participant id is feeder."}).to_string();
+	assert_eq!(
+		participant_from_text(&item, &names).as_deref(),
+		Some("reader")
+	);
+	assert_eq!(item_id_from_text(&item).as_deref(), Some("page-2"));
 }
 
 fn tool_names(body: &Value) -> Vec<String> {

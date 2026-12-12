@@ -1976,7 +1976,9 @@ impl Store {
 			.transition_item_task_in(tx, id, revision, owner, next)
 			.await?;
 		if next == TaskStatus::Cancelled
-			&& super::work_queue_signals::task_is_queue_item(&mut **tx, id).await?
+			&& super::work_queue_signals::queue_item_root(tx, id)
+				.await?
+				.is_some()
 		{
 			crate::authorization::execution::conductor::work_queues::on_task_cancelled_in_tx(
 				self,

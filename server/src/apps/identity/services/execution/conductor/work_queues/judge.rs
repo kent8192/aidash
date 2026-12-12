@@ -770,6 +770,7 @@ async fn prepare_judge_call(
 			max_output_tokens: config.reply_room(config.context_window).max(256),
 			response_format: None,
 			content_parts: vec![],
+			media_anchors: Default::default(),
 			cache_scope: None,
 			cache_breakpoints: false,
 			disable_provider_transforms: true,
@@ -1211,6 +1212,7 @@ mod tests {
 					"why": "Feeder enters queue",
 					"participants": ["feeder", "reader"],
 					"writers": ["feeder"],
+					"ask": [],
 					"pass": [["feeder", "reader"]]
 				},
 				{
@@ -1218,6 +1220,7 @@ mod tests {
 					"why": "Reader passes to reviewer",
 					"participants": ["reader", "reviewer"],
 					"writers": ["reader", "reviewer"],
+					"ask": [],
 					"pass": [["reader", "reviewer"]]
 				},
 				{
@@ -1225,18 +1228,21 @@ mod tests {
 					"why": "Reviewer outputs to collector",
 					"participants": ["reviewer", "collector"],
 					"writers": ["reviewer"],
+					"ask": [],
 					"pass": [["reviewer", "collector"]]
 				}
 			],
 			"load_balancing": [
 				{
 					"queue": "pages",
+					"why": "Isolate each page until review finishes.",
 					"members": ["reader", "reviewer"],
 					"completion_criteria": "Accurate reviewed output"
 				}
 			],
 			"entry_points": ["feeder"],
-			"exit_points": ["collector"]
+			"exit_points": ["collector"],
+			"why_entry_exit": "The feeder submits pages and the collector returns results."
 		});
 		topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS).expect("valid topology")
 	}

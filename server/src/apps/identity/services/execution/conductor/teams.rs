@@ -3460,6 +3460,7 @@ mod tests {
 					"participants": ["feeder", "reader"],
 					"writers": ["feeder"],
 					"pass": [["feeder", "reader"]],
+					"ask": [],
 				},
 				{
 					"id": "expert_consult",
@@ -3467,6 +3468,7 @@ mod tests {
 					"participants": ["reader", "expert"],
 					"writers": ["reader", "expert"],
 					"ask": [["reader", "expert"]],
+					"pass": [],
 				},
 				{
 					"id": "out",
@@ -3474,17 +3476,20 @@ mod tests {
 					"participants": ["reader", "collector"],
 					"writers": ["reader"],
 					"pass": [["reader", "collector"]],
+					"ask": [],
 				},
 			],
 			"load_balancing": [
 				{
 					"queue": "pages",
+					"why": "Keep each page and its review together.",
 					"members": ["reader"],
 					"completion_criteria": "Extract page.",
 				}
 			],
 			"entry_points": ["feeder"],
 			"exit_points": ["collector"],
+			"why_entry_exit": "The feeder submits pages and the collector returns results.",
 		}))
 		.unwrap()
 	}
