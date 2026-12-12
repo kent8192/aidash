@@ -26,19 +26,9 @@ pub(super) fn migration() -> Migration {
 			interleave_in_parent: None,
 			partition: None,
 		})
-		// Reinhardt has no typed operation for PostgreSQL row security.
+		// PostgreSQL forced row-level security requires SQL.
 		.add_operation(Operation::RunSQL {
-			sql: "
-ALTER TABLE task_plan_revisions ENABLE ROW LEVEL SECURITY;
-ALTER TABLE task_plan_revisions FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenant_isolation ON task_plan_revisions
-  USING ((SELECT public.aidash_deployment_scope()) OR tenant = (SELECT public.aidash_scope_tenant()))
-  WITH CHECK ((SELECT public.aidash_deployment_scope()) OR tenant = (SELECT public.aidash_scope_tenant()));
-".into(),
-			reverse_sql: Some("
-DROP POLICY tenant_isolation ON task_plan_revisions;
-ALTER TABLE task_plan_revisions NO FORCE ROW LEVEL SECURITY;
-ALTER TABLE task_plan_revisions DISABLE ROW LEVEL SECURITY;
-".into()),
+			sql: include_str!("sql/forward/0087_task_plan_revisions.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0087_task_plan_revisions.sql").into()),
 		})
 }

@@ -3695,6 +3695,12 @@ class LongRunningBackgroundTest(unittest.TestCase):
         reply = subprocess.run([sys.executable, *launch], input=bundle,
                                check=True, capture_output=True, timeout=5)
         self.assertEqual(json.loads(reply.stdout)['version'], HELPER_PROTOCOL)
+        command, bundle = prepare_helper_exec(['exec', 'pod', '-c', 'execution', '--'] +
+                                              helper_command('image-status', 'image@sha256:' + 'a' * 64))
+        launch = command[command.index('-I'):]
+        reply = subprocess.run([sys.executable, *launch], input=bundle,
+                               check=True, capture_output=True, timeout=5)
+        self.assertIs(type(json.loads(reply.stdout)['image_changed']), bool)
 
 
 class HelperUpdateTest(unittest.TestCase):

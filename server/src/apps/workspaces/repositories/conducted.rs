@@ -497,7 +497,17 @@ pub(crate) async fn receive(
 }
 
 pub(crate) async fn received_root(access: &mut Access, admission: Uuid) -> Result<Option<Task>> {
-	let id: Option<Uuid> = crate::database::native::query_scalar(
+	match receiving_thread(&mut **access.tx, admission).await? {
+		Some(id) => latest_root(access, id).await,
+		None => Ok(None),
+	}
+}
+
+pub(crate) async fn receiving_thread(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	admission: Uuid,
+) -> Result<Option<Uuid>> {
+	crate::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("threads"))
@@ -505,12 +515,8 @@ pub(crate) async fn received_root(access: &mut Access, admission: Uuid) -> Resul
 			.and_where(Expr::col("deleted_at").is_null())
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **access.tx)
-	.await?;
-	match id {
-		Some(id) => latest_root(access, id).await,
-		None => Ok(None),
-	}
+	.scalar_optional(tx)
+	.await
 }
 
 /// The receiver's Run holds Home Task ids. Close its private Root Task in the same

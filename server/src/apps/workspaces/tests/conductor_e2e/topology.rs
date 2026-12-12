@@ -1422,6 +1422,10 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 					json!({"thread":"room","to":"c","content":"Check the totals."}),
 				)],
 			),
+			// Board readers can see the other Participant IDs in their history.
+			// Route their requests to their own idle responses as well.
+			("c", vec![]),
+			("d", vec![]),
 		],
 		vec![],
 		ask_user("Standing by."),

@@ -295,11 +295,6 @@ async fn deployment_administrators_create_tenants_under_assigned_names(
 	use aidash_application::registry::system::{conductor, configurator};
 	use aidash_domain::registry::bindings::builtin_agents;
 	let subjects = policy["bundle"]["subjects"].as_object().unwrap();
-	assert_eq!(
-		subjects.len(),
-		2 + builtin_agents::IDS.len(),
-		"{subjects:?}"
-	);
 	let services = [
 		(
 			configurator::ID,
@@ -307,8 +302,14 @@ async fn deployment_administrators_create_tenants_under_assigned_names(
 			json!(["administrators"]),
 		),
 		(conductor::ID, conductor::VERSION, json!([])),
+		(conductor::ID, conductor::TOPOLOGY_VERSION, json!([])),
 	];
 	let members = builtin_agents::IDS.map(|id| (id, builtin_agents::VERSION, json!(["members"])));
+	assert_eq!(
+		subjects.len(),
+		services.len() + members.len(),
+		"{subjects:?}"
+	);
 	for (agent, version, groups) in services.into_iter().chain(members) {
 		let suffix = format!("/agents/{agent}@{version}");
 		let (_, subject) = subjects

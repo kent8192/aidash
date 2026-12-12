@@ -4,6 +4,7 @@ import { setup } from "./collaboration-fixture";
 import {
   builtInApprovalDecider,
   defaultNode,
+  defaultExecutionSettings,
   emptyOrgChart,
   registryVersion,
   routeRegistryVersions,
@@ -1036,6 +1037,8 @@ test("a Tenant Administrator with approval.read sees a member's mode and rules, 
       });
     if (path === "/api/tenants/alpha/approval-decider")
       return route.fulfill({ json: builtInApprovalDecider });
+    if (path === "/api/tenants/alpha/execution-settings")
+      return route.fulfill({ json: defaultExecutionSettings });
     if (path === "/api/tenants/alpha/administration")
       return route.fulfill({
         json: {

@@ -463,11 +463,13 @@ test("a capacity refusal ends the upload before a new status or data request", a
     });
   });
   await page.goto("/settings?view=agents");
-  await page.getByLabel("Add PDF, Excel or text").setInputFiles({
-    name: "sample.txt",
-    mimeType: "text/plain",
-    buffer: Buffer.from("example"),
-  });
+  await page
+    .getByLabel("Add PDF, Word, PowerPoint, Excel or text")
+    .setInputFiles({
+      name: "sample.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("example"),
+    });
   await expect(page.getByText(/object_storage_full/)).toBeVisible();
   expect(methods).toEqual(["POST", "PATCH"]);
 });
