@@ -17,13 +17,43 @@ import time
 from uuid import UUID, uuid5
 
 
+def _version(info):
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
+
+
+def _uninitialized(parent, upper):
+    # Pod startup can create empty mount points before it creates upper.
+    before = _version(os.fstat(parent))
+    entries = set(os.listdir(parent))
+    if upper in entries:
+        return False
+    observed = {}
+    if '.space-reserve' in entries:
+        reserve = os.stat('.space-reserve', dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISREG(reserve.st_mode):
+            return False
+        observed['.space-reserve'] = _version(reserve)
+        entries.remove('.space-reserve')
+    if not entries <= {'lost+found', 'operation-output', 'operations', 'image-root', 'scratch'}:
+        return False
+    for name in entries:
+        child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            observed[name] = _version(os.fstat(child))
+            if os.listdir(child):
+                return False
+        finally:
+            os.close(child)
+    for name, expected in observed.items():
+        if _version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != expected:
+            return False
+    return _version(os.fstat(parent)) == before
+
+
 def archive(root, output, *, allow_uninitialized=False):
     """PAX keeps file metadata and xattrs; overlay whiteouts are device entries."""
     links = {}
     observed = {}
-
-    def version(info):
-        return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
 
     def header(path, info):
         item = tarfile.TarInfo(path)
@@ -42,19 +72,19 @@ def archive(root, output, *, allow_uninitialized=False):
     # never redirect a privileged snapshot read through a different parent.
     def visit(tar, parent, name, path):
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        observed[path] = version(info)
+        observed[path] = _version(info)
         item = header(path, info)
         if stat.S_ISREG(info.st_mode):
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             with os.fdopen(os.open(name, flags, dir_fd=parent), 'rb') as source:
-                if version(os.fstat(source.fileno())) != version(info):
+                if _version(os.fstat(source.fileno())) != _version(info):
                     raise ValueError('Task Layer changed during snapshot')
                 key = info.st_dev, info.st_ino
                 first = links.get(key)
                 if first is not None:
                     item.type = tarfile.LNKTYPE
                     item.linkname, offset, prior = first
-                    if prior != version(info):
+                    if prior != _version(info):
                         raise ValueError('Task Layer hard link changed during snapshot')
                     item.pax_headers.update({'AIDASH.file_offset': str(offset),
                                              'AIDASH.file_size': str(info.st_size)})
@@ -65,20 +95,20 @@ def archive(root, output, *, allow_uninitialized=False):
                     tar.addfile(item, source)
                     if info.st_nlink > 1:
                         offset = tar.offset - ((item.size + 511) // 512) * 512
-                        links[key] = path, offset, version(info)
-                if version(os.fstat(source.fileno())) != version(info):
+                        links[key] = path, offset, _version(info)
+                if _version(os.fstat(source.fileno())) != _version(info):
                     raise ValueError('Task Layer changed during snapshot')
         elif stat.S_ISDIR(info.st_mode):
             fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             try:
-                if version(os.fstat(fd)) != version(info):
+                if _version(os.fstat(fd)) != _version(info):
                     raise ValueError('Task Layer changed during snapshot')
                 item.type = tarfile.DIRTYPE
                 attributes(item, fd)
                 tar.addfile(item)
                 for child in sorted(os.listdir(fd)):
                     visit(tar, fd, child, path + '/' + child)
-                if version(os.fstat(fd)) != version(info):
+                if _version(os.fstat(fd)) != _version(info):
                     raise ValueError('Task Layer changed during snapshot')
             finally:
                 os.close(fd)
@@ -94,21 +124,21 @@ def archive(root, output, *, allow_uninitialized=False):
             else:
                 return
             tar.addfile(item)
-        if version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != version(info):
+        if _version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != _version(info):
             raise ValueError('Task Layer changed during snapshot')
 
     def verify(parent, name, path):
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        if observed.get(path) != version(info):
+        if observed.get(path) != _version(info):
             raise ValueError('Task Layer changed during snapshot')
         if stat.S_ISDIR(info.st_mode):
             child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             try:
-                if version(os.fstat(child)) != version(info):
+                if _version(os.fstat(child)) != _version(info):
                     raise ValueError('Task Layer changed during snapshot')
                 for entry in os.listdir(child):
                     verify(child, entry, path + '/' + entry)
-                if version(os.fstat(child)) != version(info):
+                if _version(os.fstat(child)) != _version(info):
                     raise ValueError('Task Layer changed during snapshot')
             finally:
                 os.close(child)
@@ -116,14 +146,10 @@ def archive(root, output, *, allow_uninitialized=False):
     root = Path(root)
     parent = os.open(root.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        if allow_uninitialized:
-            entries = set(os.listdir(parent))
-            if root.name not in entries and entries <= {'lost+found', '.space-reserve'}:
-                # A failed first startup can stop before the upper exists. An
-                # initialized layer has other state and must still have an upper.
-                with tarfile.open(fileobj=output, mode='w|', format=tarfile.PAX_FORMAT):
-                    pass
-                return
+        if allow_uninitialized and _uninitialized(parent, root.name):
+            with tarfile.open(fileobj=output, mode='w|', format=tarfile.PAX_FORMAT):
+                pass
+            return
         with tarfile.open(fileobj=output, mode='w|', format=tarfile.PAX_FORMAT) as tar:
             visit(tar, parent, root.name, '.')
         # Every recorded inode version must span the instant between the two walks.
@@ -369,12 +395,22 @@ def prune_layer(volume, receipt):
                         if hashlib.file_digest(src, 'sha256').hexdigest() == content:
                             os.unlink(name, dir_fd=parent)
         os.fsync(parent)
-    # A stopped Task can rebuild this read-only lower from its pinned manifest.
-    inherited = volume / 'inherited'
-    if inherited.is_dir() and not inherited.is_symlink():
-        shutil.rmtree(inherited)
-    upper = os.open(volume / 'upper', os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        upper = os.open(volume / 'upper', os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if not paths:
+            parent = os.open(volume, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if _uninitialized(parent, 'upper'):
+                    return
+            finally:
+                os.close(parent)
+        raise
+    try:
+        # A stopped Task can rebuild this read-only lower from its pinned manifest.
+        inherited = volume / 'inherited'
+        if inherited.is_dir() and not inherited.is_symlink():
+            shutil.rmtree(inherited)
         visit(upper, '')
     finally:
         os.close(upper)
