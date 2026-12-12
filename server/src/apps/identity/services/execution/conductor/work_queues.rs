@@ -1190,15 +1190,7 @@ pub(crate) async fn settle_in_tx(
 		.await?;
 
 	if let Some(manifest) = &decision.wave_completed {
-		deliver_manifest_in(
-			store,
-			tx,
-			&state,
-			root_thread_id,
-			waiter.as_deref(),
-			manifest,
-		)
-		.await?;
+		deliver_manifest_in(store, tx, &state, waiter.as_deref(), manifest).await?;
 		store
 			.event(
 				tx,
@@ -1222,7 +1214,6 @@ pub(crate) async fn settle_in_tx(
 			deliver_notice_in(
 				store,
 				tx,
-				root_thread_id,
 				conductor,
 				&format!("Task {name} finished."),
 				format!(
@@ -1250,7 +1241,6 @@ async fn deliver_manifest_in(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	state: &Saved,
-	root_thread_id: Uuid,
 	waiter: Option<&str>,
 	manifest: &AggregatedManifest,
 ) -> Result<()> {
@@ -1274,23 +1264,22 @@ async fn deliver_manifest_in(
 		manifest.queue,
 		manifest.wave
 	);
-	deliver_notice_in(store, tx, root_thread_id, run_id, &content, key).await
+	deliver_notice_in(store, tx, run_id, &content, key).await
 }
 
-/// Put a system notice into `root_thread_id` and admit it to the input ledger
-/// of `run_id`, which a team wait treats as a reason to wake.
+/// A queue's Card and the waiting Run can have different Threads. A system
+/// notice must be readable as a message in the recipient's own Thread.
 async fn deliver_notice_in(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
-	root_thread_id: Uuid,
 	run_id: Uuid,
 	content: &str,
 	key: String,
 ) -> Result<()> {
-	let _receiver = RunInput::locked_run(&mut **tx, run_id).await?;
+	let receiver = RunInput::locked_run(&mut **tx, run_id).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let (message, _) =
-		Message::append_keyed(&mut **tx, root_thread_id, "system", content, &key, None).await?;
+		Message::append_keyed(&mut **tx, receiver.thread_id, "system", content, &key, None).await?;
 	RunInput::team_message(
 		&mut **tx,
 		store.deployment.as_str(),
