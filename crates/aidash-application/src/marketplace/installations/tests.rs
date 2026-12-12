@@ -107,7 +107,8 @@ impl DefinitionScope for Fixture {
 			return Err(Error::NotFound(reference.id.clone()));
 		}
 		self.entries
-			.get(&reference.id)
+			.values()
+			.find(|entry| entry.id == reference.id && entry.version == reference.version)
 			.cloned()
 			.ok_or(Error::Forbidden)
 	}

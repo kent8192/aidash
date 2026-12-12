@@ -842,3 +842,64 @@ fn a_seat_agent_names_its_task_and_seat() {
 	);
 	assert!(is_built_in_agent("aidash.writer-translator"));
 }
+
+#[tokio::test]
+async fn playbook_publication_pins_each_seat_and_refuses_unlisted_or_missing_versions() {
+	let mut scope = published();
+	let old = agent(&mut scope, "writer", "1.0.0");
+	scope.entries.insert("old-writer".into(), old.clone());
+	list(&mut scope, &old, "writer-one");
+	let new = agent(&mut scope, "writer", "2.0.0");
+	let entry = document(
+		&mut scope,
+		one_task(
+			vec![
+				agent_seat("fixed", "writer@1.0.0"),
+				agent_seat("latest", "writer"),
+			],
+			&["fixed", "latest"],
+		),
+	);
+	let error = prepare(&mut scope, &entry, None, Confirmation::Preview, NODE)
+		.await
+		.unwrap_err();
+	has(
+		&violations(error),
+		"missing_agent_dependency",
+		"/tasks/write/topology/participants/latest/ref",
+	);
+	list(&mut scope, &new, "writer-two");
+	let (mut frozen, graph) = prepare(&mut scope, &entry, None, Confirmation::Preview, NODE)
+		.await
+		.unwrap();
+	assert_eq!(graph.len(), 2);
+	let bindings = graph
+		.iter()
+		.map(|d| aidash_domain::marketplace::DependencyBinding {
+			source: d.reference.clone(),
+			target: reference_of(d.package.as_deref().unwrap(), "1.0.0"),
+		})
+		.collect::<Vec<_>>();
+	aidash_domain::marketplace::definitions::rewrite(&mut frozen, &bindings, NODE).unwrap();
+	let seats = &frozen.config["tasks"][0]["topology"]["participants"];
+	assert_eq!(seats[0]["ref"], "writer-one@1.0.0");
+	assert_eq!(seats[1]["ref"], "writer-two@1.0.0");
+	let mut broken = entry;
+	for seat in broken.config["tasks"][0]["topology"]["participants"]
+		.as_array_mut()
+		.unwrap()
+	{
+		seat["ref"] = json!("writer@3.0.0");
+	}
+	let error = prepare(&mut scope, &broken, None, Confirmation::Preview, NODE)
+		.await
+		.unwrap_err();
+	let errors = violations(error);
+	for id in ["fixed", "latest"] {
+		has(
+			&errors,
+			"missing_agent_dependency",
+			&format!("/tasks/write/topology/participants/{id}/ref"),
+		);
+	}
+}

@@ -3975,48 +3975,66 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 	for id in ["writer-model", "writer", "books-to-skills"] {
 		approve(&f, "a", &reference(id)).await;
 	}
-	// Install the Agent Listing the Playbook seat recommends.
-	let writer_package = publish_named(&app, &a, "writer", "writer-package").await;
-	let (status, writer_install) =
-		install(&app, &a, &writer_package, &install_input(&writer_package)).await;
-	assert_eq!(status, 200, "{writer_install:?}");
-	let installed_writer = writer_install["entry"]["id"].as_str().unwrap().to_owned();
+	let b = token(&f, "b", "user").await;
+	let tenant = aidash_domain::tenancy::TenantName::new("b").unwrap();
+	f.registry.register(&tenant, model_entry()).await.unwrap();
+	approve(&f, "b", &reference("writer-model")).await;
+	let writer = publish_named(&app, &a, "writer", "writer-package").await;
+	let books = publish_named(&app, &a, "books-to-skills", "books-package").await;
+	for package in [&writer, &books] {
+		let key = package["key"].as_str().unwrap();
+		let shared = request(
+			&app,
+			&a,
+			"PUT",
+			&format!("/api/marketplace/packages/{key}/audience"),
+			json!({"expected_revision":1,"tenants":["a","b"]}),
+		)
+		.await;
+		assert_eq!(shared.0, 200, "{shared:?}");
+	}
+	let input = install_input(&books);
+	let (status, installed) = install(&app, &b, &books, &input).await;
+	assert_eq!(status, 200, "{installed}");
+	let retry = install(&app, &b, &books, &input).await;
+	assert_eq!(retry.1["entry"], installed["entry"]);
+	let entry: Entry = serde_json::from_value(installed["entry"].clone()).unwrap();
+	let seat = entry.config["tasks"][0]["topology"]["participants"][0]["ref"]
+		.as_str()
+		.unwrap();
 	assert!(
-		installed_writer.starts_with("mkt-"),
-		"the installed Agent copy is {installed_writer}"
+		seat.starts_with("mkt-") && seat.ends_with("@1.0.0"),
+		"{seat}"
 	);
-	// Install the Playbook. Its seat must read the installed copy.
-	let books_package = publish_named(&app, &a, "books-to-skills", "books-package").await;
-	let (status, books_install) =
-		install(&app, &a, &books_package, &install_input(&books_package)).await;
-	assert_eq!(status, 200, "{books_install:?}");
-	let entry: Entry = serde_json::from_value(books_install["entry"].clone()).unwrap();
-	let playbook = aidash_domain::playbook::Playbook::decode(&entry.config.to_string()).unwrap();
-	let expected = format!("{installed_writer}@1.0.0");
-	assert_eq!(
-		playbook.tasks[0].seats()[0].r#ref.as_deref(),
-		Some(expected.as_str())
+	let node = aidash_domain::nodes::NodeName::derived("b");
+	let path = format!(
+		"/api/authorization/b/catalog/review?node={node}&entry=playbook/{}@{}",
+		entry.id, entry.version
 	);
-	// Activate both in one Approval Review.
-	let reviewed = json!({
-		"tenant": "a",
-		"node": aidash_domain::nodes::NodeName::derived("a"),
-		"installations": [
-			{"installation": writer_install["installation"]["id"], "revision": writer_install["revision"],
-			 "digest": writer_install["digest"], "expected_activation_revision": 0},
-			{"installation": books_install["installation"]["id"], "revision": books_install["revision"],
-			 "digest": books_install["digest"], "expected_activation_revision": 0}
-		],
-		"approvals": [
-			{"reference": {"id": writer_install["entry"]["id"], "version": writer_install["entry"]["version"]},
-			 "expected_catalog_revision": 0},
-			{"reference": {"id": books_install["entry"]["id"], "version": books_install["entry"]["version"]},
-			 "expected_catalog_revision": 0}
-		]
-	});
-	let active = request(&app, &a, "POST", "/api/marketplace/approval-sets", reviewed).await;
+	let (status, review) = request(&app, &b, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{review}");
+	let items = review["items"].as_array().unwrap();
+	assert!(items.iter().any(|i| i["kind"] == "agent"
+		&& format!(
+			"{}@{}",
+			i["reference"]["id"].as_str().unwrap(),
+			i["reference"]["version"].as_str().unwrap()
+		) == seat));
+	assert!(
+		items
+			.iter()
+			.any(|i| i["kind"] == "playbook" && i["playbook"] == entry.config)
+	);
+	let activations=items.iter().filter(|item|item["installation"].is_object()).map(|item|{
+ let i=&item["installation"];
+ json!({"installation":i["installation"],"revision":i["revision"],"digest":i["digest"],"expected_activation_revision":i["expected_activation_revision"]})
+ }).collect::<Vec<_>>();
+	assert_eq!(activations.len(), 2, "{review}");
+	let active=request(&app,&b,"POST","/api/authorization/b/catalog/review",json!({
+ "node":node,"root":review["root"],"closure_digest":review["closure_digest"],"installations":activations
+ })).await;
 	assert_eq!(active.0, 200, "{active:?}");
-	assert_eq!(active.1.as_array().unwrap().len(), 2, "{active:?}");
+	assert_eq!(active.1["installations"].as_array().unwrap().len(), 2);
 	common::cleanup(f, &url, &schema).await;
 }
 
