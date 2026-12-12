@@ -4,7 +4,7 @@ use aidash_domain::registry::{
 	bindings::{QualifiedRef, builtin_agents},
 };
 pub use aidash_domain::tool::conductor::{
-	ID, REGISTRY_VERSION, RESEARCH_VERSION, TOPOLOGY_VERSION, VERSION,
+	ID, INTAKE_VERSION, REGISTRY_VERSION, SIZING_VERSION, TOPOLOGY_VERSION, VERSION,
 };
 use aidash_domain::{
 	exposure::ExposurePolicy,
@@ -20,13 +20,22 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
 	let guide_text = include_str!("conducting-guide.md");
 	let mut instructions = if matches!(version, VERSION | REGISTRY_VERSION) {
-		include_str!("conducting-guide-0.1.4.txt")
+		// Keep the released guides byte-for-byte. Only the new version
+		// combines the Work Queue sizing guidance with Registry selection.
+		let guide = if version == VERSION {
+			include_str!("conducting-guide-0.1.5.txt")
+		} else {
+			include_str!("conducting-guide-0.1.4.txt")
+		};
+		guide
 			.replace("pass its exact id and version as saved_topology", "pass its id as saved_topology")
 			.replace("version written `id@version`", "by its Registry name")
 			.replace("`id@version`", "`id`")
 			.replace("Its Conductor chooses its model and team.", "With `node` alone, its Conductor chooses its model and team. Add `agent` beside `node` to name one Agent that Node shows as visible.")
 			.replace("## Check before you create", include_str!("conducting-registry-selection.md").trim_end())
-	} else if version == RESEARCH_VERSION {
+	} else if version == SIZING_VERSION {
+		include_str!("conducting-guide-0.1.5.txt").to_owned()
+	} else if version == INTAKE_VERSION {
 		include_str!("conducting-guide-0.1.4.txt").to_owned()
 	} else if matches!(
 		version,
@@ -63,13 +72,13 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	} else {
 		guide_text.to_owned()
 	};
-	if version == VERSION {
+	if matches!(version, VERSION | REGISTRY_VERSION) {
 		instructions = instructions.replace(
 			"Give it a Node address when you want to look on another Node.",
 			"Leave the Node out to search every Node you can reach. Give a full Node address to search only there. You can narrow a search by capability, bound Skill, tag, language or model.",
 		);
 	}
-	if aidash_domain::tool::conductor::has_research_tools(version) {
+	if aidash_domain::tool::conductor::is_intake_version(version) {
 		instructions.push_str(include_str!("conducting-request-research.md"));
 	}
 	let guide = json!({"id":GUIDE,"kind":"skill","version":version,
@@ -81,7 +90,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	];
 	let mut exposure = ExposurePolicy::Legacy;
 	let mut plan_tools: &[&str] = &[];
-	if aidash_domain::tool::conductor::has_research_tools(version) {
+	if aidash_domain::tool::conductor::is_intake_version(version) {
 		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
 			skill_bytes: 50_000,
 			..Default::default()
@@ -132,6 +141,26 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 mod tests {
 	use super::*;
 	use aidash_domain::tool::conductor::PREVIOUS_VERSION;
+
+	#[test]
+	fn the_intake_version_keeps_its_own_guide_and_the_same_tools() {
+		let [current_guide, current] = definitions("aidash://test").unwrap();
+		let [intake_guide, mut intake] =
+			definitions_for_version("aidash://test", INTAKE_VERSION).unwrap();
+		assert_eq!(
+			aidash_domain::registry::rules::digest(&json!(intake_guide)),
+			"sha256:404ed78cba4cf164a694e48c26c190a4cd05c54119661ad15a2a4cc0e3f41b06"
+		);
+		assert_ne!(
+			intake_guide.config["instructions"],
+			current_guide.config["instructions"]
+		);
+		let guide = &mut intake.config["bindings"][0]["target"];
+		assert_eq!(guide["id"], GUIDE);
+		assert_eq!(guide["version"], intake_guide.version);
+		guide["version"] = json!(current_guide.version);
+		assert_eq!(intake.config, current.config);
+	}
 
 	#[test]
 	fn page_reading_is_deferred_and_the_existing_guide_stays_resident() {
@@ -238,7 +267,8 @@ mod tests {
 		let [planning, planning_agent] = definitions_for_version(node, PLANNING_VERSION).unwrap();
 		let [handoff, handoff_agent] = definitions_for_version(node, HANDOFF_VERSION).unwrap();
 		let [revised, revised_agent] = definitions_for_version(node, TOPOLOGY_VERSION).unwrap();
-		let [research, research_agent] = definitions_for_version(node, RESEARCH_VERSION).unwrap();
+		let [research, research_agent] = definitions_for_version(node, INTAKE_VERSION).unwrap();
+		let [sizing, sizing_agent] = definitions_for_version(node, SIZING_VERSION).unwrap();
 		let [registry, registry_agent] = definitions_for_version(node, REGISTRY_VERSION).unwrap();
 		let [current, current_agent] = definitions(node).unwrap();
 		assert_eq!(
@@ -269,11 +299,26 @@ mod tests {
 				include_str!("conducting-request-research.md")
 			)
 		);
+		assert_eq!(
+			sizing.config["instructions"]
+				.as_str()
+				.unwrap()
+				.strip_suffix(include_str!("conducting-request-research.md")),
+			Some(include_str!("conducting-guide-0.1.5.txt"))
+		);
+		let instructions = current.config["instructions"].as_str().unwrap();
+		assert!(instructions.contains(concat!(
+			"Size each item so one Participant can finish it in one Run of about 30 tool calls ",
+			"of real work, such as 30 pages when reading page by page"
+		)));
+		assert!(
+			instructions.contains("split a long document into page ranges, one item per range")
+		);
 		assert!(
 			registry.config["instructions"]
 				.as_str()
 				.unwrap()
-				.contains(include_str!("conducting-registry-selection.md").trim_end())
+				.contains("Leave the Node out to search every Node you can reach.")
 		);
 		for (guide, agent) in [
 			(previous, previous_agent),
@@ -281,6 +326,7 @@ mod tests {
 			(handoff, handoff_agent),
 			(revised, revised_agent),
 			(research, research_agent),
+			(sizing, sizing_agent),
 			(registry, registry_agent),
 			(current, current_agent),
 		] {

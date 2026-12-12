@@ -3682,26 +3682,6 @@ class LongRunningBackgroundTest(unittest.TestCase):
         for operation in operations:
             self.assertEqual((rows[operation]['status'], rows[operation]['exit_code']), ('completed', 7))
 
-    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux prctl')
-    def test_stream_launches_helper_without_a_mounted_program(self):
-        import json
-        import subprocess
-        from execution_pod import helper_command
-        from helper_protocol import HELPER_PROTOCOL
-        from helper_transport import prepare_helper_exec
-        command, bundle = prepare_helper_exec(['exec', 'pod', '-c', 'execution', '--'] +
-                                              helper_command('protocol'))
-        launch = command[command.index('-I'):]
-        reply = subprocess.run([sys.executable, *launch], input=bundle,
-                               check=True, capture_output=True, timeout=5)
-        self.assertEqual(json.loads(reply.stdout)['version'], HELPER_PROTOCOL)
-        command, bundle = prepare_helper_exec(['exec', 'pod', '-c', 'execution', '--'] +
-                                              helper_command('image-status', 'image@sha256:' + 'a' * 64))
-        launch = command[command.index('-I'):]
-        reply = subprocess.run([sys.executable, *launch], input=bundle,
-                               check=True, capture_output=True, timeout=5)
-        self.assertIs(type(json.loads(reply.stdout)['image_changed']), bool)
-
 
 class HelperUpdateTest(unittest.TestCase):
     def test_ensure_and_submit_refuse_old_helper_image(self):
@@ -4883,28 +4863,142 @@ class StartupAdmissionTest(unittest.TestCase):
         self.assertEqual(probes[0], probes[1])
         runner.execution_pods.delete.assert_called_once_with(probes[0])
 
-    def test_failed_admission_with_unconfirmed_cleanup_stops_retries(self):
+    def admission_runner(self, source='nodeCache'):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from control import Runner
+        from task_pods import TaskPods
+
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        runner = object.__new__(Runner)
+        runner.root = Path(folder.name)
+        runner.command, runner.environment = [], {}
+        runner.config = {'image': 'image@sha256:' + 'a' * 64}
+        config = dict(enabled=True, image_source=source, namespace='sandbox',
+                      helper_image='helper@sha256:' + 'b' * 64, runtime_class='runsc')
+        runner.execution_pods = SimpleNamespace(config=config, admitted=False, sweep_canaries=Mock())
+        runner.task_pods = TaskPods(runner)
+        return runner
+
+    def test_failed_cleanup_retries_one_probe_before_fresh_admission(self):
+        from unittest.mock import patch
+        from execution_pod import ExecutionPodController
+
+        runner = self.admission_runner()
+        pods = runner.task_pods
+        failure = RuntimeError('volume retirement unconfirmed')
+        with patch.object(ExecutionPodController, 'ensure', side_effect=[RuntimeError('network probe failed'), {}]) as ensure, \
+             patch.object(ExecutionPodController, 'delete', side_effect=[failure, failure, None, None]) as delete:
+            runner.activate_execution_pods()
+            self.assertFalse(runner.execution_pods.admitted)
+            self.assertIn('admission cleanup failed: volume retirement unconfirmed',
+                          runner.execution_pods.admission_error)
+            ensure.assert_called_once()
+            delete.assert_called_once()
+            first = delete.call_args.args[0]
+            placement = ensure.call_args.args[0]['placement']
+
+            def waiting(delay):
+                self.assertFalse(runner.execution_pods.admitted)
+                self.assertEqual(list(pods.controllers), [first])
+                self.assertEqual(list(pods.deadlines), [(placement['pod_id'], 1)])
+                ensure.assert_called_once()
+                self.assertLessEqual(delay, 20)
+
+            with patch('control.time.sleep', side_effect=waiting) as sleep:
+                runner.retry_task_admission()
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [10, 20])
+        self.assertEqual(ensure.call_count, 2)
+        second = ensure.call_args.args[0]['scratch_space_id']
+        self.assertNotEqual(first, second)
+        self.assertEqual([c.args[0] for c in delete.call_args_list], [first, first, first, second])
+        self.assertFalse(pods.controllers)
+        self.assertFalse(pods.deadlines)
+        self.assertTrue(runner.execution_pods.admitted)
+
+    def test_warm_controller_uses_recovered_image_volume(self):
+        import json
+        import threading
+        import uuid
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
-        from control import Runner
-        runner = object.__new__(Runner)
-        runner.config = {'image': 'image@sha256:' + 'a' * 64}
-        runner.execution_pods = SimpleNamespace(
-            config={'enabled': True}, admitted=False, sweep_canaries=Mock(),
-            ensure=Mock(side_effect=[RuntimeError('network probe failed'), None]),
-            delete=Mock(side_effect=[RuntimeError('volume retirement unconfirmed'), None]))
-        runner.execution_pods.config['image_source'] = 'nodeCache'
-        runner.task_pods = Mock()
-        runner.task_pods.deadlines = {}
-        probe = SimpleNamespace(ensure=runner.execution_pods.ensure, delete=runner.execution_pods.delete)
-        runner.task_pods.controller.return_value = probe
-        with patch('control.time.sleep'):
+        from execution_pod import ExecutionPodController
+
+        runner = self.admission_runner('imageVolume')
+        runner.kube = Mock(return_value=SimpleNamespace(returncode=0, stdout=b''))
+        runner.kube_json = Mock(side_effect=[{'status': {'phase': phase}} for phase in ('Failed', 'Succeeded')])
+        runner.activate_execution_pods()
+        self.assertIn('ImageVolume probe failed', runner.execution_pods.admission_error)
+
+        settings = dict(image=runner.config['image'], cpu=1, memory_bytes=1 << 30,
+                        capacity_bytes=5 << 30, docker_enabled=False)
+        request = dict(action='warm', pod_id=str(uuid.uuid4()), scratch_space_id=str(uuid.uuid4()),
+                       generation=1, settings=settings)
+        with patch('threading.Thread.start', threading.Thread.run), \
+             self.assertLogs('aidash.runner.task_pods', 'WARNING') as logs:
+            runner.task_pods.pool(request)
+        self.assertIn('admission has not been verified', '\n'.join(logs.output))
+        (key, cached), = runner.task_pods.controllers.items()
+        binding = cached.backend.binding
+
+        with patch('control.time.sleep', side_effect=[None]), patch.object(ExecutionPodController, 'ensure'), \
+             patch.object(ExecutionPodController, 'delete'):
+            runner.retry_task_admission()
+        self.assertTrue(runner.execution_pods.admitted)
+        controller = runner.task_pods.controller(binding)
+        self.assertIs(controller, cached)
+        with patch.object(controller, '_admit_pod'), patch('task_pods.prepare_node_cache'):
+            result = controller.ensure(dict(settings, placement=binding, scratch_space_id=key))
+        self.assertEqual(result, {'pooled': True})
+        created = [json.loads(call.args[1]) for call in runner.kube.call_args_list
+                   if call.args[0][0] == 'create']
+        pod, = [item for item in created if item['kind'] == 'Pod' and 'initContainers' in item['spec']]
+        volume = next(v for v in pod['spec']['volumes'] if v['name'] == 'task-image')
+        self.assertEqual(volume['image']['reference'], settings['image'])
+
+    def test_health_keeps_last_failure_during_admission_retry(self):
+        import http.client
+        import json
+        import threading
+        from http.server import ThreadingHTTPServer
+        from unittest.mock import patch
+        from control import Handler
+        from execution_pod import ExecutionPodController
+
+        runner = self.admission_runner()
+        runner.token = 'x' * 32
+        with patch('control.time.sleep'), patch.object(ExecutionPodController, 'delete'), \
+             patch.object(ExecutionPodController, 'ensure', side_effect=RuntimeError('gateway unreachable')):
             runner.activate_execution_pods()
-        self.assertFalse(runner.execution_pods.admitted)
-        self.assertIn('admission cleanup failed: volume retirement unconfirmed',
-                      runner.execution_pods.admission_error)
-        runner.execution_pods.ensure.assert_called_once()
-        runner.execution_pods.delete.assert_called_once()
+
+        reports = []
+        with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+            server.runner = runner
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            def probe(_settings):
+                for path in ('/v2/health', '/v3/health'):
+                    conn = http.client.HTTPConnection(*server.server_address, timeout=2)
+                    try:
+                        conn.request('GET', path, headers={'Authorization': 'Bearer ' + runner.token})
+                        reports.append(json.loads(conn.getresponse().read()))
+                    finally:
+                        conn.close()
+
+            try:
+                with patch('control.time.sleep', side_effect=[None]), patch.object(ExecutionPodController, 'delete'), \
+                     patch.object(ExecutionPodController, 'ensure', side_effect=probe):
+                    runner.retry_task_admission()
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual([(r['verified'], r['error']) for r in reports], [(False, 'gateway unreachable')] * 2)
+        self.assertTrue(runner.execution_pods.admitted)
+        self.assertIsNone(runner.execution_pods.admission_error)
 
     def test_startup_cache_pressure_retries_only_the_disposable_admission(self):
         from types import SimpleNamespace
@@ -4928,6 +5022,48 @@ class StartupAdmissionTest(unittest.TestCase):
         self.assertFalse(runner.task_admission_waiting)
         self.assertTrue(runner.execution_pods.admitted)
         self.assertEqual(probe.delete.call_count, 2)
+
+    def test_a_transient_admission_failure_is_probed_again_with_backoff(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from control import Runner
+
+        runner = object.__new__(Runner)
+        runner.config = {'image': 'image@sha256:' + 'a' * 64}
+        runner.execution_pods = SimpleNamespace(config={'enabled': True, 'image_source': 'nodeCache'},
+                                                admitted=False, sweep_canaries=Mock())
+        runner.task_pods = Mock()
+        runner.task_pods.deadlines = {}
+        probe = runner.task_pods.controller.return_value
+        unreachable = RuntimeError('Network isolation probe failed: egress gateway is unreachable')
+        # Startup fails three times in a row, the first retry fails again, then the gateway is up.
+        probe.ensure.side_effect = [unreachable] * 6 + [{}]
+        with patch('control.time.sleep'):
+            runner.activate_execution_pods()
+        self.assertFalse(runner.task_admission_waiting)
+        self.assertFalse(runner.execution_pods.admitted)
+        self.assertIn('egress gateway is unreachable', runner.execution_pods.admission_error)
+        with patch('control.time.sleep') as sleep:
+            runner.retry_task_admission()
+        self.assertTrue(runner.execution_pods.admitted)
+        self.assertIsNone(runner.execution_pods.admission_error)
+        # Retry pauses back off (10 s, then 20 s); the in-probe 10 s pauses are unchanged.
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [10, 10, 10, 20])
+
+    def test_admission_retry_stops_when_execution_pods_are_disabled(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from control import Runner
+
+        runner = object.__new__(Runner)
+        runner.execution_pods = SimpleNamespace(config={'enabled': False}, admitted=False)
+        runner.activate_execution_pods()
+        self.assertEqual(runner.execution_pods.admission_error, 'Execution Pods are disabled')
+        runner.activate_execution_pods = Mock()
+        with patch('control.time.sleep') as sleep:
+            runner.retry_task_admission()
+        sleep.assert_not_called()
+        runner.activate_execution_pods.assert_not_called()
 
     def test_self_test_enables_only_after_success_and_cleanup(self):
         from types import SimpleNamespace

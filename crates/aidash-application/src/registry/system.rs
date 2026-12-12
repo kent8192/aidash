@@ -33,7 +33,8 @@ pub fn install_subjects(
 	for (agent, version) in [
 		(conductor::ID, conductor::VERSION),
 		(conductor::ID, conductor::REGISTRY_VERSION),
-		(conductor::ID, conductor::RESEARCH_VERSION),
+		(conductor::ID, conductor::SIZING_VERSION),
+		(conductor::ID, conductor::INTAKE_VERSION),
 		(conductor::ID, conductor::TOPOLOGY_VERSION),
 	]
 	.into_iter()
@@ -633,7 +634,11 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 	)?);
 	declared.extend(conductor::definitions_for_version(
 		node,
-		conductor::RESEARCH_VERSION,
+		conductor::SIZING_VERSION,
+	)?);
+	declared.extend(conductor::definitions_for_version(
+		node,
+		conductor::INTAKE_VERSION,
 	)?);
 	declared.extend(conductor::definitions_for_version(
 		node,
@@ -817,7 +822,11 @@ pub async fn seed(
 		)?)
 		.chain(conductor::definitions_for_version(
 			node,
-			conductor::RESEARCH_VERSION,
+			conductor::SIZING_VERSION,
+		)?)
+		.chain(conductor::definitions_for_version(
+			node,
+			conductor::INTAKE_VERSION,
 		)?)
 		.chain(conductor::definitions_for_version(
 			node,

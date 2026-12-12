@@ -1,8 +1,9 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
-pub const VERSION: &str = "0.1.6";
-pub const REGISTRY_VERSION: &str = "0.1.5";
-pub const RESEARCH_VERSION: &str = "0.1.4";
+pub const VERSION: &str = "0.1.7";
+pub const REGISTRY_VERSION: &str = "0.1.6";
+pub const SIZING_VERSION: &str = "0.1.5";
+pub const INTAKE_VERSION: &str = "0.1.4";
 pub const TOPOLOGY_VERSION: &str = "0.1.3";
 pub const TASK_PLAN_TOOLS: &[&str] = &[
 	"task_plan_read",
@@ -15,22 +16,28 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 7] = [
+pub const SUPPORTED_VERSIONS: [&str; 8] = [
 	VERSION,
 	REGISTRY_VERSION,
-	RESEARCH_VERSION,
+	SIZING_VERSION,
+	INTAKE_VERSION,
 	TOPOLOGY_VERSION,
 	HANDOFF_VERSION,
 	PLANNING_VERSION,
 	PREVIOUS_VERSION,
 ];
 
-pub fn has_research_tools(version: &str) -> bool {
-	matches!(version, VERSION | REGISTRY_VERSION | RESEARCH_VERSION)
-}
-
 pub fn supports_version(version: &str) -> bool {
 	SUPPORTED_VERSIONS.contains(&version)
+}
+
+/// Versions with deferred exposure, the Task Plan and request-intake tools.
+/// They differ only in the Conducting guide text.
+pub fn is_intake_version(version: &str) -> bool {
+	matches!(
+		version,
+		VERSION | REGISTRY_VERSION | SIZING_VERSION | INTAKE_VERSION
+	)
 }
 pub const TOOLS: &[&str] = &[
 	"goal_propose",
@@ -171,7 +178,7 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 	if agent == ID {
 		supports_version(version)
 			&& (allows(operation)
-				|| (has_research_tools(version)
+				|| (is_intake_version(version)
 					&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
 						|| operation == crate::registry::bindings::SKILL_ASSET_READ)))
 	} else {
@@ -192,7 +199,7 @@ pub fn permits_tool(
 	}
 	match descriptor.preinstalled_effect() {
 		Some(effect) => {
-			has_research_tools(version)
+			is_intake_version(version)
 				&& descriptor.tier != super::providers::ToolTier::Provider
 				&& effect == super::ToolEffect::ReadOnly
 				&& contract.behavior.effect == super::ToolEffect::ReadOnly
