@@ -1752,17 +1752,29 @@ print(json.dumps(r))'''
         with self._space_lock(scratch_space_id):
             return self._stop(scratch_space_id, reason=reason)
 
+    def _stop_target(self):
+        if hasattr(type(self.backend), 'stop_target'):
+            return self.backend.stop_target()
+        return None
+
     def _stop(self, scratch_space_id, *, reason='stopped'):
         import json
         import time
         from control import save
         from control import scratch_resource_name
         name = scratch_resource_name(scratch_space_id)
-        self._clear_admitted_uid(scratch_space_id)
-        self._interrupt_space_commands(scratch_space_id, reason, confirmed=False)
+        target = self._stop_target()
+        expected_uid = target['uid'] if target else None
         path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
+        prior = json.loads(path.read_bytes()) if path.exists() else {}
+        if target:
+            reason = target.get('reason', 'pod_evicted')
+            guard = prior.get('guard')
+            if guard and guard['pod_uid'] != expected_uid:
+                raise ExecutionPodError('termination_unconfirmed', 'Recorded guard belongs to another Pod')
+        self._clear_admitted_uid(scratch_space_id, expected_uid=expected_uid)
+        self._interrupt_space_commands(scratch_space_id, reason, confirmed=False)
         try:
-            prior = json.loads(path.read_bytes()) if path.exists() else {}
             since = prior.get('stop_requested_at')
             if since is not None and time.time() >= since + STOP_RETRY_SECONDS:
                 raise ExecutionPodError('termination_unconfirmed', 'Node guard retry window expired')
@@ -1825,7 +1837,16 @@ print(json.dumps(r))'''
             save(path, state)
         else:
             try:
-                self.backend.kube(['delete', 'pod', name, '--ignore-not-found', '--wait=true'])
+                if expected_uid:
+                    endpoint = '/api/v1/namespaces/' + self.config['namespace'] + '/pods/' + name
+                    current = self._get('pod', name)
+                    if current and current['metadata']['uid'] == expected_uid:
+                        self.backend.kube(['delete', '--raw', endpoint, '-f', '-'],
+                                          json.dumps({'preconditions': {'uid': expected_uid}}).encode(),
+                                          timeout=70)
+                        self.backend.kube(['wait', '--for=delete', 'pod/' + name, '--timeout=60s'], timeout=70)
+                else:
+                    self.backend.kube(['delete', 'pod', name, '--ignore-not-found', '--wait=true'])
             except Exception:
                 self._mark_space_unconfirmed(scratch_space_id)
                 raise
@@ -3365,7 +3386,9 @@ print(json.dumps(r))'''
             except Exception:
                 pod = None
             if not pod or pod.get('metadata', {}).get('uid') != record.get('pod_uid'):
-                return False
+                target = self._stop_target()
+                return bool(target and target.get('reason') == 'pod_oom'
+                            and target['uid'] == record.get('pod_uid'))
             execution = next((c for c in pod.get('status', {}).get('containerStatuses', [])
                               if c.get('name') == 'execution'), {})
             terminated = (execution.get('state', {}).get('terminated')

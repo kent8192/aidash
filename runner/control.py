@@ -1916,6 +1916,8 @@ class Handler(BaseHTTPRequestHandler):
             batch = json.loads(self.rfile.read(size))
             for row in batch['pods']:
                 runner.task_pods.confirm((identity(row['pod_id']), row['generation']), batch['expires_at'])
+            for row in batch.get('retire', []):
+                runner.task_pods.retire(identity(row['pod_id']), row['generation'])
             return {'confirmed': True}
         if self.command == 'POST' and path == '/v3/task-pool/reconcile':
             size = int(self.headers.get('Content-Length', '0'))

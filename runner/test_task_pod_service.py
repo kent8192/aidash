@@ -240,6 +240,7 @@ class TaskPodServiceTest(unittest.TestCase):
         manager.renewals(live)
         manager.service(live, now=NOW)
         self.assertFalse(live['items'])
+        self.assertEqual(controller.command_result(op)['error_code'], 'memory_limit_exceeded')
         _, restarted = self.retirement_fixture(b, live, [])
         self.assertTrue(restarted._fail_for_pod_memory(record))
         self.assertFalse(restarted._pod_oom_killed(dict(record, pod_uid='replacement')))
@@ -254,10 +255,11 @@ class TaskPodServiceTest(unittest.TestCase):
         live = {'items': [pod]}
         deletions = []
         manager, _ = self.retirement_fixture(b, live, deletions, guard_available=False)
-        manager.renewals(live)
+        # Service and renewal are independent loops. Service sees this eviction first.
         with patch('time.time', return_value=NOW):
             manager.service(live, now=NOW)
         self.assertFalse(deletions, 'guard failure must not bypass the normal deletion journal')
+        self.assertEqual(manager.renewals(live)['pods'][0]['capacity'], 'evicted')
         restarted, controller = self.retirement_fixture(b, live, deletions, guard_available=False)
         later = NOW + STOP_RETRY_SECONDS + 10
         with patch('time.time', return_value=later):
@@ -275,8 +277,11 @@ class TaskPodServiceTest(unittest.TestCase):
         self.assertEqual(len(deletions), 1)
 
     def test_returned_pending_pod_stops_by_generation_after_restart(self):
+        from http.client import HTTPConnection
+        from http.server import ThreadingHTTPServer
+        from threading import Thread
+
         from control import Handler
-        from io import BytesIO
 
         b = binding()
         pod = live_pod(b, phase='Pending', conditions=[
@@ -286,23 +291,36 @@ class TaskPodServiceTest(unittest.TestCase):
         manager, _ = self.retirement_fixture(b, live, deletions)
         self.assertEqual(manager.renewals(live)['pods'][0]['capacity'], 'unschedulable')
 
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        server.runner = manager.runner
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        client = HTTPConnection(*server.server_address, timeout=5)
+        self.addCleanup(client.close)
+        headers = {'Authorization': 'Bearer local-test'}
+
         def retire(generation):
             body = json.dumps({'pods': [], 'expires_at': int(NOW) + 30,
-                               'retire': [{'pod_id': b['pod_id'], 'generation': generation}]}).encode()
-            request = SimpleNamespace(server=SimpleNamespace(runner=manager.runner),
-                                      path='/v3/task-pods/leases/confirm', command='POST',
-                                      headers={'Authorization': 'Bearer local-test', 'Content-Length': str(len(body))},
-                                      rfile=BytesIO(body))
-            self.assertTrue(Handler.handle_request(request)['confirmed'])
+                               'retire': [{'pod_id': b['pod_id'], 'generation': generation}]})
+            client.request('POST', '/v3/task-pods/leases/confirm', body, headers)
+            response = client.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertTrue(json.load(response)['confirmed'])
 
         retire(2)
         manager.service(live, now=NOW + 600)
         self.assertFalse(deletions)
         retire(1)
         restarted, _ = self.retirement_fixture(b, live, deletions)
+        server.runner = restarted.runner
         restarted.service(live, now=NOW + 610)
         self.assertEqual(deletions, [pod['metadata']['uid']])
-        self.assertEqual(restarted.renewals(live)['pods'], [
+        restarted.last_renewals = restarted.renewals(live)
+        client.request('GET', '/v3/task-pods/leases', headers=headers)
+        response = client.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(json.load(response)['pods'], [
             dict(pod_id=b['pod_id'], generation=1, ready=False, ended='lost', gone=True)])
         retire(1)
         restarted.service(live, now=NOW + 620)
