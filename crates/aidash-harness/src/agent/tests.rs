@@ -244,6 +244,7 @@ struct State {
 	/// Run messages carry media whose intake continues past this request.
 	human_media_pending: bool,
 	media_resolver: Option<media::Resolver>,
+	scratch: Option<media::Scratch>,
 	prompt_cache: aidash_domain::projection::PromptCache,
 	/// Serve an `anthropic/` model that declares explicit prompt caching.
 	explicit_cache_model: bool,
@@ -1246,6 +1247,9 @@ impl ExecutionAuthority for Backend {
 		&self,
 		selections: &[aidash_domain::media::ModelMedia],
 	) -> Result<Vec<ContentPart>> {
+		if let Some(mut scratch) = self.0.scratch {
+			return aidash_application::execution::media::selected(&mut scratch, selections).await;
+		}
 		self.0
 			.media_resolver
 			.unwrap_or_else(|| unexpected("ExecutionAuthority.model_media"))(selections)
@@ -1979,6 +1983,7 @@ fn fixture() -> Fixture {
 		fill_semantic_budget: false,
 		human_media_pending: false,
 		media_resolver: None,
+		scratch: None,
 		prompt_cache: Default::default(),
 		explicit_cache_model: false,
 		plan_connection: false,
