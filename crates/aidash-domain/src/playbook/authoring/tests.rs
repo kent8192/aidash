@@ -113,7 +113,16 @@ fn playbook_draft_matches_exactly_eighty_characters_in_each_field() {
 	let copied = "あ".repeat(80);
 	texts.description = format!("Before {copied} after");
 	texts.seats[0].instruction = Some(copied.clone());
-	let playbook = merge_draft(draft_structure(&plan).unwrap(), texts).unwrap();
+	let structure = draft_structure(&plan).unwrap();
+	assert!(
+		structure
+			.copied_fields("A different name", [&copied])
+			.is_empty()
+	);
+	let fixed = structure.copied_fields(&copied, [&copied]);
+	assert_eq!(fixed.len(), 1);
+	assert_eq!(fixed[0].path, "/name");
+	let playbook = merge_draft(structure, texts).unwrap();
 	assert!(copied_text(&playbook, ["あ".repeat(79), "あ".repeat(40)]).is_empty());
 	let violations = copied_text(&playbook, [format!("前{copied}後"), copied]);
 	assert_eq!(

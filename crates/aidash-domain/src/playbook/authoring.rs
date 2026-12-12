@@ -275,7 +275,27 @@ pub fn copied_draft_text<S: AsRef<str>>(
 	name: &str,
 	messages: impl IntoIterator<Item = S>,
 ) -> Vec<Violation> {
-	let document = serde_json::to_value(playbook).expect("a Playbook serializes");
+	copied_fields(playbook, name, messages)
+}
+
+impl DraftStructure {
+	/// The requester and the plan supply these fields. The Conductor cannot
+	/// change them by retrying with different draft text.
+	pub fn copied_fields<S: AsRef<str>>(
+		&self,
+		name: &str,
+		messages: impl IntoIterator<Item = S>,
+	) -> Vec<Violation> {
+		copied_fields(self, name, messages)
+	}
+}
+
+fn copied_fields<S: AsRef<str>>(
+	draft: &impl Serialize,
+	name: &str,
+	messages: impl IntoIterator<Item = S>,
+) -> Vec<Violation> {
+	let document = serde_json::to_value(draft).expect("draft fields serialize");
 	let mut fields = vec![("/name".to_owned(), name)];
 	text_fields(&document, "", &mut fields);
 	let mut candidates: HashMap<&str, Vec<usize>> = HashMap::new();

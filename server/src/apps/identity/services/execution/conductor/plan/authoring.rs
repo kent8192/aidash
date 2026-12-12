@@ -136,6 +136,10 @@ pub(crate) async fn request(
 	);
 	access.require(&draft, "registry.create").await?;
 	let structure = draft_structure(&state.plan).map_err(Error::InvalidDocument)?;
+	let violations = structure.copied_fields(name, person_messages(access, thread).await?);
+	if !violations.is_empty() {
+		return Err(Error::InvalidDocument(violations));
+	}
 	let notice = format!(
 		"A person asked to save this Task Plan as a reusable Playbook. Call playbook_draft once with generalized text.\n{}",
 		json!({"name":name,"goal":task.goal,"structure":structure})
@@ -198,11 +202,19 @@ pub(crate) async fn complete(
 			"Read the latest Playbook draft request before calling this tool.".into(),
 		));
 	}
+	let messages = person_messages(access, run.thread_id).await?;
+	let violations = pending.structure.copied_fields(&pending.name, &messages);
+	if !violations.is_empty() {
+		// A later message or a request accepted before the admission check
+		// can invalidate a fixed field. Release only this observed request.
+		write(access, run.thread_id, &state).await?;
+		return Ok(json!({"violations":violations,"pending":false}));
+	}
 	let playbook = match merge_draft(pending.structure, serde_json::from_value(input)?) {
 		Ok(playbook) => playbook,
 		Err(violations) => return Ok(json!({"violations":violations})),
 	};
-	let violations = check_copy(access, run.thread_id, &playbook, &pending.name).await?;
+	let violations = copied_draft_text(&playbook, &pending.name, messages);
 	if !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}
@@ -274,6 +286,14 @@ pub(crate) async fn check_copy(
 	playbook: &aidash_domain::playbook::Playbook,
 	name: &str,
 ) -> Result<Vec<aidash_domain::topology::Violation>> {
+	Ok(copied_draft_text(
+		playbook,
+		name,
+		person_messages(access, thread).await?,
+	))
+}
+
+async fn person_messages(access: &mut Access, thread: Uuid) -> Result<Vec<String>> {
 	let messages: Vec<String> = native::query_scalar(
 		&Query::select()
 			.column("content")
@@ -286,5 +306,5 @@ pub(crate) async fn check_copy(
 	.scalar_all(&mut **access.tx)
 	.await?;
 
-	Ok(copied_draft_text(playbook, name, messages))
+	Ok(messages)
 }
