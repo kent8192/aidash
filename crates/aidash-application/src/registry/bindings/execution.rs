@@ -232,7 +232,10 @@ pub fn bound_specification(binding: &ResolvedBinding, mut inner: ToolSpec) -> To
 	if binding.definition.config["transport"].is_null() {
 		crate::tools::with_selector_rule(&operation, &mut inner.parameters);
 	}
-	if let Some(description) = binding.definition.description.get("en") {
+	// Admitted Runs pin the 1.0.0 description in the Binding digest.
+	if binding.identity.id == "aidash.task_outcome" && binding.identity.version == "1.0.0" {
+		inner.description = "Declare your own Task's outcome. Call with could_not and a reason only when a blocker outside your control, such as missing access, missing information or a failing tool, prevents the work; the amount of remaining work is not such a blocker. Ask a person if you need a decision or permission. Your last declaration takes effect when you give your final answer.".into();
+	} else if let Some(description) = binding.definition.description.get("en") {
 		inner.description = description.clone();
 	}
 	inner
