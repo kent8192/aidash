@@ -80,7 +80,7 @@ pub fn deployment_command_excluding(
 			"deployment-fixture-fingerprint-key-of-32-bytes",
 		)
 		.env("AIDASH_PROVIDER_STORE_MASTER_KEY", "1f".repeat(32))
-		.env("NATS_URL", "nats://127.0.0.1:0")
+		.env("NATS_URL", "tls://127.0.0.1:0")
 		.env("AIDASH_BACKGROUND_ENABLED", "false")
 		.env("AIDASH_WORKER_COUNT", "1")
 		.env("RUST_BACKTRACE", "0")

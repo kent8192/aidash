@@ -10,6 +10,7 @@ fn requires_tls_and_refuses_url_credentials_without_disclosing_them() {
 		"tls://user:secret@localhost:4222",
 		"tls://secret@localhost:4222",
 	] {
+		assert!(validate_address(url).is_err());
 		let message = options(url, ConnectOptions::new()).unwrap_err().to_string();
 		assert!(!message.contains("secret"));
 	}

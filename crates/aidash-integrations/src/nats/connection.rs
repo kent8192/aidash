@@ -32,6 +32,11 @@ fn verified_address(url: &str) -> Result<(reqwest::Url, std::path::PathBuf)> {
 	Ok((address, dir))
 }
 
+/// Validate deployment settings before starting background services or opening sockets.
+pub fn validate_address(url: &str) -> Result<()> {
+	verified_address(url).map(|_| ())
+}
+
 fn options(url: &str, options: ConnectOptions) -> Result<(String, ConnectOptions, String)> {
 	let (address, dir) = verified_address(url)?;
 	let chain = std::fs::read(dir.join("tls.crt"))
@@ -87,14 +92,24 @@ pub async fn connect_with(
 		}
 	});
 	let (address, options, name) = options(url, configure(one_connection).max_reconnects(1))?;
+	let denied = || Error::Invalid("NATS did not authenticate the Workload Certificate".into());
 	let client = options.connect(address).await.map_err(|e| {
+		use async_nats::ConnectErrorKind;
+		if matches!(
+			e.kind(),
+			ConnectErrorKind::Authentication
+				| ConnectErrorKind::AuthorizationViolation
+				| ConnectErrorKind::ServerParse
+				| ConnectErrorKind::Tls
+		) {
+			return denied();
+		}
 		Error::upstream(
 			aidash_application::upstream::Service::Nats,
 			"connect to NATS",
 			e.to_string(),
 		)
 	})?;
-	let denied = || Error::Invalid("NATS did not authenticate the Workload Certificate".into());
 	if !client.server_info().tls_required || !client.server_info().auth_required {
 		return Err(denied());
 	}
@@ -103,8 +118,20 @@ pub async fn connect_with(
 		client.request("$SYS.REQ.USER.INFO", Default::default()),
 	)
 	.await
-	.map_err(|_| denied())?
-	.map_err(|_| denied())?;
+	.map_err(|_| {
+		Error::upstream(
+			aidash_application::upstream::Service::Nats,
+			"verify user",
+			"NATS identity check timed out",
+		)
+	})?
+	.map_err(|_| {
+		Error::upstream(
+			aidash_application::upstream::Service::Nats,
+			"verify user",
+			"NATS identity check unavailable",
+		)
+	})?;
 	let info: serde_json::Value = serde_json::from_slice(&reply.payload).map_err(|_| denied())?;
 	if info.pointer("/data/user").and_then(|v| v.as_str()) != Some(name.as_str()) {
 		return Err(denied());

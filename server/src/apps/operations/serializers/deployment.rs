@@ -33,7 +33,7 @@ pub struct DeploymentSettings {
 	pub id: String,
 	#[setting(required)]
 	pub endpoint: String,
-	#[setting(default = "String::from(\"nats://127.0.0.1:4222\")")]
+	#[setting(default = "String::from(\"tls://127.0.0.1:4222\")")]
 	pub nats_url: String,
 	#[setting(default = "String::from(\"../web/dist\")")]
 	pub web_dir: String,
@@ -282,13 +282,16 @@ impl SettingsValidation for DeploymentSettings {
 		if let Some(key) = &self.key {
 			key.source().map_err(ValidationError::Constraint)?;
 		}
-		let url = reqwest::Url::parse(&self.nats_url).map_err(|_| {
-			ValidationError::Constraint("deployment.nats_url must be a NATS URL".into())
-		})?;
-		if !matches!(url.scheme(), "nats" | "tls" | "ws" | "wss") || url.host_str().is_none() {
-			return Err(ValidationError::Constraint(
-				"deployment.nats_url must identify a NATS server".into(),
-			));
+		aidash_integrations::nats::connection::validate_address(&self.nats_url).map_err(
+			|error| ValidationError::Constraint(format!("deployment.nats_url: {error}")),
+		)?;
+		if let Some(value) = std::env::var_os("AIDASH_ACTIVATION_NATS_URL") {
+			aidash_integrations::nats::connection::validate_address(
+				value.to_str().unwrap_or_default(),
+			)
+			.map_err(|error| {
+				ValidationError::Constraint(format!("AIDASH_ACTIVATION_NATS_URL: {error}"))
+			})?;
 		}
 		Ok(())
 	}

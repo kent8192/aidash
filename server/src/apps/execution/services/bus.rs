@@ -13,29 +13,30 @@ impl std::ops::Deref for EventBus {
 	}
 }
 impl EventBus {
-	/// Broker connection and consumer recovery never gate HTTP or worker startup.
+	/// Retry outages in the background. A rejected workload identity is fatal.
 	pub async fn run(f: Federation) -> Result<()> {
 		loop {
-			let result = async {
-				let bus = tokio::time::timeout(
-					Duration::from_secs(15),
-					Self::connect(&f.config.nats_url, f.config.deployment.as_str()),
+			let bus = tokio::time::timeout(
+				Duration::from_secs(15),
+				Self::connect(&f.config.nats_url, f.config.deployment.as_str()),
+			)
+			.await
+			.map_err(|_| {
+				Error::upstream(
+					aidash_application::upstream::Service::Nats,
+					"connect",
+					"event bus connection timed out",
 				)
-				.await
-				.map_err(|_| {
-					Error::upstream(
-						aidash_application::upstream::Service::Nats,
-						"connect",
-						"event bus connection timed out",
-					)
-				})??;
-				tokio::select! {
+			});
+			let result = match bus {
+				Ok(Ok(bus)) => tokio::select! {
 					_ = tokio::time::sleep(aidash_integrations::nats::connection::connection_lifetime()) => Ok(()),
 					result = bus.publisher(f.clone()) => result,
 					result = bus.consumer(f.clone()) => result,
-				}
-			}
-			.await;
+				},
+				Ok(Err(error @ Error::Invalid(_))) => return Err(error),
+				Ok(Err(error)) | Err(error) => Err(error),
+			};
 			if let Err(error) = result {
 				tracing::warn!(%error, "event bus unavailable; durable state retained for retry");
 			}

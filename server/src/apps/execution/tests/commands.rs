@@ -188,7 +188,7 @@ async fn activation_provision_uses_composed_target_without_unrelated_runtime_set
 	let (_container, url) = nats_container.await;
 
 	let configured_url = if matches!(source, "legacy" | "composed" | "dedicated") {
-		"nats://127.0.0.1:1"
+		"tls://127.0.0.1:1"
 	} else {
 		&url
 	};
@@ -421,4 +421,46 @@ async fn migration_seed_command_detects_drift_and_regenerates_only_owned_assets(
 			}
 		}
 	}
+}
+
+#[rstest]
+#[case::password("NATS_URL", "tls://user:canary@localhost:4222")]
+#[case::plain("NATS_URL", "nats://localhost:4222")]
+#[case::override_url("AIDASH_ACTIVATION_NATS_URL", "tls://canary@localhost:4222")]
+#[case::override_scheme("AIDASH_ACTIVATION_NATS_URL", "ws://localhost")]
+#[tokio::test]
+async fn invalid_broker_configuration_exits_before_database_startup(
+	#[future(awt)]
+	#[from(management_process)]
+	_process_slot: tokio::sync::SemaphorePermit<'static>,
+	temp_dir: TempDir,
+	#[case] variable: &str,
+	#[case] value: &str,
+) {
+	let mut command = Command::new(env!("CARGO_BIN_EXE_aidash"));
+	command
+		.arg("worker")
+		.env_clear()
+		.env("REINHARDT_SETTINGS_DIR", temp_dir.path())
+		.env(
+			"REINHARDT_SECRET_KEY",
+			"test-runtime-only-signing-key-not-real",
+		)
+		.env("AIDASH_DEPLOYMENT_ID", "aidash://invalid-broker")
+		.env("AIDASH_ENDPOINT", "http://127.0.0.1:0")
+		.env("DATABASE_URL", "postgres://aidash_worker@127.0.0.1:1/test")
+		.env(variable, value)
+		.current_dir(temp_dir.path())
+		.kill_on_drop(true);
+	let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+		.await
+		.unwrap()
+		.unwrap();
+	let error = String::from_utf8_lossy(&output.stderr);
+	assert!(!output.status.success());
+	assert!(
+		error.contains("NATS requires a verified TLS address"),
+		"{error}"
+	);
+	assert!(!error.contains("canary"));
 }

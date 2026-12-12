@@ -108,6 +108,9 @@ impl Runtime {
 									self.broker.send_replace(Some(replacement.clone()));
 									broker = replacement;
 								}
+								Err(error @ aidash_application::Error::Invalid(_)) => {
+									return Err(error);
+								}
 								Err(error) => {
 									tracing::warn!(%error, "activation certificate rotation pending");
 									retry_rotation = Instant::now() + Duration::from_secs(30);
@@ -174,6 +177,7 @@ impl Runtime {
 						}
 					}
 				}
+				Err(error @ aidash_application::Error::Invalid(_)) => return Err(error),
 				Err(error) => {
 					// The error text comes from bounded local categories; never log URL/credentials.
 					tracing::warn!(%error,"activation setup failed; database recovery remains available");

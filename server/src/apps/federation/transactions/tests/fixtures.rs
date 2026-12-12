@@ -470,7 +470,7 @@ fn protocol_runtime(
 		settings.deployment.id = format!("aidash://atomic-{suffix}");
 		settings.deployment.endpoint = guard.as_ref().unwrap().url.clone();
 
-		settings.deployment.nats_url = "nats://127.0.0.1:0".into();
+		settings.deployment.nats_url = "tls://127.0.0.1:0".into();
 		// The Deployment signs with a key file, as `[deployment.key] file` names it.
 		let key = peering::KeyFile::generate();
 		peering::configure_key(&mut settings, &key);
