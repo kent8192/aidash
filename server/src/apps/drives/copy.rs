@@ -13,7 +13,7 @@ use aidash_application::{
 	capabilities::pod::files, ports::capabilities::pod_operations::PodContext,
 	scratch::copy_would_disclose, tenancy::TenancyScope,
 };
-use aidash_domain::{Run, nodes::NodeName};
+use aidash_domain::Run;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -245,7 +245,8 @@ async fn admit(store: &Store, access: &mut Access, run: &Run, input: &Copy) -> R
 		return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
 	}
 	subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
-	let (drive, grant) = db::drive(access, &NodeName::parse(&input.drive.node)?, false).await?;
+	let node = store.deployment.parse_tool_node(&input.drive.node)?;
+	let (drive, grant) = db::drive(access, &node, false).await?;
 	let (version, pinned) =
 		super::dependencies::version(access, run, &drive, &grant, input.drive.version, false)
 			.await?;

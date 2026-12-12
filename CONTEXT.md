@@ -398,8 +398,12 @@ An agent hub inside one Tenant, with its own identity. Its agent and service sub
 _Avoid_: cluster node (a machine), Deployment, server, instance
 
 **Node name**:
-The identifier of a Node, assigned by Aidash in the same form as a Tenant name, unique within its Deployment, never changed and never reused. A Node's address combines its Deployment's identity with its Node name and never reveals its Tenant.
+The identifier of a Node, assigned by Aidash in the same form as a Tenant name, unique within its Deployment, never changed and never reused. It is enough to name a Node wherever the thing named stays inside one Deployment, such as a Drive.
 _Avoid_: node ID, Node label
+
+**Node address**:
+The name of a Node that any Deployment can use: its Deployment's identity combined with its Node name. It never reveals the Node's Tenant. Where only a Node of the same Deployment can be meant, an Agent may give either form and means the same Node; an address of another Deployment never names a Node there.
+_Avoid_: node ID, Node URL
 
 **Node label**:
 The human-readable name of a Node, chosen and changed freely by its Tenant Administrators. It never identifies or routes to a Node.

@@ -2926,7 +2926,8 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 			.await
 			.is_err()
 	);
-	tools["catalog_approve"].invoke(&context,json!({"node":t.node,"entry":{"id":"source-service","version":"1.0.0"},"scope":"node","enabled":true,"expected_revision":0}),"approve-service").await.unwrap();
+	let address = format!("{}/{}", t.d.federation.config.deployment, t.node);
+	tools["catalog_approve"].invoke(&context,json!({"node":address,"entry":{"id":"source-service","version":"1.0.0"},"scope":"node","enabled":true,"expected_revision":0}),"approve-service").await.unwrap();
 	let active = configure
 		.invoke(&context, services, "attach")
 		.await
@@ -2947,7 +2948,8 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 	assert!(refused.to_string().contains("403"), "{refused}");
 
 	let api = &tools["aidash_api"];
-	let thread = api.invoke(&context, json!({"method":"POST","path":"/api/threads","body":{"title":"Prepared workspace","request":"Use the prepared workspace","scratch_space_id":id,"target_kind":"node","target":{"id":t.node,"version":"1"}}}),"thread").await.unwrap();
+	let thread = api.invoke(&context, json!({"method":"POST","path":"/api/threads","body":{"title":"Prepared workspace","request":"Use the prepared workspace","scratch_space_id":id,"node":address,"target_kind":"node","target":{"id":address,"version":"1"}}}),"thread").await.unwrap();
+	assert_eq!(thread["node"], t.node);
 	assert_eq!(&thread["scratch_space_id"], id);
 	for (kind, name, config) in [
 		(
@@ -2966,7 +2968,7 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 	tools["catalog_review_approve"]
 		.invoke(
 			&context,
-			json!({"node":t.node,"entry":{"id":"reporter","version":"1.0.0"}}),
+			json!({"node":address,"entry":{"id":"reporter","version":"1.0.0"}}),
 			"approval",
 		)
 		.await

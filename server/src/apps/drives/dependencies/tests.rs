@@ -173,8 +173,11 @@ fn conflicts(result: db::Publication) -> Vec<Evidence> {
 }
 
 #[rstest::rstest]
+#[case::node_name(false)]
+#[case::local_node_address(true)]
 #[tokio::test]
 async fn drive_file_read_paginates_from_inside_a_utf8_character(
+	#[case] use_address: bool,
 	#[from(test_database::database)] database: test_database::DatabaseFuture,
 ) {
 	use aidash_application::ports::blob_store::BlobStore;
@@ -231,6 +234,11 @@ async fn drive_file_read_paginates_from_inside_a_utf8_character(
 		.await,
 	);
 	let reader = f.run().await;
+	let node = if use_address {
+		f.store.deployment.node(f.node.clone()).to_string()
+	} else {
+		f.node.to_string()
+	};
 	let mut offset = 2;
 	for (effective, next, content) in [(1, Some(4), "日"), (4, Some(7), "本"), (7, None, "語z")]
 	{
@@ -241,7 +249,7 @@ async fn drive_file_read_paginates_from_inside_a_utf8_character(
 			&reader,
 			"file_read",
 			json!({
-				"drive":{"node":f.node,"path":path,"version":version},
+				"drive":{"node":node,"path":path,"version":version},
 				"representation":"text",
 				"offset":offset,
 				"max_bytes":4
@@ -258,6 +266,42 @@ async fn drive_file_read_paginates_from_inside_a_utf8_character(
 			offset = next;
 		}
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn drive_file_read_refuses_a_foreign_address_even_when_the_name_exists_locally(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	let f = Fixture::new(database.await).await;
+	let seed = f.run().await;
+	let version = published(
+		f.publish(
+			&seed,
+			BaseVersion::New(NewFile::New),
+			"a",
+			Some("a"),
+			Uuid::new_v4(),
+		)
+		.await,
+	);
+	let reader = f.run().await;
+	let access = Access::begin(&f.store, &f.identity).await.unwrap();
+	let error = tools::invoke(
+		&f.store,
+		access,
+		&reader,
+		"file_read",
+		json!({
+			"drive":{"node":format!("aidash://other/{}", f.node),"path":"a","version":version},
+			"representation":"metadata"
+		}),
+		"read",
+	)
+	.await
+	.unwrap_err();
+	assert!(matches!(error, Error::Invalid(message)
+		if message.contains("only use Nodes of this Deployment") && message.contains("another way")));
 }
 
 #[rstest::rstest]

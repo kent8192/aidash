@@ -1038,7 +1038,8 @@ pub(super) async fn search(
 	let tenant = access.identity.tenant.clone();
 	let mut query = db::select("drives", &tenant);
 	if let Some(node) = &input.node {
-		query.and_where(db::col("node").eq(Expr::value(node)));
+		let node = store.deployment.parse_tool_node(node)?;
+		query.and_where(db::col("node").eq(Expr::value(node.into_string())));
 	}
 	let drives = db::rows::<db::Drive>(access.tx.as_mut(), &query).await?;
 	let embedding = {
