@@ -579,3 +579,51 @@ fn a_thread_team_reports_replacements_and_open_seats_without_a_plan() {
 	assert_eq!(filled.seat_filled[0].key, "seat_filled:main/worker");
 	assert_eq!(filled.seat_filled[0].definition, "reviewer@1");
 }
+
+#[test]
+fn a_replacement_reason_belongs_to_the_selected_definition_not_the_seat_id() {
+	let book = decode(&one_task());
+	let task = &book.tasks[0];
+	let mut team = book.single_topology().unwrap();
+	let Participant::Agent { agent, .. } = &mut team.participants[0] else {
+		panic!("Agent seat")
+	};
+	*agent = "reviewer@1".into();
+	let key = "seat_replaced:main/worker";
+	let previous = team.clone();
+	let carry = |next: &Topology| {
+		let mut stored =
+			BTreeMap::from([(key.to_owned(), "The reviewer checks claims.".to_owned())]);
+		retain_team_reasons(&mut stored, &task.id, Some(&previous), Some(next));
+		thread_team_departures(&reference(), task, next, &stored).checked_reasons()
+	};
+	assert_eq!(carry(&team).unwrap()[key], "The reviewer checks claims.");
+	for replacement in ["writer@1", "reviewer@2"] {
+		let Participant::Agent { agent, .. } = &mut team.participants[0] else {
+			panic!("Agent seat")
+		};
+		*agent = replacement.into();
+		assert_eq!(
+			carry(&team).unwrap_err()[0].path,
+			format!("/departure_reasons/{key}")
+		);
+	}
+}
+
+#[test]
+fn a_pinned_team_explains_a_replacement_with_the_changed_participants_why() {
+	let book = decode(&one_task());
+	let original = book.single_topology().unwrap();
+	let mut new = original.clone();
+	let Participant::Agent { agent, why, .. } = &mut new.participants[0] else {
+		panic!("Agent seat")
+	};
+	*agent = "writer@1".into();
+	*why = "The writer checks translation.".into();
+	let mut report = thread_team_departures(&reference(), &book.tasks[0], &new, &BTreeMap::new());
+	report.use_legacy_whys(Some(&original), &new);
+	assert_eq!(
+		report.checked_reasons().unwrap()["seat_replaced:main/worker"],
+		"The writer checks translation."
+	);
+}

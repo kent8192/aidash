@@ -1093,6 +1093,56 @@ struct SavedTeamAccess<'a> {
 	token: &'a str,
 }
 
+/// Wait for the handoff to finish so replacing the seat cannot strand work.
+async fn request_writer(scenario: &Scenario, mut team: Value) -> Value {
+	script_playbook_workers(scenario);
+	scenario.advance_until(|run| !run.recovery.team_wait).await;
+	team["participants"] = json!([{
+		"id":"worker","agent":"aidash.writer-translator@1.0.0","model":"model@1.0.0",
+		"why":"The writer can check the translation."
+	}]);
+	let (status, posted) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/topology/requests", scenario.thread),
+		json!({"expected_revision":1,"document":team,"changes":[],
+            "reason":"Check the translation.","summary":"Switch to the writer."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{posted}");
+	json!({"document":team.to_string(),"revision":1,"request":posted["message_id"]})
+}
+
+async fn apply_team(scenario: &Scenario, input: Value) -> Value {
+	let count = |run: &Run| {
+		run.context
+			.events()
+			.filter(|event| {
+				matches!(event,
+					aidash_domain::context::ContextEvent::Tool { call, .. } if call.name == "topology_apply"
+				)
+			})
+			.count()
+	};
+	let previous = scenario
+		.runtime
+		.store
+		.run(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	scenario
+		.responses
+		.lock()
+		.unwrap()
+		.push_back(call("topology_apply", input));
+	let applied = scenario
+		.advance_until(|run| count(run) > count(&previous))
+		.await;
+	super::root_tool_result(&applied, "topology_apply")
+		.unwrap()
+		.clone()
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn a_direct_team_must_explain_replacing_the_recommended_agent(
@@ -1100,7 +1150,9 @@ async fn a_direct_team_must_explain_replacing_the_recommended_agent(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let book = publishable_playbook();
+	let mut book = publishable_playbook();
+	book["tasks"][0]["topology"]["participants"][0]["ref"] =
+		json!("aidash.general-assistant@1.0.0");
 	let mut team = book["tasks"][0]["topology"].clone();
 	team["participants"] = document()["participants"].clone();
 	let reason = "The research Agent can check these sources.";
@@ -1132,6 +1184,48 @@ async fn a_direct_team_must_explain_replacing_the_recommended_agent(
 	assert_eq!(view["departures"][0]["key"], "seat_replaced:main/worker");
 	assert_eq!(view["departures"][0]["reason"], reason);
 	assert_eq!(view["tasks"], json!([]));
+
+	let mut input = request_writer(&scenario, team).await;
+	let refused = apply_team(&scenario, input.clone()).await;
+	assert_eq!(
+		refused["violations"][0]["code"], "departure_reason_required",
+		"{refused}"
+	);
+	assert_eq!(
+		refused["violations"][0]["path"],
+		"/departure_reasons/seat_replaced:main/worker"
+	);
+	let card = scenario.card().await;
+	assert_eq!(card["topology"]["revision"], 1, "{card}");
+	assert_eq!(
+		card["task_plan"]["playbooks"]["departures"][0]["reason"],
+		reason
+	);
+
+	let fresh = "Use the writer for translation review.";
+	input["departure_reasons"] = json!({"seat_replaced:main/worker":fresh});
+	let changed = apply_team(&scenario, input.clone()).await;
+	assert_eq!(changed["revision"], 2, "{changed}");
+	let card = scenario.card().await;
+	assert_eq!(
+		card["topology"]["document"]["participants"][0]["agent"],
+		"aidash.writer-translator@1.0.0"
+	);
+	assert_eq!(
+		card["task_plan"]["playbooks"]["departures"][0]["reason"],
+		fresh
+	);
+
+	let repeated = apply_team(
+		&scenario,
+		json!({"document":input["document"],"revision":2}),
+	)
+	.await;
+	assert!(repeated["revision"].is_number(), "{repeated}");
+	assert_eq!(
+		scenario.card().await["task_plan"]["playbooks"]["departures"][0]["reason"],
+		fresh
+	);
 }
 
 #[rstest::rstest]
@@ -1259,6 +1353,21 @@ async fn a_pinned_conductor_resumes_with_a_migrated_playbook(
 	assert_eq!(card["task_plan"]["playbooks"]["use"], "adapted", "{card}");
 	assert_eq!(card["topology"]["document"]["shape"], document()["shape"]);
 	assert_eq!(card["task_plan"]["playbooks"]["departures"], json!([]));
+
+	let input = request_writer(&scenario, document()).await;
+	let changed = apply_team(&scenario, input).await;
+	assert_eq!(changed["revision"], 2, "{version}: {changed}");
+	let card = scenario.card().await;
+	assert_eq!(
+		card["topology"]["document"]["participants"][0]["agent"],
+		"aidash.writer-translator@1.0.0"
+	);
+	let departures = &card["task_plan"]["playbooks"]["departures"];
+	assert_eq!(departures[0]["key"], "seat_replaced:main/worker", "{card}");
+	assert_eq!(
+		departures[0]["reason"],
+		"The writer can check the translation."
+	);
 }
 
 #[rstest::rstest]
