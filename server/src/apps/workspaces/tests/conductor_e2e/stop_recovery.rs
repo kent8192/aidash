@@ -962,6 +962,122 @@ async fn a_conductor_waits_out_a_provider_outage_without_losing_its_team(
 	scenario.until(RunPhase::Completed).await;
 }
 
+async fn cancel_member(scenario: &Scenario, task: Uuid) {
+	let old_run = run_of(scenario, task).await;
+	let (status, stopped) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/executions/{}/control", old_run.id),
+		json!({"action":"cancel"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{stopped}");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn restarting_before_the_first_ask_keeps_only_undelivered_seat_instructions(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use super::topology::member_inputs;
+
+	let team = star_with_link();
+	let mut book = json!(aidash_domain::playbook::Playbook::from_topology(
+		&serde_json::from_value(team.clone()).unwrap(),
+		"Check a report",
+	));
+	let worker_instruction = "Summarize the findings in a table.";
+	let helper_instruction = "Cite the page number for every total.";
+	let seats = &mut book["tasks"][0]["topology"]["participants"];
+	seats[0]["instruction"] = json!(worker_instruction);
+	seats[1]["instruction"] = json!(helper_instruction);
+	let ask = |text: &str| {
+		call(
+			"ask",
+			json!({"thread":"exchange","to":"helper","content":text}),
+		)
+	};
+	let first_question = "Check the subtotal.";
+	let second_question = "Check the grand total.";
+	let scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call(
+				"topology_apply",
+				json!({"document":team.to_string(),"revision":1}),
+			),
+			call(
+				"work_handoff",
+				json!({"instruction":"Check the report again."}),
+			),
+			ask(first_question),
+			call("work_return", json!({"content":"Subtotal checked."})),
+			ask(second_question),
+			call("work_return", json!({"content":"Grand total checked."})),
+			call("work_return", json!({"content":"Report checked."})),
+			say("The worker checked the report."),
+			say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
+		],
+		Start::Playbook(book, true),
+	)
+	.await;
+	scenario.advance_until(|r| r.recovery.team_wait).await;
+	let card = scenario.card().await;
+	let worker = card["participants"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|p| p["id"] == "worker")
+		.unwrap();
+	let old_task = serde_json::from_value(worker["current_work"]["id"].clone()).unwrap();
+	assert!(
+		member_inputs(&scenario, "worker")
+			.await
+			.iter()
+			.any(|input| input.contains(worker_instruction))
+	);
+	cancel_member(&scenario, old_task).await;
+	scenario
+		.followup("The worker stopped. Start it again.")
+		.await;
+	scenario
+		.advance_until(|r| r.recovery.team_wait && !r.recovery.team_tasks.contains(&old_task))
+		.await;
+	let card = scenario.card().await;
+	assert_eq!(card["topology"]["revision"], 2, "{card}");
+	assert_eq!(
+		card["task_plan"]["playbooks"]["use"], "as_written",
+		"{card}"
+	);
+	scenario.until(RunPhase::Completed).await;
+
+	let helper = member_inputs(&scenario, "helper").await;
+	let first = helper
+		.iter()
+		.find(|input| input.contains(first_question))
+		.expect("the helper received the first ask");
+	assert!(first.contains(helper_instruction), "{first}");
+	assert!(
+		helper.iter().any(|input| input.contains(second_question)),
+		"{helper:?}"
+	);
+	assert_eq!(
+		helper.join("\n").matches(helper_instruction).count(),
+		1,
+		"{helper:?}"
+	);
+	let worker = member_inputs(&scenario, "worker").await;
+	assert_eq!(
+		worker.join("\n").matches(worker_instruction).count(),
+		1,
+		"{worker:?}"
+	);
+}
+
 /// `from: "fresh"` restarts the worker as a new Task, as an ordinary restart
 /// does, and the Conductor continues with it (ADR 0194).
 #[rstest::rstest]
@@ -995,15 +1111,7 @@ async fn a_fresh_restart_replaces_the_stopped_worker_with_a_new_task(
 	.await;
 	let first = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let old_task = first.recovery.team_tasks[0];
-	let old_run = run_of(&scenario, old_task).await;
-	let (status, stopped) = common::post(
-		&scenario.app,
-		&scenario.token,
-		&format!("/api/executions/{}/control", old_run.id),
-		json!({"action":"cancel"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{stopped}");
+	cancel_member(&scenario, old_task).await;
 	scenario
 		.followup("The worker stopped. Start it again from scratch.")
 		.await;

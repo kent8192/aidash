@@ -1246,7 +1246,7 @@ async fn a_changed_document_needs_its_request_and_a_new_why(
 // --------------------------------------------------------------- the runtime
 
 /// Every Run input delivered to the Runs of Participant `id`.
-async fn member_inputs(scenario: &Scenario, id: &str) -> Vec<String> {
+pub(super) async fn member_inputs(scenario: &Scenario, id: &str) -> Vec<String> {
 	let store = &scenario.runtime.store;
 	let marker = format!("Your Participant id is {id}.");
 	let mut inputs = Vec::new();
