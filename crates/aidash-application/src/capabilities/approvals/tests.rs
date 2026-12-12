@@ -80,6 +80,14 @@ impl ApprovalScope for Fake {
 			grant_seconds: 3600,
 		})
 	}
+	async fn fills_person_seat(
+		&mut self,
+		thread: Uuid,
+		assignments: &[aidash_domain::tool::conductor::PersonAssignment],
+	) -> Result<bool> {
+		assert_eq!(thread, self.run.thread_id);
+		Ok(assignments.iter().any(|a| a.seat == "reviewer"))
+	}
 	async fn run_context(&mut self, _: Uuid) -> Result<Run> {
 		if self.thread_gone {
 			return Err(Error::Forbidden);
@@ -2904,4 +2912,67 @@ mod home {
 		};
 		assert_eq!(view["status"], "blocked");
 	}
+}
+
+#[rstest::rstest]
+#[case("task_plan_apply")]
+#[case("topology_apply")]
+#[tokio::test]
+async fn only_the_requester_can_approve_the_exact_playbook_person_assignment(
+	#[case] operation: &str,
+) {
+	let mut scope = tool_scope(
+		json!({"id":"requester","effect":"allow","subjects":{"ids":["alice"]},"actions":["capability.approve",CALL_UNAPPROVED],"resources":{"kinds":["tool"]}}),
+	);
+	scope.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	let request = |seat: &str, person: &str| {
+		let team = json!({"participants":[{"id":seat,"person":person,"why":"Review."}],"shape":{"one":seat,"why":"One reviewer."},"threads":[],"entry_points":[seat],"exit_points":[seat],"why_entry_exit":"One review."});
+		let document = if operation == "task_plan_apply" {
+			json!({"revision":0,"operations":[{"operation":"append","task":{"id":"main","deliverable":"Review.","completion_criteria":"Report checked.","topology":team,"approvals":[]}}]})
+		} else {
+			team
+		};
+		let mut req = tool_request("run:1:0", json!({"document":document.to_string()}));
+		req.tool = ToolCallTarget::Registry(aidash_domain::registry::EntityRef {
+			id: format!("aidash.{operation}"),
+			version: "1.0.0".into(),
+		});
+		req.call.name = operation.into();
+		req.operation = operation.into();
+		req
+	};
+	assert_eq!(
+		ask(&mut scope, request("other", "bob")).await,
+		ToolCallApproval::Approved { approval_id: None }
+	);
+	let ToolCallApproval::Pending { approval_id, .. } =
+		ask(&mut scope, request("reviewer", "bob")).await
+	else {
+		panic!("An Open Seat requires approval.")
+	};
+	assert!(!decides_now(&mut scope, approval_id, "bob").await);
+	assert!(decides_now(&mut scope, approval_id, "alice").await);
+	let revision = scope.records[&approval_id].revision;
+	decide(
+		&mut scope,
+		approval_id,
+		ApprovalDecision {
+			idempotency_key: Uuid::new_v4(),
+			expected_revision: revision,
+			choice: ApprovalChoice::AllowOnce,
+			targets: None,
+			expires_at: None,
+		},
+	)
+	.await
+	.unwrap();
+	assert!(
+		matches!(ask(&mut scope,request("reviewer","alice")).await,ToolCallApproval::Pending{approval_id:other,..} if other!=approval_id)
+	);
+	assert_eq!(
+		ask(&mut scope, request("reviewer", "bob")).await,
+		ToolCallApproval::Approved {
+			approval_id: Some(approval_id)
+		}
+	);
 }

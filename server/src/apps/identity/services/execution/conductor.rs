@@ -1069,7 +1069,7 @@ async fn invoke(
 				};
 				results.push(
 					json!({"id":entry.id,"version":entry.version,"name":entry.name,
- "description":entry.description,"why_entry_exit":team.why_entry_exit}),
+						"description":entry.description,"why_entry_exit":team.why_entry_exit}),
 				);
 			} else {
 				results.push(json!({

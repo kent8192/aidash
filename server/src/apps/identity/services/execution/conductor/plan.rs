@@ -1033,7 +1033,12 @@ pub(crate) async fn fills_person_seat(
 				.and_then(|entry| entry.task.topology.as_ref()),
 			None => saved.as_ref().map(|team| &team.document),
 		};
-		let unchanged=previous.is_some_and(|team|team.participants.iter().any(|p| matches!(p,Participant::Person{id,person,..} if id==&assignment.seat && person==&assignment.person)));
+		let unchanged = previous.is_some_and(|team| {
+			team.participants.iter().any(|p| {
+				matches!(p, Participant::Person { id, person, .. }
+					if id == &assignment.seat && person == &assignment.person)
+			})
+		});
 		if !unchanged {
 			return Ok(true);
 		}
