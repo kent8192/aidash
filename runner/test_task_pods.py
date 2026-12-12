@@ -510,6 +510,75 @@ class TaskPodTests(TestCase):
             self.assertEqual(reply, {'local': True})
             dispatch.assert_called_once()
 
+    def test_never_bound_layer_can_be_consumed_after_capacity_returns(self):
+        from control import scratch_resource_name
+        from execution_pod import ExecutionPodController
+        from layer_checkpoint import checkpoint
+        from runner_journal import save
+        from unittest.mock import Mock
+
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        b = binding()
+        key = allocation_key(b)
+        folder = manager.root / b['pod_id']
+        journal = folder / key
+        journal.mkdir(parents=True)
+        save(folder / 'placement.json', b)
+        claim_name = 'task-layer-' + b['layer_id']
+        claim = {
+            'metadata': {'name': claim_name, 'uid': str(uuid4()), 'labels': {
+                'aidash.run/task-layer': b['layer_id'],
+                'aidash.run/scratch-space': b['scratch_space_id']}},
+            'status': {'phase': 'Pending'},
+            'spec': {'resources': {'requests': {'storage': str(5 << 30)}}},
+        }
+        backend = Mock(root=journal, binding=b)
+        config = dict(namespace='sandbox', runtime_class='gvisor', resolved_image_source='imageVolume',
+                      helper_image='helper@sha256:' + 'b' * 64, claim_name=claim_name)
+        controller = ExecutionPodController(backend, config, admitted=True)
+        controller._get = lambda kind, _: claim if kind == 'pvc' else None
+        manager.controller = lambda _: controller
+        request = dict(placement=b, stint_id=str(uuid4()), lease_expires_at=int(time.time()) + 25)
+
+        def capture(**extra):
+            return manager.request(b['task_id'], '/v2/layer/checkpoint', dict(request, **extra), checkpoint)
+
+        with self.assertRaisesRegex(ValueError, 'volume unavailable'):
+            capture(snapshot=True)
+        claim['status']['phase'] = 'Lost'
+        with self.assertRaisesRegex(ValueError, 'volume unavailable'):
+            capture()
+        claim['status']['phase'] = 'Pending'
+        controller.touch_space(key)
+        state = journal / 'execution-v2-spaces' / (scratch_resource_name(key) + '.json')
+        original = json.loads(state.read_bytes())
+        save(state, dict(original, volume={'uid': 'earlier-volume'}))
+        with self.assertRaisesRegex(ValueError, 'volume unavailable'):
+            capture()
+        save(state, original)
+        self.assertEqual(capture(), {'local': False})
+        backend.kube.assert_not_called()
+
+        # The next consumer can bind the same claim without discarding a volume.
+        backend.kube_json.return_value = {'items': []}
+        pod = {'metadata': {'uid': 'ready'}, 'spec': {}}
+        def admit(*_):
+            claim['spec']['volumeName'] = 'available'
+            claim['status']['phase'] = 'Bound'
+            controller._get = lambda kind, _: pod if kind == 'pod' else claim
+        controller._admit_pod = admit
+        controller._verify_running_pod = lambda *_: 'ready'
+        controller._pod_receipt = lambda *_: {'ready': True}
+        settings = dict(scratch_space_id=key, placement=b, image='guest@sha256:' + 'a' * 64,
+                        cpu=1, memory_bytes=2 << 30, capacity_bytes=5 << 30, docker_enabled=False)
+        with patch('task_pods.prepare_node_cache'):
+            self.assertTrue(controller.ensure(settings)['ready'])
+        created = [json.loads(call.args[1]) for call in backend.kube.call_args_list
+                   if call.args[0][0] == 'create']
+        self.assertEqual([item['kind'] for item in created], ['Pod'])
+        scratch = next(v for v in created[0]['spec']['volumes'] if v['name'] == 'scratch')
+        self.assertEqual(scratch['persistentVolumeClaim']['claimName'], claim_name)
+
     def test_stopped_layer_checkpoint_uses_a_fenced_read_only_reader(self):
         from layer_checkpoint import archive_command
 

@@ -89,7 +89,7 @@ class TaskPodServiceTest(unittest.TestCase):
             guard_pod_usage=usage or (lambda *a: {
                 'memory_current_bytes': 100 * MiB, 'memory_peak_bytes': 100 * MiB,
                 'memory_limit_bytes': 2 * GiB, 'cpu_usage_usec': 0, 'sampled_at': NOW}),
-            execution_pods=SimpleNamespace(config={}, capacity_metrics=lambda: {
+            execution_pods=SimpleNamespace(config={'namespace': 'sandbox'}, capacity_metrics=lambda: {
                 'unavailable': Counter(), 'crashes_last_hour': Counter(),
                 'oldest_seconds': {}, 'max_crashes_last_hour': 0,
                 'sampled': 0, 'over_memory': 0}),
@@ -163,6 +163,41 @@ class TaskPodServiceTest(unittest.TestCase):
         self.assertTrue(row['gone'])
         self.assertNotIn('capacity', row)
 
+    def test_kubelet_eviction_survives_external_deletion_and_runner_restart(self):
+        for cause in ('Evicted', 'OOMKilled'):
+            with self.subTest(cause=cause):
+                b = binding()
+                manager = self.manager()
+                self.place(manager, b)
+                pod = live_pod(b, phase='Failed', container_state={'terminated': {'reason': cause}})
+                if cause == 'Evicted':
+                    pod['status']['reason'] = cause
+                rows = manager.renewals({'items': [pod]})['pods']
+                row = next(item for item in rows if item['pod_id'] == b['pod_id'])
+                self.assertEqual(row['capacity'], 'evicted')
+                restarted = self.manager()
+                for _ in range(2):
+                    gone = [item for item in restarted.renewals({'items': []})['pods']
+                            if item['pod_id'] == b['pod_id']]
+                    self.assertEqual(gone, [dict(pod_id=b['pod_id'], generation=1,
+                                                 ready=False, ended='lost', gone=True)])
+
+    def test_terminal_incarnation_is_retired_by_uid_only(self):
+        calls = []
+        manager = self.manager(kube=lambda args, **kw: calls.append(json.loads(kw['data']))
+                               or SimpleNamespace(returncode=0))
+        b = binding()
+        self.place(manager, b)
+        pod = live_pod(b, phase='Failed', container_state={'terminated': {'reason': 'OOMKilled'}})
+        live = {'items': [pod]}
+        manager.renewals(live)
+        manager.service(live, now=NOW)
+        self.assertEqual(calls, [{'preconditions': {'uid': pod['metadata']['uid']}}])
+        pod['metadata']['uid'] = str(uuid4())
+        manager.service(live, now=NOW + 10)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(manager.renewals(live)['pods'][0]['gone'])
+
     def test_a_plain_lost_pod_reports_gone_once_deleted(self):
         b = binding()
         manager = self.manager()
@@ -185,6 +220,76 @@ class TaskPodServiceTest(unittest.TestCase):
         self.place(manager, b, stopped='startup_failed')
         row = manager.renewals({'items': []})['pods'][0]
         self.assertEqual(row['ended'], 'startup_failed')
+
+    def test_idle_does_not_restart_pending_or_steal_the_running_deadline(self):
+        from execution_pod import ExecutionPodController
+
+        b = binding()
+        key = allocation_key(b)
+        manager = self.manager()
+        folder = self.place(manager, b)
+        controller = ExecutionPodController(SimpleNamespace(root=folder / key, binding=b), {})
+        manager.controller = lambda _: controller
+        controller.touch_space(key, now=NOW)
+        pod = live_pod(b, phase='Pending', conditions=[
+            {'type': 'PodScheduled', 'status': 'False', 'reason': 'Unschedulable'}])
+        controller._get = lambda *_: pod
+        stops = []
+        controller.stop = lambda space, reason: stops.append((space, reason))
+        live = {'items': [pod]}
+        for elapsed in range(0, 601, 30):
+            manager.service(live, now=NOW + elapsed)
+            controller.stop_idle(now=NOW + elapsed)
+            self.assertFalse(stops)
+            self.assertEqual(manager.renewals(live)['pods'][0]['capacity'], 'unschedulable')
+        pod['status'].update(phase='Running', conditions=[])
+        for elapsed in (610, 909, 910):
+            controller.stop_idle(now=NOW + elapsed)
+            manager.service(live, now=NOW + elapsed)
+        self.assertEqual(stops, [(key, 'startup_failed')])
+
+    def test_pool_guard_and_shrink_before_the_task_bootstrap_clock_starts(self):
+        from execution_pod import ExecutionPodController
+        from task_layer import EMPTY_MANIFEST
+        from unittest.mock import Mock
+
+        b = binding()
+        b.update(task_id=None, task_generation=None, layer_id=b['pod_id'], base_manifest=EMPTY_MANIFEST)
+        key = allocation_key(b)
+        calls = []
+        manager = self.manager(kube=lambda args, **kw: calls.append(args) or SimpleNamespace(returncode=0))
+        folder = self.place(manager, b)
+        journal = folder / key
+        journal.mkdir()
+        pod = live_pod(b, conditions=[], reservation=policy())
+        backend = Mock(root=journal, binding=b)
+        backend.kube_json.return_value = pod
+        backend.guard_execution_pod.return_value = dict(host_tasks=364, guest_processes=100, swap_bytes=0)
+        config = dict(namespace='sandbox', runtime_class='gvisor', resolved_image_source='imageVolume',
+                      helper_image='helper@sha256:' + 'b' * 64)
+        controller = ExecutionPodController(backend, config, admitted=True)
+        controller._get = lambda kind, name: {'metadata': {'uid': 'node-uid'}} if kind == 'node' else None
+        controller._admit_pod = Mock()  # Only helpers have passed the gate.
+        controller.stop = Mock()
+        manager.controller = lambda _: controller
+        settings = dict(scratch_space_id=key, placement=b, image='guest@sha256:' + 'a' * 64,
+                        cpu=1, memory_bytes=2 * GiB, capacity_bytes=5 * GiB, docker_enabled=False)
+        with patch('task_pods.guard_on_node'), patch('task_pods.cache_action'):
+            self.assertEqual(controller.ensure(settings), {'pooled': True})
+        backend.guard_execution_pod.assert_called_once_with(pod, settings, 'execution', 'c' * 64, 1)
+        live = {'items': [pod]}
+        self.assertTrue(manager.renewals(live)['pods'][0]['ready'])
+        for elapsed in range(0, 601, 10):
+            manager.service(live, now=NOW + elapsed)
+        controller.stop.assert_not_called()
+        self.assertEqual(json.loads(calls[0][-1])['spec']['resources']['requests'],
+                         {'cpu': '100m', 'memory': str(256 * MiB)})
+        save(folder / 'placement.json', dict(b, task_id=str(uuid4()), task_generation=1))
+        manager.service(live, now=NOW + 610)
+        manager.service(live, now=NOW + 909)
+        controller.stop.assert_not_called()
+        manager.service(live, now=NOW + 910)
+        controller.stop.assert_called_once_with(key, reason='startup_failed')
 
     def test_an_unready_running_pod_is_stopped_after_five_minutes(self):
         b = binding()
@@ -229,11 +334,23 @@ class TaskPodServiceTest(unittest.TestCase):
         self.assertEqual(warning.call_count, 1)
         self.assertNotIn('capacity', manager.renewals({'items': [pod]})['pods'][0])
 
+        manager.service({'items': []}, now=NOW + 20)
+        manager.service({'items': []}, now=NOW + 30)
+        self.assertFalse(manager.infeasible_seen)
+
+    def test_removal_resets_the_startup_timer(self):
+        manager = self.manager()
+        b = binding()
+        self.place(manager, b)
+        manager.service({'items': [live_pod(b, conditions=[])]}, now=NOW)
+        manager.service({'items': []}, now=NOW + 10)
+        self.assertFalse(manager.unready_seen)
+
     def test_an_orphan_pod_is_deleted_after_two_minutes_and_counted(self):
         calls = []
 
         def kube(arguments, **kwargs):
-            calls.append(arguments)
+            calls.append((arguments, json.loads(kwargs['data'])))
             return SimpleNamespace(returncode=0, stderr=b'')
 
         manager = self.manager(kube=kube)
@@ -242,7 +359,10 @@ class TaskPodServiceTest(unittest.TestCase):
         manager.service({'items': [pod]}, now=NOW)
         self.assertEqual(calls, [])
         manager.service({'items': [pod]}, now=NOW + 120)
-        self.assertEqual(calls, [['delete', 'pod', 'scratch-orphan', '--ignore-not-found', '--wait=false']])
+        self.assertEqual(calls, [(
+            ['delete', '--raw', '/api/v1/namespaces/sandbox/pods/scratch-orphan', '-f', '-'],
+            {'preconditions': {'uid': pod['metadata']['uid']}},
+        )])
         self.assertEqual(manager.orphans_deleted, 1)
         self.assertEqual(manager.capacity_metrics()['orphans_deleted'], 1)
 
@@ -250,11 +370,36 @@ class TaskPodServiceTest(unittest.TestCase):
         calls = []
         manager = self.manager(kube=lambda *a, **k: calls.append(a) or SimpleNamespace(returncode=0))
         b = binding()
-        manager.deadlines[(b['pod_id'], b['pod_generation'])] = NOW + 60
+        manager.deadlines[(b['pod_id'], b['pod_generation'])] = NOW + 1900
         pod = {'metadata': {'name': scratch_resource_name(allocation_key(b)), 'uid': str(uuid4()),
                             'annotations': {'aidash.run/task-placement': json.dumps(b)}},
                'spec': {}, 'status': {'phase': 'Running'}}
-        manager.service({'items': [pod]}, now=NOW + 600)
+        for elapsed in (0, 121, 1901, 2020):
+            manager.service({'items': [pod]}, now=NOW + elapsed)
+            self.assertEqual(calls, [])
+        pod['metadata']['uid'] = str(uuid4())
+        manager.service({'items': [pod]}, now=NOW + 2021)
+        self.assertEqual(calls, [])
+        manager.deadlines[(b['pod_id'], 2)] = NOW + 3000
+        manager.service({'items': [pod]}, now=NOW + 2141)
+        self.assertEqual(len(calls), 1)
+
+    def test_orphan_sweep_rechecks_marker_and_lease_under_the_placement_lock(self):
+        from contextlib import contextmanager
+
+        b = binding()
+        pod = live_pod(b)
+        calls = []
+        manager = self.manager(kube=lambda *a, **k: calls.append(a))
+        manager.service({'items': [pod]}, now=NOW)
+
+        @contextmanager
+        def concurrent_placement():
+            self.place(manager, b)
+            yield
+
+        manager.locks[b['pod_id']] = concurrent_placement()
+        manager.service({'items': [pod]}, now=NOW + 121)
         self.assertEqual(calls, [])
 
     def test_resize_patches_both_requests_once(self):

@@ -525,6 +525,28 @@ class ChangeLogTest(unittest.TestCase):
 
 
 class PodManifestTest(unittest.TestCase):
+    def test_control_image_copies_all_bundled_and_imported_runner_modules(self):
+        import ast
+        import shlex
+        from pathlib import Path
+        from helper_transport import MODULES
+
+        root = Path(__file__).parent
+        dockerfile = (root / 'control.Dockerfile').read_text().replace('\\\n', ' ')
+        copied = {Path(source).stem for line in dockerfile.splitlines()
+                  if line.startswith('COPY ') and line.endswith(' /opt/aidash/')
+                  for source in shlex.split(line)[1:-1] if source.endswith('.py')}
+        required = {'control', 'node_guard', 'helper_launcher', *MODULES}
+        for module in copied:
+            for node in ast.walk(ast.parse((root / (module + '.py')).read_text())):
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    required.add(node.module.split('.')[0])
+                elif isinstance(node, ast.Import):
+                    required.update(alias.name.split('.')[0] for alias in node.names)
+        local = {path.stem for path in root.glob('*.py')}
+        self.assertEqual((required & local) - copied, set())
+        self.assertTrue(set(MODULES) <= copied)
+
     def test_isolated_pod_and_durable_claim_for_scratch(self):
         from task_pod_fixtures import execution_manifests
 

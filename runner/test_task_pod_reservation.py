@@ -78,6 +78,14 @@ class SamplesTest(unittest.TestCase):
         self.assertEqual(samples.span(70), 70)
         self.assertEqual(samples.latest_memory(), 700 * MiB)
 
+    def test_cpu_peak_keeps_the_full_minute_ending_at_the_window_boundary(self):
+        samples = ReservationSamples()
+        for t in range(0, 661, 10):
+            samples.add(t, 700 * MiB if t < 60 else 1, min(t, 60) * 500_000)
+        self.assertEqual(samples.cpu_peak_millicores(660), 500)
+        self.assertEqual(samples.memory_peak(660), 1)
+        self.assertEqual(samples.span(660), 600)
+
     def test_a_counter_reset_is_not_a_negative_rate(self):
         samples = ReservationSamples()
         samples.add(0, 1, 10_000_000)
@@ -116,6 +124,17 @@ class DecideTest(unittest.TestCase):
         self.assertIsNone(decide(
             current_cpu_millis=100, current_memory_bytes=2 * GiB,
             samples=samples, now=60, **self.capacity))
+
+    def test_a_ten_second_burst_does_not_count_as_a_minute(self):
+        samples = ReservationSamples()
+        samples.add(0, 1, 0)
+        for t in range(10, 61, 10):
+            samples.add(t, 1, 8_000_000)
+            self.assertIsNone(decide(current_cpu_millis=250, current_memory_bytes=512 * MiB,
+                                     samples=samples, now=t, **self.capacity))
+        self.assertAlmostEqual(samples.cpu_peak_millicores(60), 8000 / 60)
+        samples.add(70.2, 1, 20_000_000)
+        self.assertAlmostEqual(samples.cpu_millicores(70.2), 12000 / 60.2)
 
     def test_cpu_grows_on_the_minute_average_in_fifty_millicore_steps(self):
         samples = rows(ReservationSamples(), 100 * MiB, 220, 60, step=10)
