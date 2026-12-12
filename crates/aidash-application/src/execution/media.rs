@@ -2,7 +2,7 @@
 use crate::{
 	Error, Result,
 	ports::execution::{
-		HumanMediaBatch,
+		HumanMediaBatch, MediaRequest,
 		media::{AuthorizedMediaScope, MediaAttachments},
 	},
 };
@@ -403,9 +403,9 @@ impl MediaMemory {
 /// evidence, needs no file access (ADR 0053).
 pub async fn selected(
 	scope: &mut dyn crate::ports::execution::media::SelectedMediaScope,
-	selections: &[aidash_domain::media::ModelMedia],
+	request: MediaRequest<'_>,
 ) -> Result<Vec<ContentPart>> {
-	use aidash_domain::media::ModelMedia;
+	let selections = request.selections();
 	// Count provider limits once the attachments have known modalities.
 	let mut memory = MediaMemory(0);
 	if selections.iter().any(|selection| {
@@ -447,12 +447,24 @@ pub async fn selected(
 				)
 			}
 			ModelMedia::ScratchImage(selection) => {
-				let (media_type, bytes) =
-					scope.scratch_image(selection, memory.remaining()).await?;
+				let (digest, bytes) = scope
+					.scratch_snapshot(&selection.scratch_path, memory.remaining())
+					.await?;
+				// A complete new version is distinct from a change during the read.
+				if digest != selection.expected_digest {
+					return Err(match request {
+						MediaRequest::Selected(_) => Error::Conflict("FILE_CHANGED".into()),
+						MediaRequest::Replay(_) => Error::NotFound("Scratch image version".into()),
+					});
+				}
+				let media_type =
+					aidash_domain::provider::detect_image(&bytes).ok_or_else(|| {
+						Error::Invalid("Scratch Space file must be a supported image".into())
+					})?;
 				memory.admit(bytes.len() as u64)?;
 				(
 					format!("Selected Scratch Space image: {}", selection.scratch_path),
-					media_type,
+					media_type.to_owned(),
 					bytes,
 				)
 			}

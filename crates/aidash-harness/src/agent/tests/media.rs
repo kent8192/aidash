@@ -94,7 +94,7 @@ fn read(context: &mut Context, selection: ModelMedia) {
 }
 
 async fn inference(
-	context: &Context,
+	context: &mut Context,
 	model: &ModelConfig,
 	selections: &[ModelMedia],
 	resolver: Resolver,
@@ -104,7 +104,7 @@ async fn inference(
 }
 
 async fn infer_with_backend(
-	context: &Context,
+	context: &mut Context,
 	model: &ModelConfig,
 	selections: &[ModelMedia],
 	backend: Backend,
@@ -125,11 +125,11 @@ async fn infer_with_backend(
 		&mut request,
 	)
 	.await?;
-	Ok(request.input_body()["messages"].take())
+	Ok(request.input_body())
 }
 
-fn after_read<'a>(messages: &'a Value, id: &str) -> &'a [Value] {
-	let messages = messages.as_array().unwrap();
+fn after_read<'a>(body: &'a Value, id: &str) -> &'a [Value] {
+	let messages = body["messages"].as_array().unwrap();
 	let read = messages
 		.iter()
 		.position(|message| message["tool_call_id"] == id)
@@ -144,7 +144,7 @@ async fn correction_after_a_second_read_gives_the_new_image_priority() {
 	model.max_images_per_request = Some(1);
 	let mut context = Context::default();
 	read(&mut context, attachment(2));
-	let first = inference(&context, &model, &[attachment(2)], resolve)
+	let first = inference(&mut context, &model, &[attachment(2)], resolve)
 		.await
 		.unwrap();
 	let first_image = &after_read(&first, "read-1")[1];
@@ -156,7 +156,7 @@ async fn correction_after_a_second_read_gives_the_new_image_priority() {
 		..Default::default()
 	};
 	let next = stale_media_pending(&mut context, &pending, &mut 0);
-	let messages = inference(&context, &model, &next.selected_media, resolve)
+	let messages = inference(&mut context, &model, &next.selected_media, resolve)
 		.await
 		.unwrap();
 	assert!(
@@ -191,7 +191,7 @@ async fn the_shared_wav_route_survives_the_next_inference(
 		selections = route_selected_renditions(&model, &selections, &parts).unwrap();
 		read(&mut context, selections.last().unwrap().clone());
 	}
-	let first = inference(&context, &model, &selections, resolve)
+	let first = inference(&mut context, &model, &selections, resolve)
 		.await
 		.unwrap();
 	for (index, &item) in ids.iter().enumerate() {
@@ -202,7 +202,10 @@ async fn the_shared_wav_route_survives_the_next_inference(
 			assert_eq!(part["type"], "image_url");
 		}
 	}
-	let replay = inference(&context, &model, &[], resolve).await.unwrap();
+	let mut restored: Context = serde_json::from_value(json!(context)).unwrap();
+	let replay = inference(&mut restored, &model, &[], resolve)
+		.await
+		.unwrap();
 	assert_eq!(replay, first);
 }
 
@@ -214,20 +217,13 @@ pub(super) enum Scratch {
 
 #[async_trait]
 impl aidash_application::ports::execution::media::SelectedMediaScope for Scratch {
-	async fn scratch_image(
-		&mut self,
-		selection: &ScratchImageSelection,
-		_: u64,
-	) -> Result<(String, Vec<u8>)> {
-		assert_eq!(selection.scratch_path, "plot.png");
+	async fn scratch_snapshot(&mut self, path: &str, _: u64) -> Result<(String, Vec<u8>)> {
+		assert_eq!(path, "plot.png");
 		let Scratch::Version(version) = self else {
 			return Err(Error::Conflict("FILE_CHANGED".into()));
 		};
-		if *version != selection.expected_digest {
-			return Err(Error::Conflict("FILE_CHANGED".into()));
-		}
 		Ok((
-			"image/png".into(),
+			(*version).into(),
 			[b"\x89PNG\r\n\x1a\n".as_slice(), version.as_bytes()].concat(),
 		))
 	}
@@ -259,7 +255,7 @@ async fn overwritten_scratch_image_keeps_only_the_new_pixels_at_the_new_read() {
 	let mut context = Context::default();
 	read(&mut context, image("A"));
 	let first = infer_with_backend(
-		&context,
+		&mut context,
 		&model,
 		&[image("A")],
 		backend(Scratch::Version("A")),
@@ -273,12 +269,12 @@ async fn overwritten_scratch_image_keeps_only_the_new_pixels_at_the_new_read() {
 		(vec![], Scratch::Interrupted),
 	] {
 		assert!(
-			matches!(infer_with_backend(&context, &model, &pending, backend(snapshot)).await, Err(Error::Conflict(reason)) if reason == "FILE_CHANGED")
+			matches!(infer_with_backend(&mut context, &model, &pending, backend(snapshot)).await, Err(Error::Conflict(reason)) if reason == "FILE_CHANGED")
 		);
 	}
 	read(&mut context, image("B"));
 	let next = infer_with_backend(
-		&context,
+		&mut context,
 		&model,
 		&[image("B")],
 		backend(Scratch::Version("B")),
@@ -306,7 +302,7 @@ async fn overwritten_scratch_image_keeps_only_the_new_pixels_at_the_new_read() {
 async fn only_lost_access_and_missing_sources_become_unavailable() {
 	let mut context = Context::default();
 	read(&mut context, attachment(2));
-	let run = async |resolver: Resolver| inference(&context, &model(), &[], resolver).await;
+	let mut run = async |resolver: Resolver| inference(&mut context, &model(), &[], resolver).await;
 	let missing: [Resolver; 2] = [
 		|_| Err(Error::Forbidden),
 		|_| Err(Error::NotFound("file unavailable".into())),
@@ -332,8 +328,8 @@ async fn only_lost_access_and_missing_sources_become_unavailable() {
 
 #[tokio::test]
 async fn same_named_human_attachments_keep_their_run_message_labels() {
-	let mut context = Context::default();
 	use aidash_application::context::offload;
+	let mut context = Context::default();
 	let mut pinned = json!({"run_messages":[
 		{"seq":7, "text":"First message ".repeat(100)},
 		{"content":{"seq":9, "text":"Second message ".repeat(100)}}
@@ -365,21 +361,33 @@ async fn same_named_human_attachments_keep_their_run_message_labels() {
 		context: ModelContext::Native(native_context(&context, &Value::Null)),
 		..Default::default()
 	};
-	media_history::bind_new(&context, &[], &mut batch, &mut first);
-	let replay = inference(&context, &model(), &[], resolve).await.unwrap();
-	assert_eq!(replay, first.input_body()["messages"]);
+	media_history::bind_new(&mut context, &[], &mut batch, &mut first);
+	let replay = inference(&mut context, &model(), &[], resolve)
+		.await
+		.unwrap();
+	let first = first.input_body();
+	assert_eq!(replay, first);
 
 	let batch = offload::batch(&mut context, 1024, 500, 0, 0, 1, |ctx| {
 		serde_json::to_vec(&ctx.history).unwrap().len()
 	});
 	assert!(!batch.ranges.is_empty());
-	let restored: Context = serde_json::from_value(json!(context)).unwrap();
-	let replay = inference(&restored, &model(), &[], resolve).await.unwrap();
-	let text = replay.to_string();
-	assert!(!text.contains("First message ".repeat(50).as_str()));
-	assert!(!text.contains("Second message ".repeat(50).as_str()));
-	let pairs = |messages: &Value| {
-		messages
+	let mut restored: Context = serde_json::from_value(json!(context)).unwrap();
+	let replay = inference(&mut restored, &model(), &[], resolve)
+		.await
+		.unwrap();
+	let markers = restored
+		.events()
+		.filter_map(|event| match event {
+			ContextEvent::Evidence { items } => Some(items),
+			_ => None,
+		})
+		.flatten()
+		.filter(|item| offload::is_marker(&item.content))
+		.count();
+	assert_eq!(markers, 2);
+	let pairs = |body: &Value| {
+		body["messages"]
 			.as_array()
 			.unwrap()
 			.iter()
@@ -394,7 +402,7 @@ async fn same_named_human_attachments_keep_their_run_message_labels() {
 			.cloned()
 			.collect::<Vec<_>>()
 	};
-	let expected = pairs(&first.input_body()["messages"]);
+	let expected = pairs(&first);
 	assert_eq!(expected.len(), 4);
 	assert_ne!(expected[1], expected[3]);
 	assert_eq!(pairs(&replay), expected);

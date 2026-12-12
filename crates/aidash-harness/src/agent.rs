@@ -2465,7 +2465,7 @@ impl<'a> Executor<'a> {
                 }
 
 				let mut request = budget.request(&context, &pinned);
-				let pending_anchors = media_history::bind_new(&context, &selected_media, &mut media, &mut request);
+				let pending_anchors = media_history::bind_new(&mut context, &selected_media, &mut media, &mut request);
 				let replay_headroom = window.saturating_sub(request.estimated_total_tokens());
 				let media_replay = Box::pin(media_history::replay(
 					&context, guard, &model_cfg, &pending_anchors, replay_headroom, &mut request,
@@ -3835,7 +3835,7 @@ connection: None,
 							)
 							.await;
 					};
-					let mut parts = tool_step!(*call, Box::pin(guard.model_media(&selections)), unfinished_key);
+					let mut parts = tool_step!(*call, Box::pin(guard.model_media(MediaRequest::Selected(&selections))), unfinished_key);
 					// Headroom checks the Run's admitted Sources, including private
 					// References. A withdrawn Source still stops the Run.
 					let headroom = self.environment.run_request_headroom(run).await?;
@@ -3843,7 +3843,7 @@ connection: None,
 					let model = run_model_config(run,model_entry.config)?;
 					if let Some(adjusted) = aidash_application::execution::media::route_selected_renditions(&model, &selections, &parts)
 						&& adjusted != selections {
-						parts = tool_step!(*call, Box::pin(guard.model_media(&adjusted)), unfinished_key);
+						parts = tool_step!(*call, Box::pin(guard.model_media(MediaRequest::Selected(&adjusted))), unfinished_key);
 						selections = adjusted;
 					}
 					anchor = selections.last().cloned().map(|selection| {
@@ -4801,7 +4801,7 @@ async fn resolve_model_input_media(
 	} else {
 		guard
 			.ok_or(Error::Forbidden)?
-			.model_media(selections)
+			.model_media(MediaRequest::Selected(selections))
 			.await?
 	};
 	let has_human_media = environment

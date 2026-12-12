@@ -194,12 +194,19 @@ fn replace(context: &mut Context, index: usize, batch: &mut OffloadBatch) -> boo
 		true
 	};
 	let replaced = match &mut entry.event {
-		// Every item is offloaded, so no short-circuit.
-		ContextEvent::Evidence { items } => items
-			.iter_mut()
-			.map(|item| shrink(&mut item.content))
-			.collect::<Vec<_>>()
-			.contains(&true),
+		ContextEvent::Evidence { items } => {
+			let mut replaced = false;
+			for item in items {
+				let seq = item.run_message_seq();
+				if shrink(&mut item.content) {
+					if !item.media.is_empty() {
+						item.media_message_seq = seq;
+					}
+					replaced = true;
+				}
+			}
+			replaced
+		}
 		ContextEvent::StepState { state, harness } if latest_state != Some(index) => {
 			let shrunk = shrink(state);
 			shrunk | harness.as_mut().is_some_and(&mut shrink)

@@ -551,6 +551,10 @@ fn file_scope() -> FileScope {
 		thread_attachments: BTreeMap::new(),
 	}
 }
+async fn selected(scope: &mut FileScope, selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
+	super::selected(scope, MediaRequest::Selected(selections)).await
+}
+
 fn selection(scope: &FileScope, file_id: Uuid) -> ModelMedia {
 	ModelMedia::File(Selection {
 		file_id,

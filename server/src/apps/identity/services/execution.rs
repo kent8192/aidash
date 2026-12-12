@@ -3908,7 +3908,7 @@ impl Guard {
 	pub async fn model_media(
 		&self,
 		store: &Store,
-		selections: &[aidash_domain::media::ModelMedia],
+		request: aidash_application::ports::execution::MediaRequest<'_>,
 	) -> Result<Vec<crate::provider::ContentPart>> {
 		aidash_application::execution::media::selected(
 			&mut crate::bootstrap::selected_media(
@@ -3919,7 +3919,7 @@ impl Guard {
 					.as_ref()
 					.map(|f| crate::federation::Home::new(f.clone(), self.run.clone())),
 			),
-			selections,
+			request,
 		)
 		.await
 		.map_err(Into::into)

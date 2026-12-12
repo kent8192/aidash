@@ -1002,6 +1002,9 @@ pub enum ContextEvent {
 pub struct EvidenceItem {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub media: Vec<crate::media::MediaReference>,
+	/// Original Run message number when a Journal marker replaces the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub media_message_seq: Option<i64>,
 	/// The pinned key, such as `thread` or `run_messages`.
 	pub key: String,
 	/// The field of the key's object the item belongs to; absent when the key
@@ -1018,18 +1021,19 @@ pub struct EvidenceItem {
 }
 
 impl EvidenceItem {
-	pub(crate) fn run_message_seq(&self) -> Option<i64> {
+	pub fn run_message_seq(&self) -> Option<i64> {
 		if self.key != "run_messages" {
 			return None;
 		}
-		self.content["seq"]
-			.as_i64()
+		self.media_message_seq
+			.or_else(|| self.content["seq"].as_i64())
 			.or_else(|| self.content["content"]["seq"].as_i64())
 	}
 
 	pub fn new(key: &str, field: Option<&str>, listed: bool, content: Value) -> Self {
 		Self {
 			media: Vec::new(),
+			media_message_seq: None,
 			key: key.to_owned(),
 			field: field.map(str::to_owned),
 			listed,

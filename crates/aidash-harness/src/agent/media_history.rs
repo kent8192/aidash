@@ -1,6 +1,10 @@
 use std::collections::BTreeSet;
 
-use aidash_application::{Error, Result, execution::media, ports::execution::ExecutionAuthority};
+use aidash_application::{
+	Error, Result,
+	execution::media,
+	ports::execution::{ExecutionAuthority, MediaRequest},
+};
 use aidash_domain::{
 	context::{Context, ContextEvent},
 	media::{MediaKey, MediaOmission, MediaReference, MediaReplay, ModelMedia, eviction_start},
@@ -37,7 +41,7 @@ pub(super) fn reference(selection: ModelMedia, parts: &[ContentPart]) -> MediaRe
 }
 
 pub(super) fn bind_new(
-	context: &Context,
+	context: &mut Context,
 	selections: &[ModelMedia],
 	media: &mut ResolvedMedia,
 	request: &mut ModelRequest,
@@ -45,9 +49,10 @@ pub(super) fn bind_new(
 	let tool_anchors = context
 		.history
 		.iter()
+		.enumerate()
 		.rev()
-		.filter(|entry| matches!(entry.event, ContextEvent::Tool { .. }))
-		.flat_map(|entry| entry.media())
+		.filter(|(_, entry)| matches!(entry.event, ContextEvent::Tool { .. }))
+		.filter_map(|(index, entry)| Some((index, entry.media().next()?)))
 		.collect::<Vec<_>>();
 	let mut pending = BTreeSet::new();
 	// A reread produces a new anchor even when it selects the same immutable bytes.
@@ -55,9 +60,20 @@ pub(super) fn bind_new(
 		.iter()
 		.rev()
 		.map(|selection| {
-			let anchor = tool_anchors.iter().find(|anchor| {
+			let (index, anchor) = tool_anchors.iter().find(|(_, anchor)| {
 				!pending.contains(&anchor.key) && anchor.reference.selection.same_source(selection)
 			})?;
+			// A later read may have switched earlier audio to WAV. Keep the
+			// admitted rendition in the projection at this particular read.
+			if !media.defer_selected
+				&& anchor.reference.selection != *selection
+				&& let ContextEvent::Tool {
+					media: Some(reference),
+					..
+				} = &mut context.history[*index].event
+			{
+				reference.selection.clone_from(selection);
+			}
 			pending.insert(anchor.key);
 			Some(anchor.key)
 		})
@@ -77,7 +93,9 @@ pub(super) fn bind_new(
 				group.extend(parts.next());
 			}
 			if group.len() == 1
-				&& let Some(anchor) = tool_anchors.iter().find(|anchor| Some(anchor.key) == key)
+				&& let Some((_, anchor)) = tool_anchors
+					.iter()
+					.find(|(_, anchor)| Some(anchor.key) == key)
 			{
 				group = vec![anchor.reference.omission(MediaOmission::Unavailable)];
 			}
@@ -161,12 +179,12 @@ pub(super) async fn replay(
 			let resolution = async {
 				let guard = guard.ok_or(Error::Forbidden)?;
 				let parts = guard
-					.model_media(std::slice::from_ref(&reference.selection))
+					.model_media(MediaRequest::Replay(&reference.selection))
 					.await?;
 				if let Some(wav) = media::replay_wav(model, &reference.selection, &parts, &admitted)
 				{
 					drop(parts);
-					return guard.model_media(&[wav]).await;
+					return guard.model_media(MediaRequest::Replay(&wav)).await;
 				}
 				Ok(parts)
 			}

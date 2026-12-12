@@ -1243,16 +1243,13 @@ impl ExecutionAuthority for Backend {
 		self.0.settlements.lock().unwrap().push(settlement);
 		Ok(true)
 	}
-	async fn model_media(
-		&self,
-		selections: &[aidash_domain::media::ModelMedia],
-	) -> Result<Vec<ContentPart>> {
+	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>> {
 		if let Some(mut scratch) = self.0.scratch {
-			return aidash_application::execution::media::selected(&mut scratch, selections).await;
+			return aidash_application::execution::media::selected(&mut scratch, request).await;
 		}
 		self.0
 			.media_resolver
-			.unwrap_or_else(|| unexpected("ExecutionAuthority.model_media"))(selections)
+			.unwrap_or_else(|| unexpected("ExecutionAuthority.model_media"))(request.selections())
 	}
 	async fn human_message_media(
 		&self,
