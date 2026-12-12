@@ -68,6 +68,7 @@ struct Scope {
 	pod: Option<PodContext>,
 	policy_revision: i64,
 	deny_pod: bool,
+	storage_write_hold: Option<crate::CapacityPending>,
 	local_node: &'static str,
 }
 #[async_trait::async_trait]
@@ -196,6 +197,12 @@ impl FileScopePort for Scope {
 		}
 		Ok(self.pod.clone())
 	}
+	async fn storage_write_hold(
+		&mut self,
+		_: &RunMetadata,
+	) -> Result<Option<crate::CapacityPending>> {
+		Ok(self.storage_write_hold.clone())
+	}
 	async fn bound_references(&mut self, _: &AgentConfig) -> Result<Vec<FileEntry>> {
 		Ok(self.references.clone())
 	}
@@ -317,6 +324,7 @@ fn fixture(bytes: &[u8]) -> (Scope, Area, FileEntry) {
 			pod: None,
 			policy_revision: 0,
 			deny_pod: false,
+			storage_write_hold: None,
 			local_node: "aidash://local",
 		},
 		area,
@@ -1552,4 +1560,141 @@ async fn a_scratch_read_names_a_nonlocal_binding() {
 			.starts_with("SCRATCH_ACCESS_DENIED: the Binding"),
 		"{refused:?}"
 	);
+}
+
+#[tokio::test]
+async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_reads() {
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("notes.md", b"notes");
+	let (mut scope, run, _) = invoke_fixture("apply_patch", json!({}));
+	scope.pod = Some(context(runtime));
+	scope.storage_write_hold = Some(crate::CapacityPending {
+		reason: "node storage pressure".into(),
+		waited_seconds: 120,
+	});
+
+	let write_key = Uuid::new_v4();
+	let deferred = super::invoke(
+		&mut scope,
+		&run,
+		"apply_patch",
+		json!({
+			"idempotency_key": write_key,
+			"patch": "*** Begin Patch\n*** Add File: a.txt\n+changed\n*** End Patch",
+		}),
+		"test",
+	)
+	.await
+	.expect_err("add patch must wait during storage write hold");
+	assert!(matches!(
+		&deferred,
+		Error::TaskPodCapacityPending(pending)
+			if pending.reason == "node storage pressure" && pending.waited_seconds == 120
+	));
+	assert!(
+		scope.cache_entry.is_none(),
+		"held write must not reserve an idempotency claim"
+	);
+
+	let mixed = super::invoke(
+		&mut scope,
+		&run,
+		"apply_patch",
+		json!({
+			"idempotency_key": Uuid::new_v4(),
+			"patch": "*** Begin Patch\n*** Delete File: notes.md\n*** Add File: sneaked.txt\n+hi\n*** End Patch",
+		}),
+		"test",
+	)
+	.await
+	.expect_err("mixed delete+add patch must still wait during hold");
+	assert!(matches!(mixed, Error::TaskPodCapacityPending(_)));
+
+	let delete_ok = super::invoke(
+		&mut scope,
+		&run,
+		"apply_patch",
+		json!({
+			"idempotency_key": Uuid::new_v4(),
+			"patch": "*** Begin Patch\n*** Delete File: notes.md\n*** End Patch",
+		}),
+		"test",
+	)
+	.await
+	.expect("delete-only apply_patch must proceed during storage write hold");
+	let Invocation::Pod(call) = delete_ok else {
+		panic!("expected Pod file operation");
+	};
+	let completed = call.execute(&run).await.unwrap();
+	let settled = completed
+		.settle(&mut scope, &run, "apply_patch", "test")
+		.await
+		.unwrap();
+	assert!(settled.result["changed"].as_array().is_some());
+
+	// Receipt recovery for an already-claimed patch proceeds during hold.
+	let pending_key = Uuid::new_v4();
+	let pending_patch = "*** Begin Patch\n*** Add File: in_flight.txt\n+ok\n*** End Patch";
+	let pending_digest =
+		aidash_domain::registry::rules::digest(&json!(["scratch_patch", run.id, pending_patch]));
+	scope.cache_entry = Some((pending_key, pending_digest, json!(Uuid::new_v4())));
+	let recovered = super::invoke(
+		&mut scope,
+		&run,
+		"apply_patch",
+		json!({
+			"idempotency_key": pending_key,
+			"patch": pending_patch,
+		}),
+		"test",
+	)
+	.await
+	.expect("in-flight patch receipt harvest must not be blocked by storage hold");
+	assert!(matches!(recovered, Invocation::Pod(_)));
+
+	let runtime2 = Arc::new(Runtime::default());
+	runtime2.file("notes.md", b"notes");
+	let (mut scope2, run2, _) = invoke_fixture("file_read", json!({}));
+	scope2.pod = Some(context(runtime2));
+	scope2.storage_write_hold = Some(crate::CapacityPending {
+		reason: "node storage pressure".into(),
+		waited_seconds: 120,
+	});
+	let read_ok = super::invoke(
+		&mut scope2,
+		&run2,
+		"file_read",
+		json!({"path": "notes.md"}),
+		"test",
+	)
+	.await
+	.expect("file_read must remain allowed during storage write hold");
+	assert!(matches!(read_ok, Invocation::Pod(_)));
+}
+
+#[tokio::test]
+async fn delete_only_apply_patch_requires_write_authority_during_storage_hold() {
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("notes.md", b"notes");
+	let (mut scope, mut run, _) = invoke_fixture("apply_patch", json!({}));
+	scope.pod = Some(context(runtime));
+	scope.storage_write_hold = Some(crate::CapacityPending {
+		reason: "node storage pressure".into(),
+		waited_seconds: 60,
+	});
+	run.control = aidash_domain::RunControl::Paused;
+
+	let err = super::invoke(
+		&mut scope,
+		&run,
+		"apply_patch",
+		json!({
+			"idempotency_key": Uuid::new_v4(),
+			"patch": "*** Begin Patch\n*** Delete File: notes.md\n*** End Patch",
+		}),
+		"test",
+	)
+	.await
+	.expect_err("inactive run must not delete during hold");
+	assert!(matches!(err, Error::Conflict(ref msg) if msg == "RUN_NOT_ACTIVE"));
 }

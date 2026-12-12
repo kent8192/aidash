@@ -467,12 +467,32 @@ pub(crate) async fn place(
 	} else {
 		None
 	};
-	let size = settings.task_capacity.unwrap_or_default();
+	let mut size = settings.task_capacity.unwrap_or_default();
+	let mut sizing = None;
+	let mut warm = size;
+	if existing.is_none() {
+		if storage::under_pressure(&mut **tx, space).await? {
+			return Ok(None);
+		}
+		let target = storage::size(
+			store,
+			tx,
+			tenant,
+			space,
+			task,
+			size.storage_bytes,
+			existing_layer.as_ref(),
+		)
+		.await?;
+		size.storage_bytes = target.bytes;
+		warm.storage_bytes = target.warm;
+		sizing = Some(target);
+	}
 	let pooled_candidate = pods.iter().find(|p| {
 		p.state == "pooled"
 			&& p.task_id.is_none()
 			&& p.image == settings.image
-			&& recorded_capacity(p) == size
+			&& recorded_capacity(p) == warm
 			&& recorded_reservation(p) == Some(settings.task_reservation)
 			&& p.lease_expires_at.is_some_and(|d| d > now)
 	});
@@ -553,7 +573,14 @@ pub(crate) async fn place(
 				return Ok(None);
 			}
 		}
-	} else if pooled.is_none() && !budget.can_place(occupied(&pods, now), first) {
+	} else if let Some(spare) = pooled {
+		let extra = size
+			.storage_bytes
+			.saturating_sub(spare.storage_bytes as u64);
+		if occupied(&pods, now).storage_bytes.saturating_add(extra) > budget.storage_bytes {
+			return Ok(None);
+		}
+	} else if !budget.can_place(occupied(&pods, now), first) {
 		if existing_layer.is_some()
 			&& let Some(mut spare) = pooled_candidate.cloned()
 		{
@@ -595,6 +622,7 @@ pub(crate) async fn place(
 		l.released_at = None;
 		l.last_active_at = now;
 		l.storage_bytes = size.storage_bytes as i64;
+		storage::restoring(&mut l)?;
 		TaskLayer::objects()
 			.save_with_executor(&mut **tx, &l)
 			.await
@@ -614,6 +642,9 @@ pub(crate) async fn place(
 			inherited.as_ref(),
 			size.storage_bytes as i64,
 		);
+		let sizing = sizing.ok_or(Error::Forbidden)?;
+		l.storage_ceiling_bytes = Some(sizing.ceiling as i64);
+		l.history_key = sizing.history_key;
 		stint::first(store, tx, &mut l, &version).await?;
 		if let Some(notice) = retry_notice {
 			let mut notices: Vec<String> = l
@@ -670,7 +701,9 @@ pub(crate) async fn place(
 	} else {
 		let was_pooled = p.state == "pooled";
 		if matches!(p.state.as_str(), "pooled" | "stopped" | "lost") {
-			if !was_pooled {
+			if was_pooled {
+				p.storage_bytes = size.storage_bytes as i64;
+			} else {
 				// A new incarnation asks for the resolved start reservation; a
 				// claimed warm Pod keeps the requests it was created with.
 				p.start_cpu_millis = Some(start.start_cpu_millis as i32);
@@ -1063,6 +1096,7 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 }
 
 pub(crate) mod pool;
+pub(crate) mod storage;
 
 #[async_trait::async_trait]
 impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
@@ -1295,6 +1329,23 @@ pub(crate) async fn expand(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or(Error::Forbidden)?;
+	if bytes > layer.storage_ceiling_bytes.unwrap_or(layer.storage_bytes) as u64 {
+		return Err(Error::Invalid(
+			"Task Layer expansion exceeds the recorded storage ceiling".into(),
+		));
+	}
+	if bytes == current {
+		return Ok(());
+	}
+	if layer.pending_bytes.is_some() {
+		return Err(Error::Conflict(
+			"Task Layer expansion already pending".into(),
+		));
+	}
+	if pod.tenant != tenant || layer.tenant != tenant || layer.task_id != task {
+		return Err(Error::Forbidden);
+	}
+	storage::reconcile::reserve_operator(tx, &pod, &mut layer, bytes).await?;
 	pod.storage_bytes =
 		i64::try_from(bytes).map_err(|_| Error::Invalid("Task Layer size overflow".into()))?;
 	layer.storage_bytes = pod.storage_bytes;
@@ -1624,6 +1675,13 @@ fn new_layer(
 		.patch_version_id(None)
 		.boot_patch(None)
 		.storage_bytes(storage_bytes)
+		.storage_ceiling_bytes(Some(storage_bytes))
+		.restore_bytes(None)
+		.storage_state(None)
+		.storage_pool(None)
+		.pending_bytes(None)
+		.storage_history(None)
+		.history_key(None)
 		.last_active_at(Utc::now())
 		.stint_delta(None)
 		.released_at(None)

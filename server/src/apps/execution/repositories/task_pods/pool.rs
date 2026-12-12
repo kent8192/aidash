@@ -15,6 +15,9 @@ pub(crate) async fn reconcile(store: &Store) -> Result<()> {
 	if report.observed_at + LEASE_DURATION.num_seconds() <= Utc::now().timestamp() {
 		return Ok(());
 	}
+	if report.warm_pool_size > 0 {
+		cluster::largest_free_bytes(store).await;
+	}
 	let cutoff = Utc::now() - ACTIVE_SPACE_WINDOW;
 	let mut tx = store
 		.pool
@@ -95,7 +98,13 @@ async fn reconcile_space(
 			&policy.task_pods,
 		)
 		.await?;
-		settings.task_capacity = Some(effective.capacity);
+		let mut warm = effective.capacity;
+		if let Some(sizing) =
+			cluster::profile(store).and_then(|p| p.policy(&effective, warm.storage_bytes))
+		{
+			warm.storage_bytes = sizing.floor;
+		}
+		settings.task_capacity = Some(warm);
 		settings.task_reservation = effective.reservation;
 	}
 	let mut pods = TaskPod::objects()
@@ -110,7 +119,12 @@ async fn reconcile_space(
 			&& !matches!(p.state.as_str(), "lost" | "stopped")
 			&& p.last_active_at > now - ACTIVE_SPACE_WINDOW
 	});
-	let mut remaining = if active { target } else { 0 };
+	let mut remaining = if active && target > 0 && !storage::under_pressure(&mut *tx, space).await?
+	{
+		target
+	} else {
+		0
+	};
 	let mut work = Vec::new();
 	for pod in pods.iter_mut().filter(|p| p.task_id.is_none()) {
 		if remaining > 0

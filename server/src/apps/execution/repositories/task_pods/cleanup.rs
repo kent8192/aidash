@@ -70,13 +70,29 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 	let task: Uuid = row.try_get("task_id")?;
 	let tenant: String = row.try_get("tenant")?;
 	let space: Uuid = row.try_get("scratch_space_id")?;
+	drop(tx);
+	release_layer(store, &tenant, space, id, task).await?;
+	Ok(())
+}
+
+/// Release a specific ended Task Layer if it is pruned and saved (or untouched).
+/// Returns `true` if the Pod/PVC was deleted.
+pub(super) async fn release_layer(
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+	id: Uuid,
+	task: Uuid,
+) -> Result<bool> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let mut tx = store.control_pool.begin(&scope).await?;
 	if !inspection::task_info(&mut *tx, task, true)
 		.await?
 		.is_some_and(|(_, s)| s.is_terminal())
 	{
-		return Ok(());
+		return Ok(false);
 	}
-	lock_space(&mut *tx, &tenant, space).await?;
+	lock_space(&mut *tx, tenant, space).await?;
 	let Some(pod) = TaskPod::objects()
 		.filter(TaskPod::field_layer_id().eq(Some(id)))
 		.filter(TaskPod::field_task_id().eq(Some(task)))
@@ -87,7 +103,7 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 		.pop()
 		.filter(|pod| matches!(pod.state.as_str(), "stopped" | "lost"))
 	else {
-		return Ok(());
+		return Ok(false);
 	};
 	let Some(mut layer) = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(id))
@@ -96,13 +112,39 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.filter(|layer| layer.released_at.is_none() && layer.task_id == task)
+		.filter(|layer| {
+			layer.released_at.is_none()
+				&& layer.discarded_at.is_none()
+				&& layer.unsaved_at.is_none()
+				&& layer.pruned_generation == Some(layer.task_generation)
+				&& layer.task_id == task
+		})
 	else {
-		return Ok(());
+		return Ok(false);
 	};
+	let checkpoints = LayerCheckpoint::objects()
+		.filter(LayerCheckpoint::field_layer_id().eq(id))
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?;
+	let untouched = layer.last_stint_id.is_none() && checkpoints.is_empty();
+	let newest_saved = checkpoints
+		.iter()
+		.max_by_key(|c| (c.ended_at, c.id))
+		.is_some_and(|c| c.state == "saved");
+	if !untouched && !newest_saved {
+		return Ok(false);
+	}
+	if layer.restore_bytes.is_none() {
+		layer.restore_bytes = fold::compute_restore_bytes(store, &mut tx, tenant, &layer)
+			.await
+			.ok()
+			.flatten();
+	}
 	let binding = pinned_placement(&mut *tx, &pod).await?;
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime as _;
-	bound_runner(store, &tenant, binding)
+	bound_runner(store, tenant, binding)
 		.await?
 		.delete(&space.to_string())
 		.await
@@ -116,8 +158,33 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 		.save_with_executor(&mut *tx, &layer)
 		.await
 		.map_err(DbError::from)?;
+	let freed_bytes = pod.storage_bytes.max(0) as u64;
+	let restore_bytes = layer.restore_bytes;
 	tx.commit().await?;
-	Ok(())
+	metrics::counter!(
+		"aidash_task_layer_offloads_total",
+		"tier" => "terminal_saved",
+		"outcome" => "released"
+	)
+	.increment(1);
+	metrics::counter!(
+		"aidash_task_layer_offload_freed_bytes_total",
+		"tier" => "terminal_saved"
+	)
+	.increment(freed_bytes);
+	if let Some(bytes) = restore_bytes {
+		metrics::histogram!("aidash_task_layer_offload_restore_bytes").record(bytes as f64);
+	}
+	tracing::info!(
+		task_id = %task,
+		layer_id = %id,
+		pod_id = %pod.id,
+		scratch_space_id = %space,
+		freed_bytes,
+		?restore_bytes,
+		"Released ended Task Layer volume"
+	);
+	Ok(true)
 }
 
 pub(crate) async fn deliver(store: &Store) -> Result<()> {
@@ -178,13 +245,26 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 	let task: Uuid = row.try_get("task_id")?;
 	let tenant: String = row.try_get("tenant")?;
 	let space: Uuid = row.try_get("scratch_space_id")?;
+	drop(tx);
+	deliver_layer(store, id, task, &tenant, space).await
+}
+
+pub(super) async fn deliver_layer(
+	store: &Store,
+	id: Uuid,
+	task: Uuid,
+	tenant: &str,
+	space: Uuid,
+) -> Result<()> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let mut tx = store.control_pool.begin(&scope).await?;
 	if !inspection::task_info(&mut *tx, task, true)
 		.await?
 		.is_some_and(|(_, s)| s.is_terminal())
 	{
 		return Ok(());
 	}
-	lock_space(&mut *tx, &tenant, space).await?;
+	lock_space(&mut *tx, tenant, space).await?;
 	if let Err(error) = prune(store, &mut tx, id).await {
 		tx.rollback().await?;
 		let mut retry = store.control_pool.begin(&scope).await?;

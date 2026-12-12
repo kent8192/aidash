@@ -28,7 +28,7 @@ use aidash_application::{
 use aidash_domain::{RunMetadata, scratch::ScratchSpace};
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
+	Alias, Condition, Expr, ExprTrait as _, JoinType, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _,
 };
 use serde_json::Value;
@@ -129,6 +129,7 @@ async fn context(
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
 	let mut cluster = None;
+	let mut requested = settings.clone();
 	// The Runner sizes the Pod's requests from this; an existing Pod gets the
 	// current policy even though only a new placement stores the capacity.
 	let effective = crate::apps::identity::repositories::execution_settings::task_pod_capacity(
@@ -154,12 +155,21 @@ async fn context(
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?
 			.is_empty();
+		let mut target = effective.capacity;
 		if !has_pod {
-			cluster = storage::refusal(
-				cluster_free,
-				settings.task_capacity.unwrap_or_default().storage_bytes,
-			);
+			target.storage_bytes =
+				crate::apps::execution::repositories::task_pods::storage::fresh_bytes(
+					store,
+					&mut placement_tx,
+					tenant,
+					space.id,
+					task,
+					target.storage_bytes,
+				)
+				.await?;
+			cluster = storage::refusal(cluster_free, target.storage_bytes);
 		}
+		requested.task_capacity = Some(target);
 		if cluster.is_some() {
 			None
 		} else {
@@ -187,7 +197,7 @@ async fn context(
 			space.id,
 			task,
 			cluster.is_some(),
-			Some(&settings),
+			Some(&requested),
 		)
 		.await?;
 		live_blocked = release.live_blocked;
@@ -195,7 +205,7 @@ async fn context(
 			let free = storage::largest_free_bytes(store).await;
 			cluster = storage::refusal(
 				free,
-				settings.task_capacity.unwrap_or_default().storage_bytes,
+				requested.task_capacity.unwrap_or_default().storage_bytes,
 			);
 		}
 		placement_tx = store
@@ -213,7 +223,7 @@ async fn context(
 			tenant,
 			space.id,
 			task,
-			&settings,
+			&requested,
 			policy,
 			cluster,
 			&live_blocked,
@@ -580,6 +590,15 @@ impl PodOperationRepository for Repository<'_> {
 		let space = scratch::hold_for_use(&mut *tx, &operation.tenant, space_id)
 			.await?
 			.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
+		tx.commit().await?;
+		let defer_for_storage = !operation.run_finished
+			&& !operation.run_cancelled
+			&& !operation.admission_disabled
+			&& (operation.state == "prepared"
+				|| aidash_application::capabilities::pod::is_pre_dispatch_refused(operation));
+		if defer_for_storage {
+			require_writable_storage(self.store, &operation.tenant, task).await?;
+		}
 		let result = context(
 			self.store,
 			&policy,
@@ -590,7 +609,6 @@ impl PodOperationRepository for Repository<'_> {
 			operation.state == "prepared",
 		)
 		.await?;
-		tx.commit().await?;
 		Ok(result)
 	}
 
@@ -741,6 +759,170 @@ impl PodOperationRepository for Repository<'_> {
 	}
 }
 
+/// Return pending hold details when writes to `task`'s Task Layer are on hold.
+pub(crate) async fn storage_write_hold(
+	store: &Store,
+	tenant: &str,
+	task: Uuid,
+) -> NativeResult<Option<aidash_application::CapacityPending>> {
+	let Some(reason) =
+		crate::apps::execution::repositories::task_pods::storage::write_hold(store, tenant, task)
+			.await?
+	else {
+		return Ok(None);
+	};
+	let mut tx = store
+		.control_pool
+		.begin(&TenancyScope::tenant(tenant)?)
+		.await?;
+	let waited_seconds =
+		crate::apps::execution::repositories::task_pods::waits::storage_wait(&mut tx, task)
+			.await?
+			.map(|wait| {
+				(chrono::Utc::now() - wait.since)
+					.to_std()
+					.unwrap_or_default()
+					.as_secs()
+			})
+			.unwrap_or(0);
+	tx.commit().await?;
+	Ok(Some(aidash_application::CapacityPending {
+		reason,
+		waited_seconds,
+	}))
+}
+
+/// Defer new writers when `task`'s Task Layer storage writes are held, while
+/// keeping wait/reason state updated and notifying the Conductor past deadline.
+pub(crate) async fn require_writable_storage(
+	store: &Store,
+	tenant: &str,
+	task: Uuid,
+) -> NativeResult<()> {
+	let Some(pending) = storage_write_hold(store, tenant, task).await? else {
+		return Ok(());
+	};
+	if let Ok(settings) = policy(store)
+		&& pending.waited_seconds >= settings.task_pods.capacity_wait().as_secs()
+	{
+		let space = {
+			let mut tx = store
+				.control_pool
+				.begin(&TenancyScope::tenant(tenant)?)
+				.await?;
+			let space = crate::database::native::query_scalar::<Uuid>(
+				&Query::select()
+					.column("scratch_space_id")
+					.from("execution_task_layers")
+					.and_where(Expr::col("task_id").eq(Expr::value(task)))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?;
+			tx.commit().await?;
+			space.unwrap_or_else(Uuid::nil)
+		};
+		crate::apps::execution::repositories::task_pods::wait_release::notify_unresolvable(
+			store,
+			tenant,
+			space,
+			task,
+			&std::collections::HashSet::new(),
+			true,
+		)
+		.await?;
+	}
+	Err(NativeError::TaskPodCapacityPending(pending))
+}
+
+/// Return whether writes to `run`'s Task Layer are on hold, typed for `aidash_application`.
+pub(crate) async fn run_storage_write_hold(
+	store: &Store,
+	tenant: &str,
+	run: &RunMetadata,
+) -> Result<Option<aidash_application::CapacityPending>> {
+	storage_write_hold(store, tenant, run.task_id)
+		.await
+		.map_err(Into::into)
+}
+
+/// Defer new writers on `task`'s Task Layer when storage writes are held, typed
+/// for `aidash_application`.
+pub(crate) async fn require_app_writable_storage(
+	store: &Store,
+	tenant: &str,
+	task: Uuid,
+) -> Result<()> {
+	require_writable_storage(store, tenant, task)
+		.await
+		.map_err(Into::into)
+}
+
+async fn work_begun(
+	tx: &mut crate::database::native::Transaction,
+	task: Uuid,
+) -> NativeResult<bool> {
+	let has_layer_work = crate::database::native::query(
+		&Query::select()
+			.column("id")
+			.from("execution_task_layers")
+			.and_where(Expr::col("task_id").eq(Expr::value(task)))
+			.cond_where(
+				Condition::any()
+					.add(Expr::col("last_stint_id").is_not_null())
+					.add(Expr::col("retained_version_id").is_not_null())
+					.add(Expr::col("released_at").is_not_null())
+					.add(Expr::col("result_version_id").is_not_null()),
+			)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **tx)
+	.await?
+	.is_some();
+	if has_layer_work {
+		return Ok(true);
+	}
+	let has_command = crate::database::native::query(
+		&Query::select()
+			.column(("core_operations", "id"))
+			.from("core_operations")
+			.join(
+				JoinType::InnerJoin,
+				"task_executions",
+				Expr::col(("task_executions", "id")).equals(("core_operations", "run_id")),
+			)
+			.and_where(Expr::col(("task_executions", "task_id")).eq(Expr::value(task)))
+			.cond_where(
+				Condition::any()
+					.add(Expr::col(("core_operations", "state")).is_in([
+						"running",
+						"completed",
+						"failed",
+						"cancelled",
+						"uncertain",
+					]))
+					.add(
+						Expr::col(("core_operations", "result"))
+							.binary(
+								reinhardt::query::BinOper::PgOperator(
+									reinhardt::query::types::PgBinOper::JsonGetByIndex,
+								),
+								Expr::value("runner_acknowledged"),
+							)
+							.eq(Expr::value(serde_json::json!(true))),
+					),
+			)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **tx)
+	.await?
+	.is_some();
+	Ok(has_command)
+}
+
 /// Record why `task` waits for room for its Task Pod and say so; once it has
 /// waited longer than the Deployment allows, end the tool call instead
 /// (#1384 decisions 10 and 11). The Run goes on, and a later call waits
@@ -801,6 +983,19 @@ pub(crate) async fn capacity_wait_with_live(
 		.unwrap_or_default();
 	let limit = policy.task_pods.capacity_wait();
 	if waited >= limit {
+		let keep_alive =
+			waits::storage_wait(tx, task).await?.is_some() || work_begun(tx, task).await?;
+		if keep_alive {
+			// Initial placement returns Queue items on deadline, but once work
+			// has begun (or storage is held) keep the Task, conversation, and
+			// Layer intact without returning to the Work Queue.
+			return Ok(NativeError::TaskPodCapacityPending(
+				aidash_application::CapacityPending {
+					reason: wait.reason,
+					waited_seconds: waited.as_secs(),
+				},
+			));
+		}
 		// Only a placed Task can be stuck provisioning. A cluster storage
 		// refusal happens before placement and does not take the Space lock.
 		if kind == WaitKind::Budget {

@@ -683,16 +683,19 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 			.await
 			.is_err()
 	);
-	expand(&mut *tx, "acme", space, second_task, 21 << 30, 41 << 30)
-		.await
-		.unwrap();
+	// Space capacity cannot override a Layer's own 20 GiB ceiling.
+	assert!(matches!(
+		expand(&mut *tx, "acme", space, second_task, 21 << 30, 41 << 30).await,
+		Err(Error::Invalid(_))
+	));
+
 	assert_eq!(
 		existing(&mut *tx, space, second_task)
 			.await
 			.unwrap()
 			.capacity
 			.storage_bytes,
-		21 << 30
+		20 << 30
 	);
 	tx.commit().await.unwrap();
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
@@ -1018,6 +1021,7 @@ async fn hand_over_clears_completed_participant_result_before_reopening(
 	);
 }
 
+mod adaptive_storage;
 mod final_completion;
 mod retry;
 mod unsaved_layers;
@@ -1573,6 +1577,168 @@ async fn capacity_wait_with_live_preserves_evicted_and_retires_queue_item(
 			.await
 			.unwrap()
 			.is_some()
+	);
+	tx.rollback().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn storage_wait_holds_work_queue_and_started_work_keeps_layer_past_deadline(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::execution::repositories::{
+		operations::pods::capacity_wait, work_queue_signals,
+	};
+	let db = database.await;
+	db.tenant("acme").await;
+	let mut store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://storage-wait").unwrap(),
+	)
+	.await
+	.unwrap();
+	let blobs = tempfile::tempdir().unwrap();
+	store.capabilities = store
+		.capabilities
+		.clone()
+		.with_blob_store(std::sync::Arc::new(
+			aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+		));
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let thread = store
+		.create_thread(&scope, "alice", "Storage Hold Queue Test")
+		.await
+		.unwrap();
+	let space = thread.scratch_space_id;
+	let holder = final_completion::running(&store, &scope, thread.id, None).await;
+	let worker = final_completion::running(&store, &scope, thread.id, None).await;
+	let settings = ExecutionPodSettings {
+		fallback_images: Vec::new(),
+		command_slots: 8,
+		scratch_space_id: space.to_string(),
+		image: format!("host/image@sha256:{}", "a".repeat(64)),
+		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
+		task_reservation: Default::default(),
+		memory_bytes: 2 << 30,
+		capacity_bytes: 20 << 30,
+		docker_enabled: false,
+		tenant_id: Some("acme".into()),
+	};
+
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	work_queue_signals::mark_work_queue_item(&mut tx, "acme", worker.id)
+		.await
+		.unwrap();
+	let _holder_pod = place(&store, &mut tx, "acme", space, holder.id, &settings)
+		.await
+		.unwrap()
+		.unwrap();
+	// Seed worker's Layer before placing and mark work as begun.
+	crate::database::native::query(
+		&Query::insert()
+			.into_table("execution_task_layers")
+			.columns([
+				"id",
+				"tenant",
+				"scratch_space_id",
+				"task_id",
+				"task_generation",
+				"base_version_id",
+				"last_stint_id",
+				"storage_bytes",
+				"last_active_at",
+			])
+			.values_panic([
+				Expr::value(Uuid::new_v4()),
+				Expr::value("acme"),
+				Expr::value(space),
+				Expr::value(worker.id),
+				Expr::value(1_i64),
+				Expr::value(Uuid::new_v4()),
+				Expr::value(Uuid::new_v4()),
+				Expr::value(0_i64),
+				Expr::value(Utc::now()),
+			])
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+
+	let mut policy = crate::config::ScratchOperatorPolicy::default();
+	policy.task_pods.capacity_wait_minutes = Some(1);
+	let wait = waits::record_storage(&mut tx, "acme", worker.id, "node storage pressure")
+		.await
+		.unwrap();
+	assert_eq!(wait.reason, "node storage pressure");
+	assert!(
+		!waits::blocks_placement(&mut tx, worker.id, true)
+			.await
+			.unwrap()
+	);
+
+	let now = Utc::now();
+	let held = work_queue_signals::queue_signals(
+		&mut tx,
+		"acme",
+		&[worker.id],
+		now - chrono::Duration::minutes(1),
+		now,
+	)
+	.await
+	.unwrap();
+	assert!(
+		held.capacity_waiting,
+		"storage wait must hold Work Queue dispatch"
+	);
+
+	// Even past the placement deadline, a Task that has begun work stays alive.
+	crate::database::native::query(
+		&Query::update()
+			.table("execution_task_capacity_waits")
+			.value("since", Utc::now() - chrono::Duration::minutes(2))
+			.and_where(Expr::col("task_id").eq(Expr::value(worker.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let still_waiting = capacity_wait(&mut tx, "acme", space, worker.id, &settings, &policy, None)
+		.await
+		.unwrap();
+	assert!(matches!(
+		still_waiting,
+		Error::TaskPodCapacityPending(ref pending) if pending.reason == "node storage pressure"
+	));
+	assert!(
+		waits::returned_reason(&mut tx, worker.id)
+			.await
+			.unwrap()
+			.is_none(),
+		"started work must never return to the Work Queue"
+	);
+
+	waits::clear_storage(&mut tx, worker.id).await.unwrap();
+	assert!(
+		waits::storage_wait(&mut tx, worker.id)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	let resumed = work_queue_signals::queue_signals(
+		&mut tx,
+		"acme",
+		&[worker.id],
+		now - chrono::Duration::minutes(1),
+		now,
+	)
+	.await
+	.unwrap();
+	assert!(
+		!resumed.capacity_waiting,
+		"clearing storage wait must resume Work Queue dispatch"
 	);
 	tx.rollback().await.unwrap();
 }

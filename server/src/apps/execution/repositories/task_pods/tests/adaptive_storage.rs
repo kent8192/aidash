@@ -1,0 +1,160 @@
+use super::*;
+use aidash_application::ports::capabilities::runner::RunnerTransport;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct Runner {
+	layers: Mutex<Vec<Value>>,
+	requests: Mutex<Vec<Value>>,
+}
+
+#[async_trait::async_trait]
+impl RunnerTransport for Runner {
+	async fn request(
+		&self,
+		method: &str,
+		path: &str,
+		body: Option<&Value>,
+	) -> aidash_application::Result<Value> {
+		match (method, path) {
+			("GET", "/v2/storage-capacity") => Ok(json!({
+				"adaptive":true,"unit_bytes":1_u64<<30,"minimum_bytes":1_u64<<30,
+				"largest_free_bytes":4_u64<<30,"layers":self.layers.lock().unwrap().clone(),
+			})),
+			("POST", "/v3/task-pods/expand") => {
+				self.requests.lock().unwrap().push(body.unwrap().clone());
+				// Lost response after the durable reservation.
+				Err(aidash_application::Error::Conflict(
+					"Runner disconnected".into(),
+				))
+			}
+			_ => panic!("unexpected Runner call {method} {path}"),
+		}
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	db.tenant("acme").await;
+	let mut store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://layer-storage").unwrap(),
+	)
+	.await
+	.unwrap();
+	let root = tempfile::tempdir().unwrap();
+	store.capabilities = store.capabilities.clone().with_blob_store(Arc::new(
+		aidash_integrations::blob_store::LocalBlobStore::new(root.path()).unwrap(),
+	));
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let thread = store
+		.create_thread(&scope, "alice", "Adaptive storage")
+		.await
+		.unwrap();
+	let task = final_completion::running(&store, &scope, thread.id, None).await;
+	let space = thread.scratch_space_id;
+	let image = format!("host/image@sha256:{}", "a".repeat(64));
+	Arc::make_mut(&mut store.capabilities.0).runner=Some(serde_json::from_value(json!({
+        "image":image,"endpoint":format!("https://{}.invalid",space),"namespace":"sandbox","runtime_class":"gvisor"
+    })).unwrap());
+	let settings = ExecutionPodSettings {
+		fallback_images: Vec::new(),
+		command_slots: 8,
+		scratch_space_id: space.to_string(),
+		image,
+		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
+		task_reservation: Default::default(),
+		memory_bytes: 2 << 30,
+		capacity_bytes: 4 << 30,
+		docker_enabled: false,
+		tenant_id: Some("acme".into()),
+	};
+	let runner = Runner::default();
+	let policy = crate::config::ScratchOperatorPolicy::default();
+	let poll = async || {
+		storage::reconcile::poll(&store, &runner, &policy)
+			.await
+			.unwrap()
+	};
+	poll().await;
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let placed = place(&store, &mut tx, "acme", space, task.id, &settings)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(placed.capacity.storage_bytes, 2 << 30);
+	tx.commit().await.unwrap();
+	let get = async || {
+		let mut tx = store.control_pool.begin(&scope).await.unwrap();
+		let layer = TaskLayer::objects()
+			.filter(TaskLayer::field_id().eq(placed.layer_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		let binding = existing(&mut *tx, space, task.id).await.unwrap();
+		assert_eq!(binding.fence, placed.fence);
+		assert_eq!(binding.capacity.storage_bytes, layer.storage_bytes as u64);
+		tx.commit().await.unwrap();
+		layer
+	};
+	let now = Utc::now().timestamp();
+	let report = |age: i64, requested: u64, provisioned: u64, capacity: u64| {
+		*runner.layers.lock().unwrap() = vec![json!({
+			"pod_id":placed.fence.pod_id,"generation":placed.fence.pod_generation,
+			"layer_id":placed.layer_id,"claim_uid":"same-claim","pool_id":"same-pool",
+			"free_bytes":4_u64<<30,"observed_at":now-age,"capacity_bytes":capacity<<20,
+			"used_bytes":1500_u64<<20,"available_bytes":(capacity-1520)<<20,
+			"requested_bytes":requested<<30,"provisioned_bytes":provisioned<<30,
+		})]
+	};
+	assert_eq!(get().await.storage_ceiling_bytes, Some(20 << 30));
+	report(28, 2, 2, 1950);
+	poll().await;
+	assert_eq!(get().await.pending_bytes, Some(1 << 30));
+	assert!(
+		storage::write_hold(&store, "acme", task.id)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	report(20, 3, 3, 1950);
+	poll().await;
+	assert_eq!(get().await.pending_bytes, Some(1 << 30));
+	report(10, 3, 3, 2950);
+	poll().await;
+	assert!(get().await.pending_bytes.is_none());
+	assert!(
+		storage::write_hold(&store, "acme", task.id)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	poll().await; // A duplicate is not a second reading.
+	assert!(
+		storage::write_hold(&store, "acme", task.id)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	report(0, 3, 3, 2950);
+	poll().await;
+	assert!(
+		storage::write_hold(&store, "acme", task.id)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert_eq!(get().await.storage_bytes, 3 << 30);
+	let calls = runner.requests.lock().unwrap();
+	assert_eq!(calls.len(), 1);
+	assert_eq!(calls[0]["target_bytes"], 3_u64 << 30);
+}

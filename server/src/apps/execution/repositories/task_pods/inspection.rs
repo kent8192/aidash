@@ -11,6 +11,11 @@ pub(crate) struct LayerUsage {
 	pub task_id: Uuid,
 	/// Allocated PVC bytes, absent if the measurement could not be obtained.
 	pub used_bytes: Option<u64>,
+	/// The full Space charge, including an outstanding growth reservation.
+	pub allocated_bytes: u64,
+	pub storage_ceiling_bytes: Option<u64>,
+	pub storage_notice: Option<String>,
+	pub offloaded: bool,
 	pub may_clear: bool,
 	/// The ended Task's checkpoint could not be saved, so its volume is kept
 	/// until a person discards it (#1402).
@@ -67,6 +72,7 @@ pub(crate) async fn list(
 		.map(|(binding, layer, may_clear, may_discard)| async move {
 			let task_id = layer.task_id;
 			let retained = layer.retained_bytes.unwrap_or_default() as u64;
+			let allocated_bytes = binding.as_ref().map_or(0, |b| b.capacity.storage_bytes);
 			let used_bytes = match binding {
 				Some(binding) => bound_runner(store, &layer.tenant, binding)
 					.await?
@@ -80,6 +86,12 @@ pub(crate) async fn list(
 				layer_id: layer.id,
 				task_id,
 				used_bytes,
+				allocated_bytes,
+				storage_ceiling_bytes: layer.storage_ceiling_bytes.map(|n| n as u64),
+				storage_notice: storage::notice(&layer)?,
+				offloaded: layer.released_at.is_some()
+					&& layer.restore_bytes.is_some()
+					&& layer.discarded_at.is_none(),
 				may_clear,
 				unsaved: layer.unsaved_at.is_some(),
 				may_discard,
@@ -227,6 +239,23 @@ pub(crate) struct SystemChange {
 	pub removed: bool,
 }
 
+fn is_system_change_path(p: &str) -> bool {
+	![
+		"work",
+		"scratch",
+		"proc",
+		"sys",
+		"dev",
+		"run",
+		"tmp",
+		".aidash-helpers",
+		"var/lib/docker",
+		"var/cache/aidash-packages",
+	]
+	.iter()
+	.any(|root| p == *root || p.strip_prefix(root).is_some_and(|v| v.starts_with('/')))
+}
+
 pub(crate) async fn system_changes(
 	store: &Store,
 	access: &mut Access,
@@ -234,16 +263,51 @@ pub(crate) async fn system_changes(
 	task: Uuid,
 ) -> Result<Vec<SystemChange>> {
 	let binding = match existing(&mut **access.tx, space, task).await {
-		Err(Error::NotFound(_))
-			if !TaskLayer::objects()
+		Err(Error::NotFound(_)) => {
+			if let Some(layer) = TaskLayer::objects()
 				.filter(TaskLayer::field_scratch_space_id().eq(space))
 				.filter(TaskLayer::field_task_id().eq(task))
 				.all_with_executor(&mut **access.tx)
 				.await
 				.map_err(DbError::from)?
-				.is_empty() =>
-		{
-			return Ok(Vec::new());
+				.pop()
+			{
+				if layer.discarded_at.is_none()
+					&& let Some(inherited_id) = layer.inherited_version_id
+				{
+					let tx = access.tx.native_mut();
+					let inherited = stint::version(tx, inherited_id).await?;
+					let manifest = fold::load_base(
+						store,
+						&layer.tenant,
+						&inherited.digest,
+						inherited.manifest_bytes as u64,
+					)
+					.await?;
+					if let Some(layout_digest) = manifest.get("layout.json") {
+						let layout: std::collections::BTreeMap<String, serde_json::Value> =
+							serde_json::from_slice(
+								&fold::blob(
+									store,
+									&layer.tenant,
+									*layout_digest,
+									aidash_domain::scratch::fold::MAX_BYTES,
+								)
+								.await?,
+							)?;
+						return Ok(layout
+							.into_iter()
+							.filter(|(p, _)| is_system_change_path(p))
+							.map(|(path, item)| SystemChange {
+								path: format!("/{path}"),
+								removed: item["kind"].as_str() == Some("deleted"),
+							})
+							.collect());
+					}
+				}
+				return Ok(Vec::new());
+			}
+			return Err(Error::NotFound("Task Pod".into()));
 		}
 		result => result?,
 	};
@@ -258,22 +322,7 @@ pub(crate) async fn system_changes(
 	release?;
 	Ok(entries
 		.into_iter()
-		.filter(|(p, _)| {
-			![
-				"work",
-				"scratch",
-				"proc",
-				"sys",
-				"dev",
-				"run",
-				"tmp",
-				".aidash-helpers",
-				"var/lib/docker",
-				"var/cache/aidash-packages",
-			]
-			.iter()
-			.any(|root| p == root || p.strip_prefix(root).is_some_and(|v| v.starts_with('/')))
-		})
+		.filter(|(p, _)| is_system_change_path(p))
 		.map(|(path, entry)| SystemChange {
 			path: format!("/{path}"),
 			removed: matches!(entry, super::snapshot::Entry::Deleted),

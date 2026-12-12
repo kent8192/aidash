@@ -176,6 +176,10 @@ impl<'a> Executor<'a> {
 				store.invocation_not_delivered(run, token, key).await?;
 				Err(Error::Port(source))
 			}
+			Err(error @ Error::TaskPodCapacityPending(_)) => {
+				store.invocation_not_delivered(run, token, key).await?;
+				Err(error)
+			}
 			Err(error) if error.answer_may_be_lost() => {
 				store.invocation_answer_lost(run, token, key).await?;
 				Err(error)

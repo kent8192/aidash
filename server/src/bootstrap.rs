@@ -164,6 +164,11 @@ async fn initialize_as(
 				&config.scratch_policy.task_pods,
 			)
 			.await?;
+			crate::apps::execution::repositories::task_pods::storage::pin_existing(
+				&mut *tx,
+				&config.scratch_policy.task_pods,
+			)
+			.await?;
 			tx.commit().await?;
 			store
 		}
@@ -781,6 +786,27 @@ impl RuntimeTasks {
 				)
 				.await
 			});
+			let store = recovery_runtime.store.clone();
+			tasks.spawn_service(
+				"Task Layer storage",
+				runtime_task(watched_loop::run(
+					"task-layer-storage",
+					Duration::from_secs(10),
+					move |_| {
+						let store = store.clone();
+						async move {
+							if let Err(error) =
+								crate::apps::execution::repositories::task_pods::storage::tick(
+									&store,
+								)
+								.await
+							{
+								tracing::warn!(%error,"Task Layer storage reconciliation failed");
+							}
+						}
+					},
+				)),
+			);
 			let store = recovery_runtime.store.clone();
 			tasks.spawn_service(
 				"Task Pod warm pool",
