@@ -156,6 +156,37 @@ pub(crate) async fn insert_definition(
 	Ok(inserted)
 }
 
+/// Overwrites a system declaration's stored bytes with the running build's.
+/// Only startup seeding calls this (ADR 0202); Tenant registration never does.
+pub(crate) async fn replace_definition(
+	tx: &mut dyn TransactionExecutor,
+	entry: &Entry,
+) -> Result<()> {
+	let (sql, values) = Query::update()
+		.table(Alias::new(Definition::table_name()))
+		.value(Alias::new("kind"), Expr::value(&entry.kind))
+		.value(
+			Alias::new("metadata"),
+			Expr::value(serde_json::to_value(entry)?),
+		)
+		.and_where(Expr::col("tenant").eq(Expr::cust(SCOPE_TENANT)))
+		.and_where(Expr::col("id").eq(Expr::value(&entry.id)))
+		.and_where(Expr::col("version").eq(Expr::value(&entry.version)))
+		.build(PostgresQueryBuilder);
+	if tx
+		.execute(&sql, convert_values(values))
+		.await?
+		.rows_affected
+		!= 1
+	{
+		return Err(Error::NotFound(format!(
+			"entity {}@{}",
+			entry.id, entry.version
+		)));
+	}
+	Ok(())
+}
+
 pub(crate) async fn documents(
 	tx: &mut dyn TransactionExecutor,
 	entry: &Entry,

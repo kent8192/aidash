@@ -709,7 +709,8 @@ impl QualifiedRef {
 				| "agent_discover" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "skill_read" | "work_handoff" | "topology_apply" | "task_plan_apply" => "1.1.0",
+				| "skill_read" | "work_handoff" | "topology_check" | "topology_apply"
+				| "task_plan_apply" => "1.1.0",
 				"goal_propose" => "1.2.0",
 				_ => "1.0.0",
 			}
