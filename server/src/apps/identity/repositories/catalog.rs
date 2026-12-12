@@ -22,20 +22,17 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 	if aidash_application::registry::system::builtin_reference(reference) {
 		return system_document(access, reference).await.map(Some);
 	}
-	if (reference.id.starts_with("aidash.") || reference.id.starts_with("provider.openrouter."))
-		&& let Some(expected) =
-			crate::bootstrap::pinned_system_declarations(&access.node_id, reference)?
-				.into_iter()
-				.next()
-	{
-		if aidash_application::registry::system::is_preinstalled(&expected) {
+	let declared =
+		crate::bootstrap::system_declaration(&access.node_id, &reference.id, &reference.version)?;
+	if let Some(expected) = &declared {
+		if aidash_application::registry::system::is_preinstalled(expected) {
 			let settings =
 				super::execution_settings::get(&mut **access.tx, &access.identity.tenant).await?;
 			if settings.disabled_preinstalled_tools.contains(&reference.id) {
 				return Ok(None);
 			}
 		}
-		if aidash_application::registry::system::can_admit_without_catalog_approval(&expected) {
+		if aidash_application::registry::system::can_admit_without_catalog_approval(expected) {
 			return system_document(access, reference).await.map(Some);
 		}
 	}
@@ -177,6 +174,11 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 		.scalar_optional(&mut **access.tx)
 		.await?;
 
+	if document.is_some()
+		&& let Some(entry) = declared
+	{
+		return Ok(Some(serde_json::to_value(entry)?));
+	}
 	Ok(document)
 }
 async fn documents(access: &mut Access) -> Result<Vec<Value>> {
@@ -292,6 +294,15 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 		.scalar_all(&mut **access.tx)
 		.await?;
 
+	// The join proves the approved version exists, including historical
+	// versions that the current build no longer lists by default.
+	for document in &mut documents {
+		if let (Some(id), Some(version)) = (document["id"].as_str(), document["version"].as_str())
+			&& let Some(entry) = crate::bootstrap::system_declaration(&access.node_id, id, version)?
+		{
+			*document = serde_json::to_value(entry)?;
+		}
+	}
 	let validation = crate::bootstrap::registry_validation();
 	let mut declared =
 		aidash_application::registry::system::declarations(&validation, &access.node_id)?;
@@ -308,11 +319,10 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 			id: entry.id,
 			version: entry.version,
 		};
-		let document = system_document(access, &reference).await?;
 		if !documents.iter().any(|existing| {
-			existing["id"] == document["id"] && existing["version"] == document["version"]
+			existing["id"] == reference.id && existing["version"] == reference.version
 		}) {
-			documents.push(document);
+			documents.push(system_document(access, &reference).await?);
 		}
 	}
 	let disabled = super::execution_settings::get(&mut **access.tx, &access.identity.tenant)
@@ -326,7 +336,7 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 	Ok(documents)
 }
 
-/// Reserved spelling alone is insufficient: persisted bytes must match Node composition.
+/// A reserved name needs a declaration from this build and a registered row.
 async fn system_document(access: &mut Access, reference: &EntityRef) -> Result<Value> {
 	if let Some(definition) = aidash_domain::registry::bindings::memory_defaults::definition(
 		&reference.id,
@@ -334,25 +344,18 @@ async fn system_document(access: &mut Access, reference: &EntityRef) -> Result<V
 	)? {
 		return Ok(serde_json::to_value(definition)?);
 	}
-	let expected = crate::bootstrap::pinned_system_declarations(&access.node_id, reference)?;
-	if expected.is_empty() {
-		return Err(crate::Error::Forbidden);
-	}
-	let entry: Entry = if let Some(entry) = access.state_definition(reference) {
-		entry?
+	let entry =
+		crate::bootstrap::system_declaration(&access.node_id, &reference.id, &reference.version)?
+			.ok_or(crate::Error::Forbidden)?;
+	if let Some(stored) = access.state_definition(reference) {
+		stored?;
 	} else {
-		let stored = crate::apps::registry::models::transaction_records::definition(
+		crate::apps::registry::models::transaction_records::definition(
 			&mut **access.tx,
 			&reference.id,
 			&reference.version,
 		)
 		.await?;
-		serde_json::from_value(stored.metadata.0)?
-	};
-	if !expected.contains(&entry) {
-		return Err(crate::Error::Conflict(
-			"system declaration bytes differ from admitted Node composition".into(),
-		));
 	}
 	Ok(serde_json::to_value(entry)?)
 }
