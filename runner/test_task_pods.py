@@ -552,6 +552,14 @@ class TaskPodTests(TestCase):
         def capture(**extra):
             return manager.request(b['task_id'], '/v2/layer/checkpoint', dict(request, **extra), checkpoint)
 
+        from execution_pod import ExecutionPodError
+        with patch.object(controller, '_get', return_value=None):
+            with self.assertRaises(ExecutionPodError) as missing:
+                capture()
+            self.assertEqual(missing.exception.code, 'layer_gone')
+            with self.assertRaisesRegex(ValueError, 'volume unavailable'):
+                capture(snapshot=True)
+
         with self.assertRaisesRegex(ValueError, 'volume unavailable'):
             capture(snapshot=True)
         claim['status']['phase'] = 'Lost'

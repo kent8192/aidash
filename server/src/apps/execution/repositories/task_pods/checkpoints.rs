@@ -1,6 +1,9 @@
 //! Deliver durable Stint-end events, including pauses initiated outside the harness.
 use super::*;
 use crate::apps::execution::models::task_pods::LayerCheckpoint;
+use aidash_application::ports::capabilities::execution_pod::{
+	ExecutionPodError, ExecutionPodErrorCode,
+};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::capabilities::Digest;
 use reinhardt::query::{
@@ -116,55 +119,71 @@ async fn deliver_event(
 	} else if !same_generation && pod.state != "stopped" {
 		event.state = "lost".into();
 	} else {
-		let meta = runner.checkpoint(&binding, id).await.map_err(external)?;
-		if meta["local"] == false {
-			event.state = "network".into();
-		} else {
-			let bytes = meta["bytes"]
-				.as_u64()
-				.ok_or_else(|| Error::Invalid("missing archive size".into()))?;
-			let digest: Digest = meta["digest"]
-				.as_str()
-				.and_then(|s| s.parse().ok())
-				.ok_or_else(|| Error::Invalid("invalid archive digest".into()))?;
-			let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
-			let mut sha = Sha256::new();
-			let mut offset = 0;
-			while offset < bytes {
-				let chunk = runner
-					.checkpoint_chunk(&binding, id, offset)
-					.await
-					.map_err(external)?;
-				if chunk.is_empty() || chunk.len() as u64 > bytes - offset {
-					return Err(Error::Invalid("truncated Task Layer archive".into()));
+		match runner.checkpoint(&binding, id).await {
+			// A stopped Pod can have earlier Stints waiting on this same Layer.
+			// Leave the final absence check and reservation release to prune.
+			Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::LayerGone,
+				..
+			}) if matches!(pod.state.as_str(), "stopped" | "lost")
+				&& pod.task_id == Some(layer.task_id)
+				&& pod.layer_id == Some(layer.id)
+				&& super::inspection::task_info(&mut **tx, layer.task_id, false)
+					.await?
+					.is_some_and(|(_, status)| status.is_terminal()) =>
+			{
+				event.state = "lost".into();
+			}
+			Err(error) => return Err(external(error)),
+			Ok(meta) if meta["local"] == false => event.state = "network".into(),
+			Ok(meta) => {
+				let bytes = meta["bytes"]
+					.as_u64()
+					.ok_or_else(|| Error::Invalid("missing archive size".into()))?;
+				let digest: Digest = meta["digest"]
+					.as_str()
+					.and_then(|s| s.parse().ok())
+					.ok_or_else(|| Error::Invalid("invalid archive digest".into()))?;
+				let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
+				let mut sha = Sha256::new();
+				let mut offset = 0;
+				while offset < bytes {
+					let chunk = runner
+						.checkpoint_chunk(&binding, id, offset)
+						.await
+						.map_err(external)?;
+					if chunk.is_empty() || chunk.len() as u64 > bytes - offset {
+						return Err(Error::Invalid("truncated Task Layer archive".into()));
+					}
+					offset += chunk.len() as u64;
+					sha.update(&chunk);
+					file.write_all(&chunk).await?;
 				}
-				offset += chunk.len() as u64;
-				sha.update(&chunk);
-				file.write_all(&chunk).await?;
-			}
-			if Digest::from_bytes(sha.finalize().into()) != digest {
-				return Err(Error::Invalid("Task Layer checksum mismatch".into()));
-			}
-			file.rewind().await?;
-			bases::store_content(store, tx, &event.tenant, digest, bytes, Box::pin(file)).await?;
-			// Reload under lock so a concurrent lease loss cannot restore an old generation.
-			layer = TaskLayer::objects()
-				.filter(TaskLayer::field_id().eq(event.layer_id))
-				.select_for_update()
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(DbError::from)?
-				.pop()
-				.ok_or(Error::Forbidden)?;
-			if layer.task_generation == captured_generation {
-				layer.stint_delta = Some(digest.to_string());
-				TaskLayer::objects()
-					.save_with_executor(&mut **tx, &layer)
+				if Digest::from_bytes(sha.finalize().into()) != digest {
+					return Err(Error::Invalid("Task Layer checksum mismatch".into()));
+				}
+				file.rewind().await?;
+				bases::store_content(store, tx, &event.tenant, digest, bytes, Box::pin(file))
+					.await?;
+				// Reload under lock so a concurrent lease loss cannot restore an old generation.
+				layer = TaskLayer::objects()
+					.filter(TaskLayer::field_id().eq(event.layer_id))
+					.select_for_update()
+					.all_with_executor(&mut **tx)
 					.await
-					.map_err(DbError::from)?;
+					.map_err(DbError::from)?
+					.pop()
+					.ok_or(Error::Forbidden)?;
+				if layer.task_generation == captured_generation {
+					layer.stint_delta = Some(digest.to_string());
+					TaskLayer::objects()
+						.save_with_executor(&mut **tx, &layer)
+						.await
+						.map_err(DbError::from)?;
+				}
+				event.state = "uploaded".into();
+				event.digest = Some(digest.to_string());
 			}
-			event.state = "uploaded".into();
-			event.digest = Some(digest.to_string());
 		}
 	}
 	LayerCheckpoint::objects()

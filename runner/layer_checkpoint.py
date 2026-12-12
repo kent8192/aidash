@@ -477,6 +477,9 @@ def checkpoint(controller, route, request):
     if marker.is_file() and data.is_file():
         return json.loads(marker.read_bytes())
     claim = controller._get('pvc', controller.config['claim_name'])
+    if claim is None and request.get('snapshot') is not True:
+        from execution_pod import ExecutionPodError
+        raise ExecutionPodError('layer_gone', 'Task Layer volume no longer exists')
     if not claim or not claim.get('spec', {}).get('volumeName'):
         if claim and request.get('snapshot') is not True and never_bound(backend, claim):
             # Leave WaitForFirstConsumer intact for the next Pod to bind.
