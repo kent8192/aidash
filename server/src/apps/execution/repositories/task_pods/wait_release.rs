@@ -256,36 +256,53 @@ async fn can_fit_in_space(
 	let existing = pods.iter().find(|p| p.task_id == Some(waiting_task));
 	let size = settings.task_capacity.unwrap_or_default();
 	let has_existing_layer = existing.is_some()
-		|| !TaskLayer::objects()
+		|| TaskLayer::objects()
 			.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
 			.filter(TaskLayer::field_task_id().eq(waiting_task))
 			.limit(1)
 			.all_with_executor(&mut *tx)
 			.await
 			.map_err(DbError::from)?
-			.is_empty();
+			.into_iter()
+			.any(|l| l.discarded_at.is_none() && l.scratch_space_id == space);
 	let pooled = if existing.is_none() && !has_existing_layer {
 		pods.iter().find(|p| {
 			p.state == "pooled"
 				&& p.task_id.is_none()
 				&& p.image == settings.image
 				&& recorded_capacity(p) == size
+				&& recorded_reservation(p) == Some(settings.task_reservation)
 				&& p.lease_expires_at.is_some_and(|d| d > now)
 		})
 	} else {
 		None
 	};
+	let start = settings
+		.task_reservation
+		.within(existing.map_or(size, recorded_capacity));
+	let first = PodCapacity {
+		cpu_millis: start.start_cpu_millis,
+		memory_bytes: start.start_memory_bytes,
+		storage_bytes: existing.map_or(size.storage_bytes, |p| p.storage_bytes as u64),
+	};
+	let used = occupied(&pods, now);
 	let budget = settings.capacity();
 	let fits = if let Some(p) = existing {
-		if matches!(p.state.as_str(), "lost" | "stopped") {
-			let mut required = recorded_capacity(p);
-			required.storage_bytes = 0;
-			budget.can_place(occupied(&pods), required)
+		if p.state == "lost" && occupies(p, now) {
+			false
+		} else if matches!(p.state.as_str(), "lost" | "stopped") {
+			budget.can_place(
+				used,
+				PodCapacity {
+					storage_bytes: 0,
+					..first
+				},
+			)
 		} else {
 			true
 		}
 	} else {
-		pooled.is_some() || budget.can_place(occupied(&pods), size)
+		pooled.is_some() || budget.can_place(used, first)
 	};
 	tx.commit().await?;
 	Ok(fits)
@@ -709,6 +726,7 @@ pub(crate) async fn notify_unresolvable(
 				.columns(["since", "reason"])
 				.from("execution_task_capacity_waits")
 				.and_where(Expr::col("task_id").eq(Expr::value(waiting_task)))
+				.and_where(Expr::col("kind").is_not_in(["returned", "backoff"]))
 				.to_string(PostgresQueryBuilder),
 		)
 		.fetch_optional(&mut *tx)
@@ -901,6 +919,10 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 				"threads",
 				Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
 			)
+			.and_where(
+				Expr::col(("execution_task_capacity_waits", "kind"))
+					.is_not_in(["returned", "backoff"]),
+			)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_all(&mut *tx)
@@ -944,6 +966,7 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 						"Pod admission pending in cluster (waiting for node or volume capacity)."
 							.into(),
 					),
+					waits::WaitKind::Cluster,
 					&outcome.live_blocked,
 				)
 				.await;

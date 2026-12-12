@@ -447,6 +447,10 @@ impl QueueItemStatus {
 	}
 }
 
+fn is_zero(value: &u32) -> bool {
+	*value == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct QueuePass {
 	pub choice: Option<super::team::LoopChoice>,
@@ -470,6 +474,12 @@ pub struct QueueItemRecord {
 	#[serde(default)]
 	pub awaiting_correction: bool,
 	pub attempts: u32,
+	/// How many times the item went back to Pending because its Task waited out
+	/// Pod capacity (#1503 decision 11). Kept apart from `attempts` so a
+	/// capacity return is neither a retry nor a circuit-breaker failure, and so
+	/// the next dispatch still gets a fresh Task.
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub capacity_returns: u32,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub child_task_id: Option<uuid::Uuid>,
 	/// Only this attempt may decide the route of its completed wave.
@@ -680,6 +690,7 @@ impl WorkQueueState {
 					status: QueueItemStatus::Pending,
 					awaiting_correction: false,
 					attempts: 0,
+					capacity_returns: 0,
 					child_task_id: None,
 					pass: None,
 					source_task_id: None,
@@ -823,21 +834,42 @@ impl WorkQueueState {
 		}
 	}
 
+	/// An item whose Task waited out Pod capacity returns to Pending as
+	/// "capacity" (#1503 decision 11). The capacity return is not a retry and
+	/// never reaches the circuit breaker: the item unbinds the child Task that
+	/// waited and the next dispatch works on a fresh one.
+	pub fn record_capacity_return(&mut self, item_id: &str) {
+		if self.stopped {
+			return;
+		}
+		if let Some(item) = self.items.get_mut(item_id)
+			&& !item.status.is_terminal()
+		{
+			item.status = QueueItemStatus::Pending;
+			item.error = Some("capacity".into());
+			item.child_task_id = None;
+			item.pass = None;
+			item.attempts = item.attempts.saturating_sub(1);
+			item.capacity_returns = item.capacity_returns.saturating_add(1);
+		}
+	}
+
 	/// Record a logical item failure (e.g., corrupt file or unmet Goal). Does not halt siblings
-	/// unless the initial consecutive-failure circuit breaker trips.
-	pub fn record_logical_failure(&mut self, item_id: &str, error: String) -> bool {
+	/// unless the initial consecutive-failure circuit breaker trips. Returns the
+	/// IDs newly cancelled by this failure, which have no Task left to settle them.
+	pub fn record_logical_failure(&mut self, item_id: &str, error: String) -> Vec<String> {
 		match self.items.get_mut(item_id) {
 			Some(item) if !item.status.is_terminal() => {
 				item.status = QueueItemStatus::Failed;
 				item.error = Some(error.clone());
 			}
-			_ => return self.circuit_breaker.tripped,
+			_ => return Vec::new(),
 		}
-		let tripped = self.circuit_breaker.on_logical_failure(&error);
-		if tripped {
-			self.cancel_pending("Circuit breaker tripped.");
+		if self.circuit_breaker.on_logical_failure(&error) {
+			self.cancel_pending("Circuit breaker tripped.")
+		} else {
+			Vec::new()
 		}
-		tripped
 	}
 
 	/// Record a Fold path conflict on one item without halting siblings.
@@ -945,13 +977,16 @@ impl WorkQueueState {
 		running_tasks
 	}
 
-	fn cancel_pending(&mut self, reason: &str) {
+	fn cancel_pending(&mut self, reason: &str) -> Vec<String> {
+		let mut cancelled = Vec::new();
 		for item in self.items.values_mut() {
 			if item.status == QueueItemStatus::Pending {
 				item.status = QueueItemStatus::Cancelled;
 				item.error = Some(reason.into());
+				cancelled.push(item.item_id.clone());
 			}
 		}
+		cancelled
 	}
 
 	pub fn wave_complete(&self, wave: &str) -> bool {
@@ -1360,6 +1395,35 @@ mod tests {
 	}
 
 	#[test]
+	fn a_capacity_return_requeues_without_a_retry_or_a_circuit_break() {
+		let mut q = WorkQueueState::new("q", None);
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		let batch = q.next_dispatch_batch(admit(t(0)));
+		assert_eq!(batch, vec!["a", "b"]);
+		let child = uuid::Uuid::new_v4();
+		q.bind_child_task("a", child);
+		q.items.get_mut("a").unwrap().pass = Some(QueuePass {
+			choice: Some(crate::topology::team::LoopChoice::Continue),
+			content: "Revise".into(),
+		});
+		for returns in 1..=6 {
+			q.record_capacity_return("a");
+			assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
+			assert_eq!(q.items["a"].error.as_deref(), Some("capacity"));
+			assert_eq!(q.items["a"].child_task_id, None);
+			assert_eq!(q.items["a"].attempts, 0);
+			assert_eq!(q.items["a"].capacity_returns, returns);
+			assert!(q.items["a"].pass.is_none());
+			assert!(!q.circuit_breaker.tripped);
+			// The next dispatch is a real attempt, and it gets a fresh Task.
+			assert_eq!(q.next_dispatch_batch(admit(t(0))), vec!["a"]);
+			assert_eq!(q.items["a"].attempts, 1);
+		}
+		assert_eq!(q.items["b"].status, QueueItemStatus::Running);
+	}
+
+	#[test]
 	fn item_outcomes_leave_the_concurrency_limit_alone() {
 		let mut q = WorkQueueState::new("q", None);
 		q.enqueue_wave(
@@ -1460,12 +1524,20 @@ mod tests {
 		for i in 1..=5 {
 			let id = format!("doc-{i:02}");
 			q.items.get_mut(&id).unwrap().status = QueueItemStatus::Running;
-			let tripped = q.record_logical_failure(&id, "bad schema".into());
-			assert_eq!(tripped, i == 5);
+			let cancelled = q.record_logical_failure(&id, "bad schema".into());
+			if i == 5 {
+				assert_eq!(cancelled, ["doc-06", "doc-07", "doc-08"]);
+			} else {
+				assert!(cancelled.is_empty());
+			}
 		}
 		assert!(q.circuit_breaker.tripped);
 		assert_eq!(q.runnable_count(), 0);
 		assert_eq!(q.manifest(q.current_wave.as_ref().unwrap()).cancelled, 3);
+		assert!(
+			q.record_logical_failure("doc-05", "replay".into())
+				.is_empty()
+		);
 	}
 
 	#[test]

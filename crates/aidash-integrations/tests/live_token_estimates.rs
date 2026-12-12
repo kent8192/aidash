@@ -108,6 +108,7 @@ fn request(encoding: TokenEncoding) -> ModelRequest {
 		}],
 		max_output_tokens: OUTPUT_TOKENS,
 		response_format: None,
+		media_anchors: Default::default(),
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,

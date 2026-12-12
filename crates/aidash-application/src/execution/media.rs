@@ -2,11 +2,12 @@
 use crate::{
 	Error, Result,
 	ports::execution::{
-		HumanMediaBatch,
+		HumanMediaBatch, MediaRequest,
 		media::{AuthorizedMediaScope, MediaAttachments},
 	},
 };
 use aidash_domain::{
+	media::{MediaLimits, MediaReference, ModelMedia, ThreadAttachmentSelection},
 	model::ModelConfig,
 	provider::{ContentPart, InputFormat, ModelContext, ModelRequest},
 };
@@ -34,6 +35,34 @@ pub fn thread_attachment_wav(model: &ModelConfig, media_type: &str) -> Result<bo
 	Err(Error::Invalid(format!(
 		"this model cannot read {media_type} through any current route"
 	)))
+}
+
+/// A later selection can change the rendition after the earlier read was journaled.
+pub fn replay_wav(
+	model: &ModelConfig,
+	selection: &ModelMedia,
+	parts: &[ContentPart],
+	admitted: &[&str],
+) -> Option<ModelMedia> {
+	let ModelMedia::ThreadAttachment(attachment) = selection else {
+		return None;
+	};
+	let Some(ContentPart::Audio { format, .. }) = parts.last() else {
+		return None;
+	};
+	let accepts =
+		|format: &str| model.has_current_media_route(admitted.iter().copied().chain([format]));
+	if attachment.wav || format == "wav" || accepts(format) || !accepts("wav") {
+		return None;
+	}
+	Some(ModelMedia::ThreadAttachment(ThreadAttachmentSelection {
+		wav: true,
+		..attachment.clone()
+	}))
+}
+
+pub fn run_message_label(sequence: i64, filename: &str) -> ContentPart {
+	ContentPart::Text(format!("Run message {sequence} attachment: {filename}"))
 }
 
 /// Find a shared current route for explicitly selected media, converting only
@@ -198,15 +227,28 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 	model: &ModelConfig,
 ) -> Result<HumanMediaBatch> {
 	let mut parts = Vec::new();
-	let mut accepted: Vec<(i64, crate::ports::execution::media::MediaAttachment)> = Vec::new();
+	let mut accepted: Vec<(i64, Uuid, crate::ports::execution::media::MediaAttachment)> =
+		Vec::new();
+	let mut references = Vec::new();
+	let mut memory = MediaMemory(0);
 	let mut through_seq = None;
 	let mut has_more = false;
 	let request = run_media_budget_request(model, Vec::new());
 	for (seq, id, headroom) in messages {
 		let attachments = scope.attachments(thread, *id).await?;
-		// No count or size is checked beforehand: the request's own headroom
-		// below bounds a batch, and a provider that refuses the size says so
-		// as `provider_input_too_large` (#1168 decision 12).
+		let size = attachments
+			.iter()
+			.map(|attachment| attachment.content.len() as u64)
+			.fold(0, u64::saturating_add);
+		if let Err(error) = memory.admit(size) {
+			if through_seq.is_none() {
+				return Err(error);
+			}
+			has_more = true;
+			break;
+		}
+		// Admit whole messages. The model's declared cap and request headroom
+		// apply to the combined, rendered batch.
 		let old_len = accepted.len();
 		for attachment in attachments {
 			if attachment.size_bytes != attachment.content.len() as i64 {
@@ -218,7 +260,7 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 			// Preserve the domain's MIME and signature error even if no route
 			// accepts this attachment.
 			ContentPart::from_media(&attachment.media_type, attachment.content.clone())?;
-			accepted.push((*seq, attachment));
+			accepted.push((*seq, *id, attachment));
 		}
 		let choice = select_renditions(model, &accepted);
 		let Some(choice) = choice else {
@@ -233,17 +275,28 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 			break;
 		};
 		let mut proposed = Vec::new();
-		for (index, (sequence, attachment)) in accepted.iter().enumerate() {
+		let mut proposed_references = Vec::with_capacity(accepted.len());
+		for (index, (sequence, message_id, attachment)) in accepted.iter().enumerate() {
 			let wav = choice[index];
+			proposed_references.push((
+				*sequence,
+				MediaReference {
+					selection: ModelMedia::ThreadAttachment(ThreadAttachmentSelection {
+						attachment_id: attachment.id,
+						message_id: *message_id,
+						expected_digest: attachment.sha256.clone(),
+						wav,
+					}),
+					name: attachment.filename.clone(),
+					audio: attachment.media_type.starts_with("audio/"),
+				},
+			));
 			let bytes = if wav {
 				scope.wav_rendition(thread, attachment).await?
 			} else {
 				attachment.content.clone()
 			};
-			proposed.push(ContentPart::Text(format!(
-				"Run message {sequence} attachment: {}",
-				attachment.filename
-			)));
+			proposed.push(run_message_label(*sequence, &attachment.filename));
 			proposed.push(ContentPart::from_media(
 				if wav {
 					"audio/wav"
@@ -253,10 +306,11 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 				bytes,
 			)?);
 		}
-		if let Err(error) = request
-			.ensure_fits_with_parts(*headroom, &proposed)
-			.map_err(Error::from)
-		{
+		if let Err(error) = check_limits(model, &proposed).and_then(|()| {
+			request
+				.ensure_fits_with_parts(*headroom, &proposed)
+				.map_err(Error::from)
+		}) {
 			accepted.truncate(old_len);
 			if through_seq.is_none() {
 				return Err(error);
@@ -265,9 +319,11 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 			break;
 		}
 		parts = proposed;
+		references = proposed_references;
 		through_seq = Some(*seq);
 	}
 	Ok(HumanMediaBatch {
+		references,
 		parts,
 		through_seq,
 		has_more,
@@ -279,31 +335,34 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 /// the whole batch with the fewest conversions.
 fn select_renditions(
 	model: &ModelConfig,
-	attachments: &[(i64, crate::ports::execution::media::MediaAttachment)],
+	attachments: &[(i64, Uuid, crate::ports::execution::media::MediaAttachment)],
 ) -> Option<Vec<bool>> {
 	let convertible = |media_type: &str| {
 		media_type.starts_with("audio/") && !matches!(media_type, "audio/wav" | "audio/x-wav")
 	};
 	let candidates = attachments
 		.iter()
-		.map(|(_, attachment)| attachment.media_type.as_str())
+		.map(|(_, _, attachment)| attachment.media_type.as_str())
 		.filter(|media_type| convertible(media_type));
 	conversion_plans(candidates)?
 		.into_iter()
 		.map(|converts| {
 			attachments
 				.iter()
-				.map(|(_, attachment)| converts.contains(attachment.media_type.as_str()))
+				.map(|(_, _, attachment)| converts.contains(attachment.media_type.as_str()))
 				.collect::<Vec<_>>()
 		})
 		.find(|wav| {
-			let formats = attachments.iter().zip(wav).map(|((_, attachment), wav)| {
-				if *wav {
-					"audio/wav"
-				} else {
-					attachment.media_type.as_str()
-				}
-			});
+			let formats = attachments
+				.iter()
+				.zip(wav)
+				.map(|((_, _, attachment), wav)| {
+					if *wav {
+						"audio/wav"
+					} else {
+						attachment.media_type.as_str()
+					}
+				});
 			model.require_media_types(formats).is_ok()
 		})
 }
@@ -344,11 +403,10 @@ impl MediaMemory {
 /// evidence, needs no file access (ADR 0053).
 pub async fn selected(
 	scope: &mut dyn crate::ports::execution::media::SelectedMediaScope,
-	selections: &[aidash_domain::media::ModelMedia],
+	request: MediaRequest<'_>,
 ) -> Result<Vec<ContentPart>> {
-	use aidash_domain::media::ModelMedia;
-	// No count or provider size is checked beforehand (#1168 decision 12); only
-	// the worker's own memory bounds the total.
+	let selections = request.selections();
+	// Count provider limits once the attachments have known modalities.
 	let mut memory = MediaMemory(0);
 	if selections.iter().any(|selection| {
         matches!(selection, ModelMedia::File(file) if file.thread_id.is_some() || file.area_id.is_some())
@@ -389,17 +447,30 @@ pub async fn selected(
 				)
 			}
 			ModelMedia::ScratchImage(selection) => {
-				let (media_type, bytes) =
-					scope.scratch_image(selection, memory.remaining()).await?;
+				let (digest, bytes) = scope
+					.scratch_snapshot(&selection.scratch_path, memory.remaining())
+					.await?;
+				// A complete new version is distinct from a change during the read.
+				if digest != selection.expected_digest {
+					return Err(match request {
+						MediaRequest::Selected(_) => Error::Conflict("FILE_CHANGED".into()),
+						MediaRequest::Replay(_) => Error::NotFound("Scratch image version".into()),
+					});
+				}
+				let media_type =
+					aidash_domain::provider::detect_image(&bytes).ok_or_else(|| {
+						Error::Invalid("Scratch Space file must be a supported image".into())
+					})?;
 				memory.admit(bytes.len() as u64)?;
 				(
 					format!("Selected Scratch Space image: {}", selection.scratch_path),
-					media_type,
+					media_type.to_owned(),
 					bytes,
 				)
 			}
 			ModelMedia::DriveFile(selection) => {
 				let (path, part) = scope.drive_file(selection).await?;
+				memory.admit(part.memory_bytes() as u64)?;
 				parts.push(ContentPart::Text(format!("Selected Drive file: {path}")));
 				parts.push(part);
 				continue;
@@ -465,6 +536,37 @@ pub async fn selected(
 		parts.push(ContentPart::from_media(&media_type, bytes)?);
 	}
 	Ok(parts)
+}
+
+pub fn limits(model: &ModelConfig, headroom: usize) -> MediaLimits {
+	MediaLimits {
+		tokens: headroom,
+		images: model
+			.max_images_per_request
+			.map_or(usize::MAX, |cap| cap as usize),
+		bytes: MEDIA_MEMORY_BYTES as usize,
+	}
+}
+
+pub fn cost(input_format: InputFormat, parts: &[ContentPart]) -> Result<MediaLimits> {
+	Ok(MediaLimits {
+		tokens: ModelRequest::content_parts_reservation(parts, input_format)?,
+		images: parts.iter().filter(|part| part.is_image()).count(),
+		bytes: parts
+			.iter()
+			.map(ContentPart::memory_bytes)
+			.fold(0, usize::saturating_add),
+	})
+}
+
+pub fn check_limits(model: &ModelConfig, parts: &[ContentPart]) -> Result<()> {
+	let mut limits = limits(model, usize::MAX);
+	if !limits.admit(cost(InputFormat::for_model(model), parts)?) {
+		return Err(Error::Invalid(
+			"run media batch exceeds the image count or worker memory limit".into(),
+		));
+	}
+	Ok(())
 }
 
 #[cfg(test)]

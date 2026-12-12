@@ -211,6 +211,7 @@ impl Rig {
 			cpu: 1,
 			cpu_millis: None,
 			task_capacity: None,
+			task_reservation: Default::default(),
 			memory_bytes: 2 << 30,
 			// Fits exactly 1 default Pod (20 GiB).
 			capacity_bytes: 20 << 30,
@@ -600,6 +601,7 @@ async fn live_process_blocks_release_identifies_holder_and_notifies_conductor_on
 			reviewer.id,
 			&rig.settings,
 			None,
+			waits::WaitKind::Budget,
 			&outcome.live_blocked,
 		)
 		.await
@@ -615,6 +617,7 @@ async fn live_process_blocks_release_identifies_holder_and_notifies_conductor_on
 			reviewer.id,
 			&rig.settings,
 			Some("Pod admission pending in cluster.".into()),
+			waits::WaitKind::Cluster,
 			&outcome.live_blocked,
 		)
 		.await
@@ -985,6 +988,7 @@ async fn nested_task_plan_card_notifies_root_conductor(#[future] database: Datab
 			waiting.id,
 			&rig.settings,
 			None,
+			waits::WaitKind::Budget,
 			&std::collections::HashSet::from([holder.id]),
 		)
 		.await
@@ -1059,6 +1063,7 @@ async fn cluster_wide_notify_respects_progressing_holders_in_other_spaces(
 			waiting.id,
 			&rig.settings,
 			Some("Pod admission pending in cluster.".into()),
+			waits::WaitKind::Cluster,
 		)
 		.await
 		.unwrap();
@@ -1211,4 +1216,228 @@ async fn cluster_wide_notify_respects_progressing_holders_in_other_spaces(
 			.count();
 		assert_eq!(count, 1);
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn release_for_capacity_stops_once_start_reservation_fits_without_releasing_second_holder(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(
+		&db,
+		StubState {
+			quiescent: true,
+			..Default::default()
+		},
+	)
+	.await;
+	let settings = ExecutionPodSettings {
+		capacity_bytes: 60 << 30,
+		task_reservation: aidash_domain::scratch::execution_pod::TaskPodReservation {
+			start_cpu_millis: 500,
+			floor_cpu_millis: 250,
+			start_memory_bytes: 1 << 30,
+			floor_memory_bytes: 512 << 20,
+		},
+		..rig.settings.clone()
+	};
+
+	let holder1 = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let holder2 = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let waiter = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let _run1 = rig.insert_run(holder1.id, "reader", "WAITING", None).await;
+	let _run2 = rig.insert_run(holder2.id, "reader", "WAITING", None).await;
+
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		assert!(
+			place(
+				&rig.store, &mut tx, "acme", rig.space, holder1.id, &settings
+			)
+			.await
+			.unwrap()
+			.is_some()
+		);
+		assert!(
+			place(
+				&rig.store, &mut tx, "acme", rig.space, holder2.id, &settings
+			)
+			.await
+			.unwrap()
+			.is_some()
+		);
+		assert!(
+			place(&rig.store, &mut tx, "acme", rig.space, waiter.id, &settings)
+				.await
+				.unwrap()
+				.is_none()
+		);
+		tx.commit().await.unwrap();
+	}
+
+	let outcome = super::super::wait_release::release_for_capacity(
+		&rig.store,
+		"acme",
+		rig.space,
+		waiter.id,
+		false,
+		Some(&settings),
+	)
+	.await
+	.unwrap();
+	assert!(outcome.released_any);
+	assert!(outcome.live_blocked.is_empty());
+	assert_eq!(rig.runner.lock().unwrap().deleted_spaces.len(), 1);
+
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let pods = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(rig.space))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(pods.len(), 1);
+	let layers = TaskLayer::objects()
+		.filter(TaskLayer::field_scratch_space_id().eq(rig.space))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(layers.iter().filter(|l| l.released_at.is_some()).count(), 1);
+	assert_eq!(layers.iter().filter(|l| l.released_at.is_none()).count(), 1);
+	assert!(
+		place(&rig.store, &mut tx, "acme", rig.space, waiter.id, &settings)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn maintain_skips_returned_and_backoff_waits_and_processes_active_waits(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(
+		&db,
+		StubState {
+			quiescent: true,
+			..Default::default()
+		},
+	)
+	.await;
+	let conductor_task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let conductor_run = rig
+		.insert_run(
+			conductor_task.id,
+			aidash_domain::tool::conductor::ID,
+			"WAITING",
+			None,
+		)
+		.await;
+	let holder = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let _holder_run = rig.insert_run(holder.id, "reader", "WAITING", None).await;
+	let _holder_pod = rig.place_task(holder.id).await.unwrap();
+
+	let returned_waiter = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let backoff_waiter = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let active_waiter = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		waits::mark_returned(
+			&mut tx,
+			"acme",
+			returned_waiter.id,
+			returned_waiter.id,
+			&waits::CapacityWait {
+				since: Utc::now(),
+				reason: "returned".into(),
+			},
+		)
+		.await
+		.unwrap();
+		waits::record_reported(
+			&mut tx,
+			"acme",
+			backoff_waiter.id,
+			waits::WaitKind::Backoff,
+			"backoff",
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	// Placement can also ask for a notice before the maintenance pass.
+	for task in [returned_waiter.id, backoff_waiter.id] {
+		super::super::wait_release::notify_unresolvable(
+			&rig.store,
+			"acme",
+			rig.space,
+			task,
+			&Default::default(),
+			true,
+		)
+		.await
+		.unwrap();
+	}
+	super::super::wait_release::maintain(&rig.store)
+		.await
+		.unwrap();
+	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		assert_eq!(
+			TaskPod::objects()
+				.filter(TaskPod::field_task_id().eq(Some(holder.id)))
+				.all_with_executor(&mut *tx)
+				.await
+				.unwrap()
+				.len(),
+			1
+		);
+		assert!(
+			RunInput::objects()
+				.filter(RunInput::field_run_id().eq(conductor_run))
+				.all_with_executor(&mut *tx)
+				.await
+				.unwrap()
+				.is_empty()
+		);
+		waits::record(
+			&mut tx,
+			"acme",
+			rig.space,
+			active_waiter.id,
+			&rig.settings,
+			None,
+			waits::WaitKind::Budget,
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	super::super::wait_release::maintain(&rig.store)
+		.await
+		.unwrap();
+	assert_eq!(rig.runner.lock().unwrap().deleted_spaces.len(), 1);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert!(
+		TaskPod::objects()
+			.filter(TaskPod::field_task_id().eq(Some(holder.id)))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_task_id().eq(holder.id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert!(layer.released_at.is_some());
 }

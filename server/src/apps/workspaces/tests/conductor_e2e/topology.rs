@@ -327,7 +327,7 @@ async fn last_tool(scenario: &Scenario) -> String {
 		.await
 		.unwrap();
 	let last = run.context.events().rev().find_map(|event| match event {
-		aidash_domain::context::ContextEvent::Tool { call, result } => {
+		aidash_domain::context::ContextEvent::Tool { call, result, .. } => {
 			Some(format!("{}: {result:?}", call.name))
 		}
 		_ => None,
@@ -2364,6 +2364,219 @@ async fn legacy_plan_proposals_are_refused_before_review_or_wait(
 }
 
 #[rstest::rstest]
+#[tokio::test]
+async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = guide_teams().pop().unwrap();
+	team["load_balancing"][0]["members"] = json!(["review", "finish"]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the draft."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Draft the report."})),
+			ask_user("Can you provide the missing source?"),
+		],
+	)
+	.await;
+	let reason = "The review source is missing.";
+	script_participants(
+		&scenario,
+		vec![(
+			"draft",
+			vec![call("pass", json!({"content":"First draft."}))],
+		)],
+		vec![
+			call(
+				"task_outcome",
+				json!({"outcome":"could_not","reason":reason}),
+			),
+			say("I could not review the draft."),
+		],
+	);
+	let card = tick_until(&scenario, |card| card["work_queues"][0]["failed"] == 1).await;
+	let queue = &card["work_queues"][0];
+	assert_eq!(queue["running"], 0, "{queue}");
+	assert_eq!(queue["pending"], 0, "{queue}");
+	assert_eq!(queue["total"], 1, "no follow-up item: {queue}");
+	let item = &queue["items"][0];
+	assert_eq!(item["status"], "failed");
+	assert_eq!(item["error"], reason);
+	let id = serde_json::from_value(item["child_task_id"].clone()).unwrap();
+	let store = &scenario.runtime.store;
+	let task = store.task(&TEST_FIXTURE, id).await.unwrap();
+	assert_eq!(task.status, aidash_domain::TaskStatus::Failed);
+	assert_eq!(
+		task.outcome,
+		Some(aidash_domain::goal::TaskOutcome::CouldNot)
+	);
+	let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
+	assert_eq!(
+		inputs
+			.iter()
+			.filter(|input| input.content.contains(reason))
+			.count(),
+		1
+	);
+	for (link, expected) in [("draft-review", 1), ("review-finish", 0)] {
+		let thread = card["thread_ids"][link].as_str().unwrap();
+		let (status, history) = common::get(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/threads/{thread}/message-history"),
+		)
+		.await;
+		assert_eq!(status, 200, "{history}");
+		assert_eq!(
+			history["messages"].as_array().unwrap().len(),
+			expected,
+			"{history}"
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// One Pass to several entries now starts one item. Six independent
+	// drafts must each submit their own Pass to exercise the breaker.
+	let leads = ["lead-a", "lead-b", "lead-c", "lead-d", "lead-e", "lead-f"];
+	let reviewers = ["a", "b", "c", "d", "e", "f"];
+	let mut links = Vec::new();
+	for (lead, reviewer) in leads.into_iter().zip(reviewers) {
+		for (from, to) in [(lead, reviewer), (reviewer, "collect")] {
+			links.push(thread(
+				&format!("{from}-{to}"),
+				&[from, to],
+				json!([]),
+				json!([[from, to]]),
+			));
+		}
+	}
+	let mut team = doc(
+		&[leads.as_slice(), reviewers.as_slice(), &["collect"]].concat(),
+		json!(links),
+		&leads,
+		&["collect"],
+	);
+	team["load_balancing"] = json!([{
+		"queue":"reviews","members":reviewers,"why":"Review the draft independently.",
+		"completion_criteria":"Check the draft against the source."
+	}]);
+	let plan = json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"review","deliverable":"Review the draft.","completion_criteria":"Check all sources.",
+		"topology":team,"dependencies":[]
+	}}]});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the draft."})),
+			call("task_plan_apply", json!({"document":plan.to_string()})),
+			ask_user("Can you provide the missing source?"),
+		],
+	)
+	.await;
+	let reason = "The review source is missing.";
+	let failures = (0..5).flat_map(|_| {
+		[
+			call(
+				"task_outcome",
+				json!({"outcome":"could_not","reason":reason}),
+			),
+			say("I could not review the draft."),
+		]
+	});
+	script_participants(
+		&scenario,
+		leads
+			.into_iter()
+			.map(|lead| {
+				(
+					lead,
+					vec![call(
+						"pass",
+						json!({"content": format!("Draft from {lead}.")}),
+					)],
+				)
+			})
+			.collect(),
+		failures.collect(),
+	);
+	let root = tick_until(&scenario, |c| c["task_plan"]["cards"]["review"].is_string()).await;
+	let card_id = root["task_plan"]["cards"]["review"].as_str().unwrap();
+	let (status, result) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&format!("/api/threads/{card_id}/queues/reviews/limit"),
+		json!({"expected_revision":0,"max_concurrency":1,"why_limit":"Share one source reader."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	let root = tick_until(&scenario, |c| {
+		c["task_plan"]["activity"][0]["queue"]["done"] == 6
+	})
+	.await;
+	let (status, card) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{card_id}/topology"),
+	)
+	.await;
+	assert_eq!(status, 200, "{card}");
+	let queue = &card["work_queues"][0];
+	assert_eq!(queue["max_concurrency"], 1);
+	assert_eq!(queue["circuit_broken"], true);
+	assert_eq!(queue["total"], 6);
+	assert_eq!(queue["failed"], 5);
+	assert_eq!(queue["cancelled"], 1);
+	assert_eq!(queue["pending"], 0);
+	assert_eq!(queue["running"], 0);
+	let items = queue["items"].as_array().unwrap();
+	let waves: std::collections::BTreeSet<_> = items
+		.iter()
+		.map(|item| item["wave"].as_str().unwrap())
+		.collect();
+	assert_eq!(waves.len(), 6);
+	for item in items {
+		if item["status"] == "cancelled" {
+			assert!(item["child_task_id"].is_null(), "{item}");
+		} else {
+			assert_eq!(item["status"], "failed", "{item}");
+			assert!(item["child_task_id"].is_string(), "{item}");
+			assert_eq!(item["error"], reason);
+		}
+	}
+	for reviewer in reviewers {
+		let thread = card["thread_ids"][format!("{reviewer}-collect")]
+			.as_str()
+			.unwrap();
+		let (status, history) = common::get(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/threads/{thread}/message-history"),
+		)
+		.await;
+		assert_eq!(status, 200, "{history}");
+		assert_eq!(history["messages"], json!([]), "{history}");
+	}
+	// A settled queue alone cannot finish a Task while a reviewer still holds work.
+	assert_eq!(
+		root["task_plan"]["plan"]["entries"]["review"]["execution"], "finished",
+		"{root}"
+	);
+}
+
+#[rstest::rstest]
 #[case::early_break(false)]
 #[case::continue_then_exhausted(true)]
 #[tokio::test]
@@ -2384,7 +2597,10 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	];
 	let scenario = Scenario::open(&fixture, false, script).await;
 	set_round_ceiling(&scenario).await;
-	let mut children = vec![call("pass", json!({"content":"Missing decision."}))];
+	let mut children = vec![
+		call("pass", json!({"content":"Missing decision."})),
+		say("The draft is ready without a decision."),
+	];
 	if again {
 		children.extend([
 			call(
@@ -2451,6 +2667,10 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	assert!(saw(
 		"Participant ID: review",
 		"This participant closes a loop."
+	));
+	assert!(saw(
+		"Participant ID: review",
+		"Before completing this queue item"
 	));
 	assert!(saw("Participant ID: finish", "Finish the review."));
 	assert_eq!(

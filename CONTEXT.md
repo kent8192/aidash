@@ -1038,6 +1038,10 @@ _Avoid_: Harness Bridge, model provider
 **External Agent**:
 The participant in a Task's work history that performs delegated work through an External harness. A record attributed to this participant may describe a request Aidash sent or an event it received from the harness.
 
+**Page Image**:
+An image of one PDF page, drawn for the Run's model when it reads that page. It stays in the Run's history like the read's other results.
+_Avoid_: screenshot, rendering, scan.
+
 **Thread Attachment**:
 A file posted with a message in a Thread, including a file a Participant sends to another Participant while their work is underway. Its content belongs to the message, and a Run reads it under its own authority.
 _Avoid_: attachment (unqualified), upload, channel attachment
@@ -1332,9 +1336,13 @@ _Avoid_: obligation (the pairing rule itself), assertion
 The gVisor-isolated Pod in which one running Task's commands, interpreter sessions, stdio MCP servers and Live previews run, for the Scratch Space that Task works in. A Scratch Space has as many as it has running Tasks, within its capacity, and none while nothing runs. A Pod starts when its Task needs one and stops when the Task waits or ends, unless a Background process started with a time limit or a Live preview is still within its limit. It sees the Space Base read-only and writes only to its Task Layer. It can reach nothing but the Egress gateway, nothing but the Preview gateway reaches it, and no Tenant Secret ever enters it. Where the Deployment allows it, a Scratch Space may instead let several of its Tasks share one Pod, each still writing only to its own Task Layer.
 _Avoid_: the Scratch Space's Pod (a Space has many), sandbox (unqualified), runner pod, container, workstation
 
-**Task Pod capacity**:
-The CPU, memory and storage allocated to one Task's Execution Pod. This allocation counts toward its Scratch Space's capacity.
-_Avoid_: Scratch Space capacity (the budget for the entire space)
+**Task Pod capacity** (revised by #1503):
+The most CPU, memory and storage one Task's Execution Pod may use. It does not change while the Pod runs.
+_Avoid_: Scratch Space capacity (the budget for the entire space), Task Pod reservation (what the Pod is counted as using)
+
+**Task Pod reservation**:
+The CPU and memory one Task's Execution Pod is counted as using when Pods are placed. It starts small and follows what the Pod actually uses, between a floor and its Task Pod capacity. Its starting value counts toward the Scratch Space's capacity.
+_Avoid_: Task Pod capacity (the ceiling), allocation, request (the Kubernetes field that carries it)
 
 **Task Layer** (#1240):
 Where everything one Task writes in its Scratch Space goes, including installed system packages. It starts from its parent Task's layer, or from the Space Base for a Root Task, and no other Task can change it; a Task that replaces a Participant's Task in a Topology restart continues in that Task's layer (#1384). Anyone who can read a Task's Card can read its layer. When the Task completes, its changes are Folded; when it fails or is cancelled, they are not. What could not be Folded stays as a stored copy, and its volume is freed, until a participant of the Thread clears it or the Thread is deleted; nothing removes it on a timer. A layer whose copy could not be saved keeps its volume until a person discards it.

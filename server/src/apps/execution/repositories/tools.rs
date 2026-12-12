@@ -22,7 +22,7 @@ fn operation_error(error: crate::Error) -> aidash_application::Error {
 }
 fn observed_media_type(run: &aidash_domain::Run, id: &str) -> Option<String> {
 	run.context.history.iter().rev().find_map(|entry| {
-		let aidash_domain::context::ContextEvent::Tool { call, result } = &entry.event else {
+		let aidash_domain::context::ContextEvent::Tool { call, result, .. } = &entry.event else {
 			return None;
 		};
 		if aidash_domain::tool::thread_tools::is(&call.name, "thread_read")

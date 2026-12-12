@@ -2043,6 +2043,10 @@ impl Store {
 			|| before == TaskStatus::Failed
 		{
 			super::task_pods::stint::park_pending(tx, &t).await?;
+			crate::authorization::execution::conductor::work_queues::settle_in_tx(
+				self, tx, &t, None,
+			)
+			.await?;
 		}
 		self.event(tx, Some(t.thread_id), "task.updated", json!(t))
 			.await?;
@@ -2673,7 +2677,7 @@ impl Store {
 			self,
 			tx,
 			&t,
-			&completion,
+			Some(&completion),
 		)
 		.await?;
 		// A Conductor that completes ends the members of its own Thread's team
@@ -3239,6 +3243,20 @@ impl Store {
 			.await?
 		};
 		if stale {
+			return Ok(false);
+		}
+		if run
+			.context
+			.final_completion
+			.as_deref()
+			.is_some_and(|answer| !answer.failed())
+			&& run.is_local(self.deployment.as_str())
+			&& crate::authorization::execution::conductor::work_queues::request_missing_pass(
+				self, &mut tx, run,
+			)
+			.await?
+		{
+			tx.commit().await?;
 			return Ok(false);
 		}
 		current.state.tool_mut()?.finalizing = true;

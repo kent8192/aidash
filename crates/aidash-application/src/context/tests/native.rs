@@ -355,7 +355,7 @@ fn full_reasoning_by_turn(context: &Context) -> Vec<bool> {
 fn revoked_in_second_turn(count: usize) -> Context {
 	let mut context = turns_with_reasoning(count);
 	for entry in &mut context.history {
-		if let ContextEvent::Tool { call, result } = &mut entry.event
+		if let ContextEvent::Tool { call, result, .. } = &mut entry.event
 			&& call.id == "t1-a"
 		{
 			*result = ContextEvent::revoked_result(&call.id);

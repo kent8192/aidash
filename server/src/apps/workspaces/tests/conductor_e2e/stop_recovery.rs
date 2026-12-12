@@ -20,7 +20,7 @@ fn results(run: &Run, name: &str) -> Vec<Value> {
 	run.context
 		.events()
 		.filter_map(|event| match event {
-			ContextEvent::Tool { call, result } if call.name == name => Some(result.clone()),
+			ContextEvent::Tool { call, result, .. } if call.name == name => Some(result.clone()),
 			_ => None,
 		})
 		.collect()

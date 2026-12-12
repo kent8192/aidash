@@ -3921,13 +3921,12 @@ impl Guard {
 		self.authorize_inference_with(&mut access).await
 	}
 
-	/// Resolve an explicit one-inference file selection under the
-	/// same execution authority as the provider request. Only immutable
-	/// references are durable.
+	/// Resolve new and historical media under the provider request's execution authority.
+	/// The Run stores immutable references.
 	pub async fn model_media(
 		&self,
 		store: &Store,
-		selections: &[aidash_domain::media::ModelMedia],
+		request: aidash_application::ports::execution::MediaRequest<'_>,
 	) -> Result<Vec<crate::provider::ContentPart>> {
 		aidash_application::execution::media::selected(
 			&mut crate::bootstrap::selected_media(
@@ -3938,7 +3937,7 @@ impl Guard {
 					.as_ref()
 					.map(|f| crate::federation::Home::new(f.clone(), self.run.clone())),
 			),
-			selections,
+			request,
 		)
 		.await
 		.map_err(Into::into)

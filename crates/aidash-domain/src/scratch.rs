@@ -80,7 +80,9 @@ pub struct ScratchSettings {
 	pub execution_image: Option<String>,
 	/// Registry identifiers of External services available to users of the space.
 	pub external_services: BTreeSet<String>,
+	/// Budget in millicores for Task Pods' starting CPU requests.
 	pub cpu_millis: u32,
+	/// Budget in bytes for Task Pods' starting memory requests.
 	pub memory_bytes: u64,
 	pub docker_enabled: bool,
 	#[serde(default)]

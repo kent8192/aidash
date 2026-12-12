@@ -379,7 +379,9 @@ fn conductor_tool_results(run: &Run, name: &str) -> Vec<Value> {
 	run.context
 		.events()
 		.filter_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result } if call.name == name => {
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
+				if call.name == name =>
+			{
 				Some(result.clone())
 			}
 			_ => None,

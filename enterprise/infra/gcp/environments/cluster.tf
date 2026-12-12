@@ -104,7 +104,7 @@ resource "google_container_cluster" "aidash" {
   node_locations           = var.deployment_tier == "production" ? [local.zone] : null
   network                  = google_compute_network.aidash.id
   subnetwork               = google_compute_subnetwork.aidash.id
-  min_master_version       = "1.34"
+  min_master_version       = "1.37"
   datapath_provider        = "ADVANCED_DATAPATH"
   deletion_protection      = true
   remove_default_node_pool = true
