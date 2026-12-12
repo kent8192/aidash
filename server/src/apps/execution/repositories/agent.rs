@@ -743,6 +743,17 @@ impl ExecutionHome for NativeHome {
 			.map_err(Into::into)
 	}
 
+	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
+		let authority = self
+			.0
+			.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		Ok(authority
+			.pending_playbook_omissions(self.0.run.thread_id)
+			.await?)
+	}
+
 	async fn task(&self) -> Result<Task> {
 		let mut task = Home::task(&self.0).await?;
 		if self.0.run.agent_id == aidash_domain::tool::conductor::ID && self.0.local() {

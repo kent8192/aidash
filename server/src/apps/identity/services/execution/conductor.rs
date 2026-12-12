@@ -719,6 +719,14 @@ pub(crate) async fn pin(
 }
 
 impl WorkerAuthority {
+	pub(crate) async fn pending_playbook_omissions(&self, thread: Uuid) -> Result<Vec<String>> {
+		let mut access = self.access.write().await;
+		Ok(plan::playbooks(&mut access, thread, true)
+			.await?
+			.map(plan::omission_keys)
+			.unwrap_or_default())
+	}
+
 	pub(crate) async fn receiving_card(&self, admission: Uuid) -> Result<aidash_domain::Task> {
 		let mut access = self.access.write().await;
 		Self::visible_receiving_root(&mut access, admission).await

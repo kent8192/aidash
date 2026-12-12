@@ -1290,9 +1290,67 @@ async fn apply_next_group(
 	let mut state = read(&mut **access.tx, run.thread_id).await?;
 	refresh(&mut **access.tx, &mut state).await?;
 	let change: Change = serde_json::from_str(document)?;
+	let mut departure_reasons = BTreeMap::new();
+	if let Some(value) = input
+		.get("departure_reasons")
+		.filter(|value| !value.is_null())
+	{
+		let object = value
+			.as_object()
+			.ok_or_else(|| Error::Invalid("departure_reasons must be an object".into()))?;
+		for (key, reason) in object {
+			let reason = reason
+				.as_str()
+				.map(str::trim)
+				.filter(|reason| !reason.is_empty() && reason.chars().count() <= 500)
+				.ok_or_else(|| {
+					Error::Invalid(format!("a departure reason is 1 to 500 characters: {key}"))
+				})?;
+			departure_reasons.insert(key.clone(), reason.to_owned());
+		}
+	}
 	if change.operations.is_empty() && input["proposal"].is_null() {
 		if change.revision != state.plan.revision {
 			return Err(Error::Conflict("The Task Plan revision changed.".into()));
+		}
+		// A final omission changes only the Thread's reasons. No Task
+		// operation, new plan revision or team wait is needed.
+		if !departure_reasons.is_empty() {
+			let Some(view) = playbooks_view(access, run.thread_id, &state.plan, true).await? else {
+				return Err(Error::Refused("This Thread has no Playbooks.".into()));
+			};
+			let missing = omission_keys(view);
+			if departure_reasons.keys().any(|key| !missing.contains(key)) {
+				return Err(Error::Refused(
+					"Only pending Playbook Tasks may be omitted.".into(),
+				));
+			}
+			let super::PlaybookChoice::Chosen(mut record) =
+				super::choice(access, run.thread_id).await?
+			else {
+				return Err(Error::Forbidden);
+			};
+			record.reasons.extend(departure_reasons);
+			super::write_playbooks(access, run.thread_id, &record).await?;
+			let result = json!({"revision":state.plan.revision,"violations":[]});
+			f.store
+				.event(
+					&mut access.tx,
+					Some(run.thread_id),
+					"task_plan.changed",
+					json!({"revision":state.plan.revision,"run_id":run.id}),
+				)
+				.await?;
+			SubnodeOperationReceipt::save(
+				&mut **access.tx,
+				&tenant,
+				run.id,
+				key,
+				&signature,
+				result.clone(),
+			)
+			.await?;
+			return Ok(result);
 		}
 		let tasks = active_team_tasks(&mut **access.tx, &state).await?;
 		// Pending queue items have no child Task until dispatch (#1395).
@@ -1351,25 +1409,6 @@ async fn apply_next_group(
 	// Departures (contract section 4): compare the Playbooks with the plan as it
 	// now stands. A change without a reason, stored or given here, commits
 	// nothing; taking over an as-written Thread needs `left_as_written`.
-	let mut departure_reasons = BTreeMap::new();
-	if let Some(value) = input
-		.get("departure_reasons")
-		.filter(|value| !value.is_null())
-	{
-		let object = value
-			.as_object()
-			.ok_or_else(|| Error::Invalid("departure_reasons must be an object".into()))?;
-		for (key, reason) in object {
-			let reason = reason
-				.as_str()
-				.map(str::trim)
-				.filter(|reason| !reason.is_empty() && reason.chars().count() <= 500)
-				.ok_or_else(|| {
-					Error::Invalid(format!("a departure reason is 1 to 500 characters: {key}"))
-				})?;
-			departure_reasons.insert(key.clone(), reason.to_owned());
-		}
-	}
 	let playbooks_update = if origin == ApplyOrigin::Conductor
 		&& let super::PlaybookChoice::Chosen(mut record) =
 			super::choice(access, run.thread_id).await?
@@ -1398,30 +1437,28 @@ async fn apply_next_group(
 		}
 		let report =
 			aidash_domain::playbook::departures(&books, &transition.plan, &declared, &reasons);
-		for key in report.keys() {
-			if reasons
-				.get(key)
-				.is_none_or(|reason| reason.trim().is_empty())
-				&& !departure_violations
-					.iter()
-					.any(|violation| violation.path == format!("/departure_reasons/{key}"))
+		let mut stored = record.reasons.clone();
+		for departure in report.departures {
+			let key = departure.key;
+			if let Some(reason) = departure
+				.reason
+				.filter(|r| !r.trim().is_empty() && r.chars().count() <= 500)
+			{
+				stored.insert(key, reason);
+			} else if !departure_violations
+				.iter()
+				.any(|violation| violation.path == format!("/departure_reasons/{key}"))
 			{
 				departure_violations.push(aidash_domain::topology::Violation::new(
 					aidash_domain::topology::Rule::Form,
 					"departure_reason_required",
 					format!("/departure_reasons/{key}"),
-					format!("Give a reason for the change {key}."),
+					format!("Give a reason of 1 to 500 characters for the change {key}."),
 				));
 			}
 		}
 		if !departure_violations.is_empty() {
 			return Ok(json!({"violations": departure_violations}));
-		}
-		let mut stored = record.reasons.clone();
-		for key in report.keys() {
-			if let Some(reason) = reasons.get(key) {
-				stored.insert(key.to_owned(), reason.clone());
-			}
 		}
 		if leaving {
 			record.r#use = PlaybookUse::Adapted;
@@ -1813,8 +1850,8 @@ async fn playbooks_view(
 	}
 	// A single Task can run on the Thread's own team without a plan entry.
 	let started_on_thread = if let [(_, playbook)] = books.as_slice() {
-		(record.r#use == PlaybookUse::AsWritten || record.reasons.contains_key("left_as_written"))
-			&& playbook.single_topology().is_some()
+		plan.entries.is_empty()
+			&& playbook.tasks.len() == 1
 			&& super::saved(access, thread)
 				.await?
 				.is_some_and(|state| state.is_team())
@@ -1852,6 +1889,16 @@ async fn playbooks_view(
 		seat_filled,
 		tasks,
 	}))
+}
+
+pub(super) fn omission_keys(view: PlaybookView) -> Vec<String> {
+	if view.r#use != PlaybookUse::Adapted {
+		return Vec::new();
+	}
+	view.tasks
+		.into_iter()
+		.map(|pending| format!("task_removed:{}.{}", pending.playbook.id, pending.task))
+		.collect()
 }
 
 pub(crate) async fn playbooks(

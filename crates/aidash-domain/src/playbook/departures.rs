@@ -49,7 +49,7 @@ pub struct SeatFilled {
 
 /// The host-derived changes and the filled Open Seats, in a deterministic
 /// order: the `left_as_written` change first, then the plan's Tasks in ID
-/// order, then the Playbook Tasks that were declared removed in document
+/// order, then the Playbook Tasks that were removed in document
 /// order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -81,7 +81,7 @@ impl DepartureReport {
 /// its reason from it; a missing reason is left for the apply path to refuse.
 /// A Task of the plan matches a Task of a Playbook by the rule of contract
 /// section 3: the same ID with one Playbook, or `<playbook id>.<task id>` with
-/// any number. Retired plan entries are ignored: their work is history.
+/// any number. A retired entry supplies its own removal reason.
 pub fn departures(
 	playbooks: &[(EntityRef, Playbook)],
 	plan: &ActivePlan,
@@ -104,8 +104,12 @@ pub fn departures(
 	}
 
 	let mut kept = BTreeSet::new();
+	let mut retired = BTreeMap::new();
 	for (plan_id, entry) in &plan.entries {
-		if entry.retired.is_some() {
+		if let Some(reason) = &entry.retired {
+			if let Some(location) = locate(playbooks, plan_id) {
+				retired.insert(location, reason.trim());
+			}
 			continue;
 		}
 		let Some((index, task_index)) = locate(playbooks, plan_id) else {
@@ -136,17 +140,19 @@ pub fn departures(
 				continue;
 			}
 			let key = format!("task_removed:{}.{}", reference.id, task.id);
-			if declared.contains(&key) {
-				push(
-					&mut report,
-					reference,
-					reasons,
+			let retirement = retired.get(&(index, task_index));
+			if retirement.is_some() || declared.contains(&key) {
+				report.departures.push(Departure {
+					reason: retirement
+						.map(|s| s.to_string())
+						.or_else(|| reasons.get(&key).cloned()),
 					key,
-					format!(
+					playbook: reference.clone(),
+					description: format!(
 						"The Playbook Task {}.{} will not run.",
 						reference.id, task.id
 					),
-				);
+				});
 			}
 		}
 	}
