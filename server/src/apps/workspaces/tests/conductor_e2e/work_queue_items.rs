@@ -1526,51 +1526,105 @@ async fn mid_item_revocation_prevents_review_and_delivery(
 // 5. Recoverable retries preserve Reader work; 3-attempt limit fails item
 // ---------------------------------------------------------------------------
 
-#[rstest::rstest]
-#[tokio::test]
-async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_item(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
-	// Part A: Run-level recovery (503) on reviewer recovers without re-running reader.
+fn ocr_wave_plan(
+	goal: &str,
+	handoff: &str,
+	hold_prompt: &str,
+	finish_say: &str,
+	wave: &str,
+	items: Value,
+	collector_replies: Vec<Value>,
+) -> RouterPlan {
 	let doc = ocr_topology();
-	let mut plan_a = RouterPlan::new(
+	let mut plan = RouterPlan::new(
 		&["reader", "reviewer"],
 		&["feeder", "reader", "reviewer", "collector"],
 	);
-	plan_a.conductor = VecDeque::from([
-		call(
-			"goal_propose",
-			json!({"goal": "Recover transient reviewer error."}),
-		),
+	plan.conductor = VecDeque::from([
+		call("goal_propose", json!({"goal": goal})),
 		call("topology_apply", json!({"document": doc.to_string()})),
-		call("work_handoff", json!({"instruction": "Process retry-ok."})),
-		say("Recovered item collected."),
+		call("work_handoff", json!({"instruction": handoff})),
+		call(
+			"human_request",
+			json!({"kind": "QUESTION", "prompt": hold_prompt}),
+		),
+		say(finish_say),
 	]);
-	plan_a.members.insert(
+	plan.members.insert(
 		"feeder".into(),
 		VecDeque::from([
 			call(
 				"queue_enqueue",
 				json!({
 					"queue": PAGES_QUEUE,
-					"wave": "retry-wave-a",
+					"wave": wave,
 					"final": true,
-					"items": [{"item_id": "retry-ok", "instruction": "Read page and ask reviewer."}]
+					"items": items
 				}),
 			),
-			say("Feeder finished."),
+			say("Feeder received the wave result."),
 		]),
 	);
-	plan_a.members.insert(
-		"collector".into(),
-		VecDeque::from([call(
+	plan.members
+		.insert("collector".into(), VecDeque::from(collector_replies));
+	plan
+}
+
+async fn wait_collector_and_feeder(
+	scenario: &Scenario,
+	shared: &SharedPlan,
+	what: &str,
+	collector_needles: &[&str],
+) {
+	tick_until_pred(scenario, what, 250, || async {
+		let guard = shared.lock().unwrap();
+		let feeder_done = guard
+			.calls
+			.get(&("feeder".into(), None))
+			.copied()
+			.unwrap_or(0)
+			>= 2;
+		let collector_called = guard
+			.calls
+			.get(&("collector".into(), None))
+			.copied()
+			.unwrap_or(0)
+			>= 1;
+		let collector_saw_all = guard
+			.seen_prompts
+			.get(&("collector".into(), None))
+			.is_some_and(|prompts| {
+				let joined = prompts.join("\n");
+				collector_needles
+					.iter()
+					.all(|needle| joined.contains(needle))
+			});
+		feeder_done && collector_called && collector_saw_all
+	})
+	.await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn recoverable_run_retry_retains_reader_work_after_reviewer_503(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Part A: Run-level recovery (503 with Retry-After) on reviewer recovers without re-running reader.
+	let mut plan = ocr_wave_plan(
+		"Recover transient reviewer error.",
+		"Process retry-ok.",
+		"Hold Conductor until retry-ok settles.",
+		"Recovered item collected.",
+		"retry-wave-a",
+		json!([{"item_id": "retry-ok", "instruction": "Read page and ask reviewer."}]),
+		vec![call(
 			"work_return",
 			json!({"content": "Collected retry-ok."}),
-		)]),
+		)],
 	);
-	plan_a.item_seats.insert(
+	plan.item_seats.insert(
 		("retry-ok".into(), "reader".into()),
 		VecDeque::from([
 			call(
@@ -1583,42 +1637,53 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 			),
 		]),
 	);
-	plan_a.item_seats.insert(
+	plan.item_seats.insert(
 		("retry-ok".into(), "reviewer".into()),
 		VecDeque::from([
 			http_failure(503, Some(1)),
 			call("work_return", json!({"content": "Reviewed after 503."})),
 		]),
 	);
-	let shared_a = Arc::new(Mutex::new(plan_a));
-	let scenario_a = Scenario::open(&fixture, false, Vec::new()).await;
-	install_router(&scenario_a, shared_a.clone());
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	install_router(&scenario, shared.clone());
 
-	let worker_a = harness(&scenario_a);
-	for _ in 0..250 {
-		let run = scenario_a
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, scenario_a.run)
-			.await
-			.unwrap();
-		if run.phase() == RunPhase::Completed {
-			break;
-		}
-		tick(&worker_a).await;
-	}
-	assert_eq!(
-		scenario_a
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, scenario_a.run)
-			.await
-			.unwrap()
-			.phase(),
-		RunPhase::Completed
+	let done = tick_until_card(&scenario, "retry-ok completed", 300, |c| {
+		let q = queue_summary(c, PAGES_QUEUE);
+		q["completed"] == 1 && q["running"] == 0
+	})
+	.await;
+	wait_collector_and_feeder(
+		&scenario,
+		&shared,
+		"collector collects retry-ok and feeder finishes",
+		&["Passed retry-ok after recovery."],
+	)
+	.await;
+	wait_and_answer_human(
+		&scenario,
+		"Hold Conductor until retry-ok settles.",
+		"Finish",
+	)
+	.await;
+	let completed = scenario.until(RunPhase::Completed).await;
+	assert!(completed.error.is_none(), "{:?}", completed.error);
+
+	let retry_ok_rec = item_record(&done, PAGES_QUEUE, "retry-ok");
+	assert_eq!(retry_ok_rec["attempts"], 1, "{retry_ok_rec}");
+	let retry_ok_ops: Vec<&str> = retry_ok_rec["history"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter_map(|e| e["operation"].as_str())
+		.collect();
+	assert!(
+		!retry_ok_ops.contains(&"retry_scheduled"),
+		"{retry_ok_ops:?}"
 	);
+	assert!(!retry_ok_ops.contains(&"retry"), "{retry_ok_ops:?}");
 	{
-		let guard = shared_a.lock().unwrap();
+		let guard = shared.lock().unwrap();
 		assert_eq!(
 			guard.calls[&("reader".into(), Some("retry-ok".into()))],
 			2,
@@ -1629,48 +1694,30 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 			2
 		);
 	}
+}
 
+#[rstest::rstest]
+#[tokio::test]
+async fn participant_retry_retains_reader_work_after_reviewer_failure(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
 	// Part B: Item-level Participant retry (`retry_participant_in_item`) retries only reviewer
 	// when reviewer's Run ends via FailureDelivery, retaining reader's completed transcription.
-	let mut plan_b = RouterPlan::new(
-		&["reader", "reviewer"],
-		&["feeder", "reader", "reviewer", "collector"],
-	);
-	plan_b.conductor = VecDeque::from([
-		call(
-			"goal_propose",
-			json!({"goal": "Retry only failed reviewer inside item."}),
-		),
-		call("topology_apply", json!({"document": doc.to_string()})),
-		call(
-			"work_handoff",
-			json!({"instruction": "Process retry-part."}),
-		),
-		say("Participant-retried item collected."),
-	]);
-	plan_b.members.insert(
-		"feeder".into(),
-		VecDeque::from([
-			call(
-				"queue_enqueue",
-				json!({
-					"queue": PAGES_QUEUE,
-					"wave": "retry-wave-part",
-					"final": true,
-					"items": [{"item_id": "retry-part", "instruction": "Read page and ask reviewer."}]
-				}),
-			),
-			say("Feeder finished."),
-		]),
-	);
-	plan_b.members.insert(
-		"collector".into(),
-		VecDeque::from([call(
+	let mut plan = ocr_wave_plan(
+		"Retry only failed reviewer inside item.",
+		"Process retry-part.",
+		"Hold Conductor until retry-part settles.",
+		"Participant-retried item collected.",
+		"retry-wave-part",
+		json!([{"item_id": "retry-part", "instruction": "Read page and ask reviewer."}]),
+		vec![call(
 			"work_return",
 			json!({"content": "Collected retry-part."}),
-		)]),
+		)],
 	);
-	plan_b.item_seats.insert(
+	plan.item_seats.insert(
 		("retry-part".into(), "reader".into()),
 		VecDeque::from([
 			call(
@@ -1683,7 +1730,7 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 			),
 		]),
 	);
-	plan_b.item_seats.insert(
+	plan.item_seats.insert(
 		("retry-part".into(), "reviewer".into()),
 		VecDeque::from([
 			http_failure(400, None),
@@ -1693,17 +1740,32 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 			),
 		]),
 	);
-	let shared_b = Arc::new(Mutex::new(plan_b));
-	let scenario_b = Scenario::open(&fixture, false, Vec::new()).await;
-	install_router(&scenario_b, shared_b.clone());
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	install_router(&scenario, shared.clone());
 
-	let done_b = tick_until_card(&scenario_b, "retry-part completed", 300, |c| {
-		queue_summary(c, PAGES_QUEUE)["completed"] == 1
+	let done = tick_until_card(&scenario, "retry-part completed", 300, |c| {
+		let q = queue_summary(c, PAGES_QUEUE);
+		q["completed"] == 1 && q["running"] == 0
 	})
 	.await;
-	let completed_b = scenario_b.until(RunPhase::Completed).await;
-	assert!(completed_b.error.is_none(), "{:?}", completed_b.error);
-	let retry_part_rec = item_record(&done_b, PAGES_QUEUE, "retry-part");
+	wait_collector_and_feeder(
+		&scenario,
+		&shared,
+		"collector collects retry-part and feeder finishes",
+		&["Passed retry-part after participant retry."],
+	)
+	.await;
+	wait_and_answer_human(
+		&scenario,
+		"Hold Conductor until retry-part settles.",
+		"Finish",
+	)
+	.await;
+	let completed = scenario.until(RunPhase::Completed).await;
+	assert!(completed.error.is_none(), "{:?}", completed.error);
+
+	let retry_part_rec = item_record(&done, PAGES_QUEUE, "retry-part");
 	assert_eq!(retry_part_rec["attempts"], 2, "{retry_part_rec}");
 	let retry_ops: Vec<&str> = retry_part_rec["history"]
 		.as_array()
@@ -1714,7 +1776,7 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 	assert!(retry_ops.contains(&"retry_scheduled"), "{retry_ops:?}");
 	assert!(retry_ops.contains(&"retry"), "{retry_ops:?}");
 	{
-		let guard = shared_b.lock().unwrap();
+		let guard = shared.lock().unwrap();
 		assert_eq!(
 			guard.calls[&("reader".into(), Some("retry-part".into()))],
 			2,
@@ -1725,54 +1787,32 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 			2
 		);
 	}
+}
 
+#[rstest::rstest]
+#[tokio::test]
+async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_sibling(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
 	// Part C: Repeated failures hit the 3-attempt ceiling while sibling completes.
-	let mut plan_c = RouterPlan::new(
-		&["reader", "reviewer"],
-		&["feeder", "reader", "reviewer", "collector"],
-	);
-	plan_c.conductor = VecDeque::from([
-		call(
-			"goal_propose",
-			json!({"goal": "Handle 3-attempt ceiling without blocking sibling."}),
-		),
-		call("topology_apply", json!({"document": doc.to_string()})),
-		call(
-			"work_handoff",
-			json!({"instruction": "Process good-page and bad-page."}),
-		),
-		call(
-			"human_request",
-			json!({"kind": "QUESTION", "prompt": "Hold Conductor until 3-attempt wave settles."}),
-		),
-		say("Completed good-page despite bad-page failure."),
-	]);
-	plan_c.members.insert(
-		"feeder".into(),
-		VecDeque::from([
-			call(
-				"queue_enqueue",
-				json!({
-					"queue": PAGES_QUEUE,
-					"wave": "retry-wave-c",
-					"final": true,
-					"items": [
-						{"item_id": "bad-page", "instruction": "Fail repeatedly."},
-						{"item_id": "good-page", "instruction": "Succeed normally."}
-					]
-				}),
-			),
-			say("Feeder received wave settlement."),
+	let mut plan = ocr_wave_plan(
+		"Handle 3-attempt ceiling without blocking sibling.",
+		"Process good-page and bad-page.",
+		"Hold Conductor until 3-attempt wave settles.",
+		"Completed good-page despite bad-page failure.",
+		"retry-wave-c",
+		json!([
+			{"item_id": "bad-page", "instruction": "Fail repeatedly."},
+			{"item_id": "good-page", "instruction": "Succeed normally."}
 		]),
+		vec![
+			call("work_return", json!({"content": "Collected good-page."})),
+			call("work_return", json!({"content": "Collected good-page."})),
+		],
 	);
-	plan_c.members.insert(
-		"collector".into(),
-		VecDeque::from([call(
-			"work_return",
-			json!({"content": "Collected good-page."}),
-		)]),
-	);
-	plan_c.item_seats.insert(
+	plan.item_seats.insert(
 		("good-page".into(), "reader".into()),
 		VecDeque::from([
 			call(
@@ -1782,12 +1822,12 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 			call("pass", json!({"content": "Good-page reviewed."})),
 		]),
 	);
-	plan_c.item_seats.insert(
+	plan.item_seats.insert(
 		("good-page".into(), "reviewer".into()),
 		VecDeque::from([call("work_return", json!({"content": "Good-page OK."}))]),
 	);
 	// Exactly 3 item attempts allowed; supply 4 failures to prove it stops at attempt 3.
-	plan_c.item_seats.insert(
+	plan.item_seats.insert(
 		("bad-page".into(), "reader".into()),
 		VecDeque::from([
 			http_failure(400, None),
@@ -1796,25 +1836,21 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 			http_failure(400, None),
 		]),
 	);
-	let shared_c = Arc::new(Mutex::new(plan_c));
-	let scenario_c = Scenario::open(&fixture, false, Vec::new()).await;
-	install_router(&scenario_c, shared_c.clone());
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	install_router(&scenario, shared.clone());
 
-	let settled = tick_until_card(&scenario_c, "good completed and bad failed", 400, |c| {
+	let settled = tick_until_card(&scenario, "good completed and bad failed", 400, |c| {
 		let q = queue_summary(c, PAGES_QUEUE);
 		q["completed"] == 1 && q["failed"] == 1 && q["running"] == 0
 	})
 	.await;
-	tick_until_pred(&scenario_c, "collector collects good-page", 200, || async {
-		shared_c
-			.lock()
-			.unwrap()
-			.calls
-			.get(&("collector".into(), None))
-			.copied()
-			.unwrap_or(0)
-			>= 1
-	})
+	wait_collector_and_feeder(
+		&scenario,
+		&shared,
+		"collector collects good-page and notes bad-page",
+		&["Good-page reviewed.", "produced no result"],
+	)
 	.await;
 	let q_c = queue_summary(&settled, PAGES_QUEUE);
 	assert_eq!(q_c["total"], 2, "{q_c}");
@@ -1834,18 +1870,18 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 	assert!(bad_ops.contains(&"retry"), "{bad_ops:?}");
 	assert!(bad_ops.contains(&"fail"), "{bad_ops:?}");
 	assert_eq!(
-		shared_c.lock().unwrap().calls[&("reader".into(), Some("bad-page".into()))],
+		shared.lock().unwrap().calls[&("reader".into(), Some("bad-page".into()))],
 		3,
 		"must execute exactly 3 attempts and never a 4th"
 	);
 	wait_and_answer_human(
-		&scenario_c,
+		&scenario,
 		"Hold Conductor until 3-attempt wave settles.",
 		"Finish",
 	)
 	.await;
-	let completed_c = scenario_c.until(RunPhase::Completed).await;
-	assert!(completed_c.error.is_none(), "{:?}", completed_c.error);
+	let completed = scenario.until(RunPhase::Completed).await;
+	assert!(completed.error.is_none(), "{:?}", completed.error);
 }
 
 // ---------------------------------------------------------------------------
@@ -1859,51 +1895,20 @@ async fn unrecoverable_participant_failure_isolates_item_cancels_siblings_inside
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let doc = ocr_topology();
-	let mut plan = RouterPlan::new(
-		&["reader", "reviewer"],
-		&["feeder", "reader", "reviewer", "collector"],
-	);
-	plan.conductor = VecDeque::from([
-		call(
-			"goal_propose",
-			json!({"goal": "Handle failed item without stalling ok-page."}),
-		),
-		call("topology_apply", json!({"document": doc.to_string()})),
-		call(
-			"work_handoff",
-			json!({"instruction": "Process fail-page and ok-page."}),
-		),
-		call(
-			"human_request",
-			json!({"kind": "QUESTION", "prompt": "Hold Conductor until failure wave settles."}),
-		),
-		say("Ok-page delivered; fail-page reported."),
-	]);
-	plan.members.insert(
-		"feeder".into(),
-		VecDeque::from([
-			call(
-				"queue_enqueue",
-				json!({
-					"queue": PAGES_QUEUE,
-					"wave": "failure-wave",
-					"final": true,
-					"items": [
-						{"item_id": "fail-page", "instruction": "Read corrupt scan."},
-						{"item_id": "ok-page", "instruction": "Read valid scan."}
-					]
-				}),
-			),
-			say("Feeder noted fail-page failure."),
+	let mut plan = ocr_wave_plan(
+		"Handle failed item without stalling ok-page.",
+		"Process fail-page and ok-page.",
+		"Hold Conductor until failure wave settles.",
+		"Ok-page delivered; fail-page reported.",
+		"failure-wave",
+		json!([
+			{"item_id": "fail-page", "instruction": "Read corrupt scan."},
+			{"item_id": "ok-page", "instruction": "Read valid scan."}
 		]),
-	);
-	plan.members.insert(
-		"collector".into(),
-		VecDeque::from([call(
-			"work_return",
-			json!({"content": "Collected ok-page."}),
-		)]),
+		vec![
+			call("work_return", json!({"content": "Collected ok-page."})),
+			call("work_return", json!({"content": "Collected ok-page."})),
+		],
 	);
 	plan.item_seats.insert(
 		("fail-page".into(), "reader".into()),
@@ -1951,16 +1956,12 @@ async fn unrecoverable_participant_failure_isolates_item_cancels_siblings_inside
 		},
 	)
 	.await;
-	tick_until_pred(&scenario, "collector collects ok-page", 200, || async {
-		shared
-			.lock()
-			.unwrap()
-			.calls
-			.get(&("collector".into(), None))
-			.copied()
-			.unwrap_or(0)
-			>= 1
-	})
+	wait_collector_and_feeder(
+		&scenario,
+		&shared,
+		"collector collects ok-page and notes fail-page",
+		&["Ok-page verified output.", "produced no result"],
+	)
 	.await;
 
 	let q = queue_summary(&settled, PAGES_QUEUE);
@@ -2718,16 +2719,34 @@ async fn same_name_waves_keep_distinct_wave_ids(
 	assert_eq!(w1["wave_name"], "daily-ocr", "{w1}");
 	assert_eq!(w2["wave_name"], "daily-ocr", "{w2}");
 	wait_and_answer_human(&scenario_a, "Wait for both wave manifests.", "Done").await;
+	// The first manifest can wake the Feeder before the second item settles.
+	// Let it consume both inputs before the Conductor closes the Card.
+	tick_until_pred(
+		&scenario_a,
+		"Feeder resumed after both manifests",
+		100,
+		|| async {
+			shared_a
+				.lock()
+				.unwrap()
+				.calls
+				.get(&("feeder".into(), None))
+				.copied() == Some(4)
+		},
+	)
+	.await;
 	wait_and_answer_human(&scenario_a, "Wait for wave 2 before closing.", "Finish").await;
 	let completed_a = scenario_a.until(RunPhase::Completed).await;
 	assert!(completed_a.error.is_none(), "{:?}", completed_a.error);
 	{
 		let guard_a = shared_a.lock().unwrap();
 		let feeder_text = guard_a.seen_prompts[&("feeder".into(), None)].join("\n");
-		assert!(
-			feeder_text.contains(&w1_wave) && feeder_text.contains(&w2_wave),
-			"feeder must receive manifests for both unique wave IDs: {feeder_text}"
-		);
+		for wave in [&w1_wave, &w2_wave] {
+			assert!(
+				feeder_text.contains(&format!(r#"{wave}\" settled"#)),
+				"Feeder did not receive the manifest for {wave}"
+			);
+		}
 	}
 }
 
