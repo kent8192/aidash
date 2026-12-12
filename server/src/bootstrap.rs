@@ -1248,9 +1248,7 @@ pub(crate) fn pinned_system_declarations(
 		.as_ref()
 		.is_none_or(|(cached_node, _)| cached_node != node)
 	{
-		let validation = aidash_application::registry::DefinitionValidation::new(Arc::new(
-			NativeCoreToolCatalog,
-		));
+		let validation = registry_validation();
 		let entries =
 			aidash_application::registry::system::pinned_declarations(&validation, node)?.collect();
 		*cache = Some((node.to_owned(), entries));

@@ -607,6 +607,7 @@ pub fn pinned_declarations(
 	Ok(declarations(validation, node)?
 		.into_iter()
 		.chain(preinstalled_entries(validation, node)?)
+		.chain(offered_entries(validation, node)?)
 		.chain(legacy_workspace_entries(validation, node)?)
 		.chain(legacy_goal_entries(validation, node)?)
 		.chain(legacy_fixed_goal_entries(validation, node)?)
@@ -728,14 +729,8 @@ fn tenant_default_embedding() -> Result<Entry> {
 	})
 }
 
-/// Seeds the Tenant's built-in definitions and the groups the Deployment offers
-/// for Tenant approval. The caller owns one transaction. A stored system
-/// declaration whose bytes differ from this build's is overwritten (ADR 0202).
-pub async fn seed(
-	scope: &mut dyn DefinitionWriter,
-	validation: &DefinitionValidation,
-	node: &str,
-) -> Result<()> {
+/// Offered groups supply local bytes for pins but still need Catalog Approval.
+fn offered_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
 	let mut offered = Vec::new();
 	for group in packages::offered(validation, validation, node)? {
 		if group.operations.iter().all(is_preinstalled) {
@@ -745,6 +740,17 @@ pub async fn seed(
 		offered.extend(group.operations);
 		offered.push(group.bundle);
 	}
+	Ok(offered)
+}
+
+/// Seeds the Tenant's built-in definitions and the groups the Deployment offers
+/// for Tenant approval. The caller owns one transaction. A stored system
+/// declaration whose bytes differ from this build's is overwritten (ADR 0202).
+pub async fn seed(
+	scope: &mut dyn DefinitionWriter,
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<()> {
 	let entries: Vec<_> = entries(validation, node)?
 		.into_iter()
 		.chain(legacy_workspace_entries(validation, node)?)
@@ -757,7 +763,7 @@ pub async fn seed(
 		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?)
-		.chain(offered)
+		.chain(offered_entries(validation, node)?)
 		.chain(preinstalled::entries(node)?)
 		.chain([tenant_default_embedding()?])
 		.chain(configurator::definitions(node)?)
