@@ -209,6 +209,29 @@ pub(crate) fn playbook_envelope(
 	})
 }
 
+fn departure_reasons(input: &Value) -> Result<BTreeMap<String, String>> {
+	let mut departure_reasons = BTreeMap::new();
+	if let Some(value) = input
+		.get("departure_reasons")
+		.filter(|value| !value.is_null())
+	{
+		let object = value
+			.as_object()
+			.ok_or_else(|| Error::Invalid("departure_reasons must be an object".into()))?;
+		for (key, reason) in object {
+			let reason = reason
+				.as_str()
+				.map(str::trim)
+				.filter(|reason| !reason.is_empty() && reason.chars().count() <= 500)
+				.ok_or_else(|| {
+					Error::Invalid(format!("a departure reason is 1 to 500 characters: {key}"))
+				})?;
+			departure_reasons.insert(key.clone(), reason.to_owned());
+		}
+	}
+	Ok(departure_reasons)
+}
+
 /// Taking over a Thread that runs as written: the Conductor must give
 /// `departure_reasons.left_as_written`, and from then on the Thread is adapted
 /// and the host commits nothing more (contract section 3).
@@ -1324,24 +1347,11 @@ async fn invoke(
 		}
 	}
 
-	let takeover = if op == "topology_apply"
-		&& let PlaybookChoice::Chosen(mut record) = picked
-		&& record.as_written_item().is_some()
-	{
-		let reason = takeover_reason(&input)?.to_owned();
-		record.r#use = aidash_domain::threads::playbooks::PlaybookUse::Adapted;
-		record.reasons.insert("left_as_written".into(), reason);
-		Some(record)
-	} else {
-		None
+	let call = match (op, picked) {
+		("topology_apply", PlaybookChoice::Chosen(record)) => TeamCall::PlaybookApply(record),
+		_ => TeamCall::Tool(op),
 	};
-	let output = team_operation(access, f, run, &task, TeamCall::Tool(op), input, key).await?;
-	if output["revision"].is_number()
-		&& let Some(record) = takeover
-	{
-		write_playbooks(access, run.thread_id, &record).await?;
-	}
-	Ok(output)
+	team_operation(access, f, run, &task, call, input, key).await
 }
 
 async fn check_task_plan(
@@ -1461,6 +1471,8 @@ async fn handoff_goal(
 }
 
 enum TeamCall<'a> {
+	/// Only an explicit Conductor apply can depart from a Playbook.
+	PlaybookApply(ThreadPlaybooks),
 	Tool(&'a str),
 	Handoff,
 }
@@ -1474,8 +1486,9 @@ async fn team_operation(
 	input: Value,
 	key: &str,
 ) -> Result<Value> {
-	let op = match call {
-		TeamCall::Tool(op) => op,
+	let op = match &call {
+		TeamCall::PlaybookApply(_) => "topology_apply",
+		TeamCall::Tool(op) => *op,
 		TeamCall::Handoff => "work_handoff",
 	};
 
@@ -1574,10 +1587,41 @@ async fn team_operation(
 			}
 		}
 	}
+	let update = if let TeamCall::PlaybookApply(mut record) = call
+		&& let [reference] = record.items.as_slice()
+	{
+		let (_, book) = playbook_document(access, reference).await?;
+		if record.as_written_item().is_some() {
+			let reason = takeover_reason(&input)?.to_owned();
+			record.r#use = aidash_domain::threads::playbooks::PlaybookUse::Adapted;
+			record.reasons.insert("left_as_written".into(), reason);
+		}
+		if let [written] = book.tasks.as_slice() {
+			let mut reasons = record.reasons.clone();
+			let mut supplied = departure_reasons(&input)?;
+			supplied.remove("left_as_written");
+			reasons.extend(supplied);
+			let report =
+				aidash_domain::playbook::thread_team_departures(reference, written, &doc, &reasons);
+			match report.checked_reasons() {
+				Ok(checked) => record.reasons.extend(checked),
+				Err(violations) => return Ok(json!({"violations": violations})),
+			}
+		}
+		Some(record)
+	} else {
+		None
+	};
 	// Every Topology runs as a team, whatever its size, so a restart hands a
 	// Participant's Task Layer to its replacement the same way (#1384).
 	nodes::require_idle_on_change(access, task, saved.as_ref(), &doc).await?;
-	teams::conduct(access, f, run, task, doc, team, op, &input, key, &[]).await
+	let output = teams::conduct(access, f, run, task, doc, team, op, &input, key, &[]).await?;
+	if output["revision"].is_number()
+		&& let Some(record) = update
+	{
+		write_playbooks(access, run.thread_id, &record).await?;
+	}
+	Ok(output)
 }
 
 async fn record_receipt(

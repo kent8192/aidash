@@ -1295,25 +1295,7 @@ async fn apply_next_group(
 	let mut state = read(&mut **access.tx, run.thread_id).await?;
 	refresh(&mut **access.tx, &mut state).await?;
 	let change: Change = serde_json::from_str(document)?;
-	let mut departure_reasons = BTreeMap::new();
-	if let Some(value) = input
-		.get("departure_reasons")
-		.filter(|value| !value.is_null())
-	{
-		let object = value
-			.as_object()
-			.ok_or_else(|| Error::Invalid("departure_reasons must be an object".into()))?;
-		for (key, reason) in object {
-			let reason = reason
-				.as_str()
-				.map(str::trim)
-				.filter(|reason| !reason.is_empty() && reason.chars().count() <= 500)
-				.ok_or_else(|| {
-					Error::Invalid(format!("a departure reason is 1 to 500 characters: {key}"))
-				})?;
-			departure_reasons.insert(key.clone(), reason.to_owned());
-		}
-	}
+	let departure_reasons = super::departure_reasons(&input)?;
 	if change.operations.is_empty() && input["proposal"].is_null() {
 		if change.revision != state.plan.revision {
 			return Err(Error::Conflict("The Task Plan revision changed.".into()));
@@ -1425,53 +1407,17 @@ async fn apply_next_group(
 		}
 		let mut reasons = record.reasons.clone();
 		reasons.extend(departure_reasons);
-		let declared = reasons.keys().cloned().collect();
-		let leaving = record.r#use == PlaybookUse::AsWritten;
-		let mut departure_violations = Vec::new();
-		if leaving
-			&& reasons
-				.get("left_as_written")
-				.is_none_or(|reason| reason.trim().is_empty())
-		{
-			departure_violations.push(aidash_domain::topology::Violation::new(
-				aidash_domain::topology::Rule::Form,
-				"departure_reason_required",
-				"/departure_reasons/left_as_written",
-				"Explain taking over the Thread that was running as written.",
-			));
+		let mut declared: BTreeSet<_> = reasons.keys().cloned().collect();
+		if record.r#use == PlaybookUse::AsWritten {
+			declared.insert("left_as_written".into());
 		}
 		let report =
 			aidash_domain::playbook::departures(&books, &transition.plan, &declared, &reasons);
-		let mut stored = record.reasons.clone();
-		for departure in report.departures {
-			let key = departure.key;
-			if let Some(reason) = departure
-				.reason
-				.filter(|r| !r.trim().is_empty() && r.chars().count() <= 500)
-			{
-				stored.insert(key, reason);
-			} else if !departure_violations
-				.iter()
-				.any(|violation| violation.path == format!("/departure_reasons/{key}"))
-			{
-				departure_violations.push(aidash_domain::topology::Violation::new(
-					aidash_domain::topology::Rule::Form,
-					"departure_reason_required",
-					format!("/departure_reasons/{key}"),
-					format!("Give a reason of 1 to 500 characters for the change {key}."),
-				));
-			}
+		match report.checked_reasons() {
+			Ok(checked) => record.reasons.extend(checked),
+			Err(violations) => return Ok(json!({"violations": violations})),
 		}
-		if !departure_violations.is_empty() {
-			return Ok(json!({"violations": departure_violations}));
-		}
-		if leaving {
-			record.r#use = PlaybookUse::Adapted;
-			if let Some(reason) = reasons.get("left_as_written") {
-				stored.insert("left_as_written".into(), reason.clone());
-			}
-		}
-		record.reasons = stored;
+		record.r#use = PlaybookUse::Adapted;
 		Some(record)
 	} else {
 		None
@@ -1815,54 +1761,40 @@ async fn playbooks_view(
 			name,
 		});
 	}
-	let declared = record.reasons.keys().cloned().collect();
-	let report = aidash_domain::playbook::departures(&books, plan, &declared, &record.reasons);
-	let mut seat_filled = Vec::new();
-	for filled in report.seat_filled {
-		let Some((task, seat_id)) = filled
-			.key
-			.strip_prefix("seat_filled:")
-			.and_then(|rest| rest.rsplit_once('/'))
-		else {
-			continue;
-		};
-		let Some(participant) = plan.entries.get(task).and_then(|entry| {
-			entry
-				.task
-				.topology
-				.as_ref()?
-				.participants
-				.iter()
-				.find(|participant| participant.id() == seat_id)
-		}) else {
-			continue;
-		};
-		let reference = match participant {
-			topology::Participant::Agent { agent, .. } => agent,
-			topology::Participant::ExternalAgent { external_agent, .. } => external_agent,
-			topology::Participant::Person { person, .. } => person,
-			topology::Participant::Node { node, .. } => node,
-		};
-		seat_filled.push(FilledSeat {
+	// A single Task can run on the Thread's own team without a plan entry.
+	let direct = if allow_unqualified
+		&& plan.entries.is_empty()
+		&& let [(reference, book)] = books.as_slice()
+		&& let [task] = book.tasks.as_slice()
+		&& let Some(team) = super::saved(access, thread).await?.filter(Saved::is_team)
+	{
+		Some(aidash_domain::playbook::thread_team_departures(
+			reference,
+			task,
+			&team.document,
+			&record.reasons,
+		))
+	} else {
+		None
+	};
+	let started_on_thread = direct.is_some();
+	let report = direct.unwrap_or_else(|| {
+		let declared = record.reasons.keys().cloned().collect();
+		aidash_domain::playbook::departures(&books, plan, &declared, &record.reasons)
+	});
+	let seat_filled = report
+		.seat_filled
+		.into_iter()
+		.map(|filled| FilledSeat {
 			key: filled.key,
 			playbook: filled.playbook,
 			description: filled.description,
 			seat: SeatAssignment {
-				kind: participant.kind(),
-				r#ref: reference.clone(),
+				kind: filled.kind,
+				r#ref: filled.definition,
 			},
-		});
-	}
-	// A single Task can run on the Thread's own team without a plan entry.
-	let started_on_thread = if let [(_, playbook)] = books.as_slice() {
-		plan.entries.is_empty()
-			&& playbook.tasks.len() == 1
-			&& super::saved(access, thread)
-				.await?
-				.is_some_and(|state| state.is_team())
-	} else {
-		false
-	};
+		})
+		.collect();
 	let mut tasks = Vec::new();
 	for (reference, playbook) in &books {
 		for task in &playbook.tasks {

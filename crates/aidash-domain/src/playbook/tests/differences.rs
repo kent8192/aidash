@@ -542,3 +542,40 @@ fn retiring_a_playbook_task_supplies_the_removal_reason_without_a_declaration() 
 	);
 	assert_eq!(report.departures[0].reason.as_deref(), Some(reason));
 }
+
+#[test]
+fn a_thread_team_reports_replacements_and_open_seats_without_a_plan() {
+	let book = decode(&one_task());
+	let mut team = book.single_topology().unwrap();
+	let report = |book: &Playbook, team: &Topology, reasons: BTreeMap<String, String>| {
+		thread_team_departures(&reference(), &book.tasks[0], team, &reasons)
+	};
+	assert!(report(&book, &team, BTreeMap::new()).departures.is_empty());
+	let Participant::Agent { agent, .. } = &mut team.participants[0] else {
+		panic!("Agent seat")
+	};
+	*agent = "reviewer@1".into();
+	let key = "seat_replaced:main/worker";
+	for reason in [None, Some("  ".to_string()), Some("字".repeat(501))] {
+		let reasons = reason
+			.map(|value| (key.to_string(), value))
+			.into_iter()
+			.collect();
+		let errors = report(&book, &team, reasons).checked_reasons().unwrap_err();
+		assert_eq!(errors[0].path, format!("/departure_reasons/{key}"));
+	}
+	let valid = BTreeMap::from([(key.to_owned(), "字".repeat(500))]);
+	assert_eq!(
+		report(&book, &team, valid.clone())
+			.checked_reasons()
+			.unwrap(),
+		valid
+	);
+	let mut open = one_task();
+	open["tasks"][0]["topology"]["participants"][0] =
+		open_seat("worker", "any", "Check the result.");
+	let filled = report(&decode(&open), &team, BTreeMap::new());
+	assert!(filled.departures.is_empty());
+	assert_eq!(filled.seat_filled[0].key, "seat_filled:main/worker");
+	assert_eq!(filled.seat_filled[0].definition, "reviewer@1");
+}

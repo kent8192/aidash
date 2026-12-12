@@ -8,8 +8,8 @@
 use super::team::reference_id;
 use super::{Playbook, Seat, SeatKind, Task};
 use crate::registry::EntityRef;
-use crate::topology::task_plan::{ActivePlan, Confirmation, PlanEntry, PlannedTask};
-use crate::topology::{Participant, Topology};
+use crate::topology::task_plan::{ActivePlan, Confirmation, PlannedTask};
+use crate::topology::{Participant, ParticipantKind, Rule, Topology, Violation};
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,6 +45,9 @@ pub struct SeatFilled {
 	/// The Agent, External Agent, person or Node chosen, as written on the
 	/// resulting Participant.
 	pub definition: String,
+	/// Kept with the definition so the Card need not look up a plan entry.
+	#[serde(skip)]
+	pub kind: ParticipantKind,
 }
 
 /// The host-derived changes and the filled Open Seats, in a deterministic
@@ -69,6 +72,34 @@ impl DepartureReport {
 		self.departures
 			.iter()
 			.map(|departure| departure.key.as_str())
+	}
+
+	/// Keep reasons only for changes the host found. An invalid change
+	/// prevents the whole apply, including all reason updates.
+	pub fn checked_reasons(self) -> Result<BTreeMap<String, String>, Vec<Violation>> {
+		let mut stored = BTreeMap::new();
+		let mut errors = Vec::new();
+		for departure in self.departures {
+			let key = departure.key;
+			if let Some(reason) = departure
+				.reason
+				.filter(|r| !r.trim().is_empty() && r.chars().count() <= 500)
+			{
+				stored.insert(key, reason);
+			} else {
+				errors.push(Violation::new(
+					Rule::Form,
+					"departure_reason_required",
+					format!("/departure_reasons/{key}"),
+					format!("Give a reason of 1 to 500 characters for the change {key}."),
+				));
+			}
+		}
+		if errors.is_empty() {
+			Ok(stored)
+		} else {
+			Err(errors)
+		}
 	}
 }
 
@@ -95,12 +126,7 @@ pub fn departures(
 	if let [(reference, _)] = playbooks
 		&& declared.contains("left_as_written")
 	{
-		report.departures.push(Departure {
-			key: "left_as_written".into(),
-			playbook: reference.clone(),
-			description: "The Conductor took over the Thread that was running as written.".into(),
-			reason: reasons.get("left_as_written").cloned(),
-		});
+		record_takeover(&mut report, reference, reasons);
 	}
 
 	let mut kept = BTreeSet::new();
@@ -124,12 +150,24 @@ pub fn departures(
 		};
 		kept.insert((index, task_index));
 		let (reference, playbook) = &playbooks[index];
-		task_departures(
+		let written = &playbook.tasks[task_index];
+		if changed(reference, &entry.task, written) {
+			push(
+				&mut report,
+				reference,
+				reasons,
+				format!("task_changed:{plan_id}"),
+				format!(
+					"Task {plan_id} changes its deliverable, completion criteria, parent or dependencies."
+				),
+			);
+		}
+		team_departures(
 			&mut report,
 			reference,
 			plan_id,
-			entry,
-			&playbook.tasks[task_index],
+			entry.task.topology.as_ref(),
+			written,
 			reasons,
 		);
 	}
@@ -159,34 +197,56 @@ pub fn departures(
 	report
 }
 
-fn task_departures(
+fn record_takeover(
+	report: &mut DepartureReport,
+	reference: &EntityRef,
+	reasons: &BTreeMap<String, String>,
+) {
+	report.departures.push(Departure {
+		key: "left_as_written".into(),
+		playbook: reference.clone(),
+		description: "The Conductor took over the Thread that was running as written.".into(),
+		reason: reasons.get("left_as_written").cloned(),
+	});
+}
+
+/// A single Task can run directly on the Thread. Compare its actual team
+/// without inventing a plan entry or changing the Task's text and waits.
+pub fn thread_team_departures(
+	reference: &EntityRef,
+	written: &Task,
+	team: &Topology,
+	reasons: &BTreeMap<String, String>,
+) -> DepartureReport {
+	let mut report = DepartureReport::default();
+	if reasons.contains_key("left_as_written") {
+		record_takeover(&mut report, reference, reasons);
+	}
+	team_departures(
+		&mut report,
+		reference,
+		&written.id,
+		Some(team),
+		written,
+		reasons,
+	);
+	report
+}
+
+fn team_departures(
 	report: &mut DepartureReport,
 	reference: &EntityRef,
 	plan_id: &str,
-	entry: &PlanEntry,
+	topology: Option<&Topology>,
 	written: &Task,
 	reasons: &BTreeMap<String, String>,
 ) {
-	if changed(reference, &entry.task, written) {
-		push(
-			report,
-			reference,
-			reasons,
-			format!("task_changed:{plan_id}"),
-			format!(
-				"Task {plan_id} changes its deliverable, completion criteria, parent or dependencies."
-			),
-		);
-	}
 	let seats: BTreeMap<&str, &Seat> = written
 		.seats()
 		.iter()
 		.map(|seat| (seat.id.as_str(), seat))
 		.collect();
-	let participants: BTreeMap<&str, &Participant> = entry
-		.task
-		.topology
-		.as_ref()
+	let participants: BTreeMap<&str, &Participant> = topology
 		.into_iter()
 		.flat_map(|topology| topology.participants.iter())
 		.map(|participant| (participant.id(), participant))
@@ -232,11 +292,12 @@ fn task_departures(
 					playbook: reference.clone(),
 					description: format!("The Open Seat {} in Task {plan_id} is filled.", seat.id),
 					definition: definition.to_owned(),
+					kind: participant.kind(),
 				});
 			}
 		}
 	}
-	if let Some(plan_topology) = &entry.task.topology
+	if let Some(plan_topology) = topology
 		&& structure(written, plan_topology)
 	{
 		push(
