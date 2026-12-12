@@ -5,8 +5,9 @@ use crate::{
 	Error, Result,
 	ports::capabilities::{
 		execution_pod::{
-			ExecutionPodError, ExecutionPodErrorCode, FileManifestRequest, FilePatchRequest,
-			FileReadRequest, FileSearchRequest, FileWriteRequest, ManifestFile, SearchPosition,
+			ExecutionPodError, ExecutionPodErrorCode, FileManifestRequest, FileManifestResult,
+			FilePatchRequest, FileReadRequest, FileSearchRequest, FileWriteRequest, ManifestFile,
+			SearchPosition,
 		},
 		pod_operations::PodContext,
 	},
@@ -59,6 +60,17 @@ pub(crate) fn retried_error(error: ExecutionPodError) -> Error {
 	tool_error(error)
 }
 
+/// A successful ensure followed by another pre-dispatch refusal is not a
+/// lost answer. Admission failures still follow the shared outage policy.
+fn retried_read_error(error: ExecutionPodError) -> Error {
+	if unavailable(&error) {
+		return Error::Invalid(
+			"TASK_POD_UNAVAILABLE: the Task Pod stopped before the read. Send a new read to use its current placement.".into(),
+		);
+	}
+	retried_error(error)
+}
+
 /// Make a Runner call; a stopped or replaced Pod is started once and the call
 /// repeated. A file call changes nothing when the Pod is unavailable or the
 /// placement is stale, so repeating it is safe. A helper that failed on a
@@ -66,6 +78,13 @@ pub(crate) fn retried_error(error: ExecutionPodError) -> Error {
 /// never repeated.
 macro_rules! in_pod {
 	($context:expr, $call:expr) => {
+		in_pod!(
+			$context,
+			$call,
+			crate::capabilities::pod::files::retried_error
+		)
+	};
+	($context:expr, $call:expr, $after_ensure:path) => {
 		match $call.await {
 			Err(error)
 				if crate::capabilities::pod::files::unavailable(&error)
@@ -74,9 +93,7 @@ macro_rules! in_pod {
 				crate::capabilities::pod::ensure($context)
 					.await
 					.map_err(crate::capabilities::pod::files::retried_error)?;
-				$call
-					.await
-					.map_err(crate::capabilities::pod::files::retried_error)
+				$call.await.map_err($after_ensure)
 			}
 			other => other.map_err(crate::capabilities::pod::tool_error),
 		}
@@ -151,7 +168,11 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 		offset: Some(read_start),
 		limit: u32::try_from(limit.saturating_add(3).min(CHUNK_BYTES)).expect("bounded read"),
 	};
-	let chunk = in_pod!(context, context.runtime.file_read(&request))?;
+	let chunk = in_pod!(
+		context,
+		context.runtime.file_read(&request),
+		retried_read_error
+	)?;
 	let bytes = STANDARD.decode(&chunk.data).map_err(|_| {
 		Error::upstream(
 			crate::upstream::Service::Runner,
@@ -206,6 +227,19 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 	Ok(result)
 }
 
+/// List one page on the caller's fenced Task Pod. Retrying a refused page
+/// preserves its selectors, cursor and file limit.
+pub async fn manifest_page(
+	context: &PodContext,
+	request: &FileManifestRequest,
+) -> Result<FileManifestResult> {
+	in_pod!(
+		context,
+		context.runtime.file_manifest(request),
+		retried_read_error
+	)
+}
+
 /// Snapshot a single named file. Verify the bytes after the chunked read
 /// against the Runner's manifest so edits during a read cannot mix versions.
 pub async fn read_snapshot(
@@ -247,7 +281,7 @@ pub async fn snapshot_file(context: &PodContext, path: &str) -> Result<ManifestF
 		after: None,
 		missing_ok: false,
 	};
-	let discovered = in_pod!(context, context.runtime.file_manifest(&manifest))?;
+	let discovered = manifest_page(context, &manifest).await?;
 	let [file] = discovered.files.as_slice() else {
 		return Err(Error::NotFound(format!(
 			"Scratch Space file unavailable: {path}"
@@ -262,13 +296,31 @@ pub async fn snapshot_file(context: &PodContext, path: &str) -> Result<ManifestF
 /// The bytes of `file` from `offset`, at most [`CHUNK_BYTES`]; never empty
 /// before the end. A file whose size changed is refused with `FILE_CHANGED`.
 pub async fn read_part(context: &PodContext, file: &ManifestFile, offset: u64) -> Result<Vec<u8>> {
+	read_part_bounded(context, file, offset, CHUNK_BYTES as u32).await
+}
+
+/// As [`read_part`], with a smaller transfer budget for the caller.
+pub async fn read_part_bounded(
+	context: &PodContext,
+	file: &ManifestFile,
+	offset: u64,
+	limit: u32,
+) -> Result<Vec<u8>> {
 	let input = FileReadRequest {
 		scratch_space_id: context.scratch_space_id().to_owned(),
 		path: file.path.clone(),
 		offset: Some(offset),
-		limit: file.size.saturating_sub(offset).min(CHUNK_BYTES as u64) as u32,
+		limit: file
+			.size
+			.saturating_sub(offset)
+			.min(CHUNK_BYTES as u64)
+			.min(u64::from(limit)) as u32,
 	};
-	let chunk = in_pod!(context, context.runtime.file_read(&input))?;
+	let chunk = in_pod!(
+		context,
+		context.runtime.file_read(&input),
+		retried_read_error
+	)?;
 	let block = STANDARD.decode(chunk.data).map_err(|_| {
 		Error::upstream(
 			crate::upstream::Service::Runner,
@@ -330,7 +382,7 @@ pub async fn search(
 			after: after.map(|position| position.path),
 			missing_ok: false,
 		};
-		let manifest = in_pod!(context, context.runtime.file_manifest(&request))?;
+		let manifest = manifest_page(context, &request).await?;
 		let glob = input.glob.as_deref().map(glob_matcher).transpose()?;
 		let found: Vec<_> = manifest
 			.files

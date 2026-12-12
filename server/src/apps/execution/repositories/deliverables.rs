@@ -2,7 +2,7 @@
 
 use super::store::Store;
 use crate::{Error, Result, database::native};
-use aidash_application::tenancy::TenancyScope;
+use aidash_application::{capabilities::pod::files as pod_files, tenancy::TenancyScope};
 use aidash_domain::{Run, deliverable::OutsideVersion};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -134,9 +134,6 @@ pub(crate) async fn stage_attachments(
 	message: Uuid,
 	paths: &[String],
 ) -> Result<(Vec<Attachment>, native::Transaction)> {
-	use aidash_application::ports::capabilities::execution_pod::FileReadRequest;
-	use base64::{Engine as _, engine::general_purpose::STANDARD};
-
 	let _slot = store
 		.scratch_upload_slots
 		.acquire()
@@ -163,37 +160,7 @@ pub(crate) async fn stage_attachments(
 		let mut offset = 0;
 		let mut media_type = "application/octet-stream";
 		while offset < file.size {
-			let chunk = pod
-				.runtime
-				.file_read(&FileReadRequest {
-					scratch_space_id: pod.scratch_space_id().to_owned(),
-					path: path.clone(),
-					offset: Some(offset),
-					limit: (file.size - offset).min(64 * 1024) as u32,
-				})
-				.await
-				.map_err(|error| {
-					Error::upstream(
-						aidash_application::upstream::Service::Runner,
-						"read file",
-						error.to_string(),
-					)
-				})?;
-			let bytes = STANDARD.decode(chunk.data).map_err(|_| {
-				Error::upstream(
-					aidash_application::upstream::Service::Runner,
-					"read file",
-					"Invalid Runner file encoding",
-				)
-			})?;
-			if bytes.is_empty()
-				|| chunk.size != file.size
-				|| bytes.len() as u64 > file.size - offset
-			{
-				return Err(Error::Conflict(format!(
-					"{path} changed during attachment upload"
-				)));
-			}
+			let bytes = pod_files::read_part_bounded(pod, &file, offset, 64 * 1024).await?;
 			if offset == 0 {
 				media_type = aidash_domain::provider::detect_image(&bytes).unwrap_or(media_type);
 			}
@@ -220,7 +187,7 @@ pub(crate) async fn attachment_file(
 	pod: &aidash_application::ports::capabilities::pod_operations::PodContext,
 	path: &str,
 ) -> Result<aidash_application::ports::capabilities::execution_pod::ManifestFile> {
-	let file = aidash_application::capabilities::pod::files::snapshot_file(pod, path).await?;
+	let file = pod_files::snapshot_file(pod, path).await?;
 	if file.path != path {
 		return Err(Error::Invalid(format!(
 			"{path} is not a regular Scratch Space file"

@@ -4,7 +4,9 @@
 //! when the Run's sessions close. `${PLUGIN_DATA}` is restored before a plugin's first session in
 //! the Run and saved, after a check, when they close.
 use crate::{
-	Error, Result, mcp_listing,
+	Error, Result,
+	capabilities::pod::files as pod_files,
+	mcp_listing,
 	ports::{
 		capabilities::execution_pod::{
 			CommandRefusal, CommandRequest, ExecutionPodError, ExecutionPodErrorCode,
@@ -1010,6 +1012,8 @@ async fn save_data(
 	plugin: &PluginName,
 ) -> std::result::Result<(), String> {
 	let root = stdio_session::plugin_data(run, plugin);
+	// Only the session's live Pod can supply these files. Restarting it here
+	// could replace the saved version with an empty directory.
 	let manifest = pod
 		.runtime
 		.file_manifest(&FileManifestRequest {
@@ -1096,9 +1100,9 @@ mod tests;
 
 /// Read a stable, packed plugin version from the Task Layer.
 pub async fn read_layer_data(pod: &StdioPod, path: &str) -> Result<Option<Vec<PluginFile>>> {
-	let manifest = pod
-		.runtime
-		.file_manifest(&FileManifestRequest {
+	let manifest = pod_files::manifest_page(
+		pod,
+		&FileManifestRequest {
 			scratch_space_id: pod.settings.scratch_space_id.clone(),
 			root: path.to_owned(),
 			ignore_files: Vec::new(),
@@ -1107,9 +1111,9 @@ pub async fn read_layer_data(pod: &StdioPod, path: &str) -> Result<Option<Vec<Pl
 			max_files: Some(2),
 			after: None,
 			missing_ok: true,
-		})
-		.await
-		.map_err(|e| Error::upstream(Service::Runner, "read plugin snapshot", e.to_string()))?;
+		},
+	)
+	.await?;
 	if manifest.files.is_empty() && manifest.skipped_symlinks.is_empty() && !manifest.truncated {
 		return Ok(None);
 	}
@@ -1119,7 +1123,10 @@ pub async fn read_layer_data(pod: &StdioPod, path: &str) -> Result<Option<Vec<Pl
 	if file.path != path || file.size > stdio_session::MAX_PACKED_DATA_BYTES || manifest.truncated {
 		return Err(Error::Conflict("invalid saved plugin snapshot".into()));
 	}
-	let bytes = read(pod, path, file.size).await.map_err(Error::Conflict)?;
+	let mut bytes = Vec::with_capacity(file.size as usize);
+	while (bytes.len() as u64) < file.size {
+		bytes.extend(pod_files::read_part(pod, file, bytes.len() as u64).await?);
+	}
 	if hex(&Sha256::digest(&bytes)) != file.sha256.trim_start_matches("sha256:") {
 		return Err(Error::Conflict("plugin data changed during read".into()));
 	}

@@ -98,6 +98,47 @@ async fn a_manifest_refused_again_after_ensure_ends_the_call() {
 	);
 }
 
+#[tokio::test]
+async fn a_refused_manifest_page_keeps_its_cursor_and_selectors() {
+	let runtime = Arc::new(Runtime::default());
+	let pod = context(runtime.clone());
+	let page = FileManifestRequest {
+		scratch_space_id: pod.scratch_space_id().into(),
+		root: ".".into(),
+		ignore_files: vec![".gitignore".into()],
+		include: vec!["*.txt".into()],
+		exclude: vec![],
+		max_files: Some(1),
+		after: Some("a.txt".into()),
+		missing_ok: true,
+	};
+	runtime.file("a.txt", b"first");
+	runtime.file("b.txt", b"next");
+	*runtime.stale.lock().unwrap() = 1;
+	let result = manifest_page(&pod, &page).await.unwrap();
+	assert_eq!(result.files[0].path, "b.txt");
+	assert_eq!(
+		runtime.manifests.lock().unwrap().as_slice(),
+		std::slice::from_ref(&page)
+	);
+}
+
+#[tokio::test]
+async fn a_manifest_waits_for_a_real_pod_admission_outage() {
+	use crate::ports::capabilities::execution_pod::PodOutage;
+	let runtime = Arc::new(Runtime::default());
+	let pod = context(runtime.clone());
+	*runtime.unavailable.lock().unwrap() = 1;
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::PodUnavailable,
+		message: "Pod startup is pending".into(),
+		call: None,
+	});
+	let result = snapshot_file(&pod, "catalog.txt").await;
+	assert!(matches!(result, Err(Error::Port(source)) if source.is::<PodOutage>()));
+	assert_eq!(runtime.calls(), ["file_manifest", "ensure"]);
+}
+
 fn limits(search_bytes: usize) -> crate::ports::capabilities::files::Limits {
 	crate::ports::capabilities::files::Limits {
 		read_bytes: 16 << 10,
