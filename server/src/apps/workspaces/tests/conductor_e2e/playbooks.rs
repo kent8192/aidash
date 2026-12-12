@@ -428,14 +428,22 @@ async fn a_running_thread_continues_after_its_playbook_is_recalled(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	let mut book = chain_playbook(json!({"exit_point":"worker"}));
+	let writer = runnable_publishable_playbook()["tasks"][0]["topology"]["participants"][0].clone();
+	for task in book["tasks"].as_array_mut().unwrap() {
+		task["topology"]["participants"][0] = writer.clone();
+	}
 	let scenario = Scenario::start(
 		&fixture,
 		false,
 		vec![call("goal_propose", json!({"goal":"Check the report."}))],
-		Start::Playbook(runnable_publishable_playbook(), true),
+		Start::Playbook(book, true),
 	)
 	.await;
 	scenario.advance_until(|run| run.recovery.team_wait).await;
+	let before = scenario.card().await;
+	assert!(before["task_plan"]["plan"]["entries"]["a"].is_object());
+	assert!(before["task_plan"]["plan"]["entries"]["b"].is_null());
 	let package = publish_source(
 		&scenario.app,
 		&scenario.token,
@@ -445,6 +453,42 @@ async fn a_running_thread_continues_after_its_playbook_is_recalled(
 	.await;
 	recall_package(&fixture, &package, "No longer suitable.").await;
 
+	let (status, refusal) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/threads",
+		json!({
+		"request":"Check the report.","node":aidash_domain::nodes::NodeName::derived("acme"),
+		"task_model":{"model":{"id":"model","version":"1.0.0"}},
+		"playbooks":[{"id":"report-team","version":"1.0.0"}],"playbook_use":"as_written"
+		}),
+	)
+	.await;
+	assert_eq!(status, 400, "{refusal}");
+	assert!(refusal.to_string().contains("PLAYBOOK_RECALLED"));
+	script_playbook_workers(&scenario);
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+	loop {
+		let card = scenario.card().await;
+		let entries = &card["task_plan"]["plan"]["entries"];
+		if entries["c"]["execution"] == "finished" {
+			assert_eq!(entries["a"]["execution"], "finished");
+			assert_eq!(entries["b"]["execution"], "finished");
+			assert!(
+				card["task_plan"]["results"]
+					.as_array()
+					.unwrap()
+					.iter()
+					.any(|r| r["task"] == "a")
+			);
+			break;
+		}
+		assert!(tokio::time::Instant::now() < deadline, "{card}");
+		tick(&worker).await;
+	}
 	let (status, card) = common::get(
 		&scenario.app,
 		&scenario.token,
@@ -1081,4 +1125,74 @@ async fn playbook_open_person_seat_needs_requester_confirmation(
 	}
 	let card = scenario.card().await;
 	assert_eq!(applied(&card), decision == "allow_once", "{card}");
+}
+
+#[rstest::rstest]
+#[case("0.1.3")]
+#[case("0.1.4")]
+#[tokio::test]
+async fn a_pinned_conductor_resumes_with_a_migrated_playbook(
+	#[case] version: &str,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![
+			call("topology_search", json!({"query":"report"})),
+			call(
+				"goal_propose",
+				json!({"goal":"Check the report.","saved_topology":{"id":"report-team","version":"1.0.0"}}),
+			),
+		],
+		Start::Conductor(document()),
+	)
+	.await;
+	sqlx::query("UPDATE task_executions SET agent_version = $1 WHERE id = $2")
+		.bind(version)
+		.bind(scenario.run)
+		.execute(scenario.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let run = scenario.advance_until(|r| r.recovery.team_wait).await;
+	let result = super::root_tool_result(&run, "topology_search").unwrap();
+	assert_eq!(result["topologies"][0]["id"], "report-team", "{result}");
+	let card = scenario.card().await;
+	assert_eq!(
+		card["task_plan"]["playbooks"]["use"], "as_written",
+		"{card}"
+	);
+	assert_eq!(card["topology"]["document"]["shape"], document()["shape"]);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn host_playbook_apply_accepts_a_group_larger_than_a_tool_document(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut book = two_task_playbook();
+	for task in book["tasks"].as_array_mut().unwrap() {
+		task["deliverable"] = json!("x".repeat(140 * 1024));
+	}
+	let scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![call("goal_propose", json!({"goal":"Check the report."}))],
+		Start::Playbook(book, true),
+	)
+	.await;
+	let run = scenario.advance_until(|r| r.recovery.team_wait).await;
+	assert!(!used_tool(&run, "task_plan_apply"));
+	let card = scenario.card().await;
+	assert_eq!(
+		card["task_plan"]["plan"]["entries"]
+			.as_object()
+			.unwrap()
+			.len(),
+		2
+	);
 }

@@ -711,3 +711,20 @@ fn a_playbook_declares_no_work_queue_source_and_no_concurrency_ceiling() {
 		"/tasks/main/topology/load_balancing/0/scaling/why_limit",
 	);
 }
+
+#[test]
+fn playbook_start_order_combines_parent_and_required_results() {
+	let mut value = playbook(vec![
+		task("a", solo(agent_seat("worker", "a@1"))),
+		task("b", solo(agent_seat("worker", "a@1"))),
+	]);
+	value["tasks"][0]["dependencies"] =
+		json!([{"producer":"b","result":"report","confirmed_by":"conductor"}]);
+	value["tasks"][1]["parent"] = json!("a");
+	has(
+		&errors(&value),
+		Rule::Cycles,
+		"task_start_cycle",
+		"/tasks/a",
+	);
+}
