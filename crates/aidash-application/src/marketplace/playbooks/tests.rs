@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-const NODE: &str = "node";
+const NODE: &str = "aidash://node";
 
 // ---------------------------------------------------------------- documents
 
@@ -920,7 +920,13 @@ async fn installing_just_the_playbook_stages_the_listed_writer_once_before_the_p
 	let mut book = list(&mut scope, &frozen, "book-package");
 	book.dependencies = dependencies;
 	scope.versions.insert(book.key.clone(), book.clone());
+	// The receiving Tenant has its own Node defaults, but neither of the
+	// publisher's definitions. Resolving the Agent loads its built-in bindings.
 	scope.entries.clear();
+	for entry in crate::test_support::builtin_entries(NODE) {
+		scope.entries.entry(entry.id.clone()).or_insert(entry);
+	}
+	assert!(!scope.entries.contains_key(&writer.id));
 	let mut command = input(&scope);
 	command.digest = book.digest.clone();
 	let result = install(&mut scope, &validation(), &book.key, &command, NODE)
