@@ -1807,14 +1807,9 @@ print(json.dumps(r))'''
         # Keep this proof in the generation's journal even after clearing
         # termination_unconfirmed. The final stopped receipt can also be lost.
         key = 'unstarted_delete_pod_uid'
-        if state.get('eviction_disputed'):
-            raise ExecutionPodError('termination_unconfirmed', 'Conflicting Pod observations before retirement')
+        target = self._undisputed_stop_target(uid, state)
         if current is None:
-            if state.get(key) == uid:
-                return
-            # The monitor may have invalidated the eviction while GET was in flight.
-            target = self._stop_target()
-            if target and target['uid'] == uid and target.get('evicted_before_admission') is True:
+            if state.get(key) == uid or target.get('evicted_before_admission') is True:
                 return
             raise ExecutionPodError('termination_unconfirmed', 'No deletion or pre-admission eviction confirmed')
         if (current['metadata']['uid'] != uid
@@ -1825,6 +1820,15 @@ print(json.dumps(r))'''
             save(path, state)
             raise ExecutionPodError('termination_unconfirmed', 'Cannot prove the target Pod never started')
         self._delete_with_intent(name, path, state, key, uid)
+        self._undisputed_stop_target(uid, state)
+
+    def _undisputed_stop_target(self, uid, state):
+        # The monitor can contradict either proof while GET or DELETE is in flight.
+        target = self._stop_target()
+        if (not target or target['uid'] != uid or state.get('eviction_disputed')
+                or target.get('eviction_disputed')):
+            raise ExecutionPodError('termination_unconfirmed', 'Conflicting Pod observations before retirement')
+        return target
 
     def _stop_pod(self, scratch_space_id, name, path, prior, expected_uid):
         import json

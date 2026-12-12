@@ -723,23 +723,25 @@ class TaskPods:
 
         reason = self._eviction_reason(pod)
         path = journal / 'evicted.json'
-        if not reason and not path.exists():
+        fence = journal / 'retire.json'
+        if not reason and not path.exists() and not fence.exists():
             return False
         uid = pod['metadata'].get('uid')
         status = pod.get('status') or {}
         unstarted = ExecutionPodController.before_admission(status, allow_evicted=True)
         with self.lease_locks[binding['pod_id']]:
-            if path.exists():
-                # Never restore evidence contradicted by a later observation.
-                record = json.loads(path.read_bytes())
-                if record.get('evicted_before_admission') and (record['uid'] != uid or not unstarted):
-                    record['evicted_before_admission'] = False
-                    save(path, record)
-            elif reason and observe_uid(journal, uid):
+            evicted = path.exists()
+            record = retirement(journal, binding['pod_generation']) or {}
+            if reason and not evicted and observe_uid(journal, uid):
+                # The kubelet cause can supersede a lease fence, but never its dispute.
                 terminal = status.get('phase') == 'Failed' and status.get('reason') == 'Evicted'
-                save(path, {'uid': uid, 'generation': binding['pod_generation'],
-                            'reason': reason, 'evicted_before_admission': terminal and unstarted})
-        return True
+                disputed = record.get('eviction_disputed', False) or not unstarted
+                save(path, {'uid': uid, 'generation': binding['pod_generation'], 'reason': reason,
+                            'evicted_before_admission': terminal and not disputed, 'eviction_disputed': disputed})
+            elif record and not record.get('eviction_disputed') and (record['uid'] != uid or not unstarted):
+                record.update(eviction_disputed=True, evicted_before_admission=False)
+                save(path if evicted else fence, record)
+        return evicted or bool(reason)
 
     def renewals(self, live=None):
         """Generate a renewal only for the observed, non-terminating Pod incarnation."""
