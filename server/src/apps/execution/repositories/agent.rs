@@ -1518,14 +1518,19 @@ impl ExecutionEnvironment for Environment<'_> {
 		goal: Option<&str>,
 		attachments: &[String],
 	) -> Result<aidash_domain::goal::evidence::Evidence> {
-		super::goal_evidence::collect(
-			&self.federation.store,
-			&self.run_store.scope,
-			run,
-			goal,
-			attachments,
-		)
-		.await
+		let mut evidence =
+			super::goal_evidence::collect(&self.federation.store, &self.run_store.scope, run, goal)
+				.await?;
+		if goal.is_some() && !attachments.is_empty() && evidence.veto().is_none() {
+			let home = self.native_home();
+			let authority = home
+				.tool_authority()
+				.ok_or(aidash_application::Error::Forbidden)?;
+			evidence.attachments = authority
+				.goal_attachments(&self.federation.store, run, attachments)
+				.await?;
+		}
+		Ok(evidence)
 	}
 	async fn goal_judge_model(&self, run: &Run) -> Result<Option<Entry>> {
 		use crate::apps::identity::repositories::goal_judge;

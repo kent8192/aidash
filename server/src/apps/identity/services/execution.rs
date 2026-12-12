@@ -4167,6 +4167,46 @@ mod plugin_stdio;
 pub(crate) mod subnodes;
 
 impl WorkerAuthority {
+	/// A cold Task Pod can take time to start. Let the owner revoke Scratch
+	/// Space access during that wait and recheck it before the Goal judge sees
+	/// any file names or sizes.
+	pub(crate) async fn goal_attachments(
+		&self,
+		store: &Store,
+		run: &Run,
+		paths: &[String],
+	) -> Result<Vec<aidash_domain::goal::evidence::Attachment>> {
+		use crate::apps::execution::repositories::{deliverables, operations::pods};
+		let mut outer = self.access.write().await;
+		let metadata = run.metadata();
+		let pod = pods::tool_context(store, &mut outer, &metadata)
+			.await?
+			.ok_or_else(|| Error::Conflict("Scratch Space Execution Pod is unavailable".into()))?;
+		let (attachments, _visibility) = self
+			.without_pod_file_authority(&mut outer, store, run, async {
+				let mut attachments = Vec::with_capacity(paths.len());
+				for path in paths.iter().rev() {
+					let file = deliverables::attachment_file(&pod, path).await?;
+					attachments.push(aidash_domain::goal::evidence::Attachment {
+						name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+						bytes: file.size,
+					});
+				}
+				Ok(attachments)
+			})
+			.await?;
+		let current = pods::settle_file_context(store, &mut outer, &metadata)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		if pod.settings != current.settings
+			|| pod.credential != current.credential
+			|| pod.runtime.execution_fence() != current.runtime.execution_fence()
+		{
+			return Err(Error::Forbidden);
+		}
+		Ok(attachments)
+	}
+
 	pub(crate) async fn completion_attachments(
 		&self,
 		store: &Store,
