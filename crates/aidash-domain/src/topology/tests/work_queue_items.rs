@@ -219,7 +219,12 @@ fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 	);
 	assert_eq!(work.waiting_for("r1"), ["expert"]);
 	assert!(work.waiting_for("r2").is_empty());
-	assert!(work.answer_request(&doc, "expert", "req-2", "dup").is_err());
+	let refusal = work
+		.answer_request(&doc, "expert", "req-2", "dup")
+		.unwrap_err();
+	assert!(refusal.contains("current Ask"));
+	assert_eq!(work.held_requests("expert").len(), 1);
+	assert_eq!(work.waiting_for("r1"), ["expert"]);
 
 	// Only req-1 remains; explicit or unambiguous answer wakes r1.
 	let reply1 = work
@@ -233,6 +238,24 @@ fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 		}]
 	);
 	assert!(work.waiting_for("r1").is_empty());
+
+	// A later Ask from the same requester still needs its own address.
+	work.ask_request(&doc, "r1", "link-0", "expert", "q3", "req-3")
+		.unwrap();
+	assert!(
+		work.answer_request(&doc, "expert", "req-1", "stale")
+			.is_err()
+	);
+	assert_eq!(work.waiting_for("r1"), ["expert"]);
+	assert_eq!(
+		work.answer_request(&doc, "expert", "req-3", "ans-3")
+			.unwrap(),
+		[team::Notice {
+			recipient: Some("r1".into()),
+			messages: vec!["ans-3".into()],
+		}]
+	);
+	assert!(work.held_requests("expert").is_empty());
 
 	// Also confirm queue exit asking an outside expert validates cleanly.
 	doc = flow(
