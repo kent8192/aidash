@@ -2693,7 +2693,20 @@ pub(crate) async fn cancel_item_in_tx(
 }
 
 /// Propagate Task cancellation (Item Task or any Participant child Task) across the item tree.
-pub(crate) async fn on_task_cancelled_in_tx(
+pub(crate) fn on_task_cancelled_in_tx<'a>(
+	store: &'a Store,
+	tx: &'a mut crate::database::native::Transaction,
+	thread_id: Uuid,
+	task_id: Uuid,
+	reason: &'a str,
+) -> futures_util::future::BoxFuture<'a, Result<bool>> {
+	// Cancellation can re-enter the store through child termination and Fold.
+	Box::pin(cancel_task_tree_in_tx(
+		store, tx, thread_id, task_id, reason,
+	))
+}
+
+async fn cancel_task_tree_in_tx(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	thread_id: Uuid,
@@ -4321,6 +4334,12 @@ pub(crate) fn settle_in_tx<'a>(
 	Box::pin(settle_in_tx_inner(store, tx, task, completion))
 }
 
+// During Fold the judge owns all child completions on the current Journal
+// sequence. The Item Task must still settle and deliver downstream.
+fn settlement_already_owned(phase: ItemPhase, participant: bool) -> bool {
+	phase.is_terminal() || (participant && phase == ItemPhase::AwaitingFold)
+}
+
 async fn settle_in_tx_inner(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -4370,13 +4389,13 @@ async fn settle_in_tx_inner(
 		.get(&queue_name)
 		.and_then(|q| q.state.items.get(&item_id))
 		.is_none_or(|rec| rec.status.is_terminal());
-	let exec_already_terminal = state
+	let skip_callback = state
 		.runtime
 		.queues
 		.get(&queue_name)
 		.and_then(|q| q.executions.get(&item_id))
-		.is_some_and(|exec| exec.phase.is_terminal());
-	if item_already_terminal || exec_already_terminal {
+		.is_some_and(|exec| settlement_already_owned(exec.phase, participant_loc.is_some()));
+	if item_already_terminal || skip_callback {
 		waits::clear(tx, task.id).await?;
 		return Ok(());
 	}
@@ -7428,5 +7447,12 @@ mod tests {
 			synced.executions["p1"].phase,
 			ItemPhase::WaitingForCorrection
 		);
+	}
+	#[test]
+	fn judge_owns_only_child_callbacks_during_fold() {
+		assert!(settlement_already_owned(ItemPhase::AwaitingFold, true));
+		assert!(!settlement_already_owned(ItemPhase::AwaitingFold, false));
+		assert!(!settlement_already_owned(ItemPhase::Running, true));
+		assert!(settlement_already_owned(ItemPhase::Completed, false));
 	}
 }

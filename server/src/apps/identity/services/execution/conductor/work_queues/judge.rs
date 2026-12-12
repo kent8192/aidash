@@ -1005,13 +1005,21 @@ async fn apply_judgment_and_dispatch(
 							None,
 							Some(format!("met: {}", judgment.reason)),
 						);
+						exec.phase = ItemPhase::AwaitingFold;
+					}
+					persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
+					if let Some(exec) = state
+						.runtime
+						.queues
+						.get_mut(&candidate.queue_name)
+						.and_then(|q| q.executions.get_mut(&candidate.item_id))
+					{
 						abandon_children = complete_item_participants_in_tx(
 							&f.store,
 							access.tx.native_mut(),
 							exec,
 						)
 						.await?;
-						exec.phase = ItemPhase::AwaitingFold;
 					}
 					if let Some(goal) = &item_task.goal {
 						let verdict_record = VerdictRecord {
