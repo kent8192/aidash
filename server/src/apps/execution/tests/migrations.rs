@@ -10098,3 +10098,71 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 	.unwrap();
 	assert_eq!(columns, ["playbook", "playbooks"]);
 }
+
+/// The guards must see all registered tools through forced tenant policies.
+#[rstest]
+#[tokio::test]
+async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let tenant = "rollback-playbooks";
+	fixture.tenant_root(tenant).await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let role = format!("reader_{}", Uuid::new_v4().simple());
+	// Only the Testcontainers administrator creates a role. It has no
+	// BYPASSRLS privilege and may read just the Registry.
+	sqlx::raw_sql(&format!(
+		"CREATE ROLE {role} NOSUPERUSER NOBYPASSRLS; GRANT SELECT ON public.registry TO {role};"
+	))
+	.execute(&pool)
+	.await
+	.unwrap();
+	let entries = aidash_application::registry::system::entries(
+		&aidash_server::bootstrap::registry_validation(),
+		"aidash://local",
+	)
+	.unwrap();
+	for (operation, name) in [
+		("playbook_search", "0121_playbook_tools"),
+		("playbook_draft", "0122_playbook_draft_tool"),
+	] {
+		let entry = entries
+			.iter()
+			.find(|entry| entry.kind == "tool" && entry.config["operation"] == operation)
+			.unwrap();
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
+		sqlx::query(
+			"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ($1,$2,$3,'tool',$4)",
+		)
+		.bind(tenant)
+		.bind(&entry.id)
+		.bind(&entry.version)
+		.bind(serde_json::to_value(entry).unwrap())
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		let mut tx = pool.begin().await.unwrap();
+		sqlx::query(&format!("SET LOCAL ROLE {role}"))
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		let sql = std::fs::read_to_string(
+			PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+				.join(format!("migrations/registry/sql/backward/{name}.sql")),
+		)
+		.unwrap();
+		let error = sqlx::raw_sql(&sql).execute(&mut *tx).await.unwrap_err();
+		assert_eq!(
+			error.as_database_error().unwrap().code().as_deref(),
+			Some("55000"),
+			"{error}"
+		);
+		assert!(error.to_string().contains(name), "{error}");
+		tx.rollback().await.unwrap();
+	}
+}

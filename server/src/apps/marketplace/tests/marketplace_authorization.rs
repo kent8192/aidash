@@ -3963,7 +3963,10 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	for entry in [model_entry(), writer_agent(), one_seat_playbook()] {
+	let mut playbook = one_seat_playbook();
+	playbook.config["tasks"][0]["topology"]["participants"][0]["ref"] = json!("writer");
+	playbook.config["tasks"][0]["required_byproducts"] = json!(["audit/result.txt"]);
+	for entry in [model_entry(), writer_agent(), playbook] {
 		f.registry
 			.register(
 				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
@@ -3999,6 +4002,10 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 	let retry = install(&app, &b, &books, &input).await;
 	assert_eq!(retry.1["entry"], installed["entry"]);
 	let entry: Entry = serde_json::from_value(installed["entry"].clone()).unwrap();
+	assert_eq!(
+		entry.config["tasks"][0]["required_byproducts"],
+		json!(["audit/result.txt"])
+	);
 	let seat = entry.config["tasks"][0]["topology"]["participants"][0]["ref"]
 		.as_str()
 		.unwrap();
