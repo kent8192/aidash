@@ -21,6 +21,14 @@ pub mod configurator;
 mod preinstalled;
 pub(crate) mod skills;
 
+/// Run-only subjects installed alongside the Configurator for each live Node.
+pub fn agent_subjects() -> impl Iterator<Item = (&'static str, &'static str)> {
+	conductor::INSTALLED
+		.into_iter()
+		.map(|version| (conductor::ID, version))
+		.chain(agents::IDS.map(|id| (id, agents::VERSION)))
+}
+
 /// Install each release-owned Agent as a Run-only subject. Built-in workers use
 /// the ordinary Agent groups. The Conductor borrows the requester's subject chain.
 pub fn install_subjects(
@@ -30,11 +38,7 @@ pub fn install_subjects(
 	let mut changed = configurator::install_subject(bundle, node);
 	let worker_groups =
 		aidash_domain::identity::tenant_administration::default_agent_groups(bundle);
-	for (agent, version) in conductor::INSTALLED
-		.into_iter()
-		.map(|version| (conductor::ID, version))
-		.chain(agents::IDS.map(|id| (id, agents::VERSION)))
-	{
+	for (agent, version) in agent_subjects() {
 		let id = aidash_domain::qualified_agent(node, agent, version);
 		if let std::collections::btree_map::Entry::Vacant(slot) = bundle.subjects.entry(id) {
 			slot.insert(aidash_domain::policy::Subject {
