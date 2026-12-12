@@ -803,7 +803,7 @@ async fn concurrent_wake_during_snapshot_aborts_release_without_deleting_pod(
 		StubState {
 			quiescent: true,
 			files: BTreeMap::from([("work/inprogress.txt".into(), b"keep\n".to_vec())]),
-			pause_manifest: true,
+			defer_first_delete: true,
 			manifest_entered: Some(entered.clone()),
 			manifest_release: Some(release.clone()),
 			..Default::default()
@@ -815,6 +815,19 @@ async fn concurrent_wake_during_snapshot_aborts_release_without_deleting_pod(
 	let reviewer = running(&rig.store, &rig.scope, rig.thread_id, Some(reader.id)).await;
 	let reader_run = rig.insert_run(reader.id, "reader", "WAITING", None).await;
 	let _reader_pod = rig.place_task(reader.id).await.unwrap();
+
+	// The first delete can remove the PVC before the PV disappears.
+	let deferred = super::super::wait_release::release_for_capacity(
+		&rig.store,
+		"acme",
+		rig.space,
+		reviewer.id,
+		false,
+		Some(&rig.settings),
+	)
+	.await;
+	assert!(matches!(deferred, Err(Error::Runner(_))));
+	rig.runner.lock().unwrap().pause_manifest = true;
 
 	let store = rig.store.clone();
 	let space = rig.space;
@@ -857,7 +870,13 @@ async fn concurrent_wake_during_snapshot_aborts_release_without_deleting_pod(
 
 	let outcome = task.await.unwrap();
 	assert!(!outcome.released_any);
-	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
+	{
+		let state = rig.runner.lock().unwrap();
+		assert!(state.deleted_spaces.is_empty());
+		assert_eq!(state.archive_ids.len(), 2);
+		assert_eq!(state.archive_ids[0], state.archive_ids[1]);
+		assert!(!state.calls.iter().any(|route| route == "layer/release"));
+	}
 
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let pods = TaskPod::objects()

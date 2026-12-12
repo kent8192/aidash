@@ -508,18 +508,22 @@ async fn release_waiting_holder(store: &Store, holder: &HolderCandidate) -> Resu
 		&& layer.task_generation == expected_task_gen
 		&& layer.released_at.is_none()
 		&& layer.discarded_at.is_none()
-		&& is_waiting_idle(&mut tx, holder.task_id).await?
 	{
 		Some((pod, layer))
 	} else {
 		None
 	};
-	let Some((pod, mut layer)) = verified else {
+	// A worker can wake up or hold the Run lock between capture and
+	// revalidation. An earlier purge may already have removed the PVC.
+	let retain_snapshot = verified.is_some() && !is_waiting_idle(&mut tx, holder.task_id).await?;
+	let Some((pod, mut layer)) = verified.filter(|_| !retain_snapshot) else {
 		if let Some(id) = captured_inherited_id {
 			bases::collect_version(&mut *tx, holder.space, id).await?;
 			tx.commit().await?;
 		}
-		let _ = snapshot.release().await;
+		if !retain_snapshot {
+			let _ = snapshot.release().await;
+		}
 		return Ok(ReleaseStep::Skipped);
 	};
 	// Pin the incarnation we locked. Runner checks its fence on a separate
