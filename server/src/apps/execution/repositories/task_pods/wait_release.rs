@@ -98,14 +98,26 @@ async fn is_waiting_idle(tx: &mut Transaction, task: Uuid) -> Result<bool> {
 	) {
 		return Ok(false);
 	}
+	// Pick the latest Run before attempting the lock. SKIP LOCKED on the
+	// ordered history itself would fall through to an older waiting Run.
 	let row = query(
 		&Query::select()
 			.columns(["phase", "control", "lease_owner"])
 			.from("task_executions")
-			.and_where(Expr::col("task_id").eq(Expr::value(task)))
-			.order_by("created_at", Order::Desc)
-			.limit(1)
+			.and_where(
+				Expr::col("id").in_subquery(
+					Query::select()
+						.column("id")
+						.from("task_executions")
+						.and_where(Expr::col("task_id").eq(Expr::value(task)))
+						.order_by("created_at", Order::Desc)
+						.order_by("id", Order::Desc)
+						.limit(1)
+						.to_owned(),
+				),
+			)
 			.lock(reinhardt::query::LockType::Update)
+			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut **tx)
