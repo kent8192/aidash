@@ -121,6 +121,7 @@ class ReservationSamples:
     def __init__(self, window_seconds=SAMPLE_WINDOW_SECONDS):
         self.window_seconds = window_seconds
         self.rows = []
+        self.cpu_rates = []
 
     def add(self, sampled_at, memory_bytes, cpu_usage_usec):
         if type(sampled_at) not in (int, float) or not isinstance(memory_bytes, int) or not isinstance(
@@ -132,10 +133,19 @@ class ReservationSamples:
             return
         self.rows.append((sampled_at, memory_bytes, cpu_usage_usec))
         self._prune(sampled_at)
+        # Keep the rate at its end time so the oldest minute stays complete
+        # after its starting sample has left the memory window.
+        cutoff = sampled_at - CPU_AVERAGE_SECONDS
+        first = min(self.rows, key=lambda row: abs(row[0] - cutoff))
+        if abs(first[0] - cutoff) <= SAMPLE_INTERVAL_SECONDS / 2:
+            rate = self._millicores(first, self.rows[-1])
+            if rate is not None:
+                self.cpu_rates.append((sampled_at, rate))
 
     def _prune(self, now):
         cutoff = now - self.window_seconds
         self.rows = [row for row in self.rows if row[0] >= cutoff]
+        self.cpu_rates = [row for row in self.cpu_rates if row[0] >= cutoff]
 
     def span(self, now):
         self._prune(now)
@@ -161,32 +171,14 @@ class ReservationSamples:
     def cpu_millicores(self, now):
         """The CPU rate over the last minute, ending at the latest sample."""
         self._prune(now)
-        if len(self.rows) < 2:
-            return None
-        latest = self.rows[-1]
-        cutoff = latest[0] - CPU_AVERAGE_SECONDS
-        earlier = [row for row in self.rows if row[0] >= cutoff]
-        if len(earlier) < 2 or earlier[-1][0] - earlier[0][0] < 10:
-            return None
-        return self._millicores(earlier[0], earlier[-1])
+        if self.cpu_rates and self.cpu_rates[-1][0] == self.rows[-1][0]:
+            return self.cpu_rates[-1][1]
+        return None
 
     def cpu_peak_millicores(self, now):
         """The largest 1-minute average observed in the sample window."""
         self._prune(now)
-        peak = None
-        for index, last in enumerate(self.rows):
-            cutoff = last[0] - CPU_AVERAGE_SECONDS
-            first = self.rows[index]
-            for candidate in self.rows[:index + 1]:
-                if candidate[0] >= cutoff:
-                    first = candidate
-                    break
-            if last[0] - first[0] < 10:
-                continue
-            rate = self._millicores(first, last)
-            if rate is not None and (peak is None or rate > peak):
-                peak = rate
-        return peak
+        return max((rate for _, rate in self.cpu_rates), default=None)
 
 
 def decide(*, current_cpu_millis, current_memory_bytes, capacity_cpu_millis, capacity_memory_bytes,

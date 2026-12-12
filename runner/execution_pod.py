@@ -1145,9 +1145,7 @@ class ExecutionPodController:
                 raise ExecutionPodError('volume_unprovisionable', volume_refusal(settings, refusal))
             raise PodStartupWait('startup_timeout', 'Waiting for the Execution Pod admission gate')
 
-    def _verify_running_pod(self, name, settings):
-        import json
-        pod = self._get('pod', name)
+    def _verify_execution_guard(self, pod, settings):
         if not pod:
             raise ExecutionPodError('startup_failed', 'Execution Pod disappeared after startup')
         statuses = pod.get('status', {}).get('containerStatuses', [])
@@ -1161,6 +1159,12 @@ class ExecutionPodController:
         evidence = self.backend.guard_execution_pod(pod, settings, 'execution', container_id, epoch)
         limit = verified_guest_limit(evidence)
         self._record_guard(pod, 'execution', container_id, epoch, host_evidence=evidence)
+        return container_id, epoch, evidence, limit
+
+    def _verify_running_pod(self, name, settings):
+        import json
+        pod = self._get('pod', name)
+        container_id, epoch, evidence, limit = self._verify_execution_guard(pod, settings)
         mode = 'docker' if settings['docker_enabled'] else 'normal'
         from user_probe import FORK_PROBE_LIMIT
         root = '/scratch-system/image-root/rootfs'
@@ -1628,10 +1632,12 @@ print(json.dumps(r))'''
             self._admit_pod(name, settings)
             if 'placement' in settings:
                 from task_pods import prepare_node_cache
-                prepare_node_cache(self.backend, self.config, name, settings, self._check_startup_problem)
+                warm = prepare_node_cache(self.backend, self.config, name, settings, self._check_startup_problem)
                 if (existing_pod or {}).get('metadata', {}).get('annotations', {}).get('aidash.run/waiting-reason'):
                     self.backend.kube(['annotate', 'pod', name, 'aidash.run/waiting-reason-'], check=False)
                 if settings['placement']['task_id'] is None:
+                    self._verify_execution_guard(warm, settings)
+                    save(self.backend.root / 'pool-ready.json', warm['metadata']['uid'])
                     return {'pooled': True}
             # Run requests can retry a pending allocation. Startup canaries are
             # retired between attempts, so allow the first mount to finish.
@@ -1652,6 +1658,7 @@ print(json.dumps(r))'''
                 raise ExecutionPodError('admission_failed', 'Verified Pod identity changed')
             actual_image = next((item.get('image') for item in verified.get('spec', {}).get('initContainers', [])
                                  if item.get('name') == 'image-root'), None)
+            self.touch_space(settings['scratch_space_id'])
             self._set_admitted_uid(settings['scratch_space_id'], uid, actual_image)
         except PodStartupWait:
             self._log_canary_failure(name, settings)
@@ -4446,6 +4453,10 @@ print(json.dumps(r))'''
                     if not unconfirmed and foreground and not forced_update:
                         continue
                     if not unconfirmed and not outdated:
+                        # Provisioning has its own scheduler and bootstrap deadlines.
+                        if (isinstance(getattr(self.backend, 'binding', None), dict)
+                                and not space.get('admitted_pod_uid')):
+                            continue
                         if held:
                             continue
                         with self.lock:

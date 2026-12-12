@@ -140,7 +140,7 @@ class TaskPodServiceTest(unittest.TestCase):
         pod = live_pod(b, phase='Failed')
         pod['status']['containerStatuses'][0]['state'] = {'terminated': {'reason': 'OOMKilled'}}
         rows = manager.renewals({'items': [pod]})['pods']
-        # One row per incarnation: the Failed-Pod loop and stopped.json agree.
+        # Local stop and kubelet evidence describe a single incarnation.
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]['ended'], 'lost')
         self.assertEqual(rows[0]['capacity'], 'evicted')
@@ -220,6 +220,7 @@ class TaskPodServiceTest(unittest.TestCase):
         self.place(manager, b, stopped='startup_failed')
         row = manager.renewals({'items': []})['pods'][0]
         self.assertEqual(row['ended'], 'startup_failed')
+        self.assertTrue(row['gone'])
 
     def test_idle_does_not_restart_pending_or_steal_the_running_deadline(self):
         from execution_pod import ExecutionPodController
@@ -247,6 +248,12 @@ class TaskPodServiceTest(unittest.TestCase):
             controller.stop_idle(now=NOW + elapsed)
             manager.service(live, now=NOW + elapsed)
         self.assertEqual(stops, [(key, 'startup_failed')])
+        controller._set_admitted_uid(key, pod['metadata']['uid'])
+        controller.touch_space(key, now=NOW + 920)
+        controller.stop_idle(now=NOW + 1219)
+        self.assertEqual(len(stops), 1)
+        controller.stop_idle(now=NOW + 1220)
+        self.assertEqual(stops[-1], (key, 'pod_idle'))
 
     def test_pool_guard_and_shrink_before_the_task_bootstrap_clock_starts(self):
         from execution_pod import ExecutionPodController
@@ -383,6 +390,24 @@ class TaskPodServiceTest(unittest.TestCase):
         manager.deadlines[(b['pod_id'], 2)] = NOW + 3000
         manager.service({'items': [pod]}, now=NOW + 2141)
         self.assertEqual(len(calls), 1)
+
+    def test_missing_annotation_and_unreadable_marker_do_not_cancel_ownership(self):
+        calls = []
+        manager = self.manager(kube=lambda *a, **kw: calls.append(a) or SimpleNamespace(returncode=0))
+        b = binding()
+        protected = live_pod(b)
+        protected['metadata'].pop('annotations')
+        manager.deadlines[(b['pod_id'], 1)] = NOW + 1900
+        other = binding()
+        folder = self.place(manager, other)
+        (folder / 'placement.json').write_text('{')
+        healthy = binding()
+        self.place(manager, healthy)
+        live = {'items': [protected, live_pod(other), live_pod(healthy)]}
+        self.assertEqual([row['pod_id'] for row in manager.renewals(live)['pods']], [healthy['pod_id']])
+        manager.service(live, now=NOW)
+        manager.service(live, now=NOW + 121)
+        self.assertFalse(calls)
 
     def test_orphan_sweep_rechecks_marker_and_lease_under_the_placement_lock(self):
         from contextlib import contextmanager
