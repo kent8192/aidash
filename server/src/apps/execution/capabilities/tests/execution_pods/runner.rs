@@ -47,6 +47,7 @@ pub struct State {
 	pub require_placed_manifest: bool,
 	/// A one-shot refusal of a chunk after a successful manifest.
 	pub read_error: Option<(u16, Value)>,
+	pub next_manifest_error: Option<(u16, Value)>,
 	/// The manifest says more files exist than it lists.
 	pub manifest_truncated: bool,
 	/// Entries the manifest lists after the real ones; a later entry for a
@@ -500,6 +501,9 @@ impl FakeRunner {
 						&& pod["generation"] == placement["pod_generation"]
 				}) {
 				return error(refusal(409, "stale_generation"));
+			}
+			if let Some(answer) = state.next_manifest_error.take() {
+				return error(answer);
 			}
 			let root = body["root"].as_str().unwrap_or(".");
 			let files: Vec<Value> = state

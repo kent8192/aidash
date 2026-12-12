@@ -17,6 +17,20 @@ fn scratch_read(path: &str, offset: Option<u64>, max_bytes: Option<usize>) -> Sc
 }
 
 #[tokio::test]
+async fn a_snapshot_rejects_empty_and_nonempty_directories_as_invalid() {
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("reports/report.txt", b"report");
+	let context = context(runtime);
+	for path in ["empty", "reports"] {
+		let result = snapshot_file(&context, path).await;
+		assert!(
+			matches!(&result, Err(Error::Invalid(message)) if *message == format!("{path} is not a regular Scratch Space file")),
+			"{path}: {result:?}"
+		);
+	}
+}
+
+#[tokio::test]
 async fn a_read_stops_before_a_cut_character_and_continues_from_there() {
 	let runtime = Arc::new(Runtime::default());
 	runtime.file("notes/é.txt", "abé".as_bytes());
