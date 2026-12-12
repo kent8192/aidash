@@ -1050,6 +1050,10 @@ impl Access {
 		self.read_verdicts.clear();
 		self.read_block = None;
 		self.read_lookups = Default::default();
+		// A cancelled read walk can skip leave_run and close_run_reads. The next
+		// worker check must use its own item and only the Threads it opens.
+		self.walking_run = None;
+		self.recheck_threads.clear();
 		self.walk_root = None;
 		self.recheck_owner = None;
 		self.dependency_frontier = None;
