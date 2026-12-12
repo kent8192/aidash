@@ -70,6 +70,7 @@ pub struct State {
 	pub model_requests: Vec<Value>,
 	/// The Scratch Space of each `/v2/pods/delete` the Runner accepted.
 	pub deleted_pods: Vec<Value>,
+	pub missing_layer: Option<String>,
 }
 
 impl State {
@@ -373,8 +374,27 @@ impl FakeRunner {
 			);
 			reply(json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":"claim-1"}))
 		});
-		self.route("/v2/layer/checkpoint", |_, body| {
+		self.route("/v2/layer/checkpoint", |state, body| {
+			if body["inspect_only"] == true {
+				let missing = state
+					.missing_layer
+					.as_ref()
+					.is_some_and(|id| body["placement"]["layer_id"].as_str() == Some(id.as_str()));
+				let claim = if missing { "missing" } else { "original" };
+				return reply(json!({"claim":claim,"data":null,"marker":null,"verified":false}));
+			}
 			reply(json!({"local":body["snapshot"] == true}))
+		});
+		self.route("/v2/layer/prune", |state, body| {
+			if body["confirm_missing"] == true
+				&& state
+					.missing_layer
+					.as_ref()
+					.is_some_and(|id| body["placement"]["layer_id"].as_str() == Some(id.as_str()))
+			{
+				return error(refusal(409, "layer_gone"));
+			}
+			error(refusal(409, "layer_present"))
 		});
 		self.route("/v2/layer/manifest", |_, _| {
 			reply(json!({"entries":[],"next":null}))
