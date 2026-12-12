@@ -629,6 +629,12 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 		)]),
 	);
 
+	// Exercise the repository's replay-key check on a real parse retry.
+	// Only page 1 needs a second inference attempt.
+	plan.item_judges.insert(
+		"page-1".into(),
+		VecDeque::from([say("Not a JSON judgment"), say(MET_JSON)]),
+	);
 	let shared = Arc::new(Mutex::new(plan));
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	install_router(&scenario, shared.clone());
@@ -793,8 +799,8 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	}
 
 	let guard = shared.lock().unwrap();
-	assert!(guard.item_judge_calls.get("page-1").copied().unwrap_or(0) >= 1);
-	assert!(guard.item_judge_calls.get("page-2").copied().unwrap_or(0) >= 1);
+	assert_eq!(guard.item_judge_calls.get("page-1").copied(), Some(2));
+	assert_eq!(guard.item_judge_calls.get("page-2").copied(), Some(1));
 	let p1_reader_second = &guard.seen_prompts[&("reader".into(), Some("page-1".into()))][1];
 	let p2_reader_second = &guard.seen_prompts[&("reader".into(), Some("page-2".into()))][1];
 	assert!(p1_reader_second.contains("Page-1 review approved (100)."));
