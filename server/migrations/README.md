@@ -55,6 +55,33 @@ Tasks work in (#1274, #724). Null, as on every existing row, keeps them in the
 Node's default space. No foreign key: a deleted named space keeps its row.
 `execution/0244_external_agent_sign_in` (after `0243_external_agent_history_state`) adds `EXTERNAL_AGENT_SIGN_IN` to `human_requests_kind_check` for External Agent OAuth loopback-relay sign-in (ADR 0187). `execution/0245_external_agent_sign_in_state` records the matching `HumanRequestKind` model state.
 
+For #1497 and #1499, `marketplace/0012_playbook_recalls` adds the
+Deployment-owned, append-only Playbook Recall ledger; `workspaces/0098_duty_playbook_halt`
+admits the `playbook_unusable` Duty halt; and `registry/0121_playbook_tools`
+admits the Conductor's `playbook_search` and `playbook_read` operations while
+keeping the pinned 0.1.4 `topology_search`.
+
+For #1498, `registry/0123_playbook_draft_tool` follows both
+`registry/0121_playbook_tools` and `registry/0122_model_image_cap`. It admits
+`playbook_draft` in the PostgreSQL descriptor validator. Replacing the function
+requires SQL DDL. Reversal is refused while the operation is registered.
+
+For #1497, `registry/0119_playbooks` renames the Registry kind `topology` to
+`playbook` and rewrites every saved Topology definition as a one-Task Playbook
+(Task `main`, each Participant a filled seat, no Work Queue source and no
+person-owned ceiling); `registry/0120_playbooks_state` records the ORM enum.
+`workspaces/0097_playbooks` renames `threads.saved_topology` to
+`threads.playbooks` and rewrites a one-reference row as
+`{"use":"as_written","items":[the reference]}`, keeping the Tenant
+Configurator's fixed value, and renames `duties.saved_topology` to
+`duties.playbook`. Both migrations open Deployment Scope to reach every Tenant.
+The `migrationseeds` command renders the forward and reverse updates with
+Reinhardt Query. Registry conversion uses a transaction-local PostgreSQL
+function for ordered JSONB array aggregation with `WITH ORDINALITY`, which
+the builder cannot express. The migration drops the function after the update.
+Rollback refuses while a Playbook has several Tasks, an Open Seat or a seat a Topology cannot express,
+and while a Thread records an adapted or several-reference choice.
+
 `execution/0242_external_agent_history` (after `0241_generation_actual_usage_state`) adds `external_agent_exchanges` for
 External Agent records captured via ACP. A composite foreign key keeps each
 exchange with its Run and cascades on Run deletion. The idempotency constraint

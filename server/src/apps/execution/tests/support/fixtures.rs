@@ -1396,8 +1396,10 @@ pub async fn fixture_topology(f: &Federation, agent: &EntityRef) -> EntityRef {
 		"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"The one Agent is the whole team"
 	});
-	let entry = json!({"id":reference.id,"version":reference.version,"kind":"topology",
-		"name":{"en":reference.id},"description":{"en":"Fixture team"},"config":document});
+	let team: aidash_domain::topology::Topology = serde_json::from_value(document).unwrap();
+	let playbook = aidash_domain::playbook::Playbook::from_topology(&team, "Fixture team");
+	let entry = json!({"id":reference.id,"version":reference.version,"kind":"playbook",
+		"name":{"en":reference.id},"description":{"en":"Fixture team"},"config":playbook});
 	f.registry
 		.register(&tenant, serde_json::from_value(entry).unwrap())
 		.await

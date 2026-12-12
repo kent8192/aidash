@@ -358,3 +358,13 @@ test("an event shows the Router's decision", () => {
     "破棄 · ルーター: 破棄",
   );
 });
+
+test("a recalled Playbook's halt shows the server's refusal text as it is", () => {
+  const refusal = "PLAYBOOK_RECALLED: books@1.0.0: the owner withdrew it";
+  assert.equal(haltText("playbook_unusable", refusal, false), refusal);
+  assert.equal(haltText("playbook_unusable", refusal, true), refusal);
+  assert.match(
+    haltText("playbook_unusable", null, false),
+    /Playbook version was recalled/,
+  );
+});

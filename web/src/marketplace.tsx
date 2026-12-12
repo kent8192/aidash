@@ -58,6 +58,15 @@ import { marketplaceCopy } from "./marketplace-copy";
 import { ApprovalSetReview } from "./marketplace-approval";
 import { DutyTemplateDetail, DutyTemplateInstall } from "./duty-templates";
 import { isDutyTemplate, templateOf } from "./duty-templates-model";
+import { PlaybookReading } from "./topology/playbook-view";
+import {
+  chars,
+  editablePlaybook,
+  reviewDocument,
+  recommendedAgents,
+  violationsFromError,
+  type Violation,
+} from "./topology/playbook";
 import { TenantSecretAssignments } from "./tenant-secrets";
 import { SecretReadiness } from "./capabilities/secret-readiness";
 import type { SecretReadinessFact } from "./capabilities/secret-readiness-model";
@@ -132,6 +141,9 @@ function PageControls({
     />
   );
 }
+const recalledOn = (at: string, locale: string) =>
+  new Date(at).toLocaleString(locale);
+
 /** A subject's Marketplace. With `catalog.approve` (`approves`) it also
  *  activates its Tenant's installations, one by one or as a reviewed set. */
 export function ScopedMarketplace({
@@ -166,6 +178,7 @@ export function ScopedMarketplace({
   const sourceOffset = sourceOffsets.at(-1)!;
   const [packageId, setPackageId] = useState("");
   const [author, setAuthor] = useState("");
+  const [publishViolations, setPublishViolations] = useState<Violation[]>([]);
   const [audience, setAudience] = useState<string>();
   const [redistributor, setRedistributor] = useState("");
   const [consentDraft, setConsentDraft] = useState<{
@@ -375,6 +388,14 @@ export function ScopedMarketplace({
     view && isDutyTemplate(view.summary.kind)
       ? templateOf(view.manifest)
       : undefined;
+  const recalled = view?.recall;
+  const publishingPlaybook = chosenSource?.kind === "playbook";
+  const publicationPlaybook = publishingPlaybook
+    ? reviewDocument(canPublish.data?.document)
+    : null;
+  const publicationRecommendations = publicationPlaybook
+    ? recommendedAgents(publicationPlaybook)
+    : [];
   return (
     <div className="grid min-w-0 gap-6">
       {message &&
@@ -539,6 +560,15 @@ export function ScopedMarketplace({
                   [copy.digest, view.summary.digest, true],
                 ]}
               />
+              {recalled && (
+                <p
+                  role="status"
+                  className="rounded border border-warning/40 bg-warning/10 px-3 py-2 text-sm"
+                >
+                  <strong>{copy.recalled}</strong> · {recalled.reason} ·{" "}
+                  {recalledOn(recalled.recalled_at, locale)}
+                </p>
+              )}
               <div className="grid gap-1.5">
                 <h3 className={subheading}>{copy.permission}</h3>
                 <PermissionList
@@ -567,8 +597,9 @@ export function ScopedMarketplace({
                 <RecordView value={view.manifest} />
               </Disclosure>
               {view.summary.actions.includes("install") && (
-                <div>
+                <div className="grid gap-1">
                   <Button
+                    disabled={Boolean(recalled)}
                     onClick={() =>
                       dutyTemplate
                         ? setInstallingDuty(true)
@@ -578,6 +609,11 @@ export function ScopedMarketplace({
                     <ShieldCheck aria-hidden />
                     {copy.reviewInstall}
                   </Button>
+                  {recalled && (
+                    <Hint>
+                      {copy.recalledInstall} {recalled.reason}
+                    </Hint>
+                  )}
                 </div>
               )}
               {dutyTemplate && installingDuty && (
@@ -807,16 +843,18 @@ export function ScopedMarketplace({
                     {copy[state]}
                   </StateBadge>
                   <div className="flex flex-wrap gap-2">
-                    {approves && state !== "active" && (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => void activate(item, true)}
-                      >
-                        {copy.approve}
-                      </Button>
-                    )}
+                    {approves &&
+                      item.entry.kind !== "playbook" &&
+                      state !== "active" && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => void activate(item, true)}
+                        >
+                          {copy.approve}
+                        </Button>
+                      )}
                     {approves && item.approved && (
                       <Button
                         variant="ghost"
@@ -968,6 +1006,7 @@ export function ScopedMarketplace({
                   value={source}
                   onChange={(e) => {
                     setSource(e.target.value);
+                    setPublishViolations([]);
                     const item = sources.data?.items.find(
                       (s) => `${s.id}@${s.version}` === e.target.value,
                     );
@@ -999,6 +1038,34 @@ export function ScopedMarketplace({
                 />
               </Field>
             </div>
+            {publicationPlaybook && (
+              <div className="grid gap-2">
+                <h3 className={subheading}>{copy.playbookText}</h3>
+                <PlaybookReading
+                  playbook={publicationPlaybook}
+                  violations={publishViolations}
+                />
+                <h3 className={subheading}>{copy.recommendedAgents}</h3>
+                <Hint>{copy.recommendedAgentsHelp}</Hint>
+                {publicationRecommendations.length > 0 ? (
+                  <ul
+                    aria-label={copy.recommendedAgents}
+                    className="font-mono text-xs"
+                  >
+                    {publicationRecommendations.map((agent) => (
+                      <li key={agent}>{agent}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    {copy.noDependencies}
+                  </p>
+                )}
+                {!canPublish.data?.document_digest && (
+                  <Hint>{copy.digestPending}</Hint>
+                )}
+              </div>
+            )}
             {canPublish.data?.allowed && (
               <p className="text-xs text-muted-foreground">
                 {copy.publicationVersion}: {canPublish.data.version}
@@ -1007,18 +1074,40 @@ export function ScopedMarketplace({
             {canPublish.data?.allowed && (
               <div>
                 <Button
-                  disabled={busy || !source || !packageId || !author}
+                  disabled={
+                    busy ||
+                    !source ||
+                    !packageId ||
+                    !author ||
+                    Boolean(
+                      publishingPlaybook &&
+                        (!publicationPlaybook ||
+                          !canPublish.data.document_digest),
+                    )
+                  }
                   onClick={() =>
                     void run(async () => {
                       const entry = sources.data!.items.find(
                         (s) => `${s.id}@${s.version}` === source,
                       )!;
-                      await marketplacePublishRegistered({
-                        source: { id: entry.id, version: entry.version },
-                        package_id: packageId,
-                        author,
-                        idempotency_key: crypto.randomUUID(),
-                      });
+                      setPublishViolations([]);
+                      try {
+                        await marketplacePublishRegistered({
+                          source: { id: entry.id, version: entry.version },
+                          package_id: packageId,
+                          author,
+                          ...(publicationPlaybook
+                            ? {
+                                document_digest:
+                                  canPublish.data?.document_digest,
+                              }
+                            : {}),
+                          idempotency_key: crypto.randomUUID(),
+                        });
+                      } catch (error) {
+                        setPublishViolations(violationsFromError(error));
+                        throw error;
+                      }
                     }, copy.published)
                   }
                 >
@@ -1169,6 +1258,225 @@ export function MarketplaceAdministration() {
           />
         )}
       </Panel>
+      <MarketplacePlaybookPackages />
     </div>
+  );
+}
+
+/** The Deployment Administrator's Playbook package pages and their Recall. */
+function MarketplacePlaybookPackages() {
+  const { locale, local } = useI18n();
+  const copy = marketplaceCopy[locale];
+  const [selected, setSelected] = useState<string>();
+  const [recalling, setRecalling] = useState(false);
+  const [message, setMessage] = useState("");
+  const packages = useQuery({
+    queryKey: ["marketplace", "playbook-packages"],
+    queryFn: () => marketplaceBrowse({ q: "", limit: 50 }),
+    retry: false,
+  });
+  const detail = useQuery({
+    queryKey: ["marketplace", "playbook-package", selected],
+    queryFn: () => marketplaceDetail(selected!),
+    enabled: !!selected,
+    retry: false,
+    staleTime: 0,
+  });
+  const view = selected ? detail.data : undefined;
+  const recall = view?.recall;
+  const playbook =
+    view && String(view.summary.kind) === "playbook"
+      ? editablePlaybook(view.manifest?.entity?.config)
+      : null;
+  const rows = (packages.data ?? []).filter(
+    (item: { kind?: string }) => String(item.kind) === "playbook",
+  );
+  return (
+    <Panel title={copy.recallPackages}>
+      <Hint>{copy.recallPackagesHelp}</Hint>
+      {message && <Notice role="status">{message}</Notice>}
+      {packages.isError && <Alert>{copy.unavailable}</Alert>}
+      {!packages.isPending && !packages.isError && rows.length === 0 && (
+        <Hint>{copy.empty}</Hint>
+      )}
+      {rows.length > 0 && (
+        <ul className="divide-y divide-border border-y border-border">
+          {rows.map(
+            (item: {
+              key: string;
+              name: Record<string, string>;
+              version: string;
+              author: string;
+              owner_tenant: string;
+            }) => (
+              <li
+                key={item.key}
+                className="flex flex-wrap items-center gap-2 py-2"
+              >
+                <button
+                  type="button"
+                  className="min-w-0 flex-1 text-left hover:underline"
+                  onClick={() => setSelected(item.key)}
+                >
+                  <span className="font-medium">{local(item.name)}</span>{" "}
+                  <span className="font-mono text-xs">{item.version}</span>
+                  <span className="block text-xs text-muted-foreground">
+                    {item.author} · {item.owner_tenant}
+                  </span>
+                </button>
+              </li>
+            ),
+          )}
+        </ul>
+      )}
+      {selected && view && (
+        <div className="grid gap-2 rounded border p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="min-w-0 font-medium">{local(view.summary.name)}</h3>
+            <span className="font-mono text-xs">{view.summary.version}</span>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setSelected(undefined)}
+            >
+              {copy.close}
+            </Button>
+          </div>
+          <Hint>{local(view.summary.description)}</Hint>
+          {recall ? (
+            <p
+              role="status"
+              className="rounded border border-warning/40 bg-warning/10 px-3 py-2 text-sm"
+            >
+              <strong>{copy.recalled}</strong> · {recall.reason} ·{" "}
+              {recalledOn(recall.recalled_at, locale)}
+            </p>
+          ) : playbook ? (
+            <div>
+              <Button onClick={() => setRecalling(true)}>{copy.recall}</Button>
+            </div>
+          ) : (
+            <Hint>{copy.recallAdminOnly}</Hint>
+          )}
+          {playbook && <PlaybookReading playbook={playbook} />}
+          {playbook && (
+            <div className="grid gap-1">
+              <h3 className="text-sm font-medium">{copy.recommendedAgents}</h3>
+              {recommendedAgents(playbook).length > 0 ? (
+                <ul
+                  aria-label={copy.recommendedAgents}
+                  className="font-mono text-xs"
+                >
+                  {recommendedAgents(playbook).map((agent) => (
+                    <li key={agent}>{agent}</li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  {copy.noDependencies}
+                </p>
+              )}
+            </div>
+          )}
+          {detail.isError && <Alert>{copy.unavailable}</Alert>}
+          {playbook && (
+            <RecallDialog
+              packageKey={selected}
+              open={recalling}
+              onClose={() => setRecalling(false)}
+              onRecalled={() => {
+                setRecalling(false);
+                setMessage(copy.recallDone);
+              }}
+            />
+          )}
+        </div>
+      )}
+    </Panel>
+  );
+}
+
+/** Ask for a reason, confirm, and recall one Playbook version everywhere. */
+function RecallDialog({
+  packageKey,
+  open,
+  onClose,
+  onRecalled,
+}: {
+  packageKey: string;
+  open: boolean;
+  onClose: () => void;
+  onRecalled: () => void;
+}) {
+  const { locale } = useI18n();
+  const copy = marketplaceCopy[locale];
+  const cache = useQueryClient();
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const count = chars(reason);
+  const valid = Boolean(reason.trim()) && count <= 500;
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && !busy) onClose();
+      }}
+    >
+      <DialogContent className="max-w-xl" closeLabel={copy.close}>
+        <DialogHeader>
+          <DialogTitle>{copy.recall}</DialogTitle>
+          <DialogDescription className="text-xs">
+            {copy.recallConfirm}
+          </DialogDescription>
+        </DialogHeader>
+        <Field label={copy.recallReason}>
+          <Textarea
+            className="min-h-20"
+            value={reason}
+            onChange={(event) => setReason(event.target.value)}
+          />
+        </Field>
+        <p className="text-xs text-muted-foreground tabular">{count} / 500</p>
+        {error && <Alert>{error}</Alert>}
+        <DialogFooter>
+          <Button variant="ghost" disabled={busy} onClick={onClose}>
+            {copy.cancel}
+          </Button>
+          <Button
+            disabled={busy || !valid}
+            onClick={() =>
+              void (async () => {
+                setBusy(true);
+                setError("");
+                try {
+                  await apiFetch(
+                    `/api/marketplace/packages/${encodeURIComponent(packageKey)}/recall`,
+                    {
+                      method: "POST",
+                      headers: { "content-type": "application/json" },
+                      body: JSON.stringify({ reason }),
+                    },
+                  );
+                  await cache.invalidateQueries({
+                    queryKey: ["marketplace"],
+                  });
+                  setReason("");
+                  onRecalled();
+                } catch (cause) {
+                  setError(
+                    cause instanceof Error ? cause.message : String(cause),
+                  );
+                } finally {
+                  setBusy(false);
+                }
+              })()
+            }
+          >
+            {copy.recall}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

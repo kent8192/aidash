@@ -138,7 +138,10 @@ fn build(
 		let tools = request.tools.iter().map(|tool| {
 			let mut definition = json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters});
 			let optional = match tool.name.as_str() {
+				"goal_propose" if tool.parameters["properties"].get("playbooks").is_some() => "playbooks",
 				"goal_propose" => "saved_topology",
+				"task_plan_apply" | "topology_apply"
+					if tool.parameters["properties"].get("departure_reasons").is_some() => "departure_reasons",
 				"work_handoff" => "question",
 				_ => return definition,
 			};
@@ -275,7 +278,7 @@ mod tests {
 				parameters: json!({
 					"type":"object",
 					"required":["goal"],
-					"properties":{"goal":{"type":"string"},"saved_topology":{"type":"object"}},
+					"properties":{"goal":{"type":"string"},"playbooks":{"type":"array"}},
 					"additionalProperties":false
 				}),
 			},

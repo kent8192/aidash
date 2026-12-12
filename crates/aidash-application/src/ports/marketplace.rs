@@ -26,11 +26,98 @@ pub trait DefinitionScope: Send {
 		content: &str,
 	) -> Result<Option<Version>>;
 	async fn require_reference_read(&mut self, id: Uuid) -> Result<()>;
+	/// The newest version of the definition `id` of `kind` in this Tenant's
+	/// Registry. A Playbook seat that recommends an Agent without a version
+	/// resolves to it when the Playbook is published (contract section 6), so
+	/// the package records one exact version. A scope that cannot list
+	/// versions resolves none.
+	async fn newest_version(&mut self, _id: &str, _kind: &str) -> Result<Option<String>> {
+		Ok(None)
+	}
+	/// The Recall of the exact published Playbook version, if any. The package
+	/// read shows it, and an install of a recalled version is refused. A scope
+	/// without Recall storage has none.
+	async fn playbook_recall(
+		&mut self,
+		_version_key: &str,
+		_version: &str,
+	) -> Result<Option<PlaybookRecall>> {
+		Ok(None)
+	}
 	/// The hosts the Tenant's active Tenant Secret `name` records, or `None`
 	/// when there is none. A scope without a Secret Store holds none.
 	async fn tenant_secret_hosts(&mut self, _name: &str) -> Result<Option<Vec<String>>> {
 		Ok(None)
 	}
+}
+
+/// One exact Playbook version published in the Marketplace, with the
+/// publisher's Registry reference it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedPlaybook {
+	/// The version key includes its repository and publisher.
+	pub package_id: String,
+	pub version: String,
+	pub reference: EntityRef,
+}
+
+/// A Recall of one exact Playbook version (contract section 8): no new Thread
+/// or Duty Task starts it, it leaves the search, and running Threads continue.
+#[derive(
+	Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[schemars(rename = "MarketplacePlaybookRecall")]
+pub struct PlaybookRecall {
+	/// The version key includes its repository and publisher.
+	pub package_id: String,
+	pub version: String,
+	pub reason: String,
+	pub recalled_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl PlaybookRecall {
+	pub fn refusal(&self, reference: &EntityRef) -> String {
+		format!(
+			"PLAYBOOK_RECALLED: {}@{}: {}",
+			reference.id, reference.version, self.reason
+		)
+	}
+}
+
+/// One Duty in one Tenant whose start names a recalled Playbook version, and
+/// the person its Bell tells.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecalledDuty {
+	pub id: Uuid,
+	pub tenant: String,
+	pub requester: String,
+	/// The reference the Duty names, for the notice text.
+	pub reference: EntityRef,
+}
+
+/// The Deployment's Playbook Recalls and the Duties they affect.
+///
+/// A Recall is Deployment-owned and append-only. Reading one for a Registry
+/// reference resolves the entry to the Marketplace version it came from: an
+/// installed copy, or the publisher's own source entry of that version.
+#[async_trait]
+pub trait PlaybookRecallScope: Send {
+	/// The published Playbook version a package key names, if it is one.
+	async fn published_playbook(&mut self, key: &str) -> Result<Option<PublishedPlaybook>>;
+	/// The Recall that applies to `reference`, if it resolves to one.
+	async fn recall_of(&mut self, reference: &EntityRef) -> Result<Option<PlaybookRecall>>;
+	/// Record `recall` once and say whether this call recorded it. Returns the
+	/// Recall already stored when it existed.
+	async fn record_recall(
+		&mut self,
+		recall: &PlaybookRecall,
+		recalled_by: &str,
+	) -> Result<(PlaybookRecall, bool)>;
+	/// Every Duty in every Tenant whose next start resolves to this Recall.
+	async fn duties_starting(&mut self, recall: &PlaybookRecall) -> Result<Vec<RecalledDuty>>;
+	/// Halt `duty` as `playbook_unusable`, so that its Requester reads the
+	/// refusal in the Bell.
+	async fn notice_recall(&mut self, duty: &RecalledDuty, recall: &PlaybookRecall) -> Result<()>;
 }
 
 /// Read and distribution decisions use the same scope as dependency admission.

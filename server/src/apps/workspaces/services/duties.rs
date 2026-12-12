@@ -243,24 +243,32 @@ impl DutyScope for Adapter<'_> {
 		}
 		Ok(true)
 	}
-	async fn require_topology(&mut self, reference: &EntityRef) -> aidash_application::Result<()> {
-		let document = crate::authorization::execution::conductor::validated_document(
+	async fn require_playbook(&mut self, reference: &EntityRef) -> aidash_application::Result<()> {
+		let playbook = crate::authorization::execution::conductor::validated_playbook(
 			self.access,
 			self.store,
 			reference,
 		)
 		.await?;
-		for participant in &document.participants {
-			if let aidash_domain::topology::Participant::Agent { agent, .. }
-			| aidash_domain::topology::Participant::ExternalAgent {
-				external_agent: agent,
-				..
-			} = participant
-				&& let Some((id, _)) = agent.rsplit_once('@')
-				&& let Some(reason) =
-					aidash_domain::identity::tenant_administration::duty_agent_refusal("", Some(id))
-			{
-				return Err(aidash_application::Error::Invalid(reason.into()));
+		// Every Task's team must be one a Duty may start. An Open Seat has no
+		// as-written form, so a Playbook with one is refused here.
+		let tasks = playbook
+			.task_plan()
+			.map_err(aidash_application::Error::InvalidDocument)?;
+		for document in tasks.tasks.iter().filter_map(|task| task.topology.as_ref()) {
+			for participant in &document.participants {
+				if let aidash_domain::topology::Participant::Agent { agent, .. }
+				| aidash_domain::topology::Participant::ExternalAgent {
+					external_agent: agent,
+					..
+				} = participant && let Some((id, _)) = agent.rsplit_once('@')
+					&& let Some(reason) =
+						aidash_domain::identity::tenant_administration::duty_agent_refusal(
+							"",
+							Some(id),
+						) {
+					return Err(aidash_application::Error::Invalid(reason.into()));
+				}
 			}
 		}
 		Ok(())
@@ -965,20 +973,31 @@ pub(crate) async fn start_with(
 		.await?;
 	}
 	let access = lease.access_mut();
-	let document = match &definition.saved_topology {
-		Some(reference) => conductor::pin(access, f, thread, reference).await?,
-		None => {
-			conductor::agent_document(
-				access,
-				definition
-					.agent
-					.as_ref()
-					.ok_or_else(|| Error::Invalid("Duty has no team".into()))?,
-				definition.task_model.as_ref(),
-				"This Agent is registered to carry out the Duty.",
-			)
-			.await?
+	let (document, seat_instructions) = match &definition.playbook {
+		Some(reference) => {
+			let playbook = conductor::pin(access, f, thread, reference).await?;
+			let document = playbook.single_topology();
+			let instructions = document
+				.as_ref()
+				.map(|_| playbook.seat_instructions(&playbook.tasks[0].id))
+				.unwrap_or_default();
+			(document, instructions)
 		}
+		None => (
+			Some(
+				conductor::agent_document(
+					access,
+					definition
+						.agent
+						.as_ref()
+						.ok_or_else(|| Error::Invalid("Duty has no team".into()))?,
+					definition.task_model.as_ref(),
+					"This Agent is registered to carry out the Duty.",
+				)
+				.await?,
+			),
+			Default::default(),
+		),
 	};
 	let model = crate::apps::identity::repositories::conductor_model::read(
 		&mut **access.tx,
@@ -1044,20 +1063,29 @@ pub(crate) async fn start_with(
 	let mut run =
 		crate::apps::execution::capabilities::services::endpoints::run_of_task(access, task.id)
 			.await?;
-	let handoff = conductor::handoff_document(
-		access,
-		f,
-		&run,
-		&task,
-		&document,
-		conductor::Handoff::Duty {
-			goal: &goal,
-			script,
-		},
-		&thread.to_string(),
-	)
-	.await?;
-	if scheduled && let Some(mode) = definition.approval_mode {
+	let handoff = match &document {
+		Some(document) => {
+			conductor::handoff_document(
+				access,
+				f,
+				&run,
+				&task,
+				document,
+				conductor::Handoff::Duty {
+					goal: &goal,
+					script,
+					seat_instructions,
+				},
+				&thread.to_string(),
+			)
+			.await?
+		}
+		None => conductor::plan::commit_playbook_tasks(access, f, &run, "duty-start").await?,
+	};
+	if scheduled
+		&& document.is_some()
+		&& let Some(mode) = definition.approval_mode
+	{
 		conductor::set_participant_mode(access, thread, mode).await?;
 	}
 	if handoff["team_wait"] == true {
@@ -1098,7 +1126,7 @@ async fn run_now(f: &Federation, identity: &SubjectIdentity, id: Uuid) -> Result
 	let access = Access::begin(&f.store, identity).await?;
 	let mut lease = Lease::from_access(access);
 	let now = Utc::now();
-	let result: Result<Value> = async {
+	let result: Result<std::result::Result<Value, Error>> = async {
 		let tenant = identity.tenant.clone();
 		let duty = repository::load(lease.tx(), &tenant, id, false)
 			.await?
@@ -1106,6 +1134,33 @@ async fn run_now(f: &Federation, identity: &SubjectIdentity, id: Uuid) -> Result
 		let resource = lease.access_mut().thread(duty.thread_id).await?;
 		if !lease.access_mut().decide(&resource, "thread.read").await? {
 			return Err(Error::NotFound("duty not found".into()));
+		}
+		if let Some(reference) = &duty.definition.playbook {
+			use aidash_application::ports::marketplace::{PlaybookRecallScope, RecalledDuty};
+			let mut scope = crate::apps::marketplace::services::recalls::RecallScope {
+				tx: lease.tx(),
+				tenant: Some(&tenant),
+			};
+			if let Some(recall) = scope.recall_of(reference).await? {
+				let reason = recall.refusal(reference);
+				if duty.halt != Some(Halt::PlaybookUnusable)
+					|| duty.halt_reason.as_deref() != Some(&reason)
+				{
+					scope
+						.notice_recall(
+							&RecalledDuty {
+								id,
+								tenant: tenant.clone(),
+								requester: duty.requester.clone(),
+								reference: reference.clone(),
+							},
+							&recall,
+						)
+						.await?;
+				}
+				// Commit the halt before returning the refusal. No Task has been created.
+				return Ok(Err(Error::Invalid(reason)));
+			}
 		}
 		// The Run is the clicker's, in the Duty's named space: say why they
 		// cannot use it rather than refusing bare (#1377).
@@ -1144,10 +1199,10 @@ async fn run_now(f: &Federation, identity: &SubjectIdentity, id: Uuid) -> Result
 		)
 		.await?;
 		let card = super::super::repositories::goals::task(&mut **lease.tx(), task, false).await?;
-		Ok(json!({"task_id":task,"thread_id":card.thread_id}))
+		Ok(Ok(json!({"task_id":task,"thread_id":card.thread_id})))
 	}
 	.await;
-	let value = lease.finish(result).await?;
+	let value = lease.finish(result).await??;
 	f.notify.notify_waiters();
 	Ok(value)
 }
@@ -1582,12 +1637,37 @@ async fn fire(
 			}
 			Err(error) => return Err(error),
 		}
-		let (target, action, kind) = match (&duty.definition.saved_topology, &duty.definition.agent)
-		{
-			(Some(reference), _) => (reference, "registry.read", "Topology"),
+		let (target, action, kind) = match (&duty.definition.playbook, &duty.definition.agent) {
+			(Some(reference), _) => (reference, "registry.read", "Playbook"),
 			(_, Some(agent)) => (agent, "agent.execute", "Agent"),
 			_ => return Err(Error::Invalid("Duty has no team".into())),
 		};
+		// A recalled Playbook version starts no Duty Task. The tick stops the
+		// Duty with the refusal as its reason, so its Requester reads it.
+		if let Some(reference) = &duty.definition.playbook {
+			let usable = {
+				let access = lease.access_mut();
+				let mut recalls = crate::apps::marketplace::services::recalls::RecallScope {
+					tx: &mut access.tx,
+					tenant: Some(access.identity.tenant.as_str()),
+				};
+				aidash_application::marketplace::playbooks::playbook_usable(&mut recalls, reference)
+					.await
+					.map_err(Error::from)
+			};
+			match usable {
+				Ok(()) => {}
+				Err(error @ Error::Invalid(_)) => {
+					stopping = Some((
+						Halt::PlaybookUnusable,
+						error.to_string(),
+						TickStatus::Failed,
+					));
+					return Err(error);
+				}
+				Err(error) => return Err(error),
+			}
+		}
 		match crate::authorization::catalog::entry(lease.access_mut(), target, action).await {
 			Ok(_) => {}
 			Err(error @ (Error::NotFound(_) | Error::Forbidden)) => {
@@ -1975,7 +2055,7 @@ pub async fn agent_tool(
 				"trigger": duty.definition.trigger,
 				"thread_id": duty.thread_id,
 				"agent": duty.definition.agent,
-				"saved_topology": duty.definition.saved_topology,
+				"playbook": duty.definition.playbook,
 				"acts_as_you": duty.requester == requester,
 			})
 		};
@@ -1999,10 +2079,10 @@ pub async fn agent_tool(
 			"duty_create" => {
 				let input: tool::Create =
 					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
-				if input.saved_topology.is_none() {
+				if input.playbook.is_none() {
 					refuse_configurator_duty(&run.agent_id, input.agent.as_ref())?;
 				}
-				let agent = match (input.agent, &input.saved_topology) {
+				let agent = match (input.agent, &input.playbook) {
 					(None, None) => Some(EntityRef {
 						id: run.agent_id.clone(),
 						version: run.agent_version.clone(),
@@ -2010,7 +2090,7 @@ pub async fn agent_tool(
 					(agent, _) => agent,
 				};
 				let definition = Definition {
-					saved_topology: input.saved_topology,
+					playbook: input.playbook,
 					task_model: input.task_model,
 					title: input.title,
 					mission: input.mission,
@@ -2055,7 +2135,7 @@ pub async fn agent_tool(
 					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
 				own(&scope.load(input.duty_id).await?)?;
 				let patch = Patch {
-					saved_topology: input.saved_topology,
+					playbook: input.playbook,
 					task_model: input.task_model,
 					title: input.title,
 					mission: input.mission,

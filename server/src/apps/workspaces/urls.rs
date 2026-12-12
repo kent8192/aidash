@@ -108,6 +108,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::save_topology)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(management::save_playbook_draft)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::queue_limit)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::topology_history)

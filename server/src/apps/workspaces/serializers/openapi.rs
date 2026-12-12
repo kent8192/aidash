@@ -294,6 +294,36 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	)?;
 	contracts.request::<_, ThreadInput>(document, views::management::thread_create)?;
 	contracts.path(document, views::management::save_topology, &["Uuid"])?;
+	contracts.path(document, views::management::save_playbook_draft, &["Uuid"])?;
+	contracts.request::<_, super::management::SaveTopology>(
+		document,
+		views::management::save_playbook_draft,
+	)?;
+	contracts.idempotency(document, views::management::save_playbook_draft)?;
+	contracts.response::<_, crate::apps::registry::serializers::contracts::RegistryCreateResult>(
+		document,
+		views::management::save_playbook_draft,
+		200,
+		"application/json",
+	)?;
+	contracts.response::<_, super::management::DraftPending>(
+		document,
+		views::management::save_playbook_draft,
+		202,
+		"application/json",
+	)?;
+	contracts.response::<_, crate::apps::registry::serializers::contracts::PlaybookRefusal>(
+		document,
+		views::management::save_playbook_draft,
+		400,
+		"application/json",
+	)?;
+	contracts.response::<_, super::management::DraftConflict>(
+		document,
+		views::management::save_playbook_draft,
+		409,
+		"application/json",
+	)?;
 	contracts.request::<_, super::management::SaveTopology>(
 		document,
 		views::management::save_topology,

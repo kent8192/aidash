@@ -91,6 +91,9 @@ pub struct Card {
 	/// holds the room (#1384 decision 10). The longest wait is shown.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub capacity_wait: Option<String>,
+	/// How the Thread uses its Playbooks, or `null` when it uses none
+	/// (contract section 8). It is the same object the plan view carries.
+	pub playbooks: Option<super::playbooks::PlaybookView>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]

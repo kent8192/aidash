@@ -227,6 +227,13 @@ pub trait ApprovalScope: Send {
 	fn evaluation(&self, subject: &str, target: &Resource, action: &str) -> Evaluation;
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
 	fn limits(&self) -> Result<Limits>;
+	async fn fills_person_seat(
+		&mut self,
+		_thread: Uuid,
+		_assignments: &[aidash_domain::tool::conductor::PersonAssignment],
+	) -> Result<bool> {
+		Err(crate::Error::Forbidden)
+	}
 	/// The person confirmed this exact revision and document when sending a Graph View edit.
 	async fn confirmed_team_edit(&mut self, _run: &RunMetadata, _input: &Value) -> Result<bool> {
 		Ok(false)

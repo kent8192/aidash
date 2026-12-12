@@ -935,7 +935,7 @@ async fn the_configurators_fixed_topology_refuses_topology_apply(
 /// one with `goal_propose` (ADR 0176).
 #[rstest::rstest]
 #[tokio::test]
-async fn the_conductor_cannot_replace_the_topology_the_requester_chose(
+async fn the_conductor_cannot_replace_the_playbook_the_requester_chose(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -946,7 +946,7 @@ async fn the_conductor_cannot_replace_the_topology_the_requester_chose(
 		vec![
 			call(
 				"goal_propose",
-				json!({"goal":"Check the report.","saved_topology":{"id":"other-team","version":"1.0.0"}}),
+				json!({"goal":"Check the report.","playbooks":[{"id":"other-team","version":"1.0.0"}]}),
 			),
 			ask_user("Which team should check the report?"),
 		],
@@ -955,7 +955,7 @@ async fn the_conductor_cannot_replace_the_topology_the_requester_chose(
 	.await;
 	scenario.until(RunPhase::Waiting).await;
 	assert!(
-		result_of(&scenario, 0).contains("The requester already chose this Thread's Topology."),
+		result_of(&scenario, 0).contains("The requester already chose this Thread's Playbooks."),
 		"{}",
 		result_of(&scenario, 0)
 	);
@@ -1211,7 +1211,7 @@ async fn a_changed_document_needs_its_request_and_a_new_why(
 // --------------------------------------------------------------- the runtime
 
 /// Every Run input delivered to the Runs of Participant `id`.
-async fn member_inputs(scenario: &Scenario, id: &str) -> Vec<String> {
+pub(super) async fn member_inputs(scenario: &Scenario, id: &str) -> Vec<String> {
 	let store = &scenario.runtime.store;
 	let marker = format!("Your Participant id is {id}.");
 	let mut inputs = Vec::new();
@@ -1841,10 +1841,21 @@ async fn breaking_at_an_exit_point_returns_work_to_the_conductor(
 	.await;
 }
 
+fn guide_finish_queue() -> Value {
+	guide_teams()
+		.into_iter()
+		.find(|team| {
+			team["load_balancing"]
+				.as_array()
+				.is_some_and(|queues| queues.iter().any(|q| q["members"] == json!(["finish"])))
+		})
+		.expect("guide example with a queued finish seat")
+}
+
 fn guide_teams() -> Vec<Value> {
 	include_str!(concat!(
 		env!("CARGO_MANIFEST_DIR"),
-		"/../crates/aidash-application/src/registry/system/conducting-guide-0.1.7.txt"
+		"/../crates/aidash-application/src/registry/system/conducting-guide-0.1.8.txt"
 	))
 	.split("```json\n")
 	.skip(1)
@@ -1938,14 +1949,7 @@ async fn guide_break_dispatches_a_queue_item_then_collect_returns_to_the_conduct
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let team = guide_teams()
-		.into_iter()
-		.find(|team| {
-			team["load_balancing"]
-				.as_array()
-				.is_some_and(|queues| queues.iter().any(|q| q["members"] == json!(["finish"])))
-		})
-		.unwrap();
+	let team = guide_finish_queue();
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -2370,7 +2374,7 @@ async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let mut team = guide_teams().pop().unwrap();
+	let mut team = guide_finish_queue();
 	team["load_balancing"][0]["members"] = json!(["review", "finish"]);
 	let scenario = Scenario::open(
 		&fixture,
@@ -2586,7 +2590,7 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	fixture: common::ApplicationFixture,
 	#[case] again: bool,
 ) {
-	let mut team = guide_teams().pop().unwrap();
+	let mut team = guide_finish_queue();
 	team["load_balancing"][0]["members"] = json!(["review", "finish"]);
 	let verdict = say(r#"{"verdict":"met","reason":"The draft was checked."}"#);
 	let script = vec![

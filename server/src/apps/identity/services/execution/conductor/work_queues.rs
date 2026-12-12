@@ -231,6 +231,8 @@ pub(crate) struct ItemExecution {
 	pub revision: i64,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub document: Option<Topology>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	playbook_instructions: BTreeMap<String, String>,
 	#[serde(default)]
 	pub entries: BTreeSet<String>,
 	#[serde(default)]
@@ -285,6 +287,7 @@ impl ItemExecution {
 			item_id: item_id.into(),
 			revision,
 			document: None,
+			playbook_instructions: BTreeMap::new(),
 			links: BTreeMap::new(),
 			files: BTreeMap::new(),
 			entries,
@@ -1536,6 +1539,15 @@ async fn dispatch_queue_batch_inner(
 				});
 			exec.revision = state.revision;
 			exec.document = Some(pinned_doc.clone());
+			// A later Ask must start its recipient with the instructions from
+			// the same revision as the item, even after a Playbook change.
+			exec.playbook_instructions = state
+				.runtime
+				.playbook_instructions
+				.iter()
+				.filter(|(id, _)| queue_rt.slot.members.contains(*id))
+				.map(|(id, written)| (id.clone(), written.clone()))
+				.collect();
 			exec.entries = entries.clone();
 			exec.phase = ItemPhase::Running;
 
@@ -1786,6 +1798,16 @@ async fn deliver_pending_item_work_inner(
 			),
 			joined
 		);
+		if let Some(written) = state.runtime.queues[queue_name].executions[item_id]
+			.playbook_instructions
+			.get(&recipient)
+		{
+			use std::fmt::Write as _;
+			let _ = write!(
+				request_text,
+				"\n\nPlaybook instruction for seat {recipient}\n\n{written}"
+			);
+		}
 		if pinned_doc.threads.iter().flat_map(|t| &t.back).any(|back| {
 			back.pair[0] == recipient
 				&& back.control() == aidash_domain::topology::LoopControl::BreakContinue

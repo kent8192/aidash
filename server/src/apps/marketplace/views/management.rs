@@ -253,3 +253,21 @@ pub async fn secret_readiness(
 ) -> ViewResult<Response> {
 	crate::http::response(service.secret_readiness(actor, key).await)
 }
+
+#[post(
+	"/api/marketplace/packages/{key}/recall",
+	name = "marketplace-playbook-recall",
+	auth = "protected"
+)]
+pub async fn recall(
+	#[inject] service: Depends<MarketplaceManagement>,
+	#[inject] actor: Actor,
+	#[inject] browser: Option<BrowserOrigin>,
+	Path(key): Path<String>,
+	Json(input): Json<RecallInput>,
+) -> ViewResult<Response> {
+	if let Err(error) = crate::http::validate(&input) {
+		return Ok(error.http_response());
+	}
+	crate::http::response(service.recall(actor, browser, key, input).await)
+}

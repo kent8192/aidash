@@ -26,6 +26,7 @@ pub(super) fn command(
 		author: input.author.clone(),
 		permissions: input.permissions.clone(),
 		dependencies: input.dependencies.clone(),
+		document_digest: input.document_digest.clone(),
 		idempotency_key: input.idempotency_key,
 	}
 }
@@ -120,6 +121,7 @@ mod tests {
 				id: "dependency".into(),
 				version: "2.0.0".into(),
 			}],
+			document_digest: None,
 			idempotency_key: Uuid::nil(),
 		};
 		input.validate().unwrap();

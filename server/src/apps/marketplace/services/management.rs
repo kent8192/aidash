@@ -491,6 +491,47 @@ impl MarketplaceManagement {
 		Ok(response)
 	}
 
+	/// A Deployment Administrator stops one exact Playbook package version for
+	/// every Tenant (contract section 8). Running Threads continue; the Duties
+	/// that start with it are halted and told, and the version leaves search.
+	pub(crate) async fn recall(
+		&self,
+		actor: Actor,
+		browser: Option<BrowserOrigin>,
+		key: String,
+		input: RecallInput,
+	) -> Result<Response> {
+		let f = self.runtime.clone();
+		deployment_administrator(&actor)?;
+		let mut tx = deployment_administrator_begin(&f.store, browser.as_ref()).await?;
+		let result = async {
+			let mut scope = super::recalls::RecallScope {
+				tx: &mut tx,
+				tenant: None,
+			};
+			aidash_application::marketplace::playbooks::recall(
+				&mut scope,
+				&key,
+				&input.reason,
+				"deployment_administrator",
+				chrono::Utc::now(),
+			)
+			.await
+			.map_err(Error::from)
+		}
+		.await;
+		match result {
+			Ok(recall) => {
+				deployment_administrator_commit(tx, browser.as_ref()).await?;
+				Ok(Response::ok().with_json(&recall)?)
+			}
+			Err(error) => {
+				tx.rollback().await?;
+				Err(error)
+			}
+		}
+	}
+
 	pub(crate) async fn publication_access(
 		&self,
 		actor: Actor,

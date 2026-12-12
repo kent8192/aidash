@@ -129,22 +129,12 @@ pub(super) fn secret_assignments(revision: &Revision) -> Result<BTreeMap<String,
 	}
 	Ok(assignments)
 }
-pub async fn install(
+async fn admit_install(
 	scope: &mut dyn InstallationScope,
-	validation: &DefinitionValidation,
-	package: &str,
-	input: &InstallCommand,
-	node: &str,
-) -> Result<InstallationRevision> {
-	scope.operation(
-		"marketplace.install",
-		json!({"package":package,"digest":input.digest,"installation":id(scope.tenant(),package)}),
-		Some(input.idempotency_key),
-	);
-	let source = distribution::load(scope, package, "marketplace.read").await?;
-	distribution::readable(scope, &source, node).await?;
+	source: &Version,
+) -> Result<Installation> {
 	scope
-		.require(&scope.package_resource(&source), "marketplace.install")
+		.require(&scope.package_resource(source), "marketplace.install")
 		.await?;
 	// A Duty template becomes a Duty, never a Registry copy (#1011 D4).
 	if source.kind == aidash_domain::duties::templates::KIND {
@@ -161,12 +151,104 @@ pub async fn install(
 			"registry.create",
 		)
 		.await?;
-	let install = prospective(scope.tenant(), package);
+	let install = prospective(scope.tenant(), &source.key);
 	for action in ["installation.create", "installation.read"] {
 		scope
 			.require(&scope.installation_resource(&install, None), action)
 			.await?;
 	}
+
+	Ok(install)
+}
+
+/// Stage the frozen Listings bottom up in the parent's transaction. A pending
+/// copy is sufficient for review. Nothing here activates or updates a copy.
+async fn stage_dependencies(
+	scope: &mut dyn InstallationScope,
+	validation: &DefinitionValidation,
+	root: &Version,
+	input: &InstallCommand,
+	node: &str,
+) -> Result<()> {
+	let mut pending = vec![(root.clone(), false)];
+	let mut seen = std::collections::BTreeSet::new();
+	while let Some((source, ready)) = pending.pop() {
+		if ready {
+			let install = admit_install(scope, &source).await?;
+			let resolved = definitions::resolve_with(
+				scope,
+				validation,
+				&source,
+				&json!({}),
+				definitions::Resolution::PlaybookChild,
+				&BTreeMap::new(),
+				node,
+			)
+			.await?;
+			require_secret_use(scope, &resolved.0).await?;
+			stage(scope, validation, install, &source, json!({}), resolved).await?;
+			continue;
+		}
+		if !seen.insert(source.key.clone()) {
+			continue;
+		}
+		if seen.len() > 128 {
+			return Err(Error::Forbidden);
+		}
+		if source.key != root.key {
+			pending.push((source.clone(), true));
+		}
+		for dep in &source.dependencies {
+			let Some(package) = &dep.package else {
+				continue;
+			};
+			if source.key == root.key
+				&& input
+					.bindings
+					.iter()
+					.any(|binding| binding.source == dep.reference)
+			{
+				continue;
+			}
+			if scope
+				.installation(&id(scope.tenant(), package))
+				.await?
+				.is_some()
+			{
+				continue;
+			}
+			let child = distribution::load(scope, package, "marketplace.read").await?;
+			if child.kind != dep.kind || child.kind == aidash_domain::playbook::KIND {
+				return Err(Error::Forbidden);
+			}
+			distribution::readable(scope, &child, node).await?;
+			pending.push((child, false));
+		}
+	}
+	Ok(())
+}
+
+pub async fn install(
+	scope: &mut dyn InstallationScope,
+	validation: &DefinitionValidation,
+	package: &str,
+	input: &InstallCommand,
+	node: &str,
+) -> Result<InstallationRevision> {
+	scope.operation(
+		"marketplace.install",
+		json!({"package":package,"digest":input.digest,"installation":id(scope.tenant(),package)}),
+		Some(input.idempotency_key),
+	);
+	let source = distribution::load(scope, package, "marketplace.read").await?;
+	distribution::readable(scope, &source, node).await?;
+	// A recalled Playbook version starts nothing new, in any Tenant.
+	if source.kind == aidash_domain::playbook::KIND
+		&& let Some(recall) = scope.playbook_recall(&source.key, &source.version).await?
+	{
+		return Err(Error::Invalid(recall.refusal(&source.source)));
+	}
+	let install = admit_install(scope, &source).await?;
 	if source.digest != input.digest {
 		return Err(conflict());
 	}
@@ -174,6 +256,9 @@ pub async fn install(
 	if let Some(saved) = replay(scope, "install", input.idempotency_key, &fingerprint, node).await?
 	{
 		return view(scope, &install.id, saved["revision"].as_i64(), node).await;
+	}
+	if source.kind == aidash_domain::playbook::KIND {
+		stage_dependencies(scope, validation, &source, input, node).await?;
 	}
 	let resolved = definitions::resolve(
 		scope,
