@@ -77,6 +77,27 @@ async fn a_stopped_pod_is_started_once_and_the_read_repeated() {
 	assert_eq!(runtime.calls(), ["file_read", "ensure", "file_read"]);
 }
 
+#[tokio::test]
+async fn a_manifest_refused_again_after_ensure_ends_the_call() {
+	let runtime = Arc::new(Runtime::default());
+	let pod = context(runtime.clone());
+	for (refusal, code) in [
+		(&runtime.stale, "TASK_POD_PLACEMENT_CHANGED"),
+		(&runtime.unavailable, "TASK_POD_UNAVAILABLE"),
+	] {
+		*refusal.lock().unwrap() = 2;
+		let result = snapshot_file(&pod, "catalog.txt").await;
+		assert!(
+			matches!(&result, Err(Error::Invalid(message)) if message.starts_with(code)),
+			"{result:?}"
+		);
+	}
+	assert_eq!(
+		runtime.calls(),
+		["file_manifest", "ensure", "file_manifest"].repeat(2)
+	);
+}
+
 fn limits(search_bytes: usize) -> crate::ports::capabilities::files::Limits {
 	crate::ports::capabilities::files::Limits {
 		read_bytes: 16 << 10,

@@ -43,6 +43,10 @@ pub struct State {
 	pub refuse: Option<bool>,
 	/// The Runner restarted and lost its journal: every lookup is unknown.
 	pub forgot: bool,
+	/// Refuse a manifest until this placement has reached /pods/ensure.
+	pub require_placed_manifest: bool,
+	/// A one-shot refusal of a chunk after a successful manifest.
+	pub read_error: Option<(u16, Value)>,
 	/// The manifest says more files exist than it lists.
 	pub manifest_truncated: bool,
 	/// Entries the manifest lists after the real ones; a later entry for a
@@ -489,6 +493,14 @@ impl FakeRunner {
 			reply(json!({"ended": ended}))
 		});
 		self.route("/v2/files/manifest", |state, body| {
+			let placement = &body["placement"];
+			if state.require_placed_manifest
+				&& !state.pods.values().any(|pod| {
+					pod["pod_id"] == placement["pod_id"]
+						&& pod["generation"] == placement["pod_generation"]
+				}) {
+				return error(refusal(409, "stale_generation"));
+			}
 			let root = body["root"].as_str().unwrap_or(".");
 			let files: Vec<Value> = state
 				.files
@@ -510,6 +522,9 @@ impl FakeRunner {
 				"truncated": state.manifest_truncated}))
 		});
 		self.route("/v2/files/read", |state, body| {
+			if let Some(answer) = state.read_error.take() {
+				return error(answer);
+			}
 			let Some(bytes) = state.files.get(body["path"].as_str().unwrap_or_default()) else {
 				return error(refusal(409, "file_error"));
 			};

@@ -190,6 +190,20 @@ impl FileScopePort for Scope {
 	async fn pod(&mut self, _: &RunMetadata) -> Result<Option<PodContext>> {
 		Ok(self.pod.clone())
 	}
+	async fn scratch_source(
+		&mut self,
+		_: &RunMetadata,
+		task: Option<&str>,
+	) -> Result<ScratchSource> {
+		let Some(target) = task else {
+			return Ok(ScratchSource::Own);
+		};
+		Ok(ScratchSource::Elsewhere {
+			context: Box::new(self.pod.clone().unwrap()),
+			read: json!({"source":"task_layer","task":target,"live":true}),
+			unfolded: Vec::new(),
+		})
+	}
 	async fn bound_references(&mut self, _: &AgentConfig) -> Result<Vec<FileEntry>> {
 		Ok(self.references.clone())
 	}
@@ -777,6 +791,24 @@ fn invoke_fixture(operation: &str, narrow: Value) -> (Scope, RunMetadata, FileEn
 	scope.references = vec![file.clone()];
 	scope.area = Some(area);
 	(scope, run, file)
+}
+
+#[tokio::test]
+async fn inspecting_another_task_cannot_restart_its_pod() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("report", b"saved");
+	scope.pod = Some(context(runtime.clone()));
+	let input = json!({"path":"report","task":Uuid::new_v4(),"representation":"metadata"});
+	for refusal in [&runtime.stale, &runtime.unavailable] {
+		*refusal.lock().unwrap() = 1;
+		let result = invoke(&mut scope, &run, "file_read", input.clone(), "read").await;
+		assert!(
+			matches!(&result, Err(Error::Conflict(message)) if message.contains("STALE_TASK_POD_READ")),
+			"{result:?}"
+		);
+	}
+	assert_eq!(runtime.calls(), ["file_manifest", "file_manifest"]);
 }
 
 #[tokio::test]
