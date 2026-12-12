@@ -33,6 +33,9 @@ pub fn management_commands() -> reinhardt::commands::CommandRegistry {
 	registry.register_capability(Box::new(
 		crate::apps::identity::services::node_purge::copy::Command::Stage,
 	));
+	registry.register_capability(Box::new(
+		crate::apps::identity::services::node_purge::copy::Command::Move,
+	));
 	registry.register_capability(Box::new(crate::database::setup_roles::Command));
 	registry.register_capability(Box::new(
 		crate::apps::execution::services::worker::RunWorker,
@@ -495,6 +498,12 @@ impl RuntimeTasks {
 			)),
 		);
 		if event_streams.is_some() {
+			if federation.store.cells.multiple() {
+				tasks.spawn_service(
+					"Cell policy refresh",
+					runtime_task(crate::database::cells::follow(federation.store.clone())),
+				);
+			}
 			tasks.spawn_service("event bus", runtime_task(EventBus::run(federation.clone())));
 		}
 		if let Some(provider_credentials) = federation.store.provider_credentials.clone() {

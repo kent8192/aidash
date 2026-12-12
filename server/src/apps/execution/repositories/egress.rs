@@ -356,6 +356,29 @@ async fn space_services(
 }
 
 async fn revoked(tx: &mut Transaction, tenant: &str, run: Uuid) -> Result<bool> {
+	// Recheck before every outside effect, including an attachment or a
+	// continuation admitted before a move or before home went silent.
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let sql = Query::select()
+		.expr_as(
+			Expr::cust("public.aidash_node_writable(tenant, node)"),
+			Alias::new("writable"),
+		)
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("id").eq(Expr::value(run)))
+		.to_string(PostgresQueryBuilder);
+	let row = crate::database::native::query(&sql)
+		.fetch_optional(&mut **tx)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	if !row.try_get::<bool>("writable")? {
+		return Err(Error::Unavailable(
+			"Node is fenced or Tenant home is silent".into(),
+		));
+	}
 	Ok(!RunRevocation::objects()
 		.filter(RunRevocation::field_tenant().eq(tenant.to_owned()))
 		.filter(RunRevocation::field_run_id().eq(run))

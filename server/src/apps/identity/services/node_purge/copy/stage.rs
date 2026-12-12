@@ -18,7 +18,12 @@ pub(super) async fn transfer(
 	source: &mut dyn TransactionExecutor,
 	target: &mut dyn TransactionExecutor,
 	owner: &Owners<'_>,
+	previous: Option<&Owners<'_>>,
 ) -> Result<()> {
+	if let Some(previous) = previous {
+		// Never cascade a refresh into a sibling's data.
+		super::rows::validate(target, previous).await?;
+	}
 	let mut inserts = BTreeMap::new();
 	let mut restore_triggers = Vec::new();
 	let mut sequences = Vec::new();
@@ -58,7 +63,20 @@ pub(super) async fn transfer(
 			target.execute(&sql, convert_values(values)).await?;
 		}
 		if !nonempty {
-			continue;
+			let Some(previous) = previous else {
+				continue;
+			};
+			let prior = selection(table, previous)?.expect("same table selection");
+			if super::digest(target, table, prior).await?.rows == 0 {
+				continue;
+			}
+			// This table became empty between staging and the final snapshot.
+			target
+				.execute(
+					&format!("CREATE TEMP TABLE {stage} (payload text NOT NULL) ON COMMIT DROP"),
+					vec![],
+				)
+				.await?;
 		}
 		// A row-locking query also takes a relation lock, excluding concurrent
 		// table rewrites while we inspect the trigger metadata. The first ALTER
@@ -131,18 +149,38 @@ pub(super) async fn transfer(
 			cols.push(Alias::new(col));
 		}
 		select.from((Alias::new("pg_temp"), Alias::new(format!("stage_{table}"))));
-		let insert = Query::insert()
+		let mut insert = Query::insert();
+		if previous.is_some() && table == "nodes" {
+			// Preserve the root and its references during catch-up.
+			insert.on_conflict(
+				reinhardt::query::OnConflict::columns(["tenant", "name"].map(Alias::new))
+					.update_columns(cols.clone()),
+			);
+		}
+		insert
 			.into_table((Alias::new("public"), Alias::new(table)))
 			.columns(cols)
 			.overriding_system_value()
-			.from_subquery(select)
-			.to_string(PostgresQueryBuilder);
-		inserts.insert(table, insert);
+			.from_subquery(select);
+		inserts.insert(table, insert.to_string(PostgresQueryBuilder));
 	}
 	if inserts.is_empty() {
 		return Err(Error::NotFound("source Node".into()));
 	}
 	let order = restore_order(target, &inserts).await?;
+	if let Some(previous) = previous {
+		for &table in order.tables.iter().rev() {
+			if table == "nodes" {
+				continue;
+			}
+			let predicate = selection(table, previous)?.expect("same table selection");
+			let (sql, values) = Query::delete()
+				.from_table(Alias::new(table))
+				.and_where(predicate)
+				.build(PostgresQueryBuilder);
+			target.execute(&sql, convert_values(values)).await?;
+		}
+	}
 	for table in order.tables {
 		target.execute(&inserts[table], vec![]).await?;
 	}

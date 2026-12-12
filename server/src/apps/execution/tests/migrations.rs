@@ -576,6 +576,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0177_merge_cells_and_administrator_tokens"),
 	("identity", "0146_run_only_discovery_reads"),
 	("identity", "0178_merge_discovery_reads"),
+	("identity", "0179_cell_node_copies"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -885,7 +886,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0118_external_agent_descriptor"]);
-	assert_eq!(head("identity"), ["0178_merge_discovery_reads"]);
+	assert_eq!(head("identity"), ["0179_cell_node_copies"]);
 	assert_eq!(head("execution"), ["0292_egress_service_version"]);
 	assert_eq!(
 		head("knowledge"),
@@ -1267,7 +1268,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			action, "--tenant", "acme", "--node", &node, "--source", "default", "--target",
 			"second",
 		]);
-		if action == "stage-node-copy" {
+		if matches!(action, "stage-node-copy" | "move-node") {
 			cmd.arg("--writers-fenced");
 		}
 		cmd
@@ -1333,6 +1334,27 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			.await
 			.unwrap();
 	assert_eq!(placement, (node.clone(), thread));
+	let update = Query::update()
+		.table(Alias::new("threads"))
+		.value("title", "changed")
+		.and_where(Expr::col("id").eq(Expr::value(thread)))
+		.to_string(PostgresQueryBuilder);
+	// A staged destination cannot accept a local writer.
+	let error = sqlx::query(&update).execute(&mut *tx).await.unwrap_err();
+	assert_eq!(
+		error.as_database_error().unwrap().code().as_deref(),
+		Some("55000")
+	);
+	tx.rollback().await.unwrap();
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&source_pool)
+		.await
+		.unwrap();
+	let register = Query::insert()
+		.into_table(Alias::new("cell_directory_cells"))
+		.columns([Alias::new("name")])
+		.values_panic(["second".to_owned()])
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&register).execute(&mut *tx).await.unwrap();
 	let changed = sqlx::query("UPDATE threads SET title='changed' WHERE id=$1")
 		.bind(thread)
 		.execute(&mut *tx)
@@ -1343,6 +1365,157 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	let check = command("check-node-copy").output().await.unwrap();
 	assert!(!check.status.success());
 	assert!(String::from_utf8_lossy(&check.stderr).contains("Node copy differs"));
+	// Stop exactly at the Directory commit, after both durable fences.
+	// PostgreSQL trigger DDL has no Reinhardt schema operation.
+	for ddl in [
+		"CREATE FUNCTION interrupt_switch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'interrupt switch'; END $$",
+		"CREATE TRIGGER interrupt_switch BEFORE UPDATE OF cell ON node_names FOR EACH ROW EXECUTE FUNCTION interrupt_switch()",
+	] {
+		sqlx::query(ddl).execute(&source_pool).await.unwrap();
+	}
+	let interrupted = command("move-node").output().await.unwrap();
+	assert!(!interrupted.status.success());
+	let stderr = String::from_utf8_lossy(&interrupted.stderr);
+	assert!(stderr.contains("interrupt switch"), "{stderr}");
+	let locate = Query::select()
+		.column(Alias::new("cell"))
+		.from(Alias::new("node_names"))
+		.and_where(Expr::col("name").eq(node.clone()))
+		.to_string(PostgresQueryBuilder);
+	assert_eq!(
+		sqlx::query_scalar::<_, String>(&locate)
+			.fetch_one(&source_pool)
+			.await
+			.unwrap(),
+		"default"
+	);
+	for db in [&source_pool, &pool] {
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(db)
+			.await
+			.unwrap();
+		let error = sqlx::query(&update).execute(&mut *tx).await.unwrap_err();
+		assert_eq!(
+			error.as_database_error().unwrap().code().as_deref(),
+			Some("55000")
+		);
+		tx.rollback().await.unwrap();
+	}
+	sqlx::query("DROP TRIGGER interrupt_switch ON node_names")
+		.execute(&source_pool)
+		.await
+		.unwrap();
+	for action in ["move-node", "move-node", "check-node-copy"] {
+		let result = command(action).output().await.unwrap();
+		assert!(
+			result.status.success(),
+			"{}",
+			String::from_utf8_lossy(&result.stderr)
+		);
+	}
+	assert_eq!(
+		sqlx::query_scalar::<_, String>(&locate)
+			.fetch_one(&source_pool)
+			.await
+			.unwrap(),
+		"second"
+	);
+	let read = Query::select()
+		.column(Alias::new("title"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(thread)))
+		.to_string(PostgresQueryBuilder);
+	let allowed = Query::select()
+		.expr(Expr::cust_with_values(
+			"public.aidash_node_writable(?, ?)",
+			[Expr::value("acme"), Expr::value(node.clone())],
+		))
+		.to_string(PostgresQueryBuilder);
+	let fresh = command("move-node").output().await.unwrap();
+	assert!(
+		fresh.status.success(),
+		"{}",
+		String::from_utf8_lossy(&fresh.stderr)
+	);
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	assert!(
+		sqlx::query_scalar::<_, bool>(&allowed)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap()
+	);
+	tokio::time::sleep(std::time::Duration::from_millis(5100)).await;
+	assert_eq!(
+		sqlx::query_scalar::<_, String>(&read)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap(),
+		"changed"
+	);
+	assert!(
+		!sqlx::query_scalar::<_, bool>(&allowed)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap()
+	);
+	let error = sqlx::query(&update).execute(&mut *tx).await.unwrap_err();
+	assert_eq!(
+		error.as_database_error().unwrap().code().as_deref(),
+		Some("55000")
+	);
+	tx.rollback().await.unwrap();
+	let instructions = Query::insert()
+		.into_table(Alias::new("tenant_instructions"))
+		.columns(["tenant", "text", "revision", "updated_at", "updated_by"].map(Alias::new))
+		.values_expr(
+			[
+				Expr::value("acme"),
+				Expr::value("Changed at home"),
+				Expr::value(1_i64),
+				Expr::cust("now()"),
+				Expr::value("alice"),
+			]
+			.map(Into::into)
+			.to_vec(),
+		)
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&source_pool)
+		.await
+		.unwrap();
+	sqlx::query(&instructions).execute(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	let resumed = command("move-node").output().await.unwrap();
+	assert!(
+		resumed.status.success(),
+		"{}",
+		String::from_utf8_lossy(&resumed.stderr)
+	);
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let mirror = Query::select()
+		.column(Alias::new("text"))
+		.from(Alias::new("tenant_instructions"))
+		.and_where(Expr::col("tenant").eq("acme"))
+		.to_string(PostgresQueryBuilder);
+	assert_eq!(
+		sqlx::query_scalar::<_, String>(&mirror)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap(),
+		"Changed at home"
+	);
+	assert_eq!(
+		sqlx::query(&update)
+			.execute(&mut *tx)
+			.await
+			.unwrap()
+			.rows_affected(),
+		1
+	);
+	tx.commit().await.unwrap();
 	sqlx::query("INSERT INTO cell_directory_cells VALUES ('east-1')")
 		.execute(&pool)
 		.await

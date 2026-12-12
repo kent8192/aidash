@@ -20,9 +20,9 @@ in-process pools for several Cells. A worker, Runner, Preview gateway or
 Egress gateway connects to exactly one database, its own Cell's. NATS
 also belongs to one Cell.
 
-In phase 2 a Cell-bound Workload reads its Nodes, the move fence and the
-local copy of Tenant shared data from that Cell. It checks local ownership
-and the fence before accepting work. To reach another Node it uses the
+A Cell-bound Workload uses its local Nodes and shared Tenant data. PostgreSQL
+checks the local move fence on writes. Egress also checks it before an
+outside effect, including a secret attachment and an open service request. To reach another Node it uses the
 Node-to-Node protocol through a shared API server, which resolves the
 destination in the Directory. In a single-Cell installation the Directory
 and the `default` Cell share a database.
@@ -48,19 +48,45 @@ If every candidate Cell confirms absence, the server can return 404.
 If any candidate is unreachable and none returns the Thread, the server
 returns 503 because it cannot confirm absence (Issue #751).
 
-A transaction that requires both Tenant and Node state can run only when
-their placements agree. Phase 2 supplies the destination's Tenant and
-Node reference roots through the Cell's copy of shared Tenant data.
-The split reservation for operations such as Generation assignment awaits
-a phase 2 ruling before cross-Cell writes are enabled.
+The Node Instructions adapter holds its credential and policy locks at home
+through the commit at the Node. The edit and its authorization decision share
+one destination transaction. This does not provide a distributed transaction
+for operations that must write in both places.
 
-Before enabling a second Cell, exercise a Node move between two independent
-PostgreSQL groups. Fence its writers, apply the same migration graph on the
-destination, copy the Node's data and verify row counts, content digests and
-search results before switching its Directory entry. Logical replication
-does not copy DDL or advance sequences. Subscriber indexes are maintained
-while ordinary triggers do not fire during apply. Derived records and
-sequence allocation therefore need explicit handling.
+## Moving a Node
+
+Provision the destination's Tenant and permanent name claims, register the
+Cell name in the Directory and migrate both groups. Drain workers and any
+in-flight outside effects. Run the management command with the migration
+identity and the same Deployment settings as the server.
+
+```sh
+manage move-node --tenant acme --node example --source default --target second --writers-fenced
+manage check-node-copy --tenant acme --node example --source default --target second
+```
+
+An optional earlier `stage-node-copy` with the same arguments leaves a fenced
+destination and keeps the original placement. The move takes a lock on the
+Directory claim, commits a source write fence, then opens a new snapshot.
+It refreshes only its own staged copy, pages by primary key and compares row
+counts and content hashes. When the Node has searchable memory, it also
+compares PGroonga results for a term sampled from the source. The restore
+advances sequences and verifies foreign keys before commit.
+
+The Directory switches only after the target has a verified receipt and
+a copy of home policy. The source stays fenced. Only after the Directory
+commit can the target become active. On interruption keep senders drained
+and repeat the same move command. It resumes from the receipts, including
+a failure between committing the Directory and activating the destination.
+An unrelated or unverified destination is refused.
+
+Home transactions publish a durable revision for changes to the authorization
+bundle, Registry, Catalog Approvals, Tenant Instructions, approval settings
+and execution settings. The API server polls the revision, copies changes
+and verifies the result before renewing the local lease. A local clock
+started before contacting home bounds freshness. After five seconds without
+a successful refresh, local reads still work and the Node fence blocks
+writes and service egress until home responds.
 
 CockroachDB and other distributed SQL systems would require establishing
 equivalent behavior for PGroonga, pg_jsonschema, pgvector, RLS, PL/pgSQL,

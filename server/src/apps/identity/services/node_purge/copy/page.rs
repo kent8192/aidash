@@ -7,7 +7,7 @@ use reinhardt::query::Order;
 pub(super) struct Pages {
 	table: &'static str,
 	predicate: SimpleExpr,
-	keys: Vec<String>,
+	pub(super) keys: Vec<String>,
 	after: Option<String>,
 }
 

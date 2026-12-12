@@ -14,6 +14,7 @@ pub(crate) struct Cells {
 	groups: BTreeMap<String, (String, OnceCell<ProcessPools>)>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Data<'a> {
 	Tenant,
 	Node(&'a str),
@@ -37,15 +38,93 @@ impl Cells {
 		tenant: &str,
 		data: Data<'_>,
 	) -> Result<Pool> {
-		let cell = resolve(directory, tenant, data).await?;
+		Ok(self.work_with_home(directory, tenant, data).await?.0)
+	}
+
+	/// Return the separate authority pool only to callers that need to lock
+	/// a credential. Sessions and bearer credentials stay at home.
+	pub(crate) async fn work_with_home(
+		&self,
+		directory: &Pool,
+		tenant: &str,
+		data: Data<'_>,
+	) -> Result<(Pool, Option<Pool>)> {
+		let (cell, home) = resolve(directory, tenant, data).await?;
+		let pool = self.pool(directory, &cell).await?;
+		if let (Some(home), Data::TenantAndNode(node)) = (home, data) {
+			let scope = TenancyScope::tenant(tenant)?;
+			let sql = Query::select()
+				.column(Alias::new("phase"))
+				.from(Alias::new("cell_node_copies"))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("node").eq(node))
+				.and_where(Expr::col("phase").eq("active"))
+				.to_string(PostgresQueryBuilder);
+			if native::query(&sql)
+				.fetch_optional(pool.in_scope(&scope))
+				.await?
+				.is_none()
+			{
+				return Err(Error::Conflict(
+					"Node has no verified local Tenant copy".into(),
+				));
+			}
+			return Ok((pool, Some(self.pool(directory, &home).await?)));
+		}
+		Ok((pool, None))
+	}
+
+	async fn pool(&self, directory: &Pool, cell: &str) -> Result<Pool> {
 		if cell == "default" {
 			return Ok(directory.clone());
 		}
-		let pool = self.named(&cell).await?;
-		Ok(pool
+		Ok(self
+			.named(cell)
+			.await?
 			.work
 			.clone()
 			.with_dashboard_policy(directory.dashboard_policy()))
+	}
+
+	pub(crate) fn multiple(&self) -> bool {
+		!self.groups.is_empty()
+	}
+
+	async fn refresh(&self, directory: &Pool) -> Result<()> {
+		use aidash_application::tenancy::DeploymentScopeReason;
+		let scope = TenancyScope::Deployment(DeploymentScopeReason::CellRefresh);
+		let sql = Query::select()
+			.columns(["tenant", "cell"].map(Alias::new))
+			.column(("node_names", "name"))
+			.column(("tenants", "home_cell"))
+			.from(Alias::new("node_names"))
+			.inner_join(
+				Alias::new("tenants"),
+				Expr::col(("node_names", "tenant")).eq(Expr::col(("tenants", "name"))),
+			)
+			.and_where(Expr::col("cell").ne(Expr::col("home_cell")))
+			.to_string(PostgresQueryBuilder);
+		let rows = native::query(&sql)
+			.fetch_all(directory.in_scope(&scope))
+			.await?;
+		for row in rows {
+			let tenant: String = row.try_get("tenant")?;
+			let node: String = row.try_get("name")?;
+			let home: String = row.try_get("home_cell")?;
+			let cell: String = row.try_get("cell")?;
+			let update = async {
+				let from = self.pool(directory, &home).await?;
+				let to = self.pool(directory, &cell).await?;
+				crate::apps::identity::services::node_purge::copy::shared::refresh(
+					&from, &to, &tenant, &node,
+				)
+				.await
+			};
+			if let Err(error) = update.await {
+				tracing::warn!(%error,%node,"Tenant copy waiting for home");
+			}
+		}
+		Ok(())
 	}
 	pub(crate) async fn named(&self, cell: &str) -> Result<&ProcessPools> {
 		let (url, pools) = self.groups.get(cell).ok_or_else(|| {
@@ -55,7 +134,20 @@ impl Cells {
 	}
 }
 
-async fn resolve(directory: &Pool, tenant: &str, data: Data<'_>) -> Result<String> {
+pub(crate) async fn follow(store: crate::store::Store) -> Result<()> {
+	loop {
+		if let Err(error) = store.cells.refresh(&store.pool).await {
+			tracing::warn!(%error,"Cell Directory refresh unavailable");
+		}
+		tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+	}
+}
+
+async fn resolve(
+	directory: &Pool,
+	tenant: &str,
+	data: Data<'_>,
+) -> Result<(String, Option<String>)> {
 	let scope = TenancyScope::tenant(tenant)?;
 	directory
 		.atomic(&scope, async |tx| {
@@ -79,13 +171,12 @@ async fn resolve(directory: &Pool, tenant: &str, data: Data<'_>) -> Result<Strin
 				.ok_or_else(|| Error::NotFound("placement not found".into()))?;
 			let home: String = row.try_get("home_cell")?;
 			match data {
-				Data::Node(_) => row.try_get("cell"),
-				Data::TenantAndNode(_) if row.try_get::<String>("cell")? != home => {
-					Err(Error::Conflict(
-						"operation needs Tenant and Node locks in the same Cell".into(),
-					))
+				Data::Node(_) | Data::TenantAndNode(_) => {
+					let cell: String = row.try_get("cell")?;
+					let separate = (cell != home).then_some(home);
+					Ok((cell, separate))
 				}
-				_ => Ok(home),
+				Data::Tenant => Ok((home, None)),
 			}
 		})
 		.await
@@ -118,7 +209,7 @@ pub(crate) async fn command_home(
 		Ok(Pool::from(db.into_postgres().ok_or(Error::Forbidden)?))
 	}
 	let directory = open(default_url).await?;
-	let home = resolve(&directory, tenant, Data::Tenant).await?;
+	let (home, _) = resolve(&directory, tenant, Data::Tenant).await?;
 	if home == "default" {
 		return Ok(directory);
 	}
