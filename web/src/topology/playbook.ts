@@ -362,9 +362,12 @@ function teamViolations(
 }
 
 /** Every rule the contract gives for a Playbook document. */
-export function playbookViolations(playbook: Playbook): Violation[] {
+export function playbookViolations(
+  playbook: Playbook,
+  size = bytes(JSON.stringify(playbook)),
+): Violation[] {
   const violations: Violation[] = [];
-  if (bytes(JSON.stringify(playbook)) > MAX_DOCUMENT_BYTES)
+  if (size > MAX_DOCUMENT_BYTES)
     add(
       violations,
       "",
@@ -582,6 +585,51 @@ export type PlaybookUpload =
   | { ok: true; file: PlaybookFile; violations: Violation[] }
   | { ok: false; message: string };
 
+// The editor supplies defaults for incomplete input. Reject malformed fields
+// before building that projection and send the original config to the host.
+function invalidUploadPath(tasks: unknown[]): string | undefined {
+  for (const [index, task] of tasks.entries()) {
+    if (!record(task) || typeof task.id !== "string")
+      return `/tasks/${index}/id`;
+    const path = `/tasks/${task.id}`;
+    const team = task.topology;
+    if (!record(team)) return path + "/topology";
+    if (!Array.isArray(team.participants))
+      return path + "/topology/participants";
+    for (const [i, seat] of team.participants.entries()) {
+      const seats = path + "/topology/participants/";
+      if (!record(seat) || typeof seat.id !== "string")
+        return seats + i + "/id";
+      const where = seats + seat.id;
+      if (!isSeatKind(seat.kind)) return where + "/kind";
+      if (seat.harness != null && !isHarness(seat.harness))
+        return where + "/harness";
+      for (const key of ["ref", "description", "instruction", "model"])
+        if (seat[key] != null && typeof seat[key] !== "string")
+          return where + "/" + key;
+      if (typeof seat.why !== "string") return where + "/why";
+    }
+    if (task.dependencies === undefined) continue;
+    if (!Array.isArray(task.dependencies)) return path + "/dependencies";
+    for (const [i, dep] of task.dependencies.entries()) {
+      const where = path + "/dependencies/" + i;
+      if (!record(dep) || typeof dep.producer !== "string")
+        return where + "/producer";
+      if (typeof dep.result !== "string") return where + "/result";
+      const by = dep.confirmed_by;
+      if (
+        by !== "conductor" &&
+        !(
+          record(by) &&
+          typeof by.exit_point === "string" &&
+          Object.keys(by).length === 1
+        )
+      )
+        return where + "/confirmed_by";
+    }
+  }
+}
+
 /** The browser's pre-check before `POST /api/registry/playbooks/import`. */
 export function readPlaybookUpload(source: string): PlaybookUpload {
   let parsed: unknown;
@@ -608,8 +656,12 @@ export function readPlaybookUpload(source: string): PlaybookUpload {
       ok: false,
       message: "The file's config is not a Playbook document.",
     };
-  if (bytes(source) > MAX_DOCUMENT_BYTES)
-    return { ok: false, message: "The file is larger than 1 MiB." };
+  const size = bytes(JSON.stringify(config));
+  if (size > MAX_DOCUMENT_BYTES)
+    return { ok: false, message: "The Playbook is larger than 1 MiB." };
+  const invalid = invalidUploadPath(config.tasks);
+  if (invalid)
+    return { ok: false, message: "Invalid Playbook field at " + invalid };
   const playbook = editablePlaybook(config);
   if (!playbook)
     return {
@@ -618,8 +670,8 @@ export function readPlaybookUpload(source: string): PlaybookUpload {
     };
   return {
     ok: true,
-    file: playbookFile(parsed, playbook),
-    violations: playbookViolations(playbook),
+    file: playbookFile(parsed, config as Playbook),
+    violations: playbookViolations(playbook, size),
   };
 }
 

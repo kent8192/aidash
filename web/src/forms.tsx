@@ -689,10 +689,17 @@ export function EntityForm({
             (document) => (document as DocumentInput).upload_id,
           );
           void submit(async () => {
-            if (!personal)
-              return registryCreate(entry, {
-                headers: { "Idempotency-Key": key },
-              });
+            if (!personal) {
+              try {
+                return await registryCreate(entry, {
+                  headers: { "Idempotency-Key": key },
+                });
+              } catch (error) {
+                if (kind === "playbook")
+                  setViolations(violationsFromError(error));
+                throw error;
+              }
+            }
             const created = await personalAgentCreate(
               { entry, documents },
               { headers: { "Idempotency-Key": key } },
