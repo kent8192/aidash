@@ -4963,31 +4963,37 @@ class StartupAdmissionTest(unittest.TestCase):
         import http.client
         import json
         import threading
-        from http.server import ThreadingHTTPServer
+        import socket
+        import ssl
+        from test_workload_tls import WorkloadCertificates
+        from workload_tls import WorkloadServer
         from unittest.mock import patch
         from control import Handler
         from execution_pod import ExecutionPodController
 
         runner = self.admission_runner()
-        runner.token = 'x' * 32
+        root = WorkloadCertificates(self).root
+        client = ssl.create_default_context(cafile=root / 'ca.pem')
+        client.load_cert_chain(root / 'worker.a/tls.crt', root / 'worker.a/tls.key')
         with patch('control.time.sleep'), patch.object(ExecutionPodController, 'delete'), \
              patch.object(ExecutionPodController, 'ensure', side_effect=RuntimeError('gateway unreachable')):
             runner.activate_execution_pods()
 
         reports = []
-        with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        with WorkloadServer(('127.0.0.1', 0), Handler, root / 'runner.a') as server:
             server.runner = runner
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
 
             def probe(_settings):
                 for path in ('/v2/health', '/v3/health'):
-                    conn = http.client.HTTPConnection(*server.server_address, timeout=2)
-                    try:
-                        conn.request('GET', path, headers={'Authorization': 'Bearer ' + runner.token})
-                        reports.append(json.loads(conn.getresponse().read()))
-                    finally:
-                        conn.close()
+                    with client.wrap_socket(socket.create_connection(server.server_address, 3),
+                                            server_hostname='runner.a.workload.aidash.internal') as sock:
+                        sock.sendall(f'GET {path} HTTP/1.1\r\nHost: runner\r\nConnection: close\r\n\r\n'.encode())
+                        response = http.client.HTTPResponse(sock)
+                        response.begin()
+                        self.assertEqual(response.status, 200)
+                        reports.append(json.loads(response.read()))
 
             try:
                 with patch('control.time.sleep', side_effect=[None]), patch.object(ExecutionPodController, 'delete'), \

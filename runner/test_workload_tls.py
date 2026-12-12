@@ -13,10 +13,10 @@ from control import Handler
 from workload_tls import WorkloadServer
 
 
-class WorkloadHttpTest(unittest.TestCase):
-    def setUp(self):
+class WorkloadCertificates:
+    def __init__(self, case):
         folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
+        case.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         self.key('root')
         self.openssl('req', '-x509', '-new', '-key', 'root.key', '-days', '1', '-subj', '/CN=root',
@@ -50,7 +50,10 @@ class WorkloadHttpTest(unittest.TestCase):
         self.openssl('x509', '-req', '-in', 'req', '-CA', ca, '-CAkey', key,
                      '-days', '1', '-extfile', 'ext', '-out', name + '.crt')
 
+
+class WorkloadHttpTest(unittest.TestCase):
     def test_authenticated_callers_of_each_runner(self):
+        self.root = WorkloadCertificates(self).root
         for cell in ('a', 'b'):
             with WorkloadServer(('127.0.0.1', 0), Handler, self.root / ('runner.' + cell)) as server:
                 server.runner = SimpleNamespace(activity=lambda: {'busy': False})
