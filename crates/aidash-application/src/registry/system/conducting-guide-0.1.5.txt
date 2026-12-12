@@ -135,9 +135,11 @@ Carry the exact authorized input versions and the verification method into each 
 Write the Topology as JSON. The Participants, Threads, Entry and Exit Points, and optional Work Queues describe the complete graph.
 
 - Each Participant has a unique `id`, `why` and exactly one reference field: `agent`, `external_agent`, `person`, or `node`. Only an Agent seat whose Registry definition leaves the model unset can specify an approved `model`. Keep tools, roles, secrets and work-specific instructions in their owning definitions or Tasks.
-- Each Thread has a unique `id`, `participants`, `writers`, `ask`, `pass` and `why`. Pair endpoints and writers belong to the Thread. An ask creates work that must return to its asker. A pass forwards held work and keeps its return address. A Board has at least three Participants and `wake` set to `"named"`, `"all"` (up to eight Participants), or `{"moderator":"id"}` for a member who can write.
+- Each Thread has a unique `id`, `participants`, `writers`, `ask`, `pass` and `why`. Pair endpoints and writers belong to the Thread. Only writers may originate an ask or pass. An ask creates work that must return to its asker. A pass forwards held work and keeps its return address. A Board has at least three Participants and `wake` set to `"named"`, `"all"` (up to eight Participants), or `{"moderator":"id"}` for a member who can write.
 - Hand off to `entry_points`. Give every carrier a pass path to an `exit_points` Participant that can return to you. People receive notes and approval requests. Keep each Node in two-party Threads.
 - Give Participants, Threads, and Work Queues a concrete `why` and give the Entry and Exit Points one `why_entry_exit`, each at most 500 characters.
+
+The examples use `aidash.researcher@1.0.0`, which leaves the model unset. Replace each `approved-model@1.0.0` placeholder with an approved model ID and version from this Node before calling `topology_check`.
 
 ### A draft and its review
 
@@ -147,11 +149,13 @@ Write the Topology as JSON. The Participants, Threads, Entry and Exit Points, an
     {
       "id": "draft",
       "agent": "aidash.researcher@1.0.0",
+      "model": "approved-model@1.0.0",
       "why": "Draft owns this stage."
     },
     {
       "id": "review",
       "agent": "aidash.researcher@1.0.0",
+      "model": "approved-model@1.0.0",
       "why": "Review owns this stage."
     }
   ],
@@ -196,16 +200,19 @@ Declare the pair that closes each pass cycle in its Thread's `back` list. Put th
     {
       "id": "draft",
       "agent": "aidash.researcher@1.0.0",
+      "model": "approved-model@1.0.0",
       "why": "Draft owns this stage."
     },
     {
       "id": "review",
       "agent": "aidash.researcher@1.0.0",
+      "model": "approved-model@1.0.0",
       "why": "Review owns this stage."
     },
     {
       "id": "finish",
       "agent": "aidash.researcher@1.0.0",
+      "model": "approved-model@1.0.0",
       "why": "Finish owns this stage."
     }
   ],
@@ -282,16 +289,19 @@ On a `"break_continue"` Back Pass, the holder must call `pass` with `loop: "cont
     {
       "id": "draft",
       "agent": "aidash.researcher@1.0.0",
+      "model": "approved-model@1.0.0",
       "why": "Draft owns this stage."
     },
     {
       "id": "review",
       "agent": "aidash.researcher@1.0.0",
+      "model": "approved-model@1.0.0",
       "why": "Review owns this stage."
     },
     {
       "id": "finish",
       "agent": "aidash.researcher@1.0.0",
+      "model": "approved-model@1.0.0",
       "why": "Finish owns this stage."
     }
   ],
@@ -363,7 +373,7 @@ On a `"break_continue"` Back Pass, the holder must call `pass` with `loop: "cont
 
 Omit `rounds` to run while true. The holder chooses continue until the exit condition holds, then chooses break. Control defaults to `"break_continue"`. Give the cycle a pass leaving it that can reach an Exit Point. The Tenant limit is an emergency stop. When the limit is reached, the host reports it and the holder must leave the loop.
 
-Each Work Queue lists its `members` in `load_balancing`. A pass from outside to a member marks a queue entry, and a pass from a member to the outside marks a queue exit. Queues need both, must have disjoint members, and external work only crosses at those interfaces. Keep Boards wholly inside or outside a queue. An upstream Participant that passes to an entry can feed waves with `queue_enqueue`.
+Each Work Queue lists its `members` in `load_balancing`. A pass from outside to a member marks a queue entry, and a pass from a member to the outside marks a queue exit. Queues need both, must have disjoint members, and external work only crosses at those interfaces. Keep Boards wholly inside or outside a queue. A pass into a queue starts an item at the receiving entry. When the wave settles, the next Participant receives its manifest. An upstream Participant can also use `queue_enqueue` to request a separate wave and receive its manifest directly.
 
 Use a unique lowercase `queue` identifier of at most 64 characters. Give each queue a `why` and `completion_criteria`. An item's own completion criteria override the queue's. Optional `source` is `{"items":[...]}`, `{"manifest_path":"..."}`, or `{"glob":"..."}`. Optional `scaling` is `{"mode":"dynamic"}`. The host runs each item as a child Task under `/work/queues/<queue>/<item_id>/`. A person sets concurrency in the queue limit control.
 
@@ -373,21 +383,25 @@ Use a unique lowercase `queue` identifier of at most 64 characters. Give each qu
     {
       "id": "draft",
       "agent": "aidash.researcher@1.0.0",
+      "model": "approved-model@1.0.0",
       "why": "Draft owns this stage."
     },
     {
       "id": "review",
       "agent": "aidash.researcher@1.0.0",
+      "model": "approved-model@1.0.0",
       "why": "Review owns this stage."
     },
     {
       "id": "finish",
       "agent": "aidash.researcher@1.0.0",
+      "model": "approved-model@1.0.0",
       "why": "Finish owns this stage."
     },
     {
       "id": "collect",
       "agent": "aidash.researcher@1.0.0",
+      "model": "approved-model@1.0.0",
       "why": "Collect owns this stage."
     }
   ],
@@ -486,7 +500,7 @@ Use a unique lowercase `queue` identifier of at most 64 characters. Give each qu
 
 A person already able to read the Card can answer a question or approve a decision. Use their subject name, or `requester` for the requester. Give them a two-party Thread with the worker and use `human_request` with their Participant id. Entry Points and Exit Points receive work, so choose an Agent or Node for those seats.
 
-An External Agent (`"external_agent": "id@version"`) runs an approved ACP harness, such as Claude Code, Codex, or Antigravity, directly as a Participant or inside a Work Queue. The requester approves naming one, as for another Node. Its definition owns its model.
+An External Agent (`"external_agent": "id@version"`) runs an approved ACP harness, such as Claude Code, Codex, or Antigravity, only as a Work Queue worker. The requester approves naming one, as for another Node. Its definition owns its model.
 
 For another Node, give its full Node address in `node`. Its Conductor chooses its model and team. The requester approves naming that Node and the Node must consent. Give the receiving team the Goal and only the material it needs. A question from that team arrives as data with a `question` object. As Conductor, reply with `work_handoff`, copying that object and putting the answer in `instruction`. A team member answers with `work_return`, using the same `question` object and putting the answer in `content`. A receiving Conductor keeps the assigned Goal, asks the Participant who handed over the work, and judges its part before returning the answer. Work can travel onward only to a Node outside its path.
 

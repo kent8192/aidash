@@ -409,6 +409,18 @@ impl ActivePlan {
 }
 
 pub fn decode(input: &str) -> Result<TaskPlan, Violation> {
+	decode_document(input, "tasks", &[""])
+}
+
+pub fn decode_change(input: &str) -> Result<Change, Violation> {
+	decode_document(input, "operations", &["/task", "/successor"])
+}
+
+fn decode_document<T: serde::de::DeserializeOwned>(
+	input: &str,
+	collection: &str,
+	fields: &[&str],
+) -> Result<T, Violation> {
 	if input.len() > MAX_DOCUMENT_BYTES {
 		return Err(Violation::new(
 			Rule::Form,
@@ -417,8 +429,29 @@ pub fn decode(input: &str) -> Result<TaskPlan, Violation> {
 			"Shorten the Task plan to at most 256 KiB of UTF-8 JSON.",
 		));
 	}
-	serde_json::from_str(input)
-		.map_err(|error| Violation::new(Rule::Form, "task_plan_document", "", error.to_string()))
+	serde_json::from_str(input).map_err(|error| {
+		if let Ok(value) = serde_json::from_str::<serde_json::Value>(input)
+			&& let Some(items) = value[collection].as_array()
+		{
+			for (i, item) in items.iter().enumerate() {
+				for field in fields {
+					let path = format!("{field}/topology");
+					let Some(doc) = item.pointer(&path) else {
+						continue;
+					};
+					let prefix = format!("/{collection}/{i}{path}");
+					if doc.get("shape").is_some() {
+						return super::form::shape_removed(&prefix);
+					}
+					if let Some(mut v) = super::form::invalid_controls(doc).into_iter().next() {
+						v.path.insert_str(0, &prefix);
+						return v;
+					}
+				}
+			}
+		}
+		Violation::new(Rule::Form, "task_plan_document", "", error.to_string())
+	})
 }
 
 /// Check containment and dependencies independently. Containment determines

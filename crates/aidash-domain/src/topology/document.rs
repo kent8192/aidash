@@ -95,12 +95,21 @@ pub enum Wake {
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("anyOf" = [
+	{"required":["rounds"],"properties":{"rounds":{"type":"integer"}}},
+	{"properties":{"control":{"enum":["break_continue"]}}}
+]))]
 pub struct BackPass {
 	pub pair: Pair,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	#[schemars(range(min = 1, max = u64::MAX))]
 	pub rounds: Option<u64>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(
+		default,
+		deserialize_with = "explicit_control",
+		skip_serializing_if = "Option::is_none"
+	)]
+	#[schemars(with = "LoopControl")]
 	pub control: Option<LoopControl>,
 }
 
@@ -109,6 +118,12 @@ pub struct BackPass {
 pub enum LoopControl {
 	Fixed,
 	BreakContinue,
+}
+
+fn explicit_control<'de, D: serde::Deserializer<'de>>(
+	input: D,
+) -> Result<Option<LoopControl>, D::Error> {
+	LoopControl::deserialize(input).map(Some)
 }
 
 impl BackPass {

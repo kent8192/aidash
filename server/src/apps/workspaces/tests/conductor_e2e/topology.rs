@@ -1897,12 +1897,22 @@ async fn nested_legacy_teams_report_the_rewrite_in_both_plan_tools(
 	let mut team = document();
 	team["shape"] = json!({"one":"worker"});
 	let task = json!({"id":"review","deliverable":"Review","completion_criteria":"Checked","topology":team});
-	let scenario=Scenario::open(&fixture,false,vec![
-		call("goal_propose",json!({"goal":"Review the draft."})),
-		call("topology_check",json!({"task_plan":true,"document":json!({"tasks":[task]}).to_string()})),
-		call("task_plan_apply",json!({"document":json!({"revision":0,"operations":[{"operation":"append","task":task}]}).to_string()})),
-		ask_user("Rewrite this plan?")
-	]).await;
+	let draft = json!({"tasks":[task]});
+	let change = json!({"revision":0,"operations":[{"operation":"append","task":task}]});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the draft."})),
+			call(
+				"topology_check",
+				json!({"task_plan":true,"document":draft.to_string()}),
+			),
+			call("task_plan_apply", json!({"document":change.to_string()})),
+			ask_user("Rewrite this plan?"),
+		],
+	)
+	.await;
 	scenario.until(RunPhase::Waiting).await;
 	for (index, path) in [
 		(1, "/tasks/0/topology/shape"),
@@ -1928,10 +1938,7 @@ async fn guide_break_dispatches_a_queue_item_then_collect_returns_to_the_conduct
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let mut team = guide_teams().pop().unwrap();
-	for seat in team["participants"].as_array_mut().unwrap() {
-		seat["model"] = json!("model@1.0.0");
-	}
+	let team = guide_teams().pop().unwrap();
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -2019,29 +2026,40 @@ async fn adding_a_pass_without_writer_rights_cannot_publish_to_the_read_only_lin
 		vec![
 			call("goal_propose", json!({"goal":"Review the report."})),
 			call("topology_apply", json!({"document":team.to_string()})),
-			call(
-				"topology_apply",
-				json!({"document":revised.to_string(),"revision":1}),
-			),
 			call("work_handoff", json!({"instruction":"Review the report."})),
+			call(
+				"topology_request",
+				json!({"reason":"Send a copy to the restricted Thread."}),
+			),
+			call(
+				"work_handoff",
+				json!({"instruction":"Proceed with the permitted review."}),
+			),
+			call("pass", json!({"content":"Confidential draft."})),
+			call("work_return", json!({"content":"Draft checked."})),
 			ask_user("Publish the report?"),
 		],
 	)
 	.await;
-	script_participants(
-		&scenario,
-		vec![
-			(
-				"a",
-				vec![call("pass", json!({"content":"Confidential draft."}))],
-			),
-			(
-				"b",
-				vec![call("work_return", json!({"content":"Draft checked."}))],
-			),
-		],
-		vec![],
-	);
+	// Use the Participant's actual request, so the unchanged writers would
+	// otherwise allow the revised document without another approval.
+	let mut change = Some(revised.to_string());
+	scenario.respond_with(move |request| {
+		if !request["tools"].to_string().contains("goal_propose") {
+			return None;
+		}
+		let text = request["messages"].to_string();
+		let id = text.split("Topology Request ").find_map(|tail| {
+			tail.split_once(" from a: Send a copy")?
+				.0
+				.parse::<Uuid>()
+				.ok()
+		})?;
+		Some(call(
+			"topology_apply",
+			json!({"document":change.take()?,"revision":1,"request":id}),
+		))
+	});
 	let card = tick_until(&scenario, |_| {
 		requests_mentioning(&scenario, "Draft checked.") > 0
 	})
@@ -2061,6 +2079,105 @@ async fn adding_a_pass_without_writer_rights_cannot_publish_to_the_read_only_lin
 			history.to_string().contains("Confidential draft."),
 			published,
 			"{history}"
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn source_queue_keeps_the_selected_entry_for_the_next_batch(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = doc(
+		&["a", "b", "x", "end", "helper"],
+		json!([
+			thread(
+				"out",
+				&["b", "x"],
+				json!([]),
+				json!([["b", "x"], ["x", "b"]])
+			),
+			thread("in", &["x", "a"], json!([]), json!([["x", "a"]])),
+			thread("result", &["a", "end"], json!([]), json!([["a", "end"]])),
+			thread(
+				"question",
+				&["a", "helper"],
+				json!([["a", "helper"]]),
+				json!([])
+			),
+		]),
+		&["b"],
+		&["end"],
+	);
+	team["participants"][1]["agent"] = json!("selected@1.0.0");
+	team["threads"][0]["back"] = json!([{"pair":["x","b"],"rounds":1}]);
+	team["load_balancing"] = json!([{
+		"queue":"checks","members":["a","b"],"why":"Check separate chapters.",
+		"completion_criteria":"Check the citations.",
+		"source":{"items":[{"item_id":"one","instruction":"Check chapter one."},{"item_id":"two","instruction":"Check chapter two."}]}
+	}]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check both chapters."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call(
+				"work_handoff",
+				json!({"instruction":"Check the citations."}),
+			),
+			say("First checked."),
+			say(r#"{"verdict":"met","reason":"First checked."}"#),
+			say("Second checked."),
+			say(r#"{"verdict":"met","reason":"Second checked."}"#),
+			ask_user("Both chapters checked. Publish?"),
+		],
+	)
+	.await;
+	register_agents(&scenario, &[("selected", json!({}))]).await;
+	tick_until(&scenario, |card| card["topology"]["revision"] == 1).await;
+	let (status, result) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&format!("/api/threads/{}/queues/checks/limit", scenario.thread),
+		json!({"expected_revision":0,"max_concurrency":1,"why_limit":"Process chapters in order."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	scenario.advance_until(|r| r.recovery.team_wait).await;
+	assert_eq!(scenario.card().await["work_queues"][0]["pending"], 1);
+	let card = tick_until(&scenario, |c| c["work_queues"][0]["completed"] == 2).await;
+	let runs = scenario.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+	for item in card["work_queues"][0]["items"].as_array().unwrap() {
+		let task: Uuid = serde_json::from_value(item["child_task_id"].clone()).unwrap();
+		assert_eq!(
+			runs.iter().find(|r| r.task_id == task).unwrap().agent_id,
+			"selected"
+		);
+	}
+	for id in ["one", "two"] {
+		let requests = scenario.requests.lock().unwrap();
+		let request = requests
+			.iter()
+			.find(|req| {
+				req["messages"]
+					.to_string()
+					.contains(&format!("Item ID: {id}"))
+					&& req["tools"].as_array().is_some_and(|t| !t.is_empty())
+			})
+			.expect("item reached the selected worker");
+		assert!(
+			request["messages"]
+				.to_string()
+				.contains("Participant ID: b")
+		);
+		let tools = request["tools"].as_array().unwrap();
+		assert!(
+			!tools.iter().any(|tool| tool["function"]["name"] == "ask"),
+			"Only a may ask the helper"
 		);
 	}
 }

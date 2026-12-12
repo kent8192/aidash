@@ -454,11 +454,8 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
 			}
 			match back.rounds {
 				Some(rounds) => c.rounds(rounds, format!("{path}/rounds"), host.max_rounds),
-				None if back.control == Some(LoopControl::Fixed) => c.error(
-					Rule::Cycles,
-					"unbounded_without_break",
-					format!("{path}/control"),
-					"Use break_continue for a Back Pass without a round count.",
+				None if back.control == Some(LoopControl::Fixed) => c.errors.push(
+					super::form::unbounded_without_break(format!("{path}/control")),
 				),
 				None => {}
 			}

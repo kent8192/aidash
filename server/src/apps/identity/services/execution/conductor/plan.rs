@@ -1132,7 +1132,10 @@ async fn apply_next_group(
 	}
 	let mut state = read(&mut **access.tx, run.thread_id).await?;
 	refresh(&mut **access.tx, &mut state).await?;
-	let change: Change = serde_json::from_str(document)?;
+	let change = match topology::task_plan::decode_change(document) {
+		Ok(change) => change,
+		Err(violation) => return Ok(json!({"violations":[violation]})),
+	};
 	if change.operations.is_empty() && input["proposal"].is_null() {
 		if change.revision != state.plan.revision {
 			return Err(Error::Conflict("The Task Plan revision changed.".into()));

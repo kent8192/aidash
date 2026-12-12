@@ -15,18 +15,22 @@ fn property_path(path: &str, name: &str) -> String {
 	format!("{path}/{}", name.replace('~', "~0").replace('/', "~1"))
 }
 
+pub(super) fn shape_removed(path: &str) -> Violation {
+	Violation::new(
+		Rule::Form,
+		"shape_removed",
+		format!("{path}/shape"),
+		"Topologies no longer name a shape. Remove `shape` and write the structure as `threads`; declare each intended cycle with a Back Pass in `back`, and bind Work Queues with `load_balancing[].members`.",
+	)
+}
+
 fn describe(error: &ValidationError<'_>, out: &mut Vec<Violation>) {
 	let path = error.instance_path.to_string();
 	match &error.kind {
 		ValidationErrorKind::AdditionalProperties { unexpected } => {
 			for key in unexpected {
 				if path.is_empty() && key == "shape" {
-					out.push(Violation::new(
-						Rule::Form,
-						"shape_removed",
-						"/shape",
-						"Topologies no longer name a shape. Remove `shape` and write the structure as `threads`; declare each intended cycle with a Back Pass in `back`, and bind Work Queues with `load_balancing[].members`.",
-					));
+					out.push(shape_removed(""));
 					continue;
 				}
 				out.push(Violation::new(
@@ -76,12 +80,48 @@ fn describe(error: &ValidationError<'_>, out: &mut Vec<Violation>) {
 	}
 }
 
+pub(super) fn invalid_controls(document: &Value) -> Vec<Violation> {
+	let mut errors = Vec::new();
+	for (i, thread) in document["threads"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.enumerate()
+	{
+		for (j, back) in thread["back"].as_array().into_iter().flatten().enumerate() {
+			if back["rounds"].is_null()
+				&& back.get("control").is_some_and(|c| c != "break_continue")
+			{
+				errors.push(unbounded_without_break(format!(
+					"/threads/{i}/back/{j}/control"
+				)));
+			}
+		}
+	}
+	errors
+}
+
+pub(super) fn unbounded_without_break(path: String) -> Violation {
+	Violation::new(
+		Rule::Cycles,
+		"unbounded_without_break",
+		path,
+		"Use break_continue for a Back Pass without a round count.",
+	)
+}
+
 pub(super) fn errors(input: &str, error: serde_json::Error) -> Vec<Violation> {
 	let mut errors = Vec::new();
-	if error.is_data()
-		&& let Ok(value) = serde_json::from_str::<Value>(input)
-	{
+	if let Ok(value) = serde_json::from_str::<Value>(input) {
+		errors = invalid_controls(&value);
 		for e in SCHEMA.iter_errors(&value) {
+			let path = e.instance_path.to_string();
+			if errors.iter().any(|v| {
+				v.code == "unbounded_without_break"
+					&& (v.path == path || v.path.strip_suffix("/control") == Some(path.as_str()))
+			}) {
+				continue;
+			}
 			describe(&e, &mut errors);
 		}
 	}

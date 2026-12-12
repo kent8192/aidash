@@ -213,8 +213,12 @@ mod tests {
 			.collect();
 		assert_eq!(examples.len(), 4);
 		for example in examples {
-			aidash_domain::topology::parse(example, &aidash_domain::topology::ALL_PARTICIPANTS)
-				.unwrap_or_else(|errors| panic!("{example}: {errors:?}"));
+			let team =
+				aidash_domain::topology::parse(example, &aidash_domain::topology::ALL_PARTICIPANTS)
+					.unwrap_or_else(|errors| panic!("{example}: {errors:?}"));
+			for seat in team.participants {
+				assert_eq!(seat.model(), Some("approved-model@1.0.0"));
+			}
 		}
 	}
 
