@@ -1199,7 +1199,10 @@ async fn attachment_keeps_the_admitted_service_or_refuses(
 		.body(BODY);
 	let response = tokio::spawn(async move { request.send().await.unwrap() });
 	// The gateway can connect to the attachment listener only after admission commits.
-	let (mut incoming, _) = barrier.accept().await.unwrap();
+	let (mut incoming, _) = tokio::time::timeout(Duration::from_secs(60), barrier.accept())
+		.await
+		.expect("admission did not reach the attachment hop")
+		.unwrap();
 	let runtime = &rig._fixture.runtime;
 	let tenant = aidash_domain::tenancy::TenantName::new(TENANT).unwrap();
 	runtime

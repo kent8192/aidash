@@ -158,6 +158,22 @@ async fn require_active_external_agent_operation(
 		if subject.is_some_and(|expected| row.principal != expected) {
 			return Err(Error::Forbidden);
 		}
+		// External Agent credentials identify the operation, not a Scratch Space.
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+		let query = Query::select()
+			.column(Alias::new("node"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("id").eq(Expr::value(row.run_id)))
+			.to_string(PostgresQueryBuilder);
+		let node: String = crate::database::native::query(&query)
+			.fetch_optional(&mut *tx)
+			.await?
+			.ok_or(Error::Forbidden)?
+			.try_get("node")?;
+		require_writable(&mut tx, tenant, &node).await?;
 		if revoked(&mut tx, tenant, row.run_id).await? {
 			return Err(Error::Forbidden);
 		}
@@ -257,7 +273,7 @@ pub(crate) async fn external_agent_gateway_active(
 }
 
 /// Whether one External service may be used from a Scratch Space now.
-enum Usability {
+pub(crate) enum Usability {
 	Usable(Box<Entry>),
 	Refused(&'static str),
 }
@@ -265,7 +281,7 @@ enum Usability {
 /// The newest version of `service` that a Catalog Approval on `node` covers
 /// for everyone. An approval limited to certain subjects or Agents does not
 /// count: code in a shared Execution Pod can claim another Run (#738).
-async fn usable_version(
+pub(crate) async fn usable_version(
 	tx: &mut Transaction,
 	tenant: &str,
 	node: &str,
@@ -352,33 +368,31 @@ async fn space_services(
 	{
 		return Err(Error::Forbidden);
 	}
+	require_writable(tx, &scope.tenant, &scope.node).await?;
 	Ok(space.settings.external_services)
 }
 
-async fn revoked(tx: &mut Transaction, tenant: &str, run: Uuid) -> Result<bool> {
-	// Recheck before every outside effect, including an attachment or a
-	// continuation admitted before a move or before home went silent.
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
+/// Recheck before every outside effect, including attachment and metering.
+async fn require_writable(tx: &mut Transaction, tenant: &str, node: &str) -> Result<()> {
+	use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	let sql = Query::select()
-		.expr_as(
-			Expr::cust("public.aidash_node_writable(tenant, node)"),
-			Alias::new("writable"),
-		)
-		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("tenant").eq(tenant))
-		.and_where(Expr::col("id").eq(Expr::value(run)))
+		.expr(Expr::cust_with_values(
+			"public.aidash_node_writable(?, ?)",
+			[Expr::value(tenant), Expr::value(node)],
+		))
 		.to_string(PostgresQueryBuilder);
-	let row = crate::database::native::query(&sql)
-		.fetch_optional(&mut **tx)
+	if !crate::database::native::query_scalar::<bool>(&sql)
+		.fetch_one(&mut **tx)
 		.await?
-		.ok_or(Error::Forbidden)?;
-	if !row.try_get::<bool>("writable")? {
+	{
 		return Err(Error::Unavailable(
 			"Node is fenced or Tenant home is silent".into(),
 		));
 	}
+	Ok(())
+}
+
+async fn revoked(tx: &mut Transaction, tenant: &str, run: Uuid) -> Result<bool> {
 	Ok(!RunRevocation::objects()
 		.filter(RunRevocation::field_tenant().eq(tenant.to_owned()))
 		.filter(RunRevocation::field_run_id().eq(run))

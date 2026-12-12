@@ -7,7 +7,7 @@ use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::tenant_roots;
 
 use crate::apps::execution::capabilities::models::egress::{RequestRecord, RunRevocation};
-use crate::apps::execution::repositories::egress::ServiceSecrets;
+use crate::apps::execution::repositories::egress::{ServiceSecrets, Usability, usable_version};
 use crate::authorization::Authorization;
 use aidash_application::egress::{
 	Admission, ExternalAdmission, ScopeSettings, ServiceRefusal, TunnelLimits,
@@ -382,7 +382,7 @@ async fn a_scratch_space_uses_the_newest_version_approved_for_everyone_on_its_no
 		.await
 		.unwrap();
 	assert!(matches!(
-		super::usable_version(
+		usable_version(
 			&mut tx,
 			"acme",
 			node.as_str(),
@@ -391,13 +391,13 @@ async fn a_scratch_space_uses_the_newest_version_approved_for_everyone_on_its_no
 		)
 		.await
 		.unwrap(),
-		super::Usability::Usable(_)
+		Usability::Usable(_)
 	));
 	assert!(matches!(
-		super::usable_version(&mut tx, "acme", node.as_str(), "pending", None)
+		usable_version(&mut tx, "acme", node.as_str(), "pending", None)
 			.await
 			.unwrap(),
-		super::Usability::Refused(SERVICE_NOT_APPROVED)
+		Usability::Refused(SERVICE_NOT_APPROVED)
 	));
 	tx.commit().await.unwrap();
 	let space = insert_space(&f, &["images", "secured-images", "limited", "pending"]).await;
