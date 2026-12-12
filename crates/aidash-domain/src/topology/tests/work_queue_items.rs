@@ -768,3 +768,60 @@ fn absorb_resets_already_woken_pieces_and_drop_bound_cleans_up() {
 	let rounds: BTreeMap<String, u64> = round_work.held_rounds("ocr");
 	assert_eq!(rounds.values().copied().sum::<u64>(), 1);
 }
+
+#[test]
+fn forwarded_review_can_be_answered_by_its_last_holder() {
+	let mut doc = flow(
+		&["feeder", "reader", "reviewer", "specialist", "collector"],
+		&["feeder"],
+		&["collector"],
+		&[("reader", "reviewer")],
+		&[
+			("feeder", "reader"),
+			("reviewer", "specialist"),
+			("reader", "collector"),
+		],
+	);
+	doc.load_balancing = ocr_doc().load_balancing;
+	doc.load_balancing[0].members.push("specialist".into());
+	let violations = validate(&doc, &ALL_PARTICIPANTS);
+	assert!(violations.is_empty(), "{violations:?}");
+	assert!(team::tools(&doc, "specialist").contains(&"work_return"));
+	let mut work = Work::default();
+	work.start_item(&doc, &BTreeSet::from(["reader".into()]), "page")
+		.unwrap();
+	work.ask_request(&doc, "reader", "link-0", "reviewer", "verify", "r1")
+		.unwrap();
+	work.pass(&doc, "reviewer", "verify", None, 32).unwrap();
+	let notices = work
+		.answer_request(&doc, "specialist", "r1", "checked")
+		.unwrap();
+	assert_eq!(notices[0].recipient.as_deref(), Some("reader"));
+	assert_eq!(notices[0].messages, ["checked"]);
+}
+
+#[test]
+fn staged_output_reaches_the_collector_once_after_settlement() {
+	let doc = ocr_doc();
+	let members = BTreeSet::from(["reader".into(), "reviewer".into()]);
+	let mut item = Work::default();
+	item.start_item(&doc, &BTreeSet::from(["reader".into()]), "page")
+		.unwrap();
+	let pass = item
+		.pass(&doc, "reader", "page two verified", None, 32)
+		.unwrap();
+	let mut staged = Work::default();
+	staged.stage_outputs(item.stage_exit(&members, &pass, "page two verified"));
+	assert!(item.is_empty());
+	let mut parent = Work::default();
+	assert!(!parent.held_by("collector"));
+	let notices = parent.settle_outside(&doc, "page-two", staged);
+	assert_eq!(
+		notices,
+		[team::Notice {
+			recipient: Some("collector".into()),
+			messages: vec!["page two verified".into()]
+		}]
+	);
+	assert!(parent.held_by("collector"));
+}

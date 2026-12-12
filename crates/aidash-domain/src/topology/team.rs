@@ -301,6 +301,39 @@ impl Work {
 		self.wake(doc)
 	}
 
+	/// The ordinary Pass wakes its recipients immediately. Stage only the
+	/// destinations of this Pass. An outside expert holding a separate Ask
+	/// remains in this item until its reply arrives.
+	pub fn stage_exit(
+		&mut self,
+		members: &BTreeSet<String>,
+		pass: &PassResult,
+		text: &str,
+	) -> Work {
+		let mut staged = Work::default();
+		self.pieces.retain(|piece| {
+			if members.contains(&piece.holder)
+				|| !pass
+					.destinations
+					.values()
+					.any(|ids| ids.contains(&piece.holder))
+				|| (piece.request_id.is_some() && piece.asker.is_some())
+			{
+				return true;
+			}
+			let mut output = piece.clone();
+			output.message = text.to_owned();
+			staged.pieces.push(output);
+			false
+		});
+		staged
+	}
+
+	/// Accumulate branches without draining their messages before judgment.
+	pub fn stage_outputs(&mut self, outputs: Work) {
+		self.pieces.extend(outputs.pieces);
+	}
+
 	pub fn take_outside(&mut self, members: &BTreeSet<String>) -> Work {
 		let mut kept = Vec::with_capacity(self.pieces.len());
 		let mut outside = Vec::new();
@@ -1212,10 +1245,32 @@ pub fn check_queue_replacement(
 pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 	let slots = queued_slots(doc);
 	let in_queue = slots.iter().any(|slot| slot.members.contains(id));
-	let can_be_asked = doc
-		.threads
+	// A Pass transfers the duty to answer an Ask. Walk back only within
+	// the current item, so a route from another queue grants no reply tool.
+	let can_be_asked = slots
 		.iter()
-		.any(|l| l.ask.iter().any(|[_, to]| to == id));
+		.find(|slot| slot.members.contains(id))
+		.is_some_and(|slot| {
+			let mut seen = BTreeSet::new();
+			let mut pending = vec![id];
+			while let Some(holder) = pending.pop() {
+				if !seen.insert(holder) {
+					continue;
+				}
+				for link in &doc.threads {
+					if link.ask.iter().any(|[_, to]| to == holder) {
+						return true;
+					}
+					pending.extend(
+						link.pass
+							.iter()
+							.filter(|[from, to]| to == holder && slot.members.contains(from))
+							.map(|[from, _]| from.as_str()),
+					);
+				}
+			}
+			false
+		});
 	let mut names = if !in_queue || can_be_asked {
 		vec!["work_return", "topology_request"]
 	} else {
