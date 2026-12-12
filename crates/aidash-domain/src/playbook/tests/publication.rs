@@ -87,7 +87,7 @@ fn a_person_or_node_seat_must_be_an_open_seat() {
 #[test]
 fn a_recommended_agent_must_be_built_in_or_a_declared_dependency() {
 	let mut value = one_task();
-	value["tasks"][0]["topology"]["participants"][0]["ref"] = json!("my-writer@1");
+	value["tasks"][0]["topology"]["participants"][0]["ref"] = json!("my-writer@1.0.0");
 	let playbook = decode(&value);
 	let violations = playbook.publication_violations(|_| false, &[]);
 	assert!(
@@ -98,6 +98,12 @@ fn a_recommended_agent_must_be_built_in_or_a_declared_dependency() {
 		"{violations:#?}"
 	);
 
+	let mut other = dependencies(&["my-writer"]);
+	other[0].version = "2.0.0".into();
+	assert!(
+		codes(&playbook.publication_violations(|_| false, &other))
+			.contains(&"missing_agent_dependency")
+	);
 	assert!(
 		!codes(&playbook.publication_violations(|_| false, &dependencies(&["my-writer"])))
 			.contains(&"missing_agent_dependency")
