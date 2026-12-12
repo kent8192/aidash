@@ -17,6 +17,10 @@ pub(crate) async fn stop_team(
 	let Some(mut team) = saved(access, thread).await? else {
 		return Ok(Vec::new());
 	};
+	// An explicit stop supersedes the recovery path for a failed direct team.
+	if thread == source.thread_id {
+		team.runtime.orphaned_by = None;
+	}
 	stop_locked(
 		access.tx.native_mut(),
 		&f.store,

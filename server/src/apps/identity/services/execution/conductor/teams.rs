@@ -450,6 +450,7 @@ pub(super) async fn conduct(
 		};
 		let mut team_tasks: Vec<Uuid> = state.runtime.members.values().map(|m| m.task).collect();
 		team_tasks.extend(queue_tasks);
+		team_tasks.extend(state.runtime.node_tasks.keys().copied());
 		let result = json!({"team_wait":true,"dispatch":dispatch,"team_tasks":team_tasks,"wait_seconds":3600});
 		persist(access, task.thread_id, &state).await?;
 		record_work(access, f, &state, run, "Work handed to the Entry Points").await?;
@@ -503,6 +504,15 @@ pub(super) async fn conduct(
 			.iter()
 			.map(|(id, member)| (id.clone(), member.task))
 			.collect();
+		// A failed direct team may be replaced. Keep its Layers for a
+		// restart, but never carry orphaned pieces into the new team.
+		let failed = runtime.orphaned_by.is_some();
+		if failed {
+			runtime = Runtime {
+				links: runtime.links,
+				..Runtime::default()
+			};
+		}
 		runtime
 			.work
 			.check_replacement(&doc)
@@ -524,7 +534,8 @@ pub(super) async fn conduct(
 				&& old.leader.is_none()
 				&& ((serde_json::to_value(&state.document)? == serde_json::to_value(&doc)?
 					&& ended_member(management.access, &runtime).await?.is_some())
-					|| old.creator_run_id != run.id)
+					|| old.creator_run_id != run.id
+					|| failed)
 			{
 				management
 					.dissolve(&old, aidash_domain::subnodes::EndReason::Dissolved)
@@ -943,7 +954,7 @@ pub(super) async fn start_script(
 	Ok(json!({"task_id":member_task,"wait_seconds":3600}))
 }
 
-struct FileExchange {
+pub(super) struct FileExchange {
 	conductor: bool,
 	recipients: BTreeMap<String, Uuid>,
 	files: Vec<ChannelAttachment>,
@@ -1009,7 +1020,7 @@ pub(super) fn file_exchange_id(run: Uuid, key: &str, input: &Value) -> Uuid {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn deliver(
+pub(super) async fn deliver(
 	access: &mut Access,
 	f: &Federation,
 	state: &mut Saved,
@@ -1335,6 +1346,9 @@ pub(super) async fn participate(
 		));
 	}
 	let mut state = saved(access, root).await?.ok_or(Error::Forbidden)?;
+	if state.runtime.stopped.is_some() {
+		return Err(Error::Refused("This team has stopped.".into()));
+	}
 	// Only a member of the Topology's live Subnode, in its Thread, may act.
 	native::query(
 		&Query::select()

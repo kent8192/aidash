@@ -643,6 +643,13 @@ fn host_return_routes_each_piece_and_only_passes_to_a_unique_target() {
 	assert!(!after.unfinished("b"));
 	assert!(after.unfinished("a") && after.unfinished("c"));
 
+	let mut no_route = doc.clone();
+	no_route.shape = decode(&one().to_string()).unwrap().shape;
+	let (after, notices) = work.host_return(&no_route, "b", "report").unwrap();
+	assert_eq!(notices.len(), 1);
+	assert_eq!(notices[0].recipient.as_deref(), Some("a"));
+	assert!(after.unfinished("b"));
+
 	doc.exit_points = vec!["a".into(), "b".into()];
 	let (after, notices) = work.host_return(&doc, "b", "report").unwrap();
 	assert_eq!(notices[0].recipient.as_deref(), Some("a"));
@@ -663,6 +670,7 @@ fn host_return_refuses_ambiguous_routes_and_keeps_the_work() {
 	let mut work = team::Work::default();
 	work.handoff(&doc, "request").unwrap();
 	assert_eq!(work.pass_targets(&doc, "a").len(), 2);
-	assert!(work.host_return(&doc, "a", "report").is_none());
-	assert!(work.unfinished("a"));
+	let (after, notices) = work.host_return(&doc, "a", "report").unwrap();
+	assert!(notices.is_empty());
+	assert!(after.unfinished("a"));
 }

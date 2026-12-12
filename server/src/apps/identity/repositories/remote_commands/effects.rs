@@ -292,6 +292,15 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					through,
 					reason,
 				} => {
+					let card = if next.is_terminal() {
+						crate::authorization::execution::conductor::settlement::lock_card(
+							&mut **self.access.tx,
+							task.id,
+						)
+						.await?
+					} else {
+						None
+					};
 					if matches!(
 						next,
 						aidash_domain::TaskStatus::Cancelled | aidash_domain::TaskStatus::Failed
@@ -320,9 +329,10 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						crate::authorization::execution::conductor::settlement::failed(
 							store,
 							self.access.tx.native_mut(),
+							card,
 							&mut value,
 							None,
-							reason.as_deref(),
+							reason,
 						)
 						.await?;
 					}

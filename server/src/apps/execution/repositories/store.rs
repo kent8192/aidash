@@ -2394,6 +2394,7 @@ impl Store {
 		abandon: &[Uuid],
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
 		nonempty(key, "idempotency key")?;
+		let card = settlement::lock_card(&mut **tx, id).await?;
 		let t: Task = {
 			let query_bind_1 = id;
 			aidash_server::database::query_as(
@@ -2453,6 +2454,7 @@ impl Store {
 		let end = Box::pin(settlement::ended(
 			self,
 			tx,
+			card,
 			&t,
 			publication.run,
 			Some(&completion),
@@ -2460,8 +2462,12 @@ impl Store {
 		))
 		.await?;
 		if let settlement::End::Orphaned(reason) = &end {
-			completion.harness_failure = Some(reason.clone());
-			completion.outcome_reason = Some(reason.clone());
+			if !completion.failed() {
+				completion.harness_failure = Some(reason.clone());
+			}
+			if completion.outcome_reason.is_none() {
+				completion.outcome_reason = Some(reason.clone());
+			}
 		}
 		let impossible = completion.failed();
 		if t.parent_id.is_none()
@@ -2489,7 +2495,7 @@ impl Store {
 				));
 			}
 		} else if let Some(goal) = &t.goal
-			&& matches!(end, settlement::End::Completion)
+			&& (matches!(end, settlement::End::Completion) || completion.verdict.is_some())
 		{
 			let detail =
 				crate::apps::workspaces::repositories::goals::detail(&mut **tx, &t).await?;
@@ -3911,6 +3917,7 @@ impl Store {
 		let mut tx = self.pool.begin(scope).await?;
 		crate::transactions::gate::read_in(&mut tx).await?;
 		RunRecord::worker_context(tx.as_mut()).await?;
+		let card = settlement::lock_card(&mut *tx, run.task_id).await?;
 		let valid: Option<Uuid> = {
 			let query_bind_1 = run.id;
 			let query_bind_2 = worker;
@@ -4024,8 +4031,15 @@ impl Store {
 					.fetch_one(&mut *tx)
 					.await?
 				};
-				settlement::failed(self, &mut tx, &mut task, Some(run.id), Some("cancelled"))
-					.await?;
+				settlement::failed(
+					self,
+					&mut tx,
+					card,
+					&mut task,
+					Some(run.id),
+					Some("cancelled"),
+				)
+				.await?;
 				self.event(&mut tx, Some(run.thread_id), "task.updated", json!(task))
 					.await?;
 			}

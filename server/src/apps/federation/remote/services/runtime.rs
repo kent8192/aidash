@@ -1290,12 +1290,17 @@ impl Home {
 		if self.local() {
 			let store = &self.federation.store;
 			let mut tx = store.pool.begin(&scope).await?;
+			let card = crate::authorization::execution::conductor::settlement::lock_card(
+				&mut *tx, task.id,
+			)
+			.await?;
 			let mut ended = store
 				.transition_in(&mut tx, task.id, task.revision, &self.owner(), next)
 				.await?;
 			crate::authorization::execution::conductor::settlement::failed(
 				store,
 				&mut tx,
+				card,
 				&mut ended,
 				Some(self.run.id),
 				reason,

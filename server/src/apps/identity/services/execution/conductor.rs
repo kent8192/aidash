@@ -972,10 +972,10 @@ async fn invoke(
 				"The Task Plan has active Tasks. Add this work to the Task Plan instead.".into(),
 			));
 		}
-		if saved(access, run.thread_id)
-			.await?
-			.is_some_and(|team| team.runtime.stopped.is_some())
-		{
+		if saved(access, run.thread_id).await?.is_some_and(|team| {
+			team.runtime.stopped.is_some()
+				&& !(op == "topology_apply" && team.runtime.orphaned_by.is_some())
+		}) {
 			return Err(Error::Refused(
 				"This Thread's team was stopped. Plan further work with task_plan_apply.".into(),
 			));
@@ -1139,6 +1139,7 @@ async fn team_operation(
 					.members
 					.values()
 					.map(|m| m.task)
+					.chain(state.runtime.node_tasks.keys().copied())
 					.collect::<Vec<_>>()
 			);
 			output["team_wait"] = json!(true);

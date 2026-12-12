@@ -1,6 +1,9 @@
 //! Settle held work in the same transaction as the holder's terminal Task.
 use super::*;
-use crate::{apps::execution::models::RunInput, store::Store};
+use crate::{
+	apps::execution::{models::RunInput, services::input_ledger::closing},
+	store::Store,
+};
 use aidash_domain::{Task, TaskStatus, deliverable::Completion, run_input::TEAM_NOTICE_PREFIX};
 use reinhardt::{db::backends::TransactionExecutor, query::LockType};
 
@@ -41,14 +44,18 @@ pub(crate) enum End {
 	Orphaned(String),
 }
 
-pub(crate) async fn ended(
-	store: &Store,
-	tx: &mut native::Transaction,
-	task: &Task,
-	run: Option<Uuid>,
-	completion: Option<&Completion>,
-	failure: Option<&str>,
-) -> Result<End> {
+pub(crate) struct LockedCard {
+	card: Uuid,
+	tenant: String,
+	team: Saved,
+}
+
+/// Team tools and stops lock the Card before member Tasks and Runs. A
+/// simultaneous cancellation must follow the same order, before any event.
+pub(crate) async fn lock_card(
+	tx: &mut dyn TransactionExecutor,
+	task: Uuid,
+) -> Result<Option<LockedCard>> {
 	let card: Option<Uuid> = native::query_scalar(
 		&Query::select()
 			.expr(reinhardt::query::Func::coalesce(vec![
@@ -60,13 +67,14 @@ pub(crate) async fn ended(
 				"threads",
 				Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
 			)
-			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task.id)))
+			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_one(&mut **tx)
-	.await?;
+	.scalar_optional(&mut *tx)
+	.await?
+	.flatten();
 	let Some(card) = card else {
-		return Ok(End::Completion);
+		return Ok(None);
 	};
 	let row = native::query(
 		&Query::select()
@@ -77,15 +85,38 @@ pub(crate) async fn ended(
 			.lock(LockType::NoKeyUpdate)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(&mut **tx)
+	.fetch_optional(&mut *tx)
 	.await?;
 	let Some(row) = row else {
-		return Ok(End::Completion);
+		return Ok(None);
 	};
 	let Some(topology) = row.try_get::<Option<Value>>("topology")? else {
+		return Ok(None);
+	};
+	Ok(Some(LockedCard {
+		card,
+		tenant: row.try_get("tenant")?,
+		team: serde_json::from_value(topology)?,
+	}))
+}
+
+pub(crate) async fn ended(
+	store: &Store,
+	tx: &mut native::Transaction,
+	locked: Option<LockedCard>,
+	task: &Task,
+	run: Option<Uuid>,
+	completion: Option<&Completion>,
+	failure: Option<&str>,
+) -> Result<End> {
+	let Some(LockedCard {
+		card,
+		tenant,
+		mut team,
+	}) = locked
+	else {
 		return Ok(End::Completion);
 	};
-	let mut team: Saved = serde_json::from_value(topology)?;
 	let Some(conductor) = team.runtime.conductor else {
 		return Ok(End::Completion);
 	};
@@ -143,9 +174,27 @@ pub(crate) async fn ended(
 			None if task.status == TaskStatus::Cancelled => "cancelled",
 			None => "harness_failure",
 		});
-	let last = completion
-		.map(|c| format!(" Completion Message {}.", c.message_id))
-		.unwrap_or_default();
+	let last = if let Some(c) = completion {
+		format!(" Completion Message {}.", c.message_id)
+	} else if let Some(run) = run {
+		let last: Option<Uuid> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from("messages")
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)))
+				.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
+				.order_by(Alias::new("id"), reinhardt::query::Order::Desc)
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?;
+		last.map(|id| format!(" Last Message {id}."))
+			.unwrap_or_default()
+	} else {
+		String::new()
+	};
 	let reason = if completion.is_some_and(|c| !c.failed() && c.text.trim().is_empty()) {
 		"ended without work_return and without a final message".to_owned()
 	} else {
@@ -154,7 +203,6 @@ pub(crate) async fn ended(
 			.take(aidash_domain::goal::MAX_REASON_CHARACTERS)
 			.collect()
 	};
-	let tenant: String = row.try_get("tenant")?;
 	team.runtime.orphaned_by = Some(task.id);
 	let stop = format!("{holder} ended while holding work. See Task {}.", task.id);
 	stops::stop_locked(tx, store, &tenant, card, conductor, &mut team, &stop).await?;
@@ -180,58 +228,162 @@ async fn host_return(
 	else {
 		return Ok(false);
 	};
-	let mut deliveries = Vec::new();
-	for notice in notices {
-		let (run, thread) = if let Some(who) = &notice.recipient {
-			let Some(member) = team.runtime.members.get(who) else {
-				return Ok(false);
-			};
-			let Some(run) = member.run else {
-				return Ok(false);
-			};
-			(
-				run,
-				goals::task(&mut **tx, member.task, false).await?.thread_id,
-			)
-		} else {
-			(conductor, card)
-		};
-		let receiver = RunInput::locked_run(&mut **tx, run).await?;
-		if receiver.phase().is_terminal()
-			|| receiver.control == aidash_domain::RunControl::Cancelled
-		{
-			return Ok(false);
-		}
-		deliveries.push((run, thread, notice));
-	}
+	// Each routable piece still goes back to its giver even if a different
+	// piece has no route. Any piece left behind fails the whole team.
+	let mut delivered = !work.unfinished(holder);
 	team.runtime.work = work;
-	for (index, (run, thread, notice)) in deliveries.into_iter().enumerate() {
-		if let Some(who) = notice.recipient
-			&& let Some(member) = team.runtime.members.get_mut(&who)
-		{
-			member.returned = false;
+	for (index, notice) in notices.into_iter().enumerate() {
+		let key = format!("{TEAM_NOTICE_PREFIX}host-return:{message}:{index}");
+		let mut sender = team
+			.runtime
+			.members
+			.get(holder)
+			.and_then(|member| member.run);
+		let mut receiver = Some(conductor);
+		if let Some(who) = &notice.recipient {
+			if let Some(member) = team.runtime.members.get_mut(who) {
+				let task = goals::task(&mut **tx, member.task, false).await?;
+				if task.status.is_terminal() {
+					delivered = false;
+					continue;
+				}
+				member.returned = false;
+				receiver = member.run;
+			} else {
+				// Only a Node has no local member. Its new child Task belongs to
+				// the Conductor, since the holder's Task is ending.
+				sender = Some(conductor);
+				receiver = None;
+			}
 		}
-		work_queues::deliver_notice_in(
-			store,
-			tx,
-			thread,
-			run,
-			&notice.messages.join("\n\n"),
-			format!("{TEAM_NOTICE_PREFIX}host-return:{message}:{index}"),
+		if let Some(receiver) = receiver {
+			let receiver = RunInput::locked_run(&mut **tx, receiver).await?;
+			if closing(&receiver)
+				|| (receiver.is_local(store.deployment.as_str())
+					&& goals::task(&mut **tx, receiver.task_id, false)
+						.await?
+						.status
+						.is_terminal())
+			{
+				delivered = false;
+				continue;
+			}
+			// A system notice carries only this Completion Message reference.
+			// Earlier, buffered Participant answers keep normal publication checks.
+			if notice.messages.iter().all(|part| part == &reference) {
+				let thread = if receiver.is_local(store.deployment.as_str()) {
+					receiver.thread_id
+				} else {
+					card
+				};
+				for i in 0..notice.messages.len() {
+					work_queues::deliver_notice_in(
+						store,
+						tx,
+						thread,
+						receiver.id,
+						&reference,
+						format!("{key}:{i}"),
+					)
+					.await?;
+				}
+				continue;
+			}
+		}
+		let Some(sender) = sender else {
+			delivered = false;
+			continue;
+		};
+		let savepoint = "host_return";
+		tx.savepoint(savepoint).await?;
+		let dispatch = Box::pin(dispatch(store, tx, team, card, sender, notice, &key)).await;
+		if dispatch.is_err() {
+			tx.rollback_to_savepoint(savepoint).await?;
+		}
+		tx.release_savepoint(savepoint).await?;
+		delivered &= match dispatch {
+			Ok(sent) => sent,
+			Err(
+				Error::Forbidden
+				| Error::Unauthorized
+				| Error::Refused(_)
+				| Error::NotFound(_)
+				| Error::Invalid(_),
+			) => false,
+			Err(error) => return Err(error),
+		};
+	}
+	Ok(delivered)
+}
+
+/// Use normal team delivery for pending generation, buffered answers and
+/// Node handoffs. Borrow the transaction so delivery commits with its source.
+async fn dispatch(
+	store: &Store,
+	tx: &mut native::Transaction,
+	team: &mut Saved,
+	card: Uuid,
+	sender: Uuid,
+	notice: topology::team::Notice,
+	key: &str,
+) -> Result<bool> {
+	let Some(bound) = store.in_process.get() else {
+		return Ok(false);
+	};
+	let run = RunInput::locked_run(&mut **tx, sender).await?;
+	let Some(grant) = super::super::grant(store, &run.metadata()).await? else {
+		return Ok(false);
+	};
+	let identity = grant.identity();
+	identity.check_binding(&store.pool).await?;
+	let snapshot = identity.lock_with_mode(tx, false).await?;
+	let mut access = Access::from_transaction(
+		tx.lend(),
+		&store.pool,
+		store.deployment.as_str(),
+		Some(crate::apps::federation::remote::services::wire::Wire::of_store(store)),
+		&identity,
+		snapshot,
+	);
+	let result: Result<()> = async {
+		aidash_application::authorization::execution::bind_worker(
+			&mut crate::bootstrap::execution_grant_scope(&mut access),
+			&run.metadata(),
+			&grant.into(),
+			true,
 		)
 		.await?;
+		let root = crate::apps::workspaces::repositories::conducted::latest_root(&mut access, card)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		teams::deliver(
+			&mut access,
+			&bound.federation(store.clone()),
+			team,
+			&run,
+			&root,
+			key,
+			vec![notice],
+			None,
+			&[],
+		)
+		.await?;
+		Ok(())
 	}
-	Ok(true)
+	.await;
+	tx.restore(access.return_transaction());
+	result.map(|()| true)
 }
 
 pub(crate) async fn failed(
 	store: &Store,
 	tx: &mut native::Transaction,
+	locked: Option<LockedCard>,
 	task: &mut Task,
 	run: Option<Uuid>,
 	reason: Option<&str>,
 ) -> Result<()> {
-	if let End::Orphaned(reason) = ended(store, tx, task, run, None, reason).await? {
+	if let End::Orphaned(reason) = ended(store, tx, locked, task, run, None, reason).await? {
 		native::query(
 			&Query::update()
 				.table("tasks")

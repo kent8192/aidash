@@ -1107,7 +1107,11 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		"Page 30 could not be read because file_read was refused.",
 	));
 	scenario.respond_with(move |request| {
-		if request["tools"].to_string().contains("\"work_return\"") {
+		if request["tools"].as_array().is_some_and(|tools| {
+			tools
+				.iter()
+				.any(|tool| tool["function"]["name"] == "work_return")
+		}) {
 			replies.pop_front()
 		} else {
 			None
@@ -1132,7 +1136,7 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 	assert_eq!(members_view.len(), members.len());
 	let holder = members_view
 		.iter()
-		.find(|m| m["completion_message_id"].is_string())
+		.find(|m| corrected || m["completion_message_id"].is_string())
 		.expect("holder completion");
 	let id = serde_json::from_value(holder["task_id"].clone()).unwrap();
 	assert!(members.contains(&id));
@@ -1147,6 +1151,26 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		.count();
 	assert_eq!(notices, 2);
 	assert_eq!(holder["thread_id"], json!(participant.thread_id));
+	if corrected {
+		assert_eq!(participant.recovery.held_work_notices, 0);
+		assert_eq!(
+			root_tool_result(&participant, "work_return").unwrap()["sent"],
+			true
+		);
+		assert!(!scenario.requests.lock().unwrap().iter().any(|r| {
+			r["messages"]
+				.to_string()
+				.contains("the host returned its last message.")
+		}));
+		let s = &scenario;
+		ticks_until(
+			s,
+			"the worker to finish after correcting its return",
+			move || async move { run_of(s, id).await.phase() == RunPhase::Completed },
+		)
+		.await;
+		return;
+	}
 	let completion = &holder["completion_message_id"];
 	let wake = root_tool_result(&root, "task_plan_apply").unwrap();
 	assert!(
@@ -1176,13 +1200,11 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 	assert_eq!(holder["status"], "COMPLETED");
 	assert!(holder["outcome"].is_null());
 	assert!(!read.to_string().contains("file_read was refused"));
-	if !corrected {
-		assert!(scenario.requests.lock().unwrap().iter().any(|r| {
-			r["messages"]
-				.to_string()
-				.contains("Ended without work_return; the host returned its last message.")
-		}));
-	}
+	assert!(scenario.requests.lock().unwrap().iter().any(|r| {
+		r["messages"]
+			.to_string()
+			.contains("Ended without work_return; the host returned its last message.")
+	}));
 	scenario.responses.lock().unwrap().push_front(call(
 		"thread_read",
 		json!({
@@ -1197,4 +1219,63 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		message.to_string().contains("file_read was refused"),
 		"{message}"
 	);
+	scenario.responses.lock().unwrap().push_front(call(
+		"task_plan_confirm",
+		json!({"task":"verified-ocr", "result":"read-error", "message":completion}),
+	));
+	let root = scenario
+		.advance_until(|r| root_tool_result(r, "task_plan_confirm").is_some())
+		.await;
+	assert_eq!(
+		root_tool_result(&root, "task_plan_confirm").unwrap()["version"],
+		*completion
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn cancelling_a_holder_records_orphaned_work_without_host_return(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the scanned report."})),
+			call(
+				"task_plan_apply",
+				json!({"document":source_plan().to_string()}),
+			),
+			call("task_plan_read", json!({})),
+		],
+	)
+	.await;
+	let waiting = scenario.advance_until(|r| r.recovery.team_wait).await;
+	let worker = run_of(&scenario, waiting.recovery.team_tasks[0]).await;
+	let (status, stopped) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/executions/{}/control", worker.id),
+		json!({"action":"cancel"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{stopped}");
+	let root = scenario
+		.advance_until(|r| root_tool_result(r, "task_plan_read").is_some())
+		.await;
+	let read = root_tool_result(&root, "task_plan_read").unwrap();
+	let entry = &read["plan"]["entries"]["source"];
+	assert_eq!(entry["execution"], "failed", "{read}");
+	let holder = &entry["members"][0];
+	assert_eq!(holder["status"], "CANCELLED");
+	assert!(
+		holder["outcome_reason"]
+			.as_str()
+			.unwrap()
+			.contains("cancelled")
+	);
+	assert!(holder["completion_message_id"].is_null());
+	assert_eq!(read["results"], json!([]));
 }

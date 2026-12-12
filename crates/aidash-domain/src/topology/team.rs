@@ -241,11 +241,9 @@ impl Work {
 		let edges = routes(doc);
 		let mut addresses = BTreeSet::new();
 		let mut pieces = Vec::new();
-		for mut piece in next.pieces {
-			if piece.holder != from {
+		for piece in next.pieces {
+			if piece.holder != from || piece.node_task.is_some() || !piece.message.is_empty() {
 				pieces.push(piece);
-			} else if piece.node_task.is_some() || !piece.message.is_empty() {
-				return None;
 			} else if exit || piece.asker.is_some() {
 				let key = piece.asker.clone().unwrap_or_default();
 				next.answers.entry(key).or_default().push(message.into());
@@ -253,14 +251,16 @@ impl Work {
 			} else {
 				let targets = piece.targets(&edges);
 				if targets.len() != 1 {
-					return None;
+					pieces.push(piece);
+					continue;
 				}
 				let (to, backs) = targets.into_iter().next()?;
 				if queued_slots(doc)
 					.iter()
 					.any(|slot| slot.members.contains(to))
 				{
-					return None;
+					pieces.push(piece);
+					continue;
 				}
 				pieces.push(piece.passed(to, backs, message));
 			}

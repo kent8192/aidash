@@ -3328,7 +3328,6 @@ connection: None,
 							);
 						}
 						self.environment.collect_deliverable(run, &mut completion, &answer.attachments).await?;
-						let impossible = completion.failed();
 						if let Some(guard) = guard {
 							guard.action("task.complete", "task", run.task_id).await?;
 							// A Run on another Node cannot name a Task but its own;
@@ -3356,47 +3355,47 @@ connection: None,
 							&result.tool_calls,
 						)?;
 						let abandon_ids: Vec<Uuid> = abandoning.iter().map(|task| task.id).collect();
-						if let Err(error) = home
-							.complete(&key, &completion, &abandon_ids)
-							.await
-						{
-							if matches!(error, Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_))) {
-								if home.task().await?.goal != judged_goal {
-                                    return self.restart_after_goal_edit(run, token).await;
-                                }
-                                // A child created or handed over since the check: the
-								// same rules apply to what is there now.
-								let children = home.child_summary(run.task_id).await?;
-								let decision = unassigned::decide_children(
-									&children,
-									&told_tasks(run),
-								);
-								if !matches!(
-									decision,
-									unassigned::ChildrenDecision::Finish
-										| unassigned::ChildrenDecision::FinishAbandoning(_)
-								) {
-									// The answer was published above and is in the Model Turn.
-									let answer = Answer {
-										text: &result.text,
-										calls: &result.tool_calls,
-										delivered: false,
-									};
-									self.hold_for_children(
-										home.as_ref(),
-										guard,
-										store,
-										run,
-										token,
+						let impossible = match home.complete(&key, &completion, &abandon_ids).await {
+							Ok(published) => published.failed(),
+							Err(error) => {
+								if matches!(error, Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_))) {
+									if home.task().await?.goal != judged_goal {
+										return self.restart_after_goal_edit(run, token).await;
+									}
+									// A child created or handed over since the check: the
+									// same rules apply to what is there now.
+									let children = home.child_summary(run.task_id).await?;
+									let decision = unassigned::decide_children(
+										&children,
+										&told_tasks(run),
+									);
+									if !matches!(
 										decision,
-										answer,
-									)
-									.await?;
-									return Ok(());
+										unassigned::ChildrenDecision::Finish
+											| unassigned::ChildrenDecision::FinishAbandoning(_)
+									) {
+										// The answer was published above and is in the Model Turn.
+										let answer = Answer {
+											text: &result.text,
+											calls: &result.tool_calls,
+											delivered: false,
+										};
+										self.hold_for_children(
+											home.as_ref(),
+											guard,
+											store,
+											run,
+											token,
+											decision,
+											answer,
+										)
+										.await?;
+										return Ok(());
+									}
 								}
+								return Err(error);
 							}
-							return Err(error);
-						}
+						};
 						let event = if impossible {
 							run.state = RunState::Failed(TerminalState {});
 							"execution.failed"
