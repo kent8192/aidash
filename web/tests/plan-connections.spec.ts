@@ -29,6 +29,7 @@ async function setup(
     desktop?: boolean;
     sameSubject?: boolean;
     listening?: boolean;
+    transient?: boolean;
   } = {},
 ) {
   await installBearerDashboard(
@@ -160,6 +161,8 @@ async function setup(
       if (path.endsWith("/authorizations/received")) {
         // The server's listener receives the callback on the second poll.
         polls += 1;
+        if (options.transient && polls === 1)
+          return route.fulfill({ status: 503, json: { error: "busy" } });
         if (polls < 2) return route.fulfill({ json: { completed: null } });
         connection = metadata;
         return route.fulfill({
@@ -231,6 +234,29 @@ test("the server's loopback listener completes the connection without a paste", 
   expect(
     requests.find((r) => r.path.endsWith("/authorizations"))?.body,
   ).toEqual({});
+});
+
+test("a temporary poll failure keeps the form usable for paste", async ({
+  page,
+}) => {
+  const requests = await setup(page, { listening: true, transient: true });
+  await page
+    .getByRole("button", { name: "Connect ChatGPT", exact: true })
+    .click();
+  await page
+    .getByText("Not completing automatically?", { exact: false })
+    .click();
+  const input = page.getByLabel("Callback URL", { exact: true });
+  await input.fill(callback.replace(":1457", ":52011"));
+  await page.waitForResponse(
+    (r) => r.url().endsWith("/received") && r.status() === 503,
+  );
+  await expect(input).toBeEnabled();
+  await page
+    .getByRole("button", { name: "Complete connection", exact: true })
+    .click({ timeout: 3000 });
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  expect(requests.filter((r) => r.path.endsWith("/complete"))).toHaveLength(1);
 });
 
 test("a listening authorization still accepts a pasted callback from another machine", async ({
