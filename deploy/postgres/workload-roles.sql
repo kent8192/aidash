@@ -21,6 +21,7 @@ BEGIN
                   CASE WHEN c.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, c.oid::regclass)
     FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
     WHERE c.relnamespace = 'public'::regnamespace AND a.grantee = 'aidash_server'::regrole
+      AND c.relname NOT IN ('tenants', 'node_names', 'cell_directory_cells', 'deployment_administrator_tokens')
       AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'USAGE')
   LOOP EXECUTE r; END LOOP;
   EXECUTE format('ALTER DATABASE %I OWNER TO aidash_owner', current_database());

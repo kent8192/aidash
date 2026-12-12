@@ -203,7 +203,7 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		.await
 		.unwrap()
 	);
-	own_worker.close().await;
+
 	let owner = PgPool::connect(&db.owner_url).await.unwrap();
 	let preview = PgPool::connect(&postgres::with_login(&db.server_url, "aidash_preview"))
 		.await
@@ -219,6 +219,58 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 	)
 	.await;
 	let server = PgPool::connect(&db.server_url).await.unwrap();
+	for upgrade in [false, true] {
+		if upgrade {
+			owner.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON tenants, node_names, cell_directory_cells, deployment_administrator_tokens TO aidash_dml; GRANT SELECT ON tenants TO aidash_preview").await.unwrap();
+			let admin = postgres::admin_pool(&owner).await;
+			admin
+				.execute(include_str!(
+					"../../../../../deploy/postgres/workload-roles.sql"
+				))
+				.await
+				.unwrap();
+			admin.close().await;
+			owner
+				.execute(include_str!(
+					"../../../../../deploy/postgres/gateway-grants.sql"
+				))
+				.await
+				.unwrap();
+		}
+		for role in [&own_worker, &preview] {
+			let mut tx = role.begin().await.unwrap();
+			tx.execute("SET LOCAL aidash.scope = 'deployment'")
+				.await
+				.unwrap();
+			tx.execute(
+				"SELECT t.name, n.tenant FROM tenants t JOIN node_names n ON n.tenant=t.name WHERE false",
+			)
+			.await
+			.unwrap();
+			tx.rollback().await.unwrap();
+			for denied in [
+				"SELECT home_cell FROM tenants WHERE false",
+				"SELECT cell FROM node_names WHERE false",
+				"UPDATE tenants SET home_cell='default' WHERE false",
+				"UPDATE node_names SET cell='default' WHERE false",
+				"SELECT name FROM cell_directory_cells",
+				"INSERT INTO cell_directory_cells VALUES ('unauthorized')",
+				"SELECT token_hash FROM deployment_administrator_tokens",
+				"DELETE FROM deployment_administrator_tokens WHERE false",
+			] {
+				refused(role, "deployment", denied, "42501").await;
+			}
+		}
+		let mut tx = server.begin().await.unwrap();
+		tx.execute("SET LOCAL aidash.scope = 'deployment'")
+			.await
+			.unwrap();
+		tx.execute("SELECT home_cell, cell FROM tenants CROSS JOIN node_names WHERE false")
+			.await
+			.unwrap();
+		tx.rollback().await.unwrap();
+	}
+	own_worker.close().await;
 	owner.execute("CREATE SCHEMA lock_fixture; GRANT USAGE ON SCHEMA lock_fixture TO aidash_preview, aidash_egress, aidash_dml").await.unwrap();
 	let mut tables = std::collections::BTreeMap::new();
 	for &(table, _, keys) in CASES {

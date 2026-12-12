@@ -3,6 +3,29 @@
 DO $grants$
 DECLARE g record;
 BEGIN
+  -- The Directory can share the default Cell. Replace inherited and retained
+  -- table grants before admitting any Cell-bound connection.
+  FOR g IN SELECT * FROM (VALUES
+    ('cell_directory_cells'), ('deployment_administrator_tokens'),
+    ('tenants'), ('node_names')
+  ) AS private(rel) WHERE to_regclass(format('public.%I', rel)) IS NOT NULL
+  LOOP
+    EXECUTE format('REVOKE ALL ON TABLE public.%I FROM aidash_dml, aidash_worker, aidash_preview, aidash_egress, PUBLIC', g.rel);
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO aidash_server', g.rel);
+  END LOOP;
+  IF to_regclass('public.tenants') IS NOT NULL THEN
+    -- UPDATE on a non-placement column permits worker row locks.
+    GRANT UPDATE (label) ON public.tenants TO aidash_worker;
+    FOR g IN SELECT attname FROM pg_attribute WHERE attrelid = 'public.tenants'::regclass
+      AND attname IN ('name','label','personal','created_at','created_by_kind','created_by_identity',
+                      'credential_max_seconds','conductor_model','goal_judge_model')
+    LOOP
+      EXECUTE format('GRANT SELECT (%I) ON TABLE public.tenants TO aidash_worker, aidash_preview', g.attname);
+    END LOOP;
+  END IF;
+  IF to_regclass('public.node_names') IS NOT NULL THEN
+    GRANT SELECT (name, tenant, created_at) ON public.node_names TO aidash_worker;
+  END IF;
   -- Historical replay can stop before the gateway schema was introduced.
   IF to_regprocedure('public.aidash_lock_credential(uuid,text,boolean)') IS NULL THEN
     RETURN;
@@ -26,7 +49,7 @@ BEGIN
     ('aidash_preview', 'SELECT (run_id, thread_id, resource_kind, resource_id)', ARRAY['authorization_run_reads','authorization_run_outputs']),
     ('aidash_preview', 'SELECT (grant_id, thread_id, resource_kind, resource_id)', ARRAY['authorization_remote_outputs']),
     ('aidash_preview', 'SELECT (id, tenant, subject, parent_id, revoked_at, expires_at, end_reason, mapping_id)', ARRAY['authorization_credentials']),
-    ('aidash_preview', 'SELECT', ARRAY['authorization_bundles','registry','authorization_threads','nodes','tenants','threads','node_deletions','tenant_deletions','authorization_catalog','tasks','duties','messages','conversations','generation_requests','channel_attachments','authorization_run_registry_reads','authorization_run_remote_reads','authorization_remote_execution','authorization_remote_grants','drive_versions','drive_entries','drives','drive_run_reads','memory_units','memory_participants','memory_banks','memory_bank_settings','memory_run_bindings','memory_publications','memory_journal_proofs','memory_run_reads','memory_remote_reads','memory_tenant_scope','run_context_events','invocations']),
+    ('aidash_preview', 'SELECT', ARRAY['authorization_bundles','registry','authorization_threads','nodes','threads','node_deletions','tenant_deletions','authorization_catalog','tasks','duties','messages','conversations','generation_requests','channel_attachments','authorization_run_registry_reads','authorization_run_remote_reads','authorization_remote_execution','authorization_remote_grants','drive_versions','drive_entries','drives','drive_run_reads','memory_units','memory_participants','memory_banks','memory_bank_settings','memory_run_bindings','memory_publications','memory_journal_proofs','memory_run_reads','memory_remote_reads','memory_tenant_scope','run_context_events','invocations']),
     ('aidash_preview', 'SELECT (id, tenant, subject, resource, scopes, refresh_expires_at, access_expires_at, state)', ARRAY['oauth_connections']),
     ('aidash_preview', 'SELECT, UPDATE (used_at)', ARRAY['core_preview_tickets']),
     ('aidash_preview', 'SELECT, INSERT, UPDATE (served_bytes, last_seen_at)', ARRAY['core_preview_sessions']),
