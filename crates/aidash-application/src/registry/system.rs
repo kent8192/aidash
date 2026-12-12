@@ -646,15 +646,12 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 	Ok(declared)
 }
 
-/// All current and historical declarations that a Binding can pin.
-pub fn pinned_declarations(
+fn legacy_tool_entries(
 	validation: &DefinitionValidation,
 	node: &str,
 ) -> Result<impl Iterator<Item = Entry>> {
-	Ok(declarations(validation, node)?
+	Ok(legacy_workspace_entries(validation, node)?
 		.into_iter()
-		.chain(preinstalled_entries(validation, node)?)
-		.chain(legacy_workspace_entries(validation, node)?)
 		.chain(legacy_goal_entries(validation, node)?)
 		.chain(legacy_fixed_goal_entries(validation, node)?)
 		.chain(legacy_journal_entries(validation, node)?)
@@ -664,7 +661,18 @@ pub fn pinned_declarations(
 		.chain(legacy_exact_topology_goal_entries(validation, node)?)
 		.chain(legacy_agent_discovery_entries(validation, node)?)
 		.chain(legacy_human_entries(validation, node)?)
-		.chain(legacy_file_entries(validation, node)?)
+		.chain(legacy_file_entries(validation, node)?))
+}
+
+/// All current and historical declarations that a Binding can pin.
+pub fn pinned_declarations(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<impl Iterator<Item = Entry>> {
+	Ok(declarations(validation, node)?
+		.into_iter()
+		.chain(preinstalled_entries(validation, node)?)
+		.chain(legacy_tool_entries(validation, node)?)
 		.chain([pdf_reader_declaration(validation, node, true)?])
 		.chain(pre_scratch_entries(validation, node)?))
 }
@@ -795,16 +803,7 @@ pub async fn seed(
 	}
 	let entries: Vec<_> = entries(validation, node)?
 		.into_iter()
-		.chain(legacy_workspace_entries(validation, node)?)
-		.chain(legacy_goal_entries(validation, node)?)
-		.chain(legacy_fixed_goal_entries(validation, node)?)
-		.chain(legacy_journal_entries(validation, node)?)
-		.chain(legacy_task_model_entries(validation, node)?)
-		.chain(legacy_memory_and_skill_entries(validation, node)?)
-		.chain(legacy_conducted_tool_entries(validation, node)?)
-		.chain(legacy_exact_topology_goal_entries(validation, node)?)
-		.chain(legacy_human_entries(validation, node)?)
-		.chain(legacy_file_entries(validation, node)?)
+		.chain(legacy_tool_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?)
 		.chain(offered)
 		.chain(preinstalled::entries(node)?)

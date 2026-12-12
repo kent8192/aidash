@@ -418,6 +418,38 @@ struct Writer {
 }
 
 #[tokio::test]
+async fn discovery_pins_survive_fresh_seed_upgrade_and_restart() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let pins = legacy_agent_discovery_entries(&validation, NODE).unwrap();
+	assert_eq!(pins.len(), 2);
+	for upgrade in [false, true] {
+		let mut writer = Writer::default();
+		if upgrade {
+			writer.insert_definition(&pins[0]).await.unwrap();
+		}
+		for _ in 0..2 {
+			seed(&mut writer, &validation, NODE).await.unwrap();
+			for (version, node, skill) in [
+				("1.1.0", false, false),
+				("1.2.0", true, false),
+				("1.3.0", true, true),
+			] {
+				let entry = writer
+					.definition("aidash.agent_discover", version)
+					.await
+					.unwrap();
+				let properties = entry.schema["properties"].as_object().unwrap();
+				assert_eq!(properties.contains_key("node"), node);
+				assert_eq!(properties.contains_key("skill"), skill);
+				if !skill {
+					assert!(pins.contains(&entry));
+				}
+			}
+		}
+	}
+}
+
+#[tokio::test]
 async fn seeding_a_develop_registry_preserves_every_existing_declaration() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let mut writer = Writer::default();
