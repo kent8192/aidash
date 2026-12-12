@@ -361,6 +361,16 @@ async fn quiesce_terminal_holder(store: &Store, holder: &HolderCandidate) -> Res
 	Ok(ReleaseStep::Released)
 }
 
+// Kubernetes can accept PVC deletion before the original PV disappears.
+// Retry the same immutable Runner archive, even if the claim is already gone.
+// A later Pod or Task generation must capture its own tree.
+fn release_snapshot_id(layer: Uuid, pod: Uuid, pod_generation: i64, task_generation: i64) -> Uuid {
+	Uuid::new_v5(
+		&layer,
+		format!("waiting-release:{pod}:{pod_generation}:{task_generation}").as_bytes(),
+	)
+}
+
 async fn release_waiting_holder(store: &Store, holder: &HolderCandidate) -> Result<ReleaseStep> {
 	// Phase 1: Under lock_space, verify waiting state and quiesce any live Pod.
 	let (binding, expected_pod_gen, expected_task_gen, started_provisioning) = {
@@ -446,7 +456,12 @@ async fn release_waiting_holder(store: &Store, holder: &HolderCandidate) -> Resu
 	let snapshot = Snapshot {
 		runner,
 		binding: binding.clone(),
-		id: Uuid::new_v4(),
+		id: release_snapshot_id(
+			holder.layer_id,
+			holder.pod_id,
+			expected_pod_gen,
+			expected_task_gen,
+		),
 	};
 	let mut snap_tx = store
 		.control_pool
@@ -454,19 +469,13 @@ async fn release_waiting_holder(store: &Store, holder: &HolderCandidate) -> Resu
 		.await?;
 	let captured =
 		fold::capture_layer_for_release(store, &mut snap_tx, &holder.tenant, &snapshot).await;
-	let snap_release = snapshot.release().await;
 	let captured = match captured {
 		Ok(data) => {
 			snap_tx.commit().await?;
-			let _ = snap_release;
 			Some(data)
 		}
-		Err(error) if is_layer_gone(&error) && started_provisioning => {
-			let _ = snap_release;
-			None
-		}
+		Err(error) if is_layer_gone(&error) && started_provisioning => None,
 		Err(error) => {
-			let _ = snap_release;
 			tracing::warn!(task_id = %holder.task_id, error = %error, "Snapshot capture failed while releasing waiting Task Pod");
 			return Ok(ReleaseStep::Skipped);
 		}
@@ -510,6 +519,7 @@ async fn release_waiting_holder(store: &Store, holder: &HolderCandidate) -> Resu
 			bases::collect_version(&mut *tx, holder.space, id).await?;
 			tx.commit().await?;
 		}
+		let _ = snapshot.release().await;
 		return Ok(ReleaseStep::Skipped);
 	};
 	// Pin the incarnation we locked. Runner checks its fence on a separate
@@ -576,6 +586,9 @@ async fn release_waiting_holder(store: &Store, holder: &HolderCandidate) -> Resu
 		.await
 		.map_err(DbError::from)?;
 	bases::collect_versions(&mut *tx, holder.space).await?;
+	// The cleanup fence still needs the old placement, visible until commit.
+	// An unconfirmed delete returns above and retains the archive for retry.
+	let _ = snapshot.release().await;
 	tx.commit().await?;
 	Ok(ReleaseStep::Released)
 }

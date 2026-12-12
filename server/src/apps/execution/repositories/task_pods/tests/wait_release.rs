@@ -17,6 +17,8 @@ use tokio::sync::Notify;
 #[derive(Default)]
 struct StubState {
 	quiescent: bool,
+	defer_first_delete: bool,
+	archive_ids: Vec<Value>,
 	live_blocked_pods: Vec<Uuid>,
 	deleted_spaces: Vec<String>,
 	calls: Vec<String>,
@@ -93,6 +95,7 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> String {
 					}
 				}
 
+				let mut status = "200 OK";
 				let reply = {
 					let mut s = state.lock().unwrap();
 					match route.as_str() {
@@ -107,7 +110,10 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> String {
 							}
 							json!({"quiescent": s.quiescent})
 						}
-						"layer/checkpoint" => json!({"local": true}),
+						"layer/checkpoint" => {
+							s.archive_ids.push(body["stint_id"].clone());
+							json!({"local": true})
+						}
 						"layer/manifest" => {
 							let mut offset: u64 = 0;
 							let mut entries = Vec::new();
@@ -136,6 +142,10 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> String {
 							json!({"data": STANDARD.encode(slice)})
 						}
 						"layer/release" => json!({"released": true}),
+						"pods/delete" if std::mem::take(&mut s.defer_first_delete) => {
+							status = "409 Conflict";
+							json!({"code":"purge_unconfirmed", "message":"Waiting for the original PV"})
+						}
 						"pods/delete" => {
 							if let Some(space) = body["scratch_space_id"].as_str() {
 								s.deleted_spaces.push(space.to_owned());
@@ -147,7 +157,7 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> String {
 				};
 				let payload = reply.to_string();
 				let response = format!(
-					"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+					"HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
 					payload.len()
 				);
 				let _ = stream.write_all(response.as_bytes()).await;
@@ -340,6 +350,7 @@ async fn waiting_holder_releases_preserves_layer_and_folds_on_podless_completion
 		&db,
 		StubState {
 			quiescent: true,
+			defer_first_delete: true,
 			files: BTreeMap::from([
 				(
 					"work/shared/reader.txt".into(),
@@ -416,6 +427,22 @@ async fn waiting_holder_releases_preserves_layer_and_folds_on_podless_completion
 	}
 
 	assert!(rig.place_task(reviewer.id).await.is_none());
+	let deferred = super::super::wait_release::release_for_capacity(
+		&rig.store,
+		"acme",
+		rig.space,
+		reviewer.id,
+		false,
+		Some(&rig.settings),
+	)
+	.await;
+	assert!(matches!(deferred, Err(Error::Runner(_))));
+	{
+		let state = rig.runner.lock().unwrap();
+		assert!(state.deleted_spaces.is_empty());
+		assert!(!state.calls.iter().any(|route| route == "layer/release"));
+		assert_eq!(state.archive_ids.len(), 1);
+	}
 	let outcome = super::super::wait_release::release_for_capacity(
 		&rig.store,
 		"acme",
@@ -429,6 +456,27 @@ async fn waiting_holder_releases_preserves_layer_and_folds_on_podless_completion
 	assert!(outcome.released_any);
 	assert!(outcome.live_blocked.is_empty());
 
+	{
+		let state = rig.runner.lock().unwrap();
+		assert_eq!(state.archive_ids.len(), 2);
+		assert!(state.archive_ids[0].is_string());
+		assert_eq!(state.archive_ids[0], state.archive_ids[1]);
+		assert_eq!(
+			state.calls.iter().filter(|r| *r == "layer/release").count(),
+			1
+		);
+		assert!(
+			state
+				.calls
+				.iter()
+				.rposition(|r| r == "pods/delete")
+				.unwrap() < state
+				.calls
+				.iter()
+				.position(|r| r == "layer/release")
+				.unwrap()
+		);
+	}
 	// Reviewer can now claim the 1-Pod Scratch Space.
 	assert!(rig.place_task(reviewer.id).await.is_some());
 
