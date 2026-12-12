@@ -566,9 +566,14 @@ impl DutyScope for Adapter<'_> {
 	async fn delete(&mut self, id: Uuid) -> aidash_application::Result<()> {
 		let tenant = tenant(self.access);
 		let webhooks = repository::delete(&mut *self.access.tx, &tenant, id).await?;
-		if let Some(managed) = &self.store.managed_webhook_secrets {
+		if self.store.managed_webhook_secrets.is_some() {
 			for trigger in webhooks {
-				managed.delete(&tenant, trigger).await?;
+				crate::apps::workspaces::repositories::duty_events::queue_webhook_deletion(
+					&mut *self.access.tx,
+					&tenant,
+					trigger,
+				)
+				.await?;
 			}
 		}
 		Ok(())
@@ -1188,6 +1193,19 @@ const BATCH: usize = 32;
 /// runs it; `SKIP LOCKED` and the tick key keep a tick to one Task.
 pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 	let mut report = Pass::default();
+	if let Some(store) = &f.store.managed_webhook_secrets {
+		use crate::apps::workspaces::repositories::duty_events::{
+			claim_deletions, finish_deletion,
+		};
+		for job in claim_deletions(&f.store.pool, now).await? {
+			match store.delete(&job.tenant, job.id).await {
+				Ok(()) => finish_deletion(&f.store.pool, job).await?,
+				Err(error) => {
+					tracing::warn!(%error, trigger = %job.id, "retrying webhook key deletion later")
+				}
+			}
+		}
+	}
 	for ended in repository::ended(&f.store.pool, 256).await? {
 		match settle(f, &ended, now).await {
 			Ok(true) => report.settled += 1,

@@ -94,7 +94,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"drive_snapshot_pins" | "drive_read_dependencies" | "drive_run_reads" => Link("run_id", Run),
 		"drive_passages" | "drive_index_files" => Shared,
 		"nodes" => Audit,
-		"authorization_remote_terminal_receipts" => Recovery,
+		"authorization_remote_terminal_receipts" | "duty_webhook_secret_deletions" => Recovery,
 		"node_registrations" => Registrations,
 		"core_execution_scopes" => Areas,
 		"core_records" => Records,

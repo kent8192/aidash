@@ -1048,3 +1048,84 @@ pub(crate) async fn finish_plan_observations(pool: &Pool) -> Result<()> {
 	}
 	Ok(())
 }
+
+const DELETIONS: &str = "duty_webhook_secret_deletions";
+
+pub(crate) async fn queue_webhook_deletion(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+) -> Result<()> {
+	let (sql, values) = Query::insert()
+		.into_table(Alias::new(DELETIONS))
+		.columns(["tenant", "id", "due_at"].map(Alias::new))
+		.values_panic([
+			IntoValue::into_value(tenant.to_owned()),
+			IntoValue::into_value(id),
+			IntoValue::into_value(Utc::now()),
+		])
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	Ok(())
+}
+
+pub(crate) struct WebhookDeletion {
+	pub tenant: String,
+	pub id: Uuid,
+}
+crate::native_record!(WebhookDeletion { tenant, id });
+
+/// A crash after the broker removes the resource is safe: deleting a missing
+/// resource succeeds. Lease a bounded batch without holding locks across I/O.
+pub(crate) async fn claim_deletions(
+	pool: &Pool,
+	now: DateTime<Utc>,
+) -> Result<Vec<WebhookDeletion>> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
+	pool.atomic(&scope, async |tx| {
+		let jobs: Vec<WebhookDeletion> = native::query_as(
+			&Query::select()
+				.columns(["tenant", "id"].map(Alias::new))
+				.from(Alias::new(DELETIONS))
+				.and_where(Expr::col("due_at").lte(Expr::value(now)))
+				.order_by("due_at", Order::Asc)
+				.order_by("id", Order::Asc)
+				.limit(16)
+				.lock(LockType::Update)
+				.lock_behavior(LockBehavior::SkipLocked)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut *tx)
+		.await?;
+		for job in &jobs {
+			native::query(
+				&Query::update()
+					.table(Alias::new(DELETIONS))
+					.value(
+						Alias::new("due_at"),
+						Expr::value(now + chrono::Duration::seconds(60)),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(job.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *tx)
+			.await?;
+		}
+		Ok(jobs)
+	})
+	.await
+}
+
+pub(crate) async fn finish_deletion(pool: &Pool, job: WebhookDeletion) -> Result<()> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
+	native::query(
+		&Query::delete()
+			.from_table(Alias::new(DELETIONS))
+			.and_where(Expr::col("tenant").eq(job.tenant))
+			.and_where(Expr::col("id").eq(Expr::value(job.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(pool.in_scope(&scope))
+	.await?;
+	Ok(())
+}

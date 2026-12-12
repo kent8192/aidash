@@ -258,10 +258,10 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					repository::delete_trigger(&mut *scope.access.tx, &tenant, duty.id, trigger)
 						.await?
 						.ok_or_else(|| Error::NotFound("trigger not found".into()))?;
-				if matches!(kind, TriggerKind::Webhook)
-					&& let Some(managed) = &f.store.managed_webhook_secrets
+				if matches!(kind, TriggerKind::Webhook) && f.store.managed_webhook_secrets.is_some()
 				{
-					managed.delete(&tenant, trigger).await?;
+					repository::queue_webhook_deletion(&mut *scope.access.tx, &tenant, trigger)
+						.await?;
 				}
 				Ok(json!({"deleted": trigger}))
 			}

@@ -4345,16 +4345,22 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 	c.close().await;
 }
 
-struct UnavailableWebhookBroker;
+#[derive(Default)]
+struct WebhookBroker {
+	available: bool,
+	key: std::sync::Mutex<Option<secrecy::SecretString>>,
+	attempts: std::sync::atomic::AtomicUsize,
+}
 
 #[async_trait::async_trait]
-impl aidash_application::duties::ManagedWebhookSecrets for UnavailableWebhookBroker {
+impl aidash_application::duties::ManagedWebhookSecrets for WebhookBroker {
 	async fn add_version(
 		&self,
 		_tenant: &str,
 		_trigger: Uuid,
-		_secret: &secrecy::SecretString,
+		secret: &secrecy::SecretString,
 	) -> aidash_application::Result<String> {
+		*self.key.lock().unwrap() = Some(secret.clone());
 		Ok("1".into())
 	}
 
@@ -4386,6 +4392,12 @@ impl aidash_application::duties::ManagedWebhookSecrets for UnavailableWebhookBro
 		signature: Option<&str>,
 	) -> aidash_application::Result<bool> {
 		assert_eq!(version, "1");
+		if self.available {
+			use secrecy::ExposeSecret;
+			return Ok(self.key.lock().unwrap().as_ref().is_some_and(|key| {
+				aidash_capability::webhook::signature_valid(key.expose_secret(), body, signature)
+			}));
+		}
 		assert_eq!(body, br#"{ "result": "passed" }"#);
 		assert!(signature.is_some_and(|value| value.starts_with("sha256=")));
 		Err(aidash_application::Error::Unavailable(
@@ -4394,6 +4406,16 @@ impl aidash_application::duties::ManagedWebhookSecrets for UnavailableWebhookBro
 	}
 
 	async fn delete(&self, _tenant: &str, _trigger: Uuid) -> aidash_application::Result<()> {
+		if self
+			.attempts
+			.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+			== 0
+		{
+			return Err(aidash_application::Error::Unavailable(
+				"temporary broker failure".into(),
+			));
+		}
+		self.key.lock().unwrap().take();
 		Ok(())
 	}
 }
@@ -4409,7 +4431,7 @@ async fn managed_webhooks_wait_for_the_broker_without_recording_an_event(
 	let c = capability_fixture.await;
 	let mut runtime = c.f.clone();
 	runtime.store.offering = offering;
-	runtime.store.managed_webhook_secrets = Some(std::sync::Arc::new(UnavailableWebhookBroker));
+	runtime.store.managed_webhook_secrets = Some(std::sync::Arc::new(WebhookBroker::default()));
 	c.app.context.set_singleton(runtime);
 	let duty = register(&c, thread(&c).await, definition("Brokered webhooks", 3600)).await;
 	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
@@ -4423,5 +4445,71 @@ async fn managed_webhooks_wait_for_the_broker_without_recording_an_event(
 	.await;
 	assert_eq!(status, 503, "{response}");
 	assert!(events_of(&c, id).await.is_empty());
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn webhook_deletion_survives_audit_rollback_and_retries_after_commit(
+	#[future] capability_fixture: CoreFixture,
+) {
+	use std::sync::{Arc, atomic::Ordering};
+	let c = capability_fixture.await;
+	let mut runtime = c.f.clone();
+	let broker = Arc::new(WebhookBroker {
+		available: true,
+		..Default::default()
+	});
+	runtime.store.offering = aidash_domain::offering::Offering::Cloud;
+	runtime.store.managed_webhook_secrets = Some(broker.clone());
+	c.app.context.set_singleton(runtime.clone());
+	let duty = register(&c, thread(&c).await, definition("Webhook cleanup", 3600)).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind":"webhook"})).await;
+	let path = format!(
+		"/api/duties/{id}/triggers/{}",
+		trigger["id"].as_str().unwrap()
+	);
+	let remove = async || request(&c.app, &c.token, "DELETE", &path, Value::Null).await;
+	let owner = common::owner_pool(c.f.store.pool.fixture_driver()).await;
+	// Reinhardt cannot express trigger DDL. Fail the audit at transaction commit.
+	for ddl in [
+		"CREATE FUNCTION fail_webhook_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'audit interrupted'; END $$",
+		"CREATE CONSTRAINT TRIGGER fail_webhook_audit AFTER INSERT ON authorization_decisions DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_webhook_audit()",
+	] {
+		sqlx::query(ddl).execute(&owner).await.unwrap();
+	}
+	assert!(remove().await.0 >= 500);
+	sqlx::query("DROP TRIGGER fail_webhook_audit ON authorization_decisions")
+		.execute(&owner)
+		.await
+		.unwrap();
+	owner.close().await;
+	pass(&runtime, Utc::now()).await.unwrap();
+	assert_eq!(broker.attempts.load(Ordering::SeqCst), 0);
+	assert_eq!(
+		send_event(
+			&c,
+			trigger["url"].as_str().unwrap(),
+			trigger["secret"].as_str(),
+			br#"{"result":"passed"}"#
+		)
+		.await
+		.0,
+		200
+	);
+	assert_eq!(remove().await.0, 200);
+	assert_eq!(broker.attempts.load(Ordering::SeqCst), 0);
+	let now = Utc::now();
+	pass(&runtime, now).await.unwrap();
+	assert_eq!(broker.attempts.load(Ordering::SeqCst), 1);
+	assert!(broker.key.lock().unwrap().is_some());
+	for seconds in [61, 122] {
+		pass(&runtime, now + chrono::Duration::seconds(seconds))
+			.await
+			.unwrap();
+	}
+	assert_eq!(broker.attempts.load(Ordering::SeqCst), 2);
+	assert!(broker.key.lock().unwrap().is_none());
 	c.close().await;
 }
