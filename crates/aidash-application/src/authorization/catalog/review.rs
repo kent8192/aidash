@@ -624,7 +624,8 @@ async fn review_item(
 			&entry.version,
 		),
 		digest: Some(digest(&serde_json::to_value(entry)?)),
-		playbook: (entry.kind == aidash_domain::playbook::KIND).then(|| entry.config.clone()),
+		playbook: (can_approve && entry.kind == aidash_domain::playbook::KIND)
+			.then(|| entry.config.clone()),
 		status,
 		available_scope,
 		approved,
