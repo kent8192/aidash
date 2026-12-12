@@ -293,14 +293,14 @@ class TaskPodServiceTest(unittest.TestCase):
                                    dict(placement=new, lease_expires_at=int(now) + 30),
                                    lambda controller, route, body: {'accepted': True})
 
-    def assert_retired_after_restart(self, b, live, deletions, uid):
+    def assert_retired_after_restart(self, b, live, deletions, uid, *, after=3600):
         restarted, _ = self.retirement_fixture(b, live, deletions)
         for _ in range(2):
             rows = [row for row in restarted.renewals(live)['pods'] if row['pod_id'] == b['pod_id']]
             self.assertEqual(rows, [dict(pod_id=b['pod_id'], generation=1,
                                          ready=False, ended='lost', gone=True)])
-        self.assertTrue(self.ensure_successor(restarted, b, NOW + 3600)['accepted'])
-        self.assertEqual(deletions, [uid])
+        self.assertTrue(self.ensure_successor(restarted, b, NOW + after)['accepted'])
+        self.assertEqual(deletions, [uid] if uid else [])
 
     def test_eviction_before_guard_registration_releases_the_capacity_wait(self):
         b, pod, live, deletions, manager = self.pending_retirement()
@@ -310,6 +310,60 @@ class TaskPodServiceTest(unittest.TestCase):
         manager.service(live, now=NOW)
         self.assertEqual(deletions, [pod['metadata']['uid']])
         self.assert_retired_after_restart(b, live, deletions, pod['metadata']['uid'])
+
+    def test_external_pre_init_eviction_allows_a_successor_after_restart(self):
+        for when in ('before service', 'get', 'delete'):
+            with self.subTest(when=when):
+                self.assert_external_eviction_recovers(when, monitor_first=True)
+        self.assert_external_eviction_recovers('delete', monitor_first=False)
+
+    def assert_external_eviction_recovers(self, when, *, monitor_first):
+        b, pod, live, deletions, manager = self.pending_retirement()
+        pod['spec']['nodeName'] = 'node'
+        pod['status'].update(phase='Failed', reason='Evicted', conditions=[])
+        if monitor_first:
+            rows = manager.renewals(live)['pods']
+            report = next(row for row in rows if row['pod_id'] == b['pod_id'])
+            self.assertEqual(report['capacity'], 'evicted')
+        kube = manager.runner.kube
+
+        def remove_externally(args, *rest, **kwargs):
+            if args[0] == when:
+                live['items'].clear()
+                if when == 'delete':
+                    raise RuntimeError('Error from server (NotFound): Pod already removed')
+            return kube(args, *rest, **kwargs)
+
+        if when == 'before service':
+            live['items'].clear()
+        with patch.object(manager.runner, 'kube', remove_externally):
+            manager.service(live, now=NOW)
+        self.assertFalse(live['items'])
+        self.assert_retired_after_restart(b, live, deletions, uid=None, after=60)
+
+    def test_contradictory_eviction_lookup_stays_fenced_after_disappearance(self):
+        from execution_pod import ExecutionPodError
+
+        for change in ('uid', 'execution'):
+            with self.subTest(change=change):
+                b, pod, live, deletions, manager = self.pending_retirement()
+                pod['spec']['nodeName'] = 'node'
+                pod['status'].update(phase='Failed', reason='Evicted', conditions=[])
+                manager.renewals(live)
+                # The list still shows the original eviction. The stop's fresh GET disagrees.
+                if change == 'uid':
+                    other = dict(pod, metadata=dict(pod['metadata'], uid=str(uuid4())))
+                else:
+                    started = [{'name': 'execution', 'containerID': 'containerd://' + 'a' * 64}]
+                    other = dict(pod, status=dict(pod['status'], containerStatuses=started))
+                live['items'] = [other]
+                manager.service({'items': [pod]}, now=NOW)
+                self.assertFalse(deletions)
+                live['items'].clear()
+                restarted, _ = self.retirement_fixture(b, live, deletions)
+                with self.assertRaises(ExecutionPodError) as denied:
+                    self.ensure_successor(restarted, b, NOW + 3600)
+                self.assertEqual(denied.exception.code, 'termination_unconfirmed')
 
     def test_unguarded_eviction_with_execution_evidence_stays_fenced(self):
         from execution_pod import ExecutionPodError
