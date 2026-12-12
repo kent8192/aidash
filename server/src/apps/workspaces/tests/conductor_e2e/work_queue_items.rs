@@ -304,7 +304,14 @@ async fn tick_until_card(
 		{
 			return card;
 		}
-		Box::pin(tick(&worker)).await;
+		// The server runs the queue evaluator alongside the worker. Drive
+		// it when the worker has no activation, including after FailureDelivery.
+		if !Box::pin(worker.worker_once()).await.unwrap() {
+			Box::pin(work_queue_evaluation_pass(&s.runtime, Utc::now()))
+				.await
+				.unwrap();
+			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+		}
 	}
 	panic!("card never reached {what}: {}", s.card().await);
 }
@@ -1026,6 +1033,13 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 	);
 
 	let guard = shared.lock().unwrap();
+	assert!(
+		guard
+			.conductor_prompts
+			.iter()
+			.all(|prompt| !prompt.contains(r#"Work Queue \"q2\" wave"#)),
+		"cross-queue passes must not wake the Conductor with a second manifest",
+	);
 	let feeder_prompts = &guard.seen_prompts[&("feeder".into(), None)];
 	assert!(
 		feeder_prompts.len() >= 2 && feeder_prompts[1].contains("Invalid Work Queue item_id"),
@@ -1248,7 +1262,7 @@ async fn current_auth_checks_gate_card_and_replay_after_revision(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	// Bob can read both revisions until access is revoked.
+	// A Node-readable Card does not grant access to the owner's Conductor Run.
 	let (runtime, _, _) = fixture.runtime.parts();
 	let scenario = Scenario::open_on(
 		runtime,
@@ -1275,10 +1289,6 @@ async fn current_auth_checks_gate_card_and_replay_after_revision(
 		),
 		call("topology_apply", json!({"document": doc_v1.to_string()})),
 		call("work_handoff", json!({"instruction": "Submit auth-1."})),
-		call(
-			"human_request",
-			json!({"kind": "QUESTION", "prompt": "Keep card open while checking auth."}),
-		),
 		say("Auth check complete."),
 	]);
 	plan.requested_revision = Some(doc_v2.to_string());
@@ -1324,16 +1334,11 @@ async fn current_auth_checks_gate_card_and_replay_after_revision(
 	let shared = Arc::new(Mutex::new(plan));
 	install_router(&scenario, shared);
 
-	tick_until_pred(
-		&scenario,
-		"Conductor holds after rev 2 topology_apply",
-		300,
-		|| async {
-			pending_human_request_matching(&scenario, "Keep card open while checking auth.")
-				.await
-				.is_some()
-		},
-	)
+	// Stop driving the worker immediately after the edit. A private question
+	// to Alice would itself affect whether Bob can inspect the Conductor Run.
+	tick_until_card(&scenario, "revision 2 after the review", 160, |card| {
+		card["topology"]["revision"] == 2
+	})
 	.await;
 
 	let bob = common::issued_credential(&scenario.runtime.store, "acme", "bob").await;
@@ -1353,39 +1358,59 @@ async fn current_auth_checks_gate_card_and_replay_after_revision(
 		"{bob_card}"
 	);
 
+	let run_path = format!("/api/executions/{}", scenario.run);
+	let (status, owner_run) = common::get(&scenario.app, &scenario.token, &run_path).await;
+	assert_eq!(status, 200, "{owner_run}");
+	let (status, bob_run) = common::get(&scenario.app, bob_token, &run_path).await;
+	assert_eq!(status, 403, "{bob_run}");
 	let (status, bob_history) = common::get(&scenario.app, bob_token, &history_path).await;
 	assert_eq!(status, 200, "{bob_history}");
-	let saw_queue_frame = bob_history["events"].as_array().unwrap().iter().any(|ev| {
-		ev["snapshot"]["work_queues"].as_array().is_some_and(|qs| {
-			qs.iter().any(|q| {
-				q["queue"] == PAGES_QUEUE
-					&& q["items"]
-						.as_array()
-						.is_some_and(|items| items.iter().any(|it| it["item_id"] == "auth-1"))
-			})
-		})
-	});
+	let frames = bob_history["events"].as_array().unwrap();
+	assert!(!frames.is_empty());
 	assert!(
-		saw_queue_frame,
-		"Replay must project work_queues with auth-1 while Bob has access: {bob_history}"
+		frames.iter().all(|frame| {
+			frame["snapshot"]["work_queues"]
+				.as_array()
+				.is_none_or(Vec::is_empty)
+		}),
+		"Replay must exclude queues from a hidden Conductor Run"
 	);
 
 	// Revoke Bob's read access: both live Card and historical Replay must deny immediately.
 	set_card_node_readable(&scenario, false).await;
 	let (status, denied_card) = common::get(&scenario.app, bob_token, &card_path).await;
-	assert_eq!(status, 404, "{denied_card}");
+	assert!(matches!(status, 403 | 404), "{status} {denied_card}");
+	assert!(!denied_card.to_string().contains("auth-1"));
 	let (status, denied_history) = common::get(&scenario.app, bob_token, &history_path).await;
-	assert_eq!(status, 404, "{denied_history}");
+	assert!(matches!(status, 403 | 404), "{status} {denied_history}");
+	assert!(!denied_history.to_string().contains("auth-1"));
 
 	let (status, owner_card) = common::get(&scenario.app, &scenario.token, &card_path).await;
 	assert_eq!(status, 200, "{owner_card}");
 	let (status, owner_history) = common::get(&scenario.app, &scenario.token, &history_path).await;
 	assert_eq!(status, 200, "{owner_history}");
 
-	let hold_id = pending_human_request_matching(&scenario, "Keep card open while checking auth.")
-		.await
-		.unwrap();
-	answer_human(&scenario, hold_id, "Finish").await;
+	let frames = owner_history["events"].as_array().unwrap();
+	for revision in [1, 2] {
+		assert!(
+			frames.iter().any(|frame| {
+				let snapshot = &frame["snapshot"];
+				snapshot["topology"]["revision"] == revision
+					&& snapshot["work_queues"].as_array().is_some_and(|queues| {
+						queues.iter().any(|queue| {
+							queue["queue"] == PAGES_QUEUE
+								&& queue["items"].as_array().is_some_and(|items| {
+									items.iter().any(|item| {
+										item["item_id"] == "auth-1" && item["revision"] == 1
+									})
+								})
+						})
+					})
+			}),
+			"the owner must see the original item at revision {revision}: {owner_history}"
+		);
+	}
+
 	let completed_a = scenario.until(RunPhase::Completed).await;
 	assert!(completed_a.error.is_none(), "{:?}", completed_a.error);
 }
@@ -1866,9 +1891,22 @@ async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_s
 		.iter()
 		.filter_map(|e| e["operation"].as_str())
 		.collect();
-	assert!(bad_ops.contains(&"retry_scheduled"), "{bad_ops:?}");
-	assert!(bad_ops.contains(&"retry"), "{bad_ops:?}");
-	assert!(bad_ops.contains(&"fail"), "{bad_ops:?}");
+	for (operation, count) in [("retry_scheduled", 2), ("retry", 2), ("fail", 1)] {
+		assert_eq!(
+			bad_ops.iter().filter(|op| **op == operation).count(),
+			count,
+			"{bad_ops:?}"
+		);
+	}
+	let (_, attempts) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "bad-page").await;
+	assert_eq!(attempts.len(), 3);
+	for run in attempts {
+		assert_eq!(
+			run.phase(),
+			RunPhase::Failed,
+			"the failed Run must finish its own failure delivery"
+		);
+	}
 	assert_eq!(
 		shared.lock().unwrap().calls[&("reader".into(), Some("bad-page".into()))],
 		3,
@@ -2825,5 +2863,101 @@ async fn direct_upstream_pass_enters_queue_and_reaches_collector(
 	let completed_b = scenario_b.until(RunPhase::Completed).await;
 	assert!(completed_b.error.is_none(), "{:?}", completed_b.error);
 	let guard_b = shared_b.lock().unwrap();
+	assert!(
+		guard_b
+			.conductor_prompts
+			.iter()
+			.all(|prompt| !prompt.contains(r#"Work Queue \"pages\" wave"#)),
+		"a direct Pass must not deliver a manifest to the Conductor",
+	);
 	assert!(guard_b.seen_prompts[&("collector".into(), None)][0].contains("Direct pass reviewed."));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn host_return_resumes_a_saved_ask_once_after_worker_replacement(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = ocr_wave_plan(
+		"Verify one transcription.",
+		"Review page h1.",
+		"Wait for the reviewed transcription.",
+		"Review received.",
+		"host-return",
+		json!([{"item_id": "h1", "instruction": "Check line seven."}]),
+		vec![call("work_return", json!({"content": "Collected h1."}))],
+	);
+	plan.item_seats.insert(
+		("h1".into(), "reader".into()),
+		VecDeque::from([
+			call(
+				"ask",
+				json!({"thread":"review", "to":"reviewer", "content":"Check line seven."}),
+			),
+			call("pass", json!({"content":"Verified line seven."})),
+		]),
+	);
+	plan.item_seats.insert(
+		("h1".into(), "reviewer".into()),
+		VecDeque::from([say("Line seven matches the image.")]),
+	);
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	install_router(&scenario, shared.clone());
+
+	// Stop the first worker after the Ask commits. Each tick_until_card
+	// invocation constructs a new Harness against the same database.
+	let parked = tick_until_card(&scenario, "saved Ask", 150, |card| {
+		ask_request_id(item_record(card, PAGES_QUEUE, "h1")).is_some()
+	})
+	.await;
+	let request = ask_request_id(item_record(&parked, PAGES_QUEUE, "h1")).unwrap();
+	Box::pin(work_queue_evaluation_pass(&scenario.runtime, Utc::now()))
+		.await
+		.unwrap();
+	tick_until_card(&scenario, "host return and delivery", 180, |card| {
+		queue_summary(card, PAGES_QUEUE)["completed"] == 1
+	})
+	.await;
+	Box::pin(work_queue_evaluation_pass(&scenario.runtime, Utc::now()))
+		.await
+		.unwrap();
+	wait_collector_and_feeder(
+		&scenario,
+		&shared,
+		"verified transcription",
+		&["Verified line seven."],
+	)
+	.await;
+	let card = scenario.card().await;
+	let history = item_record(&card, PAGES_QUEUE, "h1")["history"]
+		.as_array()
+		.unwrap();
+	for operation in ["ask", "host_return", "pass", "deliver"] {
+		assert_eq!(
+			history
+				.iter()
+				.filter(|event| event["operation"] == operation)
+				.count(),
+			1,
+			"{operation} in {history:?}"
+		);
+	}
+	let reply = history
+		.iter()
+		.find(|event| event["operation"] == "host_return")
+		.unwrap();
+	assert_eq!(reply["request_id"], request, "{reply}");
+	{
+		let guard = shared.lock().unwrap();
+		assert_eq!(guard.calls[&("reviewer".into(), Some("h1".into()))], 1);
+		let reader = &guard.seen_prompts[&("reader".into(), Some("h1".into()))];
+		assert_eq!(reader.len(), 2);
+		assert!(reader[1].contains("Line seven matches the image."));
+	}
+	wait_and_answer_human(&scenario, "Wait for the reviewed transcription.", "Finish").await;
+	let completed = scenario.until(RunPhase::Completed).await;
+	assert!(completed.error.is_none(), "{:?}", completed.error);
 }

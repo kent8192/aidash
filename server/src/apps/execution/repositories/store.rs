@@ -1998,24 +1998,40 @@ impl Store {
 		let task = self
 			.transition_item_task_in(tx, id, revision, owner, next)
 			.await?;
-		self.propagate_item_cancellation(tx, &task).await?;
+		self.propagate_item_terminal(tx, &task).await?;
 		Ok(task)
 	}
 
-	// Worker cleanup and remote message reconciliation write Task status
-	// directly under their own fences. All three paths must close the same
-	// Item before committing the cancellation.
-	async fn propagate_item_cancellation(
+	// Worker cleanup and remote reconciliation can write a terminal status
+	// without publishing a Completion. Record that transition in the same
+	// transaction so the evaluator can recover the affected Participant.
+	async fn propagate_item_terminal(
 		&self,
 		tx: &mut crate::database::native::Transaction,
 		task: &Task,
 	) -> Result<()> {
-		if task.status == TaskStatus::Cancelled
-			&& super::work_queue_signals::queue_item_root(tx, task.id)
+		use crate::authorization::execution::conductor::work_queues;
+		if !matches!(task.status, TaskStatus::Cancelled | TaskStatus::Failed)
+			|| super::work_queue_signals::queue_item_root(tx, task.id)
 				.await?
-				.is_some()
+				.is_none()
 		{
-			crate::authorization::execution::conductor::work_queues::on_task_cancelled_in_tx(
+			return Ok(());
+		}
+		if task.status == TaskStatus::Failed {
+			// FailureDelivery has no model answer. Only the failure classification
+			// is used here, never publish an answer or copy private Run diagnostics.
+			let mut failure = aidash_domain::deliverable::Completion::new(
+				task.id,
+				"failure-delivery",
+				String::new(),
+				None,
+			);
+			failure.harness_failure =
+				Some("Participant Run failed before publishing a result.".into());
+			work_queues::settle_in_tx(self, tx, task, Some(&failure)).await?;
+		} else {
+			work_queues::on_task_cancelled_in_tx(
 				self,
 				tx,
 				task.thread_id,
@@ -4096,7 +4112,7 @@ impl Store {
 				};
 				self.event(&mut tx, Some(run.thread_id), "task.updated", json!(task))
 					.await?;
-				self.propagate_item_cancellation(&mut tx, &task).await?;
+				self.propagate_item_terminal(&mut tx, &task).await?;
 			}
 			phase
 		} else {
@@ -5469,7 +5485,7 @@ impl Store {
 		super::task_pods::stint::park_pending(tx, &updated).await?;
 		self.event(tx, Some(updated.thread_id), "task.updated", json!(updated))
 			.await?;
-		self.propagate_item_cancellation(tx, &updated).await?;
+		self.propagate_item_terminal(tx, &updated).await?;
 		Ok(updated)
 	}
 	pub(crate) async fn run_message_delivery_in(

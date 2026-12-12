@@ -2023,6 +2023,17 @@ pub(crate) async fn terminate_item_participants_in_tx(
 		}
 		if let Some(run_id) = part.run {
 			let current = RunInput::locked_run(&mut **tx, run_id).await?;
+			// FailureDelivery still owns the Run lease while it records this
+			// terminal Task. Cancelling it here would invalidate its final write.
+			if task.status.is_terminal() && current.state.failure_delivery() {
+				part.status = if task.status == TaskStatus::Failed {
+					ItemParticipantStatus::Failed
+				} else {
+					ItemParticipantStatus::Cancelled
+				};
+				part.wait_reason = None;
+				continue;
+			}
 			if !current.metadata().phase.is_terminal()
 				&& current.control != aidash_domain::RunControl::Cancelled
 			{
@@ -4424,6 +4435,13 @@ async fn settle_in_tx_inner(
 
 	// Case A: A Participant child Task inside an Item Execution finished or failed.
 	if let Some((_, _, participant_name)) = participant_loc {
+		// A repeated terminal transition must not consume the next attempt
+		// before the evaluator has replaced the failed Task.
+		if state.runtime.queues[&queue_name].executions[&item_id].participants[&participant_name]
+			.status == ItemParticipantStatus::RetryPending
+		{
+			return Ok(());
+		}
 		state.runtime.last_change_at = Some(Utc::now());
 		let outcome = classify_outcome(completion);
 
@@ -5539,6 +5557,20 @@ async fn deliver_manifest_in(
 	waiter: Option<&str>,
 	manifest: &AggregatedManifest,
 ) -> Result<()> {
+	// A Pass has a source Task but no submitter awaiting a manifest.
+	// Its result already follows the declared routes. A source wave has
+	// neither a waiter nor a source Task and belongs to the Conductor.
+	if waiter.is_none()
+		&& let Some(queue) = state.runtime.queues.get(&manifest.queue)
+		&& manifest.items.iter().any(|item| {
+			queue
+				.state
+				.items
+				.get(&item.item_id)
+				.is_some_and(|record| record.source_task_id.is_some())
+		}) {
+		return Ok(());
+	}
 	let target_run = match waiter {
 		Some(id) => state
 			.runtime
