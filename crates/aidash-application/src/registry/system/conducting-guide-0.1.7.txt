@@ -377,6 +377,9 @@ External work crosses the boundary only at those interfaces:
 - Completed items deliver downstream along declared `pass` routes as soon as all branches, open `ask`s, and joins settle, the Goal is met (item `completion_criteria` overrides queue `completion_criteria`), and the Fold succeeds (preserving both versions and recording `fold_conflict` on conflicts). A `pass` into another queue creates a linked item and releases the sending slot. Wave manifests stay separate for the submitter.
 
 Use a unique lowercase `queue` identifier of at most 64 characters. Give each queue a `why` and `completion_criteria`. Optional `scaling` is `{"mode":"dynamic"}`. Queue concurrency (`max_concurrency` set by a person, and dynamic scaling) counts running items rather than individual Participants or Runs inside an item.
+
+Members work in their own Thread folders. In `source.manifest_path` and `source.glob`, give the full path from `/work`, such as `threads/<member thread>/manifest.json`. Members can also write inputs to `shared/`.
+
 Each entry of `items` is either a string, which the host numbers and hands to the item as its input, or an object with `item_id` and `instruction` (both required), optional `inputs` (a list of paths) and optional `completion_criteria`. No other field is accepted: there is no `id` or `payload`. For example: `"source": { "items": [{ "item_id": "growth", "instruction": "Transcribe bench/growth/book.pdf, version 1, page by page.", "inputs": ["bench/growth/book.pdf"] }, "Transcribe bench/lights/book.pdf, version 3."] }`.
 
 ```json

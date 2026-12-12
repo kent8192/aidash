@@ -30,6 +30,7 @@ pub(crate) struct Runtime {
 	pub(crate) stale: Mutex<u32>,
 	pub(crate) writes: Mutex<Vec<FileWriteRequest>>,
 	pub(crate) manifests: Mutex<Vec<FileManifestRequest>>,
+	pub(crate) directories: Mutex<std::collections::BTreeSet<String>>,
 	pub(crate) search: Mutex<Option<FileSearchResult>>,
 	pub(crate) searches: Mutex<Vec<FileSearchRequest>>,
 	pub(crate) patches: Mutex<Vec<FilePatchRequest>>,
@@ -249,6 +250,22 @@ impl ExecutionPodRuntime for Runtime {
 		self.available()?;
 		self.manifests.lock().unwrap().push(request.clone());
 		let files = self.files.lock().unwrap();
+		// A missing root is a Runner error. A real empty directory returns
+		// a successful manifest containing zero regular files.
+		if !request.missing_ok
+			&& request.root != "."
+			&& !files.contains_key(&request.root)
+			&& !files
+				.keys()
+				.any(|path| path.starts_with(&format!("{}/", request.root)))
+			&& !self.directories.lock().unwrap().contains(&request.root)
+		{
+			return Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::FileNotFound,
+				message: "No such file".into(),
+				call: None,
+			});
+		}
 		let mut listed: Vec<ManifestFile> = files
 			.iter()
 			.filter(|(path, _)| {
