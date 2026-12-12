@@ -2002,7 +2002,7 @@ print(json.dumps(r))'''
             state['termination_unconfirmed'] = True
             save(path, state)
 
-    def delete(self, scratch_space_id):
+    def delete(self, scratch_space_id, *, defer_storage=False):
         import json
         import time
         from concurrent.futures import wait
@@ -2027,7 +2027,7 @@ print(json.dumps(r))'''
             if pending:
                 raise ExecutionPodError('purge_unconfirmed', 'Command workers have not finished')
         with self._space_lock(scratch_space_id):
-            result = self._delete(scratch_space_id)
+            result = self._delete(scratch_space_id, defer_storage=defer_storage)
             self._purge_local_state(scratch_space_id)
             return result
 
@@ -2061,7 +2061,7 @@ print(json.dumps(r))'''
             self.foreground_jobs.pop(scratch_space_id, None)
             self.viewers.pop(scratch_space_id, None)
 
-    def _delete(self, scratch_space_id):
+    def _delete(self, scratch_space_id, *, defer_storage=False):
         import json
         import time
         from control import scratch_resource_name
@@ -2084,10 +2084,9 @@ print(json.dumps(r))'''
         # Task Layer cleanup holds the Space lock that other Pods need to
         # renew their leases. Recheck on the next pass while a reader holds
         # the claim or the provisioner is still deleting its volume.
-        task_layer = 'claim_name' in self.config
-        wait = '--wait=false' if task_layer else '--wait=true'
+        wait = '--wait=false' if defer_storage else '--wait=true'
         self.backend.kube(['delete', 'pvc', claim_name, '--ignore-not-found', wait])
-        if task_layer and self._get('pvc', claim_name):
+        if defer_storage and self._get('pvc', claim_name):
             raise ExecutionPodError('purge_unconfirmed', 'Task Layer claim deletion is pending')
         if volume:
             deadline = time.monotonic() + 120
@@ -2096,7 +2095,7 @@ print(json.dumps(r))'''
                 if not current or current.get('metadata', {}).get('uid') != volume['uid']:
                     self._mark_purged(scratch_space_id)
                     return {'deleted': True}
-                if task_layer:
+                if defer_storage:
                     break
                 time.sleep(.5)
             raise ExecutionPodError('purge_unconfirmed', 'Persistent volume deletion was not confirmed')
