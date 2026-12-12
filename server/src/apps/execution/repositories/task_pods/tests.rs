@@ -891,8 +891,11 @@ async fn hand_over_moves_a_live_pod_and_its_layer_to_the_new_task(
 }
 
 #[rstest::rstest]
+#[case::pending(false)]
+#[case::parked(true)]
 #[tokio::test]
 async fn hand_over_clears_completed_participant_result_before_reopening(
+	#[case] parked: bool,
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
@@ -968,7 +971,8 @@ async fn hand_over_clears_completed_participant_result_before_reopening(
 		.pop()
 		.unwrap();
 	layer.result_version_id = Some(result_version.id);
-	layer.result_parked = Some(false);
+	// A fresh completion is pending until park_pending marks it true.
+	layer.result_parked = None;
 	layer.completion_sequence = Some(42);
 	layer.cleanup_receipt = Some(reinhardt::db::orm::Json(serde_json::json!({"out.txt": {}})));
 	TaskLayer::objects()
@@ -979,6 +983,15 @@ async fn hand_over_clears_completed_participant_result_before_reopening(
 		stint::pending(&mut tx, space, item.id).await.unwrap().len(),
 		1
 	);
+	if parked {
+		stint::park_pending(&mut tx, &item).await.unwrap();
+		assert!(
+			stint::pending(&mut tx, space, item.id)
+				.await
+				.unwrap()
+				.is_empty()
+		);
+	}
 	assert!(hand_over(&mut tx, old.id, new.id).await.unwrap());
 	tx.commit().await.unwrap();
 
@@ -1034,12 +1047,19 @@ async fn staging_extends_a_live_provisioning_lease_and_never_revives_a_lapsed_on
 	use aidash_application::scratch::space_base::TaskPodDirectory as _;
 	let db = database.await;
 	let scope = db.tenant("acme").await;
-	let store = Store::from_pool(
+	let mut store = Store::from_pool(
 		db.connection.clone().into_postgres().unwrap(),
 		DeploymentId::parse("aidash://staging-lease").unwrap(),
 	)
 	.await
 	.unwrap();
+	let root = tempfile::tempdir().unwrap();
+	store.capabilities = store
+		.capabilities
+		.clone()
+		.with_blob_store(std::sync::Arc::new(
+			aidash_integrations::blob_store::LocalBlobStore::new(root.path()).unwrap(),
+		));
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let space = crate::database::native::query_scalar::<Uuid>(
 		&Query::select()
@@ -1622,7 +1642,7 @@ async fn storage_wait_holds_work_queue_and_started_work_keeps_layer_past_deadlin
 		task_capacity: None,
 		task_reservation: Default::default(),
 		memory_bytes: 2 << 30,
-		capacity_bytes: 20 << 30,
+		capacity_bytes: 40 << 30,
 		docker_enabled: false,
 		tenant_id: Some("acme".into()),
 	};
@@ -1635,37 +1655,23 @@ async fn storage_wait_holds_work_queue_and_started_work_keeps_layer_past_deadlin
 		.await
 		.unwrap()
 		.unwrap();
-	// Seed worker's Layer before placing and mark work as begun.
-	crate::database::native::query(
-		&Query::insert()
-			.into_table("execution_task_layers")
-			.columns([
-				"id",
-				"tenant",
-				"scratch_space_id",
-				"task_id",
-				"task_generation",
-				"base_version_id",
-				"last_stint_id",
-				"storage_bytes",
-				"last_active_at",
-			])
-			.values_panic([
-				Expr::value(Uuid::new_v4()),
-				Expr::value("acme"),
-				Expr::value(space),
-				Expr::value(worker.id),
-				Expr::value(1_i64),
-				Expr::value(Uuid::new_v4()),
-				Expr::value(Uuid::new_v4()),
-				Expr::value(0_i64),
-				Expr::value(Utc::now()),
-			])
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
+	// Both volumes fill the Space. The worker has already used its Layer.
+	let placed = place(&store, &mut tx, "acme", space, worker.id, &settings)
+		.await
+		.unwrap()
+		.unwrap();
+	let mut layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(placed.layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	layer.last_stint_id = Some(Uuid::new_v4());
+	TaskLayer::objects()
+		.save_with_executor(&mut *tx, &layer)
+		.await
+		.unwrap();
 
 	let mut policy = crate::config::ScratchOperatorPolicy::default();
 	policy.task_pods.capacity_wait_minutes = Some(1);
@@ -1720,6 +1726,9 @@ async fn storage_wait_holds_work_queue_and_started_work_keeps_layer_past_deadlin
 		"started work must never return to the Work Queue"
 	);
 
+	let retained = existing(&mut *tx, space, worker.id).await.unwrap();
+	assert_eq!(retained.layer_id, placed.layer_id);
+	assert_eq!(retained.fence, placed.fence);
 	waits::clear_storage(&mut tx, worker.id).await.unwrap();
 	assert!(
 		waits::storage_wait(&mut tx, worker.id)
