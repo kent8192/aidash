@@ -1,0 +1,770 @@
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use team::{
+	LoopChoice, Work,
+	deadlock::{WaitEdge, WaitGraph, WaitKind, WaitNode, affected_items, format_cycle},
+};
+
+fn ocr_doc() -> Topology {
+	let mut doc = flow(
+		&["feeder", "reader", "reviewer", "collector"],
+		&["feeder"],
+		&["collector"],
+		&[("reader", "reviewer")],
+		&[("feeder", "reader"), ("reader", "collector")],
+	);
+	doc.load_balancing = vec![LoadBalancing {
+		queue: "ocr".into(),
+		members: vec!["reader".into(), "reviewer".into()],
+		source: None,
+		scaling: None,
+		completion_criteria: "Verify OCR reading.".into(),
+		why: "Process each page independently.".into(),
+	}];
+	doc
+}
+
+fn cross_queue_loop_doc(rounds: u64, control: Option<LoopControl>) -> Topology {
+	let mut doc = flow(
+		&["feeder", "ocr", "trans", "rev", "done"],
+		&["feeder"],
+		&["done"],
+		&[],
+		&[
+			("feeder", "ocr"),
+			("ocr", "trans"),
+			("trans", "rev"),
+			("rev", "ocr"),
+			("rev", "done"),
+		],
+	);
+	doc.threads[3].back.push(BackPass {
+		pair: ["rev".into(), "ocr".into()],
+		rounds: Some(rounds),
+		control,
+	});
+	doc.load_balancing = vec![
+		LoadBalancing {
+			queue: "ocr_q".into(),
+			members: vec!["ocr".into()],
+			source: None,
+			scaling: None,
+			completion_criteria: "Read page.".into(),
+			why: "OCR stage.".into(),
+		},
+		LoadBalancing {
+			queue: "tr_q".into(),
+			members: vec!["trans".into(), "rev".into()],
+			source: None,
+			scaling: None,
+			completion_criteria: "Translate and review page.".into(),
+			why: "Translation stage.".into(),
+		},
+	];
+	doc
+}
+
+#[test]
+fn independent_items_isolate_ocr_asks_and_deliver_on_opposite_reply_order() {
+	let doc = ocr_doc();
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+	assert!(team::tools(&doc, "feeder").contains(&"queue_enqueue"));
+	assert!(team::tools(&doc, "reader").contains(&"ask"));
+	assert!(team::tools(&doc, "reader").contains(&"pass"));
+	assert!(!team::tools(&doc, "reader").contains(&"queue_enqueue"));
+	assert!(team::tools(&doc, "reviewer").contains(&"work_return"));
+
+	let mut parent = Work::default();
+	parent.handoff(&doc, "Two pages").unwrap();
+	assert!(parent.held_by("feeder"));
+	assert!(parent.release(&doc, "feeder").unwrap().is_empty());
+	assert!(!parent.held_by("feeder"));
+	assert!(parent.is_empty());
+
+	let entries = team::enqueue_entries(&doc, "feeder", "ocr");
+	assert_eq!(entries, BTreeSet::from(["reader".to_string()]));
+	let members: BTreeSet<String> = doc.load_balancing[0].members.iter().cloned().collect();
+
+	let mut item1 = Work::default();
+	let mut item2 = Work::default();
+	assert_eq!(
+		item1.start_item(&doc, &entries, "page 1").unwrap(),
+		[team::Notice {
+			recipient: Some("reader".into()),
+			messages: vec!["page 1".into()],
+		}]
+	);
+	assert_eq!(
+		item2.start_item(&doc, &entries, "page 2").unwrap(),
+		[team::Notice {
+			recipient: Some("reader".into()),
+			messages: vec!["page 2".into()],
+		}]
+	);
+
+	// Both items ask their own reviewer independently.
+	assert_eq!(
+		item1
+			.ask(&doc, "reader", "link-0", "reviewer", "check page 1")
+			.unwrap()[0]
+			.recipient
+			.as_deref(),
+		Some("reviewer")
+	);
+	assert_eq!(
+		item2
+			.ask(&doc, "reader", "link-0", "reviewer", "check page 2")
+			.unwrap()[0]
+			.recipient
+			.as_deref(),
+		Some("reviewer")
+	);
+	assert_eq!(item1.waiting_for("reader"), ["reviewer"]);
+	assert_eq!(item2.waiting_for("reader"), ["reviewer"]);
+	assert!(item1.held_by("reviewer"));
+	assert!(item2.held_by("reviewer"));
+
+	// Answer page 2 first (opposite order); page 1 stays waiting.
+	let wake2 = item2.answer(&doc, "reviewer", "page 2 ok").unwrap();
+	assert_eq!(
+		wake2,
+		[team::Notice {
+			recipient: Some("reader".into()),
+			messages: vec!["page 2 ok".into()],
+		}]
+	);
+	assert_eq!(item1.waiting_for("reader"), ["reviewer"]);
+	assert!(item2.waiting_for("reader").is_empty());
+	assert!(item2.held_by("reader"));
+
+	// Settle page 2 to collector via take_outside + absorb before page 1 answers.
+	let pass2 = item2.pass(&doc, "reader", "ocr 2", None, 32).unwrap();
+	assert_eq!(pass2.notices[0].recipient.as_deref(), Some("collector"));
+	assert!(item2.is_settled_for(&members));
+	let out2 = item2.take_outside(&members);
+	assert!(item2.is_empty());
+	let delivered2 = parent.absorb(&doc, out2);
+	assert_eq!(delivered2.len(), 1);
+	assert_eq!(delivered2[0].recipient.as_deref(), Some("collector"));
+	assert!(parent.held_by("collector"));
+	assert!(
+		parent.answer(&doc, "collector", "collected 2").unwrap()[0]
+			.recipient
+			.is_none()
+	);
+
+	// Now answer and settle page 1.
+	let wake1 = item1.answer(&doc, "reviewer", "page 1 ok").unwrap();
+	assert_eq!(wake1[0].recipient.as_deref(), Some("reader"));
+	item1.pass(&doc, "reader", "ocr 1", None, 32).unwrap();
+	assert!(item1.is_settled_for(&members));
+	let delivered1 = parent.absorb(&doc, item1.take_outside(&members));
+	assert_eq!(delivered1[0].recipient.as_deref(), Some("collector"));
+	assert!(
+		parent.answer(&doc, "collector", "collected 1").unwrap()[0]
+			.recipient
+			.is_none()
+	);
+	assert!(parent.is_empty());
+}
+
+#[test]
+fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
+	let mut doc = flow(
+		&["lead", "r1", "r2", "expert"],
+		&["lead"],
+		&["lead"],
+		&[("r1", "expert"), ("r2", "expert")],
+		&[("lead", "r1"), ("lead", "r2")],
+	);
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+
+	let mut work = Work::default();
+	work.handoff(&doc, "start").unwrap();
+	work.pass(&doc, "lead", "branch", None, 32).unwrap();
+
+	// Blank and duplicate request_ids are refused.
+	assert!(
+		work.ask_request(&doc, "r1", "link-0", "expert", "q1", "  ")
+			.is_err()
+	);
+	work.ask_request(&doc, "r1", "link-0", "expert", "q1", "req-1")
+		.unwrap();
+	assert!(
+		work.ask_request(&doc, "r2", "link-1", "expert", "q2", "req-1")
+			.is_err()
+	);
+	work.ask_request(&doc, "r2", "link-1", "expert", "q2", "req-2")
+		.unwrap();
+
+	assert_eq!(work.held_requests("expert").len(), 2);
+	assert_eq!(
+		work.return_links_for_request("expert", "req-2"),
+		BTreeMap::from([("link-1".to_string(), BTreeSet::from(["r2".to_string()]))])
+	);
+
+	// Implicit reply without request_id must be rejected when multiple requests are open.
+	assert!(work.answer(&doc, "expert", "implicit").is_err());
+
+	// Opposite reply order: answer req-2 first, waking only r2.
+	let reply2 = work
+		.answer_request(&doc, "expert", "req-2", "ans-2")
+		.unwrap();
+	assert_eq!(
+		reply2,
+		[team::Notice {
+			recipient: Some("r2".into()),
+			messages: vec!["ans-2".into()],
+		}]
+	);
+	assert_eq!(work.waiting_for("r1"), ["expert"]);
+	assert!(work.waiting_for("r2").is_empty());
+	assert!(work.answer_request(&doc, "expert", "req-2", "dup").is_err());
+
+	// Only req-1 remains; explicit or unambiguous answer wakes r1.
+	let reply1 = work
+		.answer_request(&doc, "expert", "req-1", "ans-1")
+		.unwrap();
+	assert_eq!(
+		reply1,
+		[team::Notice {
+			recipient: Some("r1".into()),
+			messages: vec!["ans-1".into()],
+		}]
+	);
+	assert!(work.waiting_for("r1").is_empty());
+
+	// Also confirm queue exit asking an outside expert validates cleanly.
+	doc = flow(
+		&["feeder", "exit", "expert", "collector"],
+		&["feeder"],
+		&["collector"],
+		&[("exit", "expert")],
+		&[("feeder", "exit"), ("exit", "collector")],
+	);
+	doc.load_balancing = vec![LoadBalancing {
+		queue: "q".into(),
+		members: vec!["exit".into()],
+		source: None,
+		scaling: None,
+		completion_criteria: "Done.".into(),
+		why: "Single exit asks outside expert.".into(),
+	}];
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+}
+
+#[test]
+fn multi_entry_fan_out_and_internal_join_isolate_across_items() {
+	let mut doc = flow(
+		&["feeder", "left", "right", "merger", "collector"],
+		&["feeder"],
+		&["collector"],
+		&[],
+		&[
+			("feeder", "left"),
+			("feeder", "right"),
+			("left", "merger"),
+			("right", "merger"),
+			("merger", "collector"),
+		],
+	);
+	doc.load_balancing = vec![LoadBalancing {
+		queue: "dual".into(),
+		members: vec!["left".into(), "right".into(), "merger".into()],
+		source: None,
+		scaling: None,
+		completion_criteria: "Merge both branches.".into(),
+		why: "Parallel item branches.".into(),
+	}];
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+
+	let entries = team::enqueue_entries(&doc, "feeder", "dual");
+	assert_eq!(
+		entries,
+		BTreeSet::from(["left".to_string(), "right".to_string()])
+	);
+	let members: BTreeSet<String> = doc.load_balancing[0].members.iter().cloned().collect();
+
+	let mut item1 = Work::default();
+	let mut item2 = Work::default();
+	let wake1 = item1.start_item(&doc, &entries, "item-1").unwrap();
+	let wake2 = item2.start_item(&doc, &entries, "item-2").unwrap();
+	assert_eq!(wake1.len(), 2);
+	assert_eq!(wake2.len(), 2);
+
+	// Left branch of item 1 and right branch of item 2 advance; neither join may fire yet.
+	let step1 = item1.pass(&doc, "left", "l1", None, 32).unwrap();
+	assert!(step1.notices.is_empty());
+	assert_eq!(item1.join_waiting_for(&doc, "merger"), ["right"]);
+
+	let step2 = item2.pass(&doc, "right", "r2", None, 32).unwrap();
+	assert!(step2.notices.is_empty());
+	assert_eq!(item2.join_waiting_for(&doc, "merger"), ["left"]);
+
+	// Completing right branch of item 1 wakes merger in item 1 only.
+	let joined1 = item1.pass(&doc, "right", "r1", None, 32).unwrap();
+	assert_eq!(joined1.notices.len(), 1);
+	assert_eq!(joined1.notices[0].recipient.as_deref(), Some("merger"));
+	assert_eq!(joined1.notices[0].messages, vec!["l1", "r1"]);
+	assert!(item2.join_waiting_for(&doc, "merger") == ["left"]);
+
+	item1.pass(&doc, "merger", "merged-1", None, 32).unwrap();
+	assert!(item1.is_settled_for(&members));
+	assert!(!item2.is_settled_for(&members));
+}
+
+#[test]
+fn release_for_final_enqueue_wakes_blocked_join() {
+	let mut doc = flow(
+		&["feeder", "branch", "worker", "collector"],
+		&["feeder", "branch"],
+		&["collector"],
+		&[],
+		&[
+			("feeder", "worker"),
+			("worker", "collector"),
+			("branch", "collector"),
+		],
+	);
+	doc.load_balancing = vec![LoadBalancing {
+		queue: "work".into(),
+		members: vec!["worker".into()],
+		source: None,
+		scaling: None,
+		completion_criteria: "Finish.".into(),
+		why: "Queue feeds collector.".into(),
+	}];
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+
+	let mut parent = Work::default();
+	parent.handoff(&doc, "start").unwrap();
+	// branch passes to collector, which waits because feeder still holds an ordinary piece.
+	let pass = parent.pass(&doc, "branch", "side ready", None, 32).unwrap();
+	assert!(pass.notices.is_empty());
+	assert_eq!(parent.join_waiting_for(&doc, "collector"), ["feeder"]);
+
+	// Final enqueue releases feeder's ordinary piece and wakes collector.
+	let notices = parent.release(&doc, "feeder").unwrap();
+	assert_eq!(
+		notices,
+		[team::Notice {
+			recipient: Some("collector".into()),
+			messages: vec!["side ready".into()],
+		}]
+	);
+}
+
+#[test]
+fn rounds_carry_across_queue_boundaries_and_enforce_finite_limit() {
+	let doc = cross_queue_loop_doc(2, Some(LoopControl::BreakContinue));
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+
+	// Nested enqueues from inside either queue are refused.
+	assert!(team::can_enqueue(&doc, "feeder", "ocr_q"));
+	assert!(!team::can_enqueue(&doc, "ocr", "tr_q"));
+	assert!(!team::can_enqueue(&doc, "rev", "ocr_q"));
+	assert!(!team::tools(&doc, "ocr").contains(&"queue_enqueue"));
+	assert!(!team::tools(&doc, "rev").contains(&"queue_enqueue"));
+
+	let ocr_members: BTreeSet<String> = doc.load_balancing[0].members.iter().cloned().collect();
+	let tr_members: BTreeSet<String> = doc.load_balancing[1].members.iter().cloned().collect();
+	let ocr_entries = BTreeSet::from(["ocr".to_string()]);
+	let tr_entries = BTreeSet::from(["trans".to_string()]);
+
+	let mut parent = Work::default();
+	parent.handoff(&doc, "page").unwrap();
+	parent.pass(&doc, "feeder", "to ocr", None, 32).unwrap();
+
+	for round in 0..2 {
+		let ocr_item_id = format!("ocr-{round}");
+		parent.bind_queue("ocr", &ocr_item_id).unwrap();
+		let ocr_rounds = parent.bound_rounds(&ocr_item_id);
+
+		let mut ocr_item = Work::default();
+		ocr_item
+			.start_item_with_rounds(&doc, &ocr_entries, "read", ocr_rounds)
+			.unwrap();
+		ocr_item.pass(&doc, "ocr", "draft", None, 32).unwrap();
+		let to_tr = parent.settle_outside(&doc, &ocr_item_id, ocr_item.take_outside(&ocr_members));
+		assert_eq!(to_tr[0].recipient.as_deref(), Some("trans"));
+
+		let tr_item_id = format!("tr-{round}");
+		parent.bind_queue("trans", &tr_item_id).unwrap();
+		let tr_rounds = parent.bound_rounds(&tr_item_id);
+
+		let mut tr_item = Work::default();
+		tr_item
+			.start_item_with_rounds(&doc, &tr_entries, "translate", tr_rounds)
+			.unwrap();
+		tr_item.pass(&doc, "trans", "check", None, 32).unwrap();
+		tr_item
+			.pass(&doc, "rev", "re-read", Some(LoopChoice::Continue), 32)
+			.unwrap();
+		let back_to_ocr =
+			parent.settle_outside(&doc, &tr_item_id, tr_item.take_outside(&tr_members));
+		assert_eq!(back_to_ocr[0].recipient.as_deref(), Some("ocr"));
+	}
+
+	// Third visit arrives at tr_q with 2 rounds already consumed: continue is refused!
+	parent.bind_queue("ocr", "ocr-2").unwrap();
+	let mut ocr_item = Work::default();
+	ocr_item
+		.start_item_with_rounds(
+			&doc,
+			&ocr_entries,
+			"read final",
+			parent.bound_rounds("ocr-2"),
+		)
+		.unwrap();
+	ocr_item.pass(&doc, "ocr", "draft final", None, 32).unwrap();
+	parent.settle_outside(&doc, "ocr-2", ocr_item.take_outside(&ocr_members));
+
+	parent.bind_queue("trans", "tr-2").unwrap();
+	let mut tr_item = Work::default();
+	tr_item
+		.start_item_with_rounds(
+			&doc,
+			&tr_entries,
+			"translate final",
+			parent.bound_rounds("tr-2"),
+		)
+		.unwrap();
+	tr_item
+		.pass(&doc, "trans", "check final", None, 32)
+		.unwrap();
+	let err = tr_item
+		.pass(&doc, "rev", "too many", Some(LoopChoice::Continue), 32)
+		.unwrap_err();
+	assert!(err.contains("rounds are used up"), "{err}");
+
+	tr_item
+		.pass(&doc, "rev", "accepted", Some(LoopChoice::Break), 32)
+		.unwrap();
+	let final_notice = parent.settle_outside(&doc, "tr-2", tr_item.take_outside(&tr_members));
+	assert_eq!(final_notice[0].recipient.as_deref(), Some("done"));
+	assert!(
+		parent.answer(&doc, "done", "shipped").unwrap()[0]
+			.recipient
+			.is_none()
+	);
+	assert!(parent.is_empty());
+}
+
+#[test]
+fn settle_bound_to_and_held_rounds_preserve_asker_and_lap_counts() {
+	let mut doc = flow(
+		&["boss", "lead", "worker", "finish"],
+		&["boss"],
+		&["boss", "finish"],
+		&[("boss", "lead")],
+		&[("lead", "worker"), ("worker", "lead"), ("worker", "finish")],
+	);
+	doc.threads[2].back.push(BackPass {
+		pair: ["worker".into(), "lead".into()],
+		rounds: Some(1),
+		control: None,
+	});
+	doc.load_balancing = vec![LoadBalancing {
+		queue: "q".into(),
+		members: vec!["worker".into()],
+		source: None,
+		scaling: None,
+		completion_criteria: "Work.".into(),
+		why: "Queue.".into(),
+	}];
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+
+	let mut parent = Work::default();
+	parent.handoff(&doc, "goal").unwrap();
+	parent
+		.ask(&doc, "boss", "link-0", "lead", "handle")
+		.unwrap();
+	parent.pass(&doc, "lead", "item-1", None, 32).unwrap();
+	parent
+		.bind_queue_entries(&BTreeSet::from(["worker".to_string()]), "item-1")
+		.unwrap();
+
+	let mut item_work = Work::default();
+	item_work
+		.start_item_with_rounds(
+			&doc,
+			&BTreeSet::from(["worker".to_string()]),
+			"item-1",
+			parent.bound_rounds("item-1"),
+		)
+		.unwrap();
+	let settled = parent.settle_bound_to(
+		&doc,
+		"item-1",
+		&BTreeSet::from(["finish".to_string()]),
+		item_work.item_rounds(),
+		"done",
+	);
+	assert_eq!(settled[0].recipient.as_deref(), Some("finish"));
+	let back = parent.answer(&doc, "finish", "ok").unwrap();
+	assert_eq!(back[0].recipient.as_deref(), Some("boss"));
+	assert!(
+		parent.answer(&doc, "boss", "complete").unwrap()[0]
+			.recipient
+			.is_none()
+	);
+}
+
+#[test]
+fn validation_rejects_incoming_asks_unusable_entries_and_bad_replacements() {
+	// Outside ask into a queue entry must be rejected even though target is an entry.
+	let mut doc = ocr_doc();
+	doc.threads.push(Thread {
+		id: "outside-ask".into(),
+		participants: vec!["feeder".into(), "reader".into()],
+		writers: vec!["feeder".into(), "reader".into()],
+		ask: vec![["feeder".into(), "reader".into()]],
+		pass: vec![],
+		back: vec![],
+		wake: None,
+		why: "Bad incoming ask.".into(),
+	});
+	let errs = validate(&doc, &ALL_PARTICIPANTS);
+	has(
+		&errs,
+		Rule::WorkQueues,
+		"queue_incoming_ask",
+		"/threads/3/ask/0",
+	);
+	assert!(errs.iter().any(|e| {
+		e.code == "queue_incoming_ask"
+			&& e.message.contains("feeder")
+			&& e.message.contains("reader")
+			&& e.message.contains("queue_enqueue")
+	}));
+
+	// Source queue without a Topology Entry Point among its queue entries is rejected.
+	let mut source_doc = ocr_doc();
+	source_doc.load_balancing[0].source = Some(QueueSource::Items {
+		items: vec![QueueItemInput::Shorthand("p1".into())],
+	});
+	let errs = validate(&source_doc, &ALL_PARTICIPANTS);
+	has(
+		&errs,
+		Rule::WorkQueues,
+		"queue_source_no_entry",
+		"/load_balancing/0/source",
+	);
+
+	// Adding reader as a Topology Entry Point makes source usable.
+	source_doc.entry_points.push("reader".into());
+	assert!(validate(&source_doc, &ALL_PARTICIPANTS).is_empty());
+	assert_eq!(
+		team::source_entries(&source_doc, "ocr"),
+		BTreeSet::from(["reader".to_string()])
+	);
+
+	// Listing a non-entry member in entry_points is rejected.
+	source_doc.entry_points.push("reviewer".into());
+	let errs = validate(&source_doc, &ALL_PARTICIPANTS);
+	has(
+		&errs,
+		Rule::WorkQueues,
+		"queue_boundary_entry",
+		"/entry_points/2",
+	);
+
+	// start_item rejects empty, unknown, or Person entries.
+	let mut item_work = Work::default();
+	assert!(item_work.start_item(&doc, &BTreeSet::new(), "x").is_err());
+	assert!(
+		item_work
+			.start_item(&doc, &BTreeSet::from(["ghost".to_string()]), "x")
+			.is_err()
+	);
+	let mut person_doc = ocr_doc();
+	person_doc.participants.push(Participant::Person {
+		person: "alice".into(),
+		id: "human".into(),
+		why: "Approver.".into(),
+		model: None,
+	});
+	assert!(
+		item_work
+			.start_item(&person_doc, &BTreeSet::from(["human".to_string()]), "x")
+			.is_err()
+	);
+
+	// check_queue_replacement preserves valid pending items and rejects stranding edits.
+	let valid_doc = ocr_doc();
+	let pending = vec![BTreeSet::from(["reader".to_string()])];
+	assert!(team::check_queue_replacement(&valid_doc, "ocr", &pending).is_ok());
+
+	let mut removed_queue = valid_doc.clone();
+	removed_queue.load_balancing.clear();
+	assert!(team::check_queue_replacement(&removed_queue, "ocr", &pending).is_err());
+
+	let stranded = vec![BTreeSet::from(["reviewer".to_string()])];
+	assert!(team::check_queue_replacement(&valid_doc, "ocr", &stranded).is_err());
+}
+
+#[test]
+fn runtime_and_cross_boundary_deadlock_detection_catches_cycles_without_false_positives() {
+	// Single-Work ask + join deadlock detection.
+	let doc = flow(
+		&["a", "b", "j"],
+		&["a", "b"],
+		&["j"],
+		&[("a", "j")],
+		&[("a", "j"), ("b", "j")],
+	);
+	// Static validation also rejects ask_join_stall.
+	has(
+		&validate(&doc, &ALL_PARTICIPANTS),
+		Rule::Carriers,
+		"ask_join_stall",
+		"/threads/0/ask/0",
+	);
+
+	let mut work = Work::default();
+	work.handoff(&doc, "start").unwrap();
+	// b delivers to join j, which blocks waiting on a.
+	assert!(
+		work.pass(&doc, "b", "b-ready", None, 32)
+			.unwrap()
+			.notices
+			.is_empty()
+	);
+	// a asking j would deadlock because j waits on a!
+	assert_eq!(
+		work.ask(&doc, "a", "link-0", "j", "help").unwrap_err(),
+		team::CIRCULAR_WAIT
+	);
+	assert!(work.wait_cycle_with(&doc).is_none());
+
+	// Cross-boundary WaitGraph deadlock detection across item, request, parent join, and tasks.
+	let mut cross_doc = flow(
+		&["feeder", "side", "reader", "collector"],
+		&["feeder"],
+		&["collector"],
+		&[("reader", "collector")],
+		&[
+			("feeder", "side"),
+			("feeder", "reader"),
+			("side", "collector"),
+			("reader", "collector"),
+		],
+	);
+	cross_doc.load_balancing = vec![LoadBalancing {
+		queue: "ocr".into(),
+		members: vec!["reader".into()],
+		source: None,
+		scaling: None,
+		completion_criteria: "Read.".into(),
+		why: "Queue.".into(),
+	}];
+	// Validation catches the cross-boundary ask_join_stall too!
+	has(
+		&validate(&cross_doc, &ALL_PARTICIPANTS),
+		Rule::Carriers,
+		"ask_join_stall",
+		"/threads/0/ask/0",
+	);
+
+	let mut parent = Work::default();
+	parent.handoff(&cross_doc, "go").unwrap();
+	parent.pass(&cross_doc, "feeder", "go", None, 32).unwrap();
+	parent
+		.pass(&cross_doc, "side", "side done", None, 32)
+		.unwrap();
+	parent.bind_queue("reader", "p1").unwrap();
+
+	let mut p1 = Work::default();
+	p1.start_item(
+		&cross_doc,
+		&BTreeSet::from(["reader".to_string()]),
+		"page 1",
+	)
+	.unwrap();
+	p1.ask_request(&cross_doc, "reader", "link-0", "collector", "help", "req-1")
+		.unwrap();
+
+	// Second item p2 is unaffected (still running cleanly without cycle).
+	let mut p2 = Work::default();
+	p2.start_item(
+		&cross_doc,
+		&BTreeSet::from(["reader".to_string()]),
+		"page 2",
+	)
+	.unwrap();
+
+	let members = BTreeSet::from(["reader".to_string()]);
+	let mut graph = WaitGraph::default();
+	graph.add_team_work(&cross_doc, &parent);
+	graph.add_item_work(&cross_doc, "ocr", "p1", &members, &p1);
+	graph.add_item_work(&cross_doc, "ocr", "p2", &members, &p2);
+
+	let cycles = graph.find_cycles();
+	assert_eq!(cycles.len(), 1, "{cycles:?}");
+	let affected = affected_items(&cycles);
+	assert_eq!(affected, BTreeSet::from([("ocr".into(), "p1".into())]));
+	let summary = format_cycle(&cycles[0]);
+	assert!(summary.contains("ocr/p1"), "{summary}");
+	assert!(summary.contains("request req-1"), "{summary}");
+	assert!(summary.contains("participant collector"), "{summary}");
+
+	// Task dependency cycle & would_close_cycle check.
+	let mut task_graph = WaitGraph::default();
+	task_graph.add_task_dependency("task-a", "task-b");
+	assert!(task_graph.find_cycles().is_empty());
+	let closing = WaitEdge {
+		waiter: WaitNode::Task {
+			task_id: "task-b".into(),
+		},
+		blocker: WaitNode::Task {
+			task_id: "task-a".into(),
+		},
+		kind: WaitKind::TaskDependency,
+		detail: "task-b depends on task-a".into(),
+	};
+	let cycle = task_graph.would_close_cycle(closing).unwrap();
+	assert_eq!(cycle.len(), 2);
+	assert!(format_cycle(&cycle).contains("task task-b"));
+}
+
+#[test]
+fn absorb_resets_already_woken_pieces_and_drop_bound_cleans_up() {
+	let doc = ocr_doc();
+	let members: BTreeSet<String> = doc.load_balancing[0].members.iter().cloned().collect();
+	let mut item = Work::default();
+	item.start_item(&doc, &BTreeSet::from(["reader".to_string()]), "page")
+		.unwrap();
+	// Pass wakes collector inside item (taking message on piece), then take_outside drains it.
+	let pass = item.pass(&doc, "reader", "result", None, 32).unwrap();
+	assert_eq!(pass.notices[0].recipient.as_deref(), Some("collector"));
+	let outside = item.take_outside(&members);
+
+	let mut parent = Work::default();
+	parent.handoff(&doc, "go").unwrap();
+	parent.pass(&doc, "feeder", "go", None, 32).unwrap();
+	parent.bind_queue("reader", "item-1").unwrap();
+	parent.drop_bound("reader", "item-1");
+	assert!(!parent.holds_item("reader", "item-1"));
+
+	let notices = parent.absorb(&doc, outside);
+	assert_eq!(notices.len(), 1);
+	assert_eq!(notices[0].recipient.as_deref(), Some("collector"));
+	assert!(!notices[0].messages.is_empty());
+
+	// held_rounds returns max rounds across ready ordinary pieces.
+	let loop_doc = cross_queue_loop_doc(2, None);
+	let mut round_work = Work::default();
+	round_work.handoff(&loop_doc, "start").unwrap();
+	round_work
+		.pass(&loop_doc, "feeder", "to ocr", None, 32)
+		.unwrap();
+	round_work
+		.pass(&loop_doc, "ocr", "to trans", None, 32)
+		.unwrap();
+	round_work
+		.pass(&loop_doc, "trans", "to rev", None, 32)
+		.unwrap();
+	round_work.pass(&loop_doc, "rev", "back", None, 32).unwrap();
+	let rounds: BTreeMap<String, u64> = round_work.held_rounds("ocr");
+	assert_eq!(rounds.values().copied().sum::<u64>(), 1);
+}

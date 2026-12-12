@@ -2,6 +2,7 @@ mod back_passes;
 mod joins;
 mod limits;
 mod simulator;
+mod work_queue_items;
 mod work_queues;
 
 use super::*;

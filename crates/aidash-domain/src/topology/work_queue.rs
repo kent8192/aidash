@@ -5,7 +5,7 @@ use super::{QueueItemInput, QueueItemSpec};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Default initial concurrency for slow-start dynamic scaling.
 pub const DEFAULT_INITIAL_CONCURRENCY: u32 = 4;
@@ -449,8 +449,12 @@ impl QueueItemStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct QueueItemRecord {
-	/// The selected Participant owns every attempt, including later dispatch batches.
+	/// The first entry also identifies the receiver of an older single-entry item.
 	pub entry: String,
+	#[serde(default)]
+	pub entries: BTreeSet<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wave_name: Option<String>,
 	pub item_id: String,
 	pub wave: String,
 	pub spec: QueueItemSpec,
@@ -472,8 +476,51 @@ pub struct QueueItemRecord {
 	pub acp: Option<AcpItemMetadata>,
 }
 
+/// A Participant in the selected item, with no message contents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QueueParticipant {
+	pub id: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub task_id: Option<uuid::Uuid>,
+	pub status: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wait_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QueueEvent {
+	pub seq: u64,
+	pub operation: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub from: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub to: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub thread: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub round: Option<u64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub request_id: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ManifestEntry {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wave_name: Option<String>,
+	#[serde(default)]
+	pub attempts: u32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wait_reason: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub revision: Option<i64>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub participants: Vec<QueueParticipant>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub history: Vec<QueueEvent>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub topology: Option<serde_json::Value>,
 	pub item_id: String,
 	pub wave: String,
 	pub status: QueueItemStatus,
@@ -507,6 +554,8 @@ pub struct AggregatedManifest {
 /// Live summary exposed to Graph View / Card Topology API.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkQueueSummary {
+	#[serde(default)]
+	pub capacity_waiting: bool,
 	pub queue: String,
 	pub current_wave: Option<String>,
 	pub total: usize,
@@ -568,20 +617,28 @@ impl WorkQueueState {
 		wave_name: Option<String>,
 		specs: Vec<QueueItemSpec>,
 	) -> Result<(String, Vec<String>), String> {
+		self.enqueue_entries(BTreeSet::from([entry.to_owned()]), wave_name, specs)
+	}
+
+	/// Validate the entire submission before changing the queue. A rejected
+	/// final submission must leave the Feeder free to correct and resubmit it.
+	pub fn enqueue_entries(
+		&mut self,
+		entries: BTreeSet<String>,
+		wave_name: Option<String>,
+		specs: Vec<QueueItemSpec>,
+	) -> Result<(String, Vec<String>), String> {
 		if self.stopped {
 			return Err("This Work Queue has been stopped.".into());
 		}
 		if specs.is_empty() {
 			return Err("Provide at least one item to enqueue.".into());
 		}
-		if self.wave_counter == 0 {
-			self.scaler.start_within(specs.len());
-		}
-		self.wave_counter = self.wave_counter.saturating_add(1);
-		let wave = wave_name
-			.filter(|w| !w.trim().is_empty())
-			.unwrap_or_else(|| format!("wave-{}", self.wave_counter));
+		let entry = entries.first().ok_or("Provide at least one queue entry.")?;
+		let wave = uuid::Uuid::new_v4().to_string();
+		let wave_name = wave_name.filter(|w| !w.trim().is_empty());
 		let mut added = Vec::with_capacity(specs.len());
+		let mut batch = BTreeMap::new();
 		for spec in specs {
 			if spec.instruction.trim().is_empty() {
 				return Err(format!(
@@ -591,19 +648,21 @@ impl WorkQueueState {
 			}
 			let output_dir = item_output_dir(&self.queue, &spec.item_id)
 				.map_err(|e| format!("{e} ({:?})", spec.item_id))?;
-			if self.items.contains_key(&spec.item_id) {
+			if self.items.contains_key(&spec.item_id) || batch.contains_key(&spec.item_id) {
 				return Err(format!(
 					"Duplicate item_id {:?} in Work Queue {:?}.",
 					spec.item_id, self.queue
 				));
 			}
 			added.push(spec.item_id.clone());
-			self.items.insert(
+			batch.insert(
 				spec.item_id.clone(),
 				QueueItemRecord {
-					entry: entry.into(),
+					entry: entry.clone(),
+					entries: entries.clone(),
 					item_id: spec.item_id.clone(),
 					wave: wave.clone(),
+					wave_name: wave_name.clone(),
 					spec,
 					output_dir,
 					status: QueueItemStatus::Pending,
@@ -616,6 +675,11 @@ impl WorkQueueState {
 				},
 			);
 		}
+		if self.wave_counter == 0 {
+			self.scaler.start_within(batch.len());
+		}
+		self.wave_counter = self.wave_counter.saturating_add(1);
+		self.items.extend(batch);
 		self.current_wave = Some(wave.clone());
 		Ok((wave, added))
 	}
@@ -938,6 +1002,7 @@ impl WorkQueueState {
 			items.push(item.to_manifest_entry());
 		}
 		WorkQueueSummary {
+			capacity_waiting: false,
 			queue: self.queue.clone(),
 			current_wave: self.current_wave.clone(),
 			total: self.items.len(),
@@ -961,6 +1026,13 @@ impl WorkQueueState {
 impl QueueItemRecord {
 	pub fn to_manifest_entry(&self) -> ManifestEntry {
 		ManifestEntry {
+			wave_name: self.wave_name.clone(),
+			attempts: self.attempts,
+			wait_reason: None,
+			revision: None,
+			participants: Vec::new(),
+			history: Vec::new(),
+			topology: None,
 			item_id: self.item_id.clone(),
 			wave: self.wave.clone(),
 			status: self.status,
@@ -1267,6 +1339,44 @@ mod tests {
 	}
 
 	#[test]
+	fn identical_wave_names_do_not_merge_submissions_after_restore() {
+		let mut q = WorkQueueState::new("ocr", None);
+		let entries = BTreeSet::from(["left".to_string(), "right".to_string()]);
+		let name = Some("proof".to_string());
+		let (first, _) = q
+			.enqueue_entries(entries.clone(), name.clone(), vec![spec("p1")])
+			.unwrap();
+		let (second, _) = q
+			.enqueue_entries(entries.clone(), name, vec![spec("p2")])
+			.unwrap();
+		let mut restored: WorkQueueState =
+			serde_json::from_value(serde_json::to_value(q).unwrap()).unwrap();
+		restored.next_dispatch_batch(admit(t(0)));
+		restored.record_success("p2", Some("second page".into()), None);
+		assert!(restored.wave_complete(&second));
+		assert!(!restored.wave_complete(&first));
+		assert_eq!(restored.items["p2"].entries, entries);
+		let result = restored.manifest(&second);
+		assert_eq!(result.total, 1);
+		assert_eq!(result.items[0].item_id, "p2");
+		assert_eq!(result.items[0].wave_name.as_deref(), Some("proof"));
+	}
+
+	#[test]
+	fn duplicate_in_batch_does_not_consume_the_first_submission() {
+		let mut q = WorkQueueState::new("ocr", None);
+		assert!(
+			q.enqueue_wave("reader", None, vec![spec("p1"), spec("p1")])
+				.is_err()
+		);
+		assert_eq!(q.summary().total, 0);
+		assert!(q.current_wave.is_none());
+		q.enqueue_wave("reader", None, vec![spec("p1"), spec("p2")])
+			.unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))).len(), 2);
+	}
+
+	#[test]
 	fn multi_wave_best_effort_and_fold_conflict_preserve_siblings() {
 		let mut q = WorkQueueState::new("issue-deep-dive", None);
 		let (w1, _) = q
@@ -1276,7 +1386,10 @@ mod tests {
 				vec![spec("issue-1"), spec("issue-2"), spec("issue-3")],
 			)
 			.unwrap();
-		assert_eq!(w1, "wave-1");
+		assert_eq!(
+			q.items.values().next().unwrap().wave_name.as_deref(),
+			Some("wave-1")
+		);
 		let batch = q.next_dispatch_batch(admit(t(0)));
 		assert_eq!(batch, vec!["issue-1", "issue-2", "issue-3"]);
 		q.record_success("issue-1", Some("ok".into()), None);
@@ -1284,8 +1397,8 @@ mod tests {
 		let batch2 = q.next_dispatch_batch(admit(t(0)));
 		assert!(batch2.is_empty());
 		q.record_fold_conflict("issue-3", "shared path collision".into());
-		assert!(q.wave_complete("wave-1"));
-		let manifest = q.manifest("wave-1");
+		assert!(q.wave_complete(&w1));
+		let manifest = q.manifest(&w1);
 		assert_eq!(manifest.completed, 1);
 		assert_eq!(manifest.failed, 1);
 		assert_eq!(manifest.fold_conflicts, 1);
@@ -1295,8 +1408,8 @@ mod tests {
 		let (w2, _) = q
 			.enqueue_wave("worker", Some("wave-2".into()), vec![spec("sku-deep-dive")])
 			.unwrap();
-		assert_eq!(w2, "wave-2");
-		assert!(!q.wave_complete("wave-2"));
+		assert_ne!(w1, w2);
+		assert!(!q.wave_complete(&w2));
 	}
 
 	#[test]
@@ -1312,7 +1425,7 @@ mod tests {
 		}
 		assert!(q.circuit_breaker.tripped);
 		assert_eq!(q.runnable_count(), 0);
-		assert_eq!(q.manifest("wave-1").cancelled, 3);
+		assert_eq!(q.manifest(q.current_wave.as_ref().unwrap()).cancelled, 3);
 	}
 
 	#[test]
@@ -1362,7 +1475,7 @@ mod tests {
 		let running = q.close("User stopped flow");
 		assert_eq!(running.len(), 2);
 		assert!(running.contains(&t1) && running.contains(&t2));
-		assert_eq!(q.manifest("wave-1").cancelled, 3);
+		assert_eq!(q.manifest(q.current_wave.as_ref().unwrap()).cancelled, 3);
 		// A closed queue dispatches and accepts nothing more.
 		assert!(q.next_dispatch_batch(admit(t(0))).is_empty());
 		assert_eq!(q.runnable_count(), 0);
@@ -1388,7 +1501,7 @@ mod tests {
 		q.close("User stopped flow");
 		q.record_success("a", Some("late".into()), None);
 		q.record_transient_failure("b", "late".into());
-		assert_eq!(q.manifest("wave-1").cancelled, 2);
+		assert_eq!(q.manifest(q.current_wave.as_ref().unwrap()).cancelled, 2);
 		assert_eq!(q.circuit_breaker.successes, 0);
 		assert_eq!(q.runnable_count(), 0);
 	}
