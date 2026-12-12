@@ -233,3 +233,78 @@ async fn competing_spaces_share_pool_slots_and_charge_each_increment_once(
 		assert_eq!(call["target_bytes"], 3_u64 << 30);
 	}
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn adaptive_layer_storage_fields_roundtrip_through_the_orm(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (store, _root) = setup(&db).await;
+	let (_, _, placed) = start(&db, &store, "acme", &Runner::default()).await;
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let adaptive_id = placed.layer_id;
+	let mut layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(adaptive_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	let key = "[\"card\",\"subnode\",\"queue\",\"worker\"]".to_owned();
+	let pool_name = "nvme-pool-a".to_owned();
+	let state_json = json!({"generation": 1, "held": false, "peak": 536_870_912_i64});
+	let history_json = json!({"samples": 3, "peak_bytes": 536_870_912_i64});
+
+	layer.restore_bytes = Some(3_221_225_472);
+	layer.storage_state = Some(reinhardt::db::orm::Json(state_json.clone()));
+	layer.storage_pool = Some(pool_name.clone());
+	layer.pending_bytes = Some(1_073_741_824);
+	layer.storage_history = Some(reinhardt::db::orm::Json(history_json.clone()));
+	layer.history_key = Some(key.clone());
+	TaskLayer::objects()
+		.save_with_executor(&mut *tx, &layer)
+		.await
+		.unwrap();
+	let by_key = TaskLayer::objects()
+		.filter(TaskLayer::field_history_key().eq(Some(key.clone())))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(by_key.len(), 1);
+	assert_eq!(by_key[0].id, adaptive_id);
+	assert_eq!(by_key[0].storage_ceiling_bytes, Some(21_474_836_480));
+	assert_eq!(by_key[0].restore_bytes, Some(3_221_225_472));
+	assert_eq!(
+		by_key[0].storage_state.as_ref().map(|j| &j.0),
+		Some(&state_json)
+	);
+	assert_eq!(by_key[0].storage_pool.as_deref(), Some(pool_name.as_str()));
+	assert_eq!(by_key[0].pending_bytes, Some(1_073_741_824));
+	assert_eq!(
+		by_key[0].storage_history.as_ref().map(|j| &j.0),
+		Some(&history_json)
+	);
+	assert_eq!(by_key[0].history_key.as_deref(), Some(key.as_str()));
+
+	let mut settled = TaskLayer::objects()
+		.filter(TaskLayer::field_storage_pool().eq(Some(pool_name.clone())))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	settled.pending_bytes = None;
+	TaskLayer::objects()
+		.save_with_executor(&mut *tx, &settled)
+		.await
+		.unwrap();
+	let reloaded = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(adaptive_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(reloaded[0].pending_bytes, None);
+	tx.rollback().await.unwrap();
+}

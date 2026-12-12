@@ -11492,10 +11492,10 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 /// `TaskLayer` ORM model state, and reverses cleanly.
 #[rstest]
 #[tokio::test]
-async fn task_layer_storage_migration_preserves_rows_adds_indexes_and_roundtrips_orm(
+async fn task_layer_storage_migration_preserves_rows_and_roundtrips_columns_and_indexes(
 	#[future] fresh_database: MigrationFixture,
 ) {
-	use aidash_server::apps::execution::models::TaskLayer;
+	const TABLE: &str = "execution_task_layers";
 	use reinhardt::db::migrations::ProjectState;
 
 	// Arrange: migrate just before 0294_task_layer_storage and seed an
@@ -11594,23 +11594,15 @@ async fn task_layer_storage_migration_preserves_rows_adds_indexes_and_roundtrips
 			.collect::<BTreeMap<_, _>>()
 	};
 	assert_eq!(
-		columns(
-			logical
-				.find_model_by_table(TaskLayer::table_name())
-				.unwrap()
-		),
-		columns(
-			registered
-				.find_model_by_table(TaskLayer::table_name())
-				.unwrap()
-		),
+		columns(logical.find_model_by_table(TABLE).unwrap()),
+		columns(registered.find_model_by_table(TABLE).unwrap()),
 		"generated logical migration state must match the registered TaskLayer schema"
 	);
 	let index_query = Query::select()
 		.column("indexdef")
 		.from(("pg_catalog", "pg_indexes"))
 		.and_where(Expr::col("schemaname").eq("public"))
-		.and_where(Expr::col("tablename").eq(TaskLayer::table_name()))
+		.and_where(Expr::col("tablename").eq(TABLE))
 		.to_string(PostgresQueryBuilder);
 	let indexes: Vec<String> = sqlx::query_scalar(&index_query)
 		.fetch_all(&pool)
@@ -11629,117 +11621,35 @@ async fn task_layer_storage_migration_preserves_rows_adds_indexes_and_roundtrips
 		"expected non-unique query index on storage_pool: {indexes:?}"
 	);
 
-	// Assert: the pre-upgrade row keeps its original allocation and NULL for all
-	// seven new fields, and ORM round-tripping populates, queries, and clears them.
+	let expected = [
+		"history_key",
+		"pending_bytes",
+		"restore_bytes",
+		"storage_ceiling_bytes",
+		"storage_history",
+		"storage_pool",
+		"storage_state",
+	];
+	// The old allocation must survive with all seven adaptive fields unset.
 	{
-		let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
-		let mut connection = lease.handle();
-		let legacy = TaskLayer::objects()
-			.filter(TaskLayer::field_id().eq(legacy_layer_id))
-			.all_with_db(&mut connection)
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 			.await
 			.unwrap();
-		assert_eq!(legacy.len(), 1);
-		assert_eq!(legacy[0].storage_bytes, legacy_storage_bytes);
-		assert_eq!(legacy[0].storage_ceiling_bytes, None);
-		assert_eq!(legacy[0].restore_bytes, None);
-		assert_eq!(legacy[0].storage_state, None);
-		assert_eq!(legacy[0].storage_pool, None);
-		assert_eq!(legacy[0].pending_bytes, None);
-		assert_eq!(legacy[0].storage_history, None);
-		assert_eq!(legacy[0].history_key, None);
-
-		let adaptive_id = Uuid::new_v4();
-		let adaptive_task = Uuid::new_v4();
-		let key = "[\"card\",\"subnode\",\"queue\",\"worker\"]".to_owned();
-		let pool_name = "nvme-pool-a".to_owned();
-		let state_json = json!({"generation": 1, "held": false, "peak": 536_870_912_i64});
-		let history_json = json!({"samples": 3, "peak_bytes": 536_870_912_i64});
-		let created = TaskLayer::build()
-			.id(adaptive_id)
-			.tenant(tenant.to_owned())
-			.scratch_space_id(space)
-			.task_id(adaptive_task)
-			.task_generation(1)
-			.base_version_id(base_id)
-			.space_ancestor_id(None)
-			.result_version_id(None)
-			.result_parked(None)
-			.completion_sequence(None)
-			.retained_version_id(None)
-			.retained_bytes(None)
-			.last_stint_id(None)
-			.stint_notices(None)
-			.inherited_version_id(None)
-			.inherited_snapshot(None)
-			.patch_version_id(None)
-			.boot_patch(None)
-			.cleanup_receipt(None)
-			.pruned_generation(None)
-			.prune_retry_at(None)
-			.storage_bytes(2_147_483_648)
-			.stint_delta(None)
-			.last_active_at(chrono::Utc::now())
-			.released_at(None)
-			.retake_attempts(None)
-			.retake_at(None)
-			.unsaved_at(None)
-			.discarded_at(None)
-			.discarded_by(None)
-			.storage_ceiling_bytes(Some(21_474_836_480))
-			.restore_bytes(Some(3_221_225_472))
-			.storage_state(Some(reinhardt::db::orm::Json(state_json.clone())))
-			.storage_pool(Some(pool_name.clone()))
-			.pending_bytes(Some(1_073_741_824))
-			.storage_history(Some(reinhardt::db::orm::Json(history_json.clone())))
-			.history_key(Some(key.clone()))
-			.finish();
-		TaskLayer::objects()
-			.create_with_conn(&mut connection, &created)
+		let mut legacy = Query::select();
+		legacy
+			.column("storage_bytes")
+			.from(TABLE)
+			.and_where(Expr::col("id").eq(Expr::value(legacy_layer_id)));
+		for field in expected {
+			legacy.and_where(Expr::col(field).is_null());
+		}
+		let kept: i64 = sqlx::query_scalar(&legacy.to_string(PostgresQueryBuilder))
+			.fetch_one(&mut *tx)
 			.await
 			.unwrap();
-
-		let by_key = TaskLayer::objects()
-			.filter(TaskLayer::field_history_key().eq(Some(key.clone())))
-			.all_with_db(&mut connection)
-			.await
-			.unwrap();
-		assert_eq!(by_key.len(), 1);
-		assert_eq!(by_key[0].id, adaptive_id);
-		assert_eq!(by_key[0].storage_ceiling_bytes, Some(21_474_836_480));
-		assert_eq!(by_key[0].restore_bytes, Some(3_221_225_472));
-		assert_eq!(
-			by_key[0].storage_state.as_ref().map(|j| &j.0),
-			Some(&state_json)
-		);
-		assert_eq!(by_key[0].storage_pool.as_deref(), Some(pool_name.as_str()));
-		assert_eq!(by_key[0].pending_bytes, Some(1_073_741_824));
-		assert_eq!(
-			by_key[0].storage_history.as_ref().map(|j| &j.0),
-			Some(&history_json)
-		);
-		assert_eq!(by_key[0].history_key.as_deref(), Some(key.as_str()));
-
-		let mut settled = TaskLayer::objects()
-			.filter(TaskLayer::field_storage_pool().eq(Some(pool_name.clone())))
-			.all_with_db(&mut connection)
-			.await
-			.unwrap()
-			.pop()
-			.unwrap();
-		settled.pending_bytes = None;
-		TaskLayer::objects()
-			.update_with_conn(&mut connection, &settled)
-			.await
-			.unwrap();
-		let reloaded = TaskLayer::objects()
-			.filter(TaskLayer::field_id().eq(adaptive_id))
-			.all_with_db(&mut connection)
-			.await
-			.unwrap();
-		assert_eq!(reloaded[0].pending_bytes, None);
+		assert_eq!(kept, legacy_storage_bytes);
+		tx.rollback().await.unwrap();
 	}
-
 	// Act: roll back 0294_task_layer_storage and verify the new columns and
 	// indexes are removed without losing the pre-existing TaskLayer row, then
 	// reapply to confirm full round-trip idempotency.
@@ -11754,20 +11664,11 @@ async fn task_layer_storage_migration_preserves_rows_adds_indexes_and_roundtrips
 		.await
 		.unwrap();
 
-	let expected = [
-		"history_key",
-		"pending_bytes",
-		"restore_bytes",
-		"storage_ceiling_bytes",
-		"storage_history",
-		"storage_pool",
-		"storage_state",
-	];
 	let column_query = Query::select()
 		.expr(Expr::col("column_name").cast_as(Alias::new("text")))
 		.from(("information_schema", "columns"))
 		.and_where(Expr::col("table_schema").eq("public"))
-		.and_where(Expr::col("table_name").eq(TaskLayer::table_name()))
+		.and_where(Expr::col("table_name").eq(TABLE))
 		.and_where(Expr::col("column_name").is_in(expected))
 		.order_by("column_name", reinhardt::query::Order::Asc)
 		.to_string(PostgresQueryBuilder);
@@ -11796,7 +11697,7 @@ async fn task_layer_storage_migration_preserves_rows_adds_indexes_and_roundtrips
 			.unwrap();
 		let lookup = Query::select()
 			.column("storage_bytes")
-			.from(TaskLayer::table_name())
+			.from(TABLE)
 			.and_where(Expr::col("id").eq(Expr::value(legacy_layer_id)))
 			.to_string(PostgresQueryBuilder);
 		let kept_bytes: i64 = sqlx::query_scalar(&lookup)
