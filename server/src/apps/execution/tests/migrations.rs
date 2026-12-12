@@ -838,7 +838,10 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0123_merge_playbooks_and_model_image_cap"]);
+	assert_eq!(
+		head("registry"),
+		["0123_merge_playbooks_and_model_image_cap"]
+	);
 	assert_eq!(head("identity"), ["0135_topology_max_rounds"]);
 	assert_eq!(head("execution"), ["0253_inference_attempt_throttle"]);
 	assert_eq!(
