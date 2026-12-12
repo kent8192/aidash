@@ -350,6 +350,13 @@ class TaskPodServiceTest(unittest.TestCase):
                 self.assertEqual(deletions, [pod['metadata']['uid']])
                 self.assert_retired_after_restart(b, live, deletions, pod['metadata']['uid'])
 
+    def test_pending_delete_survives_a_lost_stop_receipt(self):
+        b, pod, live, deletions, manager = self.pending_retirement()
+        manager.retire(b['pod_id'], b['pod_generation'])
+        with patch.object(manager.controller(b).backend, 'mark_stopped', side_effect=OSError('receipt lost')):
+            manager.service(live, now=NOW)
+        self.assert_retired_after_restart(b, live, deletions, pod['metadata']['uid'])
+
     def test_refused_pending_delete_does_not_prove_a_later_disappearance(self):
         from execution_pod import ExecutionPodError
 
