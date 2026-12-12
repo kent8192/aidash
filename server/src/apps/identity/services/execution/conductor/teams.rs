@@ -484,8 +484,14 @@ pub(super) async fn conduct(
 	// fresh start (#1384 decision 5).
 	let mut replaced: BTreeMap<String, Uuid> = BTreeMap::new();
 	let fresh = input["from"].as_str() == Some("fresh");
+	let mut pending_instructions = BTreeMap::new();
 	if let Some(state) = previous {
 		runtime = state.runtime;
+		let same_document = serde_json::to_value(&state.document)? == serde_json::to_value(&doc)?;
+		if same_document {
+			// Delivery removes each seat's instruction. Keep the rest across a team restart.
+			pending_instructions = std::mem::take(&mut runtime.playbook_instructions);
+		}
 		replaced = runtime
 			.members
 			.iter()
@@ -510,8 +516,7 @@ pub(super) async fn conduct(
 			let mut old = management.lock(old_id).await?.ok_or(Error::Forbidden)?;
 			if old.state == aidash_domain::subnodes::State::Active
 				&& old.leader.is_none()
-				&& ((serde_json::to_value(&state.document)? == serde_json::to_value(&doc)?
-					&& ended_member(management.access, &runtime).await?.is_some())
+				&& ((same_document && ended_member(management.access, &runtime).await?.is_some())
 					|| old.creator_run_id != run.id)
 			{
 				management
@@ -791,7 +796,7 @@ pub(super) async fn conduct(
 	runtime.conductor = Some(run.id);
 	runtime.playbook_instructions =
 		serde_json::from_value::<Option<_>>(input["playbook_instructions"].clone())?
-			.unwrap_or_default();
+			.unwrap_or(pending_instructions);
 	runtime.started_at.get_or_insert_with(chrono::Utc::now);
 	let result = json!({"revision":revision+1,"violations":[]});
 	let mut state = Saved {
