@@ -145,6 +145,7 @@ pub(crate) enum ItemOutcome {
 #[derive(Clone, Debug)]
 pub(crate) struct SettleDecision {
 	pub wave_completed: Option<AggregatedManifest>,
+	pub cancelled_items: Vec<String>,
 	pub emit_sign_in_prompt: bool,
 	pub circuit_broken: bool,
 	pub should_dispatch_more: bool,
@@ -209,6 +210,7 @@ impl WorkQueueRuntime {
 			.unwrap_or_default();
 		let mut emit_sign_in_prompt = false;
 		let mut circuit_broken = false;
+		let mut cancelled_items = Vec::new();
 
 		match outcome {
 			ItemOutcome::Completed {
@@ -247,7 +249,8 @@ impl WorkQueueRuntime {
 				.increment(1);
 			}
 			ItemOutcome::LogicalFailure { error } => {
-				circuit_broken = self.state.record_logical_failure(item_id, error);
+				cancelled_items = self.state.record_logical_failure(item_id, error);
+				circuit_broken = self.state.circuit_breaker.tripped;
 				metrics::counter!(
 					"aidash_work_queue_items_total",
 					"queue" => queue.clone(),
@@ -303,6 +306,7 @@ impl WorkQueueRuntime {
 		let should_dispatch_more = self.state.runnable_count() > 0;
 		SettleDecision {
 			wave_completed,
+			cancelled_items,
 			emit_sign_in_prompt,
 			circuit_broken,
 			should_dispatch_more,
@@ -1400,9 +1404,22 @@ pub(crate) async fn settle_in_tx(
 		)
 		.await?;
 
-	if let Some(manifest) = &decision.wave_completed {
-		let item = &state.runtime.queues[&queue_name].state.items[&item_id];
-		if state.runtime.work.holds_item(&item.entry, &item_id) {
+	let mut waves = Vec::new();
+	if let Some(manifest) = decision.wave_completed {
+		waves.push((item_id, manifest));
+	}
+	// Each pass owns a separate wave. A cancelled pass has no child Task
+	// to release its work, so settle it before checking the team below.
+	let queue = &state.runtime.queues[&queue_name].state;
+	for id in decision.cancelled_items {
+		let item = &queue.items[&id];
+		if state.runtime.work.holds_item(&item.entry, &id) {
+			waves.push((id, queue.manifest(&item.wave)));
+		}
+	}
+	for (item_id, manifest) in &waves {
+		let item = &state.runtime.queues[&queue_name].state.items[item_id];
+		if state.runtime.work.holds_item(&item.entry, item_id) {
 			let tenant: String = card.try_get("tenant")?;
 			let max_rounds =
 				crate::apps::identity::repositories::execution_settings::topology_max_rounds(

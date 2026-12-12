@@ -787,20 +787,21 @@ impl WorkQueueState {
 	}
 
 	/// Record a logical item failure (e.g., corrupt file or unmet Goal). Does not halt siblings
-	/// unless the initial consecutive-failure circuit breaker trips.
-	pub fn record_logical_failure(&mut self, item_id: &str, error: String) -> bool {
+	/// unless the initial consecutive-failure circuit breaker trips. Returns the
+	/// IDs newly cancelled by this failure, which have no Task left to settle them.
+	pub fn record_logical_failure(&mut self, item_id: &str, error: String) -> Vec<String> {
 		match self.items.get_mut(item_id) {
 			Some(item) if !item.status.is_terminal() => {
 				item.status = QueueItemStatus::Failed;
 				item.error = Some(error.clone());
 			}
-			_ => return self.circuit_breaker.tripped,
+			_ => return Vec::new(),
 		}
-		let tripped = self.circuit_breaker.on_logical_failure(&error);
-		if tripped {
-			self.cancel_pending("Circuit breaker tripped.");
+		if self.circuit_breaker.on_logical_failure(&error) {
+			self.cancel_pending("Circuit breaker tripped.")
+		} else {
+			Vec::new()
 		}
-		tripped
 	}
 
 	/// Record a Fold path conflict on one item without halting siblings.
@@ -908,13 +909,16 @@ impl WorkQueueState {
 		running_tasks
 	}
 
-	fn cancel_pending(&mut self, reason: &str) {
+	fn cancel_pending(&mut self, reason: &str) -> Vec<String> {
+		let mut cancelled = Vec::new();
 		for item in self.items.values_mut() {
 			if item.status == QueueItemStatus::Pending {
 				item.status = QueueItemStatus::Cancelled;
 				item.error = Some(reason.into());
+				cancelled.push(item.item_id.clone());
 			}
 		}
+		cancelled
 	}
 
 	pub fn wave_complete(&self, wave: &str) -> bool {
@@ -1380,12 +1384,20 @@ mod tests {
 		for i in 1..=5 {
 			let id = format!("doc-{i:02}");
 			q.items.get_mut(&id).unwrap().status = QueueItemStatus::Running;
-			let tripped = q.record_logical_failure(&id, "bad schema".into());
-			assert_eq!(tripped, i == 5);
+			let cancelled = q.record_logical_failure(&id, "bad schema".into());
+			if i == 5 {
+				assert_eq!(cancelled, ["doc-06", "doc-07", "doc-08"]);
+			} else {
+				assert!(cancelled.is_empty());
+			}
 		}
 		assert!(q.circuit_breaker.tripped);
 		assert_eq!(q.runnable_count(), 0);
 		assert_eq!(q.manifest("wave-1").cancelled, 3);
+		assert!(
+			q.record_logical_failure("doc-05", "replay".into())
+				.is_empty()
+		);
 	}
 
 	#[test]
