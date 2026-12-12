@@ -162,6 +162,37 @@ pub(crate) async fn authenticate(store: &Store, token: &str) -> Result<(Actor, P
 	Err(Error::Unauthorized)
 }
 
+/// The HTTP service and the one-shot host command acquire pools differently.
+/// Both must hold the policy lock at home until the serving owner commits.
+pub(super) async fn issue_on_owner<T>(
+	layout: &TenantPlacements,
+	home: &mut dyn TransactionExecutor,
+	snapshot: &Snapshot,
+	subject: &str,
+	connect: impl AsyncFnOnce(&str) -> Result<Pool>,
+	issue: impl AsyncFnOnce(&mut dyn TransactionExecutor) -> Result<T>,
+) -> Result<T> {
+	let Some((node, owner)) = placement(layout, snapshot, subject)? else {
+		return issue(home).await;
+	};
+	let tenant = snapshot.bundle.tenant.as_str();
+	if owner.home.is_none() {
+		owner.lock_serving(home, tenant, node).await?;
+		return issue(home).await;
+	}
+	let pool = connect(&owner.cell).await?;
+	pool.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+		owner.lock_serving(tx, tenant, node).await?;
+		let local = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
+		if local.revision != snapshot.revision {
+			return Err(Error::Unavailable("Node policy is catching up".into()));
+		}
+		super::identity::require_live_subject(tx, &local, subject).await?;
+		issue(tx).await
+	})
+	.await
+}
+
 pub(crate) struct Routes<'a> {
 	pub home: Federation,
 	directory: &'a Federation,
@@ -314,8 +345,8 @@ impl<'a> Routes<'a> {
 		Ok(pending)
 	}
 
-	/// Retain the issuing service's credential lease on its Node through
-	/// issuance. All policy, Mapping and maximum checks run at home.
+	/// Retain the caller's credential lease on its Node for the operation.
+	/// Policy, Mapping and maximum checks run at home.
 	pub async fn issuer(
 		&self,
 		identity: &SubjectIdentity,
@@ -369,28 +400,15 @@ impl<'a> Routes<'a> {
 		subject: &str,
 		issue: impl AsyncFnOnce(&mut dyn TransactionExecutor) -> Result<T>,
 	) -> Result<T> {
-		let Some((node, owner)) = placement(&self.layout, snapshot, subject)? else {
-			return issue(home).await;
-		};
-		let tenant = snapshot.bundle.tenant.as_str();
-		if owner.home.is_none() {
-			owner.lock_serving(home, tenant, node).await?;
-			return issue(home).await;
-		}
-		let runtime = self.directory.in_cell(&owner.cell).await?;
-		runtime
-			.store
-			.pool
-			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
-				owner.lock_serving(tx, tenant, node).await?;
-				let local = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
-				if local.revision != snapshot.revision {
-					return Err(Error::Unavailable("Node policy is catching up".into()));
-				}
-				super::identity::require_live_subject(tx, &local, subject).await?;
-				issue(tx).await
-			})
-			.await
+		issue_on_owner(
+			&self.layout,
+			home,
+			snapshot,
+			subject,
+			async |cell: &str| Ok(self.directory.in_cell(cell).await?.store.pool.clone()),
+			issue,
+		)
+		.await
 	}
 
 	pub async fn remote_credential<'b>(

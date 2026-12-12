@@ -1173,15 +1173,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	let second_db =
 		postgres::prepare_database(&second.url, "cell_test", postgres::PgroongaRecovery::Off).await;
 	let mut migrate = deployment_command(&first_db.owner_url, directory);
-	let second_url = reqwest::Url::parse(&second_db.owner_url).unwrap();
-	let options: std::collections::BTreeMap<_, _> = second_url.query_pairs().into_owned().collect();
-	let cell_settings = format!(
-		"[core.databases.cell_second]\nengine='postgresql'\nhost='{}'\nport={}\nname='cell_test'\nuser='{}'\n\n[core.databases.cell_second.options]\n{}",
-		second_url.host_str().unwrap(),
-		second_url.port().unwrap(),
-		postgres::OWNER,
-		toml::to_string(&options).unwrap(),
-	);
+	let cell_settings = moved_channel::second_cell_settings(&second_db.owner_url);
 	std::fs::write(directory.join("settings/container.toml"), cell_settings).unwrap();
 	let migrated = migrate.arg("migrate").output().await.unwrap();
 	assert!(
@@ -1641,6 +1633,20 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		401
 	);
 	moved_channel::assert_active(&admin, issued, reader.credential.id).await;
+	let renewal = command("move-node").output().await.unwrap();
+	assert!(
+		renewal.status.success(),
+		"{}",
+		String::from_utf8_lossy(&renewal.stderr)
+	);
+	let host_token =
+		moved_channel::host_issue(&first_db.server_url, &second_db.server_url, &source_pool).await;
+	history(&host_token)
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap();
 	// TUS lives at home. Its authorized consumer is now on the second Cell.
 	let file = moved_channel::Attachment {
 		client: &client,
@@ -1983,6 +1989,12 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		assert_eq!(history(bearer).send().await.unwrap().status().as_u16(), 401);
 	}
 	file.verify(&source_pool, attachment).await;
+	history(&host_token)
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap();
 	post("back at home")
 		.send()
 		.await

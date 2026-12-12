@@ -14,6 +14,18 @@ use uuid::Uuid;
 
 const CREDENTIALS: &str = "/api/authorization/acme/credentials";
 
+pub(super) fn second_cell_settings(url: &str) -> String {
+	let second_url = reqwest::Url::parse(url).unwrap();
+	let options: std::collections::BTreeMap<_, _> = second_url.query_pairs().into_owned().collect();
+	format!(
+		"[core.databases.cell_second]\nengine='postgresql'\nhost='{}'\nport={}\nname='cell_test'\nuser='{}'\n\n[core.databases.cell_second.options]\n{}",
+		second_url.host_str().unwrap(),
+		second_url.port().unwrap(),
+		second_url.username(),
+		toml::to_string(&options).unwrap(),
+	)
+}
+
 pub(super) async fn administrator(
 	runtime: &aidash_server::federation::Federation,
 	context: &reinhardt::InjectionContext,
@@ -43,6 +55,11 @@ async fn issue_for(admin: &BrowserMapping, source: &PgPool, lifetime: i64) -> (U
 		.await;
 	assert_eq!(status, 200, "{body}");
 	let id = Uuid::parse_str(body["credential"]["id"].as_str().unwrap()).unwrap();
+	assert_absent(source, id).await;
+	(id, body["token"].as_str().unwrap().to_owned())
+}
+
+async fn assert_absent(source: &PgPool, id: Uuid) {
 	let query = Query::select()
 		.column(Alias::new("id"))
 		.from(Alias::new("authorization_credentials"))
@@ -59,7 +76,46 @@ async fn issue_for(admin: &BrowserMapping, source: &PgPool, lifetime: i64) -> (U
 			.is_none()
 	);
 	tx.commit().await.unwrap();
-	(id, body["token"].as_str().unwrap().to_owned())
+}
+
+/// Use the same unprivileged login that the deployed host command requires.
+/// The migration owner's certificate is not valid for this command.
+pub(super) async fn host_issue(home_url: &str, destination_url: &str, source: &PgPool) -> String {
+	let directory = tempfile::tempdir().unwrap();
+	let mut command = super::deployment_command(home_url, directory.path());
+	std::fs::write(
+		directory.path().join("settings/container.toml"),
+		second_cell_settings(destination_url),
+	)
+	.unwrap();
+	let output = command
+		.args([
+			"issue-subject-credential",
+			"--tenant",
+			"acme",
+			"--subject",
+			"local-reader",
+		])
+		.output()
+		.await
+		.unwrap();
+	assert!(
+		output.status.success(),
+		"{}",
+		String::from_utf8_lossy(&output.stderr)
+	);
+	let result = String::from_utf8(output.stdout).unwrap();
+	let mut credentials = result
+		.lines()
+		.filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+		.filter(|value| value["token"].is_string());
+	let issued = credentials.next().expect("host must print its credential");
+	assert!(credentials.next().is_none());
+	assert_eq!(issued["credential"]["issued_by"], "host_access");
+	assert_eq!(issued["credential"]["subject"], "local-reader");
+	let id = Uuid::parse_str(issued["credential"]["id"].as_str().unwrap()).unwrap();
+	assert_absent(source, id).await;
+	issued["token"].as_str().unwrap().to_owned()
 }
 
 const MAXIMUM: &str = "/api/tenants/acme/credential-maximum";

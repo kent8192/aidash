@@ -43,6 +43,12 @@ impl Cells {
 				nodes: BTreeMap::new(),
 			});
 		}
+		TenantPlacements::read(directory, tenant).await
+	}
+}
+
+impl TenantPlacements {
+	pub(crate) async fn read(directory: &Pool, tenant: &str) -> Result<Self> {
 		// The original Tenant tombstone is independent of the destination's
 		// mirrored policy. A surviving local credential cannot resurrect it.
 		let deleted = Query::select()
@@ -411,23 +417,25 @@ pub(crate) fn endpoint(
 		.ok_or_else(|| Error::Invalid("unknown Cell".into()))
 }
 
+/// One-shot commands use the unprivileged host login even on a named Cell.
+pub(crate) async fn command_pool(url: &str) -> Result<Pool> {
+	let db = super::runtime::connect_command(url, 4).await?;
+	Ok(Pool::from(db.into_postgres().ok_or(Error::Forbidden)?))
+}
+
 /// One-shot Tenant commands open just the work pool on the authoritative home.
 pub(crate) async fn command_home(
 	settings: &crate::config::settings::ProjectSettings,
 	default_url: &str,
 	tenant: &str,
 ) -> Result<Pool> {
-	async fn open(url: &str) -> Result<Pool> {
-		let db = super::runtime::connect_command(url, 4).await?;
-		Ok(Pool::from(db.into_postgres().ok_or(Error::Forbidden)?))
-	}
-	let directory = open(default_url).await?;
+	let directory = command_pool(default_url).await?;
 	let home = resolve(&directory, tenant, Data::Tenant).await?.cell;
 	if home == "default" {
 		return Ok(directory);
 	}
 	directory.close().await;
-	open(&endpoint(settings, default_url, &home)?).await
+	command_pool(&endpoint(settings, default_url, &home)?).await
 }
 
 #[cfg(test)]

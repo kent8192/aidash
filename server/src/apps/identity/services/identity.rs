@@ -2,6 +2,7 @@ use super::{Authorization, Snapshot};
 use crate::apps::identity::models::{
 	AuthorizationBundle, AuthorizationCredential, DashboardSession,
 };
+use crate::apps::identity::services::{credential_cells, subject_credential_command::Host};
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::identity::credentials;
@@ -117,6 +118,18 @@ impl Authorization {
 		lifetime: i64,
 		actor: &str,
 	) -> Result<IssuedCredential> {
+		self.issue_host_credential(tenant, subject, lifetime, actor, None)
+			.await
+	}
+
+	pub(in crate::apps::identity::services) async fn issue_host_credential(
+		&self,
+		tenant: &str,
+		subject: &str,
+		lifetime: i64,
+		actor: &str,
+		host: Option<&Host<'_>>,
+	) -> Result<IssuedCredential> {
 		let name = TenantName::new(tenant)?;
 		super::policy::identifier(actor)?;
 		credentials::validate_lifetime(lifetime)?;
@@ -134,14 +147,40 @@ impl Authorization {
 					));
 				}
 				require_live_subject(tx, &snapshot, subject).await?;
-				AuthorizationCredential::issue(
+				let issue = async |owner: &mut dyn TransactionExecutor| {
+					AuthorizationCredential::issue(
+						owner,
+						tenant,
+						subject,
+						digest(&token),
+						lifetime,
+						actor,
+						None,
+					)
+					.await
+				};
+				let Some(host) = host else {
+					return issue(tx).await;
+				};
+				if snapshot.bundle.subjects[subject].kind
+					!= aidash_domain::policy::SubjectKind::User
+				{
+					let maximum = crate::apps::identity::models::Tenant::credential_maximum(
+						tx,
+						tenant,
+						host.config.credential_max_seconds,
+						false,
+					)
+					.await?;
+					credentials::validate_tenant_lifetime(lifetime, maximum)?;
+				}
+				credential_cells::issue_on_owner(
+					&host.layout,
 					tx,
-					tenant,
+					&snapshot,
 					subject,
-					digest(&token),
-					lifetime,
-					actor,
-					None,
+					async |cell: &str| host.connect(cell).await,
+					issue,
 				)
 				.await
 			})
