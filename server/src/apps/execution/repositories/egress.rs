@@ -382,7 +382,7 @@ async fn require_writable(tx: &mut Transaction, tenant: &str, node: &str) -> Res
 		))
 		.to_string(PostgresQueryBuilder);
 	if !crate::database::native::query_scalar::<bool>(&sql)
-		.fetch_one(&mut **tx)
+		.scalar_one(&mut **tx)
 		.await?
 	{
 		return Err(Error::Unavailable(
